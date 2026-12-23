@@ -36,7 +36,8 @@ extern bool femu_saml_remember(struct femu_saml_requests **table, const uint8_t 
   X(test_world_clone_pubsub_registry) \
   X(test_world_clone_app_check) \
   X(test_world_clone_declarations) \
-  X(test_world_clone_services)
+  X(test_world_clone_services) \
+  X(test_world_clone_max_worlds)
 
 #define WC_OWNER "Authorization: Bearer owner\r\n"
 #define WC_DOCS "/v1/projects/demo-test/databases/(default)/documents"
@@ -1084,4 +1085,41 @@ static FEMU_TEST_NOINLINE void test_world_clone_services(void) {
     seen++;
   }
   CHECK(feof(rows) && seen >= 6U && fclose(rows) == 0);
+}
+
+/* Configurable daemon.maxWorlds / FIREEMU_MAX_WORLDS: lower cap, higher (>32) cap, and clamping. */
+static FEMU_TEST_NOINLINE void test_world_clone_max_worlds(void) {
+  CHECK(femu_worlds_effective_max(0U) == FEMU_WORLDS_DEFAULT_MAX);
+  CHECK(femu_worlds_effective_max(1U) == 1U);
+  CHECK(femu_worlds_effective_max(64U) == 64U);
+  CHECK(femu_worlds_effective_max(FEMU_WORLDS_HARD_MAX) == FEMU_WORLDS_HARD_MAX);
+  CHECK(femu_worlds_effective_max(FEMU_WORLDS_HARD_MAX + 500U) == FEMU_WORLDS_HARD_MAX);
+
+  /* Lower custom cap (2): third world returns 429 mentioning daemon.maxWorlds / FIREEMU_MAX_WORLDS. */
+  femu_server_config_t cfg;
+  s3_config(&cfg, false, false);
+  cfg.max_worlds = 2U;
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  wc_world_t a = wc_create(&srv, "{\"name\":\"a\"}");
+  wc_world_t b = wc_create(&srv, "{\"name\":\"b\"}");
+  CHECK(femu_worlds_live(&srv) == 2U);
+  wc_ctl(&srv, &srv, "POST", "/v1/worlds", NULL, 429U, "daemon.maxWorlds");
+  CHECK(strstr(g_wc_resp, "FIREEMU_MAX_WORLDS") != NULL);
+  wc_delete(&srv, &a);
+  wc_delete(&srv, &b);
+  femu_server_destroy(&srv);
+
+  /* Higher custom cap (36 > default 32) when the process descriptor limit permits it. */
+  struct rlimit rl;
+  if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && (rl.rlim_cur == RLIM_INFINITY || rl.rlim_cur >= 512U)) {
+    s3_config(&cfg, false, false);
+    cfg.max_worlds = 36U;
+    CHECK(femu_server_init(&srv, &cfg));
+    wc_world_t ws[34];
+    for (size_t i = 0U; i < 34U; i++) ws[i] = wc_create(&srv, NULL);
+    CHECK(femu_worlds_live(&srv) == 34U);
+    for (size_t i = 0U; i < 34U; i++) wc_delete(&srv, &ws[i]);
+    femu_server_destroy(&srv);
+  }
 }

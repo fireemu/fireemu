@@ -1873,6 +1873,10 @@ static bool rt_complete_attempt_inner(femu_fn_runtime_t *rt, bool sweep, femu_fn
   if ((plan & 2U) != 0U) {
     rt_ui_record_invocation(rt, &invocation, true, (plan & 4U) != 0U);
   }
+  if (!ok && terminal && completing[0] != '\0') {
+    fprintf(stderr, "error: function %s failed: %s\n", completing,
+            history_error ? history_error : (failure ? failure : "invocation failed"));
+  }
   if ((plan & 8U) != 0U) {
     uint64_t delay = femu_fn_rt_delay_until(rec->next_due_ms, task_now);
     femu_i128_t offset = femu_i128_from_sec_nanos((int64_t)(delay / 1000U), (uint32_t)(delay % 1000U) * 1000000U);

@@ -98,7 +98,8 @@ await withTestWorld({ services: ['auth', 'firestore'] }, async (world) => {
 - Ein Klon kann keine Functions ausführen. Wenn die Ausgangswelt Functions ausführt, übergeben Sie `{ functions: 'none' }`, um die Daten ohne sie zu klonen.
 - `clone.dispose()` schließt den Klon. `withClonedWorld` übernimmt das für Sie, auch wenn der Callback einen Fehler wirft. Wird die Ausgangswelt freigegeben oder ihr `reset()` aufgerufen, werden auch ihre Klone freigegeben.
 - `clone.reset()` und `clone.resetState()` versetzen den Klon auf denselben Ports in den Zustand bei seiner Erstellung zurück.
-- Ein Daemon hält bis zu 32 Klone, und ein Klon lässt sich nicht erneut klonen (HTTP 409).
+- Ein Daemon hält standardmäßig bis zu 32 Klone (über `daemon.maxWorlds` oder `FIREEMU_MAX_WORLDS` bis 1024 konfigurierbar), und ein Klon lässt sich nicht erneut klonen (HTTP 409).
+- Klone teilen sich die einzelne Event-Loop des Ausgangs-Daemons. Parallele rechenintensive Abfragen über mehrere Klone hinweg blockieren sich gegenseitig; verwenden Sie für schwere parallele Tests stattdessen eigene Daemons über `createTestWorld()` oder `withTestWorld()`.
 
 ## Eine Hosting-Website testen
 

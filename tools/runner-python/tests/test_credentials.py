@@ -47,6 +47,32 @@ class CredentialsFallbackTest(unittest.TestCase):
             )
         )
 
+    def test_should_install_for_existing_empty_sentinel_file_only(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sentinel = os.path.join(tmp, "no-credentials.json")
+            with open(sentinel, "w", encoding="utf-8") as f:
+                f.write("{}")
+            self.assertTrue(
+                credentials._should_install(
+                    {
+                        "GOOGLE_APPLICATION_CREDENTIALS": sentinel,
+                        "FIRESTORE_EMULATOR_HOST": "127.0.0.1:8080",
+                    }
+                )
+            )
+            with open(sentinel, "w", encoding="utf-8") as f:
+                f.write('{"type": "service_account", "project_id": "real"}')
+            self.assertFalse(
+                credentials._should_install(
+                    {
+                        "GOOGLE_APPLICATION_CREDENTIALS": sentinel,
+                        "FIRESTORE_EMULATOR_HOST": "127.0.0.1:8080",
+                    }
+                )
+            )
+
     def test_install_patches_google_auth_default_to_return_anonymous_credentials(self):
         fake_auth = types.ModuleType("google.auth")
         fake_creds = types.ModuleType("google.auth.credentials")

@@ -42,6 +42,7 @@
 #include "femu_cli_hub_clients.h"
 #include "femu_config_show.h"
 #include "femu_storage_config.h"
+#include "femu_world_clone_rules.h"
 #include "femu_firebase_json.h"
 #include "femu_product_registry.h"
 #include "femu_rtdb_rest.h"
@@ -1459,6 +1460,7 @@ static bool up_load_database_rules(femu_server_t *srv, const up_owned_t *o) {
 }
 
 static int up_declare_firebase_json(femu_server_t *srv, up_owned_t *o) {
+  if (srv->bound_firestore_port == 0U) return 0;
   /* The configuration's `firestore.indexFile` is the default database's index file unless `firebase.json`'s default
    * entry names one (reference `config.rs` 4241, `daemon.rs` 2553). */
   const femu_firebase_json_database_t *def =
@@ -1795,6 +1797,7 @@ bool femu_cli_apply_limits(femu_config_t *cfg) {
     {"FIREEMU_FN_MAX_OUTBOX_RECORDS", &cfg->functions_max_outbox_records, &cfg->functions_max_outbox_records_env,
      FEMU_FN_MAX_ACTIVE_RECORDS, FEMU_FN_MAX_CONFIGURED_RECORDS},
     {"FIREEMU_MAX_ACTIVE_TRANSACTIONS", &cfg->max_active_transactions, &cfg->max_active_transactions_env, 4096U, 16384U},
+    {"FIREEMU_MAX_WORLDS", &cfg->max_worlds, &cfg->max_worlds_env, FEMU_WORLDS_DEFAULT_MAX, FEMU_WORLDS_HARD_MAX},
   };
   for (size_t i = 0; i < sizeof(limits) / sizeof(limits[0]); i++) {
     const char *text = getenv(limits[i].name);
@@ -2014,6 +2017,7 @@ static int cmd_up(int argc, char **argv) {
   cfg.h2_max_concurrent_streams = (uint32_t)owned->config.h2_max_concurrent_streams;
   cfg.functions_max_outbox_records = (uint32_t)owned->config.functions_max_outbox_records;
   cfg.max_active_tx = (size_t)owned->config.max_active_transactions;
+  cfg.max_worlds = (uint32_t)owned->config.max_worlds;
   bool has_hub_port_flag = false, hub_auto = false;
   uint16_t hub_port = 4400U;
   bool has_ui_port_flag = false;

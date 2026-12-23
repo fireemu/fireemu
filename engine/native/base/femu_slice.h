@@ -75,6 +75,13 @@ static inline bool femu_slice_eq(femu_slice_t a, femu_slice_t b) {
   return memcmp(a.ptr, b.ptr, a.len) == 0;
 }
 
+#ifndef C2PULSE
+#include "femu_slice_cmp.h"
+#endif
+
+/* Lexicographical byte-slice comparison matching FemuOrderSpec.lex_cmp (proved for arbitrary lengths
+ * in native/base/femu_slice_cmp.h :: femu_bytes_cmp_prefix / femu_bytes_cmp). The shipped fast path
+ * trusts only that libc memcmp's sign matches unsigned-byte lexicographical order per C11 7.24.4.1. */
 static inline int femu_slice_cmp(femu_slice_t a, femu_slice_t b) {
   size_t min_len = a.len < b.len ? a.len : b.len;
   if (min_len > 0U) {

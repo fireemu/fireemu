@@ -253,6 +253,7 @@ static bool valid_object_name(femu_slice_t obj) {
 }
 
 static femu_slice_t trim_ascii_ws(femu_slice_t s) {
+  if (s.ptr == NULL || s.len == 0U) return femu_slice_from_bytes(NULL, 0U);
   size_t a = femu_svc_blank_end(s.ptr, 0U, s.len);
   size_t b = femu_svc_blank_start(s.ptr, a, s.len);
   return femu_slice_from_bytes(s.ptr + a, b - a);

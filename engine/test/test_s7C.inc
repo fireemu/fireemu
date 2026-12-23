@@ -369,7 +369,7 @@ static void s7c_notes_run(const uint8_t *seq, size_t n) {
 /* Ports `notes_follow_the_distinct_undeclared_buckets_written` (storage_permissive_gaps.rs:475), a property test over
  * random write sequences, as every sequence of up to three writes over its six buckets plus two longer ones. */
 static FEMU_TEST_NOINLINE void test_s7c_notes_model(void) {
-  uint8_t seq[32];
+  uint8_t seq[32] = {0};
   size_t sequences = 0U;
   for (size_t len = 0U; len <= 3U; len++) {
     size_t total = 1U;

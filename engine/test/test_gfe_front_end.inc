@@ -506,7 +506,7 @@ static FEMU_TEST_NOINLINE void test_gfe_pubsub_large_body(void) {
         continue;
       }
       CHECK(status == 400U && gfe_has("Request payload size exceeds the limit: 10485760 bytes."));
-      if (i == 0U) snprintf(first, sizeof(first), "%s", (const char *)g_gfe_answer);
+      if (i == 0U) snprintf(first, sizeof(first), "%.*s", (int)(sizeof(first) - 1U), (const char *)g_gfe_answer);
       if (strcmp(first, (const char *)g_gfe_answer) != 0) fprintf(stderr, "%zu:\n%s\n--\n%s\n", kSizes[i], first, (const char *)g_gfe_answer);
       CHECK(strcmp(first, (const char *)g_gfe_answer) == 0);
     }

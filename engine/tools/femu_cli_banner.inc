@@ -306,6 +306,14 @@ static void up_banner(femu_server_t *s, const femu_server_config_t *cfg, const u
     fputs("  functions loaded: ", stdout);
     for (size_t i = 0; i < manifest->count; i++) printf("%s%s", i ? ", " : "", manifest->defs[i].name);
     putchar('\n');
+    for (size_t i = 0; i < manifest->count; i++) {
+      const femu_fn_def_t *d = &manifest->defs[i];
+      if (d->kind == FEMU_FN_TRIG_DATABASE && d->generation == 2U && strcmp(d->region, "us-central1") != 0) {
+        femu_diagnostic_line(
+            "warning: function %s targets Realtime Database in region %s (only us-central1 is served locally); trigger will not fire",
+            d->name, d->region);
+      }
+    }
   }
   if (debug) banner_debug(cfg, s, only);
 }

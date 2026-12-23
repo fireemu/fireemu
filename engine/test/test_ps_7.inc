@@ -2185,12 +2185,12 @@ static void ps7_grpc_open(femu_server_t *srv, int fd, uint32_t sid, const char *
 /* One message on stream `sid` (none when `msg` is NULL), ending the client's side when `end`. */
 static void ps7_grpc_data(femu_server_t *srv, int fd, uint32_t sid, const uint8_t *msg, size_t len, bool end) {
   uint8_t out[512];
-  CHECK(len + 14U <= sizeof(out));
+  CHECK(len <= sizeof(out) - 14U);
   size_t body = msg != NULL ? 5U + len : 0U;
   femu_h2_write_frame_header(out, (uint32_t)body, FEMU_H2_FRAME_DATA, end ? FEMU_H2_FLAG_END_STREAM : 0U, sid);
   if (msg != NULL) {
     femu_grpc_write_frame_header(out + 9U, 0U, (uint32_t)len);
-    if (len > 0U) memcpy(out + 14U, msg, len);
+    if (len > 0U && len <= sizeof(out) - 14U) memcpy(out + 14U, msg, len);
   }
   m7_send_all(srv, fd, (const char *)out, 9U + body);
 }

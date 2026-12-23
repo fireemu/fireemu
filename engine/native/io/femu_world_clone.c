@@ -17,7 +17,7 @@
 /* Room for the connections a world's clients open, on top of its own descriptors. */
 #define WORLD_CONNECTION_RESERVE 16U
 /* The descriptors looked at when the open ones are counted: far more than a daemon near a usual limit has open. */
-#define WORLD_DESCRIPTOR_SCAN 8192U
+#define WORLD_DESCRIPTOR_SCAN 16384U
 /* How long the root may wait while a world's loop cannot wake it (the poll backend, Windows). */
 #define WORLD_UNWATCHED_WAIT_MS 5
 
@@ -29,8 +29,9 @@ typedef struct {
 } world_row_t;
 
 struct femu_world_set {
-  uint32_t states[FEMU_WORLDS_MAX]; /* FEMU_WORLD_* of each row */
-  world_row_t rows[FEMU_WORLDS_MAX];
+  size_t cap;        /* Effective world cap (1..FEMU_WORLDS_HARD_MAX) */
+  uint32_t *states;  /* FEMU_WORLD_* of each row (length `cap`) */
+  world_row_t *rows; /* Length `cap` */
   uint64_t last_generation;
   size_t next_turn; /* The row the next round begins with */
 };
@@ -67,7 +68,7 @@ int femu_worlds_turn_begin(femu_server_t *root, int timeout_ms) {
   struct femu_world_set *set = root->worlds;
   if (set == NULL) return timeout_ms;
   int32_t wait = timeout_ms;
-  for (size_t i = 0U; i < FEMU_WORLDS_MAX; i++) {
+  for (size_t i = 0U; i < set->cap; i++) {
     world_row_t *row = &set->rows[i];
     if (!femu_world_may_run(set->states[i], row->on_stack)) continue;
     world_context_t saved;
@@ -89,9 +90,9 @@ void femu_worlds_turn_end(femu_server_t *root) {
   struct femu_world_set *set = root->worlds;
   if (set == NULL) return;
   size_t start = set->next_turn;
-  set->next_turn = femu_world_turn_row(start, 1U, FEMU_WORLDS_MAX);
-  for (size_t k = 0U; k < FEMU_WORLDS_MAX; k++) {
-    size_t i = femu_world_turn_row(start, k, FEMU_WORLDS_MAX);
+  set->next_turn = femu_world_turn_row(start, 1U, set->cap);
+  for (size_t k = 0U; k < set->cap; k++) {
+    size_t i = femu_world_turn_row(start, k, set->cap);
     world_row_t *row = &set->rows[i];
     if (!femu_world_may_run(set->states[i], row->on_stack)) continue;
     world_context_t saved;
@@ -113,7 +114,7 @@ static void world_free(struct femu_world_set *set, size_t i) {
 void femu_worlds_reap(femu_server_t *root) {
   struct femu_world_set *set = root->worlds;
   if (set == NULL) return;
-  for (size_t i = 0U; i < FEMU_WORLDS_MAX; i++) {
+  for (size_t i = 0U; i < set->cap; i++) {
     if (femu_world_may_free(set->states[i], root->nested_pump, root->turn_depth, set->rows[i].on_stack)) world_free(set, i);
   }
 }
@@ -121,9 +122,11 @@ void femu_worlds_reap(femu_server_t *root) {
 void femu_worlds_destroy(femu_server_t *root) {
   struct femu_world_set *set = root->worlds;
   if (set == NULL) return;
-  for (size_t i = 0U; i < FEMU_WORLDS_MAX; i++) {
+  for (size_t i = 0U; i < set->cap; i++) {
     if (set->rows[i].server != NULL) world_free(set, i);
   }
+  free(set->rows);
+  free(set->states);
   free(set);
   root->worlds = NULL;
 }
@@ -177,7 +180,7 @@ static bool inherit_debug_tokens(femu_server_t *world, femu_server_t *root) {
 
 static size_t worlds_in(const femu_server_t *root, bool live_only) {
   size_t count = 0U;
-  for (size_t i = 0U; root->worlds != NULL && i < FEMU_WORLDS_MAX; i++) {
+  for (size_t i = 0U; root->worlds != NULL && i < root->worlds->cap; i++) {
     uint32_t state = root->worlds->states[i];
     if (live_only ? femu_world_may_run(state, false) : state != FEMU_WORLD_DEAD) count++;
   }
@@ -193,9 +196,28 @@ static uint32_t admit_world(const femu_server_t *root, bool functions_none) {
                        (!cfg->storage_disabled && cfg->storage_port_enabled ? 1U : 0U);
   for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) listeners += cfg->product_ports[i].enabled ? 1U : 0U;
   uint64_t limit = descriptor_limit();
+  size_t max_worlds = root->worlds != NULL ? root->worlds->cap : femu_worlds_effective_max(cfg->max_worlds);
   return femu_world_admit(root->world_parent != NULL, root->fn_rt != NULL, functions_none, femu_worlds_held(root),
-                          FEMU_WORLDS_MAX, descriptors_open(limit), femu_world_descriptors(listeners, WORLD_CONNECTION_RESERVE),
+                          max_worlds, descriptors_open(limit), femu_world_descriptors(listeners, WORLD_CONNECTION_RESERVE),
                           limit);
+}
+
+static bool worlds_ensure_set(femu_server_t *root) {
+  if (root->worlds != NULL) return true;
+  size_t cap = femu_worlds_effective_max(root->world_config.max_worlds);
+  struct femu_world_set *set = calloc(1U, sizeof(*set));
+  if (set == NULL) return false;
+  set->states = calloc(cap, sizeof(*set->states));
+  set->rows = calloc(cap, sizeof(*set->rows));
+  if (set->states == NULL || set->rows == NULL) {
+    free(set->rows);
+    free(set->states);
+    free(set);
+    return false;
+  }
+  set->cap = cap;
+  root->worlds = set;
+  return true;
 }
 
 uint32_t femu_worlds_create(femu_server_t *root, femu_slice_t name, bool functions_none, femu_world_ref_t *out) {
@@ -204,11 +226,11 @@ uint32_t femu_worlds_create(femu_server_t *root, femu_slice_t name, bool functio
   if (admit != FEMU_WORLD_ADMIT_OK) return admit;
   /* A paused request of the root may have its tenant's store in place of the project's. */
   if (root->nested_pump) return FEMU_WORLD_CREATE_FAILED;
-  if (root->worlds == NULL && (root->worlds = calloc(1U, sizeof(*root->worlds))) == NULL) return FEMU_WORLD_CREATE_FAILED;
+  if (!worlds_ensure_set(root)) return FEMU_WORLD_CREATE_FAILED;
   struct femu_world_set *set = root->worlds;
-  size_t i = femu_world_free_row(set->states, FEMU_WORLDS_MAX);
+  size_t i = femu_world_free_row(set->states, set->cap);
   uint64_t generation = femu_world_next_generation(set->last_generation);
-  if (i == FEMU_WORLDS_MAX || generation == 0U) return FEMU_WORLD_ADMIT_FULL;
+  if (i == set->cap || generation == 0U) return FEMU_WORLD_ADMIT_FULL;
   world_row_t *row = &set->rows[i];
   row->server = malloc(sizeof(*row->server));
   if (row->server == NULL) return FEMU_WORLD_CREATE_FAILED;
@@ -233,22 +255,25 @@ uint32_t femu_worlds_create(femu_server_t *root, femu_slice_t name, bool functio
   return FEMU_WORLD_ADMIT_OK;
 }
 
-/* The row of a live world, or FEMU_WORLDS_MAX. */
+/* The row of a live world, or `set->cap` (0 when no set exists). */
 static size_t find_world(const femu_server_t *root, femu_world_ref_t ref) {
-  for (size_t i = 0U; root->worlds != NULL && i < FEMU_WORLDS_MAX; i++) {
+  if (root->worlds == NULL) return 0U;
+  for (size_t i = 0U; i < root->worlds->cap; i++) {
     if (femu_world_handle_live(root->worlds->states[i], root->worlds->rows[i].generation, ref.generation)) return i;
   }
-  return FEMU_WORLDS_MAX;
+  return root->worlds->cap;
 }
 
 femu_server_t *femu_worlds_get(const femu_server_t *root, femu_world_ref_t ref) {
+  if (root->worlds == NULL) return NULL;
   size_t i = find_world(root, ref);
-  return i < FEMU_WORLDS_MAX ? root->worlds->rows[i].server : NULL;
+  return i < root->worlds->cap ? root->worlds->rows[i].server : NULL;
 }
 
 bool femu_worlds_delete(femu_server_t *root, femu_world_ref_t ref) {
+  if (root->worlds == NULL) return false;
   size_t i = find_world(root, ref);
-  if (i == FEMU_WORLDS_MAX) return false;
+  if (i == root->worlds->cap) return false;
   world_close(root, i);
   return true;
 }
@@ -398,7 +423,7 @@ static bool reply_create(femu_server_t *srv, const femu_http1_req_t *req, femu_s
       NULL,
       "FAILED_PRECONDITION : this server is itself a world; create worlds on the daemon it was cloned from",
       "FAILED_PRECONDITION : Functions are running and a world cannot run them; pass {\"functions\":\"none\"} to clone the data without them",
-      "RESOURCE_EXHAUSTED : the daemon holds as many worlds as it can; delete one first",
+      "RESOURCE_EXHAUSTED : the daemon holds as many worlds as it can; delete one first or raise daemon.maxWorlds / FIREEMU_MAX_WORLDS",
       "RESOURCE_EXHAUSTED : another world would come too close to the open file limit; delete one or raise it (ulimit -n)",
   };
   if (made == FEMU_WORLD_CREATE_FAILED) {
@@ -428,7 +453,7 @@ static bool reply_list(femu_server_t *srv, femu_server_route_reply_t *reply) {
   femu_sbuf_init(&b, &srv->scratch_arena, 1024U);
   (void)femu_sbuf_puts(&b, "{\"worlds\":[");
   bool first = true;
-  for (size_t i = 0U; srv->worlds != NULL && i < FEMU_WORLDS_MAX; i++) {
+  for (size_t i = 0U; srv->worlds != NULL && i < srv->worlds->cap; i++) {
     if (!femu_world_may_run(srv->worlds->states[i], false)) continue;
     (void)femu_sbuf_puts(&b, first ? "{" : ",{");
     first = false;
@@ -473,7 +498,7 @@ bool femu_worlds_control_route(femu_server_t *srv, const femu_http1_req_t *req, 
 
   femu_world_ref_t ref = read_id(femu_slice_from_bytes(path.ptr + n + 1U, path.len - n - 1U));
   size_t i = find_world(srv, ref);
-  bool live = i < FEMU_WORLDS_MAX;
+  bool live = srv->worlds != NULL && i < srv->worlds->cap;
   uint64_t last = srv->worlds != NULL ? srv->worlds->last_generation : 0U;
   bool spent = femu_world_handle_spent(live, ref.generation, last);
   bool deleting = route == FEMU_WORLD_ROUTE_DELETE;

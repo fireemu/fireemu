@@ -1199,7 +1199,7 @@ static bool s7_custom_is(size_t keys, bool token) {
   bool ok = custom == keys + (token ? 1U : 0U) &&
             s2_header_is("x-goog-meta-firebasestoragedownloadtokens", token ? "tok-1" : NULL);
   for (size_t i = 0U; i < keys; i++) {
-    char name[32], value[32];
+    char name[64], value[64];
     snprintf(name, sizeof(name), "x-goog-meta-k%02zu", i);
     snprintf(value, sizeof(value), "value-%zu", i);
     ok = ok && s2_header_is(name, value);

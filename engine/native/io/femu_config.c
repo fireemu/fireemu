@@ -283,7 +283,7 @@ static const char *const k_top_level[] = {
 static const char *const k_daemon_keys[] = {
     "firestorePort", "storagePort", "httpPort", "functionsPort", "hostingPort", "eventarcPort", "tasksPort",
     "pubsubPort", "databasePort", "hubPort", "uiPort", "loggingPort", "clockStart", "clock", "callerTimes", "seed",
-    "maxConnections", "h2MaxConcurrentStreams", "maxActiveTransactions", "authProject", "authProjectNumbers"};
+    "maxConnections", "h2MaxConcurrentStreams", "maxActiveTransactions", "maxWorlds", "authProject", "authProjectNumbers"};
 static const char *const k_functions_keys[] = {
     "manifest", "source", "runner", "maxGlobalConcurrency", "maxOutboxRecords", "unservedTriggers", "isolation", "authBlockingToken",
     "allowLocalhostOrigins", "passthroughEnv", "taskNameReuse", "taskDispatchDeadlineSeconds", "taskRetryDefaults", "taskRetryBackoff", "clock"};
@@ -1254,6 +1254,8 @@ static bool read_schema_numbers(cfg_ctx_t *c, const femu_json_val_t *root) {
           1U, 4096U, &cfg->h2_max_concurrent_streams)) ||
        (member(d, "maxActiveTransactions") != NULL && !read_schema_number(c, member(d, "maxActiveTransactions"), "daemon", "maxActiveTransactions",
           1U, 16384U, &cfg->max_active_transactions)) ||
+       (member(d, "maxWorlds") != NULL && !read_schema_number(c, member(d, "maxWorlds"), "daemon", "maxWorlds",
+          1U, 1024U, &cfg->max_worlds)) ||
        !read_port(c, d, "pubsubPort", &cfg->has_pubsub_port, &cfg->pubsub_port) ||
        (member(d, "seed") != NULL && !read_schema_number(c, member(d, "seed"), "daemon", "seed", 0U, UINT64_MAX,
                                                           &cfg->functions_seed)) ||
@@ -1367,7 +1369,7 @@ static bool read_daemon(cfg_ctx_t *c, const femu_json_val_t *root) {
   cfg->clock_frozen = state == 1U;
   static const char *const k_read[] = {"storagePort", "firestorePort", "httpPort", "functionsPort", "hostingPort", "pubsubPort",
                                        "databasePort", "hubPort", "loggingPort", "uiPort", "clockStart", "clock", "callerTimes", "authProject",
-                                       "maxConnections", "h2MaxConcurrentStreams", "maxActiveTransactions", "authProjectNumbers", "tasksPort", "eventarcPort", "seed"};
+                                       "maxConnections", "h2MaxConcurrentStreams", "maxActiveTransactions", "maxWorlds", "authProjectNumbers", "tasksPort", "eventarcPort", "seed"};
   note_unimplemented(c, "daemon", d, k_read, COUNT_OF(k_read));
   return true;
 }

@@ -21710,7 +21710,7 @@ static uint16_t fsc_req(femu_services_t *svc,
                         femu_slice_t *out_rbody) {
   femu_http_header_t hdrs[1] = {{{NULL, 0U}, {NULL, 0U}}};
   size_t hdr_cnt = 0U;
-  char auth_val[600];
+  char auth_val[2100];
   if (bearer != NULL) {
     snprintf(auth_val, sizeof(auth_val), "Bearer %s", bearer);
     hdrs[0].name = femu_slice_from_cstr("authorization");

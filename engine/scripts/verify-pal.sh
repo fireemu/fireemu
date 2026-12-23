@@ -145,6 +145,10 @@ verify_kernel() {
     cp proof/fstar/Utf16.fst "$out/"
     "$fstar" --report_assumes error "$out/Utf16.fst"
   fi
+  if [ "$label" = femu_slice_cmp ] || [ -f "$out/Func_femu_bytes_cmp.fsti" ]; then
+    cp proof/fstar/FemuOrderSpec.fst "$out/"
+    "$fstar" --report_assumes error "$out/FemuOrderSpec.fst"
+  fi
   printf '%s\t%s\t%s\n' "$label" "$src" "$*" >> "$FEMU_SCRATCH/kernels.tsv"
 }
 
@@ -221,7 +225,9 @@ verify_kernel "femu_arena" "native/base/femu_arena.c" \
   femu_align_up_u64 femu_arena_next_chunk_cap femu_ckpt_keep_on_rollback femu_ckpt_keep_on_rebaseline femu_arena_zero_range \
   femu_arena_blocks_next_cap
 
-# 2. femu_slice.h + femu_utf8.c
+# 2. femu_slice.h + femu_utf8.c + femu_slice_cmp.h
+verify_kernel "femu_slice_cmp" "native/base/femu_slice_cmp.h" \
+  femu_bytes_cmp_prefix femu_bytes_cmp
 verify_kernel "femu_utf8" "native/base/femu_utf8.c" \
   femu_utf8_step femu_utf8_validate femu_utf8_count_utf16_units femu_utf8_utf16_units femu_is_dunder_reserved \
   femu_utf8_control_byte femu_utf8_c1_pair femu_utf8_has_control femu_utf8_has_byte femu_kebab_byte femu_kebab_id \
@@ -607,6 +613,7 @@ verify_kernel "femu_product_port_decide_r8_1_lane" "native/io/femu_product_port_
 verify_kernel "femu_clock_r8_1_lane" "native/io/femu_clock.c" expect_byte parse_digits_u32 write_ndigits write_2digits u64_mul_u32 femu_timer_before
 verify_kernel "femu_clock_r8_2_lane" "native/io/femu_clock.c" femu_i128_checked_add femu_i128_checked_sub femu_days_from_civil femu_civil_doy femu_civil_month_day
 verify_kernel "femu_clock_r8_3_lane" "native/io/femu_clock.c" femu_civil_parts femu_timer_queue_init femu_timer_queue_schedule femu_timer_queue_peek_deadline timer_smaller_child
+verify_kernel "femu_clock_pop_lane" "native/io/femu_timer_pop.h" femu_timer_pop_before femu_timer_pick_smallest femu_timer_queue_pop_due_checked
 verify_kernel "femu_clock_r8_4_lane" "native/io/femu_clock.c" i64_scaled femu_i128_from_sec_nanos femu_i128_from_millis_checked vclock_narrow
 verify_kernel "femu_re2_r8_1_lane" "native/re2/femu_re2.c" re2_step_elem re2_encode_elem parse_posix_name re2_finish_ascii_bits
 verify_kernel "femu_re2_r8_2_lane" "native/re2/femu_re2.c" re2_span_kind re2_validate_wtf8 re2_class_push_range re2_perl_space
@@ -884,6 +891,7 @@ verify_kernel "femu_storage_xml_lane" "native/services/femu_storage_xml.c" sx_is
 verify_kernel "femu_storage_md5" "native/services/femu_storage_md5.h" st_md5_init
 verify_kernel "femu_storage_name_hash" "native/services/femu_storage_name_hash.h" femu_storage_name_hash
 verify_kernel "femu_cow_btree_sat_add" "native/store/femu_cow_btree.h" femu_btree_sat_add
+verify_kernel "femu_btree_search" "native/store/femu_btree_search.h" femu_btree_prefix_span femu_btree_leaf_bsearch_step femu_btree_internal_bsearch_step femu_btree_leaf_search_cmps femu_btree_internal_search_cmps
 verify_kernel "femu_storage_cors_text" "native/services/femu_storage_cors_text.h" femu_storage_cors_method_ok femu_storage_cors_origin_ok femu_storage_cors_header_ok
 verify_kernel "femu_storage_escape_scan" "native/services/femu_storage_escape_scan.h" femu_storage_escapes_ok
 verify_kernel "femu_fs_text_scan" "native/services/femu_fs_text_scan.h" femu_fs_export_segment_ok femu_fs_admin_id_ok femu_fs_proper_suffix
@@ -1538,6 +1546,7 @@ verify_kernel "femu_gson_decisions" "native/services/femu_gson_decisions.h" femu
 verify_kernel "femu_gson_cursor" "native/services/femu_gson_cursor.h" femu_gson_frames femu_gson_origin gson_skip_guard gson_locate femu_gson_comment_tail femu_gson_trivia_end gson_skip_space gson_word femu_gson_separator femu_gson_null_document femu_gson_trailing femu_gson_plain_end femu_gson_escape_end gson_unicode gson_escape femu_gson_quote
 # Verify decisions in rtbdata and exercise outstanding integration boundaries.
 verify_kernel "femu_rtbdata_merge" "native/rtdb/femu_rtbdata_merge.h" rtbdata_merge_width rtbdata_merge_runs rtbdata_merge_step rtbdata_merge_workspace rtbdata_merge_rank
+verify_kernel "femu_rtbdata_merge_sort" "native/rtdb/femu_rtbdata_merge_sort.h" rtbdata_copy_u64 rtbdata_merge_pair_keys rtbdata_merge_pass_keys rtbdata_merge_sort_keys
 verify_kernel "femu_rtbdata_update" "native/rtdb/femu_rtbdata_update.h" rtbdata_update_take rtbdata_update_emit rtbdata_update_segment rtbdata_update_below
 verify_kernel "femu_rtbdata_script_fields" "native/rtdb/femu_rtbdata_script.h" rtbdata_script_capacity rtbdata_script_path_kind rtbdata_script_tree_header rtbdata_script_update_pairs rtbdata_script_pair_at
 verify_kernel "femu_rtbdata_script_bytes" "native/rtdb/femu_rtbdata_script.h" rtbdata_script_escape_width rtbdata_script_decode rtbdata_script_hex_pair rtbdata_script_hex_byte
@@ -1947,7 +1956,7 @@ verify_kernel "femu_ps_delivery_promote" "native/pubsub/femu_ps_delivery.c" femu
 verify_kernel "femu_ps_registry_promote" "native/pubsub/femu_ps_registry.c" femu_ps_registry_topic_count femu_ps_registry_subscription_count femu_ps_registry_snapshot_count femu_ps_snapshot_retained_bytes femu_ps_subscription_resolved_retention is_push
 verify_kernel "femu_ps_registry_extra" "native/pubsub/femu_ps_registry.c" femu_ps_scope_snapshot_retained_bytes sub_ref
 verify_kernel "femu_ps_push_promote" "native/pubsub/femu_ps_push.c" push_informational push_chunk_data
-verify_kernel "femu_world_clone_rules" "native/io/femu_world_clone_rules.h" femu_world_admit femu_world_admit_status femu_world_descriptors femu_world_publish femu_world_drain femu_world_may_free femu_world_may_run femu_world_next_generation femu_world_handle_live femu_world_handle_spent femu_world_free_row femu_world_turn_row femu_world_timeout femu_world_unwatched_timeout femu_world_part femu_world_route femu_world_name_ok femu_world_link_host
+verify_kernel "femu_world_clone_rules" "native/io/femu_world_clone_rules.h" femu_worlds_effective_max femu_world_admit femu_world_admit_status femu_world_descriptors femu_world_publish femu_world_drain femu_world_may_free femu_world_may_run femu_world_next_generation femu_world_handle_live femu_world_handle_spent femu_world_free_row femu_world_turn_row femu_world_timeout femu_world_unwatched_timeout femu_world_part femu_world_route femu_world_name_ok femu_world_link_host
 # femu-registry-end
 # femu-registry-begin (option check only; kept out of the cache key, as it cannot change a result)
 for arg in "$@"; do

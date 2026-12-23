@@ -4297,7 +4297,13 @@ static femu_svc_err_t check_firestore_rules_query(femu_services_t *svc,
   ereq.method = method;
   ereq.path_segs = segs;
   ereq.path_seg_count = scnt;
-  ereq.request_time = now;
+#define FEMU_FS_RULES_REQUEST_TIME(svc_ptr, now_ns)                                                          \
+  ((svc_ptr)->profile.kind == FEMU_PROFILE_EMULATOR                                                          \
+       ? femu_i128_from_sec_nanos(femu_services_i128_to_ts(now_ns).seconds,                                  \
+                                  femu_fs_request_nanos((uint32_t)femu_services_i128_to_ts(now_ns).nanos, true)) \
+       : (now_ns))
+
+  ereq.request_time = FEMU_FS_RULES_REQUEST_TIME(svc, now);
   if (auth != NULL) ereq.auth = *auth;
   ereq.has_existing_resource = (resources & 1U) != 0U;
   ereq.existing_resource = ereq.has_existing_resource ? &ex_res : NULL;

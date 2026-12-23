@@ -449,7 +449,7 @@ bool femu_timer_queue_peek_deadline(const femu_timer_queue_t *q, femu_i128_t *ou
 }
 
 /* The earlier of the children `left` and `left + 1` (when that one exists) of a heap of `n` timers. */
-static uint32_t timer_smaller_child(const femu_timer_queue_t *q, uint32_t left, uint32_t n)
+static inline uint32_t timer_smaller_child(const femu_timer_queue_t *q, uint32_t left, uint32_t n)
   _requires(left < n && n <= FEMU_TIMER_QUEUE_MAX_ITEMS)
   _ensures(return == left || ((_specint)return == (_specint)left + 1 && return < n))
   _ensures(return < n)
@@ -532,6 +532,8 @@ static bool vclock_narrow(bool has_range, femu_i128_t range_min, femu_i128_t ran
 }
 
 #ifndef C2PULSE
+
+#include "femu_timer_pop.h"
 
 #include <string.h>
 #include <inttypes.h>
@@ -1122,39 +1124,16 @@ femu_clock_err_t femu_vclock_restore_session_time(femu_vclock_t *vc,
 bool femu_timer_queue_pop_due(femu_timer_queue_t *q,
                               femu_i128_t now,
                               femu_timer_entry_t *out_entry) {
-  if (q == NULL || q->count == 0U) {
+  (void)timer_smaller_child;
+  if (q == NULL) {
     return false;
   }
-  if (femu_i128_cmp(q->heap[0].deadline, now) > 0) {
+  femu_timer_entry_t popped;
+  if (!femu_timer_queue_pop_due_checked(q, now, &popped)) {
     return false;
   }
   if (out_entry != NULL) {
-    *out_entry = q->heap[0];
-  }
-  q->count = q->count - 1U;
-  uint32_t n = q->count;
-  if (n > 0U) {
-    femu_timer_entry_t last = q->heap[n];
-    uint32_t idx = 0U;
-    bool moving = true;
-    while (moving)
-    {
-      uint32_t left = 2U * idx + 1U;
-      if (left >= n) {
-        moving = false;
-      } else {
-        uint32_t smallest = timer_smaller_child(q, left, n);
-        femu_timer_entry_t child = q->heap[smallest];
-        if (femu_timer_before(child.deadline.hi, child.deadline.lo, child.seq, last.deadline.hi, last.deadline.lo,
-                              last.seq)) {
-          q->heap[idx] = child;
-          idx = smallest;
-        } else {
-          moving = false;
-        }
-      }
-    }
-    q->heap[idx] = last;
+    *out_entry = popped;
   }
   return true;
 }

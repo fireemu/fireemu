@@ -23,3 +23,4 @@ test_world_clone_pubsub_registry
 test_world_clone_app_check
 test_world_clone_declarations
 test_world_clone_services
+test_world_clone_max_worlds

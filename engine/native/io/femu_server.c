@@ -6006,6 +6006,7 @@ static bool server_keep_world_config(femu_server_t *srv, const femu_server_confi
   keep->storage_disabled = cfg->storage_disabled;
   keep->storage_port_enabled = cfg->storage_port_enabled;
   keep->storage_settings = cfg->storage_settings;
+  keep->max_worlds = cfg->max_worlds;
   static const char loopback[] = "127.0.0.1";
   memcpy(keep->hosts.firestore, loopback, sizeof(loopback));
   memcpy(keep->hosts.auth, loopback, sizeof(loopback));

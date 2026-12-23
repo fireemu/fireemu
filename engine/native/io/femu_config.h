@@ -44,6 +44,8 @@ typedef struct {
   bool h2_max_concurrent_streams_env;
   uint64_t max_active_transactions;
   bool max_active_transactions_env;
+  uint64_t max_worlds;
+  bool max_worlds_env;
   femu_profile_t profile; /* Includes resolved Eventarc authentication. Credential scopes are validated but not retained. */
 
   femu_slice_t auth_project; /* Owned by auth_arena. The selected ID is validated after alias resolution. */

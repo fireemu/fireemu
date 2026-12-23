@@ -793,6 +793,7 @@ static const char config_schema[] =
   "        \"maxConnections\": { \"type\": \"integer\", \"minimum\": 1, \"maximum\": 16384, \"default\": 1024, \"description\": \"Maximum shared connections.\" },\n"
   "        \"h2MaxConcurrentStreams\": { \"type\": \"integer\", \"minimum\": 1, \"maximum\": 4096, \"default\": 256, \"description\": \"Maximum concurrent HTTP/2 streams per connection.\" },\n"
   "        \"maxActiveTransactions\": { \"type\": \"integer\", \"minimum\": 1, \"maximum\": 16384, \"default\": 4096, \"description\": \"Maximum active Firestore transactions.\" },\n"
+  "        \"maxWorlds\": { \"type\": \"integer\", \"minimum\": 1, \"maximum\": 1024, \"default\": 32, \"description\": \"Maximum concurrent cloned test worlds.\" },\n"
   "        \"firestorePort\": { \"type\": \"integer\", \"minimum\": 0, \"maximum\": 65535 },\n"
   "        \"httpPort\": { \"type\": \"integer\", \"minimum\": 0, \"maximum\": 65535 },\n"
   "        \"storagePort\": { \"type\": \"integer\", \"minimum\": 0, \"maximum\": 65535 },\n"

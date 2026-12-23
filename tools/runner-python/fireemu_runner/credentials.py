@@ -27,11 +27,21 @@ _EMULATOR_HOST_VARS = (
 )
 
 
+def _is_empty_sentinel_file(path: str) -> bool:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read(64).strip() in ("", "{}")
+    except OSError:
+        return True
+
+
 def _should_install(environ: Mapping[str, str]) -> bool:
     creds = environ.get("GOOGLE_APPLICATION_CREDENTIALS", "")
     if not creds:
         return False
-    if os.path.basename(creds) != "no-credentials.json" or os.path.exists(creds):
+    if os.path.basename(creds) != "no-credentials.json":
+        return False
+    if os.path.exists(creds) and not _is_empty_sentinel_file(creds):
         return False
     return any(bool(environ.get(var)) for var in _EMULATOR_HOST_VARS)
 

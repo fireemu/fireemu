@@ -118,6 +118,7 @@
 {"daemon.maxConnections", NULL, NULL, NULL, NULL},
 {"daemon.h2MaxConcurrentStreams", NULL, NULL, NULL, NULL},
 {"daemon.maxActiveTransactions", NULL, NULL, NULL, NULL},
+{"daemon.maxWorlds", NULL, NULL, NULL, NULL},
 {"daemon.firestorePort", NULL, NULL, NULL, NULL},
 {"daemon.httpPort", NULL, NULL, NULL, NULL},
 {"daemon.storagePort", NULL, NULL, NULL, NULL},

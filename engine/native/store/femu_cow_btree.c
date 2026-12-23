@@ -1,4 +1,7 @@
 #include "femu_cow_btree.h"
+#ifndef C2PULSE
+#include "femu_btree_search.h"
+#endif
 
 #include <stdlib.h>
 #include <string.h>
@@ -386,24 +389,19 @@ static uint32_t leaf_lower_bound(const femu_btree_node_t *leaf,
                                  uint64_t target_pfx,
                                  bool *out_exact) {
   uint32_t count = (uint32_t)leaf->count;
-  uint32_t lo = femu_btree_prefix_lower_bound(leaf->prefixes, count, target_pfx);
-  if (lo >= count || leaf->prefixes[lo] != target_pfx) {
-    *out_exact = false;
-    return lo;
-  }
-  uint32_t hi = (leaf->prefixes[count - 1U] == target_pfx) ? count : lo + 1U;
-  while (hi < count && leaf->prefixes[hi] == target_pfx) hi++;
+  uint32_t hi = 0U;
+  uint32_t lo = femu_btree_prefix_span(leaf->prefixes, count, target_pfx, &hi);
   while (lo < hi) {
     uint32_t mid = lo + ((hi - lo) >> 1U);
     int cmp = femu_slice_cmp(kv_key_slice(leaf->keys[mid]), target);
-    if (cmp < 0) {
-      lo = mid + 1U;
-    } else if (cmp > 0) {
-      hi = mid;
-    } else {
+    uint32_t next_lo = 0U;
+    uint32_t next_hi = 0U;
+    if (femu_btree_leaf_bsearch_step(lo, hi, (int32_t)cmp, &next_lo, &next_hi)) {
       *out_exact = true;
-      return mid;
+      return next_lo;
     }
+    lo = next_lo;
+    hi = next_hi;
   }
   *out_exact = false;
   return lo;
@@ -414,18 +412,16 @@ static uint32_t internal_child_index(const femu_btree_node_t *node,
                                      femu_slice_t target,
                                      uint64_t target_pfx) {
   uint32_t count = (uint32_t)node->count;
-  uint32_t lo = femu_btree_prefix_lower_bound(node->prefixes, count, target_pfx);
-  if (lo >= count || node->prefixes[lo] != target_pfx) return lo;
-  uint32_t hi = (node->prefixes[count - 1U] == target_pfx) ? count : lo + 1U;
-  while (hi < count && node->prefixes[hi] == target_pfx) hi++;
+  uint32_t hi = 0U;
+  uint32_t lo = femu_btree_prefix_span(node->prefixes, count, target_pfx, &hi);
   while (lo < hi) {
     uint32_t mid = lo + ((hi - lo) >> 1U);
-    int cmp = femu_slice_cmp(target, kv_key_slice(node->keys[mid]));
-    if (cmp >= 0) {
-      lo = mid + 1U;
-    } else {
-      hi = mid;
-    }
+    int cmp = femu_slice_cmp(kv_key_slice(node->keys[mid]), target);
+    uint32_t next_lo = 0U;
+    uint32_t next_hi = 0U;
+    femu_btree_internal_bsearch_step(lo, hi, (int32_t)cmp, &next_lo, &next_hi);
+    lo = next_lo;
+    hi = next_hi;
   }
   return lo;
 }

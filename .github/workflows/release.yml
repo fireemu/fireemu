@@ -526,8 +526,20 @@ jobs:
           if-no-files-found: warn
           retention-days: 3
 
+  test-asan:
+    needs: [plan]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - name: Run the C engine suites under ASan + UBSan
+        run: |
+          FEMU_SUITES_JOBS="$(nproc)" make -C engine -j"$(nproc)" test-asan
+
   publish:
-    needs: [plan, build-linux-x64, build, test, verify-artifact, reproducible, strict-production]
+    needs: [plan, build-linux-x64, build, test, test-asan, verify-artifact, reproducible, strict-production]
     runs-on: ubuntu-latest
     environment: npm-release
     permissions:

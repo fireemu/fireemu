@@ -1154,6 +1154,14 @@ void femu_fn_runtime_handle_rewrite(femu_fn_runtime_t *rt, femu_conn_t *client_c
   }
   uint32_t occupied = rt_running_worker_count(rt->outbox.running_count, rt->active_http_count, rt->active_blocking_count, rt->late_event_count);
   if (femu_fn_rt_run_refusal(occupied, rt->srv->functions_max_running) != 0U) {
+    static bool warned_concurrency = false;
+    if (!warned_concurrency) {
+      warned_concurrency = true;
+      fprintf(stderr,
+              "hint: function concurrency limit reached (functions.maxGlobalConcurrency = %u). "
+              "Increase functions.maxGlobalConcurrency in fireemu.toml to run more functions concurrently.\n",
+              (unsigned)rt->srv->functions_max_running);
+    }
     char message[256];
     (void)snprintf(message, sizeof(message), "function %s is at its concurrency limit; retry later", def->name);
     femu_arena_destroy(&arena);

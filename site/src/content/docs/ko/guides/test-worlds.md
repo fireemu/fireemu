@@ -98,7 +98,8 @@ await withTestWorld({ services: ['auth', 'firestore'] }, async (world) => {
 - 복제본은 Functions를 실행할 수 없습니다. 부모가 Functions를 실행 중이면 `{ functions: 'none' }`을 전달해 Functions 없이 데이터만 복제하십시오.
 - `clone.dispose()`는 복제본을 닫습니다. `withClonedWorld`는 콜백이 예외를 던질 때도 자동으로 dispose합니다. 부모를 dispose하거나 부모의 `reset()`을 호출하면 복제본도 dispose됩니다.
 - `clone.reset()`과 `clone.resetState()`는 같은 포트에서 복제본을 생성 당시 상태로 되돌립니다.
-- 데몬 하나는 복제본을 최대 32개까지 유지하며, 복제본을 다시 복제할 수는 없습니다(HTTP 409).
+- 데몬 하나는 기본적으로 복제본을 최대 32개까지 유지하며(`daemon.maxWorlds` 또는 `FIREEMU_MAX_WORLDS`로 최대 1024까지 조정 가능), 복제본을 다시 복제할 수는 없습니다(HTTP 409).
+- 복제본은 부모 데몬의 단일 이벤트 루프를 공유하므로, 여러 복제본에서 무거운 쿼리를 병렬 실행하면 서로 대기하게 됩니다. 무거운 병렬 테스트는 `createTestWorld()`나 `withTestWorld()`로 데몬을 분리하십시오.
 
 ## Hosting 사이트 테스트
 

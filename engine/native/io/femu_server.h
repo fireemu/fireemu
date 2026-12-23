@@ -136,6 +136,8 @@ typedef struct {
    * says, else this count (`0` = FEMU_PRODUCT_DEFAULT_MAX_CONNS). */
   size_t max_conns;
   size_t max_active_tx;
+  /* Maximum concurrent cloned test worlds (`0` = FEMU_WORLDS_DEFAULT_MAX = 32, max FEMU_WORLDS_HARD_MAX = 1024). */
+  uint32_t max_worlds;
   /* Concurrent HTTP/2 streams per connection of the shared ports (`0` = FEMU_H2_MAX_CONCURRENT_STREAMS). */
   uint32_t h2_max_concurrent_streams;
   femu_server_product_port_t product_ports[FEMU_SERVER_MAX_PRODUCT_PORTS];

@@ -12,9 +12,24 @@
 
 #include "pal.h"
 
-/* The worlds one daemon holds at once. A world being drained still counts: its memory and descriptors do. */
-#define FEMU_WORLDS_MAX 32U
+/* The worlds one daemon holds at once by default and the hard upper bound configurable via daemon.maxWorlds /
+ * FIREEMU_MAX_WORLDS. A world being drained still counts: its memory and descriptors do. */
+#define FEMU_WORLDS_DEFAULT_MAX 32U
+#define FEMU_WORLDS_HARD_MAX 1024U
+#define FEMU_WORLDS_MAX FEMU_WORLDS_DEFAULT_MAX
 #define FEMU_WORLD_NAME_MAX 128U
+
+/* Normalises a configured world cap: 0 uses the default (32), values above the hard cap clamp to 1024. */
+static inline size_t femu_worlds_effective_max(uint32_t configured)
+  _ensures(return >= 1 && return <= FEMU_WORLDS_HARD_MAX)
+  _ensures(configured == 0 ==> return == FEMU_WORLDS_DEFAULT_MAX)
+  _ensures((configured >= 1 && configured <= FEMU_WORLDS_HARD_MAX) ==> return == configured)
+  _ensures(configured > FEMU_WORLDS_HARD_MAX ==> return == FEMU_WORLDS_HARD_MAX)
+{
+  if (configured == 0U) return FEMU_WORLDS_DEFAULT_MAX;
+  if (configured > FEMU_WORLDS_HARD_MAX) return FEMU_WORLDS_HARD_MAX;
+  return (size_t)configured;
+}
 
 /* A row's state. A dead row holds no server and may be taken again under a new generation. */
 #define FEMU_WORLD_DEAD 0U

@@ -2552,6 +2552,10 @@ failed:
   return NULL;
 }
 
+static void release_retired_items(void **items, size_t offset, size_t count, void (*release_fn)(void *)) {
+  if (count > 0U && items != NULL) release_items(items + offset, count, release_fn);
+}
+
 void femu_ps_scope_restore_commit(femu_ps_scope_restore_t *restore) {
   femu_ps_registry_t *live = restore->live;
   femu_ps_registry_t *next = &restore->next;
@@ -2560,10 +2564,10 @@ void femu_ps_scope_restore_commit(femu_ps_scope_restore_t *restore) {
     sub_entry_t *sub = saved->subs.items[i];
     sub->generation = ++live->sub_generation;
   }
-  release_items(next->topics.items + next->topics.count, restore->retired_topics, topic_release);
-  release_items(next->subs.items + next->subs.count, restore->retired_subs, sub_release);
-  release_items(next->snapshots.items + next->snapshots.count, restore->retired_snapshots, snapshot_release);
-  release_items(next->issued.items + next->issued.count, restore->retired_issued, issued_release);
+  release_retired_items(next->topics.items, next->topics.count, restore->retired_topics, topic_release);
+  release_retired_items(next->subs.items, next->subs.count, restore->retired_subs, sub_release);
+  release_retired_items(next->snapshots.items, next->snapshots.count, restore->retired_snapshots, snapshot_release);
+  release_retired_items(next->issued.items, next->issued.count, restore->retired_issued, issued_release);
 
   scope_release_index(live);
   live->topics = next->topics;
