@@ -174,7 +174,7 @@ By default, all listeners bind to localhost. Read [CI and containers](https://fi
 
 ## Performance
 
-The [cold-start benchmark](engine/README.md) measures daemon readiness, whereas SDK readiness also includes client setup and communication. In an earlier benchmark run on a GitHub Actions Linux runner (`emulator` profile, Firestore only, median of five paired trials), Fireemu was ready for the Firestore SDK in 140 ms and used 11 MiB of idle memory with an empty database (3,043 ms and 390 MiB for the official Firestore emulator in the same run). See [Performance](https://fireemu.github.io/compatibility/performance/) for the method, the conditions and the full results.
+The daemon cold-start benchmark measures daemon readiness, whereas SDK readiness also includes client setup and communication. See [Performance](https://fireemu.github.io/compatibility/performance/) for the latest paired benchmark numbers (`1.0.0` vs official emulator), method, conditions, and full results.
 
 ## Reporting issues and contributing
 
