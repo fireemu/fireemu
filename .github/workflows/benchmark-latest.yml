@@ -154,7 +154,7 @@ jobs:
       - uses: actions/setup-java@v6.3.0
         with:
           distribution: temurin
-          java-version: '21.0.8+9.0.LTS'
+          java-version: '25'
       - name: Prepare isolated emulator cache and fixed SDKs (never timed)
         run: |
           set -euo pipefail
