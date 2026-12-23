@@ -1923,8 +1923,15 @@ static bool fsa_patch_database(fsa_ctx_t *c, femu_slice_t project, femu_slice_t 
   if (d == NULL) return fsa_error(&c->r, "NOT_FOUND", "Requested database was not found.");
   d->concurrency = (fsa_concurrency_t)femu_fs_catalog_patch(any_path, want_concurrency, concurrency, d->concurrency);
   d->delete_protection = femu_fs_catalog_patch(any_path, want_protection, protection, d->delete_protection) == 1;
+  fsa_type_t prev_type = d->type;
   d->type = (fsa_type_t)femu_fs_catalog_patch(any_path, want_type, type, d->type);
-  d->realtime_updates_mode = (fsa_realtime_mode_t)femu_fs_catalog_patch(any_path, want_realtime, realtime, d->realtime_updates_mode);
+  if (d->type == FSA_DATASTORE) {
+    d->realtime_updates_mode = FSA_REALTIME_DISABLED;
+  } else if (prev_type == FSA_DATASTORE && d->edition == FSA_STANDARD && (!want_realtime || realtime < 0)) {
+    d->realtime_updates_mode = FSA_REALTIME_ENABLED;
+  } else {
+    d->realtime_updates_mode = (fsa_realtime_mode_t)femu_fs_catalog_patch(any_path, want_realtime, realtime, d->realtime_updates_mode);
+  }
   d->update_time = c->now;
   femu_sbuf_t b;
   femu_sbuf_init(&b, c->arena, 1024U);
