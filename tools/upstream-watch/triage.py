@@ -35,12 +35,13 @@ from common import (
 MODEL_PRICING_USD_PER_1M: dict[str, tuple[float, float]] = {
     "gpt-4.1-mini": (1.00, 4.00),
     "gpt-5-mini": (1.00, 4.00),
+    "claude-sonnet-5-6": (6.00, 30.00),
     "claude-sonnet-4-6": (6.00, 30.00),
     "claude-haiku-4-5": (2.00, 10.00),
 }
 
 DEFAULT_PASS1_MODEL = "gpt-4.1-mini"
-DEFAULT_PASS2_MODEL = "claude-sonnet-4-6"
+DEFAULT_PASS2_MODEL = "claude-sonnet-5-6"
 PASS1_MAX_OUTPUT_TOKENS = 350
 PASS2_MAX_OUTPUT_TOKENS = 700
 DEFAULT_MAX_ITEMS_PER_RUN = 15
@@ -180,13 +181,20 @@ def exchange_anthropic_wif_token() -> str | None:
         or DEFAULT_ANTHROPIC_OIDC_AUDIENCE
     )
     jwt = request_github_oidc_jwt(audience)
-    body = json.dumps(
-        {
-            "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
-            "assertion": jwt,
-            "federation_rule_id": rule_id,
-        }
-    ).encode("utf-8")
+    req_payload: dict[str, str] = {
+        "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+        "assertion": jwt,
+        "federation_rule_id": rule_id,
+    }
+    for env_name, field_name in (
+        ("ANTHROPIC_ORGANIZATION_ID", "organization_id"),
+        ("ANTHROPIC_SERVICE_ACCOUNT_ID", "service_account_id"),
+        ("ANTHROPIC_WORKSPACE_ID", "workspace_id"),
+    ):
+        val = os.environ.get(env_name, "").strip()
+        if val:
+            req_payload[field_name] = val
+    body = json.dumps(req_payload).encode("utf-8")
     _, _, raw, _ = http_request(
         "https://api.anthropic.com/v1/oauth/token",
         method="POST",

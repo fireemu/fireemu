@@ -59,6 +59,9 @@ In **Settings → Environments → `upstream-watch` → Environment variables**:
 | `OPENAI_IDENTITY_PROVIDER_ID` | For Pass 1 | `idp_...` | OpenAI WIF provider ID |
 | `OPENAI_SERVICE_ACCOUNT_ID` | For Pass 1 | `sa_...` | OpenAI WIF service account ID |
 | `ANTHROPIC_FEDERATION_RULE_ID` | For Pass 2 | `fdrl_...` | Anthropic WIF federation rule ID |
+| `ANTHROPIC_ORGANIZATION_ID` | For Pass 2 | `...` | Anthropic organization UUID |
+| `ANTHROPIC_SERVICE_ACCOUNT_ID` | For Pass 2 | `svac_...` | Anthropic WIF service account ID |
+| `ANTHROPIC_WORKSPACE_ID` | For Pass 2 | `wrkspc_...` | Anthropic dedicated workspace ID |
 | `OPENAI_OIDC_AUDIENCE` | Optional | `https://api.openai.com/v1` | Override OpenAI OIDC audience |
 | `ANTHROPIC_OIDC_AUDIENCE` | Optional | `https://api.anthropic.com` | Override Anthropic OIDC audience |
 | `UPSTREAM_WATCH_MAX_ITEMS_PER_RUN` | Optional | `15` | Max AI-triaged items per run |
