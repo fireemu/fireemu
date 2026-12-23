@@ -33,14 +33,19 @@ from common import (
 # Pinned model IDs with conservative worst-case per-1M-token prices (USD).
 # Prices intentionally include a safety margin above list prices to prevent budget overshoot.
 MODEL_PRICING_USD_PER_1M: dict[str, tuple[float, float]] = {
+    "gpt-6-luna": (0.25, 1.00),
+    "gpt-6.1-terra": (1.50, 5.00),
+    "gpt-6.2-sol": (3.00, 15.00),
+    "gpt-6.3-astra": (10.00, 50.00),
     "gpt-4.1-mini": (1.00, 4.00),
     "gpt-5-mini": (1.00, 4.00),
     "claude-sonnet-5-6": (6.00, 30.00),
+    "claude-opus-5-6": (15.00, 75.00),
     "claude-sonnet-4-6": (6.00, 30.00),
     "claude-haiku-4-5": (2.00, 10.00),
 }
 
-DEFAULT_PASS1_MODEL = "gpt-4.1-mini"
+DEFAULT_PASS1_MODEL = "gpt-6-luna"
 DEFAULT_PASS2_MODEL = "claude-sonnet-5-6"
 PASS1_MAX_OUTPUT_TOKENS = 350
 PASS2_MAX_OUTPUT_TOKENS = 700
