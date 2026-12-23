@@ -110,19 +110,19 @@ void femu_find_runner(femu_runner_location_t *r) {
     return;
   dir[femu_fn_parent_cut((const uint8_t *)dir, strlen(dir))] = 0;
   for (int i = 0; i < 2; i++) {
-    if (!join(r->beside[i], PATH_MAX, dir, strlen(dir), "runner-node/femu_runner.mjs", strlen("runner-node/femu_runner.mjs")))
+    if (!join(r->beside[i], PATH_MAX, dir, strlen(dir), "runner-node/index.mjs", strlen("runner-node/index.mjs")))
       r->beside[i][0] = 0;
     if (!env && regular(r->beside[i], false)) {
       strcpy(r->path, r->beside[i]);
       r->source = "bundled beside the binary";
-      r->native = true;
       return;
     }
-    char legacy_beside[PATH_MAX];
-    if (!env && join(legacy_beside, PATH_MAX, dir, strlen(dir), "runner-node/index.mjs", strlen("runner-node/index.mjs")) &&
-        regular(legacy_beside, false)) {
-      strcpy(r->path, legacy_beside);
+    char native_beside[PATH_MAX];
+    if (!env && join(native_beside, PATH_MAX, dir, strlen(dir), "runner-node/femu_runner.mjs", strlen("runner-node/femu_runner.mjs")) &&
+        regular(native_beside, false)) {
+      strcpy(r->path, native_beside);
       r->source = "bundled beside the binary";
+      r->native = true;
       return;
     }
     dir[femu_fn_parent_cut((const uint8_t *)dir, strlen(dir))] = 0;
@@ -135,11 +135,10 @@ void femu_find_runner(femu_runner_location_t *r) {
     char marker[PATH_MAX];
     if (join(marker, PATH_MAX, dir, strlen(dir), "engine/Makefile", strlen("engine/Makefile")) && regular(marker, false) &&
         join(marker, PATH_MAX, dir, strlen(dir), "spec/config/fireemu.schema.json", strlen("spec/config/fireemu.schema.json")) && regular(marker, false) &&
-        join(r->path, PATH_MAX, dir, strlen(dir), "engine/tools/runner-node/femu_runner.mjs", strlen("engine/tools/runner-node/femu_runner.mjs")) && regular(r->path, false)) {
+        join(r->path, PATH_MAX, dir, strlen(dir), "tools/runner-node/index.mjs", strlen("tools/runner-node/index.mjs")) && regular(r->path, false)) {
       r->workspace = true;
       if (!env)
         r->source = "workspace source tree";
-      r->native = true;
       return;
     }
     if (join(r->path, PATH_MAX, dir, strlen(dir), "tools/runner-node/femu_runner.mjs", strlen("tools/runner-node/femu_runner.mjs")) && regular(r->path, false)) {
@@ -147,14 +146,6 @@ void femu_find_runner(femu_runner_location_t *r) {
       if (!env)
         r->source = "workspace source tree";
       r->native = true;
-      return;
-    }
-    if (join(marker, PATH_MAX, dir, strlen(dir), "engine/Makefile", strlen("engine/Makefile")) && regular(marker, false) &&
-        join(marker, PATH_MAX, dir, strlen(dir), "spec/config/fireemu.schema.json", strlen("spec/config/fireemu.schema.json")) && regular(marker, false) &&
-        join(r->path, PATH_MAX, dir, strlen(dir), "tools/runner-node/index.mjs", strlen("tools/runner-node/index.mjs")) && regular(r->path, false)) {
-      r->workspace = true;
-      if (!env)
-        r->source = "workspace source tree";
       return;
     }
     if (!strcmp(dir, "/"))

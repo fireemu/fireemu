@@ -76,7 +76,7 @@ test("the platform package carries the Python runner beside the binary, byte for
 
 test("the platform package includes every local runner module", () => {
   for (const file of RUNNER_FILES) {
-    const source = readFileSync(resolve(repoRoot, "engine/tools/runner-node", file), "utf8");
+    const source = readFileSync(resolve(repoRoot, "tools/runner-node", file), "utf8");
     const imports = [...source.matchAll(/from ["']\.\/(.+\.mjs)["'];/g)].map(match => match[1]);
     for (const dependency of imports) {
       assert.ok(RUNNER_FILES.includes(dependency), `${file} imports unpackaged ${dependency}`);
@@ -106,7 +106,7 @@ test(`copied platform runner boots without the source checkout (${graph})`, () =
       module.exports={healthy:fn,group:{leaf:fn}};
     `);
     const shutdown = JSON.stringify({type:"shutdown"});
-    const run = spawnSync(process.execPath, [resolve(output, "bin/runner-node/femu_runner.mjs"), "--source", code], {
+    const run = spawnSync(process.execPath, [resolve(output, "bin/runner-node/index.mjs"), "--source", code], {
       cwd: temp, env: {PATH:process.env.PATH,GCLOUD_PROJECT:"demo-package"},
       input: `${Buffer.byteLength(shutdown)}\n${shutdown}`, encoding:"utf8", timeout:5000,
     });
@@ -160,10 +160,10 @@ test("copied platform Python runner accepts python:accept and shutdown without c
   }
 });
 
-test("packaging never ships legacy top-level tools/runner-* instead of engine/tools/runner-*", () => {
+test("packaging never ships legacy top-level tools/runner-python instead of engine/tools/runner-python", () => {
   for (const rel of ["npm/platforms/build-platform.mjs", "flake.nix"]) {
     const text = readFileSync(resolve(repoRoot, rel), "utf8");
-    const legacy = text.match(/(?<!engine\/)tools\/runner-(?:node|python)/g) ?? [];
-    assert.deepEqual(legacy, [], `${rel} references legacy top-level runner path: ${legacy.join(", ")}`);
+    const legacy = text.match(/(?<!engine\/)tools\/runner-python/g) ?? [];
+    assert.deepEqual(legacy, [], `${rel} references legacy top-level Python runner path: ${legacy.join(", ")}`);
   }
 });

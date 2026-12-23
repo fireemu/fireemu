@@ -16,7 +16,7 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ### Fixed
 
-- **Packaged Python & Node Functions runners (unification)**: ship `engine/tools/runner-python/` (including `reload.py` for `python:accept`) and `engine/tools/runner-node/` (`femu_runner.mjs`, multi-codebase, `functions.isolation = "function"`, `worker:recycle`, hot reload, and multi-region support) in npm platform packages and `flake.nix`, prefer `femu_runner.mjs` in `femu_functions_discovery.c`, and add a regression lint in `npm/scripts/release-metadata.test.mjs` preventing legacy top-level `tools/runner-*` drift.
+- **Packaged Python & Node Functions runners**: ship `engine/tools/runner-python/` (including `reload.py` for `python:accept`, fixing packaged Python Functions startup) in npm platform packages and `flake.nix` with a regression lint in `npm/scripts/release-metadata.test.mjs`, and accept `worker:recycle` control frames in `tools/runner-node/` without crashing the runner process.
 - **Pub/Sub**: fix double-free / `held_count` underflow when a held REST Pull replies over `Connection: close`, route dead-letter topic forwarding through the Functions publish bridge (preserving the original message on refusal), and re-provision Functions Pub/Sub topics after a default session reset.
 - **Storage**: ignore empty `endOffset=` / `startOffset=` query parameters in `strict` object listing (fixing Go SDK `bucket.Objects()` returning 0 items), honor `X-GUploader-No-308: yes` (`200 OK` + `X-Http-Status-Code-Override: 308`), and finalize active resumable uploads on `Content-Range: bytes */N` when `N` matches received bytes and no total was previously declared (both `strict` and `emulator`).
 - **Firestore & Security Rules**:

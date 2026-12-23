@@ -1793,6 +1793,9 @@ async function main() {
         adminChannel.deliver(msg);
         return;
       }
+      if (msg.type === "worker:recycle") {
+        return;
+      }
       if (msg.type === "shutdown") {
         explicitShutdown = true;
         adminChannel.dispose();

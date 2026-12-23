@@ -53,15 +53,30 @@ export const PYTHON_RUNNER_FILES = [
   "fireemu_runner/serve.py",
 ];
 
-/** The Node runner sources every platform package ships, as paths below `engine/tools/runner-node/`. */
+/** The Node runner sources every platform package ships, as paths below `tools/runner-node/`. */
 export const RUNNER_FILES = [
-  "femu_runner.mjs",
-  "femu_isolation.mjs",
-  "femu_admin_app_check.mjs",
-  "femu_callable_app_check.mjs",
-  "femu_callable_app_check_loader.mjs",
-  "femu_task_deadline.mjs",
-  "femu_task_identity.mjs",
+  "index.mjs",
+  "clock.mjs",
+  "admin-app-check.mjs",
+  "callable-app-check.mjs",
+  "callable-app-check-loader.mjs",
+  "app-check-token.mjs",
+  "nested-callable.mjs",
+  "blocking-error.mjs",
+  "blocking-event.mjs",
+  "blocking-response.mjs",
+  "log-context.mjs",
+  "protocol.mjs",
+  "discovery.mjs",
+  "params.mjs",
+  "output.mjs",
+  "diagnostic-output.mjs",
+  "http-lifecycle.mjs",
+  "http-admission.mjs",
+  "invocation-error.mjs",
+  "schedule-delivery.mjs",
+  "task-auth.mjs",
+  "task-dispatch.mjs",
 ];
 
 function parseArgs(argv) {
@@ -144,7 +159,7 @@ export function buildPlatformPackage({ platformName, binaryPath, outDir, version
   const runnerOut = join(out, "bin", "runner-node");
   mkdirSync(runnerOut, { recursive: true });
   for (const file of RUNNER_FILES) {
-    copyFileSync(join(repoRoot, "engine", "tools", "runner-node", file), join(runnerOut, file));
+    copyFileSync(join(repoRoot, "tools", "runner-node", file), join(runnerOut, file));
   }
 
   // The Python runner sits beside it, `bin/runner-python/runner.py`, the layout the daemon looks for.

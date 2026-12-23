@@ -219,11 +219,11 @@ test("verifyPublishInputs rejects wrong manifest values or formatting, non-execu
 
   const missingNodeRunner = makeValidRoot(t);
   unlinkSync(
-    join(missingNodeRunner, "npm", "platforms", "build", "linux-x64", "bin", "runner-node", "femu_runner.mjs"),
+    join(missingNodeRunner, "npm", "platforms", "build", "linux-x64", "bin", "runner-node", "index.mjs"),
   );
   assert.throws(
     () => verifyPublishInputs(VERSION, { root: missingNodeRunner }),
-    /package files for linux-x64 mismatch: missing \[bin\/runner-node\/femu_runner\.mjs\]/,
+    /package files for linux-x64 mismatch: missing \[bin\/runner-node\/index\.mjs\]/,
   );
 
   const missingPyRunner = makeValidRoot(t);
