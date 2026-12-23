@@ -47,8 +47,8 @@ MODEL_PRICING_USD_PER_1M: dict[str, tuple[float, float]] = {
 
 DEFAULT_PASS1_MODEL = "gpt-6-luna"
 DEFAULT_PASS2_MODEL = "claude-sonnet-5-6"
-PASS1_MAX_OUTPUT_TOKENS = 350
-PASS2_MAX_OUTPUT_TOKENS = 700
+PASS1_MAX_OUTPUT_TOKENS = 1200
+PASS2_MAX_OUTPUT_TOKENS = 1600
 DEFAULT_MAX_ITEMS_PER_RUN = 15
 DEFAULT_MAX_PASS2_PER_RUN = 5
 
@@ -312,7 +312,7 @@ def parse_ai_json(raw_text: str) -> dict[str, Any]:
 
 
 def call_openai_pass1(access_token: str, model: str, system: str, user: str) -> dict[str, Any]:
-    payload = {
+    payload: dict[str, Any] = {
         "model": model,
         "max_output_tokens": PASS1_MAX_OUTPUT_TOKENS,
         "text": {"format": {"type": "json_object"}},
@@ -321,6 +321,8 @@ def call_openai_pass1(access_token: str, model: str, system: str, user: str) -> 
             {"role": "user", "content": user},
         ],
     }
+    if model.startswith(("gpt-6", "gpt-5")):
+        payload["reasoning"] = {"effort": "low"}
     _, _, raw, _ = http_request(
         "https://api.openai.com/v1/responses",
         method="POST",
