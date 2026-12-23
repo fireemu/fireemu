@@ -217,8 +217,8 @@ def prune_state(state: dict[str, Any], now: datetime | None = None) -> dict[str,
 
 
 def fetch_bot_state_issue(repo: str, token: str) -> tuple[int | None, dict[str, Any]]:
-    """Find and parse the single bot-authored state issue, or return (None, empty_state())."""
-    q = urllib.parse.urlencode({"labels": STATE_ISSUE_LABEL, "state": "open", "per_page": "20"})
+    """Find and parse the single bot-authored state issue (open or closed), or return (None, empty_state())."""
+    q = urllib.parse.urlencode({"labels": STATE_ISSUE_LABEL, "state": "all", "per_page": "20"})
     url = f"https://api.github.com/repos/{repo}/issues?{q}"
     _, _, raw, _ = http_request(
         url,

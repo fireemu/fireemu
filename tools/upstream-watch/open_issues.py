@@ -242,7 +242,10 @@ def main() -> int:
                     "labels": [STATE_ISSUE_LABEL],
                 },
             )
-            print(f"Created state issue #{created_state['number']} with {len(state['items'])} tracked item(s).")
+            num = int(created_state["number"])
+            # Keep the state issue closed so it does not clutter open issues.
+            gh_api(repo, github_token, f"/issues/{num}", method="PATCH", payload={"state": "closed"})
+            print(f"Created and closed state issue #{num} with {len(state['items'])} tracked item(s).")
         else:
             gh_api(
                 repo,
