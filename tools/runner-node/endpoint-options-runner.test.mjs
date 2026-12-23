@@ -175,7 +175,7 @@ test('Expression is evaluated with its receiver; existing numeric settings share
  assert.equal((await f.invoke('subject')).ok,true);
  assert.deepEqual((await f.called()).seen,{reads:{memory:1,min:1,max:1,concurrency:1},evaluations:{memory:1,min:1,max:1,concurrency:1},json:{}});
 });
-test('region array expressions resolve but do not add multi-region expansion',async t=>{
+test('an event trigger in several regions keeps one registration, so one event runs it once',async t=>{
  const f=await start(t,`define('subject','gcfv2',{region:[param('r1','asia-northeast1'),param('r2','us-central1')]});`);
  assert.equal(f.spec('subject').region,'asia-northeast1');assert.equal(f.hello.manifest.functions.filter(f=>f.name==='subject').length,1);
  assert.equal((await f.invoke('subject')).ok,true);assert.deepEqual((await f.called()).seen.evaluations,{r1:1,r2:1});
@@ -247,3 +247,46 @@ for (const platform of ['gcfv1','gcfv2']) {
   assert.equal((await call('us-central1')).status,404);
  });
 }
+
+const REGIONS = `region:[param('r1','us-west1'),param('r2','us-east1'),'us-west1']`;
+const get = (f, region, name) => new Promise((resolve,reject)=>{
+  const req=request({host:'127.0.0.1',port:f.hello.httpPort,path:`/demo-options/${region}/${name}`,method:'GET',agent:false,
+    headers:{'x-fireemu-runner-secret':'fixture-proxy'}},res=>{
+    const chunks=[];res.on('data',b=>chunks.push(b));res.on('end',()=>resolve({status:res.statusCode,text:Buffer.concat(chunks).toString()}));res.on('error',reject);
+  });
+  req.on('error',reject);req.setTimeout(3000,()=>req.destroy(Error('test HTTP timeout')));req.end();
+});
+for (const platform of ['gcfv1','gcfv2']) for (const trigger of ['httpsTrigger','callableTrigger','taskQueueTrigger']) {
+ test(`${platform} ${trigger}: every declared region is registered and routable`,{timeout:10000},async t=>{
+  const f=await start(t,`const fn=async(req,res)=>res.json({target:process.env.FUNCTION_TARGET});
+  fn.__endpoint={platform:'${platform}',${REGIONS},${trigger}:{}}; exports.web=fn;
+  const single=async(req,res)=>res.json({}); single.__endpoint={platform:'${platform}',${trigger}:{}}; exports.single=single;`,{http:true});
+  const specs=f.hello.manifest.functions.filter(s=>s.name==='web');
+  assert.deepEqual(specs.map(s=>s.region),['us-west1','us-east1']);
+  // The entries differ in the region alone, and the internal list does not leak into the manifest.
+  assert.deepEqual({...specs[0],region:''},{...specs[1],region:''});assert.equal(Object.hasOwn(specs[0],'regions'),false);
+  for (const region of ['us-west1','us-east1']) {
+    const reply=await get(f,region,'web');assert.equal(reply.status,200,region);assert.deepEqual(JSON.parse(reply.text),{target:'web'});
+  }
+  assert.equal((await get(f,'us-central1','web')).status,404);
+  assert.equal((await get(f,'us-central1','single')).status,200);
+  assert.equal(f.hello.manifest.functions.filter(s=>s.name==='single').length,1);
+ });
+}
+test('v1 .region(a, b) without an endpoint registers both regions for HTTP and one for an event',{timeout:10000},async t=>{
+ const f=await start(t,`const web=async(req,res)=>res.json({}); web.__trigger={regions:['us-west1','us-east1'],httpsTrigger:{}}; exports.web=web;
+ const ev=async()=>{}; ev.__trigger={regions:['us-west1','us-east1'],eventTrigger:{eventType:'google.pubsub.topic.publish',resource:'projects/demo-options/topics/t'}}; exports.ev=ev;`,{http:true});
+ const regions=name=>f.hello.manifest.functions.filter(s=>s.name===name).map(s=>s.region);
+ assert.deepEqual(regions('web'),['us-west1','us-east1']);assert.deepEqual(regions('ev'),['us-west1']);
+ assert.equal((await get(f,'us-east1','web')).status,200);
+});
+for (const [label, platform, trigger] of [
+  ['a v2 event','gcfv2',`eventTrigger:{eventType:'google.cloud.pubsub.topic.v1.messagePublished',eventFilters:{topic:'t'}}`],
+  ['a v1 event','gcfv1',`eventTrigger:{eventType:'google.pubsub.topic.publish',eventFilters:{resource:'projects/demo-options/topics/t'}}`],
+  ['a v2 schedule','gcfv2',`scheduleTrigger:{schedule:'every 5 minutes'}`],
+  ['a v2 blocking call','gcfv2',`blockingTrigger:{eventType:'beforeSignIn'}`],
+]) test(`${label} in several regions keeps one registration in the first`,async t=>{
+  const f=await start(t,`const fn=async()=>{}; fn.run=fn; fn.__endpoint={platform:'${platform}',${REGIONS},${trigger}}; exports.subject=fn;`);
+  assert.deepEqual(f.hello.manifest.functions.filter(s=>s.name==='subject').map(s=>s.region),['us-west1']);
+  assert.equal(Object.hasOwn(f.spec('subject'),'regions'),false);
+});

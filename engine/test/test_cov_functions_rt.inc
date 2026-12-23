@@ -1966,6 +1966,77 @@ static void cov_fnrt_task_batches(femu_server_t *srv) {
   CHECK(strstr(body, "Queue does not exist.") != NULL);
 }
 
+static const char *cov_fnrt_versioned(femu_server_t *srv, const char *method, const char *suffix, const char *body, uint16_t status) {
+  char target[512];
+  snprintf(target, sizeof(target), "/v2/" COV_FNRT_QUEUE "/tasks%s", suffix);
+  return cov_fnrt_call(srv, srv->bound_product_port[FEMU_PRODUCT_TASKS], method, target, kCovFnrtJson, body, status);
+}
+
+/* A Cloud Tasks client puts `/v2` first, and code written for production names the function by its production address. */
+static void cov_fnrt_task_addresses(femu_server_t *srv, bool strict) {
+  char request[1024], local[128];
+  snprintf(local, sizeof(local), "http://127.0.0.1:%u/demo-fnbt/us-central1/taskQ", (unsigned)srv->bound_functions_port);
+  const struct {
+    const char *url;
+    uint16_t status;
+  } rows[] = {
+      {"", 200U},
+      {local, 200U},
+      {"https://us-central1-demo-fnbt.cloudfunctions.net/taskQ", 200U},
+      {"http://us-central1-demo-fnbt.cloudfunctions.net/taskQ", 400U},
+      {"https://us-east1-demo-fnbt.cloudfunctions.net/taskQ", 400U},
+      {"https://us-central1-demo-other.cloudfunctions.net/taskQ", 400U},
+      {"https://us-central1-demo-fnbt.cloudfunctions.net/other", 400U},
+      {"https://us-central1-demo-fnbt.cloudfunctions.net/taskQ2", 400U},
+      {"https://us-central1-demo-fnbt.cloudfunctions.net/taskQ?x=1", 400U},
+      {"https://us-central1-demo-fnbt.cloudfunctions.net/", 400U},
+      {"https://us-central1-demo-fnbt.cloudfunctions.net.example.com/taskQ", 400U},
+      {"https://us-central1-demo-fnbt.cloudfunctions.example/taskQ", 400U},
+      {"https://user@us-central1-demo-fnbt.cloudfunctions.net/taskQ", 400U},
+      {"https://example.com/taskQ", 400U},
+      {"https://", 400U},
+  };
+  for (size_t i = 0U; i < sizeof rows / sizeof *rows; i++) {
+    snprintf(request, sizeof(request), "{\"task\":{\"scheduleTime\":\"2026-01-02T00:00:00Z\",\"httpRequest\":{\"url\":\"%s\",\"body\":\"e30=\"}}}", rows[i].url);
+    for (int version = 0; version < 2; version++) {
+      const char *body = version ? cov_fnrt_versioned(srv, "POST", "", request, rows[i].status)
+                                 : cov_fnrt_tasks(srv, "POST", "", request, rows[i].status);
+      if (rows[i].status == 200U) {
+        /* The task keeps the address that this process calls. */
+        CHECK(strstr(body, local) != NULL && strstr(body, "cloudfunctions") == NULL);
+      } else {
+        CHECK(strstr(body, "\"code\": 400") != NULL && strstr(body, "\"status\": \"INVALID_ARGUMENT\"") != NULL);
+        CHECK(strstr(body, "a task may only be dispatched to this emulator's own function URL") != NULL);
+        CHECK(strstr(g_cov_fnrt_resp, "application/json") != NULL);
+      }
+    }
+  }
+
+  /* Only `v2` in front is a version. */
+  static const char *const paths[] = {"/v1/" COV_FNRT_QUEUE "/tasks", "/v22/" COV_FNRT_QUEUE "/tasks", "/v2/v2/" COV_FNRT_QUEUE "/tasks", "/v2", "/"};
+  for (size_t i = 0U; i < sizeof paths / sizeof *paths; i++) {
+    const char *body = cov_fnrt_call(srv, srv->bound_product_port[FEMU_PRODUCT_TASKS], "POST", paths[i], kCovFnrtJson, "{}", 404U);
+    CHECK(strstr(body, "\"status\": \"NOT_FOUND\"") != NULL);
+  }
+
+  /* Every refusal is a JSON error, in both profiles. */
+  const char *refused = cov_fnrt_versioned(srv, "POST", "", "{", 400U);
+  CHECK(strstr(refused, "\"message\": \"the request body is not JSON\"") != NULL);
+  refused = cov_fnrt_versioned(srv, "POST", "", "{}", 400U);
+  CHECK(strstr(refused, "\"status\": \"INVALID_ARGUMENT\"") != NULL);
+  refused = cov_fnrt_versioned(srv, "DELETE", "/absent", NULL, 404U);
+  CHECK(strstr(refused, "\"status\": \"NOT_FOUND\"") != NULL);
+
+  if (strict) {
+    snprintf(request, sizeof(request), "{\"requests\":[{\"task\":{\"name\":\"" COV_FNRT_QUEUE "/tasks/url1\",\"scheduleTime\":\"2026-01-02T00:00:00Z\","
+             "\"httpRequest\":{\"url\":\"https://us-central1-demo-fnbt.cloudfunctions.net/taskQ\",\"body\":\"e30=\"}}}]}");
+    CHECK(strstr(cov_fnrt_versioned(srv, "POST", ":batchCreate", request, 200U), "/tasks/url1") != NULL);
+    CHECK(strstr(cov_fnrt_versioned(srv, "GET", "/url1", NULL, 200U), "/tasks/url1") != NULL);
+    (void)cov_fnrt_versioned(srv, "POST", ":batchDelete", "{\"names\":[\"" COV_FNRT_QUEUE "/tasks/url1\"]}", 200U);
+    (void)cov_fnrt_versioned(srv, "GET", "/url1", NULL, 404U);
+  }
+}
+
 static void cov_fnrt_strict_tasks(bool strict) {
   char dir_tmpl[] = "/tmp/femu-cov-fnbt-XXXXXX";
   char *dir = mkdtemp(dir_tmpl);
@@ -2010,6 +2081,7 @@ static void cov_fnrt_strict_tasks(bool strict) {
   const char *warning = strstr(text, "warning: functions: task queue function \"task_queue\" cannot be used as a Cloud Tasks queue ID");
   CHECK(warning != NULL && strstr(warning + 1, "warning: functions: task queue") == NULL);
 
+  cov_fnrt_task_addresses(&srv, strict);
   if (strict) {
     cov_fnrt_task_retry_config(&srv);
     cov_fnrt_task_batches(&srv);

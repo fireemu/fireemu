@@ -44,6 +44,7 @@
 #include "femu_storage_config.h"
 #include "femu_world_clone_rules.h"
 #include "femu_firebase_json.h"
+#include "femu_firebase_json_decide.h"
 #include "femu_product_registry.h"
 #include "femu_rtdb_rest.h"
 #include "femu_firestore_admin.h"
@@ -1139,6 +1140,9 @@ static bool trusted_config_owner(uid_t owner) {
   return strtoull(sudo_uid, NULL, 10) == owner;
 }
 
+/* Whether the warning that firebase.json of the working directory is untrusted was printed. */
+static bool local_firebase_refused;
+
 /* Keep the nearest candidate open. An untrusted file or parent ends the walk. */
 FILE *femu_discover_firebase(char *path, char *base, size_t cap) {
   struct stat st;
@@ -1149,6 +1153,7 @@ FILE *femu_discover_firebase(char *path, char *base, size_t cap) {
     FILE *fp = femu_open_regular(path, &st);
     if (fp) {
       if (!cli_discovery_problem(false, trusted_config_owner(st.st_uid), st.st_mode & S_IWOTH)) return fp;
+      if (!strcmp(path, "firebase.json")) local_firebase_refused = true;
       femu_diagnostic_line("warning: config discovery skipped %s because its owner or permissions are untrusted", path);
       fclose(fp);
       return NULL;
@@ -1162,6 +1167,71 @@ FILE *femu_discover_firebase(char *path, char *base, size_t cap) {
         cli_discovery_problem(false, trusted_config_owner(st.st_uid), st.st_mode & S_IWOTH)) return NULL;
     if ((size_t)snprintf(path, cap, "%s%sfirebase.json", base, slash ? "/" : "") >= cap) return NULL;
   }
+}
+
+/* Read the Functions declarations of firebase.json in the working directory, for a run without a named one. It passes the
+ * same trust checks as discovery, because its Functions source is code that this process starts. An absent or refused
+ * file leaves `out` as it is and is no error. */
+bool femu_load_local_firebase(femu_firebase_json_t *out, char *error, size_t cap) {
+  struct stat dir, st;
+  if (stat(".", &dir)) return true;
+  FILE *fp = femu_open_regular("firebase.json", &st);
+  if (!fp) return true;
+  if (cli_discovery_problem(true, true, dir.st_mode & S_IWOTH)) {
+    fclose(fp);
+    fprintf(stderr, "warning: config discovery skipped firebase.json because any user can write to its directory; "
+                    "pass --firebase-json firebase.json to use it\n");
+    return true;
+  }
+  if (cli_discovery_problem(false, trusted_config_owner(st.st_uid), st.st_mode & S_IWOTH)) {
+    fclose(fp);
+    if (!local_firebase_refused) femu_diagnostic_line("warning: config discovery skipped %s because its owner or permissions are untrusted", "firebase.json");
+    return true;
+  }
+  uint8_t *data = malloc(FEMU_FIREBASE_JSON_MAX_BYTES + 1U);
+  bool ok = false;
+  if (!data) snprintf(error, cap, "firebase.json: out of memory");
+  else {
+    size_t n = femu_read_regular(data, FEMU_FIREBASE_JSON_MAX_BYTES + 1U, fp);
+    if (ferror(fp)) snprintf(error, cap, "firebase.json: cannot read: I/O error");
+    else ok = femu_firebase_json_parse_selected(false, &(femu_hosting_config_t){.given = true}, femu_slice_from_bytes(data, n),
+                                                "firebase.json", ".", out, NULL, NULL, error, cap);
+  }
+  free(data);
+  fclose(fp);
+  return ok;
+}
+
+/* Whether `--config` names a firebase.json. A file that cannot be read keeps the error of its own option. */
+bool femu_config_is_firebase(const char *path) {
+  const char *slash = strrchr(path, '/');
+  bool named = !strcmp(slash ? slash + 1 : path, "firebase.json"), versioned = false, section = false;
+  struct stat st;
+  FILE *fp = femu_open_regular(path, &st);
+  if (!fp) return false;
+  uint8_t *data = malloc(FEMU_FIREBASE_JSON_MAX_BYTES);
+  femu_arena_t arena;
+  bool ready = data && femu_arena_init(&arena, 65536U);
+  if (ready) {
+    size_t n = femu_read_regular(data, FEMU_FIREBASE_JSON_MAX_BYTES, fp);
+    femu_json_val_t root;
+    /* firebase.json may hold comments, which this blanks. */
+    if (n) (void)femu_fbj_mask(data, n);
+    if (!ferror(fp) && femu_json_parse(femu_slice_from_bytes(data, n), &arena, &root) == FEMU_JSON_OK && root.kind == FEMU_JSON_OBJECT) {
+      static const char *const sections[] = {"emulators", "firestore", "functions", "hosting", "storage",
+                                             "database", "auth", "dataconnect", "extensions"};
+      versioned = femu_json_object_get(&root, femu_slice_from_cstr("schemaVersion")) != NULL;
+      for (size_t i = 0; i < sizeof sections / sizeof *sections; i++)
+        section = section || femu_json_object_get(&root, femu_slice_from_cstr(sections[i])) != NULL;
+      /* A fireemu configuration without its `schemaVersion` must keep the error that asks for it. */
+      char foreign[256];
+      section = section && femu_firebase_json_check_keys(&root, "", foreign, sizeof foreign);
+    }
+    femu_arena_destroy(&arena);
+  }
+  free(data);
+  fclose(fp);
+  return cli_config_is_firebase(named, versioned, section);
 }
 
 /* Judge and read the same open file, even when the candidate is a symlink. */
@@ -1994,6 +2064,10 @@ static int cmd_up(int argc, char **argv) {
   owned->no_config_discovery = no_config_discovery;
   owned->hosting.given = selection.given;
   owned->hosting.named = selection.hosting;
+  if (config_path && !firebase_json_flag && femu_config_is_firebase(config_path)) {
+    firebase_json_flag = config_path;
+    config_path = NULL;
+  }
   uint32_t config_plan = cli_config_plan(config_path != NULL, firebase_json_flag != NULL, owned->no_config_discovery);
   femu_config_cli_profile = profile_flag;
   if (config_plan == CLI_CONFIG_EXPLICIT) {
@@ -2328,9 +2402,7 @@ static int cmd_up(int argc, char **argv) {
                                                     cfg.functions_dir == owned->firebase_json.functions_source);
   if (functions_source == CLI_FUNCTIONS_DISCOVER) {
     char error[512];
-    if (!access("firebase.json", F_OK) &&
-        !femu_firebase_json_load_selected("firebase.json", false, &(femu_hosting_config_t){.given = true},
-                                          &owned->firebase_json, NULL, NULL, error, sizeof error)) {
+    if (!femu_load_local_firebase(&owned->firebase_json, error, sizeof error)) {
       femu_diagnostic_line("error: %s", error);
       free(appcheck_config);
       up_owned_free(owned);
@@ -2653,6 +2725,9 @@ static int cmd_up(int argc, char **argv) {
     return 1;
   }
 #endif
+  /* The relay is running, so a reader that is not draining stderr cannot hold up the start. */
+  if (srv.fn_rt && srv.services.profile.kind == FEMU_PROFILE_STRICT && !srv.services.profile.functions_passthrough_env[0])
+    fprintf(stderr, "note: strict profile does not inherit host environment variables into Functions; set functions.passthroughEnv = [\"VAR_NAME\"] or FIREEMU_FN_PASSTHROUGH_ENV to forward specific variables.\n");
   if (!log_quiet) {
     up_banner(&srv, &cfg, owned, &selection, config_path, firebase_json_flag, hub_port, write_indexes,
               !strcmp(argv[1], "__exec-daemon") ? "exec" : "up", debug);
