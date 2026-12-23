@@ -6,7 +6,7 @@
 
 **Test against Firebase as it behaves in production.**
 
-Fireemu is a single-binary C11 Firebase emulator (under 10 MB, no JVM) that starts in milliseconds. It enforces production-like validation and includes services and testing tools missing from the official emulator, from Remote Config and App Check to TOTP MFA and a virtual clock.
+Fireemu is a single native binary Firebase emulator under 10 MB that starts in milliseconds without a JVM and validates against production-like rules. Run parallel tests with isolated test worlds and a virtual clock, plus services missing from the official emulator like Remote Config, App Check, and TOTP MFA.
 
 Fireemu is an independent open-source project and is not affiliated with Google or Firebase.
 
