@@ -5,6 +5,8 @@
 #include "femu_stream_queue.h"
 #include "femu_wire_emit.h"
 #include "femu_product_port_decide.h"
+#include "femu_gfe_page.h"
+#include "femu_server_decide.h"
 #ifndef C2PULSE
 #include "femu_hub.h"
 #include "femu_ui.h"
@@ -668,7 +670,9 @@ static void refuse(femu_server_t *srv, femu_conn_t *c, uint16_t status, const ch
 }
 
 static void refuse_large_body(femu_server_t *srv, femu_conn_t *c, const femu_product_ops_t *ops) {
-  if (ops != &femu_rtdb_product_ops) {
+  if (srv->services.profile.kind == FEMU_PROFILE_STRICT && ops->strict_large_body != NULL) {
+    refuse(srv, c, 400U, "Bad Request", "application/json; charset=UTF-8", ops->strict_large_body, false);
+  } else if (ops != &femu_rtdb_product_ops) {
     refuse(srv, c, 413U, "Payload Too Large", NULL, "payload too large", false);
   } else if (srv->services.profile.kind == FEMU_PROFILE_STRICT) {
     refuse(srv, c, 413U, "Payload Too Large", NULL, "Request body too large.", false);
@@ -685,7 +689,7 @@ static void http1_drain(femu_server_t *srv, femu_conn_t *c) {
   while (c->active && c->product == pc && !c->close_after_write && !c->large_output && pc->mode == FEMU_PRODUCT_CONN_HTTP1 && c->rlen > 0U) {
     femu_http1_req_t req;
     bool database = ops == &femu_rtdb_product_ops;
-    femu_wire_err_t we = femu_server_parse_http1(srv, c, database ? SIZE_MAX : ops_max_body(srv, ops), true, &req);
+    femu_wire_err_t we = femu_server_parse_http1(srv, c, database ? SIZE_MAX : ops_max_body(srv, ops), &req);
     pc->is_head = (req.method.len == 4U && memcmp(req.method.ptr, "HEAD", 4U) == 0) ||
                   (req.method.len == 0U && c->rlen >= 5U && memcmp(c->rbuf + c->roff, "HEAD ", 5U) == 0);
     /* Reference `server.rs` `answer`: a page on another site is refused before any route, the WebSocket upgrade and
@@ -697,6 +701,20 @@ static void http1_drain(femu_server_t *srv, femu_conn_t *c) {
       refuse(srv, c, 403U, "Forbidden", hub || ui ? "application/json" : NULL,
              ui ? "{\"error\":{\"code\":403,\"message\":\"FORBIDDEN_ORIGIN\"}}" :
              hub ? "{\"error\":\"forbidden origin\"}" : "forbidden origin", whole && req.keep_alive);
+      if (!c->active || c->product != pc || !whole) break;
+      c->roff += req.consumed_bytes;
+      c->rlen -= req.consumed_bytes;
+      if (c->rlen == 0U) c->roff = 0U;
+      pc->request_since_ms = 0ULL;
+      pc->expect_sent = false;
+      continue;
+    }
+    if (srv_target_refused(srv->services.profile.kind == FEMU_PROFILE_STRICT, ops->google_api, we == FEMU_WIRE_ERR_HOST_FORBIDDEN,
+                           req.headers_complete, req.target.len, we == FEMU_WIRE_ERR_HEADER_TOO_LARGE,
+                           ops->google_api && femu_http1_target_over(c->rbuf + c->roff, srv_clamp(c->rlen, FEMU_HTTP1_MAX_HEADER_BYTES),
+                                                                     FEMU_GFE_MAX_TARGET_BYTES))) {
+      bool whole = we == FEMU_WIRE_OK;
+      refuse(srv, c, 400U, "Bad Request", FEMU_GFE_HTML_TYPE, FEMU_GFE_BAD_REQUEST_HTML, whole && req.keep_alive);
       if (!c->active || c->product != pc || !whole) break;
       c->roff += req.consumed_bytes;
       c->rlen -= req.consumed_bytes;

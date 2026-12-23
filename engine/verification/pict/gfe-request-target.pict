@@ -1,0 +1,7 @@
+# The request target limit of the front end before production's REST services (16384 bytes, observed 2026-12-23).
+# Only the strict profile applies it, on the listeners that stand for Google APIs. A function and the emulator profile
+# keep the server's own limits: 414 or 431 for a head over 32 KiB. test/test_gfe_front_end.inc runs every row.
+Profile: strict, emulator
+Listener: storage, data_firestore, data_auth, data_storage, control_auth, control_rc, pubsub, functions
+Length: 16384, 16385, 32750, 35000
+Method: GET, POST

@@ -627,11 +627,11 @@ static FEMU_TEST_NOINLINE void test_cov_auth_config_admin_patch_and_validation(v
   sac_open(&e, SAC_STRICT);
 
   /* Admin guard refusals: missing auth (403), key only (400), wrong bearer (401), foreign Origin (403),
-     wrong method (405), wrong project (400). */
+     wrong method (404 page), wrong project (400). */
   CHECK(sac_req(&e, "GET", kCfg, "", NULL, "") == 403U);
   CHECK(sac_req(&e, "GET", kCfg, "key=fake", NULL, "") == 400U);
   CHECK(sac_req(&e, "GET", kCfg, "", "Bearer bad", "") == 401U);
-  CHECK(sac_owner(&e, "DELETE", kCfg, "", "") == 405U);
+  CHECK(sac_owner(&e, "DELETE", kCfg, "", "") == 404U);
   CHECK(sac_owner(&e, "GET", "/identitytoolkit.googleapis.com/admin/v2/projects/other/config", "", "") == 400U);
   {
     femu_http_header_t h[2] = {

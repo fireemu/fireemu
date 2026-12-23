@@ -263,7 +263,7 @@ class Rfc9112:
     # Sizes below which a recipient is expected to cope; above them a limit may refuse (RFC 9112 section 3,
     # 8000 octets for a request line, applied here to the whole head and to each chunk line and trailer section).
     HEAD_LIMIT = 8000
-    FIELD_LIMIT = 64
+    FIELD_LIMIT = 256
     CHUNK_LINE_LIMIT = 128
 
     def __init__(self, data):
@@ -825,9 +825,8 @@ def named_cases():
     }.items():
         c['field-' + name] = request(field + b'\r\n')
     c['whitespace-after-start-line'] = b'GET / HTTP/1.1\r\n X: 1\r\nHost: localhost\r\n\r\n'
-    c['fields-64'] = request(b''.join(b'X%d: v\r\n' % i for i in range(63)))
-    c['fields-65'] = request(b''.join(b'X%d: v\r\n' % i for i in range(64)))
-    c['fields-100'] = request(b''.join(b'X%d: v\r\n' % i for i in range(99)))
+    for count in (64, 65, 100, 101, 256, 257):
+        c[f'fields-{count}'] = request(b''.join(b'X%d: v\r\n' % i for i in range(count - 1)))
     # Head size around the product's 32 KiB limit: the head ends at byte n.
     for n in (32766, 32767, 32768, 32769, 32770):
         base = request(b'X: \r\n', line=b'GET / HTTP/1.1')
@@ -1041,7 +1040,7 @@ DEFAULT_MUTANTS = 6000
 HOST_ALPHABET = [b'[', b']', b':', b'.', b'%', b'1', b'a', b'v', b'g', b' ', b'@', b'_']
 # Boundary checks of the default run: every accepted message after which the connection persists is followed by a
 # second request, so a change in how many messages persist, or in which ones, shows here.
-BOUNDARY_CHECKS = {'fixed': 121, 'mutant': 1518}
+BOUNDARY_CHECKS = {'fixed': 123, 'mutant': 1518}
 
 
 def rust_status(r):

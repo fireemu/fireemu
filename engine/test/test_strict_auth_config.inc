@@ -181,6 +181,11 @@ static void sac_replay(sac_profile_t profile, const sac_golden_t *rows, size_t c
     femu_sha256(text, digest);
     char hex[65];
     sac_hex(digest, hex);
+    /* The reference answered 405 to a method without an RPC. Production's front end answers its 404 page, and so does strict. */
+    if (rows[i].status == 405U && profile != SAC_EMULATOR) {
+      CHECK(st == 404U && sac_has(&e, "<title>Error 404 (Not Found)</title>"));
+      continue;
+    }
     if (st != rows[i].status || strcmp(hex, rows[i].sha256_hex) != 0) {
       fprintf(stderr, "golden row %zu (%s %s ?%s): status %u want %u\n  got %.*s\n", i, rows[i].method, rows[i].path,
               rows[i].query, (unsigned)st, (unsigned)rows[i].status, (int)text.len, (const char *)text.ptr);
@@ -232,7 +237,8 @@ static const char kSacUnregistered[] =
 
 /* Only the owner credential reads or writes the configuration (`admin_request_guard`, identity_toolkit.rs 1735):
  * nothing at all is an unregistered caller, an API key alone cannot address a project, another credential is not
- * the owner's; another method is refused only after the caller is; another project's configuration is neither read
+ * the owner's; another method is refused only after the caller is, except under strict, where production's front end answers
+ * before it reads a credential; another project's configuration is neither read
  * nor written, through the Admin route or the emulator's own. Each refusal leaves the configuration as it was. */
 static FEMU_TEST_NOINLINE void test_strict_auth_config_admin_only(void) {
   for (int p = SAC_EMULATOR; p <= SAC_EXACT; p++) {
@@ -247,7 +253,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_config_admin_only(void) {
     memcpy(saved, before.ptr, before.len);
     saved[before.len] = '\0';
 
-    for (int m = 0; m < 3; m++) {
+    for (int m = 0; m < (p == SAC_EMULATOR ? 3 : 2); m++) {
       const char *method = m == 0 ? "GET" : (m == 1 ? "PATCH" : "POST");
       CHECK(sac_req(&e, method, kSacConfig, kMask, NULL, kPatch) == 403U && sac_body_is(&e, kSacUnregistered));
       CHECK(sac_req(&e, method, kSacConfig, "key=fake-api-key", NULL, kPatch) == 400U &&
@@ -260,8 +266,14 @@ static FEMU_TEST_NOINLINE void test_strict_auth_config_admin_only(void) {
       CHECK(sac_is(&e, sac_req(&e, method, kSacConfig, kMask, "Bearer someone-else", kPatch), 401U, "\"code\":401"));
       CHECK(!sac_has(&e, "signIn"));
     }
-    CHECK(sac_owner(&e, "POST", kSacConfig, "", kPatch) == 405U && sac_has(&e, "\"message\":\"METHOD_NOT_ALLOWED\""));
-    CHECK(sac_owner(&e, "DELETE", kSacConfig, "", "") == 405U);
+    /* A method without an RPC: 405 under the emulator profile, production's 404 page under strict, credential or not. */
+    static const char *const kNoRpc[] = {"POST", "PUT", "DELETE"};
+    for (size_t m = 0U; m < sizeof(kNoRpc) / sizeof(kNoRpc[0]); m++) {
+      uint16_t want = p == SAC_EMULATOR ? 405U : 404U;
+      CHECK(sac_owner(&e, kNoRpc[m], kSacConfig, "", kPatch) == want);
+      CHECK(sac_has(&e, p == SAC_EMULATOR ? "\"message\":\"METHOD_NOT_ALLOWED\"" : "<title>Error 404 (Not Found)</title>"));
+      CHECK(sac_req(&e, kNoRpc[m], kSacConfig, "", NULL, kPatch) == (p == SAC_EMULATOR ? 403U : 404U));
+    }
 
     /* Another project, on both routes: refused, and this project's configuration stays. */
     CHECK(sac_owner(&e, "PATCH", "/identitytoolkit.googleapis.com/admin/v2/projects/p2/config", kMask, kPatch) == 400U &&

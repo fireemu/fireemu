@@ -651,9 +651,11 @@ void femu_fs_webchannel_discarded(femu_server_t *srv, femu_conn_t *c) {
 
 static bool start_discard(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req, bool rest, bool commit) {
   bool listen = false;
-  uint64_t declared;
-  /* The HTTP/1 parser accepted the Content-Length and found it above the selected body limit. */
-  if (!femu_wc_parse_u64(request_header(req, "content-length", false), &declared) ||
+  uint64_t declared = 0U;
+  /* The HTTP/1 parser accepted the framing and found the body above the selected limit. A chunked body does not say how
+   * much is left, so nothing more is counted and the refusal goes out at once. */
+  bool chunked = request_header(req, "transfer-encoding", false).len > 0U;
+  if ((!chunked && !femu_wc_parse_u64(request_header(req, "content-length", false), &declared)) ||
       (!rest && !femu_wc_channel_path(req->path_raw, &listen)) || hub_of(srv) == NULL) {
     femu_server_close_conn(srv, c);
     return false;

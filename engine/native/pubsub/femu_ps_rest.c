@@ -10,6 +10,7 @@
 
 #include "femu_clock.h"
 #include "femu_json.h"
+#include "femu_json_esf.h"
 #include "femu_ps_filter.h"
 #include "femu_ps_label.h"
 #include "femu_ps_name.h"
@@ -45,12 +46,14 @@ typedef struct {
   bool failed;
   bool oom;
   bool may_wait;
+  bool route_missed; /* the failure is that no RPC has this method and path */
   femu_ps_schema_t schema;
   femu_ps_jv_t *result;
 } rest_ctx_t;
 
 static bool fail_status(rest_ctx_t *c, uint16_t status, const char *code, const char *message) {
   c->failed = true;
+  c->route_missed = false;
   c->error.status = status;
   c->error.code = code;
   femu_ps_buf_free(&c->error.message);
@@ -76,8 +79,17 @@ static bool fail_not_found(rest_ctx_t *c, const char *message) {
   return fail_status(c, 404U, "NOT_FOUND", message);
 }
 
+/* No RPC has this path. */
+static bool fail_route(rest_ctx_t *c, const char *message) {
+  fail_not_found(c, message);
+  c->route_missed = true;
+  return false;
+}
+
 static bool fail_method(rest_ctx_t *c) {
-  return fail_status(c, 405U, "METHOD_NOT_ALLOWED", "method is not supported for this Pub/Sub resource");
+  fail_status(c, 405U, "METHOD_NOT_ALLOWED", "method is not supported for this Pub/Sub resource");
+  c->route_missed = true;
+  return false;
 }
 
 static bool fail_unimplemented(rest_ctx_t *c, const char *message) {
@@ -100,6 +112,7 @@ static bool fail_core(rest_ctx_t *c, femu_ps_error_t *err) {
   }
   uint16_t status = (uint16_t)femu_ps_rest_status_of((uint32_t)err->code);
   c->failed = true;
+  c->route_missed = false;
   c->error.status = status;
   c->error.code = femu_ps_code_name(err->code);
   femu_ps_buf_free(&c->error.message);
@@ -1167,7 +1180,7 @@ static bool dispatch_topic(rest_ctx_t *c, femu_slice_t method, const femu_slice_
     femu_ps_names_free(&names);
     return ok;
   }
-  if (route == FEMU_PS_COLL_NOT_FOUND) return fail_not_found(c, "invalid topic resource path");
+  if (route == FEMU_PS_COLL_NOT_FOUND) return fail_route(c, "invalid topic resource path");
   femu_slice_t id;
   size_t colon;
   femu_slice_t operation = leaf_operation(parts[0], &id, &colon);
@@ -1777,7 +1790,7 @@ static bool dispatch_subscription(rest_ctx_t *c, femu_slice_t method, const femu
     femu_ps_names_free(&names);
     return ok;
   }
-  if (route != FEMU_PS_COLL_LEAF) return fail_not_found(c, "invalid subscription resource path");
+  if (route != FEMU_PS_COLL_LEAF) return fail_route(c, "invalid subscription resource path");
   femu_slice_t id;
   size_t colon;
   femu_slice_t operation = leaf_operation(parts[0], &id, &colon);
@@ -1828,7 +1841,7 @@ static bool dispatch_snapshot(rest_ctx_t *c, femu_slice_t method, const femu_sli
     femu_ps_names_free(&names);
     return ok;
   }
-  if (route != FEMU_PS_COLL_LEAF) return fail_not_found(c, "invalid snapshot resource path");
+  if (route != FEMU_PS_COLL_LEAF) return fail_route(c, "invalid snapshot resource path");
   femu_slice_t id;
   size_t colon;
   (void)leaf_operation(parts[0], &id, &colon);
@@ -1889,7 +1902,7 @@ static bool dispatch_snapshot(rest_ctx_t *c, femu_slice_t method, const femu_sli
 static bool dispatch(rest_ctx_t *c, femu_slice_t method, femu_slice_t path, femu_slice_t query, jval_t *body,
                      femu_slice_t raw) {
   if (!femu_ps_starts_with(path.ptr, path.len, (const uint8_t *)"/v1/", 4U)) {
-    return fail_not_found(c, "Pub/Sub REST paths must start with /v1/");
+    return fail_route(c, "Pub/Sub REST paths must start with /v1/");
   }
   femu_slice_t parts[MAX_PARTS];
   size_t n = 0U;
@@ -1918,7 +1931,7 @@ static bool dispatch(rest_ctx_t *c, femu_slice_t method, femu_slice_t path, femu
   }
   uint8_t route = femu_ps_rest_route(n, too_many, cstr_eq(parts[0], "projects"), n >= 2U ? parts[1].len : 0U,
                                      collection, op);
-  if (route == FEMU_PS_ROUTE_BAD_PATH) return fail_not_found(c, "invalid Pub/Sub REST resource path");
+  if (route == FEMU_PS_ROUTE_BAD_PATH) return fail_route(c, "invalid Pub/Sub REST resource path");
   if (route == FEMU_PS_ROUTE_IAM) {
     femu_slice_t resource;
     if (!resource_name(c, collection == FEMU_PS_COLLECTION_TOPICS, parts[1], id, &resource)) return false;
@@ -1931,7 +1944,7 @@ static bool dispatch(rest_ctx_t *c, femu_slice_t method, femu_slice_t path, femu
     return dispatch_subscription(c, method, parts + 3U, rest, parts[1], query, body, raw);
   }
   if (route == FEMU_PS_ROUTE_SNAPSHOTS) return dispatch_snapshot(c, method, parts + 3U, rest, parts[1], query, body);
-  return fail_not_found(c, "unknown Pub/Sub REST resource");
+  return fail_route(c, "unknown Pub/Sub REST resource");
 }
 
 /* --- Authentication --- */
@@ -2085,6 +2098,19 @@ static const char k_route_not_found_head[] =
 static const char k_route_not_found_tail[] =
     "</code> was not found on this server.  <ins>That\xE2\x80\x99s all we know.</ins>\n";
 
+/* Reads a body serde_json refuses with production's JSON grammar, which takes more than serde_json does and names a
+ * syntax error in its own words. False when the request failed. */
+static bool strict_lenient_body(rest_ctx_t *c, femu_slice_t raw, femu_json_val_t *body) {
+  femu_json_esf_error_t diag;
+  femu_json_esf_status_t status = femu_json_esf_visit_ex(raw, false, true, &c->arena, body, &diag, NULL, NULL);
+  if (status == FEMU_JSON_ESF_OK) return true;
+  femu_slice_t message;
+  if (status != FEMU_JSON_ESF_ERR_SYNTAX || !femu_json_esf_render(&diag, raw, &c->arena, &message)) return fail_oom(c);
+  fail_invalid(c, "");
+  femu_ps_buf_slice(&c->error.message, message);
+  return false;
+}
+
 /* `route_not_found_response`: production's HTML page with the path escaped. */
 static void route_not_found_reply(femu_slice_t path, femu_ps_rest_reply_t *reply) {
   reply->status = 404U;
@@ -2188,7 +2214,16 @@ void femu_ps_rest_handle(femu_ps_service_t *svc, const femu_ps_rest_request_t *r
       error_reply(c, reply);
       goto done;
     }
-    if (!valid || e != FEMU_JSON_OK) {
+    bool accepted = valid && e == FEMU_JSON_OK;
+    if (!accepted && c->strict) {
+      if (!strict_lenient_body(c, request->body, &body)) {
+        femu_ps_buf_free(&why);
+        error_reply(c, reply);
+        goto done;
+      }
+      accepted = true;
+    }
+    if (!accepted) {
       fail_invalid(c, "request body is not JSON: ");
       if (valid) {
         femu_ps_buf_str(&c->error.message, "expected value at line 1 column 1"); /* the two parsers disagree */
@@ -2223,11 +2258,7 @@ void femu_ps_rest_handle(femu_ps_service_t *svc, const femu_ps_rest_request_t *r
     }
     goto done;
   }
-  bool route_missed = c->error.message.ptr != NULL &&
-                      (strcmp(c->error.message.ptr, "Pub/Sub REST paths must start with /v1/") == 0 ||
-                       strcmp(c->error.message.ptr, "invalid Pub/Sub REST resource path") == 0 ||
-                       strcmp(c->error.message.ptr, "unknown Pub/Sub REST resource") == 0);
-  if (femu_ps_route_page(c->strict, http_method(request->method) == FEMU_PS_HTTP_GET, route_missed)) {
+  if (femu_ps_route_page(c->strict, c->route_missed)) {
     route_not_found_reply(request->path, reply);
     goto done;
   }

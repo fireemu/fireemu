@@ -402,7 +402,7 @@ static inline void femu_host_format_refusal_json(const uint8_t *host_ptr, size_t
         "rebinding it answers localhost, IP addresses, names under .internal and the names listed in "
         "network.allowedHosts (allowedHosts in the [network] section of fireemu.toml, or \\\"network\\\": "
         "{\\\"allowedHosts\\\": [...]} in fireemu.json) (single-label names too with network.allowNonLoopbackHosts); "
-        "see https://fireemu.github.io/fireemu/guides/ci-and-containers/#host-names-the-emulators-answer\","
+        "see https://fireemu.github.io/guides/ci-and-containers/#host-names-the-emulators-answer\","
         "\"status\":\"PERMISSION_DENIED\"}}",
         refused_name);
   } else {
@@ -412,7 +412,7 @@ static inline void femu_host_format_refusal_json(const uint8_t *host_ptr, size_t
         "rebinding it answers localhost, IP addresses, names under .internal and the names listed in "
         "network.allowedHosts (allowedHosts in the [network] section of fireemu.toml, or \\\"network\\\": "
         "{\\\"allowedHosts\\\": [...]} in fireemu.json) (single-label names too with network.allowNonLoopbackHosts); "
-        "see https://fireemu.github.io/fireemu/guides/ci-and-containers/#host-names-the-emulators-answer\","
+        "see https://fireemu.github.io/guides/ci-and-containers/#host-names-the-emulators-answer\","
         "\"status\":\"PERMISSION_DENIED\"}}");
   }
 }

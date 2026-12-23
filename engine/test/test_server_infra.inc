@@ -3199,11 +3199,11 @@ static FEMU_TEST_NOINLINE void test_server_infra_http1_413_drain(void) {
   CHECK(femu_server_init(&srv, &cfg));
   CHECK(srv.bound_http_port != 0U);
 
-  const size_t body_len = 270000U;
+  const size_t body_len = 270000U; /* past the control API's own limit */
   char *req = malloc(body_len + 256U);
   CHECK(req != NULL);
   int hlen = snprintf(req, 256U,
-                      "POST /identitytoolkit.googleapis.com/v1/accounts:signUp HTTP/1.1\r\n"
+                      "POST /v1/sessions HTTP/1.1\r\n"
                       "Host: 127.0.0.1:%u\r\n"
                       "Content-Type: application/json\r\n"
                       "Content-Length: %zu\r\n"

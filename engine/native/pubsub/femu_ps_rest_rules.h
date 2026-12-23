@@ -790,11 +790,11 @@ static inline uint8_t femu_ps_recorded_method(uint8_t method, size_t colon, size
   return method == FEMU_PS_HTTP_POST && colon > 0U && op == FEMU_PS_OP_PUBLISH ? 3U : 0U;
 }
 
-/* Whether a strict GET that missed every route gets production's HTML 404 page. */
-static inline bool femu_ps_route_page(bool strict, bool is_get, bool route_missed)
-  _ensures(return == (strict && is_get && route_missed))
+/* Whether a request that names no RPC, by its path or by its method, gets production's HTML 404 page. */
+static inline bool femu_ps_route_page(bool strict, bool route_missed)
+  _ensures(return == (strict && route_missed))
 {
-  return strict && is_get && route_missed;
+  return strict && route_missed;
 }
 
 /* How the 404 page escapes a path byte: 1 `&amp;`, 2 `&lt;`, 3 `&gt;`, 4 `&quot;`, 5 `&#39;`, 0 as it is. */

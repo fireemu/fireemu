@@ -564,9 +564,8 @@ void femu_server_flush_conn(femu_server_t *srv, femu_conn_t *c);
 void femu_server_close_conn(femu_server_t *srv, femu_conn_t *c);
 
 /* Parse the HTTP/1.1 request at the head of `c->rbuf + c->roff` with the server's Host policy, building an origin-form in the
- * connection's own bytes (`c->http1_origin`). FEMU_WIRE_ERR_OOM means those bytes could not be allocated. */
-femu_wire_err_t femu_server_parse_http1(femu_server_t *srv, femu_conn_t *c, size_t max_body_bytes, bool accept_chunked,
-                                        femu_http1_req_t *req);
+ * connection's own bytes (`c->http1_origin`). Every listener takes a chunked body (RFC 9112 section 7.1). FEMU_WIRE_ERR_OOM means those bytes could not be allocated. */
+femu_wire_err_t femu_server_parse_http1(femu_server_t *srv, femu_conn_t *c, size_t max_body_bytes, femu_http1_req_t *req);
 void femu_server_process_h2c(femu_server_t *srv, femu_conn_t *c);
 
 /* --- gRPC stream routes (bidirectional and server streams of a product) ---

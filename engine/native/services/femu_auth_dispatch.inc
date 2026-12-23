@@ -564,8 +564,6 @@ bool auth_resolve_api_key(const femu_services_t *svc, const femu_http1_req_t *re
   return choice == 1U || choice == 2U;
 }
 
-#define AUTH_STRICT_MAX_BODY_BYTES (256U * 1024U)
-
 /* Pre-check body size (413) and JSON syntax (400) before the emulator missing-API-key 403, matching Rust server.rs. */
 static bool auth_emulator_body_refused(const femu_http1_req_t *req,
                                        const femu_rest_path_t *rp,
@@ -574,7 +572,7 @@ static bool auth_emulator_body_refused(const femu_http1_req_t *req,
                                        const char **out_reason,
                                        const char **out_content_type,
                                        femu_slice_t *out_body) {
-  uint32_t body = femu_auth_key_payload(req->body.len, AUTH_STRICT_MAX_BODY_BYTES);
+  uint32_t body = femu_auth_key_payload(req->body.len, FEMU_AUTH_MAX_BODY_BYTES);
   if (body == 1U) {
     *out_status = 413U;
     *out_reason = "Payload Too Large";
@@ -615,8 +613,8 @@ static bool auth_emulator_body_refused(const femu_http1_req_t *req,
 static bool auth_req_has_tenant_selector(const femu_http1_req_t *req, const femu_qparams_t *qp, femu_arena_t *arena) {
   femu_slice_t q_tid;
   bool query = femu_svc_get_qparam(qp, "tenantId", &q_tid);
-  bool object = req->body.len > 0U && req->body.len <= AUTH_STRICT_MAX_BODY_BYTES && req->body.ptr[0] == '{';
-  uint32_t source = femu_auth_key_tenant_start(query, query ? q_tid.len : 0U, req->body.len, AUTH_STRICT_MAX_BODY_BYTES, object);
+  bool object = req->body.len > 0U && req->body.len <= FEMU_AUTH_MAX_BODY_BYTES && req->body.ptr[0] == '{';
+  uint32_t source = femu_auth_key_tenant_start(query, query ? q_tid.len : 0U, req->body.len, FEMU_AUTH_MAX_BODY_BYTES, object);
   if (source == 0U) return false;
   if (source == 1U) return true;
   if (source == 2U) return femu_auth_key_refresh(req->body.ptr, req->body.len);
@@ -674,7 +672,7 @@ bool femu_auth_preflight_emulator_api_key(const femu_services_t *svc,
   bool strict = svc->profile.kind == FEMU_PROFILE_STRICT;
   bool emulator = svc->profile.kind == FEMU_PROFILE_EMULATOR;
   bool user_route = emulator && auth_is_end_user_route(rp);
-  uint32_t check = femu_auth_key_preflight(strict, emulator, user_route, req->body.len, AUTH_STRICT_MAX_BODY_BYTES);
+  uint32_t check = femu_auth_key_preflight(strict, emulator, user_route, req->body.len, FEMU_AUTH_MAX_BODY_BYTES);
   if (check == 1U) {
     *out_status = 413U;
     *out_reason = "Payload Too Large";
@@ -816,8 +814,6 @@ static bool auth_dispatch_in_project(femu_services_t *svc,
                                      const char **out_reason,
                                      const char **out_content_type,
                                      femu_slice_t *out_body);
-
-/* Body size cap defined above (`AUTH_STRICT_MAX_BODY_BYTES`). */
 
 /* Whether the path is Firestore REST's (`v1/projects/{p}/databases/{d}/documents...`), the one service answered after
  * Auth on this port (`femu_services_dispatch_http1` step 5). Auth's body bound is the Auth server's alone (reference
@@ -1001,18 +997,21 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
                               const char **out_reason,
                               const char **out_content_type,
                               femu_slice_t *out_body) {
-  /* Strict bounds the body of an Auth request before anything reads it, as the reference does for every route
-   * (server.rs 55 `MAX_BODY_BYTES`, 270-275). It is what bounds one `accounts:batchCreate`, which has no row limit
-   * under strict, and with it the work a single request can ask of this single-threaded service. */
+  /* Strict bounds the body of an Auth request before anything reads it, on every route. It is what bounds one
+   * `accounts:batchCreate`, which has no row limit under strict, and with it the work a single request can ask of this
+   * single-threaded service. The bound leaves room for the 1000 users the Admin SDK sends in one `importUsers`. */
   bool strict_body = svc->profile.kind == FEMU_PROFILE_STRICT;
-  bool firestore = strict_body && req->body.len > AUTH_STRICT_MAX_BODY_BYTES && auth_path_is_firestore_documents(rp);
-  if (femu_auth_dispatch_size(strict_body, req->body.len, AUTH_STRICT_MAX_BODY_BYTES, firestore)) {
+  bool firestore = strict_body && req->body.len > FEMU_AUTH_MAX_BODY_BYTES && auth_path_is_firestore_documents(rp);
+  if (femu_auth_dispatch_size(strict_body, req->body.len, FEMU_AUTH_MAX_BODY_BYTES, firestore)) {
     *out_status = 413U;
     *out_reason = "Payload Too Large";
     *out_content_type = "application/json";
     *out_body = femu_slice_from_cstr("{\"error\":{\"code\":413,\"message\":\"PAYLOAD_TOO_LARGE\"}}");
     return true;
   }
+  /* Production's front end routes by method and path, so a method without an RPC is a page not found before any credential
+   * is read. */
+  if (strict_body && auth_admin_v2_no_rpc(rp, req->method)) return auth_reply_not_found(AUTH_OUT);
   if (auth_refuse_caller(svc, req, rp, qp, admin_bypass, arena, AUTH_OUT)) return true;
   if (!auth_session_key_ensure(svc)) {
     return auth_reply_backend_error(out_status, out_reason, out_content_type, out_body);

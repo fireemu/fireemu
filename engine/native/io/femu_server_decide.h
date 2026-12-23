@@ -986,9 +986,26 @@ static inline bool srv_download_b_at(_array const uint8_t *buf, size_t len, size
   return SRV_LIT_DOWNLOAD_B(buf, o);
 }
 
-/* Whether a request head on the shared listener is for Storage: after the method (ending at `sp`) and one space,
- * a target under `/v0` (alone or followed by '/', '?' or ' '), `/b/`, `/storage/v1/b/`, `/upload/storage/v1/b/` or
- * `/download/storage/v1/b/`. */
+/* Whether the target at `o` is Storage's on the shared listener: under `/v0` (alone or followed by '/', '?' or ' '), `/b/`,
+ * `/storage/v1/b/`, `/upload/storage/v1/b/` or `/download/storage/v1/b/`. */
+static inline bool srv_storage_target(_array const uint8_t *buf, size_t len, size_t o)
+  _requires(buf._length == len && o <= len)
+  _ensures(return == ((len - o >= 3 && SRV_LIT_V0(buf, o) &&
+                       (len - o == 3 || buf[o + 3] == 47 || buf[o + 3] == 63 || buf[o + 3] == 32)) ||
+                      (len - o >= 3 && SRV_LIT_B(buf, o)) ||
+                      (len - o >= 14 && SRV_LIT_STORAGE_B(buf, o)) ||
+                      (len - o >= 21 && SRV_LIT_UPLOAD_B(buf, o)) ||
+                      (len - o >= 23 && SRV_LIT_DOWNLOAD_B(buf, o))))
+{
+  if (srv_v0_at(buf, len, o)) return true;
+  if (srv_b_at(buf, len, o)) return true;
+  if (srv_storage_b_at(buf, len, o)) return true;
+  if (srv_upload_b_at(buf, len, o)) return true;
+  return srv_download_b_at(buf, len, o);
+}
+
+/* Whether a request head on the shared listener is for Storage: after the method (ending at `sp`) and one space, a target
+ * of srv_storage_target. */
 static inline bool srv_storage_head(_array const uint8_t *buf, size_t len, size_t sp)
   _requires(buf._length == len)
   _ensures(return == (sp < len && buf[sp] == 32 &&
@@ -1001,12 +1018,52 @@ static inline bool srv_storage_head(_array const uint8_t *buf, size_t len, size_
 {
   if (sp >= len) return false;
   if (buf[sp] != 32U) return false;
-  size_t o = sp + 1U;
-  if (srv_v0_at(buf, len, o)) return true;
-  if (srv_b_at(buf, len, o)) return true;
-  if (srv_storage_b_at(buf, len, o)) return true;
-  if (srv_upload_b_at(buf, len, o)) return true;
-  return srv_download_b_at(buf, len, o);
+  return srv_storage_target(buf, len, sp + 1U);
+}
+
+/* Whether the `n` bytes of `lit` are in `buf` at `at`. */
+static inline bool srv_prefix_at(_array const uint8_t *buf, size_t len, size_t at, _array const uint8_t *lit, size_t n)
+  _requires(buf._length == len && lit._length == n && at <= len)
+  _ensures(return == (n <= len - at && _forall(size_t k, k < n ==> buf[at + k] == lit[k])))
+{
+  if (n > len - at) return false;
+  size_t k = 0U;
+  while (k < n)
+    _invariant(buf._length == len && lit._length == n && at <= len && n <= len - at && k <= n)
+    _invariant(_forall(size_t j, j < k ==> buf[at + j] == lit[j]))
+    _decreases(n - k)
+  {
+    if (buf[at + k] != lit[k]) return false;
+    k = k + 1U;
+  }
+  return true;
+}
+
+/* The body limit of an HTTP/1 request by the listener and the service its head names: 32 MiB for a function, 16 MiB for
+ * Auth (one `accounts:batchCreate` carries 1000 users), 256 KiB for the control API, the Storage limit, and 11 MiB for
+ * Firestore (FEMU_FN_MAX_REQUEST_BODY_BYTES, FEMU_AUTH_MAX_BODY_BYTES, FEMU_CONTROL_MAX_BODY_BYTES and
+ * FEMU_FIRESTORE_MAX_REQUEST_BYTES, checked in femu_server.c). */
+static inline size_t srv_body_limit(bool functions, bool auth, bool control, bool storage, size_t storage_cap)
+  _ensures(return == (functions ? 33554432 : (auth ? 16777216 : (control ? 262144 : (storage ? storage_cap : 11534336)))))
+{
+  if (functions) return 33554432U;
+  if (auth) return 16777216U;
+  if (control) return 262144U;
+  if (storage) return storage_cap;
+  return 11534336U;
+}
+
+/* Whether a request gets the front end's 400 for its target: the strict profile, on a listener for Google APIs, and a
+ * target over 16384 bytes. A complete head gives the target's length; a head refused as too large gives whether the
+ * bytes of its request line are already over (femu_http1_target_over). A forbidden Host is answered first. */
+static inline bool srv_target_refused(bool strict, bool google_api, bool host_forbidden, bool head_complete,
+                                      size_t target_len, bool head_too_large, bool raw_over)
+  _ensures(return == (strict && google_api && !host_forbidden &&
+                      (head_complete ? target_len > 16384 : (head_too_large && raw_over))))
+{
+  if (!strict || !google_api || host_forbidden) return false;
+  if (head_complete) return target_len > 16384U;
+  return head_too_large && raw_over;
 }
 
 /* The body bytes a Storage request wants buffered: its Content-Length when it has one (the wire parser has already

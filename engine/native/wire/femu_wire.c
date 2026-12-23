@@ -1534,6 +1534,30 @@ static bool wire_uri_too_long(_array const uint8_t *p, size_t limit)
   return wire_find(p, limit, space + 1U, 32U) == limit;
 }
 
+static bool wire_target_over(_array const uint8_t *buf, size_t len, size_t limit)
+  _requires(buf._length == len)
+  _ensures(return ==> (_specint)limit + 1 < (_specint)len)
+  _ensures(return == (_Bool)_inline_pulse(
+             (let n = SizeT.v $(len) in
+              let sp = FemuWireText.find (reveal val_buf) n 0 32 in
+              sp < n &&
+              FemuWireText.find (reveal val_buf) (FemuWireText.find (reveal val_buf) n (sp + 1) 32) (sp + 1) 13 - (sp + 1) >
+                SizeT.v $(limit))))
+{
+  size_t space = wire_find(buf, len, 0U, 32U);
+  if (space >= len) return false;
+  size_t start = space + 1U;
+  size_t end = wire_find(buf, wire_find(buf, len, start, 32U), start, 13U);
+  return end - start > limit;
+}
+
+bool femu_http1_target_over(_array const uint8_t *buf, size_t len, size_t limit)
+  _requires(buf._length == len)
+  _ensures(return ==> (_specint)limit + 1 < (_specint)len)
+{
+  return wire_target_over(buf, len, limit);
+}
+
 /* The status of a refused request head: 500 when memory ran out, 501 for an unsupported coding, 414 or 431 for a head
  * too large, 400 for the rest. */
 static uint32_t wire_error_status(femu_wire_err_t error, bool uri_too_long)
@@ -3149,6 +3173,7 @@ typedef struct {
   bool seen_scheme;
   bool seen_path;
   bool seen_authority;
+  size_t field_count; /* Regular fields, and `:authority`, which becomes the host field */
   size_t decoded_list_bytes;
 } h2_hdr_parse_state_t;
 
@@ -3193,6 +3218,7 @@ static femu_wire_err_t record_h2_header(femu_h2_req_headers_t *out,
     } else if (pseudo == 4U) {
       if (st->seen_authority) return FEMU_WIRE_ERR_H2_PROTOCOL;
       st->seen_authority = true;
+      st->field_count += 1U;
       out->authority = val;
     } else {
       return FEMU_WIRE_ERR_H2_PROTOCOL;
@@ -3211,6 +3237,10 @@ static femu_wire_err_t record_h2_header(femu_h2_req_headers_t *out,
   if (kind == 0U) kind = h2_call_kind(name.ptr, name.len);
   if (kind >= 5U && kind <= 9U) {
     return FEMU_WIRE_ERR_H2_PROTOCOL;
+  }
+  if (!st->is_trailers) { /* Trailer fields are checked and not kept. */
+    if (st->field_count >= FEMU_HTTP1_MAX_HEADERS) return FEMU_WIRE_ERR_HEADER_TOO_LARGE;
+    st->field_count += 1U;
   }
   if (kind == 10U) {
     if (st->is_trailers || !h2_is_trailers(val.ptr, val.len)) {
@@ -3248,7 +3278,7 @@ static femu_wire_err_t record_h2_header(femu_h2_req_headers_t *out,
      * refused, so which value is kept does not matter. */
     out->origin = val;
     out->origin_count += 1U;
-  } else if (out->extra_count < 32U) {
+  } else {
     out->extras[out->extra_count].name = name;
     out->extras[out->extra_count].value = val;
     out->extra_count += 1U;
@@ -3327,11 +3357,13 @@ femu_wire_err_t femu_hpack_decode_fields(femu_slice_t block,
 typedef struct {
   femu_h2_req_headers_t *out;
   h2_hdr_parse_state_t st;
+  femu_wire_err_t refusal; /* Why the first refused field was refused */
 } h2_request_sink_t;
 
 static bool h2_request_field(void *ctx, femu_slice_t name, femu_slice_t val) {
   h2_request_sink_t *rs = (h2_request_sink_t *)ctx;
-  return record_h2_header(rs->out, &rs->st, name, val) == FEMU_WIRE_OK;
+  rs->refusal = record_h2_header(rs->out, &rs->st, name, val);
+  return rs->refusal == FEMU_WIRE_OK;
 }
 
 static femu_wire_err_t hpack_decode_block_impl(femu_slice_t block,
@@ -3360,7 +3392,7 @@ static femu_wire_err_t hpack_decode_block_impl(femu_slice_t block,
     return e;
   }
   if (rejected) {
-    return FEMU_WIRE_ERR_H2_PROTOCOL;
+    return rs.refusal;
   }
   if (!wire_h2_request_complete(is_trailers, rs.st.seen_method, rs.st.seen_scheme, rs.st.seen_path)) {
     return FEMU_WIRE_ERR_H2_PROTOCOL;

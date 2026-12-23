@@ -4,6 +4,7 @@
 #include "femu_text_fit.h"
 #include "femu_dec2flt.h"
 #include "femu_google_json.h"
+#include "femu_gfe_page.h"
 #include "femu_json_pretty.h"
 #include "femu_services_internal.h"
 #include "femu_functions_runtime.h"
@@ -1204,6 +1205,15 @@ bool femu_rc_dispatch(femu_server_t *srv, const femu_http1_req_t *req, bool auth
   if (!client && !admin && !list && !rollback && !defaults && !plane) return false;
   *out = (femu_rc_reply_t){.client=client,.status=200,.reason="OK",.type="application/json; charset=UTF-8"};
   request_t r = {.srv=srv,.arena=&srv->scratch_arena,.out=out,.req=req,.server=rc_eq(ns,"firebase-server"),.client=client};
+  uint32_t mode = femu_rc_method(get, rc_eq(req->method,"PUT"), post, admin, list, rollback, defaults, plane);
+  /* No RPC has this method: production's front end answers before any credential is read. */
+  if (mode == RC_METHOD_BAD && !client && !ui && srv->services.profile.kind == FEMU_PROFILE_STRICT) {
+    out->status = 404;
+    out->reason = "Not Found";
+    out->type = FEMU_GFE_HTML_TYPE;
+    out->body = femu_slice_from_cstr(FEMU_GFE_NOT_FOUND_HTML);
+    return true;
+  }
   uint32_t access = femu_rc_access(ui, get, admin, client, authorized, !ui && !client ? headers(req, "authorization") : 0U);
   if (access == RC_ACCESS_MISSING) {
     out->status = 401;
@@ -1240,7 +1250,6 @@ bool femu_rc_dispatch(femu_server_t *srv, const femu_http1_req_t *req, bool auth
   rc_json_t *doc = head ? &head->root : NULL;
   if (route == RC_STREAM) return stream_invalidations(&r);
   if (route == RC_FETCH) return fetch(&r,doc,femu_slice_from_cstr(srv->project_id));
-  uint32_t mode = femu_rc_method(get, rc_eq(req->method,"PUT"), post, admin, list, rollback, defaults, plane);
   if (mode == RC_METHOD_BAD) return error_reply(&r,405,"METHOD_NOT_ALLOWED","Method not allowed");
   if (!allowed(&r, mode))
     return invalid(&r,"Unsupported or duplicate Remote Config query parameter");

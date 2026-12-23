@@ -2409,6 +2409,7 @@ enum { FS_PIPELINE_PATH_PARTS = (FEMU_MAX_FIELD_PATH_BYTES + 1U) / 2U };
 /* Longest string (UTF-8 bytes) or bytes value, and the largest document (reference `limits.rs`). */
 #define FEMU_FS_MAX_VALUE_BYTES 1048487U
 #define FEMU_FS_MAX_DOCUMENT_BYTES 1048576U
+#define FEMU_FS_MAX_DOCUMENT_BYTES_ENTERPRISE (16U * 1024U * 1024U)
 /* Longest field path, in the bytes of its segments joined by dots (reference `field_path.rs`). */
 #define FEMU_FS_MAX_PATH_BYTES 1500U
 
@@ -3947,12 +3948,15 @@ static bool fs_fields_refused(femu_services_t *svc, femu_arena_t *arena, femu_sl
   }
   uint32_t phase = femu_svc_limit_phase(production, whole_document, text != NULL);
   if (phase == 2U && validate_fields_map_write(fields)) {
+    uint64_t doc_limit = svc->profile.firestore_enterprise
+        ? (uint64_t)FEMU_FS_MAX_DOCUMENT_BYTES_ENTERPRISE
+        : (uint64_t)FEMU_FS_MAX_DOCUMENT_BYTES;
     uint64_t size = 0U;
     if (femu_tail_doc_size_exceeded(femu_fs_document_name_size(doc_name), fs_value_size(fields, 0U),
-                                    (uint64_t)FEMU_FS_MAX_DOCUMENT_BYTES, UINT64_MAX, &size)) {
+                                    doc_limit, UINT64_MAX, &size)) {
       uint8_t current[32], maximum[32];
       fs_format_grouped(size, current);
-      fs_format_grouped((uint64_t)FEMU_FS_MAX_DOCUMENT_BYTES, maximum);
+      fs_format_grouped(doc_limit, maximum);
       text = fs_fmt(arena,
                     "Document '%.*s' cannot be written because its size (%s bytes) exceeds the maximum allowed size of %s bytes.",
                     (int)doc_name.len, (const char *)doc_name.ptr, (const char *)current, (const char *)maximum);

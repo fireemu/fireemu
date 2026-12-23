@@ -30895,7 +30895,7 @@ static FEMU_TEST_NOINLINE void test_http1_rfc9112_framing(void) {
   CHECK(RFC9112("GET http://attacker.example/x HTTP/1.0\r\n\r\n") == FEMU_WIRE_ERR_HOST_FORBIDDEN);
   /* The added field counts against the field limit. */
   for (size_t fields = FEMU_HTTP1_MAX_HEADERS - 1U; fields <= FEMU_HTTP1_MAX_HEADERS; fields++) {
-    char full[1024] = "GET http://localhost/x HTTP/1.0\r\n";
+    char full[4096] = "GET http://localhost/x HTTP/1.0\r\n";
     for (size_t i = 0U; i < fields; i++) strcat(full, "A: b\r\n");
     strcat(full, "\r\n");
     CHECK(rfc9112_parse(full, strlen(full), &req) == (fields < FEMU_HTTP1_MAX_HEADERS ? FEMU_WIRE_OK : FEMU_WIRE_ERR_HEADER_TOO_LARGE));
@@ -31142,7 +31142,8 @@ static FEMU_TEST_NOINLINE void test_http1_host_value_status(void) {
 }
 
 static FEMU_TEST_NOINLINE void test_http1_origin_ownership(void) {
-  CHECK(sizeof(femu_http1_req_t) <= 4096U);
+  /* The request holds its fields and no copy of the head. */
+  CHECK(sizeof(femu_http1_req_t) <= sizeof(((femu_http1_req_t *)0)->headers) + 512U);
   FILE *table = fopen("verification/pict/http1-origin.tsv", "r");
   CHECK(table != NULL);
   if (table == NULL) return;
@@ -31318,13 +31319,13 @@ static FEMU_TEST_NOINLINE void test_storage_port_chunked_uploads(void) {
   rlen = loopback_exchange(&srv, srv.bound_storage_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   CHECK(rlen > 0U && resp_has(resp, "HTTP/1.1 404 "));
 
-  /* The other listeners keep refusing `Transfer-Encoding` outright. */
+  /* The other listeners decode the body too: neither has this route, so each gives its own answer for it. */
   rlen = loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)kSdkChunkedMultipart,
                            sizeof(kSdkChunkedMultipart) - 1U, resp, sizeof(resp));
-  CHECK(rlen > 0U && resp_has(resp, "HTTP/1.1 400 "));
+  CHECK(rlen > 0U && resp_has(resp, "HTTP/1.1 403 ") && resp_has(resp, "PERMISSION_DENIED"));
   rlen = loopback_exchange(&srv, srv.bound_http_port, (const uint8_t *)kSdkChunkedMultipart,
                            sizeof(kSdkChunkedMultipart) - 1U, resp, sizeof(resp));
-  CHECK(rlen > 0U && resp_has(resp, "HTTP/1.1 400 "));
+  CHECK(rlen > 0U && resp_has(resp, "HTTP/1.1 400 ") && resp_has(resp, "INVALID_JSON_PAYLOAD"));
   femu_server_destroy(&srv);
 }
 
@@ -32086,6 +32087,7 @@ static FEMU_TEST_NOINLINE void test_http1_origin_live(void) {
 #include "test_dec2flt.inc"
 #include "test_base_scale.inc"
 #include "test_rc9_stability.inc"
+#include "test_gfe_front_end.inc"
 /* Coverage suites other than auth_providers are compiled in `test_tu_cov.c`. */
 #include "test_cov_auth_providers.inc"
 
@@ -32620,6 +32622,7 @@ void test_google_json(void);
   FEMU_TEST_SUITES_S7B(X) \
   FEMU_TEST_SUITES_S7D(X) \
   FEMU_TEST_SUITES_AUTH_BODY_SCOPE(X) \
+  FEMU_TEST_SUITES_GFE_FRONT_END(X) \
   FEMU_TEST_SUITES_UI_1(X) \
   FEMU_TEST_SUITES_RTDB_13(X) \
   FEMU_TEST_SUITES_RTDB_SCALE(X) \

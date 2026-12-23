@@ -1071,6 +1071,37 @@ static FEMU_TEST_NOINLINE void test_cov_hosting_rc_rc_dispatch_and_admin(void) {
   cov_hr_rc_server_free(srv);
 }
 
+/* A method without an RPC gets the front end's 404 page under strict, before any credential is read (production, 2026-12-23). */
+static FEMU_TEST_NOINLINE void test_cov_hosting_rc_remote_config_no_rpc(void) {
+  static const struct { const char *method, *path; } cases[] = {
+      {"DELETE", "/v1/projects/rc-cov/remoteConfig"},
+      {"POST", "/v1/projects/rc-cov/remoteConfig"},
+      {"PUT", "/v1/projects/rc-cov/remoteConfig:listVersions"},
+      {"GET", "/v1/projects/rc-cov/remoteConfig:rollback"},
+      {"POST", "/v1/projects/rc-cov/namespaces/firebase-server/serverRemoteConfig"},
+  };
+  for (int strict = 0; strict < 2; strict++) {
+    femu_server_t *srv = cov_hr_rc_server_new();
+    if (strict) femu_profile_set(&srv->services.profile, FEMU_PROFILE_STRICT);
+    for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {
+      for (int authorized = 0; authorized < 2; authorized++) {
+        femu_rc_reply_t reply;
+        CHECK(cov_hr_rc_call(srv, cases[i].method, cases[i].path, "", NULL, 0U, NULL, 0U, authorized != 0, false, &reply));
+        if (strict) {
+          CHECK(reply.status == 404 && cov_hr_rc_has(&reply, "<title>Error 404 (Not Found)</title>") && strcmp(reply.type, "text/html; charset=UTF-8") == 0);
+        } else {
+          CHECK(reply.status == (authorized ? 405 : 401) && !cov_hr_rc_has(&reply, "<title>Error 404 (Not Found)</title>"));
+        }
+      }
+    }
+    /* The Emulator UI's own route is not production's. */
+    femu_rc_reply_t ui;
+    CHECK(cov_hr_rc_call(srv, "DELETE", cases[0].path, "", NULL, 0U, NULL, 0U, true, true, &ui));
+    CHECK(ui.status == 405);
+    cov_hr_rc_server_free(srv);
+  }
+}
+
 /* --- Suite 5: Remote Config fetch, native JSON5 gzip, streamFetchInvalidations, wire, preflight --- */
 
 static FEMU_TEST_NOINLINE void test_cov_hosting_rc_rc_fetch_stream_and_wire(void) {
@@ -1372,5 +1403,6 @@ static FEMU_TEST_NOINLINE void test_cov_hosting_rc_rc_history_server_and_strict(
   X(test_cov_hosting_rc_hosting_routes_and_headers) \
   X(test_cov_hosting_rc_hosting_files_and_i18n) \
   X(test_cov_hosting_rc_rc_dispatch_and_admin) \
+  X(test_cov_hosting_rc_remote_config_no_rpc) \
   X(test_cov_hosting_rc_rc_fetch_stream_and_wire) \
   X(test_cov_hosting_rc_rc_history_server_and_strict)

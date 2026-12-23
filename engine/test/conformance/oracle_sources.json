@@ -220,6 +220,9 @@
         "sha256": "43f7c8490cd374db19c18b9fa3b681092f8e7cb8a43494571408b2e8d7817337",
         "source": "crates/fireemu-core-pubsub/tests/fixtures/lean-pubsub-subscription.corpus"
       },
+      "test/data/pubsub/rest-oracle-strict-overrides.json": {
+        "sha256": "46b8a9165c9232a6f7bed4bc0e042a7aacfa607b9c3df995604f0b00be5ebc62"
+      },
       "test/data/pubsub/rest-oracle.json": {
         "sha256": "1a320917a6d2e9d4022187e344b3310bf4ffff938744396e81938b4a1efd546b"
       },

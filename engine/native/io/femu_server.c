@@ -18,6 +18,7 @@
 #include "femu_listen_backlog.h"
 #include "femu_grpc_appcheck_context.h"
 #include "femu_storage_http_budget.h"
+#include "femu_gfe_page.h"
 
 static inline size_t request_method_end(_array const uint8_t *s, size_t n, size_t start)
   _requires(start <= n && n <= s._length)
@@ -1242,13 +1243,17 @@ static void notify_active_h2_listen_streams(femu_server_t *srv, const femu_conn_
 /* The reference serves Identity Toolkit, Secure Token and the Auth emulator routes on the same socket as
  * the control plane (`--http-port`), which is where `FIREBASE_AUTH_EMULATOR_HOST` clients of its
  * conformance suite connect. The data port keeps serving them too. */
-static bool public_auth_route(femu_slice_t path) {
+static bool auth_service_at(const uint8_t *buf, size_t len, size_t at) {
   static const char *const kPrefixes[] = {"/identitytoolkit.googleapis.com/", "/securetoken.googleapis.com/", "/www.googleapis.com/identitytoolkit/v3/relyingparty/"};
   for (size_t i = 0U; i < sizeof(kPrefixes) / sizeof(kPrefixes[0]); i++) {
-    size_t n = strlen(kPrefixes[i]);
-    if (path.len >= n && memcmp(path.ptr, kPrefixes[i], n) == 0) return true;
+    if (srv_prefix_at(buf, len, at, (const uint8_t *)kPrefixes[i], strlen(kPrefixes[i]))) return true;
   }
-  return femu_slice_eq(path, femu_slice_from_cstr("/emulator/action")) ||
+  return false;
+}
+
+static bool public_auth_route(femu_slice_t path) {
+  return auth_service_at(path.ptr, path.len, 0U) ||
+         femu_slice_eq(path, femu_slice_from_cstr("/emulator/action")) ||
          femu_slice_eq(path, femu_slice_from_cstr("/emulator/auth/handler")) ||
          femu_slice_eq(path, femu_slice_from_cstr("/emulator/auth/iframe"));
 }
@@ -3828,6 +3833,12 @@ static void queue_h2_rest_response(femu_server_t *srv,
   try_flush_h2_stream_response(srv, c, st);
 }
 
+/* The body limit of an HTTP/2 REST request: Auth has its own. */
+static size_t h2_rest_body_limit(const femu_http1_req_t *req) {
+  bool auth = req != NULL && auth_service_at(req->path_raw.ptr, req->path_raw.len, 0U);
+  return srv_body_limit(false, auth, false, false, 0U);
+}
+
 static void dispatch_h2_rest(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_t *st) {
   femu_arena_reset_state(&srv->scratch_arena);
   /* RFC 9113 section 8.1.1: if `content-length` header was sent, DATA payload sum MUST match exactly. */
@@ -3854,9 +3865,21 @@ static void dispatch_h2_rest(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_
     size_t cn = with_cors_headers(cors, request_origin(st->rest_req));
     cors[cn].name = femu_slice_from_cstr("Access-Control-Expose-Headers");
     cors[cn++].value = femu_slice_from_cstr(kDataPortExposedHeaders);
+    if (h2_rest_body_limit(st->rest_req) == FEMU_AUTH_MAX_BODY_BYTES) {
+      queue_h2_rest_response(srv, c, st, 413U, "application/json", cors, cn,
+                             femu_slice_from_cstr("{\"error\":{\"code\":413,\"status\":\"INVALID_ARGUMENT\"}}"));
+      return;
+    }
     queue_h2_rest_response(
         srv, c, st, 400U, "application/json", cors, cn,
         femu_slice_from_cstr("{\"error\":{\"code\":400,\"message\":\"Request payload size exceeds the limit: 11534336 bytes.\",\"status\":\"INVALID_ARGUMENT\"}}"));
+    return;
+  }
+  if (srv_target_refused(srv->services.profile.kind == FEMU_PROFILE_STRICT, true, false, true, st->rest_req->target.len,
+                         false, false)) {
+    bool storage = !srv->services.storage_disabled && srv_storage_target(st->rest_req->target.ptr, st->rest_req->target.len, 0U);
+    queue_h2_rest_response(srv, c, st, 400U, storage ? "text/plain; charset=utf-8" : FEMU_GFE_HTML_TYPE, NULL, 0U,
+                           femu_slice_from_cstr(storage ? "Bad Request" : FEMU_GFE_BAD_REQUEST_HTML));
     return;
   }
   /* Parity with reference `serve.rs`: HTTP/2 skips the DNS-rebinding Host guard. */
@@ -4024,25 +4047,30 @@ static bool capture_grpc_appcheck(femu_grpc_appcheck_context_t *context, const f
   return true;
 }
 
+/* Ends a stream with an HTTP status and a short body, which is left out when a flow-control window does not admit it. */
+static void end_h2_stream_with_status(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_t *st, uint16_t status,
+                                      femu_slice_t body) {
+  if (c->h2_peer_conn_window < (int64_t)body.len || st->peer_window < (int64_t)body.len) {
+    body = femu_slice_from_bytes(NULL, 0U);
+  }
+  femu_arena_reset_state(&srv->scratch_arena);
+  femu_slice_t frames;
+  if (!femu_h2_encode_status_response(&srv->scratch_arena, st->sid, status, body, &frames) ||
+      !conn_queue_write(srv, c, frames.ptr, frames.len)) {
+    conn_close(srv, c);
+    return;
+  }
+  c->h2_peer_conn_window -= (int64_t)body.len;
+  h2_stream_free(srv, st);
+}
+
 /* The `Origin` gate of an HTTP/2 request (reference `serve.rs` `has_forbidden_origin`, ahead of gRPC): refused with HTTP
  * 403 and the body `forbidden origin` (sent only when both flow-control windows admit it), and the stream ends there.
  * Returns false when the request may go on. */
 static bool refuse_h2_forbidden_origin(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_t *st,
                                        const femu_h2_req_headers_t *hdrs) {
   if (hdrs->origin_count == 0U || (hdrs->origin_count == 1U && femu_origin_is_loopback(hdrs->origin))) return false;
-  femu_slice_t body = femu_slice_from_cstr("forbidden origin");
-  if (c->h2_peer_conn_window < (int64_t)body.len || st->peer_window < (int64_t)body.len) {
-    body = femu_slice_from_bytes(NULL, 0U);
-  }
-  femu_arena_reset_state(&srv->scratch_arena);
-  femu_slice_t frames;
-  if (!femu_h2_encode_status_response(&srv->scratch_arena, st->sid, 403U, body, &frames) ||
-      !conn_queue_write(srv, c, frames.ptr, frames.len)) {
-    conn_close(srv, c);
-    return true;
-  }
-  c->h2_peer_conn_window -= (int64_t)body.len;
-  h2_stream_free(srv, st);
+  end_h2_stream_with_status(srv, c, st, 403U, femu_slice_from_cstr("forbidden origin"));
   return true;
 }
 
@@ -4082,6 +4110,11 @@ static bool complete_h2_stream_headers(femu_server_t *srv, femu_conn_t *c, femu_
   if (he == FEMU_WIRE_ERR_HPACK) {
     send_h2_goaway(srv, c, FEMU_H2_COMPRESSION_ERROR);
     return false;
+  }
+  if (he == FEMU_WIRE_ERR_HEADER_TOO_LARGE) {
+    /* More fields than a request may carry (RFC 9110 section 15.5.32, RFC 6585 section 5): none is dropped in silence. */
+    end_h2_stream_with_status(srv, c, st, 431U, femu_slice_from_cstr("too many header fields"));
+    return c->active;
   }
   if (he != FEMU_WIRE_OK) {
     /* Semantic HTTP/2 header error (`RFC 9113 §8.1.1`): `c->h2_hpack` already processed the full
@@ -4697,7 +4730,7 @@ static void process_h2c_buffer(femu_server_t *srv, femu_conn_t *c) {
       st->total_data_seen += (uint64_t)d_len;
       if (!st->data_overflow && !st->data_oom && d_len > 0U) {
         size_t stream_buf_lim = st->is_bidi ? (2U * FEMU_FIRESTORE_MAX_REQUEST_BYTES + 64U)
-                                            : (st->is_rest ? FEMU_FIRESTORE_MAX_REQUEST_BYTES
+                                            : (st->is_rest ? h2_rest_body_limit(st->rest_req)
                                                            : (FEMU_FIRESTORE_MAX_REQUEST_BYTES + 16U));
         if (d_len > stream_buf_lim || st->data_len > stream_buf_lim - d_len) {
           st->data_overflow = true;
@@ -4867,6 +4900,21 @@ static bool is_storage_http1_head(const femu_server_t *srv, const uint8_t *buf, 
          srv_storage_head(buf, len, request_method_end(buf, srv_clamp(len, 16U), 0U));
 }
 
+/* Whether a request head names an Auth service, whose bodies have their own limit. The target must be in origin-form. */
+static bool is_auth_http1_head(const uint8_t *buf, size_t len) {
+  size_t end = request_method_end(buf, srv_clamp(len, 16U), 0U);
+  return end < len && buf[end] == ' ' && auth_service_at(buf, len, end + 1U);
+}
+
+/* The body limit of the request whose head starts at `buf`. */
+static size_t http1_body_limit(const femu_server_t *srv, const femu_conn_t *c, const uint8_t *buf, size_t len, bool storage) {
+  _Static_assert(FEMU_FN_MAX_REQUEST_BODY_BYTES == 33554432U && FEMU_AUTH_MAX_BODY_BYTES == 16777216U &&
+                     FEMU_CONTROL_MAX_BODY_BYTES == 262144U && FEMU_FIRESTORE_MAX_REQUEST_BYTES == 11534336U,
+                 "the limits srv_body_limit answers");
+  return srv_body_limit(c->is_functions_port, !c->is_storage_port && !c->hosting_slot && is_auth_http1_head(buf, len),
+                        c->is_control, storage, storage_http_body_cap(srv));
+}
+
 /* `PUT /internal/setRules`, with or without a query: the one route of the Storage port that replaces the ruleset. */
 static bool is_storage_set_rules_head(const uint8_t *buf, size_t len) {
   static const char k_head[] = "PUT /internal/setRules";
@@ -4917,10 +4965,9 @@ static bool remote_control_path(femu_slice_t path) {
          femu_slice_eq(path, femu_slice_from_cstr("/reset"));
 }
 
-femu_wire_err_t femu_server_parse_http1(femu_server_t *srv, femu_conn_t *c, size_t max_body_bytes, bool accept_chunked,
-                                        femu_http1_req_t *req) {
+femu_wire_err_t femu_server_parse_http1(femu_server_t *srv, femu_conn_t *c, size_t max_body_bytes, femu_http1_req_t *req) {
   femu_slice_t input = femu_slice_from_bytes(c->rbuf + c->roff, c->rlen);
-  femu_wire_err_t we = femu_http1_parse_request_resumable(input, max_body_bytes, &srv->host_policy, accept_chunked,
+  femu_wire_err_t we = femu_http1_parse_request_resumable(input, max_body_bytes, &srv->host_policy, true,
                                                           &c->http1_origin, &c->http1_chunk_resume, req);
   if (we != FEMU_WIRE_ERR_OOM || c->http1_origin.needed == 0U || c->http1_origin.bytes != NULL) return we;
   /* Allocated once at the head limit, which bounds every origin-form, so the bytes never move while a request parsed
@@ -4928,7 +4975,7 @@ femu_wire_err_t femu_server_parse_http1(femu_server_t *srv, femu_conn_t *c, size
   c->http1_origin.bytes = malloc(FEMU_HTTP1_MAX_HEADER_BYTES);
   if (c->http1_origin.bytes == NULL) return FEMU_WIRE_ERR_OOM;
   c->http1_origin.cap = FEMU_HTTP1_MAX_HEADER_BYTES;
-  return femu_http1_parse_request_resumable(input, max_body_bytes, &srv->host_policy, accept_chunked,
+  return femu_http1_parse_request_resumable(input, max_body_bytes, &srv->host_policy, true,
                                             &c->http1_origin, &c->http1_chunk_resume, req);
 }
 
@@ -4938,11 +4985,7 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
     c->cors_reply = false; /* Each request decides its own; a held reply was sent before the next one is read. */
     bool is_st_head = c->is_storage_port ||
                       (!c->is_control && !c->is_functions_port && is_storage_http1_head(srv, c->rbuf + c->roff, c->rlen));
-    size_t max_body = c->is_functions_port
-                          ? FEMU_FN_MAX_REQUEST_BODY_BYTES
-                          : (c->is_control ? FEMU_CONTROL_MAX_BODY_BYTES
-                                           : (is_st_head ? storage_http_body_cap(srv)
-                                                         : FEMU_FIRESTORE_MAX_REQUEST_BYTES));
+    size_t max_body = http1_body_limit(srv, c, c->rbuf + c->roff, c->rlen, is_st_head);
     /* The Storage port's rules route is privileged and small: it gets the control port's bound, applied while the
      * body arrives, so a caller cannot make this port buffer a ruleset the size of an object. */
     bool is_st_set_rules = c->is_storage_port && is_storage_set_rules_head(c->rbuf + c->roff, c->rlen);
@@ -4953,12 +4996,7 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
     if (is_wc_head) max_body = femu_fs_webchannel_max_body(srv);
     femu_arena_reset_state(&srv->scratch_arena);
     femu_http1_req_t req;
-    /* The shared listener accepts chunked Storage writes when it uses the Storage upload handler. */
-    bool shared_storage_upload = is_st_head && srv->services.profile.storage_spill_object_bytes != 0U &&
-                                 ((c->rlen >= 5U && memcmp(c->rbuf + c->roff, "POST ", 5U) == 0) ||
-                                  (c->rlen >= 4U && memcmp(c->rbuf + c->roff, "PUT ", 4U) == 0));
-    femu_wire_err_t we =
-        femu_server_parse_http1(srv, c, max_body, c->is_storage_port || c->hosting_slot || shared_storage_upload, &req);
+    femu_wire_err_t we = femu_server_parse_http1(srv, c, max_body, &req);
     c->http1_is_head = (req.method.len == 4U && memcmp(req.method.ptr, "HEAD", 4U) == 0) ||
                        (req.method.len == 0U && c->rlen >= 5U && memcmp(c->rbuf + c->roff, "HEAD ", 5U) == 0);
     /* A page on another site drives no route of this server, preflight included (reference `server.rs`, `serve.rs`
@@ -5004,11 +5042,15 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
       storage_body_release(srv, c);
       continue;
     }
-    if (c->is_storage_port && srv->services.profile.kind == FEMU_PROFILE_STRICT && req.headers_complete &&
-        we != FEMU_WIRE_ERR_HOST_FORBIDDEN && req.target.len > 16384U) {
+    /* A function and a Hosting site have front ends of their own. */
+    if (srv_target_refused(srv->services.profile.kind == FEMU_PROFILE_STRICT, !c->is_functions_port && !c->hosting_slot,
+                           we == FEMU_WIRE_ERR_HOST_FORBIDDEN, req.headers_complete, req.target.len,
+                           we == FEMU_WIRE_ERR_HEADER_TOO_LARGE,
+                           femu_http1_target_over(c->rbuf + c->roff, srv_clamp(c->rlen, FEMU_HTTP1_MAX_HEADER_BYTES),
+                                                  FEMU_GFE_MAX_TARGET_BYTES))) {
       bool whole = we == FEMU_WIRE_OK;
-      send_http1_slice(srv, c, 400U, "Bad Request", "text/plain; charset=utf-8", NULL, 0U,
-                       femu_slice_from_cstr("Bad Request"), whole && req.keep_alive);
+      send_http1_slice(srv, c, 400U, "Bad Request", is_st_head ? "text/plain; charset=utf-8" : FEMU_GFE_HTML_TYPE, NULL, 0U,
+                       femu_slice_from_cstr(is_st_head ? "Bad Request" : FEMU_GFE_BAD_REQUEST_HTML), whole && req.keep_alive);
       c->sent_100_continue = false;
       if (!c->active || !whole) break;
       consume_http1_request(c, req.consumed_bytes, is_st_head);
@@ -5052,7 +5094,7 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
       break;
     }
     if (we == FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE) {
-      if (c->is_control || c->is_functions_port) {
+      if (c->is_control || c->is_functions_port || max_body == FEMU_AUTH_MAX_BODY_BYTES) {
         send_http1_json(srv, c, 413U, "Payload Too Large",
                         "{\"error\":{\"code\":413,\"status\":\"INVALID_ARGUMENT\"}}", false);
       } else if (is_st_set_rules) {
@@ -5070,10 +5112,6 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
     if (we != FEMU_WIRE_OK) {
       const char *reason;
       uint16_t status = femu_http1_parse_error_status(we, femu_slice_from_bytes(c->rbuf + c->roff, c->rlen), &reason);
-      if (c->is_storage_port && srv->services.profile.kind == FEMU_PROFILE_STRICT && status == 414U) {
-        status = 400U;
-        reason = "Bad Request";
-      }
       send_http1_slice(srv, c, status, reason, NULL, NULL, 0U, femu_slice_from_bytes(NULL, 0U), false);
       break;
     }
@@ -5325,13 +5363,9 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
     bool is_st_head = c->is_storage_port || (!c->is_control && !c->is_functions_port &&
                       (c->rlen > 0U ? is_storage_http1_head(srv, c->rbuf + c->roff, c->rlen)
                                     : is_storage_http1_head(srv, tmp, (size_t)r)));
-    size_t max_buf =
-        c->is_functions_port
-            ? ((size_t)FEMU_FN_MAX_REQUEST_BODY_BYTES + FEMU_HTTP1_MAX_HEADER_BYTES + 1024U)
-            : (c->is_control
-                   ? (FEMU_CONTROL_MAX_BODY_BYTES + FEMU_HTTP1_MAX_HEADER_BYTES + 64U)
-                   : ((is_st_head ? storage_http_body_cap(srv) : FEMU_FIRESTORE_MAX_REQUEST_BYTES) +
-                      FEMU_HTTP1_MAX_HEADER_BYTES + 1024U));
+    size_t body_limit = c->rlen > 0U ? http1_body_limit(srv, c, c->rbuf + c->roff, c->rlen, is_st_head)
+                                     : http1_body_limit(srv, c, tmp, (size_t)r, is_st_head);
+    size_t max_buf = body_limit + FEMU_HTTP1_MAX_HEADER_BYTES + 1024U;
     if (!c->is_control && !c->is_functions_port && !c->is_storage_port &&
         (c->rlen > 0U ? femu_fs_webchannel_is_head(c->rbuf + c->roff, c->rlen)
                       : femu_fs_webchannel_is_head(tmp, (size_t)r))) {
@@ -5369,7 +5403,7 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
       if (ar == APPEND_LIMIT &&
           (c->proto == FEMU_CONN_PROTO_HTTP1 || c->is_control || c->is_functions_port)) {
         femu_arena_reset_state(&srv->scratch_arena);
-        if (c->is_control || c->is_functions_port) {
+        if (c->is_control || c->is_functions_port || body_limit == FEMU_AUTH_MAX_BODY_BYTES) {
           send_http1_json(srv, c, 413U, "Payload Too Large",
                           "{\"error\":{\"code\":413,\"status\":\"INVALID_ARGUMENT\"}}", false);
         } else if (is_st_head) {

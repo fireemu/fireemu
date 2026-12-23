@@ -10,9 +10,20 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [1.0.1] - 2026-12-23
 
+### Changed
+
+- Moved the documentation site and install script URLs to the root domain `https://fireemu.github.io/` (published via `fireemu/fireemu.github.io`, with `robots.txt` and sitemap at root) and added an official Firestore emulator JAR size comparison to the homepage binary size card.
+- Firestore Enterprise (`firestore.edition = "enterprise"`): raised the maximum document size limit from 1 MiB to 16 MiB (`16,777,216` bytes), matching the December 2026 Firebase / Cloud Firestore Enterprise release while keeping Standard edition at 1 MiB.
+
 ### Fixed
 
 - Cloud Functions (`strict` CORS): wire `functions.allowLocalhostOrigins` / `FIREEMU_FN_ALLOW_LOCALHOST_ORIGINS` and the one-time `stderr` loopback CORS refusal hint into the shipped Node runner (`tools/runner-node/index.mjs`, covering both CommonJS and ESM `onRequest` and `onCall` handlers while preserving `cors: false`), and add end-to-end verification against the installed npm package in `npm/scripts/verify-install.mjs` and both Node runners in `engine/test/differential/functions_cors.py`.
+- HTTP / Google Front End (GFE) production parity:
+  - Enforce the `> 16,384`-byte request target -> `400 Bad Request` cutoff under `strict` across all GFE-backed listeners (Storage dedicated & shared, Firestore, Auth, Pub/Sub, Remote Config, HTTP/1.1 & HTTP/2) and close the ~32 KiB `431` gap (leaving Fastly-backed Hosting unchanged).
+  - Accept valid HTTP/1.1 `Transfer-Encoding: chunked` requests on Firestore REST, Auth, and Functions in both `strict` and `emulator` profiles.
+  - Raise Auth request body limit from 256 KiB to 16 MiB so 1,000-user `accounts:batchCreate` / `importUsers` payloads succeed.
+  - Raise HTTP/1.1 and HTTP/2 header count caps to 256 and return `431` on HTTP/2 overflow instead of silently dropping headers past 32.
+  - Align `strict` unsupported HTTP methods and Pub/Sub unknown paths / JSON syntax errors / `> 10 MiB` payload limits with live Google API behavior (`404 text/html`, ESF `Invalid JSON payload received`, consistent `400` above 10 MiB).
 
 ## [1.0.0] - 2026-12-23
 

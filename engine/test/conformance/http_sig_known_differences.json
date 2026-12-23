@@ -123,11 +123,18 @@
     "reason": "The comparison caps bodies at 16 MiB (the product's per-service limit); hyper has no cap and waits for the declared bytes."
   },
   {
-    "http1": "limit-fields",
-    "c": "refuse",
-    "rust": "accept",
-    "inputs": ["named:fields-100", "named:fields-65"],
-    "reason": "The product takes up to 64 field lines, hyper 100 (RFC 9112 leaves the limit to the server; 431)."
+    "http1": "named:fields-101",
+    "c": "accept",
+    "rust": "refuse",
+    "inputs": ["named:fields-101"],
+    "reason": "The product takes up to 256 field lines, hyper 100 (RFC 9112 leaves the limit to the server; production's front end takes 101)."
+  },
+  {
+    "http1": "named:fields-256",
+    "c": "accept",
+    "rust": "refuse",
+    "inputs": ["named:fields-256"],
+    "reason": "As named:fields-101: the last field count the product takes."
   },
   {
     "http1": "limit-head",

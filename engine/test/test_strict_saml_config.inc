@@ -449,8 +449,8 @@ static FEMU_TEST_NOINLINE void test_strict_saml_config_tenant_selector(void) {
 
   sac_env_t e;
   sat_open(&e, SAC_EXACT);
-  CHECK(sac_owner(&e, "PUT", SAMLC_PATH "/saml.unknown", "", "{}") == 405U);
-  CHECK(sac_has(&e, "METHOD_NOT_ALLOWED") && sac_has(&e, "\"errors\""));
+  CHECK(sac_owner(&e, "PUT", SAMLC_PATH "/saml.unknown", "", "{}") == 404U);
+  CHECK(sac_has(&e, "<title>Error 404 (Not Found)</title>"));
   FILE *keys = fopen("verification/pict/auth-saml-key-selector.tsv", "r");
   CHECK(keys != NULL);
   CHECK(fgets(line, sizeof(line), keys) != NULL && strcmp(line, "Selector\tValue\tOperation\n") == 0);
@@ -708,10 +708,10 @@ static FEMU_TEST_NOINLINE void test_strict_saml_config_admin_caller(void) {
     const char *item = sa5_fmt(&e, "%s/saml.admin", collection);
     bool get = strcmp(method, "get") == 0;
     bool owner = strcmp(caller, "owner") == 0;
-    uint16_t expected = owner ? (get ? 200U : 405U) : 403U;
+    uint16_t expected = owner ? (get ? 200U : 404U) : 403U;
     CHECK(sac_req(&e, get ? "GET" : "PUT", item, "", owner ? "Bearer owner" : NULL, get ? "" : "{}") == expected);
     if (!owner) CHECK(sac_has(&e, "unregistered callers"));
-    if (owner && !get) CHECK(sac_has(&e, "METHOD_NOT_ALLOWED"));
+    if (owner && !get) CHECK(sac_has(&e, "<title>Error 404 (Not Found)</title>"));
     CHECK(sac_owner(&e, "GET", item, "", "") == 200U && sac_has(&e, "\"enabled\":true"));
     rows++;
   }
@@ -762,10 +762,10 @@ static FEMU_TEST_NOINLINE void test_strict_saml_config_parent_switch(void) {
     const char *method = create ? "POST" : patch ? "PATCH" : remove ? "DELETE" : unmatched ? "PUT" : "GET";
     const char *body = create ? kSamlcValid : patch ? "{\"enabled\":false}" : unmatched ? "{}" : "";
     bool refused = !enabled && (path || query);
-    uint16_t expected = refused ? 404U : unmatched ? 405U : 200U;
+    uint16_t expected = refused || unmatched ? 404U : 200U;
     CHECK(sac_owner(&env, method, route, params, body) == expected);
     if (refused) CHECK(sac_has(&env, unmatched ? "TENANT_NOT_FOUND" : "CONFIGURATION_NOT_FOUND"));
-    if (!refused && unmatched) CHECK(sac_has(&env, "METHOD_NOT_ALLOWED"));
+    if (!refused && unmatched) CHECK(sac_has(&env, "<title>Error 404 (Not Found)</title>"));
 
     if (!enabled) samlc_set_parent_tenants(&env, true);
     bool missing = (refused && create) || (!refused && remove);

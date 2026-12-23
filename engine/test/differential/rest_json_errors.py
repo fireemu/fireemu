@@ -260,6 +260,16 @@ def known_differences():
     return expected
 
 
+def follows_front_end(profile, route, native, reference):
+    """Whether strict Pub/Sub answers as production's front end where the reference does not: a method without an RPC is a
+    404 page, and production's JSON parser reads the body, with its own words for a syntax error and a looser grammar."""
+    if profile != "strict" or (ROUTES[route][0] != "PubSub" and route != "UI_PubSub"):
+        return False
+    if reference[0] == 405:
+        return native[0] == 404 and native[1].startswith("text/html") and "<title>Error 404" in native[2]
+    return "request body is not JSON: " in reference[2] and native[0] in (400, 404) and "request body is not JSON: " not in native[2]
+
+
 def main():
     start = time.monotonic()
     parser = argparse.ArgumentParser()
@@ -294,7 +304,7 @@ def main():
             key = (profile, route, kind)
             # Successful outputs may include minted credentials, generated IDs and live times.
             # Compare acceptance by status and every error by its complete wire representation.
-            different = a[0] != b[0] or (b[0] >= 400 and a != b)
+            different = (a[0] != b[0] or (b[0] >= 400 and a != b)) and not follows_front_end(profile, route, a, b)
             baseline = known.pop(key, None)
             if (different and baseline != (a, b)) or (not different and baseline is not None) or (not a[0] and not b[0]):
                 failures.append(key)

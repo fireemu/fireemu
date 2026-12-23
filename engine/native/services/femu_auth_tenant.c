@@ -26,6 +26,7 @@ void femu_auth_tenant_debug_fail_history_write(size_t nth)
 #include "femu_auth_tenant_state.h"
 #include "femu_auth_tenant_access.h"
 #include "femu_auth_tenant_selector.h"
+#include "femu_authcfg_admin_guard.h"
 #include "femu_auth_extra_scan.h"
 #include "femu_auth_provider_scan.h"
 #include "femu_auth_pair_scan.h"
@@ -1140,6 +1141,13 @@ bool auth_tenant_saml_method_unmatched(const femu_rest_path_t *rp, femu_slice_t 
   return tn_classify(rp, &tenant, &normalized) == TN_ROUTE_SAML && !tn_saml_method_matches(&normalized, method);
 }
 
+bool auth_admin_v2_no_rpc(const femu_rest_path_t *rp, femu_slice_t method) {
+  femu_slice_t project, tenant;
+  bool named;
+  if (tn_is_management(rp, &project, &tenant, &named)) return femu_tn_method(named, method.ptr, method.len) == FEMU_TN_BAD_METHOD;
+  return auth_is_admin_project_config(rp, &project) && femu_authcfg_method(method.ptr, method.len) == FEMU_AUTHCFG_METHOD_UNSUPPORTED;
+}
+
 bool auth_tenant_saml_selector_refusal(const femu_http1_req_t *req, const femu_rest_path_t *rp, femu_arena_t *arena,
                                       uint16_t *out_status, const char **out_reason, const char **out_content_type,
                                       femu_slice_t *out_body) {
@@ -1204,6 +1212,7 @@ static bool tn_saml_enter(femu_services_t *svc, const femu_http1_req_t *req, con
   if (resolution == FEMU_TN_SAML_CONFIG_MISSING) return auth_idp_reply_v2(arena, 404U, "CONFIGURATION_NOT_FOUND", AUTH_OUT);
   if (resolution == FEMU_TN_SAML_TENANT_MISSING) return auth_reply_identity_error(arena, 404U, "Not Found", "TENANT_NOT_FOUND", AUTH_OUT);
   if (resolution == FEMU_TN_SAML_BAD_PROJECT) return auth_config_reply_invalid_project(arena, current_project, false, AUTH_OUT);
+  if (resolution == FEMU_TN_SAML_BAD_METHOD && svc->profile.kind == FEMU_PROFILE_STRICT) return auth_reply_not_found(AUTH_OUT);
   if (resolution == FEMU_TN_SAML_BAD_METHOD) return auth_reply_identity_error(arena, 405U, "Method Not Allowed", "METHOD_NOT_ALLOWED", AUTH_OUT);
   if (resolution == FEMU_TN_SAML_INSTALL) {
     if (!tn_install(svc, target, inc, doc, arena, scope)) return auth_reply_oom(arena, AUTH_OUT);

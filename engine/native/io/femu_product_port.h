@@ -64,6 +64,8 @@ typedef struct femu_product_ops {
                                * FEMU_PRODUCT_DEFAULT_MAX_CONNS) */
   size_t max_body_bytes;      /* HTTP/1 request body limit (0 = FEMU_PRODUCT_DEFAULT_MAX_BODY_BYTES) */
   size_t strict_max_body_bytes; /* Strict override when nonzero */
+  bool google_api;            /* production serves this port behind the Google front end, whose target limit strict applies */
+  const char *strict_large_body; /* strict: the JSON of the 400 for a body over the limit (NULL = the 413 every profile gives) */
   size_t ws_max_message;      /* WebSocket frame and message limit (0 = FEMU_PRODUCT_DEFAULT_WS_MAX_MESSAGE) */
   size_t max_pending_bytes;   /* queued output per connection (0 = FEMU_PRODUCT_DEFAULT_MAX_PENDING_BYTES) */
   size_t max_retained_initial_bytes; /* capacity of owned stream bodies across this port (0 disables retention) */

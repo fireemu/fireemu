@@ -12,9 +12,10 @@
 
 /* Fireemu protocol size bounds (`control.rs`, `serve.rs`) */
 #define FEMU_CONTROL_MAX_BODY_BYTES     (256U * 1024U)
+#define FEMU_AUTH_MAX_BODY_BYTES        (16U * 1024U * 1024U)
 #define FEMU_FIRESTORE_MAX_REQUEST_BYTES (11U * 1024U * 1024U) /* 11,534,336 B */
 #define FEMU_HTTP1_MAX_HEADER_BYTES     (32U * 1024U)
-#define FEMU_HTTP1_MAX_HEADERS          64U
+#define FEMU_HTTP1_MAX_HEADERS          256U /* Header fields of one request, over HTTP/1.1 or HTTP/2 */
 #ifndef FEMU_REST_MAX_SEGMENTS
 #define FEMU_REST_MAX_SEGMENTS          216U /* Up to prefix + 100 (col, doc) pairs */
 #endif
@@ -89,6 +90,12 @@ typedef enum {
 
 /* Map a rejected request head to hyper's empty response after handling service-specific errors. */
 uint16_t femu_http1_parse_error_status(femu_wire_err_t error, femu_slice_t input, const char **reason);
+/* Whether the request line at the start of `buf` holds a request target longer than `limit`, so that a head the parser
+ * refused as too large can be told apart by its target. The target runs from the first space to the next space or CR, or
+ * to the end of `buf` when neither has arrived. */
+bool femu_http1_target_over(_array const uint8_t *buf, size_t len, size_t limit)
+  _requires(buf._length == len)
+  _ensures(return ==> (_specint)limit + 1 < (_specint)len);
 /* RFC 9110 section 7.2 and RFC 3986 section 3.2.2: whether a Host field value is `uri-host [ ":" port ]`. A value
  * that is not is answered 400 (RFC 9112 section 3.2); one that is goes on to the Host policy, which may answer 403. */
 bool femu_http1_host_syntax_ok(femu_slice_t value);
@@ -145,14 +152,14 @@ typedef struct {
   femu_slice_t authority;    /* `:authority` */
   femu_slice_t content_type; /* `content-type` */
   femu_slice_t te;           /* `te` */
-  femu_slice_t grpc_encoding; /* First grpc-encoding field, independent of the extras limit. */
+  femu_slice_t grpc_encoding; /* First grpc-encoding field; also in `extras`. */
   femu_slice_t authorization;/* `authorization` */
   size_t origin_count;       /* Number of `origin` fields, every one counted (an empty value included) */
   femu_slice_t origin;       /* An `origin` value (the only one when `origin_count == 1`) */
   bool has_content_length;
   uint64_t content_length;
   size_t extra_count;
-  femu_http_header_t extras[32];
+  femu_http_header_t extras[FEMU_HTTP1_MAX_HEADERS]; /* Every regular field without a member above */
 } femu_h2_req_headers_t;
 
 typedef struct {
@@ -358,6 +365,8 @@ femu_wire_err_t femu_hpack_decode_fields(femu_slice_t block,
                                          void *ctx,
                                          bool *out_rejected);
 
+/* A request of more than FEMU_HTTP1_MAX_HEADERS fields returns FEMU_WIRE_ERR_HEADER_TOO_LARGE: no field is dropped. As in
+ * HTTP/1.1 the count includes the host, here `:authority`. The block is decoded to its end, so `opt_dyn` stays in step. */
 femu_wire_err_t femu_hpack_decode_request_headers_ex(femu_slice_t block,
                                                      femu_hpack_table_t *opt_dyn,
                                                      femu_arena_t *arena,

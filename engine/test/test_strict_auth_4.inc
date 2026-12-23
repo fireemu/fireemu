@@ -900,11 +900,9 @@ static FEMU_TEST_NOINLINE void test_strict_auth_4_batch_create_scope(void) {
   sac_close(&e);
 }
 
-/* The size of one strict `accounts:batchCreate`. Production takes more than 1000 rows and the reference has no row
-   limit (identity_toolkit.rs `admin_batch_create` 13014, `production_batch_request_refusal` 13125); what bounds the
-   request there is the body, 256 KiB for every HTTP route (server.rs 55 `MAX_BODY_BYTES`, 270-275: 413
-   `PAYLOAD_TOO_LARGE`). The same bound holds here for this route, whatever the port's own limit is. The emulator
-   profile also accepts 1001 rows. */
+/* The size of one strict `accounts:batchCreate`. Production takes more than 1000 rows; what bounds the request is the
+   16 MiB body bound of every Auth route (413 `PAYLOAD_TOO_LARGE`), whatever the port's own limit is. The emulator profile
+   also accepts 1001 rows. */
 static FEMU_TEST_NOINLINE void test_strict_auth_4_batch_create_size(void) {
   sac_env_t e;
   sat_open(&e, SAC_EXACT);
@@ -919,12 +917,12 @@ static FEMU_TEST_NOINLINE void test_strict_auth_4_batch_create_size(void) {
   }
   (void)femu_sbuf_puts(&b, "]}");
   femu_slice_t text;
-  CHECK(femu_sbuf_finish_arena(&b, &text) && text.len < 256U * 1024U);
+  CHECK(femu_sbuf_finish_arena(&b, &text) && text.len < FEMU_AUTH_MAX_BODY_BYTES);
   CHECK(sac_owner_post(&e, kSa3BatchCreate, sa2_cstr(&e.arena, text)) == 200U && sac_body_is(&e, kSa3Imported));
   CHECK(sa4_account_in(&e, NULL, "bulk-1000"));
   /* A body of exactly the bound is read; one byte more is refused before any row. */
   for (size_t extra = 0U; extra < 2U; extra++) {
-    size_t want = 256U * 1024U + extra;
+    size_t want = FEMU_AUTH_MAX_BODY_BYTES + extra;
     char *body = (char *)femu_arena_alloc(&e.arena, want + 1U);
     CHECK(body != NULL);
     int n = snprintf(body, want + 1U, "{\"users\":[{\"localId\":\"edge-%zu\"}]}", extra);

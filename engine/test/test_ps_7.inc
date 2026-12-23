@@ -122,6 +122,18 @@ static void ps7_print_mismatch(const char *set, femu_slice_t name, long want_sta
           got->ptr != NULL ? got->ptr : "");
 }
 
+/* The answer that replaces a recorded one where the strict profile follows production's front end, or `recorded`. */
+static const femu_json_val_t *ps7_expected(const femu_json_val_t *overrides, femu_slice_t set, const femu_json_val_t *recorded,
+                                           size_t *used) {
+  for (size_t i = 0U; i < overrides->u.array_val.count; i++) {
+    const femu_json_val_t *o = &overrides->u.array_val.items[i];
+    if (!femu_slice_eq(ps7_field(o, "set"), set) || !femu_slice_eq(ps7_field(o, "name"), ps7_field(recorded, "name"))) continue;
+    ++*used;
+    return o;
+  }
+  return recorded;
+}
+
 /* Every recorded set: a fresh service with the set's profile and token, the cases in order, the answers compared byte
  * for byte (status, content type and body). */
 static FEMU_TEST_NOINLINE void test_ps_7_rest_oracle(void) {
@@ -132,6 +144,11 @@ static FEMU_TEST_NOINLINE void test_ps_7_rest_oracle(void) {
   femu_json_val_t root;
   CHECK(femu_json_parse(femu_slice_from_bytes((const uint8_t *)text, len), &arena, &root) == FEMU_JSON_OK);
   CHECK(root.kind == FEMU_JSON_ARRAY && root.u.array_val.count == 5U);
+  size_t overrides_len, overridden = 0U;
+  char *overrides_text = ps7_read_file("test/data/pubsub/rest-oracle-strict-overrides.json", &overrides_len);
+  femu_json_val_t overrides;
+  CHECK(femu_json_parse(femu_slice_from_bytes((const uint8_t *)overrides_text, overrides_len), &arena, &overrides) == FEMU_JSON_OK);
+  CHECK(overrides.kind == FEMU_JSON_ARRAY);
   size_t failures = 0U, total = 0U;
   for (size_t s = 0U; s < root.u.array_val.count; s++) {
     const femu_json_val_t *set = &root.u.array_val.items[s];
@@ -172,10 +189,11 @@ static FEMU_TEST_NOINLINE void test_ps_7_rest_oracle(void) {
       }
       ps7_call(&svc, method_text, ps7_field(c, "path"), headers, hv->u.array_val.count, ps7_field(c, "body"),
                &reply);
-      const femu_json_val_t *status = femu_json_object_get(c, femu_slice_from_cstr("status"));
+      const femu_json_val_t *expected = strict->u.bool_val ? ps7_expected(&overrides, set_name, c, &overridden) : c;
+      const femu_json_val_t *status = femu_json_object_get(expected, femu_slice_from_cstr("status"));
       CHECK(status != NULL && status->kind == FEMU_JSON_INT64);
-      femu_slice_t want = ps7_field(c, "answer");
-      femu_slice_t type = ps7_field(c, "type");
+      femu_slice_t want = ps7_field(expected, "answer");
+      femu_slice_t type = ps7_field(expected, "type");
       total++;
       bool same = status->u.int64_val == reply.status && reply.body.len == want.len &&
                   (want.len == 0U || memcmp(reply.body.ptr, want.ptr, want.len) == 0) && reply.content_type != NULL &&
@@ -191,8 +209,9 @@ static FEMU_TEST_NOINLINE void test_ps_7_rest_oracle(void) {
   }
   if (failures != 0U) fprintf(stderr, "ps7 oracle: %zu of %zu cases differ\n", failures, total);
   CHECK(failures == 0U);
-  CHECK(total == 372U);
+  CHECK(total == 372U && overridden == overrides.u.array_val.count);
   femu_arena_destroy(&arena);
+  free(overrides_text);
   free(text);
 }
 

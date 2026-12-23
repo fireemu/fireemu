@@ -774,6 +774,10 @@ const femu_product_ops_t femu_ps_product_ops = {
     .grpc_unary = ps_grpc_unary,
     /* rest.rs `MAX_JSON_BYTES`: the strict bound is checked in the handler, so the port admits the larger one. */
     .max_body_bytes = FEMU_PS_REST_MAX_JSON_BYTES + 1U,
+    .google_api = true,
+    /* The handler's own answer to a body over the strict bound (`femu_ps_rest_handle`), for one the port does not admit. */
+    .strict_large_body = "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Request payload size exceeds the limit: 10485760 "
+                         "bytes.\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n",
     .hold_ms = PULL_WAIT_MS,
     .create = ps_create,
     .destroy = ps_destroy,

@@ -89,7 +89,7 @@ def request(port, section):
              "3.2_target": b"GET /bad\tpath HTTP/1.1"}
     fields = {"2.2_cr": b"X: a\rb", "5_name": b"X@: v", "5_value": b"X: a\x01b",
               "5_del": b"X: a\x7fb",
-              "5.1_space": b"X : v", "5.2_fold": b"X: a\r\n b", "5_count": b"X: v\r\n" * 99 + b"X: v",
+              "5.1_space": b"X : v", "5.2_fold": b"X: a\r\n b", "5_count": b"X: v\r\n" * 255 + b"X: v",
               "6.3_length": b"Content-Length: invalid",
               "6.3_conflict": b"Content-Length: 0\r\nContent-Length: 1",
               "6.3_coding": b"Transfer-Encoding: gzip"}
@@ -175,6 +175,10 @@ POLICY_BODY_SHA256 = {
     "invalid": "4fea8d432f076d04e740ce8a96a64030d4684b86256dacdf4a918c5df076489c",
     "coding": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 }
+
+
+PAGE = ("text/html; charset=UTF-8", b"<!DOCTYPE html><html lang=en><title>Error 400 (Bad Request)</title><p>Bad Request</p></html>")
+FRONT_END = dict(auth=PAGE, control=PAGE, firestore=PAGE, pubsub=PAGE, storage=("text/plain; charset=utf-8", b"Bad Request"))
 
 
 def body_digest(body):
@@ -263,6 +267,10 @@ def main(native, reference):
                 status, message = ((405, b"the Logging emulator accepts GET only") if key[1] == "3.1_method"
                                    else (400, b"expected a WebSocket upgrade"))
                 assert right == (status, "text/plain", message, True), (key, right)
+                continue
+            if profile == "strict" and key[1] == "3_long" and key[0] in FRONT_END:
+                # Production's front end answers a target over 16384 bytes with 400, the reference with its own limit.
+                assert left == (400, *FRONT_END[key[0]], True) and right[0] in (400, 414), (key, summary(left), summary(right))
                 continue
             if left != right or right[0] < 400:
                 differences += 1

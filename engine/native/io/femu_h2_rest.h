@@ -48,7 +48,8 @@ static inline size_t femu_h2_rest_prefix_int(uint8_t *dst, uint8_t mask_bits, ui
 
 /* Build a heap-owned `femu_http1_req_t` and backing string blob from decoded HTTP/2 request headers.
  * Splits `:path` at `?` into `path_raw`/`query_raw` and maps `:authority` to `host` when no explicit `host`
- * header is present. Caller frees `*out_blob` and `*out_req`. */
+ * header is present. The decoder admits at most FEMU_HTTP1_MAX_HEADERS fields with `:authority` counted, so every field
+ * fits; a list that does not is refused, not cut. Caller frees `*out_blob` and `*out_req`. */
 static inline bool femu_h2_build_rest_request(const femu_h2_req_headers_t *hdrs,
                                               uint8_t **out_blob,
                                               size_t *out_blob_len,
@@ -56,37 +57,39 @@ static inline bool femu_h2_build_rest_request(const femu_h2_req_headers_t *hdrs,
   if (hdrs == NULL || out_blob == NULL || out_blob_len == NULL || out_req == NULL) return false;
   if (hdrs->method.len == 0U || hdrs->path.len == 0U) return false;
 
-  femu_http_header_t list[FEMU_HTTP1_MAX_HEADERS];
+  if (hdrs->extra_count > FEMU_HTTP1_MAX_HEADERS) return false;
+  femu_http_header_t list[FEMU_HTTP1_MAX_HEADERS + 6U]; /* the extras, the five named fields and the host */
   size_t count = 0U;
   char cl_buf[24];
   bool has_host = false;
 
-  if (hdrs->content_type.len > 0U && count < FEMU_HTTP1_MAX_HEADERS) {
+  if (hdrs->content_type.len > 0U) {
     list[count++] = (femu_http_header_t){femu_slice_from_cstr("content-type"), hdrs->content_type};
   }
-  if (hdrs->authorization.len > 0U && count < FEMU_HTTP1_MAX_HEADERS) {
+  if (hdrs->authorization.len > 0U) {
     list[count++] = (femu_http_header_t){femu_slice_from_cstr("authorization"), hdrs->authorization};
   }
-  if (hdrs->origin_count == 1U && count < FEMU_HTTP1_MAX_HEADERS) {
+  if (hdrs->origin_count == 1U) {
     list[count++] = (femu_http_header_t){femu_slice_from_cstr("origin"), hdrs->origin};
   }
-  if (hdrs->te.len > 0U && count < FEMU_HTTP1_MAX_HEADERS) {
+  if (hdrs->te.len > 0U) {
     list[count++] = (femu_http_header_t){femu_slice_from_cstr("te"), hdrs->te};
   }
-  if (hdrs->has_content_length && count < FEMU_HTTP1_MAX_HEADERS) {
+  if (hdrs->has_content_length) {
     int cn = snprintf(cl_buf, sizeof(cl_buf), "%llu", (unsigned long long)hdrs->content_length);
     if (cn > 0 && (size_t)cn < sizeof(cl_buf)) {
       list[count++] = (femu_http_header_t){femu_slice_from_cstr("content-length"),
                                            femu_slice_from_bytes((const uint8_t *)cl_buf, (size_t)cn)};
     }
   }
-  for (size_t i = 0U; i < hdrs->extra_count && count < FEMU_HTTP1_MAX_HEADERS; i++) {
+  for (size_t i = 0U; i < hdrs->extra_count; i++) {
     if (femu_h2_rest_name_ieq(hdrs->extras[i].name, "host")) has_host = true;
     list[count++] = hdrs->extras[i];
   }
-  if (!has_host && hdrs->authority.len > 0U && count < FEMU_HTTP1_MAX_HEADERS) {
+  if (!has_host && hdrs->authority.len > 0U) {
     list[count++] = (femu_http_header_t){femu_slice_from_cstr("host"), hdrs->authority};
   }
+  if (count > FEMU_HTTP1_MAX_HEADERS) return false;
 
   size_t total = hdrs->method.len + hdrs->path.len;
   for (size_t i = 0U; i < count; i++) {
