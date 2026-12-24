@@ -5,6 +5,8 @@
 #include "femu_fsi_catalog_steps.h"
 #include "femu_fs_query_shape.h"
 #include "femu_fs_query_execution.h"
+#include "femu_fs_query_topk.h"
+#include "femu_fs_raw_row.h"
 #include "femu_fs_query_index.h"
 #include "femu_fs_query_zigzag.h"
 #include "femu_fs_query_metrics.h"
@@ -225,6 +227,17 @@ typedef struct {
   femu_slice_t composite_sort_key;
 } query_cand_t;
 
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+/* Documents visited and rows returned as stored so far, and the plain path (a full scan, a full sort, every value
+ * decoded) to compare with. */
+static _Thread_local size_t s_fs_query_visits;
+static _Thread_local size_t s_fs_query_raw_rows;
+static _Thread_local bool s_fs_query_reference;
+size_t femu_fs_debug_query_visits(void) { return s_fs_query_visits; }
+size_t femu_fs_debug_query_raw_rows(void) { return s_fs_query_raw_rows; }
+void femu_fs_debug_query_reference(bool on) { s_fs_query_reference = on; }
+#endif
+
 typedef struct {
   femu_arena_t *arena;
   femu_slice_t parent_rel;
@@ -235,7 +248,10 @@ typedef struct {
   size_t eff_order_count;
   femu_slice_t start_key, end_key;
   size_t prefix_len;
-  bool natural;
+  bool natural; /* the scan yields the rows in result order */
+  bool bounded; /* `cands` is a heap of at most `window` rows */
+  bool kept;    /* the document of this visit is among `cands` */
+  uint64_t window;
   bool existence_only;
   bool selective;
   bool aggregate;
@@ -369,7 +385,41 @@ static bool cursor_allows_key(femu_slice_t doc_skey,
   return femu_fs_query_cursor_allows(c, is_start, before);
 }
 
+static int cmp_query_cand(const void *a, const void *b) {
+  const query_cand_t *ca = (const query_cand_t *)a;
+  const query_cand_t *cb = (const query_cand_t *)b;
+  return femu_slice_cmp(ca->composite_sort_key, cb->composite_sort_key);
+}
+
+static void query_heap_up(query_cand_t *cands, size_t at) {
+  query_cand_t row = cands[at];
+  while (at > 0U) {
+    size_t parent = femu_fs_topk_parent(at);
+    if (cmp_query_cand(&row, &cands[parent]) <= 0) break;
+    cands[at] = cands[parent];
+    at = parent;
+  }
+  cands[at] = row;
+}
+
+static void query_heap_down(query_cand_t *cands, size_t count) {
+  query_cand_t row = cands[0];
+  size_t at = 0U;
+  for (;;) {
+    size_t right;
+    size_t next = femu_fs_topk_children(at, count, &right);
+    if (right < count && cmp_query_cand(&cands[right], &cands[next]) > 0) next = right;
+    if (next >= count || cmp_query_cand(&cands[next], &row) <= 0) break;
+    cands[at] = cands[next];
+    at = next;
+  }
+  cands[at] = row;
+}
+
 static bool query_scan_visit(query_scan_ctx_t *ctx, femu_slice_t key, femu_slice_t val) {
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  s_fs_query_visits++;
+#endif
   if (ctx->prefix_len) {
     /* The B-tree bounds already establish the exact collection prefix. */
     if (key.len <= ctx->prefix_len || memchr(key.ptr + ctx->prefix_len, '/', key.len - ctx->prefix_len)) return true;
@@ -425,6 +475,16 @@ static bool query_scan_visit(query_scan_ctx_t *ctx, femu_slice_t key, femu_slice
   if (ctx->q->end_at.present &&
       !cursor_allows_key(skey, ctx->end_key, false, ctx->q->end_at.before)) return true;
 
+  query_cand_t row = {.doc = doc, .raw = partial && !ctx->aggregate ? val : (femu_slice_t){0}, .composite_sort_key = skey};
+  bool full = ctx->bounded && ctx->count > 0U && ctx->count >= ctx->window;
+  uint32_t step = femu_fs_topk_step(ctx->bounded, ctx->count, ctx->window, full ? cmp_query_cand(&row, &ctx->cands[0]) : 0);
+  if (step == 0U) return true;
+  if (step == 2U) {
+    ctx->kept = true;
+    ctx->cands[0] = row;
+    query_heap_down(ctx->cands, ctx->count);
+    return true;
+  }
   if (ctx->count >= ctx->cap) {
     size_t ncap = femu_fs_query_grow(ctx->cap, SIZE_MAX / sizeof(query_cand_t));
     if (ncap == 0U) {
@@ -439,27 +499,20 @@ static bool query_scan_visit(query_scan_ctx_t *ctx, femu_slice_t key, femu_slice
     ctx->cands = nc;
     ctx->cap = ncap;
   }
-  ctx->cands[ctx->count].raw = partial && !ctx->aggregate ? val : (femu_slice_t){0};
-  ctx->cands[ctx->count].doc = doc;
-  ctx->cands[ctx->count].composite_sort_key = skey;
-  ctx->count++;
-  return !ctx->natural || !ctx->q->has_limit || ctx->count < (uint64_t)ctx->q->offset + ctx->q->limit;
+  ctx->kept = true;
+  ctx->cands[ctx->count++] = row;
+  if (ctx->bounded) query_heap_up(ctx->cands, ctx->count - 1U);
+  return femu_fs_topk_scan_more(ctx->natural, ctx->q->has_limit, ctx->count, ctx->window);
 }
 
 /* A document that is not a result gives back the memory it was decoded and compared in, so a scan holds its results only. */
 static bool query_scan_visit_cb(femu_slice_t key, femu_slice_t val, void *user_ctx) {
   query_scan_ctx_t *ctx = (query_scan_ctx_t *)user_ctx;
-  size_t before = ctx->count;
+  ctx->kept = false;
   bool scratch = femu_arena_checkpoint(ctx->arena, kFsDocCkpt);
   bool more = query_scan_visit(ctx, key, val);
-  if (scratch && ctx->count == before) (void)femu_arena_restore(ctx->arena, kFsDocCkpt);
+  if (scratch && !ctx->kept) (void)femu_arena_restore(ctx->arena, kFsDocCkpt);
   return more;
-}
-
-static int cmp_query_cand(const void *a, const void *b) {
-  const query_cand_t *ca = (const query_cand_t *)a;
-  const query_cand_t *cb = (const query_cand_t *)b;
-  return femu_slice_cmp(ca->composite_sort_key, cb->composite_sort_key);
 }
 
 static int cmp_query_path(const void *a, const void *b) {
@@ -2405,6 +2458,112 @@ static femu_svc_err_t fs_prepare_query_order(femu_services_t *svc,
   return FEMU_SVC_OK;
 }
 
+static bool fs_raw_map(const uint8_t *b, size_t at, size_t end, uint32_t depth, femu_arena_t *arena);
+
+/* Whether decoding the stored value in [first, last) and encoding it again gives the same bytes. */
+static bool fs_raw_value(const uint8_t *b, size_t first, size_t last, uint32_t depth, femu_arena_t *arena) {
+  size_t body, start;
+  uint32_t form = femu_fs_raw_form(b, first, last, &body);
+  if (form <= 1U) return form == 1U;
+  if (form == 2U) return femu_fs_raw_integer(b, body, last);
+  if (femu_fs_raw_span(b, body, last, &start) != last) return false;
+  if (form == 3U || (form == 4U && b[first] == 42U)) {
+    return start == last || femu_utf8_validate(b + start, last - start);
+  }
+  if (form == 4U) return true;
+  if (form == 5U) {
+    /* A timestamp or a point is short, and its ranges and omitted zeros are the codec's to judge. */
+    femu_value_t value = {0};
+    if (fs_decode_pb_value(femu_slice_from_bytes(b + first, last - first), arena, &value) != FEMU_CODEC_OK) return false;
+    svc_buf_t again;
+    sbuf_init(&again, arena, 32U);
+    bool same = encode_pb_value_mode(&again, &value, depth, false) && !again.oom && again.len == last - first &&
+                memcmp(again.buf, b + first, again.len) == 0;
+    sbuf_free(&again);
+    return same;
+  }
+  if (depth >= FEMU_MAX_NESTING_DEPTH) return false;
+  if (form == 7U) return fs_raw_map(b, start, last, depth, arena);
+  while (start < last) {
+    size_t item, item_end;
+    if (b[start] != 10U || (item_end = femu_fs_raw_span(b, start + 1U, last, &item)) == 0U ||
+        !fs_raw_value(b, item, item_end, depth + 1U, arena)) return false;
+    start = item_end;
+  }
+  return true;
+}
+
+/* The entries of a nested map: ascending keys that a stored document may hold, or the two entries of a vector. */
+static bool fs_raw_map(const uint8_t *b, size_t at, size_t end, uint32_t depth, femu_arena_t *arena) {
+  static const uint8_t type[] = "\x0a\x19\x0a\x08__type__\x12\x0d\x8a\x01\x0a__vector__";
+  size_t key, key_end, value, last;
+  if (end - at > sizeof(type) - 1U && memcmp(b + at, type, sizeof(type) - 1U) == 0) {
+    at += sizeof(type) - 1U;
+    last = femu_fs_raw_entry(b, at, end, &key, &key_end, &value);
+    size_t body, items;
+    return last == end && key_end - key == 5U && memcmp(b + key, "value", 5U) == 0 &&
+           femu_fs_raw_form(b, value, last, &body) == 6U && femu_fs_raw_span(b, body, last, &items) == last &&
+           femu_fs_raw_doubles(b, items, last);
+  }
+  femu_slice_t before = {0};
+  while (at < end) {
+    if ((last = femu_fs_raw_entry(b, at, end, &key, &key_end, &value)) == 0U) return false;
+    femu_slice_t name = femu_slice_from_bytes(b + key, key_end - key);
+    if ((before.ptr && femu_slice_cmp(before, name) >= 0) || (name.len && !femu_utf8_validate(name.ptr, name.len)) ||
+        femu_fs_map_key_classify(name, value < last && b[value] == 16U) != 0U ||
+        !fs_raw_value(b, value, last, depth + 1U, arena)) return false;
+    before = name;
+    at = last;
+  }
+  return true;
+}
+
+static bool fs_raw_wanted(femu_slice_t name, const femu_slice_t *mask, size_t count) {
+  if (!mask) return true;
+  for (size_t i = 0U; i < count; i++) {
+    if (femu_slice_eq(mask[i], name)) return true;
+  }
+  return false;
+}
+
+/* The stored entries of a row, or those the mask names, for `femu_fs_doc_to_pb` to copy. False leaves the row to the
+ * decoder: its bytes are not the ones an encoder writes, or there is no memory for the selected ones. */
+static bool fs_raw_row(femu_slice_t entries, const femu_slice_t *mask, size_t mask_count, femu_arena_t *arena,
+                       femu_value_t *out) {
+  const uint8_t *b = entries.ptr;
+  size_t kept = 0U;
+  size_t key, key_end, value, last;
+  femu_slice_t before = {0};
+  for (size_t at = 0U; at < entries.len; at = last) {
+    if ((last = femu_fs_raw_entry(b, at, entries.len, &key, &key_end, &value)) == 0U) return false;
+    femu_slice_t name = femu_slice_from_bytes(b + key, key_end - key);
+    if (before.ptr && femu_slice_cmp(before, name) >= 0) return false;
+    before = name;
+    if (!fs_raw_wanted(name, mask, mask_count)) continue;
+    if (!fs_raw_value(b, value, last, 0U, arena)) return false;
+    kept += last - at;
+  }
+  if (kept < entries.len) {
+    uint8_t *copy = (uint8_t *)femu_arena_alloc(arena, kept + 1U);
+    if (!copy) return false;
+    size_t size = 0U;
+    for (size_t at = 0U; at < entries.len; at = last) {
+      last = femu_fs_raw_entry(b, at, entries.len, &key, &key_end, &value);
+      if (!fs_raw_wanted(femu_slice_from_bytes(b + key, key_end - key), mask, mask_count)) continue;
+      memcpy(copy + size, b + at, last - at);
+      size += last - at;
+    }
+    b = copy;
+  }
+  memset(out, 0, sizeof(*out));
+  out->kind = FEMU_VAL_BYTES;
+  out->u.slice_val = femu_slice_from_bytes(b, kept);
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  s_fs_query_raw_rows++;
+#endif
+  return true;
+}
+
 static femu_svc_err_t fs_consume_query(femu_services_t *svc,
                                        femu_slice_t project_id,
                                        femu_slice_t database_id,
@@ -2562,7 +2721,12 @@ static femu_svc_err_t fs_consume_query(femu_services_t *svc,
     femu_range_bound_t end = {FEMU_BOUND_EXCLUDED, femu_slice_from_cstr(after)};
     by_name = femu_btree_range_scan(scan_tree, begin, end, false, 0U, 1U, NULL, NULL) == 0U;
   }
-  sctx.natural = by_name && !query->start_at.present && !query->end_at.present && !eff_orders[0].descending;
+  sctx.natural = by_name && !query->start_at.present && !query->end_at.present;
+  sctx.window = femu_fs_topk_window(query->offset, query->limit);
+  sctx.bounded = femu_fs_topk_bounded(query->has_limit, fold, sctx.natural);
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  if (s_fs_query_reference) sctx.natural = sctx.bounded = false;
+#endif
   if (by_name) {
     const femu_query_cursor_t *bounds[] = {&query->start_at, &query->end_at};
     for (size_t i = 0U; i < 2U; i++) {
@@ -2579,7 +2743,7 @@ static femu_svc_err_t fs_consume_query(femu_services_t *svc,
       else hi = bound;
     }
   }
-  (void)femu_btree_range_scan(scan_tree, lo, hi, false, 0U, 0U, query_scan_visit_cb, &sctx);
+  (void)femu_btree_range_scan(scan_tree, lo, hi, sctx.natural && eff_orders[0].descending, 0U, 0U, query_scan_visit_cb, &sctx);
   if (sctx.oom) {
     free(sctx.cands);
     return FEMU_SVC_ERR_OOM;
@@ -2617,6 +2781,12 @@ static femu_svc_err_t fs_consume_query(femu_services_t *svc,
       }
     }
   }
+  /* Rows that go straight to that encoder keep their stored bytes, unless a later stage needs their fields. */
+  uint32_t projection = apply_select ? femu_fs_query_projection(query->select_present, query->select_mask.count) : 0U;
+  bool raw_rows = borrow_rows && !query->find_nearest.present && (projection == 0U || mask != NULL);
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  if (s_fs_query_reference) raw_rows = false;
+#endif
   size_t skipped = 0U;
   size_t staged_cnt = 0U;
   for (size_t i = 0U; i < sctx.count; i++) {
@@ -2632,7 +2802,9 @@ static femu_svc_err_t fs_consume_query(femu_services_t *svc,
       femu_slice_t raw = cand->raw;
       femu_svc_read_stamp(raw.ptr, 4U, (uint8_t *)&cand->doc.create_time.seconds, (uint8_t *)&cand->doc.create_time.nanos);
       femu_svc_read_stamp(raw.ptr, 16U, (uint8_t *)&cand->doc.update_time.seconds, (uint8_t *)&cand->doc.update_time.nanos);
-      if (!decode_pb_doc_entries(femu_slice_from_bytes(raw.ptr + 28U, raw.len - 28U), 1U, false, arena, NULL,
+      femu_slice_t entries = femu_slice_from_bytes(raw.ptr + 28U, raw.len - 28U);
+      if ((!raw_rows || !fs_raw_row(entries, mask, query->select_mask.count, arena, &cand->doc.fields_map)) &&
+          !decode_pb_doc_entries(entries, 1U, false, arena, NULL,
                                  &cand->doc.fields_map, NULL, mask, query->select_mask.count, true)) {
         free(sctx.cands);
         return FEMU_SVC_ERR_OOM;
@@ -2645,8 +2817,6 @@ static femu_svc_err_t fs_consume_query(femu_services_t *svc,
   }
   free(sctx.cands);
   if (out_skipped != NULL) *out_skipped = skipped;
-
-  uint32_t projection = apply_select ? femu_fs_query_projection(query->select_present, query->select_mask.count) : 0U;
 
   /* Optional `findNearest` vector search stage (`store.rs:5998-6120`):
    * Evaluates distances over `stage_arr`, skips missing / non-vector / mismatched-dimension /
@@ -2772,6 +2942,7 @@ static femu_svc_err_t fs_consume_query(femu_services_t *svc,
     free(ncands);
   } else if (projection != 0U) {
     for (size_t i = 0U; i < staged_cnt; i++) {
+      if (stage_arr[i].fields_map.kind == FEMU_VAL_BYTES) continue;
       femu_value_t pmap;
       if (!apply_query_projection(query, projection, &stage_arr[i].fields_map, arena, &pmap)) {
         return FEMU_SVC_ERR_OOM;

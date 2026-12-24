@@ -42,6 +42,7 @@
 #include "femu_functions_ui_history.h"
 #include "femu_functions_activity.h"
 #include "femu_functions_event_trace.h"
+#include "femu_fn_node_start.h"
 #include "femu_fn_runtime_rules.h"
 #include "femu_fn_runtime_policy.h"
 #include "femu_fn_runtime_task_policy.h"
@@ -397,6 +398,7 @@ struct femu_fn_runtime {
   char python_script[PATH_MAX];
   char runner_script[PATH_MAX];
   char resolved_node[PATH_MAX];
+  bool node_unchecked; /* resolved_node has not passed every check, and is to when its worker sends no hello */
   char *functions_source;
   char **runner_argv;
   size_t runner_argc;
@@ -1048,12 +1050,9 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
     strcpy(executable, rt->resolved_node);
     resolved = true;
   } else {
-    femu_node_location_t node;
-    resolved = femu_find_worker_node(&node);
-    if (resolved) {
-      strcpy(executable, node.path);
-      strcpy(rt->resolved_node, node.path);
-    }
+    /* The hello of the worker says more about a Node than two runs of it before, and costs nothing. */
+    resolved = rt->node_unchecked = femu_first_worker_node(executable);
+    if (resolved) strcpy(rt->resolved_node, executable);
   }
   if (!resolved) {
     if (err_buf && err_cap > 0U) {
@@ -2702,7 +2701,25 @@ void femu_fn_test_log_frame(femu_server_t *srv, femu_slice_t frame) {
 
 _Static_assert(FEMU_FN_EV_LEASED == 1 && FEMU_FN_EV_RUNNING == 2, "states interrupted by worker loss");
 
+/* A worker on an unchecked Node that has sent no hello. Checks the Nodes in order, once. Returns false when this one is
+ * usable. Otherwise the worker is gone, and the usable Node runs a new one, or the startup has failed for want of one. */
+static bool rt_replace_node(femu_fn_runtime_t *rt) {
+  if (!rt->node_unchecked || rt->hello_received) return false;
+  rt->node_unchecked = false;
+  femu_node_location_t node;
+  bool found = femu_find_worker_node(&node);
+  uint32_t verdict = femu_fn_rt_node_verdict(found, found && strcmp(node.path, rt->resolved_node) == 0);
+  if (verdict == 0U) return false;
+  rt_stop_worker(rt);
+  strcpy(rt->resolved_node, verdict == 1U ? node.path : "");
+  rt->startup_err[0] = '\0';
+  if (verdict == 2U) snprintf(rt->startup_err, sizeof rt->startup_err, "node executable not found in PATH");
+  if (verdict == 2U || !rt_spawn_worker(rt, rt->startup_err, sizeof rt->startup_err)) rt->startup_failed = true;
+  return true;
+}
+
 static void rt_recover_after_worker_death(femu_fn_runtime_t *rt, const char *reason) {
+  if (rt_replace_node(rt)) return;
   uint64_t now_v_ms = rt_now_virtual_ms(rt);
   rt_abort_all_http_proxies(rt, true);
   uint64_t task_now_ms = rt_task_now_ms(rt);
@@ -2810,6 +2827,7 @@ static void rt_on_stdout_readable(femu_fn_runtime_t *rt) {
       return;
     }
     if (got == 4U) {
+      if (rt_replace_node(rt)) return;
       if (!rt->hello_received) {
         if (rt->stderr_fd >= 0) rt_on_stderr_readable(rt);
         rt->startup_failed = true;
@@ -2974,7 +2992,8 @@ static bool rt_wait_for_hello(femu_fn_runtime_t *rt, uint64_t timeout_ms, char *
   /* A reset can pump an HTTP request from the very worker whose hello we await. */
   bool was_waiting = rt->waiting_recovery;
   rt->waiting_recovery = true;
-  uint64_t deadline = rt_mono_ms() + timeout_ms;
+  uint64_t started = rt_mono_ms();
+  uint64_t deadline = started + timeout_ms;
   while (femu_fn_rt_hello_wait(rt_is_stopping(rt), rt->hello_received, rt->startup_failed, rt_mono_ms() < deadline)) {
     if (rt->stdout_fd >= 0) rt_on_stdout_readable(rt);
     if (rt->stderr_fd >= 0) rt_on_stderr_readable(rt);
@@ -2987,6 +3006,8 @@ static bool rt_wait_for_hello(femu_fn_runtime_t *rt, uint64_t timeout_ms, char *
     if (rt->stdout_fd >= 0) worker_fds[worker_fd_count++] = (struct pollfd){.fd = rt->stdout_fd, .events = POLLIN};
     if (rt->stderr_fd >= 0) worker_fds[worker_fd_count++] = (struct pollfd){.fd = rt->stderr_fd, .events = POLLIN};
     (void)poll(worker_fds, worker_fd_count, 10);
+    /* As long as a check waits for the version of a Node that hangs. */
+    if (rt->node_unchecked && rt_mono_ms() - started >= 2000U) (void)rt_replace_node(rt);
     femu_server_pump_reentrant_once(rt->srv, 0);
   }
   rt->waiting_recovery = was_waiting;

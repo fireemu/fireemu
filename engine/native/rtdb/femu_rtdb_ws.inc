@@ -346,6 +346,14 @@ static void ws_rules_loaded(femu_rtdb_db_t *db, femu_slice_t ns) {
   observe_read_permissions(&call);
 }
 
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+/* Listens that hashed their place, and whether every listen has to, as the comparison of the frames wants. */
+static size_t ws_test_hashes;
+static bool ws_test_reference;
+size_t femu_rtdb_ws_debug_hashes(void) { return ws_test_hashes; }
+void femu_rtdb_ws_debug_reference(bool on) { ws_test_reference = on; }
+#endif
+
 static void ws_read(ws_t *ws, rest_call_t *call, int64_t r, const ws_json_t *body, bool get, bool remove) {
   const ws_json_t *tag = get ? NULL : ws_get(body, "t"), *q = ws_get(body, "q"), *h = ws_get(body, "h");
   bool integer = ws_integer(tag);
@@ -399,7 +407,13 @@ static void ws_read(ws_t *ws, rest_call_t *call, int64_t r, const ws_json_t *bod
   bool window = index == 1;
   char hash[FEMU_RTDB_HASH_CAP];
   const femu_rtdb_tree_t *tree = namespace_tree(ws->db, ws->ns);
-  const ws_json_t *view = tree ? ws_view(tree, &call->path, window ? &query : NULL, call->arena, get ? NULL : hash, get) : NULL;
+  bool text = h && h->kind == FEMU_RTDB_JSON_STRING;
+  bool hashed = !get && ws_listen_hashed(text, text ? h->text_len : 0U);
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  if (ws_test_reference) hashed = !get;
+  if (hashed) ws_test_hashes++;
+#endif
+  const ws_json_t *view = tree ? ws_view(tree, &call->path, window ? &query : NULL, call->arena, hashed ? hash : NULL, get) : NULL;
   if (!view) {
     ws->failed = true;
     return;
@@ -420,7 +434,12 @@ static void ws_read(ws_t *ws, rest_call_t *call, int64_t r, const ws_json_t *bod
   sub->path = call->path;
   sub->window = window;
   *link = sub;
-  if (ws_listen_initial(h != NULL, h && ws_is(h, hash), hash[0] != '\0')) ws_push(ws, sub, &sub->path, 'd', view);
+  bool holds = ws_listen_holds(view->kind == FEMU_RTDB_JSON_NULL, view->kind == FEMU_RTDB_JSON_OBJECT, view->count);
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  if (ws_test_reference) holds = hash[0] != '\0';
+#endif
+  bool matches = ws_listen_matches(hashed, hashed && ws_is(h, hash), ws_is(h, ""), holds);
+  if (ws_listen_initial(h != NULL, matches, holds)) ws_push(ws, sub, &sub->path, 'd', view);
   ws_json_t warning = ws_str("no_index");
   const ws_json_t *item = &warning;
   ws_json_t warnings = {.kind = FEMU_RTDB_JSON_ARRAY, .items = &item, .count = 1U};

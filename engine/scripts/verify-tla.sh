@@ -1028,6 +1028,11 @@ schedule_tlc_violation WorldCloneLifecycle no_generation HandleNamesItsWorld
 schedule_tlc_violation WorldCloneLifecycle publish_before_rules PublishedIsReady
 schedule_tlc_violation WorldCloneLifecycle write_shared Isolation
 schedule_tlc_violation WorldCloneLifecycle leak_on_failure CountsMatchHolders
+schedule_tlc PubsubPullWake "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation PubsubPullWake own_reading NoLostWake
+schedule_tlc_violation PubsubPullWake late_count NoLostWake
+schedule_tlc_violation PubsubPullWake no_count NoLostWake
+schedule_tlc_violation PubsubPullWake forget NoLostWake
 # femu-registry-end
 femu_finish "All TLA+ models checked (no invariant violation, no deadlock)"
 if [ -n "$TLC_SHARED_CACHE" ]; then

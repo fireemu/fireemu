@@ -35,6 +35,8 @@
   X(test_ps_7_port)               \
   X(test_ps_7_grpc_port)          \
   X(test_ps_7_grpc_port_timing)   \
+  X(test_ps_7_pull_wakes)         \
+  X(test_ps_7_pull_wakes_many)    \
   X(test_ps_7_admission)          \
   X(test_ps_7_stream_open)        \
   X(test_ps_7_stream_credit)      \
@@ -1146,7 +1148,7 @@ static size_t ps7_http(femu_server_t *srv, int fd, const char *method, const cha
 }
 
 /* The settings reach the service; a strict unary Pull without `returnImmediately` waits: it is answered once a
- * message arrives (polled every 25 ms), with the last empty answer after 20 s, and a client that leaves stops it
+ * message arrives, with the last empty answer after 20 s, and a client that leaves stops it
  * (lib.rs `pull_unary`). The emulator profile answers at once. */
 static FEMU_TEST_NOINLINE void test_ps_7_port(void) {
   g_ps7_now = 5000U;
@@ -1355,8 +1357,7 @@ static void ps7_spin(femu_server_t *srv, int fd, fws_rx_t *rx) {
   }
 }
 
-/* gRPC over the port: unary methods answer at once; Pull runs as a stream so a strict one waits (polled every 25 ms,
- * the last empty answer after 20 s, lib.rs `pull_unary`); authentication refuses before the request is read; a status
+/* gRPC over the port: unary methods answer at once; Pull runs as a stream so a strict one waits (the last empty answer after 20 s, lib.rs `pull_unary`); authentication refuses before the request is read; a status
  * message longer than 128 bytes arrives whole; a client that resets a waiting Pull leaves the message to others. */
 static FEMU_TEST_NOINLINE void test_ps_7_grpc_port(void) {
   g_ps7_now = 5000U;
@@ -1476,7 +1477,7 @@ static size_t ps7_pull_msg(uint8_t *out, uint8_t max) {
 }
 
 /* The timing of waiting gRPC Pulls at their bounds (lib.rs `pull_unary`): a message published while a Pull waits is
- * delivered by the poll 25 ms after the last one, not at 24 ms; two Pulls reaching their 20 s deadline on the same
+ * delivered at once, without a poll to wait for; two Pulls reaching their 20 s deadline on the same
  * tick both end on that tick, and not at 19 999 ms. The credential at its bounds: a one-byte `authorization` is a
  * (wrong) credential, not a missing one; the server keeps up to 8191 bytes of it (`auth_hdr[8192]` holds a
  * terminator; that one is checked and refused as wrong) and refuses 8192 with INVALID_ARGUMENT "Header too long"
@@ -1512,7 +1513,7 @@ static FEMU_TEST_NOINLINE void test_ps_7_grpc_port_timing(void) {
   fws_pump(&srv, fd, &rx, 3U, 0U, 2000);
   CHECK(ps7_grpc_ended(&rx, 3U, &status, &count, NULL) && status == 0);
 
-  /* The poll cadence. */
+  /* A message ends the wait, with no time passing. */
   uint8_t pull[96];
   size_t pull_len = ps7_pull_msg(pull, 1U);
   ps7_grpc_send(&srv, fd, 5U, "/google.pubsub.v1.Subscriber/Pull", auth, pull, pull_len);
@@ -1526,10 +1527,6 @@ static FEMU_TEST_NOINLINE void test_ps_7_grpc_port_timing(void) {
   ps7_grpc_send(&srv, fd, 7U, "/google.pubsub.v1.Publisher/Publish", auth, publish, publish_len);
   fws_pump(&srv, fd, &rx, 7U, 0U, 2000);
   CHECK(ps7_grpc_ended(&rx, 7U, &status, &count, NULL) && status == 0);
-  g_ps7_now += 24U;
-  ps7_spin(&srv, fd, &rx);
-  CHECK(!ps7_grpc_ended(&rx, 5U, &status, &count, NULL));
-  g_ps7_now += 1U;
   fws_pump(&srv, fd, &rx, 5U, 0U, 2000);
   CHECK(ps7_grpc_ended(&rx, 5U, &status, &count, &first) && status == 0 && count == 1U && first > 0U);
 
@@ -1572,6 +1569,169 @@ static FEMU_TEST_NOINLINE void test_ps_7_grpc_port_timing(void) {
   ps7_grpc_send(&srv, fd, 19U, "/google.pubsub.v1.Subscriber/Pull", long_auth, pull, pull_len);
   fws_pump(&srv, fd, &rx, 19U, 0U, 2000);
   CHECK(ps7_grpc_ended(&rx, 19U, &status, &count, NULL) && status == 3);
+  close(fd);
+  femu_server_destroy(&srv);
+  femu_product_port_set_clock(NULL);
+}
+
+size_t femu_ps_port_debug_pull_runs(void);
+
+/* Publishes one message past the port, as another product does, or through it. */
+static void ps7_publish_direct(femu_server_t *srv, const char *topic) {
+  femu_ps_service_t *svc = femu_ps_port_service(srv);
+  uint8_t msg[256], out[256];
+  size_t n = 0U, out_len = 0U;
+  char name[128];
+  snprintf(name, sizeof(name), "projects/demo-app/topics/%s", topic);
+  ps7_pb_bytes(msg, &n, 0x0aU, name);
+  msg[n++] = 0x12U;
+  msg[n++] = 0x03U;
+  ps7_pb_bytes(msg, &n, 0x0aU, "x");
+  CHECK(ps7_grpc_call(svc, "/google.pubsub.v1.Publisher/Publish", msg, n, out, sizeof(out), &out_len) == 0U);
+}
+
+#define PS7_SUBS "/v1/projects/demo-app/subscriptions/"
+
+static void ps7_orders(femu_server_t *srv, int fd, uint8_t *buf, size_t cap) {
+  ps7_http(srv, fd, "PUT", "/v1/projects/demo-app/topics/orders", "{}", buf, cap, "}\n");
+  ps7_http(srv, fd, "PUT", PS7_SUBS "orders-sub", "{\"topic\":\"projects/demo-app/topics/orders\"}", buf, cap, "}\n");
+  CHECK(strstr((const char *)buf, "HTTP/1.1 200") != NULL);
+}
+
+/* A waiting Pull runs when there is a reason: a message published through the port or past it, a lease given back, a
+ * lease that lapses with the virtual clock or with time. In between, turns of the reactor and 25 ms steps run nothing
+ * until the recheck after a second. */
+static FEMU_TEST_NOINLINE void test_ps_7_pull_wakes(void) {
+  static const char pull[] = "{\"maxMessages\":1}", now_or_never[] = "{\"maxMessages\":1,\"returnImmediately\":true}";
+  for (int reason = 0; reason < 5; reason++) {
+    /* The last lease runs on time, and so do the turns. */
+    g_ps7_now = 5000U;
+    femu_product_port_set_clock(reason < 4 ? ps7_clock : NULL);
+    femu_ps_settings_t settings;
+    memset(&settings, 0, sizeof(settings));
+    settings.strict = true;
+    settings.seed = PS7_SEED;
+    femu_server_t srv;
+    ps7_port_start(&srv, &settings);
+    static uint8_t buf[8192];
+    char ack[256] = "";
+    int fd = ps7_connect(&srv), waiter = ps7_connect(&srv);
+    ps7_orders(&srv, fd, buf, sizeof(buf));
+    if (reason >= 2) {
+      /* The only message is on lease. */
+      ps7_publish_direct(&srv, "orders");
+      ps7_http(&srv, fd, "POST", PS7_SUBS "orders-sub:pull", now_or_never, buf, sizeof(buf), "}\n}\n");
+      const char *id = strstr((const char *)buf, "\"ackId\": \"");
+      CHECK(id != NULL);
+      if (id == NULL) return;
+      snprintf(ack, sizeof(ack), "{\"ackIds\":[\"%.*s\"],\"ackDeadlineSeconds\":%d}", (int)strcspn(id + 10, "\""), id + 10,
+               reason == 2 ? 0 : reason == 3 ? 1 : 3);
+      if (reason == 4) {
+        ps7_http(&srv, fd, "POST", PS7_SUBS "orders-sub:modifyAckDeadline", ack, buf, sizeof(buf), "{}\n");
+        CHECK(strstr((const char *)buf, "HTTP/1.1 200") != NULL);
+      }
+    }
+    size_t before = femu_ps_port_debug_pull_runs();
+    ps7_http(&srv, waiter, "POST", PS7_SUBS "orders-sub:pull", pull, NULL, 0U, NULL);
+    bool closed = false;
+    /* On time, a slow machine may reach the end of the lease here already. */
+    if (reason < 4) {
+      CHECK(si_quiet(&srv, waiter, 5, &closed) == 0U && !closed);
+      CHECK(femu_ps_port_debug_pull_runs() - before == 1U);
+      for (int i = 0; i < 39; i++) {
+        g_ps7_now += 25U;
+        (void)femu_server_step(&srv, 0);
+      }
+      CHECK(si_quiet(&srv, waiter, 5, &closed) == 0U && !closed);
+      CHECK(femu_ps_port_debug_pull_runs() - before == 1U);
+      g_ps7_now += 25U;
+      (void)femu_server_step(&srv, 0);
+      CHECK(femu_ps_port_debug_pull_runs() - before == 2U);
+      before = femu_ps_port_debug_pull_runs() - 1U;
+    }
+    if (reason == 3) {
+      /* The lease now ends in a second. Some of it has passed at the next run, so it ends before the recheck. */
+      ps7_http(&srv, fd, "POST", PS7_SUBS "orders-sub:modifyAckDeadline", ack, buf, sizeof(buf), "{}\n");
+      (void)nanosleep(&(struct timespec){.tv_nsec = 5000000L}, NULL);
+      ps7_http(&srv, fd, "GET", "/v1/projects/demo-app/topics/orders", "", buf, sizeof(buf), "}\n");
+      (void)femu_server_step(&srv, 0);
+      before = femu_ps_port_debug_pull_runs();
+      g_ps7_now += 999U;
+      (void)femu_server_step(&srv, 0);
+      /* A slow machine may have seen the end of it already. */
+      CHECK(femu_ps_port_debug_pull_runs() - before == 1U || recv(waiter, buf, 1U, MSG_PEEK | MSG_DONTWAIT) > 0);
+      before = femu_ps_port_debug_pull_runs() - 1U;
+    }
+    char rfc[FEMU_RFC3339_MAX_BYTES];
+    switch (reason) {
+      case 0:
+        ps7_http(&srv, fd, "POST", "/v1/projects/demo-app/topics/orders:publish", "{\"messages\":[{\"data\":\"eA==\"}]}", buf,
+                 sizeof(buf), "}\n");
+        break;
+      case 1: ps7_publish_direct(&srv, "orders"); break;
+      case 2: ps7_http(&srv, fd, "POST", PS7_SUBS "orders-sub:modifyAckDeadline", ack, buf, sizeof(buf), "{}\n"); break;
+      case 3: CHECK(femu_server_advance_clock(&srv, femu_i128_from_sec_nanos(10, 0U), rfc) == FEMU_CLOCK_OK); break;
+      default: { /* About three seconds, with a recheck in each and no other run. */
+        struct timespec from, to;
+        (void)clock_gettime(CLOCK_MONOTONIC, &from);
+        do {
+          (void)femu_server_step(&srv, 10);
+          (void)clock_gettime(CLOCK_MONOTONIC, &to);
+        } while (to.tv_sec - from.tv_sec < 20 &&
+                 recv(waiter, buf, 1U, MSG_PEEK | MSG_DONTWAIT) <= 0);
+        break;
+      }
+    }
+    memset(buf, 0, sizeof(buf));
+    (void)si_read_until(&srv, waiter, buf, sizeof(buf), 0U, "}\n}\n", &closed);
+    if (strstr((const char *)buf, "ackId") == NULL) fprintf(stderr, "waiting Pull, reason %d: %s\n", reason, (const char *)buf);
+    CHECK(strstr((const char *)buf, "HTTP/1.1 200") != NULL && strstr((const char *)buf, "ackId") != NULL);
+    /* One run found it. Polling every 25 ms would take a hundred for the last. */
+    CHECK(femu_ps_port_debug_pull_runs() - before <= (reason < 4 ? 2U : 8U));
+    close(fd);
+    close(waiter);
+    femu_server_destroy(&srv);
+    femu_product_port_set_clock(NULL);
+  }
+}
+
+/* Many waiting Pulls: a stream of unrelated requests does not run them all every time, yet none of them misses its
+ * message. */
+static FEMU_TEST_NOINLINE void test_ps_7_pull_wakes_many(void) {
+  enum { WAITERS = 24, REQUESTS = 60 };
+  g_ps7_now = 5000U;
+  femu_product_port_set_clock(ps7_clock);
+  femu_ps_settings_t settings;
+  memset(&settings, 0, sizeof(settings));
+  settings.strict = true;
+  settings.seed = PS7_SEED;
+  femu_server_t srv;
+  ps7_port_start(&srv, &settings);
+  static uint8_t buf[8192];
+  int fd = ps7_connect(&srv), waiters[WAITERS];
+  ps7_orders(&srv, fd, buf, sizeof(buf));
+  bool closed = false;
+  for (int i = 0; i < WAITERS; i++) {
+    waiters[i] = ps7_connect(&srv);
+    ps7_http(&srv, waiters[i], "POST", PS7_SUBS "orders-sub:pull", "{\"maxMessages\":1}", NULL, 0U, NULL);
+    CHECK(si_quiet(&srv, waiters[i], 1, &closed) == 0U && !closed);
+  }
+  g_ps7_now += 25U;
+  (void)femu_server_step(&srv, 1);
+  size_t before = femu_ps_port_debug_pull_runs();
+  for (int i = 0; i < REQUESTS; i++) {
+    ps7_http(&srv, fd, "GET", "/v1/projects/demo-app/topics/orders", "", buf, sizeof(buf), "}\n");
+  }
+  /* The time stands still, so all of these are one change, and it waits for its turn. */
+  CHECK(femu_ps_port_debug_pull_runs() - before <= WAITERS);
+  for (int i = 0; i < WAITERS; i++) ps7_publish_direct(&srv, "orders");
+  g_ps7_now += 25U;
+  for (int i = 0; i < WAITERS; i++) {
+    memset(buf, 0, sizeof(buf));
+    (void)si_read_until(&srv, waiters[i], buf, sizeof(buf), 0U, "}\n}\n", &closed);
+    CHECK(strstr((const char *)buf, "HTTP/1.1 200") != NULL && strstr((const char *)buf, "ackId") != NULL);
+    close(waiters[i]);
+  }
   close(fd);
   femu_server_destroy(&srv);
   femu_product_port_set_clock(NULL);

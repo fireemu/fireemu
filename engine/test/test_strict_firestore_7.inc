@@ -17,7 +17,11 @@
   X(test_strict_firestore_7_list_proofs) \
   X(test_strict_firestore_7_list_proof_pairs) \
   X(test_strict_firestore_7_list_names) \
-  X(test_strict_firestore_7_list_soundness)
+  X(test_strict_firestore_7_list_soundness) \
+  X(test_fs_query_name_descending) \
+  X(test_fs_query_bounded_heap) \
+  X(test_fs_query_raw_rows) \
+  X(test_fs_query_raw_written)
 
 static uint16_t sf7_post(sf_ctx_t *c, const char *method, const char *user, const char *body, femu_slice_t *rb) {
   char path[128];

@@ -23,5 +23,8 @@ typedef struct {
 void femu_find_runner(femu_runner_location_t *runner);
 bool femu_find_node(femu_node_location_t *node);
 bool femu_find_worker_node(femu_node_location_t *node);
+/* The Node a worker is started with: the first that is Node itself, which is not run here, or a shim that tells a
+ * version. `femu_find_worker_node` checks it fully when the worker ends before its hello. */
+bool femu_first_worker_node(char path[PATH_MAX]);
 bool femu_resolve_custom_runner(const char *program, const char *functions_dir, char path[PATH_MAX]);
 #endif

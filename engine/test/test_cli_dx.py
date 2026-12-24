@@ -444,6 +444,61 @@ class Hints(unittest.TestCase):
                     if install:
                         self.assertRegex(stderr, r"hint: run npm install in .*functions\n")
 
+    def node_named(self, directory, code=None, script=None):
+        """An executable `node` in `directory`: a program that ends with `code`, a script, or a link to the real one."""
+        directory.mkdir(parents=True)
+        node = directory / "node"
+        if code is not None:
+            source = self.root / "ends.c"
+            source.write_text(f"int main(void) {{ return {code}; }}\n")
+            subprocess.run(["cc", source, "-o", node], check=True, capture_output=True)
+        elif script is not None:
+            node.write_text(script)
+            node.chmod(0o755)
+        else:
+            node.symlink_to(self.real_node())
+        return node
+
+    def real_node(self):
+        found = subprocess.run(["node", "-p", "process.execPath"], capture_output=True, text=True, timeout=30)
+        self.assertEqual(found.returncode, 0, found.stderr)
+        return found.stdout.strip()
+
+    def test_worker_starts_on_a_node_that_works(self):
+        """The worker's hello stands for the version check of the first Node. The checks run when it does not come."""
+        source = self.root / "functions"
+        source.mkdir()
+        (source / "package.json").write_text('{"main": "index.js"}')
+        (source / "index.js").write_text("")
+        (self.root / "firebase.json").write_text('{"functions": {}}')
+        self.env["FIREEMU_RUNNER_NODE"] = str(Path(__file__).resolve().parents[2] / "engine/tools/runner-node/femu_runner.mjs")
+        real, path = self.real_node(), self.env["PATH"]
+        self.node_named(self.root / "volta/tools/image/node/1/bin")
+        calls = self.root / "calls"
+        shim = f'#!/bin/sh\ncase "$1" in --version) kind=version;; -p) kind=probe;; *) kind=worker;; esac\necho $kind >> "{calls}"\nexec "{real}" "$@"\n'
+        broken = self.node_named(self.root / "broken", code=3)
+        failing = self.node_named(self.root / "failing", script="#!/bin/sh\nexit 126\n")
+        working = self.node_named(self.root / "shim", script=shim)
+        self.node_named(self.root / "first")
+        for first in ("first", "broken", "failing", "shim"):
+            with self.subTest(first=first):
+                self.env["PATH"] = f"{self.root / first}{os.pathsep}{path}"
+                self.env["VOLTA_HOME"] = str(self.root / "volta")
+                stderr = self.exec_only("--only", "functions", "--functions-port", "0").stderr
+                self.assertNotIn("before sending hello", stderr)
+        # A shim is asked for its version, and runs the worker next. A slow machine may have it checked after that.
+        self.assertEqual(calls.read_text().split()[:2], ["version", "worker"])
+        for node in (broken, failing):
+            with self.subTest(only=node.parent.name):
+                self.env["FIREEMU_NODE"] = str(node)
+                stderr = self.exec_only("--only", "functions", "--functions-port", "0", code=1).stderr
+                self.assertIn("node executable not found in PATH", stderr)
+                self.assertNotIn("before sending hello", stderr)
+        # Code that fails on a Node that works is still the code's failure.
+        self.env["FIREEMU_NODE"] = str(working)
+        (source / "index.js").write_text("throw new Error('boom at load')")
+        self.assertIn("before sending hello", self.exec_only("--only", "functions", "--functions-port", "0", code=1).stderr)
+
     def test_credentials_sandbox(self):
         """The Admin SDK of a function finds placeholders, never the credentials of the host."""
         source = self.root / "functions"
