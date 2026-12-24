@@ -491,6 +491,7 @@ static FEMU_TEST_NOINLINE void test_infra_s3_firebase_json_emulators(void) {
   CHECK(unlink(rc) == 0 && rmdir(directory) == 0);
   CHECK(femu_firebase_json_parse(femu_slice_from_cstr("{\"database\":{\"rules\":\"db.json\",\"instance\":\"ignored\"}}"),
                                  "firebase.json", "/w", &fb, NULL, NULL, err, sizeof(err)));
+  CHECK(fb.has_database && !fb.has_database_port);
   CHECK(fb.rtdb_count == 1U && fb.rtdb[0].use_default && !strcmp(fb.rtdb[0].rules, "/w/db.json"));
   CHECK(femu_firebase_json_resolve_startup(json, &fb, false, "demo-test", empty, project, sizeof(project), NULL,
                                            &bindings, err, sizeof(err)));

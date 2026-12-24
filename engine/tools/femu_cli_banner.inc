@@ -303,7 +303,8 @@ static void up_banner(femu_server_t *s, const femu_server_config_t *cfg, const u
       puts(cfg->pinned_clock ? "  totp clock:       TOTP codes are checked at the emulator clock, which stands still, so codes from an authenticator app do not match; to use one, let the clock follow real time from the current time: POST /v1/sessions/default/clock:resume with {\"syncToRealTime\": true} (Sync to real time on the Runtime page of the Emulator UI), or leave daemon.clockStart and daemon.clock unset (or set daemon.clock = \"realtime\")" : "  totp clock:       TOTP codes are checked at the emulator clock, which runs from the pinned daemon.clockStart, not from the current time, so codes from an authenticator app do not match; to use one, leave daemon.clockStart unset, or move the clock to the current time once (Runtime page of the Emulator UI, or POST /v1/sessions/default/clock:set); it then keeps following real time");
   }
   if (manifest) {
-    fputs("  functions loaded: ", stdout);
+    static const char *const labels[] = {"  functions loaded: ", "  functions loaded: (none)"};
+    fputs(labels[manifest->count == 0], stdout);
     for (size_t i = 0; i < manifest->count; i++) printf("%s%s", i ? ", " : "", manifest->defs[i].name);
     putchar('\n');
     for (size_t i = 0; i < manifest->count; i++) {

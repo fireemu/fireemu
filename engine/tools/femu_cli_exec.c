@@ -621,7 +621,7 @@ static bool resolve(execution *x) {
   x->reason[HOSTING] = *fb->hosting_reason ? x->hosting_skip : "firebase.json has no hosting.public";
   x->reason[EVENTARC] = x->reason[TASKS] = "starts only with a loaded Functions codebase";
   x->reason[PUBSUB] = "not configured (emulators.pubsub in firebase.json, daemon.pubsubPort, or --pubsub-port)";
-  x->reason[DATABASE] = "not configured (emulators.database in firebase.json, daemon.databasePort, or --database-port)";
+  x->reason[DATABASE] = "not configured (database.rules or emulators.database in firebase.json, daemon.databasePort, or --database-port)";
   x->reason[HUB] = "--hub-port 0 turns it off";
   x->reason[UI] = "off (exec starts it only with --ui; --ui-port 0 and emulators.ui.port 0 turn it off)";
   x->reason[LOGGING] = "turned off (port 0)";
@@ -859,11 +859,28 @@ static int run_child(const execution *x, int owner, pid_t *daemon) {
   pid_t child = femu_win_spawn(args[0], args, NULL, NULL, x->owner_stdin ? -1 : 0, 1, 2);
   if (child < 0) { perror("error: start command"); return 1; }
 #else
+  /* Gate exec until a sibling has joined the command group. Its membership pins the
+   * group ID, so an EOF after supervisor death cannot target a recycled group. */
+  int gate[2], life[2];
+  pid_t guard = -1;
+  if (group && pipe(gate)) { perror("error: command gate"); return 1; }
   pid_t child = fork();
-  if (child < 0) { perror("error: fork command"); return 1; }
+  if (child < 0) {
+    perror("error: fork command");
+    if (group) { close(gate[0]); close(gate[1]); }
+    return 1;
+  }
   if (!child) {
     if (owner >= 0) close(owner);
     child_setup(group);
+    if (group) {
+      close(gate[1]);
+      char ready;
+      ssize_t n;
+      do n = read(gate[0], &ready, 1); while (n < 0 && errno == EINTR);
+      close(gate[0]);
+      if (n != 1) _exit(1);
+    }
     if (x->owner_stdin) {
       int input = open("/dev/null", O_RDONLY);
       if (input < 0 || dup2(input, STDIN_FILENO) < 0) {
@@ -879,14 +896,48 @@ static int run_child(const execution *x, int owner, pid_t *daemon) {
     fprintf(stderr, "error: cannot start %s: %s (os error %d)\n", args[0], strerror(error), error);
     _exit(1);
   }
-  if (group && femu_process_group_lead(child)) {
-    int error = errno;
-    /* The child also sets its group before exec. Accept EPERM only after confirming that group. */
-    bool grouped = error == EPERM && getpgid(child) == child;
-    if (femu_exec_group_failed(error != EACCES && error != ESRCH, grouped)) {
-      errno = error;
-      perror("error: setpgid command");
-      kill(child, SIGKILL);
+  if (group) {
+    close(gate[0]);
+    if (femu_process_group_lead(child)) {
+      int error = errno;
+      /* The child also sets its group before exec. Accept EPERM only after confirming that group. */
+      bool grouped = error == EPERM && getpgid(child) == child;
+      if (femu_exec_group_failed(error != EACCES && error != ESRCH, grouped)) {
+        errno = error;
+        perror("error: setpgid command");
+        close(gate[1]);
+        kill(child, SIGKILL);
+        collect(child, NULL, 0);
+        return 1;
+      }
+    }
+    if (pipe(life)) {
+      perror("error: command lifetime pipe");
+      close(gate[1]);
+      collect(child, NULL, 0);
+      return 1;
+    }
+    guard = fork();
+    if (!guard) {
+      close(life[1]);
+      if (owner >= 0) close(owner);
+      if (setpgid(0, child) || !handlers(SIG_IGN, false) || write(gate[1], "1", 1) != 1) {
+        perror("error: arm command watchdog");
+        _exit(1);
+      }
+      close(gate[1]);
+      char unused;
+      while (read(life[0], &unused, 1) < 0 && errno == EINTR) {}
+      kill(0, SIGKILL);
+      _exit(1);
+    }
+    int fork_error = errno;
+    close(gate[1]);
+    close(life[0]);
+    if (guard < 0) {
+      errno = fork_error;
+      perror("error: fork command watchdog");
+      close(life[1]);
       collect(child, NULL, 0);
       return 1;
     }
@@ -907,12 +958,12 @@ static int run_child(const execution *x, int owner, pid_t *daemon) {
     }
     pid_t result = collect(child, &status, WNOHANG);
     uint32_t action = femu_exec_child_wait(result < 0, result == child, result >= 0 && result != child && forced);
-    if (action == FEMU_EXEC_WAIT_ERROR) return 1;
+    if (action == FEMU_EXEC_WAIT_ERROR) { status = -1; break; }
     if (action == FEMU_EXEC_REAPED) break;
     if (action == FEMU_EXEC_FORCED) {
       kill(target, SIGKILL);
       if (*daemon > 0) kill(*daemon, SIGKILL);
-      if (collect(child, &status, 0) < 0) return 1;
+      if (collect(child, &status, 0) < 0) status = -1;
       break;
     }
     uint32_t trigger = femu_exec_stop_action(until.tv_sec != 0, !until.tv_sec && pending, *daemon < 0);
@@ -930,8 +981,14 @@ static int run_child(const execution *x, int owner, pid_t *daemon) {
     }
     pause_poll();
   }
-  if (group) kill(target, SIGKILL);
-  return *daemon < 0 ? 1 : status_code(status);
+  if (group) {
+    kill(target, SIGKILL);
+#ifndef _WIN32
+    close(life[1]);
+    collect(guard, NULL, 0);
+#endif
+  }
+  return *daemon < 0 || status == -1 ? 1 : status_code(status);
 }
 
 static bool run_seed(execution *x, int owner, pid_t *daemon, const uint8_t *data, size_t n,

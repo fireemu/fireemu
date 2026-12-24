@@ -332,6 +332,17 @@ public final class TestWorld: @unchecked Sendable {
     }
 
     private func control(method: String, path: String, body: [String: Any]?, timeout: TimeInterval) async throws -> [String: Any] {
+        let data = try await sendControl(method: method, path: path, body: body, timeout: timeout)
+        if data.isEmpty { return [:] }
+        return ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any]) ?? [:]
+    }
+
+    /// Send JSON bytes and return the raw response for decoding on the caller's actor.
+    public func controlData(method: String, path: String, body: Data? = nil) async throws -> Data {
+        try await sendControl(method: method, path: path, body: body, timeout: requestTimeout)
+    }
+
+    private func sendControl(method: String, path: String, body: Any?, timeout: TimeInterval) async throws -> Data {
         if isClosed() { throw TestWorldError.disposed }
         guard path.hasPrefix("/"), !path.hasPrefix("//") else {
             throw TestWorldError.invalidArgument("control path must start with '/': \(path)")
@@ -350,7 +361,7 @@ public final class TestWorld: @unchecked Sendable {
         req.setValue("Bearer \(controlToken)", forHTTPHeaderField: "Authorization")
         if let body {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+            req.httpBody = try (body as? Data) ?? JSONSerialization.data(withJSONObject: body)
         }
         let (data, response) = try await session.data(for: req)
         guard let http = response as? HTTPURLResponse else {
@@ -360,8 +371,7 @@ public final class TestWorld: @unchecked Sendable {
             let text = String(data: data, encoding: .utf8) ?? ""
             throw TestWorldError.controlFailed(http.statusCode, text)
         }
-        if data.isEmpty { return [:] }
-        return ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any]) ?? [:]
+        return data
     }
 
     public func resetState() async throws {
@@ -550,6 +560,17 @@ public final class ClonedTestWorld: @unchecked Sendable {
 
     @discardableResult
     public func control(method: String, path: String, body: [String: Any]? = nil) async throws -> [String: Any] {
+        let data = try await sendControl(method: method, path: path, body: body)
+        if data.isEmpty { return [:] }
+        return ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any]) ?? [:]
+    }
+
+    /// Send JSON bytes and return the raw response for decoding on the caller's actor.
+    public func controlData(method: String, path: String, body: Data? = nil) async throws -> Data {
+        try await sendControl(method: method, path: path, body: body)
+    }
+
+    private func sendControl(method: String, path: String, body: Any?) async throws -> Data {
         let isDisposed = stateLock.withLock { closed }
         if isDisposed || parent.isClosed() { throw TestWorldError.disposed }
         guard path.hasPrefix("/"), !path.hasPrefix("//") else {
@@ -567,7 +588,7 @@ public final class ClonedTestWorld: @unchecked Sendable {
         req.setValue("Bearer \(controlToken)", forHTTPHeaderField: "Authorization")
         if let body {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+            req.httpBody = try (body as? Data) ?? JSONSerialization.data(withJSONObject: body)
         }
         let (data, response) = try await session.data(for: req)
         guard let http = response as? HTTPURLResponse else {
@@ -577,8 +598,7 @@ public final class ClonedTestWorld: @unchecked Sendable {
             let text = String(data: data, encoding: .utf8) ?? ""
             throw TestWorldError.controlFailed(http.statusCode, text)
         }
-        if data.isEmpty { return [:] }
-        return ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any]) ?? [:]
+        return data
     }
 
     public func dispose() async throws {

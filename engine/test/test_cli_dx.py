@@ -84,6 +84,58 @@ class Hints(unittest.TestCase):
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("FIREBASE_", "FIREEMU_", "FIRESTORE_", "GCLOUD_"))}
         self.env["TMPDIR"] = str(self.tmp)
 
+    def test_database_rules_selection(self):
+        name, rules = OPEN_RULES["database"]
+        (self.root / name).write_text(rules)
+        (self.root / "firebase.json").write_text(json.dumps({"database": {"rules": name}}))
+        for flags in ((), ("--only", "auth")):
+            plan = self.cli("up", "--plan", "--json", *flags)
+            services = json.loads(plan.stdout)["services"]
+            self.assertEqual(next(x["start"] for x in services if x["name"] == "database"), not flags)
+
+    def test_extensions_hint(self):
+        (self.root / "firebase.json").write_text('{"extensions":{"example":"local"}}')
+        warning = self.cli("up", "--plan").stderr
+        for hint in ("extensions", "not started", "--functions <ext>/functions", "functions/.env"):
+            self.assertIn(hint, warning)
+
+    def test_empty_functions_banner(self):
+        self.functions()
+        (self.root / "codebase/discovery.json").write_text('{"functions":[]}')
+        result = self.exec_only("--config", "settings.json", "--only", "functions", "--functions-port", "0")
+        self.assertIn("  functions loaded: (none)", result.stdout.splitlines())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX process groups")
+    def test_exec_killed_non_tty(self):
+        mark = self.root / "command.pid"
+        script = """import os, pathlib, subprocess, sys
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"])
+pathlib.Path("command.pid").write_text(str(os.getpid()))
+child.wait()
+"""
+        with subprocess.Popen([CLI, "exec", "--only", "auth", *PORTS, "--", sys.executable, "-c", script],
+                              cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
+            try:
+                deadline = time.monotonic() + 10
+                while not mark.exists() or not mark.read_text():
+                    self.assertIsNone(proc.poll())
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(.02)
+                child = int(mark.read_text())
+                self.assertEqual(os.getpgid(child), child)
+                proc.kill()
+                # EOF requires the daemon, command and grandchild to release stdout.
+                # A zombie can still have a group ID until the system reaps it.
+                proc.communicate(timeout=5)
+            except BaseException:
+                if proc.poll() is None:
+                    proc.kill()
+                if mark.exists() and mark.read_text():
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(int(mark.read_text()), 9)
+                raise
+
     def test_metadata_detection(self):
         name = "METADATA_SERVER_DETECTION"
         self.env.pop(name, None)

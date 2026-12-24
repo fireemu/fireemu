@@ -906,6 +906,7 @@ static bool fbj_database(fbj_ctx_t *c, const femu_json_val_t *section) {
     if (!fbj_join(c->base_dir, rules->u.str_val, dest->rules, FEMU_FIREBASE_JSON_MAX_PATH)) {
       return fbj_fail(c, "firebase.json: %s is longer than %u bytes", key, FEMU_FIREBASE_JSON_MAX_PATH - 1U);
     }
+    c->out->has_database = true;
     dest->use_default = !array;
     if (array) {
       dest->target = target != NULL;
@@ -1044,7 +1045,11 @@ bool femu_firebase_json_parse_selected(bool allow, femu_hosting_config_t *select
           femu_slice_eq(key, femu_slice_from_cstr("emulators")) || femu_slice_eq(key, femu_slice_from_cstr("storage")) || femu_slice_eq(key, femu_slice_from_cstr("database"))) {
         continue;
       }
-      static const char *const deployment[] = {"$schema", "auth", "extensions", "remoteconfig", "remoteConfig", "dataconnect", "apphosting", "appdistribution", "flutter", "genkit"};
+      if (femu_slice_eq(key, femu_slice_from_cstr("extensions"))) {
+        fbj_note(&c, "extensions in firebase.json are not started locally. Load the extension source with --functions <ext>/functions and put parameters in functions/.env");
+        continue;
+      }
+      static const char *const deployment[] = {"$schema", "auth", "remoteconfig", "remoteConfig", "dataconnect", "apphosting", "appdistribution", "flutter", "genkit"};
       bool known = false;
       for (size_t j = 0; j < sizeof deployment / sizeof *deployment; ++j)
         if (femu_slice_eq(key, femu_slice_from_cstr(deployment[j]))) known = true;

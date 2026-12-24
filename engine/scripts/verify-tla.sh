@@ -417,6 +417,7 @@ schedule_tlc_violation AuthAttributeText priority ErrorOrder
 schedule_tlc AuthUpdatedSettings "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AuthUpdatedSettings drop Written
 schedule_tlc CliExec "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation CliExec no_guard Safe
 schedule_tlc CliPlanWriter "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation CliPlanWriter indent Formatting
 schedule_tlc CliSeed "$TLC_WORKERS_LIGHT"

@@ -329,6 +329,14 @@ final class TestWorldTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path))
     }
 
+    @MainActor
+    private static func checkControlData(_ world: TestWorld, _ clone: ClonedTestWorld) async throws {
+        for data in [try await world.controlData(method: "GET", path: "/health/ready"),
+                     try await clone.controlData(method: "GET", path: "/health/ready")] {
+            XCTAssertTrue(try JSONSerialization.jsonObject(with: data) is [String: Any])
+        }
+    }
+
     func testProfileCloneAndConcurrentSendableAccess() async throws {
         let tmpDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("fireemu-swift-test-\(UUID().uuidString)", isDirectory: true)
@@ -407,7 +415,7 @@ final class TestWorldTests: XCTestCase {
                 for _ in 0..<4 {
                     group.addTask {
                         let clone = try await world.clone(functions: "none")
-                        _ = try await clone.control(method: "GET", path: "/health/ready")
+                        try await Self.checkControlData(world, clone)
                         let cid = clone.id
                         try await clone.dispose()
                         return cid
