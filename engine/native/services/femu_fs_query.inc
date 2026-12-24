@@ -2363,6 +2363,10 @@ static bool apply_query_projection(const femu_structured_query_t *q,
                                    const femu_value_t *src_map,
                                    femu_arena_t *arena,
                                    femu_value_t *out_map) {
+  if (src_map->kind == FEMU_VAL_BYTES) {
+    *out_map = *src_map;
+    return true;
+  }
   if (projection == 1U) {
     memset(out_map, 0, sizeof(*out_map));
     out_map->kind = FEMU_VAL_MAP;
@@ -2725,7 +2729,8 @@ static femu_svc_err_t fs_consume_query(femu_services_t *svc,
   sctx.window = femu_fs_topk_window(query->offset, query->limit);
   sctx.bounded = femu_fs_topk_bounded(query->has_limit, fold, sctx.natural);
 #ifdef FEMU_TEST_ALLOC_COUNTERS
-  if (s_fs_query_reference) sctx.natural = sctx.bounded = false;
+  sctx.natural = sctx.natural && !s_fs_query_reference;
+  sctx.bounded = sctx.bounded && !s_fs_query_reference;
 #endif
   if (by_name) {
     const femu_query_cursor_t *bounds[] = {&query->start_at, &query->end_at};
@@ -2785,7 +2790,7 @@ static femu_svc_err_t fs_consume_query(femu_services_t *svc,
   uint32_t projection = apply_select ? femu_fs_query_projection(query->select_present, query->select_mask.count) : 0U;
   bool raw_rows = borrow_rows && !query->find_nearest.present && (projection == 0U || mask != NULL);
 #ifdef FEMU_TEST_ALLOC_COUNTERS
-  if (s_fs_query_reference) raw_rows = false;
+  raw_rows = raw_rows && !s_fs_query_reference;
 #endif
   size_t skipped = 0U;
   size_t staged_cnt = 0U;
@@ -2942,7 +2947,6 @@ static femu_svc_err_t fs_consume_query(femu_services_t *svc,
     free(ncands);
   } else if (projection != 0U) {
     for (size_t i = 0U; i < staged_cnt; i++) {
-      if (stage_arr[i].fields_map.kind == FEMU_VAL_BYTES) continue;
       femu_value_t pmap;
       if (!apply_query_projection(query, projection, &stage_arr[i].fields_map, arena, &pmap)) {
         return FEMU_SVC_ERR_OOM;
