@@ -8,6 +8,13 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-25
+
+### Fixed
+
+- **Composite index field order (`strict`)**: accept a composite index that holds the `array-contains` field before or between the equality fields, such as `(tags CONTAINS, owner ASC, createdAt DESC)` for `array-contains` / `array-contains-any` + equality + `orderBy` (recorded in `spec/compatibility/observations/2026-12-24-firestore-composite-index-field-order.json`). Such queries previously failed with a false `FAILED_PRECONDITION`, and `--write-missing-indexes` added a redundant index. The same prefix-order rule now applies to recorded carrier index merges, to the prefilter fields of vector indexes (which accept `ASCENDING` equalities in any order, an `array-contains` field in any prefix position, and an explicit `__name__`, while continuing to refuse `DESCENDING` equality fields per production), and to the "index is currently building" / deleted-index lookup. An index with the array field after an `orderBy` field, or with a field the query does not filter on, is still refused.
+- **Merging composite indexes that hold the array field (`strict`)**: when a query orders by a field, a composite index with an `array-contains` field can now join an index merge. For example, `(tags CONTAINS, a ASC, createdAt DESC)` and `(b ASC, createdAt DESC)` together serve `tags array-contains`, `a ==`, `b ==` ordered by `createdAt` descending (recorded in the same observation), instead of failing with a false `FAILED_PRECONDITION`. Every merged index must share the query's order. A query that combines equality and `array-contains` on the same field with an `orderBy` now requires both an ordered index and an `array-contains` index. Previously, an ascending index alone sufficed. Merges ordered by `__name__` alone keep the recorded rules.
+
 ## [1.1.0] - 2026-12-24
 
 ### Added
@@ -2274,7 +2281,8 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - The `strict` and `firebase` compatibility profiles, the Capability Manifest, and the Compatibility Contract pinned to firebase-tools 15.28.2.
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
-[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.1.1...HEAD
+[1.1.1]: https://github.com/fireemu/fireemu/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/fireemu/fireemu/compare/v1.0.4...v1.1.0
 [1.0.4]: https://github.com/fireemu/fireemu/compare/v1.0.3...v1.0.4
 [1.0.3]: https://github.com/fireemu/fireemu/compare/v1.0.2...v1.0.3
