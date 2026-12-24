@@ -560,13 +560,14 @@ static FEMU_TEST_NOINLINE void test_world_clone_deferred_free(void) {
   CHECK(femu_worlds_delete(&srv, a.ref));
   femu_worlds_reap(&srv);
   CHECK(femu_worlds_live(&srv) == 1U && femu_worlds_held(&srv) == 2U);
+  CHECK(a.srv->stop_requested && !b.srv->stop_requested);
   CHECK(a.srv->control_listen_fd == -1 && a.srv->firestore_listen_fd == -1 && a.srv->product_listen_fd[FEMU_PRODUCT_DATABASE] == -1);
   femu_server_pump_reentrant_once(&srv, 0); /* a request of the root waits meanwhile */
   CHECK(femu_worlds_held(&srv) == 2U && a.srv->world_parent == &srv);
   /* The daemon makes no world while one of its requests waits. */
   srv.nested_pump = true;
   femu_world_ref_t ref;
-  CHECK(femu_worlds_create(&srv, femu_slice_from_cstr(""), FEMU_WORLD_FUNCTIONS_UNSAID, &ref) == FEMU_WORLD_CREATE_FAILED && ref.generation == 0U);
+  CHECK(femu_worlds_create(&srv, femu_slice_from_cstr(""), FEMU_WORLD_FUNCTIONS_UNSAID, &ref) == FEMU_WORLD_BUSY && ref.generation == 0U);
   srv.nested_pump = false;
   srv.turn_depth = 0U;
   srv.nested_pump = true;

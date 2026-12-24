@@ -1,5 +1,6 @@
 #include "femu_world_clone.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -7,6 +8,7 @@
 #ifndef _WIN32
 #include <dirent.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #endif
 
 #include "femu_appcheck.h"
@@ -84,8 +86,10 @@ void femu_worlds_yield(femu_server_t *world) {
 /* Closes the world to the outside at once. Its memory stays: a turn further out may still look at the row. */
 static void world_close(femu_server_t *root, size_t i) {
   struct femu_world_set *set = root->worlds;
+  if (set->states[i] == FEMU_WORLD_DRAINING) return; /* A paused turn just unwound after DELETE. */
   set->states[i] = femu_world_drain(set->states[i]);
   femu_event_loop_del(&root->loop, set->rows[i].server->loop.backend_fd);
+  set->rows[i].server->stop_requested = true;
   femu_server_close_endpoints(set->rows[i].server);
 }
 
@@ -279,10 +283,10 @@ static bool start_functions(struct femu_world_set *set, world_row_t *row) {
 
 uint32_t femu_worlds_create(femu_server_t *root, femu_slice_t name, uint32_t functions, femu_world_ref_t *out) {
   out->generation = 0U;
+  /* A paused request may have swapped in a tenant store. A worker start also owns the generation and error buffer. */
+  if (root->nested_pump && root->world_parent == NULL) return FEMU_WORLD_BUSY;
   uint32_t admit = admit_world(root, functions);
   if (admit != FEMU_WORLD_ADMIT_OK) return admit;
-  /* A paused request of the root may have its tenant's store in place of the project's. */
-  if (root->nested_pump) return FEMU_WORLD_CREATE_FAILED;
   if (!worlds_ensure_set(root)) return FEMU_WORLD_CREATE_FAILED;
   struct femu_world_set *set = root->worlds;
   size_t i = femu_world_free_row(set->states, set->cap);
@@ -299,7 +303,7 @@ uint32_t femu_worlds_create(femu_server_t *root, femu_slice_t name, uint32_t fun
   bool watched = made && inherit_debug_tokens(row->server, root) &&
                  (row->server->loop.backend_fd < 0 ||
                   femu_event_loop_add(&root->loop, row->server->loop.backend_fd, FEMU_EV_READ, FEMU_WORLD_LOOP_TAG));
-  /* Last, as it is the slow step: nothing after it can fail and throw the worker away. */
+  /* Start only once all other resources are ready. The caller still has to deliver the creation reply. */
   bool started = watched && wanted && start_functions(set, row);
   set->states[i] = femu_world_publish(set->states[i], rules_ready, watched, wanted, started);
   if (set->states[i] != FEMU_WORLD_LIVE) {
@@ -502,6 +506,11 @@ static bool reply_create(femu_server_t *srv, const femu_http1_req_t *req, femu_s
       "RESOURCE_EXHAUSTED : another world would come too close to the open file limit; delete one or raise it (ulimit -n)",
       "FAILED_PRECONDITION : no Functions are running, so there are none to isolate; leave \"functions\" out",
   };
+  if (made == FEMU_WORLD_BUSY) {
+    reply->headers[reply->header_count++] =
+        (femu_http_header_t){femu_slice_from_cstr("Retry-After"), femu_slice_from_cstr("1")};
+    return world_error(srv, reply, 503U, "Service Unavailable", "UNAVAILABLE : the daemon is busy, retry world creation");
+  }
   if (made == FEMU_WORLD_CREATE_FAILED) {
     return world_error(srv, reply, 500U, "Internal Server Error", "INTERNAL : the world could not be created; nothing was left behind");
   }
@@ -519,7 +528,8 @@ static bool reply_create(femu_server_t *srv, const femu_http1_req_t *req, femu_s
   if (made != FEMU_WORLD_ADMIT_OK) {
     return world_error(srv, reply, status, status == 409U ? "Conflict" : "Too Many Requests", problems[made]);
   }
-  const world_row_t *row = &srv->worlds->rows[find_world(srv, ref)];
+  size_t i = find_world(srv, ref);
+  const world_row_t *row = &srv->worlds->rows[i];
   femu_sbuf_t b;
   femu_sbuf_init(&b, &srv->scratch_arena, 2048U);
   (void)femu_sbuf_put_byte(&b, '{');
@@ -529,9 +539,28 @@ static bool reply_create(femu_server_t *srv, const femu_http1_req_t *req, femu_s
   (void)femu_sbuf_puts(&b, "\",");
   put_environment(&b, row->server);
   (void)femu_sbuf_put_byte(&b, '}');
-  /* A caller that never learns the id could not delete the world. */
-  if (b.oom) (void)femu_worlds_delete(srv, ref);
-  return world_reply(srv, reply, status, "Created", &b);
+  (void)world_reply(srv, reply, status, "Created", &b);
+  /* The pump skips this paused connection. During a cold start, treat EOF as abandonment, even though TCP
+   * cannot distinguish it from a half-close. Other creations keep the normal HTTP half-close behavior. */
+  femu_conn_t *client = reply->client;
+  bool gone = false;
+  if (client != NULL && functions == FEMU_WORLD_FUNCTIONS_ISOLATE) {
+    char byte;
+    ssize_t n;
+    do {
+      n = recv(client->fd, &byte, 1, MSG_PEEK);
+    } while (n < 0 && errno == EINTR);
+    gone = n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK);
+  }
+  if (gone || reply->status != status) {
+    /* No turn has run since publication, so no other frame can hold this row. */
+    world_close(srv, i);
+    world_free(srv->worlds, i);
+    if (gone) return world_error(srv, reply, 503U, "Service Unavailable", "UNAVAILABLE : client disconnected");
+  } else if (client != NULL) {
+    client->pending_world = ref.generation;
+  }
+  return true;
 }
 
 static bool reply_list(femu_server_t *srv, femu_server_route_reply_t *reply) {
