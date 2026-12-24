@@ -2,11 +2,14 @@
  * The end-to-end run, with a Functions worker and `fireemu exec`, is test/test_diag_bundle.py. */
 #include "femu_diag_bundle.h"
 #include "femu_diag_log.h"
+#include "femu_diag_redact.h"
 
 #define FEMU_TEST_SUITES_DIAG_BUNDLE(X) \
   X(test_diag_redact_names) \
   X(test_diag_redact_runs) \
   X(test_diag_redact_ordinary) \
+  X(test_diag_redact_credentials) \
+  X(test_diag_markers) \
   X(test_diag_log_ring) \
   X(test_diag_log_cut) \
   X(test_diag_bundle_route)
@@ -21,7 +24,7 @@ static FEMU_TEST_NOINLINE void test_diag_redact_names(void) {
       "customToken x", "custom_token=x", "appCheckToken x", "X-Firebase-AppCheck: x", "debugToken x", "debug_token=x",
       "oobCode=oob-secret", "oob_code=x", "oobLink x", "sessionInfo x", "session_info=x", "sessionCookie x",
       "session_cookie=x", "verificationCode x", "smsCode x", "sms_code=x", "pendingCredential x", "apiKey=AIzaSecret",
-      "api_key=x", "api-key: x", "?key=x", "&key=x", "PRIVATE_KEY=x", "privateKey x", "private_key x", "private key x",
+      "api_key=x", "api-key: x", "API key abc123", "API key: x", "?key=x", "&key=x", "PRIVATE_KEY=x", "privateKey x", "private_key x", "private key x",
       "signerKey x", "signer_key x", "clientSecret x", "client_secret x", "client-secret x", "sharedSecret x",
       "secretKey x", "secret_key x", "secretAccessKey x", "otpauth://totp/x", "token=x", "token\\\": \\\"x", "secret: x",
       "Authorization: x", "authorization%3Ax", "Set-Cookie: x", "cookie=x", "credential=x", "credentials: x", "jwt=x",
@@ -74,6 +77,49 @@ static FEMU_TEST_NOINLINE void test_diag_redact_ordinary(void) {
   };
   for (size_t i = 0U; i < sizeof texts / sizeof *texts; i++) CHECK(diag_shown(texts[i], false) == strlen(texts[i]));
   CHECK(femu_diag_shown(femu_slice_from_bytes(NULL, 0U), true) == 0U);
+}
+
+/* The user part of a URL and the credentials of HTTP Basic: each line is shown as far as its `|`. */
+static FEMU_TEST_NOINLINE void test_diag_redact_credentials(void) {
+  static const char *const texts[] = {
+      "connect postgres|://app:hunter2@db/x", "http|://fireemu:0123456789abcdef0123456789abcdef@127.0.0.1:1", "redis|://:pw@h",
+      "REDIS|://:pw@h", "git+ssh|://git@example.test/x", "x|://@h", "at (mongodb+srv|://a:b%40c@h)", "a|://it's:p\\w@h",
+      "https://example.test/ then amqp|://u:p@h", "http://http|://u:p@h", "://|://u@h",
+      "https://example.test/@scope/pkg|", "https://example.test?a@b|", "https://example.test#a@b|", "https://example.test a@b|",
+      "https://example.test\ta@b|", "https://example.test\na@b|", "https://example.test\ra@b|", "{\"u\":\"http://h:1\",\"m\":\"a@b\"}|",
+      "http://127.0.0.1:8080|", "ada@example.test|", "a:/b@c|", "a//b@c|", "://|", "x:/|", "x:|",
+      "sent |Basic YXBwOmh1bnRlcjI=", "sent |basic \t dXNlcjpwYXNz", "|BASIC abcdefgH", "|Basic a7", "|Basic a-b_c+", "|Basic +/",
+      "Basic|", "Basic |", "Basic auth is off|", "basic sign-in_x works|", "Basic A|", "basic 7.0|", "basic.A7|", "basic (A7)|",
+      "Basic plan. Then A7|", "BasicA7|", "basi A7|", "Basix A7|",
+  };
+  for (size_t i = 0U; i < sizeof texts / sizeof *texts; i++) {
+    char line[128];
+    const char *mark = strrchr(texts[i], '|');
+    size_t before = (size_t)(mark - texts[i]);
+    snprintf(line, sizeof line, "%.*s%s", (int)before, texts[i], mark + 1);
+    if (diag_shown(line, false) != before) printf("shown %zu, not %zu: %s\n", diag_shown(line, false), before, line);
+    CHECK(diag_shown(line, false) == before);
+  }
+}
+
+/* The last PEM marker of a line decides what the next one shows: 2 a block is open, 1 it is closed, 0 there is none. */
+static FEMU_TEST_NOINLINE void test_diag_markers(void) {
+  static const struct { const char *line; uint32_t last; } lines[] = {
+      {"", 0U}, {"-----", 0U}, {"-----BEGI", 0U}, {"-----EN", 0U}, {"----BEGIN", 0U}, {"----xEND KEY", 0U}, {"-----ENV", 0U},
+      {"-----BEGIN", 2U}, {"-----END", 1U}, {"-----begin private key-----", 2U}, {"-----End Private Key-----", 1U},
+      {"x ------BeGiN y", 2U}, {"-----BEGIN A-----x-----END A-----", 1U}, {"-----END A----------BEGIN B-----", 2U},
+      {"-----end a-----begin b", 2U}, {"-----BEGIN-----END-----BEGIN", 2U}, {"-----END-----BEGIN-----END", 1U},
+  };
+  for (size_t i = 0U; i < sizeof lines / sizeof *lines; i++) {
+    size_t n = strlen(lines[i].line);
+    uint8_t *exact = malloc(n + 1U); /* +1: malloc(0) may answer NULL */
+    CHECK(exact != NULL);
+    memcpy(exact, lines[i].line, n);
+    CHECK(femu_diag_markers(exact, n) == lines[i].last);
+    free(exact);
+  }
+  CHECK(femu_diag_elapsed(7U, 5U) == 2U && femu_diag_elapsed(5U, 5U) == 0U && femu_diag_elapsed(0U, 5U) == 0U);
+  CHECK(femu_diag_elapsed(UINT64_MAX, 0U) == UINT64_MAX);
 }
 
 static void diag_deny(femu_diag_log_t *log, const char *path, const char *uid) {
@@ -187,6 +233,11 @@ static FEMU_TEST_NOINLINE void test_diag_bundle_route(void) {
     CHECK((strstr((const char *)response, "\"schemaVersion\":1") != NULL) == (with != 0U));
     CHECK(strstr((const char *)response, srv.control_token) == NULL);
   }
+  /* A clock that could not be read, or that reads less than at the start, gives no huge uptime. */
+  uint64_t started = srv.started_ms;
+  srv.started_ms = UINT64_MAX;
+  CHECK(strstr(diag_ask(&srv, "GET", true, 200U), "\"uptimeMs\":0,") != NULL);
+  srv.started_ms = started;
   const char *empty = diag_ask(&srv, "GET", true, 200U);
   CHECK(strstr(empty, "\"rulesDenials\":[],\"missingIndexes\":[],\"functionErrors\":[],\"warnings\":[]}\n") != NULL);
 
@@ -195,6 +246,8 @@ static FEMU_TEST_NOINLINE void test_diag_bundle_route(void) {
   femu_cel_auth_t user = {.present = true, .uid = femu_slice_from_cstr("apiKey=AIzaSecret")};
   femu_rules_note_denial(svc, "firestore", FEMU_CEL_METHOD_GET, femu_slice_from_cstr("users/Bearer secret-jwt-123"),
                          femu_slice_from_cstr("password-db"), &user, "no allow rule matched");
+  femu_rules_note_denial(svc, "firestore", FEMU_CEL_METHOD_GET, femu_slice_from_cstr("links/postgres://app:hunter2@db"),
+                         femu_slice_from_cstr("(default)"), NULL, "no allow rule matched");
   femu_rules_note_denial(svc, "storage", FEMU_CEL_METHOD_CREATE, femu_slice_from_cstr("a\xff\x01\"b"),
                          femu_slice_from_cstr("demo.appspot.com"), NULL, "no allow rule matched");
   svc->unruled_denials.database = 7U;
@@ -210,7 +263,7 @@ static FEMU_TEST_NOINLINE void test_diag_bundle_route(void) {
   const char *full = diag_ask(&srv, "GET", true, 200U);
   svc->missing_reports = NULL;
   static const char *const present[] = {
-      "\"path\":\"users/[REDACTED]\"", "\"database\":\"[REDACTED]\"", "\"uid\":\"[REDACTED]\"", "\"signedIn\":true",
+      "\"path\":\"users/[REDACTED]\"", "\"path\":\"links/postgres[REDACTED]\"", "\"database\":\"[REDACTED]\"", "\"uid\":\"[REDACTED]\"", "\"signedIn\":true",
       "\"path\":\"a?\\u0001\\\"b\"", "\"bucket\":\"demo.appspot.com\"", "\"signedIn\":false", "\"method\":\"create\"",
       "\"fieldPath\":\"[REDACTED]\"", "\"order\":\"ASCENDING\"", "\"n\":[true,null,-2]", "\"[REDACTED]\":\"[REDACTED]\"",
       "\"message\":\"create it: https://x/?create_composite=[REDACTED]\"", "7 request(s) refused because no Security Rules",
@@ -220,7 +273,7 @@ static FEMU_TEST_NOINLINE void test_diag_bundle_route(void) {
     if (strstr(full, present[i]) == NULL) printf("absent: %s\n%s\n", present[i], full);
     CHECK(strstr(full, present[i]) != NULL);
   }
-  static const char *const absent[] = {"secret-jwt-123", "AIza", "password", "apiKey", "Cl5w"};
+  static const char *const absent[] = {"secret-jwt-123", "hunter2", "AIza", "password", "apiKey", "Cl5w"};
   for (size_t i = 0U; i < sizeof absent / sizeof *absent; i++) CHECK(strstr(full, absent[i]) == NULL);
   /* Newest first, and the whole parses. */
   CHECK(strstr(full, "\"service\":\"storage\"") < strstr(full, "\"service\":\"firestore\""));
@@ -234,6 +287,6 @@ static FEMU_TEST_NOINLINE void test_diag_bundle_route(void) {
     femu_rules_note_denial(svc, "firestore", FEMU_CEL_METHOD_LIST, femu_slice_from_cstr(path), femu_slice_from_cstr("(default)"),
                            NULL, "no allow rule matched");
   }
-  CHECK(strstr(diag_ask(&srv, "GET", true, 200U), "3 older Security Rules denial(s) are not listed") != NULL);
+  CHECK(strstr(diag_ask(&srv, "GET", true, 200U), "4 older Security Rules denial(s) are not listed") != NULL);
   femu_server_destroy(&srv);
 }

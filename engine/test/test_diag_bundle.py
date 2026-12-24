@@ -23,7 +23,7 @@ BUNDLE = "/v1/sessions/default/diagnostics/bundle"
 PEM_LINE = "MIIEvQIBADANBgkqhkiG9w0B/QEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj"
 # None of these may reach a bundle, whatever carried it into the daemon.
 CANARIES = ["secret-jwt-123", "oob-secret", "AIzaSecret", "hunter2", "sess-canary", "refresh-canary", "client-canary",
-            "appcheck-canary", "cookie-canary", "split-canary", PEM_LINE[:30], "short-pem-tail", "password", "controlToken", "Bearer"]
+            "appcheck-canary", "cookie-canary", "split-canary", PEM_LINE[:30], "short-pem-tail", "second-pem-tail", "url-canary", "YXBwOmJhc2ljLWNhbmFyeQ", "password", "controlToken", "Bearer"]
 FILES = {
     "firebase.json": json.dumps({
         "firestore": {"rules": "firestore.rules", "indexes": "indexes.json"},
@@ -60,10 +60,14 @@ log("error", "TypeError: card is undefined at charge (index.js:12:3)")
 log("ERROR", "request failed with Authorization: Bearer secret-jwt-123")
 log("error", json.dumps({"refreshToken": "refresh-canary", "client_secret": "client-canary"}))
 log("error", "Set-Cookie: session=cookie-canary; X-Firebase-AppCheck: appcheck-canary")
+log("error", "connect failed: postgres://app:url-canary@db/x")
+log("error", "sent Basic YXBwOmJhc2ljLWNhbmFyeQ==")
+log("error", "cannot load https://example.test/@scope/pkg")
 log("warn", "retrying https://example.test/?oobCode=oob-secret&apiKey=AIzaSecret")
 log("warning", "deprecated option")
 sys.stderr.write("ReferenceError: stripe is not defined\npassword:\nsplit-canary\nafter the value\n"
-                 "-----BEGIN PRIVATE KEY-----\n" + "@PEM@\n" * 3 + "short-pem-tail==\n-----END PRIVATE KEY-----\nafter the key\n")
+                 "-----BEGIN PRIVATE KEY-----\n" + "@PEM@\n" * 3 + "short-pem-tail==\n"
+                 "-----End Private Key----------begin private key-----\nsecond-pem-tail\n-----end private key-----\nafter the key\n")
 sys.stderr.flush()
 while header := sys.stdin.buffer.readline():
     data = sys.stdin.buffer.read(int(header))
@@ -98,6 +102,7 @@ seen = [
     call("GET", documents + "/orders/" + quote("password=hunter2")),
     call("GET", documents + "/orders/" + quote("Bearer secret-jwt-123")),
     call("GET", documents + "/orders/" + quote("sessionInfo:sess-canary")),
+    call("POST", documents + "/users/u1:runQuery", json.dumps({"structuredQuery": {"from": [{"collectionId": "notes"}]}}).encode()),
     call("GET", storage + "/private%2Fa.txt"),
     call("GET", storage + "/" + quote("t?oobCode=oob-secret&apiKey=AIzaSecret", safe="")),
     call("GET", database + "/orders.json?ns=demo-diag-default-rtdb"),
@@ -166,6 +171,7 @@ class Bundle(unittest.TestCase):
 
         denials = [(d["service"], d["method"], d["path"]) for d in bundle["rulesDenials"]]
         for expected in (("firestore", "get", "orders/o1"), ("firestore", "get", "orders/[REDACTED]"),
+                         ("firestore", "list", "users/u1/notes"),
                          ("storage", "get", "private/a.txt"), ("storage", "get", "t?[REDACTED]"),
                          ("database", "read", "/orders"), ("database", "write", "/orders/o1"), ("database", "update", "/orders")):
             self.assertIn(expected, denials)
@@ -181,9 +187,9 @@ class Bundle(unittest.TestCase):
         errors = [(e["source"], e["message"]) for e in bundle["functionErrors"]]
         self.assertEqual([m for s, m in errors if s == "log"], [
             "TypeError: card is undefined at charge (index.js:12:3)", "request failed with [REDACTED]", '{"[REDACTED]',
-            "Set-[REDACTED]"])
+            "Set-[REDACTED]", "connect failed: postgres[REDACTED]", "sent [REDACTED]", "cannot load https://example.test/@scope/pkg"])
         self.assertEqual([m for s, m in errors if s == "stderr"], [
-            "ReferenceError: stripe is not defined", "[REDACTED]", "[REDACTED]", "after the value"] + ["[REDACTED]"] * 6
+            "ReferenceError: stripe is not defined", "[REDACTED]", "[REDACTED]", "after the value"] + ["[REDACTED]"] * 8
             + ["after the key"])
         self.assertEqual({e.get("function") for e in bundle["functionErrors"] if e["source"] == "log"}, {"charge"})
         notes = [w["message"] for w in bundle["warnings"]]

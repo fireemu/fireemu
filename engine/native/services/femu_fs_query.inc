@@ -998,6 +998,19 @@ static femu_svc_err_t fs_authorize_named(fs_query_proof_t *p, femu_slice_t name)
                                      p->arena);
 }
 
+/* The collection a query reads, below its parent document. The collection alone when there is no memory for both. */
+static femu_slice_t fs_query_path(const femu_structured_query_t *query, femu_arena_t *arena) {
+  femu_slice_t path = query->collection_id;
+  if (query->parent_doc.len == 0U) return path;
+  femu_sbuf_t joined;
+  femu_sbuf_init(&joined, arena, query->parent_doc.len + path.len + 2U);
+  (void)femu_sbuf_put(&joined, query->parent_doc.ptr, query->parent_doc.len);
+  (void)femu_sbuf_put_byte(&joined, '/');
+  (void)femu_sbuf_put(&joined, path.ptr, path.len);
+  (void)femu_sbuf_finish_arena(&joined, &path);
+  return path;
+}
+
 /* The path every result of the query has, in `segs`: the unknown parts are the query-proof markers. Zero when it does
  * not fit. */
 static size_t fs_proof_path(const fs_query_proof_t *p, femu_slice_t segs[FEMU_CEL_MAX_PATH_SEGS]) {
@@ -1096,16 +1109,7 @@ static femu_svc_err_t fs_authorize_disjunct(fs_query_proof_t *p) {
     }
     uint32_t denial = femu_fs_query_rule_result(p->budget.exceeded, eres.decision == FEMU_CEL_DECISION_ALLOW);
     if (denial != 0U) {
-      femu_slice_t qpath = p->query->collection_id;
-      if (p->query->parent_doc.len > 0U) {
-        femu_sbuf_t qp;
-        femu_sbuf_init(&qp, p->arena, p->query->parent_doc.len + p->query->collection_id.len + 2U);
-        (void)femu_sbuf_put(&qp, p->query->parent_doc.ptr, p->query->parent_doc.len);
-        (void)femu_sbuf_put_byte(&qp, '/');
-        (void)femu_sbuf_put(&qp, p->query->collection_id.ptr, p->query->collection_id.len);
-        (void)femu_sbuf_finish_arena(&qp, &qpath);
-      }
-      fs_rules_log_denial(p->svc, "firestore", FEMU_CEL_METHOD_LIST, qpath, p->database_id, p->auth,
+      fs_rules_log_denial(p->svc, "firestore", FEMU_CEL_METHOD_LIST, fs_query_path(p->query, p->arena), p->database_id, p->auth,
                           denial == 2U ? "read budget exceeded" : "no allow rule matched");
       return FEMU_SVC_ERR_PERMISSION_DENIED;
     }
@@ -1133,7 +1137,7 @@ static femu_svc_err_t authorize_query_from_constraints(femu_services_t *svc,
   if (rules == NULL) {
     if (!svc->profile.refuse_without_ruleset) return FEMU_SVC_OK;
     svc->unruled_denials.firestore++;
-    femu_rules_note_denial(svc, "firestore", FEMU_CEL_METHOD_LIST, query->collection_id, database_id, auth, FEMU_DIAG_NO_RULES);
+    femu_rules_note_denial(svc, "firestore", FEMU_CEL_METHOD_LIST, fs_query_path(query, arena), database_id, auth, FEMU_DIAG_NO_RULES);
     return FEMU_SVC_ERR_PERMISSION_DENIED;
   }
 
