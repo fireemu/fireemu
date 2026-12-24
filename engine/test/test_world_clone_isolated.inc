@@ -589,6 +589,7 @@ typedef struct {
   const char *slow, *quick;
   unsigned quick_status;
   bool cancel;
+  bool deferred;
   int order[3];  /* When each answer came, the slow one first; two in one round are equal */
   unsigned status[3];
   _Atomic bool done;
@@ -678,9 +679,11 @@ static void wi_expect_quick(femu_server_t *root, wi_client_t *c, unsigned status
   }
   CHECK(pthread_join(thread, NULL) == 0);
   bool quick = c->order[1] != 0 && c->order[1] < c->order[0] && c->order[2] != 0 && c->order[2] < c->order[0];
-  if (!quick && !c->cancel) fprintf(stderr, "answers %u %u %u, in the order %d %d %d\n", c->status[0], c->status[1], c->status[2], c->order[0], c->order[1], c->order[2]);
+  bool after = c->order[1] != 0 && c->order[1] >= c->order[0] && c->order[2] != 0 && c->order[2] >= c->order[0];
+  bool ordered = c->cancel || (c->deferred ? after : quick);
+  if (!ordered) fprintf(stderr, "answers %u %u %u, in the order %d %d %d\n", c->status[0], c->status[1], c->status[2], c->order[0], c->order[1], c->order[2]);
   unsigned want = c->quick_status ? c->quick_status : 200U;
-  CHECK(c->order[0] != 0 && (c->cancel || quick) && c->status[0] == status && c->status[1] == want && c->status[2] == want);
+  CHECK(c->order[0] != 0 && ordered && c->status[0] == status && c->status[1] == want && c->status[2] == want);
 }
 
 static void wi_check_pull(femu_server_t *root) {
@@ -821,6 +824,15 @@ static FEMU_TEST_NOINLINE void test_world_isolated_functions_waiting(void) {
   memcpy(at, "late", 4U);
   wi_client_t late = {.slow_port = a.srv->bound_http_port, .quick_port = {srv.bound_firestore_port, b.srv->bound_firestore_port}, .slow = slow, .quick = k_upload};
   wi_expect_quick(&srv, &late, 200U, true);
+  /* Creating a world while another waits on a blocking Auth function defers until the pump finishes, then returns 201. */
+  char mk_none[256];
+  snprintf(mk_none, sizeof(mk_none), "POST /v1/worlds HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
+           "Authorization: Bearer %s\r\n" WI_JSON "Content-Length: 20\r\n\r\n{\"functions\":\"none\"}", srv.control_token);
+  memcpy(at, "clon", 4U);
+  wi_client_t defer_blocking = {.slow_port = a.srv->bound_http_port, .quick_port = {srv.bound_http_port, srv.bound_http_port},
+                                .slow = slow, .quick = mk_none, .quick_status = 201U, .deferred = true};
+  wi_expect_quick(&srv, &defer_blocking, 200U, false);
+  CHECK(femu_worlds_live(&srv) == 4U);
   char drop[256];
   snprintf(drop, sizeof(drop), "DELETE /v1/worlds/%s HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nAuthorization: Bearer %s\r\n\r\n",
            a.id, srv.control_token);
@@ -829,7 +841,7 @@ static FEMU_TEST_NOINLINE void test_world_isolated_functions_waiting(void) {
   wi_client_t cancel = {.slow_port = a.srv->bound_http_port, .quick_port = {srv.bound_http_port, srv.bound_http_port},
                         .slow = slow, .quick = drop, .cancel = true};
   wi_expect_quick(&srv, &cancel, 0U, false);
-  CHECK(wi_gone(victim) && femu_worlds_held(&srv) == 1U);
+  CHECK(wi_gone(victim) && femu_worlds_held(&srv) == 3U);
   wi_flag(dir, "wait", false);
 
   /* A world that is being made, whose functions load slowly. */
@@ -838,10 +850,11 @@ static FEMU_TEST_NOINLINE void test_world_isolated_functions_waiting(void) {
            "Content-Length: %zu\r\n\r\n" WI_ISOLATE, srv.control_token, sizeof(WI_ISOLATE) - 1U);
   wi_client_t made = {.slow_port = srv.bound_http_port, .quick_port = {srv.bound_firestore_port, b.srv->bound_firestore_port}, .slow = slow, .quick = k_quick};
   wi_expect_quick(&srv, &made, 201U, false);
-  wi_client_t busy = {.slow_port = srv.bound_http_port, .quick_port = {srv.bound_http_port, srv.bound_http_port},
-                      .slow = slow, .quick = slow, .quick_status = 503U};
-  wi_expect_quick(&srv, &busy, 201U, false);
-  CHECK(femu_worlds_live(&srv) == 3U);
+  /* Concurrent creates arriving while a worker starts are deferred and succeed with 201 in turn. */
+  wi_client_t queued = {.slow_port = srv.bound_http_port, .quick_port = {srv.bound_http_port, srv.bound_http_port},
+                        .slow = slow, .quick = slow, .quick_status = 201U, .deferred = true};
+  wi_expect_quick(&srv, &queued, 201U, false);
+  CHECK(femu_worlds_live(&srv) == 7U);
   wi_stop(&srv, dir);
 
   wi_check_pull(&srv);

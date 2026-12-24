@@ -153,7 +153,7 @@ EndTurn ==
   /\ pinned' = {}
   /\ UNCHANGED <<rowVars, treeVars, lastGen, pumping, stack, yielding, context>>
 
-(* Concurrent creates return 503 during a pump or yield, leaving the current build untouched. *)
+(* --- A creation, in the root's outermost turn: control requests are deferred while the root pumps --- *)
 
 Allocate(r) ==
   /\ phase = "turn" /\ ~pumping /\ stack = <<>>

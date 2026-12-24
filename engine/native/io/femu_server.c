@@ -5164,15 +5164,13 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
     /* The control port's own routes answer with `with_cors`, deferred replies included (an origin longer than the
      * buffer, which no browser sends, gets no CORS headers). `gate_origin` is the one loopback origin, or empty. */
     bool auth_route = c->is_control && public_auth_route(req.path_raw);
-    /* The root can reject a concurrent create and stop a waiting world without touching a paused tenant's data.
-     * Both still pass through the usual control token and origin checks. */
-    bool world_request = c->is_control && srv->nested_pump && srv->world_parent == NULL &&
-                         ((femu_slice_eq(req.method, femu_slice_from_cstr("POST")) &&
-                           femu_slice_eq(req.path_raw, femu_slice_from_cstr("/v1/worlds"))) ||
-                          (femu_slice_eq(req.method, femu_slice_from_cstr("DELETE")) &&
-                           rest_has_prefix(req.path_raw, "/v1/worlds/")));
+    /* The root can stop a waiting world without touching a paused tenant's data; creates wait until the pump ends.
+     * It still passes through the usual control token and origin checks. */
+    bool world_delete = c->is_control && srv->nested_pump && srv->world_parent == NULL &&
+                        femu_slice_eq(req.method, femu_slice_from_cstr("DELETE")) &&
+                        rest_has_prefix(req.path_raw, "/v1/worlds/");
     if (c->is_control && femu_defer_control_request(srv->nested_pump, srv->admission_closed_for_startup,
-                                                    (!srv->auth_disabled && auth_route) || world_request)) {
+                                                    (!srv->auth_disabled && auth_route) || world_delete)) {
       c->deferred_control = true;
       femu_server_sync_conn_events(srv, c);
       break;
@@ -7017,7 +7015,10 @@ bool femu_server_step(femu_server_t *srv, int timeout_ms) {
   if (running) {
     timeout_ms = femu_worlds_turn_begin(srv, timeout_ms);
     running = femu_server_turn_end(srv, timeout_ms);
-    if (running) femu_worlds_turn_end(srv);
+    if (running) {
+      femu_worlds_turn_end(srv);
+      resume_deferred_requests(srv);
+    }
   }
   srv->turn_depth--;
   femu_worlds_reap(srv); /* Nothing of this turn, its event batch included, can reach a freed world. */
