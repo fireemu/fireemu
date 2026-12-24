@@ -809,7 +809,8 @@ static void auth_put_account_times(femu_sbuf_t *b, const auth_user_rec_t *u, fem
     }
   }
   /* Reported once a password was set or a custom token signed the account in, and (strict) for an account an
-   * administrator created, whose sessions were revoked, or that an OIDC sign-in created (`user_json`). */
+   * administrator created, whose sessions were revoked, or that an OIDC sign-in created (`user_json`); an
+   * administrator's own `validSince` counts as a revocation in both profiles. */
   if (femu_auth_report_since(u->has_valid_since, u->email_link_created || u->password_hash.len > 0U, u->custom_auth, u->admin_created, u->tokens_revoked,
                              u->federated_created)) {
     int tn = snprintf(tb, sizeof(tb), ",\"validSince\":\"%" PRId64 "\"", u->valid_since_sec);
@@ -3090,11 +3091,10 @@ static bool parse_idp_assertion(femu_slice_t raw_tok,
 #define FEMU_AUTH_CUSTOM_TOKEN_UID_MAX_CHARS 128U
 #define FEMU_AUTH_CUSTOM_CLAIMS_MAX_BYTES 1000U
 
-/* An unsigned JWT as `jwt.rs` `decode_token` reads one without a signer: exactly three segments, a header
- * whose `alg` is "none", an empty signature, and an object payload. A token that names any other algorithm
- * or carries a signature is not one: its claims are never read without the signature being checked, and no
- * signer is configured here. */
-static bool auth_decode_unsigned_jwt(femu_slice_t token, femu_arena_t *arena, femu_json_val_t *out_payload) {
+/* An unsigned JWT: exactly three segments, a header with a string `alg`, an empty signature, and an object payload
+ * (`femu_auth_unsigned_jwt`). The Admin SDK for Java names RS256 there although it signs nothing against an emulator.
+ * A token that carries a signature is not one: its claims are never read without the signature being checked. */
+static bool auth_decode_unsigned_jwt(femu_slice_t token, bool signers, femu_arena_t *arena, femu_json_val_t *out_payload) {
   size_t dots[2] = {0U, 0U};
   if (!femu_auth_jwt_dots(token.ptr, token.len, &dots[0], &dots[1])) return false;
   femu_slice_t header_b64 = femu_slice_from_bytes(token.ptr, dots[0]);
@@ -3107,10 +3107,9 @@ static bool auth_decode_unsigned_jwt(femu_slice_t token, femu_arena_t *arena, fe
     return false;
   }
   const femu_json_val_t *alg = femu_json_object_get(&header, femu_slice_from_cstr("alg"));
-  if (alg == NULL || alg->kind != FEMU_JSON_STRING || !femu_slice_eq(alg->u.str_val, femu_slice_from_cstr("none"))) {
-    return false;
-  }
-  if (signature_len != 0U) return false;
+  bool alg_string = alg != NULL && alg->kind == FEMU_JSON_STRING;
+  bool alg_none = alg_string && femu_slice_eq(alg->u.str_val, femu_slice_from_cstr("none"));
+  if (!femu_auth_unsigned_jwt(alg_string, alg_none, signers, signature_len)) return false;
   return femu_base64url_decode_ex(payload_b64, false, arena, &payload_text) == FEMU_CRYPTO_OK && payload_text.len > 0U &&
          femu_json_parse(payload_text, arena, out_payload) == FEMU_JSON_OK && out_payload->kind == FEMU_JSON_OBJECT;
 }
@@ -3198,7 +3197,7 @@ static const char *auth_custom_token_payload(const femu_services_t *svc,
   bool allow_unsigned = probe || svc->profile.auth_allow_unsigned_custom_tokens;
   bool signers = !probe && svc->profile.auth_custom_token_signer_count > 0U;
   *out_jwt = false;
-  bool decoded = auth_decode_unsigned_jwt(token, arena, out_payload);
+  bool decoded = auth_decode_unsigned_jwt(token, svc->profile.auth_custom_token_signer_count > 0U, arena, out_payload);
   size_t start = !decoded && !signers && token.len > 0U ? femu_auth_token_start(token.ptr, token.len) : token.len;
   uint32_t route = femu_auth_custom_route(decoded, allow_unsigned, production, signers,
                                           token.len > 0U && femu_auth_json_prefix(token.ptr, token.len, start));

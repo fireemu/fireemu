@@ -22,6 +22,15 @@ static inline uint32_t femu_auth_custom_input(bool production, bool string, size
   return production ? 2U : 1U;
 }
 
+/* A JWT without a signature is unsigned: `alg` "none", or any other name when no signer is configured, as the Admin
+ * SDKs write one for an emulator. With trusted signers a token that names an algorithm is a signed one whose signature
+ * is missing. A signature of any length is never unsigned. */
+static inline bool femu_auth_unsigned_jwt(bool alg_string, bool alg_none, bool signers, size_t signature_len)
+  _ensures(return == (alg_string && signature_len == 0 && (alg_none || !signers)))
+{
+  return alg_string && signature_len == 0U && (alg_none || !signers);
+}
+
 /* An unsigned JWT never falls through to signed verification. Configured signers take priority over JSON. */
 static inline uint32_t femu_auth_custom_route(bool decoded, bool allow_unsigned, bool production, bool signers, bool json)
   _ensures(return == (decoded ? (allow_unsigned ? 1 : 0) : (signers ? 2 : (production || !allow_unsigned ? 0 : (json ? 3 : 4)))))

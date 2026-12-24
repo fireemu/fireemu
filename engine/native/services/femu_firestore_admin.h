@@ -96,6 +96,10 @@ void femu_fs_admin_reset(femu_fs_admin_t *a, bool (*includes)(void *, femu_slice
  * owners of managed-export buckets are no part of it: they guard other projects. */
 femu_fs_admin_t *femu_fs_admin_capture(const femu_fs_admin_t *live, femu_slice_t project);
 
+/* The same for every project `includes` answers true for (the daemon's own snapshots: all but those of the named
+ * sessions), or for all of them without a predicate. */
+femu_fs_admin_t *femu_fs_admin_capture_where(const femu_fs_admin_t *live, bool (*includes)(void *, femu_slice_t), void *ctx);
+
 /* The whole catalog for a test world (`femu_world_clone.h`): every project's rows, the configured index files, the
  * bucket owners and the counters that make ids. NULL: out of memory. */
 femu_fs_admin_t *femu_fs_admin_clone(const femu_fs_admin_t *live);
@@ -107,10 +111,14 @@ uint64_t femu_fs_admin_captured_bytes(const femu_fs_admin_t *captured);
  * `false`: out of memory or over the catalog's limits, and nothing changed. */
 bool femu_fs_admin_prepare_restore(femu_services_t *svc, const femu_fs_admin_t *captured, femu_slice_t project,
                                    femu_fs_admin_t **prepared);
+bool femu_fs_admin_prepare_restore_where(femu_services_t *svc, const femu_fs_admin_t *captured,
+                                         bool (*includes)(void *, femu_slice_t), void *ctx, femu_fs_admin_t **prepared);
 
 /* Replaces the project's part of the live catalog with `prepared` and frees it. The counters that make ids stay, so an
  * id given out since the snapshot is not given out again. */
 void femu_fs_admin_commit_restore(femu_services_t *svc, femu_slice_t project, femu_fs_admin_t *prepared);
+void femu_fs_admin_commit_restore_where(femu_services_t *svc, bool (*includes)(void *, femu_slice_t), void *ctx,
+                                        femu_fs_admin_t *prepared);
 
 /* Optional pre-commit hook (used by gRPC adapter to pre-encode protobuf + allocate the gRPC frame
  * before managed operations publish state). Returning false aborts the staged mutation with INTERNAL. */

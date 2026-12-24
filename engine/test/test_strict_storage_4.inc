@@ -951,6 +951,10 @@ static const struct {
       {"GET", "/b", true},
       {"GET", "/b/" A4_BUCKET, true},
       {"PATCH", "/b/" A4_BUCKET, true},
+      {"GET", "/storage/v1/b", true},
+      {"POST", "/storage/v1/b", true},
+      {"POST", "/b", true},
+      {"DELETE", "/b/" A4_BUCKET, true},
       {"POST", "/storage/v1/b/" A4_BUCKET "/o/p%2Fo.txt/copyTo/b/" A4_BUCKET "/o/copy.txt", true},
       {"POST", "/b/" A4_BUCKET "/o/p%2Fo.txt/acl", true},
       {"DELETE", "/b/" A4_BUCKET "/o/p%2Fo.txt/acl/allUsers", true},
@@ -1381,8 +1385,8 @@ static FEMU_TEST_NOINLINE void test_strict_storage4_ac_admission_conjunction(voi
       a4_close(&a);
     }
   }
-  /* 13 JSON API routes x 2 (`Sec-Fetch-Mode`) x 2 loopback hosts under `loopback`. */
-  CHECK(admitted_count == 13U * 2U * 2U);
+  /* 17 JSON API routes x 2 (`Sec-Fetch-Mode`) x 2 loopback hosts under `loopback`. */
+  CHECK(admitted_count == 17U * 2U * 2U);
 }
 
 /* --- Resumable checksums (storage.rs) --- */

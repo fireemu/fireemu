@@ -142,10 +142,12 @@ static inline uint32_t femu_storage_write_order(bool archive, bool managed, bool
   return 1U;
 }
 
-/* A missing bucket (0) wins over deletion (1), mutation (2), and a read (3). */
+/* A missing bucket (0) wins over deletion (1), mutation (2), and a read (3). The creation of one that exists is a
+ * conflict (4). */
 static inline uint32_t femu_storage_bucket_operation(bool create, bool exists, bool remove, bool patch)
-  _ensures(return == (!create && !exists ? 0 : remove ? 1 : create || patch ? 2 : 3))
+  _ensures(return == (create && exists ? 4 : !create && !exists ? 0 : remove ? 1 : create || patch ? 2 : 3))
 {
+  if (create && exists) return 4U;
   if (!create && !exists) return 0U;
   if (remove) return 1U;
   return create || patch ? 2U : 3U;

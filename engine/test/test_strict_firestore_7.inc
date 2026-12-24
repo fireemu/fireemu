@@ -21,7 +21,10 @@
   X(test_fs_query_name_descending) \
   X(test_fs_query_bounded_heap) \
   X(test_fs_query_raw_rows) \
-  X(test_fs_query_raw_written)
+  X(test_fs_query_raw_written) \
+  X(test_fs_listen_targets_resume) \
+  X(test_fs_listen_targets_property) \
+  X(test_fs_read_time_micros)
 
 static uint16_t sf7_post(sf_ctx_t *c, const char *method, const char *user, const char *body, femu_slice_t *rb) {
   char path[128];
@@ -971,4 +974,320 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_7_list_soundness(void) {
   if (proven < 5000U || ran < 1000U) fprintf(stderr, "list soundness: %zu queries, %zu proven\n", ran, proven);
   CHECK(wrong == 0U && ran >= 1000U && proven >= 5000U);
 #undef SF7_PICK
+}
+
+/* --- Resume tokens of a gRPC Listen stream with several targets ---
+ *
+ * A client keeps one stream for every document it reads. The token of an answer that names no target belongs to every
+ * target of the stream, and the client sends the last one it holds when it listens to a document again. These suites
+ * keep tokens as such a client does. */
+
+#define SF7_TARGETS 4U
+
+typedef struct {
+  sf_ctx_t *c;
+  femu_grpc_listen_stream_t *ls;
+  bool live[SF7_TARGETS];
+  size_t token_len[SF7_TARGETS];
+  uint8_t token[SF7_TARGETS][64];
+  /* What the last answers said. */
+  size_t resets, currents, documents, refusals, filters;
+  int64_t last_nanos;
+} sf7_listen_t;
+
+/* Reads the frames of an answer and frees them. Target `i` of the client has the id `i + 1`. */
+static void sf7_listen_read(sf7_listen_t *l, uint8_t *frames, size_t len) {
+  l->resets = l->currents = l->documents = l->refusals = l->filters = 0U;
+  size_t at = 0U;
+  while (at < len) {
+    CHECK(len - at >= 5U && frames[at] == 0U);
+    size_t n = ((size_t)frames[at + 1U] << 24) | ((size_t)frames[at + 2U] << 16) | ((size_t)frames[at + 3U] << 8) | frames[at + 4U];
+    const uint8_t *msg = frames + at + 5U, *change = NULL, *token = NULL, *part = NULL;
+    CHECK(n <= len - at - 5U);
+    at += 5U + n;
+    size_t change_len = 0U, token_len = 0U, part_len = 0U;
+    if (fsc_pb_get(msg, n, 3U, 0U, NULL, NULL, NULL)) l->documents++;
+    if (fsc_pb_get(msg, n, 5U, 0U, NULL, NULL, NULL)) l->filters++;
+    if (!fsc_pb_get(msg, n, 2U, 0U, &change, &change_len, NULL)) continue;
+    uint64_t type = 0U, id = 0U, nanos = 0U;
+    (void)fsc_pb_get(change, change_len, 1U, 0U, NULL, NULL, &type);
+    bool names = fsc_pb_get(change, change_len, 2U, 0U, NULL, NULL, &id);
+    if (type == 4U) l->resets++;
+    if (type == 3U) l->currents++;
+    if (fsc_pb_get(change, change_len, 3U, 0U, NULL, NULL, NULL)) l->refusals++;
+    if (fsc_pb_get(change, change_len, 6U, 0U, &part, &part_len, NULL)) {
+      (void)fsc_pb_get(part, part_len, 2U, 0U, NULL, NULL, &nanos);
+      l->last_nanos = (int64_t)nanos;
+    }
+    if (!fsc_pb_get(change, change_len, 4U, 0U, &token, &token_len, NULL)) continue;
+    CHECK(token_len > 0U && token_len <= sizeof(l->token[0]));
+    for (size_t i = 0U; i < SF7_TARGETS; i++) {
+      if (names ? id != i + 1U : !l->live[i]) continue;
+      memcpy(l->token[i], token, token_len);
+      l->token_len[i] = token_len;
+    }
+  }
+  free(frames);
+}
+
+static void sf7_listen_send(sf7_listen_t *l, const uint8_t *req, size_t len) {
+  uint32_t st = 99U;
+  const char *msg = NULL;
+  uint8_t *frames = NULL;
+  size_t n = 0U;
+  CHECK(femu_services_listen_stream_step(&l->c->svc, l->ls, femu_slice_from_cstr("Bearer owner"),
+                                         femu_slice_from_bytes(req, len), l->c->now, &l->c->arena, &st, &msg, &frames, &n));
+  if (st != FEMU_GRPC_OK) fprintf(stderr, "listen: %u %s\n", st, msg != NULL ? msg : "");
+  CHECK(st == FEMU_GRPC_OK);
+  sf7_listen_read(l, frames, n);
+}
+
+/* Listens to `<project>` document `path` (a query of collection `path` when `query`) as target `i`, resuming from the
+ * token the client holds. */
+static void sf7_listen_add(sf7_listen_t *l, const char *project, size_t i, const char *path, bool query) {
+  uint8_t inner[256], nested[256], target[512], req[700];
+  char name[160], database[96];
+  snprintf(database, sizeof(database), "projects/%s/databases/(default)", project);
+  size_t tn;
+  if (query) {
+    size_t n = m5_pb_cstr(inner, 2U, path);
+    size_t q = m5_pb_bytes(nested, 2U, inner, n);
+    snprintf(name, sizeof(name), "%s/documents", database);
+    n = m5_pb_cstr(inner, 1U, name);
+    n += m5_pb_bytes(inner + n, 2U, nested, q);
+    tn = m5_pb_bytes(target, 2U, inner, n);
+  } else {
+    snprintf(name, sizeof(name), "%s/documents/%s", database, path);
+    tn = m5_pb_bytes(target, 3U, inner, m5_pb_cstr(inner, 2U, name));
+  }
+  if (l->token_len[i] > 0U) tn += m5_pb_bytes(target + tn, 4U, l->token[i], l->token_len[i]);
+  tn += m5_pb_varint_field(target + tn, 5U, i + 1U);
+  size_t rn = m5_pb_cstr(req, 1U, database);
+  rn += m5_pb_bytes(req + rn, 2U, target, tn);
+  l->live[i] = true;
+  sf7_listen_send(l, req, rn);
+}
+
+static void sf7_listen_remove(sf7_listen_t *l, size_t i) {
+  uint8_t req[200];
+  size_t rn = m5_pb_cstr(req, 1U, "projects/p1/databases/(default)");
+  rn += m5_pb_varint_field(req + rn, 3U, i + 1U);
+  l->live[i] = false;
+  sf7_listen_send(l, req, rn);
+}
+
+static void sf7_listen_sync(sf7_listen_t *l) {
+  uint32_t st = 99U;
+  const char *msg = NULL;
+  uint8_t *frames = NULL;
+  size_t n = 0U;
+  CHECK(femu_services_listen_stream_sync(&l->c->svc, l->ls, l->c->now, &l->c->arena, &st, &msg, &frames, &n));
+  CHECK(st == FEMU_GRPC_OK);
+  sf7_listen_read(l, frames, n);
+}
+
+static void sf7_listen_open(sf7_listen_t *l, sf_ctx_t *c) {
+  memset(l, 0, sizeof(*l));
+  l->c = c;
+  l->ls = femu_services_listen_stream_create(&c->svc);
+  CHECK(l->ls != NULL);
+}
+
+/* The stream ends and another one takes its place; the client keeps its tokens. */
+static void sf7_listen_reconnect(sf7_listen_t *l) {
+  femu_services_listen_stream_destroy(l->ls);
+  l->ls = femu_services_listen_stream_create(&l->c->svc);
+  CHECK(l->ls != NULL);
+  memset(l->live, 0, sizeof(l->live));
+}
+
+static FEMU_TEST_NOINLINE void test_fs_listen_targets_resume(void) {
+  for (int strict = 0; strict <= 1; strict++) {
+    sf_ctx_t c;
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    sf7_put(&c, "r/a", "\"n\":" SF7_I("1"));
+    sf7_put(&c, "r/b", "\"n\":" SF7_I("1"));
+    /* Two documents read at the same time, then again, on one stream. */
+    sf7_listen_t l;
+    sf7_listen_open(&l, &c);
+    sf7_listen_add(&l, "p1", 0U, "r/a", false);
+    CHECK(l.documents == 1U && l.currents == 1U && l.token_len[0] > 0U);
+    sf7_listen_add(&l, "p1", 1U, "r/b", false);
+    CHECK(l.documents == 1U && l.token_len[1] > 0U);
+    sf7_listen_remove(&l, 0U);
+    sf7_listen_remove(&l, 1U);
+    for (size_t i = 0U; i < 2U; i++) {
+      sf7_listen_add(&l, "p1", i, i == 0U ? "r/a" : "r/b", false);
+      CHECK(l.refusals == 0U && l.resets == 0U && l.documents == 0U && l.currents == 1U);
+    }
+    /* A change while both listen: the token of its boundary serves either, here and on another stream. */
+    sf7_put(&c, "r/a", "\"n\":" SF7_I("2"));
+    sf7_listen_sync(&l);
+    CHECK(l.documents == 1U && l.refusals == 0U);
+    sf7_listen_reconnect(&l);
+    for (size_t i = 0U; i < 2U; i++) {
+      sf7_listen_add(&l, "p1", i, i == 0U ? "r/a" : "r/b", false);
+      CHECK(l.refusals == 0U && l.resets == 0U && l.documents == 0U && l.currents == 1U);
+    }
+    /* One the client was away for: the target starts over. */
+    sf7_listen_reconnect(&l);
+    sf7_put(&c, "r/b", "\"n\":" SF7_I("3"));
+    for (size_t i = 0U; i < 2U; i++) {
+      sf7_listen_add(&l, "p1", i, i == 0U ? "r/a" : "r/b", false);
+      CHECK(l.refusals == 0U && l.resets == 1U && l.documents == 1U && l.currents == 1U);
+    }
+    /* A query beside a document: its own token when it is alone, a fresh start from a shared one. Never a refusal. */
+    sf7_listen_add(&l, "p1", 2U, "r", true);
+    CHECK(l.documents == 2U && l.refusals == 0U);
+    sf7_listen_reconnect(&l);
+    sf7_listen_add(&l, "p1", 2U, "r", true);
+    CHECK(l.refusals == 0U && l.currents == 1U && l.documents == 2U && l.resets == 1U && l.filters == 1U);
+    sf7_listen_reconnect(&l);
+    sf7_listen_add(&l, "p1", 2U, "r", true);
+    CHECK(l.refusals == 0U && l.currents == 1U && l.documents == 0U && l.resets == 0U && l.filters == 1U);
+    /* The token of several targets is still bound to its database and whole: another project's stream, and one with a
+     * changed byte, are refused under strict and start over in the emulator profile. */
+    sf7_listen_reconnect(&l);
+    sf7_listen_add(&l, "p1", 0U, "r/a", false);
+    sf7_listen_add(&l, "p1", 1U, "r/b", false);
+    uint8_t shared[64];
+    size_t shared_len = l.token_len[0];
+    CHECK(shared_len == l.token_len[1] && memcmp(l.token[0], l.token[1], shared_len) == 0);
+    memcpy(shared, l.token[0], shared_len);
+    sf7_listen_reconnect(&l);
+    sf7_listen_add(&l, "p2", 0U, "r/a", false);
+    CHECK(l.refusals == (strict ? 1U : 0U) && l.currents == (strict ? 0U : 1U));
+    for (size_t at = 0U; at < shared_len; at++) {
+      sf7_listen_reconnect(&l);
+      memcpy(l.token[0], shared, shared_len);
+      l.token_len[0] = shared_len;
+      l.token[0][at] ^= 1U;
+      sf7_listen_add(&l, "p1", 0U, "r/a", false);
+      CHECK(l.refusals == (strict ? 1U : 0U) && (strict || l.resets == 1U));
+    }
+    /* A reset of the project ends every token's life, not the client's: it starts over. */
+    femu_services_bump_incarnation(&c.svc);
+    sf7_listen_reconnect(&l);
+    memcpy(l.token[0], shared, shared_len);
+    l.token_len[0] = shared_len;
+    sf7_listen_add(&l, "p1", 0U, "r/a", false);
+    CHECK(l.refusals == 0U && l.currents == 1U);
+    femu_services_listen_stream_destroy(l.ls);
+    sf_close(&c);
+  }
+}
+
+/* Fixed-seed property: whatever order a client listens, stops, writes and reconnects in, no token the server gave it is
+ * ever refused, and what it holds after listening is the stored value. */
+static FEMU_TEST_NOINLINE void test_fs_listen_targets_property(void) {
+  uint64_t seed = 0x2545f4914f6cdd1dULL;
+#define SF7_NEXT(n) (seed ^= seed << 13, seed ^= seed >> 7, seed ^= seed << 17, (size_t)(seed % (n)))
+  static const char *const k_paths[SF7_TARGETS] = {"q/a", "q/b", "q/c", "q"};
+  size_t skipped = 0U;
+  for (int strict = 0; strict <= 1; strict++) {
+    sf_ctx_t c;
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    for (size_t i = 0U; i < 3U; i++) sf7_put(&c, k_paths[i], "\"n\":" SF7_I("0"));
+    uint64_t version[3] = {0U}, seen[SF7_TARGETS] = {0U}, writes = 0U;
+    sf7_listen_t l;
+    sf7_listen_open(&l, &c);
+    for (size_t step = 0U; step < 600U; step++) {
+      size_t i = SF7_NEXT(SF7_TARGETS);
+      switch (SF7_NEXT(8U)) {
+        case 0U: {
+          char fields[64];
+          size_t doc = i % 3U;
+          snprintf(fields, sizeof(fields), "\"n\":{\"integerValue\":\"%zu\"}", step + 1U);
+          sf7_put(&c, k_paths[doc], fields);
+          version[doc] = ++writes;
+          sf7_listen_sync(&l);
+          CHECK(l.refusals == 0U);
+          size_t watching = (l.live[doc] ? 1U : 0U) + (l.live[3] ? 1U : 0U);
+          CHECK((l.documents > 0U) == (watching > 0U));
+          for (size_t t = 0U; t < SF7_TARGETS; t++) {
+            if (l.live[t]) seen[t] = writes;
+          }
+          break;
+        }
+        case 1U: sf7_listen_reconnect(&l); break;
+        default:
+          if (l.live[i]) {
+            sf7_listen_remove(&l, i);
+            break;
+          }
+          sf7_listen_add(&l, "p1", i, k_paths[i], i == 3U);
+          CHECK(l.refusals == 0U && l.currents == 1U);
+          /* Nothing is sent again only when the client holds the last version of what it listens to. */
+          if (l.documents == 0U) {
+            uint64_t last = i == 3U ? writes : version[i];
+            CHECK(l.resets == 0U && seen[i] >= last);
+            skipped++;
+          }
+          seen[i] = writes;
+          break;
+      }
+      femu_arena_destroy(&c.arena);
+      CHECK(femu_arena_init(&c.arena, 262144U));
+    }
+    femu_services_listen_stream_destroy(l.ls);
+    sf_close(&c);
+  }
+  CHECK(skipped > 100U);
+#undef SF7_NEXT
+}
+
+/* --- A read time in an answer can be asked for again --- */
+
+/* Every `readTime` has at most microseconds, whatever the clock's nanoseconds, and the read that names it is accepted and
+ * sees the same data: queries, batches, counts, transactions and Listen, before the first write, after it and at an
+ * instant the clock has not left. */
+static FEMU_TEST_NOINLINE void test_fs_read_time_micros(void) {
+  static const uint32_t k_nanos[] = {0U, 1U, 999U, 1000U, 1001U, 123456789U, 999999999U};
+  static const struct {
+    const char *method, *body;
+  } k_reads[] = {
+      {":runQuery", "{%s\"structuredQuery\":{\"from\":[{\"collectionId\":\"t\"}]}}"},
+      {":batchGet", "{%s\"documents\":[\"" SF4_NAME "t/a\"]}"},
+      {":runAggregationQuery",
+       "{%s\"structuredAggregationQuery\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"t\"}]},"
+       "\"aggregations\":[{\"alias\":\"c\",\"count\":{}}]}}"},
+  };
+  for (int strict = 0; strict <= 1; strict++) {
+    for (size_t n = 0U; n < sizeof(k_nanos) / sizeof(k_nanos[0]); n++) {
+      sf_ctx_t c;
+      sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+      int64_t second = femu_services_i128_to_ts(c.now).seconds;
+      for (size_t round = 0U; round < 3U; round++) {
+        /* Before any write, right after one at the same instant, and later. */
+        c.now = femu_i128_from_sec_nanos(second + (round == 2U ? 1 : 0), k_nanos[n]);
+        if (round == 1U) sf7_put(&c, "t/a", "\"n\":" SF7_I("1"));
+        for (size_t r = 0U; r < sizeof(k_reads) / sizeof(k_reads[0]); r++) {
+          char body[1024], instant[64], selector[96];
+          femu_slice_t rb;
+          snprintf(body, sizeof(body), k_reads[r].body, "");
+          CHECK(sf7_post(&c, k_reads[r].method, "owner", body, &rb) == 200U);
+          CHECK(fsc_json_str(rb, "readTime", instant, sizeof(instant)));
+          const char *point = strchr(instant, '.');
+          if (point != NULL && strlen(point) > 8U) fprintf(stderr, "%s %u: %s\n", k_reads[r].method, k_nanos[n], instant);
+          CHECK(point == NULL || strlen(point) <= 8U); /* ".123456Z" */
+          bool found = fsc_has(rb, "\"t/a\"") || fsc_has(rb, "/t/a\"");
+          snprintf(selector, sizeof(selector), "\"readTime\":\"%s\",", instant);
+          snprintf(body, sizeof(body), k_reads[r].body, selector);
+          uint16_t st = sf7_post(&c, k_reads[r].method, "owner", body, &rb);
+          if (st != 200U) fprintf(stderr, "%s at %s: %u %.*s\n", k_reads[r].method, instant, st, (int)rb.len, (const char *)rb.ptr);
+          CHECK(st == 200U && fsc_has(rb, instant));
+          CHECK((fsc_has(rb, "\"t/a\"") || fsc_has(rb, "/t/a\"")) == found);
+          /* A read-only transaction at that instant. */
+          snprintf(selector, sizeof(selector), "{\"options\":{\"readOnly\":{\"readTime\":\"%s\"}}}", instant);
+          CHECK(sf7_post(&c, ":beginTransaction", "owner", selector, &rb) == 200U);
+        }
+        sf7_listen_t l;
+        sf7_listen_open(&l, &c);
+        sf7_listen_add(&l, "p1", 0U, "t/a", false);
+        CHECK(l.last_nanos % 1000 == 0 && (round == 1U || l.last_nanos == (int64_t)(k_nanos[n] / 1000U * 1000U)));
+        femu_services_listen_stream_destroy(l.ls);
+      }
+      sf_close(&c);
+    }
+  }
 }

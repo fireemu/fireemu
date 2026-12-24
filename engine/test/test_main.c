@@ -19991,7 +19991,7 @@ static FEMU_TEST_NOINLINE void test_m8_sign_in_with_custom_token(void) {
       /* Tokens that claim a signature. */
       {ct_request(&arena, "{\"alg\":\"RS256\",\"typ\":\"JWT\"}", "{\"aud\":\"" CT_AUDIENCE "\",\"uid\":\"forged\"}", "c2ln"),
        "\"INVALID_CUSTOM_TOKEN : Invalid assertion format\""},
-      {ct_request(&arena, "{\"alg\":\"RS256\",\"typ\":\"JWT\"}", "{\"aud\":\"" CT_AUDIENCE "\",\"uid\":\"forged\"}", ""),
+      {ct_request(&arena, "{\"alg\":7,\"typ\":\"JWT\"}", "{\"aud\":\"" CT_AUDIENCE "\",\"uid\":\"forged\"}", ""),
        "\"INVALID_CUSTOM_TOKEN : Invalid assertion format\""},
       {ct_request(&arena, "{\"alg\":\"none\",\"typ\":\"JWT\"}", "{\"aud\":\"" CT_AUDIENCE "\",\"uid\":\"forged\"}", "c2ln"),
        "\"INVALID_CUSTOM_TOKEN : Invalid assertion format\""},

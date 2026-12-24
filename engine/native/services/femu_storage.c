@@ -44,6 +44,7 @@
 #include "femu_storage_boundary_scan.h"
 #include "femu_storage_path_scan.h"
 #include "femu_storage_part_split.h"
+#include "femu_storage_inflate_plan.h"
 #include "femu_storage_form_scan.h"
 #include "femu_storage_versions_scan.h"
 #include "femu_storage_md5.h"
@@ -79,6 +80,9 @@ _Static_assert(FEMU_MAX_STORAGE_OBJ_BYTES == FEMU_STORAGE_CONFIG_DEFAULT_OBJECT_
                "the enforced default is the one `config show` reports");
 
 #include <ctype.h>
+#ifndef FEMU_NO_ZLIB
+#include <zlib.h>
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -976,6 +980,110 @@ static bool parse_multipart_two_parts(femu_slice_t body,
   }
   if (out_typed != NULL) *out_typed = femu_storage_multipart_typed(typed[0], typed[1]);
   return true;
+}
+
+#ifndef FEMU_NO_ZLIB
+#define STORAGE_INFLATE_CHUNK (64U * 1024U)
+
+/* Expands the gzip members of `raw` into `dst`, or only counts what they expand to when `dst` is NULL. `*total` never
+ * passes `limit` by more than one byte, so `dst` has room for `limit + 1`. Returns 200, 400 for a damaged or truncated
+ * body, 413 past the limit, or 500 without memory. */
+static uint16_t storage_gunzip(femu_slice_t raw, uint64_t limit, uint8_t *dst, uint64_t *total) {
+  uint8_t scratch[STORAGE_INFLATE_CHUNK];
+  z_stream stream;
+  memset(&stream, 0, sizeof(stream));
+  *total = 0ULL;
+  if (inflateInit2(&stream, 16 + MAX_WBITS) != Z_OK) return 500U;
+  size_t at = 0U;
+  uint32_t step;
+  do {
+    size_t feed = femu_storage_inflate_feed(raw.len - at, STORAGE_INFLATE_CHUNK);
+    size_t room = femu_storage_inflate_room(*total, limit, STORAGE_INFLATE_CHUNK);
+    stream.next_in = (Bytef *)(uintptr_t)(raw.ptr + at);
+    stream.avail_in = (uInt)feed;
+    stream.next_out = dst != NULL ? dst + *total : scratch;
+    stream.avail_out = (uInt)room;
+    int code = inflate(&stream, Z_NO_FLUSH);
+    size_t made = room - stream.avail_out;
+    feed -= stream.avail_in;
+    at += feed;
+    *total += made;
+    if (code == Z_MEM_ERROR) {
+      (void)inflateEnd(&stream);
+      return 500U;
+    }
+    step = femu_storage_inflate_step(code != Z_OK && code != Z_STREAM_END && code != Z_BUF_ERROR, code == Z_STREAM_END,
+                                     feed > 0U || made > 0U, at == raw.len, *total > limit);
+    if (step == 2U && inflateReset(&stream) != Z_OK) step = 3U;
+  } while (step == 0U || step == 2U);
+  (void)inflateEnd(&stream);
+  return step == 1U ? 200U : step == 4U ? 413U : 400U;
+}
+#endif
+
+/* The body of a multipart upload whose parts are to be read: the request's own, or what it expands to under
+ * `Content-Encoding: gzip`, as the Java client sends `bucket.create(name, bytes, type)`. The first pass counts, so
+ * memory is taken only for a body within the limit and never for more than it holds. Returns 200, or the status of the
+ * refusal (`*out_why` says why): 400, 413, 415 in a build without zlib, 500 without memory. */
+static uint16_t storage_multipart_body(const femu_http1_req_t *req, uint64_t object_limit, femu_arena_t *arena,
+                                       femu_slice_t *out, const char **out_why) {
+  femu_slice_t coding = femu_slice_from_cstr("");
+  bool named = femu_http1_get_header(req, "content-encoding", &coding) && ascii_ieq_cstr(coding, "gzip");
+  *out = req->body;
+  *out_why = "";
+  if (req->body.len == 0U || !femu_storage_gzip_body(named, req->body.ptr, req->body.len)) return 200U;
+#ifdef FEMU_NO_ZLIB
+  (void)object_limit;
+  (void)arena;
+  *out_why = "gzip request bodies are not supported in this build";
+  return 415U;
+#else
+  uint64_t total = 0ULL, again = 0ULL;
+  uint16_t status = storage_gunzip(req->body, femu_storage_inflate_limit(object_limit), NULL, &total);
+  if (status == 200U) {
+    uint8_t *bytes = total < SIZE_MAX ? (uint8_t *)femu_arena_alloc(arena, (size_t)total + 1U) : NULL;
+    status = bytes == NULL ? 500U : storage_gunzip(req->body, total, bytes, &again);
+    if (status == 200U) *out = femu_slice_from_bytes(bytes, (size_t)again);
+  }
+  *out_why = status == 413U ? "object too large" : status == 400U ? "invalid gzip request body" : "";
+  return status;
+#endif
+}
+
+/* How the shared port read a multipart body: 200, or the refusal's status and message. */
+typedef struct {
+  uint16_t status;
+  const char *why;
+} storage_parts_t;
+
+static storage_parts_t storage_multipart_parts(const femu_http1_req_t *req, uint64_t object_limit, femu_slice_t boundary,
+                                               femu_arena_t *arena, femu_slice_t *meta, femu_slice_t *media_type,
+                                               femu_slice_t *media) {
+  femu_slice_t whole;
+  storage_parts_t parts;
+  parts.status = storage_multipart_body(req, object_limit, arena, &whole, &parts.why);
+  if (parts.status == 200U && !parse_multipart_two_parts(whole, boundary, meta, media_type, media, NULL)) {
+    parts.status = 400U;
+    parts.why = "Malformed multipart/related payload";
+  }
+  return parts;
+}
+
+static bool storage_refuse_parts(bool is_gcs, femu_arena_t *arena, const storage_parts_t *parts, uint16_t *out_status,
+                                 const char **out_reason, const char **out_content_type, femu_slice_t *out_body) {
+  switch (parts->status) {
+    case 413U:
+      return reply_storage_err(is_gcs, arena, 413U, "Payload Too Large", "uploadTooLarge", parts->why, out_status, out_reason,
+                               out_content_type, out_body);
+    case 415U:
+      return reply_storage_err(is_gcs, arena, 415U, "Unsupported Media Type", "invalid", parts->why, out_status, out_reason,
+                               out_content_type, out_body);
+    case 500U:
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    default:
+      return reply_storage_err(is_gcs, arena, 400U, "Bad Request", "invalid", parts->why, out_status, out_reason,
+                               out_content_type, out_body);
+  }
 }
 
 /* --- Commit Object Helper (Shared by Raw, Multipart, & Resumable Finalize) --- */
@@ -2618,10 +2726,10 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
                                out_status, out_reason, out_content_type, out_body);
     }
     femu_slice_t meta_part, part1_ct, media_part;
-    if (!parse_multipart_two_parts(req->body, boundary, &meta_part, &part1_ct, &media_part, NULL)) {
-      return reply_storage_err(is_gcs, arena, 400U, "Bad Request", "invalid",
-                               "Malformed multipart/related payload",
-                               out_status, out_reason, out_content_type, out_body);
+    storage_parts_t parts = storage_multipart_parts(req, femu_storage_object_limit(&svc->profile), boundary, arena,
+                                                    &meta_part, &part1_ct, &media_part);
+    if (parts.status != 200U) {
+      return storage_refuse_parts(is_gcs, arena, &parts, out_status, out_reason, out_content_type, out_body);
     }
     femu_json_val_t jmeta;
     const femu_json_val_t *jmeta_ptr = NULL;

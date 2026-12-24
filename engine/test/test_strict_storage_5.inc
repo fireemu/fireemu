@@ -39,7 +39,14 @@
   X(test_strict_storage5_multipart_part_count) \
   X(test_strict_storage5_bare_word_metadata) \
   X(test_strict_storage5_fb_multipart_data_type) \
-  X(test_strict_storage5_last_session_slot)
+  X(test_strict_storage5_last_session_slot) \
+  X(test_strict_storage5_multipart_gzip) \
+  X(test_storage_shared_multipart_gzip) \
+  X(test_strict_storage5_multipart_gzip_property)
+
+#ifndef FEMU_NO_ZLIB
+#include <zlib.h>
+#endif
 
 #define S5_HDRS(...) ((const s2_hdr_t[]){__VA_ARGS__}), (sizeof((const s2_hdr_t[]){__VA_ARGS__}) / sizeof(s2_hdr_t))
 #define S5_NONE NULL, 0U
@@ -1643,3 +1650,232 @@ static FEMU_TEST_NOINLINE void test_strict_storage5_last_session_slot(void) {
                     "abcd") == 404U);
   s2_close(&s);
 }
+
+/* --- A multipart request under `Content-Encoding: gzip` ---
+ *
+ * The Java client compresses the whole `multipart/related` request of `bucket.create(name, bytes, type)`. The parts are
+ * those of the expanded body, and the object is stored as its data part says: nothing of the transfer coding stays. */
+#ifndef FEMU_NO_ZLIB
+
+/* `len` bytes at `src` as one gzip member at `out`; its size. */
+static size_t s5_gzip(const char *src, size_t len, uint8_t *out, size_t cap) {
+  z_stream z;
+  memset(&z, 0, sizeof(z));
+  CHECK(deflateInit2(&z, 9, Z_DEFLATED, 16 + MAX_WBITS, 8, Z_DEFAULT_STRATEGY) == Z_OK);
+  z.next_in = (Bytef *)(uintptr_t)src;
+  z.avail_in = (uInt)len;
+  z.next_out = out;
+  z.avail_out = (uInt)cap;
+  CHECK(deflate(&z, Z_FINISH) == Z_STREAM_END);
+  size_t made = cap - z.avail_out;
+  CHECK(deflateEnd(&z) == Z_OK);
+  return made;
+}
+
+/* A two-part body around `data`; its size. */
+static size_t s5_two_parts(char *out, size_t cap, const char *data, size_t len) {
+  int head = snprintf(out, cap,
+                      "--XB\r\nContent-Type: application/json\r\n\r\n{\"contentType\":\"text/x-gz\",\"metadata\":{\"k\":\"v\"}}\r\n"
+                      "--XB\r\nContent-Type: text/plain\r\n\r\n");
+  CHECK(head > 0 && (size_t)head + len + 16U < cap);
+  memcpy(out + head, data, len);
+  memcpy(out + (size_t)head + len, "\r\n--XB--\r\n", 10U);
+  return (size_t)head + len + 10U;
+}
+
+typedef struct {
+  const char *route;
+  const char *protocol;
+} s5_gzip_route_t;
+static const s5_gzip_route_t k_s5_gzip_routes[] = {
+    {"/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=multipart&name=%s", NULL},
+    {"/v0/b/" SS_BUCKET "/o?uploadType=multipart&name=%s", "multipart"},
+};
+
+static uint16_t s5_gzip_send(s2_env_t *s, size_t route, const char *name, const char *coding, const void *body, size_t len) {
+  char target[256];
+  snprintf(target, sizeof(target), k_s5_gzip_routes[route].route, name);
+  const s2_hdr_t headers[] = {{"content-type", "multipart/related; boundary=XB"},
+                              {"x-goog-upload-protocol", k_s5_gzip_routes[route].protocol},
+                              {"Content-Encoding", coding}};
+  return s2_send_body(s, S2_START, "POST", target, headers, 3U, (const char *)body, len);
+}
+
+/* The stored bytes of `name` are `want`, and its type and encoding are those of the parts. */
+static void s5_gzip_check(s2_env_t *s, const char *name, const char *want, size_t len) {
+  char target[256];
+  snprintf(target, sizeof(target), "/storage/v1/b/" SS_BUCKET "/o/%s", name);
+  CHECK(s2_send(s, "GET", target, S5_NONE) == 200U);
+  CHECK(s3_str_is(s, "contentType", "text/x-gz") && s3_str_is(s, "metadata.k", "v"));
+  CHECK(!s3_has(s, "contentEncoding"));
+  snprintf(target, sizeof(target), "/storage/v1/b/" SS_BUCKET "/o/%s?alt=media", name);
+  CHECK(s2_send(s, "GET", target, S5_NONE) == 200U);
+  CHECK(g_s2.body.len == len && (len == 0U || memcmp(g_s2.body.ptr, want, len) == 0));
+}
+
+static FEMU_TEST_NOINLINE void test_strict_storage5_multipart_gzip(void) {
+  static char plain[4096];
+  static uint8_t packed[8192];
+  size_t n = s5_two_parts(plain, sizeof(plain), "Hello", 5U);
+  for (int strict = 1; strict >= 0; strict--) {
+    for (size_t r = 0U; r < 2U; r++) {
+      s2_env_t s;
+      s5_open(&s, strict != 0, SS_ALLOW_ALL);
+      /* The coding's name in any case. */
+      size_t z = s5_gzip(plain, n, packed, sizeof(packed));
+      CHECK(s5_gzip_send(&s, r, "g.txt", "gzip", packed, z) == 200U);
+      s5_gzip_check(&s, "g.txt", "Hello", 5U);
+      CHECK(s5_gzip_send(&s, r, "g2.txt", "GZip", packed, z) == 200U);
+      s5_gzip_check(&s, "g2.txt", "Hello", 5U);
+      /* Two members, split inside a part, are one body. */
+      size_t first = s5_gzip(plain, 70U, packed, sizeof(packed));
+      size_t second = s5_gzip(plain + 70U, n - 70U, packed + first, sizeof(packed) - first);
+      CHECK(s5_gzip_send(&s, r, "members.txt", "gzip", packed, first + second) == 200U);
+      s5_gzip_check(&s, "members.txt", "Hello", 5U);
+      /* A body that is not compressed at all is read as it is, whatever the header says. */
+      CHECK(s5_gzip_send(&s, r, "plain.txt", "gzip", plain, n) == 200U);
+      s5_gzip_check(&s, "plain.txt", "Hello", 5U);
+      CHECK(s5_gzip_send(&s, r, "identity.txt", "identity", plain, n) == 200U);
+      /* A compressed body without the header is no multipart body. */
+      z = s5_gzip(plain, n, packed, sizeof(packed));
+      CHECK(s5_gzip_send(&s, r, "bare.txt", NULL, packed, z) == 400U && !s5_stored(&s, "bare.txt"));
+      /* Every truncation, a damaged checksum, length or block, and bytes after the end store nothing. */
+      for (size_t cut = 2U; cut < z; cut++) {
+        CHECK(s5_gzip_send(&s, r, "bad.txt", "gzip", packed, cut) == 400U);
+      }
+      for (size_t at = z - 8U; at < z; at += 4U) {
+        packed[at] ^= 1U;
+        CHECK(s5_gzip_send(&s, r, "bad.txt", "gzip", packed, z) == 400U);
+        packed[at] ^= 1U;
+      }
+      packed[10] = 7U; /* a final block of the reserved type */
+      CHECK(s5_gzip_send(&s, r, "bad.txt", "gzip", packed, z) == 400U);
+      z = s5_gzip(plain, n, packed, sizeof(packed));
+      packed[z] = 'x';
+      CHECK(s5_gzip_send(&s, r, "bad.txt", "gzip", packed, z + 1U) == 400U);
+      CHECK(!s5_stored(&s, "bad.txt"));
+      s2_close(&s);
+    }
+  }
+  /* What it expands to is bounded: an object of the limit is stored, one byte more is refused, and so is a small body
+   * that expands far beyond the limit, which is never expanded in full. */
+  const size_t k_limit = 100000U, k_bomb = 64U * 1024U * 1024U;
+  char *big = (char *)calloc(1U, k_bomb);
+  char *body = (char *)malloc(k_limit + 1024U);
+  uint8_t *small = (uint8_t *)malloc(k_bomb / 512U);
+  CHECK(big != NULL && body != NULL && small != NULL);
+  for (int strict = 1; strict >= 0; strict--) {
+    for (size_t r = 0U; r < 2U; r++) {
+      s2_env_t s;
+      s5_open(&s, strict != 0, SS_ALLOW_ALL);
+      s.e.svc.profile.storage_max_object_bytes = k_limit;
+      for (size_t over = 0U; over < 2U; over++) {
+        size_t len = s5_two_parts(body, k_limit + 1024U, big, k_limit + over);
+        size_t z = s5_gzip(body, len, small, k_bomb / 512U);
+        const char *name = over == 0U ? "limit.bin" : "over.bin";
+        CHECK(s5_gzip_send(&s, r, name, "gzip", small, z) == (over == 0U ? 200U : 413U));
+        CHECK(s5_stored(&s, name) == (over == 0U));
+      }
+      size_t z = s5_gzip(big, k_bomb, small, k_bomb / 512U);
+      CHECK(s5_gzip_send(&s, r, "bomb.bin", "gzip", small, z) == 413U && !s5_stored(&s, "bomb.bin"));
+      s2_close(&s);
+    }
+  }
+  free(small);
+  free(body);
+  free(big);
+}
+
+/* The shared port reads the same bodies, on both upload paths, and refuses the same ones. */
+static FEMU_TEST_NOINLINE void test_storage_shared_multipart_gzip(void) {
+  static char plain[4096], big[2048];
+  static uint8_t packed[8192];
+  static const char *const k_paths[] = {"/upload/storage/v1/b/bkt/o", "/v0/b/bkt/o"};
+  size_t n = s5_two_parts(plain, sizeof(plain), "Hello", 5U);
+  for (size_t p = 0U; p < 2U; p++) {
+    femu_cow_btree_t tree;
+    femu_btree_init(&tree);
+    femu_services_t svc;
+    femu_arena_t arena;
+    CHECK(femu_services_init(&svc, &tree) && femu_arena_init(&arena, 524288U));
+    femu_i128_t now = femu_i128_from_sec_nanos(1700000000LL, 0U);
+    femu_http_header_t xh[16];
+    size_t xhc = 0U;
+    femu_slice_t body;
+    const femu_http_header_t headers[] = {
+        {femu_slice_from_cstr("content-type"), femu_slice_from_cstr("multipart/related; boundary=XB")},
+        kFixtureOwner,
+        {femu_slice_from_cstr("content-encoding"), femu_slice_from_cstr("gzip")}};
+#define S5_SHARED(name, bytes, len, count) \
+  m6_dispatch_req(&svc, &arena, now, "POST", k_paths[p], "uploadType=multipart&name=" name, headers, (count), \
+                  femu_slice_from_bytes((const uint8_t *)(bytes), (len)), xh, &xhc, &body)
+    size_t z = s5_gzip(plain, n, packed, sizeof(packed));
+    CHECK(S5_SHARED("g.txt", packed, z, 3U) == 200U);
+    CHECK(memmem(body.ptr, body.len, "\"size\":\"5\"", 10U) != NULL);
+    CHECK(S5_SHARED("plain.txt", plain, n, 3U) == 200U);
+    CHECK(S5_SHARED("bare.txt", packed, z, 2U) == 400U);
+    CHECK(S5_SHARED("cut.txt", packed, z - 1U, 3U) == 400U);
+    svc.profile.storage_max_object_bytes = 1000U;
+    /* The room beyond the object's limit is for the metadata part: an object past it is still refused. */
+    memset(big, 'a', sizeof(big));
+    size_t len = s5_two_parts(plain, sizeof(plain), big, 1001U);
+    z = s5_gzip(plain, len, packed, sizeof(packed));
+    CHECK(S5_SHARED("over.txt", packed, z, 3U) == 413U);
+    /* A small body that expands past that room too keeps its own answer: it is not read as malformed parts. */
+    const size_t k_bomb = 5U * 1024U * 1024U;
+    char *zeros = (char *)calloc(1U, k_bomb);
+    CHECK(zeros != NULL);
+    z = s5_gzip(zeros, k_bomb, packed, sizeof(packed));
+    free(zeros);
+    CHECK(S5_SHARED("bomb.txt", packed, z, 3U) == 413U);
+    n = s5_two_parts(plain, sizeof(plain), "Hello", 5U);
+#undef S5_SHARED
+    femu_arena_destroy(&arena);
+    femu_services_destroy(&svc);
+    femu_btree_destroy(&tree);
+  }
+}
+
+/* Fixed-seed property: for data of any bytes and any split of the body into gzip members, the compressed request stores
+ * what the plain one stores, and flipping a byte of it never stores anything else than the same data. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_multipart_gzip_property(void) {
+  static char data[40000], plain[41000];
+  static uint8_t packed[90000];
+  uint64_t seed = 0x5f3759df9e3779b9ULL;
+#define S5_NEXT() (seed ^= seed << 13, seed ^= seed >> 7, seed ^= seed << 17)
+  for (unsigned round = 0U; round < 48U; round++) {
+    s2_env_t s;
+    s5_open(&s, round % 2U == 0U, SS_ALLOW_ALL);
+    size_t len = (size_t)(S5_NEXT() % (round % 4U == 0U ? sizeof(data) : 64U));
+    unsigned spread = round % 3U == 0U ? 256U : 3U;
+    for (size_t i = 0U; i < len; i++) data[i] = (char)('A' + (int)(S5_NEXT() % spread));
+    /* The data never holds the delimiter: a line cannot start with it. */
+    for (size_t i = 0U; i < len; i++) data[i] = data[i] == '\n' ? '_' : data[i];
+    size_t n = s5_two_parts(plain, sizeof(plain), data, len);
+    size_t z = 0U, at = 0U;
+    while (at < n) {
+      size_t take = 1U + (size_t)(S5_NEXT() % n);
+      if (take > n - at) take = n - at;
+      z += s5_gzip(plain + at, take, packed + z, sizeof(packed) - z);
+      at += take;
+      if (z > sizeof(packed) - 45000U) break;
+    }
+    if (at < n) z += s5_gzip(plain + at, n - at, packed + z, sizeof(packed) - z);
+    size_t route = round / 2U % 2U;
+    CHECK(s5_gzip_send(&s, route, "p.bin", "gzip", packed, z) == 200U);
+    s5_gzip_check(&s, "p.bin", data, len);
+    size_t flip = (size_t)(S5_NEXT() % z);
+    packed[flip] ^= (uint8_t)(1U << (S5_NEXT() % 8U));
+    uint16_t status = s5_gzip_send(&s, route, "q.bin", "gzip", packed, z);
+    CHECK(status == 200U || status == 400U);
+    if (status == 200U) s5_gzip_check(&s, "q.bin", data, len); /* a header byte gzip does not check */
+    else CHECK(!s5_stored(&s, "q.bin"));
+    s2_close(&s);
+  }
+#undef S5_NEXT
+}
+#else
+static FEMU_TEST_NOINLINE void test_strict_storage5_multipart_gzip(void) {}
+static FEMU_TEST_NOINLINE void test_storage_shared_multipart_gzip(void) {}
+static FEMU_TEST_NOINLINE void test_strict_storage5_multipart_gzip_property(void) {}
+#endif

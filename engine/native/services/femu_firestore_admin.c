@@ -778,14 +778,21 @@ static femu_fs_ttl_catalog_t *fsa_ttl_copy(const femu_fs_ttl_catalog_t *from) {
   return to;
 }
 
-/* Whether a capture of `project` takes a row of `row`'s project. An absent project (a test world's copy) takes all. */
-static bool fsa_captures(const char *row, femu_slice_t project) { return project.ptr == NULL || fsa_eq(row, project); }
+/* The projects a snapshot covers; without a predicate (a test world's copy), all of them. */
+typedef struct {
+  bool (*includes)(void *, femu_slice_t);
+  void *ctx;
+} fsa_scope_t;
 
-/* The field overrides of `project`, in the order they are in. */
-static bool fsa_capture_overrides(femu_fs_admin_t *copy, const femu_fs_admin_t *live, femu_slice_t project) {
+static bool fsa_covers(fsa_scope_t scope, const char *project) {
+  return scope.includes == NULL || scope.includes(scope.ctx, femu_slice_from_cstr(project));
+}
+
+/* The field overrides of the scope's projects, in the order they are in. */
+static bool fsa_capture_overrides(femu_fs_admin_t *copy, const femu_fs_admin_t *live, fsa_scope_t scope) {
   fsa_override_t **field = &copy->fields;
   for (const fsa_override_t *p = live->fields; p; p = p->next) {
-    if (!fsa_captures(p->project, project)) continue;
+    if (!fsa_covers(scope, p->project)) continue;
     if ((*field = fsa_override_copy(p)) == NULL) return false;
     field = &(*field)->next;
   }
@@ -793,10 +800,10 @@ static bool fsa_capture_overrides(femu_fs_admin_t *copy, const femu_fs_admin_t *
 }
 
 /* And its TTL policies. */
-static bool fsa_capture_ttl(femu_fs_admin_t *copy, const femu_fs_admin_t *live, femu_slice_t project) {
+static bool fsa_capture_ttl(femu_fs_admin_t *copy, const femu_fs_admin_t *live, fsa_scope_t scope) {
   femu_fs_ttl_catalog_t **ttl = &copy->ttl;
   for (const femu_fs_ttl_catalog_t *p = live->ttl; p; p = p->next) {
-    if (!fsa_captures(p->project, project)) continue;
+    if (!fsa_covers(scope, p->project)) continue;
     if ((*ttl = fsa_ttl_copy(p)) == NULL) return false;
     ttl = &(*ttl)->next;
   }
@@ -817,11 +824,11 @@ static bool fsa_capture_row(fsa_rows_t from, const char *row, char *copy) {
   return from.own == NULL || from.own(row, copy);
 }
 
-/* Copies the rows of `project` to `*to`. A row whose copy fails is not counted. */
-static bool fsa_capture_rows(fsa_rows_t from, femu_slice_t project, void **to, size_t *count, size_t *cap) {
+/* Copies the rows of the scope's projects to `*to`. A row whose copy fails is not counted. */
+static bool fsa_capture_rows(fsa_rows_t from, fsa_scope_t scope, void **to, size_t *count, size_t *cap) {
   for (size_t i = 0U; i < from.count; i++) {
     const char *row = (const char *)from.rows + i * from.size;
-    if (!fsa_captures(row, project)) continue;
+    if (!fsa_covers(scope, row)) continue;
     if (!fsa_grow(to, cap, *count, from.size, from.most) ||
         !fsa_capture_row(from, row, (char *)*to + *count * from.size)) return false;
     (*count)++;
@@ -835,22 +842,29 @@ static bool fsa_index_own(const void *from, void *to) {
   return fsa_def_copy(&((const fsa_index_t *)from)->def, &((fsa_index_t *)to)->def);
 }
 
-femu_fs_admin_t *femu_fs_admin_capture(const femu_fs_admin_t *live, femu_slice_t project) {
+femu_fs_admin_t *femu_fs_admin_capture_where(const femu_fs_admin_t *live, bool (*includes)(void *, femu_slice_t), void *ctx) {
+  const fsa_scope_t scope = {includes, ctx};
   femu_fs_admin_t *copy = calloc(1U, sizeof(*copy));
   if (copy == NULL || live == NULL) return copy;
 #define ROWS(rows, count, cap, most, own) \
-  fsa_capture_rows((fsa_rows_t){live->rows, live->count, sizeof(*live->rows), most, own}, project, (void **)&copy->rows, &copy->count, &copy->cap)
+  fsa_capture_rows((fsa_rows_t){live->rows, live->count, sizeof(*live->rows), most, own}, scope, (void **)&copy->rows, &copy->count, &copy->cap)
   bool ok = ROWS(dbs, db_count, db_cap, FSA_MAX_DATABASES, NULL) &&
             ROWS(deleted, deleted_count, deleted_cap, FSA_MAX_DELETED, NULL) &&
             ROWS(withdrawn, withdrawn_count, withdrawn_cap, FSA_MAX_INDEXES, NULL) &&
             ROWS(dropped, dropped_count, dropped_cap, FSA_MAX_DELETED, NULL) &&
             ROWS(ops, op_count, op_cap, FSA_MAX_OPERATIONS, fsa_op_own) &&
             ROWS(indexes, index_count, index_cap, FSA_MAX_INDEXES, fsa_index_own) &&
-            fsa_capture_overrides(copy, live, project) && fsa_capture_ttl(copy, live, project);
+            fsa_capture_overrides(copy, live, scope) && fsa_capture_ttl(copy, live, scope);
 #undef ROWS
   if (ok) return copy;
   femu_fs_admin_destroy(copy);
   return NULL;
+}
+
+static bool fsa_is_project(void *ctx, femu_slice_t project) { return femu_slice_eq(*(const femu_slice_t *)ctx, project); }
+
+femu_fs_admin_t *femu_fs_admin_capture(const femu_fs_admin_t *live, femu_slice_t project) {
+  return femu_fs_admin_capture_where(live, fsa_is_project, &project);
 }
 
 static bool fsa_configured_defs_copy(const fsa_configured_t *from, fsa_configured_t *to) {
@@ -913,7 +927,7 @@ static bool fsa_bucket_owners_copy(const femu_fs_admin_t *live, femu_fs_admin_t 
 }
 
 femu_fs_admin_t *femu_fs_admin_clone(const femu_fs_admin_t *live) {
-  femu_fs_admin_t *copy = femu_fs_admin_capture(live, femu_slice_from_bytes(NULL, 0U));
+  femu_fs_admin_t *copy = femu_fs_admin_capture_where(live, NULL, NULL);
   if (copy == NULL || live == NULL) return copy;
   copy->cooldown_seconds = live->cooldown_seconds;
   copy->started = live->started;
@@ -959,14 +973,15 @@ uint64_t femu_fs_admin_captured_bytes(const femu_fs_admin_t *captured) {
   return total;
 }
 
-bool femu_fs_admin_prepare_restore(femu_services_t *svc, const femu_fs_admin_t *captured, femu_slice_t project,
-                                   femu_fs_admin_t **prepared) {
+bool femu_fs_admin_prepare_restore_where(femu_services_t *svc, const femu_fs_admin_t *captured,
+                                         bool (*includes)(void *, femu_slice_t), void *ctx, femu_fs_admin_t **prepared) {
+  const fsa_scope_t scope = {includes, ctx};
   *prepared = NULL;
   femu_fs_admin_t *live = fsa_of(svc);
   if (live == NULL) return false;
 #define RESERVE(rows, count, cap, most) do { \
     size_t own = 0U, needed; \
-    for (size_t i = 0U; i < live->count; i++) own += fsa_eq(live->rows[i].project, project) ? 1U : 0U; \
+    for (size_t i = 0U; i < live->count; i++) own += fsa_covers(scope, live->rows[i].project) ? 1U : 0U; \
     if (!femu_fs_admin_restored_rows(live->count, own, captured->count, (most), &needed)) return false; \
     while (live->cap < needed) { \
       if (!fsa_grow((void **)&live->rows, &live->cap, live->cap, sizeof(*live->rows), (most))) return false; \
@@ -979,17 +994,21 @@ bool femu_fs_admin_prepare_restore(femu_services_t *svc, const femu_fs_admin_t *
   RESERVE(ops, op_count, op_cap, FSA_MAX_OPERATIONS);
   RESERVE(indexes, index_count, index_cap, FSA_MAX_INDEXES);
 #undef RESERVE
-  *prepared = femu_fs_admin_capture(captured, project);
+  *prepared = femu_fs_admin_capture_where(captured, includes, ctx);
   return *prepared != NULL;
 }
 
-static bool fsa_is_project(void *ctx, femu_slice_t project) { return femu_slice_eq(*(const femu_slice_t *)ctx, project); }
+bool femu_fs_admin_prepare_restore(femu_services_t *svc, const femu_fs_admin_t *captured, femu_slice_t project,
+                                   femu_fs_admin_t **prepared) {
+  return femu_fs_admin_prepare_restore_where(svc, captured, fsa_is_project, &project, prepared);
+}
 
-void femu_fs_admin_commit_restore(femu_services_t *svc, femu_slice_t project, femu_fs_admin_t *prepared) {
+void femu_fs_admin_commit_restore_where(femu_services_t *svc, bool (*includes)(void *, femu_slice_t), void *ctx,
+                                        femu_fs_admin_t *prepared) {
   femu_fs_admin_t *live = svc->fs_admin;
   size_t owners = live->bucket_owner_count;
   live->bucket_owner_count = 0U; /* a restore gives no bucket back */
-  femu_fs_admin_reset(live, fsa_is_project, &project);
+  femu_fs_admin_reset(live, includes, ctx);
   live->bucket_owner_count = owners;
   /* The rows move, so `prepared` keeps none of the memory they point to. */
 #define MOVE(rows, count) do { \
@@ -1008,15 +1027,22 @@ void femu_fs_admin_commit_restore(femu_services_t *svc, femu_slice_t project, fe
   while (*field) field = &(*field)->next;
   *field = prepared->fields;
   prepared->fields = NULL;
-  /* The policies are kept in project order (`fsa_store_ttl`). */
+  /* The policies are kept in project order (`fsa_store_ttl`), and `prepared` has them in that order: one merge. What is
+   * left of the live ones belongs to other projects, so no two rows compare equal. */
   femu_fs_ttl_catalog_t **ttl = &live->ttl;
-  while (*ttl && femu_slice_cmp(femu_slice_from_cstr((*ttl)->project), project) < 0) ttl = &(*ttl)->next;
-  femu_fs_ttl_catalog_t *after = *ttl;
-  *ttl = prepared->ttl;
-  while (*ttl) ttl = &(*ttl)->next;
-  *ttl = after;
-  prepared->ttl = NULL;
+  while (prepared->ttl) {
+    femu_fs_ttl_catalog_t *row = prepared->ttl;
+    while (*ttl && strcmp((*ttl)->project, row->project) <= 0) ttl = &(*ttl)->next;
+    prepared->ttl = row->next;
+    row->next = *ttl;
+    *ttl = row;
+    ttl = &row->next;
+  }
   femu_fs_admin_destroy(prepared);
+}
+
+void femu_fs_admin_commit_restore(femu_services_t *svc, femu_slice_t project, femu_fs_admin_t *prepared) {
+  femu_fs_admin_commit_restore_where(svc, fsa_is_project, &project, prepared);
 }
 
 /* `AdminCatalog::get`: a record, made on first sight for a database that exists without a create and was never

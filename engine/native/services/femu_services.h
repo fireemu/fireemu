@@ -489,6 +489,7 @@ typedef struct {
   uint64_t snap_storage_gen[FEMU_BTREE_MAX_SNAPSHOTS];
   struct femu_rules_snapshot *snap_rules[FEMU_BTREE_MAX_SNAPSHOTS];
   femu_fs_timeline_t *snap_fs_timelines[FEMU_BTREE_MAX_SNAPSHOTS];
+  struct femu_fs_admin *snap_fs_admin[FEMU_BTREE_MAX_SNAPSHOTS]; /* the Admin catalog but for the named sessions' projects */
   uint8_t jwt_secret_buf[32];
   femu_slice_t jwt_secret;           /* Per-session 32-byte CSPRNG HS256 signing secret */
   /* The key of the stored password digests, derived from the first `jwt_secret`. A test world inherits it, so accounts

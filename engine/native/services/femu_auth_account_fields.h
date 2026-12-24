@@ -120,6 +120,16 @@ static inline uint32_t femu_auth_email_verification(bool email, bool verified, b
   return email || recorded ? 1U : 0U;
 }
 
+/* Whether an update leaves the account's sessions marked as revoked. An administrator's `validSince` marks them in both
+ * profiles, except that the number 0 takes the mark away in the emulator profile (`before` is what the account had).
+ * A new password or address marks them in the strict profile only. */
+static inline bool femu_auth_since_marked(bool strict, bool before, bool credentials, bool admin_since, bool number_zero)
+  _ensures(return == (strict ? (before || credentials || admin_since) : admin_since ? !number_zero : before))
+{
+  if (strict) return before || credentials || admin_since;
+  return admin_since ? !number_zero : before;
+}
+
 static inline bool femu_auth_report_since(bool present, bool password, bool custom, bool admin, bool revoked, bool federated)
   _ensures(return == (present && (password || custom || admin || revoked || federated)))
 {

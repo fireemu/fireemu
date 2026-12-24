@@ -160,10 +160,11 @@ static uint16_t s7c_prov_run(const s7c_prov_t *r) {
     snprintf(value, sizeof(value), "%s", r->valid ? "\"US-CENTRAL1\"" : "\"invalid\"");
   }
   bool post = strcmp(r->method, "POST") == 0;
+  /* A creation names a bucket of its own: the one the upload made is a conflict. */
   if (post && strcmp(r->field, "name") == 0) {
-    snprintf(body, sizeof(body), "{\"name\":\"%s\"}", S3_BUCKET);
+    snprintf(body, sizeof(body), "{\"name\":\"s7c-created\"}");
   } else if (post) {
-    snprintf(body, sizeof(body), "{\"name\":\"%s\",\"%s\":%s}", S3_BUCKET, r->field, value);
+    snprintf(body, sizeof(body), "{\"name\":\"s7c-created\",\"%s\":%s}", r->field, value);
   } else {
     snprintf(body, sizeof(body), "{\"%s\":%s}", r->field, value);
   }

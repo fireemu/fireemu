@@ -14,6 +14,7 @@
   X(test_storage_uploads_expire)              \
   X(test_storage_uploads_follow_their_session) \
   X(test_session_snapshot_field_config)       \
+  X(test_default_snapshot_admin_catalog)      \
   X(test_auth_codes_are_bounded)              \
   X(test_auth_enrollment_codes_are_bounded)   \
   X(test_storage_class_restores)              \
@@ -381,6 +382,95 @@ static FEMU_TEST_NOINLINE void test_session_snapshot_field_config(void) {
   CHECK(strstr(cleared, "/indexes/") == NULL && strstr(cleared, "ttlConfig") == NULL && strstr(cleared, "/operations/") == NULL);
   CHECK(strcmp(r9_catalog(&a, A7_Q), sibling) == 0);
   CHECK(femu_session_scope_remove(svc, a.reg, q) == 200U);
+  a7_close(&a);
+}
+
+/* The same for the daemon's own snapshots (`world.checkpoint()` and `restore()`, `fireemu snapshot`): a restore brings back
+   the databases, their settings and the ids a deletion keeps taken, for every project but those of the named sessions. */
+static FEMU_TEST_NOINLINE void test_default_snapshot_admin_catalog(void) {
+  static const char k_native[] = "{\"type\":\"FIRESTORE_NATIVE\",\"locationId\":\"nam5\"}";
+  a7_env_t a;
+  a7_open(&a, false, false, true);
+  femu_services_t *svc = &a.x.e.svc;
+  femu_slice_t p = femu_slice_from_cstr(A7_P), empty = femu_slice_from_cstr("empty"), full = femu_slice_from_cstr("full");
+  CHECK(svc->fs_admin == NULL);
+  CHECK(femu_services_checkpoint(svc, empty) == FEMU_STORE_OK);
+  /* Around the named session's project in the order of the policies' list, and right before it. */
+  static const char *const own[] = {"p1", "another-project", "demo-seconc"};
+  for (size_t i = 0U; i < 3U; i++) {
+    r9_admin(&a, "POST", own[i], "databases?databaseId=kept", k_native, 200U);
+    r9_admin(&a, "POST", own[i], "databases?databaseId=gone", k_native, 200U);
+    r9_admin(&a, "DELETE", own[i], "databases/gone", "", 200U);
+    r9_index(&a, own[i], "c");
+    r9_field(&a, own[i], "expireAt", "ttlConfig", "{\"ttlConfig\":{}}");
+    r9_field(&a, own[i], "tag", "indexConfig", a7_fmt(&a, R9_SINGLE "%s", "ASCENDING", ""));
+  }
+  r9_index(&a, A7_P, "c");
+  r9_field(&a, A7_P, "expireAt", "ttlConfig", "{\"ttlConfig\":{}}");
+  const char *before[3] = {r9_catalog(&a, own[0]), r9_catalog(&a, own[1]), r9_catalog(&a, own[2])};
+  CHECK(strstr(before[0], "databases/kept") != NULL && strstr(before[0], "expireAt") != NULL);
+  CHECK(femu_services_checkpoint(svc, full) == FEMU_STORE_OK);
+  /* A snapshot changes nothing, and one of the same name replaces it. */
+  CHECK(femu_services_checkpoint(svc, full) == FEMU_STORE_OK);
+  CHECK(strcmp(r9_catalog(&a, own[0]), before[0]) == 0);
+
+  for (int round = 0; round < 2; round++) { /* the snapshot can be used again */
+    for (size_t i = 0U; i < 3U; i++) {
+      /* A setting, a deletion, a creation, and the rows below a database. */
+      r9_admin(&a, "PATCH", own[i], "databases/kept?updateMask=deleteProtectionState",
+               "{\"deleteProtectionState\":\"DELETE_PROTECTION_ENABLED\"}", 200U);
+      r9_admin(&a, "DELETE", own[i], "databases/kept", "", 400U);
+      r9_admin(&a, "PATCH", own[i], "databases/kept?updateMask=deleteProtectionState",
+               "{\"deleteProtectionState\":\"DELETE_PROTECTION_DISABLED\"}", 200U);
+      r9_admin(&a, "DELETE", own[i], "databases/kept", "", 200U);
+      r9_admin(&a, "POST", own[i], "databases?databaseId=late", k_native, 200U);
+      r9_index(&a, own[i], "later");
+      r9_field(&a, own[i], "expireAt", "ttlConfig", "{}");
+      r9_field(&a, own[i], "tag", "indexConfig", "{\"indexConfig\":{\"indexes\":[]}}");
+    }
+    r9_index(&a, A7_P, round == 0 ? "later" : "last");
+    const char *named = r9_catalog(&a, A7_P);
+    CHECK(femu_services_restore(svc, full) == FEMU_STORE_OK);
+    for (size_t i = 0U; i < 3U; i++) {
+      CHECK(strcmp(r9_catalog(&a, own[i]), before[i]) == 0);
+      r9_admin(&a, "GET", own[i], "databases/late", "", 404U);
+      /* The id deleted before the snapshot is still taken, the one deleted after it was never deleted. */
+      CHECK(strstr(r9_admin(&a, "POST", own[i], "databases?databaseId=gone", k_native, 400U), "retry") != NULL);
+      r9_admin(&a, "POST", own[i], "databases?databaseId=kept", k_native, 409U);
+    }
+    CHECK(strcmp(r9_catalog(&a, A7_P), named) == 0);
+  }
+
+  /* The empty snapshot frees every id and takes every row away; the named session keeps its own. */
+  const char *named = r9_catalog(&a, A7_P);
+  CHECK(femu_services_restore(svc, empty) == FEMU_STORE_OK);
+  for (size_t i = 0U; i < 3U; i++) {
+    const char *cleared = r9_catalog(&a, own[i]);
+    CHECK(strstr(cleared, "/indexes/") == NULL && strstr(cleared, "ttlConfig") == NULL && strstr(cleared, "/operations/") == NULL);
+    r9_admin(&a, "GET", own[i], "databases/kept", "", 404U);
+    r9_admin(&a, "POST", own[i], "databases?databaseId=gone", k_native, 200U);
+  }
+  CHECK(strcmp(r9_catalog(&a, A7_P), named) == 0);
+  /* A policy of any project is found by its place in the list after the rows came back. */
+  CHECK(femu_services_restore(svc, full) == FEMU_STORE_OK);
+  for (size_t i = 0U; i < 3U; i++) {
+    /* It is changed in place: the two operations take less than a second row for the project would. */
+    uint64_t bytes = femu_fs_admin_captured_bytes(svc->fs_admin);
+    r9_field(&a, own[i], "expireAt", "ttlConfig", "{\"ttlConfig\":{}}");
+    r9_field(&a, own[i], "expireAt", "ttlConfig", "{}");
+    CHECK(femu_fs_admin_captured_bytes(svc->fs_admin) - bytes < sizeof(femu_fs_ttl_catalog_t));
+    CHECK(strstr(r9_admin(&a, "GET", own[i], R9_DB "/collectionGroups/c/fields/expireAt", "", 200U), "ttlConfig") == NULL);
+  }
+  CHECK(strstr(r9_admin(&a, "GET", A7_P, R9_DB "/collectionGroups/c/fields/expireAt", "", 200U), "ttlConfig") != NULL);
+  /* A deleted snapshot is gone, and one kept until the end is freed with the service. */
+  CHECK(femu_services_delete_checkpoint(svc, empty) == FEMU_STORE_OK);
+  CHECK(femu_services_restore(svc, empty) == FEMU_STORE_ERR_SNAPSHOT_NOT_FOUND);
+  /* A reset frees the ids too, without a snapshot. */
+  r9_admin(&a, "DELETE", "p1", "databases/kept", "", 200U);
+  CHECK(femu_services_reset_all(svc));
+  r9_admin(&a, "POST", "p1", "databases?databaseId=kept", k_native, 200U);
+  CHECK(femu_services_checkpoint(svc, full) == FEMU_STORE_OK);
+  CHECK(femu_session_scope_remove(svc, a.reg, p) == 200U);
   a7_close(&a);
 }
 

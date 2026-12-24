@@ -5058,14 +5058,14 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     if (implicit_revocation || (disabling && svc->profile.kind != FEMU_PROFILE_STRICT)) {
       auth_advance_valid_since(&urec.has_valid_since, &urec.valid_since_sec, auth_millis_whole_second(auth_instant_millis(now)), false);
     }
-    if (svc->profile.kind == FEMU_PROFILE_STRICT && (implicit_revocation || (has_revoke_at && admin_bypass))) {
-      urec.tokens_revoked = true;
-    }
+    bool admin_since = has_revoke_at && admin_bypass;
+    bool number_zero = admin_since && jvs->kind == FEMU_JSON_INT64 && jvs->u.int64_val == 0;
+    urec.tokens_revoked = femu_auth_since_marked(svc->profile.kind == FEMU_PROFILE_STRICT, urec.tokens_revoked,
+                                                 implicit_revocation, admin_since, number_zero);
     if (email_changed) auth_advance_valid_since(&urec.has_emulator_valid_since, &urec.emulator_valid_since_sec, auth_millis_whole_second(auth_instant_millis(now)), true);
-    if (has_revoke_at && admin_bypass) {
+    if (admin_since) {
       urec.has_valid_since = true;
       urec.valid_since_sec = revoke_at;
-      bool number_zero = jvs->kind == FEMU_JSON_INT64 && jvs->u.int64_val == 0;
       urec.has_emulator_valid_since = !number_zero;
       urec.emulator_valid_since_sec = revoke_at;
     }

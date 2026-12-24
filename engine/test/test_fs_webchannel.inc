@@ -2470,7 +2470,7 @@ static void fswc_listen_document_case(bool existing, bool deletion, bool held, b
   fswc_json_string_eq(fswc_json_get(current, "targetChangeType"), "CURRENT");
   fswc_document_target_id(current, "targetIds");
   const femu_json_val_t *boundary = fswc_json_get(fswc_document_message(items + initial_count - 1U, initial_count), "targetChange");
-  fswc_json_string_eq(fswc_json_get(boundary, "readTime"), "2023-11-14T22:13:20.123456789Z");
+  fswc_json_string_eq(fswc_json_get(boundary, "readTime"), "2023-11-14T22:13:20.123456Z");
   if (strict) CHECK(fswc_json_get(boundary, "targetChangeType") == NULL);
   else fswc_json_string_eq(fswc_json_get(boundary, "targetChangeType"), "NO_CHANGE");
 
@@ -2497,7 +2497,7 @@ static void fswc_listen_document_case(bool existing, bool deletion, bool held, b
   if (deletion) {
     const femu_json_val_t *removed = fswc_json_get(change, "documentDelete");
     fswc_json_string_eq(fswc_json_get(removed, "document"), FSWC_LISTEN_DOC);
-    fswc_json_string_eq(fswc_json_get(removed, "readTime"), "2023-11-14T22:13:21.987654321Z");
+    fswc_json_string_eq(fswc_json_get(removed, "readTime"), "2023-11-14T22:13:21.987654Z");
     fswc_document_target_id(removed, "removedTargetIds");
   } else {
     const femu_json_val_t *updated = fswc_json_get(change, "documentChange");

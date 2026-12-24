@@ -932,10 +932,22 @@ _Static_assert(FEMU_CRYPTO_OK == 0 && FEMU_CRYPTO_ERR_OOM == 1, "Transaction dec
 _Static_assert(sizeof(((femu_services_t *)0)->rolled_back_ids) / sizeof(uint64_t) == 256U, "Rollback history capacity");
 _Static_assert(sizeof(((femu_tx_query_rec_t *)0)->req_fields) / sizeof(femu_slice_t) == 5U, "Required query fields");
 
-static femu_i128_t eff_firestore_now(const femu_services_t *svc, femu_slice_t proj, femu_slice_t db, femu_i128_t now) {
-  const femu_fs_timeline_t *item = fs_timeline_lookup(svc, proj, db);
+/* An instant as Firestore writes it: whole microseconds, as a read time in a request must be. */
+static femu_i128_t fs_micros_instant(femu_i128_t at) {
+  femu_timestamp_t ts = femu_services_i128_to_ts(at);
+  return femu_i128_from_sec_nanos(ts.seconds, femu_svc_align_micros(ts.nanos));
+}
+
+/* When a read of the timeline happens: `now` in whole microseconds, but never before the last commit. The clock is cut
+ * first, so that a commit within the same microsecond is still seen. */
+static femu_i128_t fs_timeline_read_instant(const femu_fs_timeline_t *item, femu_i128_t now) {
   bool committed = item != NULL && item->has_commit;
-  return fs_timeline_now(committed, committed ? item->commit_ns : now, now);
+  femu_i128_t aligned = fs_micros_instant(now);
+  return fs_timeline_now(committed, committed ? item->commit_ns : aligned, aligned);
+}
+
+static femu_i128_t eff_firestore_now(const femu_services_t *svc, femu_slice_t proj, femu_slice_t db, femu_i128_t now) {
+  return fs_timeline_read_instant(fs_timeline_lookup(svc, proj, db), now);
 }
 
 static femu_svc_err_t lookup_read_time_snapshot(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
@@ -986,7 +998,10 @@ static femu_svc_err_t fs_check_read_time(femu_services_t *svc, femu_slice_t proj
   femu_i128_t at = femu_i128_from_sec_nanos(stamp.seconds, stamp.nanos);
   int32_t current = femu_i128_cmp(at, eff_firestore_now(svc, proj, db, now));
   bool has_created = svc->has_grpc_fs_created_ns || svc->has_fs_created_ns;
-  int32_t creation = has_created ? femu_i128_cmp(at, svc->has_grpc_fs_created_ns ? svc->grpc_fs_created_ns : svc->fs_created_ns) : 0;
+  /* The first request's instant is compared as an answer shows it: its own read time is not before it. */
+  int32_t creation = has_created
+                         ? femu_i128_cmp(at, fs_micros_instant(svc->has_grpc_fs_created_ns ? svc->grpc_fs_created_ns : svc->fs_created_ns))
+                         : 0;
   femu_i128_t oldest;
   bool retained = femu_i128_checked_sub(now, femu_i128_from_sec_nanos(3600, 0U), &oldest);
   uint32_t error = femu_fs_read_window(current, has_created, creation, retained, retained ? femu_i128_cmp(at, oldest) : 0);

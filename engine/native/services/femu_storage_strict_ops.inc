@@ -105,7 +105,7 @@ static bool se_strict_list_options(se_ctx_t *c, const se_list_query_t *q, femu_s
                                    bool *trailing, femu_slice_t *glob) {
   femu_slice_t raw = femu_slice_from_cstr("");
   bool supplied = se_list_param(q, "includeTrailingDelimiter", &raw);
-  uint32_t mode = femu_storage_trailing_mode(supplied, se_is(raw, "true"), se_is(raw, "false"), delimiter.len);
+  uint32_t mode = femu_storage_trailing_mode(supplied, ascii_ieq_cstr(raw, "true"), ascii_ieq_cstr(raw, "false"), delimiter.len);
   *trailing = false;
   if (mode != 0U) {
     if (mode == 1U) {
@@ -261,7 +261,7 @@ static bool se_gcs_list(se_ctx_t *c, femu_slice_t bucket) {
   se_list_query_t query;
   if (!se_list_query(c, &query)) return se_oom(c);
   femu_slice_t raw = femu_slice_from_cstr("");
-  bool versions = se_list_param(&query, "versions", &raw) && se_is(raw, "true");
+  bool versions = se_list_param(&query, "versions", &raw) && ascii_ieq_cstr(raw, "true");
   if (c->strict || versions) return se_gcs_list_scan(c, bucket, versions, &query);
   femu_slice_t prefix = femu_slice_from_cstr(""), delimiter = femu_slice_from_cstr(""), token;
   (void)se_list_param(&query, "prefix", &prefix);
@@ -889,9 +889,14 @@ static bool se_fb_post(se_ctx_t *c, femu_slice_t bucket, bool path_name, femu_sl
     }
     const femu_json_val_t *doc = NULL;
     bool typed = false;
-    bool split = parse_multipart_two_parts(c->req->body, boundary, &meta_part, &media_ct, &bytes, &typed);
+    femu_slice_t whole;
+    const char *why;
+    uint16_t expanded = storage_multipart_body(c->req, femu_storage_object_limit(&c->svc->profile), c->arena, &whole, &why);
+    if (expanded == 500U) return se_oom(c);
+    if (expanded != 200U) return se_fb_err(c, expanded, femu_slice_from_cstr(why));
+    bool split = parse_multipart_two_parts(whole, boundary, &meta_part, &media_ct, &bytes, &typed);
     bool valid = split && typed && meta_part.len > 0U && se_parse_metadata_json(c, meta_part, false, &doc);
-    size_t count = !split && c->strict ? se_multipart_part_count(c->req->body, boundary) : 0U;
+    size_t count = !split && c->strict ? se_multipart_part_count(whole, boundary) : 0U;
     uint32_t fault = femu_storage_fb_multipart(split, typed, valid, c->strict, count);
     if (fault == 1U) return se_html_text(c, 400U, femu_slice_from_cstr(k_storage_missing_part_type));
     /* Production distinguishes a wrong part count from invalid metadata (recorded, lean-v5, reference fb_upload). */
@@ -2004,7 +2009,8 @@ static bool se_zero_soft_delete(const femu_json_val_t *v) {
   return femu_storage_zero_retention((uint32_t)r->kind, r->kind == FEMU_JSON_INT64 ? r->u.int64_val : 1, text.ptr, text.len);
 }
 
-/* `GET`, `PATCH` and `DELETE /storage/v1/b/{bucket}` and `POST /storage/v1/b` (a creation, `create` true). `PATCH`
+/* `GET`, `PATCH` and `DELETE /storage/v1/b/{bucket}` and `POST /storage/v1/b` (a creation, `create` true; a 409 for a
+ * bucket that exists). `PATCH`
  * accepts `versioning.enabled`, `labels` and `iamConfiguration.uniformBucketLevelAccess.enabled`; any other field is
  * refused rather than ignored, so a caller never believes it configured something this store does not model.
  * `fields` narrows the answer. */
@@ -2020,7 +2026,11 @@ static bool se_gcs_bucket(se_ctx_t *c, femu_slice_t bucket, bool create) {
   femu_slice_t method = c->req->method;
   bool patch = se_is(method, "PATCH");
   if (!se_names_ok(c, bucket, NULL)) return true;
-  uint32_t operation = femu_storage_bucket_operation(create, create || se_bucket_exists(c, bucket), se_is(method, "DELETE"), patch);
+  uint32_t operation = femu_storage_bucket_operation(create, se_bucket_exists(c, bucket), se_is(method, "DELETE"), patch);
+  if (operation == 4U) {
+    return se_gcs_err(c, 409U, femu_slice_from_cstr("Your previous request to create the named bucket succeeded and you already own it."),
+                      "conflict");
+  }
   if (operation == 0U) {
     return se_gcs_err(c, 404U, femu_slice_from_cstr("The specified bucket does not exist."), "notFound");
   }
@@ -2249,6 +2259,16 @@ static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
   return true;
 }
 
+/* The body of a JSON API multipart upload, expanded (`storage_multipart_body`). False: the refusal is written. */
+static bool se_gcs_expand(se_ctx_t *c, femu_slice_t *whole) {
+  const char *why;
+  uint16_t status = storage_multipart_body(c->req, femu_storage_object_limit(&c->svc->profile), c->arena, whole, &why);
+  if (status == 200U) return true;
+  if (status == 500U) (void)se_oom(c);
+  else (void)se_gcs_err(c, status, femu_slice_from_cstr(why), status == 413U ? "uploadTooLarge" : "invalid");
+  return false;
+}
+
 static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
   femu_slice_t method = c->req->method, id = femu_slice_from_cstr("");
   bool supplied_id = femu_svc_get_qparam(c->qp, "upload_id", &id);
@@ -2283,13 +2303,15 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
     (void)se_fwd(c, "content-type", &content_type);
     bool bounded = extract_multipart_boundary(content_type, &boundary);
     bool typed;
-    bool split = bounded && parse_multipart_two_parts(c->req->body, boundary, &meta_part, &media_ct, &bytes, &typed);
+    femu_slice_t whole;
+    if (!se_gcs_expand(c, &whole)) return true;
+    bool split = bounded && parse_multipart_two_parts(whole, boundary, &meta_part, &media_ct, &bytes, &typed);
     if (split && !typed) return se_fb_err(c, 400U, femu_slice_from_cstr(k_storage_missing_part_type));
     if (!split || meta_part.len == 0U || !se_parse_metadata_json(c, meta_part, false, &doc)) {
       if (c->strict && bounded && !split) {
         /* Production (recorded, lean-v4; reference `gcs_upload`): a body that is not two parts is
          * `invalidPayloadSize` with the part count. */
-        size_t parts = se_multipart_part_count(c->req->body, boundary);
+        size_t parts = se_multipart_part_count(whole, boundary);
         if (parts != 2U) {
           return se_gcs_err(c, 400U, se_fmt(c, "Payload size invalid. Expected 2-3 payloads. Actual size: %zu", parts),
                             "invalidPayloadSize");
@@ -2328,9 +2350,7 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
     if (jct != NULL && jct->kind == FEMU_JSON_STRING) {
       content_type = femu_slice_from_cstr("");
       from_data_part = false;
-    } else if (resumable) {
-      (void)se_fwd(c, "x-upload-content-type", &content_type);
-    } else if (!from_data_part) {
+    } else if (resumable || !from_data_part) {
       (void)se_fwd(c, "x-upload-content-type", &content_type);
     }
   } else {
@@ -3300,7 +3320,7 @@ static se_ac_route_t se_ac_route_of(se_ctx_t *c, const se_path_t *p) {
     r = SE_AC_UPLOAD;
   }
   if (r == 0U) r = femu_storage_ac_xml(m, n, (m == 3U || m == 5U) && se_raw_reserved(c->req->path_raw, m == 3U));
-  r = femu_storage_ac_profile(c->strict, m, r, long_b, n, k);
+  r = femu_storage_ac_profile(c->strict, m, r, long_b || short_b, k);
   /* Strict judges the ACL read of a uniform-access bucket as an ACL request. */
   if (c->strict && m == 1U && (long_b || short_b) && k == 5U && acl && se_uniform_access(c, p->seg[base + 1U])) r = SE_AC_ACL;
   return (se_ac_route_t)r;
@@ -3393,7 +3413,7 @@ static bool se_route(se_ctx_t *c) {
   bool canonical = se_seg_is(&p, 0U, "storage") && se_seg_is(&p, 1U, "v1") && se_seg_is(&p, 2U, "b");
   size_t n = femu_storage_resource_base(p.count, canonical, se_seg_is(&p, 0U, "b"), &base);
   if (n > 0U) {
-    /* Both profiles serve canonical bucket reads and patches. Strict also accepts the short resource spelling. */
+    /* Both profiles serve canonical bucket reads and patches. Strict serves the whole resource on both spellings. */
     uint32_t asked = femu_storage_bucket_request(c->strict, base == 2U, verb, n);
     if (asked == 1U) {
       if (!se_principal(c, true)) return true;

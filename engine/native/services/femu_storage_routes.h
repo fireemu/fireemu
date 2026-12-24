@@ -88,32 +88,36 @@ static inline uint32_t femu_storage_ac_xml(uint32_t method, size_t n, bool reser
   return !reserved && n >= 2U ? 13U : 0U;
 }
 
-/* What the strict profile changes: it creates a bucket under its project's list and deletes one; the emulator profile
- * has no XML DELETE. `canonical` and `k` as in femu_storage_ac_resource, `n` counts all segments. */
-static inline uint32_t femu_storage_ac_profile(bool strict, uint32_t method, uint32_t route, bool canonical, size_t n, size_t k)
+/* What the strict profile changes: on both spellings it lists the buckets of a project, creates one under that list and
+ * deletes one; the emulator profile has no XML DELETE. `resource` says that the path is one of the JSON API's (`b` or
+ * `storage/v1/b`), with `k` as in femu_storage_ac_resource. */
+static inline uint32_t femu_storage_ac_profile(bool strict, uint32_t method, uint32_t route, bool resource, size_t k)
   _ensures(!strict ==> return == ((method == 3 && route == 13) ? 0 : route))
-  _ensures(strict ==> return == ((method == 4 && canonical && n == 3) ? 4 : (method == 3 && canonical && k == 2) ? 6 : route))
+  _ensures(strict ==> return == ((resource && k == 1 && (method == 1 || method == 4)) ? 4
+                                 : (resource && k == 2 && method == 3) ? 6 : route))
 {
   if (!strict) return method == 3U && route == 13U ? 0U : route;
-  if (canonical && method == 4U && n == 3U) return 4U;
-  return canonical && method == 3U && k == 2U ? 6U : route;
+  if (!resource) return route;
+  if (k == 1U && (method == 1U || method == 4U)) return 4U;
+  return k == 2U && method == 3U ? 6U : route;
 }
 
 /* What a bucket path of the JSON API asks (`k` segments from `b` on): 1 the list of buckets, 2 one bucket, 3 its
- * creation, 0 none of these. */
+ * creation, 0 none of these. Strict serves both spellings alike; the emulator profile keeps the official emulator's
+ * routes. */
 static inline uint32_t femu_storage_bucket_request(bool strict, bool canonical, uint32_t method, size_t k)
-  _ensures(return == ((k == 1 && !canonical && method == 1) ? 1
-                      : (k == 2 && (canonical || strict) && (method == 1 || method == 2)) ? 2
-                      : (k == 2 && canonical && strict && method == 3) ? 2
-                      : (k == 1 && canonical && strict && method == 4) ? 3 : 0))
+  _ensures(return == ((k == 1 && (strict || !canonical) && method == 1) ? 1
+                      : (k == 2 && (strict || canonical) && (method == 1 || method == 2)) ? 2
+                      : (k == 2 && strict && method == 3) ? 2
+                      : (k == 1 && strict && method == 4) ? 3 : 0))
 {
   if (k == 1U) {
-    if (!canonical) return method == 1U ? 1U : 0U;
+    if (method == 1U) return strict || !canonical ? 1U : 0U;
     return strict && method == 4U ? 3U : 0U;
   }
-  if (k != 2U || (!canonical && !strict)) return 0U;
-  if (method == 1U || method == 2U) return 2U;
-  return method == 3U && canonical && strict ? 2U : 0U;
+  if (k != 2U) return 0U;
+  if (method == 1U || method == 2U) return strict || canonical ? 2U : 0U;
+  return strict && method == 3U ? 2U : 0U;
 }
 
 /* The end of the whole seconds of a formatted time: its point, or the `Z` at `zone`. The three digits after the point go

@@ -4839,6 +4839,7 @@ static femu_svc_err_t listen_snapshot(femu_services_t *svc, femu_grpc_listen_str
     femu_tx_pack_u64_be(packed, *version);
     listen_bind_tag(timeline->generation, packed, snapshot);
     *version = femu_tx_unpack_u64_be(snapshot);
+    listen_bind_tag(*version, ls->wc_database_identity, ls->wc_database_tag);
   }
   for (size_t i = 0U; i < ls->target_capacity; i++) {
     listen_target_t *t = &ls->targets[i];
@@ -4850,7 +4851,7 @@ static femu_svc_err_t listen_snapshot(femu_services_t *svc, femu_grpc_listen_str
     }
   }
   /* Listen snapshots (both WebChannel and gRPC) sample the database clock without raising the commit floor. */
-  *read_ns = fs_timeline_now(timeline->has_commit, timeline->has_commit ? timeline->commit_ns : now, now);
+  *read_ns = fs_timeline_read_instant(timeline, now);
   return FEMU_SVC_OK;
 }
 
@@ -4870,6 +4871,18 @@ bool femu_services_listen_stream_step(femu_services_t *svc,
 
 bool femu_services_listen_id_refused(const femu_grpc_listen_stream_t *ls) {
   return ls->id_refused;
+}
+
+/* The token of an answer that names no target: `own`, the only target's, or one of the whole database in `buffer`,
+ * which every target of the stream resumes from. */
+static femu_slice_t listen_global_token(const femu_grpc_listen_stream_t *ls, uint64_t version, femu_slice_t own,
+                                        uint8_t buffer[16]) {
+  size_t active = 0U;
+  for (size_t i = 0U; i < ls->target_capacity; i++) active += ls->targets[i].active ? 1U : 0U;
+  if (!femu_fs_listen_shared_token(ls->webchannel, active)) return own;
+  femu_tx_pack_u64_be(buffer, version);
+  memcpy(buffer + 8U, ls->wc_database_tag, 8U);
+  return femu_slice_from_bytes(buffer, 16U);
 }
 
 bool femu_services_listen_stream_step_to(femu_services_t *svc,
@@ -5535,13 +5548,15 @@ bool femu_services_listen_stream_step_to(femu_services_t *svc,
       memcpy(tbuf, pre, 17U);
       if (ls->project_id_len > 0U) memcpy(tbuf + 17U, ls->project_id, ls->project_id_len);
       if (ls->database_id_len > 0U) memcpy(tbuf + 17U + ls->project_id_len, ls->database_id, ls->database_id_len);
-      if (ls->webchannel) {
+      {
         uint8_t db_hash[32];
-        /* A reserved discriminator keeps global and document scopes distinct. */
+        /* A reserved discriminator keeps global and document scopes distinct. A gRPC token outlives the stream's epoch,
+         * as that of a document does: its version already names the generation. */
         tbuf[16] = 2U;
+        if (!ls->webchannel) memset(tbuf, 0, 8U);
         femu_sha256(femu_slice_from_bytes(tbuf, tot - raw_t.len), db_hash);
         memcpy(ls->wc_database_identity, db_hash, sizeof(ls->wc_database_identity));
-        tbuf[16] = pre[16];
+        memcpy(tbuf, pre, 17U);
       }
       if (raw_t.len > 0U) memcpy(tbuf + (tot - raw_t.len), raw_t.ptr, raw_t.len);
       uint8_t thash[32];
@@ -5563,11 +5578,12 @@ bool femu_services_listen_stream_step_to(femu_services_t *svc,
     femu_tx_pack_u64_be(rtok_buf, snapshot_version);
     memcpy(rtok_buf + 8U, slot->target_tag8, 8U);
     femu_slice_t rtok = femu_slice_from_bytes(rtok_buf, 16U);
+    uint8_t shared_buf[16];
 
     uint8_t wc_global_buf[WC_TOKEN_BYTES];
     uint8_t wc_current_buf[WC_TOKEN_BYTES];
     femu_slice_t current_token = rtok;
-    femu_slice_t global_token = rtok;
+    femu_slice_t global_token = listen_global_token(ls, snapshot_version, rtok, shared_buf);
     femu_timestamp_t resume_time = read_ts;
     bool skip_all_initial = false;
     bool emit_reset_first = false;
@@ -5793,7 +5809,7 @@ bool femu_services_listen_stream_sync_to(femu_services_t *svc,
     (void)femu_wc_insert_target(ids, slots, count, (uint32_t)ls->targets[i].target_id, i);
     count++;
   }
-  if (!ls->webchannel && count == 1U) {
+  if (!femu_fs_listen_shared_token(ls->webchannel, count)) {
     memcpy(rtok_buf + 8U, ls->targets[slots[0]].target_tag8, 8U);
   }
   if (count && fs_grpc_fault(svc, femu_slice_from_cstr(ls->project_id), "firestore.read",
@@ -5997,8 +6013,10 @@ bool femu_services_listen_stream_sync_to(femu_services_t *svc,
     t->view = new_snaps;
     t->view_count = new_cnt;
     if (t->replay) {
-      uint8_t token[WC_TOKEN_BYTES];
-      femu_slice_t current = rtok;
+      uint8_t token[WC_TOKEN_BYTES], own[16];
+      femu_tx_pack_u64_be(own, snapshot_version);
+      memcpy(own + 8U, t->target_tag8, 8U);
+      femu_slice_t current = femu_slice_from_bytes(own, sizeof(own));
       if (ls->webchannel) {
         const uint8_t *scope = svc->profile.kind == FEMU_PROFILE_STRICT ? ls->wc_database_tag : t->target_tag8;
         if (!wc_listen_token_issue(svc, snapshot_version, scope, read_ts, token)) {

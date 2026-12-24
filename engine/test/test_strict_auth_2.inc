@@ -662,6 +662,43 @@ static FEMU_TEST_NOINLINE void test_strict_auth_2_custom_token(void) {
       } else {
         CHECK(sac_is(&e, st, 200U, "\"isNewUser\":true"));
       }
+      /* The Admin SDK for Java signs with an empty signature against an emulator and still names RS256 in the header.
+       * Such a token is unsigned; with trusted signers configured it is a signed token whose signature is missing. */
+      static const char *const kUnsignedHeaders[] = {"{\"alg\":\"RS256\"}", "{\"alg\":\"RS256\",\"typ\":\"JWT\"}",
+                                                     "{\"alg\":\"HS256\"}"};
+      for (size_t h = 0U; h < sizeof(kUnsignedHeaders) / sizeof(kUnsignedHeaders[0]); h++) {
+        const char *uid_json = h == 0U ? "\"java-0\"" : h == 1U ? "\"java-1\"" : "\"java-2\"";
+        const char *claims = sa2_ct_claims(&e, kSa2OwnSigner, uid_json, t0 - 10, 3600, ",\"claims\":{\"role\":\"admin\"}");
+        st = sa2_custom_sign_in(&e, sa2_make_jwt(&e.arena, kUnsignedHeaders[h], claims, NULL));
+        if (trusted == 1) {
+          CHECK(st == 400U && sac_has(&e, "INVALID_CUSTOM_TOKEN"));
+        } else if (exact) {
+          CHECK(sa2_refused_with(&e, st, "INVALID_CUSTOM_TOKEN"));
+        } else {
+          CHECK(sac_is(&e, st, 200U, "\"isNewUser\":true"));
+          sa2_jwt_t t = sa2_jwt(&e.arena, sa2_member(&e, "idToken"));
+          CHECK(strstr(t.claims, "\"role\":\"admin\"") != NULL);
+        }
+        /* Any signature nobody here can check is refused, whatever its length, and so is one after "none". */
+        static const char *const kForged[] = {"A", "AA", "Zm9yZ2Vk", "="};
+        for (size_t f = 0U; trusted == 0 && f < sizeof(kForged) / sizeof(kForged[0]); f++) {
+          const char *header = f % 2U == 0U ? kUnsignedHeaders[h] : "{\"alg\":\"none\"}";
+          const char *bare = sa2_make_jwt(&e.arena, header, claims, NULL);
+          size_t cap = strlen(bare) + 16U;
+          char *forged = (char *)femu_arena_alloc(&e.arena, cap);
+          CHECK(forged != NULL);
+          snprintf(forged, cap, "%s%s", bare, kForged[f]);
+          st = sa2_custom_sign_in(&e, forged);
+          CHECK(st == 400U && sac_has(&e, "INVALID_CUSTOM_TOKEN"));
+        }
+      }
+      /* A header without a string `alg` is no token at all, signed or not. */
+      static const char *const kNoAlg[] = {"{\"typ\":\"JWT\"}", "{\"alg\":7}", "{\"alg\":null}", "[]"};
+      for (size_t h = 0U; h < sizeof(kNoAlg) / sizeof(kNoAlg[0]); h++) {
+        const char *claims = sa2_ct_claims(&e, kSa2OwnSigner, "\"no-alg\"", t0 - 10, 3600, "");
+        st = sa2_custom_sign_in(&e, sa2_make_jwt(&e.arena, kNoAlg[h], claims, NULL));
+        CHECK(st == 400U && sac_has(&e, "INVALID_CUSTOM_TOKEN"));
+      }
       /* Not a JWT at all, or empty. */
       const char *format = "INVALID_CUSTOM_TOKEN : Invalid assertion format. 3 dot separated segments required.";
       st = sa2_custom_sign_in(&e, "garbage");
@@ -940,8 +977,8 @@ static FEMU_TEST_NOINLINE void test_strict_auth_2_api_keys(void) {
 /* --- What an account's answer reports --- */
 
 /* An imported account reports `disabled` and `validSince` in both profiles (`import_user_record` and
- * `user_json`). Strict also reports them for direct administrator creation, and reports `validSince` after
- * the administrator revokes sessions. */
+ * `user_json`), and so does `validSince` once an administrator set it. Strict also reports them for direct
+ * administrator creation. */
 static FEMU_TEST_NOINLINE void test_strict_auth_2_account_fields(void) {
   for (int p = SAC_EMULATOR; p <= SAC_EXACT; p++) {
     sac_env_t e;
@@ -978,8 +1015,28 @@ static FEMU_TEST_NOINLINE void test_strict_auth_2_account_fields(void) {
     CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update", req) == 200U);
     snprintf(req, sizeof(req), "{\"localId\":[\"%s\"]}", uid);
     CHECK(sac_owner_post(&e, kLookup, req) == 200U);
-    CHECK(sac_has(&e, "\"validSince\":\"100\"") == strict);
+    CHECK(sac_has(&e, "\"validSince\":\"100\""));
     CHECK(!sac_has(&e, "\"disabled\":"));
+    /* The string "0" is a value like any other; the number 0 takes the emulator profile's away again. */
+    static const char *const kZero[] = {"\"0\"", "0"};
+    for (size_t i = 0U; i < 2U; i++) {
+      snprintf(req, sizeof(req), "{\"localId\":\"%s\",\"validSince\":%s}", uid, kZero[i]);
+      CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update", req) == 200U);
+      snprintf(req, sizeof(req), "{\"localId\":[\"%s\"]}", uid);
+      CHECK(sac_owner_post(&e, kLookup, req) == 200U);
+      CHECK(sac_has(&e, "\"validSince\":\"0\"") == (strict || i == 0U));
+    }
+    /* An administrator's update of something else, or a session's own `validSince`, reports nothing in the emulator
+     * profile. */
+    CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp", "key=k", NULL,
+                  "{\"returnSecureToken\":true}") == 200U);
+    const char *other = sa2_member(&e, "localId");
+    CHECK(other != NULL);
+    snprintf(req, sizeof(req), "{\"localId\":\"%s\",\"displayName\":\"Ann\"}", other);
+    CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update", req) == 200U);
+    snprintf(req, sizeof(req), "{\"localId\":[\"%s\"]}", other);
+    CHECK(sac_owner_post(&e, kLookup, req) == 200U);
+    CHECK(sac_has(&e, "\"displayName\":\"Ann\"") && !sac_has(&e, "\"validSince\":"));
     /* An Admin lookup naming nothing is refused as lacking a token, one matching nothing has no `users`
      * (`lookup` 11107-11153). */
     static const char *const kNothing[] = {"{}", "{\"localId\":[],\"email\":[]}", "{\"federatedUserId\":[]}"};

@@ -904,10 +904,17 @@ static void s3_bucket_list_discovery_row(const char *object, const char *declare
   if (configured) s2_list(&s, FEMU_STORAGE_LIST_BUCKETS, "sample");
   CHECK(s3_call(&s, "POST", "/upload/storage/v1/b/sample-other/o?uploadType=media&name=a.txt", "a") == 200U);
   if (provisioned) {
+    /* A declared bucket exists already, so its creation is a conflict and the setting comes from a patch. */
     const char *body = strcmp(uniform, "on") == 0
                            ? "{\"name\":\"sample\",\"iamConfiguration\":{\"uniformBucketLevelAccess\":{\"enabled\":true}}}"
                            : "{\"name\":\"sample\"}";
-    CHECK(s3_call(&s, "POST", "/storage/v1/b?project=demo-app", body) == 200U);
+    CHECK(s3_call(&s, "POST", "/storage/v1/b?project=demo-app", body) == (configured ? 409U : 200U));
+    if (configured) {
+      const char *patch = strcmp(uniform, "on") == 0
+                              ? "{\"iamConfiguration\":{\"uniformBucketLevelAccess\":{\"enabled\":true}}}"
+                              : "{\"iamConfiguration\":{\"uniformBucketLevelAccess\":{\"enabled\":false}}}";
+      CHECK(s3_call(&s, "PATCH", "/storage/v1/b/sample", patch) == 200U);
+    }
   }
   if (has_object) {
     CHECK(s3_call(&s, "POST", "/upload/storage/v1/b/sample/o?uploadType=media&name=a.txt", "a") == 200U);
@@ -1609,7 +1616,9 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_trailing_delimiter(void) {
   CHECK(s3_str_is(&s, "error.message", "delimiter field required if include_trailing_delimiter field is set to true"));
   CHECK(s3_str_is(&s, "error.errors.0.reason", "required"));
   CHECK(s3_list(&s, "prefix=tl%2F&delimiter=&includeTrailingDelimiter=true", "") == 400U);
-  CHECK(s3_list(&s, "prefix=tl%2F&delimiter=%2F&includeTrailingDelimiter=TRUE", "") == 400U);
+  CHECK(s3_list(&s, "prefix=tl%2F&delimiter=%2F&includeTrailingDelimiter=TRUE", "") == 200U);
+  CHECK(s3_names_are(&s, "items", "tl/d1/,tl/f.txt"));
+  CHECK(s3_list(&s, "prefix=tl%2F&delimiter=%2F&includeTrailingDelimiter=truee", "") == 400U);
   CHECK(s3_str_is(&s, "error.message", "unsupported JSON API list parameter: includeTrailingDelimiter"));
   CHECK(s3_str_is(&s, "error.errors.0.reason", "invalid"));
   CHECK(s3_list(&s, "prefix=tl%2F&includeTrailingDelimiter=1", "") == 400U);
@@ -2649,8 +2658,12 @@ static void s3_bucket_get_row(bool strict, bool canonical, const char *name_kind
     CHECK(s3_names_are(&s, "items", S3_BUCKET ",other-bucket") && !s3_has(&s, "nextPageToken"));
   }
   if (strict && !canonical && object_backed) {
-    CHECK(s3_call(&s, "GET", "/storage/v1/b", "") == 404U);
-    CHECK(s3_str_is(&s, "error.message", "No such object: storage/v1/b"));
+    CHECK(s3_call(&s, "GET", "/b", "") == 200U);
+    char lng[2048];
+    snprintf(lng, sizeof(lng), "%.*s", (int)g_s2.body.len, (const char *)g_s2.body.ptr);
+    CHECK(s3_call(&s, "GET", "/storage/v1/b", "") == 200U && s3_body_eq(&s, lng));
+    CHECK(s3_call(&s, "GET", "/storage/v1/b?project=demo-app", "") == 200U && s3_body_eq(&s, lng));
+    CHECK(s3_str_is(&s, "kind", "storage#buckets") && s3_names_are(&s, "items", S3_BUCKET ",other-bucket"));
   }
   s2_close(&s);
 }
@@ -2713,7 +2726,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_bucket_lifecycle(void) {
   CHECK(s3_call(&s, "DELETE", S3_B, "") == 409U);
   CHECK(s3_str_is(&s, "error.message", "The bucket you tried to delete is not empty."));
   CHECK(s3_call(&s, "DELETE", "/storage/v1/b/ghost-bucket", "") == 404U);
-  /* The short spelling: the same resource and state; its DELETE is not served. */
+  /* The short spelling: the same resource and state. */
   CHECK(s3_call(&s, "GET", S3_B, "") == 200U);
   char lng[2048];
   snprintf(lng, sizeof(lng), "%.*s", (int)g_s2.body.len, (const char *)g_s2.body.ptr);
@@ -2724,11 +2737,62 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_bucket_lifecycle(void) {
   CHECK(s3_call(&s, "GET", "/b/ghost-bucket", "") == 404U);
   CHECK(s3_str_is(&s, "error.message", "The specified bucket does not exist."));
   CHECK(s3_call(&s, "PATCH", "/b/ghost-bucket", "{\"versioning\":{\"enabled\":true}}") == 404U);
-  /* The short DELETE is not the bucket delete (it reads as the XML API's object path): the bucket stays. */
-  unsigned short_delete = s3_call(&s, "DELETE", "/b/" S3_BUCKET, "");
-  CHECK(short_delete >= 400U);
+  /* Its creation, listing and deletion are those of the long one: the clients that take a host without a path, such as
+   * the Node.js client with `apiEndpoint`, send them. */
+  CHECK(s3_call(&s, "DELETE", "/b/" S3_BUCKET, "") == 409U);
+  CHECK(s3_str_is(&s, "error.message", "The bucket you tried to delete is not empty."));
   CHECK(s3_call(&s, "GET", S3_B, "") == 200U);
-  CHECK(s3_call(&s, "POST", "/b", "{\"name\":\"x-bucket\"}") != 200U);
+  CHECK(s3_call(&s, "DELETE", "/b/ghost-bucket", "") == 404U);
+  CHECK(s3_call(&s, "POST", "/b?project=demo-app", "{\"name\":\"x-bucket\",\"labels\":{\"k\":\"v\"}}") == 200U);
+  CHECK(s3_str_is(&s, "kind", "storage#bucket") && s3_str_is(&s, "name", "x-bucket") && s3_str_is(&s, "labels.k", "v"));
+  CHECK(s3_call(&s, "GET", "/storage/v1/b/x-bucket", "") == 200U && s3_str_is(&s, "labels.k", "v"));
+  CHECK(s3_call(&s, "POST", "/b", "{\"labels\":{}}") == 400U && s3_str_is(&s, "error.message", "Required"));
+  /* A name that is taken: a created, a default and an implicitly made bucket, on both spellings. Nothing changes. */
+  (void)s3_upload_to(&s, "implicit-bucket", "a.txt", "x");
+  static const char *const k_taken[] = {"x-bucket", S3_BUCKET, "implicit-bucket"};
+  static const char *const k_create[] = {"/b?project=demo-app", "/storage/v1/b?project=demo-app"};
+  for (size_t i = 0U; i < sizeof(k_taken) / sizeof(k_taken[0]); i++) {
+    for (size_t j = 0U; j < 2U; j++) {
+      char body[128];
+      snprintf(body, sizeof(body), "{\"name\":\"%s\",\"labels\":{\"k\":\"changed\"}}", k_taken[i]);
+      CHECK(s3_call(&s, "POST", k_create[j], body) == 409U);
+      CHECK(s3_str_is(&s, "error.errors.0.reason", "conflict") && s3_str_is(&s, "error.errors.0.domain", "global"));
+      CHECK(s3_str_is(&s, "error.message",
+                      "Your previous request to create the named bucket succeeded and you already own it."));
+    }
+  }
+  CHECK(s3_call(&s, "GET", "/b/x-bucket", "") == 200U && s3_str_is(&s, "labels.k", "v"));
+  /* Deleting it frees the name. */
+  CHECK(s3_call(&s, "DELETE", "/b/x-bucket", "") == 204U && g_s2.body.len == 0U);
+  CHECK(s3_call(&s, "GET", "/b/x-bucket", "") == 404U);
+  CHECK(s3_call(&s, "POST", "/b", "{\"name\":\"x-bucket\"}") == 200U && !s3_has(&s, "labels"));
+  /* No other method has a meaning on the collection, and a bucket is not made by PUT. */
+  CHECK(s3_call(&s, "PATCH", "/b", "{}") >= 400U && s3_call(&s, "DELETE", "/storage/v1/b", "") >= 400U);
+  CHECK(s3_call(&s, "PUT", "/storage/v1/b/y-bucket", "{}") >= 400U);
+  CHECK(s3_call(&s, "GET", "/b/y-bucket", "") == 404U);
+  s2_close(&s);
+
+  /* Booleans of a listing are read whatever their case, as the Python client writes them (`versions=True`). */
+  s3_open(&s);
+  CHECK(s3_call(&s, "PATCH", S3_B, "{\"versioning\":{\"enabled\":true}}") == 200U);
+  (void)s3_upload(&s, "d/a.txt", "one");
+  (void)s3_upload(&s, "d/a.txt", "two");
+  (void)s3_upload(&s, "d/", "marker");
+  static const struct {
+    const char *text;
+    bool on;
+  } k_flags[] = {{"true", true}, {"True", true}, {"TRUE", true}, {"tRuE", true}, {"false", false}, {"False", false}};
+  for (size_t i = 0U; i < sizeof(k_flags) / sizeof(k_flags[0]); i++) {
+    char path[160];
+    snprintf(path, sizeof(path), S3_B "/o?prefix=d%%2Fa&versions=%s", k_flags[i].text);
+    CHECK(s3_call(&s, "GET", path, "") == 200U);
+    CHECK(s3_has(&s, "items.0") && s3_has(&s, "items.1") == k_flags[i].on);
+    snprintf(path, sizeof(path), S3_B "/o?delimiter=%%2F&includeTrailingDelimiter=%s", k_flags[i].text);
+    CHECK(s3_call(&s, "GET", path, "") == 200U);
+    CHECK(s3_has(&s, "prefixes.0") && s3_has(&s, "items") == k_flags[i].on);
+  }
+  CHECK(s3_call(&s, "GET", S3_B "/o?delimiter=%2F&includeTrailingDelimiter=Truee", "") == 400U);
+  CHECK(s3_call(&s, "GET", S3_B "/o?delimiter=%2F&includeTrailingDelimiter=1", "") == 400U);
   s2_close(&s);
 
   /* The emulator profile: the official emulator's answers, and nothing stored. */
@@ -2745,6 +2809,10 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_bucket_lifecycle(void) {
   CHECK(s3_call(&s, "DELETE", S3_B, "") == 501U);
   CHECK(g_s2.ct != NULL && strncmp(g_s2.ct, "text/plain", 10U) == 0 && !s2_header_is("content-length", "0"));
   CHECK(s3_call(&s, "POST", "/storage/v1/b", "{\"name\":\"x-bucket\"}") == 501U);
+  CHECK(s3_call(&s, "GET", "/storage/v1/b", "") == 404U);
+  CHECK(s3_str_is(&s, "error.message", "No such object: storage/v1/b"));
+  CHECK(s3_call(&s, "POST", "/b", "{\"name\":\"x-bucket\"}") != 200U);
+  CHECK(s3_call(&s, "DELETE", "/b/" S3_BUCKET, "") == 501U);
   s2_close(&s);
 }
 

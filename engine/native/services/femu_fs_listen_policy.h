@@ -109,6 +109,15 @@ static inline uint32_t femu_fs_listen_resume(bool web, bool documents, bool toke
   return 0U;
 }
 
+/* Whether the token of an answer that names no target is the database's. A gRPC client gives that token to every target
+ * it listens to, so only a stream of one target may carry the target's own. WebChannel always sends the database's in a
+ * format of its own. */
+static inline bool femu_fs_listen_shared_token(bool web, size_t active)
+  _ensures(return == (web || active != 1))
+{
+  return web || active != 1U;
+}
+
 #define FEMU_FS_LISTEN_NO_CHANGE 1U
 #define FEMU_FS_LISTEN_FILTER 2U
 static inline uint32_t femu_fs_listen_marker(bool web, bool documents, bool skip, bool token, bool time)
