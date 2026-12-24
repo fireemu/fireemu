@@ -41,6 +41,7 @@ static inline bool femu_inspector_port_valid(uint16_t port)
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 #include "femu_clock.h"
 #include "femu_firebase_json.h"
 #include "femu_cli_exec_options_rules.h"
@@ -77,6 +78,7 @@ static inline void femu_cli_announce_stop(int sig) {
 
 int femu_inspect_port(const char *value, uint16_t *port);
 int femu_inspect_runner(char *const *runner);
+bool femu_trusted_config_file(const char *path, const struct stat *st);
 FILE *femu_discover_firebase(char *path, char *base, size_t cap);
 bool femu_load_local_firebase(femu_firebase_json_t *out, char *error, size_t cap);
 bool femu_config_is_firebase(const char *path);

@@ -1491,6 +1491,13 @@ static const char *cov_fnrt_call(femu_server_t *srv, uint16_t port, const char *
   return cov_fnrt_body(g_cov_fnrt_resp);
 }
 
+/* The headers of a control plane request. */
+static const char *cov_fnrt_control(femu_server_t *srv) {
+  static char headers[192];
+  snprintf(headers, sizeof(headers), "Authorization: Bearer %s\r\nContent-Type: application/json\r\n", srv->control_token);
+  return headers;
+}
+
 /* Wait until the handlers of `dir` wrote `lines` events, let a surplus one arrive, and read them. */
 static size_t cov_fnrt_events(femu_server_t *srv, const char *dir, size_t lines, char *out, size_t cap) {
   char path[1024];
@@ -2037,6 +2044,73 @@ static void cov_fnrt_task_addresses(femu_server_t *srv, bool strict) {
   }
 }
 
+/* The pending tasks of `multi` in every region, and how many of them were released. */
+static void cov_fnrt_multi_pending(femu_server_t *srv, unsigned *pending, unsigned *released) {
+  char *inventory = femu_fn_runtime_ui_inventory(srv->fn_rt);
+  CHECK(inventory != NULL);
+  const char *at = inventory;
+  *pending = *released = 0U;
+  while ((at = strstr(at, "/queues/multi/tasks/")) != NULL) {
+    const char *flag = strstr(at, "\"runNow\":");
+    CHECK(flag != NULL);
+    (*pending)++;
+    *released += strncmp(flag, "\"runNow\":true", 13U) == 0;
+    at = flag;
+  }
+  free(inventory);
+}
+
+static void cov_fnrt_run_multi(femu_server_t *srv, const char *body, unsigned released) {
+  char want[128];
+  const char *reply = cov_fnrt_call(srv, srv->bound_http_port, "POST", "/v1/sessions/default/functions/multi:run",
+                                    cov_fnrt_control(srv), body, released != 0U ? 200U : 404U);
+  snprintf(want, sizeof(want), "{\"released\":%u,\"function\":\"multi\"}", released);
+  if (released != 0U && strcmp(reply, want) != 0) fprintf(stderr, "%s: %s\n", body, reply);
+  CHECK(released != 0U ? strcmp(reply, want) == 0 : strstr(reply, "no pending task with that id") != NULL);
+}
+
+/* `multi:run` names the function, so it reaches the queue of every region. The clock is frozen before the schedule. */
+static void cov_fnrt_run_regions(femu_server_t *srv, bool strict) {
+  static const char *const regions[] = {"us-central1", "us-east1", "europe-west1"};
+  /* Every region has `same`. Each other task is in one region. */
+  static const char *const own[] = {"first", "second", "third"};
+  for (size_t round = 0U; round < 2U; round++) {
+    char target[256], task[512];
+    for (size_t i = 0U; i < 3U; i++) {
+      for (size_t k = 0U; k < 2U; k++) {
+        const char *id = k == 0U ? own[i] : "same";
+        snprintf(target, sizeof(target), "/projects/demo-fnbt/locations/%s/queues/multi/tasks", regions[i]);
+        snprintf(task, sizeof(task), "{\"task\":{\"name\":\"%s/%s%zu\",\"scheduleTime\":\"2026-01-20T00:00:00Z\",\"httpRequest\":{\"body\":\"e30=\"}}}",
+                 target + 1, id, round);
+        (void)cov_fnrt_call(srv, srv->bound_product_port[FEMU_PRODUCT_TASKS], "POST", target, kCovFnrtJson, task, 200U);
+      }
+    }
+    unsigned pending, released;
+    cov_fnrt_multi_pending(srv, &pending, &released);
+    CHECK(pending == 6U && released == 0U);
+    if (round == 0U) {
+      /* Without an ID, every task of every region. */
+      cov_fnrt_run_multi(srv, "{}", 6U);
+    } else {
+      cov_fnrt_run_multi(srv, "{\"task\":\"absent\"}", 0U);
+      /* A task of the last region, then the same ID in all of them. A full name picks its region. */
+      cov_fnrt_run_multi(srv, "{\"task\":\"third1\"}", 1U);
+      cov_fnrt_run_multi(srv, "{\"task\":\"projects/demo-fnbt/locations/us-east1/queues/multi/tasks/same1\"}", 1U);
+      cov_fnrt_run_multi(srv, "{\"task\":\"projects/demo-fnbt/locations/asia-east1/queues/multi/tasks/same1\"}", 0U);
+      cov_fnrt_run_multi(srv, "{\"task\":\"same1\"}", 2U);
+      cov_fnrt_run_multi(srv, "{\"task\":null}", 2U);
+    }
+    /* The dispatch rate of the emulator profile follows the frozen clock. */
+    if (!strict) (void)cov_fnrt_call(srv, srv->bound_http_port, "POST", "/v1/sessions/default/clock:advance", cov_fnrt_control(srv), "{\"seconds\":1}", 200U);
+    uint64_t deadline = femu_product_now_ms() + 20000U;
+    do {
+      (void)femu_server_step(srv, 5);
+      cov_fnrt_multi_pending(srv, &pending, &released);
+    } while (pending != 0U && femu_product_now_ms() < deadline);
+    CHECK(pending == 0U);
+  }
+}
+
 static void cov_fnrt_strict_tasks(bool strict) {
   char dir_tmpl[] = "/tmp/femu-cov-fnbt-XXXXXX";
   char *dir = mkdtemp(dir_tmpl);
@@ -2049,7 +2123,9 @@ static void cov_fnrt_strict_tasks(bool strict) {
       "  return fn; };\n"
       "export const taskQ = queue();\n"
       "export const other = queue();\n"
-      "export const task_queue = queue();\n");
+      "export const task_queue = queue();\n"
+      "export const multi = async (req, res) => { res.status(204).end(); };\n"
+      "multi.__femuTrigger = { generation: 2, region: ['us-central1', 'us-east1', 'europe-west1'], trigger: { type: 'tasks' } };\n");
   static femu_profile_t profile;
   femu_profile_init(&profile);
   if (strict) femu_profile_set(&profile, FEMU_PROFILE_STRICT);
@@ -2082,6 +2158,7 @@ static void cov_fnrt_strict_tasks(bool strict) {
   CHECK(warning != NULL && strstr(warning + 1, "warning: functions: task queue") == NULL);
 
   cov_fnrt_task_addresses(&srv, strict);
+  cov_fnrt_run_regions(&srv, strict);
   if (strict) {
     cov_fnrt_task_retry_config(&srv);
     cov_fnrt_task_batches(&srv);

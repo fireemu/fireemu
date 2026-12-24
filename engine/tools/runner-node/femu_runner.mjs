@@ -1168,7 +1168,17 @@ function declaredRegions(raw) {
   return named.length > 0 ? [...new Set(named)] : ["us-central1"];
 }
 
-// `regions` lists every deployment of the export. The manifest gets one entry for each.
+// An export that callers reach by URL gets one manifest entry for each region it declares, because the region is part of
+// the URL or of the queue name. An event, a schedule and a blocking call have no regional address here. They keep one
+// entry, in the first region, so that one event runs the handler once.
+const REGIONAL_TRIGGERS = new Set(["http", "tasks"]);
+
+function regionalSpecs({ regions, ...spec }) {
+  if (!REGIONAL_TRIGGERS.has(spec.trigger?.type)) return [spec];
+  return regions.map((region) => ({ ...spec, region }));
+}
+
+// `region` is the first declared region. `regions` lists all of them for `regionalSpecs` and never reaches the manifest.
 function describeFunction(name, entryPoint, fn) {
   // Support direct standalone `__femuTrigger` descriptor for lightweight zero-dependency tests.
   if (fn.__femuTrigger && typeof fn.__femuTrigger === "object") {
@@ -2996,8 +3006,7 @@ async function main() {
       ignored.push({ name: desc.name, region: desc.region || "us-central1", ...desc.ignored });
       continue;
     }
-    const { regions, ...spec } = desc;
-    for (const region of regions) specs.push({ ...spec, region });
+    specs.push(...regionalSpecs(desc));
   }
 
   // A callable whose App Check options could not be read is served fail-closed; say which and why.

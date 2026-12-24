@@ -4457,9 +4457,10 @@ const femu_product_ops_t femu_tasks_product_ops = {
     .on_request = rt_tasks_request,
 };
 
-static void rt_run_tasks_now(femu_fn_runtime_t *rt, uint32_t index, femu_conn_t *conn,
+/* `first` is the first queue of the function. A function in several regions has one queue of its name in each. */
+static void rt_run_tasks_now(femu_fn_runtime_t *rt, uint32_t first, femu_conn_t *conn,
                              const femu_http1_req_t *req, const femu_json_val_t *body) {
-  const femu_fn_def_t *queue = &rt->task_definitions[index];
+  const femu_fn_def_t *queue = &rt->task_definitions[first];
   const femu_json_val_t *task = rt_task_field(body, "task");
   femu_slice_t id = {0};
   if (task != NULL && task->kind != FEMU_JSON_NULL) {
@@ -4470,17 +4471,6 @@ static void rt_run_tasks_now(femu_fn_runtime_t *rt, uint32_t index, femu_conn_t 
     }
     id = task->u.str_val;
   }
-  /* Only strict tasks require a canonical name. An emulator selector can name a single alias. */
-  if (id.ptr != NULL && rt_strict(rt)) {
-    char prefix[512];
-    int length = snprintf(prefix, sizeof(prefix), "projects/%s/locations/%s/queues/%s/tasks/",
-                          rt->srv->project_id, queue->region, queue->name);
-    if (length > 0 && femu_fn_rt_printed(length, sizeof(prefix)) && id.len > (size_t)length &&
-        femu_fn_rt_has_prefix(id.ptr, id.len, (const uint8_t *)prefix, (size_t)length)) {
-      id.ptr += length;
-      id.len -= (size_t)length;
-    }
-  }
 
   fn_dynbuf_t response;
   fn_db_init(&response, 6U * sizeof(queue->name) + 64U);
@@ -4489,7 +4479,24 @@ static void rt_run_tasks_now(femu_fn_runtime_t *rt, uint32_t index, femu_conn_t 
         "{\"error\":{\"code\":503,\"message\":\"UNAVAILABLE\"}}", req->keep_alive);
     return;
   }
-  uint32_t released = femu_fn_outbox_run_tasks_now(&rt->outbox, index, id);
+  uint32_t released = 0U;
+  for (uint32_t i = first; i < rt->task_definition_count; i++) {
+    const femu_fn_def_t *regional = &rt->task_definitions[i];
+    if (strcmp(regional->name, queue->name) != 0) continue;
+    femu_slice_t wanted = id;
+    /* Only strict tasks require a canonical name. An emulator selector can name a single alias. */
+    if (id.ptr != NULL && rt_strict(rt)) {
+      char prefix[512];
+      int length = snprintf(prefix, sizeof(prefix), "projects/%s/locations/%s/queues/%s/tasks/",
+                            rt->srv->project_id, regional->region, regional->name);
+      if (length > 0 && femu_fn_rt_printed(length, sizeof(prefix)) && id.len > (size_t)length &&
+          femu_fn_rt_has_prefix(id.ptr, id.len, (const uint8_t *)prefix, (size_t)length)) {
+        wanted.ptr += length;
+        wanted.len -= (size_t)length;
+      }
+    }
+    released += femu_fn_outbox_run_tasks_now(&rt->outbox, i, wanted);
+  }
   if (released == 0U && id.ptr != NULL) {
     femu_server_send_conn_json(rt->srv, conn, 404U, "Not Found",
         "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND : no pending task with that id\"}}", req->keep_alive);
