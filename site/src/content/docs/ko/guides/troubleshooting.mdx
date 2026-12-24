@@ -135,7 +135,7 @@ npx fireemu exec --dump-on-failure ./fireemu-diag.json -- npm test
 명령이 0이 아닌 코드로 종료되거나 시그널로 종료될 때만 권한 `0600`으로 원자적으로 기록됩니다(심볼릭 링크, 디렉터리, FIFO는 거부됩니다). 실행 중인 스위트에서 동일한 번들을 가져오려면 다음을 실행합니다:
 
 ```sh
-npx fireemu ctl diagnose --connect http://127.0.0.1:<port>
+npx fireemu ctl diagnose
 ```
 
 토큰, PEM 개인 키, 쿠키, JSON 비밀번호, URL에 포함된 자격 증명은 자동으로 마스킹됩니다.

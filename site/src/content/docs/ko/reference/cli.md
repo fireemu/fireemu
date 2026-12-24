@@ -10,6 +10,7 @@ description: fireemu 명령줄의 명령과 옵션을 찾아봅니다.
 | [`init`](#init) | 현재 디렉터리에 `fireemu.toml`을 생성합니다 |
 | [`up`](#up) | 에뮬레이터를 시작하고 `Ctrl+C`까지 계속 실행합니다(별칭: `emulators:start`) |
 | [`exec`](#exec) | 에뮬레이터를 시작하고, 명령을 실행한 뒤, 에뮬레이터를 중지합니다(별칭: `emulators:exec`) |
+| [`ctl`](#ctl) | 실행 중인 스위트의 Control API에 인증된 요청을 보내거나 마스킹된 진단 번들을 출력합니다(`ctl diagnose`) |
 | [`emulators:export`](#emulatorsexport) | 실행 중인 스위트의 상태를 디렉터리로 내보냅니다 |
 | [`doctor`](#doctor) | 설치를 점검합니다: 바이너리, UI, Functions 러너, Node.js |
 | [`capabilities`](#capabilities) | 확정된 프로필의 기능 매니페스트를 JSON으로 출력합니다 |
@@ -140,6 +141,8 @@ With "shell script" (the official form) the script is run by the system shell. W
 options: every option of `up` (listed under up above), and:
   --ui
         Start the UI while the command runs (exec does not start it otherwise, as in `firebase emulators:exec`). --ui-port overrides.
+  --dump-on-failure <path>
+        When the command (or --seed) fails or is ended by a signal, write a diagnostic bundle to this file before the emulators stop: the services, recent Security Rules denials, missing indexes, Functions errors and warnings, as JSON. Credentials are replaced by [REDACTED], so the file can be kept as a CI artifact; it is readable by its owner only. Nothing is written when the command succeeds, and the exit status stays the command's. Default: none.
   -h, --help
         Print this help and exit.
 ```
@@ -173,6 +176,26 @@ npx fireemu up --plan --json --only firestore,auth --project demo-ci
 - `--allow-inherited-emulator-env <NAME>`은 의도적으로 하나를 유지합니다. 예를 들어 한 스위트가 다른 스위트의 Pub/Sub를 일부러 사용할 때의 `PUBSUB_EMULATOR_HOST`가 그렇습니다. 해당 변수에 대한 경고와 거부를 없애며, 반복해서 지정할 수 있고, 에뮬레이터 변수가 아닌 이름은 거부합니다. [`--plan`](#실행-계획-확인)은 상속된 각 변수와 그 처리 방식을 나열합니다.
 
 이 검사는 Firebase와 Google Cloud SDK가 읽는 모든 에뮬레이터 호스트 변수를 인식하며, Fireemu가 제공하지 않아 시작되지 않는 서비스를 위한 `DATA_CONNECT_EMULATOR_HOST`와 `FIREBASE_DATA_CONNECT_EMULATOR_HOST`도 포함합니다. Hub와 Logging 에뮬레이터는 최선 노력(best effort)으로 동작합니다(기본 포트가 사용 중이면 해당 에뮬레이터만 비활성화됩니다). 시작 전 검사는 이들을 시작된 것으로 취급하고, 리스너가 바인딩된 뒤 Functions 러너나 명령이 시작되기 전에 실제로 바인딩된 것들을 대상으로 검사를 다시 실행합니다. `functions.runner` 재정의는 인수에 자격 증명이 들어 있을 수 있으므로 인수를 `[redacted]`로 대체해서 표시합니다.
+
+## ctl
+
+```text
+fireemu ctl - send an authenticated request to a running suite's Control API
+
+usage:
+  fireemu ctl [--project <id>] <GET|POST|PUT|PATCH|DELETE> <path> [json-body]
+  fireemu ctl [--project <id>] diagnose
+
+Sends an authenticated HTTP request (using the running suite's control token from the Emulator Hub locator) to the Control API and prints the JSON response.
+
+`diagnose` prints the diagnostic bundle that `exec --dump-on-failure` writes: the services, recent Security Rules denials, missing indexes, Functions errors and warnings, with credentials replaced by [REDACTED].
+
+options:
+  -P, --project <id>
+        Project ID or .firebaserc alias of the running suite to send the Control API request to. Default: the project resolved from discovered configuration and .firebaserc (including a linked firebaseJson), else demo-app.
+  -h, --help
+        Print this help and exit.
+```
 
 ## emulators:export
 

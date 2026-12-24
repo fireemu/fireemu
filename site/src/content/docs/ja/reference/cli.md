@@ -10,6 +10,7 @@ description: fireemuコマンドラインのコマンドとオプションを調
 | [`init`](#init) | カレントディレクトリに`fireemu.toml`を作成します |
 | [`up`](#up) | エミュレータを起動し、`Ctrl+C`まで実行し続けます(エイリアス: `emulators:start`) |
 | [`exec`](#exec) | エミュレータを起動し、コマンドを実行して、停止します(エイリアス: `emulators:exec`) |
+| [`ctl`](#ctl) | 実行中のスイートのControl APIへ認証付きリクエストを送る、または伏せ字済み診断バンドルを取得します（`ctl diagnose`） |
 | [`emulators:export`](#emulatorsexport) | 実行中のスイートの状態をディレクトリにエクスポートします |
 | [`doctor`](#doctor) | インストールを検査します: バイナリ、UI、Functionsランナー、Node.js |
 | [`capabilities`](#capabilities) | 解決されたプロファイルの機能マニフェストをJSONで出力します |
@@ -144,6 +145,8 @@ With "shell script" (the official form) the script is run by the system shell. W
 options: every option of `up` (listed under up above), and:
   --ui
         Start the UI while the command runs (exec does not start it otherwise, as in `firebase emulators:exec`). --ui-port overrides.
+  --dump-on-failure <path>
+        When the command (or --seed) fails or is ended by a signal, write a diagnostic bundle to this file before the emulators stop: the services, recent Security Rules denials, missing indexes, Functions errors and warnings, as JSON. Credentials are replaced by [REDACTED], so the file can be kept as a CI artifact; it is readable by its owner only. Nothing is written when the command succeeds, and the exit status stays the command's. Default: none.
   -h, --help
         Print this help and exit.
 ```
@@ -177,6 +180,26 @@ npx fireemu up --plan --json --only firestore,auth --project demo-ci
 - `--allow-inherited-emulator-env <NAME>`は、1つを意図的に保持します。たとえば、あるスイートが意図的に別のスイートのPub/Subを使う場合の`PUBSUB_EMULATOR_HOST`です。その変数についての警告と拒否を止め、繰り返し指定でき、エミュレータ変数でない名前は拒否します。[`--plan`](#実行を計画する)は、継承された各変数とその扱いを一覧表示します。
 
 この検査は、FirebaseとGoogle CloudのSDKが読むすべてのエミュレータのホスト変数を認識します。Fireemuが提供しないサービスの`DATA_CONNECT_EMULATOR_HOST`と`FIREBASE_DATA_CONNECT_EMULATOR_HOST`も含まれ、それらのサービスは起動されません。HubとLoggingエミュレータはベストエフォートです(デフォルトのポートが使用中の場合は無効になるだけです)。起動前の検査はそれらを起動したものとして扱い、リスナーがバインドされた後に、実際にバインドされたものに対して、Functionsランナーやコマンドを起動する前に、検査が再度実行されます。`functions.runner`のオーバーライドは、認証情報を含みうるため、引数が`[redacted]`に置き換えられて表示されます。
+
+## ctl
+
+```text
+fireemu ctl - send an authenticated request to a running suite's Control API
+
+usage:
+  fireemu ctl [--project <id>] <GET|POST|PUT|PATCH|DELETE> <path> [json-body]
+  fireemu ctl [--project <id>] diagnose
+
+Sends an authenticated HTTP request (using the running suite's control token from the Emulator Hub locator) to the Control API and prints the JSON response.
+
+`diagnose` prints the diagnostic bundle that `exec --dump-on-failure` writes: the services, recent Security Rules denials, missing indexes, Functions errors and warnings, with credentials replaced by [REDACTED].
+
+options:
+  -P, --project <id>
+        Project ID or .firebaserc alias of the running suite to send the Control API request to. Default: the project resolved from discovered configuration and .firebaserc (including a linked firebaseJson), else demo-app.
+  -h, --help
+        Print this help and exit.
+```
 
 ## emulators:export
 

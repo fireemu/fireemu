@@ -135,7 +135,7 @@ npx fireemu exec --dump-on-failure ./fireemu-diag.json -- npm test
 仅当命令以非零状态码退出或被信号终止时，才会以 `0600` 权限原子写入该文件（拒绝符号链接、目录和 FIFO）。要从正在运行的套件获取相同的脱敏诊断包，请运行：
 
 ```sh
-npx fireemu ctl diagnose --connect http://127.0.0.1:<port>
+npx fireemu ctl diagnose
 ```
 
 令牌、PEM 私钥、Cookie、JSON 中的密码以及 URL 中嵌入的凭据都会自动脱敏。

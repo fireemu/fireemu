@@ -135,7 +135,7 @@ npx fireemu exec --dump-on-failure ./fireemu-diag.json -- npm test
 El archivo se escribe de forma atómica con permisos `0600` solo cuando el comando termina con código distinto de cero o por señal (se rechazan enlaces simbólicos, directorios y FIFOs). Para obtener el mismo paquete de una suite en ejecución:
 
 ```sh
-npx fireemu ctl diagnose --connect http://127.0.0.1:<port>
+npx fireemu ctl diagnose
 ```
 
 Los tokens, claves privadas PEM, cookies, contraseñas en JSON y credenciales incrustadas en URLs se censuran automáticamente.

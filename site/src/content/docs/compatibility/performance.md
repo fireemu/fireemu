@@ -7,15 +7,15 @@ We benchmark Fireemu and Google's official Firestore emulator on the same SDK wo
 
 ## Results
 
-**Latest published comparison (homepage headline).** Measured on `ubuntu-24.04` (3 runners × 6 paired trials, `standard` tier) on 2026-12-22 comparing Fireemu `1.0.0` (`64cf63ae3`) in the default `strict` profile against `firebase-tools` `15.37.0` (`cloud-firestore-emulator-v1.22.0.jar`). Raw snapshot: [`site/src/data/benchmarks/latest.json`](https://github.com/fireemu/fireemu/blob/main/site/src/data/benchmarks/latest.json) · [workflow run](https://github.com/fireemu/fireemu/actions/runs/51136367112).
+**Latest published comparison (homepage headline).** Measured on `ubuntu-24.04` (3 runners × 6 paired trials, `standard` tier) on 2026-12-24 comparing Fireemu `1.1.0` (`5710298ad`) in the default `strict` profile against `firebase-tools` `16.0.1` (`cloud-firestore-emulator-v1.23.0.jar`). Raw snapshot: [`site/src/data/benchmarks/latest.json`](https://github.com/fireemu/fireemu/blob/main/site/src/data/benchmarks/latest.json) · [workflow run](https://github.com/fireemu/fireemu/actions/runs/51587118043).
 
-| Metric | Official emulator (`15.37.0`) | Fireemu (`1.0.0`, `strict`) | Ratio |
+| Metric | Official emulator (`16.0.1`) | Fireemu (`1.1.0`, `strict`) | Ratio |
 |---|---:|---:|---:|
-| Startup until SDK-ready (Firestore) | 2,898.4 ms | 129.6 ms | 22.38× faster |
-| Idle memory with empty database (PSS) | 388.65 MiB | 7.73 MiB | 50.44× smaller |
-| Peak memory during trial (cgroup) | 846.75 MiB | 53.94 MiB | 14.77× smaller |
-| Firestore throughput across 20 workloads | — | — | 1.18× to 13.37× higher |
-| Binary size (`linux-x64` static vs Firestore JAR alone, excl. JVM & CLI) | 130.37 MiB | 8.95 MiB | 14.56× smaller |
+| Startup until SDK-ready (Firestore) | 2,287.4 ms | 101.85 ms | 22.2× faster |
+| Idle memory with empty database (PSS) | 388.26 MiB | 7.46 MiB | 52.13× smaller |
+| Peak memory during trial (cgroup) | 891.76 MiB | 52.04 MiB | 16.35× smaller |
+| Firestore throughput across 20 workloads | — | — | 1.17× to 14.35× higher |
+| Binary size (`linux-x64` static vs Firestore JAR alone, excl. JVM & CLI) | 133.42 MiB | 7.52 MiB | 17.74× smaller |
 
 **Historical comparison (`emulator` profile).** Measured from a single `standard` tier run at commit `f3b942c` against the Firestore emulator bundled with `firebase-tools` 15.28.2 on JDK 21.0.8. Ratios come from five paired trials; absolute numbers vary by hardware and runner load.
 

@@ -144,7 +144,7 @@ npx fireemu exec --dump-on-failure ./fireemu-diag.json -- npm test
 The file is written atomically with mode `0600` only when the command exits non-zero or is terminated by a signal (symlinks, directories, and FIFOs are refused). To fetch the same redacted bundle from a running suite, run:
 
 ```sh
-npx fireemu ctl diagnose --connect http://127.0.0.1:<port>
+npx fireemu ctl diagnose
 ```
 
 Tokens, PEM private keys, cookies, JSON passwords, and URL-embedded credentials are redacted automatically before writing or returning the bundle.

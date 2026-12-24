@@ -10,6 +10,7 @@ Los comandos habituales de `fireemu` y sus opciones. Los bloques de abajo son el
 | [`init`](#init) | Crea `fireemu.toml` en el directorio actual |
 | [`up`](#up) | Inicia los emuladores y los mantiene en ejecución hasta `Ctrl+C` (alias: `emulators:start`) |
 | [`exec`](#exec) | Inicia los emuladores, ejecuta un comando y los detiene (alias: `emulators:exec`) |
+| [`ctl`](#ctl) | Envía una solicitud autenticada a la Control API de una suite en ejecución o imprime un paquete de diagnóstico censurado (`ctl diagnose`) |
 | [`emulators:export`](#emulatorsexport) | Exporta el estado de una suite en ejecución a un directorio |
 | [`doctor`](#doctor) | Comprueba la instalación: binario, UI, ejecutor de Functions, Node.js |
 | [`capabilities`](#capabilities) | Imprime como JSON el manifiesto de capacidades del perfil resuelto |
@@ -140,6 +141,8 @@ With "shell script" (the official form) the script is run by the system shell. W
 options: every option of `up` (listed under up above), and:
   --ui
         Start the UI while the command runs (exec does not start it otherwise, as in `firebase emulators:exec`). --ui-port overrides.
+  --dump-on-failure <path>
+        When the command (or --seed) fails or is ended by a signal, write a diagnostic bundle to this file before the emulators stop: the services, recent Security Rules denials, missing indexes, Functions errors and warnings, as JSON. Credentials are replaced by [REDACTED], so the file can be kept as a CI artifact; it is readable by its owner only. Nothing is written when the command succeeds, and the exit status stays the command's. Default: none.
   -h, --help
         Print this help and exit.
 ```
@@ -173,6 +176,26 @@ El comando termina con código 1, imprimiendo igualmente el plan, cuando la ejec
 - `--allow-inherited-emulator-env <NAME>` conserva una a propósito, por ejemplo `PUBSUB_EMULATOR_HOST` cuando una suite usa deliberadamente el Pub/Sub de otra. Silencia la advertencia y el rechazo para esa variable, se puede repetir y rechaza un nombre que no sea una variable de emulador. [`--plan`](#planificar-una-ejecución) enumera cada variable heredada y lo que ocurre con ella.
 
 La comprobación reconoce todas las variables de host de emulador que leen los SDK de Firebase y Google Cloud, incluidas `DATA_CONNECT_EMULATOR_HOST` y `FIREBASE_DATA_CONNECT_EMULATOR_HOST` para un servicio que Fireemu no sirve y que, por tanto, nunca se inicia. El Hub y el emulador de Logging son de mejor esfuerzo (un puerto predeterminado ocupado solo los desactiva): la comprobación previa al arranque los trata como iniciados y, una vez enlazados los listeners, la comprobación se ejecuta de nuevo contra los que realmente se enlazaron, antes de que se inicie cualquier ejecutor de Functions o comando. Una sobrescritura de `functions.runner` se muestra con sus argumentos reemplazados por `[redacted]`, porque pueden contener credenciales.
+
+## ctl
+
+```text
+fireemu ctl - send an authenticated request to a running suite's Control API
+
+usage:
+  fireemu ctl [--project <id>] <GET|POST|PUT|PATCH|DELETE> <path> [json-body]
+  fireemu ctl [--project <id>] diagnose
+
+Sends an authenticated HTTP request (using the running suite's control token from the Emulator Hub locator) to the Control API and prints the JSON response.
+
+`diagnose` prints the diagnostic bundle that `exec --dump-on-failure` writes: the services, recent Security Rules denials, missing indexes, Functions errors and warnings, with credentials replaced by [REDACTED].
+
+options:
+  -P, --project <id>
+        Project ID or .firebaserc alias of the running suite to send the Control API request to. Default: the project resolved from discovered configuration and .firebaserc (including a linked firebaseJson), else demo-app.
+  -h, --help
+        Print this help and exit.
+```
 
 ## emulators:export
 

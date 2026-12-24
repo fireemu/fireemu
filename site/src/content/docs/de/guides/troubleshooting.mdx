@@ -135,7 +135,7 @@ npx fireemu exec --dump-on-failure ./fireemu-diag.json -- npm test
 Die Datei wird nur bei einem Exit-Code ungleich Null oder einem Signal atomar mit Modus `0600` geschrieben (Symlinks, Verzeichnisse und FIFOs werden abgelehnt). Für eine laufende Suite können Sie dasselbe Bundle abrufen:
 
 ```sh
-npx fireemu ctl diagnose --connect http://127.0.0.1:<port>
+npx fireemu ctl diagnose
 ```
 
 Tokens, PEM-Schlüssel, Cookies, JSON-Passwörter und in URLs eingebettete Zugangsdaten werden automatisch geschwärzt.
