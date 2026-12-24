@@ -119,11 +119,12 @@ for cp in canonical:
         maps["latin"][cp] = (base,)
 
 preamble = out.copy()
-out.append("static const fu_entry fu_props[] = {")
+# The rows alone: femu_unicode_props.c defines the one table that the program shares.
+shared = [out[0]]
 for cp, value in enumerate(props):
     if not cp or props[cp - 1] != value:
-        out.append(f"  {{{cp}, {value}}},")
-out.append("};")
+        shared.append(f"  {{{cp}, {value}}},")
+out.append(f"enum {{ FU_PROPS_COUNT = {len(shared) - 1} }};")
 pool = []
 for name, table in maps.items():
     out.append(f"static const fu_entry fu_{name}[] = {{")
@@ -161,7 +162,8 @@ small.append("static const struct { uint64_t key; uint32_t value; } fu_pairs[] =
 small.append(f"  {{{pair}ULL, {pairs[pair]}}},")
 small.append("};")
 
-for path, lines in [(target, out), (root / "verification/cbmc/unicode_sample.inc", small)]:
+for path, lines in [(target, out), (root / "native/base/femu_unicode_props.inc", shared),
+                    (root / "verification/cbmc/unicode_sample.inc", small)]:
     result = "\n".join(lines) + "\n"
     if args.check:
         if result.encode("utf8") != path.read_bytes():

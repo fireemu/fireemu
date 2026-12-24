@@ -40,6 +40,8 @@ LDFLAGS += -pthread
 LDLIBS += -lz
 
 BASE_SRCS := native/base/femu_arena.c native/base/femu_format.c native/base/femu_utf8.c native/base/femu_dec2flt.c
+# The Unicode property table, shared by the Firestore pipeline and Remote Config.
+BASE_SRCS += native/base/femu_unicode_props.c
 CODEC_SRCS := native/codec/generated/FemuPbWire.c native/codec/femu_order_key.c
 CODEC_SRCS += native/codec/femu_pb_diag.c
 STORE_SRCS := native/store/femu_cow_btree.c
@@ -193,16 +195,103 @@ OBJ_ROOT := build/obj/$(notdir $(firstword $(CC)))
 TEST_OBJS := $(patsubst %.c,$(OBJ_ROOT)/test/%.o,$(LIB_SRCS) test/test_main.c test/test_tu_pubsub.c test/test_tu_rtdb.c test/test_tu_cov.c test/test_hosting.c test/test_functions_python.c test/test_eventarc.c)
 CLI_OBJS := $(patsubst %.c,$(OBJ_ROOT)/cli/%.o,$(LIB_SRCS) tools/femu_cli.c tools/femu_cli_exec.c tools/femu_cli_hub_clients.c tools/femu_config_show.c tools/femu_cli_help.c tools/femu_cli_init.c tools/femu_cli_doctor.c)
 
+# Files that run at start-up, on administrative and configuration requests or while reporting an error are compiled for
+# size (-Oz with Clang, -Os with GCC), about 1 MiB less code. The Firestore query and commit paths, the B-tree, wire,
+# crypto, JSON, codec, rules, Realtime Database and Pub/Sub delivery files stay at the level of CFLAGS. So does femu_eventarc_port.c, for
+# which GCC 12 gives a format-truncation warning at -Os that it does not give at -O3. One file per line.
+COLD_SRCS := tools/femu_cli.c
+COLD_SRCS += tools/femu_cli_exec.c
+COLD_SRCS += tools/femu_cli_hub_clients.c
+COLD_SRCS += tools/femu_config_show.c
+COLD_SRCS += tools/femu_cli_help.c
+COLD_SRCS += tools/femu_cli_init.c
+COLD_SRCS += tools/femu_cli_doctor.c
+COLD_SRCS += native/toml/femu_toml.c
+COLD_SRCS += native/codec/femu_pb_diag.c
+COLD_SRCS += native/wire/femu_grpc_diag.c
+COLD_SRCS += native/io/femu_config.c
+COLD_SRCS += native/io/femu_firebase_json.c
+COLD_SRCS += native/io/femu_hub.c
+COLD_SRCS += native/io/femu_control_sessions.c
+COLD_SRCS += native/io/femu_fault_plan.c
+COLD_SRCS += native/io/femu_product_registry.c
+COLD_SRCS += native/io/femu_world_clone.c
+COLD_SRCS += native/ui/femu_ui.c
+COLD_SRCS += native/ui/femu_ui_assets.c
+COLD_SRCS += native/hosting/femu_hosting.c
+COLD_SRCS += native/hosting/femu_hosting_config.c
+COLD_SRCS += native/services/femu_profile.c
+COLD_SRCS += native/services/femu_logging_emulator.c
+COLD_SRCS += native/services/femu_rules_report.c
+COLD_SRCS += native/services/femu_appcheck.c
+COLD_SRCS += native/services/femu_auth.c
+COLD_SRCS += native/services/femu_auth_config.c
+COLD_SRCS += native/services/femu_auth_default_idps.c
+COLD_SRCS += native/services/femu_auth_import.c
+COLD_SRCS += native/services/femu_auth_oidc.c
+COLD_SRCS += native/services/femu_auth_project.c
+COLD_SRCS += native/services/femu_auth_providers.c
+COLD_SRCS += native/services/femu_auth_public.c
+COLD_SRCS += native/services/femu_auth_saml_conditions.c
+COLD_SRCS += native/services/femu_auth_saml_config.c
+COLD_SRCS += native/services/femu_auth_saml_verify.c
+COLD_SRCS += native/services/femu_auth_saml_xml.c
+COLD_SRCS += native/services/femu_auth_session.c
+COLD_SRCS += native/services/femu_auth_tenant.c
+COLD_SRCS += native/services/femu_auth_view.c
+COLD_SRCS += native/services/femu_session_scope.c
+COLD_SRCS += native/services/femu_remote_config.c
+COLD_SRCS += native/services/femu_remote_config_http.c
+COLD_SRCS += native/services/femu_firestore_admin.c
+COLD_SRCS += native/services/femu_fs_admin_grpc.c
+COLD_SRCS += native/services/femu_fs_managed_export.c
+COLD_SRCS += native/services/femu_storage_config.c
+COLD_SRCS += native/services/femu_storage_form.c
+COLD_SRCS += native/services/femu_storage_glob.c
+COLD_SRCS += native/services/femu_storage_production.c
+COLD_SRCS += native/services/femu_storage_versions.c
+COLD_SRCS += native/services/femu_storage_xml.c
+COLD_SRCS += native/functions/femu_functions.c
+COLD_SRCS += native/functions/femu_functions_runtime.c
+COLD_SRCS += native/functions/femu_functions_discovery.c
+COLD_SRCS += native/functions/femu_functions_python.c
+COLD_SRCS += native/functions/femu_functions_ui_history.c
+COLD_SRCS += native/functions/femu_functions_worker_logs.c
+COLD_SRCS += native/functions/femu_eventarc.c
+COLD_SRCS += native/functions/femu_eventarc_channels.c
+COLD_SRCS += native/functions/femu_eventarc_strict.c
+COLD_SRCS += native/pubsub/femu_ps_error.c
+COLD_SRCS += native/pubsub/femu_ps_diff.c
+COLD_SRCS += native/pubsub/femu_ps_dead_letter_diff.c
+COLD_SRCS += native/pubsub/femu_ps_delivery_diff.c
+COLD_SRCS += native/pubsub/femu_ps_pb_diff.c
+COLD_SRCS += native/pubsub/femu_ps_registry_diff.c
+COLD_SRCS += native/pubsub/femu_ps_snapshot_diff.c
+
+# What the compiler targets, asked of the compiler itself: a cross compiler does not target the host. These flags have
+# their own variables because scripts/build-engine.sh gives CFLAGS and LDFLAGS on the command line.
+CC_MACROS := $(shell $(CC) -dM -E -x c /dev/null 2>/dev/null)
+SIZE_OPT := $(if $(findstring __clang__,$(CC_MACROS)),-Oz,-Os)
+# The linker leaves out functions and tables that nothing refers to. Mach-O objects are always split by symbol, and the
+# numbered fragments that -Oz moves out of line (thousands of OUTLINED_FUNCTION_n) stay out of the symbol table.
+ifneq ($(findstring __APPLE__,$(CC_MACROS)),)
+STRIP_LDFLAGS := -Wl,-dead_strip -Wl,-non_global_symbols_strip_list,scripts/outlined-symbols.txt
+else
+SECTION_CFLAGS := -ffunction-sections -fdata-sections
+STRIP_LDFLAGS := -Wl,--gc-sections
+endif
+$(patsubst %.c,$(OBJ_ROOT)/test/%.o,$(COLD_SRCS)) $(patsubst %.c,$(OBJ_ROOT)/cli/%.o,$(COLD_SRCS)): COLD_OPT := $(SIZE_OPT)
+
 # Keep the haversine sum unfused on GCC as well as Clang.
 $(OBJ_ROOT)/test/native/cel/femu_cel.o $(OBJ_ROOT)/cli/native/cel/femu_cel.o: CFLAGS += -ffp-contract=off
 
 $(OBJ_ROOT)/test/%.o: %.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -DFEMU_TEST_ALLOC_COUNTERS=1 $(CPPFLAGS) -MMD -MP -c $< -o $@
+	$(CC) $(CFLAGS) $(COLD_OPT) $(SECTION_CFLAGS) -DFEMU_TEST_ALLOC_COUNTERS=1 $(CPPFLAGS) -MMD -MP -c $< -o $@
 
 $(OBJ_ROOT)/cli/%.o: %.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(CPPFLAGS) -MMD -MP -c $< -o $@
+	$(CC) $(CFLAGS) $(COLD_OPT) $(SECTION_CFLAGS) $(CPPFLAGS) -MMD -MP -c $< -o $@
 
 -include $(wildcard $(TEST_OBJS:.o=.d) $(CLI_OBJS:.o=.d))
 
@@ -218,11 +307,11 @@ build/test_main_iter: $(filter-out $(OBJ_ROOT)/test/test/test_main.o,$(TEST_OBJS
 
 build/test_main: $(TEST_OBJS)
 	@mkdir -p build
-	$(CC) $(CFLAGS) $(TEST_OBJS) $(LDFLAGS) $(LDLIBS) -o build/test_main
+	$(CC) $(CFLAGS) $(TEST_OBJS) $(LDFLAGS) $(STRIP_LDFLAGS) $(LDLIBS) -o build/test_main
 
 build/femu_cli: $(CLI_OBJS)
 	@mkdir -p build
-	$(CC) $(CFLAGS) $(CLI_OBJS) $(LDFLAGS) $(LDLIBS) -o build/femu_cli
+	$(CC) $(CFLAGS) $(CLI_OBJS) $(LDFLAGS) $(STRIP_LDFLAGS) $(LDLIBS) -o build/femu_cli
 
 # External conformance drivers (test/conformance/<name>_driver.c) link the production library objects unchanged.
 CONFORMANCE_LIB_OBJS := $(patsubst %.c,$(OBJ_ROOT)/cli/%.o,$(LIB_SRCS))
@@ -718,6 +807,14 @@ public-rest-functions: public-rest-ready
 bench: build/femu_cli
 	sh scripts/run-bench.sh
 
+# RS256, CRC-32C and HPACK Huffman in processor time (no port, no reference build).
+.PHONY: bench-wire-crypto
+bench-wire-crypto: build/bench-wire-crypto
+	./build/bench-wire-crypto
+build/bench-wire-crypto: $(OBJ_ROOT)/cli/bench/wire_crypto.o $(CONFORMANCE_LIB_OBJS)
+	$(CC) $(CFLAGS) $^ $(LDFLAGS) $(STRIP_LDFLAGS) $(LDLIBS) -o $@
+-include $(OBJ_ROOT)/cli/bench/wire_crypto.d
+
 # Compile the capture path in isolation so every allocation can be observed and failed independently.
 .PHONY: test-storage-capture storage-capture-bin storage-capture-asan-bin mutation-storage-capture
 CAPTURE_FLAGS := -ffunction-sections -fdata-sections
@@ -836,9 +933,11 @@ TOML_CLI_OBJ := $(OBJ_ROOT)/cli/native/toml/femu_toml.o
 CLI_OBJS += $(TOML_CLI_OBJ)
 WIN_OBJS := $(CLI_OBJS:$(OBJ_ROOT)/cli/%=$(WIN_ROOT)/%) $(WIN_ROOT)/native/os/femu_win32_compat.o
 -include $(wildcard $(WIN_OBJS:.o=.d))
+# -Os for either compiler: GCC has -Oz only from version 12.
+$(patsubst %.c,$(WIN_ROOT)/%.o,$(COLD_SRCS)): COLD_OPT := -Os
 $(WIN_ROOT)/%.o: %.c native/os/femu_win32_compat.h
 	@mkdir -p $(dir $@)
-	$(WIN_CC) $(CFLAGS) $(CPPFLAGS) $(WIN_FEATURES) $(WIN_ZLIB_CPPFLAGS) -include native/os/femu_win32_compat.h -MMD -MP -c $< -o $@
+	$(WIN_CC) $(CFLAGS) $(COLD_OPT) $(CPPFLAGS) $(WIN_FEATURES) $(WIN_ZLIB_CPPFLAGS) -include native/os/femu_win32_compat.h -MMD -MP -c $< -o $@
 
 .PHONY: win32-link
 build/femu_cli.exe: $(WIN_OBJS) win32-link
@@ -1110,9 +1209,9 @@ conformance-unicode: build/conformance/unicode_driver build/conformance/query_dr
 	python3 scripts/generate-unicode.py --check
 	python3 -B test/conformance/compare_unicode.py
 
-build/conformance/unicode_driver: test/conformance/unicode_driver.c native/base/femu_unicode.h native/base/femu_unicode_data.inc native/base/femu_arena.c native/base/femu_slice.h
+build/conformance/unicode_driver: test/conformance/unicode_driver.c native/base/femu_unicode.h native/base/femu_unicode_data.inc native/base/femu_unicode_props.c native/base/femu_unicode_props.inc native/base/femu_arena.c native/base/femu_slice.h
 	@mkdir -p build/conformance
-	$(CC) $(CFLAGS) $(CPPFLAGS) $< native/base/femu_arena.c $(LDFLAGS) -o $@
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< native/base/femu_arena.c native/base/femu_unicode_props.c $(LDFLAGS) -o $@
 
 .PHONY: conformance-http-sig
 conformance: conformance-http-sig

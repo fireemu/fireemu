@@ -32097,6 +32097,7 @@ static FEMU_TEST_NOINLINE void test_http1_origin_live(void) {
 #include "test_large_responses.inc"
 #include "test_dec2flt.inc"
 #include "test_base_scale.inc"
+#include "test_wire_crypto_tables.inc"
 #include "test_rc9_stability.inc"
 #include "test_gfe_front_end.inc"
 #include "test_world_clone.inc"
@@ -32641,6 +32642,7 @@ void test_google_json(void);
   FEMU_TEST_SUITES_RTDB_SCALE(X) \
   FEMU_TEST_SUITES_FS_JSON_SYNTAX(X) \
   FEMU_TEST_SUITES_BASE_SCALE(X) \
+  FEMU_TEST_SUITES_WIRE_CRYPTO(X) \
   FEMU_TEST_SUITES_RC9_STABILITY(X) \
   FEMU_TEST_SUITES_COV_AUTH_PROVIDERS(X)
 

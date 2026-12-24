@@ -86,7 +86,18 @@ uint64_t femu_sha256_hw_block_count(void) {
 #if !defined(__CPROVER__) && !defined(FEMU_SCALAR_SCANS) && !defined(C2PULSE) && defined(__aarch64__) && \
     !defined(__AARCH64EB__) && defined(__ARM_FEATURE_CRC32)
 #include <arm_acle.h>
-#define FEMU_HW_CRC32C_ARM64 1
+#define FEMU_HW_CRC32C 1
+#define FEMU_CRC32C_U64(state, word) __crc32cd(state, word)
+#define FEMU_CRC32C_U8(state, byte) __crc32cb(state, byte)
+#elif !defined(__CPROVER__) && !defined(FEMU_SCALAR_SCANS) && !defined(C2PULSE) && defined(__x86_64__) && \
+    defined(__SSE4_2__)
+#define FEMU_HW_CRC32C 1
+#define FEMU_CRC32C_U64(state, word) ((uint32_t)__builtin_ia32_crc32di(state, word))
+#define FEMU_CRC32C_U8(state, byte) __builtin_ia32_crc32qi(state, byte)
+#endif
+/* The builds without a CRC instruction use the tables, and so do the test builds, which compare both ways. */
+#if !defined(FEMU_HW_CRC32C) || defined(FEMU_TEST_ALLOC_COUNTERS)
+#define FEMU_CRC32C_TABLES 1
 #endif
 
 _include_pulse(FemuCrc32cSpec,
@@ -118,6 +129,324 @@ uint32_t femu_crc32c_byte_sw(uint32_t crc, uint8_t b)
   }
   return c;
 }
+
+_include_pulse(FemuCrc32cSlice,
+  module U = FStar.UInt
+  module U32 = FStar.UInt32
+  module U8 = FStar.UInt8
+  module S = FemuCrc32cSpec
+  (* The register is linear over exclusive or, so the bytes of a block can be looked up apart and combined. *)
+  [@@"opaque_to_smt"]
+  let x (a b: U32.t) : U32.t = U32.logxor a b
+  let x_is (a b: U32.t) : Lemma (x a b == U32.logxor a b /\ U32.v (x a b) = U.logxor (U32.v a) (U32.v b)) = reveal_opaque (`%x) x
+  let x_comm (a b: U32.t) : Lemma (x a b == x b a) = x_is a b; x_is b a; U.logxor_commutative (U32.v a) (U32.v b)
+  let x_assoc (a b c: U32.t) : Lemma (x (x a b) c == x a (x b c)) =
+    x_is a b; x_is (x a b) c; x_is b c; x_is a (x b c); U.logxor_associative (U32.v a) (U32.v b) (U32.v c)
+  let x_self (a: U32.t) : Lemma (x a a == 0ul) = x_is a a; U.logxor_self (U32.v a)
+  let x_zero (a: U32.t) : Lemma (x a 0ul == a /\ x 0ul a == a) = x_is a 0ul; U.logxor_lemma_1 (U32.v a); x_comm a 0ul
+  let x_swap (a b c d: U32.t) : Lemma (x (x a b) (x c d) == x (x a c) (x b d)) =
+    x_assoc a b (x c d); x_assoc b c d; x_comm b c; x_assoc c b d; x_assoc a c (x b d)
+  let holds (p: prop) : Lemma (requires p) (ensures p) = ()
+  let odd (a: U32.t) = U32.logand a 1ul <> 0ul
+  let odd_nth (a: U32.t) : Lemma (odd a == U.nth (U32.v a) 31) =
+    holds (U.nth (U.logand #32 (U32.v a) (U.one 32)) 31 == U.nth (U32.v a) 31);
+    if not (U.nth (U32.v a) 31) then U.nth_lemma (U.logand #32 (U32.v a) (U.one 32)) (U.zero 32)
+  let odd_x (a b: U32.t) : Lemma (odd (x a b) == (odd a <> odd b)) =
+    x_is a b; odd_nth a; odd_nth b; odd_nth (x a b)
+  let shr_x (a b: U32.t) (s: U32.t{U32.v s < 32})
+    : Lemma (U32.shift_right (x a b) s == x (U32.shift_right a s) (U32.shift_right b s)) =
+    x_is a b; x_is (U32.shift_right a s) (U32.shift_right b s);
+    U.shift_right_logxor_lemma (U32.v a) (U32.v b) (U32.v s)
+  let step_x (a b: U32.t) : Lemma (S.step (x a b) == x (S.step a) (S.step b)) =
+    let p = 2197175160ul in
+    let sa = U32.shift_right a 1ul in let sb = U32.shift_right b 1ul in
+    x_is sa p; x_is sb p; x_is (x sa sb) p;
+    odd_x a b; shr_x a b 1ul;
+    x_swap sa p sb p; x_self p; x_zero (x sa sb);
+    x_assoc sa sb p; x_assoc sa p sb; x_comm p sb
+  let rec steps_x (a b: U32.t) (k: nat) : Lemma (ensures S.steps (x a b) k == x (S.steps a k) (S.steps b k)) (decreases k) =
+    if k > 0 then (step_x a b; steps_x (S.step a) (S.step b) (k - 1))
+  let rec steps_add (c: U32.t) (j k: nat) : Lemma (ensures S.steps (S.steps c j) k == S.steps c (j + k)) (decreases j) =
+    if j > 0 then steps_add (S.step c) (j - 1) k
+  let half (n: U.uint_t 32) : Lemma (U.shift_right n 1 = n / 2) = U.shift_right_value_lemma n 1; assert_norm (pow2 1 = 2)
+  let shr8 (n: U.uint_t 32) : Lemma (U.shift_right n 8 = n / 256) = U.shift_right_value_lemma n 8; assert_norm (pow2 8 = 256)
+  let parity (n: U.uint_t 32) : Lemma (U.logand #32 n 1 = n % 2) = assert_norm (pow2 1 = 2); U.logand_mask #32 n 1
+  let even_step (c: U32.t) (m: nat) : Lemma (requires U32.v c = m * 2) (ensures U32.v (S.step c) = m) =
+    parity (U32.v c); half (U32.v c);
+    FStar.Math.Lemmas.cancel_mul_mod m 2; FStar.Math.Lemmas.cancel_mul_div m 2
+  (* While the low bits are zero, a step only shifts. *)
+  let rec steps_low (c: U32.t) (m k: nat)
+    : Lemma (requires U32.v c = m * pow2 k) (ensures U32.v (S.steps c k) = m) (decreases k) =
+    if k = 0 then assert_norm (pow2 0 = 1)
+    else (
+      FStar.Math.Lemmas.pow2_double_mult (k - 1);
+      FStar.Math.Lemmas.paren_mul_right m (pow2 (k - 1)) 2;
+      even_step c (m * pow2 (k - 1));
+      steps_low (S.step c) m (k - 1))
+  let low_nth (r: U.uint_t 32) (i: nat{i < 24}) : Lemma (requires r < 256) (ensures not (U.nth r i)) =
+    shr8 r;
+    FStar.Math.Lemmas.small_div r 256;
+    U.shift_right_lemma_2 r 8 (i + 8);
+    U.zero_nth_lemma #32 (i + 8)
+  [@@"opaque_to_smt"]
+  let high (n: U.uint_t 32) : U.uint_t 32 = U.shift_left (U.shift_right n 8) 8
+  let high_v (n: U.uint_t 32) : Lemma (high n = n - n % 256 /\ high n = (n / 256) * 256 /\ high n % pow2 8 == 0) =
+    reveal_opaque (`%high) high;
+    shr8 n;
+    U.shift_left_value_lemma (U.shift_right n 8) 8;
+    assert_norm (pow2 8 = 256);
+    FStar.Math.Lemmas.euclidean_division_definition n 256;
+    FStar.Math.Lemmas.small_mod ((n / 256) * 256) (pow2 32);
+    FStar.Math.Lemmas.cancel_mul_mod (n / 256) 256
+  let split_bit (n: U.uint_t 32) (i: nat{i < 32}) : Lemma (U.nth n i == U.nth (U.logxor #32 (n % 256) (high n)) i) =
+    let r : U.uint_t 32 = n % 256 in
+    high_v n; reveal_opaque (`%high) high; assert_norm (pow2 8 = 256);
+    U.logor_disjoint (high n) r 8;
+    U.logor_definition (high n) r i;
+    U.logxor_definition r (high n) i;
+    if i < 24 then low_nth r i else U.shift_left_lemma_1 (U.shift_right n 8) 8 i
+  let split_v (n: U.uint_t 32) : Lemma (n == U.logxor #32 (n % 256) (high n)) =
+    FStar.Classical.forall_intro (split_bit n);
+    U.nth_lemma n (U.logxor #32 (n % 256) (high n))
+  let split (c: U32.t) : Lemma (c == x (U32.uint_to_t (U32.v c % 256)) (U32.uint_to_t (high (U32.v c)))) =
+    let lo = U32.uint_to_t (U32.v c % 256) in
+    let hi = U32.uint_to_t (high (U32.v c)) in
+    split_v (U32.v c); x_is lo hi; U32.v_inj c (x lo hi)
+  let high_steps (c: U32.t) : Lemma (S.steps (U32.uint_to_t (high (U32.v c))) 8 == U32.shift_right c 8ul) =
+    high_v (U32.v c); assert_norm (pow2 8 = 256);
+    steps_low (U32.uint_to_t (high (U32.v c))) (U32.v c / 256) 8;
+    shr8 (U32.v c)
+  let u8 (b: U8.t) : U32.t = FStar.Int.Cast.uint8_to_uint32 b
+  (* The register `w` bits after the byte `i`: that byte, then zero bytes. *)
+  [@@"opaque_to_smt"]
+  let entry (i: nat{i < 256}) (w: nat) : U32.t = S.steps (U32.uint_to_t i) w
+  let entry_is (i: nat{i < 256}) (w: nat) : Lemma (entry i w == S.steps (U32.uint_to_t i) w) = reveal_opaque (`%entry) entry
+  (* Total, for the contract of the C lookup. *)
+  let entry_at (i w: nat) : U32.t = if i < 256 then entry i w else 0ul
+  let steps8 (c: U32.t) : Lemma (S.steps c 8 == x (entry (U32.v c % 256) 8) (U32.shift_right c 8ul)) =
+    split c; high_steps c; entry_is (U32.v c % 256) 8;
+    steps_x (U32.uint_to_t (U32.v c % 256)) (U32.uint_to_t (high (U32.v c))) 8
+  let shr_u8 (b: U8.t) : Lemma (U32.shift_right (u8 b) 8ul == 0ul) =
+    shr8 (U8.v b)
+  (* One byte `b` with the register `a` xor `r`: the table takes the byte and the low byte of `r`. *)
+  let feed (a r: U32.t) (b: U8.t)
+    : Lemma (S.byte (x a r) b == x (x (S.steps a 8) (entry (U32.v (x r (u8 b)) % 256) 8)) (U32.shift_right r 8ul)) =
+    let y = x r (u8 b) in
+    x_is (x a r) (u8 b);
+    x_assoc a r (u8 b);
+    steps_x a y 8;
+    steps8 y;
+    shr_x r (u8 b) 8ul; shr_u8 b; x_zero (U32.shift_right r 8ul);
+    x_assoc (S.steps a 8) (entry (U32.v y % 256) 8) (U32.shift_right r 8ul)
+  let entry_next (i: nat{i < 256}) (w: nat) : Lemma (S.steps (entry i w) 8 == entry i (w + 8)) =
+    entry_is i w; entry_is i (w + 8); steps_add (U32.uint_to_t i) w 8
+  let grow (a: U32.t) (i: nat{i < 256}) (w: nat) : Lemma (S.steps (x a (entry i w)) 8 == x (S.steps a 8) (entry i (w + 8))) =
+    steps_x a (entry i w) 8; entry_next i w
+  let feed_zero (c: U32.t) (b: U8.t)
+    : Lemma (S.byte c b == x (entry (U32.v (x c (u8 b)) % 256) 8) (U32.shift_right c 8ul)) =
+    let e = entry (U32.v (x c (u8 b)) % 256) 8 in
+    x_self c; steps_x c c 8; x_self (S.steps c 8);
+    feed 0ul c b; x_zero c; x_zero e
+  let feed_plain (a: U32.t) (b: U8.t) : Lemma (S.byte a b == x (S.steps a 8) (entry (U8.v b) 8)) =
+    feed a 0ul b; x_zero a; x_zero (u8 b);
+    U.shift_right_value_lemma #32 0 8; assert_norm (pow2 8 = 256);
+    FStar.Math.Lemmas.small_mod (U8.v b) 256;
+    holds (U32.v (U32.shift_right 0ul 8ul) = 0);
+    x_zero (x (S.steps a 8) (entry (U8.v b) 8))
+  let grow2 (a b: U32.t) (sa sb: U32.t)
+    : Lemma (requires S.steps a 8 == sa /\ S.steps b 8 == sb) (ensures S.steps (x a b) 8 == x sa sb) = steps_x a b 8
+  (* The register after the bytes `i` to `n` of `s`. *)
+  let rec run (c: U32.t) (s: Seq.seq U8.t) (i n: nat) : Tot U32.t (decreases (if i < n then n - i else 0)) =
+    if i < n && i < Seq.length s then run (S.byte c (Seq.index s i)) s (i + 1) n else c
+  let rec run_run (c: U32.t) (s: Seq.seq U8.t) (i m n: nat)
+    : Lemma (requires i <= m /\ m <= n /\ n <= Seq.length s) (ensures run c s i n == run (run c s i m) s m n) (decreases (m - i)) =
+    if i < m then run_run (S.byte c (Seq.index s i)) s (i + 1) m n
+  let run_one (c: U32.t) (s: Seq.seq U8.t) (i: nat)
+    : Lemma (requires i < Seq.length s) (ensures run c s i (i + 1) == S.byte c (Seq.index s i)) = ()
+  let index_of (r: U32.t) (b: U8.t) : i:nat{i < 256} = U32.v (x r (u8 b)) % 256
+  let r1 (c: U32.t) : U32.t = U32.shift_right c 8ul
+  let r_gone (c: U32.t) : Lemma (r1 (r1 (r1 (r1 c))) == 0ul) =
+    shr8 (U32.v c); shr8 (U32.v (r1 c)); shr8 (U32.v (r1 (r1 c))); shr8 (U32.v (r1 (r1 (r1 c))))
+  (* The first four bytes, which meet the register, and their entries 32 bits later. *)
+  let half4 (c: U32.t) (b0 b1 b2 b3: U8.t) : Lemma
+    (S.byte (S.byte (S.byte (S.byte c b0) b1) b2) b3 ==
+     x (x (x (entry (index_of c b0) 32) (entry (index_of (r1 c) b1) 24)) (entry (index_of (r1 (r1 c)) b2) 16))
+       (entry (index_of (r1 (r1 (r1 c))) b3) 8)) =
+    let c1 = r1 c in let c2 = r1 c1 in let c3 = r1 c2 in
+    let i0 = index_of c b0 in let i1 = index_of c1 b1 in let i2 = index_of c2 b2 in let i3 = index_of c3 b3 in
+    feed_zero c b0;
+    feed (entry i0 8) c1 b1; entry_next i0 8;
+    let a2 = x (entry i0 16) (entry i1 8) in
+    feed a2 c2 b2; grow (entry i0 16) i1 8; entry_next i0 16;
+    let a3 = x (x (entry i0 24) (entry i1 16)) (entry i2 8) in
+    feed a3 c3 b3; grow (x (entry i0 24) (entry i1 16)) i2 8; grow (entry i0 24) i1 16; entry_next i0 24;
+    r_gone c;
+    x_zero (x (x (x (entry i0 32) (entry i1 24)) (entry i2 16)) (entry i3 8))
+  (* Four more bytes, which meet a register of table entries only. *)
+  let later4 (a: U32.t) (b0 b1 b2 b3: U8.t) : Lemma
+    (S.byte (S.byte (S.byte (S.byte a b0) b1) b2) b3 ==
+     x (x (x (x (S.steps a 32) (entry (U8.v b0) 32)) (entry (U8.v b1) 24)) (entry (U8.v b2) 16)) (entry (U8.v b3) 8)) =
+    let i0 = U8.v b0 in let i1 = U8.v b1 in let i2 = U8.v b2 in let i3 = U8.v b3 in
+    steps_add a 8 8; steps_add a 16 8; steps_add a 24 8;
+    feed_plain a b0;
+    let a1 = x (S.steps a 8) (entry i0 8) in
+    feed_plain a1 b1; grow (S.steps a 8) i0 8;
+    let a2 = x (x (S.steps a 16) (entry i0 16)) (entry i1 8) in
+    feed_plain a2 b2; grow (x (S.steps a 16) (entry i0 16)) i1 8; grow (S.steps a 16) i0 16;
+    let a3 = x (x (x (S.steps a 24) (entry i0 24)) (entry i1 16)) (entry i2 8) in
+    feed_plain a3 b3; grow (x (x (S.steps a 24) (entry i0 24)) (entry i1 16)) i2 8;
+    grow (x (S.steps a 24) (entry i0 24)) i1 16; grow (S.steps a 24) i0 24
+  let entry_32 (i: nat{i < 256}) (w: nat) : Lemma (S.steps (entry i w) 32 == entry i (w + 32)) =
+    entry_is i w; entry_is i (w + 32); steps_add (U32.uint_to_t i) w 32
+  let spread (i0 i1 i2 i3: (i: nat{i < 256})) : Lemma
+    (S.steps (x (x (x (entry i0 32) (entry i1 24)) (entry i2 16)) (entry i3 8)) 32 ==
+     x (x (x (entry i0 64) (entry i1 56)) (entry i2 48)) (entry i3 40)) =
+    steps_x (x (x (entry i0 32) (entry i1 24)) (entry i2 16)) (entry i3 8) 32;
+    steps_x (x (entry i0 32) (entry i1 24)) (entry i2 16) 32;
+    steps_x (entry i0 32) (entry i1 24) 32;
+    entry_32 i0 32; entry_32 i1 24; entry_32 i2 16; entry_32 i3 8
+  (* The eight tables of 256 entries, one after another. *)
+  [@@"opaque_to_smt"]
+  let tables (t: Seq.seq U32.t) : prop =
+    Seq.length t = 2048 /\ (forall (k: nat{k < 8}) (i: nat{i < 256}). Seq.index t (256 * k + i) == entry i (8 * (k + 1)))
+  let look (t: Seq.seq U32.t) (k: nat{k < 8}) (i: nat{i < 256}) : Lemma
+    (requires tables t) (ensures Seq.length t = 2048 /\ Seq.index t (256 * k + i) == entry i (8 * (k + 1))) =
+    reveal_opaque (`%tables) tables
+  let run8 (c: U32.t) (s: Seq.seq U8.t) (i: nat) : Lemma
+    (requires i + 8 <= Seq.length s)
+    (ensures run c s i (i + 8) ==
+      (let i0 = index_of c (Seq.index s i) in
+       let i1 = index_of (r1 c) (Seq.index s (i + 1)) in
+       let i2 = index_of (r1 (r1 c)) (Seq.index s (i + 2)) in
+       let i3 = index_of (r1 (r1 (r1 c))) (Seq.index s (i + 3)) in
+       x (x (x (x (x (x (x (entry i0 64) (entry i1 56)) (entry i2 48)) (entry i3 40))
+         (entry (U8.v (Seq.index s (i + 4))) 32)) (entry (U8.v (Seq.index s (i + 5))) 24))
+         (entry (U8.v (Seq.index s (i + 6))) 16)) (entry (U8.v (Seq.index s (i + 7))) 8))) =
+    let b (k: nat{k < 8}) : U8.t = Seq.index s (i + k) in
+    let c1 = S.byte c (b 0) in let c2 = S.byte c1 (b 1) in let c3 = S.byte c2 (b 2) in let c4 = S.byte c3 (b 3) in
+    let c5 = S.byte c4 (b 4) in let c6 = S.byte c5 (b 5) in let c7 = S.byte c6 (b 6) in
+    run_run c s i (i + 1) (i + 8); run_one c s i;
+    run_run c1 s (i + 1) (i + 2) (i + 8); run_one c1 s (i + 1);
+    run_run c2 s (i + 2) (i + 3) (i + 8); run_one c2 s (i + 2);
+    run_run c3 s (i + 3) (i + 4) (i + 8); run_one c3 s (i + 3);
+    run_run c4 s (i + 4) (i + 5) (i + 8); run_one c4 s (i + 4);
+    run_run c5 s (i + 5) (i + 6) (i + 8); run_one c5 s (i + 5);
+    run_run c6 s (i + 6) (i + 7) (i + 8); run_one c6 s (i + 6);
+    run_one c7 s (i + 7);
+    half4 c (b 0) (b 1) (b 2) (b 3);
+    later4 c4 (b 4) (b 5) (b 6) (b 7);
+    spread (index_of c (b 0)) (index_of (r1 c) (b 1)) (index_of (r1 (r1 c)) (b 2)) (index_of (r1 (r1 (r1 c))) (b 3))
+  let chain (e0 e1 e2 e3 e4 e5 e6 e7: U32.t) : Lemma
+    (x (x (x (x (x (x (x e0 e1) e2) e3) e4) e5) e6) e7 ==
+      U32.logxor (U32.logxor (U32.logxor (U32.logxor (U32.logxor (U32.logxor (U32.logxor e0 e1) e2) e3) e4) e5) e6) e7) =
+    x_is e0 e1; x_is (x e0 e1) e2; x_is (x (x e0 e1) e2) e3; x_is (x (x (x e0 e1) e2) e3) e4;
+    let h = x (x (x (x e0 e1) e2) e3) e4 in
+    x_is h e5; x_is (x h e5) e6; x_is (x (x h e5) e6) e7
+  let fit (r e0 e1 e2 e3 e4 e5 e6 e7 f0 f1 f2 f3 f4 f5 f6 f7: U32.t) : Lemma
+    (requires r == x (x (x (x (x (x (x f0 f1) f2) f3) f4) f5) f6) f7
+      /\ e0 == f0 /\ e1 == f1 /\ e2 == f2 /\ e3 == f3 /\ e4 == f4 /\ e5 == f5 /\ e6 == f6 /\ e7 == f7)
+    (ensures r == U32.logxor (U32.logxor (U32.logxor (U32.logxor (U32.logxor (U32.logxor (U32.logxor e0 e1) e2) e3) e4) e5) e6) e7) =
+    chain e0 e1 e2 e3 e4 e5 e6 e7
+  (* run8 for the words that the C lookups return. *)
+  let block (c: U32.t) (s: Seq.seq U8.t) (i: nat) (e0 e1 e2 e3 e4 e5 e6 e7: U32.t) : Lemma
+    (requires i + 8 <= Seq.length s
+      /\ e0 == entry_at (index_of c (Seq.index s i)) 64
+      /\ e1 == entry_at (index_of (r1 c) (Seq.index s (i + 1))) 56
+      /\ e2 == entry_at (index_of (r1 (r1 c)) (Seq.index s (i + 2))) 48
+      /\ e3 == entry_at (index_of (r1 (r1 (r1 c))) (Seq.index s (i + 3))) 40
+      /\ e4 == entry_at (U8.v (Seq.index s (i + 4))) 32
+      /\ e5 == entry_at (U8.v (Seq.index s (i + 5))) 24
+      /\ e6 == entry_at (U8.v (Seq.index s (i + 6))) 16
+      /\ e7 == entry_at (U8.v (Seq.index s (i + 7))) 8)
+    (ensures run c s i (i + 8) ==
+      U32.logxor (U32.logxor (U32.logxor (U32.logxor (U32.logxor (U32.logxor (U32.logxor e0 e1) e2) e3) e4) e5) e6) e7) =
+    run8 c s i;
+    fit (run c s i (i + 8)) e0 e1 e2 e3 e4 e5 e6 e7
+      (entry (index_of c (Seq.index s i)) 64) (entry (index_of (r1 c) (Seq.index s (i + 1))) 56)
+      (entry (index_of (r1 (r1 c)) (Seq.index s (i + 2))) 48) (entry (index_of (r1 (r1 (r1 c))) (Seq.index s (i + 3))) 40)
+      (entry (U8.v (Seq.index s (i + 4))) 32) (entry (U8.v (Seq.index s (i + 5))) 24)
+      (entry (U8.v (Seq.index s (i + 6))) 16) (entry (U8.v (Seq.index s (i + 7))) 8)
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+#ifdef FEMU_CRC32C_TABLES
+#include "femu_crc32c_table.inc"
+
+/* The table entry for the byte `b` when it meets the low byte of the register `r`. */
+static inline uint32_t crc32c_index(uint32_t r, uint8_t b)
+  _ensures(return < 256)
+  _ensures((_Bool)_inline_pulse(UInt32.v $(return) = FemuCrc32cSlice.index_of $(r) $(b)))
+{
+  _ghost_stmt(FemuCrc32cSlice.x_is $(r) (FemuCrc32cSlice.u8 $(b)));
+  return (r ^ (uint32_t)b) % 256U;
+}
+
+/* One entry of table `k`: the register `8 * (k + 1)` bits after the byte `i`. */
+static inline uint32_t crc32c_entry(_array const uint32_t *tab, uint32_t k, uint32_t i)
+  _requires(tab._length == 2048 && k < 8 && i < 256)
+  _requires((_Bool)_inline_pulse(FemuCrc32cSlice.tables (reveal val_tab)))
+  _ensures((_Bool)_inline_pulse($(return) == FemuCrc32cSlice.entry_at (UInt32.v $(i)) (8 * (UInt32.v $(k) + 1))))
+{
+  _ghost_stmt(FemuCrc32cSlice.look (reveal val_tab) (UInt32.v $(k)) (UInt32.v $(i)));
+  return tab[k * 256U + i];
+}
+
+/* The register `crc` after the eight bytes at `at`, by eight lookups (slicing-by-8). */
+static inline uint32_t crc32c_block8(_array const uint32_t *tab, uint32_t crc, _array const uint8_t *p, size_t at)
+  _requires(tab._length == 2048 && at <= p._length && p._length - at >= 8)
+  _requires((_Bool)_inline_pulse(FemuCrc32cSlice.tables (reveal val_tab)))
+  _ensures((_Bool)_inline_pulse($(return) == FemuCrc32cSlice.run $(crc) (reveal val_p) (SizeT.v $(at)) (SizeT.v $(at) + 8)))
+{
+  uint32_t r1 = crc >> 8U;
+  uint32_t r2 = r1 >> 8U;
+  uint32_t r3 = r2 >> 8U;
+  uint32_t e0 = crc32c_entry(tab, 7U, crc32c_index(crc, p[at]));
+  uint32_t e1 = crc32c_entry(tab, 6U, crc32c_index(r1, p[at + 1U]));
+  uint32_t e2 = crc32c_entry(tab, 5U, crc32c_index(r2, p[at + 2U]));
+  uint32_t e3 = crc32c_entry(tab, 4U, crc32c_index(r3, p[at + 3U]));
+  uint32_t e4 = crc32c_entry(tab, 3U, (uint32_t)p[at + 4U]);
+  uint32_t e5 = crc32c_entry(tab, 2U, (uint32_t)p[at + 5U]);
+  uint32_t e6 = crc32c_entry(tab, 1U, (uint32_t)p[at + 6U]);
+  uint32_t e7 = crc32c_entry(tab, 0U, (uint32_t)p[at + 7U]);
+  _ghost_stmt(FemuCrc32cSlice.block $(crc) (reveal val_p) (SizeT.v $(at)) $(e0) $(e1) $(e2) $(e3) $(e4) $(e5) $(e6) $(e7));
+  return e0 ^ e1 ^ e2 ^ e3 ^ e4 ^ e5 ^ e6 ^ e7;
+}
+
+/* The register `crc` after the `len` bytes of `p`, as femu_crc32c_byte_sw one byte at a time. */
+static uint32_t crc32c_sliced(_array const uint32_t *tab, uint32_t crc, _array const uint8_t *p, size_t len)
+  _requires(tab._length == 2048 && len <= p._length)
+  _requires((_Bool)_inline_pulse(FemuCrc32cSlice.tables (reveal val_tab)))
+  _ensures((_Bool)_inline_pulse($(return) == FemuCrc32cSlice.run $(crc) (reveal val_p) 0 (SizeT.v $(len))))
+{
+  uint32_t state = crc;
+  size_t pos = 0U;
+  while (len - pos >= 8U)
+    _invariant(pos <= len)
+    _invariant((_Bool)_inline_pulse(FemuCrc32cSlice.run $(state) (reveal val_p) (SizeT.v $(pos)) (SizeT.v $(len)) ==
+                                    FemuCrc32cSlice.run $(crc) (reveal val_p) 0 (SizeT.v $(len))))
+    _decreases(len - pos)
+  {
+    _ghost_stmt(FemuCrc32cSlice.run_run $(state) (reveal val_p) (SizeT.v $(pos)) (SizeT.v $(pos) + 8) (SizeT.v $(len)));
+    state = crc32c_block8(tab, state, p, pos);
+    pos = pos + 8U;
+  }
+  while (pos < len)
+    _invariant(pos <= len)
+    _invariant((_Bool)_inline_pulse(FemuCrc32cSlice.run $(state) (reveal val_p) (SizeT.v $(pos)) (SizeT.v $(len)) ==
+                                    FemuCrc32cSlice.run $(crc) (reveal val_p) 0 (SizeT.v $(len))))
+    _decreases(len - pos)
+  {
+    uint8_t b = p[pos];
+    _ghost_stmt(FemuCrc32cSlice.feed_zero $(state) $(b));
+    _ghost_stmt(FemuCrc32cSlice.run_run $(state) (reveal val_p) (SizeT.v $(pos)) (SizeT.v $(pos) + 1) (SizeT.v $(len)));
+    _ghost_stmt(FemuCrc32cSlice.run_one $(state) (reveal val_p) (SizeT.v $(pos)));
+    uint32_t e = crc32c_entry(tab, 0U, crc32c_index(state, b));
+    _ghost_stmt(FemuCrc32cSlice.x_is $(e) (FStar.UInt32.shift_right $(state) 8ul));
+    state = e ^ (state >> 8U);
+    pos = pos + 1U;
+  }
+  return state;
+}
+#endif
 
 _include_pulse(FemuSha256Sched,
   module U32 = FStar.UInt32
@@ -919,28 +1248,33 @@ bool femu_hmac_sha256_verify(femu_slice_t key,
 
 /* --- Castagnoli CRC32C (`0x82F63B78` reflected) --- */
 
+#ifdef FEMU_HW_CRC32C
+static uint32_t crc32c_hw(uint32_t state, const uint8_t *data, size_t len) {
+  size_t pos = 0U;
+  while (len - pos >= 8U) {
+    uint64_t w64 = 0ULL;
+    memcpy(&w64, data + pos, 8U);
+    state = FEMU_CRC32C_U64(state, w64);
+    pos += 8U;
+  }
+  while (pos < len) {
+    state = FEMU_CRC32C_U8(state, data[pos++]);
+  }
+  return state;
+}
+#endif
+
 uint32_t femu_crc32c_update(uint32_t crc, const uint8_t *data, size_t len) {
   if (len == 0U || data == NULL) {
     return crc;
   }
-  uint32_t state = ~crc;
-  size_t pos = 0U;
-#if defined(FEMU_HW_CRC32C_ARM64)
-  while (len - pos >= 8U) {
-    uint64_t w64 = 0ULL;
-    memcpy(&w64, data + pos, 8U);
-    state = __crc32cd(state, w64);
-    pos += 8U;
-  }
-  while (pos < len) {
-    state = __crc32cb(state, data[pos++]);
-  }
+#if !defined(FEMU_HW_CRC32C)
+  return ~crc32c_sliced(kCrc32cTables, ~crc, data, len);
+#elif defined(FEMU_CRC32C_TABLES)
+  return ~(femu_crypto_force_scalar ? crc32c_sliced(kCrc32cTables, ~crc, data, len) : crc32c_hw(~crc, data, len));
 #else
-  while (pos < len) {
-    state = femu_crc32c_byte_sw(state, data[pos++]);
-  }
+  return ~crc32c_hw(~crc, data, len);
 #endif
-  return ~state;
 }
 
 uint32_t femu_crc32c(femu_slice_t data) {
@@ -1428,27 +1762,6 @@ static void rsa_mod_double(uint64_t *a, const uint64_t *n, size_t k) {
   rsa_select_into(a, reduced, mask, k);
 }
 
-/* `n` must be odd and greater than one. */
-static void rsa_mont_init(rsa_mont_t *m, const uint64_t *n, size_t k) {
-  m->k = k;
-  memset(m->n, 0, sizeof(m->n));
-  memcpy(m->n, n, k * sizeof(uint64_t));
-  uint64_t x = n[0]; /* n * n == 1 (mod 8); each Newton step doubles the correct low bits */
-  for (uint32_t i = 0U; i < 6U; i++) {
-    x *= 2ULL - n[0] * x;
-  }
-  m->n0inv = 0ULL - x;
-  memset(m->one, 0, sizeof(m->one));
-  m->one[0] = 1ULL;
-  for (size_t i = 0U; i < 64U * k; i++) {
-    rsa_mod_double(m->one, m->n, k);
-  }
-  memcpy(m->rr, m->one, sizeof(m->rr));
-  for (size_t i = 0U; i < 64U * k; i++) {
-    rsa_mod_double(m->rr, m->n, k);
-  }
-}
-
 /* r = a * b * R^-1 mod n, for a, b < n. `r` may alias `a` or `b`. */
 static void rsa_mont_mul(const rsa_mont_t *m, uint64_t *r, const uint64_t *a, const uint64_t *b) {
   size_t k = m->k;
@@ -1485,6 +1798,48 @@ static void rsa_mont_mul(const rsa_mont_t *m, uint64_t *r, const uint64_t *a, co
   secure_zero_mem(t, sizeof(t));
   secure_zero_mem(reduced, sizeof(reduced));
 }
+
+/* `n` must be odd and greater than one. R mod n comes from the highest power of two below n, one doubling (a single
+ * subtraction) for a modulus that fills its limbs. R^2 mod n is then 2^(64k) in Montgomery form: 64 doublings make
+ * 2^64, and squaring and multiplying raise that to the power k (five squarings for 2048 bits). The schedule depends
+ * on k and on the bit length of n only. */
+static void rsa_mont_init(rsa_mont_t *m, const uint64_t *n, size_t k) {
+  m->k = k;
+  memset(m->n, 0, sizeof(m->n));
+  memcpy(m->n, n, k * sizeof(uint64_t));
+  uint64_t x = n[0]; /* n * n == 1 (mod 8); each Newton step doubles the correct low bits */
+  for (uint32_t i = 0U; i < 6U; i++) {
+    x *= 2ULL - n[0] * x;
+  }
+  m->n0inv = 0ULL - x;
+  memset(m->one, 0, sizeof(m->one));
+  size_t limb = rsa_top_limb(m->n, k);
+  uint32_t bit = rsa_limb_top(m->n[limb]);
+  m->one[limb] = 1ULL << bit;
+  for (size_t i = 64U * limb + bit; i < 64U * k; i++) {
+    rsa_mod_double(m->one, m->n, k);
+  }
+  uint64_t base[RSA_MAX_LIMBS]; /* 2^64 * R mod n */
+  memcpy(base, m->one, sizeof(base));
+  for (size_t i = 0U; i < 64U; i++) {
+    rsa_mod_double(base, m->n, k);
+  }
+  memcpy(m->rr, base, sizeof(m->rr));
+  for (uint32_t i = rsa_limb_top((uint64_t)k); i-- > 0U;) {
+    rsa_mont_mul(m, m->rr, m->rr, m->rr);
+    if (((k >> i) & 1U) != 0U) rsa_mont_mul(m, m->rr, m->rr, base);
+  }
+  secure_zero_mem(base, sizeof(base));
+}
+
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+void femu_crypto_debug_rsa_mont(const uint64_t *n, size_t k, uint64_t *one, uint64_t *rr) {
+  rsa_mont_t m;
+  rsa_mont_init(&m, n, k);
+  memcpy(one, m.one, k * sizeof(uint64_t));
+  memcpy(rr, m.rr, k * sizeof(uint64_t));
+}
+#endif
 
 /* out_mont = base^exp * R mod n (Montgomery form), for base < n. One squaring and one multiplication per
  * exponent bit, whatever the bit is. */

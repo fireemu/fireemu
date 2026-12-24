@@ -9,6 +9,15 @@ typedef struct { uint32_t key, value; } fu_entry;
 #include "../../verification/cbmc/unicode_sample.inc"
 #else
 #include "femu_unicode_data.inc"
+#if defined(C2PULSE) || defined(__CPROVER__)
+static const fu_entry fu_props[] = {
+#include "femu_unicode_props.inc"
+};
+#else
+/* One copy for every translation unit (femu_unicode_props.c). The provers read one unit at a time and hold their own. */
+extern const fu_entry femu_unicode_props[FU_PROPS_COUNT];
+#define fu_props femu_unicode_props
+#endif
 #endif
 #define FU_COUNT(a) (sizeof(a) / sizeof((a)[0]))
 

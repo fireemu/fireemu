@@ -587,8 +587,10 @@ verify_kernel "femu_arena_lane" "native/base/femu_arena.c" is_valid_align arena_
 verify_kernel "femu_pwhash_lane" "native/crypto/femu_pwhash.c" femu_pwhash_digest_len pw_xtime
 verify_kernel "femu_pb_groups_lane" "native/codec/femu_pb_groups.h" femu_pb_group_field
 verify_kernel "femu_crypto_scan_lane" "native/crypto/femu_crypto_scan.h" rsa_select_into rsa_limbs_equal
-verify_kernel "femu_wire_hpack_lane" "native/wire/femu_wire.c" hpack_opcode hpack_prefix_bits hpack_index_kind hpack_entry_fit hpack_drop_bytes hpack_ring_slot hpack_ring_push h2_list_admits h2_name_lowercase h2_name_token h2_pseudo_kind h2_hop_kind h2_call_kind h2_is_trailers hpack_huff_top hpack_huff_find hpack_huff_padding_ok hpack_write_int7 wire_dec_len wire_write_dec
+verify_kernel "femu_rsa_top_lane" "native/crypto/femu_crypto_scan.h" rsa_limb_top rsa_top_limb
+verify_kernel "femu_wire_hpack_lane" "native/wire/femu_wire.c" hpack_opcode hpack_prefix_bits hpack_index_kind hpack_entry_fit hpack_drop_bytes hpack_ring_slot hpack_ring_push h2_list_admits h2_name_lowercase h2_name_token h2_pseudo_kind h2_hop_kind h2_call_kind h2_is_trailers hpack_huff_padding_ok hpack_write_int7 wire_dec_len wire_write_dec
 verify_kernel "femu_cow_btree_lane" "native/store/femu_cow_btree.c" btree_prefixes_insert btree_split_mid btree_rebalance_plan btree_merge_separator btree_underfull btree_removed_source btree_child_slots btree_frame_step btree_first_free
+verify_kernel "femu_crc32c_slice_lane" "native/crypto/femu_crypto.c" crc32c_index crc32c_entry crc32c_block8 crc32c_sliced
 verify_kernel "femu_crypto_lane" "native/crypto/femu_crypto.c" femu_sha256_sig0 femu_sha256_sig1 femu_sha256_schedule femu_sha256_be_word femu_sha256_load femu_sha256_bs0 femu_sha256_bs1 femu_sha256_ch femu_sha256_maj femu_sha256_rounds femu_sha256_add_words femu_sha256_compress_block
 verify_kernel "femu_server_io_lane" "native/io/femu_server.c" server_project_id_ok buf_projected_cap h2_priority_stream h2_gap_low h2_gap_next h2_sid_in_gap grpc_content_type_rest_ok server_write_limit server_rbuf_after server_rbuf_append_action
 verify_kernel "femu_appcheck_text_lane" "native/io/femu_appcheck_text.h" femu_appcheck_colon_at femu_appcheck_digits
@@ -641,6 +643,7 @@ verify_kernel "femu_wire_emit_r9_1_lane" "native/wire/femu_wire_emit.h" wire_rep
 verify_kernel "femu_wire_emit_r9_2_lane" "native/wire/femu_wire_emit.h" wire_fragment_limit wire_fragmented_size wire_fragment wire_grpc_reply_room wire_hpack_step
 verify_kernel "femu_wire_emit_r9_3_lane" "native/wire/femu_wire_emit.h" wire_pct_escaped wire_pct_put wire_pct_len wire_pct_write
 verify_kernel "femu_ws_r9_1_lane" "native/wire/femu_ws.c" ws_frame_action
+verify_kernel "femu_wire_huffman_lane" "native/wire/femu_wire.c" hpack_huff_top hpack_huff_window hpack_huff_short hpack_huff_long hpack_huff_find
 verify_kernel "femu_wire_r9_1_lane" "native/wire/femu_wire.c" hpack_huff_step
 verify_kernel "femu_product_port_decide_r9_1_lane" "native/io/femu_product_port_decide.h" femu_pp_sse_data_size femu_pp_retain_body femu_pp_ws_sendable
 verify_kernel "femu_fault_plan_r9_1_lane" "native/io/femu_fault_plan.c" femu_fault_break_kind femu_fault_effect femu_fault_ring_add femu_fault_http_code

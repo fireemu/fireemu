@@ -1592,12 +1592,17 @@ _include_pulse(FemuHpackHuff,
   module U32 = FStar.UInt32
   module U64 = FStar.UInt64
   (* The `s` bits of `b` that end `n` bits from the bottom: bits n-1 down to n-s. *)
+  [@@"opaque_to_smt"]
   let top (b: nat) (n s: nat) : nat = if s <= n then (b / pow2 (n - s)) % pow2 s else 0
+  let top_is (b n s: nat) : Lemma (requires s <= n) (ensures top b n s = (b / pow2 (n - s)) % pow2 s /\ top b n s < pow2 s) =
+    reveal_opaque (`%top) top;
+    FStar.Math.Lemmas.lemma_mod_lt (b / pow2 (n - s)) (pow2 s)
   let top_bits (b: U64.t) (n s: U32.t) : Lemma
     (requires U32.v s <= U32.v n /\ U32.v n < 64)
     (ensures U64.v (U64.logand (U64.shift_right b (Pulse.Lib.C.UInt32.sub_wrap n s)) (Pulse.Lib.C.UInt64.sub_wrap (U64.shift_left 1UL s) 1UL)) =
              top (U64.v b) (U32.v n) (U32.v s) /\ top (U64.v b) (U32.v n) (U32.v s) < pow2 (U32.v s)
              /\ (U32.v s <= 32 ==> top (U64.v b) (U32.v n) (U32.v s) < pow2 32)) =
+    top_is (U64.v b) (U32.v n) (U32.v s);
     U.shift_right_value_lemma #64 (U64.v b) (U32.v (Pulse.Lib.C.UInt32.sub_wrap n s));
     (if U32.v s <= 32 then FStar.Math.Lemmas.pow2_le_compat 32 (U32.v s));
     U.shift_left_value_lemma #64 1 (U32.v s);
@@ -1626,27 +1631,148 @@ static uint32_t hpack_huff_top(uint64_t bitbuf, uint32_t nbits, uint32_t slen)
   return (uint32_t)((bitbuf >> (nbits - slen)) & ((1ULL << slen) - 1ULL));
 }
 
-/* The first symbol of the 257-entry table whose code ends the `nbits` buffered bits, or 257 for none. */
-static uint32_t hpack_huff_find(_array const hpack_huff_sym_t *tab, uint64_t bitbuf, uint32_t nbits)
-  _requires(tab._length == 257 && nbits < 64)
-  _requires(_forall(size_t k, k < 257 ==> tab[k].nbits <= 30))
-  _ensures(return <= 257)
-  _ensures(return < 257 ==> (tab[return].nbits <= nbits &&
-                             (_Bool)_inline_pulse(FemuHpackHuff.top (UInt64.v $(bitbuf)) (UInt32.v $(nbits)) (UInt8.v $(tab[return].nbits)) = UInt32.v $(tab[return].code))))
-  _ensures(_forall(size_t k, k < return ==> !(tab[k].nbits <= nbits &&
-                             (_Bool)_inline_pulse(FemuHpackHuff.top (UInt64.v $(bitbuf)) (UInt32.v $(nbits)) (UInt8.v $(tab[k].nbits)) = UInt32.v $(tab[k].code)))))
+_include_pulse(FemuHpackLookup,
+  module M = FStar.Math.Lemmas
+  unfold let top = FemuHpackHuff.top
+  let is = FemuHpackHuff.top_is
+  (* The first `s` bits of the first `l` bits are the first `s` bits. *)
+  let sub (b n l s: nat) : Lemma (requires s <= l /\ l <= n) (ensures top (top b n l) l s == top b n s)
+    [SMTPat (top (top b n l) l s)] =
+    let a = b / pow2 (n - l) in
+    is b n l; is (top b n l) l s; is b n s;
+    M.pow2_modulo_division_lemma_1 a (l - s) l;
+    M.division_multiplication_lemma b (pow2 (n - l)) (pow2 (l - s));
+    M.pow2_plus (n - l) (l - s);
+    M.lemma_mod_twice (a / pow2 (l - s)) (pow2 s)
+  let pad (c n s: nat) : Lemma (requires s <= n /\ n <= 8) (ensures top (c * pow2 (8 - n)) 8 s == top c n s) =
+    is (c * pow2 (8 - n)) 8 s; is c n s;
+    M.pow2_plus (8 - n) (n - s);
+    M.division_multiplication_lemma (c * pow2 (8 - n)) (pow2 (8 - n)) (pow2 (n - s));
+    M.cancel_mul_div c (pow2 (8 - n))
+  (* The first eight of the `n` buffered bits, filled up with zeros when there are fewer. *)
+  [@@"opaque_to_smt"]
+  let window (b n: nat) : nat = if n >= 8 then top b n 8 else top b n n * pow2 (8 - n)
+  let window_wide (b n: nat) : Lemma (requires n >= 8) (ensures window b n == top b n 8 /\ window b n < 256) =
+    reveal_opaque (`%window) window; is b n 8; assert_norm (pow2 8 = 256)
+  let window_narrow (b n: nat) : Lemma (requires n < 8) (ensures window b n == top b n n * pow2 (8 - n)) =
+    reveal_opaque (`%window) window
+  let window_top (b n s: nat) : Lemma (requires s <= n /\ s <= 8) (ensures top (window b n) 8 s == top b n s)
+    [SMTPat (top (window b n) 8 s)] =
+    reveal_opaque (`%window) window;
+    if n >= 8 then sub b n 8 s else (pad (top b n n) n s; sub b n n s)
+  (* Names the window in a statement on the buffered bits, so that the index of short codes applies to it. *)
+  let window_at (b n s: nat) : Lemma (requires s <= n /\ s <= 8) (ensures top b n s == top (window b n) 8 s)
+    [SMTPat (top b n s); SMTPat (window b n)] = window_top b n s
+  (* The shift that fills the window up loses no bit. *)
+  let shifted (b: nat) (n: FStar.UInt32.t) : Lemma (requires FStar.UInt32.v n < 8)
+    (ensures (let t = top b (FStar.UInt32.v n) (FStar.UInt32.v n) in
+              t < pow2 32 /\ t * pow2 (8 - FStar.UInt32.v n) < 256
+              /\ FStar.UInt32.v (FStar.UInt32.shift_left (FStar.UInt32.uint_to_t t) (FStar.UInt32.sub 8ul n)) = t * pow2 (8 - FStar.UInt32.v n))) =
+    let k = FStar.UInt32.v n in
+    let t = top b k k in
+    is b k k;
+    M.lemma_mod_lt (b / pow2 0) (pow2 k);
+    M.pow2_plus k (8 - k);
+    M.lemma_mult_lt_right (pow2 (8 - k)) t (pow2 k);
+    assert_norm (pow2 8 = 256);
+    M.pow2_lt_compat 32 8;
+    M.pow2_le_compat 8 k;
+    FStar.UInt.shift_left_value_lemma #32 t (8 - k);
+    M.small_mod (t * pow2 (8 - k)) (pow2 32)
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+/* The code of symbol `k` starts the `nbits` buffered bits. */
+#define HPACK_HUFF_AT(k) (tab[k].nbits <= nbits && \
+  (_Bool)_inline_pulse(FemuHpackHuff.top (UInt64.v $(bitbuf)) (UInt32.v $(nbits)) (UInt8.v $(tab[k].nbits)) = UInt32.v $(tab[k].code)))
+/* The code of symbol `k` starts the eight bits `p`. */
+#define HPACK_HUFF_IN8(k, p) (tab[k].nbits <= 8 && \
+  (_Bool)_inline_pulse(FemuHpackHuff.top (SizeT.v $(p)) 8 (UInt8.v $(tab[k].nbits)) = UInt32.v $(tab[k].code)))
+/* What the index arrays hold: for every eight bits the short code that starts them, and for every length above eight
+ * the run of consecutive codes with their symbols. */
+#define HPACK_HUFF_SHORT_OK \
+  (_forall(size_t p, p < 256 ==> (quick[p] <= 257 && (quick[p] < 257 ==> HPACK_HUFF_IN8(quick[p], p)))) && \
+   _forall(size_t p, _forall(size_t k, (p < 256 && k < 257 && HPACK_HUFF_IN8(k, p)) ==> quick[p] == k)))
+#define HPACK_HUFF_LONG_OK \
+  (_forall(size_t l, _forall(size_t j, (l < 31 && j < count[l]) ==> \
+     (start[l] + j < 183 && order[start[l] + j] < 257 && tab[order[start[l] + j]].nbits == l && \
+      tab[order[start[l] + j]].code == first[l] + j))) && \
+   _forall(size_t k, (k < 257 && tab[k].nbits > 8) ==> \
+     (first[tab[k].nbits] <= tab[k].code && tab[k].code - first[tab[k].nbits] < count[tab[k].nbits])))
+
+/* The first eight buffered bits, filled up with zeros when there are fewer, as FemuHpackLookup.window. */
+static uint32_t hpack_huff_window(uint64_t bitbuf, uint32_t nbits)
+  _requires(nbits < 64)
+  _ensures(return < 256)
+  _ensures((_Bool)_inline_pulse(UInt32.v $(return) = FemuHpackLookup.window (UInt64.v $(bitbuf)) (UInt32.v $(nbits))))
 {
-  uint32_t sym = 0U;
-  while (sym < 257U)
-    _invariant(sym <= 257 && tab._length == 257)
-    _invariant(_forall(size_t k, k < sym ==> !(tab[k].nbits <= nbits &&
-                             (_Bool)_inline_pulse(FemuHpackHuff.top (UInt64.v $(bitbuf)) (UInt32.v $(nbits)) (UInt8.v $(tab[k].nbits)) = UInt32.v $(tab[k].code)))))
+  if (nbits >= 8U) {
+    _ghost_stmt(FemuHpackLookup.window_wide (UInt64.v $(bitbuf)) (UInt32.v $(nbits)));
+    return hpack_huff_top(bitbuf, nbits, 8U);
+  }
+  _ghost_stmt(FemuHpackLookup.window_narrow (UInt64.v $(bitbuf)) (UInt32.v $(nbits)));
+  _ghost_stmt(FemuHpackLookup.shifted (UInt64.v $(bitbuf)) $(nbits));
+  return hpack_huff_top(bitbuf, nbits, nbits) << (8U - nbits);
+}
+
+/* The symbol of at most eight bits that starts the buffered bits, or 257. */
+static uint32_t hpack_huff_short(_array const hpack_huff_sym_t *tab, _array const uint16_t *quick, uint64_t bitbuf, uint32_t nbits)
+  _requires(tab._length == 257 && quick._length == 256 && nbits < 64)
+  _requires(HPACK_HUFF_SHORT_OK)
+  _ensures(return <= 257)
+  _ensures(return < 257 ==> HPACK_HUFF_AT(return))
+  _ensures(_forall(size_t k, (k < 257 && tab[k].nbits <= 8 && HPACK_HUFF_AT(k)) ==> return == k))
+{
+  uint32_t sym = quick[hpack_huff_window(bitbuf, nbits)];
+  if (sym >= 257U) return 257U;
+  if (tab[sym].nbits > nbits) return 257U;
+  return sym;
+}
+
+/* The symbol of more than eight bits that starts the buffered bits, or 257: one comparison for each code length. */
+static uint32_t hpack_huff_long(_array const hpack_huff_sym_t *tab, _array const uint32_t *first, _array const uint16_t *count,
+                                _array const uint16_t *start, _array const uint16_t *order, uint64_t bitbuf, uint32_t nbits)
+  _requires(tab._length == 257 && first._length == 31 && count._length == 31 && start._length == 31 && order._length == 183)
+  _requires(nbits < 64)
+  _requires(_forall(size_t k, k < 257 ==> tab[k].nbits <= 30))
+  _requires(HPACK_HUFF_LONG_OK)
+  _ensures(return <= 257)
+  _ensures(return < 257 ==> HPACK_HUFF_AT(return))
+  _ensures(return == 257 ==> _forall(size_t k, (k < 257 && tab[k].nbits > 8) ==> !HPACK_HUFF_AT(k)))
+{
+  (void)tab; /* the contract alone reads it */
+  uint32_t len = 9U;
+  while (len <= 30U && len <= nbits)
+    _invariant(len >= 9 && len <= 31)
+    _invariant(_forall(size_t k, (k < 257 && tab[k].nbits > 8 && tab[k].nbits < len) ==> !HPACK_HUFF_AT(k)))
+    _decreases(31 - len)
   {
-    uint32_t slen = tab[sym].nbits;
-    if (slen <= nbits && hpack_huff_top(bitbuf, nbits, slen) == tab[sym].code) return sym;
-    sym = sym + 1U;
+    uint32_t code = hpack_huff_top(bitbuf, nbits, len);
+    uint32_t low = first[len];
+    if (code >= low && code - low < count[len]) {
+      return order[(size_t)start[len] + (code - low)];
+    }
+    len = len + 1U;
   }
   return 257U;
+}
+
+/* The symbol of the 257-entry table whose code starts the `nbits` buffered bits, or 257 for none. */
+static uint32_t hpack_huff_find(_array const hpack_huff_sym_t *tab, _array const uint16_t *quick, _array const uint32_t *first,
+                                _array const uint16_t *count, _array const uint16_t *start, _array const uint16_t *order,
+                                uint64_t bitbuf, uint32_t nbits)
+  _requires(tab._length == 257 && quick._length == 256 && first._length == 31 && count._length == 31 && start._length == 31 &&
+            order._length == 183)
+  _requires(nbits < 64)
+  _requires(_forall(size_t k, k < 257 ==> tab[k].nbits <= 30))
+  _requires(HPACK_HUFF_SHORT_OK)
+  _requires(HPACK_HUFF_LONG_OK)
+  _ensures(return <= 257)
+  _ensures(return < 257 ==> HPACK_HUFF_AT(return))
+  _ensures(return == 257 ==> _forall(size_t k, k < 257 ==> !HPACK_HUFF_AT(k)))
+{
+  uint32_t sym = hpack_huff_short(tab, quick, bitbuf, nbits);
+  if (sym < 257U) return sym;
+  return hpack_huff_long(tab, first, count, start, order, bitbuf, nbits);
 }
 
 _include_pulse(FemuHpackStep,
@@ -1658,16 +1784,20 @@ _include_pulse(FemuHpackStep,
 /* Take the next symbol off the `nbits` buffered bits: its number, and the bits after it in `*rest` and `*left`. 257 when
  * another byte is needed, 256 to refuse: the EOS symbol itself, or more than 30 bits that start no symbol (RFC 7541
  * section 5.2). Then `*rest` and `*left` are what was given. */
-static uint32_t hpack_huff_step(_array const hpack_huff_sym_t *tab, uint64_t bitbuf, uint32_t nbits, _out uint64_t *rest,
-                                _out uint32_t *left)
-  _requires(tab._length == 257 && nbits < 64)
+static uint32_t hpack_huff_step(_array const hpack_huff_sym_t *tab, _array const uint16_t *quick, _array const uint32_t *first,
+                                _array const uint16_t *count, _array const uint16_t *start, _array const uint16_t *order,
+                                uint64_t bitbuf, uint32_t nbits, _out uint64_t *rest, _out uint32_t *left)
+  _requires(tab._length == 257 && quick._length == 256 && first._length == 31 && count._length == 31 && start._length == 31 &&
+            order._length == 183)
+  _requires(nbits < 64)
   _requires(_forall(size_t k, k < 257 ==> (tab[k].nbits >= 5 && tab[k].nbits <= 30)))
+  _requires(HPACK_HUFF_SHORT_OK)
+  _requires(HPACK_HUFF_LONG_OK)
   _ensures(return <= 257)
   _ensures(return < 256 ==> (tab[return].nbits <= nbits && *left == nbits - tab[return].nbits &&
                              (_Bool)_inline_pulse(FemuHpackHuff.top (UInt64.v $(bitbuf)) (UInt32.v $(nbits)) (UInt8.v $(tab[return].nbits)) = UInt32.v $(tab[return].code)) &&
                              (_Bool)_inline_pulse(UInt64.v $(*rest) = UInt64.v $(bitbuf) % pow2 (UInt32.v $(*left)))))
-  _ensures(_forall(size_t k, (k < return && k < 256) ==> !(tab[k].nbits <= nbits &&
-                             (_Bool)_inline_pulse(FemuHpackHuff.top (UInt64.v $(bitbuf)) (UInt32.v $(nbits)) (UInt8.v $(tab[k].nbits)) = UInt32.v $(tab[k].code)))))
+  _ensures(return == 257 ==> _forall(size_t k, k < 257 ==> !HPACK_HUFF_AT(k)))
   _ensures(return >= 256 ==> (*rest == bitbuf && *left == nbits))
   _ensures(return == 257 ==> nbits <= 30)
   _ensures(return >= 256 ==> ((return == 256) == (nbits > 30 || (tab[256].nbits <= nbits &&
@@ -1677,7 +1807,7 @@ static uint32_t hpack_huff_step(_array const hpack_huff_sym_t *tab, uint64_t bit
   *left = nbits;
   _ghost_stmt(FemuHpackStep.eos ());
   if (nbits < 5U) return 257U;
-  uint32_t sym = hpack_huff_find(tab, bitbuf, nbits);
+  uint32_t sym = hpack_huff_find(tab, quick, first, count, start, order, bitbuf, nbits);
   if (sym >= 256U) {
     if (sym == 256U) return 256U;
     return nbits > 30U ? 256U : 257U;
@@ -2965,74 +3095,7 @@ static const hpack_static_entry_t kHpackStatic[62] = {
     {"via", ""},
     {"www-authenticate", ""}};
 
-/* RFC 7541 Appendix B Canonical Huffman Table (256 byte symbols + EOS 256) */
-
-static const hpack_huff_sym_t kHpackHuff[257] = {
-    {0x1ff8U, 13}, {0x7fffd8U, 23}, {0xfffffe2U, 28}, {0xfffffe3U, 28},
-    {0xfffffe4U, 28}, {0xfffffe5U, 28}, {0xfffffe6U, 28}, {0xfffffe7U, 28},
-    {0xfffffe8U, 28}, {0xffffeaU, 24}, {0x3ffffffcU, 30}, {0xfffffe9U, 28},
-    {0xfffffeaU, 28}, {0x3ffffffdU, 30}, {0xfffffebU, 28}, {0xfffffecU, 28},
-    {0xfffffedU, 28}, {0xfffffeeU, 28}, {0xfffffefU, 28}, {0xffffff0U, 28},
-    {0xffffff1U, 28}, {0xffffff2U, 28}, {0x3ffffffeU, 30}, {0xffffff3U, 28},
-    {0xffffff4U, 28}, {0xffffff5U, 28}, {0xffffff6U, 28}, {0xffffff7U, 28},
-    {0xffffff8U, 28}, {0xffffff9U, 28}, {0xffffffaU, 28}, {0xffffffbU, 28},
-    {0x14U, 6}, {0x3f8U, 10}, {0x3f9U, 10}, {0xffaU, 12},
-    {0x1ff9U, 13}, {0x15U, 6}, {0xf8U, 8}, {0x7faU, 11},
-    {0x3faU, 10}, {0x3fbU, 10}, {0xf9U, 8}, {0x7fbU, 11},
-    {0xfaU, 8}, {0x16U, 6}, {0x17U, 6}, {0x18U, 6},
-    {0x0U, 5}, {0x1U, 5}, {0x2U, 5}, {0x19U, 6},
-    {0x1aU, 6}, {0x1bU, 6}, {0x1cU, 6}, {0x1dU, 6},
-    {0x1eU, 6}, {0x1fU, 6}, {0x5cU, 7}, {0xfbU, 8},
-    {0x7ffcU, 15}, {0x20U, 6}, {0xffbU, 12}, {0x3fcU, 10},
-    {0x1ffaU, 13}, {0x21U, 6}, {0x5dU, 7}, {0x5eU, 7},
-    {0x5fU, 7}, {0x60U, 7}, {0x61U, 7}, {0x62U, 7},
-    {0x63U, 7}, {0x64U, 7}, {0x65U, 7}, {0x66U, 7},
-    {0x67U, 7}, {0x68U, 7}, {0x69U, 7}, {0x6aU, 7},
-    {0x6bU, 7}, {0x6cU, 7}, {0x6dU, 7}, {0x6eU, 7},
-    {0x6fU, 7}, {0x70U, 7}, {0x71U, 7}, {0x72U, 7},
-    {0xfcU, 8}, {0x73U, 7}, {0xfdU, 8}, {0x1ffbU, 13},
-    {0x7fff0U, 19}, {0x1ffcU, 13}, {0x3ffcU, 14}, {0x22U, 6},
-    {0x7ffdU, 15}, {0x3U, 5}, {0x23U, 6}, {0x4U, 5},
-    {0x24U, 6}, {0x5U, 5}, {0x25U, 6}, {0x26U, 6},
-    {0x27U, 6}, {0x6U, 5}, {0x74U, 7}, {0x75U, 7},
-    {0x28U, 6}, {0x29U, 6}, {0x2aU, 6}, {0x7U, 5},
-    {0x2bU, 6}, {0x76U, 7}, {0x2cU, 6}, {0x8U, 5},
-    {0x9U, 5}, {0x2dU, 6}, {0x77U, 7}, {0x78U, 7},
-    {0x79U, 7}, {0x7aU, 7}, {0x7bU, 7}, {0x7ffeU, 15},
-    {0x7fcU, 11}, {0x3ffdU, 14}, {0x1ffdU, 13}, {0xffffffcU, 28},
-    {0xfffe6U, 20}, {0x3fffd2U, 22}, {0xfffe7U, 20}, {0xfffe8U, 20},
-    {0x3fffd3U, 22}, {0x3fffd4U, 22}, {0x3fffd5U, 22}, {0x7fffd9U, 23},
-    {0x3fffd6U, 22}, {0x7fffdaU, 23}, {0x7fffdbU, 23}, {0x7fffdcU, 23},
-    {0x7fffddU, 23}, {0x7fffdeU, 23}, {0xffffebU, 24}, {0x7fffdfU, 23},
-    {0xffffecU, 24}, {0xffffedU, 24}, {0x3fffd7U, 22}, {0x7fffe0U, 23},
-    {0xffffeeU, 24}, {0x7fffe1U, 23}, {0x7fffe2U, 23}, {0x7fffe3U, 23},
-    {0x7fffe4U, 23}, {0x1fffdcU, 21}, {0x3fffd8U, 22}, {0x7fffe5U, 23},
-    {0x3fffd9U, 22}, {0x7fffe6U, 23}, {0x7fffe7U, 23}, {0xffffefU, 24},
-    {0x3fffdaU, 22}, {0x1fffddU, 21}, {0xfffe9U, 20}, {0x3fffdbU, 22},
-    {0x3fffdcU, 22}, {0x7fffe8U, 23}, {0x7fffe9U, 23}, {0x1fffdeU, 21},
-    {0x7fffeaU, 23}, {0x3fffddU, 22}, {0x3fffdeU, 22}, {0xfffff0U, 24},
-    {0x1fffdfU, 21}, {0x3fffdfU, 22}, {0x7fffebU, 23}, {0x7fffecU, 23},
-    {0x1fffe0U, 21}, {0x1fffe1U, 21}, {0x3fffe0U, 22}, {0x1fffe2U, 21},
-    {0x7fffedU, 23}, {0x3fffe1U, 22}, {0x7fffeeU, 23}, {0x7fffefU, 23},
-    {0xfffeaU, 20}, {0x3fffe2U, 22}, {0x3fffe3U, 22}, {0x3fffe4U, 22},
-    {0x7ffff0U, 23}, {0x3fffe5U, 22}, {0x3fffe6U, 22}, {0x7ffff1U, 23},
-    {0x3ffffe0U, 26}, {0x3ffffe1U, 26}, {0xfffebU, 20}, {0x7fff1U, 19},
-    {0x3fffe7U, 22}, {0x7ffff2U, 23}, {0x3fffe8U, 22}, {0x1ffffecU, 25},
-    {0x3ffffe2U, 26}, {0x3ffffe3U, 26}, {0x3ffffe4U, 26}, {0x7ffffdeU, 27},
-    {0x7ffffdfU, 27}, {0x3ffffe5U, 26}, {0xfffff1U, 24}, {0x1ffffedU, 25},
-    {0x7fff2U, 19}, {0x1fffe3U, 21}, {0x3ffffe6U, 26}, {0x7ffffe0U, 27},
-    {0x7ffffe1U, 27}, {0x3ffffe7U, 26}, {0x7ffffe2U, 27}, {0xfffff2U, 24},
-    {0x1fffe4U, 21}, {0x1fffe5U, 21}, {0x3ffffe8U, 26}, {0x3ffffe9U, 26},
-    {0xffffffdU, 28}, {0x7ffffe3U, 27}, {0x7ffffe4U, 27}, {0x7ffffe5U, 27},
-    {0xfffecU, 20}, {0xfffff3U, 24}, {0xfffedU, 20}, {0x1fffe6U, 21},
-    {0x3fffe9U, 22}, {0x1fffe7U, 21}, {0x1fffe8U, 21}, {0x7ffff3U, 23},
-    {0x3fffeaU, 22}, {0x3fffebU, 22}, {0x1ffffeeU, 25}, {0x1ffffefU, 25},
-    {0xfffff4U, 24}, {0xfffff5U, 24}, {0x3ffffeaU, 26}, {0x7ffff4U, 23},
-    {0x3ffffebU, 26}, {0x7ffffe6U, 27}, {0x3ffffecU, 26}, {0x3ffffedU, 26},
-    {0x7ffffe7U, 27}, {0x7ffffe8U, 27}, {0x7ffffe9U, 27}, {0x7ffffeaU, 27},
-    {0x7ffffebU, 27}, {0xffffffeU, 28}, {0x7ffffecU, 27}, {0x7ffffedU, 27},
-    {0x7ffffeeU, 27}, {0x7ffffefU, 27}, {0x7fffff0U, 27}, {0x3ffffeeU, 26},
-    {0x3fffffffU, 30}};
+#include "femu_hpack_huffman_tables.inc"
 
 static bool hpack_huffman_decode(femu_slice_t src, femu_arena_t *arena, femu_slice_t *out_str) {
   /* Every HPACK Huffman symbol is >= 5 bits, so decoded length is at most `src.len * 8 / 5 + 1` */
@@ -3045,15 +3108,18 @@ static bool hpack_huffman_decode(femu_slice_t src, femu_arena_t *arena, femu_sli
   uint32_t nbits = 0U;
   size_t out_len = 0U;
 
-  for (size_t i = 0U; i < src.len; i++) {
-    bitbuf = (bitbuf << 8U) | (uint64_t)src.ptr[i];
-    nbits += 8U;
-    uint32_t sym = hpack_huff_step(kHpackHuff, bitbuf, nbits, &bitbuf, &nbits);
-    while (sym < 256U) {
-      dst[out_len++] = (uint8_t)sym;
-      sym = hpack_huff_step(kHpackHuff, bitbuf, nbits, &bitbuf, &nbits);
+  size_t at = 0U;
+  for (;;) {
+    /* With at least 32 bits buffered while input remains, 257 (no symbol starts them) means the end of the string. */
+    while (nbits < 32U && at < src.len) {
+      bitbuf = (bitbuf << 8U) | (uint64_t)src.ptr[at++];
+      nbits += 8U;
     }
+    uint32_t sym = hpack_huff_step(kHpackHuff, kHpackHuffShort, kHpackHuffFirst, kHpackHuffCount, kHpackHuffStart,
+                                   kHpackHuffLong, bitbuf, nbits, &bitbuf, &nbits);
     if (sym == 256U) return false; /* EOS inside the string, or bits that start no symbol */
+    if (sym > 256U) break;
+    dst[out_len++] = (uint8_t)sym;
   }
 
   /* Remaining padding bits MUST be <= 7 bits and all `'1'`s (prefix of EOS) per RFC 7541 §5.2 */
