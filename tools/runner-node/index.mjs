@@ -597,9 +597,11 @@ function regionalSpecs({ regions, ...spec }) {
   return regions.map(region => ({ ...spec, region }));
 }
 
-function resolvedNonNegativeInteger(value, field) {
+function resolvedNonNegativeInteger(value, field, { treatNonFiniteAsUnset = false } = {}) {
   const resolved = resolvedOption(value, field);
   if (resolved === undefined) return undefined;
+  // firebase-functions serializes deployment platformOptions as JSON, where NaN / +-Infinity become null (unset).
+  if (treatNonFiniteAsUnset && typeof resolved === "number" && !Number.isFinite(resolved)) return undefined;
   if (!Number.isSafeInteger(resolved) || resolved < 0) {
     throw new Error(`${field} did not resolve to a non-negative integer`);
   }
@@ -742,11 +744,11 @@ function platformOptions(ep) {
   );
   if (preserveExternalChanges !== undefined)
     options.preserveExternalChanges = Boolean(preserveExternalChanges);
-  const availableMemoryMb = resolvedNonNegativeInteger(ep.availableMemoryMb, "availableMemoryMb");
+  const availableMemoryMb = resolvedNonNegativeInteger(ep.availableMemoryMb, "availableMemoryMb", { treatNonFiniteAsUnset: true });
   if (availableMemoryMb !== undefined) options.availableMemoryMb = availableMemoryMb;
-  const minInstances = resolvedNonNegativeInteger(ep.minInstances, "minInstances");
+  const minInstances = resolvedNonNegativeInteger(ep.minInstances, "minInstances", { treatNonFiniteAsUnset: true });
   if (minInstances !== undefined) options.minInstances = minInstances;
-  const maxInstances = resolvedNonNegativeInteger(ep.maxInstances, "maxInstances");
+  const maxInstances = resolvedNonNegativeInteger(ep.maxInstances, "maxInstances", { treatNonFiniteAsUnset: true });
   if (maxInstances !== undefined) options.maxInstances = maxInstances;
   const ingressSettings = resolvedOption(ep.ingressSettings, "ingressSettings");
   if (ingressSettings !== undefined) options.ingressSettings = ingressSettings;
