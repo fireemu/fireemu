@@ -1,21 +1,23 @@
 #include "femu_cow_btree.h"
 #ifndef C2PULSE
+#include "femu_btree_prefix.h"
 #include "femu_btree_search.h"
+#include "femu_btree_slots.h"
 #endif
 
 #include <stdlib.h>
 #include <string.h>
 
 bool femu_btree_is_valid_snap_name(_array const uint8_t *name, size_t len)
-  _requires(name._length == len)
-  _ensures(return ==> (len >= 1 && len <= 64))
 {
-  if (len == 0U || len > 64U) {
+  if (len == 0U || len > FEMU_BTREE_MAX_SNAP_NAME_LEN) {
     return false;
   }
   size_t i = 0U;
   while (i < len)
-    _invariant(i <= len)
+    _invariant(i <= len && name._length == len)
+    _invariant(_forall(size_t k, k < i ==> FEMU_BTREE_SNAP_NAME_BYTE(name[k])))
+    _decreases(len - i)
   {
     uint8_t c = name[i];
     bool ok = (c >= 65U && c <= 90U) || (c >= 97U && c <= 122U) ||
@@ -199,6 +201,11 @@ struct femu_btree_node {
   uint16_t count;
   uint8_t is_leaf;
   uint8_t height;
+  /* Every key of the node starts with the same `prefix_len` bytes, which the order of the entries need not look at:
+   * `prefixes[i]` holds the eight bytes of `keys[i]` that follow them, and `prefix_tail` the last eight of the shared
+   * bytes when there are that many. The shared prefix is the longest one when a node is built; removing a key keeps it. */
+  uint32_t prefix_len;
+  uint64_t prefix_tail;
   uint64_t prefixes[FEMU_BTREE_MAX_KEYS];
   femu_btree_kv_t *keys[FEMU_BTREE_MAX_KEYS];
   femu_btree_node_t *children[FEMU_BTREE_MAX_KEYS + 1U];
@@ -366,6 +373,28 @@ static void node_release(femu_btree_node_t *root_n) {
   }
 }
 
+/* Measure the shared prefix of `n` again from its keys, which are in order: the first and the last share what all do. */
+static void node_measure_prefix(femu_btree_node_t *n) {
+  uint32_t c = (uint32_t)n->count;
+  if (c == 0U) {
+    n->prefix_len = 0U;
+    return;
+  }
+  const femu_btree_kv_t *first = n->keys[0U];
+  const femu_btree_kv_t *last = n->keys[c - 1U];
+  size_t shared = first->key_len == 0U || last->key_len == 0U
+                      ? 0U
+                      : femu_btree_common_prefix_len(first->bytes, first->key_len, last->bytes, last->key_len);
+  n->prefix_len = (uint32_t)shared;
+  if (shared >= 8U) {
+    n->prefix_tail = femu_btree_key_word(first->bytes, first->key_len, shared - 8U);
+  }
+  for (uint32_t i = 0U; i < c; i++) {
+    const femu_btree_kv_t *kv = n->keys[i];
+    n->prefixes[i] = shared == 0U ? kv->key_prefix_be : femu_btree_key_word(kv->bytes, kv->key_len, shared);
+  }
+}
+
 static femu_btree_node_t *node_clone_shallow(const femu_btree_node_t *src) {
   femu_btree_node_t *dst = node_alloc(src->is_leaf != 0U, src->height);
   if (dst == NULL) {
@@ -373,8 +402,10 @@ static femu_btree_node_t *node_clone_shallow(const femu_btree_node_t *src) {
   }
   uint32_t c = (uint32_t)src->count;
   dst->count = src->count;
+  dst->prefix_len = src->prefix_len;
+  dst->prefix_tail = src->prefix_tail;
+  femu_btree_prefixes_copy(dst->prefixes, src->prefixes, c);
   for (uint32_t i = 0U; i < c; i++) {
-    dst->prefixes[i] = src->prefixes[i];
     dst->keys[i] = kv_retain(src->keys[i]);
   }
   uint32_t slots = btree_child_slots(src->is_leaf != 0U, c);
@@ -384,46 +415,53 @@ static femu_btree_node_t *node_clone_shallow(const femu_btree_node_t *src) {
   return dst;
 }
 
-static uint32_t leaf_lower_bound(const femu_btree_node_t *leaf,
-                                 femu_slice_t target,
-                                 uint64_t target_pfx,
-                                 bool *out_exact) {
-  uint32_t count = (uint32_t)leaf->count;
-  uint32_t hi = 0U;
-  uint32_t lo = femu_btree_prefix_span(leaf->prefixes, count, target_pfx, &hi);
-  while (lo < hi) {
-    uint32_t mid = lo + ((hi - lo) >> 1U);
-    int cmp = femu_slice_cmp(kv_key_slice(leaf->keys[mid]), target);
-    uint32_t next_lo = 0U;
-    uint32_t next_hi = 0U;
-    if (femu_btree_leaf_bsearch_step(lo, hi, (int32_t)cmp, &next_lo, &next_hi)) {
-      *out_exact = true;
-      return next_lo;
-    }
-    lo = next_lo;
-    hi = next_hi;
-  }
-  *out_exact = false;
-  return lo;
-}
+typedef struct {
+  uint32_t slot;   /* First key at or after the target */
+  uint32_t child;  /* First key after the target: the child of an internal node that covers it */
+  uint32_t shared; /* Leading bytes the target shares with every key here, at most `prefix_len` */
+  bool exact;      /* `slot` holds the target */
+} node_hit_t;
 
-/* Returns child index `ci` in `[0..node->count]` such that `keys[ci - 1] <= target < keys[ci]`. */
-static uint32_t internal_child_index(const femu_btree_node_t *node,
-                                     femu_slice_t target,
-                                     uint64_t target_pfx) {
-  uint32_t count = (uint32_t)node->count;
+/* Find `target` in `n`. `known` is how many leading bytes the target is known to share with every key under `n`, and
+ * is updated for the child the target belongs to (0 at the root is always right). */
+static node_hit_t node_search(const femu_btree_node_t *n, femu_slice_t target, uint32_t *known) {
+  uint32_t count = (uint32_t)n->count;
+  uint32_t shared = n->prefix_len;
+  node_hit_t hit = {.slot = 0U, .child = 0U, .shared = shared, .exact = false};
+  if (shared > *known && !femu_btree_tail_matches(target.ptr, target.len, *known, shared, n->prefix_tail)) {
+    const femu_btree_kv_t *first = n->keys[0U];
+    size_t at = *known;
+    if (target.len >= shared && memcmp(target.ptr + at, first->bytes + at, shared - at) == 0) {
+      at = shared;
+    } else if (target.len > at) {
+      at += femu_btree_common_prefix_len(target.ptr + at, target.len - at, first->bytes + at, shared - at);
+    }
+    if (at < shared) {
+      /* The target leaves the shared bytes, so it lies before or after the whole node. */
+      hit.shared = (uint32_t)at;
+      hit.slot = femu_btree_target_before(target.ptr, target.len, first->bytes, first->key_len, at) ? 0U : count;
+      hit.child = hit.slot;
+      return hit;
+    }
+  }
+  uint64_t pfx = target.len == 0U ? 0ULL : femu_btree_key_word(target.ptr, target.len, shared);
   uint32_t hi = 0U;
-  uint32_t lo = femu_btree_prefix_span(node->prefixes, count, target_pfx, &hi);
+  uint32_t lo = femu_btree_prefix_span(n->prefixes, count, pfx, &hi);
   while (lo < hi) {
-    uint32_t mid = lo + ((hi - lo) >> 1U);
-    int cmp = femu_slice_cmp(kv_key_slice(node->keys[mid]), target);
+    const femu_btree_kv_t *kv = n->keys[lo + ((hi - lo) >> 1U)];
+    int cmp = shared == 0U ? femu_slice_cmp(kv_key_slice(kv), target)
+                           : femu_slice_cmp(femu_slice_from_bytes(kv->bytes + shared, kv->key_len - shared),
+                                            femu_slice_from_bytes(target.ptr + shared, target.len - shared));
     uint32_t next_lo = 0U;
     uint32_t next_hi = 0U;
-    femu_btree_internal_bsearch_step(lo, hi, (int32_t)cmp, &next_lo, &next_hi);
+    hit.exact = femu_btree_leaf_bsearch_step(lo, hi, (int32_t)cmp, &next_lo, &next_hi);
     lo = next_lo;
     hi = next_hi;
   }
-  return lo;
+  hit.slot = lo;
+  hit.child = femu_btree_bound_slot(lo, hit.exact, true);
+  *known = femu_btree_child_known(*known, shared, hit.child, count);
+  return hit;
 }
 
 static uint64_t node_weight(femu_btree_node_t *n, uint64_t (*weight)(femu_slice_t key, femu_slice_t val)) {
@@ -473,24 +511,22 @@ void femu_btree_destroy(femu_cow_btree_t *tree) {
 
 bool femu_btree_get_attached(const femu_cow_btree_t *tree, femu_slice_t key, femu_slice_t *out_val,
                               femu_btree_attachment_t **out_attachment) {
-  if (tree == NULL || (key.len > 0U && key.ptr == NULL) || tree->root == NULL) {
+  if (tree == NULL || tree->root == NULL || !femu_btree_slice_ok(key.ptr != NULL, key.len)) {
     return false;
   }
-  uint64_t pfx = key.len == 0U ? 0ULL : femu_btree_key_prefix_be64(key.ptr, key.len);
   const femu_btree_node_t *cur = tree->root;
+  uint32_t known = 0U;
   while (!cur->is_leaf) {
-    uint32_t ci = internal_child_index(cur, key, pfx);
-    cur = cur->children[ci];
+    cur = cur->children[node_search(cur, key, &known).child];
   }
-  bool exact = false;
-  uint32_t idx = leaf_lower_bound(cur, key, pfx, &exact);
-  if (!exact) {
+  node_hit_t hit = node_search(cur, key, &known);
+  if (!hit.exact) {
     return false;
   }
   if (out_val != NULL) {
-    *out_val = kv_val_slice(cur->keys[idx]);
+    *out_val = kv_val_slice(cur->keys[hit.slot]);
   }
-  if (out_attachment != NULL) *out_attachment = cur->keys[idx]->attachment;
+  if (out_attachment != NULL) *out_attachment = cur->keys[hit.slot]->attachment;
   return true;
 }
 
@@ -507,22 +543,21 @@ typedef struct {
 static femu_store_err_t upsert_cow_rec(const femu_btree_node_t *cur,
                                        femu_btree_kv_t *new_kv,
                                        femu_slice_t key,
-                                       uint64_t pfx,
+                                       uint32_t known,
                                        bool *out_inserted_new,
                                        cow_insert_res_t *out) {
   memset(out, 0, sizeof(*out));
+  node_hit_t hit = node_search(cur, key, &known);
   if (cur->is_leaf) {
-    bool exact = false;
-    uint32_t idx = leaf_lower_bound(cur, key, pfx, &exact);
+    uint32_t idx = hit.slot;
     uint32_t c = (uint32_t)cur->count;
-    if (exact) {
+    if (hit.exact) {
       femu_btree_node_t *leaf = node_clone_shallow(cur);
       if (leaf == NULL) {
         return FEMU_STORE_ERR_OOM;
       }
       kv_release(leaf->keys[idx]);
       leaf->keys[idx] = kv_retain(new_kv);
-      leaf->prefixes[idx] = pfx;
       *out_inserted_new = false;
       out->left = leaf;
       return FEMU_STORE_OK;
@@ -535,7 +570,6 @@ static femu_store_err_t upsert_cow_rec(const femu_btree_node_t *cur,
         return FEMU_STORE_ERR_OOM;
       }
       leaf->count = (uint16_t)(c + 1U);
-      btree_prefixes_insert(leaf->prefixes, cur->prefixes, c, idx, pfx);
       for (uint32_t i = 0U; i < idx; i++) {
         leaf->keys[i] = kv_retain(cur->keys[i]);
       }
@@ -543,14 +577,20 @@ static femu_store_err_t upsert_cow_rec(const femu_btree_node_t *cur,
       for (uint32_t i = idx; i < c; i++) {
         leaf->keys[i + 1U] = kv_retain(cur->keys[i]);
       }
+      if (hit.shared == cur->prefix_len) {
+        leaf->prefix_len = cur->prefix_len;
+        leaf->prefix_tail = cur->prefix_tail;
+        btree_prefixes_insert(leaf->prefixes, cur->prefixes, c, idx,
+                              key.len == 0U ? 0ULL : femu_btree_key_word(key.ptr, key.len, hit.shared));
+      } else {
+        node_measure_prefix(leaf);
+      }
       out->left = leaf;
       return FEMU_STORE_OK;
     }
 
     /* Split full leaf (`MAX_KEYS + 1` items) into `left` (`mid`) and `right` (`total - mid`) */
     femu_btree_kv_t *tmp_keys[FEMU_BTREE_MAX_KEYS + 1U];
-    uint64_t tmp_pfx[FEMU_BTREE_MAX_KEYS + 1U];
-    btree_prefixes_insert(tmp_pfx, cur->prefixes, c, idx, pfx);
     for (uint32_t i = 0U; i < idx; i++) {
       tmp_keys[i] = cur->keys[i];
     }
@@ -569,15 +609,15 @@ static femu_store_err_t upsert_cow_rec(const femu_btree_node_t *cur,
       return FEMU_STORE_ERR_OOM;
     }
     left->count = (uint16_t)mid;
-    right->count = (uint16_t)(total - mid);
+    right->count = (uint16_t)femu_btree_split_right_count(true, total, mid);
     for (uint32_t i = 0U; i < mid; i++) {
-      left->prefixes[i] = tmp_pfx[i];
       left->keys[i] = kv_retain(tmp_keys[i]);
     }
     for (uint32_t i = mid; i < total; i++) {
-      right->prefixes[i - mid] = tmp_pfx[i];
       right->keys[i - mid] = kv_retain(tmp_keys[i]);
     }
+    node_measure_prefix(left);
+    node_measure_prefix(right);
     femu_btree_kv_t *separator = kv_separator(right->keys[0U]);
     if (separator == NULL) {
       node_release(left);
@@ -591,10 +631,10 @@ static femu_store_err_t upsert_cow_rec(const femu_btree_node_t *cur,
   }
 
   /* Internal node */
-  uint32_t ci = internal_child_index(cur, key, pfx);
+  uint32_t ci = hit.child;
   cow_insert_res_t sub;
   femu_store_err_t err =
-      upsert_cow_rec(cur->children[ci], new_kv, key, pfx, out_inserted_new, &sub);
+      upsert_cow_rec(cur->children[ci], new_kv, key, known, out_inserted_new, &sub);
   if (err != FEMU_STORE_OK) {
     return err;
   }
@@ -622,7 +662,6 @@ static femu_store_err_t upsert_cow_rec(const femu_btree_node_t *cur,
       return FEMU_STORE_ERR_OOM;
     }
     inode->count = (uint16_t)(c + 1U);
-    btree_prefixes_insert(inode->prefixes, cur->prefixes, c, ci, sub.sep->key_prefix_be);
     for (uint32_t i = 0U; i < ci; i++) {
       inode->keys[i] = kv_retain(cur->keys[i]);
       inode->children[i] = node_retain(cur->children[i]);
@@ -634,16 +673,24 @@ static femu_store_err_t upsert_cow_rec(const femu_btree_node_t *cur,
       inode->keys[i + 1U] = kv_retain(cur->keys[i]);
       inode->children[i + 2U] = node_retain(cur->children[i + 1U]);
     }
+    const femu_btree_kv_t *sep = sub.sep;
+    const femu_btree_kv_t *first = cur->keys[0U];
+    if (femu_btree_common_prefix_len(sep->bytes, sep->key_len, first->bytes, cur->prefix_len) == cur->prefix_len) {
+      inode->prefix_len = cur->prefix_len;
+      inode->prefix_tail = cur->prefix_tail;
+      btree_prefixes_insert(inode->prefixes, cur->prefixes, c, ci,
+                            femu_btree_key_word(sep->bytes, sep->key_len, cur->prefix_len));
+    } else {
+      node_measure_prefix(inode);
+    }
     out->left = inode;
     return FEMU_STORE_OK;
   }
 
   /* Split full internal node (`MAX_KEYS + 1` separators, `MAX_KEYS + 2` children) */
   femu_btree_kv_t *tmp_keys[FEMU_BTREE_MAX_KEYS + 1U];
-  uint64_t tmp_pfx[FEMU_BTREE_MAX_KEYS + 1U];
   femu_btree_node_t *tmp_ch[FEMU_BTREE_MAX_KEYS + 2U];
 
-  btree_prefixes_insert(tmp_pfx, cur->prefixes, c, ci, sub.sep->key_prefix_be);
   for (uint32_t i = 0U; i < ci; i++) {
     tmp_keys[i] = cur->keys[i];
     tmp_ch[i] = cur->children[i];
@@ -671,20 +718,20 @@ static femu_store_err_t upsert_cow_rec(const femu_btree_node_t *cur,
 
   left->count = (uint16_t)mid;
   for (uint32_t i = 0U; i < mid; i++) {
-    left->prefixes[i] = tmp_pfx[i];
     left->keys[i] = kv_retain(tmp_keys[i]);
     left->children[i] = node_retain(tmp_ch[i]);
   }
   left->children[mid] = node_retain(tmp_ch[mid]);
 
-  uint32_t rcount = total - mid - 1U;
+  uint32_t rcount = femu_btree_split_right_count(false, total, mid);
   right->count = (uint16_t)rcount;
   for (uint32_t i = 0U; i < rcount; i++) {
-    right->prefixes[i] = tmp_pfx[mid + 1U + i];
     right->keys[i] = kv_retain(tmp_keys[mid + 1U + i]);
     right->children[i] = node_retain(tmp_ch[mid + 1U + i]);
   }
   right->children[rcount] = node_retain(tmp_ch[total]);
+  node_measure_prefix(left);
+  node_measure_prefix(right);
 
   femu_btree_kv_t *up_sep = kv_retain(tmp_keys[mid]);
   /* Release our temporary ownership of `sub.left`, `sub.right`, and `sub.sep` */
@@ -703,11 +750,9 @@ femu_store_err_t femu_btree_upsert_attached(femu_cow_btree_t *tree, femu_slice_t
   if (out_changed != NULL) {
     *out_changed = false;
   }
-  if (tree == NULL || (key.len > 0U && key.ptr == NULL) || (val.len > 0U && val.ptr == NULL)) {
+  if (tree == NULL || !femu_btree_slice_ok(key.ptr != NULL, key.len) || !femu_btree_slice_ok(val.ptr != NULL, val.len)) {
     return FEMU_STORE_ERR_INVALID_INPUT;
   }
-
-  uint64_t pfx = key.len == 0U ? 0ULL : femu_btree_key_prefix_be64(key.ptr, key.len);
 
   if (tree->root == NULL) {
     femu_btree_kv_t *kv = kv_alloc(key, val, attachment);
@@ -720,8 +765,8 @@ femu_store_err_t femu_btree_upsert_attached(femu_cow_btree_t *tree, femu_slice_t
       return FEMU_STORE_ERR_OOM;
     }
     root->count = 1U;
-    root->prefixes[0U] = pfx;
     root->keys[0U] = kv;
+    node_measure_prefix(root);
     tree->root = root;
     tree->entry_count = 1U;
     tree->commit_version += 1ULL;
@@ -738,6 +783,7 @@ femu_store_err_t femu_btree_upsert_attached(femu_cow_btree_t *tree, femu_slice_t
   femu_btree_node_t *cur = tree->root;
   femu_btree_node_t *path[FEMU_BTREE_MAX_HEIGHT + 1U];
   uint32_t path_len = 0U;
+  uint32_t known = 0U;
   while (!cur->is_leaf) {
     if (cur->refcount != 1U) {
       all_unique = false;
@@ -747,15 +793,16 @@ femu_store_err_t femu_btree_upsert_attached(femu_cow_btree_t *tree, femu_slice_t
     } else {
       all_unique = false; /* deeper than a valid tree: take the copy-on-write path, which needs no list */
     }
-    cur = cur->children[internal_child_index(cur, key, pfx)];
+    cur = cur->children[node_search(cur, key, &known).child];
   }
   path[path_len++] = cur;
   if (cur->refcount != 1U) {
     all_unique = false;
   }
 
-  bool exact = false;
-  uint32_t leaf_idx = leaf_lower_bound(cur, key, pfx, &exact);
+  node_hit_t hit = node_search(cur, key, &known);
+  uint32_t leaf_idx = hit.slot;
+  bool exact = hit.exact;
   if (exact && cur->keys[leaf_idx]->attachment == attachment &&
       femu_slice_eq(kv_val_slice(cur->keys[leaf_idx]), val)) {
     return FEMU_STORE_OK;
@@ -776,7 +823,6 @@ femu_store_err_t femu_btree_upsert_attached(femu_cow_btree_t *tree, femu_slice_t
   if (all_unique && exact) {
     kv_release(cur->keys[leaf_idx]);
     cur->keys[leaf_idx] = new_kv;
-    cur->prefixes[leaf_idx] = pfx;
     tree->commit_version += 1ULL;
     if (out_changed != NULL) {
       *out_changed = true;
@@ -787,12 +833,16 @@ femu_store_err_t femu_btree_upsert_attached(femu_cow_btree_t *tree, femu_slice_t
   if (all_unique && !exact && cur->count < FEMU_BTREE_MAX_KEYS) {
     uint32_t c = (uint32_t)cur->count;
     for (uint32_t i = c; i > leaf_idx; i--) {
-      cur->prefixes[i] = cur->prefixes[i - 1U];
       cur->keys[i] = cur->keys[i - 1U];
     }
-    cur->prefixes[leaf_idx] = pfx;
     cur->keys[leaf_idx] = new_kv;
     cur->count = (uint16_t)(c + 1U);
+    if (hit.shared == cur->prefix_len) {
+      femu_btree_prefixes_open(cur->prefixes, c, leaf_idx,
+                               key.len == 0U ? 0ULL : femu_btree_key_word(key.ptr, key.len, hit.shared));
+    } else {
+      node_measure_prefix(cur);
+    }
     tree->entry_count += 1U;
     tree->commit_version += 1ULL;
     if (out_changed != NULL) {
@@ -804,7 +854,7 @@ femu_store_err_t femu_btree_upsert_attached(femu_cow_btree_t *tree, femu_slice_t
   /* Shared path or node split: pure OOM-atomic bottom-up CoW path copy */
   bool inserted_new = false;
   cow_insert_res_t res;
-  femu_store_err_t err = upsert_cow_rec(tree->root, new_kv, key, pfx, &inserted_new, &res);
+  femu_store_err_t err = upsert_cow_rec(tree->root, new_kv, key, 0U, &inserted_new, &res);
   kv_release(new_kv);
   if (err != FEMU_STORE_OK) {
     return err;
@@ -826,8 +876,8 @@ femu_store_err_t femu_btree_upsert_attached(femu_cow_btree_t *tree, femu_slice_t
       return FEMU_STORE_ERR_OOM;
     }
     top->count = 1U;
-    top->prefixes[0U] = res.sep->key_prefix_be;
     top->keys[0U] = res.sep;
+    node_measure_prefix(top);
     top->children[0U] = res.left;
     top->children[1U] = res.right;
     new_root = top;
@@ -874,10 +924,8 @@ static femu_store_err_t rebalance_underfull_child(femu_btree_node_t *parent, uin
         return FEMU_STORE_ERR_OOM;
       }
       for (uint32_t i = cc; i > 0U; i--) {
-        child->prefixes[i] = child->prefixes[i - 1U];
         child->keys[i] = child->keys[i - 1U];
       }
-      child->prefixes[0U] = left->prefixes[lc - 1U];
       child->keys[0U] = left->keys[lc - 1U];
       left->keys[lc - 1U] = NULL;
       left->count = (uint16_t)(lc - 1U);
@@ -885,10 +933,8 @@ static femu_store_err_t rebalance_underfull_child(femu_btree_node_t *parent, uin
 
       kv_release(parent->keys[ci - 1U]);
       parent->keys[ci - 1U] = separator;
-      parent->prefixes[ci - 1U] = child->prefixes[0U];
     } else {
       for (uint32_t i = cc; i > 0U; i--) {
-        child->prefixes[i] = child->prefixes[i - 1U];
         child->keys[i] = child->keys[i - 1U];
         child->children[i + 1U] = child->children[i];
       }
@@ -896,9 +942,7 @@ static femu_store_err_t rebalance_underfull_child(femu_btree_node_t *parent, uin
       child->children[0U] = left->children[lc];
       left->children[lc] = NULL;
 
-      child->prefixes[0U] = parent->prefixes[ci - 1U];
       child->keys[0U] = parent->keys[ci - 1U];
-      parent->prefixes[ci - 1U] = left->prefixes[lc - 1U];
       parent->keys[ci - 1U] = left->keys[lc - 1U];
       left->keys[lc - 1U] = NULL;
 
@@ -907,6 +951,8 @@ static femu_store_err_t rebalance_underfull_child(femu_btree_node_t *parent, uin
     }
     node_release(parent->children[ci - 1U]);
     parent->children[ci - 1U] = left;
+    node_measure_prefix(child);
+    node_measure_prefix(parent);
     return FEMU_STORE_OK;
   }
 
@@ -924,10 +970,8 @@ static femu_store_err_t rebalance_underfull_child(femu_btree_node_t *parent, uin
         node_release(right);
         return FEMU_STORE_ERR_OOM;
       }
-      child->prefixes[cc] = right->prefixes[0U];
       child->keys[cc] = right->keys[0U];
       for (uint32_t i = 0U; i + 1U < rc; i++) {
-        right->prefixes[i] = right->prefixes[i + 1U];
         right->keys[i] = right->keys[i + 1U];
       }
       right->keys[rc - 1U] = NULL;
@@ -936,17 +980,13 @@ static femu_store_err_t rebalance_underfull_child(femu_btree_node_t *parent, uin
 
       kv_release(parent->keys[ci]);
       parent->keys[ci] = separator;
-      parent->prefixes[ci] = right->prefixes[0U];
     } else {
-      child->prefixes[cc] = parent->prefixes[ci];
       child->keys[cc] = parent->keys[ci];
       child->children[cc + 1U] = right->children[0U];
 
-      parent->prefixes[ci] = right->prefixes[0U];
       parent->keys[ci] = right->keys[0U];
 
       for (uint32_t i = 0U; i + 1U < rc; i++) {
-        right->prefixes[i] = right->prefixes[i + 1U];
         right->keys[i] = right->keys[i + 1U];
         right->children[i] = right->children[i + 1U];
       }
@@ -959,6 +999,9 @@ static femu_store_err_t rebalance_underfull_child(femu_btree_node_t *parent, uin
     }
     node_release(parent->children[ci + 1U]);
     parent->children[ci + 1U] = right;
+    femu_btree_prefixes_close(right->prefixes, rc, 0U);
+    node_measure_prefix(child);
+    node_measure_prefix(parent);
     return FEMU_STORE_OK;
   }
 
@@ -973,43 +1016,39 @@ static femu_store_err_t rebalance_underfull_child(femu_btree_node_t *parent, uin
 
   uint32_t lc = (uint32_t)lsrc->count;
   uint32_t rc = (uint32_t)rsrc->count;
+  merged->count = (uint16_t)femu_btree_merged_count(lsrc->is_leaf != 0U, lc, rc);
   if (lsrc->is_leaf) {
-    merged->count = (uint16_t)(lc + rc);
     for (uint32_t i = 0U; i < lc; i++) {
-      merged->prefixes[i] = lsrc->prefixes[i];
       merged->keys[i] = kv_retain(lsrc->keys[i]);
     }
     for (uint32_t i = 0U; i < rc; i++) {
-      merged->prefixes[lc + i] = rsrc->prefixes[i];
       merged->keys[lc + i] = kv_retain(rsrc->keys[i]);
     }
     kv_release(parent->keys[m]);
   } else {
-    merged->count = (uint16_t)(lc + 1U + rc);
     for (uint32_t i = 0U; i < lc; i++) {
-      merged->prefixes[i] = lsrc->prefixes[i];
       merged->keys[i] = kv_retain(lsrc->keys[i]);
       merged->children[i] = node_retain(lsrc->children[i]);
     }
     merged->children[lc] = node_retain(lsrc->children[lc]);
-    merged->prefixes[lc] = parent->prefixes[m];
     merged->keys[lc] = parent->keys[m]; /* Transfer ownership directly */
     for (uint32_t i = 0U; i < rc; i++) {
-      merged->prefixes[lc + 1U + i] = rsrc->prefixes[i];
       merged->keys[lc + 1U + i] = kv_retain(rsrc->keys[i]);
       merged->children[lc + 1U + i] = node_retain(rsrc->children[i]);
     }
     merged->children[lc + 1U + rc] = node_retain(rsrc->children[rc]);
   }
 
+  node_measure_prefix(merged);
+
   node_release(parent->children[m]);
   node_release(parent->children[m + 1U]);
   parent->children[m] = merged;
   for (uint32_t i = m; i + 1U < pcount; i++) {
-    parent->prefixes[i] = parent->prefixes[i + 1U];
     parent->keys[i] = parent->keys[i + 1U];
     parent->children[i + 1U] = parent->children[i + 2U];
   }
+  femu_btree_prefixes_close(parent->prefixes, pcount, m);
   parent->keys[pcount - 1U] = NULL;
   parent->children[pcount] = NULL;
   parent->count = (uint16_t)(pcount - 1U);
@@ -1018,14 +1057,14 @@ static femu_store_err_t rebalance_underfull_child(femu_btree_node_t *parent, uin
 
 static femu_store_err_t remove_cow_rec(const femu_btree_node_t *cur,
                                        femu_slice_t key,
-                                       uint64_t pfx,
+                                       uint32_t known,
                                        bool *out_found,
                                        femu_btree_node_t **out_node) {
   *out_node = NULL;
+  node_hit_t hit = node_search(cur, key, &known);
   if (cur->is_leaf) {
-    bool exact = false;
-    uint32_t idx = leaf_lower_bound(cur, key, pfx, &exact);
-    if (!exact) {
+    uint32_t idx = hit.slot;
+    if (!hit.exact) {
       *out_found = false;
       return FEMU_STORE_OK;
     }
@@ -1036,18 +1075,19 @@ static femu_store_err_t remove_cow_rec(const femu_btree_node_t *cur,
       return FEMU_STORE_ERR_OOM;
     }
     leaf->count = (uint16_t)(c - 1U);
+    leaf->prefix_len = cur->prefix_len;
+    leaf->prefix_tail = cur->prefix_tail;
+    femu_btree_prefixes_remove(leaf->prefixes, cur->prefixes, c, idx);
     for (uint32_t j = 0U; j + 1U < c; j++) {
-      uint32_t from = btree_removed_source(j, idx);
-      leaf->prefixes[j] = cur->prefixes[from];
-      leaf->keys[j] = kv_retain(cur->keys[from]);
+      leaf->keys[j] = kv_retain(cur->keys[btree_removed_source(j, idx)]);
     }
     *out_node = leaf;
     return FEMU_STORE_OK;
   }
 
-  uint32_t ci = internal_child_index(cur, key, pfx);
+  uint32_t ci = hit.child;
   femu_btree_node_t *new_child = NULL;
-  femu_store_err_t err = remove_cow_rec(cur->children[ci], key, pfx, out_found, &new_child);
+  femu_store_err_t err = remove_cow_rec(cur->children[ci], key, known, out_found, &new_child);
   if (err != FEMU_STORE_OK || !*out_found) {
     return err;
   }
@@ -1077,17 +1117,16 @@ femu_store_err_t femu_btree_remove(femu_cow_btree_t *tree,
   if (out_removed != NULL) {
     *out_removed = false;
   }
-  if (tree == NULL || (key.len > 0U && key.ptr == NULL)) {
+  if (tree == NULL || !femu_btree_slice_ok(key.ptr != NULL, key.len)) {
     return FEMU_STORE_ERR_INVALID_INPUT;
   }
   if (tree->root == NULL) {
     return FEMU_STORE_OK;
   }
 
-  uint64_t pfx = key.len == 0U ? 0ULL : femu_btree_key_prefix_be64(key.ptr, key.len);
   bool found = false;
   femu_btree_node_t *new_root = NULL;
-  femu_store_err_t err = remove_cow_rec(tree->root, key, pfx, &found, &new_root);
+  femu_store_err_t err = remove_cow_rec(tree->root, key, 0U, &found, &new_root);
   if (err != FEMU_STORE_OK || !found) {
     return err;
   }
@@ -1113,11 +1152,6 @@ femu_store_err_t femu_btree_remove(femu_cow_btree_t *tree,
 
 /* --- O(1) Session Snapshot Control Plane --- */
 
-static inline bool is_allowed_snap_name(femu_slice_t name) {
-  return name.len <= FEMU_BTREE_MAX_SNAP_NAME_LEN &&
-         femu_btree_is_valid_snap_name(name.ptr, name.len);
-}
-
 static int32_t find_snapshot_slot(const femu_cow_btree_t *tree, femu_slice_t name) {
   for (uint32_t i = 0U; i < FEMU_BTREE_MAX_SNAPSHOTS; i++) {
     if (tree->snapshots[i].valid &&
@@ -1131,7 +1165,7 @@ static int32_t find_snapshot_slot(const femu_cow_btree_t *tree, femu_slice_t nam
 
 static femu_store_err_t checkpoint_slot(const femu_cow_btree_t *tree, femu_slice_t name, size_t *slot) {
   if (tree == NULL || name.ptr == NULL) return FEMU_STORE_ERR_INVALID_INPUT;
-  if (!is_allowed_snap_name(name)) return FEMU_STORE_ERR_INVALID_SNAPSHOT_NAME;
+  if (!femu_btree_is_valid_snap_name(name.ptr, name.len)) return FEMU_STORE_ERR_INVALID_SNAPSHOT_NAME;
   int32_t existing = find_snapshot_slot(tree, name);
   if (existing >= 0) {
     *slot = (size_t)existing;
@@ -1177,7 +1211,7 @@ femu_store_err_t femu_btree_restore(femu_cow_btree_t *tree, femu_slice_t name) {
   if (tree == NULL || name.ptr == NULL) {
     return FEMU_STORE_ERR_INVALID_INPUT;
   }
-  if (!is_allowed_snap_name(name)) {
+  if (!femu_btree_is_valid_snap_name(name.ptr, name.len)) {
     return FEMU_STORE_ERR_INVALID_SNAPSHOT_NAME;
   }
   int32_t idx = find_snapshot_slot(tree, name);
@@ -1198,7 +1232,7 @@ femu_store_err_t femu_btree_delete_checkpoint(femu_cow_btree_t *tree, femu_slice
   if (tree == NULL || name.ptr == NULL) {
     return FEMU_STORE_ERR_INVALID_INPUT;
   }
-  if (!is_allowed_snap_name(name)) {
+  if (!femu_btree_is_valid_snap_name(name.ptr, name.len)) {
     return FEMU_STORE_ERR_INVALID_SNAPSHOT_NAME;
   }
   int32_t idx = find_snapshot_slot(tree, name);
@@ -1243,73 +1277,39 @@ typedef struct {
   uint32_t idx;
 } btree_frame_t;
 
-static bool advance_forward_leaf(btree_frame_t stack[32], uint32_t *io_depth) {
-  uint32_t d = *io_depth;
-  while (d > 0U) {
-    btree_frame_t *top = &stack[d - 1U];
-    if (top->node->is_leaf) {
-      if (btree_frame_step(true, true, top->idx, (uint32_t)top->node->count)) {
-        top->idx += 1U;
-        *io_depth = d;
-        return true;
-      }
-      d -= 1U;
-    } else {
-      if (btree_frame_step(true, false, top->idx, (uint32_t)top->node->count)) {
-        top->idx += 1U;
-        const femu_btree_node_t *cur = top->node->children[top->idx];
-        while (!cur->is_leaf) {
-          stack[d].node = cur;
-          stack[d].idx = 0U;
-          d += 1U;
-          cur = cur->children[0U];
-        }
-        stack[d].node = cur;
-        stack[d].idx = 0U;
-        *io_depth = d + 1U;
-        return cur->count > 0U;
-      }
-      d -= 1U;
+/* Push the path from `cur` down to a leaf: towards `from`, or along the low or high edge without one. Returns the leaf
+ * slot of the first entry not before `from` (`count` when there is none), and whether it holds `from`. */
+static node_hit_t scan_descend(btree_frame_t stack[32], uint32_t *io_depth, const femu_btree_node_t *cur,
+                               const femu_slice_t *from, bool forward) {
+  uint32_t known = 0U;
+  for (;;) {
+    node_hit_t hit = {.slot = femu_btree_edge_slot(forward, (uint32_t)cur->count), .exact = false};
+    hit.child = hit.slot;
+    if (from != NULL) {
+      hit = node_search(cur, *from, &known);
     }
+    btree_frame_t *frame = &stack[*io_depth];
+    *io_depth += 1U;
+    frame->node = cur;
+    frame->idx = hit.child;
+    if (cur->is_leaf) {
+      return hit;
+    }
+    cur = cur->children[hit.child];
   }
-  *io_depth = 0U;
-  return false;
 }
 
-static bool advance_backward_leaf(btree_frame_t stack[32], uint32_t *io_depth) {
-  uint32_t d = *io_depth;
-  while (d > 0U) {
-    btree_frame_t *top = &stack[d - 1U];
-    if (top->node->is_leaf) {
-      if (btree_frame_step(false, true, top->idx, (uint32_t)top->node->count)) {
-        top->idx -= 1U;
-        *io_depth = d;
-        return true;
-      }
-      d -= 1U;
-    } else {
-      if (btree_frame_step(false, false, top->idx, (uint32_t)top->node->count)) {
-        top->idx -= 1U;
-        const femu_btree_node_t *cur = top->node->children[top->idx];
-        while (!cur->is_leaf) {
-          uint32_t last_c = (uint32_t)cur->count;
-          stack[d].node = cur;
-          stack[d].idx = last_c;
-          d += 1U;
-          cur = cur->children[last_c];
-        }
-        if (cur->count == 0U) {
-          return false;
-        }
-        stack[d].node = cur;
-        stack[d].idx = (uint32_t)cur->count - 1U;
-        *io_depth = d + 1U;
-        return true;
-      }
-      d -= 1U;
+/* Leave the leaf on top of `stack` for the next one in scan order. */
+static bool scan_next_leaf(btree_frame_t stack[32], uint32_t *io_depth, bool forward) {
+  while (*io_depth > 1U) {
+    *io_depth -= 1U;
+    btree_frame_t *top = &stack[*io_depth - 1U];
+    if (btree_frame_step(forward, false, top->idx, (uint32_t)top->node->count)) {
+      top->idx = femu_btree_next_child(forward, top->idx, (uint32_t)top->node->count);
+      (void)scan_descend(stack, io_depth, top->node->children[top->idx], NULL, forward);
+      return true;
     }
   }
-  *io_depth = 0U;
   return false;
 }
 
@@ -1324,165 +1324,65 @@ size_t femu_btree_range_scan(const femu_cow_btree_t *tree,
   if (tree == NULL || tree->root == NULL) {
     return 0U;
   }
-  if ((start_bound.kind != FEMU_BOUND_UNBOUNDED && start_bound.key.len > 0U && start_bound.key.ptr == NULL) ||
-      (end_bound.kind != FEMU_BOUND_UNBOUNDED && end_bound.key.len > 0U && end_bound.key.ptr == NULL)) {
+  bool start_bounded = start_bound.kind != FEMU_BOUND_UNBOUNDED;
+  bool end_bounded = end_bound.kind != FEMU_BOUND_UNBOUNDED;
+  bool start_excluded = start_bound.kind == FEMU_BOUND_EXCLUDED;
+  bool end_excluded = end_bound.kind == FEMU_BOUND_EXCLUDED;
+  if ((start_bounded && !femu_btree_slice_ok(start_bound.key.ptr != NULL, start_bound.key.len)) ||
+      (end_bounded && !femu_btree_slice_ok(end_bound.key.ptr != NULL, end_bound.key.len))) {
     return 0U;
   }
-  if (start_bound.kind != FEMU_BOUND_UNBOUNDED && end_bound.kind != FEMU_BOUND_UNBOUNDED) {
-    int bc = femu_slice_cmp(start_bound.key, end_bound.key);
-    if (bc > 0 || (bc == 0 && (start_bound.kind == FEMU_BOUND_EXCLUDED ||
-                               end_bound.kind == FEMU_BOUND_EXCLUDED))) {
-      return 0U;
-    }
+  int32_t order = start_bounded && end_bounded ? femu_slice_cmp(start_bound.key, end_bound.key) : 0;
+  if (femu_btree_range_empty(start_bounded, start_excluded, end_bounded, end_excluded, order)) {
+    return 0U;
   }
 
+  /* The scan enters at one bound and stops at the other. Each leaf is cut once at the far bound, by the same search
+   * as a lookup, instead of comparing every key with it. */
+  bool forward = !descending;
+  const femu_slice_t *near = forward ? (start_bounded ? &start_bound.key : NULL) : (end_bounded ? &end_bound.key : NULL);
+  const femu_slice_t *far = forward ? (end_bounded ? &end_bound.key : NULL) : (start_bounded ? &start_bound.key : NULL);
   btree_frame_t stack[32];
   uint32_t depth = 0U;
-  bool has_cur = false;
+  node_hit_t entry = scan_descend(stack, &depth, tree->root, near, forward);
+  uint32_t entry_slot = femu_btree_bound_slot(entry.slot, entry.exact, forward ? start_excluded : !end_excluded);
 
-  if (!descending) {
-    const femu_btree_node_t *cur = tree->root;
-    if (start_bound.kind == FEMU_BOUND_UNBOUNDED) {
-      while (!cur->is_leaf) {
-        stack[depth].node = cur;
-        stack[depth].idx = 0U;
-        depth += 1U;
-        cur = cur->children[0U];
-      }
-      stack[depth].node = cur;
-      stack[depth].idx = 0U;
-      depth += 1U;
-      has_cur = (cur->count > 0U);
-    } else {
-      uint64_t spfx = start_bound.key.len == 0U
-                          ? 0ULL
-                          : femu_btree_key_prefix_be64(start_bound.key.ptr, start_bound.key.len);
-      while (!cur->is_leaf) {
-        uint32_t ci = internal_child_index(cur, start_bound.key, spfx);
-        stack[depth].node = cur;
-        stack[depth].idx = ci;
-        depth += 1U;
-        cur = cur->children[ci];
-      }
-      bool exact = false;
-      uint32_t li = leaf_lower_bound(cur, start_bound.key, spfx, &exact);
-      if (exact && start_bound.kind == FEMU_BOUND_EXCLUDED) {
-        li += 1U;
-      }
-      if (li < (uint32_t)cur->count) {
-        stack[depth].node = cur;
-        stack[depth].idx = li;
-        depth += 1U;
-        has_cur = true;
-      } else {
-        /* Step onto the first entry of the next sibling leaf */
-        stack[depth].node = cur;
-        stack[depth].idx = (uint32_t)cur->count - 1U;
-        depth += 1U;
-        has_cur = advance_forward_leaf(stack, &depth);
-      }
-    }
-
-    size_t skipped = 0U;
-    size_t visited = 0U;
-    while (has_cur) {
-      const btree_frame_t *leaf_f = &stack[depth - 1U];
-      const femu_btree_kv_t *kv = leaf_f->node->keys[leaf_f->idx];
-      femu_slice_t k = kv_key_slice(kv);
-      if (end_bound.kind != FEMU_BOUND_UNBOUNDED) {
-        int ec = femu_slice_cmp(k, end_bound.key);
-        if (ec > 0 || (ec == 0 && end_bound.kind == FEMU_BOUND_EXCLUDED)) {
-          break;
-        }
-      }
-      if (skipped < offset) {
-        skipped += 1U;
-      } else {
-        if (limit > 0U && visited >= limit) {
-          break;
-        }
-        visited += 1U;
-        if (visitor != NULL && !visitor(k, kv_val_slice(kv), user_ctx)) {
-          break;
-        }
-      }
-      has_cur = advance_forward_leaf(stack, &depth);
-    }
-    return visited;
-  }
-
-  /* Descending scan */
-  const femu_btree_node_t *cur = tree->root;
-  if (end_bound.kind == FEMU_BOUND_UNBOUNDED) {
-    while (!cur->is_leaf) {
-      uint32_t last_c = (uint32_t)cur->count;
-      stack[depth].node = cur;
-      stack[depth].idx = last_c;
-      depth += 1U;
-      cur = cur->children[last_c];
-    }
-    if (cur->count > 0U) {
-      stack[depth].node = cur;
-      stack[depth].idx = (uint32_t)cur->count - 1U;
-      depth += 1U;
-      has_cur = true;
-    }
-  } else {
-    uint64_t epfx = end_bound.key.len == 0U
-                        ? 0ULL
-                        : femu_btree_key_prefix_be64(end_bound.key.ptr, end_bound.key.len);
-    while (!cur->is_leaf) {
-      uint32_t ci = internal_child_index(cur, end_bound.key, epfx);
-      stack[depth].node = cur;
-      stack[depth].idx = ci;
-      depth += 1U;
-      cur = cur->children[ci];
-    }
-    bool exact = false;
-    uint32_t li = leaf_lower_bound(cur, end_bound.key, epfx, &exact);
-    if (exact && end_bound.kind == FEMU_BOUND_INCLUDED) {
-      stack[depth].node = cur;
-      stack[depth].idx = li;
-      depth += 1U;
-      has_cur = true;
-    } else if (li > 0U) {
-      stack[depth].node = cur;
-      stack[depth].idx = li - 1U;
-      depth += 1U;
-      has_cur = true;
-    } else {
-      stack[depth].node = cur;
-      stack[depth].idx = 0U;
-      depth += 1U;
-      has_cur = advance_backward_leaf(stack, &depth);
-    }
-  }
-
-  size_t skipped = 0U;
+  size_t to_skip = offset;
   size_t visited = 0U;
-  while (has_cur) {
-    const btree_frame_t *leaf_f = &stack[depth - 1U];
-    const femu_btree_kv_t *kv = leaf_f->node->keys[leaf_f->idx];
-    femu_slice_t k = kv_key_slice(kv);
-    if (start_bound.kind != FEMU_BOUND_UNBOUNDED) {
-      int sc = femu_slice_cmp(k, start_bound.key);
-      if (sc < 0 || (sc == 0 && start_bound.kind == FEMU_BOUND_EXCLUDED)) {
-        break;
+  bool first_leaf = true;
+  do {
+    const femu_btree_node_t *leaf = stack[depth - 1U].node;
+    uint32_t count = (uint32_t)leaf->count;
+    uint32_t lo = forward && first_leaf ? entry_slot : 0U;
+    uint32_t hi = !forward && first_leaf ? entry_slot : count;
+    first_leaf = false;
+    bool last_leaf = false;
+    if (far != NULL) {
+      uint32_t known = 0U;
+      node_hit_t cut = node_search(leaf, *far, &known);
+      uint32_t cut_slot = femu_btree_bound_slot(cut.slot, cut.exact, forward ? !end_excluded : start_excluded);
+      last_leaf = forward ? cut_slot < count : cut_slot > 0U;
+      if (forward) {
+        hi = cut_slot;
+      } else {
+        lo = cut_slot;
       }
     }
-    if (skipped < offset) {
-      skipped += 1U;
-    } else {
-      if (limit > 0U && visited >= limit) {
-        break;
-      }
+    uint32_t available = lo < hi ? hi - lo : 0U;
+    uint32_t skipped = femu_btree_scan_take(available, true, (uint64_t)to_skip);
+    to_skip -= skipped;
+    uint32_t wanted = femu_btree_scan_take(available - skipped, limit > 0U, (uint64_t)(limit - (limit > 0U ? visited : 0U)));
+    for (uint32_t i = 0U; i < wanted; i++) {
+      const femu_btree_kv_t *kv = leaf->keys[femu_btree_scan_slot(lo, hi, forward, skipped + i)];
       visited += 1U;
-      if (visitor != NULL && !visitor(k, kv_val_slice(kv), user_ctx)) {
-        break;
+      if (visitor != NULL && !visitor(kv_key_slice(kv), kv_val_slice(kv), user_ctx)) {
+        return visited;
       }
     }
-    has_cur = advance_backward_leaf(stack, &depth);
-  }
+    if (last_leaf || (limit > 0U && visited >= limit)) {
+      break;
+    }
+  } while (scan_next_leaf(stack, &depth, forward));
   return visited;
 }
 
@@ -1509,11 +1409,22 @@ static bool check_node_invariants_rec(const femu_btree_node_t *n,
       return false;
     }
     femu_slice_t k = kv_key_slice(n->keys[i]);
-    uint64_t expected_pfx = k.len == 0U ? 0ULL : femu_btree_key_prefix_be64(k.ptr, k.len);
-    if (n->prefixes[i] != expected_pfx || n->keys[i]->key_prefix_be != expected_pfx) {
+    uint32_t shared = n->prefix_len;
+    if (k.len < shared || (shared > 0U && memcmp(k.ptr, n->keys[0U]->bytes, shared) != 0)) {
       return false;
     }
-    if (i > 0U && femu_slice_cmp(kv_key_slice(n->keys[i - 1U]), k) >= 0) {
+    if (n->keys[i]->key_prefix_be != (k.len == 0U ? 0ULL : femu_btree_key_prefix_be64(k.ptr, k.len)) ||
+        n->prefixes[i] != (k.len == 0U ? 0ULL : femu_btree_key_prefix_at_be64(k.ptr, k.len, shared))) {
+      return false;
+    }
+    if (shared >= 8U && n->prefix_tail != femu_btree_key_prefix_at_be64(k.ptr, k.len, shared - 8U)) {
+      return false;
+    }
+    if (i > 0U && n->keys[i - 1U]->key_len > 0U &&
+        femu_btree_key_order(n->keys[i - 1U]->bytes, n->keys[i - 1U]->key_len, k.ptr, k.len, shared) >= 0) {
+      return false;
+    }
+    if (i > 0U && k.len == 0U) {
       return false;
     }
     if (has_lo && femu_slice_cmp(k, lo_inc) < 0) {

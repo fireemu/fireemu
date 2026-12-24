@@ -1358,6 +1358,8 @@ static void fmt_shared_key(int n, char out[21]) {
   snprintf(out, 21U, "prefix_shared_%06d", n);
 }
 
+#include "test_btree_prefix.inc"
+
 static FEMU_TEST_NOINLINE void test_cow_btree_snapshots_and_splits(void) {
   femu_cow_btree_t tree;
   femu_btree_init(&tree);
@@ -1465,6 +1467,10 @@ static FEMU_TEST_NOINLINE void test_cow_btree_snapshots_and_splits(void) {
   CHECK(tree.entry_count == 260U);
 
   femu_btree_destroy(&tree);
+
+  test_btree_prefix_kernels();
+  test_btree_prefix_outer_children();
+  test_btree_prefix_model();
 }
 
 static FEMU_TEST_NOINLINE void run_pict_cow_btree_range(void) {

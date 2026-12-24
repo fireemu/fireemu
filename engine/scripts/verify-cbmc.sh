@@ -318,48 +318,61 @@ register_harnesses() {
 # femu-registry-begin: Between here and femu-registry-end is only harness registration. Each entry's cache key includes its own args and inputs, so this block is excluded from the script ID (adding one entry preserves other stamps).
 
 # Submit longest-running harnesses first (wall time is governed by the longest harness).
-BTREE_UPSERT_ARGS="--object-bits 12 --unwindset upsert_cow_rec:2,remove_cow_rec:2,node_release.1:7,femu_btree_get_attached.0:2,femu_btree_upsert_attached.0:2 --unwind 4"
-BTREE_SNAP_ARGS="--object-bits 12 --unwindset upsert_cow_rec:1,remove_cow_rec:1,node_release.1:2,femu_btree_get_attached.0:1,femu_btree_upsert_attached.0:1 --unwind 6"
+# The keys of verify_cow_btree.c are one byte and its nodes hold two, so these loops need no more turns than this.
+BTREE_ONE_BYTE_KEYS="femu_btree_shared_words.0:1,femu_btree_common_prefix_len.0:2,node_search.0:3,node_measure_prefix.0:3"
+BTREE_UPSERT_ARGS="--object-bits 12 --unwindset $BTREE_ONE_BYTE_KEYS,memcmp.0:2,upsert_cow_rec:2,remove_cow_rec:2,node_release.1:7,femu_btree_get_attached.0:2,femu_btree_upsert_attached.0:2 --unwind 4"
+BTREE_SNAP_ARGS="--object-bits 12 --unwindset $BTREE_ONE_BYTE_KEYS,upsert_cow_rec:1,remove_cow_rec:1,node_release.1:2,femu_btree_get_attached.0:1,femu_btree_upsert_attached.0:1 --unwind 6"
 # One two-key leaf per Storage family. Keep the full key comparison and unwind checks on every path.
-STORAGE_CAPTURE_ARGS="--drop-unused-functions --slice-formula --max-field-sensitivity-array-size 8 --symex-cache-dereferences --object-bits 12 --unwind 4 --unwindset remove_cow_rec:1,node_release.0:3,node_release.1:2,femu_btree_range_scan.0:1,femu_btree_range_scan.2:3,advance_forward_leaf.0:1,advance_forward_leaf.1:2,femu_svc_find.0:8,femu_btree_key_prefix_be64.0:9,strlen.0:7"
+STORAGE_CAPTURE_ARGS="--drop-unused-functions --slice-formula --max-field-sensitivity-array-size 8 --symex-cache-dereferences --object-bits 12 --unwind 4 --unwindset remove_cow_rec:1,node_release.0:3,node_release.1:2,femu_btree_range_scan.0:3,femu_btree_range_scan.1:1,scan_descend.0:1,scan_next_leaf.0:1,femu_svc_find.0:8,femu_btree_shared_words.0:6,femu_btree_common_prefix_len.0:9,strlen.0:7"
 
 # Start proofs with a measured median of at least one minute first. Keep the same solver and bounds for each entry.
 harness verification/cbmc/verify_http1_framing.c proof_transfer_codings 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 11 --unwindset http1_quoted_string_end.0:1,http1_parameters_valid.0:2"
 harness verification/cbmc/verify_http1_framing.c proof_transfer_codings_quoted 0 "-D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700" "--unsigned-overflow-check --unwind 8"
 harness verification/cbmc/verify_remote_config.c proof_remote_config_slot 0 "" "--unwind 2"
-harness verification/cbmc/verify_storage_default_capture.c proof_storage_default_capture_version 0 "-Inative/pubsub" "$STORAGE_CAPTURE_ARGS,memcmp.0:36,femu_bytes_eq.0:36"
-harness verification/cbmc/verify_cow_btree.c proof_cow_btree_remove_rebalance 0 "" \
-  "--object-bits 12 --unwindset upsert_cow_rec:2,remove_cow_rec:2,node_release.1:7,femu_btree_get_attached.0:2,femu_btree_upsert_attached.0:2 --unwind 4"
+harness verification/cbmc/verify_btree_storage_capture.c proof_storage_default_capture_version 0 "-Inative/pubsub" "$STORAGE_CAPTURE_ARGS,memcmp.0:36,femu_bytes_eq.0:36"
+harness verification/cbmc/verify_btree_cow.c proof_cow_btree_remove_rebalance 0 "" \
+  "--object-bits 12 --unwindset $BTREE_ONE_BYTE_KEYS,memcmp.0:2,upsert_cow_rec:2,remove_cow_rec:1,node_release.1:7,femu_btree_get_attached.0:2,femu_btree_upsert_attached.0:2 --unwind 4"
 harness verification/cbmc/verify_ps_delivery.c proof_ps_delivery_backoff 0 "-Inative/pubsub" "--object-bits 12 --unwind 66"
 harness verification/cbmc/verify_ps_delivery.c proof_ps_delivery_ack_index 1 "-Inative/pubsub" "--object-bits 12 --unwind 9 --unwindset femu_ps_ct_equal.0:21"
 harness verification/cbmc/verify_rtdb_rules_eval.c proof_rtdb_rules_eval_write 0 "-DCBMC_RTDB_RULES_ABSTRACT_RUN" "--unwind 6 --unwindset femu_arena_init_bounded.0:17,strlen.0:10"
 harness verification/cbmc/verify_rtdb_regex_optional_concat.c proof_rtdb_regex_accepts 0 "-Inative/rtdb" "--object-bits 12 --unwind 6"
 harness verification/cbmc/verify_rtdb_regex_optional_concat.c proof_rtdb_regex_empty_match 0 "-Inative/rtdb" "--object-bits 12 --unwind 6"
 harness verification/cbmc/verify_rtdb_regex_optional_concat.c proof_rtdb_regex_optional_range_chain 0 "-Inative/rtdb" "--object-bits 12 --unwind 6"
-harness verification/cbmc/verify_cow_btree.c proof_cow_btree_upsert_split 0 "" "$BTREE_UPSERT_ARGS"
+harness verification/cbmc/verify_btree_cow.c proof_cow_btree_upsert_split 0 "" "$BTREE_UPSERT_ARGS"
 harness verification/cbmc/verify_cel_report.c proof_cel_report 0 "" "--object-bits 14 --unwind 36"
 harness verification/cbmc/verify_cel_report.c proof_cel_render 0 "" "--object-bits 14 --unwind 5"
 harness verification/cbmc/verify_re2_diagnostic.c proof_re2_diagnostic 0 "" "--object-bits 12 --unwind 5"
 harness verification/cbmc/verify_re2_diagnostic.c proof_re2_cause 0 "" "--object-bits 12 --unwind 5"
 harness verification/cbmc/verify_re2_cel.c proof_re2_sparse_and_nfa 0 "" "--object-bits 12 --unwind 5 --slice-formula --no-sat-preprocessor"
-harness verification/cbmc/verify_storage_default_capture.c proof_storage_default_capture_object 0 "-Inative/pubsub" "$STORAGE_CAPTURE_ARGS,memcmp.0:15,femu_bytes_eq.0:15"
-harness verification/cbmc/verify_storage_default_capture.c proof_storage_default_capture_config 0 "-Inative/pubsub" "$STORAGE_CAPTURE_ARGS,memcmp.0:11,femu_bytes_eq.0:11"
+harness verification/cbmc/verify_btree_storage_capture.c proof_storage_default_capture_object 0 "-Inative/pubsub" "$STORAGE_CAPTURE_ARGS,memcmp.0:15,femu_bytes_eq.0:15"
+harness verification/cbmc/verify_btree_storage_capture.c proof_storage_default_capture_config 0 "-Inative/pubsub" "$STORAGE_CAPTURE_ARGS,memcmp.0:11,femu_bytes_eq.0:11"
 # A strict SAML configuration and its creation sequence are published together.
-harness verification/cbmc/verify_auth_saml_config.c proof_auth_saml_config_atomic_create 0 "-Inative/rtdb" \
-  "--slice-formula --memory-leak-check --object-bits 12 --unwind 4 --unwindset femu_btree_key_prefix_be64.0:9,strlen.0:24,memcmp.0:24,upsert_cow_rec:2,remove_cow_rec:2,node_release.1:7,femu_btree_get_attached.0:2,femu_btree_upsert_attached.0:2"
-harness verification/cbmc/verify_cow_btree.c proof_cow_btree_snapshot_overwrite 0 "" "$BTREE_SNAP_ARGS"
+harness verification/cbmc/verify_btree_saml_config.c proof_auth_saml_config_atomic_create 0 "-Inative/rtdb" \
+  "--slice-formula --memory-leak-check --object-bits 12 --unwind 4 --unwindset spec_key_word.0:9,spec_common_prefix_len.0:12,strlen.0:24,memcmp.0:24,upsert_cow_rec:2,remove_cow_rec:2,node_release.1:7,femu_btree_get_attached.0:2,femu_btree_upsert_attached.0:2"
+harness verification/cbmc/verify_btree_cow.c proof_cow_btree_snapshot_overwrite 0 "" "$BTREE_SNAP_ARGS"
 harness verification/cbmc/verify_json_crypto.c proof_crypto_standard_alphabet 0 "" "--object-bits 12"
 harness verification/cbmc/verify_json_crypto.c proof_rsa_public_inputs 0 "" "--object-bits 12 --unwind 10 --unwindset memcmp.0:1025"
 harness verification/cbmc/verify_json_crypto.c proof_blocking_seed_stream 0 "" "--object-bits 12 --unwind 66"
 harness verification/cbmc/verify_json_crypto.c proof_crypto_ct_and_b64url 0 "" "--object-bits 12 --unwind 5"
 
-harness verification/cbmc/verify_cow_btree.c proof_cow_btree_upsert_leaf 0 "" "$BTREE_UPSERT_ARGS"
-harness verification/cbmc/verify_cow_btree.c proof_cow_btree_upsert_empty 0 "" "$BTREE_UPSERT_ARGS"
+harness verification/cbmc/verify_btree_cow.c proof_cow_btree_upsert_leaf 0 "" "$BTREE_UPSERT_ARGS"
+harness verification/cbmc/verify_btree_cow.c proof_cow_btree_upsert_empty 0 "" "$BTREE_UPSERT_ARGS"
 harness verification/cbmc/verify_cow_btree.c proof_cow_btree_attached_value 0 "" "--object-bits 12 --drop-unused-functions --slice-formula --unwind 4"
 harness verification/cbmc/verify_cow_btree.c proof_cow_btree_attached_separator 0 "" "--object-bits 12 --drop-unused-functions --slice-formula --unwind 4"
 harness verification/cbmc/verify_cow_btree.c proof_cow_btree_snapshot_view 0 "" "$BTREE_SNAP_ARGS"
 harness verification/cbmc/verify_cow_btree.c proof_cow_btree_checkpoint_admission 0 "" "--object-bits 12 --unwind 8 --unwindset memcmp.0:256"
-harness verification/cbmc/verify_cow_btree.c proof_cow_btree_snapshot_remove 0 "" "$BTREE_SNAP_ARGS"
+harness verification/cbmc/verify_btree_cow.c proof_cow_btree_snapshot_remove 0 "" "$BTREE_SNAP_ARGS"
+
+# The node search over keys that share 0, 8, 9 or 64 bytes, compared with a plain scan of the sorted keys.
+BTREE_SEARCH_ARGS="--object-bits 12 --drop-unused-functions --slice-formula --max-field-sensitivity-array-size 80 --unwindset memcmp.0:68"
+harness verification/cbmc/verify_btree_search.c proof_btree_node_search_0 0 "" "$BTREE_SEARCH_ARGS --unwind 12"
+harness verification/cbmc/verify_btree_search.c proof_btree_node_search_8 0 "" "$BTREE_SEARCH_ARGS --unwind 12"
+harness verification/cbmc/verify_btree_search.c proof_btree_node_search_9 0 "" "$BTREE_SEARCH_ARGS --unwind 12"
+harness verification/cbmc/verify_btree_search.c proof_btree_node_search_64 0 "" "$BTREE_SEARCH_ARGS --unwind 68"
+harness verification/cbmc/verify_btree_search.c proof_btree_node_search_outside 0 "" "$BTREE_SEARCH_ARGS --unwind 12"
+# The byte kernels as verify_btree_cow.c replaces them, against the kernels themselves.
+harness verification/cbmc/verify_btree_cow.c proof_btree_short_key_kernels 0 "" "$BTREE_UPSERT_ARGS"
+harness verification/cbmc/verify_btree_saml_config.c proof_btree_saml_key_kernels 0 "-Inative/rtdb" "--object-bits 12 --drop-unused-functions --unwind 13"
 
 harness verification/cbmc/verify_arena.c proof_arena_lifecycle 0 "" "--object-bits 12 --unwind 4"
 harness verification/cbmc/verify_utf8_path.c proof_utf8_rfc3629_equiv 0 "" "--unwind 8"
