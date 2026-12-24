@@ -51,7 +51,13 @@ static FEMU_TEST_NOINLINE void test_diag_redact_names(void) {
 }
 
 static FEMU_TEST_NOINLINE void test_diag_redact_runs(void) {
+  const char *link = "https://console.firebase.google.com/v1/r/project/demo/firestore/indexes?create_composite=ClabcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+  CHECK(diag_shown(link, false) == strlen(link));
+  CHECK(diag_shown("?key=SECRET", false) == 0U);
+  CHECK(diag_shown("?token=SECRET", false) < strlen("?token="));
   char text[200];
+  snprintf(text, sizeof text, "%s&access_token=SECRET", link);
+  CHECK(diag_shown(text, false) >= strlen(link) && diag_shown(text, false) <= strlen(link) + 1U);
   for (size_t n = 30U; n < 80U; n++) {
     memset(text, 'a', sizeof text);
     memcpy(text, "id ", 3U);
@@ -266,14 +272,14 @@ static FEMU_TEST_NOINLINE void test_diag_bundle_route(void) {
       "\"path\":\"users/[REDACTED]\"", "\"path\":\"links/postgres[REDACTED]\"", "\"database\":\"[REDACTED]\"", "\"uid\":\"[REDACTED]\"", "\"signedIn\":true",
       "\"path\":\"a?\\u0001\\\"b\"", "\"bucket\":\"demo.appspot.com\"", "\"signedIn\":false", "\"method\":\"create\"",
       "\"fieldPath\":\"[REDACTED]\"", "\"order\":\"ASCENDING\"", "\"n\":[true,null,-2]", "\"[REDACTED]\":\"[REDACTED]\"",
-      "\"message\":\"create it: https://x/?create_composite=[REDACTED]\"", "7 request(s) refused because no Security Rules",
+      "\"message\":\"create it: https://x/?create_composite=Cl5wcm9qZWN0cy9kZW1vLWRpYWcvZGF0YWJhc2VzLw0123\"", "7 request(s) refused because no Security Rules",
       "2 query(ies) refused for a missing composite index", "5 missing index(es) are not listed", "\"source\":\"control\"",
   };
   for (size_t i = 0U; i < sizeof present / sizeof *present; i++) {
     if (strstr(full, present[i]) == NULL) printf("absent: %s\n%s\n", present[i], full);
     CHECK(strstr(full, present[i]) != NULL);
   }
-  static const char *const absent[] = {"secret-jwt-123", "hunter2", "AIza", "password", "apiKey", "Cl5w"};
+  static const char *const absent[] = {"secret-jwt-123", "hunter2", "AIza", "password", "apiKey"};
   for (size_t i = 0U; i < sizeof absent / sizeof *absent; i++) CHECK(strstr(full, absent[i]) == NULL);
   /* Newest first, and the whole parses. */
   CHECK(strstr(full, "\"service\":\"storage\"") < strstr(full, "\"service\":\"firestore\""));

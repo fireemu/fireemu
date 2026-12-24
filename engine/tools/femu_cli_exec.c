@@ -27,6 +27,9 @@
 #include "femu_text_fit.h"
 #include "femu_config_show.h"
 #include "femu_firebase_json.h"
+#include "femu_firestore_admin.h"
+#include "femu_ui_index.h"
+#include "femu_services.h"
 #include "femu_profile.h"
 #include "femu_regular_file.h"
 #include "femu_diagnostic.h"
@@ -94,6 +97,11 @@ typedef struct {
   const char *profile;
   const char *config, *firebase, *import_dir, *export_dir;
   char *canonical, *firebase_path;
+  struct {
+    const char *setting, *path, *database;
+    char *resolved;
+  } files[4 + 2 * FEMU_FIREBASE_JSON_MAX_DATABASES];
+  size_t file_count;
   char description[4096], id[FEMU_MAX_PROJECT_DB_ID_BYTES + 1], source[1200];
   femu_config_t cfg;
   femu_firebase_json_t *fb;
@@ -821,6 +829,7 @@ static bool prepare(const execution *x, femu_slice_t bytes) {
   bool ok = femu_json_parse(bytes, &arena, &doc) == FEMU_JSON_OK && doc.kind == FEMU_JSON_OBJECT;
   const femu_json_val_t *env = ok ? field(&doc, "environment") : NULL;
   ok = env && env->kind == FEMU_JSON_OBJECT &&
+       setenv("METADATA_SERVER_DETECTION", "none", 0) == 0 &&
        install("FIREEMU_CONTROL_TOKEN", field(&doc, "controlToken"), "") &&
        install("FIREEMU_CONTROL_URL", field(&doc, "controlUrl"), "/v1/") &&
        install("GCLOUD_PROJECT", field(env, "GCLOUD_PROJECT"), "") &&
@@ -1406,7 +1415,55 @@ static bool check_import(execution *x, const char *cwd, const char *dir) {
   return !why || asprintf(&x->import_error, "import: %s%s%s: %s", dir, *dir && dir[strlen(dir)-1] == '/' ? "" : "/", file, why) >= 0;
 }
 
-static bool check_text_file(execution *x, const char *cwd) {
+static bool check_plan_files(execution *x, const char *cwd) {
+  if (x->canonical) {
+    x->files[x->file_count].setting = "config";
+    x->files[x->file_count++].path = x->canonical;
+  }
+  if (x->firebase_path) {
+    x->files[x->file_count].setting = "firebase.json";
+    x->files[x->file_count++].path = x->firebase_path;
+  }
+  const femu_firebase_json_database_t *def = femu_firebase_json_database(x->fb, "(default)");
+  bool use_config = femu_ui_use_config_index(*x->cfg.firestore_index_file != 0, def && *def->indexes);
+  for (size_t i = 0; x->started[FS] && i <= x->fb->database_count; i++) {
+    const femu_firebase_json_database_t *db = i ? &x->fb->databases[i - 1] : NULL;
+    const char *database = db ? db->database : "(default)";
+    const char *rules = db ? db->rules : x->cfg.rules_source;
+    const char *indexes = db ? db->indexes : use_config ? x->cfg.firestore_index_file : "";
+    if (*rules) {
+      size_t len;
+      char *text = read_compiled_rules(rules, &len, false, NULL);
+      if (!text) return false;
+      free(text);
+      x->files[x->file_count].setting = db ? "firestore.rules" : "rules.source";
+      x->files[x->file_count].database = database;
+      x->files[x->file_count++].path = rules;
+    }
+    if (*indexes) {
+      char detail[1024] = "cannot read the index file";
+      char *text = read_regular_config(indexes, NULL);
+      femu_services_t *svc = calloc(1, sizeof(*svc));
+      if (svc) svc->profile = x->cfg.profile;
+      bool ok = svc && text && femu_fs_admin_configure_indexes(svc, femu_slice_from_cstr(database),
+          femu_slice_from_cstr(text), indexes, detail, sizeof detail);
+      if (svc) femu_fs_admin_destroy(svc->fs_admin);
+      free(svc);
+      free(text);
+      if (!ok) {
+        femu_diagnostic_line("error: %s: %s", indexes, detail);
+        return false;
+      }
+      x->files[x->file_count].setting = db ? "firestore.indexes" : "firestore.indexFile";
+      x->files[x->file_count].database = database;
+      x->files[x->file_count++].path = indexes;
+    }
+  }
+  for (size_t i = 0; i < x->file_count; i++) {
+    x->files[i].resolved = absolute_path(x->files[i].path);
+    if (!x->files[i].resolved) return false;
+  }
+  if (!x->cfg.has_text_index_file) return true;
   const char *path = x->cfg.firestore_text_index_file;
   x->text_file = *path ? absolute_path(path) : strdup("");
   if (!x->text_file) return false;
@@ -1534,6 +1591,13 @@ static void plan_json(const execution *x, const char *cwd) {
   overrides(w, x);
   end(w, ']');
   begin(w, "paths", '[');
+  for (size_t i = 0; i < x->file_count; i++) {
+    begin(w, NULL, '{');
+    string(w, "setting", x->files[i].setting);
+    string(w, "resolved", x->files[i].resolved);
+    if (x->files[i].database) string(w, "database", x->files[i].database);
+    end(w, '}');
+  }
   if (x->text_file) {
     begin(w, NULL, '{');
     string(w, "base", "working directory");
@@ -1641,7 +1705,10 @@ static void plan_text(const execution *x, const char *cwd) {
     } else if (plan->node.source) printf("  Node.js: %s (v%s)\n", plan->node.path, plan->node.version);
   }
   environment(NULL, x);
-  if (x->import_dir || x->text_file) puts("\npaths (resolved as the run opens them)");
+  if (x->import_dir || x->text_file || x->file_count) puts("\npaths (resolved as the run opens them)");
+  for (size_t i = 0; i < x->file_count; i++) {
+    printf("  %s: %s\n", x->files[i].setting, x->files[i].resolved);
+  }
   if (x->text_file) {
     printf("  firestore.textIndexDefinitionFile: %s (written %s, relative to the working directory %s)\n",
            x->text_file, x->cfg.firestore_text_index_file, cwd);
@@ -1796,7 +1863,7 @@ static int execute(execution *x, bool validate_only) {
       if (x->plans[i].function_error) x->function_error = true;
     }
     char *cwd = getcwd(NULL, 0);
-    if (x->cfg.has_text_index_file && !check_text_file(x, cwd)) {
+    if (!check_plan_files(x, cwd)) {
       free(cwd);
       return 1;
     }
@@ -1868,6 +1935,7 @@ int femu_cli_exec(int argc, char **argv, bool validate_only) {
   }
   femu_config_destroy(&x.cfg);
   free(x.resolved);
+  for (size_t i = 0; i < x.file_count; i++) free(x.files[i].resolved);
   free(x.text_error);
   free(x.text_file);
   free(x.text_warning);

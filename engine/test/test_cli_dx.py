@@ -84,6 +84,48 @@ class Hints(unittest.TestCase):
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("FIREBASE_", "FIREEMU_", "FIRESTORE_", "GCLOUD_"))}
         self.env["TMPDIR"] = str(self.tmp)
 
+    def test_metadata_detection(self):
+        name = "METADATA_SERVER_DETECTION"
+        self.env.pop(name, None)
+        for expected in ("none", "custom", ""):
+            if expected != "none":
+                self.env[name] = expected
+            result = self.cli("exec", "--only", "firestore", *PORTS, "--", sys.executable, "-c",
+                              f"import os; print(repr(os.getenv('{name}')))")
+            self.assertIn(repr(expected), result.stdout.splitlines())
+
+    def test_preflight_files(self):
+        config = self.root / "firebase.json"
+        rules = self.root / "firestore.rules"
+        indexes = self.root / "firestore.indexes.json"
+        config.write_text(json.dumps({"firestore": {"rules": rules.name, "indexes": indexes.name}}))
+        rules.write_text(OPEN_RULES["firestore"][1])
+        indexes.write_text('{"indexes":[]}')
+        args = ("up", "--plan", "--json", "--firebase-json", config)
+        paths = json.loads(self.cli(*args).stdout)["paths"]
+        self.assertTrue({config, rules, indexes} <= {Path(p["resolved"]) for p in paths})
+        for path, invalid in ((rules, "invalid"), (indexes, '{"indexes":[{}]}')):
+            original = path.read_text()
+            path.write_text(invalid)
+            self.assertIn(path.name, self.cli(*args, code=1).stderr)
+            path.write_text(original)
+
+    def test_written_indexes(self):
+        config = self.root / "firebase.json"
+        config.write_text("{}")
+        query = Path(__file__).resolve().with_name("test_cli_config_boundaries.py")
+        result = self.cli("exec", "--firebase-json", config, "--only", "firestore", *PORTS,
+                          "--write-missing-indexes=indexes.json", "--", sys.executable, query, "query")
+        output = (self.root / "indexes.json").read_text()
+        self.assertEqual(output, json.dumps(json.loads(output), indent=2) + "\n")
+        self.assertRegex(result.stderr, r"(note|warning): .*firestore\.indexes")
+        config.write_text('{"firestore":{"indexes":"./linked.json"}}')
+        (self.root / "linked.json").write_text('{"indexes":[]}')
+        linked = self.cli("exec", "--firebase-json", config, "--only", "firestore", *PORTS,
+                          "--write-missing-indexes=linked.json", "--", sys.executable, query, "query")
+        self.assertIn("fieldOverrides", json.loads((self.root / "linked.json").read_text()))
+        self.assertNotRegex(linked.stderr, r"(note|warning): .*firestore\.indexes")
+
     def cli(self, *args, code=0):
         result = subprocess.run([CLI, *args], cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
                                 capture_output=True, text=True, timeout=30)

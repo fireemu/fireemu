@@ -83,6 +83,9 @@ FILE *femu_discover_firebase(char *path, char *base, size_t cap);
 bool femu_load_local_firebase(femu_firebase_json_t *out, char *error, size_t cap);
 bool femu_config_is_firebase(const char *path);
 void print_config_note(void *ctx, const char *text);
+struct femu_cel_ruleset;
+char *read_regular_config(const char *path, struct stat *info);
+char *read_compiled_rules(const char *path, size_t *out_len, bool production, struct femu_cel_ruleset **keep);
 int femu_cli_exec(int argc, char **argv, bool validate_only);
 #endif
 #endif

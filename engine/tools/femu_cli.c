@@ -29,6 +29,7 @@
 #include <time.h>
 
 #include "femu_arena.h"
+#include "femu_json_pretty.h"
 #include "femu_cel.h"
 #include "femu_clock.h"
 #include "femu_appcheck.h"
@@ -995,7 +996,7 @@ static int cmd_diff_wire(void) {
 }
 
 /* Read one regular configuration or rules file, rejecting embedded NULs and inputs larger than 1 MiB. */
-static char *read_regular_config(const char *path, struct stat *info) {
+char *read_regular_config(const char *path, struct stat *info) {
   struct stat local;
   if (!info) info = &local;
   FILE *fp = femu_open_regular(path, info);
@@ -1034,7 +1035,7 @@ void print_config_note(void *ctx, const char *text) {
 /* A rules file a configuration names (read from the working directory when relative); `NULL` after printing
  * the reference's `error: <path>: <why>`. A source that does not compile is refused here, before anything
  * listens. */
-static char *read_compiled_rules(const char *path, size_t *out_len, bool production, femu_cel_ruleset_t **keep) {
+char *read_compiled_rules(const char *path, size_t *out_len, bool production, femu_cel_ruleset_t **keep) {
   char *text = read_regular_config(path, NULL);
   if (text == NULL) {
     femu_diagnostic_line("error: %s: cannot read the rules file", path);
@@ -1768,7 +1769,11 @@ static bool merge_indexes(femu_arena_t *arena, femu_slice_t input, const femu_mi
     }
     if (i == overrides.array->u.array_val.count && !index_append(arena, &overrides, &entry, added)) return false;
   }
-  return femu_json_write(&root, arena, output) == FEMU_JSON_OK;
+  femu_sbuf_t formatted;
+  femu_sbuf_init(&formatted, arena, 4096U);
+  femu_json_pretty(&formatted, &root, 0U, true);
+  femu_sbuf_puts(&formatted, "\n");
+  return femu_sbuf_finish_arena(&formatted, output);
 }
 
 static bool publish_indexes(const char *path, const femu_missing_report_t *reports, size_t count, size_t *added) {
@@ -1815,7 +1820,8 @@ static bool publish_indexes(const char *path, const femu_missing_report_t *repor
   return ok;
 }
 
-static bool write_missing_indexes(const femu_server_t *srv, const char *path, bool explicit_path, bool quiet) {
+static bool write_missing_indexes(const femu_server_t *srv, const up_owned_t *owned, const char *path, bool explicit_path, bool quiet) {
+  const femu_firebase_json_t *fb = owned->has_firebase_json ? &owned->firebase_json : NULL;
   const femu_missing_report_t *first = NULL;
   size_t count = 0, added = 0;
   for (const femu_missing_report_t *r = srv->services.missing_reports; r; r = r->next) {
@@ -1835,6 +1841,21 @@ static bool write_missing_indexes(const femu_server_t *srv, const char *path, bo
   if (!publish_indexes(path, first, count, &added)) {
     femu_diagnostic_line("error: writing missing Firestore indexes to %s failed: cannot merge or replace the index document", path);
     return false;
+  }
+  if (added && fb) {
+    struct stat written, referenced;
+    bool linked = false;
+    if (!stat(path, &written)) {
+      for (size_t i = 0; i < fb->database_count; i++) {
+        const char *indexes = fb->databases[i].indexes;
+        if (*indexes && !stat(indexes, &referenced) && written.st_dev == referenced.st_dev &&
+            written.st_ino == referenced.st_ino) {
+          linked = true;
+          break;
+        }
+      }
+    }
+    if (!linked) femu_diagnostic_line("note: reference %s in firebase.json under firestore.indexes to load the written indexes", path);
   }
   if (added && !quiet) printf("wrote %zu missing Firestore index(es) to %s\n", added, path);
   return true;
@@ -2793,7 +2814,7 @@ static int cmd_up(int argc, char **argv) {
   if (!strcmp(argv[1], "__exec-daemon") && srv.services.rejected_missing_indexes && !write_indexes)
     femu_diagnostic_line("note: %" PRIu64 " %s rejected for missing indexes; re-run with --write-missing-indexes to record them.",
                          srv.services.rejected_missing_indexes, srv.services.rejected_missing_indexes == 1 ? "query" : "queries");
-  bool indexes_ok = !write_indexes || write_missing_indexes(&srv, write_indexes, explicit_index_path, log_quiet);
+  bool indexes_ok = !write_indexes || write_missing_indexes(&srv, owned, write_indexes, explicit_index_path, log_quiet);
   bool export_ok = true;
   if (rc == 0 && export_dir != NULL) {
     femu_ready_file_withdraw(&srv.ready_file);

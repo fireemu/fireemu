@@ -205,6 +205,25 @@ static inline bool femu_diag_opaque(uint8_t c, bool wide)
   return c == 45U || c == 95U;
 }
 
+/* End of an unpadded base64url Firestore index definition. Resume redaction at the delimiter. */
+static inline size_t femu_diag_index_end(_array const uint8_t *s, size_t len, size_t start)
+  _requires(start <= len && len <= s._length)
+  _ensures(start <= return && return <= len)
+  _ensures(return < len ==> !FEMU_DIAG_OPAQUE(s[return], false))
+  _ensures(_forall(size_t j, start <= j && j < return ==> FEMU_DIAG_OPAQUE(s[j], false)))
+{
+  size_t i = start;
+  while (i < len)
+    _invariant(start <= i && i <= len && len <= s._length)
+    _invariant(_forall(size_t j, start <= j && j < i ==> FEMU_DIAG_OPAQUE(s[j], false)))
+    _decreases(len - i)
+  {
+    if (!femu_diag_opaque(s[i], false)) return i;
+    i = i + 1U;
+  }
+  return i;
+}
+
 /* The `need` bytes from `i` on are inside the text and could all belong to one opaque credential. */
 static inline bool femu_diag_runs(_array const uint8_t *s, size_t len, size_t i, size_t need, bool wide)
   _requires(len <= s._length && i <= len)

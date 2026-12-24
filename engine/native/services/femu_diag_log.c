@@ -10,7 +10,22 @@ static const char k_names[] = FEMU_DIAG_NAMES;
 
 size_t femu_diag_shown(femu_slice_t text, bool key) {
   if (text.len == 0U) return 0U;
-  return femu_diag_cut((const uint8_t *)k_names, sizeof k_names - 1U, text.ptr, text.len, key);
+  const uint8_t *names = (const uint8_t *)k_names;
+  size_t n = femu_diag_cut(names, sizeof k_names - 1U, text.ptr, text.len, key);
+  if (key || n == text.len) return n;
+
+  /* The wide run can start at "composite=" because '=' belongs to base64.
+   * Exempt only the index blob, never a preceding credential or a later parameter. */
+  static const char marker[] = "?create_composite=";
+  size_t start = n;
+  if (n >= sizeof("?create_") - 1U && text.len - n >= sizeof("composite=") - 1U &&
+      !memcmp(text.ptr + n - (sizeof("?create_") - 1U), marker, sizeof marker - 1U))
+    start += sizeof("composite=") - 1U;
+  else if (n < sizeof marker - 1U || memcmp(text.ptr + n - (sizeof marker - 1U), marker, sizeof marker - 1U))
+    return n;
+  size_t end = femu_diag_index_end(text.ptr, text.len, start);
+  if (end - start < FEMU_DIAG_RUN || femu_diag_listed(names, sizeof k_names - 1U, text.ptr, text.len, start, false)) return n;
+  return end + femu_diag_cut(names, sizeof k_names - 1U, text.ptr + end, text.len - end, false);
 }
 
 /* `text`, NUL-terminated in `out`. One that does not fit is redacted first, then cut at a character and marked. */
