@@ -13,10 +13,16 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # verification/tla holds five specifications, which the first shard checks. engine/verification/tla holds the models of
+  # the C engine; every shard checks its part of the registry in engine/scripts/verify-tla.sh.
   tla:
-    name: TLA+
+    name: TLA+ (${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4.4.0
         with:
@@ -43,9 +49,14 @@ jobs:
           chmod 0755 "$tla_dir/bin/tla2tools"
           echo "$tla_dir/bin" >> "$GITHUB_PATH"
       - name: verify TLA+ specifications
+        if: matrix.shard == 1
         env:
           TLA_WORKERS: "4"
         run: scripts/verify-formal-specs.sh --tla-only
+      - name: verify the TLA+ models of the C engine in shard
+        env:
+          FEMU_TLA_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+        run: sh engine/scripts/verify-tla.sh
 
   lean:
     name: Lean 4 (${{ matrix.shard }}/2)

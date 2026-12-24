@@ -53,6 +53,8 @@ jobs:
           "$RUNNER_TEMP/actionlint"
       - run: python3 engine/scripts/check-proved-c.py
       - run: python3 engine/scripts/test-check-proved-c.py
+      - run: python3 engine/scripts/check-tla-registry.py
+      - run: python3 engine/scripts/test-check-tla-registry.py
 
   test:
     runs-on: ubuntu-latest
