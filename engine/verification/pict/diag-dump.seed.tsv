@@ -1,0 +1,7 @@
+Form	End	Target	Services
+space	one	absent	all
+space	zero	absent	all
+equals	zero	file	firestore
+space	signal	file	all
+equals	seed	absent	firestore
+space	high	link	firestore

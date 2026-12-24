@@ -27,6 +27,7 @@
 #include <stdint.h>
 
 #include "femu_arena.h"
+#include "femu_diag_log.h"
 #include "femu_rtdb_hash.h"
 #include "femu_rtdb_json.h"
 #include "femu_rtdb_options.h"
@@ -257,6 +258,8 @@ typedef struct {
   femu_rtdb_rules_mode_t rules;
   /* Counts the requests refused only because their namespace has no rules; NULL: not counted. */
   uint64_t *unruled_denials;
+  /* Keeps the refused requests for the diagnostic bundle; NULL: not kept. */
+  femu_diag_log_t *denials;
   /* `Credentials::strict`: only `owner` is an administrator, and a credential that names no one is refused. */
   bool credentials_strict;
   /* NULL: the claims of an `auth=` token are read unverified. */

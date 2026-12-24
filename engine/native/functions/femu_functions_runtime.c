@@ -537,6 +537,14 @@ const femu_fn_registry_t *femu_fn_runtime_registry(const femu_fn_runtime_t *rt) 
   return &rt->registry;
 }
 
+const femu_fn_outbox_t *femu_fn_runtime_outbox(const femu_fn_runtime_t *rt) {
+  return &rt->outbox;
+}
+
+const char *femu_fn_runtime_startup_error(const femu_fn_runtime_t *rt) {
+  return rt->startup_failed ? rt->startup_err : NULL;
+}
+
 #ifdef FEMU_TEST_ALLOC_COUNTERS
 const femu_fn_registry_t *femu_fn_test_registry(const femu_fn_runtime_t *rt) {
   return femu_fn_runtime_registry(rt);

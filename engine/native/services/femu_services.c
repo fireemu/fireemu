@@ -1164,6 +1164,7 @@ size_t femu_services_clear_missing(femu_services_t *svc, const char *project) {
 void femu_services_destroy(femu_services_t *svc) {
   if (svc == NULL) return;
   (void)femu_services_clear_missing(svc, NULL);
+  femu_diag_log_destroy(&svc->denials);
   detach_listeners(svc);
   femu_storage_clear_uploads(svc);
   tx_clear_all(svc);
@@ -4216,6 +4217,8 @@ static void fs_edition_note(femu_services_t *svc) {
   fflush(stderr);
 }
 
+static const char *const k_rules_methods[] = {"get", "list", "create", "update", "delete", "read"};
+
 static void fs_rules_fput_quoted(FILE *out, const char *prefix, femu_slice_t s, size_t length) {
   fputc('"', out);
   fputs(prefix, out);
@@ -4227,17 +4230,26 @@ static void fs_rules_fput_quoted(FILE *out, const char *prefix, femu_slice_t s, 
   fputc('"', out);
 }
 
-static void fs_rules_log_denial(const femu_services_t *svc,
+void femu_rules_note_denial(femu_services_t *svc, const char *service, femu_cel_method_t method, femu_slice_t path,
+                            femu_slice_t location, const femu_cel_auth_t *auth, const char *reason) {
+  bool signed_in = auth != NULL && auth->present;
+  femu_diag_log_denial(&svc->denials, service, k_rules_methods[fs_cel_method_name(method)], path, location, signed_in,
+                       femu_slice_from_bytes(signed_in ? auth->uid.ptr : NULL, signed_in ? auth->uid.len : 0U), reason);
+}
+
+static void fs_rules_log_denial(femu_services_t *svc,
                                 const char *service,
                                 femu_cel_method_t method,
                                 femu_slice_t path,
                                 femu_slice_t location,
                                 const femu_cel_auth_t *auth,
                                 const char *reason) {
-  if (svc == NULL || !svc->rules_denial_log_active) return;
+  if (svc == NULL) return;
+  if (reason == NULL) reason = "denied by Security Rules";
+  femu_rules_note_denial(svc, service, method, path, location, auth, reason);
+  if (!svc->rules_denial_log_active) return;
   const char *loc_prefix = strcmp(service, "storage") == 0 ? "bucket " : "database ";
-  static const char *const methods[] = {"get", "list", "create", "update", "delete", "read"};
-  fprintf(stderr, "note: %s: Security Rules denied %s on ", service, methods[fs_cel_method_name(method)]);
+  fprintf(stderr, "note: %s: Security Rules denied %s on ", service, k_rules_methods[fs_cel_method_name(method)]);
   fs_rules_fput_quoted(stderr, "", path, femu_svc_log_prefix(true, path.len));
   fputs(" in ", stderr);
   fs_rules_fput_quoted(stderr, loc_prefix, location, femu_svc_log_prefix(true, location.len));
@@ -4250,7 +4262,7 @@ static void fs_rules_log_denial(const femu_services_t *svc,
   } else {
     fprintf(stderr, " (no request.auth)");
   }
-  fprintf(stderr, ": %s\n", reason != NULL ? reason : "denied by Security Rules");
+  fprintf(stderr, ": %s\n", reason);
   fflush(stderr);
 }
 
@@ -4284,7 +4296,10 @@ static femu_svc_err_t check_firestore_rules_query(femu_services_t *svc,
   /* Bypassed requests do not consult the database's ruleset. */
   const femu_cel_ruleset_t *rules = bypass_rules ? NULL : femu_services_firestore_ruleset(svc, vw->project_id, vw->database_id);
   uint32_t route = femu_svc_rules_route(bypass_rules, rules != NULL, !bypass_rules && svc->profile.refuse_without_ruleset);
-  if (route == 1U && replay == NULL) svc->unruled_denials.firestore++;
+  if (route == 1U && replay == NULL) {
+    svc->unruled_denials.firestore++;
+    femu_rules_note_denial(svc, "firestore", method, vw->relative_path, vw->database_id, auth, FEMU_DIAG_NO_RULES);
+  }
   if (route != 2U) return route == 1U ? FEMU_SVC_ERR_PERMISSION_DENIED : FEMU_SVC_OK;
 
   femu_slice_t segs[FEMU_CEL_MAX_PATH_SEGS];

@@ -39,6 +39,7 @@
 #include "femu_config.h"
 #include "femu_config_show.h"
 #include "femu_firebase_json.h"
+#include "femu_cli_inspection.h"
 #include "femu_cli_ops_json.h"
 #include "femu_hub.h"
 
@@ -51,7 +52,10 @@ typedef struct {
   char *response;
   size_t length;
   long status;
+  uint64_t limit_ms; /* For a whole request. */
 } client_t;
+
+#define DIAGNOSTICS_PATH "/v1/sessions/default/diagnostics/bundle"
 
 static int error(int code, const char *fmt, ...) {
   va_list args;
@@ -409,7 +413,7 @@ static int request(client_t *c, const char *url, const char *token, const char *
 
   uint64_t now = monotonic_ms();
   uint64_t connect_deadline = now + 5000U;
-  uint64_t total_deadline = now + 120000U;
+  uint64_t total_deadline = now + c->limit_ms;
   bool timed_out = false;
   int fd = connect_loopback(url, connect_deadline, &timed_out, err_msg);
   if (fd < 0) return timed_out ? 1 : 2;
@@ -784,6 +788,30 @@ static int export_result(client_t *c, const char *destination) {
   return 0;
 }
 
+/* `ctl diagnose`, or `ctl <method> <path> [json-body]`. */
+static int ctl_args(client_t *c, int count, const char **args) {
+  if (!count) return error(2, "ctl needs an HTTP method (GET, POST, PUT, PATCH, DELETE) or diagnose");
+  c->method = "GET";
+  c->path = DIAGNOSTICS_PATH;
+  if (!strcmp(args[0], "diagnose")) return count == 1 ? 0 : error(2, "ctl diagnose takes no argument");
+  char *method = format(c, "%s", args[0]);
+  if (!method) return error(1, "out of memory");
+  for (char *p = method; *p; ++p) *p = (char)toupper((unsigned char)*p);
+  bool supported = !strcmp(method, "GET") || !strcmp(method, "POST") || !strcmp(method, "PUT") ||
+                   !strcmp(method, "PATCH") || !strcmp(method, "DELETE");
+  bool slash = args[1] && *args[1] == '/';
+  bool safe = supported && slash && femu_hub_safe_text((const uint8_t *)args[1], strlen(args[1]));
+  uint32_t action = femu_hub_control_request(supported, args[1] != NULL, slash, safe);
+  if (action == FEMU_HUB_BAD_METHOD) return error(2, "unsupported HTTP method \"%s\"", method);
+  if (action == FEMU_HUB_NO_PATH) return error(2, "ctl needs a Control API path (e.g. /v1/sessions/default)");
+  if (action == FEMU_HUB_NO_SLASH) return error(2, "ctl path must start with '/'");
+  if (action == FEMU_HUB_UNSAFE) return error(2, "invalid ctl path");
+  c->method = method;
+  c->path = args[1];
+  c->body = args[2];
+  return 0;
+}
+
 static int run(client_t *c, int argc, char **argv) {
   bool env = !strcmp(argv[1], "env"), clock = !strcmp(argv[1], "clock"), ctl = !strcmp(argv[1], "ctl");
   bool exporting = !env && !clock && !ctl;
@@ -797,7 +825,7 @@ static int run(client_t *c, int argc, char **argv) {
       project = argv[i];
     } else if (!strcmp(arg, "--help") || !strcmp(arg, "-h")) {
       printf("usage: fireemu %s [--project <id>] %s\n", argv[1], env ? "[--json | --shell]" :
-             ctl ? "<GET|POST|PUT|PATCH|DELETE> <path> [json-body]" :
+             ctl ? "<diagnose | <GET|POST|PUT|PATCH|DELETE> <path> [json-body]>" :
              clock ? "<get | advance <duration> | freeze | resume | set <iso-instant> [--allow-backwards]>" : "<dir> [--force]");
       return 0;
     } else if (env && !strcmp(arg, "--json")) json = true;
@@ -813,22 +841,8 @@ static int run(client_t *c, int argc, char **argv) {
   }
   const char *destination = NULL;
   if (ctl) {
-    if (!count) return error(2, "ctl needs an HTTP method (GET, POST, PUT, PATCH, DELETE)");
-    char *method = format(c, "%s", args[0]);
-    if (!method) return error(1, "out of memory");
-    for (char *p = method; *p; ++p) *p = (char)toupper((unsigned char)*p);
-    bool supported = !strcmp(method, "GET") || !strcmp(method, "POST") || !strcmp(method, "PUT") ||
-                     !strcmp(method, "PATCH") || !strcmp(method, "DELETE");
-    bool slash = args[1] && *args[1] == '/';
-    bool safe = supported && slash && femu_hub_safe_text((const uint8_t *)args[1], strlen(args[1]));
-    uint32_t action = femu_hub_control_request(supported, args[1] != NULL, slash, safe);
-    if (action == FEMU_HUB_BAD_METHOD) return error(2, "unsupported HTTP method \"%s\"", method);
-    if (action == FEMU_HUB_NO_PATH) return error(2, "ctl needs a Control API path (e.g. /v1/sessions/default)");
-    if (action == FEMU_HUB_NO_SLASH) return error(2, "ctl path must start with '/'");
-    if (action == FEMU_HUB_UNSAFE) return error(2, "invalid ctl path");
-    c->method = method;
-    c->path = args[1];
-    c->body = args[2];
+    int rc = ctl_args(c, count, args);
+    if (rc) return rc;
   } else if (exporting) {
     if (!count) return error(2, "emulators:export needs a directory");
     if (!*args[0]) return error(1, "%scannot make an empty path absolute", force ? ": " : "");
@@ -875,8 +889,49 @@ static int run(client_t *c, int argc, char **argv) {
   return 0;
 }
 
+/* Replaces `path` by a file only its owner can read, or leaves it as it is. NULL, or why it failed. */
+static const char *replace_private(const char *path, const char *data, size_t len) {
+  struct stat st;
+  bool exists = lstat(path, &st) == 0;
+  uint32_t target = cli_schema_target(exists, !exists && errno == ENOENT, exists && S_ISREG(st.st_mode), exists && S_ISLNK(st.st_mode));
+  if (target == CLI_SCHEMA_STAT_ERROR) return strerror(errno);
+  if (target != CLI_SCHEMA_CREATE && target != CLI_SCHEMA_REPLACE) return "it exists and is not a regular file";
+  char tmp[PATH_MAX];
+  int n = snprintf(tmp, sizeof(tmp), "%s.%ld.tmp", path, (long)getpid());
+  if (n < 0 || (size_t)n >= sizeof(tmp)) return strerror(ENAMETOOLONG);
+  int fd = open(tmp, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+  if (fd < 0) return strerror(errno);
+  int failed = 0;
+  for (size_t pos = 0; pos < len && !failed;) {
+    ssize_t wrote = write(fd, data + pos, len - pos);
+    size_t next;
+    uint32_t status = cli_schema_progress(pos, len, wrote < 0 ? 0U : (size_t)wrote, wrote < 0, wrote < 0 && errno == EINTR, &next);
+    if (status == CLI_WRITE_ERROR) failed = wrote < 0 ? errno : EIO;
+    if (status == CLI_WRITE_PROGRESS) pos = next;
+  }
+  if (!failed && fsync(fd) != 0) failed = errno;
+  if (close(fd) != 0 && !failed) failed = errno;
+  if (!failed && rename(tmp, path) != 0) failed = errno;
+  if (!failed) return NULL;
+  unlink(tmp);
+  return strerror(failed);
+}
+
+void femu_cli_write_diagnostics(const char *path) {
+  client_t c = {.method = "GET", .path = DIAGNOSTICS_PATH, .limit_ms = 15000U};
+  const char *why = "out of memory";
+  if (femu_arena_init(&c.arena, 65536)) {
+    int result = request(&c, getenv("FIREEMU_CONTROL_URL"), getenv("FIREEMU_CONTROL_TOKEN"), &why);
+    if (!result && !femu_hub_status_ok(false, c.status)) why = "the control API refused the request";
+    else if (!result) why = replace_private(path, c.response, c.length);
+  }
+  if (why) error(0, "cannot write the diagnostic bundle to %s: %s", path, why);
+  else fprintf(stderr, "note: diagnostic bundle written to %s\n", path);
+  femu_arena_destroy(&c.arena);
+}
+
 int femu_cli_hub_clients(int argc, char **argv) {
-  client_t c = {0};
+  client_t c = {.limit_ms = 120000U};
   if (!femu_arena_init(&c.arena, 65536)) return error(1, "out of memory");
   int code = run(&c, argc, argv);
   femu_arena_destroy(&c.arena);

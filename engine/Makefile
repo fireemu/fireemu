@@ -69,6 +69,7 @@ IO_SRCS += native/io/femu_product_registry.c
 IO_SRCS += native/io/femu_control_sessions.c native/io/femu_fault_plan.c
 IO_SRCS += native/io/femu_firebase_json.c
 IO_SRCS += native/io/femu_world_clone.c
+IO_SRCS += native/io/femu_diag_bundle.c
 SERVICES_SRCS += native/services/femu_profile.c native/services/femu_logging_emulator.c
 SERVICES_SRCS += native/services/femu_auth_public.c
 SERVICES_SRCS += native/services/femu_auth_providers.c
@@ -82,6 +83,7 @@ SERVICES_SRCS += native/services/femu_auth_project.c
 SERVICES_SRCS += native/services/femu_session_scope.c
 SERVICES_SRCS += native/services/femu_auth_default_idps.c
 SERVICES_SRCS += native/services/femu_rules_report.c
+SERVICES_SRCS += native/services/femu_diag_log.c
 SERVICES_SRCS += native/services/femu_firestore_admin.c
 SERVICES_SRCS += native/services/femu_fs_managed_export.c
 SERVICES_SRCS += native/services/femu_fs_index.c
@@ -216,6 +218,7 @@ COLD_SRCS += native/io/femu_control_sessions.c
 COLD_SRCS += native/io/femu_fault_plan.c
 COLD_SRCS += native/io/femu_product_registry.c
 COLD_SRCS += native/io/femu_world_clone.c
+COLD_SRCS += native/io/femu_diag_bundle.c native/services/femu_diag_log.c
 COLD_SRCS += native/ui/femu_ui.c
 COLD_SRCS += native/ui/femu_ui_assets.c
 COLD_SRCS += native/hosting/femu_hosting.c
@@ -532,6 +535,8 @@ test: test-fs-grpc-wire test-report-script test-re2-tables test-python-runner ch
 	python3 -B test/test_cli_config_boundaries.py build/femu_cli
 	python3 -B test/test_cli_profile.py build/femu_cli
 	python3 -B test/test_cli_dx.py build/femu_cli
+	python3 -B test/test_diag_bundle.py build/femu_cli
+	python3 -B test/test_diag_redact_mutants.py
 	python3 -B test/test_cli_import_limits.py build/femu_cli
 	sh scripts/run-suites.sh ./build/test_main
 

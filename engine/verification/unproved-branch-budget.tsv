@@ -91,10 +91,9 @@ native/wire/femu_wire.c	http1_parse_request_impl	66
 tools/femu_cli.c	cmd_up	198
 tools/femu_cli.c	main	235
 tools/femu_cli_banner.inc	up_banner	47
-tools/femu_cli_exec.c	parse	83
+tools/femu_cli_exec.c	parse	81
 tools/femu_cli_hub_clients.c	request	42
 tools/femu_cli_hub_clients.c	resolve	47
-tools/femu_cli_hub_clients.c	run	45
 tools/femu_cli_rtdb.inc	cmd_diff_rtdb	56
 tools/femu_config_show.c	inspect_command	41
 tools/femu_config_show.c	show_schema_settings	85

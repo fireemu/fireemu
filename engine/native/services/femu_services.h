@@ -13,6 +13,7 @@
 #include "femu_clock.h"
 #include "femu_cow_btree.h"
 #include "femu_crypto.h"
+#include "femu_diag_log.h"
 #include "femu_json.h"
 #include "femu_order_key.h"
 #include "femu_profile.h"
@@ -412,6 +413,7 @@ typedef struct {
 typedef struct {
   uint64_t rejected_missing_indexes;
   femu_unruled_denials_t unruled_denials;
+  femu_diag_log_t denials; /* The recent Security Rules denials, for the diagnostic bundle. */
   femu_missing_report_t *missing_reports;
   uint8_t observed_limit_warnings[FEMU_FS_MAX_OBSERVED_LIMIT_WARNINGS];
   uint8_t observed_limit_warning_count;
@@ -721,6 +723,10 @@ bool femu_services_init_with_csprng(femu_services_t *svc,
 bool femu_services_init(femu_services_t *svc, femu_cow_btree_t *firestore_store);
 size_t femu_services_clear_missing(femu_services_t *svc, const char *project);
 void femu_services_destroy(femu_services_t *svc);
+
+/* Keeps a Security Rules denial for the diagnostic bundle, whatever `rules.denialLog` prints. */
+void femu_rules_note_denial(femu_services_t *svc, const char *service, femu_cel_method_t method, femu_slice_t path,
+                            femu_slice_t location, const femu_cel_auth_t *auth, const char *reason);
 typedef enum {
   FEMU_AUTH_MINT_OK = 0,
   FEMU_AUTH_MINT_USER_NOT_FOUND = 1,

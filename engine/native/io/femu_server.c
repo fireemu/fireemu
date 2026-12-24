@@ -199,6 +199,7 @@ static inline uint32_t server_rbuf_append_action(size_t roff, size_t rlen, size_
 #include "femu_json.h"
 #include "femu_calendar_duration.h"
 #include "femu_control_sessions.h"
+#include "femu_diag_bundle.h"
 #include "femu_world_clone.h"
 #include "femu_fault_plan.h"
 #include "femu_firestore_admin.h"
@@ -1501,6 +1502,8 @@ static const femu_server_http1_route_fn_t k_control_http1_routes[] = {
     femu_control_sessions_route, /* femu_control_sessions.c */
 
     femu_worlds_control_route, /* femu_world_clone.c */
+
+    femu_diag_bundle_route, /* femu_diag_bundle.c */
 
     NULL,
 };
@@ -6038,6 +6041,7 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
                                        bool (*restore)(femu_server_t *, void *), void *context) {
   if (srv == NULL || cfg == NULL) return false;
   server_clear(srv);
+  srv->started_ms = femu_diag_uptime_clock_ms();
 #ifdef SIGPIPE
   (void)signal(SIGPIPE, SIG_IGN);
 #endif
@@ -6586,6 +6590,7 @@ bool femu_server_init_world(femu_server_t *child, femu_server_t *parent, bool *r
   child->non_loopback_control_auth = parent->non_loopback_control_auth;
   child->sessions_allow_non_demo_projects = parent->sessions_allow_non_demo_projects;
   child->browser_token_warned = parent->browser_token_warned;
+  child->started_ms = parent->started_ms;
   child->tx_contention_wait_ms = parent->tx_contention_wait_ms;
   child->firestore_index_file = parent->firestore_index_file;
   child->clock_start_pinned = parent->clock_start_pinned;

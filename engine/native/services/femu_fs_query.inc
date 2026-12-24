@@ -1133,6 +1133,7 @@ static femu_svc_err_t authorize_query_from_constraints(femu_services_t *svc,
   if (rules == NULL) {
     if (!svc->profile.refuse_without_ruleset) return FEMU_SVC_OK;
     svc->unruled_denials.firestore++;
+    femu_rules_note_denial(svc, "firestore", FEMU_CEL_METHOD_LIST, query->collection_id, database_id, auth, FEMU_DIAG_NO_RULES);
     return FEMU_SVC_ERR_PERMISSION_DENIED;
   }
 
