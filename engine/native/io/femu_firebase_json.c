@@ -29,6 +29,7 @@
 #include "femu_fs_ids.h"
 #include "femu_json.h"
 #include "femu_config_port_source.h"
+#include "femu_cli_port_parser.h"
 #include "femu_project_selection.h"
 #include "femu_ps_error.h"
 #include "femu_ps_rest_json.h"
@@ -94,12 +95,13 @@ static bool fbj_path(fbj_ctx_t *c, const femu_json_val_t *v, const char *key, ch
   fbj_note(c, "warning: unknown key %s.%.*s ignored", label, width, (const char *)key.ptr); \
 } while (0)
 
-#define FBJ_EDITION(path) do { \
+#define FBJ_EDITION(path, apply) do { \
   const femu_json_val_t *edition = fbj_member(entry, "edition"); \
   if (edition) { \
     bool enterprise = edition->kind == FEMU_JSON_STRING && femu_slice_eq(edition->u.str_val, femu_slice_from_cstr("enterprise")); \
     if (!enterprise && (edition->kind != FEMU_JSON_STRING || !femu_slice_eq(edition->u.str_val, femu_slice_from_cstr("standard")))) \
       return fbj_fail(c, "firebase.json: %s.edition must be enterprise or standard", path); \
+    if (!(apply)) break; \
     c->out->has_edition = true; \
     c->out->enterprise = enterprise; \
   } \
@@ -117,7 +119,6 @@ static bool fbj_firestore_entry(fbj_ctx_t *c, const femu_json_val_t *entry, cons
     }
     if (!known) FBJ_UNKNOWN();
   }
-  FBJ_EDITION(label);
   femu_firebase_json_database_t db;
   memset(&db, 0, sizeof(db));
   const femu_json_val_t *name = fbj_member(entry, "database");
@@ -134,6 +135,8 @@ static bool fbj_firestore_entry(fbj_ctx_t *c, const femu_json_val_t *entry, cons
     memcpy(db.database, s.ptr, s.len);
     db.database[s.len] = '\0';
   }
+  /* The runtime profile is shared. Validate every edition, but only the default database sets it. */
+  FBJ_EDITION(label, strcmp(db.database, "(default)") == 0);
   if (femu_firebase_json_database(c->out, db.database) != NULL) {
     return fbj_fail(c, "firebase.json: firestore declares the database %s twice", db.database);
   }
@@ -718,11 +721,13 @@ static bool fbj_emulator_port(fbj_ctx_t *c, const femu_json_val_t *entry, const 
   if (entry->kind != FEMU_JSON_OBJECT) return fbj_fail(c, "firebase.json: emulators.%s must be an object", name);
   const femu_json_val_t *p = fbj_member(entry, "port");
   if (p != NULL) {
-    if (p->kind != FEMU_JSON_INT64 || p->u.int64_val < 0 || p->u.int64_val > 65535) {
+    if (p->kind == FEMU_JSON_INT64 && p->u.int64_val >= 0 && p->u.int64_val <= 65535) {
+      *port = (uint16_t)p->u.int64_val;
+    } else if (p->kind != FEMU_JSON_STRING || !p->u.str_val.len || p->u.str_val.ptr[0] == '+' ||
+               !femu_cli_port_bytes(p->u.str_val.ptr, p->u.str_val.len, port)) {
       return fbj_fail(c, "firebase.json: emulators.%s.port must be an integer from 0 to 65535", name);
     }
     *has_port = true;
-    *port = (uint16_t)p->u.int64_val;
   }
   return true;
 }
@@ -772,7 +777,7 @@ static bool fbj_emulators(fbj_ctx_t *c, const femu_json_val_t *section, bool all
     if (which == AUTH) {
       if (!fbj_emulator_port(c, entry, "auth", &c->out->has_http_port, &c->out->http_port)) return false;
     } else if (which == FIRESTORE) {
-      if (entry->kind == FEMU_JSON_OBJECT) FBJ_EDITION("emulators.firestore");
+      if (entry->kind == FEMU_JSON_OBJECT) FBJ_EDITION("emulators.firestore", true);
       if (!fbj_emulator_port(c, entry, "firestore", &c->out->has_firestore_port, &c->out->firestore_port)) return false;
     } else if (which == FUNCTIONS) {
       if (!fbj_emulator_port(c, entry, "functions", &c->out->has_functions_port, &c->out->functions_port)) return false;
@@ -978,7 +983,7 @@ bool femu_firebase_json_parse_selected(bool allow, femu_hosting_config_t *select
     }
     text.ptr = copy;
   }
-  /* Emulator ports must be unsigned JSON integers. Serde treats a bare -0 as a float. */
+  /* Numeric emulator ports must be unsigned JSON integers. Serde treats a bare -0 as a float. */
   if (femu_json_parse_preserve_number_kinds_ex(text, &arena, opts, &root) != FEMU_JSON_OK) {
     size_t pos = 0, line = 1;
     (void)femu_json_parse_ex(text, &arena, opts, &root, &pos);

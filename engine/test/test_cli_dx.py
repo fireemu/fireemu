@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -644,6 +645,38 @@ class Hints(unittest.TestCase):
             pass
         self.assertIn("cannot publish the Hub locator at", run["stderr"])
         self.assertNotIn("another fireemu instance", run["stderr"])
+
+    def test_mixed_database_edition(self):
+        (self.root / "firebase.json").write_text(json.dumps({"firestore": [
+            {"database": "(default)"}, {"database": "entdb", "edition": "enterprise"}]}))
+        result = self.cli("exec", "--project", "demo-dx", "--only", "firestore", "--profile", "strict", *PORTS, "--", "true")
+        self.assertIn("edition: standard", result.stdout)
+
+    def test_ui_port_strings(self):
+        for value in ("0", "7778", "65535", "", "+1", "-1", " 1", "1x", "1\x002", "65536"):
+            with self.subTest(value=value):
+                (self.root / "firebase.json").write_text(json.dumps({"emulators": {"ui": {"port": value}}}))
+                valid = value in ("0", "7778", "65535")
+                result = self.cli("exec", "--project", "demo-dx", "--ui", "--plan", "--json", "--", "true", code=0 if valid else 1)
+                if not valid:
+                    self.assertIn("emulators.ui.port", result.stderr)
+
+    def test_exec_ui_configured_port(self):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+        (self.root / "firebase.json").write_text(json.dumps({"emulators": {"ui": {"port": str(port)}}}))
+        result = self.cli("exec", "--project", "demo-dx", "--only", "firestore", "--ui", *PORTS, "--", "true")
+        self.assertIn(f":{port}/ui", result.stdout)
+
+    def test_index_recording_banner(self):
+        for file in (None, "custom.indexes.json"):
+            if file:
+                (self.root / file).write_text('{"indexes":[]}')
+                (self.root / "firebase.json").write_text(json.dumps({"firestore": {"indexes": file}}))
+            result = self.cli("exec", "--project", "demo-dx", "--only", "firestore", "--profile", "strict",
+                              "--write-missing-indexes", *PORTS, "--", "true")
+            self.assertIn(f"{file or 'firestore.indexes.json'} on exit", result.stdout)
 
     def test_edition_hint(self):
         body = '{"structuredPipeline":{"pipeline":{"stages":[{"name":"collection","args":[{"referenceValue":"/c"}]}]}}}'

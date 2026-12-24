@@ -1564,7 +1564,7 @@ static bool up_load_database_rules(femu_server_t *srv, const up_owned_t *o) {
   return true;
 }
 
-static int up_declare_firebase_json(femu_server_t *srv, up_owned_t *o) {
+static int up_declare_firebase_json(femu_server_t *srv, up_owned_t *o, const char **output, bool explicit_path) {
   if (srv->bound_firestore_port == 0U) return 0;
   /* The configuration's `firestore.indexFile` is the default database's index file unless `firebase.json`'s default
    * entry names one (reference `config.rs` 4241, `daemon.rs` 2553). */
@@ -1579,6 +1579,7 @@ static int up_declare_firebase_json(femu_server_t *srv, up_owned_t *o) {
   } else if (has_default_file) {
     srv->firestore_index_file = def->indexes;
   }
+  if (*output && !explicit_path && srv->firestore_index_file) *output = srv->firestore_index_file;
   if (!o->has_firebase_json) return 0;
   char err[512] = {0};
   if (!femu_firebase_json_declare(&o->firebase_json, &srv->services, err, sizeof(err))) {
@@ -1814,8 +1815,7 @@ static bool publish_indexes(const char *path, const femu_missing_report_t *repor
   return ok;
 }
 
-static bool write_missing_indexes(const femu_server_t *srv, const char *file, bool quiet) {
-  const char *path = *file ? file : srv->firestore_index_file ? srv->firestore_index_file : "firestore.indexes.json";
+static bool write_missing_indexes(const femu_server_t *srv, const char *path, bool explicit_path, bool quiet) {
   const femu_missing_report_t *first = NULL;
   size_t count = 0, added = 0;
   for (const femu_missing_report_t *r = srv->services.missing_reports; r; r = r->next) {
@@ -1824,7 +1824,7 @@ static bool write_missing_indexes(const femu_server_t *srv, const char *file, bo
       continue;
     }
     if (!first) first = r;
-    if (!cli_index_target(*file != '\0', !strcmp(r->database, "(default)"), !strcmp(first->project, r->project),
+    if (!cli_index_target(explicit_path, !strcmp(r->database, "(default)"), !strcmp(first->project, r->project),
                           !strcmp(first->database, r->database))) {
       femu_diagnostic_line("error: --write-missing-indexes cannot merge missing indexes from database(s) (projects/%s/databases/%s) into %s; pass an explicit per-database file path via --write-missing-indexes=<file>", r->project, r->database, path);
       return false;
@@ -2045,6 +2045,7 @@ static int cmd_up(int argc, char **argv) {
   /* Validate every --only occurrence before loading files. The last valid occurrence selects the products. */
   bool log_quiet = false, debug = false;
   const char *write_indexes = NULL;
+  bool explicit_index_path = false;
   bool inspect = false;
   uint16_t inspect_port = 0;
   for (int i = 2; i < argc; i++) {
@@ -2062,7 +2063,8 @@ static int cmd_up(int argc, char **argv) {
         fprintf(stderr, "error: --write-missing-indexes=<file> requires a non-empty file path\n");
         return 2;
       }
-      write_indexes = file ? file + 1 : "";
+      explicit_index_path = file != NULL;
+      write_indexes = file ? file + 1 : "firestore.indexes.json";
     } else if (!strcmp(argv[i], "--profile") || !strncmp(argv[i], "--profile=", 10)) {
       profile_flag = argv[i][9] ? argv[i] + 10 : i + 1 < argc ? argv[++i] : NULL;
       femu_profile_kind_t kind;
@@ -2742,7 +2744,7 @@ static int cmd_up(int argc, char **argv) {
   }
   srv.clock_start_pinned = clock_start_pinned;
   bool loaded = up_load_database_rules(&srv, owned);
-  int declaration_status = loaded ? up_declare_firebase_json(&srv, owned) : 1;
+  int declaration_status = loaded ? up_declare_firebase_json(&srv, owned, &write_indexes, explicit_index_path) : 1;
   if (declaration_status) {
     if (destination.parent >= 0) (void)close(destination.parent);
     femu_server_destroy(&srv);
@@ -2791,7 +2793,7 @@ static int cmd_up(int argc, char **argv) {
   if (!strcmp(argv[1], "__exec-daemon") && srv.services.rejected_missing_indexes && !write_indexes)
     femu_diagnostic_line("note: %" PRIu64 " %s rejected for missing indexes; re-run with --write-missing-indexes to record them.",
                          srv.services.rejected_missing_indexes, srv.services.rejected_missing_indexes == 1 ? "query" : "queries");
-  bool indexes_ok = !write_indexes || write_missing_indexes(&srv, write_indexes, log_quiet);
+  bool indexes_ok = !write_indexes || write_missing_indexes(&srv, write_indexes, explicit_index_path, log_quiet);
   bool export_ok = true;
   if (rc == 0 && export_dir != NULL) {
     femu_ready_file_withdraw(&srv.ready_file);

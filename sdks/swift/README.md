@@ -33,8 +33,8 @@ try await withTestWorld(
     options: TestWorldOptions(
         projectId: "demo-app",
         services: ["auth", "firestore"],
-        profile: "strict",
-        clockStart: "2026-01-31T23:59:00Z"
+        clockStart: "2026-01-31T23:59:00Z",
+        profile: "strict"
     )
 ) { world in
     let firestore = world.endpoints["firestore"]!

@@ -510,10 +510,11 @@ static FEMU_TEST_NOINLINE void test_infra_s3_firebase_json_emulators(void) {
 
   CHECK(femu_firebase_json_parse(
       femu_slice_from_cstr("{\"emulators\":{\"auth\":{\"port\":0},\"firestore\":{\"host\":\"localhost\"},"
-                           "\"functions\":{\"port\":65535}}}"),
+                           "\"functions\":{\"port\":65535},\"database\":{\"port\":\"9000\"}}}"),
       "firebase.json", "/w", &fb, NULL, NULL, err, sizeof(err)));
   CHECK(fb.has_http_port && fb.http_port == 0U);
   CHECK(!fb.has_firestore_port && fb.has_functions_port && fb.functions_port == 65535U);
+  CHECK(fb.has_database_port && fb.database_port == 9000U);
 
   static const struct {
     const char *doc;
@@ -525,7 +526,11 @@ static FEMU_TEST_NOINLINE void test_infra_s3_firebase_json_emulators(void) {
       {"{\"emulators\":{\"pubsub\":[]}}", "firebase.json: emulators.pubsub must be an object"},
       {"{\"emulators\":{\"database\":{\"host\":1}}}", "firebase.json: emulators.database.host must be a string"},
       {"{\"emulators\":{\"pubsub\":{\"host\":null,\"port\":1}}}", "firebase.json: emulators.pubsub.host must be a string"},
-      {"{\"emulators\":{\"database\":{\"port\":\"9000\"}}}",
+      {"{\"emulators\":{\"database\":{\"port\":\"9000x\"}}}",
+       "firebase.json: emulators.database.port must be an integer from 0 to 65535"},
+      {"{\"emulators\":{\"database\":{\"port\":\"+9000\"}}}",
+       "firebase.json: emulators.database.port must be an integer from 0 to 65535"},
+      {"{\"emulators\":{\"database\":{\"port\":\"65536\"}}}",
        "firebase.json: emulators.database.port must be an integer from 0 to 65535"},
       {"{\"emulators\":{\"database\":{\"port\":-1}}}",
        "firebase.json: emulators.database.port must be an integer from 0 to 65535"},

@@ -361,9 +361,11 @@ static int parse(execution *x, int argc, char **argv) {
   if (options == FEMU_EXEC_MISSING) return usage("exec needs a positional shell script or `-- <command...>`");
   if (options == FEMU_EXEC_CONFLICT) return usage("exec cannot combine a positional shell script with `-- <command...>`");
   if (x->attach) return 0;
+  /* With --ui, let the daemon resolve the configured port and its default. */
+  if (x->ui) return 0;
   if (!x->up_mode && !x->port[UI]) {
     x->up[x->count++] = "--ui-port";
-    x->up[x->count++] = x->ui ? "4000" : "0";
+    x->up[x->count++] = "0";
   }
   return 0;
 }
