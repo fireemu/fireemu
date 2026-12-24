@@ -1584,10 +1584,17 @@ static void rt_append_prod_blocking_user_record(fn_dynbuf_t *b, const femu_json_
     fn_db_puts(b, ",\"metadata\":{");
     const femu_json_val_t *created = femu_json_object_get(meta, femu_slice_from_cstr("creationTime"));
     const femu_json_val_t *last = femu_json_object_get(meta, femu_slice_from_cstr("lastSignInTime"));
+    /* Emulator records use RFC 3339, while the SDK's JWT metadata uses epoch milliseconds. */
+    femu_i128_t instant;
     if (created && created->kind == FEMU_JSON_INT64) {
       fn_db_printf(b, "\"creation_time\":%" PRId64, created->u.int64_val);
       if (last && last->kind == FEMU_JSON_INT64)
         fn_db_printf(b, ",\"last_sign_in_time\":%" PRId64, last->u.int64_val);
+    } else if (created && created->kind == FEMU_JSON_STRING &&
+               femu_parse_rfc3339(created->u.str_val, &instant, NULL) == FEMU_CLOCK_OK) {
+      fn_db_printf(b, "\"creation_time\":%" PRId64, rt_i128_to_epoch_ms(instant));
+      if (last && last->kind == FEMU_JSON_STRING && femu_parse_rfc3339(last->u.str_val, &instant, NULL) == FEMU_CLOCK_OK)
+        fn_db_printf(b, ",\"last_sign_in_time\":%" PRId64, rt_i128_to_epoch_ms(instant));
     }
     fn_db_puts(b, "}");
   }
@@ -1712,7 +1719,9 @@ static bool rt_cb_auth_blocking(void *ctx,
   fn_dynbuf_t body;
   fn_db_init(&body, femu_fn_rt_allocation_hint(user_record_json.len, event_context_json.len, 512U, SIZE_MAX));
   bool prod_token = rt->srv->blocking_kid[0] != 0;
-  if (prod_token || rt_strict(rt)) {
+  /* The Python SDK reads data.jwt in both profiles. A supervisor can host both languages. */
+  bool python = rt->sources[rt->owner[def - rt->registry.defs]].python;
+  if (femu_fn_worker_blocking_jwt(prod_token, rt_strict(rt), python)) {
     fn_dynbuf_t ctx_buf;
     fn_db_init(&ctx_buf, femu_fn_rt_allocation_hint(event_context_json.len, 0U, 64U, SIZE_MAX));
     if (ctx_buf.oom ||

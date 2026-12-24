@@ -270,5 +270,53 @@ class AuthEvents(unittest.TestCase):
         self.assertEqual(len(seen), 1)
 
 
+@unittest.skipUnless("firebase_functions" in sys.modules, "requires firebase-functions")
+class RegionalDelivery(unittest.TestCase):
+    def test_http_regions(self):
+        from firebase_functions import https_fn
+        from fireemu_runner.manifest import build_manifest
+        from fireemu_runner.serve import RunnerRouter
+        from werkzeug.test import Client
+
+        @https_fn.on_request(region=["us-central1", "asia-northeast1"])
+        def echo(req):
+            return https_fn.Response("ok")
+
+        functions = {"echo": echo}
+        client = Client(RunnerRouter(functions, build_manifest(functions), "demo", "secret"))
+        for region, status in [("us-central1", 200), ("asia-northeast1", 200), ("unknown", 404)]:
+            response = client.get(f"/demo/{region}/echo", headers={"x-fireemu-runner-secret": "secret"})
+            self.assertEqual(response.status_code, status)
+            response.close()
+
+    def test_task_delivery(self):
+        import base64
+        from firebase_functions import tasks_fn
+        from fireemu_runner.dispatch import Dispatcher
+        from fireemu_runner.manifest import build_manifest
+
+        seen = []
+
+        @tasks_fn.on_task_dispatched()
+        def work(req):
+            if req.data == "fail":
+                raise RuntimeError("task rejected")
+            seen.append((req.data, req.raw_request.headers["X-CloudTasks-TaskName"]))
+
+        functions = {"work": work}
+        worker = Dispatcher(functions, build_manifest(functions), None)
+        event = {"body": base64.b64encode(b'{"data":42}').decode(), "id": "job"}
+        message = {"trigger": "tasks", "function": "work", "event": event}
+        metadata = {}
+        self.assertIsNone(worker._deliver_held(message, metadata))
+        self.assertEqual(metadata["taskStatus"], 200)
+        self.assertEqual(seen, [(42, "job")])
+        event["body"] = base64.b64encode(b'{"data":"fail"}').decode()
+        with self.assertLogs(level="WARNING"):
+            self.assertIsNotNone(worker._deliver_held(message, metadata))
+        self.assertEqual(metadata["taskStatus"], 500)
+        self.assertEqual(len(seen), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

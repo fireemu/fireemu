@@ -595,17 +595,19 @@ def supervise(args):
                             plan = receive(("isolation:plan",))
                         stop(candidate.workers.pop(""))
                         ports = {}
-                        specs = {spec["name"]: spec for spec in hello["manifest"]["functions"]}
+                        specs = {}
+                        for spec in hello["manifest"]["functions"]:
+                            specs.setdefault(spec["name"], []).append(spec)
                         for item in plan["functions"]:
                             name = item["name"]
                             if name not in specs:
                                 raise ValueError("isolated function removed")
-                            allowed = item.get("secrets", specs[name].get("platformOptions", {}).get("secrets", []))
+                            allowed = item.get("secrets", specs[name][0].get("platformOptions", {}).get("secrets", []))
                             extra = {key: settings["secrets"][key] for key in allowed if key in settings["secrets"]}
                             extra.update(K_SERVICE=name, FUNCTION_TARGET=item["entryPoint"],
                                          FUNCTION_SIGNATURE_TYPE=item["signature"], FIREEMU_LOCAL_SECRETS_JSON="{}")
                             child = launch(name, extra)
-                            if child["manifest"]["functions"] != [specs[name]]:
+                            if child["manifest"]["functions"] != specs[name]:
                                 raise ValueError("isolated function manifest changed during startup")
                             if child.get("localJwks") is not True:
                                 hello["localJwks"] = False

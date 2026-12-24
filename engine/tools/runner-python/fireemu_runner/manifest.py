@@ -77,15 +77,15 @@ def _non_negative_integer(value: Any, field: str):
     return resolved
 
 
-def _first_region(endpoint) -> str | None:
+def _regions(endpoint) -> list[str]:
     regions = _resolved(endpoint.region, "region")
     if regions is None:
-        return None
+        return []
     values = [_resolved(region, "region") for region in (regions if isinstance(regions, list) else [regions])]
     for value in values:
         if not isinstance(value, str) or not value:
             raise Unserved("unknown", "unsupported", "region did not resolve to a non-empty string")
-    return values[0] if values else None
+    return list(dict.fromkeys(values))
 
 
 def _platform_options(endpoint) -> dict | None:
@@ -316,13 +316,16 @@ def _blocking_trigger(blocking) -> dict:
 
 
 def describe_endpoint(name: str, endpoint, app_check_verified: bool = False) -> dict:
+    return _describe_endpoint(name, endpoint, app_check_verified, _regions(endpoint))
+
+
+def _describe_endpoint(name: str, endpoint, app_check_verified: bool, regions: list[str]) -> dict:
     """The canonical `functions[]` entry of one endpoint, or `Unserved` when it cannot be served."""
     if endpoint.platform != "gcfv2":
         raise Unserved("unknown", "unsupported", "endpoint platform is not recognised")
     described: dict[str, Any] = {"name": name, "entryPoint": name, "generation": 2}
-    region = _first_region(endpoint)
-    if region:
-        described["region"] = region
+    if regions:
+        described["region"] = regions[0]
     timeout = _non_negative_integer(endpoint.timeoutSeconds, "timeoutSeconds")
     if timeout:
         described["timeoutSeconds"] = timeout
@@ -367,10 +370,14 @@ def build_manifest(functions: dict, app_check_verified: bool = False) -> dict:
     for name, function in functions.items():
         endpoint = function.__firebase_endpoint__
         try:
-            served.append(describe_endpoint(name, endpoint, app_check_verified))
+            regions = _regions(endpoint)
+            spec = _describe_endpoint(name, endpoint, app_check_verified, regions)
+            served.append(spec)
+            if spec["trigger"]["type"] in ("http", "tasks"):
+                served.extend({**spec, "region": region} for region in regions[1:])
         except Unserved as unserved:
             try:
-                region = _first_region(endpoint) or DEFAULT_REGION
+                region = next(iter(_regions(endpoint)), DEFAULT_REGION)
             except Unserved:
                 region = DEFAULT_REGION
             ignored.append(

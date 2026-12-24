@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import test from "node:test";
@@ -166,4 +166,44 @@ test("packaging never ships legacy top-level tools/runner-python instead of engi
     const legacy = text.match(/(?<!engine\/)tools\/runner-python/g) ?? [];
     assert.deepEqual(legacy, [], `${rel} references legacy top-level Python runner path: ${legacy.join(", ")}`);
   }
+});
+
+test("the packaged supervisor routes two codebases without a source checkout", async t => {
+  const { buildPlatformPackage, SUPERVISOR_RUNNER_FILES } = await import("../platforms/build-platform.mjs");
+  const { hostPlatform } = await import("../platforms/platforms.mjs");
+  const platform = hostPlatform();
+  const binary = resolve(repoRoot, "engine/build/femu_cli");
+  const temp = mkdtempSync(resolve(tmpdir(), "fireemu-supervisor-"));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const source = resolve(repoRoot, "engine/tools/runner-node");
+  assert.deepEqual([...SUPERVISOR_RUNNER_FILES].sort(), readdirSync(source).filter(f => f.endsWith(".mjs") && !f.endsWith(".test.mjs")).sort());
+  const native = platform && existsSync(binary);
+  const output = buildPlatformPackage({
+    platformName: (platform ?? PLATFORMS[0]).name, binaryPath: native ? binary : fileURLToPath(import.meta.url),
+    outDir: resolve(temp, "platform"),
+  });
+  for (const file of SUPERVISOR_RUNNER_FILES) {
+    assert.deepEqual(readFileSync(resolve(output, "bin/runner-node", file)), readFileSync(resolve(source, file)));
+  }
+  if (!native) return t.diagnostic("No host CLI build, checked runner contents only");
+  const functions = ["api", "jobs"].map(name => {
+    mkdirSync(resolve(temp, name));
+    writeFileSync(resolve(temp, name, "index.js"), `
+      exports.${name} = (req, res) => res.end("${name}");
+      exports.${name}.__endpoint = {platform:"gcfv2", httpsTrigger:{}};
+    `);
+    return {source: name, codebase: name};
+  });
+  writeFileSync(resolve(temp, "firebase.json"), JSON.stringify({functions}));
+  const probe = `
+    for (const name of ["api", "jobs"]) {
+      const response = await fetch("http://" + process.env.FIREEMU_FUNCTIONS_HOST + "/demo-proj/us-central1/" + name);
+      if (await response.text() !== name) throw Error(name);
+    }
+  `;
+  const run = spawnSync(resolve(output, "bin/fireemu" + platform.exe), [
+    "exec", "--only", "functions", "--project", "demo-proj", "--functions-port", "0", "--tasks-port", "0",
+    "--", process.execPath, "--input-type=module", "-e", probe,
+  ], {cwd: temp, env: {PATH: process.env.PATH, HOME: temp}, encoding: "utf8", timeout: 30000});
+  assert.equal(run.status, 0, run.stderr + run.stdout);
 });

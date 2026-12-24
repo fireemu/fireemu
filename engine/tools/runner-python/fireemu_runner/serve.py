@@ -108,8 +108,7 @@ class RunnerRouter:
         self._routes = {}
         for spec in manifest["functions"]:
             if spec["trigger"]["type"] in HTTP_TRIGGERS:
-                self._routes[spec["name"]] = (
-                    spec.get("region", DEFAULT_REGION),
+                self._routes[spec.get("region", DEFAULT_REGION), spec["name"]] = (
                     functions[spec["entryPoint"]],
                     spec["entryPoint"],
                     spec.get("platformOptions", {}).get("secrets"),
@@ -134,13 +133,13 @@ class RunnerRouter:
         if len(parts) < 4 or parts[0] != "" or parts[1] != self._project:
             return self._plain(start_response, "404 Not Found", "no HTTP function")
         region, name = parts[2], parts[3]
-        route = self._routes.get(name)
-        if route is None or route[0] != region:
+        route = self._routes.get((region, name))
+        if route is None:
             return self._plain(start_response, "404 Not Found", f"no HTTP function {parts[1]}/{region}/{name}")
         environ["SCRIPT_NAME"] = environ.get("SCRIPT_NAME", "") + "/".join(parts[:4])
         environ["PATH_INFO"] = "/" + "/".join(parts[4:])
-        environ["fireemu.function"] = route[1]
-        if is_async_handler(route[1]):
+        environ["fireemu.function"] = route[0]
+        if is_async_handler(route[0]):
             # Production answers 500 as well (the coroutine is not a response); this says why.
             sys.stderr.write(f"[functions] {name}: {ASYNC_HANDLER}\n")
             return self._plain(start_response, "500 Internal Server Error", ASYNC_HANDLER)
@@ -152,12 +151,12 @@ class RunnerRouter:
             if self._fixed_identity and self._writer and name in self._blocking and request_id:
                 self._writer.write({"type": "worker:request", "requestId": request_id})
                 held.callback(self._writer.write, {"type": "worker:finished", "requestId": request_id})
-            held.enter_context(self._gate.hold(route[3]))
+            held.enter_context(self._gate.hold(route[2]))
             if not self._fixed_identity:
                 # The variables a production instance has from its start name the function it serves. One process
                 # serves the whole codebase here, so they name the call that started most recently, as for events.
                 # A dedicated runner has them from its spawn.
-                os.environ["FUNCTION_TARGET"] = route[2]
+                os.environ["FUNCTION_TARGET"] = route[1]
                 os.environ["FUNCTION_SIGNATURE_TYPE"] = "http"
                 os.environ["K_SERVICE"] = name
             body = self._app(environ, start_response)

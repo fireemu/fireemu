@@ -57,13 +57,7 @@
 #include "femu_svc_decimal.h"
 #include "femu_decimal_scan.h"
 
-static inline uint16_t femu_fn_worker_storage_port(bool storage_disabled, uint16_t dedicated_port, uint16_t shared_port)
-  _ensures(storage_disabled ==> return == 0U)
-  _ensures(!storage_disabled ==> return == (dedicated_port != 0U ? dedicated_port : shared_port))
-{
-  if (storage_disabled) return 0U;
-  return dedicated_port != 0U ? dedicated_port : shared_port;
-}
+#include "femu_fn_worker_endpoints.h"
 
 /* User-supplied endpoint variables remain visible only when their emulator is absent. */
 static inline bool femu_fn_worker_keep_dotenv_host(bool firestore_key, uint16_t firestore_port,
@@ -72,14 +66,6 @@ static inline bool femu_fn_worker_keep_dotenv_host(bool firestore_key, uint16_t 
 {
   if (firestore_key && firestore_port != 0U) return false;
   return !storage_key || storage_port == 0U;
-}
-
-/* Whether the worker is given the Pub/Sub port. A test world's worker always is: a dotenv file may name the parent's. */
-static inline bool femu_fn_worker_names_pubsub(bool is_python, bool is_world, uint16_t port)
-  _ensures(return == (port != 0U && (is_python || is_world)))
-{
-  if (port == 0U) return false;
-  return is_python || is_world;
 }
 
 typedef struct {
@@ -1233,7 +1219,7 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
              (unsigned)rt->srv->bound_product_port[FEMU_PRODUCT_EVENTARC]);
   }
   /* A test world always names its own port: the one in the user's dotenv files, if any, is the parent's. */
-  if (femu_fn_worker_names_pubsub(rt->is_python, rt->srv->world_parent != NULL, rt->srv->bound_product_port[FEMU_PRODUCT_PUBSUB])) {
+  if (femu_fn_worker_names_pubsub(rt->srv->bound_product_port[FEMU_PRODUCT_PUBSUB])) {
     snprintf(fixed_vars[n_fixed++], 512U, "PUBSUB_EMULATOR_HOST=%s:%u",
              femu_server_connect_host(rt->srv->bind_hosts.pubsub, host_buf),
              (unsigned)rt->srv->bound_product_port[FEMU_PRODUCT_PUBSUB]);

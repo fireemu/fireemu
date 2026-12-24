@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import {
   PYTHON_RUNNER_FILES,
   RUNNER_FILES,
+  SUPERVISOR_RUNNER_FILES,
   platformManifest,
 } from "../platforms/build-platform.mjs";
 import { PLATFORMS } from "../platforms/platforms.mjs";
@@ -33,6 +34,7 @@ function expectedPackageFiles(platform) {
     "package.json",
     `bin/fireemu${platform.exe}`,
     ...RUNNER_FILES.map((file) => `bin/runner-node/${file}`),
+    ...SUPERVISOR_RUNNER_FILES.map((file) => `bin/runner-node/${file}`),
     ...PYTHON_RUNNER_FILES.map((file) => `bin/runner-python/${file}`),
   ].sort();
 }

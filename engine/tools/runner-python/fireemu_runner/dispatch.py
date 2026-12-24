@@ -1,8 +1,10 @@
 """Invocation frames: checked against the manifest, run on their own thread, answered with a result."""
 
+import base64
 import os
 import threading
 
+import flask
 from cloudevents.http import from_http
 
 from .events import (
@@ -36,7 +38,7 @@ _CLOUD_EVENTS = {
     "auth": auth_request,
 }
 # A Gen2 scheduled function is an HTTP function: the SDK wrapper takes the scheduler's request.
-_TRIGGERS = frozenset((*_CLOUD_EVENTS, "schedule"))
+_TRIGGERS = frozenset((*_CLOUD_EVENTS, "schedule", "tasks"))
 
 
 def _deliver(trigger: str, function, event, raw_data: str | None = None) -> None:
@@ -51,7 +53,36 @@ def _deliver(trigger: str, function, event, raw_data: str | None = None) -> None
 
 
 # What `FUNCTION_SIGNATURE_TYPE` says for each (the Node runner's `signatureType`).
-_SIGNATURE_TYPES = {"schedule": "http"}
+_SIGNATURE_TYPES = {"schedule": "http", "tasks": "http"}
+
+
+_TASK_APP = flask.Flask("fireemu-tasks")
+
+
+def _deliver_task(function, message: dict, spec: dict) -> int:
+    event = message["event"]
+    region = event.get("region", spec.get("region", "us-central1"))
+    project = os.environ.get("GCLOUD_PROJECT", "")
+    name = spec["name"]
+    headers = {
+        "content-type": "application/json",
+        "x-cloudtasks-queuename": name if message.get("taskStrict") else f"queue:{project}-{region}-{name}",
+        "x-cloudtasks-taskname": event["id"],
+        "x-cloudtasks-taskretrycount": str(max(0, message.get("attempt", 1) - 1)),
+        "x-cloudtasks-taskexecutioncount": str(message.get("taskExecutionCount", 0)),
+    }
+    if event.get("scheduleTime"):
+        headers["x-cloudtasks-tasketa"] = event["scheduleTime"]
+    if "taskPreviousResponse" in message:
+        headers["x-cloudtasks-taskpreviousresponse"] = str(message["taskPreviousResponse"])
+    for key, value in (event.get("headers") or {}).items():
+        key = key.lower()
+        if not key.startswith(("x-fireemu-", "x-cloudtasks-")) and key not in ("host", "content-length", "transfer-encoding"):
+            headers[key] = value
+    body = base64.b64decode(event["body"], validate=True)
+    with _TASK_APP.test_request_context("/", method="POST", headers=headers, data=body):
+        response = _TASK_APP.make_response(function(flask.request._get_current_object()))
+        return response.status_code
 
 
 def _bound(text: str, limit: int) -> str:
@@ -106,7 +137,7 @@ class Dispatcher:
         """Runs one invoke frame on a new thread; the caller has reserved a slot with `reserve`."""
         threading.Thread(target=self._run, args=(message,), daemon=True, name=f"invoke-{message['invocationId']}").start()
 
-    def _deliver_held(self, message: dict) -> tuple[str, str] | None:
+    def _deliver_held(self, message: dict, metadata: dict | None = None) -> tuple[str, str] | None:
         """Runs the invocation and returns `(diagnostic, text)` of its failure, or None.
 
         The failure is described here, inside the gate: turning an exception into text can run user code
@@ -127,6 +158,14 @@ class Dispatcher:
                     os.environ["FUNCTION_TARGET"] = spec["entryPoint"]
                     os.environ["FUNCTION_SIGNATURE_TYPE"] = _SIGNATURE_TYPES.get(message["trigger"], "cloudevent")
                     os.environ["K_SERVICE"] = spec["name"]
+                if message["trigger"] == "tasks":
+                    status = _deliver_task(function, message, spec)
+                    if metadata is not None:
+                        metadata["taskStatus"] = status
+                    if not 200 <= status < 300:
+                        error = f"task function answered HTTP {status}"
+                        return error, error
+                    return None
                 _deliver(message["trigger"], function, message["event"], message.get("rawEventData"))
             except BaseException as error:  # a SystemExit in user code must still answer the daemon
                 diagnostic, text = describe(error)
@@ -137,14 +176,15 @@ class Dispatcher:
     def _run(self, message: dict) -> None:
         invocation = message["invocationId"]
         try:
-            failure = self._deliver_held(message)
+            metadata = {}
+            failure = self._deliver_held(message, metadata)
             if failure is None:
                 result = {"type": "result", "invocationId": invocation, "ok": True}
             else:
                 diagnostic, text = failure
                 self._send_log("error", diagnostic, invocation, message["function"])
                 result = {"type": "result", "invocationId": invocation, "ok": False, "error": _bound(text, _MAX_ERROR_CHARS)}
-            self._writer.write(result)
+            self._writer.write({**result, **metadata})
         finally:
             with self._lock:
                 self._active -= 1

@@ -53,6 +53,17 @@ export const PYTHON_RUNNER_FILES = [
   "fireemu_runner/serve.py",
 ];
 
+/** The Node supervisor sources every platform package ships, as paths below `engine/tools/runner-node/`. */
+export const SUPERVISOR_RUNNER_FILES = [
+  "femu_runner.mjs",
+  "femu_isolation.mjs",
+  "femu_admin_app_check.mjs",
+  "femu_callable_app_check.mjs",
+  "femu_callable_app_check_loader.mjs",
+  "femu_task_deadline.mjs",
+  "femu_task_identity.mjs",
+];
+
 /** The Node runner sources every platform package ships, as paths below `tools/runner-node/`. */
 export const RUNNER_FILES = [
   "index.mjs",
@@ -160,6 +171,9 @@ export function buildPlatformPackage({ platformName, binaryPath, outDir, version
   mkdirSync(runnerOut, { recursive: true });
   for (const file of RUNNER_FILES) {
     copyFileSync(join(repoRoot, "tools", "runner-node", file), join(runnerOut, file));
+  }
+  for (const file of SUPERVISOR_RUNNER_FILES) {
+    copyFileSync(join(repoRoot, "engine", "tools", "runner-node", file), join(runnerOut, file));
   }
 
   // The Python runner sits beside it, `bin/runner-python/runner.py`, the layout the daemon looks for.
