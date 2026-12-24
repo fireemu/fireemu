@@ -118,20 +118,41 @@ static void wc_start(femu_server_t *srv) {
 /* --- The decisions alone (their contracts are proved; these rows pin the values the server gives them) --- */
 
 static FEMU_TEST_NOINLINE void test_world_clone_rules(void) {
-  CHECK(femu_world_admit(false, false, false, 0U, 32U, 10U, 20U, 256U) == FEMU_WORLD_ADMIT_OK);
-  CHECK(femu_world_admit(true, true, false, 32U, 32U, 10U, 20U, 256U) == FEMU_WORLD_ADMIT_NESTED);
-  CHECK(femu_world_admit(false, true, false, 0U, 32U, 10U, 20U, 256U) == FEMU_WORLD_ADMIT_FUNCTIONS);
-  CHECK(femu_world_admit(false, true, true, 0U, 32U, 10U, 20U, 256U) == FEMU_WORLD_ADMIT_OK);
-  CHECK(femu_world_admit(false, false, false, 31U, 32U, 10U, 20U, 256U) == FEMU_WORLD_ADMIT_OK);
-  CHECK(femu_world_admit(false, false, false, 32U, 32U, 10U, 20U, 256U) == FEMU_WORLD_ADMIT_FULL);
-  CHECK(femu_world_admit(false, false, false, 0U, 32U, 236U, 20U, 256U) == FEMU_WORLD_ADMIT_OK);
-  CHECK(femu_world_admit(false, false, false, 0U, 32U, 237U, 20U, 256U) == FEMU_WORLD_ADMIT_DESCRIPTORS);
-  CHECK(femu_world_admit(false, false, false, 0U, 32U, UINT64_MAX, UINT64_MAX, UINT64_MAX) == FEMU_WORLD_ADMIT_DESCRIPTORS);
+  enum { UNSAID = FEMU_WORLD_FUNCTIONS_UNSAID, NONE = FEMU_WORLD_FUNCTIONS_NONE, OWN = FEMU_WORLD_FUNCTIONS_ISOLATE };
+  static const struct { bool nested, active; uint32_t mode; size_t held; uint64_t open, needed; uint32_t want; } k_admit[] = {
+      {false, false, UNSAID, 0U, 10U, 20U, FEMU_WORLD_ADMIT_OK},
+      {true, true, UNSAID, 32U, 10U, 20U, FEMU_WORLD_ADMIT_NESTED},
+      {true, true, OWN, 0U, 10U, 20U, FEMU_WORLD_ADMIT_NESTED},
+      {false, true, UNSAID, 0U, 10U, 20U, FEMU_WORLD_ADMIT_FUNCTIONS},
+      {false, true, FEMU_WORLD_FUNCTIONS_UNKNOWN, 0U, 10U, 20U, FEMU_WORLD_ADMIT_FUNCTIONS},
+      {false, true, NONE, 0U, 10U, 20U, FEMU_WORLD_ADMIT_OK},
+      {false, true, OWN, 0U, 10U, 20U, FEMU_WORLD_ADMIT_OK},
+      {false, false, NONE, 0U, 10U, 20U, FEMU_WORLD_ADMIT_OK},
+      {false, false, OWN, 32U, 10U, 20U, FEMU_WORLD_ADMIT_NO_FUNCTIONS},
+      {false, true, OWN, 32U, 10U, 20U, FEMU_WORLD_ADMIT_FULL},
+      {false, false, UNSAID, 31U, 10U, 20U, FEMU_WORLD_ADMIT_OK},
+      {false, false, UNSAID, 32U, 10U, 20U, FEMU_WORLD_ADMIT_FULL},
+      {false, false, UNSAID, 0U, 236U, 20U, FEMU_WORLD_ADMIT_OK},
+      {false, false, UNSAID, 0U, 237U, 20U, FEMU_WORLD_ADMIT_DESCRIPTORS},
+      {false, false, UNSAID, 0U, 0U, 257U, FEMU_WORLD_ADMIT_DESCRIPTORS}};
+  for (size_t i = 0U; i < sizeof(k_admit) / sizeof(k_admit[0]); i++) {
+    CHECK(femu_world_admit(k_admit[i].nested, k_admit[i].active, k_admit[i].mode, k_admit[i].held, 32U, k_admit[i].open,
+                           k_admit[i].needed, 256U) == k_admit[i].want);
+  }
+  CHECK(femu_world_admit(false, false, UNSAID, 0U, 32U, UINT64_MAX, UINT64_MAX, UINT64_MAX) == FEMU_WORLD_ADMIT_DESCRIPTORS);
   CHECK(femu_world_admit_status(FEMU_WORLD_ADMIT_OK) == 201U && femu_world_admit_status(FEMU_WORLD_ADMIT_NESTED) == 409U);
   CHECK(femu_world_admit_status(FEMU_WORLD_ADMIT_FUNCTIONS) == 409U && femu_world_admit_status(FEMU_WORLD_ADMIT_FULL) == 429U);
-  CHECK(femu_world_publish(FEMU_WORLD_BUILDING, true, true) == FEMU_WORLD_LIVE);
-  CHECK(femu_world_publish(FEMU_WORLD_BUILDING, false, true) == FEMU_WORLD_DEAD);
-  CHECK(femu_world_publish(FEMU_WORLD_BUILDING, true, false) == FEMU_WORLD_DEAD);
+  CHECK(femu_world_admit_status(FEMU_WORLD_ADMIT_NO_FUNCTIONS) == 409U && femu_world_admit_status(FEMU_WORLD_ADMIT_DESCRIPTORS) == 429U);
+  CHECK(femu_world_functions_mode(true, false) == NONE && femu_world_functions_mode(false, true) == OWN);
+  CHECK(femu_world_functions_mode(false, false) == FEMU_WORLD_FUNCTIONS_UNKNOWN);
+  CHECK(femu_world_runs_functions(true, OWN) && !femu_world_runs_functions(true, NONE) && !femu_world_runs_functions(false, OWN));
+  CHECK(femu_world_descriptors(3U, 16U, false) == 20U && femu_world_descriptors(3U, 16U, true) == 20U + FEMU_WORLD_FUNCTIONS_DESCRIPTORS);
+  CHECK(femu_world_publish(FEMU_WORLD_BUILDING, true, true, false, false) == FEMU_WORLD_LIVE);
+  CHECK(femu_world_publish(FEMU_WORLD_BUILDING, true, true, true, true) == FEMU_WORLD_LIVE);
+  CHECK(femu_world_publish(FEMU_WORLD_BUILDING, true, true, true, false) == FEMU_WORLD_DEAD);
+  CHECK(femu_world_publish(FEMU_WORLD_BUILDING, false, true, true, true) == FEMU_WORLD_DEAD);
+  CHECK(femu_world_publish(FEMU_WORLD_BUILDING, true, false, false, false) == FEMU_WORLD_DEAD);
+  CHECK(femu_world_may_yield(true, true) && !femu_world_may_yield(false, true) && !femu_world_may_yield(true, false));
   CHECK(femu_world_drain(FEMU_WORLD_LIVE) == FEMU_WORLD_DRAINING && femu_world_drain(FEMU_WORLD_DEAD) == FEMU_WORLD_DEAD);
   CHECK(femu_world_may_free(FEMU_WORLD_DRAINING, false, 0U, false));
   CHECK(!femu_world_may_free(FEMU_WORLD_DRAINING, true, 0U, false) && !femu_world_may_free(FEMU_WORLD_DRAINING, false, 1U, false));
@@ -276,7 +297,7 @@ static FEMU_TEST_NOINLINE void test_world_clone_isolation(void) {
   }
   size_t nodes = femu_btree_debug_live_nodes();
   femu_world_ref_t ref;
-  CHECK(femu_worlds_create(&srv, femu_slice_from_cstr("direct"), false, &ref) == FEMU_WORLD_ADMIT_OK);
+  CHECK(femu_worlds_create(&srv, femu_slice_from_cstr("direct"), FEMU_WORLD_FUNCTIONS_UNSAID, &ref) == FEMU_WORLD_ADMIT_OK);
   CHECK(femu_btree_debug_live_nodes() == nodes);
   CHECK(femu_worlds_get(&srv, ref)->services.auth_store.root == srv.services.auth_store.root);
   CHECK(femu_worlds_get(&srv, ref)->services.storage_store.root == srv.services.storage_store.root);
@@ -545,7 +566,7 @@ static FEMU_TEST_NOINLINE void test_world_clone_deferred_free(void) {
   /* The daemon makes no world while one of its requests waits. */
   srv.nested_pump = true;
   femu_world_ref_t ref;
-  CHECK(femu_worlds_create(&srv, femu_slice_from_cstr(""), false, &ref) == FEMU_WORLD_CREATE_FAILED && ref.generation == 0U);
+  CHECK(femu_worlds_create(&srv, femu_slice_from_cstr(""), FEMU_WORLD_FUNCTIONS_UNSAID, &ref) == FEMU_WORLD_CREATE_FAILED && ref.generation == 0U);
   srv.nested_pump = false;
   srv.turn_depth = 0U;
   srv.nested_pump = true;
@@ -650,7 +671,7 @@ static FEMU_TEST_NOINLINE void test_world_clone_failed_start(void) {
   for (size_t at = 1U; at < 200U; at++) {
     femu_world_ref_t ref;
     femu_rtdb_rest_debug_fail_at(at);
-    uint32_t made = femu_worlds_create(&srv, femu_slice_from_cstr(""), false, &ref);
+    uint32_t made = femu_worlds_create(&srv, femu_slice_from_cstr(""), FEMU_WORLD_FUNCTIONS_UNSAID, &ref);
     bool reached = femu_rtdb_rest_debug_steps() >= at;
     femu_rtdb_rest_debug_fail_at(0U);
     if (made == FEMU_WORLD_ADMIT_OK) {

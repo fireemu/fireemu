@@ -6001,7 +6001,8 @@ static bool server_open_stores(femu_server_t *srv, const femu_server_config_t *c
 }
 
 /* What a test world of this server starts from: no option of the process itself (its signals, standard input, ready
- * file, Hub, UI, log), of Functions and the products that only serve them, or of Hosting, and no fixed port or host. */
+ * file, Hub, UI, log) or of Hosting, and no fixed port or host. The strings of the Functions options stay the caller's,
+ * which keeps them while this server runs. */
 static bool server_keep_world_config(femu_server_t *srv, const femu_server_config_t *cfg) {
   femu_server_config_t *keep = &srv->world_config;
   keep->auth_disabled = cfg->auth_disabled;
@@ -6016,10 +6017,21 @@ static bool server_keep_world_config(femu_server_t *srv, const femu_server_confi
   memcpy(keep->hosts.storage, loopback, sizeof(loopback));
   memcpy(keep->hosts.database, loopback, sizeof(loopback));
   memcpy(keep->hosts.pubsub, loopback, sizeof(loopback));
+  memcpy(keep->hosts.functions, loopback, sizeof(loopback));
+  memcpy(keep->hosts.tasks, loopback, sizeof(loopback));
+  memcpy(keep->hosts.eventarc, loopback, sizeof(loopback));
+  keep->functions_dir = cfg->functions_dir;
+  keep->codebases = cfg->codebases;
+  keep->codebase_count = cfg->codebase_count;
+  keep->functions_runtime = cfg->functions_runtime;
+  keep->functions_ignore = cfg->functions_ignore;
+  keep->functions_runner = cfg->functions_runner;
+  keep->functions_runner_script = cfg->functions_runner_script;
+  keep->functions_manifest = cfg->functions_manifest;
   keep->max_conns = cfg->max_conns;
   keep->max_active_tx = cfg->max_active_tx;
   keep->h2_max_concurrent_streams = cfg->h2_max_concurrent_streams;
-  static const size_t kept_ports[] = {FEMU_PRODUCT_DATABASE, FEMU_PRODUCT_PUBSUB};
+  static const size_t kept_ports[] = {FEMU_PRODUCT_DATABASE, FEMU_PRODUCT_PUBSUB, FEMU_PRODUCT_TASKS, FEMU_PRODUCT_EVENTARC};
   for (size_t i = 0U; i < sizeof(kept_ports) / sizeof(kept_ports[0]); i++) {
     femu_server_product_port_t *pp = &keep->product_ports[kept_ports[i]];
     *pp = cfg->product_ports[kept_ports[i]];
@@ -6034,6 +6046,23 @@ static bool server_keep_world_config(femu_server_t *srv, const femu_server_confi
   srv->world_appcheck_json = strdup(cfg->appcheck_config_json);
   keep->appcheck_config_json = srv->world_appcheck_json;
   return srv->world_appcheck_json != NULL;
+}
+
+femu_server_config_t femu_server_world_config(const femu_server_t *parent, bool functions) {
+  femu_server_config_t cfg = parent->world_config;
+  if (functions) return cfg;
+  cfg.functions_dir = NULL;
+  cfg.product_ports[FEMU_PRODUCT_TASKS].enabled = false;
+  cfg.product_ports[FEMU_PRODUCT_EVENTARC].enabled = false;
+  return cfg;
+}
+
+/* The Firestore port only the Functions worker is told of. */
+static bool open_worker_firestore(femu_server_t *srv) {
+  if (srv->bound_firestore_port == 0U) return true;
+  srv->worker_firestore_listen_fd = listen_service(srv, "firestore", "127.0.0.1", 0, &srv->worker_bound_firestore_port);
+  return srv->worker_firestore_listen_fd >= 0 &&
+         femu_event_loop_add(&srv->loop, srv->worker_firestore_listen_fd, FEMU_EV_READ, TAG_WORKER_FIRESTORE);
 }
 
 bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_config_t *cfg,
@@ -6283,13 +6312,9 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
   }
   open_companions(srv, cfg);
   if (srv->bound_functions_port) {
-    if (srv->bound_firestore_port) {
-      srv->worker_firestore_listen_fd = listen_service(srv, "firestore", "127.0.0.1", 0, &srv->worker_bound_firestore_port);
-      if (srv->worker_firestore_listen_fd < 0 ||
-          !femu_event_loop_add(&srv->loop, srv->worker_firestore_listen_fd, FEMU_EV_READ, TAG_WORKER_FIRESTORE)) {
-        femu_server_destroy(srv);
-        return false;
-      }
+    if (!open_worker_firestore(srv)) {
+      femu_server_destroy(srv);
+      return false;
     }
     srv->functions_max_outbox_records = cfg->functions_max_outbox_records;
     char fn_err[FEMU_FN_STARTUP_ERROR_CAP] = {0};
@@ -6578,12 +6603,47 @@ void femu_server_destroy(femu_server_t *srv) {
   femu_arena_destroy(&srv->scratch_arena);
 }
 
-bool femu_server_init_world(femu_server_t *child, femu_server_t *parent, bool *rules_ready) {
+/* The settings a world's own Functions run under. */
+static void inherit_functions(femu_server_t *child, const femu_server_t *parent) {
+  child->functions_source = parent->functions_source;
+  child->functions_tasks_virtual = parent->functions_tasks_virtual;
+  child->scheduler = parent->scheduler;
+  child->functions_max_outbox_records = parent->functions_max_outbox_records;
+  child->functions_max_running = parent->functions_max_running;
+  child->functions_date_configured = parent->functions_date_configured;
+  child->functions_date_virtual = parent->functions_date_virtual;
+  child->functions_timers_virtual = parent->functions_timers_virtual;
+  child->functions_task_deadline_seconds = parent->functions_task_deadline_seconds;
+  child->events_max_attempts = parent->events_max_attempts;
+  child->functions_task_name_hold_ms = parent->functions_task_name_hold_ms;
+  child->functions_task_name_hold_configured = parent->functions_task_name_hold_configured;
+  child->task_clock_only_caller_times = parent->task_clock_only_caller_times;
+  child->blocking_key = parent->blocking_key;
+  memcpy(child->blocking_kid, parent->blocking_kid, sizeof(child->blocking_kid));
+  memcpy(child->blocking_jwks, parent->blocking_jwks, sizeof(child->blocking_jwks));
+  /* The debugger port is taken by the parent's worker. */
+  child->services.profile.functions_inspector[0] = '\0';
+}
+
+bool femu_server_start_world_functions(femu_server_t *world, char *err, size_t err_cap) {
+  const femu_server_config_t *cfg = &world->world_config;
+  if (err_cap > 0U) err[0] = '\0';
+  if (!open_worker_firestore(world)) {
+    (void)snprintf(err, err_cap, "no port for the worker");
+    return false;
+  }
+  world->fn_rt = femu_fn_runtime_create(world, cfg->functions_dir, cfg->codebases, cfg->codebase_count, cfg->functions_runtime,
+                                        cfg->functions_ignore, cfg->functions_runner_script, cfg->functions_runner,
+                                        cfg->functions_manifest, NULL, err, err_cap);
+  return world->fn_rt != NULL;
+}
+
+bool femu_server_init_world(femu_server_t *child, femu_server_t *parent, bool functions, bool *rules_ready) {
   *rules_ready = false;
   server_clear(child);
   child->world_parent = parent;
-  const femu_server_config_t *cfg = &parent->world_config;
-  child->world_config = *cfg;
+  child->world_config = femu_server_world_config(parent, functions);
+  const femu_server_config_t *cfg = &child->world_config;
   child->bind_hosts = cfg->hosts;
   memcpy(child->project_id, parent->project_id, sizeof(child->project_id));
   child->require_control_auth = parent->require_control_auth;
@@ -6600,6 +6660,7 @@ bool femu_server_init_world(femu_server_t *child, femu_server_t *parent, bool *r
   bool ok = fill_random_token_hex(child->control_token) && server_open_stores(child, cfg) &&
             femu_services_fork(&child->services, &parent->services, femu_slice_from_cstr(child->project_id));
   if (ok) {
+    if (functions) inherit_functions(child, parent);
     child->services.storage_bucket_project = server_bucket_project;
     child->services.storage_bucket_project_ctx = child;
     child->services.fault_server = child;
@@ -6726,6 +6787,8 @@ void femu_server_pump_reentrant_once(femu_server_t *srv, int timeout_ms) {
   srv->nested_pump = nested;
   femu_arena_destroy(&srv->scratch_arena);
   srv->scratch_arena = saved_arena;
+  /* Nor may a world that waits hold up the root, whose only thread it runs on. */
+  femu_worlds_yield(srv);
 }
 
 /* Resume deferred control operations and retry lock waiters. A lock waiter either succeeds, waits or is

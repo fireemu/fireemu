@@ -8,6 +8,10 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+### Added
+
+- **Functions in cloned test worlds**: `POST /v1/worlds` with `{"functions":"isolate"}` and `world.clone({ functions: 'isolate' })` start a Functions worker for the clone alone, bound to the clone's own endpoints and virtual clock. The clone's `endpoints` and `environment` name its Functions, Cloud Tasks and Eventarc ports, `awaitIdle()` waits for its own work, and deleting the clone ends its worker. Cloning a daemon that runs Functions still needs an explicit choice; `{"functions":"none"}` remains the faster way to clone the data alone.
+
 ## [1.0.5] - 2026-12-24
 
 ### Added

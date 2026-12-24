@@ -1731,3 +1731,72 @@ test('a world that runs Functions is cloned only without them', native, async t 
     assert.equal(await (await fetch(`${world.endpoints.functions.url}/${world.projectId}/us-central1/api`)).text(), 'ok');
   });
 });
+
+test('clones with Functions of their own run them on their own data, clock and process', native, async t => {
+  const source = await mkdtemp(join(tmpdir(), 'fireemu-clone-isolated-'));
+  t.after(() => rm(source, { recursive: true, force: true }));
+  await writeFile(join(source, 'package.json'), JSON.stringify({ main: 'index.cjs' }));
+  await installFixtureExpress(source);
+  await writeFile(join(source, 'index.cjs'), `
+const documents = \`http://\${process.env.FIRESTORE_EMULATOR_HOST}/v1/projects/\${process.env.GCLOUD_PROJECT}/databases/(default)/documents\`;
+const copy = async () => {
+  const response = await fetch(\`\${documents}/copies/one\`, { method: 'PATCH', headers: { 'content-type': 'application/json', authorization: 'Bearer owner' },
+    body: JSON.stringify({ fields: { value: { stringValue: process.env.FIREEMU_FUNCTIONS_HOST } } }) });
+  if (!response.ok) throw new Error(await response.text());
+};
+copy.__endpoint = { platform: 'gcfv2', eventTrigger: { eventType: 'google.cloud.firestore.document.v1.written', retry: false,
+  eventFilters: { database: '(default)', namespace: '(default)' }, eventFilterPathPatterns: { document: 'items/{id}' } } };
+const look = (req, res) => res.json({ pid: process.pid, now: Date.now() });
+look.__endpoint = { platform: 'gcfv2', httpsTrigger: {} };
+module.exports = { copy, look };
+`);
+  const look = async world => (await fetch(`${world.endpoints.functions.url}/${world.projectId}/us-central1/look`)).json();
+  const running = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  // A killed process may be seen for a moment longer.
+  const ended = async pid => {
+    for (const deadline = Date.now() + 5_000; running(pid) && Date.now() < deadline;) await new Promise(resolve => setTimeout(resolve, 5));
+    return !running(pid);
+  };
+  const pids = [];
+  await withTestWorld({ ...options, functionsSource: source, services: ['auth', 'firestore', 'functions'], clock: { timers: 'virtual', date: 'virtual' } }, async world => {
+    await writeValue(world, 'seed/shared', 'seed');
+    const [a, b] = await Promise.all([world.clone({ functions: 'isolate' }), world.clone({ functions: 'isolate' })]);
+    const all = [world, a, b];
+    assert.equal(new Set(all.map(entry => entry.endpoints.functions.port)).size, 3);
+    for (const clone of [a, b]) {
+      assert.equal(clone.environment.FIREEMU_FUNCTIONS_HOST, `127.0.0.1:${clone.endpoints.functions.port}`);
+      assert.equal(await readValue(clone, 'seed/shared'), 'seed');
+    }
+
+    // The timers of the clone's worker are known to be virtual, so the move also runs them.
+    assert.ok((await a.clock.advanceAndSettle({ seconds: 3600 })).timers);
+    const seen = await Promise.all(all.map(look));
+    pids.push(...seen.map(entry => entry.pid));
+    assert.equal(new Set(pids).size, 3);
+    assert.deepEqual(seen.map(entry => entry.now - seen[0].now), [0, 3_600_000, 0]);
+
+    await writeValue(a, 'items/one', 'a');
+    for (const entry of all) assert.equal((await entry.awaitIdle()).idle, true);
+    assert.deepEqual(await Promise.all(all.map(entry => readValue(entry, 'copies/one'))), [undefined, a.environment.FIREEMU_FUNCTIONS_HOST, undefined]);
+
+    // A rewound clone goes on with its worker.
+    await a.resetState();
+    assert.equal(await readValue(a, 'copies/one'), undefined);
+    await writeValue(a, 'items/one', 'again');
+    await a.awaitIdle();
+    assert.equal(await readValue(a, 'copies/one'), a.environment.FIREEMU_FUNCTIONS_HOST);
+
+    await a.dispose();
+    assert.ok(await ended(pids[1]));
+    assert.ok(running(pids[0]) && running(pids[2]));
+    assert.equal((await look(b)).pid, pids[2]);
+  });
+  assert.deepEqual(await Promise.all(pids.map(ended)), [true, true, true]);
+});
+
+test('a world without Functions has none to isolate', native, async () => {
+  await withTestWorld(options, async world => {
+    await assert.rejects(world.clone({ functions: 'isolate' }), error => error.status === 409 && /no Functions are running/.test(error.message));
+    assert.deepEqual(await liveClones(world), []);
+  });
+});

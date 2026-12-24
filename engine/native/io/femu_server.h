@@ -541,10 +541,17 @@ int femu_server_run(femu_server_t *srv);
 
 /* --- For test worlds (`femu_world_clone.c`) --- */
 
-/* Makes `child` (any memory) a copy of the running `parent` behind listeners of its own on free ports of 127.0.0.1. It
- * touches no signal handler, standard input, ready file, Hub, UI, log or function of the process. `false`: nothing is
- * left behind, neither memory nor a descriptor; `*rules_ready` says whether the rules had been copied by then. */
-bool femu_server_init_world(femu_server_t *child, femu_server_t *parent, bool *rules_ready);
+/* What a world of `parent` starts from: `parent->world_config`, without Functions and the products that only serve them
+ * unless `functions`. */
+femu_server_config_t femu_server_world_config(const femu_server_t *parent, bool functions);
+/* Makes `child` (any memory) a copy of the running `parent` behind listeners of its own on free ports of 127.0.0.1, with
+ * a Functions port when `functions`. It touches no signal handler, standard input, ready file, Hub, UI, log or function
+ * of the process. `false`: nothing is left behind, neither memory nor a descriptor; `*rules_ready` says whether the
+ * rules had been copied by then. */
+bool femu_server_init_world(femu_server_t *child, femu_server_t *parent, bool functions, bool *rules_ready);
+/* Starts the Functions of a world made with `functions` and waits for its worker. `false`: the reason is in `err`, and
+ * `femu_server_destroy` frees the rest of the world. */
+bool femu_server_start_world_functions(femu_server_t *world, char *err, size_t err_cap);
 /* The two halves of a reactor turn: what is due before waiting, with the wait it allows, and the wait with everything it
  * brings. `false`: the server stops. */
 bool femu_server_turn_begin(femu_server_t *srv, int *timeout_ms);

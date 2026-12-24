@@ -44,16 +44,43 @@ static inline size_t femu_worlds_effective_max(uint32_t configured)
 #define FEMU_WORLD_ADMIT_FUNCTIONS 2U   /* Functions run, and the request does not leave them out */
 #define FEMU_WORLD_ADMIT_FULL 3U        /* Every row is taken */
 #define FEMU_WORLD_ADMIT_DESCRIPTORS 4U /* The process would come too close to its descriptor limit */
+#define FEMU_WORLD_ADMIT_NO_FUNCTIONS 5U /* The request asks for Functions of its own, and none run here */
+
+/* What a creation asks for the Functions of its source. */
+#define FEMU_WORLD_FUNCTIONS_UNSAID 0U  /* Nothing: refused while Functions run, as a worker costs a cold start */
+#define FEMU_WORLD_FUNCTIONS_NONE 1U    /* The data without them */
+#define FEMU_WORLD_FUNCTIONS_ISOLATE 2U /* A worker of its own, bound to the world's ports and clock */
+#define FEMU_WORLD_FUNCTIONS_UNKNOWN 3U
+
+/* The mode a request names; `none` and `isolate` say which of the two words it holds. */
+static inline uint32_t femu_world_functions_mode(bool none, bool isolate)
+  _ensures(return == (none ? 1 : (isolate ? 2 : 3)))
+{
+  if (none) return FEMU_WORLD_FUNCTIONS_NONE;
+  return isolate ? FEMU_WORLD_FUNCTIONS_ISOLATE : FEMU_WORLD_FUNCTIONS_UNKNOWN;
+}
+
+/* Whether an admitted world runs Functions: only when both it asks for its own and its source runs some. */
+static inline bool femu_world_runs_functions(bool functions_active, uint32_t mode)
+  _ensures(return == (functions_active && mode == 2))
+{
+  return functions_active && mode == FEMU_WORLD_FUNCTIONS_ISOLATE;
+}
 
 /* Whether another world may be made, or the first reason against it. `open + needed` never wraps: the sum is taken in
  * the integers. */
-static inline uint32_t femu_world_admit(bool nested, bool functions_active, bool functions_none, size_t held, size_t max,
+static inline uint32_t femu_world_admit(bool nested, bool functions_active, uint32_t mode, size_t held, size_t max,
                                         uint64_t open, uint64_t needed, uint64_t limit)
-  _ensures(return == (nested ? 1 : ((functions_active && !functions_none) ? 2 : (held >= max ? 3 :
-                      ((_specint)open + (_specint)needed > (_specint)limit ? 4 : 0)))))
+  _ensures(return == (nested ? 1 : ((functions_active && mode != 1 && mode != 2) ? 2 :
+                      ((!functions_active && mode == 2) ? 5 : (held >= max ? 3 :
+                      ((_specint)open + (_specint)needed > (_specint)limit ? 4 : 0))))))
 {
   if (nested) return FEMU_WORLD_ADMIT_NESTED;
-  if (functions_active && !functions_none) return FEMU_WORLD_ADMIT_FUNCTIONS;
+  if (functions_active) {
+    if (mode != FEMU_WORLD_FUNCTIONS_NONE && mode != FEMU_WORLD_FUNCTIONS_ISOLATE) return FEMU_WORLD_ADMIT_FUNCTIONS;
+  } else if (mode == FEMU_WORLD_FUNCTIONS_ISOLATE) {
+    return FEMU_WORLD_ADMIT_NO_FUNCTIONS;
+  }
   if (held >= max) return FEMU_WORLD_ADMIT_FULL;
   if (needed > limit) return FEMU_WORLD_ADMIT_DESCRIPTORS;
   if (open > limit - needed) return FEMU_WORLD_ADMIT_DESCRIPTORS;
@@ -62,29 +89,44 @@ static inline uint32_t femu_world_admit(bool nested, bool functions_active, bool
 
 /* The HTTP status of a refusal: a conflict with what the daemon is, or a resource that frees up. */
 static inline uint32_t femu_world_admit_status(uint32_t admit)
-  _ensures(return == (admit == 0 ? 201 : ((admit == 1 || admit == 2) ? 409 : 429)))
+  _ensures(return == (admit == 0 ? 201 : ((admit == 1 || admit == 2 || admit == 5) ? 409 : 429)))
 {
   if (admit == FEMU_WORLD_ADMIT_OK) return 201U;
-  return admit == FEMU_WORLD_ADMIT_NESTED || admit == FEMU_WORLD_ADMIT_FUNCTIONS ? 409U : 429U;
+  if (admit == FEMU_WORLD_ADMIT_NESTED || admit == FEMU_WORLD_ADMIT_FUNCTIONS) return 409U;
+  return admit == FEMU_WORLD_ADMIT_NO_FUNCTIONS ? 409U : 429U;
 }
 
-/* The descriptors a world must find free: its event loop, its listeners and `reserve` connections. */
-static inline uint64_t femu_world_descriptors(uint32_t listeners, uint32_t reserve)
-  _ensures((_specint)return == 1 + (_specint)listeners + (_specint)reserve)
+/* What a world's own Functions add: the Functions port, the worker's Firestore port, and the six ends of the pipes to
+ * the worker, which are all open while it is started. */
+#define FEMU_WORLD_FUNCTIONS_DESCRIPTORS 8U
+
+/* The descriptors a world must find free: its event loop, its listeners, `reserve` connections and its Functions. */
+static inline uint64_t femu_world_descriptors(uint32_t listeners, uint32_t reserve, bool functions)
+  _ensures((_specint)return == 1 + (_specint)listeners + (_specint)reserve + (functions ? 8 : 0))
 {
-  return 1ULL + (uint64_t)listeners + (uint64_t)reserve;
+  return 1ULL + (uint64_t)listeners + (uint64_t)reserve + (functions ? 8ULL : 0ULL);
 }
 
 /* --- The life cycle: Building -> Live -> Draining -> Dead, and Building -> Dead when a step of the copy failed --- */
 
-/* The state after the copy: Live only when every product with Security Rules holds them and every listener is bound,
- * otherwise Dead. A row that was not being built keeps its state. */
-static inline uint32_t femu_world_publish(uint32_t state, bool rules_ready, bool listeners_bound)
-  _ensures(return == (state == 1 ? ((rules_ready && listeners_bound) ? 2 : 0) : state))
-  _ensures((return == 2 && state != 2) ==> (rules_ready && listeners_bound))
+/* The state after the copy: Live only when every product with Security Rules holds them, every listener is bound and the
+ * worker of the Functions it was asked for has reported in, otherwise Dead. A row that was not being built keeps its
+ * state. */
+static inline uint32_t femu_world_publish(uint32_t state, bool rules_ready, bool listeners_bound, bool functions_wanted,
+                                          bool functions_ready)
+  _ensures(return == (state == 1 ? ((rules_ready && listeners_bound && (!functions_wanted || functions_ready)) ? 2 : 0) : state))
 {
   if (state != FEMU_WORLD_BUILDING) return state;
-  return rules_ready && listeners_bound ? FEMU_WORLD_LIVE : FEMU_WORLD_DEAD;
+  if (!rules_ready || !listeners_bound) return FEMU_WORLD_DEAD;
+  return functions_wanted && !functions_ready ? FEMU_WORLD_DEAD : FEMU_WORLD_LIVE;
+}
+
+/* Whether a server that waits inside one of its own turns lets the root's reactor run meanwhile: a world does, while the
+ * root waits for that very turn. */
+static inline bool femu_world_may_yield(bool is_world, bool turn_running)
+  _ensures(return == (is_world && turn_running))
+{
+  return is_world && turn_running;
 }
 
 /* The state after a deletion or a fatal error of the world. */

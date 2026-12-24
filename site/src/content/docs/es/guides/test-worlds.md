@@ -95,7 +95,7 @@ await withTestWorld({ services: ['auth', 'firestore'] }, async (world) => {
 
 - Un clon se ejecuta dentro del daemon del mundo original y comparte con él los datos sin cambios, así que no hace falta otro arranque ni volver a cargar datos.
 - Parte de los datos de Firestore, Auth, Storage, Realtime Database y Pub/Sub y de las Security Rules del original. Hosting, la UI, el Hub y los puntos de control con nombre no se copian.
-- Un clon no puede ejecutar Functions. Si el mundo original las ejecuta, pasa `{ functions: 'none' }` para clonar los datos sin ellas.
+- Si el mundo original ejecuta Functions, indica qué recibe el clon. `{ functions: 'isolate' }` inicia un worker solo para el clon, con sus propios endpoints y su propio reloj; `{ functions: 'none' }` clona los datos sin Functions y es mucho más rápido. Ninguno copia el trabajo que sigue en cola o en ejecución, así que llama antes a `awaitIdle()` en el mundo original.
 - `clone.dispose()` cierra el clon y `withClonedWorld` lo llama por ti, también cuando el callback lanza una excepción. Al liberar el mundo original o llamar a su `reset()` también se liberan sus clones.
 - `clone.reset()` y `clone.resetState()` devuelven el clon al estado con el que se creó, en los mismos puertos.
 - Un daemon admite hasta 32 clones por defecto (configurable hasta 1024 mediante `daemon.maxWorlds` o `FIREEMU_MAX_WORLDS`), y un clon no se puede clonar (HTTP 409).
