@@ -491,11 +491,26 @@ static const char *read_options(const femu_http1_req_t *req, femu_arena_t *arena
   return NULL;
 }
 
+/* Non-blocking peek: treat peer EOF or socket error as abandonment so a disconnected creator leaves no world behind. */
+static bool world_client_gone(const femu_conn_t *client) {
+  if (client == NULL || client->fd < 0) return false;
+  char byte;
+  ssize_t n;
+  do {
+    n = recv(client->fd, &byte, 1, MSG_PEEK);
+  } while (n < 0 && errno == EINTR);
+  return n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK);
+}
+
 static bool reply_create(femu_server_t *srv, const femu_http1_req_t *req, femu_server_route_reply_t *reply) {
   femu_slice_t name = femu_slice_from_bytes(NULL, 0U);
   uint32_t functions = FEMU_WORLD_FUNCTIONS_UNSAID;
   const char *problem = read_options(req, &srv->scratch_arena, &name, &functions);
   if (problem != NULL) return world_error(srv, reply, 400U, "Bad Request", problem);
+  femu_conn_t *client = reply->client;
+  if (world_client_gone(client)) {
+    return world_error(srv, reply, 503U, "Service Unavailable", "UNAVAILABLE : client disconnected");
+  }
   femu_world_ref_t ref;
   uint32_t made = femu_worlds_create(srv, name, functions, &ref);
   static const char *const problems[] = {
@@ -540,18 +555,8 @@ static bool reply_create(femu_server_t *srv, const femu_http1_req_t *req, femu_s
   put_environment(&b, row->server);
   (void)femu_sbuf_put_byte(&b, '}');
   (void)world_reply(srv, reply, status, "Created", &b);
-  /* The pump skips this paused connection. During a cold start, treat EOF as abandonment, even though TCP
-   * cannot distinguish it from a half-close. Other creations keep the normal HTTP half-close behavior. */
-  femu_conn_t *client = reply->client;
-  bool gone = false;
-  if (client != NULL && functions == FEMU_WORLD_FUNCTIONS_ISOLATE) {
-    char byte;
-    ssize_t n;
-    do {
-      n = recv(client->fd, &byte, 1, MSG_PEEK);
-    } while (n < 0 && errno == EINTR);
-    gone = n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK);
-  }
+  /* The pump skips this paused connection. During a cold start, re-check EOF as abandonment. */
+  bool gone = functions == FEMU_WORLD_FUNCTIONS_ISOLATE && world_client_gone(client);
   if (gone || reply->status != status) {
     /* No turn has run since publication, so no other frame can hold this row. */
     world_close(srv, i);
