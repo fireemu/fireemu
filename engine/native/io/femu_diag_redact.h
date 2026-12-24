@@ -13,6 +13,9 @@
  * byte) and a wrong guess would publish it. A position holds a secret when
  *
  *   - the word `bearer` starts there, in any case;
+ *   - the word `basic` starts there, in any case, and what follows its blanks is no ordinary word ("basic auth" is shown);
+ *   - the `://` of a URL that names a user starts there: an `@` follows before the `/`, `?`, `#`, `"` or white space that
+ *     ends the authority. An `@` in a path is shown. A `'` ends nothing, because a password in a URL may hold one;
  *   - a name of the table starts there, in any case ("password\0", "token\1\0": see FEMU_DIAG_NAMES); or
  *   - a long run of the bytes that opaque credentials are made of starts there. */
 
@@ -30,7 +33,7 @@
   "appchecktoken\0" "app_check_token\0" "x-firebase-appcheck\0" "debugtoken\0" "debug_token\0"                        \
   "oobcode\0" "oob_code\0" "ooblink\0" "sessioninfo\0" "session_info\0" "sessioncookie\0" "session_cookie\0"          \
   "verificationcode\0" "verification_code\0" "smscode\0" "sms_code\0" "pendingcredential\0"                           \
-  "apikey\0" "api_key\0" "api-key\0" "_key\1\0" "?key\1\0" "&key\1\0" "?code\1\0" "&code\1\0" "?auth\1\0" "&auth\1\0" \
+  "apikey\0" "api_key\0" "api-key\0" "api key\0" "_key\1\0" "?key\1\0" "&key\1\0" "?code\1\0" "&code\1\0" "?auth\1\0" "&auth\1\0" \
   "privatekey\0" "private_key\0" "private-key\0" "private key\0" "signerkey\0" "signer_key\0"                         \
   "clientsecret\0" "client_secret\0" "client-secret\0" "sharedsecret\0" "secretkey\0" "secret_key\0"                  \
   "secretaccesskey\0" "otpauth:\0"                                                                                    \
@@ -84,8 +87,56 @@ _include_pulse(FemuDiagRedact,
     i + 6 <= len && lower (at s i) = 98 && lower (at s (i + 1)) = 101 && lower (at s (i + 2)) = 97
     && lower (at s (i + 3)) = 114 && lower (at s (i + 4)) = 101 && lower (at s (i + 5)) = 114
 
+  (* The bytes that no ordinary word has after its first: capitals, digits and the signs of base64. *)
+  let coding (c: int) = (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c = 43 || c = 47 || c = 61
+
+  (* A coding byte follows from i on, after small letters, hyphens and underscores alone. *)
+  let rec coded (s: Seq.seq FStar.UInt8.t) (len: nat) (i: nat)
+    : Tot _ (decreases (if i >= len then 0 else len - i)) =
+    i < len && (coding (at s i)
+                || (((at s i >= 97 && at s i <= 122) || at s i = 45 || at s i = 95) && coded s len (i + 1)))
+
+  (* After blanks alone, a word starts that is coded past its first byte. *)
+  let rec passed (s: Seq.seq FStar.UInt8.t) (len: nat) (i: nat)
+    : Tot _ (decreases (if i >= len then 0 else len - i)) =
+    i < len && (if at s i = 32 || at s i = 9 then passed s len (i + 1)
+                else (dense (at s i) (1 = 0) || dense (at s i) (1 = 1)) && coded s len (i + 1))
+
+  let basic (s: Seq.seq FStar.UInt8.t) (len: nat) (i: nat) =
+    i + 6 <= len && lower (at s i) = 98 && lower (at s (i + 1)) = 97 && lower (at s (i + 2)) = 115
+    && lower (at s (i + 3)) = 105 && lower (at s (i + 4)) = 99 && (at s (i + 5) = 32 || at s (i + 5) = 9)
+    && passed s len (i + 6)
+
+  (* What ends the authority of a URL: a slash, a question mark, a number sign, a double quote or white space. *)
+  let closing (c: int) = c = 47 || c = 63 || c = 35 || c = 34 || c = 32 || (c >= 9 && c <= 13)
+
+  (* An at sign follows from i on before the authority ends. *)
+  let rec user (s: Seq.seq FStar.UInt8.t) (len: nat) (i: nat)
+    : Tot _ (decreases (if i >= len then 0 else len - i)) =
+    i < len && (at s i = 64 || (not (closing (at s i)) && user s len (i + 1)))
+
+  (* A colon and two slashes start at i, and the authority after them names a user. *)
+  let url (s: Seq.seq FStar.UInt8.t) (len: nat) (i: nat) =
+    i + 3 <= len && at s i = 58 && at s (i + 1) = 47 && at s (i + 2) = 47 && user s len (i + 3)
+
+  let dashes (s: Seq.seq FStar.UInt8.t) (len: nat) (i: nat) =
+    i + 5 <= len && at s i = 45 && at s (i + 1) = 45 && at s (i + 2) = 45 && at s (i + 3) = 45 && at s (i + 4) = 45
+
+  (* The marker of a PEM block at i, in any case: 2 opens one, 1 closes one, 0 is none. *)
+  let marker (s: Seq.seq FStar.UInt8.t) (len: nat) (i: nat) : nat =
+    if not (dashes s len i) then 0
+    else if i + 10 <= len && lower (at s (i + 5)) = 98 && lower (at s (i + 6)) = 101 && lower (at s (i + 7)) = 103
+            && lower (at s (i + 8)) = 105 && lower (at s (i + 9)) = 110 then 2
+    else if i + 8 <= len && lower (at s (i + 5)) = 101 && lower (at s (i + 6)) = 110 && lower (at s (i + 7)) = 100 then 1
+    else 0
+
+  (* The last marker from i on, or the one seen before when there is none. *)
+  let rec markers (s: Seq.seq FStar.UInt8.t) (len: nat) (i: nat) (seen: nat)
+    : Tot nat (decreases (if i >= len then 0 else len - i)) =
+    if i >= len then seen else markers s len (i + 1) (if marker s len i = 0 then seen else marker s len i)
+
   let secret (t: Seq.seq FStar.UInt8.t) (n: nat) (s: Seq.seq FStar.UInt8.t) (len: nat) (i: nat) key =
-    bearer s len i || listed t n 0 s len i key || runs s len i 40 (1 = 0) || runs s len i 64 (1 = 1)
+    bearer s len i || basic s len i || url s len i || listed t n 0 s len i key || runs s len i 40 (1 = 0) || runs s len i 64 (1 = 1)
 
   (* The first position from i on that holds a secret, or len. *)
   let rec cut (t: Seq.seq FStar.UInt8.t) (n: nat) (s: Seq.seq FStar.UInt8.t) (len: nat) (i: nat) key
@@ -123,6 +174,20 @@ _include_pulse(FemuDiagRedact,
                           (SizeT.v $(len)) (SizeT.v $(i)) $(key)))
 #define FEMU_DIAG_BEARER(s, len, i) \
   ((_Bool)_inline_pulse(FemuDiagRedact.bearer (reveal val_##s) (SizeT.v $(len)) (SizeT.v $(i))))
+#define FEMU_DIAG_CODED(s, len, i) \
+  ((_Bool)_inline_pulse(FemuDiagRedact.coded (reveal val_##s) (SizeT.v $(len)) (SizeT.v $(i))))
+#define FEMU_DIAG_PASSED(s, len, i) \
+  ((_Bool)_inline_pulse(FemuDiagRedact.passed (reveal val_##s) (SizeT.v $(len)) (SizeT.v $(i))))
+#define FEMU_DIAG_BASIC(s, len, i) \
+  ((_Bool)_inline_pulse(FemuDiagRedact.basic (reveal val_##s) (SizeT.v $(len)) (SizeT.v $(i))))
+#define FEMU_DIAG_USER(s, len, i) \
+  ((_Bool)_inline_pulse(FemuDiagRedact.user (reveal val_##s) (SizeT.v $(len)) (SizeT.v $(i))))
+#define FEMU_DIAG_URL(s, len, i) \
+  ((_Bool)_inline_pulse(FemuDiagRedact.url (reveal val_##s) (SizeT.v $(len)) (SizeT.v $(i))))
+#define FEMU_DIAG_MARKER(s, len, i) \
+  ((_specint)_inline_pulse(FemuDiagRedact.marker (reveal val_##s) (SizeT.v $(len)) (SizeT.v $(i))))
+#define FEMU_DIAG_MARKERS(s, len, i, seen) \
+  ((_specint)_inline_pulse(FemuDiagRedact.markers (reveal val_##s) (SizeT.v $(len)) $((_specint)(i)) (UInt32.v $(seen))))
 #define FEMU_DIAG_SECRET(t, n, s, len, i, key)                                                              \
   ((_Bool)_inline_pulse(FemuDiagRedact.secret (reveal val_##t) (SizeT.v $(n)) (reveal val_##s) (SizeT.v $(len)) \
                           (SizeT.v $(i)) $(key)))
@@ -243,11 +308,99 @@ static inline bool femu_diag_bearer(_array const uint8_t *s, size_t len, size_t 
   return femu_svc_lower(s[i + 5U]) == 114U;
 }
 
+/* A capital, a digit or a sign of base64 follows from `i` on, after small letters, `-` and `_` alone. */
+static inline bool femu_diag_coded(_array const uint8_t *s, size_t len, size_t i)
+  _requires(len <= s._length && i <= len)
+  _ensures(return == FEMU_DIAG_CODED(s, len, i))
+{
+  size_t p = i;
+  while (p < len)
+    _invariant(p <= len && len <= s._length)
+    _invariant(FEMU_DIAG_CODED(s, len, p) == FEMU_DIAG_CODED(s, len, i))
+    _decreases(len - p)
+  {
+    uint8_t c = s[p];
+    if ((c >= 65U && c <= 90U) || (c >= 48U && c <= 57U) || c == 43U || c == 47U || c == 61U) return true;
+    if (!((c >= 97U && c <= 122U) || c == 45U || c == 95U)) return false;
+    p = p + 1U;
+  }
+  return false;
+}
+
+/* Blanks alone stand from `i` on before a word that is coded past its first byte. */
+static inline bool femu_diag_passed(_array const uint8_t *s, size_t len, size_t i)
+  _requires(len <= s._length && i <= len)
+  _ensures(return == FEMU_DIAG_PASSED(s, len, i))
+{
+  size_t p = i;
+  while (p < len)
+    _invariant(p <= len && len <= s._length)
+    _invariant(FEMU_DIAG_PASSED(s, len, p) == FEMU_DIAG_PASSED(s, len, i))
+    _decreases(len - p)
+  {
+    uint8_t c = s[p];
+    if (c != 32U && c != 9U) {
+      if (!femu_diag_opaque(c, false) && !femu_diag_opaque(c, true)) return false;
+      return femu_diag_coded(s, len, p + 1U);
+    }
+    p = p + 1U;
+  }
+  return false;
+}
+
+/* The credentials of HTTP Basic start at `i`. */
+static inline bool femu_diag_basic(_array const uint8_t *s, size_t len, size_t i)
+  _requires(len <= s._length && i <= len)
+  _ensures(return == FEMU_DIAG_BASIC(s, len, i))
+{
+  if (len - i < 6U) return false;
+  if (femu_svc_lower(s[i]) != 98U) return false;
+  if (femu_svc_lower(s[i + 1U]) != 97U) return false;
+  if (femu_svc_lower(s[i + 2U]) != 115U) return false;
+  if (femu_svc_lower(s[i + 3U]) != 105U) return false;
+  if (femu_svc_lower(s[i + 4U]) != 99U) return false;
+  if (s[i + 5U] != 32U && s[i + 5U] != 9U) return false;
+  return femu_diag_passed(s, len, i + 6U);
+}
+
+/* An `@` follows from `i` on before the authority of the URL ends. */
+static inline bool femu_diag_user(_array const uint8_t *s, size_t len, size_t i)
+  _requires(len <= s._length && i <= len)
+  _ensures(return == FEMU_DIAG_USER(s, len, i))
+{
+  size_t p = i;
+  while (p < len)
+    _invariant(p <= len && len <= s._length)
+    _invariant(FEMU_DIAG_USER(s, len, p) == FEMU_DIAG_USER(s, len, i))
+    _decreases(len - p)
+  {
+    uint8_t c = s[p];
+    if (c == 64U) return true;
+    if (c == 47U || c == 63U || c == 35U || c == 34U || c == 32U || (c >= 9U && c <= 13U)) return false;
+    p = p + 1U;
+  }
+  return false;
+}
+
+/* The `://` of a URL that names a user, and so may hold a password, starts at `i`. */
+static inline bool femu_diag_url(_array const uint8_t *s, size_t len, size_t i)
+  _requires(len <= s._length && i <= len)
+  _ensures(return == FEMU_DIAG_URL(s, len, i))
+{
+  if (len - i < 3U) return false;
+  if (s[i] != 58U) return false;
+  if (s[i + 1U] != 47U) return false;
+  if (s[i + 2U] != 47U) return false;
+  return femu_diag_user(s, len, i + 3U);
+}
+
 static inline bool femu_diag_secret(_array const uint8_t *t, size_t n, _array const uint8_t *s, size_t len, size_t i, bool key)
   _requires(n <= t._length && len <= s._length && i <= len)
   _ensures(return == FEMU_DIAG_SECRET(t, n, s, len, i, key))
 {
   if (femu_diag_bearer(s, len, i)) return true;
+  if (femu_diag_basic(s, len, i)) return true;
+  if (femu_diag_url(s, len, i)) return true;
   if (femu_diag_listed(t, n, s, len, i, key)) return true;
   if (femu_diag_runs(s, len, i, 40U, false)) return true;
   return femu_diag_runs(s, len, i, 64U, true);
@@ -261,6 +414,8 @@ static inline size_t femu_diag_cut(_array const uint8_t *t, size_t n, _array con
   _ensures(return <= len && (_specint)return == FEMU_DIAG_CUT(t, n, s, len, 0, key))
   _ensures(_forall(size_t p, p < return ==> !FEMU_DIAG_SECRET(t, n, s, len, p, key)))
   _ensures(_forall(size_t p, p < return ==> !FEMU_DIAG_BEARER(s, len, p)))
+  _ensures(_forall(size_t p, p < return ==> !FEMU_DIAG_BASIC(s, len, p)))
+  _ensures(_forall(size_t p, p < return ==> !FEMU_DIAG_URL(s, len, p)))
   _ensures(return < len ==> FEMU_DIAG_SECRET(t, n, s, len, return, key))
 {
   size_t i = 0U;
@@ -276,15 +431,61 @@ static inline size_t femu_diag_cut(_array const uint8_t *t, size_t n, _array con
   return len;
 }
 
+/* The marker of a PEM block at `i`, in any case: 2 for `-----BEGIN`, 1 for `-----END`, 0 for none. */
+static inline uint32_t femu_diag_marker(_array const uint8_t *s, size_t len, size_t i)
+  _requires(len <= s._length && i <= len)
+  _ensures((_specint)return == FEMU_DIAG_MARKER(s, len, i))
+{
+  if (len - i < 8U) return 0U;
+  if (s[i] != 45U) return 0U;
+  if (s[i + 1U] != 45U) return 0U;
+  if (s[i + 2U] != 45U) return 0U;
+  if (s[i + 3U] != 45U) return 0U;
+  if (s[i + 4U] != 45U) return 0U;
+  uint8_t a = femu_svc_lower(s[i + 5U]), b = femu_svc_lower(s[i + 6U]), c = femu_svc_lower(s[i + 7U]);
+  if (a == 101U && b == 110U && c == 100U) return 1U;
+  if (a != 98U || b != 101U || c != 103U) return 0U;
+  if (len - i < 10U) return 0U;
+  if (femu_svc_lower(s[i + 8U]) != 105U) return 0U;
+  return femu_svc_lower(s[i + 9U]) == 110U ? 2U : 0U;
+}
+
+/* The last marker of a line, which says whether a PEM block is open after it. */
+static inline uint32_t femu_diag_markers(_array const uint8_t *s, size_t len)
+  _requires(len <= s._length)
+  _ensures((_specint)return == FEMU_DIAG_MARKERS(s, len, 0, 0U))
+{
+  size_t i = 0U;
+  uint32_t seen = 0U;
+  while (i < len)
+    _invariant(i <= len && len <= s._length)
+    _invariant(FEMU_DIAG_MARKERS(s, len, i, seen) == FEMU_DIAG_MARKERS(s, len, 0, 0U))
+    _decreases(len - i)
+  {
+    uint32_t found = femu_diag_marker(s, len, i);
+    seen = found == 0U ? seen : found;
+    i = i + 1U;
+  }
+  return seen;
+}
+
 /* What the record after this one may show. A worker's raw output is recorded line by line, so the value of a name can
  * stand on the next line and a PEM body fills many: 0 the next record is judged by itself, 1 it is withheld whole,
- * 2 every record is withheld until one closes the PEM block. */
-static inline uint32_t femu_diag_carry(uint32_t held, bool cut, bool begins, bool ends)
-  _ensures(return == (ends ? 0 : ((begins || held == 2) ? 2 : (cut ? 1 : 0))))
+ * 2 every record is withheld until one closes the PEM block. `marker` is the last one of this record. */
+static inline uint32_t femu_diag_carry(uint32_t held, bool cut, uint32_t marker)
+  _ensures(return == (marker == 1 ? 0 : ((marker == 2 || held == 2) ? 2 : (cut ? 1 : 0))))
 {
-  if (ends) return 0U;
-  if (begins || held == 2U) return 2U;
+  if (marker == 1U) return 0U;
+  if (marker == 2U || held == 2U) return 2U;
   return cut ? 1U : 0U;
+}
+
+/* Milliseconds since `started`; 0 when the clock reads less, or could not be read. */
+static inline uint64_t femu_diag_elapsed(uint64_t now, uint64_t started)
+  _ensures((_specint)return == (now >= started ? (_specint)now - (_specint)started : 0))
+{
+  if (now < started) return 0U;
+  return now - started;
 }
 
 /* Which list of the bundle a record of the Functions log belongs to, from what its severity is: 0 none, 1 the

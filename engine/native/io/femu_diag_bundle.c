@@ -5,7 +5,6 @@
 #include "femu_json_text_scan.h"
 #include "femu_product_registry.h"
 #include "femu_services_internal.h"
-#include "femu_storage_form_scan.h"
 #include "femu_ui.h"
 #include "femu_ui_selection.h"
 #include "femu_version.h"
@@ -254,16 +253,12 @@ static uint32_t log_start(const femu_fn_outbox_t *box, uint32_t list) {
   return i;
 }
 
-static bool holds(femu_slice_t line, const char *mark) {
-  return femu_storage_form_find(line.ptr, line.len, (const uint8_t *)mark, strlen(mark)) < line.len;
-}
-
 /* What the raw line `entry` leaves for the next one (femu_diag_carry). Lines long before the first shown one are read for
  * the PEM markers alone, which is all that can reach that far. */
 static uint32_t carried(const femu_fn_log_entry_t *entry, uint32_t held, bool near) {
   femu_slice_t line = femu_slice_from_bytes((const uint8_t *)entry->message, entry->message_len);
   bool cut = near && femu_diag_shown(line, false) < line.len;
-  return femu_diag_carry(held, cut, holds(line, "-----BEGIN"), holds(line, "-----END"));
+  return femu_diag_carry(held, cut, femu_diag_markers(line.ptr, line.len));
 }
 
 /* The records of one list, oldest first. */
@@ -347,7 +342,7 @@ static bool bundle_json(const femu_server_t *srv, femu_arena_t *arena, femu_slic
   text(&b, "profile", profile->kind == FEMU_PROFILE_STRICT ? "strict" : "emulator");
   flag(&b, "productionExact", profile->production_exact);
   text(&b, "edition", profile->firestore_enterprise ? "enterprise" : "standard");
-  number(&b, "uptimeMs", femu_diag_uptime_clock_ms() - srv->started_ms);
+  number(&b, "uptimeMs", femu_diag_elapsed(femu_diag_uptime_clock_ms(), srv->started_ms));
   services(&b, srv);
   uint64_t denials = rules_denials(&b, &srv->services.denials);
   uint64_t indexes = missing_indexes(&b, srv->services.missing_reports);

@@ -496,8 +496,8 @@ verify_kernel "femu_appcheck_text" "native/io/femu_appcheck_text.h" femu_appchec
 verify_kernel "femu_cli_exec" "tools/femu_cli_exec.h" femu_exec_group_failed femu_exec_refuse femu_exec_status femu_exec_seed_completed femu_inspector_port_valid
 verify_kernel "femu_cli_only" "native/io/femu_cli_only.h" femu_only_qualifier femu_only_space_width femu_only_startable
 verify_kernel "femu_diag_redact_1" "native/io/femu_diag_redact.h" femu_diag_opaque femu_diag_runs femu_diag_separated femu_diag_letter femu_diag_named
-verify_kernel "femu_diag_redact_2" "native/io/femu_diag_redact.h" femu_diag_listed femu_diag_bearer femu_diag_secret femu_diag_cut
-verify_kernel "femu_diag_redact_3" "native/io/femu_diag_redact.h" femu_diag_carry femu_diag_log_list femu_diag_listing femu_diag_withheld femu_diag_index_left femu_diag_value_form femu_diag_refusal
+verify_kernel "femu_diag_redact_2" "native/io/femu_diag_redact.h" femu_diag_listed femu_diag_bearer femu_diag_coded femu_diag_passed femu_diag_basic femu_diag_user femu_diag_url femu_diag_secret femu_diag_cut
+verify_kernel "femu_diag_redact_3" "native/io/femu_diag_redact.h" femu_diag_marker femu_diag_markers femu_diag_carry femu_diag_elapsed femu_diag_log_list femu_diag_listing femu_diag_withheld femu_diag_index_left femu_diag_value_form femu_diag_refusal
 verify_kernel "femu_diag_log" "native/services/femu_diag_log.h" femu_diag_slot femu_diag_kept femu_diag_repeats
 verify_kernel "femu_control_diagnostics" "native/io/femu_control_diagnostics.h" femu_control_suffix_offset femu_control_function_action femu_fault_action_allowed femu_fault_occurrence femu_resources_quiet
 verify_kernel "femu_appcheck_fields" "native/io/femu_appcheck_fields.h" femu_appcheck_field_problem femu_appcheck_service_problem femu_appcheck_parse_mode

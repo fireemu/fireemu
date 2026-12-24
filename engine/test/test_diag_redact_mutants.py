@@ -20,6 +20,9 @@ ENGINE = Path(__file__).resolve().parent.parent
 HEADER = ENGINE / "native/io/femu_diag_redact.h"
 INCLUDES = [ENGINE / "native" / part for part in ("io", "base", "runtime", "services", "wire", "json")]
 
+# What only the head of femu_diag_bearer holds; femu_diag_basic starts like it.
+BEARER = "  if (femu_svc_lower(s[i]) != 98U) return false;\n  if (femu_svc_lower(s[i + 1U]) != 101U) return false;\n"
+
 # (name, label that proves the kernel, exact text, what replaces it)
 MUTANTS = [
     ("opaque: digits are not opaque", 1, "if (c >= 48U && c <= 57U) return true;", "if (c >= 49U && c <= 57U) return true;"),
@@ -34,8 +37,30 @@ MUTANTS = [
     ("named: the separator is not looked for", 1, "if (want == 1U) return femu_diag_separated(s, len, p, key);",
      "if (want == 1U) return true;"),
     ("listed: only the first name counts", 2, "    a = end + 1U;\n", "    a = n;\n"),
-    ("bearer: never", 2, "if (len - i < 6U) return false;", "if (len - i < 600U) return false;"),
-    ("bearer: capitals differ", 2, "if (femu_svc_lower(s[i]) != 98U) return false;", "if (s[i] != 98U) return false;"),
+    ("bearer: never", 2, f"if (len - i < 6U) return false;\n{BEARER}", f"if (len - i < 600U) return false;\n{BEARER}"),
+    ("bearer: capitals differ", 2, BEARER, BEARER.replace("femu_svc_lower(s[i])", "s[i]")),
+    ("coded: digits are ordinary", 2, "(c >= 48U && c <= 57U) || c == 43U || c == 47U || c == 61U) return true;",
+     "c == 43U || c == 47U || c == 61U) return true;"),
+    ("coded: capitals are ordinary", 2, "if ((c >= 65U && c <= 90U) || (c >= 48U", "if ((c >= 48U"),
+    ("coded: a hyphen ends the word", 2, "(c >= 97U && c <= 122U) || c == 45U || c == 95U)) return false;",
+     "(c >= 97U && c <= 122U) || c == 95U)) return false;"),
+    ("passed: a tab is no blank", 2, "if (c != 32U && c != 9U) {", "if (c != 32U) {"),
+    ("passed: every word is coded", 2, "return femu_diag_coded(s, len, p + 1U);", "return true;"),
+    ("passed: the first byte counts", 2, "return femu_diag_coded(s, len, p + 1U);", "return femu_diag_coded(s, len, p);"),
+    ("basic: capitals differ", 2, "if (femu_svc_lower(s[i + 1U]) != 97U) return false;", "if (s[i + 1U] != 97U) return false;"),
+    ("basic: no blank is needed", 2, "  if (s[i + 5U] != 32U && s[i + 5U] != 9U) return false;\n", ""),
+    ("user: a path ends nothing", 2, "if (c == 47U || c == 63U || c == 35U", "if (c == 63U || c == 35U"),
+    ("user: a query ends nothing", 2, "if (c == 47U || c == 63U || c == 35U", "if (c == 47U || c == 35U"),
+    ("user: a fragment ends nothing", 2, "c == 35U || c == 34U", "c == 34U"),
+    ("user: a quote ends nothing", 2, "c == 34U || c == 32U", "c == 32U"),
+    ("user: a line ends nothing", 2, " || (c >= 9U && c <= 13U)) return false;", ") return false;"),
+    ("user: a colon ends the search", 2, "if (c == 47U || c == 63U", "if (c == 58U || c == 47U || c == 63U"),
+    ("url: one slash is enough", 2, "  if (s[i + 2U] != 47U) return false;\n", ""),
+    ("url: every URL is a secret", 2, "return femu_diag_user(s, len, i + 3U);", "return true;"),
+    ("url: an empty user is none", 2, "return femu_diag_user(s, len, i + 3U);",
+     "return len - i > 3U && s[i + 3U] != 64U && femu_diag_user(s, len, i + 3U);"),
+    ("secret: basic is skipped", 2, "  if (femu_diag_basic(s, len, i)) return true;\n", ""),
+    ("secret: URLs are skipped", 2, "  if (femu_diag_url(s, len, i)) return true;\n", ""),
     ("secret: bearer is skipped", 2, "  if (femu_diag_bearer(s, len, i)) return true;\n", ""),
     ("secret: names are skipped", 2, "  if (femu_diag_listed(t, n, s, len, i, key)) return true;\n", ""),
     ("secret: runs are skipped", 2, "  if (femu_diag_runs(s, len, i, 40U, false)) return true;\n", ""),
@@ -48,7 +73,16 @@ MUTANTS = [
     ("cut: the first byte is not looked at", 2, "  size_t i = 0U;\n  while (i < len)\n    _invariant(i <= len && n <= t._length",
      "  size_t i = len > 0U ? 1U : 0U;\n  while (i < len)\n    _invariant(i <= len && n <= t._length"),
     ("carry: a value on the next line is shown", 3, "return cut ? 1U : 0U;", "return 0U;"),
-    ("carry: a PEM block ends by itself", 3, "if (begins || held == 2U) return 2U;", "if (begins) return 2U;"),
+    ("carry: a PEM block ends by itself", 3, "if (marker == 2U || held == 2U) return 2U;",
+     "if (marker == 2U) return 2U;"),
+    ("carry: a marker that closes is overlooked", 3, "if (marker == 1U) return 0U;", "if (marker == 1U && held == 2U) return 0U;"),
+    ("marker: a small begin opens nothing", 3, "femu_svc_lower(s[i + 9U]) == 110U", "s[i + 9U] == 78U"),
+    ("marker: a small end closes nothing", 3, "c = femu_svc_lower(s[i + 7U]);", "c = s[i + 7U];"),
+    ("marker: four dashes are enough", 3, "  if (s[i + 4U] != 45U) return 0U;\n", ""),
+    ("markers: the first one decides", 3, "seen = found == 0U ? seen : found;", "seen = seen == 0U ? found : seen;"),
+    ("markers: an end always wins", 3, "seen = found == 0U ? seen : found;", "seen = found == 0U || seen == 1U ? seen : found;"),
+    ("elapsed: the clock runs under", 3, "  if (now < started) return 0U;\n", ""),
+    ("elapsed: equal clocks underflow", 3, "return now - started;", "return now - started - (now == started ? 1U : 0U);"),
     ("withheld: never", 3, "return held != 0U;", "return false;"),
     ("value_form: a text goes out as it is", 3, "if (text) return 1U;", "if (text) return 0U;"),
     ("refusal: the token is not asked for", 3, "if (!token) return 403U;", "if (!token && !get) return 403U;"),
@@ -105,6 +139,18 @@ int main(void) {
     for (uint32_t list = 0U; list < 3U; list++) EXPECT(femu_diag_listing(at, 2U, list, 1U) == (at >= 2U && list == 1U));
   EXPECT(femu_diag_index_left(0U, false) == 0U && femu_diag_index_left(0U, true) == 1U);
   EXPECT(femu_diag_index_left(7U, false) == 7U && femu_diag_index_left(7U, true) == 7U);
+  EXPECT(shown("a://u:p@h", false) == 1U && shown("a://@h", false) == 1U && shown("a://h:1", false) == 7U);
+  static const char *const paths[] = {"a://h/@b", "a://h?@b", "a://h#@b", "a://h\"@b", "a://h @b", "a://h\n@b", "a:/b@c", "a:/", "a@b"};
+  for (size_t i = 0U; i < sizeof paths / sizeof *paths; i++) EXPECT(shown(paths[i], false) == strlen(paths[i]));
+  EXPECT(shown("x Basic YTpi", false) == 2U && shown("x bASIC \t aB", false) == 2U && shown("x basic a7", false) == 2U);
+  EXPECT(shown("x basic a-B", false) == 2U && shown("x basic a-b", false) == 11U && shown("x basic A", false) == 9U);
+  EXPECT(shown("x basic ab", false) == 10U && shown("x basicXaB", false) == 10U && shown("x basic", false) == 7U);
+  static const struct { const char *line; uint32_t last; } pem[] = {
+      {"-----BEGIN", 2U}, {"-----begin x", 2U}, {"-----end x", 1U}, {"----xEND", 0U}, {"x----END", 0U}, {"-----BEGI", 0U}, {"-----E", 0U}, {"a", 0U},
+      {"-----END-----BEGIN", 2U}, {"-----BEGIN-----END", 1U}};
+  for (size_t i = 0U; i < sizeof pem / sizeof *pem; i++)
+    EXPECT(femu_diag_markers((const uint8_t *)pem[i].line, strlen(pem[i].line)) == pem[i].last);
+  EXPECT(femu_diag_elapsed(3U, 5U) == 0U && femu_diag_elapsed(5U, 5U) == 0U && femu_diag_elapsed(9U, 5U) == 4U);
   char run[80];
   for (size_t n = 38U; n < 70U; n++) {
     memset(run, '0', sizeof run); run[n] = 0;
@@ -116,8 +162,9 @@ int main(void) {
   }
   for (uint32_t held = 0U; held < 3U; held++)
     for (unsigned b = 0U; b < 8U; b++) {
-      bool cut = b & 1U, begins = b & 2U, ends = b & 4U;
-      EXPECT(femu_diag_carry(held, cut, begins, ends) == (ends ? 0U : begins || held == 2U ? 2U : cut ? 1U : 0U));
+      bool cut = b & 1U;
+      uint32_t marker = b / 2U;
+      if (marker < 3U) EXPECT(femu_diag_carry(held, cut, marker) == (marker == 1U ? 0U : marker == 2U || held == 2U ? 2U : cut ? 1U : 0U));
       EXPECT(femu_diag_withheld(cut, held) == (cut && held > 0U));
     }
   EXPECT(femu_diag_value_form(true, false, false) == 1U && femu_diag_value_form(false, true, false) == 2U);
