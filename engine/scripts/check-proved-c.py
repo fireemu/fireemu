@@ -485,7 +485,7 @@ def legacy_before(listing=None):
     commit = base.stdout.strip()
     if commit == git("rev-parse", "HEAD").stdout.strip():
         commit += "^"
-    shown = git("show", f"{commit}:{listing or LEGACY}")
+    shown = git("show", f"{commit}:./{listing or LEGACY}")
     return None if shown.returncode else read_legacy(shown.stdout)
 
 

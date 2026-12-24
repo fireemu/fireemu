@@ -92,6 +92,7 @@
                 ./engine/Makefile
                 ./engine/native
                 ./engine/scripts/gen-ui-bundle.py
+                ./engine/scripts/outlined-symbols.txt
                 (pkgs.lib.fileset.fileFilter (file: file.hasExt "c" || file.hasExt "h" || file.hasExt "inc") ./engine/tools)
                 ./tools/runner-node
                 ./engine/tools/runner-python

@@ -274,12 +274,14 @@ COLD_SRCS += native/pubsub/femu_ps_snapshot_diff.c
 # What the compiler targets, asked of the compiler itself: a cross compiler does not target the host. These flags have
 # their own variables because scripts/build-engine.sh gives CFLAGS and LDFLAGS on the command line.
 CC_MACROS := $(shell $(CC) -dM -E -x c /dev/null 2>/dev/null)
-SIZE_OPT := $(if $(findstring __clang__,$(CC_MACROS)),-Oz,-Os)
+SIZE_OPT := $(if $(filter -O0 -Og,$(CFLAGS)),,$(if $(findstring __clang__,$(CC_MACROS)),-Oz,-Os))
 # The linker leaves out functions and tables that nothing refers to. Mach-O objects are always split by symbol, and the
 # numbered fragments that -Oz moves out of line (thousands of OUTLINED_FUNCTION_n) stay out of the symbol table.
 ifneq ($(findstring __APPLE__,$(CC_MACROS)),)
+STRIP_DEPS := scripts/outlined-symbols.txt
 STRIP_LDFLAGS := -Wl,-dead_strip -Wl,-non_global_symbols_strip_list,scripts/outlined-symbols.txt
 else
+STRIP_DEPS :=
 SECTION_CFLAGS := -ffunction-sections -fdata-sections
 STRIP_LDFLAGS := -Wl,--gc-sections
 endif
@@ -308,11 +310,11 @@ $(ITER_DRIVER): test/test_main.c
 build/test_main_iter: $(filter-out $(OBJ_ROOT)/test/test/test_main.o,$(TEST_OBJS)) $(ITER_DRIVER)
 	$(CC) $(CFLAGS) $^ $(LDFLAGS) $(LDLIBS) -o $@
 
-build/test_main: $(TEST_OBJS)
+build/test_main: $(TEST_OBJS) $(STRIP_DEPS)
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(TEST_OBJS) $(LDFLAGS) $(STRIP_LDFLAGS) $(LDLIBS) -o build/test_main
 
-build/femu_cli: $(CLI_OBJS)
+build/femu_cli: $(CLI_OBJS) $(STRIP_DEPS)
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(CLI_OBJS) $(LDFLAGS) $(STRIP_LDFLAGS) $(LDLIBS) -o build/femu_cli
 
