@@ -1794,8 +1794,10 @@ static int inspect_command(int argc, char **argv, bool manifest) {
           fprintf(stderr, "error: firebaseJson: the path is too long\n");
           goto done;
         }
-        source = "explicit";
-        o.firebase = reference;
+        if (!discovery || femu_linked_firebase_trusted(reference)) {
+          source = "explicit";
+          o.firebase = reference;
+        }
       }
     }
   }

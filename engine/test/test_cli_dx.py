@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -30,6 +31,35 @@ OPEN_RULES = {
                 "{ match /{path=**} { allow read, write: if true; } } }"),
     "database": ("database.rules.json", '{"rules": {".read": true, ".write": true}}'),
 }
+# Makes every symbolic link look like another user's: creating a real one takes a second account. The constructor leaves
+# a mark, because a static or hardened binary ignores the library.
+FOREIGN_LINKS = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <unistd.h>
+__attribute__((constructor)) static void loaded(void) {
+  const char *mark = getenv("FOREIGN_LINKS_MARK");
+  int fd = mark ? open(mark, O_CREAT | O_WRONLY, 0600) : -1;
+  if (fd >= 0) close(fd);
+}
+static int foreign(int result, struct stat *st) {
+  if (!result && S_ISLNK(st->st_mode)) st->st_uid = geteuid() + 4321;
+  return result;
+}
+#ifdef __APPLE__
+static int replaced(const char *path, struct stat *st) { return foreign(lstat(path, st), st); }
+__attribute__((used, section("__DATA,__interpose"))) static const struct { const void *to, *from; } entry = {
+  (const void *)replaced, (const void *)lstat};
+#else
+int lstat(const char *path, struct stat *st) {
+  int (*real)(const char *, struct stat *) = (int (*)(const char *, struct stat *))dlsym(RTLD_NEXT, "lstat");
+  return foreign(real(path, st), st);
+}
+#endif
+"""
 
 
 def call(method, url, body=None, bearer=None):
@@ -273,6 +303,106 @@ class Hints(unittest.TestCase):
                     self.root.chmod(0o700)
                     path.chmod(0o600)
                     settings.unlink(missing_ok=True)
+
+    def refused(self, mark, *args, skipped="config discovery skipped"):
+        """exec, its plan and up all skip the configuration and load no Functions code."""
+        only = ("--only", "functions", *args)
+        self.assertIn(skipped, self.exec_only(*only).stderr)
+        plan = self.cli("exec", *only, "--project", "demo-dx", "--plan", "--json", "--", "true")
+        self.assertEqual(json.loads(plan.stdout)["functions"], [])
+        with self.up(*only, "--project", "demo-dx") as run:
+            pass
+        self.assertIn(skipped, run["stderr"])
+        self.assertFalse(mark.exists())
+
+    def accepted(self, mark, *args):
+        only = ("--only", "functions", *args)
+        self.assertNotIn("config discovery skipped", self.exec_only(*only).stderr)
+        self.assertTrue(mark.exists())
+        mark.unlink()
+        with self.up(*only, "--project", "demo-dx") as run:
+            self.assertTrue(mark.exists())
+        self.assertNotIn("config discovery skipped", run["stderr"])
+        mark.unlink()
+
+    def test_untrusted_linked_firebase_json_runs_no_code(self):
+        """A discovered configuration does not vouch for the file that its firebaseJson names."""
+        shared = self.root / "shared"
+        shared.mkdir(0o755)
+        mark = self.marked_source(shared)
+        linked = shared / "deploy.json"
+        linked.write_text('{"functions": {}}')
+        toml, plain = self.root / "fireemu.toml", self.root / "fireemu.json"
+        texts = ((toml, 'schemaVersion = 1\nfirebaseJson = "shared/deploy.json"\n'),
+                 (plain, '{"schemaVersion": 1, "firebaseJson": "shared/deploy.json"}'))
+        for settings, text in texts:
+            settings.write_text(text)
+            # The group may write, as it does under umask 002.
+            for file_mode, dir_mode, trusted in ((0o644, 0o755, True), (0o664, 0o775, True),
+                                                 (0o666, 0o755, False), (0o644, 0o777, False)):
+                with self.subTest(settings=settings.name, file=oct(file_mode), dir=oct(dir_mode)):
+                    linked.chmod(file_mode)
+                    shared.chmod(dir_mode)
+                    mark.unlink(missing_ok=True)
+                    if trusted:
+                        self.accepted(mark)
+                        continue
+                    self.refused(mark, skipped="config discovery skipped ./shared/deploy.json")
+                    shown = self.cli("config", "show")
+                    self.assertIn("config discovery skipped ./shared/deploy.json", shown.stderr)
+                    # The user has judged a file that an option names, and what it links to.
+                    self.accepted(mark, "--config", settings.name)
+                    self.accepted(mark, "--firebase-json", "shared/deploy.json")
+            settings.unlink()
+        mark.unlink(missing_ok=True)
+        # A refused link does not make the firebase.json of the working directory its substitute.
+        plain.write_text(texts[1][1])
+        (self.root / "functions").symlink_to(shared / "functions")
+        (self.root / "firebase.json").write_text('{"functions": {}}')
+        self.refused(mark, skipped="config discovery skipped ./shared/deploy.json")
+
+    def test_link_of_another_user_runs_no_code(self):
+        """A foreign link to a trusted file would run the code beside the link."""
+        library, loaded = self.root / "foreign.so", self.root / "foreign.loaded"
+        source = self.root / "foreign.c"
+        source.write_text(FOREIGN_LINKS)
+        compiler = shutil.which(os.environ.get("CC", "cc"))
+        if not compiler:
+            self.skipTest("no C compiler")
+        subprocess.run([compiler, "-shared", "-fPIC", "-o", library, source, *([] if sys.platform == "darwin" else ["-ldl"])], check=True)
+        mark = self.marked_source()
+        victim = self.root / "victim"
+        victim.mkdir()
+        (victim / "firebase.json").write_text('{"functions": {}}')
+        (victim / "fireemu.json").write_text('{"schemaVersion": 1, "functions": {"source": "functions"}}')
+        firebase, settings, deploy = (self.root / name for name in ("firebase.json", "fireemu.json", "deploy.json"))
+        cases = {
+            "discovered": ({firebase: "firebase.json"}, None),
+            "beside a configuration": ({firebase: "firebase.json"}, '{"schemaVersion": 1}'),
+            "named by a configuration": ({deploy: "firebase.json"}, '{"schemaVersion": 1, "firebaseJson": "deploy.json"}'),
+            "configuration": ({settings: "fireemu.json"}, None),
+        }
+        trusted = dict(self.env)
+        preload = "DYLD_INSERT_LIBRARIES" if sys.platform == "darwin" else "LD_PRELOAD"
+        for name, (links, text) in cases.items():
+            with self.subTest(link=name):
+                if text:
+                    settings.write_text(text)
+                for link, target in links.items():
+                    link.symlink_to(victim / target)
+                try:
+                    self.env = dict(trusted)
+                    self.accepted(mark)
+                    self.env.update({preload: str(library), "FOREIGN_LINKS_MARK": str(loaded)})
+                    self.cli("--version")
+                    if not loaded.exists():
+                        self.skipTest("this binary does not load the library")
+                    # exec passes over a fireemu.json it does not trust without a word, and the up it starts warns.
+                    self.refused(mark)
+                finally:
+                    mark.unlink(missing_ok=True)
+                    for link in {*links, settings}:
+                        link.unlink(missing_ok=True)
 
     def test_trusted_firebase_json_beside_a_configuration(self):
         mark = self.marked_source()

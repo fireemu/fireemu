@@ -1140,8 +1140,43 @@ static bool trusted_config_owner(uid_t owner) {
   return strtoull(sudo_uid, NULL, 10) == owner;
 }
 
+/* Whether discovery may use the open file `st` that `path` led to. The link itself needs a trusted owner too: the paths in
+ * a configuration resolve beside the link, so a foreign link to a trusted file would run the code of the link's owner.
+ * A group may write, because `umask 002` gives every file of a user-private group that mode. */
+bool femu_trusted_config_file(const char *path, const struct stat *st) {
+  struct stat link;
+  bool owned = trusted_config_owner(st->st_uid) && !lstat(path, &link) && trusted_config_owner(link.st_uid);
+  return !cli_discovery_problem(false, owned, st->st_mode & S_IWOTH);
+}
+
 /* Whether the warning that firebase.json of the working directory is untrusted was printed. */
 static bool local_firebase_refused;
+/* Whether the `firebaseJson` of a discovered configuration was refused. No other firebase.json replaces it. */
+static bool linked_firebase_refused;
+
+/* Whether to read the file that the `firebaseJson` of a discovered configuration names. It passes the checks of a
+ * discovered file, and its directory those of a parent directory, because its Functions source is code beside it that
+ * this process starts. The reader reports a file that cannot be opened. Prints the warning of a refusal. */
+bool femu_linked_firebase_trusted(const char *path) {
+  char base[FEMU_FIREBASE_JSON_MAX_PATH];
+  struct stat here, dir, st;
+  bool trusted = femu_firebase_json_join(path, ".", base, sizeof(base)) && !stat(".", &here);
+  if (trusted && !stat(base, &dir)) {
+    bool working = dir.st_dev == here.st_dev && dir.st_ino == here.st_ino;
+    trusted = !cli_discovery_problem(working, trusted_config_owner(dir.st_uid), dir.st_mode & S_IWOTH);
+  }
+  FILE *fp = trusted ? femu_open_regular(path, &st) : NULL;
+  if (fp) {
+    trusted = femu_trusted_config_file(path, &st);
+    fclose(fp);
+  }
+  if (!trusted) {
+    linked_firebase_refused = true;
+    femu_diagnostic_line("warning: config discovery skipped %s because its owner or permissions, or those of its directory, are untrusted; "
+                         "pass --firebase-json to use it", path);
+  }
+  return trusted;
+}
 
 /* Keep the nearest candidate open. An untrusted file or parent ends the walk. */
 FILE *femu_discover_firebase(char *path, char *base, size_t cap) {
@@ -1152,7 +1187,7 @@ FILE *femu_discover_firebase(char *path, char *base, size_t cap) {
   for (;;) {
     FILE *fp = femu_open_regular(path, &st);
     if (fp) {
-      if (!cli_discovery_problem(false, trusted_config_owner(st.st_uid), st.st_mode & S_IWOTH)) return fp;
+      if (femu_trusted_config_file(path, &st)) return fp;
       if (!strcmp(path, "firebase.json")) local_firebase_refused = true;
       femu_diagnostic_line("warning: config discovery skipped %s because its owner or permissions are untrusted", path);
       fclose(fp);
@@ -1174,7 +1209,7 @@ FILE *femu_discover_firebase(char *path, char *base, size_t cap) {
  * file leaves `out` as it is and is no error. */
 bool femu_load_local_firebase(femu_firebase_json_t *out, char *error, size_t cap) {
   struct stat dir, st;
-  if (stat(".", &dir)) return true;
+  if (linked_firebase_refused || stat(".", &dir)) return true;
   FILE *fp = femu_open_regular("firebase.json", &st);
   if (!fp) return true;
   if (cli_discovery_problem(true, true, dir.st_mode & S_IWOTH)) {
@@ -1183,7 +1218,7 @@ bool femu_load_local_firebase(femu_firebase_json_t *out, char *error, size_t cap
                     "pass --firebase-json firebase.json to use it\n");
     return true;
   }
-  if (cli_discovery_problem(false, trusted_config_owner(st.st_uid), st.st_mode & S_IWOTH)) {
+  if (!femu_trusted_config_file("firebase.json", &st)) {
     fclose(fp);
     if (!local_firebase_refused) femu_diagnostic_line("warning: config discovery skipped %s because its owner or permissions are untrusted", "firebase.json");
     return true;
@@ -1261,7 +1296,7 @@ static bool discover_up_config(const char **path, up_owned_t *o) {
   FILE *fp = toml ? toml : json;
   const struct stat *st = toml ? &toml_stat : &json_stat;
   const char *name = firebase ? o->firebase_json_path : toml ? "fireemu.toml" : "fireemu.json";
-  if (!firebase && cli_discovery_problem(false, trusted_config_owner(st->st_uid), st->st_mode & S_IWOTH)) {
+  if (!firebase && !femu_trusted_config_file(name, st)) {
     femu_diagnostic_line("warning: config discovery skipped %s because its owner or permissions are untrusted", name);
     fclose(fp);
     return true;
@@ -2110,7 +2145,7 @@ static int cmd_up(int argc, char **argv) {
         up_owned_free(owned);
         return 2;
       }
-      firebase_json = referenced;
+      if (!owned->config_discovered || femu_linked_firebase_trusted(referenced)) firebase_json = referenced;
     }
     if (firebase_json != NULL && !apply_up_firebase_json(firebase_json, &cfg, owned)) {
       up_owned_free(owned);

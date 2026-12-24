@@ -348,7 +348,8 @@ static FILE *candidate(const char *name) {
   if (fd < 0) return NULL;
   struct stat st;
   if (!fstat(fd, &st) && S_ISREG(st.st_mode) &&
-      femu_hub_config_trust(false, st.st_uid && st.st_uid == geteuid(), st.st_uid == 0, (st.st_mode & S_IWOTH) != 0) == FEMU_HUB_TRUSTED) {
+      femu_hub_config_trust(false, st.st_uid && st.st_uid == geteuid(), st.st_uid == 0, (st.st_mode & S_IWOTH) != 0) == FEMU_HUB_TRUSTED &&
+      femu_trusted_config_file(name, &st)) {
     FILE *f = fdopen(fd, "rb");
     if (f) return f;
   }
@@ -440,7 +441,7 @@ static int load_configuration(execution *x) {
     x->canonical = absolute_path(config);
     if (!firebase && *cfg->firebase_json) {
       if (!femu_firebase_json_join(config, cfg->firebase_json, joined, sizeof(joined))) return 1;
-      firebase = joined;
+      if (!implicit || femu_linked_firebase_trusted(joined)) firebase = joined;
     }
   }
   uint32_t origin = femu_exec_firebase_source(firebase != NULL, x->firebase != NULL, config != NULL);
@@ -460,6 +461,7 @@ static int load_configuration(execution *x) {
   if (config && !firebase && femu_firebase_json_join(config, "firebase.json", joined, sizeof(joined)) &&
       !access(joined, F_OK))
     extra = "; firebase.json beside it is not loaded (the canonical configuration has no firebaseJson entry)";
+  if (config && !firebase && *cfg->firebase_json) extra = "; its firebaseJson entry was skipped (see the warning)";
   snprintf(x->description, sizeof(x->description), "%s%s%s%s%s", config ? config : "",
            config ? (implicit ? found : " (--config)") : "", config && firebase ? "; " : "",
            firebase ? firebase : "", firebase ? how : extra);

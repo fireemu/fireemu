@@ -37,6 +37,7 @@
 #include <unistd.h>
 
 #include "femu_config.h"
+#include "femu_config_show.h"
 #include "femu_firebase_json.h"
 #include "femu_cli_ops_json.h"
 #include "femu_hub.h"
@@ -177,7 +178,7 @@ static int resolve(client_t *c, const char *requested) {
   femu_config_t *cfg = calloc(1, sizeof(*cfg));
   if (!cfg) return error(1, "out of memory");
   bool ok = !config || femu_config_parse(text, !strcmp(config, "fireemu.toml"), config, cfg, NULL, NULL, err, sizeof(err));
-  if (ok && cfg->firebase_json[0]) firebase = cfg->firebase_json;
+  if (ok && cfg->firebase_json[0] && femu_linked_firebase_trusted(cfg->firebase_json)) firebase = cfg->firebase_json;
   femu_firebase_json_t *fb = NULL;
   if (ok && firebase) {
     fb = calloc(1, sizeof(*fb));

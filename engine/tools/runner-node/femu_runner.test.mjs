@@ -87,26 +87,51 @@ test("every declared region of an export is registered and served", async () => 
       __endpoint: { platform: "gcfv2", region: [...regions, regions[0]], httpsTrigger: {} } });
     exports.single = Object.assign(http(), { __endpoint: { platform: "gcfv2", region: "us-west1", httpsTrigger: {} } });
     exports.none = Object.assign(http(), { __endpoint: { platform: "gcfv2", region: [], httpsTrigger: {} } });
-    exports.topic = Object.assign(() => {}, { __endpoint: { platform: "gcfv1", region: regions,
-      eventTrigger: { eventType: "google.pubsub.topic.publish",
-        eventFilters: { resource: "projects/${PROJECT}/topics/t" } } } });
+    exports.queue2 = Object.assign(http(), { __endpoint: { platform: "gcfv2", region: regions, taskQueueTrigger: {} } });
+    exports.queue1 = Object.assign(http(), { __trigger: { regions, taskQueueTrigger: {} } });
   `;
   await withRunner(source, async (manifest, call) => {
     const placed = {};
     for (const fn of manifest.functions) (placed[fn.name] ??= []).push(fn.region);
-    const both = ["http2", "call2", "http1", "call1", "old1", "oldcall1", "direct", "param", "repeated", "topic"];
+    const both = ["http2", "call2", "http1", "call1", "old1", "oldcall1", "direct", "param", "repeated", "queue2", "queue1"];
     assert.deepEqual(placed, {
       ...Object.fromEntries(both.map((name) => [name, REGIONS])), single: ["us-west1"], none: ["us-central1"],
     });
     assert(manifest.functions.every((fn) => !("regions" in fn)));
 
-    for (const name of both.filter((entry) => entry !== "topic")) {
+    for (const name of both.filter((entry) => !entry.startsWith("queue"))) {
       const expected = name.includes("call") ? '{"result":"callable"}' : "http";
       for (const region of REGIONS) assert.deepEqual(await call(region, name), { status: 200, body: expected }, `${name} ${region}`);
       assert.equal((await call("us-central1", name)).status, 404, name);
     }
     assert.equal((await call("us-east1", "single")).status, 404);
     assert.equal((await call("us-central1", "none")).status, 200);
+  });
+});
+
+test("a trigger without a regional address keeps one registration, so one event runs it once", async () => {
+  const source = `
+    const regions = ${JSON.stringify(REGIONS)};
+    const define = (name, options) => { exports[name] = Object.assign(
+      async () => { throw new Error("ran"); }, options); };
+    const pubsub = { eventType: "google.pubsub.topic.publish", resource: "projects/${PROJECT}/topics/t" };
+    define("topic1", { __endpoint: { platform: "gcfv1", region: regions,
+      eventTrigger: { eventType: pubsub.eventType, eventFilters: { resource: pubsub.resource } } } });
+    define("topic2", { __endpoint: { platform: "gcfv2", region: regions,
+      eventTrigger: { eventType: "google.cloud.pubsub.topic.v1.messagePublished", eventFilters: { topic: "t" } } } });
+    define("old", { __trigger: { regions, eventTrigger: pubsub } });
+    define("direct", { __femuTrigger: { region: regions, trigger: { type: "pubsub", topic: "t" } } });
+    define("tick", { __endpoint: { platform: "gcfv2", region: regions, scheduleTrigger: { schedule: "every 5 minutes" } } });
+    define("before", { __endpoint: { platform: "gcfv2", region: regions,
+      blockingTrigger: { eventType: "providers/cloud.auth/eventTypes/user.beforeCreate", options: {} } } });
+  `;
+  await withRunner(source, async (manifest) => {
+    assert.deepEqual(manifest.functions.map((fn) => [fn.name, fn.region, fn.trigger.type]), [
+      ["topic1", "pubsub"], ["topic2", "pubsub"], ["old", "pubsub"], ["direct", "pubsub"], ["tick", "schedule"],
+      ["before", "blockingAuth"],
+    ].map(([name, type]) => [name, REGIONS[0], type]));
+    assert(manifest.functions.every((fn) => !("regions" in fn)));
+    assert.deepEqual(manifest.ignored ?? [], []);
   });
 });
 
