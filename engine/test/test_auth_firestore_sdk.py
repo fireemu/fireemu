@@ -172,7 +172,10 @@ def transactions(profile):
         missing = "/v1/" + DB.replace("(default)", "absent-db")
         for method, suffix in (("GET", ""), ("PATCH", "?updateMask=deleteProtectionState"), ("DELETE", "")):
             status, reply = request(missing + suffix, {} if method == "PATCH" else None, method=method)
-            assert status == 404 and "absent-db" in reply["error"]["message"], (method, reply)
+            if method == "GET":
+                assert status == 404 and "absent-db" in reply["error"]["message"], (method, reply)
+            else:
+                assert status == 404 and reply["error"]["message"] == "Requested database was not found.", (method, reply)
     key = PARENT + "/items/stale"
     status, saved = request("/v1/" + key, {"fields": {}}, method="PATCH")
     assert status == 200, saved
