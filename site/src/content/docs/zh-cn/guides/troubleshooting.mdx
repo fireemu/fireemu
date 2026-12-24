@@ -124,6 +124,22 @@ Fireemu 还会在标准错误上写出 `refused Host` 警告，每个名称一�
 
 在分享配置文件或日志之前，请移除凭据和个人信息。
 
+## 失败诊断包
+
+要在 CI 运行失败时将安全规则拒绝记录（Firestore、Realtime Database 和 Storage）、缺失的复合索引以及 Functions 错误收集到一份已脱敏的 JSON 报告中，请向 `exec` 传入 `--dump-on-failure <path>`：
+
+```sh
+npx fireemu exec --dump-on-failure ./fireemu-diag.json -- npm test
+```
+
+仅当命令以非零状态码退出或被信号终止时，才会以 `0600` 权限原子写入该文件（拒绝符号链接、目录和 FIFO）。要从正在运行的套件获取相同的脱敏诊断包，请运行：
+
+```sh
+npx fireemu ctl diagnose --connect http://127.0.0.1:<port>
+```
+
+令牌、PEM 私钥、Cookie、JSON 中的密码以及 URL 中嵌入的凭据都会自动脱敏。
+
 ## 相关内容
 
 - [配置文件](../configuration/)

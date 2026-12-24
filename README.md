@@ -59,9 +59,12 @@ npx fireemu exec -- npm test
 
 # Start only the services you need
 npx fireemu exec --only auth,firestore,storage -- npm test
+
+# Save a redacted failure diagnostic bundle if the test command fails
+npx fireemu exec --dump-on-failure ./fireemu-diag.json -- npm test
 ```
 
-The Firebase CLI names `emulators:start` and `emulators:exec` also work as aliases. By default, `up` and `exec` read `fireemu.toml` (or an existing `fireemu.json`) in the current directory, or fall back to the nearest `firebase.json`. Run `npx fireemu --help` for options, or `npx fireemu doctor` if startup fails.
+The Firebase CLI names `emulators:start` and `emulators:exec` also work as aliases. By default, `up` and `exec` read `fireemu.toml` (or an existing `fireemu.json`) in the current directory, or fall back to the nearest `firebase.json`. Run `npx fireemu --help` for options, `npx fireemu ctl diagnose` to fetch a redacted diagnostic bundle from a running suite, or `npx fireemu doctor` if startup fails.
 
 **Requirements:**
 
@@ -88,7 +91,7 @@ await withTestWorld(
 );
 ```
 
-Use `world.resetState()` to restore the startup state while keeping the daemon endpoints, `world.rebaseline()` to recapture the baseline after `beforeAll` setup (such as `@firebase/rules-unit-testing` rule uploads), or `world.checkpoint()` and `world.restore()` for named restore points. The package also provides suite and worker fixtures via `fireemu/vitest` and `fireemu/playwright`.
+Use `world.clone()` (or `world.clone({ functions: 'isolate' })` for a dedicated Functions worker per clone) to fork a seeded world with copy-on-write data, isolated Security Rules, and an independent virtual clock; `world.resetState()` to restore the startup state while keeping the daemon endpoints; `world.rebaseline()` to recapture the baseline after `beforeAll` setup (such as `@firebase/rules-unit-testing` rule uploads); or `world.checkpoint()` and `world.restore()` for named restore points. The package also provides suite and worker fixtures via `fireemu/vitest` and `fireemu/playwright`.
 
 See [Test worlds](https://fireemu.github.io/guides/test-worlds/), [Time and scheduled functions](https://fireemu.github.io/guides/time/), [docs/test-worlds.md](docs/test-worlds.md), and [Fault injection](docs/fault-injection.md) for testing retries and error handling.
 

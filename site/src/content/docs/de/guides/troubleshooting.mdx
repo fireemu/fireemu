@@ -124,6 +124,22 @@ Starten Sie mit `--log-verbosity debug`, was auch die aufgelöste Konfiguration 
 
 Entfernen Sie Credentials und personenbezogene Daten, bevor Sie Konfigurationsdateien oder Logs teilen.
 
+## Diagnose-Bundle bei Fehlern
+
+Um Ablehnungen der Security Rules (Firestore, Realtime Database und Storage), fehlende zusammengesetzte Indizes und Functions-Fehler bei einem fehlgeschlagenen CI-Lauf in einem geschwärzten JSON-Bericht zu sammeln, übergeben Sie `--dump-on-failure <path>` an `exec`:
+
+```sh
+npx fireemu exec --dump-on-failure ./fireemu-diag.json -- npm test
+```
+
+Die Datei wird nur bei einem Exit-Code ungleich Null oder einem Signal atomar mit Modus `0600` geschrieben (Symlinks, Verzeichnisse und FIFOs werden abgelehnt). Für eine laufende Suite können Sie dasselbe Bundle abrufen:
+
+```sh
+npx fireemu ctl diagnose --connect http://127.0.0.1:<port>
+```
+
+Tokens, PEM-Schlüssel, Cookies, JSON-Passwörter und in URLs eingebettete Zugangsdaten werden automatisch geschwärzt.
+
 ## Siehe auch
 
 - [Konfigurationsdateien](../configuration/)

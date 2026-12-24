@@ -133,6 +133,22 @@ Start with `--log-verbosity debug`, which also prints the resolved configuration
 
 Remove credentials and personal information before sharing configuration files or logs.
 
+## Failure diagnostic bundle
+
+To collect Security Rules denials (Firestore, Realtime Database, and Storage), missing composite indexes, and Functions errors in one redacted JSON report when a CI run fails, pass `--dump-on-failure <path>` to `exec`:
+
+```sh
+npx fireemu exec --dump-on-failure ./fireemu-diag.json -- npm test
+```
+
+The file is written atomically with mode `0600` only when the command exits non-zero or is terminated by a signal (symlinks, directories, and FIFOs are refused). To fetch the same redacted bundle from a running suite, run:
+
+```sh
+npx fireemu ctl diagnose --connect http://127.0.0.1:<port>
+```
+
+Tokens, PEM private keys, cookies, JSON passwords, and URL-embedded credentials are redacted automatically before writing or returning the bundle.
+
 ## Related
 
 - [Configuration files](../configuration/)

@@ -124,6 +124,22 @@ Inicia con `--log-verbosity debug`, que también imprime la configuración resue
 
 Elimina las credenciales y la información personal antes de compartir archivos de configuración o logs.
 
+## Paquete de diagnóstico ante fallos
+
+Para recopilar rechazos de Security Rules (Firestore, Realtime Database y Storage), índices compuestos faltantes y errores de Functions en un único informe JSON censurado cuando falla una ejecución de CI, pasa `--dump-on-failure <path>` a `exec`:
+
+```sh
+npx fireemu exec --dump-on-failure ./fireemu-diag.json -- npm test
+```
+
+El archivo se escribe de forma atómica con permisos `0600` solo cuando el comando termina con código distinto de cero o por señal (se rechazan enlaces simbólicos, directorios y FIFOs). Para obtener el mismo paquete de una suite en ejecución:
+
+```sh
+npx fireemu ctl diagnose --connect http://127.0.0.1:<port>
+```
+
+Los tokens, claves privadas PEM, cookies, contraseñas en JSON y credenciales incrustadas en URLs se censuran automáticamente.
+
 ## Relacionado
 
 - [Archivos de configuración](../configuration/)

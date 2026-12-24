@@ -8,16 +8,22 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
-### Added
-
-- **Functions in cloned test worlds**: `POST /v1/worlds` with `{"functions":"isolate"}` and `world.clone({ functions: 'isolate' })` start a Functions worker for the clone alone, bound to the clone's own endpoints and virtual clock. The clone's `endpoints` and `environment` name its Functions, Cloud Tasks and Eventarc ports, `awaitIdle()` waits for its own work, and deleting the clone ends its worker. Cloning a daemon that runs Functions still needs an explicit choice; `{"functions":"none"}` remains the faster way to clone the data alone.
-
-## [1.0.5] - 2026-12-24
+## [1.1.0] - 2026-12-24
 
 ### Added
 
+- **Failure diagnostic bundle (`--dump-on-failure` & `ctl diagnose`)**: add `GET /v1/sessions/default/diagnostics/bundle` (`Cache-Control: no-store`, control-token authenticated), `fireemu exec --dump-on-failure <path>` (atomic `0600` output on non-zero exit or signal, refusing symlinks, directories, and FIFOs), and `fireemu ctl diagnose` to capture Security Rules denials (Firestore including subcollections, Realtime Database, Storage), missing composite indexes, and Functions errors in one JSON report with C-with-PAL-proved secret redaction (bearer/API tokens, PEM private keys, cookies, JSON passwords, and URL-embedded credentials while keeping non-secret URLs intact).
+- **Per-world complete isolation of Clock, Security Rules, and Functions**: `POST /v1/worlds` with `{"functions":"isolate"}` and `world.clone({ functions: 'isolate' })` start a dedicated Functions worker for the clone bound to its own ports, Security Rules (Firestore/RTDB/Storage), and virtual clock. Each clone's `endpoints` and `environment` name its Functions, Cloud Tasks, and Eventarc ports, `awaitIdle()` waits only for its own work, concurrent `POST /v1/worlds` requests defer cleanly behind active pumps/waits, `DELETE /v1/worlds/{id}` cancels waiting requests immediately and ends the worker, and abandoned creates reclaim resources without leaking worlds.
 - **SwiftPM root manifest & Swift 6 / Dart SDK parity**: add a repository-root `Package.swift` so `FireemuTesting` can be imported directly via Swift Package Manager URL, make `TestWorld` and `ClonedTestWorld` `Sendable` for Swift 6 concurrency, add `profile` and `clone()` helpers to both the Swift and Dart (`fireemu_testing` `0.2.0`) SDKs, and verify the root manifest in Swift 6 mode in `sdks-ci.yml`.
 - **CLI compatibility & diagnostics**: automatically treat `emulators:exec --config firebase.json` as `--firebase-json`, warn in `fireemu doctor` and `fireemu up --plan` when a Node Functions source directory is missing `node_modules`, and emit one-time `stderr` diagnostic notes for unknown Firestore REST request fields, `strict` end-user read-write `beginTransaction` refusals, and `realtimeUpdatesMode=DISABLED` `Listen` refusals.
+- **Formal verification & CI gates**: add `check-tla-registry.py` (358 TLA+ modules, 889 configs verified across 4 CI shards) and `unproved-branch-budget.tsv` ceiling enforcement in `check-proved-c.py`, plus new C-with-PAL and TLA+ proofs covering Gregorian calendar bounds, B+tree prefix/slot invariants, diagnostic secret redaction, event-driven Pub/Sub Pull wake, and isolated world clone lifecycles.
+
+### Changed
+
+- **Engine performance, startup speed & binary size**:
+  - **B+tree & Firestore queries**: add per-node common-prefix stripping in the CoW B+tree (2.4–5.9× faster lookups, range scans, and `offset` queries), descending `orderBy(__name__, desc).limit(n)` early-stop (up to 8.1× faster), bounded top-K heap evaluation, and raw-row byte pass-through for projected reads.
+  - **Realtime Database, Pub/Sub & Functions**: skip empty-hash (`h=""`) recomputation on RTDB `listen` (~3.4× faster), replace Pub/Sub Pull polling with event-driven wakeup (1–2 ms end-to-end latency, zero idle wakeups), and eliminate redundant Node probe calls during Functions startup (~80–110 ms faster startup).
+  - **Crypto, HTTP/2 & binary footprint**: accelerate RSA signing (`R^2` precomputation), HPACK Huffman decoding (lookup tables), and CRC-32C (hardware/slicing-by-8), and apply cold-path `-Oz`/`-Os` + section dead-stripping (reducing binary size by ~0.8–1.18 MB across Linux and macOS).
 
 ### Fixed
 
@@ -2268,8 +2274,8 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - The `strict` and `firebase` compatibility profiles, the Capability Manifest, and the Compatibility Contract pinned to firebase-tools 15.28.2.
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
-[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.0.5...HEAD
-[1.0.5]: https://github.com/fireemu/fireemu/compare/v1.0.4...v1.0.5
+[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/fireemu/fireemu/compare/v1.0.4...v1.1.0
 [1.0.4]: https://github.com/fireemu/fireemu/compare/v1.0.3...v1.0.4
 [1.0.3]: https://github.com/fireemu/fireemu/compare/v1.0.2...v1.0.3
 [1.0.2]: https://github.com/fireemu/fireemu/compare/v1.0.1...v1.0.2

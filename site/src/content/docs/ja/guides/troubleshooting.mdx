@@ -124,6 +124,22 @@ Fireemuは、名前ごとに1回、標準エラーに`refused Host`の警告も�
 
 設定ファイルやログを共有する前に、認証情報と個人情報を取り除いてください。
 
+## 失敗時の診断バンドル
+
+CIのテスト失敗時にSecurity Rulesの拒否履歴（Firestore・Realtime Database・Storage）、不足している複合インデックス、Functionsのエラーを伏せ字済みの1つのJSONレポートへ保存するには、`exec`に`--dump-on-failure <path>`を渡します。
+
+```sh
+npx fireemu exec --dump-on-failure ./fireemu-diag.json -- npm test
+```
+
+コマンドが非0終了またはシグナル終了したときのみ、パーミッション`0600`で原子的に書き出されます（シンボリックリンク・ディレクトリ・FIFOは拒否されます）。起動中のスイートから同じ診断バンドルを取得するには次を実行します。
+
+```sh
+npx fireemu ctl diagnose --connect http://127.0.0.1:<port>
+```
+
+トークン、PEM秘密鍵、Cookie、JSON内のパスワード、URL埋め込み認証情報は、書き出し・返却前に自動で伏せ字化されます。
+
 ## 関連
 
 - [設定ファイル](../configuration/)
