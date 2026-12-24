@@ -3911,6 +3911,9 @@ static bool fs_json_int32(const femu_json_val_t *jv, int64_t *out) {
   return true;
 }
 
+/* 通常のキー検査とbatchWriteで、デーモンごとに最初の未知フィールドだけを案内する。 */
+static atomic_flag fs_unknown_field_noted = ATOMIC_FLAG_INIT;
+
 static bool fs_json_keys_within(const femu_json_val_t *obj, const char *const *allowed, size_t allowed_cnt) {
   for (size_t i = 0U; i < obj->u.object_val.count; i++) {
     femu_slice_t key = obj->u.object_val.members[i].key;
@@ -3920,9 +3923,11 @@ static bool fs_json_keys_within(const femu_json_val_t *obj, const char *const *a
       known = key.len == 0U ? name.len == 0U : name.len != 0U && femu_fs_qinput_name(key.ptr, key.len, name.ptr, name.len, false);
     }
     if (!known) {
-      fputs("note: firestore: unknown request field ", stderr);
-      fs_rules_fput_quoted(stderr, "", key, femu_svc_log_prefix(true, key.len));
-      fputc('\n', stderr);
+      if (!atomic_flag_test_and_set(&fs_unknown_field_noted)) {
+        fputs("note: firestore: unknown request field ", stderr);
+        fs_rules_fput_quoted(stderr, "", key, femu_svc_log_prefix(true, key.len));
+        fputc('\n', stderr);
+      }
       return false;
     }
   }
@@ -4039,8 +4044,9 @@ static bool rest_list_collection_ids(femu_services_t *svc,
                                      const char **out_reason,
                                      const char **out_content_type,
                                      femu_slice_t *out_body) {
-  static const char *const kKeys[] = {"pageSize", "pageToken", "readTime", "requestOptions", "parent"};
-  static const char *const kProtoKeys[] = {"page_size", "page_token", "read_time", "request_options", NULL};
+  /* 正規化後のメンバーはこの順で二分探索される。別名も同じ添字に置く。 */
+  static const char *const kKeys[] = {"pageSize", "pageToken", "parent", "readTime", "requestOptions"};
+  static const char *const kProtoKeys[] = {"page_size", "page_token", NULL, "read_time", "request_options"};
   femu_json_val_t jbody = *parsed_body;
   if (jbody.kind != FEMU_JSON_OBJECT) {
     return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", kFsPayloadInvalid,
@@ -4883,9 +4889,11 @@ static bool rest_batch_write(femu_services_t *svc,
   uint32_t issue = femu_fs_batch_unknown_kind(unknown.ptr != NULL, femu_slice_eq(unknown, femu_slice_from_cstr("transaction")));
   if (issue != 0U) {
     if (issue == 1U) {
-      fputs("note: firestore: unknown request field ", stderr);
-      fs_rules_fput_quoted(stderr, "", unknown, femu_svc_log_prefix(true, unknown.len));
-      fputc('\n', stderr);
+      if (!atomic_flag_test_and_set(&fs_unknown_field_noted)) {
+        fputs("note: firestore: unknown request field ", stderr);
+        fs_rules_fput_quoted(stderr, "", unknown, femu_svc_log_prefix(true, unknown.len));
+        fputc('\n', stderr);
+      }
       fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, kFsPayloadInvalid);
       FS_LIST_FAIL(FEMU_SVC_ERR_INVALID_ARGUMENT);
     }

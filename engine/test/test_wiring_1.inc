@@ -1470,8 +1470,8 @@ static const char k_w1r_rules[] =
    and leave the services as they were): the server used to reset or restore its own Firestore store first, so a
    failure left Firestore emptied (or rewound) under an Auth that had not moved, and a reset even answered 200.
    Memory runs out at each write in turn; after each failure the answer is 500 and the documents, the checkpoint, the
-   tenant, its account's token and the tenant sequence are as they were. After the one that succeeds the earlier
-   token is taken nowhere and no tenant ID comes back. */
+   tenant, its account's token and the tenant sequence are as they were.
+   成功後は元のテナントが消え、同じIDを指定して再作成しても元のアカウントは戻らない。 */
 static FEMU_TEST_NOINLINE void test_wiring_1_reset_restore_whole(void) {
   static w1r_env_t x;
   for (int restore = 0; restore < 2; restore++) {
@@ -1529,11 +1529,15 @@ static FEMU_TEST_NOINLINE void test_wiring_1_reset_restore_whole(void) {
     CHECK(x.srv.store.epoch != store_epoch);
     CHECK(w1r_data(&x, "GET", W1R_DOCS "later", true, NULL) == 404U);
     CHECK(w1r_data(&x, "GET", W1R_DOCS "kept", true, NULL) == (restore ? 200U : 404U));
+    /* 名前を指定したGETは自動作成するため、消失は一覧で確かめる。 */
+    CHECK(w1r_data(&x, "GET", W1R_TENANTS, true, NULL) == 200U && strstr(x.resp, live) == NULL);
+    snprintf(path, sizeof(path), W1R_TENANTS "/%s", gone);
+    CHECK(w1r_data(&x, "GET", path, true, NULL) == 404U);
     snprintf(path, sizeof(path), W1R_TENANTS "/%s", live);
-    CHECK(w1r_data(&x, "GET", path, true, NULL) != 200U);
+    CHECK(w1r_data(&x, "GET", path, true, NULL) == 200U && strstr(w1r_member(&x, "name"), live) != NULL);
     if (!restore) CHECK(w1r_data(&x, "PATCH", W1R_DOCS "kept", true, "{\"fields\":{}}") == 200U);
     CHECK(!w1r_token_stands(&x, live, tok));
-    /* No tenant ID of before comes back, and a tenant made now does not revive the earlier token. */
+    /* 自動生成では以前のIDを再利用せず、元のトークンも復活しない。 */
     for (int i = 0; i < 4; i++) {
       const char *fresh = w1r_tenant(&x);
       CHECK(!w1r_token_stands(&x, fresh, tok) && !w1r_token_stands(&x, live, tok));

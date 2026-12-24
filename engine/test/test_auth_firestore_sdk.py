@@ -111,6 +111,19 @@ def auth(profile):
     assert client("signUp", tenantId="undeclared", **user)[1]["error"]["message"] == "TENANT_DELETED"
 
 
+def collection_history(profile):
+    parent = PARENT + "/groups/history"
+    status, saved = request(f"/v1/{parent}/before/key", {"fields": {}}, method="PATCH")
+    assert status == 200, saved
+    read_time = saved["updateTime"]
+    assert request(f"/v1/{parent}/later/key", {"fields": {}}, method="PATCH")[0] == 200
+    path = f"/v1/{parent}:listCollectionIds"
+    assert request(path, {"parent": parent}) == (200, {"collectionIds": ["before", "later"]})
+    for key in (("readTime", "read_time") if profile == "strict" else ("readTime",)):
+        result = request(path, {"parent": parent, key: read_time})
+        assert result == (200, {"collectionIds": ["before"]}), (profile, key, result)
+
+
 def resources(profile):
     query = {"from": [{"collectionId": "items"}]}
     bodies = {
@@ -131,15 +144,23 @@ def resources(profile):
             if variant != "omitted":
                 body[key] = {"match": resource, "mismatch": resource + "/other", "number": 4, "null": None}[variant]
             status, reply = request(ROOT + ":" + name, body)
-            if variant in ("match", "omitted"):
+            if variant in ("match", "omitted") or (profile == "strict" and variant == "null"):
                 assert status == 200, (row, reply)
             else:
                 error = reply[0] if isinstance(reply, list) else reply
                 assert status == 400 and error["error"]["status"] == "INVALID_ARGUMENT", (row, reply)
+                if profile == "strict" and variant == "number":
+                    violation = error["error"]["details"][0]["fieldViolations"][0]
+                    assert violation["field"] == key and "TYPE_STRING" in violation["description"], (row, reply)
+    if profile == "strict":
+        status, reply = request(ROOT + ":listCollectionIds", {"parent": PARENT + "/other", "pageSize": []})
+        assert status == 400 and reply["error"]["details"][0]["fieldViolations"][0]["field"] == "page_size", reply
     assert request(ROOT + "/groups/a:runQuery", {"structuredQuery": query, "parent": PARENT + "/groups/a"})[0] == 200
     assert request(ROOT + "/groups/a:runQuery", {"structuredQuery": query, "parent": PARENT})[0] == 400
-    status, reply = request(ROOT + ":batchGet", {"badField": 1})
-    assert status == 400 and reply[0]["error"]["message"] == "Payload isn't valid for request.", reply
+    for method, field_name in (("batchGet", "badField"), ("batchGet", "badField"), ("batchWrite", "anotherField")):
+        status, reply = request(ROOT + ":" + method, {field_name: 1})
+        error = reply[0] if method == "batchGet" else reply
+        assert status == 400 and error["error"]["message"] == "Payload isn't valid for request.", reply
 
 
 def transactions(profile):
@@ -217,7 +238,8 @@ def run(cli):
             log = child.stderr
             assert child.returncode == 0, log
             if mode in ("emulator", "strict"):
-                assert sum("note:" in line and "badField" in line for line in log.splitlines()) == 1, log
+                notes = [line for line in log.splitlines() if "note: firestore: unknown request field" in line]
+                assert len(notes) == 1 and "badField" in notes[0], log
             if mode == "strict":
                 assert sum("note:" in line and "beginTransaction" in line for line in log.splitlines()) == 1, log
             if mode == "enterprise":
@@ -233,6 +255,7 @@ if __name__ == "__main__":
         mode = sys.argv[2]
         if mode in ("strict", "emulator"):
             auth(mode)
+            collection_history(mode)
             resources(mode)
             transactions(mode)
         listen(mode)
