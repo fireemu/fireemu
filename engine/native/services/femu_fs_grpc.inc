@@ -5027,8 +5027,7 @@ bool femu_services_listen_stream_step_to(femu_services_t *svc,
     }
     /* Both transports bind once. Later changes affect new streams only. */
     femu_fs_admin_db_state_t state = femu_fs_admin_database_state(svc, proj, db);
-    bool disabled = state == FEMU_FS_ADMIN_DB_REALTIME_DISABLED ||
-                    (state == FEMU_FS_ADMIN_DB_UNKNOWN && svc->profile.firestore_enterprise && femu_fs_default_database(db.ptr, db.len));
+    bool disabled = state == FEMU_FS_ADMIN_DB_REALTIME_DISABLED;
     if (!femu_fs_realtime_admit(svc->profile.kind == FEMU_PROFILE_STRICT, svc->profile.production_exact, disabled)) {
       *out_grpc_status = FEMU_GRPC_FAILED_PRECONDITION;
       static atomic_flag noted = ATOMIC_FLAG_INIT;

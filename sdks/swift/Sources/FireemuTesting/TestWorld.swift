@@ -551,7 +551,7 @@ public final class ClonedTestWorld: @unchecked Sendable {
     @discardableResult
     public func control(method: String, path: String, body: [String: Any]? = nil) async throws -> [String: Any] {
         let isDisposed = stateLock.withLock { closed }
-        if isDisposed { throw TestWorldError.disposed }
+        if isDisposed || parent.isClosed() { throw TestWorldError.disposed }
         guard path.hasPrefix("/"), !path.hasPrefix("//") else {
             throw TestWorldError.invalidArgument("control path must start with '/': \(path)")
         }

@@ -206,19 +206,24 @@ def listen(mode):
         status, reason, frames = grpc_call(os.environ["FIRESTORE_EMULATOR_HOST"], "Listen", missing, ".")
         assert status == "5" and "absent-db" in reason, (status, reason, frames)
     payload = listen_request(DB)
-    for _ in range(2 if mode == "enterprise" else 1):
-        status, reason, frames = grpc_call(os.environ["FIRESTORE_EMULATOR_HOST"], "Listen", payload, ".")
-        if mode == "enterprise":
+    if mode == "enterprise":
+        metadata = request("/v1/" + DB, method="GET")[1]
+        assert metadata["databaseEdition"] == "ENTERPRISE" and metadata["realtimeUpdatesMode"] == "REALTIME_UPDATES_MODE_ENABLED", metadata
+        # Explicitly disable realtimeUpdatesMode via Admin API and verify Listen is refused + emits one-time note.
+        st, _ = request("/v1/" + DB + "?updateMask=realtimeUpdatesMode", method="PATCH",
+                        body={"realtimeUpdatesMode": "REALTIME_UPDATES_MODE_DISABLED"})
+        assert st == 200, st
+        for _ in range(2):
+            status, reason, frames = grpc_call(os.environ["FIRESTORE_EMULATOR_HOST"], "Listen", payload, ".")
             assert status == "9" and "disabled" in reason, (status, reason, frames)
-            metadata = request("/v1/" + DB, method="GET")[1]
-            assert metadata["databaseEdition"] == "ENTERPRISE" and metadata["realtimeUpdatesMode"] == "REALTIME_UPDATES_MODE_DISABLED", metadata
-            continue
-        assert status == "0" and frames, (status, reason, frames)
-        change = dict(decode_pb_fields(dict(decode_pb_fields(frames[0]))[2]))
-        if mode == "strict":
-            assert change[1] == 2 and dict(decode_pb_fields(change[3]))[1] == 9, change
-        else:
-            assert change[1] == 1 and all(3 not in dict(decode_pb_fields(dict(decode_pb_fields(frame))[2])) for frame in frames), frames
+        return
+    status, reason, frames = grpc_call(os.environ["FIRESTORE_EMULATOR_HOST"], "Listen", payload, ".")
+    assert status == "0" and frames, (status, reason, frames)
+    change = dict(decode_pb_fields(dict(decode_pb_fields(frames[0]))[2]))
+    if mode == "strict":
+        assert change[1] == 2 and dict(decode_pb_fields(change[3]))[1] == 9, change
+    else:
+        assert change[1] == 1 and all(3 not in dict(decode_pb_fields(dict(decode_pb_fields(frame))[2])) for frame in frames), frames
 
 
 def run(cli):

@@ -1189,7 +1189,7 @@ FILE *femu_discover_firebase(char *path, char *base, size_t cap) {
     if (fp) {
       if (femu_trusted_config_file(path, &st)) return fp;
       if (!strcmp(path, "firebase.json")) local_firebase_refused = true;
-      femu_diagnostic_line("warning: config discovery skipped %s because its owner or permissions are untrusted", path);
+      femu_diagnostic_line("warning: config discovery skipped %s because its owner or permissions are untrusted; pass --firebase-json %s to use it", path, path);
       fclose(fp);
       return NULL;
     }
@@ -1220,7 +1220,7 @@ bool femu_load_local_firebase(femu_firebase_json_t *out, char *error, size_t cap
   }
   if (!femu_trusted_config_file("firebase.json", &st)) {
     fclose(fp);
-    if (!local_firebase_refused) femu_diagnostic_line("warning: config discovery skipped %s because its owner or permissions are untrusted", "firebase.json");
+    if (!local_firebase_refused) femu_diagnostic_line("warning: config discovery skipped %s because its owner or permissions are untrusted; pass --firebase-json %s to use it", "firebase.json", "firebase.json");
     return true;
   }
   uint8_t *data = malloc(FEMU_FIREBASE_JSON_MAX_BYTES + 1U);

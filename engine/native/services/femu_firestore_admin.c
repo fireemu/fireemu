@@ -1037,7 +1037,8 @@ static fsa_db_t *fsa_get(femu_services_t *svc, femu_fs_admin_t *a, femu_slice_t 
   rec.native_data_access = true;
   rec.free_tier = femu_slice_eq(database, femu_slice_from_cstr("(default)"));
   rec.edition = rec.free_tier && svc->profile.firestore_enterprise ? FSA_ENTERPRISE : FSA_STANDARD;
-  rec.realtime_updates_mode = (fsa_realtime_mode_t)femu_fs_realtime_create(-1, rec.edition == FSA_ENTERPRISE, false);
+  /* Official `firestore:databases:create` defaults Firestore-mode Enterprise DBs to realtime ENABLED. */
+  rec.realtime_updates_mode = FSA_REALTIME_ENABLED;
   return fsa_insert_db(a, &rec);
 }
 
