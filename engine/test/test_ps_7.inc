@@ -1917,7 +1917,7 @@ static femu_ps_stream_t *ps7_stream_opened(femu_ps_service_t *svc, int64_t deadl
 /* The opener (subscriber.rs:552-589) in both profiles: no request at all, a malformed or missing subscription, and
  * strict's refusal of an opener without a stream ack deadline (which leases nothing: a unary Pull still gets the
  * message); the emulator reports a missing subscription from the first delivery. Strict responses carry the
- * subscription properties (also when both are false), the emulator's none. */
+ * subscription properties (also when both are false), the emulator reports them for ordered subscriptions. */
 static FEMU_TEST_NOINLINE void test_ps_7_stream_open(void) {
   for (int strict = 0; strict < 2; strict++) {
     femu_ps_service_t svc;
@@ -1985,17 +1985,18 @@ static FEMU_TEST_NOINLINE void test_ps_7_stream_open(void) {
     femu_ps_service_destroy(&svc);
   }
 
-  /* Strict properties: ordering on (field 2 = true), and both false (an empty submessage). */
-  for (int ordering = 0; ordering < 2; ordering++) {
+  /* Both profiles encode ordering as field 2. Strict also sends an empty submessage when off. */
+  static const struct { bool strict, ordering; } cases[] = {{true, false}, {true, true}, {false, true}};
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
     femu_ps_service_t svc;
-    ps7_service(&svc, true, NULL);
-    ps7_stream_setup(&svc, ordering != 0, 1U, 1U);
+    ps7_service(&svc, cases[i].strict, NULL);
+    ps7_stream_setup(&svc, cases[i].ordering, 1U, 1U);
     femu_ps_stream_t *stream = ps7_stream_opened(&svc, 10, 0);
     static uint8_t resp[1024];
     size_t rlen = 0U;
     uint32_t status = 0U;
     CHECK(ps7_stream_deliver(stream, 0U, ps7_reading(), NULL, 0U, &status, resp, &rlen) == 1);
-    if (ordering != 0) {
+    if (cases[i].ordering) {
       CHECK(rlen > 4U && resp[rlen - 4U] == 0x22U && resp[rlen - 3U] == 0x02U && resp[rlen - 2U] == 0x10U &&
             resp[rlen - 1U] == 0x01U);
     } else {

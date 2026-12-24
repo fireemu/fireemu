@@ -2674,13 +2674,21 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
   femu_slice_t origin;
   bool local_wipe = srv_local_wipe(wipe, local_bind, c->remote_peer,
                                    wipe && !origin_forbidden(req, &origin) && origin.len != 0U);
-  bool auth_preflight = local_wipe && rp.segment_count == 5U &&
-                        femu_slice_eq(req->method, femu_slice_from_cstr("OPTIONS"));
+  bool auth_path = pe == FEMU_WIRE_OK && project_management_route(req->path_raw) && rp.custom_method.len == 0U &&
+                   (rp.segment_count == 5U || (rp.segment_count == 7U &&
+                    femu_slice_eq(rp.segments[4], femu_slice_from_cstr("tenants"))));
+  bool auth_preflight = femu_slice_eq(req->method, femu_slice_from_cstr("OPTIONS")) &&
+      ((local_wipe && rp.segment_count == 5U) ||
+       (auth_path && c->is_control && !srv->auth_disabled && !c->remote_peer &&
+        !origin_forbidden(req, &origin) && origin.len != 0U &&
+        (femu_slice_eq(rp.segments[rp.segment_count - 1U], femu_slice_from_cstr("oobCodes")) ||
+         femu_slice_eq(rp.segments[rp.segment_count - 1U], femu_slice_from_cstr("verificationCodes")) ||
+         femu_slice_eq(rp.segments[rp.segment_count - 1U], femu_slice_from_cstr("accounts")))));
   bool action = !srv->auth_disabled && femu_slice_eq(req->method, femu_slice_from_cstr("GET")) &&
                 femu_slice_eq(req->path_raw, femu_slice_from_cstr("/emulator/action"));
   if (!action && c->is_control && srv->require_control_auth && rest_has_prefix(req->path_raw, "/emulator/") &&
       !auth_preflight && !enforce_admission_or_reply(srv, c, req, true, true)) return;
-  if (local_wipe || action) is_priv_route = false;
+  if (local_wipe || action || auth_preflight) is_priv_route = false;
 
   if (femu_slice_eq(req->method, femu_slice_from_cstr("OPTIONS"))) {
     if (is_priv_route) {

@@ -13178,6 +13178,15 @@ static FEMU_TEST_NOINLINE void test_cors_with_cors(void) {
       CHECK(!og_header(r, "access-control-allow-credentials", v, sizeof(v)));
     }
   }
+  r = ao_send(&srv, cport, "OPTIONS", "/emulator/v1/projects/demo-test/oobCodes",
+              "Origin: http://localhost:3000\r\nAccess-Control-Request-Method: GET\r\nAccess-Control-Request-Headers: authorization\r\n",
+              "", resp, sizeof(resp));
+  CHECK(strstr(r, "204 No Content") != NULL);
+  cc_check_cors(r, "http://localhost:3000");
+  CHECK(og_header(r, "access-control-allow-headers", v, sizeof(v)) && !strcmp(v, "authorization"));
+  r = ao_send(&srv, cport, "GET", "/emulator/v1/projects/demo-test/oobCodes",
+              "Origin: http://localhost:3000\r\n", "", resp, sizeof(resp));
+  CHECK(strstr(r, "403 Forbidden") && strstr(r, "CONTROL_TOKEN_REQUIRED"));
   /* The data port's privileged routes keep refusing a page's preflight without CORS headers (a page needs the control
    * token there, which a preflight never carries). */
   r = ao_send(&srv, fport, "OPTIONS", "/emulator/v1/projects/demo-test/oobCodes",

@@ -7,4 +7,7 @@
 const char *femu_auth_artifact_import_accounts_at(femu_services_t *svc, femu_slice_t document,
                                                   femu_arena_t *arena, femu_i128_t imported_at);
 
+bool femu_auth_artifact_import_tenant(femu_services_t *svc, femu_slice_t id, femu_slice_t document,
+                                      femu_arena_t *arena);
+
 #endif

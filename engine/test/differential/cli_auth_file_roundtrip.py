@@ -500,6 +500,19 @@ def main():
                 for case in cases:
                     if case["Profile"].lower() == profile:
                         matrix_case(directory, case, (reference, native), args.portctl, initial)
+            tenants = directory / "tenants"
+            shutil.copytree(directory / "rust", tenants)
+            for tenant in ("alpha-one", "beta"):
+                user = initial["auth_export/accounts.json"]["users"][0] | {"displayName": tenant}
+                (tenants / "auth_export" / f"accounts-{tenant}.json").write_text(json.dumps({"users": [user]}))
+            with running(native, False, directory / "fireemu.json", ["--import", str(tenants)], args.portctl) as address:
+                for tenant in ("alpha-one", "beta", None):
+                    route = ROUTE.replace("/accounts", f"/tenants/{tenant}/accounts") if tenant else ROUTE
+                    with AuthClient(address) as client:
+                        client.connection.request("POST", route + ":lookup", json.dumps({"localId": [ACCOUNT["localId"]]}), HEADERS)
+                        response = client.connection.getresponse()
+                        body = json.loads(response.read())
+                        assert response.status == 200 and body["users"][0]["displayName"] == (tenant or ACCOUNT["displayName"]), body
             for index, case in enumerate(replacements, 1):
                 if case["Profile"].lower() != profile:
                     continue

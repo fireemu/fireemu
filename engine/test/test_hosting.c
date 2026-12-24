@@ -407,6 +407,30 @@ static void hosting_requests(int root) {
     for (int j = 0; j < (i == 3 ? 100 : 1); j++) CHECK(write(fd, files[i], strlen(files[i])) == (ssize_t)strlen(files[i]));
     close(fd);
   }
+  cases = fopen("verification/pict/hosting_extglob.tsv", "r");
+  CHECK(cases && fgets(row, sizeof(row), cases));
+  const char *patterns[] = {"!(foo)", "@(a|b)", "+(x)", "?(x)", "*(x)"};
+  const char *paths[] = {"/bar", "/b", "/xxx", "/x", "/xx"};
+  int profile = srv->services.profile.kind;
+  while (fscanf(cases, "%d%d%d", &g, &s, &re) == 3) {
+    CHECK(g >= 0 && g <= 1 && s >= 0 && s <= 2 && re >= 0 && re < 5);
+    srv->services.profile.kind = g ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR;
+    const char *formats[] = {
+      "{\"redirects\":[{\"source\":\"/%s\",\"destination\":\"/hit\",\"type\":302}]}",
+      "{\"headers\":[{\"source\":\"/%s\",\"headers\":[{\"key\":\"X-Test\",\"value\":\"matched\"}]}]}",
+      "{\"rewrites\":[{\"source\":\"/%s\",\"destination\":\"/page.html\"}]}"};
+    snprintf(row, sizeof(row), formats[s], patterns[re]);
+    femu_json_val_t rule;
+    CHECK(femu_json_parse(femu_slice_from_cstr(row), &hosting.arena, &rule) == FEMU_JSON_OK);
+    site.config = &rule;
+    exchange_asset(srv, paths[re], NULL, NULL, s == 0 ? 302 : s == 1 ? 404 : 200,
+                   s == 0 ? "Location: /hit" : s == 1 ? "X-Test: matched" : NULL, s == 2 ? "page.html" : NULL);
+    if (re == 0 && s != 1) exchange_asset(srv, "/foo", NULL, NULL, 404, NULL, NULL);
+  }
+  CHECK(feof(cases) && !ferror(cases));
+  fclose(cases);
+  srv->services.profile.kind = profile;
+  site.config = &config;
   hosting_oom(srv, &site);
   hosting_accept_language(srv, &site, root);
   site.config = &config;

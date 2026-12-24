@@ -615,7 +615,12 @@ bool femu_ps_pb_streaming_pull_open_read(const femu_ps_registry_t *reg, const fe
   out->subscription = femu_ps_pb_str(request, FEMU_PS_PB_STREAMING_PULL_REQUEST__SUBSCRIPTION);
   if (!femu_ps_subscription_name_parse(out->subscription, &parsed, err)) return false;
   /* The emulator reports a missing subscription from inside the stream. */
-  if (!strict) return true;
+  if (!strict) {
+    femu_ps_sub_ref_t sub;
+    out->has_properties = femu_ps_registry_sub_ref(reg, out->subscription, &sub) && sub.config->enable_message_ordering;
+    out->message_ordering_enabled = out->has_properties;
+    return true;
+  }
   femu_ps_subscription_config_t config;
   if (!femu_ps_registry_get_subscription(reg, out->subscription, &config, err)) return false;
   out->has_properties = true;

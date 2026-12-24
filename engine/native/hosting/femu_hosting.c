@@ -378,8 +378,8 @@ static int match_pattern(const char *pattern, bool regex, const char *path,
     size_t last_close = close != NULL ? (size_t)(close - s) : 0U;
     expr[n++] = '^';
     while (at < len) {
-      if (production && !dest && len - at >= 2U) {
-        if (s[at] == '\\' && strchr("*?+.|()[]{}", s[at + 1U])) {
+      if (len - at >= 2U) {
+        if (production && !dest && s[at] == '\\' && strchr("*?+.|()[]{}", s[at + 1U])) {
           if (n + 4U > sizeof(expr)) return 0;
           expr[n++] = '\\';
           expr[n++] = (char)s[at + 1U];

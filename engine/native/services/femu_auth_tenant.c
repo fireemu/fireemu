@@ -14,6 +14,7 @@ void femu_auth_tenant_debug_fail_history_write(size_t nth)
 
 #ifndef C2PULSE
 #include "femu_auth_internal.h"
+#include "femu_auth_artifact_import.h"
 #include "femu_auth_management_reply.h"
 #include "femu_auth_tenant_scan.h"
 #include "femu_auth_tenant_bytes.h"
@@ -1100,6 +1101,25 @@ bool auth_tenant_leave(femu_services_t *svc, auth_tenant_scope_t *scope, femu_ar
   }
   femu_btree_destroy(&tree);
   return ok;
+}
+
+bool femu_auth_artifact_import_tenant(femu_services_t *svc, femu_slice_t id, femu_slice_t document,
+                                      femu_arena_t *arena) {
+  uint64_t inc;
+  const femu_json_val_t *doc;
+  if (!tn_load(&svc->auth_store, id, arena, &inc, &doc)) {
+    uint16_t status;
+    const char *reason, *content_type;
+    femu_slice_t body;
+    if (arena->allocation_failed || !femu_auth_tenant_id_ok(id.ptr, id.len) ||
+        tn_create(svc, NULL, NULL, svc->project_id, false, id, svc->auth_seed_clock_ns, arena,
+                  &status, &reason, &content_type, &body) ||
+        !tn_load(&svc->auth_store, id, arena, &inc, &doc)) return false;
+  }
+  auth_tenant_scope_t scope = {0};
+  if (!tn_install(svc, id, inc, doc, arena, &scope)) return false;
+  const char *error = femu_auth_artifact_import_accounts_at(svc, document, arena, svc->auth_seed_clock_ns);
+  return auth_tenant_leave(svc, &scope, arena) && !error;
 }
 
 bool auth_tenant_suspend_for_blocking(femu_services_t *svc, femu_arena_t *arena, auth_tenant_suspend_t *saved) {

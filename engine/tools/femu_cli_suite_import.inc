@@ -7,6 +7,7 @@
 
 typedef struct {
   int root;
+  artifact_tenants_t tenants;
   const char *source_path;
   bool diagnosed;
   unsigned selected;
@@ -148,7 +149,7 @@ static bool suite_prepare(suite_import_t *s, const char *path, const char *proje
   if (missing[0] != '\0') errno = ENOENT;
   bool allowed = false;
   if (root >= 0) {
-    allowed = artifact_entries_known(root, NULL, NULL, NULL);
+    allowed = artifact_entries_known(root, NULL, NULL, NULL, NULL);
     if (!allowed) {
       s->root = root;
       s->selected = target->sections;
@@ -165,9 +166,11 @@ static bool suite_prepare(suite_import_t *s, const char *path, const char *proje
         int auth = suite_dir(root, suite_string(section, "path"));
         const char *file = k_artifact_config;
         uint64_t limit = AUTH_ARTIFACT_MAX_FILE;
+        s->tenants.arena = &s->arena;
+        s->tenants.remaining = FEMU_IMPORT_MAX_ACCOUNT_BYTES;
         errno = 0;
         allowed = auth >= 0 && femu_arena_init(&config->arena, 4096) &&
-                  artifact_entries_known(auth, k_artifact_accounts, k_artifact_config, k_artifact_settings) &&
+                  artifact_entries_known(auth, k_artifact_accounts, k_artifact_config, k_artifact_settings, &s->tenants) &&
                   artifact_load_config_at(auth, &config->arena, config);
         if (allowed) {
           file = k_artifact_settings;
@@ -176,7 +179,7 @@ static bool suite_prepare(suite_import_t *s, const char *path, const char *proje
         if (allowed) {
           file = k_artifact_accounts;
           limit = FEMU_IMPORT_MAX_ACCOUNT_BYTES;
-          allowed = (*data = artifact_read_limited(auth, file, accounts, FEMU_IMPORT_MAX_ACCOUNT_BYTES)) != NULL;
+          allowed = (*data = artifact_read_limited(auth, file, accounts, s->tenants.remaining)) != NULL;
         }
         if (!allowed && errno == EFBIG) suite_over_file(s, file, limit);
         if (auth >= 0) close(auth);
@@ -456,6 +459,13 @@ static bool suite_restore(femu_server_t *srv, void *context) {
   suite_import_t *s = context;
   s->srv = srv;
   s->project = femu_slice_from_cstr(srv->project_id);
+  for (artifact_tenant_t *t = s->tenants.head; t; t = t->next) {
+    femu_arena_reset_state(&srv->scratch_arena);
+    if (!femu_auth_artifact_import_tenant(&srv->services, t->id, t->document, &srv->scratch_arena)) {
+      femu_diagnostic_line("--import: cannot restore Auth accounts for tenant %.*s", (int)t->id.len, t->id.ptr);
+      return false;
+    }
+  }
   const char *keys[] = {"firestore", "storage", "database"};
   const uint32_t budgets[] = {FEMU_IMPORT_FIRESTORE_BYTES, FEMU_IMPORT_STORAGE_BYTES, FEMU_IMPORT_DATABASE_BYTES};
   for (size_t i = 0; i < 3; ++i) {

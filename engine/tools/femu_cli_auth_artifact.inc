@@ -1,6 +1,8 @@
 /* The ordinary Auth slice of the local Emulator Suite artifact format. */
 
 #include "femu_auth_artifact_settings.h"
+#include "femu_auth_artifact_import.h"
+#include "femu_auth_tenant_scan.h"
 #include "femu_cli_suite_policy.h"
 #include "femu_cli_artifact_io.h"
 #include "femu_cli_artifact_path.h"
@@ -121,7 +123,19 @@ static bool artifact_read_manifest(int root, femu_arena_t *arena) {
   return valid;
 }
 
-static bool artifact_entries_known(int fd, const char *first, const char *second, const char *third) {
+typedef struct artifact_tenant {
+  struct artifact_tenant *next;
+  femu_slice_t id, document;
+} artifact_tenant_t;
+
+typedef struct {
+  femu_arena_t *arena;
+  artifact_tenant_t *head;
+  size_t remaining;
+} artifact_tenants_t;
+
+static bool artifact_entries_known(int fd, const char *first, const char *second, const char *third,
+                                   artifact_tenants_t *tenants) {
   int copy = openat(fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   if (copy < 0) return false;
   DIR *directory = fdopendir(copy);
@@ -142,6 +156,30 @@ static bool artifact_entries_known(int fd, const char *first, const char *second
         (first != NULL && strcmp(name, first) == 0) || (second != NULL && strcmp(name, second) == 0) ||
         (third != NULL && strcmp(name, third) == 0)) {
       continue;
+    }
+    /* Only imports may consume tenant files. Publication cannot replace them. */
+    size_t len = strlen(name);
+    if (tenants && len > 14U && !memcmp(name, "accounts-", 9U) && !strcmp(name + len - 5U, ".json") &&
+        femu_auth_tenant_id_ok((const uint8_t *)name + 9U, len - 14U)) {
+      femu_slice_t raw = {0};
+      char *data = artifact_read_limited(fd, name, &raw, tenants->remaining);
+      if (data) {
+        artifact_tenant_t *entry_data = femu_arena_alloc(tenants->arena, sizeof(*entry_data));
+        uint8_t *id = femu_arena_alloc(tenants->arena, len - 14U);
+        uint8_t *document = femu_arena_alloc(tenants->arena, raw.len);
+        if (entry_data && id && document && raw.len) {
+          memcpy(id, name + 9U, len - 14U);
+          memcpy(document, data, raw.len);
+          entry_data->id = femu_slice_from_bytes(id, len - 14U);
+          entry_data->document = femu_slice_from_bytes(document, raw.len);
+          entry_data->next = tenants->head;
+          tenants->head = entry_data;
+          tenants->remaining -= raw.len;
+          free(data);
+          continue;
+        }
+        free(data);
+      }
     }
     known = false;
     break;
@@ -210,7 +248,7 @@ static char *artifact_load_auth_at(int root, const char *project, femu_slice_t *
   int auth = openat(root, k_artifact_auth, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   char *data = NULL;
   if (auth >= 0 && femu_arena_init(&config->arena, 4096U)) {
-    if (artifact_entries_known(auth, k_artifact_accounts, k_artifact_config, k_artifact_settings) &&
+    if (artifact_entries_known(auth, k_artifact_accounts, k_artifact_config, k_artifact_settings, NULL) &&
         artifact_read_manifest(root, &config->arena) && artifact_load_config_at(auth, &config->arena, config) &&
         artifact_load_settings_at(auth, project, &config->arena, &config->project)) {
       data = artifact_read_limited(auth, k_artifact_accounts, accounts, 64U * 1024U * 1024U);
@@ -593,7 +631,7 @@ static bool artifact_parent_trusted(int fd, bool *below_shared) {
 }
 
 static bool artifact_target_allowed(int root, const char *auth_project) {
-  bool empty = artifact_entries_known(root, NULL, NULL, NULL);
+  bool empty = artifact_entries_known(root, NULL, NULL, NULL, NULL);
   struct stat manifest;
   bool regular = !empty && !fstatat(root, k_artifact_manifest, &manifest, AT_SYMLINK_NOFOLLOW) &&
                  S_ISREG(manifest.st_mode);

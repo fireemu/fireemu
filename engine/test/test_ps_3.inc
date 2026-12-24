@@ -3572,6 +3572,9 @@ static FEMU_TEST_NOINLINE void test_ps_3_delivery_requests(void) {
   femu_ps_pb_set_i64(request, FEMU_PS_PB_STREAMING_PULL_REQUEST__STREAM_ACK_DEADLINE_SECONDS, 5);
   femu_ps_pb_set_i64(request, FEMU_PS_PB_STREAMING_PULL_REQUEST__MAX_OUTSTANDING_MESSAGES, 0);
   PS3_OK(femu_ps_pb_streaming_pull_open_read(reg, request, true, &open, &err));
+  CHECK(open.has_properties && open.message_ordering_enabled && !open.refuse_without_deadline && !open.has_message_limit);
+  PS3_OK(femu_ps_pb_streaming_pull_open_read(reg, request, false, &open, &err));
+  CHECK(open.has_properties);
   CHECK(open.message_ordering_enabled && !open.refuse_without_deadline && !open.has_message_limit);
   femu_ps_pb_set_i64(request, FEMU_PS_PB_STREAMING_PULL_REQUEST__MAX_OUTSTANDING_MESSAGES, -1);
   femu_ps_pb_set_i64(request, FEMU_PS_PB_STREAMING_PULL_REQUEST__STREAM_ACK_DEADLINE_SECONDS, -1);
