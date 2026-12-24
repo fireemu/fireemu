@@ -317,7 +317,7 @@ public final class TestWorld: @unchecked Sendable {
         try await control(method: method, path: path, body: body, timeout: requestTimeout)
     }
 
-    private func isClosed() -> Bool {
+    fileprivate func isClosed() -> Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
         return closed
@@ -582,14 +582,19 @@ public final class ClonedTestWorld: @unchecked Sendable {
     }
 
     public func dispose() async throws {
-        let shouldClose: Bool = stateLock.withLock {
-            if closed { return false }
-            closed = true
-            return true
+        if stateLock.withLock({ closed }) { return }
+        if parent.isClosed() {
+            stateLock.withLock { closed = true }
+            return
         }
-        if !shouldClose { return }
         let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
-        _ = try await parent.control(method: "DELETE", path: "/v1/worlds/\(encoded)")
+        do {
+            _ = try await parent.control(method: "DELETE", path: "/v1/worlds/\(encoded)")
+        } catch TestWorldError.disposed {
+            stateLock.withLock { closed = true }
+            return
+        }
+        stateLock.withLock { closed = true }
     }
 }
 

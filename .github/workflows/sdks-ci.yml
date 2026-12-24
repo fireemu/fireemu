@@ -99,7 +99,9 @@ jobs:
       - uses: actions/checkout@v4.4.0
         with:
           persist-credentials: false
-      - name: Run Swift SDK tests
+      - name: Run root Package.swift tests (Swift 6 mode)
+        run: swift test -Xswiftc -swift-version -Xswiftc 6
+      - name: Run sdks/swift Package.swift tests
         working-directory: sdks/swift
         run: swift test
 

@@ -545,16 +545,19 @@ class TestWorld {
 
   Future<void> dispose() async {
     if (_closed) return;
-    _closed = true;
     if (_parent != null && cloneId != null) {
-      try {
-        final encoded = Uri.encodeComponent(cloneId!);
-        await _parent!.control('DELETE', '/v1/worlds/$encoded');
-      } finally {
+      if (_parent!._closed) {
+        _closed = true;
         _httpClient.close(force: true);
+        return;
       }
+      final encoded = Uri.encodeComponent(cloneId!);
+      await _parent!.control('DELETE', '/v1/worlds/$encoded');
+      _closed = true;
+      _httpClient.close(force: true);
       return;
     }
+    _closed = true;
     final proc = _process;
     if (proc != null) {
       try {

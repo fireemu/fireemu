@@ -42,8 +42,8 @@ try await withTestWorld(
 
     // Fork an isolated copy-on-write clone (Sendable, safe from Swift 6 TaskGroups)
     let clone = try await world.clone()
-    defer { Task { try? await clone.dispose() } }
     let cloneFirestore = clone.endpoints["firestore"]!
+    try await clone.dispose()
 
     try await world.resetState()
 }
