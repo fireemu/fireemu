@@ -2865,6 +2865,14 @@ int main(int argc, char **argv) {
 #ifdef _WIN32
   if (!femu_win_init()) return 1;
 #else
+  /* Parent runtimes such as Linux Swift Concurrency may spawn children with SIGTERM/SIGINT blocked. */
+  {
+    sigset_t unblock;
+    sigemptyset(&unblock);
+    sigaddset(&unblock, SIGTERM);
+    sigaddset(&unblock, SIGINT);
+    (void)sigprocmask(SIG_UNBLOCK, &unblock, NULL);
+  }
   struct rlimit files;
   if (getrlimit(RLIMIT_NOFILE, &files) == 0) {
     const rlim_t targets[] = {16384,

@@ -314,6 +314,8 @@ final class TestWorldTests: XCTestCase {
             hostingUrl: "http://127.0.0.1:18085",
             beforeReady: """
             import signal, time
+            if hasattr(signal, "pthread_sigmask"):
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
             def _term(*_):
                 time.sleep(0.3)
                 Path("\(marker.path)").write_text("done")

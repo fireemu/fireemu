@@ -8,6 +8,22 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [1.0.5] - 2026-12-24
+
+### Added
+
+- **SwiftPM root manifest & Swift 6 / Dart SDK parity**: add a repository-root `Package.swift` so `FireemuTesting` can be imported directly via Swift Package Manager URL, make `TestWorld` and `ClonedTestWorld` `Sendable` for Swift 6 concurrency, add `profile` and `clone()` helpers to both the Swift and Dart (`fireemu_testing` `0.2.0`) SDKs, and verify the root manifest in Swift 6 mode in `sdks-ci.yml`.
+- **CLI compatibility & diagnostics**: automatically treat `emulators:exec --config firebase.json` as `--firebase-json`, warn in `fireemu doctor` and `fireemu up --plan` when a Node Functions source directory is missing `node_modules`, and emit one-time `stderr` diagnostic notes for unknown Firestore REST request fields, `strict` end-user read-write `beginTransaction` refusals, and `realtimeUpdatesMode=DISABLED` `Listen` refusals.
+
+### Fixed
+
+- **Android Auth integer enum fields**: accept protobuf integer enum values (such as `requestType` `1`–`8` in `accounts:sendOobCode`, plus `sortBy`, `order`, `deleteAttribute`, and `clientType`) across Auth endpoints so Android SDK email verification, password reset, and email-link sign-in succeed in both `strict` and `emulator` profiles.
+- **Firestore REST `database` / `parent` request body keys**: accept matching `database` / `parent` resource fields in `:batchGet`, `:runQuery`, `:runAggregationQuery`, `:batchWrite`, `:listCollectionIds` (preserving `readTime` lookup order), and `:partitionQuery` so the Dart Admin SDK (`google_cloud_firestore`) and other REST clients work out of the box, while treating `null` as omitted in `strict`.
+- **Firestore `strict` composite index check on native gRPC `Listen`**: enforce the same composite index gate and `--write-missing-indexes` recording on native gRPC `Listen` streams (Android/iOS/Flutter/C++ SDKs) as on WebChannel and `runQuery`, include database names in `strict` `NOT_FOUND` errors, match production's `updateTime` precondition message (`the stored version (...) does not match the required base version (...)`), and reflect configured `firestore.edition` on `(default)` database metadata while keeping `realtimeUpdatesMode=ENABLED` by default.
+- **`emulator` profile Auth parity**: include `firebase.identities`, `name`, and `picture` claims in `emulator` ID tokens (matching the official emulator), auto-create undeclared tenants in `emulator` (including recreating after `resetState()` while keeping explicitly deleted tenant IDs refused), and preserve explicit `false` boolean fields in tenant update responses.
+- **Functions runtime (`firebase-admin` 11/12, multi-region, startup errors, Cloud Tasks)**: write a valid placeholder `authorized_user` JSON to `no-credentials.json` so `firebase-admin` 11.x/12.x `initializeApp()` starts cleanly without leaking host credentials; register all declared regions for HTTP, callable, and taskQueue functions in the shipped Node runner (`tools/runner-node/index.mjs`) while keeping event/schedule/blocking triggers single-registered across both Node runners and scanning all regional queues in `functions/{name}:run`; surface pre-hello Node worker errors and `npm install` hints in `startup_err`; accept `/v2/.../tasks`, `tasks:batchCreate`, and `tasks:batchDelete` URLs; rewrite same-project/region/function production Cloud Functions URLs in Cloud Tasks `httpRequest.url` to the local emulator while returning JSON error bodies for refused URLs; and default omitted `functions.source` to `"functions"` in `fireemu/testing` `createTestWorld()`.
+- **Untrusted `firebase.json` security guard & Windows portability**: prevent `exec`, `up`, and `--plan` from loading Functions from an untrusted `firebase.json` (world-writable file/directory, untrusted owner/symlink, or untrusted `firebaseJson` referenced from an auto-discovered config) unless explicitly passed with `--firebase-json`, mask synthetic `0022` write bits in the Windows `stat`/`fstat` compatibility shim so Windows projects are not falsely rejected as world-writable, and unblock `SIGTERM`/`SIGINT` at POSIX CLI startup.
+
 ## [1.0.4] - 2026-12-24
 
 ### Added
@@ -2248,7 +2264,8 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - The `strict` and `firebase` compatibility profiles, the Capability Manifest, and the Compatibility Contract pinned to firebase-tools 15.28.2.
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
-[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.0.4...HEAD
+[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.0.5...HEAD
+[1.0.5]: https://github.com/fireemu/fireemu/compare/v1.0.4...v1.0.5
 [1.0.4]: https://github.com/fireemu/fireemu/compare/v1.0.3...v1.0.4
 [1.0.3]: https://github.com/fireemu/fireemu/compare/v1.0.2...v1.0.3
 [1.0.2]: https://github.com/fireemu/fireemu/compare/v1.0.1...v1.0.2
