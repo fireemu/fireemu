@@ -1,0 +1,14 @@
+# A test world asked for with or without Functions (test_world_isolated_functions_services). The daemon answers what
+# the request and its own Functions allow, and the worker of a world that has one is told of each service the world
+# serves, on the world's own port, and of no other.
+Functions: running, none
+Asked: isolate, none, unsaid, unknown
+Room: yes, no
+Firestore: on, off
+Auth: on, off
+Storage: on, off
+StoragePort: shared, own
+Database: on, off
+PubSub: on, off
+Tasks: on, off
+Eventarc: on, off

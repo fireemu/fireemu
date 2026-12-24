@@ -108,7 +108,7 @@ await withTestWorld({ services: ['auth', 'firestore'] }, async (world) => {
 
 - A clone runs inside the parent's daemon and shares unchanged data with it, so it needs no second startup or seeding.
 - It starts with the parent's Firestore, Auth, Storage, Realtime Database and Pub/Sub data and its Security Rules. Hosting, the UI, the Hub and named checkpoints are not copied.
-- A clone cannot run Functions. When the parent runs them, pass `{ functions: 'none' }` to clone the data without them.
+- When the parent runs Functions, say what the clone gets. `{ functions: 'isolate' }` starts a worker for the clone alone, on the clone's endpoints and clock; `{ functions: 'none' }` clones the data without Functions and is much faster. Neither copies work that is still queued or running, so call `awaitIdle()` on the parent first.
 - `clone.dispose()` closes the clone, and `withClonedWorld` calls it for you, also when the callback throws. Disposing the parent or calling `reset()` on it disposes its clones too.
 - `clone.reset()` and `clone.resetState()` return the clone to the state it was made with, on the same ports.
 - One daemon holds up to 32 clones by default (configurable up to 1024 via `daemon.maxWorlds` or `FIREEMU_MAX_WORLDS`), and a clone cannot be cloned (HTTP 409).

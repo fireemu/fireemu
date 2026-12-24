@@ -95,7 +95,7 @@ await withTestWorld({ services: ['auth', 'firestore'] }, async (world) => {
 
 - 克隆在父世界的守护进程中运行，并与其共享未更改的数据，因此无需再次启动或填充数据。
 - 它继承父世界的 Firestore、Auth、Storage、Realtime Database 和 Pub/Sub 数据以及 Security Rules。Hosting、UI、Hub 和命名检查点不会被复制。
-- 克隆不能运行 Functions。如果父世界正在运行 Functions，请传入 `{ functions: 'none' }`，只克隆数据。
+- 如果父世界正在运行 Functions，请指定克隆的处理方式。`{ functions: 'isolate' }` 会为该克隆单独启动一个 worker，使用克隆自己的端点和时钟；`{ functions: 'none' }` 只克隆数据，不带 Functions，速度快得多。两者都不会复制仍在排队或运行中的工作，因此请先在父世界上调用 `awaitIdle()`。
 - `clone.dispose()` 关闭克隆。`withClonedWorld` 会替你释放它，回调抛出异常时也是如此。释放父世界或调用其 `reset()` 时，它的克隆也会被释放。
 - `clone.reset()` 和 `clone.resetState()` 会让克隆在相同端口上恢复到创建时的状态。
 - 一个守护进程默认最多可容纳 32 个克隆（可通过 `daemon.maxWorlds` 或 `FIREEMU_MAX_WORLDS` 调整至最多 1024 个），且克隆不能再被克隆（HTTP 409）。

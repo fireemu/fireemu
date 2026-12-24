@@ -481,8 +481,11 @@ export interface TestWorldFaults {
 export interface CloneWorldOptions {
   /** A label of 1 to 128 bytes for `GET /v1/worlds`; the clone's `id` when omitted. */
   readonly name?: string;
-  /** Required when the parent runs Functions: a clone holds the data and Security Rules but never runs Functions. */
-  readonly functions?: 'none';
+  /**
+   * Required when the parent runs Functions. `'isolate'` starts a Functions worker for the clone alone, bound to the
+   * clone's endpoints and clock; `'none'` clones the data and Security Rules without one, which is much faster.
+   */
+  readonly functions?: 'none' | 'isolate';
 }
 
 /** Frozen world; generation-scoped getters and operations may reject or throw after disposal. */
@@ -539,9 +542,11 @@ export interface TestWorld {
   /**
    * Make a copy-on-write copy of this world inside its daemon, with its own `id`, ports, clock and credentials.
    * It starts from the current Firestore, Auth, Storage, Realtime Database, Pub/Sub and Security Rules state, and
-   * neither side sees the other's later changes. Functions, Hosting, the UI, the Hub and named checkpoints are not
-   * copied. `dispose()` or a restarting `reset()` of this world also disposes its clones. Rejects with HTTP 409 when
-   * called on a clone, or when this world runs Functions and `functions: 'none'` is missing.
+   * neither side sees the other's later changes. Hosting, the UI, the Hub, named checkpoints and Functions work that is
+   * still queued or running are not copied. With `functions: 'isolate'` the clone runs the same Functions in a worker of
+   * its own, and `endpoints.functions` and `awaitIdle()` are those of the clone. `dispose()` or a restarting `reset()` of
+   * this world also disposes its clones. Rejects with HTTP 409 when called on a clone, when this world runs Functions
+   * and `functions` is missing, or when it runs none and `functions` is `'isolate'`.
    */
   readonly clone: (options?: CloneWorldOptions) => Promise<TestWorld>;
   readonly dispose: () => Promise<void>;

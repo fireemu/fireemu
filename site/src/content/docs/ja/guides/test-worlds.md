@@ -95,7 +95,7 @@ await withTestWorld({ services: ['auth', 'firestore'] }, async (world) => {
 
 - 複製は親のデーモンの中で動き、変更のないデータを親と共有するため、起動やデータ投入をやり直す必要はありません。
 - 親のFirestore、Auth、Storage、Realtime Database、Pub/SubのデータとSecurity Rulesを引き継ぎます。Hosting、UI、Hub、名前付きチェックポイントは複製されません。
-- 複製ではFunctionsを実行できません。親がFunctionsを実行している場合は、`{ functions: 'none' }`を渡すと、Functionsを除いてデータを複製します。
+- 親がFunctionsを実行している場合は、複製での扱いを指定します。`{ functions: 'isolate' }`は、複製のエンドポイントと時計につながる専用のワーカーを起動します。`{ functions: 'none' }`は、Functionsを除いてデータを複製し、はるかに速く終わります。どちらも、待機中や実行中の処理は複製しません。先に親で`awaitIdle()`を呼んでください。
 - `clone.dispose()`は複製を閉じます。`withClonedWorld`は、コールバックが例外を投げた場合も含め、自動的に破棄します。親を破棄したり、親の`reset()`を呼び出したりすると、その複製も破棄されます。
 - `clone.reset()`と`clone.resetState()`は、ポートを変えずに複製を作成時の状態へ戻します。
 - 1つのデーモンが持てる複製は既定で32個までです(`daemon.maxWorlds`または`FIREEMU_MAX_WORLDS`で最大1024まで変更可能)。複製をさらに複製することはできません(HTTP 409)。

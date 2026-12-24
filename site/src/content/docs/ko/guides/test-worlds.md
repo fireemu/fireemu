@@ -95,7 +95,7 @@ await withTestWorld({ services: ['auth', 'firestore'] }, async (world) => {
 
 - 복제본은 부모의 데몬 안에서 실행되고 변경되지 않은 데이터를 부모와 공유하므로, 다시 시작하거나 데이터를 다시 채울 필요가 없습니다.
 - 부모의 Firestore, Auth, Storage, Realtime Database, Pub/Sub 데이터와 Security Rules를 이어받습니다. Hosting, UI, Hub, 이름 있는 체크포인트는 복제되지 않습니다.
-- 복제본은 Functions를 실행할 수 없습니다. 부모가 Functions를 실행 중이면 `{ functions: 'none' }`을 전달해 Functions 없이 데이터만 복제하십시오.
+- 부모가 Functions를 실행 중이면 복제본에서 어떻게 처리할지 지정하십시오. `{ functions: 'isolate' }`는 복제본의 엔드포인트와 시계를 사용하는 전용 워커를 시작합니다. `{ functions: 'none' }`은 Functions 없이 데이터만 복제하며 훨씬 빠릅니다. 어느 쪽도 대기 중이거나 실행 중인 작업은 복사하지 않으므로 먼저 부모에서 `awaitIdle()`을 호출하십시오.
 - `clone.dispose()`는 복제본을 닫습니다. `withClonedWorld`는 콜백이 예외를 던질 때도 자동으로 dispose합니다. 부모를 dispose하거나 부모의 `reset()`을 호출하면 복제본도 dispose됩니다.
 - `clone.reset()`과 `clone.resetState()`는 같은 포트에서 복제본을 생성 당시 상태로 되돌립니다.
 - 데몬 하나는 기본적으로 복제본을 최대 32개까지 유지하며(`daemon.maxWorlds` 또는 `FIREEMU_MAX_WORLDS`로 최대 1024까지 조정 가능), 복제본을 다시 복제할 수는 없습니다(HTTP 409).

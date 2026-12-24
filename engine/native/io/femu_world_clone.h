@@ -3,7 +3,7 @@
 
 /* Test worlds: copies of a running daemon for tests that must not see each other's writes.
  *
- *   POST   /v1/worlds        `{"name"?, "functions"?: "none"}`   201 with the world, its control token and environment
+ *   POST   /v1/worlds        `{"name"?, "functions"?: "none"|"isolate"}`   201 with the world, its control token and environment
  *   GET    /v1/worlds        the live worlds, without their control tokens
  *   GET    /v1/worlds/{id}   one of them; 404 for any other id
  *   DELETE /v1/worlds/{id}   closes the world; deleting it again answers the same
@@ -16,12 +16,18 @@
  * are shared copy-on-write, so making a world copies no B-tree node whatever the size of the data. The nodes' reference
  * counts are not atomic. That is safe because every world runs on the reactor thread of its root and nowhere else.
  *
- * Not copied: Functions with their event sources, Hosting, Cloud Tasks, Eventarc, the UI, the Hub, snapshots, open
- * transactions, listeners and uploads. A Pub/Sub push subscription keeps its endpoint, so the parent and each world
- * push their own copy of a message there.
+ * Functions: `"isolate"` starts a worker of the world's own from the same source, with the world's ports and clock in its
+ * environment, a Functions port, and Cloud Tasks and Eventarc where the parent has them. Its queues begin empty: an
+ * event, a task or a Function's Pub/Sub message the parent still has to deliver stays with the parent. The worker ends
+ * with the world. `"none"` leaves all of that out. While the parent runs Functions a request must say which.
+ *
+ * Not copied: Hosting, the UI, the Hub, snapshots, open transactions, listeners and uploads. A Pub/Sub push subscription
+ * keeps its endpoint, so the parent and each world push their own copy of a message there.
  *
  * Lifetime (femu_world_clone_rules.h, verification/tla/WorldCloneLifecycle.tla): a world is published only when its
- * rules are compiled and its listeners bound, and is freed only between two outermost turns of the root's reactor. */
+ * rules are compiled, its listeners bound and its worker ready, and is freed only between two outermost turns of the
+ * root's reactor. A world that waits, for its worker's start or a blocking function, gives the root and the other worlds
+ * their turns meanwhile (femu_worlds_yield). */
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -38,11 +44,15 @@ typedef struct {
   uint64_t generation;
 } femu_world_ref_t;
 
-/* Makes and publishes a world of `root`. `name` may be empty: the world is then called by its id. Returns
- * FEMU_WORLD_ADMIT_*, or FEMU_WORLD_CREATE_FAILED when memory, a descriptor or a ruleset failed on the way; unless it
- * is FEMU_WORLD_ADMIT_OK nothing changed and no descriptor stays open. */
-#define FEMU_WORLD_CREATE_FAILED 5U
-uint32_t femu_worlds_create(femu_server_t *root, femu_slice_t name, bool functions_none, femu_world_ref_t *out);
+/* Makes and publishes a world of `root`. `name` may be empty: the world is then called by its id. `functions` is a
+ * FEMU_WORLD_FUNCTIONS_* mode. Returns FEMU_WORLD_ADMIT_*, FEMU_WORLD_CREATE_FAILED when memory, a descriptor or a
+ * ruleset failed on the way, or FEMU_WORLD_START_FAILED when its Functions did not start (femu_worlds_start_error says
+ * why); unless it is FEMU_WORLD_ADMIT_OK nothing changed, and no descriptor and no process is left. */
+#define FEMU_WORLD_CREATE_FAILED 6U
+#define FEMU_WORLD_START_FAILED 7U
+uint32_t femu_worlds_create(femu_server_t *root, femu_slice_t name, uint32_t functions, femu_world_ref_t *out);
+/* Why the Functions of the last world did not start; empty when they did. Valid until the next creation. */
+const char *femu_worlds_start_error(const femu_server_t *root);
 /* The live world of `ref`, or NULL. Valid until the root's next turn. */
 femu_server_t *femu_worlds_get(const femu_server_t *root, femu_world_ref_t ref);
 /* Closes the listeners and connections of a live world; the root's reactor frees it later. `false`: none is live. */
@@ -57,6 +67,9 @@ size_t femu_worlds_held(const femu_server_t *root);
 int femu_worlds_turn_begin(femu_server_t *root, int timeout_ms);
 /* One turn without a wait for every live world, beginning with another one each time. */
 void femu_worlds_turn_end(femu_server_t *root);
+/* Lets the root's reactor run once without a wait, on behalf of `world`, which waits inside one of its own turns or its
+ * start. A root that has to stop stops the world as well. Does nothing for a server that is no world. */
+void femu_worlds_yield(femu_server_t *world);
 /* Frees the closed worlds, unless a turn or a nested pump of the root is on the stack. */
 void femu_worlds_reap(femu_server_t *root);
 /* Frees every world, when the root stops. */

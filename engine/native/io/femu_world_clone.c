@@ -10,6 +10,7 @@
 #endif
 
 #include "femu_appcheck.h"
+#include "femu_functions_runtime.h"
 #include "femu_product_registry.h"
 #include "femu_ps_service.h"
 #include "femu_services_internal.h"
@@ -29,32 +30,55 @@ typedef struct {
   char name[FEMU_WORLD_NAME_MAX + 1U];
 } world_row_t;
 
+/* The file-wide state of a server whose turn another one interrupts. */
+typedef struct world_context {
+  femu_auth_tenant_context_t tenant;
+  femu_ps_service_t *forward;
+  const struct world_context *outer; /* What `running` was before */
+} world_context_t;
+
 struct femu_world_set {
   size_t cap;        /* Effective world cap (1..FEMU_WORLDS_HARD_MAX) */
   uint32_t *states;  /* FEMU_WORLD_* of each row (length `cap`) */
   world_row_t *rows; /* Length `cap` */
   uint64_t last_generation;
   size_t next_turn; /* The row the next round begins with */
+  const world_context_t *running; /* The root's own state while a world runs; NULL while none does */
+  char start_error[FEMU_FN_STARTUP_ERROR_CAP];
 };
 
 /* --- Turns --- */
 
-typedef struct {
-  femu_auth_tenant_context_t tenant;
-  femu_ps_service_t *forward;
-} world_context_t;
-
 /* A world runs without the file-wide state of a paused request of the parent, which finds it again afterwards. */
-static void world_enter(world_row_t *row, world_context_t *saved) {
+static void world_enter(struct femu_world_set *set, world_row_t *row, world_context_t *saved) {
   row->on_stack = true;
   femu_auth_tenant_suspend(&saved->tenant);
   saved->forward = femu_ps_forward_swap(NULL);
+  saved->outer = set->running;
+  set->running = saved;
 }
 
-static void world_leave(world_row_t *row, const world_context_t *saved) {
+static void world_leave(struct femu_world_set *set, world_row_t *row, const world_context_t *saved) {
+  set->running = saved->outer;
   (void)femu_ps_forward_swap(saved->forward);
   femu_auth_tenant_resume(&saved->tenant);
   row->on_stack = false;
+}
+
+void femu_worlds_yield(femu_server_t *world) {
+  femu_server_t *root = world->world_parent;
+  struct femu_world_set *set = root != NULL ? root->worlds : NULL;
+  if (!femu_world_may_yield(root != NULL, set != NULL && set->running != NULL)) return;
+  /* The root goes on in the state it entered this world with, which its nested turns leave as they find it. */
+  const world_context_t *outer = set->running;
+  world_context_t own;
+  femu_auth_tenant_suspend(&own.tenant);
+  femu_auth_tenant_resume(&outer->tenant);
+  own.forward = femu_ps_forward_swap(outer->forward);
+  femu_server_pump_reentrant_once(root, 0);
+  (void)femu_ps_forward_swap(own.forward);
+  femu_auth_tenant_resume(&own.tenant);
+  if (root->stop_requested) world->stop_requested = true;
 }
 
 /* Closes the world to the outside at once. Its memory stays: a turn further out may still look at the row. */
@@ -74,9 +98,9 @@ int femu_worlds_turn_begin(femu_server_t *root, int timeout_ms) {
     if (!femu_world_may_run(set->states[i], row->on_stack)) continue;
     world_context_t saved;
     int own = -1;
-    world_enter(row, &saved);
+    world_enter(set, row, &saved);
     bool running = femu_server_turn_begin(row->server, &own);
-    world_leave(row, &saved);
+    world_leave(set, row, &saved);
     if (!running) {
       world_close(root, i);
       continue;
@@ -97,9 +121,9 @@ void femu_worlds_turn_end(femu_server_t *root) {
     world_row_t *row = &set->rows[i];
     if (!femu_world_may_run(set->states[i], row->on_stack)) continue;
     world_context_t saved;
-    world_enter(row, &saved);
+    world_enter(set, row, &saved);
     bool running = femu_server_turn_end(row->server, 0);
-    world_leave(row, &saved);
+    world_leave(set, row, &saved);
     if (!running) world_close(root, i); /* A fatal error of one world stops that world alone. */
   }
 }
@@ -210,16 +234,16 @@ static size_t worlds_in(const femu_server_t *root, bool live_only) {
 size_t femu_worlds_live(const femu_server_t *root) { return worlds_in(root, true); }
 size_t femu_worlds_held(const femu_server_t *root) { return worlds_in(root, false); }
 
-static uint32_t admit_world(const femu_server_t *root, bool functions_none) {
-  const femu_server_config_t *cfg = &root->world_config;
-  uint32_t listeners = 1U + (cfg->firestore_disabled ? 0U : 1U) +
-                       (!cfg->storage_disabled && cfg->storage_port_enabled ? 1U : 0U);
-  for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) listeners += cfg->product_ports[i].enabled ? 1U : 0U;
+static uint32_t admit_world(const femu_server_t *root, uint32_t functions) {
+  bool runs = femu_world_runs_functions(root->fn_rt != NULL, functions);
+  const femu_server_config_t cfg = femu_server_world_config(root, runs);
+  uint32_t listeners = 1U + (cfg.firestore_disabled ? 0U : 1U) + (!cfg.storage_disabled && cfg.storage_port_enabled ? 1U : 0U);
+  for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) listeners += cfg.product_ports[i].enabled ? 1U : 0U;
   uint64_t limit = descriptor_limit();
-  size_t max_worlds = root->worlds != NULL ? root->worlds->cap : femu_worlds_effective_max(cfg->max_worlds);
-  return femu_world_admit(root->world_parent != NULL, root->fn_rt != NULL, functions_none, femu_worlds_held(root),
-                          max_worlds, descriptors_open(limit), femu_world_descriptors(listeners, WORLD_CONNECTION_RESERVE),
-                          limit);
+  size_t max_worlds = root->worlds != NULL ? root->worlds->cap : femu_worlds_effective_max(cfg.max_worlds);
+  uint64_t needed = femu_world_descriptors(listeners, WORLD_CONNECTION_RESERVE, runs);
+  return femu_world_admit(root->world_parent != NULL, root->fn_rt != NULL, functions, femu_worlds_held(root), max_worlds,
+                          descriptors_open(limit), needed, limit);
 }
 
 static bool worlds_ensure_set(femu_server_t *root) {
@@ -240,9 +264,22 @@ static bool worlds_ensure_set(femu_server_t *root) {
   return true;
 }
 
-uint32_t femu_worlds_create(femu_server_t *root, femu_slice_t name, bool functions_none, femu_world_ref_t *out) {
+const char *femu_worlds_start_error(const femu_server_t *root) {
+  return root->worlds != NULL ? root->worlds->start_error : "";
+}
+
+/* Starts the world's own worker. Its cold start takes a while, during which the root and the other worlds run on. */
+static bool start_functions(struct femu_world_set *set, world_row_t *row) {
+  world_context_t saved;
+  world_enter(set, row, &saved);
+  bool started = femu_server_start_world_functions(row->server, set->start_error, sizeof(set->start_error));
+  world_leave(set, row, &saved);
+  return started;
+}
+
+uint32_t femu_worlds_create(femu_server_t *root, femu_slice_t name, uint32_t functions, femu_world_ref_t *out) {
   out->generation = 0U;
-  uint32_t admit = admit_world(root, functions_none);
+  uint32_t admit = admit_world(root, functions);
   if (admit != FEMU_WORLD_ADMIT_OK) return admit;
   /* A paused request of the root may have its tenant's store in place of the project's. */
   if (root->nested_pump) return FEMU_WORLD_CREATE_FAILED;
@@ -256,17 +293,21 @@ uint32_t femu_worlds_create(femu_server_t *root, femu_slice_t name, bool functio
   if (row->server == NULL) return FEMU_WORLD_CREATE_FAILED;
 
   set->states[i] = FEMU_WORLD_BUILDING;
-  bool rules_ready;
-  bool made = femu_server_init_world(row->server, root, &rules_ready);
+  set->start_error[0] = '\0';
+  bool rules_ready, wanted = femu_world_runs_functions(root->fn_rt != NULL, functions);
+  bool made = femu_server_init_world(row->server, root, wanted, &rules_ready);
   bool watched = made && inherit_debug_tokens(row->server, root) &&
                  (row->server->loop.backend_fd < 0 ||
                   femu_event_loop_add(&root->loop, row->server->loop.backend_fd, FEMU_EV_READ, FEMU_WORLD_LOOP_TAG));
-  set->states[i] = femu_world_publish(set->states[i], rules_ready, watched);
+  /* Last, as it is the slow step: nothing after it can fail and throw the worker away. */
+  bool started = watched && wanted && start_functions(set, row);
+  set->states[i] = femu_world_publish(set->states[i], rules_ready, watched, wanted, started);
   if (set->states[i] != FEMU_WORLD_LIVE) {
+    if (watched) femu_event_loop_del(&root->loop, row->server->loop.backend_fd);
     if (made) femu_server_destroy(row->server); /* Otherwise its start has cleaned up behind itself. */
     free(row->server);
     memset(row, 0, sizeof(*row));
-    return FEMU_WORLD_CREATE_FAILED;
+    return watched && wanted ? FEMU_WORLD_START_FAILED : FEMU_WORLD_CREATE_FAILED;
   }
   set->last_generation = row->generation = generation;
   if (name.len > 0U && name.len < sizeof(row->name)) memcpy(row->name, name.ptr, name.len);
@@ -352,6 +393,12 @@ static void put_world(femu_sbuf_t *b, const world_row_t *row, const char *state)
   put_endpoint(b, "database", world->bound_product_port[FEMU_PRODUCT_DATABASE]);
   (void)femu_sbuf_put_byte(b, ',');
   put_endpoint(b, "pubsub", world->bound_product_port[FEMU_PRODUCT_PUBSUB]);
+  (void)femu_sbuf_put_byte(b, ',');
+  put_endpoint(b, "functions", world->bound_functions_port);
+  (void)femu_sbuf_put_byte(b, ',');
+  put_endpoint(b, "tasks", world->bound_product_port[FEMU_PRODUCT_TASKS]);
+  (void)femu_sbuf_put_byte(b, ',');
+  put_endpoint(b, "eventarc", world->bound_product_port[FEMU_PRODUCT_EVENTARC]);
   (void)femu_sbuf_put_byte(b, '}');
 }
 
@@ -384,6 +431,13 @@ static void put_environment(femu_sbuf_t *b, const femu_server_t *world) {
   put_storage_url(b, world);
   put_host(b, "FIREBASE_DATABASE_EMULATOR_HOST", world->bound_product_port[FEMU_PRODUCT_DATABASE]);
   put_host(b, "PUBSUB_EMULATOR_HOST", world->bound_product_port[FEMU_PRODUCT_PUBSUB]);
+  put_host(b, "FIREEMU_FUNCTIONS_HOST", world->bound_functions_port);
+  put_host(b, "CLOUD_TASKS_EMULATOR_HOST", world->bound_product_port[FEMU_PRODUCT_TASKS]);
+  if (world->bound_product_port[FEMU_PRODUCT_EVENTARC] != 0U) {
+    (void)snprintf(text, sizeof(text), ",\"CLOUD_EVENTARC_EMULATOR_HOST\":\"http://127.0.0.1:%u\"",
+                   (unsigned)world->bound_product_port[FEMU_PRODUCT_EVENTARC]);
+    (void)femu_sbuf_puts(b, text);
+  }
   if (femu_appcheck_is_served(world->services.appcheck)) {
     put_host(b, "FIREEMU_APP_CHECK_EMULATOR_HOST", world->bound_http_port);
     (void)snprintf(text, sizeof(text), ",\"FIREEMU_APP_CHECK_JWKS_URL\":\"http://127.0.0.1:%u/v1/jwks\"", (unsigned)world->bound_http_port);
@@ -409,9 +463,9 @@ static bool world_reply(femu_server_t *srv, femu_server_route_reply_t *reply, ui
   return true;
 }
 
-/* Reads `{"name"?, "functions"?: "none"}`. Returns what is wrong with it, or NULL. An unknown member is refused: a
+/* Reads `{"name"?, "functions"?: "none"|"isolate"}`. Returns what is wrong with it, or NULL. An unknown member is refused: a
  * misspelt `functions` would otherwise look like a daemon that cannot make worlds. */
-static const char *read_options(const femu_http1_req_t *req, femu_arena_t *arena, femu_slice_t *name, bool *functions_none) {
+static const char *read_options(const femu_http1_req_t *req, femu_arena_t *arena, femu_slice_t *name, uint32_t *functions) {
   if (req->body.len == 0U) return NULL;
   femu_json_val_t body;
   if (femu_json_parse(req->body, arena, &body) != FEMU_JSON_OK || body.kind != FEMU_JSON_OBJECT) return "INVALID_JSON_PAYLOAD";
@@ -423,8 +477,9 @@ static const char *read_options(const femu_http1_req_t *req, femu_arena_t *arena
       if (!femu_world_name_ok(text.ptr, text.len)) return "INVALID_ARGUMENT : name must be a string of 1 to 128 bytes without control characters";
       *name = text;
     } else if (femu_slice_eq(key, femu_slice_from_cstr("functions"))) {
-      if (!femu_slice_eq(text, femu_slice_from_cstr("none"))) return "INVALID_ARGUMENT : functions must be \"none\"; a world cannot run Functions";
-      *functions_none = true;
+      *functions = femu_world_functions_mode(femu_slice_eq(text, femu_slice_from_cstr("none")),
+                                             femu_slice_eq(text, femu_slice_from_cstr("isolate")));
+      if (*functions == FEMU_WORLD_FUNCTIONS_UNKNOWN) return "INVALID_ARGUMENT : functions must be \"none\" or \"isolate\"";
     } else {
       return "INVALID_ARGUMENT : a world takes only \"name\" and \"functions\"";
     }
@@ -434,20 +489,31 @@ static const char *read_options(const femu_http1_req_t *req, femu_arena_t *arena
 
 static bool reply_create(femu_server_t *srv, const femu_http1_req_t *req, femu_server_route_reply_t *reply) {
   femu_slice_t name = femu_slice_from_bytes(NULL, 0U);
-  bool functions_none = false;
-  const char *problem = read_options(req, &srv->scratch_arena, &name, &functions_none);
+  uint32_t functions = FEMU_WORLD_FUNCTIONS_UNSAID;
+  const char *problem = read_options(req, &srv->scratch_arena, &name, &functions);
   if (problem != NULL) return world_error(srv, reply, 400U, "Bad Request", problem);
   femu_world_ref_t ref;
-  uint32_t made = femu_worlds_create(srv, name, functions_none, &ref);
+  uint32_t made = femu_worlds_create(srv, name, functions, &ref);
   static const char *const problems[] = {
       NULL,
       "FAILED_PRECONDITION : this server is itself a world; create worlds on the daemon it was cloned from",
-      "FAILED_PRECONDITION : Functions are running and a world cannot run them; pass {\"functions\":\"none\"} to clone the data without them",
+      "FAILED_PRECONDITION : Functions are running; pass {\"functions\":\"isolate\"} to give the world a Functions worker of its own, or {\"functions\":\"none\"} to clone the data without them",
       "RESOURCE_EXHAUSTED : the daemon holds as many worlds as it can; delete one first or raise daemon.maxWorlds / FIREEMU_MAX_WORLDS",
       "RESOURCE_EXHAUSTED : another world would come too close to the open file limit; delete one or raise it (ulimit -n)",
+      "FAILED_PRECONDITION : no Functions are running, so there are none to isolate; leave \"functions\" out",
   };
   if (made == FEMU_WORLD_CREATE_FAILED) {
     return world_error(srv, reply, 500U, "Internal Server Error", "INTERNAL : the world could not be created; nothing was left behind");
+  }
+  if (made == FEMU_WORLD_START_FAILED) {
+    femu_sbuf_t why;
+    femu_sbuf_init(&why, &srv->scratch_arena, 256U);
+    (void)femu_sbuf_puts(&why, "INTERNAL : the Functions of the world did not start: ");
+    (void)femu_sbuf_puts(&why, femu_worlds_start_error(srv));
+    femu_slice_t text;
+    (void)femu_sbuf_put_byte(&why, '\0');
+    return world_error(srv, reply, 500U, "Internal Server Error",
+                       femu_sbuf_finish_arena(&why, &text) ? (const char *)text.ptr : "INTERNAL");
   }
   uint16_t status = (uint16_t)femu_world_admit_status(made);
   if (made != FEMU_WORLD_ADMIT_OK) {

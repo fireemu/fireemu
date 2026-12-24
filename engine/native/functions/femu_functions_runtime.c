@@ -74,6 +74,14 @@ static inline bool femu_fn_worker_keep_dotenv_host(bool firestore_key, uint16_t 
   return !storage_key || storage_port == 0U;
 }
 
+/* Whether the worker is given the Pub/Sub port. A test world's worker always is: a dotenv file may name the parent's. */
+static inline bool femu_fn_worker_names_pubsub(bool is_python, bool is_world, uint16_t port)
+  _ensures(return == (port != 0U && (is_python || is_world)))
+{
+  if (port == 0U) return false;
+  return is_python || is_world;
+}
+
 typedef struct {
   int64_t at_ms;
   uint32_t job;
@@ -1216,6 +1224,12 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
              femu_server_connect_host(rt->srv->bind_hosts.eventarc, host_buf),
              (unsigned)rt->srv->bound_product_port[FEMU_PRODUCT_EVENTARC]);
   }
+  /* A test world always names its own port: the one in the user's dotenv files, if any, is the parent's. */
+  if (femu_fn_worker_names_pubsub(rt->is_python, rt->srv->world_parent != NULL, rt->srv->bound_product_port[FEMU_PRODUCT_PUBSUB])) {
+    snprintf(fixed_vars[n_fixed++], 512U, "PUBSUB_EMULATOR_HOST=%s:%u",
+             femu_server_connect_host(rt->srv->bind_hosts.pubsub, host_buf),
+             (unsigned)rt->srv->bound_product_port[FEMU_PRODUCT_PUBSUB]);
+  }
   snprintf(fixed_vars[n_fixed++], 512U, "CLOUDSDK_CONFIG=%s/gcloud", rt->sandbox_dir);
   snprintf(fixed_vars[n_fixed++], 512U, "GOOGLE_APPLICATION_CREDENTIALS=%s/no-credentials.json", rt->sandbox_dir);
   if (rt->is_python) {
@@ -1226,10 +1240,6 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
     snprintf(fixed_vars[n_fixed++], 512U, "K_REVISION=1");
     snprintf(fixed_vars[n_fixed++], 512U, "PORT=80");
     snprintf(fixed_vars[n_fixed++], 512U, "TZ=UTC");
-    if (rt->srv->bound_product_port[FEMU_PRODUCT_PUBSUB])
-      snprintf(fixed_vars[n_fixed++], 512U, "PUBSUB_EMULATOR_HOST=%s:%u",
-               femu_server_connect_host(rt->srv->bind_hosts.pubsub, host_buf),
-               (unsigned)rt->srv->bound_product_port[FEMU_PRODUCT_PUBSUB]);
     snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_PYTHON_SANDBOX=%s", rt->sandbox_dir);
     snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_PYTHON_WATCH=1");
     snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_PYTHON_ISOLATE=%d", isolated);

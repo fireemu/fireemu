@@ -186,10 +186,12 @@ async function captureBaseline(active,timeout=5000){
 const cloneWorld=(parent,cloneOptions)=>parent.queue.ordered(async()=>{
   check(parent);
   const source=parent.current;
-  const descriptor=await requestFor(source,'POST','/v1/worlds',{...cloneOptions});
+  // A clone with Functions of its own is ready once its worker is, which may take as long as a start of the parent.
+  const isolated=cloneOptions?.functions==='isolate';
+  const descriptor=await requestFor(source,'POST','/v1/worlds',{...cloneOptions},isolated?AbortSignal.timeout(parent.options.startupTimeoutMs??60_000):undefined);
   const id=descriptor.id;
   const directory=join(source.directory,'clones',id);
-  const core=createCore({id,directory,options:parent.options,services:parent.services.filter(name=>!functionsSelected([name])),config:parent.config,generation:parent.generation});
+  const core=createCore({id,directory,options:parent.options,services:isolated?parent.services:parent.services.filter(name=>!functionsSelected([name])),config:parent.config,generation:parent.generation});
   core.snapshotLog=parent.snapshotLog;
   let world;
   const stopCommands=async()=>{

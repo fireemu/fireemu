@@ -1,0 +1,9 @@
+# Clocks, Security Rules and Functions of test worlds (test/test_world_clone_isolated.inc).
+test_world_isolated_clocks
+test_world_isolated_rules
+test_world_isolated_functions
+test_world_isolated_functions_clock
+test_world_isolated_functions_teardown
+test_world_isolated_functions_refused
+test_world_isolated_functions_services
+test_world_isolated_functions_waiting
