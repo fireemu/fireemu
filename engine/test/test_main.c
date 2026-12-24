@@ -31933,6 +31933,7 @@ static void check_regex_http(const char *condition, const char *fault, uint16_t 
 #include "test_strict_firestore_5.inc"
 #include "test_strict_firestore_6.inc"
 #include "test_strict_firestore_7.inc"
+#include "test_fs_query_fast.inc"
 #include "test_mut_storage_appcheck.inc"
 #include "test_mut_core.inc"
 #include "test_java_parity.inc"

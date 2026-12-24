@@ -46,4 +46,28 @@ static inline bool ws_listen_initial(bool supplied, bool matches, bool nonempty)
   return nonempty;
 }
 
+/* Hashing a place walks all of it. Only a listen that names a hash needs one: against none, and against the empty
+ * string, it is enough to know whether the place holds a value. */
+static inline bool ws_listen_hashed(bool string, size_t length)
+  _ensures(return == (string && length > 0))
+{
+  return string && length > 0U;
+}
+
+/* Whether a view shows a value: neither null, nor the empty object of a query without results. */
+static inline bool ws_listen_holds(bool null, bool object, size_t members)
+  _ensures(return == (!null && !(object && members == 0)))
+{
+  if (null) return false;
+  return !object || members > 0U;
+}
+
+/* Whether the hash of the listen is that of the place, which is the empty string when the place holds nothing. */
+static inline bool ws_listen_matches(bool hashed, bool equal, bool empty, bool holds)
+  _ensures(return == (hashed ? equal : empty && !holds))
+{
+  if (hashed) return equal;
+  return empty && !holds;
+}
+
 #endif

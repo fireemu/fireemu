@@ -1,6 +1,7 @@
 #include "femu_fn_core_paths.h"
 #include "femu_fn_core_rules.h"
 #include "femu_fn_core_bytes.h"
+#include "femu_fn_node_start.h"
 #include "femu_functions_discovery.h"
 #include "femu_functions_pal.h"
 #include <ctype.h>
@@ -351,36 +352,50 @@ static bool discover(Candidates *c) {
   return first;
 }
 
-static bool find_node(femu_node_location_t *node, bool worker) {
-  *node = (femu_node_location_t){0};
-  const char *env = getenv("FIREEMU_NODE");
-  Candidates c = {0};
-  bool first = false;
+/* The programs to try, in order. `*fallback` is where the system's own begin. False when FIREEMU_NODE names no program. */
+static bool collect(Candidates *c, const char *env, bool worker, bool *first, size_t *fallback) {
+  *first = false;
   if (env) {
     if (!femu_fn_path_absolute((const uint8_t *)env, strlen(env), FEMU_DISCOVERY_WINDOWS) || strlen(env) >= PATH_MAX || !regular(env, true)) {
       return false;
     }
-    candidate(&c, env);
+    candidate(c, env);
   } else
-    first = discover(&c);
-  size_t fallback = c.count;
+    *first = discover(c);
+  *fallback = c->count;
   if (worker && !env) {
-    candidate(&c, "/opt/homebrew/bin/node");
-    candidate(&c, "/usr/local/bin/node");
-    candidate(&c, "/usr/bin/node");
+    candidate(c, "/opt/homebrew/bin/node");
+    candidate(c, "/usr/local/bin/node");
+    candidate(c, "/usr/bin/node");
   }
+  return true;
+}
+
+static bool node_version(const char *path, char version[258], char error[256]) {
+  char out[258];
+  if (!probe(path, false, out, error)) return false;
+  char *start = out + trim_line((uint8_t *)out, strlen(out)).start;
+  if (*start == 'v') start++;
+  if (!femu_fn_version_ok((const uint8_t *)start, strlen(start))) {
+    strcpy(error, "Node --version returned an unrecognised version");
+    return false;
+  }
+  strcpy(version, start);
+  return true;
+}
+
+static bool find_node(femu_node_location_t *node, bool worker) {
+  *node = (femu_node_location_t){0};
+  const char *env = getenv("FIREEMU_NODE");
+  Candidates c = {0};
+  bool first;
+  size_t fallback;
+  if (!collect(&c, env, worker, &first, &fallback)) return false;
   char (*errors)[256] = node->errors;
   for (size_t i = 0; i < c.count; i++) {
-    char out[258], feature[258];
-    if (!probe(c.paths[i], false, out, errors[i]))
+    char version[258], feature[258];
+    if (!node_version(c.paths[i], version, errors[i]))
       continue;
-    char *version = out + trim_line((uint8_t *)out, strlen(out)).start;
-    if (*version == 'v')
-      version++;
-    if (!femu_fn_version_ok((const uint8_t *)version, strlen(version))) {
-      strcpy(errors[i], "Node --version returned an unrecognised version");
-      continue;
-    }
     if (!probe(c.paths[i], true, feature, errors[i]))
       continue;
     char *flag = feature + trim_line((uint8_t *)feature, strlen(feature)).start;
@@ -403,6 +418,33 @@ bool femu_find_node(femu_node_location_t *node) {
 
 bool femu_find_worker_node(femu_node_location_t *node) {
   return find_node(node, true);
+}
+
+/* Whether the file is Node itself, which a worker can start without a check. Version managers copy their shims to
+ * node.exe on Windows, so nothing is taken for Node there. */
+static bool node_direct(const char *path) {
+  char real[PATH_MAX], head[2];
+  if (FEMU_DISCOVERY_WINDOWS || !realpath(path, real)) return false;
+  FILE *file = fopen(real, "rb");
+  if (!file) return false;
+  bool read = fread(head, 1U, sizeof head, file) == sizeof head;
+  fclose(file);
+  size_t len = strlen(real), base = femu_fn_base_name((const uint8_t *)real, len);
+  return read && femu_fn_rt_node_direct((const uint8_t *)real + base, len - base, head[0] == '#' && head[1] == '!');
+}
+
+bool femu_first_worker_node(char path[PATH_MAX]) {
+  Candidates c = {0};
+  bool first;
+  size_t fallback;
+  if (!collect(&c, getenv("FIREEMU_NODE"), true, &first, &fallback)) return false;
+  for (size_t i = 0; i < c.count; i++) {
+    char version[258], error[256];
+    if (!node_direct(c.paths[i]) && !node_version(c.paths[i], version, error)) continue;
+    strcpy(path, c.paths[i]);
+    return true;
+  }
+  return false;
 }
 
 bool femu_functions_runtime_supported(const char *runtime) {

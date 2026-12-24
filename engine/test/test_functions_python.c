@@ -73,6 +73,30 @@ void test_functions_python(void) {
     assert(!setenv("PATH", root, 1) && !setenv("VOLTA_HOME", root, 1) && !unsetenv("FIREEMU_NODE"));
     femu_node_location_t found;
     assert(femu_find_node(&found) && !strcmp(found.path, scripts[1]));
+    /* A worker starts on the first Node: a program of that name as it is, a shim once it tells a version. */
+    assert(femu_first_worker_node(result) && !strcmp(result, scripts[1]));
+    char node[PATH_MAX], other[PATH_MAX];
+    assert((size_t)snprintf(node, sizeof node, "%s/node", root) < sizeof node);
+    assert((size_t)snprintf(other, sizeof other, "%s/version-manager", root) < sizeof other);
+    static const struct { const char *text; bool link, taken; } firsts[] = {
+        {"\177ELF, which nothing runs to find out", false, true}, /* itself, run or not */
+        {"\177ELF", true, false},                                /* a link to a shim, which does not run */
+        {"#!/bin/sh\nexit 126\n", false, false},                /* a script, which fails */
+        {"#!/bin/sh\necho 22\n", false, false},                 /* no version */
+        {"#!/bin/sh\n[ $# = 1 ] && echo v22.1.0\n", false, true}, /* a shim that works, asked once */
+        {"#", false, false}};                                     /* too short for a program */
+    for (size_t i = 0; i < sizeof firsts / sizeof firsts[0]; i++) {
+      fixture_file(firsts[i].link ? other : node, firsts[i].text);
+      assert(!chmod(firsts[i].link ? other : node, 0700));
+      assert(!firsts[i].link || !symlink(other, node));
+      assert(femu_first_worker_node(result) && !strcmp(result, firsts[i].taken ? node : scripts[1]));
+      /* The full search runs each of them, and takes none. */
+      assert(femu_find_worker_node(&found) && !strcmp(found.path, scripts[1]));
+      assert(!unlink(node) && (!firsts[i].link || !unlink(other)));
+    }
+    assert(!setenv("FIREEMU_NODE", "relative/node", 1) && !femu_first_worker_node(result));
+    assert(!setenv("FIREEMU_NODE", scripts[0], 1) && femu_first_worker_node(result) && !strcmp(result, scripts[0]));
+    assert(!unsetenv("FIREEMU_NODE"));
     assert(!strcmp(found.source, "VOLTA_HOME") && !strcmp(found.version, "20.0.0"));
     for (size_t i = 0; i < 4; i++) {
       assert(!(saved[i] ? setenv(keys[i], saved[i], 1) : unsetenv(keys[i])));

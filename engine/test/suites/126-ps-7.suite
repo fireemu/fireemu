@@ -14,6 +14,8 @@ test_ps_7_grpc_bounds
 test_ps_7_port
 test_ps_7_grpc_port
 test_ps_7_grpc_port_timing
+test_ps_7_pull_wakes
+test_ps_7_pull_wakes_many
 test_ps_7_admission
 test_ps_7_stream_open
 test_ps_7_stream_credit

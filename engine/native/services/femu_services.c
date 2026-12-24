@@ -75,6 +75,8 @@ femu_timestamp_t femu_services_i128_to_ts(femu_i128_t now)
 #include "femu_fs_rest_write_shape.h"
 #include "femu_fs_rest_mask.h"
 #include "femu_fs_json_container.h"
+#include "femu_fs_raw_row.h"
+#include "femu_fs_raw_value.h"
 #include "femu_fs_ids.h"
 #include "femu_fs_field_path.h"
 #include "femu_fs_value_limits.h"
@@ -3126,6 +3128,20 @@ static bool encode_pb_value_mode(svc_buf_t *b, const femu_value_t *fv, uint32_t 
   }
 }
 
+/* Copies stored `1: entry` fields as the `2: entry` fields of a Document. */
+static bool sbuf_put_stored_entries(svc_buf_t *b, femu_slice_t entries) {
+  size_t from = b->len;
+  if (!sbuf_put(b, entries.ptr, entries.len)) return false;
+  size_t body;
+  for (size_t at = from; at < b->len;) {
+    size_t last = femu_fs_raw_span(b->buf, at + 1U, b->len, &body);
+    if (last == 0U) return false;
+    b->buf[at] = 0x12U;
+    at = last;
+  }
+  return true;
+}
+
 bool femu_fs_doc_to_pb(const femu_fs_doc_t *doc,
                        const femu_fs_mask_t *mask,
                        femu_arena_t *arena,
@@ -3133,13 +3149,17 @@ bool femu_fs_doc_to_pb(const femu_fs_doc_t *doc,
   femu_value_t projected;
   if (!apply_projection_mask(&doc->fields_map, mask, arena, &projected)) return false;
 
+  /* A query row whose stored entries are already in encoded form carries them whole, as bytes. */
+  bool stored = projected.kind == FEMU_VAL_BYTES;
+  femu_slice_t entries = stored ? projected.u.slice_val : (femu_slice_t){0};
   svc_buf_t b;
   sbuf_init(&b, arena, 256U);
-  if (!sbuf_put_tag_len(&b, 1U, doc->name.len) || !sbuf_put(&b, doc->name.ptr, doc->name.len)) {
+  if (!sbuf_put_tag_len(&b, 1U, doc->name.len) || !sbuf_put(&b, doc->name.ptr, doc->name.len) ||
+      (stored && !sbuf_put_stored_entries(&b, entries))) {
     sbuf_free(&b);
     return false;
   }
-  for (size_t i = 0U;; i++) {
+  for (size_t i = 0U; !stored; i++) {
     uint32_t tag = femu_svc_doc_tag(false, i, projected.u.map_val.count);
     if (!tag) break;
     if (!encode_pb_map_entry_mode(

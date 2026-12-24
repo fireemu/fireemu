@@ -5,6 +5,7 @@
   X(test_rtdb_ws_reload) \
   X(test_rtdb_ws_bound) \
   X(test_rtdb_ws_priority) \
+  X(test_rtdb_ws_listen_hashes) \
   X(test_rtdb_ws_edges) \
   X(test_rtdb_lp_port) \
   X(test_rtdb_ws_port) \
@@ -2069,6 +2070,85 @@ static FEMU_TEST_NOINLINE void test_rtdb_ws_priority(void) {
   rt_ws_expect(ws, &log, "p", "{\"p\":\"a\",\"d\":{\".value\":1,\".priority\":4}}", "\"s\":\"ok\"");
   rt_ws_expect(ws, &log, "q", "{\"p\":\"a/.priority\"}", "\"d\":4.0}");
   rt_ws_expect(ws, &log, "p", "{\"p\":\"a/.priority\",\"d\":5}", "\"d\":5}");
+  femu_rtdb_ws_disconnect(ws, 100, NULL);
+  rt5_end(db);
+}
+
+size_t femu_rtdb_ws_debug_hashes(void);
+void femu_rtdb_ws_debug_reference(bool on);
+
+/* The hash of a place: whole, of its first child, or of no child. */
+static void rt_ws_place_hash(femu_rtdb_db_t *db, const char *place, size_t query, char hash[FEMU_RTDB_HASH_CAP]) {
+  const femu_rtdb_tree_t *tree = femu_rtdb_db_tree(db, femu_slice_from_cstr("demo-test"));
+  femu_rtdb_limits_t limits = femu_rtdb_limits_production();
+  femu_rtdb_path_t path;
+  CHECK(femu_rtdb_path_parse((const uint8_t *)place, strlen(place), &limits, &path) == FEMU_RTDB_OK);
+  CHECK(tree != NULL);
+  hash[0] = '\0';
+  if (query == 0U) {
+    CHECK(femu_rtdb_etag_at(tree, &path, hash) == FEMU_RTDB_OK);
+    if (strcmp(hash, "null_etag") == 0) hash[0] = '\0';
+  } else if (query == 1U && (strcmp(place, "v/tree") == 0 || strcmp(place, "v/list") == 0)) {
+    femu_slice_t first = femu_slice_from_cstr(strcmp(place, "v/tree") == 0 ? "a" : "0");
+    CHECK(femu_rtdb_children_hash(tree, &path, &first, 1U, hash) == FEMU_RTDB_OK);
+  }
+}
+
+/* Every hash a listen can bring against every kind of place, with and without a query: the frames are those of a
+ * listen that always hashes the place, and only a listen with a hash to compare does. */
+static FEMU_TEST_NOINLINE void test_rtdb_ws_listen_hashes(void) {
+  static const char *const places[] = {"nothing", "v/leaf", "v/ranked", "v/tree", "v/list", "v/ranked/.priority",
+                                       "v/leaf/.priority", "v/zero", "v/empty"};
+  static const char *const queries[] = {"", ",\"t\":7,\"q\":{\"i\":\".key\",\"l\":1,\"vf\":\"l\"}",
+                                        ",\"t\":7,\"q\":{\"i\":\".key\",\"sp\":\"zz\"}"};
+  enum { HASHES = 7 };
+  femu_rtdb_db_t *db = rt5_db(false, false);
+  rt_ws_log_t log = {0};
+  femu_rtdb_ws_t *ws = rt_ws_open_test(db, &log);
+  rt_ws_expect(ws, &log, "p",
+               "{\"p\":\"v\",\"d\":{\"leaf\":1,\"zero\":0,\"empty\":\"\",\"list\":[1,2],"
+               "\"ranked\":{\".value\":\"x\",\".priority\":4},\"tree\":{\".priority\":2,\"a\":{\"b\":true},\"c\":3}}}",
+               "\"s\":\"ok\"");
+  size_t sent = 0U, kept = 0U;
+  for (size_t p = 0U; p < sizeof(places) / sizeof(places[0]); p++) {
+    for (size_t q = 0U; q < sizeof(queries) / sizeof(queries[0]); q++) {
+      for (int h = 0; h < HASHES; h++) {
+        char hash[128] = "", body[512];
+        if (h == 1) snprintf(hash, sizeof(hash), ",\"h\":\"\"");
+        if (h == 2 || h == 3) {
+          /* The hash of the place, and one that differs in its last character. */
+          char value[FEMU_RTDB_HASH_CAP];
+          rt_ws_place_hash(db, places[p], q, value);
+          if (value[0] == '\0') continue;
+          if (h == 3) value[strlen(value) - 2U] ^= 1;
+          snprintf(hash, sizeof(hash), ",\"h\":\"%s\"", value);
+        }
+        if (h == 4) snprintf(hash, sizeof(hash), ",\"h\":\"x\"");
+        if (h == 5) snprintf(hash, sizeof(hash), ",\"h\":null");
+        if (h == 6) snprintf(hash, sizeof(hash), ",\"h\":0");
+        snprintf(body, sizeof(body), "{\"p\":\"%s\"%s%s}", places[p], queries[q], hash);
+        rt_ws_log_t got[2];
+        for (int plain = 0; plain < 2; plain++) {
+          femu_rtdb_ws_debug_reference(plain != 0);
+          size_t before = femu_rtdb_ws_debug_hashes();
+          rt_ws_expect(ws, &log, "q", body, "\"s\":\"ok\"");
+          got[plain] = log;
+          CHECK(femu_rtdb_ws_debug_hashes() - before == (plain || (h >= 2 && h <= 4) ? 1U : 0U));
+          rt_ws_expect(ws, &log, "n", body, "\"s\":\"ok\"");
+        }
+        femu_rtdb_ws_debug_reference(false);
+        if (got[0].count != got[1].count || strcmp(got[0].text, got[1].text) != 0)
+          fprintf(stderr, "listen %s: %s, not %s\n", body, got[0].text, got[1].text);
+        CHECK(got[0].count == got[1].count && strcmp(got[0].text, got[1].text) == 0);
+        if (got[0].count > 1U) sent++;
+        else kept++;
+        /* The first query of the table is none: there the outcome is known. */
+        bool holds = p != 0U && p != 6U;
+        if (q == 0U) CHECK((got[0].count == 2U) == (h == 0 || h == 1 ? holds : h != 2));
+      }
+    }
+  }
+  CHECK(sent > 0U && kept > 0U);
   femu_rtdb_ws_disconnect(ws, 100, NULL);
   rt5_end(db);
 }

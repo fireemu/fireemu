@@ -17,15 +17,16 @@
 #include "femu_wire.h"
 #include "femu_world_clone_rules.h"
 
-/* `pull_unary` (lib.rs:1101): the cadence and the bound of a waiting strict unary Pull. */
-#define PULL_POLL_MS 25U
+/* The cadence of the streams and push subscriptions while nothing tells of a change. */
+#define DELIVERY_POLL_MS 25U
+/* `pull_unary` (lib.rs:1101): a waiting strict unary Pull runs again on a change, and after a second without one. */
+#define PULL_RECHECK_MS 1000U
 #define PULL_WAIT_MS 20000U
 
-/* A held strict unary Pull: a copy of its request, polled until it delivers, fails or times out. */
+/* A held strict unary Pull: a copy of its request, run again until it delivers, fails or times out. */
 typedef struct {
   femu_conn_ref_t conn;
   bool keep_alive;
-  uint64_t next_poll_ms;
   uint8_t *bytes; /* method, path, query and body, back to back */
   size_t method_len, path_len, query_len, body_len;
   femu_http_header_t headers[8];
@@ -56,6 +57,10 @@ typedef struct {
   char *unary_message; /* the last unary status message, alive until the next call */
   bool delivery_stale; /* a request may have changed what the streams and push subscriptions can deliver */
   uint64_t next_delivery_poll_ms;
+  /* When the waiting Pulls run again. The counters tell of a message published or leased without a request. */
+  bool pulls_stale;
+  uint64_t pulls_run_ms, pulls_lapse_ms;
+  uint64_t seen_messages, seen_leases;
   femu_ps_pusher_t *pusher;
   ps_neg_entry_t *neg;
   size_t neg_count, neg_cap;
@@ -71,8 +76,14 @@ struct grpc_pull {
   size_t request_len;
   bool has_request;
   bool waiting; /* listed in `port->pulls` */
-  uint64_t next_poll_ms, deadline_ms;
+  uint64_t deadline_ms;
 };
+
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+/* The runs of waiting Pulls, the first one of a gRPC Pull included. */
+static size_t s_pull_runs;
+size_t femu_ps_port_debug_pull_runs(void) { return s_pull_runs; }
+#endif
 
 static uint64_t monotonic_ns(void) {
   struct timespec ts;
@@ -434,12 +445,15 @@ static void grpc_pull_unlist(grpc_pull_t *pull) {
 
 /* Runs the Pull. Answers and ends the stream unless a strict Pull found nothing and may still wait (and `final` is
  * false), in which case it stays listed. */
-static void grpc_pull_run(femu_server_t *srv, grpc_pull_t *pull, bool final) {
+static void grpc_pull_run(femu_server_t *srv, grpc_pull_t *pull, femu_ps_reading_t at, bool final) {
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  s_pull_runs++;
+#endif
   femu_slice_t auth = femu_slice_from_bytes((const uint8_t *)pull->authorization, pull->authorization_len);
   femu_ps_grpc_reply_t reply;
   femu_ps_grpc_reply_init(&reply);
   (void)femu_ps_grpc_unary(&pull->port->svc, femu_slice_from_cstr(PULL_PATH), &auth, auth.len > 0U ? 1U : 0U, false,
-                           femu_slice_from_bytes(pull->request, pull->request_len), read_clocks(srv), &reply);
+                           femu_slice_from_bytes(pull->request, pull->request_len), at, &reply);
   if (femu_ps_pull_keeps_waiting(reply.may_wait, final)) {
     femu_ps_grpc_reply_free(&reply);
     return;
@@ -476,9 +490,10 @@ static void grpc_pull_half_close(femu_server_t *srv, femu_grpc_stream_ref_t ref,
   }
   port->pulls[port->pull_count++] = pull;
   pull->waiting = true;
-  pull->next_poll_ms = port->tick_ms + PULL_POLL_MS;
   pull->deadline_ms = port->tick_ms + PULL_WAIT_MS;
-  grpc_pull_run(srv, pull, false);
+  /* What it leases, and when that lapses, matters to the others. The next tick runs it again and sets the time. */
+  port->delivery_stale = true;
+  grpc_pull_run(srv, pull, read_clocks(srv), false);
 }
 
 static void grpc_pull_end(femu_server_t *srv, void *state, bool cancelled) {
@@ -489,19 +504,17 @@ static void grpc_pull_end(femu_server_t *srv, void *state, bool cancelled) {
   grpc_pull_free(pull);
 }
 
-/* Polls the waiting Pulls every 25 ms; at 20 s the last (empty) answer goes out. A run may end the stream, which
- * unlists it, so the walk restarts from the list as it is. */
-static void grpc_pulls_tick(femu_server_t *srv, ps_port_t *port, uint64_t now) {
+/* Runs the waiting gRPC Pulls when they are due; at 20 s the last (empty) answer goes out. A run may end the stream,
+ * which unlists it, so the walk restarts from the list as it is. */
+static void grpc_pulls_tick(femu_server_t *srv, ps_port_t *port, uint64_t now, femu_ps_reading_t at, bool due) {
   for (size_t i = 0U; i < port->pull_count;) {
     grpc_pull_t *pull = port->pulls[i];
-    uint32_t action = femu_ps_pull_tick(now, pull->deadline_ms, pull->next_poll_ms);
+    uint32_t action = femu_ps_pull_tick(now, pull->deadline_ms, due);
     if (action == 0U) {
       i++;
       continue;
     }
-    bool final = action == 2U;
-    pull->next_poll_ms = now + PULL_POLL_MS;
-    grpc_pull_run(srv, pull, final);
+    grpc_pull_run(srv, pull, at, action == 2U);
     if (i < port->pull_count && port->pulls[i] == pull) i++;
   }
 }
@@ -695,7 +708,6 @@ static femu_product_verdict_t ps_on_request(femu_server_t *srv, void *ctx, femu_
   if (reply.may_wait) {
     held_pull_t *h = hold_copy(&request, conn, req->keep_alive);
     if (h != NULL && held_add(port, h)) {
-      h->next_poll_ms = port->tick_ms + PULL_POLL_MS;
       h->last = reply;
       if (femu_product_hold(srv, conn, PULL_WAIT_MS)) return FEMU_PRODUCT_HELD;
       held_remove(port, port->held_count - 1U);
@@ -710,21 +722,17 @@ static femu_product_verdict_t ps_on_request(femu_server_t *srv, void *ctx, femu_
 
 static void streams_poll(femu_server_t *srv);
 
-static void ps_on_tick(femu_server_t *srv, void *ctx, uint64_t tick_ms) {
-  ps_port_t *port = (ps_port_t *)ctx;
-  port->tick_ms = tick_ms;
-  uint64_t now = tick_ms;
+/* Runs the waiting REST Pulls. */
+static void held_pulls_run(femu_server_t *srv, ps_port_t *port, femu_ps_reading_t at) {
   for (size_t i = 0U; i < port->held_count;) {
     held_pull_t *h = port->held[i];
-    if (!femu_ps_hold_due(now, h->next_poll_ms)) {
-      i++;
-      continue;
-    }
-    h->next_poll_ms = now + PULL_POLL_MS;
     femu_ps_rest_request_t request = held_request(h);
     femu_ps_rest_reply_t reply;
     femu_ps_rest_reply_init(&reply);
-    femu_ps_rest_handle(&port->svc, &request, read_clocks(srv), &reply);
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+    s_pull_runs++;
+#endif
+    femu_ps_rest_handle(&port->svc, &request, at, &reply);
     if (reply.may_wait) {
       femu_ps_rest_reply_free(&h->last);
       h->last = reply;
@@ -736,11 +744,47 @@ static void ps_on_tick(femu_server_t *srv, void *ctx, uint64_t tick_ms) {
     femu_ps_rest_reply_free(&reply);
     held_free(h);
   }
-  grpc_pulls_tick(srv, port, now);
+}
+
+/* Runs the waiting Pulls when something may have come for them: a request, a message published or leased by any other
+ * path, a lease or a retry time that lapses, or the recheck. The runs and the next lapse share one reading of the
+ * clocks, so that a lease which lapses in between is seen by the one or the other. */
+static void pulls_tick(femu_server_t *srv, ps_port_t *port, uint64_t now) {
+  if (port->held_count == 0U && port->pull_count == 0U) return;
+  const femu_ps_broker_t *broker = femu_ps_registry_broker(port->svc.reg);
+  if (port->delivery_stale || broker->message_counter != port->seen_messages || broker->ack_rng != port->seen_leases) {
+    port->pulls_stale = true;
+  }
+  bool due = femu_ps_pull_wake_due(port->pulls_stale, now, port->pulls_run_ms,
+                                   femu_ps_pull_wake_spacing(port->held_count + port->pull_count),
+                                   port->pulls_lapse_ms, port->pulls_run_ms + PULL_RECHECK_MS);
+  femu_ps_reading_t at = read_clocks(srv);
+  if (due) {
+    /* A run may publish to a dead letter topic: the count before the runs makes the next tick look again. */
+    port->seen_messages = broker->message_counter;
+    port->pulls_stale = false;
+    port->pulls_run_ms = now;
+    held_pulls_run(srv, port, at);
+  }
+  grpc_pulls_tick(srv, port, now, at, due);
+  if (due) {
+    femu_ps_times_t times = femu_ps_service_times(&port->svc, at);
+    int64_t lapse;
+    port->pulls_lapse_ms = femu_ps_next_deadline(port->svc.reg, times, &lapse)
+                               ? femu_ps_pull_wake_ms(now, times.delivery, lapse) : UINT64_MAX;
+    port->seen_leases = broker->ack_rng;
+  }
+}
+
+static void ps_on_tick(femu_server_t *srv, void *ctx, uint64_t tick_ms) {
+  ps_port_t *port = (ps_port_t *)ctx;
+  port->tick_ms = tick_ms;
+  uint64_t now = tick_ms;
+  pulls_tick(srv, port, now);
   bool due = femu_ps_clock_poll_due(port->delivery_stale, now, port->next_delivery_poll_ms);
   if (due) {
     port->delivery_stale = false;
-    port->next_delivery_poll_ms = now + PULL_POLL_MS;
+    port->next_delivery_poll_ms = now + DELIVERY_POLL_MS;
     streams_poll(srv);
   }
   bool rescan = femu_ps_pusher_take_rescan(port->pusher);

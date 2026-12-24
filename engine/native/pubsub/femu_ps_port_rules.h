@@ -125,21 +125,6 @@ static inline bool femu_ps_neg_evicts(size_t count)
   return count >= 4096U;
 }
 
-/* A waiting gRPC Pull at `now`: 0 not yet due, 1 polled again, 2 its 20 s are over (the last answer goes out). */
-static inline uint32_t femu_ps_pull_tick(uint64_t now, uint64_t deadline, uint64_t next_poll)
-  _ensures(return == (now >= deadline ? 2 : (now < next_poll ? 0 : 1)))
-{
-  if (now >= deadline) return 2U;
-  return now < next_poll ? 0U : 1U;
-}
-
-/* A held REST Pull is polled once `now` reaches its next poll. */
-static inline bool femu_ps_hold_due(uint64_t now, uint64_t next_poll)
-  _ensures(return == (now >= next_poll))
-{
-  return now >= next_poll;
-}
-
 /* A gRPC Pull stays listed when it may wait and its time is not over. */
 static inline bool femu_ps_pull_keeps_waiting(bool may_wait, bool final)
   _ensures(return == (may_wait && !final))
