@@ -45,11 +45,13 @@ typedef struct {
 } femu_world_ref_t;
 
 /* Makes and publishes a world of `root`. `name` may be empty: the world is then called by its id. `functions` is a
- * FEMU_WORLD_FUNCTIONS_* mode. Returns FEMU_WORLD_ADMIT_*, FEMU_WORLD_CREATE_FAILED when memory, a descriptor or a
+ * FEMU_WORLD_FUNCTIONS_* mode. Returns FEMU_WORLD_BUSY while the root pumps, FEMU_WORLD_ADMIT_* on admission,
+ * FEMU_WORLD_CREATE_FAILED when memory, a descriptor or a
  * ruleset failed on the way, or FEMU_WORLD_START_FAILED when its Functions did not start (femu_worlds_start_error says
  * why); unless it is FEMU_WORLD_ADMIT_OK nothing changed, and no descriptor and no process is left. */
 #define FEMU_WORLD_CREATE_FAILED 6U
 #define FEMU_WORLD_START_FAILED 7U
+#define FEMU_WORLD_BUSY 8U
 uint32_t femu_worlds_create(femu_server_t *root, femu_slice_t name, uint32_t functions, femu_world_ref_t *out);
 /* Why the Functions of the last world did not start; empty when they did. Valid until the next creation. */
 const char *femu_worlds_start_error(const femu_server_t *root);

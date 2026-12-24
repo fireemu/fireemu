@@ -3006,16 +3006,25 @@ bool femu_fn_test_python_hellos(const char **frames, size_t count, bool timers, 
 }
 #endif
 
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+/* Tests can let a real worker respond, then resume the waiter at its deadline. */
+void (*femu_fn_test_wait_deadline)(int fd, uint64_t *deadline);
+#endif
+
 static bool rt_wait_for_hello(femu_fn_runtime_t *rt, uint64_t timeout_ms, char *err_buf, size_t err_cap) {
   /* A reset can pump an HTTP request from the very worker whose hello we await. */
   bool was_waiting = rt->waiting_recovery;
   rt->waiting_recovery = true;
   uint64_t started = rt_mono_ms();
   uint64_t deadline = started + timeout_ms;
-  while (femu_fn_rt_hello_wait(rt_is_stopping(rt), rt->hello_received, rt->startup_failed, rt_mono_ms() < deadline)) {
-    if (rt->stdout_fd >= 0) rt_on_stdout_readable(rt);
-    if (rt->stderr_fd >= 0) rt_on_stderr_readable(rt);
-    if (rt->hello_received || rt->startup_failed || rt_is_stopping(rt)) break;
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  if (femu_fn_test_wait_deadline) femu_fn_test_wait_deadline(rt->stdout_fd, &deadline);
+#endif
+  while (!rt_is_stopping(rt) && !rt->hello_received && !rt->startup_failed) {
+    /* A sibling can hold the reactor past the deadline with our hello already in the pipe. */
+    rt_on_stdout_readable(rt);
+    rt_on_stderr_readable(rt);
+    if (!femu_fn_rt_hello_wait(rt_is_stopping(rt), rt->hello_received, rt->startup_failed, rt_mono_ms() < deadline)) break;
     /* Admission is closed during startup, so a waiting client keeps its listener readable and the event
      * loop would return at once. Sleep on the worker's pipes instead, then let the server notice a stop
      * request without blocking. */

@@ -265,6 +265,7 @@ typedef struct {
   bool await_idle_keep_alive;
   uint64_t await_idle_deadline_mono_ms;
   bool peer_eof;
+  uint64_t pending_world; /* Roll back this generation if its creation reply cannot be written. */
   bool sent_100_continue;
   /* Set while the control port answers a request of its own routes (control API, App Check): every reply to it,
    * a deferred one included, carries the reference's `with_cors` headers for `cors_origin` (`*` when empty). */
@@ -663,6 +664,7 @@ typedef struct {
   femu_http_header_t headers[FEMU_SERVER_ROUTE_MAX_HEADERS];
   size_t header_count;
   femu_slice_t body;
+  femu_conn_t *client; /* Request connection, when dispatched through the HTTP server. */
   char clock_body[FEMU_RFC3339_MAX_BYTES + 80U]; /* Dispatch-frame storage for reentrant clock notifications. */
   bool notify_listeners; /* the request changed documents: wake this connection's listen streams */
 } femu_server_route_reply_t;

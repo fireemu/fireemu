@@ -3,6 +3,7 @@
    FEMU_TEST_SUITES_WORLD_ISOLATED and test/suites/141-world-clone-isolated.suite. */
 
 #include <pthread.h>
+#include "femu_firebase_json.h"
 
 #define FEMU_TEST_SUITES_WORLD_ISOLATED(X) \
   X(test_world_isolated_clocks) \
@@ -209,6 +210,8 @@ static void wi_start(femu_server_t *srv, char *dir, size_t cap, bool virtual_tas
   femu_server_config_t cfg;
   s3_config(&cfg, true, true);
   cfg.functions_dir = dir;
+  cfg.has_functions_seed = true;
+  cfg.functions_seed = 1234567U;
   cfg.functions_tasks_virtual = virtual_tasks;
   cfg.functions_date_virtual = true;
   cfg.functions_date_configured = true;
@@ -333,7 +336,15 @@ static FEMU_TEST_NOINLINE void test_world_isolated_functions(void) {
            (unsigned)a.srv->bound_functions_port, (unsigned)a.srv->bound_product_port[FEMU_PRODUCT_TASKS],
            (unsigned)a.srv->bound_product_port[FEMU_PRODUCT_EVENTARC]);
   CHECK(strstr(json, text) != NULL);
-  wc_world_t b = wc_create(&srv, WI_ISOLATE), bare = wc_create(&srv, "{\"functions\":\"none\"}");
+  wc_world_t b = wc_create(&srv, WI_ISOLATE);
+  femu_fn_codebase_t source = {.name = "default"};
+  srv.world_config.codebases = &source;
+  srv.world_config.codebase_count = 1U;
+  wc_world_t bare = wc_create(&srv, "{\"functions\":\"none\"}");
+  CHECK(bare.srv->world_config.codebases == NULL && bare.srv->world_config.codebase_count == 0U);
+  CHECK(femu_server_world_config(&srv, true).codebases == &source);
+  srv.world_config.codebases = NULL;
+  srv.world_config.codebase_count = 0U;
   CHECK(bare.srv->fn_rt == NULL && bare.srv->bound_functions_port == 0U);
   CHECK(strstr(g_wc_resp, "\"functions\":null,\"tasks\":null,\"eventarc\":null") != NULL && strstr(g_wc_resp, "_FUNCTIONS_") == NULL);
 
@@ -407,6 +418,14 @@ static FEMU_TEST_NOINLINE void test_world_isolated_functions_clock(void) {
   CHECK(w->events_max_attempts == 9U && w->functions_task_name_hold_ms == 4321U && w->functions_task_name_hold_configured);
   CHECK(w->task_clock_only_caller_times && strcmp(w->blocking_kid, srv.blocking_kid) == 0);
   CHECK(strcmp(w->blocking_jwks, srv.blocking_jwks) == 0 && memcmp(&w->blocking_key, &srv.blocking_key, sizeof(srv.blocking_key)) == 0);
+  /* Each fresh sequence starts at the same configured seed. */
+  CHECK(w->world_config.has_functions_seed && w->world_config.functions_seed == 1234567U);
+  const char *path = "/v1/sessions/default/pubsub/topics/unused:publish";
+  const char *message = "{\"messages\":[{\"data\":\"eA==\"}]}";
+  char ids[128];
+  snprintf(ids, sizeof(ids), "%s", wc_ctl(&srv, &srv, "POST", path, message, 200U, "messageIds"));
+  CHECK(strcmp(ids, wc_ctl(&srv, a.srv, "POST", path, message, 200U, "messageIds")) == 0);
+  CHECK(strcmp(ids, wc_ctl(&srv, b.srv, "POST", path, message, 200U, "messageIds")) == 0);
   /* A task due in an hour, in each. */
   const femu_server_t *const all[] = {&srv, a.srv, b.srv};
   for (size_t i = 0U; i < 3U; i++) {
@@ -568,6 +587,8 @@ static FEMU_TEST_NOINLINE void test_world_isolated_functions_services(void) {
 typedef struct {
   uint16_t slow_port, quick_port[2];
   const char *slow, *quick;
+  unsigned quick_status;
+  bool cancel;
   int order[3];  /* When each answer came, the slow one first; two in one round are equal */
   unsigned status[3];
   _Atomic bool done;
@@ -657,12 +678,126 @@ static void wi_expect_quick(femu_server_t *root, wi_client_t *c, unsigned status
   }
   CHECK(pthread_join(thread, NULL) == 0);
   bool quick = c->order[1] != 0 && c->order[1] < c->order[0] && c->order[2] != 0 && c->order[2] < c->order[0];
-  if (!quick) fprintf(stderr, "answers %u %u %u, in the order %d %d %d\n", c->status[0], c->status[1], c->status[2], c->order[0], c->order[1], c->order[2]);
-  CHECK(quick && c->status[0] == status && c->status[1] == 200U && c->status[2] == 200U);
+  if (!quick && !c->cancel) fprintf(stderr, "answers %u %u %u, in the order %d %d %d\n", c->status[0], c->status[1], c->status[2], c->order[0], c->order[1], c->order[2]);
+  unsigned want = c->quick_status ? c->quick_status : 200U;
+  CHECK(c->order[0] != 0 && (c->cancel || quick) && c->status[0] == status && c->status[1] == want && c->status[2] == want);
 }
 
-/* While a world waits for its worker, the daemon and the other worlds go on answering. Only the daemon's control port
- * holds its requests back until then, as it does while a request of its own waits. */
+static void wi_check_pull(femu_server_t *root) {
+  char request[512];
+  /* A held Pull must be delivered without even one outer reactor turn after the publish. */
+  femu_ps_settings_t settings = {.strict = true, .seed = PS7_SEED};
+  ps7_port_start(root, &settings);
+  wc_send(root, wc_ps(root), "PUT", WC_PS "/topics/topic1", NULL, "{}", 200U, NULL);
+  wc_send(root, wc_ps(root), "PUT", WC_PS "/subscriptions/sub1", NULL, "{\"topic\":\"projects/demo-test/topics/topic1\"}", 200U, NULL);
+  int pull = ps7_connect(root);
+  ps7_http(root, pull, "POST", WC_PS "/subscriptions/sub1:pull", "{\"maxMessages\":1}", NULL, 0U, NULL);
+  bool closed = false;
+  CHECK(si_quiet(root, pull, 5, &closed) == 0U && !closed);
+  /* The empty answer at 20 s is dispatched by the held-connection tick, before the Pub/Sub handler runs. */
+  g_ps7_now = femu_product_now_ms() + 20001U;
+  femu_product_port_set_clock(ps7_clock);
+  femu_server_pump_reentrant_once(root, 0);
+  femu_product_port_set_clock(NULL);
+  struct pollfd p = {.fd = pull, .events = POLLIN};
+  CHECK(poll(&p, 1, 100) == 1 && (p.revents & POLLIN));
+  uint8_t buf[4096];
+  si_read_until(root, pull, buf, sizeof(buf), 0U, "\r\n\r\n{}\n", &closed);
+  CHECK(strstr((char *)buf, "\r\n\r\n{}\n") != NULL && !closed);
+  ps7_http(root, pull, "POST", WC_PS "/subscriptions/sub1:pull", "{\"maxMessages\":1}", NULL, 0U, NULL);
+  CHECK(si_quiet(root, pull, 5, &closed) == 0U && !closed);
+  const char *body = "{\"messages\":[{\"data\":\"eA==\"}]}";
+  snprintf(request, sizeof(request), "POST " WC_PS "/topics/topic1:publish HTTP/1.1\r\nHost: 127.0.0.1\r\n" WI_JSON
+           "Content-Length: %zu\r\n\r\n%s", strlen(body), body);
+  int pub = wi_client_open(wc_ps(root), request);
+  CHECK(pub >= 0);
+  for (int i = 0; i < 200 && poll(&p, 1, 0) == 0; i++) femu_server_pump_reentrant_once(root, 2);
+  CHECK(p.revents & POLLIN);
+  si_read_until(root, pull, buf, sizeof(buf), 0U, "eA==", &closed);
+  CHECK(strstr((char *)buf, "eA==") != NULL);
+  close(pull);
+  close(pub);
+  femu_server_destroy(root);
+}
+
+/* Make the deadline pass with the entire response already waiting in the pipe. */
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+extern void (*femu_fn_test_wait_deadline)(int fd, uint64_t *deadline);
+static int wi_abandoned = -1;
+static void wi_expire(int fd, uint64_t *deadline) {
+  if (wi_abandoned >= 0) {
+    close(wi_abandoned);
+    wi_abandoned = -1;
+    return;
+  }
+  struct pollfd p = {.fd = fd, .events = POLLIN};
+  CHECK(poll(&p, 1, 10000) == 1 && (p.revents & POLLIN));
+  *deadline = 0U;
+}
+
+static void wi_check_worker_waits(femu_server_t *root) {
+  char request[512];
+  ms_fake_fn_t fake;
+  ms_fake_fn_setup_with(&fake,
+      "import { writeFileSync } from 'node:fs';\n"
+      "writeFileSync('pid',String(process.pid));\n"
+      "const send = o => { const j = JSON.stringify(o); process.stdout.write(j.length+'\\n'+j); };\n"
+      "send({ type:'hello', runner:'node', httpPort:9, manifest:{ functions:[] } });\n"
+      "let input=''; process.stdin.on('data', b => { input+=b; if(input.includes('clock:runDue')) {\n"
+      "  send({ type:'clock:ran', invocationId:'rundue-1', timers:{fired:7} }); input=''; } });\n", "{}", false);
+  femu_server_config_t cfg;
+  s3_config(&cfg, false, false);
+  cfg.functions_dir = fake.dir;
+  cfg.functions_runner_script = fake.runner;
+  cfg.functions_timers_virtual = true;
+  cfg.max_worlds = 1U;
+  CHECK(femu_server_init(root, &cfg));
+  femu_fn_test_wait_deadline = wi_expire;
+  wc_world_t timed = wc_create(root, WI_ISOLATE);
+  wc_ctl(root, timed.srv, "POST", WI_CLOCK "runDue", "{}", 200U, "\"fired\":7");
+  femu_fn_test_wait_deadline = NULL;
+  wc_delete(root, &timed);
+
+  /* A client that goes away before the hello must leave neither a worker nor the only slot behind. */
+  wi_flag(fake.dir, "pid", false);
+  snprintf(request, sizeof(request), "POST /v1/worlds HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer %s\r\n" WI_JSON
+           "Content-Length: %zu\r\n\r\n" WI_ISOLATE, root->control_token, sizeof(WI_ISOLATE) - 1U);
+  wi_abandoned = wi_client_open(root->bound_http_port, request);
+  CHECK(wi_abandoned >= 0);
+  femu_fn_test_wait_deadline = wi_expire;
+  char path[320];
+  snprintf(path, sizeof(path), "%s/pid", fake.dir);
+  for (int i = 0; i < 100 && access(path, F_OK) != 0; i++) (void)femu_server_step(root, 5);
+  femu_fn_test_wait_deadline = NULL;
+  CHECK(wi_abandoned == -1);
+  FILE *file = fopen(path, "r");
+  int pid;
+  CHECK(file && fscanf(file, "%d", &pid) == 1 && fclose(file) == 0);
+  CHECK(femu_worlds_held(root) == 0U && wi_gone((pid_t)pid));
+
+  /* A successful peek cannot guarantee that a queued reply will be written. Fail that write after publication. */
+  int pair[2];
+  CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0 && femu_set_nonblocking_cloexec(pair[0]));
+  femu_conn_t client = {.active = true, .is_control = true, .fd = pair[0], .proto = FEMU_CONN_PROTO_HTTP1};
+  femu_server_route_reply_t reply = {.client = &client};
+  femu_http1_req_t req = {.method = femu_slice_from_cstr("POST"), .path_raw = femu_slice_from_cstr("/v1/worlds"),
+                          .body = femu_slice_from_cstr(WI_ISOLATE)};
+  CHECK(femu_worlds_control_route(root, &req, true, (femu_i128_t){0}, &reply) && reply.status == 201U);
+  CHECK(client.pending_world && femu_worlds_live(root) == 1U);
+  CHECK(femu_server_queue_response(root, &client, (femu_slice_t){0}, reply.body));
+  close(pair[1]);
+  femu_server_flush_conn(root, &client);
+  CHECK(!client.active && femu_worlds_live(root) == 0U);
+  femu_worlds_reap(root);
+  CHECK(femu_worlds_held(root) == 0U);
+  (void)wc_create(root, WI_ISOLATE);
+  femu_server_destroy(root);
+  wi_flag(fake.dir, "pid", false);
+  ms_fake_fn_cleanup(&fake);
+}
+#endif
+
+/* While a world waits for its worker, the root can cancel it, reject concurrent creation and serve data requests. */
 static FEMU_TEST_NOINLINE void test_world_isolated_functions_waiting(void) {
   static femu_server_t srv;
   char dir[64], slow[512];
@@ -686,6 +821,15 @@ static FEMU_TEST_NOINLINE void test_world_isolated_functions_waiting(void) {
   memcpy(at, "late", 4U);
   wi_client_t late = {.slow_port = a.srv->bound_http_port, .quick_port = {srv.bound_firestore_port, b.srv->bound_firestore_port}, .slow = slow, .quick = k_upload};
   wi_expect_quick(&srv, &late, 200U, true);
+  char drop[256];
+  snprintf(drop, sizeof(drop), "DELETE /v1/worlds/%s HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nAuthorization: Bearer %s\r\n\r\n",
+           a.id, srv.control_token);
+  memcpy(at, "gone", 4U);
+  pid_t victim = wi_pid(&srv, a.srv);
+  wi_client_t cancel = {.slow_port = a.srv->bound_http_port, .quick_port = {srv.bound_http_port, srv.bound_http_port},
+                        .slow = slow, .quick = drop, .cancel = true};
+  wi_expect_quick(&srv, &cancel, 0U, false);
+  CHECK(wi_gone(victim) && femu_worlds_held(&srv) == 1U);
   wi_flag(dir, "wait", false);
 
   /* A world that is being made, whose functions load slowly. */
@@ -694,6 +838,14 @@ static FEMU_TEST_NOINLINE void test_world_isolated_functions_waiting(void) {
            "Content-Length: %zu\r\n\r\n" WI_ISOLATE, srv.control_token, sizeof(WI_ISOLATE) - 1U);
   wi_client_t made = {.slow_port = srv.bound_http_port, .quick_port = {srv.bound_firestore_port, b.srv->bound_firestore_port}, .slow = slow, .quick = k_quick};
   wi_expect_quick(&srv, &made, 201U, false);
+  wi_client_t busy = {.slow_port = srv.bound_http_port, .quick_port = {srv.bound_http_port, srv.bound_http_port},
+                      .slow = slow, .quick = slow, .quick_status = 503U};
+  wi_expect_quick(&srv, &busy, 201U, false);
   CHECK(femu_worlds_live(&srv) == 3U);
   wi_stop(&srv, dir);
+
+  wi_check_pull(&srv);
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  wi_check_worker_waits(&srv);
+#endif
 }

@@ -532,11 +532,12 @@ static void storage_body_release(femu_server_t *srv, femu_conn_t *c) {
 
 /* Tell the services, the Functions runtime and the hosted file that the connection is going. */
 static void conn_detach_work(femu_server_t *srv, femu_conn_t *c) {
+  if (c->pending_world) (void)femu_worlds_delete(srv, (femu_world_ref_t){c->pending_world});
   if (c->pending_rest_tx) {
     femu_services_cancel_rest_tx(&srv->services, c->pending_rest_tx);
     c->pending_rest_tx = 0U;
   }
-  if (srv != NULL && srv->fn_rt != NULL) femu_fn_runtime_on_client_conn_closed(srv->fn_rt, c);
+  femu_fn_runtime_on_client_conn_closed(srv->fn_rt, c);
   if (c->hosting_remaining) {
     femu_fd_close_safe(&c->hosting_fd);
     c->hosting_remaining = 0U;
@@ -588,9 +589,9 @@ static bool webchannel_input_paused(const femu_conn_t *c) {
   return c->paused_webchannel || c->wc_resume_pending || c->rc_stream_active;
 }
 
-/* A file or a large response is still being sent, so the next request of the connection waits. */
+/* Finish a file, a large response or a world creation reply before taking another request on the connection. */
 static bool output_holds_input(const femu_conn_t *c) {
-  return c->hosting_remaining || c->large_output;
+  return c->hosting_remaining || c->large_output || c->pending_world;
 }
 
 void femu_server_sync_conn_events(femu_server_t *srv, femu_conn_t *c) {
@@ -725,6 +726,7 @@ bool femu_server_queue_response(femu_server_t *srv, femu_conn_t *c, femu_slice_t
       ssize_t w = writev(c->fd, iov, iovcnt);
 #endif
       if (w == (ssize_t)len) {
+        c->pending_world = 0U;
         c->pending_rest_tx = 0U;
         return true;
       }
@@ -803,6 +805,7 @@ static void flush_pending_output(femu_server_t *srv, femu_conn_t *c, bool resume
       c->last_activity_ms = tx_wait_now_ms();
       c->wpos += (size_t)w;
     }
+    c->pending_world = 0U;
     c->pending_rest_tx = 0U;
     c->wpos = 0U;
     c->wlen = 0U;
@@ -1561,7 +1564,7 @@ femu_server_grpc_unary_route_fn_t femu_server_grpc_unary_route_at(size_t index) 
 }
 
 /* Offers `req` to each entry of `table`; `true` with `reply` filled when one served it. */
-static bool run_http1_routes(femu_server_t *srv,
+static bool run_http1_routes(femu_server_t *srv, femu_conn_t *client,
                              femu_server_table_t table,
                              const femu_http1_req_t *req,
                              bool control_token_ok,
@@ -1571,6 +1574,7 @@ static bool run_http1_routes(femu_server_t *srv,
   femu_i128_t now = femu_vclock_sample(&srv->clock, os_monotonic_ns());
   for (size_t i = 0U; i < count; i++) {
     memset(reply, 0, sizeof(*reply));
+    reply->client = client;
     reply->status = 500U;
     reply->reason = "Internal Server Error";
     reply->content_type = "application/json";
@@ -1913,7 +1917,7 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
 
   {
     femu_server_route_reply_t reply;
-    if (run_http1_routes(srv, FEMU_SERVER_TABLE_CONTROL_HTTP1, req, request_token_matches(srv, req), &reply)) {
+    if (run_http1_routes(srv, c, FEMU_SERVER_TABLE_CONTROL_HTTP1, req, request_token_matches(srv, req), &reply)) {
       send_http1_slice(srv, c, reply.status, reply.reason, reply.content_type,
                        diagnostic ? k_no_store : reply.headers, diagnostic ? 1U : reply.header_count, reply.body, ka);
       if (reply.notify_listeners) notify_active_h2_listen_streams(srv, c);
@@ -2798,7 +2802,7 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
 
   {
     femu_server_route_reply_t reply;
-    if (run_http1_routes(srv, FEMU_SERVER_TABLE_DATA_HTTP1, dispatched_req, request_token_matches(srv, req), &reply)) {
+    if (run_http1_routes(srv, c, FEMU_SERVER_TABLE_DATA_HTTP1, dispatched_req, request_token_matches(srv, req), &reply)) {
       /* Reference `cors_headers` on an answered request, as for the services' routes below. */
       if (!is_priv_route && reply.header_count + FEMU_CORS_MAX_HEADERS + 1U <= FEMU_SERVER_ROUTE_MAX_HEADERS) {
         reply.header_count += with_cors_headers(reply.headers + reply.header_count, request_origin(req));
@@ -5160,8 +5164,15 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
     /* The control port's own routes answer with `with_cors`, deferred replies included (an origin longer than the
      * buffer, which no browser sends, gets no CORS headers). `gate_origin` is the one loopback origin, or empty. */
     bool auth_route = c->is_control && public_auth_route(req.path_raw);
+    /* The root can reject a concurrent create and stop a waiting world without touching a paused tenant's data.
+     * Both still pass through the usual control token and origin checks. */
+    bool world_request = c->is_control && srv->nested_pump && srv->world_parent == NULL &&
+                         ((femu_slice_eq(req.method, femu_slice_from_cstr("POST")) &&
+                           femu_slice_eq(req.path_raw, femu_slice_from_cstr("/v1/worlds"))) ||
+                          (femu_slice_eq(req.method, femu_slice_from_cstr("DELETE")) &&
+                           rest_has_prefix(req.path_raw, "/v1/worlds/")));
     if (c->is_control && femu_defer_control_request(srv->nested_pump, srv->admission_closed_for_startup,
-                                                    !srv->auth_disabled && auth_route)) {
+                                                    (!srv->auth_disabled && auth_route) || world_request)) {
       c->deferred_control = true;
       femu_server_sync_conn_events(srv, c);
       break;
@@ -6021,6 +6032,8 @@ static bool server_keep_world_config(femu_server_t *srv, const femu_server_confi
   memcpy(keep->hosts.tasks, loopback, sizeof(loopback));
   memcpy(keep->hosts.eventarc, loopback, sizeof(loopback));
   keep->functions_dir = cfg->functions_dir;
+  keep->has_functions_seed = cfg->has_functions_seed;
+  keep->functions_seed = cfg->functions_seed;
   keep->codebases = cfg->codebases;
   keep->codebase_count = cfg->codebase_count;
   keep->functions_runtime = cfg->functions_runtime;
@@ -6052,6 +6065,8 @@ femu_server_config_t femu_server_world_config(const femu_server_t *parent, bool 
   femu_server_config_t cfg = parent->world_config;
   if (functions) return cfg;
   cfg.functions_dir = NULL;
+  cfg.codebases = NULL;
+  cfg.codebase_count = 0U;
   cfg.product_ports[FEMU_PRODUCT_TASKS].enabled = false;
   cfg.product_ports[FEMU_PRODUCT_EVENTARC].enabled = false;
   return cfg;
@@ -6539,7 +6554,12 @@ static void release_product_port(femu_server_t *srv, size_t i) {
 }
 
 void femu_server_close_endpoints(femu_server_t *srv) {
-  for (size_t i = 0U; i < srv->max_conns; i++) conn_close(srv, &srv->conns[i]);
+  for (size_t i = 0U; i < srv->max_conns; i++) {
+    femu_conn_t *c = &srv->conns[i];
+    /* A paused handler still borrows request bytes. End its reply now and release its buffers when it unwinds. */
+    if (c->paused_reentrant && c->fd >= 0) (void)shutdown(c->fd, SHUT_WR);
+    else conn_close(srv, c);
+  }
   for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) release_watched_fd(srv, &srv->product_listen_fd[i], true);
   release_companions(srv);
   release_watched_fd(srv, &srv->control_listen_fd, true);
@@ -6634,7 +6654,8 @@ bool femu_server_start_world_functions(femu_server_t *world, char *err, size_t e
   }
   world->fn_rt = femu_fn_runtime_create(world, cfg->functions_dir, cfg->codebases, cfg->codebase_count, cfg->functions_runtime,
                                         cfg->functions_ignore, cfg->functions_runner_script, cfg->functions_runner,
-                                        cfg->functions_manifest, NULL, err, err_cap);
+                                        cfg->functions_manifest, cfg->has_functions_seed ? &cfg->functions_seed : NULL,
+                                        err, err_cap);
   return world->fn_rt != NULL;
 }
 
@@ -6783,6 +6804,8 @@ void femu_server_pump_reentrant_once(femu_server_t *srv, int timeout_ms) {
   /* Retry lock waiters and expire write tokens while the outer dispatch is still paused. */
   srv->next_write_token_deadline_ms = 0U;
   resume_deferred_requests(srv);
+  /* The port layer expires held REST Pulls. Pub/Sub's own tick delivers newly available messages. */
+  femu_product_port_tick(srv);
   femu_worlds_turn_end(srv);
   srv->nested_pump = nested;
   femu_arena_destroy(&srv->scratch_arena);
@@ -6904,6 +6927,7 @@ bool femu_server_turn_end(femu_server_t *srv, int timeout_ms) {
     return false;
   }
   for (int i = 0; i < n; i++) {
+    if (srv->world_parent && srv->stop_requested) return false;
     uint64_t tag;
     bool ipv6 = femu_companion_tag((uint64_t)(uintptr_t)evs[i].user_data, TAG_COMPANION_BASE, &tag);
     void *ud = (void *)(uintptr_t)tag;
@@ -6949,6 +6973,7 @@ bool femu_server_turn_end(femu_server_t *srv, int timeout_ms) {
       }
     }
   }
+  if (srv->world_parent && srv->stop_requested) return false;
   if (srv->fault_clock_changed) {
     srv->fault_clock_changed = false;
     femu_ps_port_clock_changed(srv);

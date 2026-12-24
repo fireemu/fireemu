@@ -42,7 +42,7 @@ NoNode == 0
 States == {"Dead", "Building", "Live", "Draining"}
 
 VARIABLES state, gen, rules, bound, node, (* the rows *)
-          worker,                         (* "none", "wanted", "starting", "ready", "failed" *)
+          worker,                         (* "none", "wanted", "starting", "ready", "failed", "abandoned" *)
           procs,                          (* the worlds whose worker process exists *)
           setting, rootSetting,           (* who has changed each setting of each server, those of the origin included *)
           settingExpected, rootSettingExpected,
@@ -123,6 +123,7 @@ Pop ==                                                       (* world_leave: bac
 
 EnterWorld(r) ==
   /\ phase = "turn" /\ RootRuns /\ state[r] = "Live" /\ ~OnStack(r)      (* femu_world_may_run *)
+  /\ \A q \in Rows : state[q] = "Building" => OnStack(q)   (* a copy only runs siblings inside its worker wait *)
   /\ Push(r)
   /\ pinned' = pinned \cup {r}
   /\ UNCHANGED <<rowVars, treeVars, lastGen, phase, pumping>>
@@ -134,7 +135,7 @@ LeaveWorld(r) ==
 
 (* femu_worlds_yield: the world waits for its worker, and the root goes on in the state it had before. *)
 Yield(r) ==
-  /\ Runs(r) /\ worker[r] \in {"starting", "ready"}
+  /\ Runs(r) /\ state[r] # "Draining" /\ worker[r] \in {"starting", "ready"}
   /\ yielding' = TRUE
   /\ context' = IF KeepContext THEN context ELSE Root
   /\ UNCHANGED <<rowVars, treeVars, lastGen, phase, pumping, stack, pinned>>
@@ -152,7 +153,7 @@ EndTurn ==
   /\ pinned' = {}
   /\ UNCHANGED <<rowVars, treeVars, lastGen, pumping, stack, yielding, context>>
 
-(* --- A creation, in the root's outermost turn: control requests are deferred while the root pumps --- *)
+(* Concurrent creates return 503 during a pump or yield, leaving the current build untouched. *)
 
 Allocate(r) ==
   /\ phase = "turn" /\ ~pumping /\ stack = <<>>
@@ -188,10 +189,11 @@ StartWorker(r) ==
   /\ Push(r)
   /\ UNCHANGED <<state, gen, rules, bound, node, expected, settingVars, treeVars, lastGen, phase, pumping, pinned>>
 
-(* The worker says hello, or dies or runs out of time before. *)
+(* A worker can also say hello after the client left. Only the creator knows this row so it can clear it
+   immediately (FailBuild), even though the worker is running. *)
 EndStart(r) ==
   /\ Runs(r) /\ worker[r] = "starting"
-  /\ \E w \in {"ready", "failed"} : worker' = [worker EXCEPT ![r] = w]
+  /\ \E w \in {"ready", "failed", "abandoned"} : worker' = [worker EXCEPT ![r] = w]
   /\ Pop
   /\ UNCHANGED <<state, gen, rules, bound, node, expected, procs, settingVars, treeVars, lastGen, phase, pumping, pinned>>
 
@@ -324,7 +326,7 @@ TypeOK ==
   /\ Len(stack) <= Cardinality(Rows) /\ \A i, j \in 1..Len(stack) : stack[i] \in Rows /\ (stack[i] = stack[j] => i = j)
   /\ yielding \in BOOLEAN /\ (yielding => stack # <<>>)
   /\ context \in 0..MaxGeneration
-  /\ worker \in [Rows -> {"none", "wanted", "starting", "ready", "failed"}]
+  /\ worker \in [Rows -> {"none", "wanted", "starting", "ready", "failed", "abandoned"}]
   /\ procs \subseteq Generations
 
 PublishedIsReady == \A r \in Rows : state[r] = "Live" => rules[r] /\ bound[r] /\ worker[r] \in {"none", "ready"}
@@ -344,12 +346,14 @@ SettingsIsolated ==
        (IF a \in SharedSettings THEN rootSetting ELSE setting[r])[a] = settingExpected[r][a]
 
 (* A worker process belongs to a world that is still there, and a world that has one can end it. *)
-WorkersBelongToWorlds == procs = {gen[r] : r \in {q \in Rows : worker[q] \in {"starting", "ready", "failed"}}}
+WorkersBelongToWorlds == procs = {gen[r] : r \in {q \in Rows : worker[q] \in {"starting", "ready", "failed", "abandoned"}}}
 
 ContextIsOwn == context = (IF RootRuns THEN Root ELSE gen[Top])
 
 Holders(n) == Cardinality({r \in Rows : node[r] = n}) + (IF rootNode = n THEN 1 ELSE 0)
 CountsMatchHolders == \A n \in Nodes : refs[n] = Holders(n)
+
+AbandonedIsFreed == \A r \in Rows : (worker[r] = "abandoned") ~> (state[r] = "Dead")
 
 DrainingIsFreed == \A r \in Rows : (state[r] = "Draining") ~> (state[r] = "Dead")
 =============================================================================

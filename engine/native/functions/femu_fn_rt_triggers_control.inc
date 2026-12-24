@@ -5153,9 +5153,14 @@ bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
     rt->waiting_clock_ran = true;
     if (rt_send_ipc_json(rt, command, strlen(command))) {
       uint64_t deadline = rt_mono_ms() + 5000ULL;
-      while (!rt_is_stopping(rt) && rt->waiting_clock_ran && rt_mono_ms() < deadline) {
-        if (rt->stdout_fd >= 0) rt_on_stdout_readable(rt);
-        if (!rt->waiting_clock_ran || rt_is_stopping(rt)) break;
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+      if (femu_fn_test_wait_deadline) femu_fn_test_wait_deadline(rt->stdout_fd, &deadline);
+#endif
+      while (!rt_is_stopping(rt) && rt->waiting_clock_ran) {
+        /* Check both nonblocking pipes before deciding whether another wait is allowed. */
+        rt_on_stdout_readable(rt);
+        rt_on_stderr_readable(rt);
+        if (!rt->waiting_clock_ran || rt_is_stopping(rt) || rt_mono_ms() >= deadline) break;
         femu_server_pump_reentrant_once(rt->srv, 5);
       }
     }
