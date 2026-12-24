@@ -25,6 +25,8 @@ LEGACY = "verification/unproved-c-legacy.txt"
 # Excused functions that branch like code that decides, call no proved function and no CBMC harness calls them, from
 # before that was checked. Like the legacy list it only shrinks.
 BRANCHING = "verification/unproved-c-branching.txt"
+# The excused functions with at least LARGE_BRANCHES branches, each with the most branches it may have.
+BRANCH_BUDGET = "verification/unproved-branch-budget.tsv"
 WEAK = "verification/weak-contracts.txt"
 UNCATEGORIZED = "verification/unproved-c-uncategorized.txt"
 # An excuse names why PAL cannot hold the function. The first four are checked against the function's own code.
@@ -541,6 +543,57 @@ def undelegated(exceptions, contracts, bodies=None):
     return found
 
 
+# An excused function this large needs a budget, which only shrinks. A `case` label is a branch here as well, so that a
+# switch cannot take new cases unseen.
+LARGE_BRANCHES = 40
+COUNTED_BRANCH = re.compile(BRANCH.pattern + r"|\bcase\b")
+
+
+def large_exceptions(exceptions, bodies=None):
+    """The branch count of every excused function with at least LARGE_BRANCHES of them. A function with a different body
+    in several branches of the file's conditionals counts as its largest."""
+    if bodies is None:
+        bodies = exception_bodies(exceptions)
+    counts = {}
+    for path, name in exceptions:
+        views = dict.fromkeys(bodies.get(path, {}).get(name, []))
+        branches = max((len(COUNTED_BRANCH.findall(body)) for body in views), default=0)
+        if branches >= LARGE_BRANCHES:
+            counts[(path, name)] = branches
+    return counts
+
+
+def read_budget(rows):
+    """The branch budgets, from the rows of BRANCH_BUDGET."""
+    budget = {}
+    for row in sorted(rows):
+        if len(row) != 3 or not re.fullmatch(r"[1-9][0-9]*", row[2]) or int(row[2]) < LARGE_BRANCHES:
+            sys.exit(f"check-proved-c: {BRANCH_BUDGET}: expected a path, a function and a count of at least "
+                     f"{LARGE_BRANCHES}: {' '.join(row)}")
+        if row[:2] in budget:
+            sys.exit(f"check-proved-c: {BRANCH_BUDGET}: duplicate entry: {row[0]}: {row[1]}")
+        budget[row[:2]] = int(row[2])
+    return budget
+
+
+def over_budget(counts, budget, before):
+    """What breaks the branch budget: a large function without one, a function beyond it, a budget that is no longer
+    exact, and a budget that is new or higher than `before` (None when there was no list yet)."""
+    for key, count in sorted(counts.items()):
+        if key not in budget:
+            yield key, (f"excused with {count} branches; {LARGE_BRANCHES} or more need a proof, or a split into proved "
+                        "kernels")
+        elif count > budget[key]:
+            yield key, f"excused and grew from {budget[key]} to {count} branches (put the new decision in a proved kernel)"
+        elif count < budget[key]:
+            yield key, f"has {count} branches, fewer than the {budget[key]} in {BRANCH_BUDGET}, run with --prune"
+    for key in sorted(budget.keys() - counts.keys()):
+        yield key, f"left {BRANCH_BUDGET}, run with --prune"
+    for key, count in sorted(budget.items() if before is not None else ()):
+        if count > before.get(key, 0):
+            yield key, f"added to {BRANCH_BUDGET} or raised in it, which only shrinks"
+
+
 def listed(title, rows):
     for path, name in sorted(rows):
         print(f"check-proved-c: {title}: {path}: {name}", file=sys.stderr)
@@ -944,6 +997,18 @@ def main():
     branching_before = legacy_before(BRANCHING)
     failed |= branching_before is not None and listed(f"added to {BRANCHING}, which only shrinks",
                                                       allowed - branching_before)
+    counts = large_exceptions(exceptions.keys() & open_functions, bodies)
+    budget = read_budget(read_legacy((ROOT / BRANCH_BUDGET).read_text())) if (ROOT / BRANCH_BUDGET).is_file() else {}
+    if args.prune and budget:
+        header = [line for line in (ROOT / BRANCH_BUDGET).read_text().splitlines() if line.startswith("#")]
+        budget = {key: min(count, counts[key]) for key, count in budget.items() if key in counts}
+        (ROOT / BRANCH_BUDGET).write_text("\n".join(header + [f"{path}\t{name}\t{count}" for (path, name), count
+                                                              in sorted(budget.items())]) + "\n")
+    budget_before = legacy_before(BRANCH_BUDGET)
+    for (path, name), problem in over_budget(counts, budget,
+                                             None if budget_before is None else read_budget(budget_before)):
+        print(f"check-proved-c: {problem}: {path}: {name}", file=sys.stderr)
+        failed = True
     wrong, uncategorized = miscategorized({key: reason for key, reason in exceptions.items() if key in open_functions},
                                          bodies)
     for (path, name), kind in sorted(wrong.items()):

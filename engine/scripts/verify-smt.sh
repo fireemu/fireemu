@@ -3,6 +3,26 @@ set -eu
 cd "$(dirname "$0")/.."
 . scripts/verify-lib.sh
 
+# FEMU_REQUIRE_PEQUIV=1 refuses to run without the PulseEquiv proofs. Decide that before any proof starts, and refuse a
+# value other than 0 and 1: `true` would otherwise ask for the proofs and silently run without them.
+case "${FEMU_REQUIRE_PEQUIV:-0}" in
+  0|1) ;;
+  *) echo "verify-smt: FEMU_REQUIRE_PEQUIV must be 0 or 1, not '$FEMU_REQUIRE_PEQUIV'" >&2; exit 2 ;;
+esac
+pequiv_root=${FEMU_PEQUIV_ROOT:-${PULSE_EQUIV_ROOT:-$HOME/work/pulse-equiv}}
+pequiv_missing=""
+if [ "${FEMU_NO_PEQUIV:-0}" = "1" ]; then
+  pequiv_missing="FEMU_NO_PEQUIV=1 turns it off"
+elif [ ! -f "$pequiv_root/tools/pequiv-suite.py" ] || [ ! -x "$pequiv_root/build/pair-checker" ]; then
+  pequiv_missing="$pequiv_root has no build of it"
+elif [ ! -f verification/pequiv.json ]; then
+  pequiv_missing="verification/pequiv.json is missing"
+fi
+if [ "${FEMU_REQUIRE_PEQUIV:-0}" = "1" ] && [ -n "$pequiv_missing" ]; then
+  echo "verify-smt: PulseEquiv is required here, but $pequiv_missing" >&2
+  exit 1
+fi
+
 z3_bin=${Z3_EXE:-$(command -v z3 2>/dev/null || echo /opt/homebrew/bin/z3)}
 if [ ! -x "$z3_bin" ]; then
   echo "z3 binary not found" >&2
@@ -92,17 +112,13 @@ schedule_smt() {
 FEMU_SUMMARY_RE='^smt-summary:'
 # Use PulseEquiv (direct LLVM IR equivalence + F*-verified LRAT proofs) for SIMD scan kernels when installed
 # (12 checked proofs in ~4s cold / <0.3s cached vs ~55s for hand-written Z3 `verify_simd_equiv.smt2`).
-pequiv_root=${FEMU_PEQUIV_ROOT:-${PULSE_EQUIV_ROOT:-$HOME/work/pulse-equiv}}
-if [ "${FEMU_NO_PEQUIV:-0}" != "1" ] && [ -f "$pequiv_root/tools/pequiv-suite.py" ] && [ -x "$pequiv_root/build/pair-checker" ] && [ -f "verification/pequiv.json" ]; then
+if [ -z "$pequiv_missing" ]; then
   echo "[smt] Running PulseEquiv SIMD suite (verification/pequiv.json) ..."
   python3 "$pequiv_root/tools/pequiv-suite.py" verification/pequiv.json \
     --cache-dir build/pequiv-cache --report build/pequiv-report.json --markdown build/pequiv-summary.md
-elif [ "${FEMU_REQUIRE_PEQUIV:-0}" = "1" ]; then
-  echo "verify-smt: PulseEquiv is required here, and $pequiv_root has no build of it" >&2
-  exit 1
 else
   # These proofs are older and cover the femu_simd_first_* scans only.
-  echo "[smt] No PulseEquiv: the femu_simd_any_* scans are not proved in this run" >&2
+  echo "[smt] No PulseEquiv ($pequiv_missing): the femu_simd_any_* scans are not proved in this run" >&2
   schedule_smt "verification/smt/verify_simd_equiv.smt2" 5
 fi
 # Order heaviest first so long jobs start earliest.

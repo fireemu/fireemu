@@ -4,7 +4,8 @@
 
 uint32_t femu_days_in_month_u32(uint32_t year, uint32_t month)
   _requires(year <= 9999U && month >= 1U && month <= 12U)
-  _ensures(return >= 28U && return <= 31U)
+  _ensures(return == (month == 2U ? (((year % 4U == 0U && year % 100U != 0U) || year % 400U == 0U) ? 29U : 28U)
+                      : ((month == 4U || month == 6U || month == 9U || month == 11U) ? 30U : 31U)))
 {
   if (month == 2U) {
     return femu_is_leap_year_u32(year) ? 29U : 28U;

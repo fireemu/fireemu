@@ -123,7 +123,37 @@ EOF
   esac
 }
 
+# FEMU_TLA_SHARD=<i>/<n> checks only every n-th registered configuration, starting at the i-th, so that CI can split the
+# registry over n jobs. Together the shards 1/n .. n/n check every entry exactly once.
+TLA_ENTRIES=0
+TLA_SELECTED=0
+TLA_SHARD=1
+TLA_SHARDS=1
+if [ -n "${FEMU_TLA_SHARD:-}" ]; then
+  TLA_SHARD=${FEMU_TLA_SHARD%%/*}
+  TLA_SHARDS=${FEMU_TLA_SHARD#*/}
+  # Two digits at most and no leading zero: the shell would read 08 as an octal number.
+  for number in "$TLA_SHARD" "$TLA_SHARDS"; do
+    case "$number" in
+      [1-9]|[1-9][0-9]) ;;
+      *) TLA_SHARD= ;;
+    esac
+  done
+  if [ -z "$TLA_SHARD" ] || [ "$FEMU_TLA_SHARD" != "$TLA_SHARD/$TLA_SHARDS" ] || [ "$TLA_SHARD" -gt "$TLA_SHARDS" ]; then
+    echo "verify-tla: FEMU_TLA_SHARD must be <i>/<n> with 1 <= i <= n <= 99, not '$FEMU_TLA_SHARD'" >&2
+    exit 2
+  fi
+fi
+
+# Whether this shard holds the next registry entry.
+in_shard() {
+  TLA_ENTRIES=$((TLA_ENTRIES + 1))
+  if [ $(((TLA_ENTRIES - TLA_SHARD) % TLA_SHARDS)) -ne 0 ]; then return 1; fi
+  TLA_SELECTED=$((TLA_SELECTED + 1))
+}
+
 schedule_tlc() {
+  in_shard || return 0
   name=$1
   workers=$2
   shift 2
@@ -148,6 +178,7 @@ run_tlc_expect_violation() {
 }
 
 schedule_tlc_violation() {
+  in_shard || return 0
   name=$1
   variant=$2
   invariant=$3
@@ -1028,8 +1059,36 @@ schedule_tlc_violation WorldCloneLifecycle no_generation HandleNamesItsWorld
 schedule_tlc_violation WorldCloneLifecycle publish_before_rules PublishedIsReady
 schedule_tlc_violation WorldCloneLifecycle write_shared Isolation
 schedule_tlc_violation WorldCloneLifecycle leak_on_failure CountsMatchHolders
+schedule_tlc CelCallGraph "$TLC_WORKERS_LIGHT"
+schedule_tlc CelConstantIndex "$TLC_WORKERS_LIGHT"
+schedule_tlc CliInit "$TLC_WORKERS_LIGHT"
+schedule_tlc CliOutputAll "$TLC_WORKERS_LIGHT"
+schedule_tlc DaemonHub "$TLC_WORKERS_LIGHT"
+schedule_tlc DatabaseAdmission "$TLC_WORKERS_LIGHT"
+schedule_tlc Diagnostic "$TLC_WORKERS_LIGHT"
+schedule_tlc FnDatabase "$TLC_WORKERS_LIGHT"
+schedule_tlc FsAdminReply "$TLC_WORKERS_LIGHT"
+schedule_tlc FunctionsCodebases "$TLC_WORKERS_LIGHT"
+schedule_tlc GsonReader "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation GsonReader stall Progress
+schedule_tlc_violation GsonReader growth Capacity
+schedule_tlc Outbox "$TLC_WORKERS_LIGHT"
+schedule_tlc PipelineSample "$TLC_WORKERS_LIGHT"
+schedule_tlc RtdbPendingIndex "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation RtdbPendingIndex low_count HalfFull
+schedule_tlc SharedExportParent "$TLC_WORKERS_LIGHT"
+schedule_tlc UiFunctionsConsole "$TLC_WORKERS_LIGHT"
+schedule_tlc Wave1bPlans "$TLC_WORKERS_LIGHT"
 # femu-registry-end
-femu_finish "All TLA+ models checked (no invariant violation, no deadlock)"
+if [ "$TLA_SELECTED" -eq 0 ]; then
+  echo "verify-tla: shard $TLA_SHARD/$TLA_SHARDS holds none of the $TLA_ENTRIES registered configurations" >&2
+  exit 1
+fi
+if [ "$TLA_SHARDS" -eq 1 ]; then
+  femu_finish "All TLA+ models checked (no invariant violation, no deadlock)"
+else
+  femu_finish "TLA+ shard $TLA_SHARD/$TLA_SHARDS checked: $TLA_SELECTED of $TLA_ENTRIES configurations (no invariant violation, no deadlock)"
+fi
 if [ -n "$TLC_SHARED_CACHE" ]; then
   python3 scripts/tla-cache-key.py publish "$TLC_SCRATCH" "$TLC_SHARED_CACHE" || true
 fi

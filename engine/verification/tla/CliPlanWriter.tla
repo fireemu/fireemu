@@ -6,7 +6,7 @@ VARIABLES depth, empty, comma, width, stack, before, event
 vars == <<depth, empty, comma, width, stack, before, event>>
 
 \* The outermost flag belongs to the document. Each additional flag belongs to an open array or object.
-Init == /\ depth = 0 /\ empty /\ ~comma /\ width = -1
+Init == /\ depth = 0 /\ empty = TRUE /\ comma = FALSE /\ width = -1
         /\ stack = <<TRUE>> /\ before = <<TRUE>> /\ event = "initial"
 
 Step(kind) ==

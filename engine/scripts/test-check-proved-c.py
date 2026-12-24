@@ -235,6 +235,95 @@ class Undelegated(unittest.TestCase):
                                      "int glue(int x) { return other(x); }"), {})
 
 
+class BranchBudget(unittest.TestCase):
+    """An excused function with many branches has a budget that only shrinks, and no other one may become that large."""
+
+    @staticmethod
+    def source(branches):
+        # A switch with one case is two branches; the call keeps the glue rule (GLUE_BRANCHES) out of the way.
+        return ("int glue(int x) { void *p = malloc(x); kernel(x); switch (x) { case 1: break; }"
+                + " if (x) {}" * (branches - 2) + " }\n")
+
+    def gate(self, branches, budget, before=None, reason="alloc: grows a buffer", arguments=(), source=None):
+        """The whole check on one excused function: its exit code, its messages and the budget file afterwards."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for folder in ("native", "scripts", "verification/cbmc"):
+                (root / folder).mkdir(parents=True)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            (root / "native/a.c").write_text(self.source(branches) if source is None else source)
+            (root / lint.REGISTRY).write_text("")
+            (root / lint.LEGACY).write_text("")
+            (root / lint.WEAK).write_text("")
+            (root / lint.BRANCHING).write_text("")
+            (root / "verification/cbmc/h.c").write_text("void h(void) { glue(1); }")
+            (root / lint.EXCEPTIONS).write_text(f"native/a.c\tglue\t{reason}\n")
+            if budget is not None:
+                (root / lint.BRANCH_BUDGET).write_text("# note\n" + budget)
+            base = {lint.BRANCH_BUDGET: before and lint.read_legacy(before)}
+            errors, code = io.StringIO(), 0
+            with patch.object(lint, "ROOT", root), patch.object(sys, "argv", ["check-proved-c", *arguments]), \
+                    patch.object(lint, "legacy_before", side_effect=lambda listing=None: base.get(listing)), \
+                    redirect_stderr(errors), redirect_stdout(io.StringIO()):
+                try:
+                    lint.main()
+                except SystemExit as failure:
+                    code = failure.code
+            file = root / lint.BRANCH_BUDGET
+            return code, errors.getvalue(), file.read_text() if file.is_file() else None
+
+    row = staticmethod(lambda count: f"native/a.c\tglue\t{count}\n")
+
+    def test_a_function_at_its_budget_passes(self):
+        self.assertEqual(self.gate(45, self.row(45), self.row(45))[:2], (0, ""))
+        self.assertEqual(self.gate(45, self.row(45), self.row(50))[:2], (0, ""))
+
+    def test_one_more_branch_fails(self):
+        code, errors, _ = self.gate(46, self.row(45), self.row(45))
+        self.assertEqual(code, 1)
+        self.assertIn("grew from 45 to 46 branches", errors)
+
+    def test_one_more_case_fails(self):
+        grown = self.source(45).replace("case 1:", "case 1: case 2:")
+        self.assertIn("grew from 45 to 46 branches", self.gate(0, self.row(45), self.row(45), source=grown)[1])
+
+    def test_raising_or_adding_a_budget_fails(self):
+        for before in (self.row(45), "native/b.c\tother\t99\n"):
+            code, errors, _ = self.gate(46, self.row(46), before)
+            self.assertEqual(code, 1)
+            self.assertIn("which only shrinks: native/a.c: glue", errors)
+
+    def test_a_new_large_exception_fails_at_the_limit(self):
+        for budget in (None, ""):
+            self.assertEqual(self.gate(39, budget)[:2], (0, ""))
+            code, errors, _ = self.gate(40, budget)
+            self.assertEqual(code, 1)
+            self.assertIn("excused with 40 branches", errors)
+
+    def test_a_smaller_function_lowers_its_budget(self):
+        code, errors, _ = self.gate(44, self.row(45), self.row(45))
+        self.assertEqual(code, 1)
+        self.assertIn("run with --prune", errors)
+        self.assertEqual(self.gate(44, self.row(45), self.row(45), arguments=["--prune"]), (0, "", "# note\n" + self.row(44)))
+        self.assertIn("left " + lint.BRANCH_BUDGET, self.gate(39, self.row(45), self.row(45))[1])
+        self.assertEqual(self.gate(39, self.row(45), self.row(45), arguments=["--prune"]), (0, "", "# note\n"))
+
+    def test_prune_never_raises_a_budget(self):
+        code, errors, budget = self.gate(46, self.row(45), self.row(45), arguments=["--prune"])
+        self.assertEqual((code, budget), (1, "# note\n" + self.row(45)))
+        self.assertIn("grew from 45 to 46 branches", errors)
+
+    def test_the_largest_body_counts(self):
+        source = "#if A\n" + self.source(41) + "#else\n" + self.source(46) + "#endif\n"
+        self.assertIn("grew from 45 to 46 branches", self.gate(0, self.row(45), self.row(45), source=source)[1])
+
+    def test_a_malformed_or_repeated_budget_fails(self):
+        for budget in ("native/a.c\tglue\n", self.row("many"), self.row(39), self.row(45) + self.row(46)):
+            with self.subTest(budget=budget):
+                self.assertIn(lint.BRANCH_BUDGET, str(self.gate(45, budget)[0]))
+
+
 class ExceptionChecks(unittest.TestCase):
     """Both checks must see every view of the right file on each invocation."""
 
@@ -270,7 +359,9 @@ class ExceptionChecks(unittest.TestCase):
                     (root / lint.EXCEPTIONS).write_text(f"native/a.c\t{names}\talloc: grows a buffer\n"
                                                         "native/b.c\tglue\talloc: grows a buffer\n")
                     errors = io.StringIO()
-                    with patch.object(lint, "ROOT", root), patch.object(lint, "legacy_before", return_value=previous), \
+                    with patch.object(lint, "ROOT", root), patch.object(
+                            lint, "legacy_before",
+                            side_effect=lambda listing=None: None if listing == lint.BRANCH_BUDGET else previous), \
                             patch.object(sys, "argv", ["check-proved-c"]), patch.object(lint, "functions", wraps=functions) as parse, \
                             redirect_stderr(errors), redirect_stdout(io.StringIO()):
                         if body == "Allocating":
