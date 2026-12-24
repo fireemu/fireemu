@@ -21,6 +21,10 @@ typedef struct femu_fn_runtime femu_fn_runtime_t;
 
 /* Borrowed until the next manifest reload or runtime destruction. */
 const femu_fn_registry_t *femu_fn_runtime_registry(const femu_fn_runtime_t *rt);
+/* The logs and deliveries, borrowed until the next runtime call. */
+const femu_fn_outbox_t *femu_fn_runtime_outbox(const femu_fn_runtime_t *rt);
+/* Why the worker did not start; NULL when it did. */
+const char *femu_fn_runtime_startup_error(const femu_fn_runtime_t *rt);
 bool femu_fn_database_enabled(const femu_fn_runtime_t *rt);
 uint16_t femu_fn_database_publish(void *ctx, femu_slice_t ns, const femu_rtdb_path_t *base,
                               const femu_rtdb_tree_t *before, const femu_rtdb_tree_t *after,

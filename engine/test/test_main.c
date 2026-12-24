@@ -32107,6 +32107,7 @@ static FEMU_TEST_NOINLINE void test_http1_origin_live(void) {
 #include "test_rc9_stability.inc"
 #include "test_gfe_front_end.inc"
 #include "test_world_clone.inc"
+#include "test_diag_bundle.inc"
 /* Coverage suites other than auth_providers are compiled in `test_tu_cov.c`. */
 #include "test_cov_auth_providers.inc"
 
@@ -32650,6 +32651,7 @@ void test_google_json(void);
   FEMU_TEST_SUITES_BASE_SCALE(X) \
   FEMU_TEST_SUITES_WIRE_CRYPTO(X) \
   FEMU_TEST_SUITES_RC9_STABILITY(X) \
+  FEMU_TEST_SUITES_DIAG_BUNDLE(X) \
   FEMU_TEST_SUITES_COV_AUTH_PROVIDERS(X)
 
 static const femu_test_suite_t kFemuTestSuites[] = {FEMU_TEST_SUITES(FEMU_TEST_SUITE_ENTRY)};

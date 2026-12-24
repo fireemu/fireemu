@@ -1962,7 +1962,10 @@ static bool se_authorize(se_ctx_t *c,
     /* Production answers a bucket without a release with 400 (`no_release_refusal`), a `demo-` project included. */
     bool demo = !c->strict && femu_svc_prefix(c->project.ptr, c->project.len, (const uint8_t *)"demo-", 5U);
     uint32_t refusal = femu_storage_default_rules(c->strict, demo);
-    if (refusal != 0U) c->svc->unruled_denials.storage++;
+    if (refusal != 0U) {
+      c->svc->unruled_denials.storage++;
+      femu_rules_note_denial(c->svc, "storage", method, path, bucket, &c->auth, FEMU_DIAG_NO_RULES);
+    }
     if (refusal == 400U) {
       femu_slice_t msg = se_fmt(c,
                                 "Your bucket has not been set up properly for Firebase Storage. Please visit "

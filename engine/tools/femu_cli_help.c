@@ -221,6 +221,8 @@ static const char exec_page[] =
   "        Run a one-shot shell command once all emulators are bound (with emulator host variables set), then keep serving. Fails startup if the seed command exits non-zero. Default: none.\n"
   "  --seed-ready-file <file>\n"
   "        Publish endpoint discovery (with seed.status = \"completed\") to this private file only after --seed exits 0, and remove it on graceful shutdown. Never published if --seed fails or is interrupted. Requires --seed and a different path from --ready-file. Default: none.\n"
+  "  --dump-on-failure <path>\n"
+  "        When the command (or --seed) fails or is ended by a signal, write a diagnostic bundle to this file before the emulators stop: the services, recent Security Rules denials, missing indexes, Functions errors and warnings, as JSON. Credentials are replaced by [REDACTED], so the file can be kept as a CI artifact; it is readable by its owner only. Nothing is written when the command succeeds, and the exit status stays the command's. Default: none.\n"
   "  --clock-start <rfc3339>\n"
   "        Pin the daemon virtual clock start instant (RFC 3339, e.g. 2026-01-01T00:00:00Z) and start frozen, overriding daemon.clockStart. Default: wall clock (or daemon.clockStart from configuration).\n"
   "  --owner-stdin\n"
@@ -273,8 +275,11 @@ static const char ctl_page[] =
   "\n"
   "usage:\n"
   "  fireemu ctl [--project <id>] <GET|POST|PUT|PATCH|DELETE> <path> [json-body]\n"
+  "  fireemu ctl [--project <id>] diagnose\n"
   "\n"
   "Sends an authenticated HTTP request (using the running suite's control token from the Emulator Hub locator) to the Control API and prints the JSON response.\n"
+  "\n"
+  "`diagnose` prints the diagnostic bundle that `exec --dump-on-failure` writes: the services, recent Security Rules denials, missing indexes, Functions errors and warnings, with credentials replaced by [REDACTED].\n"
   "\n"
   "options:\n"
   "  -P, --project <id>\n"
@@ -393,7 +398,7 @@ typedef struct {
 static const topic_t topics[] = {
   {"init", init_page, {"--profile", "--firebase-json", NULL}},
   {"up", up_page, {"--profile", "--config", "--firebase-json", "-P", "--project", "--only", "--firestore-port", "--http-port", "--auth-port", "--storage-port", "--functions-port", "--hosting-port", "--eventarc-port", "--tasks-port", "--pubsub-port", "--database-port", "--functions", "--ui-port", "--hub-port", "--logging-port", "--log-verbosity", "--import", "--allow-inherited-emulator-env", "--ready-file", "--seed", "--seed-ready-file", "--clock-start", NULL}},
-  {"exec", exec_page, {"--profile", "--config", "--firebase-json", "-P", "--project", "--only", "--firestore-port", "--http-port", "--auth-port", "--storage-port", "--functions-port", "--hosting-port", "--eventarc-port", "--tasks-port", "--pubsub-port", "--database-port", "--functions", "--ui-port", "--hub-port", "--logging-port", "--log-verbosity", "--import", "--allow-inherited-emulator-env", "--ready-file", "--seed", "--seed-ready-file", "--clock-start", NULL}},
+  {"exec", exec_page, {"--profile", "--config", "--firebase-json", "-P", "--project", "--only", "--firestore-port", "--http-port", "--auth-port", "--storage-port", "--functions-port", "--hosting-port", "--eventarc-port", "--tasks-port", "--pubsub-port", "--database-port", "--functions", "--ui-port", "--hub-port", "--logging-port", "--log-verbosity", "--import", "--allow-inherited-emulator-env", "--ready-file", "--seed", "--seed-ready-file", "--clock-start", "--dump-on-failure", NULL}},
   {"env", env_page, {"-P", "--project", NULL}},
   {"clock", clock_page, {"-P", "--project", NULL}},
   {"ctl", ctl_page, {"-P", "--project", NULL}},
@@ -406,8 +411,8 @@ static const topic_t topics[] = {
 static const char usage[] =
   "usage: fireemu init [--profile strict|emulator] [--firebase-json <file>] [--interactive|--yes|--no-interactive] [--force]\n"
   "       fireemu up|emulators:start [--config <file>] [--firebase-json <file>] [--no-config-discovery] [--profile strict|emulator] [--project <id|alias>] [--only auth,firestore,storage,functions,eventarc,tasks,pubsub,database,hosting,appcheck] [--firestore-port <n>] [--http-port <n>] [--storage-port <n>] [--functions-port <n>] [--hosting-port <n>] [--eventarc-port <n>] [--tasks-port <n>] [--pubsub-port <n>] [--database-port <n>] [--functions <dir>] [--ui-port <n|auto>] [--hub-port <n|auto>] [--logging-port <n>] [--inspect-functions [port]] [--log-verbosity quiet|silent|info|debug] [--import <dir>] [--export-on-exit [dir]] [--ready-file <file>]\n"
-  "       fireemu exec|emulators:exec [--config <file>] [--firebase-json <file>] [--no-config-discovery] [--profile strict|emulator] [--project <id|alias>] [--only auth,firestore,storage,functions,eventarc,tasks,pubsub,database,hosting,appcheck] [--firestore-port <n>] [--http-port <n>] [--storage-port <n>] [--functions-port <n>] [--hosting-port <n>] [--eventarc-port <n>] [--tasks-port <n>] [--pubsub-port <n>] [--database-port <n>] [--functions <dir>] [--ui-port <n|auto>] [--hub-port <n|auto>] [--logging-port <n>] [--inspect-functions [port]] [--log-verbosity quiet|silent|info|debug] [--import <dir>] [--export-on-exit [dir]] [--ready-file <file>] [--ui] \"shell script\"\n"
-  "       fireemu exec|emulators:exec [--config <file>] [--firebase-json <file>] [--no-config-discovery] [--profile strict|emulator] [--project <id|alias>] [--only auth,firestore,storage,functions,eventarc,tasks,pubsub,database,hosting,appcheck] [--firestore-port <n>] [--http-port <n>] [--storage-port <n>] [--functions-port <n>] [--hosting-port <n>] [--eventarc-port <n>] [--tasks-port <n>] [--pubsub-port <n>] [--database-port <n>] [--functions <dir>] [--ui-port <n|auto>] [--hub-port <n|auto>] [--logging-port <n>] [--inspect-functions [port]] [--log-verbosity quiet|silent|info|debug] [--import <dir>] [--export-on-exit [dir]] [--ready-file <file>] [--ui] -- <command...>\n"
+  "       fireemu exec|emulators:exec [--config <file>] [--firebase-json <file>] [--no-config-discovery] [--profile strict|emulator] [--project <id|alias>] [--only auth,firestore,storage,functions,eventarc,tasks,pubsub,database,hosting,appcheck] [--firestore-port <n>] [--http-port <n>] [--storage-port <n>] [--functions-port <n>] [--hosting-port <n>] [--eventarc-port <n>] [--tasks-port <n>] [--pubsub-port <n>] [--database-port <n>] [--functions <dir>] [--ui-port <n|auto>] [--hub-port <n|auto>] [--logging-port <n>] [--inspect-functions [port]] [--log-verbosity quiet|silent|info|debug] [--import <dir>] [--export-on-exit [dir]] [--ready-file <file>] [--dump-on-failure <path>] [--ui] \"shell script\"\n"
+  "       fireemu exec|emulators:exec [--config <file>] [--firebase-json <file>] [--no-config-discovery] [--profile strict|emulator] [--project <id|alias>] [--only auth,firestore,storage,functions,eventarc,tasks,pubsub,database,hosting,appcheck] [--firestore-port <n>] [--http-port <n>] [--storage-port <n>] [--functions-port <n>] [--hosting-port <n>] [--eventarc-port <n>] [--tasks-port <n>] [--pubsub-port <n>] [--database-port <n>] [--functions <dir>] [--ui-port <n|auto>] [--hub-port <n|auto>] [--logging-port <n>] [--inspect-functions [port]] [--log-verbosity quiet|silent|info|debug] [--import <dir>] [--export-on-exit [dir]] [--ready-file <file>] [--dump-on-failure <path>] [--ui] -- <command...>\n"
   "       fireemu emulators:export <dir> [--project <id>] [--force]\n"
   "       fireemu doctor\n"
   "       fireemu capabilities\n"

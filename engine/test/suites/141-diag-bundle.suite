@@ -1,0 +1,7 @@
+# The diagnostic bundle and its redaction (test/test_diag_bundle.inc).
+test_diag_redact_names
+test_diag_redact_runs
+test_diag_redact_ordinary
+test_diag_log_ring
+test_diag_log_cut
+test_diag_bundle_route

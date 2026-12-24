@@ -15,5 +15,8 @@ static inline bool femu_hub_response_fits(uint64_t used, uint64_t incoming)
 int femu_cli_open_export_directory(const char *path);
 int femu_cli_attach_environment(const char *project);
 int femu_cli_hub_clients(int argc, char **argv);
+/* Writes the diagnostic bundle of the suite this process started, which FIREEMU_CONTROL_URL and FIREEMU_CONTROL_TOKEN
+ * name, and says on stderr what became of it. */
+void femu_cli_write_diagnostics(const char *path);
 #endif
 #endif

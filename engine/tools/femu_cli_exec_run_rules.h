@@ -98,4 +98,14 @@ static inline int32_t femu_exec_shutdown_result(int32_t command, bool failed, in
   return failed || daemon ? 1 : 0;
 }
 
+/* Whether a run writes its diagnostic bundle: only when one was asked for and the run failed, and only a daemon that
+ * still answers can give it. */
+enum { FEMU_EXEC_NO_DUMP, FEMU_EXEC_DUMP, FEMU_EXEC_DUMP_LATE };
+static inline uint32_t femu_exec_dump_action(bool requested, int32_t status, bool answering)
+  _ensures(return == (!requested || status == 0 ? 0 : answering ? 1 : 2))
+{
+  if (!requested || !status) return FEMU_EXEC_NO_DUMP;
+  return answering ? FEMU_EXEC_DUMP : FEMU_EXEC_DUMP_LATE;
+}
+
 #endif

@@ -49,7 +49,7 @@ void proof_control_diagnostics(void) {
     free(tiny);
   }
 
-  /* An arbitrary byte string up to the length of a default-session history path, plus a delimiter. */
+  /* An arbitrary byte string up to the length of the default session's bundle path. */
   uint8_t bytes[39];
   size_t len = nondet_size();
   __CPROVER_assume(len <= sizeof(bytes));
@@ -58,6 +58,8 @@ void proof_control_diagnostics(void) {
   if (session && len >= 15U) {
     expected = memcmp(bytes + (len - 15U), "/functions/logs", 15U) == 0;
     if (len >= 18U && memcmp(bytes + (len - 18U), "/functions/history", 18U) == 0)
+      expected = true;
+    if (len >= 19U && memcmp(bytes + (len - 19U), "/diagnostics/bundle", 19U) == 0)
       expected = true;
   }
   assert(femu_control_function_diagnostic(femu_slice_from_bytes(bytes, len)) == expected);

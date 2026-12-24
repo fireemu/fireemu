@@ -1,0 +1,4 @@
+Form: space, equals
+End: zero, one, high, signal, seed
+Target: absent, file, link, directory, orphan
+Services: firestore, all

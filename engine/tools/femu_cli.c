@@ -2899,7 +2899,8 @@ int main(int argc, char **argv) {
         "--http-port", "--firestore-port", "--auth-port", "--storage-port", "--functions-port",
         "--database-port", "--pubsub-port", "--hub-port", "--ui-port", "--hosting-port",
         "--eventarc-port", "--tasks-port", "--logging-port", "--ready-file", "--functions",
-        "--log-verbosity", "--clock-start", "--seed", "--seed-ready-file", "--allow-inherited-emulator-env",
+        "--log-verbosity", "--clock-start", "--seed", "--seed-ready-file", "--dump-on-failure",
+        "--allow-inherited-emulator-env",
         "--control-token", "--app-check-config"};
     if (argc > INT_MAX / 2) return 2;
     char **args = calloc((size_t)argc * 2U, sizeof(*args));

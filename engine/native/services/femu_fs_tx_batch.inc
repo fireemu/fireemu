@@ -240,6 +240,28 @@ bool femu_services_reply_svc_err(femu_svc_err_t err,
   return reply_svc_err_fmt(NULL, err, false, arena, out_status, out_reason, out_ct, out_body);
 }
 
+/* The object of `b/{bucket}/o/{object...}`. */
+static femu_slice_t storage_object_path(const femu_slice_t *path_segs, size_t path_seg_count, femu_arena_t *arena) {
+  femu_slice_t path = femu_slice_from_cstr("");
+  femu_sbuf_t pb;
+  femu_sbuf_init(&pb, arena, 128U);
+  for (size_t i = 3U; i < path_seg_count; i++) {
+    if (i > 3U) (void)femu_sbuf_put_byte(&pb, '/');
+    (void)femu_sbuf_put(&pb, path_segs[i].ptr, path_segs[i].len);
+  }
+  (void)femu_sbuf_finish_arena(&pb, &path);
+  return path;
+}
+
+/* Reports a refused Storage request; `ruled` is false when no rules are loaded. */
+static void storage_rules_denied(femu_services_t *svc, femu_cel_method_t method, const femu_slice_t *path_segs,
+                                 size_t path_seg_count, const femu_cel_auth_t *auth, bool ruled, femu_arena_t *arena) {
+  femu_slice_t bucket = (path_seg_count >= 2U) ? path_segs[1] : femu_slice_from_cstr("");
+  femu_slice_t obj_path = storage_object_path(path_segs, path_seg_count, arena);
+  if (ruled) fs_rules_log_denial(svc, "storage", method, obj_path, bucket, auth, "no allow rule matched");
+  else femu_rules_note_denial(svc, "storage", method, obj_path, bucket, auth, FEMU_DIAG_NO_RULES);
+}
+
 bool femu_services_eval_storage_rules(femu_services_t *svc,
                                       const femu_cel_ruleset_t *st_rules,
                                       femu_slice_t owner_project,
@@ -258,7 +280,10 @@ bool femu_services_eval_storage_rules(femu_services_t *svc,
                                       bool *out_allowed) {
   if (st_rules == NULL) {
     *out_allowed = svc->storage_targets == NULL;
-    if (!*out_allowed) svc->unruled_denials.storage++;
+    if (!*out_allowed) {
+      svc->unruled_denials.storage++;
+      storage_rules_denied(svc, method, path_segs, path_seg_count, auth, false, arena);
+    }
     return true;
   }
   svc_rules_lookup_ctx_t lctx = {svc, owner_project, NULL, NULL, NULL};
@@ -289,18 +314,7 @@ bool femu_services_eval_storage_rules(femu_services_t *svc,
   if (femu_svc_storage_unruled(*out_allowed, femu_svc_storage_policy(svc->storage_targets != NULL, svc->storage_rules != NULL),
                                femu_cel_coverage(st_rules, FEMU_CEL_SERVICE_STORAGE)->storage_source.ptr != NULL))
     svc->unruled_denials.storage++;
-  if (result == 3U) {
-    femu_slice_t bucket = (path_seg_count >= 2U) ? path_segs[1] : femu_slice_from_cstr("");
-    femu_sbuf_t pb;
-    femu_sbuf_init(&pb, arena, 128U);
-    for (size_t i = 3U; i < path_seg_count; i++) {
-      if (i > 3U) (void)femu_sbuf_put_byte(&pb, '/');
-      (void)femu_sbuf_put(&pb, path_segs[i].ptr, path_segs[i].len);
-    }
-    femu_slice_t obj_path = femu_slice_from_cstr("");
-    (void)femu_sbuf_finish_arena(&pb, &obj_path);
-    fs_rules_log_denial(svc, "storage", method, obj_path, bucket, auth, "no allow rule matched");
-  }
+  if (result >= 2U) storage_rules_denied(svc, method, path_segs, path_seg_count, auth, true, arena);
   return true;
 }
 

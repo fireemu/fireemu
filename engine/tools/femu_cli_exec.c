@@ -89,7 +89,7 @@ typedef struct {
   char **up, **command, *script, *ready, *project, *only, *functions;
   int count, allowed_count;
   bool up_mode, attach, inspect;
-  char *seed, *seed_ready, *write_indexes;
+  char *seed, *seed_ready, *write_indexes, *dump;
   char **allow_list;
   const char *profile;
   const char *config, *firebase, *import_dir, *export_dir;
@@ -162,6 +162,33 @@ static char *resolved_output(const char *path) {
   return resolved;
 }
 
+/* The options with a value that `exec` keeps to itself: how many arguments the one at `i` took, 0 when it is another
+ * option, or -1 after reporting a mistake. */
+static int own_option(execution *x, char **argv, int i, int end) {
+  static const struct { const char *name, *missing; } own[] = {
+    {"--seed", "--seed needs a command"},
+    {"--seed-ready-file", "--seed-ready-file needs a value"},
+    {"--dump-on-failure", "--dump-on-failure needs a file"},
+  };
+  char **slots[] = {&x->seed, &x->seed_ready, &x->dump};
+  for (size_t k = 0; k < sizeof own / sizeof *own; ++k) {
+    if (strcmp(argv[i], own[k].name)) continue;
+    /* An empty seed command is a command; an empty file name is none. */
+    size_t length = i + 1 < end ? strlen(argv[i + 1]) + (slots[k] == &x->dump ? 0U : 1U) : 0U;
+    if (femu_exec_missing_value(length, false, false, false) != FEMU_EXEC_PRESENT) {
+      usage(own[k].missing);
+      return -1;
+    }
+    *slots[k] = argv[i + 1];
+    if (x->up_mode && x->dump) {
+      usage("--dump-on-failure watches a command, so it works with exec, not up");
+      return -1;
+    }
+    return 2;
+  }
+  return 0;
+}
+
 static int parse(execution *x, int argc, char **argv) {
   bool export_import = false;
   int end = 2;
@@ -185,11 +212,10 @@ static int parse(execution *x, int argc, char **argv) {
       fprintf(stderr, "error: exec --attach does not accept %s (only --project / -P, --log-verbosity, and --attach)\n", arg);
       return 2;
     }
-    if (!strcmp(arg, "--seed") || !strcmp(arg, "--seed-ready-file")) {
-      bool seed = !strcmp(arg, "--seed");
-      if (++i == end) return usage(seed ? "--seed needs a command" : "--seed-ready-file needs a value");
-      if (seed) x->seed = argv[i];
-      else x->seed_ready = argv[i];
+    int taken = own_option(x, argv, i, end);
+    if (taken < 0) return 2;
+    if (taken > 0) {
+      i += taken - 1;
       continue;
     }
     if (!strcmp(arg, "--profile") || !strncmp(arg, "--profile=", 10)) {
@@ -939,9 +965,18 @@ static bool run_seed(execution *x, int owner, pid_t *daemon, const uint8_t *data
   return ok;
 }
 
+/* Writes the diagnostic bundle of a failed run while the daemon still answers. The run keeps its own exit status. */
+static void dump_failure(const execution *x, int rc, bool ready, bool alive) {
+  uint32_t action = femu_exec_dump_action(x->dump != NULL, rc, ready && alive && !forced);
+  if (action == FEMU_EXEC_DUMP) femu_cli_write_diagnostics(x->dump);
+  if (action == FEMU_EXEC_DUMP_LATE)
+    fprintf(stderr, "error: no diagnostic bundle was written to %s: the emulators are not running\n", x->dump);
+}
+
 static int supervise(execution *x) {
   char directory[PATH_MAX] = "/tmp/femu-exec-XXXXXX", path[PATH_MAX + 16];
   int owner[2], status, rc = 1;
+  bool served = false; /* The environment, and with it the control token, is this run's own. */
   femu_ready_file_t published = {0}, seeded = {0};
   if (!handlers(notify, false)) return 1;
 #ifdef _WIN32
@@ -1009,6 +1044,7 @@ static int supervise(execution *x) {
     } else if (pending) break;
     else if (owner_closed(x)) rc = 0;
     else {
+      served = true;
       if (x->seed && !run_seed(x, owner[1], &daemon, data, n, &seeded)) break;
       if (x->up_mode) {
         rc = 0;
@@ -1034,6 +1070,7 @@ static int supervise(execution *x) {
   }
   if (pending) rc = (int)femu_exec_status(0, (uint8_t)pending);
 shutdown:
+  dump_failure(x, rc, served, daemon > 0);
   if (!x->quiet) femu_cli_announce_stop(pending);
   femu_ready_file_withdraw(&seeded);
   femu_ready_file_withdraw(&published);

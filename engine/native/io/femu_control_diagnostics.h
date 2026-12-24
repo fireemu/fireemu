@@ -66,7 +66,8 @@ static inline bool femu_control_diagnostic_ends_with(femu_slice_t path, const ch
 static inline bool femu_control_function_diagnostic(femu_slice_t path) {
   return femu_bytes_prefix(path.ptr, path.len, (const uint8_t *)"/v1/sessions/", 13U, 0U) &&
          (femu_control_diagnostic_ends_with(path, "/functions/history", 18U) ||
-          femu_control_diagnostic_ends_with(path, "/functions/logs", 15U));
+          femu_control_diagnostic_ends_with(path, "/functions/logs", 15U) ||
+          femu_control_diagnostic_ends_with(path, "/diagnostics/bundle", 19U));
 }
 #endif
 
