@@ -51,11 +51,18 @@ static inline uint32_t femu_fsi_vector_field(bool vector, bool ordered, bool nam
   return ordered && descending ? 2U : 1U;
 }
 
-/* A collection-only definition cannot cover a collection group. The equality prefix must fit the index. */
-static inline bool femu_fsi_composite_prefix(bool same_collection, bool index_group, bool query_group, size_t fields, size_t equalities)
-  _ensures(return == (same_collection && (index_group || !query_group) && equalities <= fields))
+/* A collection-only definition cannot cover a collection group. The prefix holds the equalities and the array field, and
+ * must fit the index. The ordered fields start after it. */
+static inline bool femu_fsi_composite_prefix(bool same_collection, bool index_group, bool query_group, size_t fields, size_t equalities, bool contains, _out size_t *order)
+  _ensures(return == (same_collection && (index_group || !query_group) && (_specint)equalities + (contains ? 1 : 0) <= (_specint)fields))
+  _ensures((_specint)*order == (return ? (_specint)equalities + (contains ? 1 : 0) : 0))
+  _ensures(*order <= fields)
 {
-  return same_collection && (!query_group || index_group) && fields >= equalities;
+  *order = 0U;
+  if (!same_collection || (query_group && !index_group)) return false;
+  if (equalities > fields || (contains && equalities == fields)) return false;
+  *order = contains ? equalities + 1U : equalities;
+  return true;
 }
 
 /* The next ordered term must exist, name the same field and request exactly this direction. */

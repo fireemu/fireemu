@@ -4,8 +4,12 @@ A Lean 4 model of how `crates/fireemu-core-firestore/src/index.rs` decides that 
 served by merging indexes (`merged_indexes_for` and what it calls), a declarative
 specification of when production's rules merge, machine-checked proofs relating the two, the
 recorded production verdicts checked at build time, and an executable reference that writes the
-golden corpus the Rust tests replay through the public `decide`. The Rust build and tests do not
-need Lean.
+golden corpus the engine's tests replay. The engine's build and tests do not need Lean.
+
+The planner is now the C11 one, `engine/native/services/femu_fs_index.c`, a port with the same
+structure. Names such as `merged_indexes_for` below are the Rust functions it was ported from; the C
+functions are `fsi_merged_indexes`, `fsi_merge_member`, `fsi_composite_serves`,
+`fsi_recorded_merge_outcome` and `fsi_decide_disjunct`.
 
 ## Scope
 
@@ -26,27 +30,34 @@ where a recorded merge, plan replacement or refusal applies.
 
 - `IndexMerge/Model.lean`: the base planner, the decision at 4fcd8a7a3 before the index-merge
   observation's rules (`decideBase`): the Rust functions, one definition each, with field paths
-  as numbers (`NAME` is `__name__`). Its merge is one attempt that covers fields by path.
+  as numbers (`NAME` is `__name__`). Its merge is one attempt. It covers the equalities and the
+  array filter each by its own kind (`Want`), except that with `__name__` alone in the order an
+  equality on the array field stands for both. Since 2026-12-24 it also has the two rules of that
+  observation (see below).
 - `IndexMerge/Head.lean` defines `decideHead`, the production-policy gate for Standard, the independent guards for equality refusal (c) and the recorded merges (a) and (b), and `guardOf`.
 - `IndexMerge/Spec.lean`: for the base, `MergeSpec`, the declarative condition (at least two
-  wanted fields, no order on an equality field, every wanted field covered by some `Member`), the
+  wanted fields, no order on an equality field, every `Want` covered by some `Member`), the
   broader `BroadSpec`, and the invariant `WF` that every requirement built from a query
   satisfies.
 - `IndexMerge/Lemmas.lean`, `IndexMerge/Theorems.lean`: for the base, `merged_sound`,
   `merged_iff_spec`, `merged_none_iff`, `merged_refuses_few`, `merged_refuses_eq_ordered`,
   `merged_mono`, `decide_mono`, `automatic_mono`, `merged_perm`, `decide_served_perm`,
-  `reqOf_wf`, `not_exempt_of_hasMode` and the greedy-cover lemmas.
+  `ordered_merge_kinds`, `reqOf_wf`, `not_exempt_of_hasMode`, the prefix lemmas
+  (`heldPrefix_of_serves`, `not_prefixField_of_suffixServes`) and the greedy-cover lemmas.
 - `IndexMerge/HeadTheorems.lean`: `head_eq_base_outside_guards`, `head_eq_base_off_gate`,
-  `head_eq_base_emulator`, `head_eq_base_enterprise`, `head_eq_base_group_outside_guards`, `head_override`, `recorded_refusal_iff_not_automatic_equality_serves`, `first_attempt_kept`, `base_merge_kept`, `recorded_kinds` and `head_merge_kinds`.
+  `head_eq_base_emulator`, `head_eq_base_enterprise`, `head_eq_base_group_outside_guards`, `head_override`, `recorded_refusal_iff_not_automatic_equality_serves`, `first_attempt_kept`, `base_merge_kept`, `carrierChoice_member`, `carrierChoice_multiple`, `carrierChoice_unqualified`, `recorded_kinds` and `head_merge_kinds`.
 - `IndexMerge/Counterexamples.lean`: for the base, `spec_implies_broad` and the counterexamples
   `broad_composite_with_array_field`, `broad_opposite_direction_automatic`,
   `broad_contains_with_descending_name`, `broad_not_complete`, `members_depend_on_order`,
-  `one_member_merge`, `repeated_single_equality_refused`; for the head, the recorded shapes
+  `one_member_merge`, `repeated_single_equality_refused`; the merges with a composite that carries
+  the array field, `ordered_carrier_merges`, `ordered_carrier_position`,
+  `ordered_carrier_direction_refused`, `ordered_shared_path_needs_both_kinds` and
+  `ordered_carrier_repeated_equality_refused`; for the head, the recorded shapes
   `head_f1`, `head_f3`, `head_f2_refused`, `head_single_equality_refused`, and their
   neighbours `head_single_equality_neighbours`, `head_f1_descending_refused`,
   `head_group_merges_a_and_b`, `head_contains_any_merges`, `head_enterprise_base`,
   `head_two_carriers`, `head_group_carrier`, `head_b_with_automatic_contains`,
-  `head_b_descending_carrier`, `head_b_explicit_name_carrier`,
+  `head_b_descending_carrier`, `head_b_explicit_name_carrier`, `head_array_first_carrier`,
   `first_attempt_conflation` and `carried_array_field_with_equality_refused`.
 - `IndexMerge/Production.lean`: 101 recorded production verdicts (59 rows of
   `conformance/fs-query-index-production.json`, 18 expectations of
@@ -54,11 +65,11 @@ where a recorded merge, plan replacement or refusal applies.
   `conformance/fs-query-index-merge-production.json`: 21 queries and 3 plans); a `#guard` fails
   the build if the head decision contradicts any of them, including the member sets of the 18
   served plan rows, and a second pins the five rows the base decision alone contradicts (the
-  shapes (a), (b) and (c) and the two served plans). Separate guards check the 13 observation 2a equality-refusal and control rows and 17 merge and control rows. The latter compare the recorded plan order directly. Observation 2b adds 118 labeled query and plan rows. All nine served Explain plans pin the full ordered indexes, including scope and name direction.
+  shapes (a), (b) and (c) and the two served plans). Separate guards check the 13 observation 2a equality-refusal and control rows and 17 merge and control rows. The latter compare the recorded plan order directly. Observation 2b adds 118 labeled query and plan rows. All nine served Explain plans pin the full ordered indexes, including scope and name direction. `fieldOrderRows` holds the 12 rows of `spec/compatibility/observations/2026-12-24-firestore-composite-index-field-order.json` that are not vector searches, with their own guard.
 - `IndexMerge/Corpus.lean`, `Main.lean`: configurations, names, the corpus format and the
   generator (production rows, the coverage ledger's pairwise rows, a product of query shapes with
-  six configurations, the guard shapes and their neighbours, and 3000 deterministic random
-  cases). Every case states the head answer (`expect`), the base answer (`base`) and the
+  six configurations, the guard shapes and their neighbours, 3000 deterministic random cases, and
+  for the array field's place in a prefix 30 shapes and 1500 more random cases). Every case states the head answer (`expect`), the base answer (`base`) and the
   override that fires (`guard none|a|b|c|reverse|shared|carrier|groupOrdered|arrayFirst`).
 - `IndexMerge/Axioms.lean`: a build-time guard that the theorems depend only on Lean's standard
   axioms (no `sorry`).
@@ -67,12 +78,14 @@ where a recorded merge, plan replacement or refusal applies.
 
 The Lean base `Query` is a flat conjunction with explicit order clauses. It omits literal values, general DNF expansion, aggregation requirements, nearest-neighbour stages and wire canonicalization. For observation 2a, `QuerySource` distinguishes an ordinary equality, the projected equality arms of one-element IN or same-field two-branch OR, and an equality with an unlimited count. The corpus replayer rebuilds those source queries through the public API. The Rust `stage_b_layer_tests` proptest also checks canonical query shapes, including repeated predicates and unsupported forms.
 
-The base algorithm collects candidates (each composite's maximal ordered equality prefix, when
-the composite serves those fields with the query's order; then the enabled automatic indexes
+The base algorithm collects candidates (each composite's maximal prefix of equality fields and,
+when a field other than `__name__` is ordered, the array field, when the composite serves those
+filters with the query's order; then the enabled automatic indexes
 when nothing but `__name__` is ordered, the array field's contains index only for an ascending
-`__name__`), sorts them by size and takes them greedily, covering fields by path.
+`__name__`), sorts them by size and takes them greedily.
 `merged_iff_spec` proves that this merges exactly when `MergeSpec` holds: the maximal prefix is
-the only prefix a serving composite can have (an order never names an equality field), and the
+the only prefix a serving composite can have (an order never names an equality field, and the array
+field never serves one), and the
 greedy loop covers the union of all candidates whatever their order. The members it returns are
 members in the sense of the specification (`merged_sound`), and more indexes never refuse a
 served query (`decide_mono`).
@@ -87,7 +100,7 @@ The first index-merge observation recorded three shapes where the base and produ
 2. (c) began with the observation that only `a`'s ascending mode was enabled for `a == x ORDER BY __name__ DESC`. The base reported `(a ASC, __name__ DESC)` as serving and production refused. The rule now includes the observation 2a shapes in the table below. A serving composite prevents the automatic refusal. Merge6 separately checks the group-only composite for the two recorded collection shapes.
 3. (a), F3. The contains index precedes the automatic descending equality members. Observation 2a records a plain group query and a collection query with singleton array-contains-any. Group scope uses group modes for every member.
 4. Enterprise keeps the base result. Missing modes in a descending-name query can still admit a configured equality member or require the array-first suggestion described below.
-5. The base covers by path. The recorded shared-path override adds a separate contains member when the exact baseline contains the two ordered members and the contains mode exists. Merge8 refuses explicit ascending name order when the shared field has only collection CONTAINS and no related composite, and any second equality field has exactly one collection mode, ASC or DESC. The query with just the shared field also meets this guard. With both directions on the second field, `first_attempt_conflation` retains the base merge.
+5. With `__name__` alone in the order, the base covers by path. The recorded shared-path override adds a separate contains member when the exact baseline contains the two ordered members and the contains mode exists. Merge8 refuses explicit ascending name order when the shared field has only collection CONTAINS and no related composite, and any second equality field has exactly one collection mode, ASC or DESC. The query with just the shared field also meets this guard. With both directions on the second field, `first_attempt_conflation` retains the base merge.
 6. The base's completeness against the single-index rule fails (`broad_not_complete`); the
    members chosen depend on the order composites were added in, whether a query is served does
    not (`members_depend_on_order`, `decide_served_perm`); a composite that repeats a field, such
@@ -157,6 +170,19 @@ F1 below means `a == 1 AND b == 1 AND tags ARRAY_CONTAINS 1` with implicit name 
 
 The recordings establish the collection-with-group-carrier verdict, the two-carrier count verdict, and the explicit Explain plans identified above. The member lists for those collection reads and counts follow the Rust planner. Other carrier tie orders, wider prefixes or more remaining fields, explicit name-suffix variants, and count or membership-operator variants beyond the listed rows lack direct plan evidence. A base merge with multiple related carriers keeps its existing order under the implicit F1 shape. Enterprise and emulator behavior follow the off-gate proofs.
 
+## Observation 2026-12-24: the array field's place, and ordered merges
+
+Two rules changed in the model and in the C planner together.
+
+- A composite's prefix may hold the array field before, between or after the equality fields (`prefixField`, `heldPrefix`, `compositeServes`). After an ordered field it is refused, as recorded (`c_after_ord`).
+- With a field other than `__name__` in the order, a composite that carries the array field is a member like any other (`c_merge_two_composites_order_desc`). The array filter then needs a member that holds it in contains mode, and an equality on the same field one that holds it in an ordered mode (`ordered_merge_kinds`). A carrier that repeats an equality is no member.
+
+With `__name__` alone in the order the base takes no carrier (`broad_composite_with_array_field`), because production refused some of those merges: the recorded carrier rules of the head decide them. A carrier may hold the array field at any place there too. The recorded form, the array field last, is looked for first (`carrierChoice`), so adding an index of another form does not make a recorded carrier ambiguous.
+
+What is not recorded: the refusal of a shared path with only one of the two kinds under an ordered field is inferred from merge8, and of the carriers with the array field first or in the middle only the single carrier `(tags CONTAINS, a ASC)` with an automatic `b` index is recorded (`c_merge_no_order_composite_and_single`).
+
+`HeadPinned.lean` still freezes the decision of 433e44f83, except for the choice of carriers, which follows this observation in both planners.
+
 ## Commands
 
 The toolchain is pinned in `lean-toolchain`; `elan` downloads it on first use.
@@ -166,8 +192,8 @@ lake build                 # checks every proof and the production rows, builds 
 lake exe corpus > ../../../engine/test/data/firestore/lean-index-merge.corpus
 ```
 
-The Rust side is `crates/fireemu-core-firestore/tests/index_merge_lean_corpus.rs`: it replays
-every case through `decide` against the head answer (and against the base answer where the guard
-is `none`), checks the production verdicts, and states the proved properties as
-proptest properties over random index sets. Regenerate the corpus after changing `Main.lean` or
-the model, and commit both.
+The engine's side is `engine/test/test_strict_firestore_4.inc`:
+`test_strict_firestore_4_index_merge_lean_corpus` replays every Standard case against the head answer
+and checks the production verdicts, and `test_strict_firestore_4_index_properties` states the proved
+properties over random index sets. Regenerate the corpus after changing `Main.lean` or the model,
+update the counts the replay checks, and commit them together.

@@ -4,8 +4,10 @@ import IndexMerge.Lemmas
 # Properties of the merge decision
 
 - `merged_sound`: a merge's members are members in the sense of `Member` (configured
-  composites serving some equality fields with the same order, or enabled automatic indexes)
-  and together cover every wanted field.
+  composites serving some equality fields, optionally the array field, with the same order, or
+  enabled automatic indexes) and together cover every want.
+- `ordered_merge_kinds`: with a field other than `__name__` ordered, every equality has a member
+  that holds it in an ordered mode, and the array filter one that holds it in contains mode.
 - `merged_iff_spec`: the algorithm (maximal equality prefixes, largest first, greedy cover)
   merges exactly when the declarative `MergeSpec` holds; `merged_none_iff` restates the refusal
   conditions, and `merged_refuses_few` and `merged_refuses_eq_ordered` are the documented ones.
@@ -20,47 +22,76 @@ namespace IM
 
 /-! ## Candidates -/
 
-theorem mem_of_mem_servedPrefix {r : Req} {idx : Index} {x : Field}
-    (h : x ∈ servedPrefix r idx) : x ∈ r.eq := by
-  unfold servedPrefix at h
-  obtain ⟨f, hf, rfl⟩ := List.mem_map.mp h
-  have hall := List.all_eq_true.mp (List.all_takeWhile (l := idx.fields)
-    (p := fun f => r.eq.contains f.path && f.mode.ordered)) f hf
-  simp only [Bool.and_eq_true, List.contains_iff_mem] at hall
-  exact hall.1
+theorem asked_contains {r : Req} : (asked r).contains = none ∨
+    ((asked r).contains = r.contains ∧ nameOnly r = false) := by
+  unfold asked
+  cases h : nameOnly r <;> simp
 
-theorem compositeCandidates_mem {r : Req} {s : ISet} {coll : Nat} {group : Bool}
-    {p : List Field × Index} (h : p ∈ compositeCandidates r s coll group) :
-    p.2 ∈ s.composites ∧ p.1 = (servedPrefix r p.2).eraseDups ∧ servedPrefix r p.2 ≠ [] ∧
-      compositeServes p.2 (subReq r (servedPrefix r p.2)) coll group = true := by
-  unfold compositeCandidates at h
+theorem asked_eq {r : Req} : (asked r).eq = r.eq := by
+  unfold asked
+  split <;> rfl
+
+theorem mem_eq_of_heldPrefix {r : Req} {fs : List IField} {x : Field}
+    (h : x ∈ orderedPaths (heldPrefix (asked r) false fs)) : x ∈ r.eq := by
+  obtain ⟨f, hf, hm, rfl⟩ := mem_orderedPaths.mp h
+  have := heldPrefix_field f hf
+  cases hfm : f.mode <;> simp_all [prefixField, Mode.ordered, asked_eq]
+
+theorem compositeCandidate_member {r : Req} {s : ISet} {coll : Nat} {group : Bool}
+    {p : List Want × Index} (h : p ∈ compositeCandidates r s coll group) :
+    ∃ S c, Member r s coll group p.2 (cover S c) ∧ p.1 = cover S.eraseDups c := by
   obtain ⟨idx, hidx, hp⟩ := List.mem_filterMap.mp h
-  simp only at hp
+  unfold compositeCandidate at hp
+  dsimp only at hp
+  generalize hcdef : (if holdsArray (heldPrefix (asked r) false idx.fields) = true then
+    (asked r).contains else none) = c at hp
   split at hp
   · contradiction
-  · rename_i hne
+  · rename_i hguard
     split at hp
     · rename_i hserves
       cases hp
-      exact ⟨hidx, rfl, fun h => hne (by simp [h]), hserves⟩
+      refine ⟨_, _, .composite idx _ _ hidx ?_ (fun x hx => mem_eq_of_heldPrefix hx) ?_ ?_ hserves,
+        rfl⟩
+      · -- a nonempty prefix holds an equality or the array field
+        simp only [Bool.or_eq_true, not_or, Bool.not_eq_true, List.isEmpty_eq_false_iff] at hguard
+        obtain ⟨f, hf⟩ := List.exists_mem_of_ne_nil _ hguard.1
+        have hfield := heldPrefix_field f hf
+        cases hfm : f.mode with
+        | contains =>
+          right
+          have ha : holdsArray (heldPrefix (asked r) false idx.fields) = true :=
+            List.any_eq_true.mpr ⟨f, hf, by simp [hfm]⟩
+          simp only [prefixField, hfm, Mode.ordered, Bool.false_and, Bool.false_or, beq_self_eq_true,
+            Bool.true_and, beq_iff_eq] at hfield
+          simp [← hcdef, ha, hfield]
+        | asc | desc =>
+          left
+          exact List.ne_nil_of_mem (mem_orderedPaths.mpr ⟨f, hf, by simp [hfm, Mode.ordered], rfl⟩)
+        | vector d => simp [prefixField, hfm, Mode.ordered] at hfield
+      · rw [← hcdef]
+        split
+        · exact Or.inr rfl
+        · exact Or.inl rfl
+      · intro hc
+        simp only [Bool.or_eq_true, not_or, Bool.and_eq_true, not_and, bne_iff_ne, ne_eq,
+          Decidable.not_not] at hguard
+        exact nodup_of_eraseDups_length (hguard.2 hc)
     · contradiction
 
 theorem autoCandidates_mem {r : Req} {s : ISet} {coll : Nat} {group : Bool}
-    {p : List Field × Index} (h : p ∈ autoCandidates r s coll group) :
-    (∀ o ∈ r.order, o.path = NAME) ∧
+    {p : List Want × Index} (h : p ∈ autoCandidates r s coll group) :
+    nameOnly r = true ∧
       ((∃ f, f ∈ r.eq ∧ hasMode s coll f group (modeFor (nameDirOf r.order)) = true ∧
-          p = ([f], singleFieldIndex coll group f (modeFor (nameDirOf r.order))
+          p = ([.eq f], singleFieldIndex coll group f (modeFor (nameDirOf r.order))
             (modeFor (nameDirOf r.order)))) ∨
         (∃ c, r.contains = some c ∧ nameDirOf r.order = .asc ∧
           hasMode s coll c group .contains = true ∧
-          p = ([c], singleFieldIndex coll group c .contains .asc))) := by
+          p = ([arrayWant r c], singleFieldIndex coll group c .contains .asc))) := by
   unfold autoCandidates at h
   split at h
   · rename_i hall
-    have hall' : ∀ o ∈ r.order, o.path = NAME := by
-      intro o ho
-      simpa using (List.all_eq_true.mp hall) o ho
-    refine ⟨hall', ?_⟩
+    refine ⟨hall, ?_⟩
     rcases List.mem_append.mp h with h | h
     · left
       obtain ⟨f, hf, hp⟩ := List.mem_filterMap.mp h
@@ -88,28 +119,40 @@ theorem autoCandidates_mem {r : Req} {s : ISet} {coll : Nat} {group : Bool}
       · simp at h
   · simp at h
 
-/-- Every candidate is a member covering the candidate's fields. -/
+theorem mem_cover {S : List Field} {c : Option Field} {x : Want} :
+    x ∈ cover S c ↔ (∃ f ∈ S, x = .eq f) ∨ ∃ t, c = some t ∧ x = .array t := by
+  cases c <;> simp [cover, eq_comm]
+
+/-- Every candidate is a member covering the candidate's wants. -/
 theorem member_of_candidate {r : Req} {s : ISet} {coll : Nat} {group : Bool}
-    {p : List Field × Index} (h : p ∈ candidates r s coll group) :
+    {p : List Want × Index} (h : p ∈ candidates r s coll group) :
     ∃ S, Member r s coll group p.2 S ∧ ∀ x, x ∈ S ↔ x ∈ p.1 := by
   unfold candidates at h
   rcases List.mem_append.mp h with h | h
-  · obtain ⟨hidx, hfields, hne, hserves⟩ := compositeCandidates_mem (mem_sortDesc.mp h)
-    refine ⟨servedPrefix r p.2, .composite _ _ hidx hne (fun _ hx => mem_of_mem_servedPrefix hx)
-      hserves, fun x => ?_⟩
-    rw [hfields, List.mem_eraseDups]
+  · obtain ⟨S, c, hmem, hp⟩ := compositeCandidate_member (mem_sortDesc.mp h)
+    refine ⟨_, hmem, fun x => ?_⟩
+    rw [hp, mem_cover, mem_cover]
+    simp only [List.mem_eraseDups]
   · obtain ⟨hall, (⟨f, hf, hm, rfl⟩ | ⟨c, hc, hdir, hm, rfl⟩)⟩ := autoCandidates_mem h
-    · exact ⟨[f], .automatic f hf hall hm, fun _ => Iff.rfl⟩
-    · exact ⟨[c], .arrayContains c hc hall hdir hm, fun _ => Iff.rfl⟩
+    · exact ⟨[.eq f], .automatic f hf hall hm, fun _ => Iff.rfl⟩
+    · exact ⟨[arrayWant r c], .arrayContains c hc hall hdir hm, fun _ => Iff.rfl⟩
 
 theorem wanted_of_member {r : Req} {s : ISet} {coll : Nat} {group : Bool} {m : Index}
-    {S : List Field} (h : Member r s coll group m S) : ∀ x ∈ S, Wanted r x := by
+    {S : List Want} (h : Member r s coll group m S) : ∀ x ∈ S, Wanted r x := by
   cases h with
-  | composite _ _ _ _ hS _ => exact fun x hx => Or.inl (hS x hx)
-  | automatic f hf _ _ => intro x hx; simp at hx; subst hx; exact Or.inl hf
-  | arrayContains c hc _ _ _ => intro x hx; simp at hx; subst hx; exact Or.inr hc
+  | composite _ S c _ _ hS hc _ _ =>
+    intro x hx
+    rcases mem_cover.mp hx with ⟨f, hf, rfl⟩ | ⟨t, rfl, rfl⟩
+    · exact Or.inl ⟨f, hS f hf, rfl⟩
+    · rcases hc with hc | hc
+      · contradiction
+      · rcases asked_contains (r := r) with h | ⟨h, hn⟩
+        · rw [h] at hc; contradiction
+        · exact Or.inr ⟨t, by rw [← h, ← hc], by simp [arrayWant, hn]⟩
+  | automatic f hf _ _ => intro x hx; simp at hx; subst hx; exact Or.inl ⟨f, hf, rfl⟩
+  | arrayContains c hc _ _ _ => intro x hx; simp at hx; subst hx; exact Or.inr ⟨c, hc, rfl⟩
 
-/-! ## A member's equality fields are exactly the composite's maximal equality prefix -/
+/-! ## A member's fields are exactly the prefix the composite holds -/
 
 theorem matchOrder_cons {f : IField} {fs : List IField} {os : List OrderC}
     (h : matchOrder (f :: fs) os ≠ none) : ∃ o os', os = o :: os' ∧ f.path = o.path := by
@@ -124,8 +167,8 @@ theorem matchOrder_cons {f : IField} {fs : List IField} {os : List OrderC}
       exact hc.1
     · simp at h
 
-theorem matchOrder_of_suffixServes {rest : List IField} {order : List OrderC}
-    (h : suffixServes rest order = true) :
+theorem matchOrder_of_suffixServes {tail : Option Mode} {rest : List IField} {order : List OrderC}
+    (h : suffixServes tail rest order = true) :
     matchOrder (rest.filter (·.path != NAME)) (order.filter (·.path != NAME)) ≠ none := by
   unfold suffixServes at h
   split at h
@@ -134,143 +177,173 @@ theorem matchOrder_of_suffixServes {rest : List IField} {order : List OrderC}
     rw [heq]
     simp
 
-theorem servedPrefix_of_serves {r : Req} (hwf : WF r) {idx : Index} {S : List Field}
-    {coll : Nat} {group : Bool} (hS : ∀ x ∈ S, x ∈ r.eq)
-    (h : compositeServes idx (subReq r S) coll group = true) :
-    servedPrefix r idx = (idx.fields.take S.length).map (·.path) ∧ S.length ≤ idx.fields.length ∧
-      ∀ x, x ∈ (idx.fields.take S.length).map (·.path) ↔ x ∈ S := by
-  unfold compositeServes at h
-  simp only [subReq, Bool.or_eq_true, bne_iff_ne, ne_eq, beq_iff_eq, Bool.and_eq_true] at h
-  split at h
-  · simp at h
-  · rename_i hcoll
-    split at h
-    · simp at h
-    · rename_i hlen
-      split at h
-      · simp at h
-      · rename_i hany
-        simp only [List.any_eq_true, Bool.not_eq_true', List.contains_iff_mem,
-          not_or, not_exists, not_and, Bool.not_eq_false] at hany
-        obtain ⟨⟨hpre, hcover⟩, hord⟩ := hany
-        have hlen' : S.length ≤ idx.fields.length := by omega
-        -- Every field of the prefix is an ordered equality field.
-        have hP : ∀ f ∈ idx.fields.take S.length,
-            (fun f : IField => r.eq.contains f.path && f.mode.ordered) f = true := by
-          intro f hf
-          have h1 : f.path ∈ S := by
-            have := hpre f hf
-            simpa using this
-          have h2 : f.mode.ordered = true := by
-            have := hord f hf
-            simpa using this
-          simp [hS _ h1, h2]
-        -- No field after it is one: it would be the first ordered field, and orders name no
-        -- equality field.
-        have hstop : (idx.fields.drop S.length).takeWhile
-            (fun f : IField => r.eq.contains f.path && f.mode.ordered) = [] := by
-          cases hd : idx.fields.drop S.length with
-          | nil => simp
-          | cons f t =>
-            rw [List.takeWhile_cons]
-            split
-            · rename_i hPf
-              exfalso
-              simp only [Bool.and_eq_true, List.contains_iff_mem] at hPf
-              have hfn : f.path ≠ NAME := fun e => hwf.name_not_eq (e ▸ hPf.1)
-              rw [hd] at h
-              have hm := matchOrder_of_suffixServes h
-              have hfilter : (f :: t).filter (·.path != NAME) = f :: t.filter (·.path != NAME) := by
-                simp [hfn]
-              rw [hfilter] at hm
-              obtain ⟨o, os', hos, hpath⟩ := matchOrder_cons hm
-              have ho : o ∈ r.order := by
-                have : o ∈ r.order.filter (·.path != NAME) := by rw [hos]; exact List.mem_cons_self
-                exact (List.mem_filter.mp this).1
-              exact hwf.order_not_eq o ho (hpath ▸ hPf.1)
-            · rfl
-        refine ⟨?_, hlen', ?_⟩
-        · have htw : idx.fields.takeWhile
-              (fun f : IField => r.eq.contains f.path && f.mode.ordered) =
-                idx.fields.take S.length := by
-            conv => lhs; rw [← List.take_append_drop S.length idx.fields]
-            rw [List.takeWhile_append_of_pos hP, hstop, List.append_nil]
-          unfold servedPrefix
-          rw [htw]
-        · intro x
-          constructor
-          · intro hx
-            obtain ⟨f, hf, rfl⟩ := List.mem_map.mp hx
-            simpa using hpre f hf
-          · intro hx
-            obtain ⟨f, hf, hfx⟩ := hcover x hx
-            exact List.mem_map.mpr ⟨f, hf, by simpa using hfx⟩
+/-- The array field never stands among the ordered fields. -/
+theorem suffixServes_array {tail : Option Mode} {f : IField} {t : List IField} {order : List OrderC}
+    (hm : f.mode = .contains) : suffixServes tail (f :: t) order = false := by
+  by_cases hn : f.path = NAME
+  · unfold suffixServes
+    split
+    · rfl
+    · cases hd : nameDirOf order <;> simp [hn, hm, modeFor]
+  · have hfilter : (f :: t).filter (·.path != NAME) = f :: t.filter (·.path != NAME) := by simp [hn]
+    have : matchOrder ((f :: t).filter (·.path != NAME)) (order.filter (·.path != NAME)) = none := by
+      rw [hfilter]
+      cases order.filter (·.path != NAME) with
+      | nil => rfl
+      | cons o os => cases hd : o.dir <;> simp [matchOrder, hm, modeFor, hd]
+    unfold suffixServes
+    rw [this]
 
-/-- Every member's fields are covered by one candidate. -/
+/-- The field after a serving composite's prefix is no equality field, as orders name none, and not
+the array field. -/
+theorem not_prefixField_of_suffixServes {r : Req} (hwf : WF r) {tail : Option Mode}
+    {rest : List IField} (h : suffixServes tail rest r.order = true) :
+    ∀ f ∈ rest.head?, prefixField (asked r) f = false := by
+  cases rest with
+  | nil => simp
+  | cons f t =>
+    intro g hg
+    simp only [List.head?_cons, Option.mem_some_iff] at hg
+    subst hg
+    cases hp : prefixField (asked r) f with
+    | false => rfl
+    | true =>
+      exfalso
+      simp only [prefixField, asked_eq, Bool.or_eq_true, Bool.and_eq_true, List.contains_iff_mem,
+        beq_iff_eq] at hp
+      rcases hp with ⟨_, heq⟩ | ⟨hm, _⟩
+      · have hfn : f.path ≠ NAME := fun e => hwf.name_not_eq (e ▸ heq)
+        have hm := matchOrder_of_suffixServes h
+        have hfilter : (f :: t).filter (·.path != NAME) = f :: t.filter (·.path != NAME) := by
+          simp [hfn]
+        rw [hfilter] at hm
+        obtain ⟨o, os', hos, hpath⟩ := matchOrder_cons hm
+        have ho : o ∈ r.order := by
+          have : o ∈ r.order.filter (·.path != NAME) := by rw [hos]; exact List.mem_cons_self
+          exact (List.mem_filter.mp this).1
+        exact hwf.order_not_eq o ho (hpath ▸ heq)
+      · rw [suffixServes_array hm] at h
+        contradiction
+
+/-- The prefix a member composite holds is the one its sub-requirement reads. -/
+theorem heldPrefix_of_serves {r : Req} (hwf : WF r) {idx : Index} {S : List Field}
+    {c : Option Field} {coll : Nat} {group : Bool} (hS : ∀ x ∈ S, x ∈ r.eq)
+    (hc : c = none ∨ c = (asked r).contains)
+    (h : compositeServes idx (subReqC r S c) coll group = true) :
+    let pre := heldPrefix (asked r) false idx.fields
+    (orderedPaths pre).length = S.length ∧ (∀ x, x ∈ orderedPaths pre ↔ x ∈ S) ∧
+      (if holdsArray pre then (asked r).contains else none) = c ∧
+      pre.length = S.length + c.toList.length := by
+  obtain ⟨hlen, hall, hcount, hcover, hsuffix⟩ := compositeServes_parts h
+  simp only [subReqC] at hlen hall hcount hcover hsuffix
+  have hall' : ∀ f ∈ idx.fields.take (S.length + c.toList.length),
+      prefixField (asked r) f = true := by
+    intro f hf
+    have hp := hall f hf
+    simp only [prefixField, asked_eq, Bool.or_eq_true, Bool.and_eq_true, List.contains_iff_mem,
+      beq_iff_eq] at hp ⊢
+    rcases hp with ⟨h1, h2⟩ | ⟨h1, h2⟩
+    · exact Or.inl ⟨h1, hS _ h2⟩
+    · rcases hc with hc | hc
+      · rw [hc] at h2; contradiction
+      · exact Or.inr ⟨h1, by rw [← hc]; exact h2⟩
+  have hpre : heldPrefix (asked r) false idx.fields =
+      idx.fields.take (S.length + c.toList.length) := by
+    conv => lhs; rw [← List.take_append_drop (S.length + c.toList.length) idx.fields]
+    apply heldPrefix_append hall'
+    · rw [hcount]
+      cases c <;> simp
+    · exact not_prefixField_of_suffixServes hwf hsuffix
+  dsimp only
+  rw [hpre]
+  have hsum := orderedPaths_length hall
+  have hplen : (idx.fields.take (S.length + c.toList.length)).length =
+      S.length + c.toList.length := by
+    rw [List.length_take]; omega
+  refine ⟨by omega, fun x => ⟨fun hx => ?_, hcover x⟩, ?_, hplen⟩
+  · obtain ⟨f, hf, hm, rfl⟩ := mem_orderedPaths.mp hx
+    have := hall f hf
+    cases hfm : f.mode <;> simp_all [prefixField, Mode.ordered]
+  · cases c with
+    | none =>
+      have : holdsArray (idx.fields.take (S.length + (none : Option Field).toList.length)) = false :=
+        by
+          rw [Bool.eq_false_iff]
+          exact fun hh => holdsArray_iff.mp hh (by simpa using hcount)
+      rw [this]
+      rfl
+    | some t =>
+      rcases hc with hc | hc
+      · contradiction
+      · have : holdsArray (idx.fields.take (S.length + (some t).toList.length)) = true :=
+          holdsArray_iff.mpr (by rw [hcount]; simp)
+        rw [this]
+        exact hc.symm
+
+/-- Every member's wants are covered by one candidate. -/
 theorem candidate_of_member {r : Req} (hwf : WF r) {s : ISet} {coll : Nat} {group : Bool}
-    {m : Index} {S : List Field} (h : Member r s coll group m S) :
+    {m : Index} {S : List Want} (h : Member r s coll group m S) :
     ∃ q ∈ candidates r s coll group, ∀ x ∈ S, x ∈ q.1 := by
   cases h with
-  | composite _ S hm hne hS hserves =>
-    obtain ⟨hsp, hlen, hmem⟩ := servedPrefix_of_serves hwf hS hserves
-    refine ⟨((servedPrefix r m).eraseDups, m), ?_, fun x hx => ?_⟩
+  | composite _ S c hm hne hS hc hnodup hserves =>
+    obtain ⟨hlen, hmem, harray, hplen⟩ := heldPrefix_of_serves hwf hS hc hserves
+    refine ⟨(cover (orderedPaths (heldPrefix (asked r) false m.fields)).eraseDups c, m), ?_,
+      fun x hx => ?_⟩
     · unfold candidates
       apply List.mem_append_left
       apply mem_sortDesc.mpr
-      unfold compositeCandidates
       apply List.mem_filterMap.mpr
       refine ⟨m, hm, ?_⟩
-      have hspne : (servedPrefix r m).isEmpty = false := by
-        rw [hsp]
-        cases S with
-        | nil => exact absurd rfl hne
-        | cons y ys =>
-          cases hf : m.fields with
-          | nil => rw [hf] at hlen; simp at hlen
-          | cons g gs => simp
-      have hserves' : compositeServes m (subReq r (servedPrefix r m)) coll group = true := by
+      have hpos : (heldPrefix (asked r) false m.fields).isEmpty = false := by
+        rw [List.isEmpty_eq_false_iff]
+        intro e
+        rw [e] at hplen
+        rcases hne with hne | hne
+        · exact hne (List.length_eq_zero_iff.mp (by simp at hplen; omega))
+        · cases c <;> simp at hne hplen
+      have hdup : (c.isSome && (orderedPaths (heldPrefix (asked r) false m.fields)).eraseDups.length
+          != (orderedPaths (heldPrefix (asked r) false m.fields)).length) = false := by
+        cases hcs : c.isSome with
+        | false => rfl
+        | true =>
+          simp [eraseDups_length_of_nodup (hnodup hcs) (fun x hx => (hmem x).2 hx) hlen]
+      have hserves' : compositeServes m
+          (subReqC r (orderedPaths (heldPrefix (asked r) false m.fields)) c) coll group = true := by
         rw [← hserves]
-        apply compositeServes_congr
-        · simp [subReq, hsp, List.length_take, Nat.min_eq_left hlen]
-        · intro x; simp only [subReq]; rw [hsp]; exact hmem x
-        · rfl
-        · rfl
-      simp only [hspne, hserves', ite_true]
-      rfl
-    · rw [List.mem_eraseDups, hsp]
-      exact (hmem x).2 hx
+        exact compositeServes_congr _ _ _ _ _ hlen hmem rfl rfl
+      unfold compositeCandidate
+      simp only [harray, hpos, hdup, hserves', Bool.or_false, Bool.false_eq_true, ite_false, ite_true]
+    · rcases mem_cover.mp hx with ⟨f, hf, rfl⟩ | ⟨t, ht, rfl⟩
+      · exact mem_cover.mpr (Or.inl ⟨f, List.mem_eraseDups.mpr ((hmem f).2 hf), rfl⟩)
+      · exact mem_cover.mpr (Or.inr ⟨t, ht, rfl⟩)
   | automatic f hf hall hm =>
-    refine ⟨([f], singleFieldIndex coll group f (modeFor (nameDirOf r.order))
+    refine ⟨([.eq f], singleFieldIndex coll group f (modeFor (nameDirOf r.order))
       (modeFor (nameDirOf r.order))), ?_, fun x hx => hx⟩
     unfold candidates
     apply List.mem_append_right
     unfold autoCandidates
-    have hall' : r.order.all (·.path == NAME) = true :=
-      List.all_eq_true.mpr fun o ho => by simp [hall o ho]
-    rw [ite_eq_left hall']
+    rw [ite_eq_left hall]
     apply List.mem_append_left
     apply List.mem_filterMap.mpr
     refine ⟨f, mem_sortFields.mpr hf, ?_⟩
     simp [not_exempt_of_hasMode hm, hm]
   | arrayContains c hc hall hdir hm =>
-    refine ⟨([c], singleFieldIndex coll group c .contains .asc), ?_, fun x hx => hx⟩
+    refine ⟨([arrayWant r c], singleFieldIndex coll group c .contains .asc), ?_, fun x hx => hx⟩
     unfold candidates
     apply List.mem_append_right
     unfold autoCandidates
-    have hall' : r.order.all (·.path == NAME) = true :=
-      List.all_eq_true.mpr fun o ho => by simp [hall o ho]
-    rw [ite_eq_left hall']
+    rw [ite_eq_left hall]
     apply List.mem_append_right
     simp [hc, hdir, modeFor, not_exempt_of_hasMode hm, hm]
 
 /-! ## Soundness and the specification -/
 
-theorem wanted_iff {r : Req} {x : Field} : x ∈ wanted r ↔ Wanted r x := by
+theorem wanted_iff {r : Req} {x : Want} : x ∈ wanted r ↔ Wanted r x := by
   unfold wanted Wanted
   cases h : r.contains <;> simp [eq_comm]
 
 /-- A merge's members are members, each covering wanted fields only, and together they cover
-every wanted field. -/
+every want. -/
 theorem merged_sound {r : Req} {s : ISet} {coll : Nat} {group : Bool} {ms : List Index}
     (h : mergedIndexesFor r s coll group = some ms) :
     2 ≤ wantedCount r ∧ r.eqOrdered = false ∧
@@ -335,6 +408,54 @@ theorem merged_iff_spec {r : Req} (hwf : WF r) (s : ISet) (coll : Nat) (group : 
     simp only [hall, ite_true]
     rfl
 
+/-- A member composite's own fields show what it covers. -/
+theorem fields_of_serves {idx : Index} {r : Req} {S : List Field} {c : Option Field} {coll : Nat}
+    {group : Bool} (h : compositeServes idx (subReqC r S c) coll group = true) :
+    (∀ f ∈ S, ∃ fld ∈ idx.fields, fld.path = f ∧ fld.mode.ordered = true) ∧
+      ∀ t, c = some t → ∃ fld ∈ idx.fields, fld.path = t ∧ fld.mode = .contains := by
+  obtain ⟨_, hall, hcount, hcover, _⟩ := compositeServes_parts h
+  simp only [subReqC] at hall hcount hcover
+  refine ⟨fun f hf => ?_, fun t ht => ?_⟩
+  · obtain ⟨fld, hfld, hm, hp⟩ := mem_orderedPaths.mp (hcover f hf)
+    exact ⟨fld, List.mem_of_mem_take hfld, hp, hm⟩
+  · subst ht
+    obtain ⟨fld, hfld⟩ := List.exists_mem_of_length_pos (by rw [hcount]; simp)
+    obtain ⟨hfld, hm⟩ := List.mem_filter.mp hfld
+    have hp := hall fld hfld
+    simp only [beq_iff_eq] at hm
+    simp only [prefixField, hm, Mode.ordered, Bool.false_and, Bool.false_or, beq_self_eq_true,
+      Bool.true_and, beq_iff_eq, Option.some.injEq] at hp
+    exact ⟨fld, List.mem_of_mem_take hfld, hp.symm, hm⟩
+
+/-- With a field other than `__name__` ordered, a merge covers each filter by its own kind: an
+equality and an array filter on one field need a member each. -/
+theorem ordered_merge_kinds {r : Req} {s : ISet} {coll : Nat} {group : Bool} {ms : List Index}
+    (hord : nameOnly r = false) (h : mergedIndexesFor r s coll group = some ms) :
+    (∀ f ∈ r.eq, ∃ m ∈ ms, m ∈ s.composites ∧
+        ∃ fld ∈ m.fields, fld.path = f ∧ fld.mode.ordered = true) ∧
+      ∀ t, r.contains = some t →
+        ∃ m ∈ ms, m ∈ s.composites ∧ ∃ fld ∈ m.fields, fld.path = t ∧ fld.mode = .contains := by
+  obtain ⟨_, _, _, hcov⟩ := merged_sound h
+  refine ⟨fun f hf => ?_, fun t ht => ?_⟩
+  · obtain ⟨m, hm, S, hmem, hx⟩ := hcov (.eq f) (Or.inl ⟨f, hf, rfl⟩)
+    cases hmem with
+    | composite _ S c hidx _ _ _ _ hserves =>
+      rcases mem_cover.mp hx with ⟨g, hg, e⟩ | ⟨t, _, e⟩
+      · cases e
+        exact ⟨m, hm, hidx, (fields_of_serves hserves).1 f hg⟩
+      · contradiction
+    | automatic _ _ hn _ => simp [hord] at hn
+    | arrayContains _ _ hn _ _ => simp [hord] at hn
+  · obtain ⟨m, hm, S, hmem, hx⟩ := hcov (.array t) (Or.inr ⟨t, ht, by simp [arrayWant, hord]⟩)
+    cases hmem with
+    | composite _ S c hidx _ _ _ _ hserves =>
+      rcases mem_cover.mp hx with ⟨g, _, e⟩ | ⟨t', hc, e⟩
+      · contradiction
+      · cases e
+        exact ⟨m, hm, hidx, (fields_of_serves hserves).2 t hc⟩
+    | automatic _ _ hn _ => simp [hord] at hn
+    | arrayContains _ _ hn _ _ => simp [hord] at hn
+
 /-- The documented refusals: fewer than two wanted fields. -/
 theorem merged_refuses_few {r : Req} {s : ISet} {coll : Nat} {group : Bool}
     (h : wantedCount r < 2) : mergedIndexesFor r s coll group = none := by
@@ -379,9 +500,10 @@ theorem merged_none_iff {r : Req} (hwf : WF r) (s : ISet) (coll : Nat) (group : 
 /-! ## Monotonicity and order independence -/
 
 theorem member_mono {r : Req} {s s' : ISet} (hle : s.le s') {coll : Nat} {group : Bool}
-    {m : Index} {S : List Field} (h : Member r s coll group m S) : Member r s' coll group m S := by
+    {m : Index} {S : List Want} (h : Member r s coll group m S) : Member r s' coll group m S := by
   cases h with
-  | composite _ S hidx hne hS hserves => exact .composite _ S (hle.1 _ hidx) hne hS hserves
+  | composite _ S c hidx hne hS hc hd hserves =>
+    exact .composite _ S c (hle.1 _ hidx) hne hS hc hd hserves
   | automatic f hf hall hm => exact .automatic f hf hall (hasMode_mono hle hm)
   | arrayContains c hc hall hdir hm => exact .arrayContains c hc hall hdir (hasMode_mono hle hm)
 

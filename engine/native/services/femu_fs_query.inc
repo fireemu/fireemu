@@ -3332,9 +3332,9 @@ static femu_svc_err_t fs_index_gate(femu_services_t *svc,
   if (refusal == 1U) return fs_fail(svc, FEMU_SVC_ERR_FAILED_PRECONDITION, FEMU_FS_PLAN_ONLY_MISSING_INDEX);
   char id[16];
   const char *message;
-  if (femu_fs_admin_building_index(svc, proj, db, &p->requirement, now, id)) {
+  if (femu_fs_admin_building_index(svc, proj, db, &p->requirement, p->requirement_prefix, now, id)) {
     message = femu_fs_index_building_message(proj, db, id, &p->requirement, arena);
-  } else if (femu_fs_admin_deleted_index(svc, proj, db, &p->requirement, id)) {
+  } else if (femu_fs_admin_deleted_index(svc, proj, db, &p->requirement, p->requirement_prefix, id)) {
     message = femu_fs_index_deleted_message(proj, db, id, &p->requirement, arena);
   } else {
     message = femu_fs_index_missing_message(proj, db, &p->link, p->multiple_inequalities, arena);

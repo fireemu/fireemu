@@ -55,16 +55,48 @@ static inline uint32_t femu_fsi_touch(bool name_order, bool touched, bool same)
   return touched && !same ? FEMU_FSI_MULTIPLE_PATHS : FEMU_FSI_TOUCH_PATH;
 }
 
-/* The membership component, when required, must immediately follow the equality prefix. */
-static inline bool femu_fsi_contains_slot(bool required, size_t prefix, size_t fields, bool same, uint32_t mode, _out size_t *order)
-  _ensures(return == (prefix <= fields && (!required || (prefix < fields && same && mode == 3))))
-  _ensures((_specint)*order == (return ? (_specint)prefix + (required ? 1 : 0) : 0))
-  _ensures(*order <= fields)
+/* One field of an index's prefix, where the equalities and the array field stand in any order: an ordered field must be
+ * an equality of the query (either direction serves it), and the array field is taken once. `tail` is the direction of
+ * an ordered field that stands after the array field, which the implied document name then follows. */
+static inline bool femu_fsi_prefix_field(uint32_t mode, bool equality, bool member, bool seen, _out bool *contains, _out uint32_t *tail)
+  _ensures(return == (mode == 3 ? member && !seen : (mode == 1 || mode == 2) && equality))
+  _ensures(*contains == (seen || (return && mode == 3)))
+  _ensures(*tail == (return && seen && mode != 3 ? mode : 0))
 {
-  *order = 0U;
-  if (prefix > fields || (required && (prefix == fields || !same || mode != 3U))) return false;
-  *order = required ? prefix + 1U : prefix;
-  return true;
+  bool array = mode == 3U;
+  bool ordered = mode == 1U || mode == 2U;
+  bool taken = array ? member && !seen : ordered && equality;
+  *contains = seen || (taken && array);
+  *tail = taken && seen && !array ? mode : 0U;
+  return taken;
+}
+
+/* Identity and vector queries require equal scopes. Standard group indexes also serve collection queries. */
+static inline bool femu_fsi_answers_scope(bool index_group, bool req_group, bool exact_scope, bool has_vector)
+  _ensures(return == ((exact_scope || has_vector) ? (index_group == req_group) : (index_group || !req_group)))
+{
+  if (exact_scope || has_vector) return index_group == req_group;
+  return index_group || !req_group;
+}
+
+/* Whether a prefix field of an index stands for a prefix field of a requirement on the same path: the array field for
+ * the array field, either direction for a standard equality, and the exact direction when `exact_order` holds (vector
+ * indexes refuse DESCENDING equalities in production). */
+static inline bool femu_fsi_prefix_covers(uint32_t wanted, uint32_t have, bool same, bool exact_order)
+  _ensures(return == (same && (wanted == 3 ? have == 3 : (wanted == 1 || wanted == 2) && (exact_order ? have == wanted : (have == 1 || have == 2)))))
+{
+  if (!same) return false;
+  if (wanted == 3U) return have == 3U;
+  if (wanted != 1U && wanted != 2U) return false;
+  return exact_order ? have == wanted : (have == 1U || have == 2U);
+}
+
+/* A recorded carrier of two fields, an ascending equality then the array field, is the same carrier with the two
+ * exchanged: `__name__` ascends after either. A descending equality is not, as `__name__` follows it when it is last. */
+static inline bool femu_fsi_carrier_swapped(size_t fields, size_t wanted, uint32_t first, uint32_t second)
+  _ensures(return == (fields == 2 && wanted == 2 && first == 1 && second == 3))
+{
+  return fields == 2U && wanted == 2U && first == 1U && second == 3U;
 }
 
 /* Recorded carriers reserve a third slot and end with an array instead of a document-name order. */

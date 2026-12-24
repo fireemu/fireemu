@@ -4585,6 +4585,7 @@ bool femu_fs_admin_building_index(const femu_services_t *svc,
                                   femu_slice_t project,
                                   femu_slice_t database,
                                   const femu_fs_index_def_t *requirement,
+                                  size_t prefix,
                                   femu_i128_t now,
                                   char id[16]) {
   const femu_fs_admin_t *a = svc->fs_admin;
@@ -4593,7 +4594,7 @@ bool femu_fs_admin_building_index(const femu_services_t *svc,
     const fsa_index_t *ix = &a->indexes[k];
     if (!femu_fs_admin_runtime_index(ix->deleted, fsa_eq(ix->project, project), fsa_eq(ix->database, database)) ||
         femu_fs_catalog_ready(ix->start_time, ix->started_mono_ns, now, fsa_mono_ns(), false)) continue;
-    if (femu_fs_index_same_with_implied_name(&ix->def, requirement)) {
+    if (femu_fs_index_answers(&ix->def, requirement, prefix)) {
       memcpy(id, ix->id, 16U);
       return true;
     }
@@ -4605,6 +4606,7 @@ bool femu_fs_admin_deleted_index(const femu_services_t *svc,
                                  femu_slice_t project,
                                  femu_slice_t database,
                                  const femu_fs_index_def_t *requirement,
+                                 size_t prefix,
                                  char id[16]) {
   const femu_fs_admin_t *a = svc->fs_admin;
   if (a == NULL) return false;
@@ -4613,7 +4615,7 @@ bool femu_fs_admin_deleted_index(const femu_services_t *svc,
     const fsa_index_t *ix = &a->indexes[k];
     if (!femu_fs_admin_latest_index(ix->deleted, fsa_eq(ix->project, project), fsa_eq(ix->database, database),
                                     ix->deleted_seq, best)) continue;
-    if (femu_fs_index_same_with_implied_name(&ix->def, requirement)) {
+    if (femu_fs_index_answers(&ix->def, requirement, prefix)) {
       best = ix->deleted_seq;
       memcpy(id, ix->id, 16U);
     }
@@ -4625,7 +4627,7 @@ bool femu_fs_admin_deleted_index(const femu_services_t *svc,
     for (size_t i = 0U; i < cfg->count; i++) {
       char cid[16];
       fsa_configured_id(&cfg->defs[i], cid);
-      if (strcmp(cid, wd->id) == 0 && femu_fs_index_same_with_implied_name(&cfg->defs[i], requirement)) {
+      if (strcmp(cid, wd->id) == 0 && femu_fs_index_answers(&cfg->defs[i], requirement, prefix)) {
         best = wd->seq;
         memcpy(id, wd->id, 16U);
       }

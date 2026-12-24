@@ -23,11 +23,12 @@ static inline uint32_t femu_fsi_array_probe(uint32_t shape, size_t equalities, b
   return shape == 3U || shape == 4U ? FEMU_FSI_ARRAY_GROUP : 0U;
 }
 
-/* Only a two-field collection index may serve without contradicting the recorded order. */
-static inline bool femu_fsi_blocks_array_first(bool serves, bool group, size_t fields)
-  _ensures(return == (serves && (group || fields != 2)))
+/* Only a two-field collection index that ends with the array field may serve without contradicting the recorded order:
+ * its implied document name ascends, while the recorded query wants it descending. */
+static inline bool femu_fsi_blocks_array_first(bool serves, bool group, size_t fields, bool array_last)
+  _ensures(return == (serves && (group || fields != 2 || !array_last)))
 {
-  return serves && !(!group && fields == 2U);
+  return serves && !(!group && fields == 2U && array_last);
 }
 
 /* Collection-group modes are excluded from the count by the caller. */

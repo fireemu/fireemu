@@ -50,6 +50,9 @@ typedef struct {
   femu_fs_plan_kind_t kind;
   /* MISSING / ASSUMED: the index production requires (canonical: equalities, the array field, the ordered fields). */
   femu_fs_index_def_t requirement;
+  /* MISSING: how many leading fields of `requirement` are its equalities and array field. An index may hold them in any
+   * order (`femu_fs_index_answers`). */
+  size_t requirement_prefix;
   /* MISSING: the index the console link names (production's display order for the recorded shapes). */
   femu_fs_index_def_t link;
   /* Whether the query has inequality filters on more than one field. */
@@ -98,6 +101,11 @@ const char *femu_fs_index_deleted_message(femu_slice_t project,
 
 /* Whether two definitions are the same index once each carries its implied `__name__` field (`with_implied_name`). */
 bool femu_fs_index_same_with_implied_name(const femu_fs_index_def_t *a, const femu_fs_index_def_t *b);
+
+/* Whether `index` is the index `requirement` asks for, implied `__name__` aside: the first `prefix` fields (its
+ * equalities and its array field, assumed distinct in `requirement`) in any order—equalities in either direction for
+ * standard composites and exact direction for vector indexes—and the other fields exactly. For standard composites, a collection-group index answers a collection requirement even with an empty prefix. Vector indexes require matching scopes. */
+bool femu_fs_index_answers(const femu_fs_index_def_t *index, const femu_fs_index_def_t *requirement, size_t prefix);
 
 /* An index as production's Explain plan summary prints it: `(g ASC, n ASC, __name__ ASC)`. */
 const char *femu_fs_index_properties(const femu_fs_index_def_t *index, femu_arena_t *arena);

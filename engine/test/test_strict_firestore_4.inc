@@ -10,6 +10,12 @@
   X(test_strict_firestore_4_index_merge_lean_corpus) \
   X(test_strict_firestore_4_index_merge_rows) \
   X(test_strict_firestore_4_index_merge_obs2) \
+  X(test_strict_firestore_4_index_prefix_rows) \
+  X(test_strict_firestore_4_index_prefix_pict) \
+  X(test_strict_firestore_4_index_merge_order_pict) \
+  X(test_strict_firestore_4_index_merge_exhausted_arena) \
+  X(test_strict_firestore_4_index_merge_order_documents) \
+  X(test_strict_firestore_4_index_member_position) \
   X(test_strict_firestore_4_index_missing_report) \
   X(test_strict_firestore_4_index_properties) \
   X(test_strict_firestore_4_rules_many_siblings) \
@@ -581,7 +587,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_index_merge_lean_corpus(v
   CHECK(fp != NULL);
   femu_arena_t corpus;
   CHECK(femu_arena_init(&corpus, 1U << 20));
-  size_t nconfig = 0U, config_cap = 4096U;
+  size_t nconfig = 0U, config_cap = 8192U;
   sf4_set_t *configs = (sf4_set_t *)femu_arena_alloc(&corpus, config_cap * sizeof(sf4_set_t));
   CHECK(configs != NULL);
   bool in_config = false, in_case = false;
@@ -591,7 +597,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_index_merge_lean_corpus(v
   size_t fullscan = 0U;
   size_t guards[9] = {0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U};
   static const char *const k_guards[9] = {"none", "a", "b", "c", "reverse", "shared", "carrier", "groupOrdered", "arrayFirst"};
-  bool contains_member = false, desc_member = false, ordered_member = false, three_members = false;
+  bool contains_member = false, desc_member = false, ordered_member = false, array_member = false, three_members = false;
   char *line = NULL;
   size_t cap = 0U;
   while (getline(&line, &cap, fp) > 0) {
@@ -698,6 +704,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_index_merge_lean_corpus(v
         desc_member |= strstr(c.expect, ",__name__:desc") != NULL;
         ordered_member |= strstr(c.expect, ",e:asc") != NULL;
         const char *second = strstr(c.expect, " ; ");
+        array_member |= second != NULL && strstr(c.expect, "tags:contains,a:asc,e:asc") != NULL;
         three_members |= second != NULL && strstr(second + 3, " ; ") != NULL;
       }
       if (c.enterprise) {
@@ -738,11 +745,11 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_index_merge_lean_corpus(v
   femu_arena_destroy(&corpus);
   CHECK(!in_config && !in_case);
   CHECK(failures == 0U);
-  CHECK(nconfig == 2770U && cases == 5708U && enterprise == 655U && planned == 5053U);
-  CHECK(production_rows == 249U && pict_rows == 105U);
+  CHECK(nconfig == 4250U && cases == 7250U && enterprise == 655U && planned == 6595U);
+  CHECK(production_rows == 261U && pict_rows == 105U);
   CHECK(kinds[0] > 0U && kinds[1] > 0U && kinds[2] > 0U && kinds[3] > 0U && fullscan > 0U);
   for (size_t g = 0U; g < 9U; g++) CHECK(guards[g] > 0U);
-  CHECK(contains_member && desc_member && ordered_member && three_members);
+  CHECK(contains_member && desc_member && ordered_member && array_member && three_members);
 }
 
 /* --- The reference's unit tests of the recorded merge boundaries, one row each --- */
@@ -780,10 +787,12 @@ static const sf4_row_t k_sf4_rows[] = {
     {SF4_F2, "qx C|eq:a|__name__:asc", "production", "use qx C a:asc,__name__:asc"},
     {"-", "qx C|contains:tags|__name__:desc", "production", "use"},
     {"-", "qx C|eq:a,contains:tags|__name__:desc", "production", SF4_M_F3},
-    /* a_composite_carrying_the_array_field_joins_only_in_the_recorded_shape */
+    /* With `__name__` alone in the order, a composite carrying the array field joins only in the recorded shapes. With an
+     * ordered field it joins like any other (2026-12-24, c_merge_two_composites_order_desc; was a refusal without a
+     * recording). */
     {SF4_F1, "qx C|" SF4_Q_F1 "|__name__:desc", "production", "missing"},
     {SF4_EX_A_TAGS ";composite qx C a:asc,tags:contains,e:asc;composite qx C b:asc,e:asc", "qx C|" SF4_Q_F1 "|e:asc",
-     "production", "missing"},
+     "production", "merge qx C a:asc,tags:contains,e:asc ; qx C b:asc,e:asc"},
     /* the_disabled_name_direction_refusal_is_production_only */
     {SF4_F2, "qx C|eq:a|__name__:desc", "report", "assumed qx C a:asc,__name__:desc"},
     {SF4_F2, "qx C|eq:a|__name__:desc", "emulator", "use qx C a:asc,__name__:desc"},
@@ -1029,10 +1038,599 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_index_merge_rows(void) {
   }
 }
 
-/* --- Observation 2a (`observation_2a_p1_pict_matches_automatic_name_direction`,
- * `observation_2a_p2_to_p6_pict_matches_recorded_merge_members`) --- */
+/* --- The position of the array field, and of the equality fields, within an index's prefix --- */
+
+#define SF4_POSTS "default qx -;composite qx C "
+#define SF4_POSTS_Q(member) "qx C|" member ",eq:owner|createdAt:desc"
+#define SF4_VEC(filters) "qx C|" filters "|||emb"
+#define SF4_ORDERED_Q(member) "qx C|" member ",eq:a,eq:b|createdAt:desc"
+#define SF4_REST_B "composite qx C b:asc,createdAt:desc"
+
+/* An index serves the equalities and the array field in any order of its prefix. Every automatic index is disabled where
+ * the composite must decide alone. */
+static const sf4_row_t k_sf4_prefix_rows[] = {
+    /* the reported query: the array field first, in the middle, last */
+    {SF4_POSTS "tags:contains,owner:asc,createdAt:desc", SF4_POSTS_Q("any2:tags"), "production",
+     "use qx C tags:contains,owner:asc,createdAt:desc"},
+    {SF4_POSTS "tags:contains,owner:asc,createdAt:desc", SF4_POSTS_Q("contains:tags"), "production",
+     "use qx C tags:contains,owner:asc,createdAt:desc"},
+    {SF4_POSTS "tags:contains,owner:asc,createdAt:desc", SF4_POSTS_Q("contains:tags"), "report", "use"},
+    {SF4_POSTS "owner:asc,tags:contains,createdAt:desc", SF4_POSTS_Q("any2:tags"), "production",
+     "use qx C owner:asc,tags:contains,createdAt:desc"},
+    {SF4_POSTS "owner:asc,tags:contains,a:desc,createdAt:desc", SF4_POSTS_Q("eq:a,contains:tags"), "production",
+     "use qx C owner:asc,tags:contains,a:desc,createdAt:desc"},
+    /* the array field after an ordered field, twice, not asked for, absent, or another one */
+    {SF4_POSTS "owner:asc,createdAt:desc,tags:contains", SF4_POSTS_Q("contains:tags"), "production", "missing"},
+    {SF4_POSTS "tags:contains,owner:asc,tags:contains,createdAt:desc", SF4_POSTS_Q("contains:tags"), "production", "missing"},
+    {SF4_POSTS "tags:contains,tags:contains,createdAt:desc", SF4_POSTS_Q("contains:tags"), "production", "missing"},
+    {SF4_POSTS "tags:contains,owner:asc,createdAt:desc", "qx C|eq:owner|createdAt:desc", "production", "missing"},
+    {SF4_POSTS "owner:asc,createdAt:desc", SF4_POSTS_Q("contains:tags"), "production", "missing"},
+    {SF4_POSTS "labels:contains,owner:asc,createdAt:desc", SF4_POSTS_Q("contains:tags"), "production", "missing"},
+    {SF4_POSTS "tags:asc,owner:asc,createdAt:desc", SF4_POSTS_Q("contains:tags"), "production", "missing"},
+    /* a repeated equality, an equality the query lacks, a missing equality, the other direction */
+    {SF4_POSTS "tags:contains,owner:asc,owner:asc,createdAt:desc", SF4_POSTS_Q("contains:tags"), "production", "missing"},
+    {SF4_POSTS "tags:contains,owner:asc,owner:asc,createdAt:desc", SF4_POSTS_Q("eq:a,contains:tags"), "production", "missing"},
+    {SF4_POSTS "tags:contains,a:asc,createdAt:desc", SF4_POSTS_Q("contains:tags"), "production", "missing"},
+    {SF4_POSTS "tags:contains,createdAt:desc", SF4_POSTS_Q("contains:tags"), "production", "missing"},
+    {SF4_POSTS "tags:contains,owner:asc,createdAt:asc", SF4_POSTS_Q("contains:tags"), "production", "missing"},
+    /* an equality on the array field itself: the ordered and the contains entry are two fields */
+    {SF4_POSTS "tags:contains,tags:asc,e:asc", "qx C|eqarr:tags,contains:tags|e:asc", "production",
+     "use qx C tags:contains,tags:asc,e:asc"},
+    {SF4_POSTS "tags:contains,tags:contains,e:asc", "qx C|eqarr:tags,contains:tags|e:asc", "production", "missing"},
+    /* scopes */
+    {"default qx -;composite qx G tags:contains,owner:asc,createdAt:desc", "qx G|contains:tags,eq:owner|createdAt:desc",
+     "production", "use qx G tags:contains,owner:asc,createdAt:desc"},
+    {SF4_POSTS "tags:contains,owner:asc,createdAt:desc", "qx G|contains:tags,eq:owner|createdAt:desc", "production", "missing"},
+    /* the index a recorded console link names (the array field first) serves its query once created */
+    {SF4_DESC_PREFIX ";composite qx C tags:contains,a:asc,__name__:desc", "qx C|eq:a,contains:tags|__name__:desc", "production",
+     "use"},
+    {"override qx a -;composite qx C a:asc,__name__:desc;composite qx C tags:contains,a:asc,__name__:asc",
+     "qx C|eq:a,contains:tags|__name__:asc", "production", "use qx C tags:contains,a:asc,__name__:asc"},
+    {SF4_GROUP_F1 ";composite qx G tags:contains,a:asc,b:asc,__name__:desc", "qx G|" SF4_Q_F1 "|__name__:desc", "production",
+     "use qx G tags:contains,a:asc,b:asc,__name__:desc"},
+    /* the implied `__name__` follows an ordered last field, and is ascending after the array field */
+    {SF4_EX_A_TAGS ";composite qx C tags:contains,a:asc", "qx C|eq:a,contains:tags", "production",
+     "use qx C tags:contains,a:asc"},
+    {SF4_EX_A_TAGS ";composite qx C tags:contains,a:asc", "qx C|eq:a,contains:tags|__name__:desc", "production", "missing"},
+    {SF4_EX_A_TAGS ";composite qx C tags:contains,a:desc", "qx C|eq:a,contains:tags|__name__:desc", "production",
+     "use qx C tags:contains,a:desc"},
+    {SF4_EX_A_TAGS ";composite qx C tags:contains,a:desc", "qx C|eq:a,contains:tags", "production", "missing"},
+    {SF4_EX_A_TAGS ";composite qx C tags:contains,a:desc,__name__:asc", "qx C|eq:a,contains:tags", "production",
+     "use qx C tags:contains,a:desc,__name__:asc"},
+    {SF4_EX_A_TAGS ";override qx b -;composite qx C a:desc,tags:contains,b:asc", "qx C|" SF4_Q_F1, "production",
+     "use qx C a:desc,tags:contains,b:asc"},
+    /* the recorded carrier merges do not depend on where the carrier holds the array field */
+    {SF4_EX_A_TAGS ";composite qx C tags:contains,a:asc", "qx C|" SF4_Q_F1, "production",
+     "merge qx C tags:contains,a:asc ; qx C b:asc,__name__:asc"},
+    {"composite qx C tags:contains,a:asc", "qx C|" SF4_Q_F1, "production",
+     "merge qx C tags:contains,a:asc ; qx C b:asc,__name__:asc"},
+    {SF4_EX_A_TAGS ";composite qx C tags:contains,a:asc", "qx C|" SF4_Q_F1 "||count", "production",
+     "merge qx C tags:contains,a:asc ; qx C b:asc,__name__:asc"},
+    {SF4_EX_A_TAGS ";composite qx C tags:contains,a:asc,__name__:asc", "qx C|" SF4_Q_F1, "production",
+     "merge qx C tags:contains,a:asc,__name__:asc ; qx C b:asc,__name__:asc"},
+    {SF4_EX_A_TAGS ";composite qx C a:asc,tags:contains,b:asc", "qx C|" SF4_Q_F1 ",eq:c", "production",
+     "merge qx C a:asc,tags:contains,b:asc ; qx C c:asc,__name__:asc"},
+    {SF4_EX_A_TAGS ";override qx b -;composite qx C tags:contains,a:asc;composite qx C tags:contains,b:asc", "qx C|" SF4_Q_F1,
+     "production", "merge qx C tags:contains,b:asc ; qx C tags:contains,a:asc"},
+    {SF4_EX_A_TAGS ";override qx b -;composite qx C a:asc,tags:contains;composite qx C tags:contains,b:asc", "qx C|" SF4_Q_F1,
+     "production", "merge qx C tags:contains,b:asc ; qx C a:asc,tags:contains"},
+    {SF4_EX_A_TAGS ";override qx b C:asc,G:asc;composite qx G tags:contains,a:asc", "qx G|" SF4_Q_F1, "production",
+     "merge qx G tags:contains,a:asc ; qx G b:asc,__name__:asc"},
+    {SF4_EX_A_TAGS ";override qx b C:asc,G:asc;composite qx G tags:contains,a:asc", "qx C|" SF4_Q_F1, "production",
+     "merge qx G tags:contains,a:asc ; qx C b:asc,__name__:asc"},
+    {SF4_EX_A_TAGS ";composite qx C tags:contains,a:asc", "qx C|" SF4_Q_F1 "|__name__:desc", "production", "missing"},
+    {SF4_EX_A_TAGS ";composite qx C tags:contains,a:desc", "qx C|" SF4_Q_F1, "production", "missing"},
+    {SF4_EX_A_TAGS ";composite qx C tags:contains,a:asc,e:asc", "qx C|" SF4_Q_F1, "production", "missing"},
+    {SF4_EX_A_TAGS ";override qx b -;composite qx C tags:contains,a:asc", "qx C|" SF4_Q_F1, "production", "missing"},
+    /* a carrier of the recorded form keeps serving next to one that holds the array field first, whatever their order */
+    {SF4_EX_A_TAGS ";composite qx C a:asc,tags:contains;composite qx C tags:contains,a:asc", "qx C|" SF4_Q_F1, "production",
+     "merge qx C a:asc,tags:contains ; qx C b:asc,__name__:asc"},
+    {SF4_EX_A_TAGS ";composite qx C tags:contains,b:asc;composite qx C a:asc,tags:contains", "qx C|" SF4_Q_F1, "production",
+     "merge qx C a:asc,tags:contains ; qx C b:asc,__name__:asc"},
+    {SF4_EX_A_TAGS ";composite qx C a:asc,tags:contains;composite qx C tags:contains,b:desc", "qx C|" SF4_Q_F1, "production",
+     "merge qx C a:asc,tags:contains ; qx C b:asc,__name__:asc"},
+    {SF4_EX_A_TAGS ";composite qx C a:desc,tags:contains;composite qx C tags:contains,a:asc;composite qx C e:asc,b:asc",
+     "qx C|" SF4_Q_F1, "production", "merge qx C tags:contains,a:asc ; qx C b:asc,__name__:asc"},
+    /* two carriers of one form stay ambiguous, as recorded for the array field last */
+    {SF4_EX_A_TAGS ";composite qx C a:asc,tags:contains;composite qx C b:asc,tags:contains", "qx C|" SF4_Q_F1, "production", "missing"},
+    {SF4_EX_A_TAGS ";composite qx C tags:contains,a:asc;composite qx C tags:contains,b:asc", "qx C|" SF4_Q_F1, "production", "missing"},
+    /* a carrier that repeats an equality is not an index production can hold */
+    {SF4_EX_A_TAGS ";composite qx C a:asc,tags:contains,a:asc", "qx C|" SF4_Q_F1, "production", "missing"},
+    {SF4_EX_A_TAGS ";composite qx C tags:contains,a:asc,a:asc", "qx C|" SF4_Q_F1, "production", "missing"},
+    {SF4_EX_A_TAGS ";composite qx C a:asc,a:asc,tags:contains", "qx C|" SF4_Q_F1, "production", "missing"},
+    /* an index with the array field alone in its prefix is no carrier */
+    {SF4_EX_A_TAGS ";composite qx C tags:contains,e:asc", "qx C|" SF4_Q_F1, "production", "missing"},
+    /* c_merge_two_composites_order_desc (2026-12-24, HTTP 200): with an ordered field, a composite that carries the array
+     * field at any position of its prefix joins the composites of the other equalities */
+    {"composite qx C tags:contains,a:asc,createdAt:desc;" SF4_REST_B, SF4_ORDERED_Q("contains:tags"), "production",
+     "merge qx C tags:contains,a:asc,createdAt:desc ; qx C b:asc,createdAt:desc"},
+    {SF4_POSTS "tags:contains,a:asc,createdAt:desc;" SF4_REST_B, SF4_ORDERED_Q("contains:tags"), "production",
+     "merge qx C tags:contains,a:asc,createdAt:desc ; qx C b:asc,createdAt:desc"},
+    {SF4_POSTS "tags:contains,a:asc,createdAt:desc;" SF4_REST_B, SF4_ORDERED_Q("contains:tags"), "report", "merge"},
+    {SF4_POSTS "a:asc,tags:contains,createdAt:desc;" SF4_REST_B, SF4_ORDERED_Q("contains:tags"), "production",
+     "merge qx C a:asc,tags:contains,createdAt:desc ; qx C b:asc,createdAt:desc"},
+    {SF4_POSTS "a:asc,tags:contains,createdAt:desc;" SF4_REST_B, SF4_ORDERED_Q("containsany:tags"), "production",
+     "merge qx C a:asc,tags:contains,createdAt:desc ; qx C b:asc,createdAt:desc"},
+    {SF4_POSTS "tags:contains,a:asc,createdAt:desc;" SF4_REST_B, SF4_ORDERED_Q("any2:tags"), "production",
+     "merge qx C tags:contains,a:asc,createdAt:desc ; qx C b:asc,createdAt:desc"},
+    {SF4_POSTS "a:asc,tags:contains,c:asc,createdAt:desc;" SF4_REST_B, SF4_ORDERED_Q("eq:c,contains:tags"), "production",
+     "merge qx C a:asc,tags:contains,c:asc,createdAt:desc ; qx C b:asc,createdAt:desc"},
+    {SF4_POSTS "tags:contains,createdAt:desc;composite qx C a:asc,b:asc,createdAt:desc", SF4_ORDERED_Q("contains:tags"),
+     "production", "merge qx C a:asc,b:asc,createdAt:desc ; qx C tags:contains,createdAt:desc"},
+    {SF4_POSTS "tags:contains,createdAt:desc;composite qx C a:asc,createdAt:desc", "qx C|eq:a,contains:tags|createdAt:desc",
+     "production", "merge qx C tags:contains,createdAt:desc ; qx C a:asc,createdAt:desc"},
+    {SF4_POSTS "tags:contains,a:desc,createdAt:desc;" SF4_REST_B, SF4_ORDERED_Q("contains:tags"), "production", "merge"},
+    {SF4_POSTS "tags:contains,a:asc,createdAt:desc,__name__:desc;" SF4_REST_B, SF4_ORDERED_Q("contains:tags"), "production",
+     "merge"},
+    {SF4_POSTS "tags:contains,a:asc,createdAt:desc;composite qx C tags:contains,b:asc,createdAt:desc",
+     SF4_ORDERED_Q("contains:tags"), "production",
+     "merge qx C tags:contains,a:asc,createdAt:desc ; qx C tags:contains,b:asc,createdAt:desc"},
+    {SF4_POSTS "tags:contains,a:asc,e:asc;composite qx C b:asc,e:asc", "qx C|" SF4_Q_F1 ",gt:e", "production",
+     "merge qx C tags:contains,a:asc,e:asc ; qx C b:asc,e:asc"},
+    {SF4_POSTS "tags:contains,a:asc,createdAt:desc;" SF4_REST_B, SF4_ORDERED_Q("contains:tags") "|count", "production", "merge"},
+    {SF4_POSTS "tags:contains,a:asc,e:asc;composite qx C b:asc,e:asc", "qx C|" SF4_Q_F1 "||sum:e", "production", "merge"},
+    {"default qx -;composite qx G tags:contains,a:asc,createdAt:desc;composite qx G b:asc,createdAt:desc",
+     "qx G|eq:a,eq:b,contains:tags|createdAt:desc", "production",
+     "merge qx G tags:contains,a:asc,createdAt:desc ; qx G b:asc,createdAt:desc"},
+    /* the carrier's or the other member's direction, name direction or scope is wrong */
+    {SF4_POSTS "tags:contains,a:asc,createdAt:asc;" SF4_REST_B, SF4_ORDERED_Q("contains:tags"), "production", "missing"},
+    {SF4_POSTS "tags:contains,a:asc,createdAt:desc;composite qx C b:asc,createdAt:asc", SF4_ORDERED_Q("contains:tags"),
+     "production", "missing"},
+    {SF4_POSTS "tags:contains,a:asc,createdAt:desc,__name__:asc;" SF4_REST_B, SF4_ORDERED_Q("contains:tags"), "production",
+     "missing"},
+    {SF4_POSTS "tags:contains,a:asc,createdAt:desc;" SF4_REST_B, "qx G|eq:a,eq:b,contains:tags|createdAt:desc", "production",
+     "missing"},
+    /* the array field after the ordered field, twice, unordered, absent, or unasked; a repeated equality */
+    {SF4_POSTS "a:asc,createdAt:desc,tags:contains;" SF4_REST_B, SF4_ORDERED_Q("contains:tags"), "production", "missing"},
+    {SF4_POSTS "tags:contains,a:asc,tags:contains,createdAt:desc;" SF4_REST_B, SF4_ORDERED_Q("contains:tags"), "production",
+     "missing"},
+    {SF4_POSTS "tags:contains,a:asc,a:asc,createdAt:desc;" SF4_REST_B, SF4_ORDERED_Q("contains:tags"), "production", "missing"},
+    {SF4_POSTS "tags:contains,a:asc;" SF4_REST_B, SF4_ORDERED_Q("contains:tags"), "production", "missing"},
+    {SF4_POSTS "a:asc,createdAt:desc;" SF4_REST_B, SF4_ORDERED_Q("contains:tags"), "production", "missing"},
+    {SF4_POSTS "tags:contains,a:asc,createdAt:desc;" SF4_REST_B, "qx C|eq:a,eq:b|createdAt:desc", "production", "missing"},
+    {SF4_POSTS "tags:contains,a:asc,createdAt:desc", SF4_ORDERED_Q("contains:tags"), "production", "missing"},
+    {SF4_POSTS "tags:contains,a:asc,createdAt:desc;" SF4_REST_B, SF4_ORDERED_Q("contains:tags"), "emulator", "assumed"},
+    /* an equality and `array-contains` on one path: each needs a member of its own kind */
+    {SF4_POSTS "tags:contains,createdAt:desc;" SF4_REST_B, "qx C|eqarr:tags,eq:b,contains:tags|createdAt:desc", "production",
+     "missing"},
+    {SF4_POSTS "tags:asc,createdAt:desc;" SF4_REST_B, "qx C|eqarr:tags,eq:b,contains:tags|createdAt:desc", "production",
+     "missing"},
+    {SF4_POSTS "tags:contains,createdAt:desc;composite qx C tags:asc,createdAt:desc;" SF4_REST_B,
+     "qx C|eqarr:tags,eq:b,contains:tags|createdAt:desc", "production",
+     "merge qx C tags:contains,createdAt:desc ; qx C tags:asc,createdAt:desc ; qx C b:asc,createdAt:desc"},
+    {SF4_POSTS "tags:contains,tags:asc,createdAt:desc;" SF4_REST_B, "qx C|eqarr:tags,eq:b,contains:tags|createdAt:desc",
+     "production", "merge qx C tags:contains,tags:asc,createdAt:desc ; qx C b:asc,createdAt:desc"},
+    {SF4_POSTS "tags:asc,createdAt:desc", "qx C|eqarr:tags,contains:tags|createdAt:desc", "production", "missing"},
+    {SF4_POSTS "tags:contains,createdAt:desc", "qx C|eqarr:tags,contains:tags|createdAt:desc", "production", "missing"},
+    /* a field ordered after `__name__` still keeps the automatic indexes out of the merge */
+    {"", "qx C|" SF4_Q_F1 "|__name__:asc", "production",
+     "merge qx C a:asc,__name__:asc ; qx C b:asc,__name__:asc ; qx C tags:contains,__name__:asc"},
+    {"", "qx C|" SF4_Q_F1 "|__name__:asc,e:asc", "production", "missing"},
+    /* `__name__` alone in the order keeps the recorded answers: a composite that serves the array field without an ordered
+     * field is no member outside the recorded shapes */
+    {SF4_POSTS "tags:contains,a:asc;composite qx C b:asc", "qx C|" SF4_Q_F1, "production", "missing"},
+    /* a vector search: the prefilter's ASCENDING equalities in any order, the array field anywhere before the vector
+     * (production refuses DESCENDING equalities on vector indexes: 2026-12-24 observation) */
+    {"composite qx C b:asc,a:asc,emb:vector2", SF4_VEC("eq:a,eq:b"), "production", "use qx C b:asc,a:asc,emb:vector"},
+    {"composite qx C a:asc,b:asc,emb:vector2", SF4_VEC("eq:b,eq:a"), "production", "use qx C a:asc,b:asc,emb:vector"},
+    {"composite qx C a:desc,emb:vector2", SF4_VEC("eq:a"), "production", "missing"},
+    {"composite qx C tags:contains,a:asc,emb:vector2", SF4_VEC("eq:a,contains:tags"), "production",
+     "use qx C tags:contains,a:asc,emb:vector"},
+    {"composite qx C a:asc,tags:contains,emb:vector2", SF4_VEC("eq:a,contains:tags"), "production",
+     "use qx C a:asc,tags:contains,emb:vector"},
+    {"composite qx C b:asc,a:asc,e:asc,emb:vector2", SF4_VEC("eq:a,eq:b,gt:e"), "production",
+     "use qx C b:asc,a:asc,e:asc,emb:vector"},
+    {"composite qx C a:asc,__name__:asc,emb:vector2", SF4_VEC("eq:a"), "production", "use qx C a:asc,__name__:asc,emb:vector"},
+    {"composite qx C __name__:asc,a:asc,emb:vector2", SF4_VEC("eq:a"), "production", "missing"},
+    {"composite qx C a:asc,__name__:desc,emb:vector2", SF4_VEC("eq:a"), "production", "missing"},
+    {"composite qx C a:asc,emb:vector3", SF4_VEC("eq:a"), "production", "missing qx C a:asc,emb:vector"},
+    {"composite qx C emb:vector2,a:asc", SF4_VEC("eq:a"), "production", "missing"},
+    {"composite qx G a:asc,emb:vector2", SF4_VEC("eq:a"), "production", "missing"},
+    {"composite other C a:asc,emb:vector2", SF4_VEC("eq:a"), "production", "missing"},
+    {"composite qx C a:asc,a:asc,emb:vector2", SF4_VEC("eq:a,eq:b"), "production", "missing"},
+    {"composite qx C a:asc,a:asc,emb:vector2", SF4_VEC("eq:a"), "production", "missing"},
+    {"composite qx C a:asc,b:asc,emb:vector2", SF4_VEC("eq:a"), "production", "missing"},
+    {"composite qx C a:contains,emb:vector2", SF4_VEC("eq:a"), "production", "missing"},
+    {"composite qx C tags:asc,emb:vector2", SF4_VEC("contains:tags"), "production", "missing"},
+    {"composite qx C e:asc,a:asc,emb:vector2", SF4_VEC("eq:a,gt:e"), "production", "missing"},
+    {"composite qx C a:asc,e:desc,emb:vector2", SF4_VEC("eq:a,gt:e"), "production", "missing"},
+};
+
+static FEMU_TEST_NOINLINE void test_strict_firestore_4_index_prefix_rows(void) {
+  size_t failures = 0U;
+  for (size_t i = 0U; i < sizeof(k_sf4_prefix_rows) / sizeof(k_sf4_prefix_rows[0]); i++) {
+    const sf4_row_t *r = &k_sf4_prefix_rows[i];
+    femu_arena_t a;
+    CHECK(femu_arena_init(&a, 65536U));
+    char got[1024];
+    sf4_decide(&a, r->set, r->query, r->policy, got, sizeof(got));
+    if (!sf4_matches(r->expect, got)) {
+      fprintf(stderr, "prefix row %zu [%s] %s (%s):\n  want: %s\n  got:  %s\n", i, r->set, r->query, r->policy, r->expect, got);
+      failures++;
+    }
+    femu_arena_destroy(&a);
+  }
+  CHECK(failures == 0U);
+
+  /* An index that serves the query leaves nothing to report, so `--write-missing-indexes` adds no second one. */
+  femu_arena_t a;
+  CHECK(femu_arena_init(&a, 65536U));
+  sf4_set_t set;
+  sf4_query_t q;
+  femu_fs_plan_t plan;
+  sf4_set_parse(&a, &set, SF4_POSTS "tags:contains,owner:asc,createdAt:desc");
+  sf4_query_parse(&a, &q, SF4_POSTS_Q("any2:tags"));
+  sf4_plan(&a, &set, &q, FEMU_FS_INDEX_POLICY_PRODUCTION_REPORT, &plan);
+  CHECK(plan.kind == FEMU_FS_PLAN_USE_INDEX && plan.missing_count == 0U && plan.scan_count == 2U);
+
+  /* The index a requirement names: its first two fields in any order, `e` and the implied `__name__` in their places. */
+  static const struct {
+    const char *index;
+    bool answers;
+  } k_answers[] = {
+      {"qx C a:asc,tags:contains,e:asc", true},   {"qx C tags:contains,a:asc,e:asc", true},
+      {"qx C tags:contains,a:desc,e:asc", true},  {"qx C tags:contains,a:asc,e:asc,__name__:asc", true},
+      {"qx C tags:contains,e:asc,a:asc", false},  {"qx C tags:contains,a:asc,e:desc", false},
+      {"qx C a:asc,a:asc,e:asc", false},          {"qx C tags:contains,tags:contains,e:asc", false},
+      {"qx C tags:asc,a:asc,e:asc", false},       {"qx C tags:contains,a:asc", false},
+      {"qx G tags:contains,a:asc,e:asc", true},   {"other C tags:contains,a:asc,e:asc", false},
+      {"qx C tags:contains,a:asc,e:asc,__name__:desc", false},
+  };
+  const femu_fs_index_def_t *requirement = sf4_index(&a, "qx C a:asc,tags:contains,e:asc,__name__:asc");
+  for (size_t i = 0U; i < sizeof(k_answers) / sizeof(k_answers[0]); i++) {
+    CHECK(femu_fs_index_answers(sf4_index(&a, k_answers[i].index), requirement, 2U) == k_answers[i].answers);
+  }
+  /* Collection index cannot answer a collection-group requirement. */
+  const femu_fs_index_def_t *group_req = sf4_index(&a, "qx G a:asc,tags:contains,e:asc,__name__:asc");
+  CHECK(!femu_fs_index_answers(sf4_index(&a, "qx C tags:contains,a:asc,e:asc"), group_req, 2U));
+  CHECK(femu_fs_index_answers(sf4_index(&a, "qx G tags:contains,a:asc,e:asc"), group_req, 2U));
+  /* With only orderBy fields, scope coverage remains directional and identity stays exact. */
+  const femu_fs_index_def_t *group_order = sf4_index(&a, "qx G a:asc,e:desc");
+  const femu_fs_index_def_t *collection_order = sf4_index(&a, "qx C a:asc,e:desc");
+  CHECK(femu_fs_index_answers(group_order, collection_order, 0U));
+  CHECK(!femu_fs_index_same_with_implied_name(group_order, collection_order));
+  CHECK(!femu_fs_index_answers(collection_order, group_order, 0U));
+  /* Vector index answers: equalities in any order (ASC only), CONTAINS anywhere in prefix, exact scope and dimension. */
+  const femu_fs_index_def_t *vec_req = sf4_index(&a, "qx C a:asc,tags:contains,emb:vector2");
+  CHECK(femu_fs_index_answers(sf4_index(&a, "qx C tags:contains,a:asc,emb:vector2"), vec_req, 2U));
+  CHECK(!femu_fs_index_answers(sf4_index(&a, "qx C tags:contains,a:desc,emb:vector2"), vec_req, 2U));
+  CHECK(!femu_fs_index_answers(sf4_index(&a, "qx C tags:contains,a:asc,emb:vector3"), vec_req, 2U));
+  CHECK(!femu_fs_index_answers(sf4_index(&a, "qx G tags:contains,a:asc,emb:vector2"), vec_req, 2U));
+  /* With no ordered field, `__name__` alone follows the prefix: a descending equality at the end turns it around. */
+  requirement = sf4_index(&a, "qx C a:asc,tags:contains,__name__:asc");
+  CHECK(femu_fs_index_answers(sf4_index(&a, "qx C tags:contains,a:asc"), requirement, 2U));
+  CHECK(!femu_fs_index_answers(sf4_index(&a, "qx C tags:contains,a:desc"), requirement, 2U));
+  CHECK(!femu_fs_index_same_with_implied_name(sf4_index(&a, "qx C tags:contains,a:asc"), requirement));
+  femu_arena_destroy(&a);
+}
 
 static bool sf4_is(const char *a, const char *b) { return strcmp(a, b) == 0; }
+
+static size_t sf4_prefix_field(char *out, size_t cap, size_t n, const char *field) {
+  if (n > 0U && out[n - 1U] != ' ') n = sf4_put(out, cap, n, ",");
+  return sf4_put(out, cap, n, field);
+}
+
+/* The rows of verification/pict/firestore-index-prefix.pict: the index and the query are built from the row, and the
+ * verdict is the rule stated over the row's factors. Every automatic index is disabled, so the composite decides. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_4_index_prefix_pict(void) {
+  FILE *fp = fopen("verification/pict/firestore-index-prefix.tsv", "r");
+  CHECK(fp != NULL);
+  char *line = NULL;
+  size_t cap = 0U, rows = 0U, failures = 0U, served = 0U;
+  while (getline(&line, &cap, fp) > 0) {
+    line[strcspn(line, "\n")] = '\0';
+    if (rows++ == 0U) {
+      CHECK(strcmp(line, "MEMBER\tEQ\tPOS\tEQ_ORDER\tEQ_DIR\tORDER\tSUFFIX\tNAME\tSCOPE\tKIND") == 0);
+      continue;
+    }
+    char *f[10];
+    CHECK(sf4_split(line, '\t', f, 10U) == 10U);
+    const char *member = f[0], *pos = f[2], *order = f[5], *suffix = f[6], *name = f[7], *scope = f[8], *kind = f[9];
+    size_t eq = (size_t)strtoul(f[1], NULL, 10);
+    bool reversed = sf4_is(f[3], "reversed"), last_desc = sf4_is(f[4], "desc");
+    bool wanted = !sf4_is(member, "none"), nearest = sf4_is(kind, "nearest");
+    bool ordered = !sf4_is(order, "none"), order_desc = sf4_is(order, "desc");
+    /* The scan order of `__name__`: the last ordered field's; a nearest search keeps it ascending. */
+    bool name_desc = order_desc && !nearest;
+
+    char set[256], query[256];
+    bool index_group = sf4_is(scope, "group_index");
+    size_t n = (size_t)snprintf(set, sizeof(set), "default qx -;composite qx %s ", index_group ? "G" : "C");
+    bool first = sf4_is(pos, "first"), doubled = sf4_is(pos, "doubled");
+    if (first || doubled) n = sf4_prefix_field(set, sizeof(set), n, "tags:contains");
+    for (size_t i = 0U; i < eq; i++) {
+      char field[16];
+      snprintf(field, sizeof(field), "%s:%s", eq == 1U || (i == 0U) != reversed ? "a" : "b", i + 1U == eq && last_desc ? "desc" : "asc");
+      n = sf4_prefix_field(set, sizeof(set), n, field);
+      if (i == 0U && sf4_is(pos, "middle")) n = sf4_prefix_field(set, sizeof(set), n, "tags:contains");
+    }
+    if (sf4_is(pos, "last") || doubled) n = sf4_prefix_field(set, sizeof(set), n, "tags:contains");
+    if (ordered && !sf4_is(suffix, "missing")) {
+      bool desc = order_desc != sf4_is(suffix, "wrong_direction");
+      n = sf4_prefix_field(set, sizeof(set), n, desc ? "e:desc" : "e:asc");
+    }
+    if (sf4_is(pos, "after_order")) n = sf4_prefix_field(set, sizeof(set), n, "tags:contains");
+    if (!sf4_is(name, "implied")) {
+      bool desc = name_desc != sf4_is(name, "opposite");
+      n = sf4_prefix_field(set, sizeof(set), n, desc ? "__name__:desc" : "__name__:asc");
+    }
+    if (nearest) n = sf4_prefix_field(set, sizeof(set), n, "emb:vector2");
+    bool empty = set[n - 1U] == ' ';
+
+    /* The query names the equalities in the other order than the index. */
+    const char *equalities = eq == 0U ? "" : eq == 1U ? ",eq:a" : reversed ? ",eq:a,eq:b" : ",eq:b,eq:a";
+    const char *array = !wanted ? "" : sf4_is(member, "any") ? ",containsany:tags" : ",contains:tags";
+    char filters[128];
+    snprintf(filters, sizeof(filters), "%s%s%s", equalities, array, sf4_is(order, "range") ? ",gt:e" : "");
+    snprintf(query, sizeof(query), "qx %s|%s|%s|%s|%s", sf4_is(scope, "collection_index") ? "G" : "C",
+             filters[0] == ',' ? filters + 1 : filters, sf4_is(order, "asc") ? "e:asc" : order_desc ? "e:desc" : "",
+             sf4_is(kind, "count") ? "count" : "", nearest ? "emb" : "");
+
+    bool in_prefix = wanted ? first || sf4_is(pos, "middle") || sf4_is(pos, "last") : sf4_is(pos, "absent");
+    bool scope_ok = sf4_is(scope, "same") || (index_group && !nearest);
+    /* With no ordered field, the implied name follows an equality that stands after the array field. */
+    bool tail_desc = !ordered && !nearest && last_desc && eq > 0U && (first || sf4_is(pos, "middle"));
+    bool name_ok = sf4_is(name, "explicit") || (sf4_is(name, "implied") && (!tail_desc || name_desc));
+    /* Production vector indexes require ASCENDING equalities (2026-12-24 observation). */
+    bool eq_dir_ok = !(nearest && last_desc && eq > 0U);
+    bool want = !empty && in_prefix && scope_ok && sf4_is(suffix, "match") && name_ok && eq_dir_ok;
+    femu_arena_t a;
+    CHECK(femu_arena_init(&a, 65536U));
+    char got[1024];
+    sf4_decide(&a, set, query, "production", got, sizeof(got));
+    if (sf4_starts(got, "use ") != want || (!want && !sf4_starts(got, "missing "))) {
+      fprintf(stderr, "prefix pict row %zu [%s] %s:\n  want: %s\n  got:  %s\n", rows, set, query, want ? "use" : "missing", got);
+      failures++;
+    }
+    served += want ? 1U : 0U;
+    femu_arena_destroy(&a);
+  }
+  free(line);
+  fclose(fp);
+  CHECK(rows > 100U && served > 0U);
+  CHECK(failures == 0U);
+}
+
+/* An arena that runs out at any allocation of a merge makes the planner fail. It never yields another decision. A field
+ * path that does not fit reads as one that does not parse, so a failure may also be FEMU_FS_PLAN_UNPLANNED. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_4_index_merge_exhausted_arena(void) {
+  static const sf4_row_t k_rows[] = {
+      {SF4_POSTS "tags:contains,a:asc,createdAt:desc;" SF4_REST_B, SF4_ORDERED_Q("contains:tags"), "production",
+       "merge qx C tags:contains,a:asc,createdAt:desc ; qx C b:asc,createdAt:desc"},
+      {"", "qx C|" SF4_Q_F1, "production",
+       "merge qx C tags:contains,__name__:asc ; qx C b:asc,__name__:asc ; qx C a:asc,__name__:asc"},
+      {"", "qx C|eq:a,eq:b", "production", "merge qx C a:asc,__name__:asc ; qx C b:asc,__name__:asc"},
+      {SF4_POSTS "tags:contains,a:asc,createdAt:desc", SF4_ORDERED_Q("contains:tags"), "production", "missing"},
+  };
+  for (size_t i = 0U; i < sizeof(k_rows) / sizeof(k_rows[0]); i++) {
+    femu_arena_t inputs;
+    CHECK(femu_arena_init(&inputs, 65536U));
+    sf4_set_t set;
+    sf4_query_t q;
+    sf4_set_parse(&inputs, &set, k_rows[i].set);
+    sf4_query_parse(&inputs, &q, k_rows[i].query);
+    femu_fs_index_set_t view = sf4_set_view(&set);
+    size_t failures = 0U;
+    bool complete = false;
+    for (size_t limit = 16U; !complete; limit += 8U) {
+      CHECK(limit < 65536U);
+      femu_arena_t a;
+      CHECK(femu_arena_init_bounded(&a, limit, limit));
+      femu_fs_plan_t plan;
+      bool planned = femu_fs_index_plan(&q.q, false, NULL, 0U, &view, FEMU_FS_INDEX_POLICY_PRODUCTION, &a, &plan);
+      if (planned && plan.kind != FEMU_FS_PLAN_UNPLANNED) {
+        char got[1024];
+        sf4_render(&plan, got, sizeof(got));
+        if (!sf4_matches(k_rows[i].expect, got)) fprintf(stderr, "arena of %zu bytes: %s\n", limit, got);
+        CHECK(!a.allocation_failed && sf4_matches(k_rows[i].expect, got));
+        complete = true;
+      } else {
+        CHECK(a.allocation_failed);
+        failures++;
+      }
+      femu_arena_destroy(&a);
+    }
+    CHECK(failures > 20U);
+    femu_arena_destroy(&inputs);
+  }
+}
+
+/* The rows of verification/pict/firestore-index-merge-order.pict: a composite that carries the array field and a partner
+ * for the other equalities serve an ordered query together. Every automatic index is disabled, so only the two decide. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_4_index_merge_order_pict(void) {
+  FILE *fp = fopen("verification/pict/firestore-index-merge-order.tsv", "r");
+  CHECK(fp != NULL);
+  char *line = NULL;
+  size_t cap = 0U, rows = 0U, failures = 0U, served = 0U;
+  while (getline(&line, &cap, fp) > 0) {
+    line[strcspn(line, "\n")] = '\0';
+    if (rows++ == 0U) {
+      CHECK(strcmp(line, "MEMBER\tPOS\tEQ_DIR\tORDER\tSUFFIX\tPARTNER\tSHARED\tSCOPE\tCATALOG\tKIND") == 0);
+      continue;
+    }
+    char *f[10];
+    CHECK(sf4_split(line, '\t', f, 10U) == 10U);
+    const char *member = f[0], *pos = f[1], *order = f[3], *suffix = f[4], *partner = f[5], *shared = f[6], *scope = f[7];
+    bool desc = sf4_is(order, "desc");
+    const char *right = desc ? "e:desc" : "e:asc", *wrong = desc ? "e:asc" : "e:desc";
+    const char *carrier_e = sf4_is(suffix, "match") ? right : sf4_is(suffix, "missing") ? "" : wrong;
+    const char *partner_e = sf4_is(partner, "wrong_direction") ? wrong : right;
+    bool alone = sf4_is(pos, "alone"), middle = sf4_is(pos, "middle");
+
+    char carrier[160], rest[160], set[512], query[256];
+    size_t n = (size_t)snprintf(carrier, sizeof(carrier), "composite qx %s ", sf4_is(scope, "group_index") ? "G" : "C");
+    memcpy(rest, carrier, n + 1U);
+    size_t m = n;
+    if (alone || sf4_is(pos, "first") || sf4_is(pos, "doubled")) n = sf4_prefix_field(carrier, sizeof(carrier), n, "tags:contains");
+    if (!alone) n = sf4_prefix_field(carrier, sizeof(carrier), n, sf4_is(f[2], "desc") ? "a:desc" : "a:asc");
+    if (middle || sf4_is(pos, "last") || sf4_is(pos, "doubled")) n = sf4_prefix_field(carrier, sizeof(carrier), n, "tags:contains");
+    if (middle) n = sf4_prefix_field(carrier, sizeof(carrier), n, "c:asc");
+    if (carrier_e[0] != '\0') n = sf4_prefix_field(carrier, sizeof(carrier), n, carrier_e);
+    if (sf4_is(pos, "after_order")) (void)sf4_prefix_field(carrier, sizeof(carrier), n, "tags:contains");
+    if (sf4_is(partner, "overlap")) m = sf4_prefix_field(rest, sizeof(rest), m, "tags:contains");
+    if (sf4_is(shared, "covered")) m = sf4_prefix_field(rest, sizeof(rest), m, "tags:asc");
+    if (alone) m = sf4_prefix_field(rest, sizeof(rest), m, "a:asc");
+    m = sf4_prefix_field(rest, sizeof(rest), m, "b:asc");
+    (void)sf4_prefix_field(rest, sizeof(rest), m, partner_e);
+    bool absent = sf4_is(partner, "missing"), carrier_first = sf4_is(f[8], "carrier_first");
+    snprintf(set, sizeof(set), "default qx -;%s%s%s", absent || carrier_first ? carrier : rest, absent ? "" : ";",
+             absent ? "" : carrier_first ? rest : carrier);
+    snprintf(query, sizeof(query), "qx %s|%s:tags,eq:a,eq:b%s%s%s|%s|%s", sf4_is(scope, "collection_index") ? "G" : "C", member,
+             middle ? ",eq:c" : "", sf4_is(shared, "no") ? "" : ",eqarr:tags", sf4_is(order, "range") ? ",gt:e" : "",
+             sf4_is(order, "range") ? "" : right, sf4_is(f[9], "count") ? "count" : "");
+
+    bool want = !sf4_is(pos, "after_order") && !sf4_is(pos, "doubled") && sf4_is(suffix, "match") &&
+                (sf4_is(partner, "match") || sf4_is(partner, "overlap")) && !sf4_is(shared, "uncovered") &&
+                !sf4_is(scope, "collection_index");
+    femu_arena_t a;
+    CHECK(femu_arena_init(&a, 65536U));
+    char got[1024];
+    sf4_decide(&a, set, query, "production", got, sizeof(got));
+    /* Both members, and nothing else, make the merge. */
+    const char *second = strstr(got, " ; ");
+    bool two = sf4_starts(got, "merge ") && strstr(got, carrier + strlen("composite ")) != NULL &&
+               strstr(got, rest + strlen("composite ")) != NULL && second != NULL && strstr(second + 3, " ; ") == NULL;
+    if (want ? !two : !sf4_starts(got, "missing ")) {
+      fprintf(stderr, "merge order pict row %zu [%s] %s:\n  want: %s\n  got:  %s\n", rows, set, query, want ? "merge" : "missing", got);
+      failures++;
+    }
+    served += want ? 1U : 0U;
+    femu_arena_destroy(&a);
+  }
+  free(line);
+  fclose(fp);
+  CHECK(rows > 60U && served >= 8U);
+  CHECK(failures == 0U);
+}
+
+/* c_merge_two_composites_order_desc over HTTP: the two indexes return the documents in order, the plan names both, and
+ * without the second one the query is refused. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_4_index_merge_order_documents(void) {
+#define SF4_CARRIER SF3_IDX("posts", "{\"fieldPath\":\"tags\",\"arrayConfig\":\"CONTAINS\"}," SF3_ASC("a") "," SF3_DESC("createdAt"))
+#define SF4_PARTNER SF3_IDX("posts", SF3_ASC("b") "," SF3_DESC("createdAt"))
+  static const char *const k_queries[2] = {
+      SF3_F("tags", "ARRAY_CONTAINS", SF3_S("x")),
+      SF3_F("tags", "ARRAY_CONTAINS_ANY", "{\"arrayValue\":{\"values\":[" SF3_S("x") "," SF3_S("y") "]}}")};
+  for (size_t i = 0U; i < 2U; i++) {
+    bool both = i == 0U;
+    sf_ctx_t c;
+    sf_open(&c, FEMU_PROFILE_STRICT);
+    sf3_configure(&c, both ? "{\"indexes\":[" SF4_CARRIER "," SF4_PARTNER "]}" : "{\"indexes\":[" SF4_CARRIER "]}");
+    for (int d = 1; d <= 4; d++) {
+      char path[32], fields[256];
+      snprintf(path, sizeof(path), "posts/p%d", d);
+      snprintf(fields, sizeof(fields),
+               "{\"a\":{\"integerValue\":\"%d\"},\"b\":{\"integerValue\":\"%d\"},\"createdAt\":{\"integerValue\":\"%d\"},"
+               "\"tags\":{\"arrayValue\":{\"values\":[{\"stringValue\":\"x\"}]}}}",
+               d == 3 ? 9 : 1, d == 4 ? 9 : 2, d);
+      sf3_put(&c, path, fields);
+    }
+    for (size_t k = 0U; k < 2U; k++) {
+      char body[4096], answer[4096];
+      femu_slice_t rb;
+      for (size_t explain = 0U; explain < (both ? 2U : 1U); explain++) {
+        snprintf(body, sizeof(body),
+                 "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"posts\"}],\"where\":{\"compositeFilter\":{\"op\":\"AND\","
+                 "\"filters\":[%s," SF3_F("a", "EQUAL", "{\"integerValue\":\"1\"}") "," SF3_F("b", "EQUAL", "{\"integerValue\":\"2\"}")
+                 "]}},\"orderBy\":[" SF3_ORDER("createdAt", "DESCENDING") "]}%s}",
+                 k_queries[k], explain == 1U ? ",\"explainOptions\":{}" : "");
+        CHECK(sf3_post(&c, "runQuery", body, &rb) == (both ? 200U : 400U));
+        if (!both) continue;
+        if (explain == 1U) {
+          CHECK(fsc_has(rb, "(tags ARRAY_CONTAINS, a ASC, createdAt DESC, __name__ DESC)"));
+          CHECK(fsc_has(rb, "(b ASC, createdAt DESC, __name__ DESC)"));
+          continue;
+        }
+        snprintf(answer, sizeof(answer), "%.*s", (int)rb.len, (const char *)rb.ptr);
+        const char *second = strstr(answer, "/posts/p2\"");
+        CHECK(second != NULL && strstr(second, "/posts/p1\"") != NULL);
+        CHECK(strstr(answer, "/posts/p3\"") == NULL && strstr(answer, "/posts/p4\"") == NULL);
+      }
+    }
+    sf_close(&c);
+  }
+#undef SF4_PARTNER
+#undef SF4_CARRIER
+}
+
+/* The reported query over HTTP: the index of either order serves it and returns its documents, the plan names the index,
+ * and an Admin index of the reported order is recognised while it builds and after its delete. */
+static FEMU_TEST_NOINLINE void test_strict_firestore_4_index_member_position(void) {
+#define SF4_TAGS "{\"fieldPath\":\"tags\",\"arrayConfig\":\"CONTAINS\"}"
+#define SF4_POSTS_FILE(first, second) \
+  "{\"indexes\":[" SF3_IDX("posts", first "," second "," SF3_DESC("createdAt")) "]}"
+#define SF4_POSTS_QUERY(op, value)                                                                                 \
+  "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"posts\"}],\"where\":" SF3_AND(SF3_F("tags", op, value) "," SF3_F( \
+      "owner", "EQUAL", SF3_S("u1"))) ",\"orderBy\":[" SF3_ORDER("createdAt", "DESCENDING") "]}"
+  static const char *const k_files[2] = {SF4_POSTS_FILE(SF4_TAGS, SF3_ASC("owner")), SF4_POSTS_FILE(SF3_ASC("owner"), SF4_TAGS)};
+  static const char *const k_used[2] = {"(tags ARRAY_CONTAINS, owner ASC, createdAt DESC, __name__ DESC)",
+                                        "(owner ASC, tags ARRAY_CONTAINS, createdAt DESC, __name__ DESC)"};
+  static const char *const k_queries[2] = {
+      SF4_POSTS_QUERY("ARRAY_CONTAINS_ANY", "{\"arrayValue\":{\"values\":[" SF3_S("a") "," SF3_S("b") "]}}"),
+      SF4_POSTS_QUERY("ARRAY_CONTAINS", SF3_S("a"))};
+  char body[4096], msg[2048];
+  femu_slice_t rb;
+  for (size_t i = 0U; i < 2U; i++) {
+    sf_ctx_t c;
+    sf_open(&c, FEMU_PROFILE_STRICT);
+    sf3_configure(&c, k_files[i]);
+    for (int d = 1; d <= 3; d++) {
+      char path[32], fields[256];
+      snprintf(path, sizeof(path), "posts/p%d", d);
+      snprintf(fields, sizeof(fields),
+               "{\"owner\":{\"stringValue\":\"%s\"},\"createdAt\":{\"integerValue\":\"%d\"},\"tags\":{\"arrayValue\":"
+               "{\"values\":[{\"stringValue\":\"a\"}]}}}",
+               d == 3 ? "u2" : "u1", d);
+      sf3_put(&c, path, fields);
+    }
+    for (size_t k = 0U; k < 2U; k++) {
+      snprintf(body, sizeof(body), "%s}", k_queries[k]);
+      CHECK(sf3_post(&c, "runQuery", body, &rb) == 200U);
+      char answer[4096];
+      snprintf(answer, sizeof(answer), "%.*s", (int)rb.len, (const char *)rb.ptr);
+      const char *second = strstr(answer, "/posts/p2\"");
+      CHECK(second != NULL && strstr(second, "/posts/p1\"") != NULL && strstr(answer, "/posts/p3\"") == NULL);
+      snprintf(body, sizeof(body), "%s,\"explainOptions\":{}}", k_queries[k]);
+      CHECK(sf3_post(&c, "runQuery", body, &rb) == 200U && fsc_has(rb, k_used[i]));
+    }
+    CHECK(c.svc.missing_reports == NULL);
+    sf_close(&c);
+  }
+
+  sf_ctx_t c;
+  sf_open(&c, FEMU_PROFILE_STRICT);
+  snprintf(body, sizeof(body), "%s}", k_queries[1]);
+  CHECK(sf2_admin(&c, "POST", SF3_DBS "/(default)/collectionGroups/posts/indexes", NULL, "owner",
+                  "{\"queryScope\":\"COLLECTION\",\"fields\":[" SF4_TAGS "," SF3_ASC("owner") "," SF3_DESC("createdAt") "]}",
+                  &rb) == 200U);
+  char index_path[600], op_path[600];
+  sf2_index_of(&c, rb, index_path, sizeof(index_path), op_path, sizeof(op_path));
+  CHECK(sf3_post(&c, "runQuery", body, &rb) == 400U && sf3_error_message(rb, msg, sizeof(msg)));
+  CHECK(strstr(msg, "That index is currently building") != NULL);
+  char *link = strstr(msg, "create_composite=");
+  CHECK(link != NULL);
+  sf2_advance(&c, 1500000000LL);
+  CHECK(sf3_post(&c, "runQuery", body, &rb) == 200U);
+  CHECK(sf2_admin(&c, "DELETE", index_path, NULL, "owner", NULL, &rb) == 200U);
+  char deleted[2048];
+  CHECK(sf3_post(&c, "runQuery", body, &rb) == 400U && sf3_error_message(rb, deleted, sizeof(deleted)));
+  CHECK(strstr(deleted, "currently building") == NULL && strstr(deleted, "create_composite=") != NULL);
+  CHECK(link != NULL && strcmp(strstr(deleted, "create_composite="), link) == 0);
+  /* An index with another ordered field is not the one the query needs. */
+  CHECK(sf2_admin(&c, "POST", SF3_DBS "/(default)/collectionGroups/posts/indexes", NULL, "owner",
+                  "{\"queryScope\":\"COLLECTION\",\"fields\":[" SF4_TAGS "," SF3_ASC("owner") "," SF3_ASC("createdAt") "]}",
+                  &rb) == 200U);
+  CHECK(sf3_post(&c, "runQuery", body, &rb) == 400U && sf3_error_message(rb, msg, sizeof(msg)));
+  CHECK(strstr(msg, "currently building") == NULL);
+  sf_close(&c);
+#undef SF4_POSTS_QUERY
+#undef SF4_POSTS_FILE
+#undef SF4_TAGS
+}
+
+/* --- Observation 2a (`observation_2a_p1_pict_matches_automatic_name_direction`,
+ * `observation_2a_p2_to_p6_pict_matches_recorded_merge_members`) --- */
 
 static bool sf4_one_of(const char *s, const char *const *list, size_t n) {
   for (size_t i = 0U; i < n; i++) {

@@ -12,6 +12,9 @@ import IndexMerge.Model
   and one count. Merge3 records the ascending-name mirror for a plain equality at collection scope as well.
 - (a) A recorded descending-name array membership query uses the contains index and the automatic descending equality members, in that order.
 - (b) An ascending-name query can join a carrier to the remaining ascending members. Observation 2b also records two carriers, a descending prefix and group carriers.
+- Since 2026-12-24 a carrier's prefix may hold the array field at any place. The recorded form, the
+  array field last, is looked for first, so an index of another form never makes a recorded carrier
+  ambiguous (`femu_fsi_carrier_probe`).
 - Recorded automatic plans can be reordered or replaced, including the three-member shared path and the carrier preference in observation 2a.
 -/
 
@@ -86,24 +89,43 @@ def automaticMembers (s : ISet) (coll : Nat) (group : Bool) (m : Mode) (fs : Lis
     some (fs.map fun f => singleFieldIndex coll group f m m)
   else none
 
-/-- A composite is related to this carrier shape if it uses the same collection, a
-nonempty prefix of the query's equalities, and then the query's contains field. -/
-def relatedCarrier (r : Req) (coll : Nat) (t : Field) (idx : Index) : Bool :=
-  let sp := servedPrefix r idx
-  idx.coll == coll && !sp.isEmpty && idx.fields[sp.length]? == some ⟨t, .contains⟩
+/-- A composite is related to this carrier shape if it uses the same collection and its prefix holds
+the query's array field and at least one of its equalities. `last` asks for the array field at the
+end of the prefix, the recorded form, or elsewhere (`femu_fsi_carrier_probe`). -/
+def relatedCarrier (r : Req) (coll : Nat) (last : Bool) (idx : Index) : Bool :=
+  let pre := heldPrefix r false idx.fields
+  idx.coll == coll && 2 ≤ pre.length && holdsArray pre &&
+    pre.getLast?.any (·.mode == .contains) == last
 
-def relatedCarriers (r : Req) (s : ISet) (coll : Nat) (t : Field) : List Index :=
-  s.composites.filter (relatedCarrier r coll t)
+def relatedCarriers (r : Req) (s : ISet) (coll : Nat) (last : Bool) : List Index :=
+  s.composites.filter (relatedCarrier r coll last)
 
-/-- A qualifying carrier also has collection scope, an ascending equality prefix and
-serves that prefix and the contains field with the query's order. -/
-def carryingComposites (r : Req) (s : ISet) (coll : Nat) (group : Bool) (t : Field) :
-    List Index :=
-  s.composites.filter fun idx =>
-    let sp := servedPrefix r idx
-    idx.scope == .collection && (idx.fields.take sp.length).all (·.mode == .asc) &&
-      relatedCarrier r coll t idx &&
-      compositeServes idx ⟨sp, some t, r.order, false⟩ coll group
+/-- A related composite qualifies with collection scope and ascending equalities, when it serves
+them and the array field with the query's order (`femu_fsi_pick_carrier`). -/
+def qualifiedCarrier (r : Req) (coll : Nat) (group : Bool) (t : Field) (idx : Index) : Bool :=
+  let pre := heldPrefix r false idx.fields
+  idx.scope == .collection && pre.all (fun f => f.mode == .asc || f.mode == .contains) &&
+    compositeServes idx (subReqC r (orderedPaths pre).eraseDups (some t)) coll group
+
+/-- The carrier of a recorded merge. `alone` says no related index was disqualified on the way. -/
+inductive CarrierChoice where
+  | noCarrier
+  | unavailable
+  | member (idx : Index) (alone : Bool)
+  deriving DecidableEq, Repr
+
+/-- The unique qualified carrier: of the recorded form, or of the other when that has none. -/
+def carrierChoice (r : Req) (s : ISet) (coll : Nat) (group : Bool) (t : Field) : CarrierChoice :=
+  let last := relatedCarriers r s coll true
+  let other := relatedCarriers r s coll false
+  match last.filter (qualifiedCarrier r coll group t) with
+  | [idx] => .member idx (last.length == 1)
+  | _ :: _ :: _ => .unavailable
+  | [] =>
+    match other.filter (qualifiedCarrier r coll group t) with
+    | [idx] => .member idx (last.isEmpty && other.length == 1)
+    | _ :: _ :: _ => .unavailable
+    | [] => if last.isEmpty && other.isEmpty then .noCarrier else .unavailable
 
 /-- The members of the recorded merge, when it applies. -/
 def recordedMerge (r : Req) (s : ISet) (coll : Nat) (group : Bool) : Option (List Index) :=
@@ -121,9 +143,9 @@ def recordedMerge (r : Req) (s : ISet) (coll : Nat) (group : Bool) : Option (Lis
         else none
       else
         -- (b): the unique carrier, then the remaining ascending automatic members.
-        match carryingComposites r s coll group t with
-        | [idx] =>
-          let sp := servedPrefix r idx
+        match carrierChoice r s coll group t with
+        | .member idx _ =>
+          let sp := orderedPaths (heldPrefix r false idx.fields)
           (automaticMembers s coll group .asc (eqs.filter (fun f => !sp.contains f))).map
             fun ms => idx :: ms
         | _ => none
@@ -147,9 +169,16 @@ def servingCatalog (indexes : List Index) (modes : List (Field × List (Scope ×
   ⟨sort (fun a b => compare a b != .gt) indexes,
    sort (fun a b => a.1 ≤ b.1) (modes.map fun (f, ms) => (f, sort byMode ms))⟩
 
+/-- A two-field ascending carrier in the recorded form: `(tags, a)` stands for `(a, tags)`
+(`femu_fsi_carrier_swapped`). -/
+def canonicalCarrier (i : Index) : Index :=
+  match i.fields with
+  | [⟨t, .contains⟩, ⟨f, .asc⟩] => { i with fields := [⟨f, .asc⟩, ⟨t, .contains⟩] }
+  | _ => i
+
 def relevantCatalog (q : Query) (s : ISet) : ServingCatalog :=
   let fields := (q.filters.map Filter.path ++ q.orderBy.map OrderC.path).eraseDups
-  servingCatalog (s.composites.filter fun i => i.coll == q.coll)
+  servingCatalog ((s.composites.filter fun i => i.coll == q.coll).map canonicalCarrier)
     (fields.map fun f => (f, s.modes q.coll f))
 
 /-- Each row pairs one complete catalog with its recorded plan, in query role order. -/
@@ -187,9 +216,15 @@ def earlierCompletion (q : Query) (s : ISet) : Option (List Index) :=
       r.contains.any (fun t => q.filters.contains (.contains t)) then none
   else recordedMerge r s q.coll q.group
 
+/-- The configured index a recorded carrier stands for (`fsi_catalog_entry`); any other member is
+itself. -/
+def catalogEntry (s : ISet) (m : Index) : Index :=
+  (s.composites.find? (fun i => i == m || canonicalCarrier i == m)).getD m
+
 def recordedCompletion (q : Query) (s : ISet) (source : QuerySource) : Option (List Index) :=
   let actual := relevantCatalog q s
-  ((servingRows q source).find? (fun row => actual == row.1)).map Prod.snd |>.or (earlierCompletion q s)
+  ((servingRows q source).find? (fun row => actual == row.1)).map
+    (fun row => row.2.map (catalogEntry s)) |>.or (earlierCompletion q s)
 
 /-! ## The single-equality refusal (c) -/
 
@@ -280,7 +315,8 @@ def arrayFirst (q : Query) (s : ISet) (source : QuerySource) (base : Decision) :
         ((descName && isExempt s q.coll t false &&
           (match base with | .use _ => true | _ => false) &&
           s.composites.all (fun i => !compositeServes i r q.coll false ||
-            (i.scope == .collection && i.fields.length == 2))) ||
+            (i.scope == .collection && i.fields.length == 2 &&
+              i.fields.getLast?.any (·.mode == .contains)))) ||
          (ascName && missing && hasMode s q.coll t false .contains &&
           s.composites.contains (singleFieldIndex q.coll false f .asc .desc)))
     | fs =>
@@ -349,9 +385,9 @@ def recordedPlan (q : Query) (s : ISet) (source : QuerySource) (base : List Inde
       match r.contains with
       | none => none
       | some t =>
-        match relatedCarriers r s q.coll t with
-        | [] => some (.reverse members.reverse)
-        | [_] => (recordedMerge r s q.coll false).map PlanChange.carrier
+        match carrierChoice r s q.coll false t with
+        | .noCarrier => some (.reverse members.reverse)
+        | .member _ true => (recordedMerge r s q.coll false).map PlanChange.carrier
         | _ => none
     else some (.reverse members.reverse)
   else none

@@ -4,7 +4,18 @@
 The decision at 4fcd8a7a3 (before the index-merge observation's rules, "stage B"), which the
 planner keeps as its base: `IndexMerge/Head.lean` applies the recorded rules on top of it under
 one gate. A transcription of the functions the index-merge decision depends on, one Lean
-definition per Rust function, in the same order of checks:
+definition per Rust function, in the same order of checks. The C planner that replaced the Rust one
+(`engine/native/services/femu_fs_index.c`) keeps the structure; the observation of 2026-12-24
+(`spec/compatibility/observations/2026-12-24-firestore-composite-index-field-order.json`) changed
+two rules in both:
+
+- a composite's prefix holds the equality fields and the array field in any order (`prefixField`,
+  `heldPrefix`; `femu_fsi_prefix_field`);
+- when a field other than `__name__` is ordered, a composite that carries the array field is a
+  candidate of the merge (`asked`, `compositeCandidate`; `fsi_merge_member`), and the merge covers
+  the equality and the array filter each by its own kind (`Want`).
+
+The functions:
 
 - `compositeServes` is `composite_fields_serve` (through `composite_serves`);
 - `automaticIndexFor` is `automatic_index_for`;
@@ -121,8 +132,9 @@ def matchOrder : List IField → List OrderC → Option (Option Mode)
       | none => none
     else none
 
-/-- The tail of `composite_fields_serve`: the ordered fields, then the `__name__` check. -/
-def suffixServes (rest : List IField) (order : List OrderC) : Bool :=
+/-- The tail of `composite_fields_serve`: the ordered fields, then the `__name__` check. `tail` is
+the direction an equality at the end of the prefix leaves for the implied `__name__`. -/
+def suffixServes (tail : Option Mode) (rest : List IField) (order : List OrderC) : Bool :=
   match matchOrder (rest.filter (·.path != NAME)) (order.filter (·.path != NAME)) with
   | none => false
   | some last =>
@@ -130,27 +142,39 @@ def suffixServes (rest : List IField) (order : List OrderC) : Bool :=
     match rest.find? (·.path == NAME) with
     | some n => n.mode == wanted
     | none =>
-      match last with
+      match last.or tail with
       | some m => m == wanted
       | none => true
 
-/-- `composite_serves`. -/
+/-- `femu_fsi_prefix_field`: a field of an index's prefix is an equality in either direction, or
+the array field. -/
+def prefixField (r : Req) (f : IField) : Bool :=
+  (f.mode.ordered && r.eq.contains f.path) || (f.mode == .contains && r.contains == some f.path)
+
+def holdsArray (pre : List IField) : Bool := pre.any (·.mode == .contains)
+
+/-- The equality fields a prefix holds, in its order. -/
+def orderedPaths (pre : List IField) : List Field := (pre.filter (·.mode.ordered)).map (·.path)
+
+/-- The direction of the equality that ends the prefix after the array field: the implied
+`__name__` follows it. -/
+def prefixTail (pre : List IField) : Option Mode :=
+  match pre.getLast? with
+  | some f => if f.mode.ordered && holdsArray pre then some f.mode else none
+  | none => none
+
+/-- `composite_serves`: the prefix holds every equality and, when asked for, the array field once,
+in any order; the ordered fields follow. -/
 def compositeServes (idx : Index) (r : Req) (coll : Nat) (group : Bool) : Bool :=
+  let n := r.eq.length + r.contains.toList.length
   if idx.coll != coll || (idx.scope == .collection && group) then false
-  else if idx.fields.length < r.eq.length then false
+  else if idx.fields.length < n then false
   else
-    let pre := idx.fields.take r.eq.length
-    if pre.any (fun f => !(r.eq.contains f.path))
-        || r.eq.any (fun p => !(pre.any (·.path == p)))
-        || pre.any (fun f => !f.mode.ordered) then false
-    else
-      let rest := idx.fields.drop r.eq.length
-      match r.contains with
-      | none => suffixServes rest r.order
-      | some c =>
-        match rest with
-        | f :: t => f.path == c && f.mode == .contains && suffixServes t r.order
-        | [] => false
+    let pre := idx.fields.take n
+    pre.all (prefixField r) &&
+      (pre.filter (·.mode == .contains)).length == r.contains.toList.length &&
+      r.eq.all (fun p => pre.any (fun f => f.mode.ordered && f.path == p)) &&
+      suffixServes (prefixTail pre) (idx.fields.drop n) r.order
 
 /-! ## `automatic_index_for` -/
 
@@ -190,30 +214,70 @@ def automaticIndexFor (r : Req) (s : ISet) (coll : Nat) (group : Bool) : Option 
 
 /-! ## `merged_indexes_for` -/
 
-/-- The equality fields an explicit composite serves: its longest prefix of ordered fields
-that are equality fields. -/
-def servedPrefix (r : Req) (idx : Index) : List Field :=
-  (idx.fields.takeWhile (fun f => r.eq.contains f.path && f.mode.ordered)).map (·.path)
+/-- What a merge must cover. An equality and an array filter on the same field are two wants. -/
+inductive Want where
+  | eq (f : Field)
+  | array (f : Field)
+  deriving DecidableEq, Repr
 
-/-- The sub-requirement a member must serve: some equality fields and the same order. -/
-def subReq (r : Req) (eqs : List Field) : Req := ⟨eqs, none, r.order, false⟩
+def Want.path : Want → Field
+  | .eq f => f
+  | .array f => f
+
+/-- Nothing but `__name__` is ordered. -/
+def nameOnly (r : Req) : Bool := r.order.all (·.path == NAME)
+
+/-- The want of the array filter on `c` (`femu_fsi_merge_separate`). With `__name__` alone in the
+order, an equality on the same field stands for it, as the base always did: the recorded shared-path
+rules of `Head.lean` replace that merge. -/
+def arrayWant (r : Req) (c : Field) : Want :=
+  if nameOnly r && r.eq.contains c then .eq c else .array c
+
+/-- The filters a composite member is read against (`femu_fsi_merge_carries`): with `__name__` alone
+in the order, a composite that holds the array field joins only through the recorded carriers. -/
+def asked (r : Req) : Req := if nameOnly r then { r with contains := none } else r
+
+/-- The longest prefix of an index made of the requirement's equality fields and its array field,
+the latter once. -/
+def heldPrefix (r : Req) : Bool → List IField → List IField
+  | _, [] => []
+  | seen, f :: fs =>
+    if prefixField r f && !(seen && f.mode == .contains) then
+      f :: heldPrefix r (seen || f.mode == .contains) fs
+    else []
+
+/-- The sub-requirement a member must serve: some equality fields, optionally the array field, and
+the same order. -/
+def subReqC (r : Req) (S : List Field) (c : Option Field) : Req := ⟨S, c, r.order, false⟩
+
+def subReq (r : Req) (eqs : List Field) : Req := subReqC r eqs none
+
+/-- The wants a composite member covers. -/
+def cover (S : List Field) (c : Option Field) : List Want := S.map .eq ++ c.toList.map .array
+
+/-- `fsi_merge_member`: one composite as a candidate. A composite that holds the array field and
+repeats an equality is none (`femu_fsi_merge_candidate`). -/
+def compositeCandidate (r : Req) (coll : Nat) (group : Bool) (idx : Index) :
+    Option (List Want × Index) :=
+  let pre := heldPrefix (asked r) false idx.fields
+  let eqs := orderedPaths pre
+  let c := if holdsArray pre then (asked r).contains else none
+  if pre.isEmpty || (c.isSome && eqs.eraseDups.length != eqs.length) then none
+  else if compositeServes idx (subReqC r eqs c) coll group then some (cover eqs.eraseDups c, idx)
+  else none
 
 /-- Candidate members from the composites, in list order. The field set is a `BTreeSet`
 in Rust; `eraseDups` keeps its size. -/
 def compositeCandidates (r : Req) (s : ISet) (coll : Nat) (group : Bool) :
-    List (List Field × Index) :=
-  s.composites.filterMap fun idx =>
-    let served := servedPrefix r idx
-    if served.isEmpty then none
-    else if compositeServes idx (subReq r served) coll group then some (served.eraseDups, idx)
-    else none
+    List (List Want × Index) :=
+  s.composites.filterMap (compositeCandidate r coll group)
 
 /-- One step of a stable sort by decreasing field count (`sort_by_key` with `Reverse`). -/
-def insertDesc (x : List Field × Index) : List (List Field × Index) → List (List Field × Index)
+def insertDesc (x : List Want × Index) : List (List Want × Index) → List (List Want × Index)
   | [] => [x]
   | y :: ys => if y.1.length > x.1.length then y :: insertDesc x ys else x :: y :: ys
 
-def sortDesc : List (List Field × Index) → List (List Field × Index)
+def sortDesc : List (List Want × Index) → List (List Want × Index)
   | [] => []
   | x :: xs => insertDesc x (sortDesc xs)
 
@@ -229,27 +293,27 @@ def sortFields : List Field → List Field
 /-- The automatic single-field candidates, only when nothing but `__name__` is ordered: each
 equality field whose index in the requested `__name__` direction is enabled, then the array
 field through its contains index when `__name__` runs ascending. -/
-def autoCandidates (r : Req) (s : ISet) (coll : Nat) (group : Bool) : List (List Field × Index) :=
-  if r.order.all (·.path == NAME) then
+def autoCandidates (r : Req) (s : ISet) (coll : Nat) (group : Bool) : List (List Want × Index) :=
+  if nameOnly r then
     let nm := modeFor (nameDirOf r.order)
     let eqs := (sortFields r.eq).filterMap fun f =>
       if !isExempt s coll f group && hasMode s coll f group nm then
-        some ([f], singleFieldIndex coll group f nm nm)
+        some ([.eq f], singleFieldIndex coll group f nm nm)
       else none
     let cs := match r.contains with
       | some c =>
         if nm == .asc && !isExempt s coll c group && hasMode s coll c group .contains then
-          [([c], singleFieldIndex coll group c .contains nm)]
+          [([arrayWant r c], singleFieldIndex coll group c .contains nm)]
         else []
       | none => []
     eqs ++ cs
   else []
 
-def candidates (r : Req) (s : ISet) (coll : Nat) (group : Bool) : List (List Field × Index) :=
+def candidates (r : Req) (s : ISet) (coll : Nat) (group : Bool) : List (List Want × Index) :=
   sortDesc (compositeCandidates r s coll group) ++ autoCandidates r s coll group
 
-/-- The greedy cover: a candidate whose fields are all covered is skipped, any other is taken. -/
-def greedy : List Field → List (List Field × Index) → List Field × List Index
+/-- The greedy cover: a candidate whose wants are all covered is skipped, any other is taken. -/
+def greedy : List Want → List (List Want × Index) → List Want × List Index
   | covered, [] => (covered, [])
   | covered, p :: rest =>
     if p.1.all (· ∈ covered) then greedy covered rest
@@ -257,8 +321,8 @@ def greedy : List Field → List (List Field × Index) → List Field × List In
       let res := greedy (covered ++ p.1) rest
       (res.1, p.2 :: res.2)
 
-/-- The fields a merge must cover. -/
-def wanted (r : Req) : List Field := r.eq ++ r.contains.toList
+/-- What a merge must cover. -/
+def wanted (r : Req) : List Want := r.eq.map .eq ++ r.contains.toList.map (arrayWant r)
 
 /-- `members` in Rust: the equality fields plus the array field. -/
 def wantedCount (r : Req) : Nat := r.eq.length + (if r.contains.isSome then 1 else 0)

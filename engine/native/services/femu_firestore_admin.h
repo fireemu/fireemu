@@ -241,12 +241,13 @@ bool femu_fs_admin_planning_set(const femu_services_t *svc,
                                 femu_arena_t *arena,
                                 femu_fs_index_set_t *out);
 
-/* The id of the live index an Admin create still builds whose definition `requirement` names (implied `__name__`
- * aside), copied to `id` (16 bytes); `false` when there is none (`IndexRegistry::building`). */
+/* The id of the live index an Admin create still builds whose definition `requirement` names (its first `prefix`
+ * fields in any order, `femu_fs_index_answers`), copied to `id` (16 bytes); `false` when there is none (`IndexRegistry::building`). */
 bool femu_fs_admin_building_index(const femu_services_t *svc,
                                   femu_slice_t project,
                                   femu_slice_t database,
                                   const femu_fs_index_def_t *requirement,
+                                  size_t prefix,
                                   femu_i128_t now,
                                   char id[16]);
 
@@ -256,6 +257,7 @@ bool femu_fs_admin_deleted_index(const femu_services_t *svc,
                                  femu_slice_t project,
                                  femu_slice_t database,
                                  const femu_fs_index_def_t *requirement,
+                                 size_t prefix,
                                  char id[16]);
 
 /* What the catalog says of a data-plane request to `database` of `project` (reference `catalog.rs`

@@ -183,8 +183,7 @@
         "source": "crates/fireemu-adapter-grpc/tests/fixtures/lean-firestore-partition-request.corpus"
       },
       "test/data/firestore/lean-index-merge.corpus": {
-        "sha256": "2a7518391ed00119d0ec5e5198a5540406d805b6181a84bdfdf8de64a9969964",
-        "source": "crates/fireemu-core-firestore/tests/fixtures/lean-index-merge.corpus"
+        "sha256": "0b97a0e844227b6166af606d63a6678c1dc9e9cd9a1c8d495dd774025c68f6e5"
       },
       "test/data/firestore/pipeline-regex-production.json": {
         "sha256": "a87729706013b8fa1157e82abd53cce3ddddfb4f3d41bab554895f8b1ff317b2",
