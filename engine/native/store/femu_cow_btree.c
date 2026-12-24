@@ -1340,11 +1340,11 @@ size_t femu_btree_range_scan(const femu_cow_btree_t *tree,
   /* The scan enters at one bound and stops at the other. Each leaf is cut once at the far bound, by the same search
    * as a lookup, instead of comparing every key with it. */
   bool forward = !descending;
-  const femu_slice_t *near = forward ? (start_bounded ? &start_bound.key : NULL) : (end_bounded ? &end_bound.key : NULL);
-  const femu_slice_t *far = forward ? (end_bounded ? &end_bound.key : NULL) : (start_bounded ? &start_bound.key : NULL);
+  const femu_slice_t *near_bound = forward ? (start_bounded ? &start_bound.key : NULL) : (end_bounded ? &end_bound.key : NULL);
+  const femu_slice_t *far_bound = forward ? (end_bounded ? &end_bound.key : NULL) : (start_bounded ? &start_bound.key : NULL);
   btree_frame_t stack[32];
   uint32_t depth = 0U;
-  node_hit_t entry = scan_descend(stack, &depth, tree->root, near, forward);
+  node_hit_t entry = scan_descend(stack, &depth, tree->root, near_bound, forward);
   uint32_t entry_slot = femu_btree_bound_slot(entry.slot, entry.exact, forward ? start_excluded : !end_excluded);
 
   size_t to_skip = offset;
@@ -1357,9 +1357,9 @@ size_t femu_btree_range_scan(const femu_cow_btree_t *tree,
     uint32_t hi = !forward && first_leaf ? entry_slot : count;
     first_leaf = false;
     bool last_leaf = false;
-    if (far != NULL) {
+    if (far_bound != NULL) {
       uint32_t known = 0U;
-      node_hit_t cut = node_search(leaf, *far, &known);
+      node_hit_t cut = node_search(leaf, *far_bound, &known);
       uint32_t cut_slot = femu_btree_bound_slot(cut.slot, cut.exact, forward ? !end_excluded : start_excluded);
       last_leaf = forward ? cut_slot < count : cut_slot > 0U;
       if (forward) {

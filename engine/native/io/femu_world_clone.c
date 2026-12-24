@@ -493,6 +493,10 @@ static const char *read_options(const femu_http1_req_t *req, femu_arena_t *arena
 
 /* Non-blocking peek: treat peer EOF or socket error as abandonment so a disconnected creator leaves no world behind. */
 static bool world_client_gone(const femu_conn_t *client) {
+#ifdef _WIN32
+  (void)client;
+  return false;
+#else
   if (client == NULL || client->fd < 0) return false;
   char byte;
   ssize_t n;
@@ -500,6 +504,7 @@ static bool world_client_gone(const femu_conn_t *client) {
     n = recv(client->fd, &byte, 1, MSG_PEEK);
   } while (n < 0 && errno == EINTR);
   return n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK);
+#endif
 }
 
 static bool reply_create(femu_server_t *srv, const femu_http1_req_t *req, femu_server_route_reply_t *reply) {

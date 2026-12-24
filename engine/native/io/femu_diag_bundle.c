@@ -255,9 +255,9 @@ static uint32_t log_start(const femu_fn_outbox_t *box, uint32_t list) {
 
 /* What the raw line `entry` leaves for the next one (femu_diag_carry). Lines long before the first shown one are read for
  * the PEM markers alone, which is all that can reach that far. */
-static uint32_t carried(const femu_fn_log_entry_t *entry, uint32_t held, bool near) {
+static uint32_t carried(const femu_fn_log_entry_t *entry, uint32_t held, bool near_tail) {
   femu_slice_t line = femu_slice_from_bytes((const uint8_t *)entry->message, entry->message_len);
-  bool cut = near && femu_diag_shown(line, false) < line.len;
+  bool cut = near_tail && femu_diag_shown(line, false) < line.len;
   return femu_diag_carry(held, cut, femu_diag_markers(line.ptr, line.len));
 }
 
