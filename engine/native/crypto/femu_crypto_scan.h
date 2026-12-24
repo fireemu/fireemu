@@ -77,4 +77,58 @@ static bool rsa_limbs_equal(_array const uint64_t *a, _array const uint64_t *b, 
   return diff == 0ULL;
 }
 
+_include_pulse(FemuRsaTop,
+  module U64 = FStar.UInt64
+  (* Halving `n / 2^t` once more while it is above one keeps `t` below the width of the limb. *)
+  let half (n: U64.t) (t: nat) : Lemma
+    (requires U64.v n / pow2 t > 1)
+    (ensures U64.v n / pow2 t / 2 = U64.v n / pow2 (t + 1) /\ U64.v n / pow2 (t + 1) >= 1 /\ t + 1 < 64) =
+    FStar.Math.Lemmas.pow2_plus t 1;
+    assert_norm (pow2 1 = 2);
+    FStar.Math.Lemmas.division_multiplication_lemma (U64.v n) (pow2 t) 2;
+    if t + 1 >= 64 then (
+      FStar.Math.Lemmas.pow2_le_compat (t + 1) 64;
+      FStar.Math.Lemmas.small_div (U64.v n) (pow2 (t + 1)))
+  let start (n: U64.t) : Lemma (U64.v n / pow2 0 = U64.v n) = assert_norm (pow2 0 = 1)
+); /* (the `;` ends the block for scripts/check-proved-c.py) */
+
+/* The position of the highest set bit of `v`. The time depends on that position only. */
+static uint32_t rsa_limb_top(uint64_t v)
+  _requires(v != 0)
+  _ensures(return < 64)
+  _ensures((_Bool)_inline_pulse(UInt64.v $(v) / pow2 (UInt32.v $(return)) = 1))
+{
+  uint64_t rest = v;
+  uint32_t top = 0U;
+  _ghost_stmt(FemuRsaTop.start $(v));
+  while (rest > 1ULL)
+    _invariant(top < 64 && rest >= 1)
+    _invariant((_Bool)_inline_pulse(UInt64.v $(rest) = UInt64.v $(v) / pow2 (UInt32.v $(top))))
+    _decreases(rest)
+  {
+    _ghost_stmt(FemuRsaTop.half $(v) (UInt32.v $(top)));
+    rest = rest / 2ULL;
+    top = top + 1U;
+  }
+  return top;
+}
+
+/* The highest of the `k` limbs that is not zero, or 0 when there is none. */
+static size_t rsa_top_limb(_array const uint64_t *n, size_t k)
+  _requires(k > 0 && k <= n._length)
+  _ensures(return < k)
+  _ensures(return == 0 || n[return] != 0)
+  _ensures(_forall(size_t j, (j > return && j < k) ==> n[j] == 0))
+{
+  size_t i = k - 1U;
+  while (i > 0U && n[i] == 0ULL)
+    _invariant(i < k && k <= n._length)
+    _invariant(_forall(size_t j, (j > i && j < k) ==> n[j] == 0))
+    _decreases(i)
+  {
+    i = i - 1U;
+  }
+  return i;
+}
+
 #endif

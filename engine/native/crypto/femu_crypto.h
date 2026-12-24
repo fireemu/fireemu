@@ -205,6 +205,9 @@ bool femu_crypto_random_bytes(uint8_t *out, size_t len);
 void femu_crypto_debug_fail_random(size_t nth);
 /* Test builds only: how many draws were asked for since the process started (failed ones included). */
 size_t femu_crypto_debug_random_draws(void);
+/* Test builds only: R mod n and R^2 mod n for R = 2^(64k), as the RSA code prepares them for an odd `n` of `k` limbs
+ * (little-endian, `k` from 1 to FEMU_RSA_MAX_BYTES / 8). */
+void femu_crypto_debug_rsa_mont(const uint64_t *n, size_t k, uint64_t *one, uint64_t *rr);
 #endif
 
 /* RSA-2048 with the public exponent 65537 and RSASSA-PKCS1-v1_5 over SHA-256 (RFC 8017 sections 8.2 and 9.2),
