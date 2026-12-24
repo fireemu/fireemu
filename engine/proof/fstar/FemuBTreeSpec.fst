@@ -259,3 +259,110 @@ let rec lemma_unbounded_range_full (entries:list kv_pair)
   = match entries with
     | [] -> ()
     | _ :: rest -> lemma_unbounded_range_full rest
+
+(* --- 4. Nodes: splitting, merging, and scanning leaf by leaf --- *)
+
+(* A leaf split, a merge, and a borrowed entry all cut one sorted run of entries in two at a separator. *)
+
+let rec lemma_sorted_tail_above (k:list U8.t) (v:list U8.t) (rest:list kv_pair) (q:list U8.t)
+  : Lemma (requires strictly_sorted_keys ((k, v) :: rest) /\ L.mem q (L.map fst rest))
+          (ensures lex_cmp k q == OrdLt)
+          (decreases rest)
+  = match rest with
+    | (k2, v2) :: tail ->
+      if q = k2 then ()
+      else begin
+        lemma_sorted_tail_above k2 v2 tail q;
+        lemma_lex_cmp_trans k k2 q
+      end
+
+let rec lemma_append_sorted_parts (l r:list kv_pair)
+  : Lemma (requires strictly_sorted_keys (L.append l r))
+          (ensures strictly_sorted_keys l /\ strictly_sorted_keys r)
+          (decreases l)
+  = match l with
+    | [] -> ()
+    | _ :: t -> lemma_append_sorted_parts t r
+
+(* Theorem 5 (Split routing): with the right node's first key as the separator, a lookup that goes left below the
+   separator and right from it on finds exactly what the undivided node holds. Read backwards, this is a merge. *)
+let rec lemma_split_lookup (l:list kv_pair) (sep v:list U8.t) (r:list kv_pair) (q:list U8.t)
+  : Lemma (requires strictly_sorted_keys (L.append l ((sep, v) :: r)))
+          (ensures spec_get (L.append l ((sep, v) :: r)) q ==
+                   (if lex_cmp q sep = OrdLt then spec_get l q else spec_get ((sep, v) :: r) q))
+          (decreases l)
+  = lemma_lex_cmp_antisym q sep;
+    match l with
+    | [] -> ()
+    | (k, kv) :: t ->
+      lemma_split_lookup t sep v r q;
+      lemma_lex_cmp_antisym k q;
+      L.append_mem (L.map fst t) (L.map fst ((sep, v) :: r)) sep;
+      L.map_append fst t ((sep, v) :: r);
+      lemma_sorted_tail_above k kv (L.append t ((sep, v) :: r)) sep;
+      if lex_cmp q sep = OrdLt then ()
+      else if q = sep then ()
+      else lemma_lex_cmp_trans k sep q
+
+let rec lemma_filter_append (f:kv_pair -> bool) (l r:list kv_pair)
+  : Lemma (ensures L.filter f (L.append l r) == L.append (L.filter f l) (L.filter f r)) (decreases l)
+  = match l with
+    | [] -> ()
+    | _ :: t -> lemma_filter_append f t r
+
+(* Theorem 6 (Scan by leaf): scanning a tree is scanning its leaves in order, or in reverse order when descending. *)
+let lemma_scan_by_leaf (l r:list kv_pair) (sb eb:spec_bound)
+  : Lemma (spec_range_asc (L.append l r) sb eb == L.append (spec_range_asc l sb eb) (spec_range_asc r sb eb) /\
+           spec_range_desc (L.append l r) sb eb == L.append (spec_range_desc r sb eb) (spec_range_desc l sb eb))
+  = lemma_filter_append (in_range sb eb) l r;
+    L.rev_append (spec_range_asc l sb eb) (spec_range_asc r sb eb)
+
+let lemma_end_is_downward (eb:spec_bound) (a b:list U8.t)
+  : Lemma (requires lex_cmp a b == OrdLt /\ satisfies_end eb b) (ensures satisfies_end eb a)
+  = match eb with
+    | SBUnbounded -> ()
+    | SBIncluded e -> if lex_cmp b e = OrdLt then lemma_lex_cmp_trans a b e else ()
+    | SBExcluded e -> lemma_lex_cmp_trans a b e
+
+(* Theorem 7 (Scan stop): once a key is past the end bound, no later entry is in range, so a scan may stop there. *)
+let rec lemma_scan_stop (k v:list U8.t) (rest:list kv_pair) (sb eb:spec_bound)
+  : Lemma (requires strictly_sorted_keys ((k, v) :: rest) /\ not (satisfies_end eb k))
+          (ensures spec_range_asc ((k, v) :: rest) sb eb == [])
+          (decreases rest)
+  = match rest with
+    | [] -> ()
+    | (k2, v2) :: tail ->
+      if satisfies_end eb k2 then lemma_end_is_downward eb k k2
+      else lemma_scan_stop k2 v2 tail sb eb
+
+(* The shortest separator that is still above the left node is any key in between: routing only needs
+   `last left < sep <= first right`. *)
+let lemma_separator_routes (last_left sep first_right q:list U8.t)
+  : Lemma (requires lex_cmp last_left sep == OrdLt /\ lex_cmp sep first_right =!= OrdGt)
+          (ensures (q == last_left ==> lex_cmp q sep == OrdLt) /\ (q == first_right ==> lex_cmp q sep =!= OrdLt))
+  = lemma_lex_cmp_antisym sep first_right
+
+(* --- 5. Height and fan-out --- *)
+
+(* The fewest entries of a tree of height `h` whose nodes, but for the root, hold at least `m` keys. *)
+let rec min_subtree (m:pos) (h:pos) : Tot pos (decreases h) =
+  if h = 1 then m else (m + 1) * min_subtree m (h - 1)
+
+let min_entries (m:pos) (h:pos) : pos = if h = 1 then 1 else 2 * min_subtree m (h - 1)
+
+let rec lemma_min_subtree_grows (m:pos) (h k:pos)
+  : Lemma (requires h <= k) (ensures min_subtree m h <= min_subtree m k) (decreases k)
+  = if h = k then ()
+    else begin
+      lemma_min_subtree_grows m h (k - 1);
+      FStar.Math.Lemmas.lemma_mult_le_right (min_subtree m (k - 1)) 1 (m + 1)
+    end
+
+(* Theorem 8 (Height): with FEMU_BTREE_MIN_KEYS = 8, a tree of height 22 or more holds over 2^64 entries. The 30 levels
+   of FEMU_BTREE_MAX_HEIGHT and the 32 frames of a scan are therefore never used up. *)
+let lemma_height_bound (h:pos)
+  : Lemma (requires min_entries 8 h <= pow2 64) (ensures h < 22)
+  = if h >= 22 then begin
+      lemma_min_subtree_grows 8 21 (h - 1);
+      assert_norm (2 * min_subtree 8 21 > pow2 64)
+    end else ()

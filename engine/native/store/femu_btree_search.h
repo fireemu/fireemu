@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "femu_btree_slots.h"
 #include "pal.h"
 
 /* Finds the maximal contiguous span `[return, *out_hi)` of entries equal to `target_pfx`
@@ -84,29 +85,6 @@ static inline bool femu_btree_leaf_bsearch_step(uint32_t lo,
   return true;
 }
 
-/* One binary-search step for internal-node child routing (`first > target`, equality moves right).
- * `cmp` is `sign(key[mid] - target)`. */
-static inline void femu_btree_internal_bsearch_step(uint32_t lo,
-                                                    uint32_t hi,
-                                                    int32_t cmp,
-                                                    _out uint32_t *out_lo,
-                                                    _out uint32_t *out_hi)
-  _requires(lo < hi)
-  _ensures(*out_lo <= *out_hi && *out_hi <= hi && *out_lo >= lo)
-  _ensures(cmp <= 0 ==> (*out_lo == lo + (hi - lo) / 2U + 1U && *out_hi == hi))
-  _ensures(cmp > 0 ==> (*out_lo == lo && *out_hi == lo + (hi - lo) / 2U))
-  _ensures(*out_hi - *out_lo < hi - lo)
-{
-  uint32_t mid = lo + (hi - lo) / 2U;
-  if (cmp <= 0) {
-    *out_lo = mid + 1U;
-    *out_hi = hi;
-  } else {
-    *out_lo = lo;
-    *out_hi = mid;
-  }
-}
-
 /* Full leaf binary search over the sign array `cmps[i] = sign(keys[i] - target)` of a strictly
  * sorted node (`keys[0] < ... < keys[count-1]`), restricted to the matching prefix span `[lo, hi)`.
  * Proves: returns the first index `r` with `keys[r] >= target` (or `count`) and sets `*out_exact`
@@ -157,8 +135,8 @@ static inline uint32_t femu_btree_leaf_search_cmps(_array const int8_t *cmps,
   return cur_lo;
 }
 
-/* Full internal-node binary search over `cmps[i] = sign(keys[i] - target)` of a strictly sorted
- * node, restricted to the matching prefix span `[lo, hi)`.
+/* The child of an internal node that covers the target, from the same search as a leaf: the slot found, or the one after
+ * it when it holds the target (node_search and femu_btree_bound_slot in femu_cow_btree.c).
  * Proves: returns the first index `r` with `keys[r] > target` (or `count`), routing `keys[r-1] <= target < keys[r]`. */
 static inline uint32_t femu_btree_internal_search_cmps(_array const int8_t *cmps,
                                                        uint32_t count,
@@ -173,23 +151,9 @@ static inline uint32_t femu_btree_internal_search_cmps(_array const int8_t *cmps
   _ensures(_forall(uint32_t k, k < return ==> cmps[k] <= 0))
   _ensures(return < count ==> cmps[return] > 0)
 {
-  FEMU_BTREE_UNUSED(count);
-  uint32_t cur_lo = lo;
-  uint32_t cur_hi = hi;
-  while (cur_lo < cur_hi)
-    _invariant(lo <= cur_lo && cur_lo <= cur_hi && cur_hi <= hi && hi <= count)
-    _invariant(_forall(uint32_t k, k < cur_lo ==> cmps[k] <= 0))
-    _invariant(_forall(uint32_t k, (cur_hi <= k && k < count) ==> cmps[k] > 0))
-    _decreases(cur_hi - cur_lo)
-  {
-    uint32_t mid = cur_lo + (cur_hi - cur_lo) / 2U;
-    uint32_t next_lo = 0U;
-    uint32_t next_hi = 0U;
-    femu_btree_internal_bsearch_step(cur_lo, cur_hi, (int32_t)cmps[mid], &next_lo, &next_hi);
-    cur_lo = next_lo;
-    cur_hi = next_hi;
-  }
-  return cur_lo;
+  bool exact = false;
+  uint32_t slot = femu_btree_leaf_search_cmps(cmps, count, lo, hi, &exact);
+  return femu_btree_bound_slot(slot, exact, true);
 }
 
 #endif /* FEMU_BTREE_SEARCH_H */
