@@ -799,6 +799,9 @@ static const fs_tc_field_t kTcListCollectionIdsFields[] = {
 };
 FS_TC_SCHEMA(kTcListCollectionIds, "type.googleapis.com/google.firestore.v1.ListCollectionIdsRequest",
              kTcListCollectionIdsFields);
+/* バッチの他のフィールドは各メソッドが検査する。 */
+static const fs_tc_field_t kTcBatchDatabaseFields[] = {FS_TC_F("database", "database", FS_TC_STR)};
+FS_TC_SCHEMA(kTcBatchDatabase, NULL, kTcBatchDatabaseFields);
 #undef FS_TC_F
 #undef FS_TC_M
 #undef FS_TC_E
@@ -2285,14 +2288,23 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
     }
 
     /* SDKが本文にも指定したリソースは、デコード済みのURLと完全一致するときだけ受け取る。 */
-    static const char *const resource_keys[FEMU_FS_METHOD_PIPELINE + 1] = {
-        [FEMU_FS_METHOD_BATCH_GET] = "database", [FEMU_FS_METHOD_BATCH_WRITE] = "database",
-        [FEMU_FS_METHOD_QUERY] = "parent", [FEMU_FS_METHOD_AGGREGATE] = "parent",
-        [FEMU_FS_METHOD_LIST_IDS] = "parent", [FEMU_FS_METHOD_PARTITION] = "parent"};
-    const char *key = resource_keys[method];
-    const femu_json_val_t *resource = key ? fs_jget(&fs_body, key) : NULL;
-    if (resource != NULL) {
-      size_t end = method == FEMU_FS_METHOD_BATCH_GET || method == FEMU_FS_METHOD_BATCH_WRITE ? 5U : rp.segment_count;
+    static const fs_tc_schema_t *const resource_schemas[FEMU_FS_METHOD_PIPELINE + 1] = {
+        [FEMU_FS_METHOD_BATCH_GET] = &kTcBatchDatabase, [FEMU_FS_METHOD_BATCH_WRITE] = &kTcBatchDatabase,
+        [FEMU_FS_METHOD_QUERY] = &kTcRunQuery, [FEMU_FS_METHOD_AGGREGATE] = &kTcRunAggregationQuery,
+        [FEMU_FS_METHOD_LIST_IDS] = &kTcListCollectionIds, [FEMU_FS_METHOD_PARTITION] = &kTcPartitionQuery};
+    const fs_tc_schema_t *schema = resource_schemas[method];
+    const bool batch = schema == &kTcBatchDatabase;
+    const femu_json_val_t *resource = schema ? fs_jget(&fs_body, batch ? "database" : "parent") : NULL;
+    const bool strict = svc->profile.kind == FEMU_PROFILE_STRICT;
+    if (resource != NULL && !(strict && resource->kind == FEMU_JSON_NULL)) {
+      /* strictではURLとの不一致よりもProtoJSONの型違反を優先する。 */
+      if (strict) {
+        femu_json_member_t member = {femu_slice_from_cstr("database"), resource};
+        femu_json_val_t database = {.kind = FEMU_JSON_OBJECT, .u.object_val = {&member, 1U}};
+        if (fs_reply_schema_refusal(batch ? &database : &fs_body, schema, stream_read, arena,
+                                    out_status, out_reason, out_content_type, out_body)) return true;
+      }
+      size_t end = batch ? 5U : rp.segment_count;
       svc_buf_t name;
       sbuf_init(&name, arena, 128U);
       for (size_t i = 1U;; i++) {

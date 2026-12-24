@@ -812,7 +812,7 @@ bool femu_auth_tenant_route(femu_services_t *svc,
   bool found = tn_load(&svc->auth_store, tenant, arena, &inc, &doc);
   bool valid = !found && operation != FEMU_TN_DELETE && femu_auth_tenant_id_ok(tenant.ptr, tenant.len);
   if (valid && femu_tn_missing(strict, TN_ROUTE_TENANT_PATH, tn_has(&svc->auth_store, kGonePrefix, tenant),
-                               tn_past(&svc->auth_store, tenant), valid, admin_bypass, false, false, false) == FEMU_TN_MISSING_CREATE) {
+                               valid, admin_bypass, false, false, false) == FEMU_TN_MISSING_CREATE) {
     if (arena->allocation_failed) return auth_reply_oom(arena, AUTH_OUT);
     if (tn_create(svc, req, qp, project, strict, tenant, now, arena, AUTH_OUT)) return true;
     found = tn_load(&svc->auth_store, tenant, arena, &inc, &doc);
@@ -1307,7 +1307,7 @@ bool auth_tenant_enter(femu_services_t *svc,
       if (strict) return auth_config_reply_v2(arena, 404U, "TENANT_NOT_FOUND", AUTH_OUT);
       bool valid = femu_auth_tenant_id_ok(path_tenant.ptr, path_tenant.len);
       uint8_t action = femu_tn_missing(strict, TN_ROUTE_TENANT_PATH, valid && tn_has(&svc->auth_store, kGonePrefix, path_tenant),
-                                      tn_past(&svc->auth_store, path_tenant), valid, admin_bypass, has_key, key_refused, false);
+                                      valid, admin_bypass, has_key, key_refused, false);
       if (action == FEMU_TN_MISSING_BAD_KEY) return false;
       if (action != FEMU_TN_MISSING_CREATE) return auth_reply_identity_error(arena, 404U, "Not Found", "TENANT_NOT_FOUND", AUTH_OUT);
       if (tn_create(svc, req, qp, default_project_id, strict, path_tenant, now, arena, AUTH_OUT)) return true;
@@ -1404,7 +1404,7 @@ bool auth_tenant_enter(femu_services_t *svc,
     bool valid = femu_auth_tenant_id_ok(target.ptr, target.len);
     bool deleted = valid && tn_has(&svc->auth_store, kGonePrefix, target);
     bool token = auth_json_has_non_null(femu_json_object_get(&body, femu_slice_from_cstr("idToken")));
-    uint8_t action = femu_tn_missing(strict, (uint8_t)route, deleted, tn_past(&svc->auth_store, target), valid, admin_bypass,
+    uint8_t action = femu_tn_missing(strict, (uint8_t)route, deleted, valid, admin_bypass,
                                     has_key || auth_header_present(req, "authorization"), key_refused, token);
     if (action == FEMU_TN_MISSING_BAD_KEY) return false; /* 呼び出し元のAPIキー拒否へ */
     if (action == FEMU_TN_MISSING_BAD_TOKEN) return auth_reply_invalid(arena, "INVALID_ID_TOKEN", AUTH_OUT);

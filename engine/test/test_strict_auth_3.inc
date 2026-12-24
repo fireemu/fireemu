@@ -119,6 +119,25 @@ static FEMU_TEST_NOINLINE void test_strict_auth_3_reset_keeps_tenant_history(voi
   femu_services_reset_all(&e.svc);
   CHECK(strcmp(sat_create(&e, "{}"), "fireemu-00000000000000000003") == 0);
   sac_close(&e);
+
+  /* 指定IDはリセットや復元で消えても再作成できる。明示削除は履歴が重なっても優先する。 */
+  for (int restore = 0; restore < 2; restore++) {
+    sat_open(&e, SAC_EMULATOR);
+    femu_slice_t empty = femu_slice_from_cstr("empty");
+    if (restore) CHECK(femu_services_checkpoint(&e.svc, empty) == FEMU_STORE_OK);
+    const char *tenant = "sdk-tenant";
+    const char *email = "sdk@example.com";
+    const char *old_refresh = NULL;
+    (void)sat_sign_up(&e, email, tenant, &old_refresh);
+    if (restore) CHECK(femu_services_restore(&e.svc, empty) == FEMU_STORE_OK);
+    else CHECK(femu_services_reset_all(&e.svc));
+    const char *token = sat_sign_up(&e, email, tenant, NULL);
+    CHECK(strcmp(sat_token_tenant(&e, token), tenant) == 0);
+    CHECK(sa2_token(&e, sa2_refresh_body(&e, old_refresh)) == 400U);
+    CHECK(sac_owner(&e, "DELETE", sat_path(&e, "/identitytoolkit.googleapis.com/v2/projects/p1", tenant, ""), "", "") == 200U);
+    CHECK(sa2_refused_with(&e, sac_client(&e, "signUp", sat_password_body(&e, email, tenant)), "TENANT_DELETED"));
+    sac_close(&e);
+  }
 }
 
 /* A restore brings back the tenants of the checkpoint, and likewise neither rewinds the sequence nor forgets a

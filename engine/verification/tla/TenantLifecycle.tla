@@ -45,7 +45,7 @@ TypeOK ==
   /\ refresh \subseteq (Ids \X Incs \X Uids)
   /\ idtok \subseteq (Ids \X Incs \X Uids \X Eps)
   /\ epoch \in Eps
-  /\ acceptedId \subseteq (Eps \X Eps)
+  /\ acceptedId \subseteq (Eps \X Eps \X BOOLEAN)
   /\ revived \in BOOLEAN
   /\ used \subseteq Incs
   /\ dup \in BOOLEAN
@@ -106,10 +106,12 @@ SignUp(i, u) ==
   /\ idtok' = idtok \cup {<<i, reg[i], u, epoch>>}
   /\ UNCHANGED <<reg, gone, seq, accepted, past, snap, epoch, acceptedId, revived, used, dup>>
 
-(* emulatorの未登録IDは同じ要求で作成し、そのテナントにだけ書き込む。削除済みIDとリセットで消えたIDの扱いは通常の作成と共通。 *)
+(* emulatorの指定IDはリセット・復元で消えても新しい世代で作成できる。明示削除は引き続き拒否する。 *)
+CanImplicitCreate(i) == reg[i] = 0 /\ (ReuseIds \/ gone[i] = {})
+
 ImplicitCreate(i, u, client) ==
   /\ seq <= MaxSeq
-  /\ CanCreate(i)
+  /\ CanImplicitCreate(i)
   /\ reg' = [reg EXCEPT ![i] = seq]
   /\ seq' = seq + 1
   /\ used' = used \cup {seq}
@@ -144,9 +146,8 @@ UseIdToken(i, n, u, e) ==
   /\ reg[i] # 0
   /\ InStore(i, u)
   /\ Epochs => e = epoch
-  /\ accepted' = accepted \cup {<<i, n, reg[i], u>>}
-  /\ acceptedId' = acceptedId \cup {<<e, epoch>>}
-  /\ UNCHANGED <<reg, gone, seq, accounts, refresh, idtok, past, snap, epoch, revived, used, dup>>
+  /\ acceptedId' = acceptedId \cup {<<e, epoch, n \in gone[i]>>}
+  /\ UNCHANGED <<reg, gone, seq, accounts, refresh, idtok, accepted, past, snap, epoch, revived, used, dup>>
 
 (* Carry-over into replacement store (newReg, newGone, newPast are records originally in the destination):
    copy deletion records only for tenants neither live nor already marked deleted in the destination. Vanished tenants
@@ -214,15 +215,19 @@ NoOrphanAccounts == \A a \in accounts : reg[a[1]] = a[2]
 (* Incarnations are monotonic: a deleted incarnation is never the current incarnation. *)
 GoneIsPast == \A i \in Ids : reg[i] \notin gone[i]
 
-(* Accepted tokens were issued at the incarnation active at acceptance (old-incarnation tokens cannot enter a new tenant). *)
-NoStaleAcceptance == \A x \in accepted : x[2] = x[3]
+(* 更新トークンは世代が一致する。IDトークンは世代を持たないが、明示削除した世代のものは受理しない。 *)
+NoStaleAcceptance ==
+  /\ \A x \in accepted : x[2] = x[3]
+  /\ \A x \in acceptedId : ~x[3]
 
 (* Incarnations are unique across ids (refresh token MACs and tgone checks rely on this). *)
 IncarnationsUnique ==
   \A i, j \in Ids : (i # j /\ reg[i] # 0) => (reg[i] # reg[j] /\ reg[i] \notin gone[j])
 
-(* Ids are never reused: a live id is neither deleted nor vanished. *)
-IdsNeverReused == \A i \in Ids : reg[i] # 0 => (gone[i] = {} /\ ~past[i])
+(* 明示削除したIDは使えず、リセット・復元だけで消えたIDは指定時に限り再作成できる。 *)
+CreationPolicy == \A i \in Ids :
+  /\ gone[i] # {} => (reg[i] = 0 /\ ~CanImplicitCreate(i) /\ ~CanCreate(i))
+  /\ (past[i] /\ gone[i] = {} /\ reg[i] = 0) => (CanImplicitCreate(i) /\ ~CanCreate(i))
 
 (* Property of the earlier Epochs = TRUE design: ID tokens issued before reset/restore fail afterward.
    The reference does not have this, so no cfg checks it (kept for record). *)
