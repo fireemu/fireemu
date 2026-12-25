@@ -277,6 +277,7 @@ function assembleWorld(core){
       const previous=lastCheckedFailures;
       const known=status?.epoch!=null&&previous.epoch!=null;
       if(known&&status.epoch<previous.epoch)return idle;
+      if(failOnError&&status?.restartPaused===true)throw Error('Functions runner unavailable during awaitIdle (restartPaused: true)');
       const newer=known&&status.epoch>previous.epoch;
       const before={...previous};
       if(newer)before.tasksFailed=0;

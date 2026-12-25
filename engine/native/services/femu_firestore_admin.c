@@ -3,6 +3,7 @@
 #include "femu_fs_text_scan.h"
 #include "femu_format.h"
 #include "femu_firestore_admin.h"
+#include "femu_gson_scan.h"
 #include "femu_google_json.h"
 #include "femu_fs_bulk_delete.h"
 #include "femu_fs_managed_export.h"
@@ -4407,8 +4408,10 @@ bool femu_fs_admin_configure_indexes_counted(femu_services_t *svc,
   bool ok = true;
   femu_fs_index_def_t *defs = NULL;
   size_t count = 0U;
-  if (femu_json_parse_ex(text, &arena, opts, &root, NULL) != FEMU_JSON_OK) {
-    ok = fsa_cfg_fail(err, err_cap, "%s: the file does not parse as JSON", path);
+  size_t offset = 0;
+  if (femu_json_parse_ex(text, &arena, opts, &root, &offset) != FEMU_JSON_OK) {
+    size_t line = 1U + femu_gson_newlines(text.ptr, 0U, offset < text.len ? offset : text.len);
+    ok = fsa_cfg_fail(err, err_cap, "%s: the file does not parse as JSON at line %zu; check commas, quotes and comments", path, line);
   } else if (root.kind != FEMU_JSON_OBJECT) {
     ok = fsa_cfg_fail(err, err_cap, "%s: the file must hold a JSON object", path);
   }

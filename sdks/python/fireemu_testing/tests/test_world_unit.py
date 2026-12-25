@@ -691,6 +691,17 @@ class IdleFailureTests(unittest.TestCase):
             world = TestWorld(binary_path=sys.executable)
         self.addCleanup(world.dispose)
         world.endpoints["functions"] = mock.Mock()
+        status = {"runnerAlive": False, "restartPaused": False}
+        with mock.patch.object(world, "_control", return_value={"idle": True, "status": status}):
+            self.assertTrue(world.await_idle(fail_on_error=True)["idle"])
+            status.update(restartPaused=True)
+            self.assertTrue(world.await_idle()["idle"])
+            status.update(deadLettered=1)
+            with self.assertRaisesRegex(RuntimeError, "runner unavailable"):
+                world.await_idle(fail_on_error=True)
+            status.update(restartPaused=False)
+            with self.assertRaisesRegex(RuntimeError, "1 dead-lettered"):
+                world.await_idle(fail_on_error=True)
         baseline = {"deadLettered": 2, "tasks": {"failedTotal": 4}}
         with mock.patch.object(world, "_control", return_value={"idle": True}) as request:
             world.await_idle()

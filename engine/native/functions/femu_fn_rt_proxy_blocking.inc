@@ -820,6 +820,13 @@ void femu_fn_route_missing(femu_server_t *srv, femu_conn_t *c, const femu_http1_
 /* The entities femu_fn_rt_html_entity names. */
 static const char *const k_html_entities[] = {"", "&amp;", "&lt;", "&gt;", "&quot;", "&#39;"};
 
+static bool rt_http_recovering(femu_fn_runtime_t *rt) {
+  if (femu_function_wait_recovery(rt->ever_discovered && rt->worker_pid > 0, rt->hello_received, rt->waiting_recovery)) {
+    (void)rt_wait_for_hello(rt, 5000ULL, NULL, 0U);
+  }
+  return rt->recovering;
+}
+
 void femu_fn_runtime_handle_rewrite(femu_fn_runtime_t *rt, femu_conn_t *client_conn,
                                     const femu_http1_req_t *req, const char *path, femu_fn_send_head_t send_head) {
   bool ka = req->keep_alive;
@@ -854,8 +861,10 @@ void femu_fn_runtime_handle_rewrite(femu_fn_runtime_t *rt, femu_conn_t *client_c
     }
     return;
   }
-  if (femu_function_wait_recovery(rt->ever_discovered && rt->worker_pid > 0, rt->hello_received, rt->waiting_recovery)) {
-    (void)rt_wait_for_hello(rt, 5000ULL, NULL, 0U);
+  if (rt_http_recovering(rt)) {
+    femu_server_send_conn_json_cors(rt->srv, client_conn, 503U, "Service Unavailable", origin_val,
+        "{\"error\":{\"code\":503,\"status\":\"UNAVAILABLE\",\"message\":\"Functions runner temporarily unavailable after a crash; waiting for restart\"}}", ka);
+    return;
   }
   if (!rt->hello_received || rt->worker_http_port == 0U) {
     static const char missing[] = "{\"error\":{\"code\":404,\"status\":\"NOT_FOUND\",\"message\":\"no HTTP functions active\"}}";
@@ -1668,7 +1677,7 @@ static bool rt_cb_auth_blocking(void *ctx,
     }
     if (!rt_is_stopping(rt)) {
       char serr[256] = {0};
-      if (rt->worker_pid <= 0) {
+      if (rt->worker_pid <= 0 && !rt->restart_paused) {
         rt->startup_failed = false;
         rt->startup_err[0] = '\0';
         (void)rt_spawn_worker(rt, serr, sizeof(serr));

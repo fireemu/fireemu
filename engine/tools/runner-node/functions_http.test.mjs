@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -11,6 +11,16 @@ const rows = await readFile(new URL("../../verification/pict/functions-http.tsv"
 function source(version, express) {
   return `
 const handler = (req, res) => {
+  if (req.path === "/log") {
+    process.stderr.write("ordinary-worker-log\\n");
+    return res.sendStatus(204);
+  }
+  if (req.path === "/crash") {
+    process.stderr.write("before-crash-v${version}\\n");
+    res.end("scheduled");
+    setTimeout(() => { throw new Error("boom-async"); }, 20);
+    return;
+  }
   if (req.path === "/status") return res.set("X-Xhr", String(req.xhr)).sendStatus(204);
   if (req.path === "/proxy") return res.json([req.ip, req.protocol, req.get("host")]);
   res.locals.version = ${version};
@@ -37,7 +47,7 @@ for (const row of rows.trim().split("\n").slice(1)) {
       }
       const functions = [];
       for (const name of ["api", "jobs"].slice(0, Number(count))) {
-        functions.push({ source: name, codebase: name, runtime: "nodejs22" });
+        functions.push({ source: name, ignore: ["*.log"], codebase: name, runtime: "nodejs22" });
         await mkdir(join(root, name));
         await writeFile(join(root, name, "package.json"), '{"main":"index.js"}');
         if (express) await symlink(resolve(modules), join(root, name, "node_modules"));
@@ -114,6 +124,53 @@ for (const row of rows.trim().split("\n").slice(1)) {
               assert.ok(refusals(await readLogs()) > before);
               assert.equal(warnings().length, version - 1, stderr);
               assert.equal(await current(), version);
+            }
+          }
+          if (!express && isolation === "codebase") {
+            await writeFile(file, source(4, false));
+            for (let i = 0; i < 60 && await current() !== 4; ++i) await delay(50);
+            assert.equal(await current(), 4);
+            const logs = new URL("/v1/sessions/default/functions/logs", info.controlUrl);
+            const readLogs = async () => (await fetch(logs, { headers: { Authorization: "Bearer " + info.controlToken } })).text();
+            const restartPaused = async () => (await (await fetch(new URL("/v1/sessions/default/functions", info.controlUrl),
+              { headers: { Authorization: "Bearer " + info.controlToken } })).json()).restartPaused;
+            assert.equal((await fetch(url + "/log")).status, 204);
+            for (let i = 0; i < 40 && !(await readLogs()).includes("ordinary-worker-log"); i++) await delay(50);
+            assert.match(await readLogs(), /ordinary-worker-log/);
+            assert.doesNotMatch(stderr, /ordinary-worker-log/);
+            const env = join(root, "api", ".env");
+            const future = join(root, "api", "future.txt");
+            await writeFile(env, "VALUE=one\n");
+            await writeFile(future, "future");
+            await utimes(future, 2100000000, 2100000000);
+            for (const edit of ["env", "delete", "source", null]) {
+              for (let crash = 0; crash < 6; crash++) {
+                const exits = () => (stderr.match(/Functions runner exited with status/g) ?? []).length;
+                const before = exits();
+                assert.equal(await (await fetch(url + "/crash")).text(), "scheduled");
+                for (let i = 0; i < 100 && exits() === before; ++i) await delay(50);
+                assert.equal(exits(), before + 1, stderr.slice(-1500));
+              }
+              await writeFile(join(root, "api", "worker.log"), String(edit));
+              await delay(1100);
+              assert.match(stderr, /warning: Functions runner exceeded/);
+              assert.equal(await restartPaused(), true);
+              const paused = await fetch(url);
+              assert.equal(paused.status, 503);
+              assert.match(await paused.text(), /waiting for restart/);
+              if (edit === "env") await writeFile(env, "VALUE=updated\n");
+              if (edit === "delete") await rm(future);
+              if (edit === "source") await writeFile(file, source(5, false));
+              const deadline = Date.now() + (edit ? 5000 : 35000);
+              while ((await fetch(url + "/status")).status === 503) {
+                assert.ok(Date.now() < deadline, stderr.slice(-1500));
+                await delay(200);
+              }
+              assert.equal(await current(), edit === "env" || edit === "delete" ? 4 : 5);
+              assert.equal(await restartPaused(), false);
+              assert.match(await readLogs(), /before-crash-v4/);
+              assert.match(await readLogs(), /boom-async/);
+              assert.match(await readLogs(), /Functions runner exited with status/);
             }
           }
         }

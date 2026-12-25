@@ -590,11 +590,15 @@ func (w *World) awaitIdle(ctx context.Context, scope string, timeoutSeconds int,
 	}
 	current, present := after["epoch"].(float64)
 	newer := present && w.checkedEpoch != nil && current > *w.checkedEpoch
+	if present && w.checkedEpoch != nil && current < *w.checkedEpoch {
+		w.mu.Unlock()
+		return idle, nil
+	}
+	if check && after["restartPaused"] == true {
+		w.mu.Unlock()
+		return nil, errors.New("Functions runner unavailable during AwaitIdle (restartPaused: true)")
+	}
 	if present {
-		if w.checkedEpoch != nil && current < *w.checkedEpoch {
-			w.mu.Unlock()
-			return idle, nil
-		}
 		if newer {
 			w.checkedTasks = 0
 		}

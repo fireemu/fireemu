@@ -360,3 +360,14 @@ test('awaitIdle retains session dead letters and ignores late responses', async 
   await assert.rejects(check(), /1 dead-lettered/);
   await assert.rejects(check(), /awaitIdle: 1 failed task.*dispatch.*429/);
 });
+
+test('awaitIdle reports a paused runner on every checked call', async t => {
+  const waiting = {runnerAlive:false, restartPaused:false};
+  const recovered = {...waiting, deadLettered:1};
+  const paused = {...recovered, restartPaused:true};
+  const {world} = await startMockClockWorld(t, [], [waiting, {...waiting, restartPaused:true}, paused, paused, recovered], ['functions']);
+  assert.ok((await world.awaitIdle({failOnError:true})).idle);
+  assert.ok((await world.awaitIdle()).idle);
+  for (let i = 0; i < 2; i++) await assert.rejects(world.awaitIdle({failOnError:true}), /runner.*unavailable/);
+  await assert.rejects(world.awaitIdle({failOnError:true}), /1 dead-lettered/);
+});

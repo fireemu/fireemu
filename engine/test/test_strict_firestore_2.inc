@@ -889,7 +889,8 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_admin_configured_indexes(
     const char *text;
     const char *want;
   } k_bad[] = {
-      {"[", "i.json: the file does not parse as JSON"},
+      {"[", "i.json: the file does not parse as JSON at line 1; check commas, quotes and comments"},
+      {"{\n\n]", "i.json: the file does not parse as JSON at line 3; check commas, quotes and comments"},
       {"[]", "i.json: the file must hold a JSON object"},
       {"{\"indexes\":[{\"fields\":[]}]}", "index without collectionGroup"},
       {"{\"indexes\":[{\"collectionGroup\":\"\",\"fields\":[]}]}", "index without collectionGroup"},

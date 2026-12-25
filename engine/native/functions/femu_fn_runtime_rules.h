@@ -908,18 +908,24 @@ static inline uint32_t femu_fn_rt_activation(bool pending, bool gen_is_int, int6
   return ok ? 2U : 1U;
 }
 
+static inline bool femu_fn_rt_resume(bool paused, uint64_t now, uint64_t start, bool edited)
+  _ensures(return == (paused && (edited || now < start || (_specint)now >= (_specint)start + 30000)))
+{
+  return paused && (edited || now < start || now - start >= 30000U);
+}
+
 /* Restarting a dead worker: crashes are counted in a 30 s window that starts again when `now` left it (or the
  * clock went back). False (halt) after five in the window; otherwise this restart is counted. */
 static inline bool femu_fn_rt_restart_plan(uint64_t now, uint64_t window_start, uint32_t restarts,
                                            _out uint64_t *new_start, _out uint32_t *new_restarts)
-  _ensures(*new_start == ((now < window_start || now - window_start > 30000) ? now : window_start))
-  _ensures(return == (((now < window_start || now - window_start > 30000) ? 0 : restarts) < 5))
-  _ensures(*new_restarts == (((now < window_start || now - window_start > 30000) ? 0 : restarts) +
+  _ensures(*new_start == ((now < window_start || now - window_start >= 30000) ? now : window_start))
+  _ensures(return == (((now < window_start || now - window_start >= 30000) ? 0 : restarts) < 5))
+  _ensures(*new_restarts == (((now < window_start || now - window_start >= 30000) ? 0 : restarts) +
                              (return ? 1 : 0)))
 {
   uint32_t count = restarts;
   *new_start = window_start;
-  if (now < window_start || now - window_start > 30000U) {
+  if (now < window_start || now - window_start >= 30000U) {
     *new_start = now;
     count = 0U;
   }

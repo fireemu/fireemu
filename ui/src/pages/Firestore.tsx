@@ -287,7 +287,10 @@ const Breadcrumbs: Component<{ path: string; db: string }> = (props) => {
       props.db,
     );
   return (
-    <nav class="mono mb-3 flex flex-wrap items-center gap-1" aria-label={t("firestore.title")}>
+    <nav
+      class="mono mb-3 flex min-w-0 flex-wrap items-center gap-1"
+      aria-label={t("firestore.title")}
+    >
       <A href={firestoreHref("", props.db)} class="link">
         {t("firestore.root")}
       </A>
@@ -295,7 +298,7 @@ const Breadcrumbs: Component<{ path: string; db: string }> = (props) => {
         {(s, i) => (
           <>
             <span class="text-muted">/</span>
-            <A href={link(i())} class="link">
+            <A href={link(i())} class="link min-w-0 break-all">
               {s}
             </A>
           </>

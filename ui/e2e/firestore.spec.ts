@@ -16,6 +16,18 @@ test.describe("Firestore data browser", () => {
   });
 
   for (const width of [390, 1280]) {
+    test(`wraps long breadcrumbs at ${width}px`, async ({ page, request }) => {
+      const collection = "W".repeat(60);
+      await page.setViewportSize({ width, height: 844 });
+      for (const length of [64, 120]) {
+        const id = "W".repeat(length);
+        await api(request, "PATCH", `${DOCS}/${collection}/${id}`, { fields: {} });
+        await gotoApp(page, `/firestore/${collection}/${id}`);
+        await expect(page.locator("nav").getByText(id, { exact: true })).toBeVisible();
+        expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
+      }
+    });
+
     test(`contains long values at ${width}px`, async ({ page, request }) => {
       await api(request, "PATCH", `${DOCS}/wide/item`, {
         fields: { text: { stringValue: "W".repeat(350) } },

@@ -649,6 +649,8 @@ class TestWorld:
                 known = daemon_epoch is not None and prev_epoch is not None
                 if known and daemon_epoch < prev_epoch:
                     return idle
+                if fail_on_error and after.get("restartPaused") is True:
+                    raise RuntimeError("Functions runner unavailable during await_idle (restartPaused: true)")
                 newer = known and daemon_epoch > prev_epoch
                 if newer:
                     prev_failed = 0

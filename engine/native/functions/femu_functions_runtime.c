@@ -181,6 +181,7 @@ static const char *const k_reasons[] = {"Internal Server Error", "OK", "Bad Requ
 #include <sys/socket.h>
 #endif
 #include <sys/stat.h>
+#include <dirent.h>
 #include <sys/types.h>
 #ifndef _WIN32
 #include <sys/wait.h>
@@ -489,6 +490,9 @@ struct femu_fn_runtime {
   bool clock_failed;
 
   /* Restart storm limiter (`<= 5` auto-restarts in `30s`) */
+  bool recovering, restart_paused, draining_exit;
+  uint64_t paused_fingerprint;
+  uint64_t next_source_check_ms;
   uint64_t restart_window_start_ms;
   uint32_t restarts_in_window;
 
@@ -942,16 +946,24 @@ static void rt_abort_all_http_proxies(femu_fn_runtime_t *rt, bool worker_died) {
 }
 
 static femu_worker_logs_t *rt_current_worker_log_input(femu_fn_runtime_t *rt) {
-  return rt->hello_received ? &rt->worker_logs : &rt->starting_worker_logs;
+  return (rt->hello_received || rt->recovering) ? &rt->worker_logs : &rt->starting_worker_logs;
 }
 
 static void rt_adopt_worker_logs(femu_fn_runtime_t *rt) {
+  /* Automatic restarts continue the same bounded stream. Explicit resets start a new one. */
+  if (rt->recovering) {
+    rt->recovering = false;
+    return;
+  }
   femu_worker_logs_start(&rt->worker_logs);
   uint64_t identity = rt->worker_logs.runner;
   rt->worker_logs = rt->starting_worker_logs;
   rt->worker_logs.runner = identity;
   rt->starting_worker_logs = (femu_worker_logs_t){0};
 }
+
+static void rt_on_stderr_readable(femu_fn_runtime_t *rt);
+static void rt_publish_stderr(femu_fn_runtime_t *rt, const char *bytes, size_t n);
 
 static void rt_stop_worker(femu_fn_runtime_t *rt) {
   femu_worker_logs_destroy(&rt->starting_worker_logs);
@@ -964,17 +976,12 @@ static void rt_stop_worker(femu_fn_runtime_t *rt) {
     femu_event_loop_del(&rt->srv->loop, rt->stdout_fd);
     femu_fd_close_safe(&rt->stdout_fd);
   }
-  if (rt->stderr_fd >= 0) {
-    femu_event_loop_del(&rt->srv->loop, rt->stderr_fd);
-    femu_fd_close_safe(&rt->stderr_fd);
-  }
   rt->ipc_wpos = 0U;
   rt->ipc_wlen = 0U;
   rt->frame_expected_len = 0U;
   rt->frame_digits = 0U;
   rt->frame_reading_body = false;
   rt->frame_body_off = 0U;
-  rt->stderr_len = 0U;
   free(rt->pending_manifest);
   rt->pending_manifest = NULL;
   rt->hello_received = false;
@@ -983,6 +990,7 @@ static void rt_stop_worker(femu_fn_runtime_t *rt) {
   rt->late_event_count = 0U;
   rt->waiting_clock_ran = false;
 
+  char ending[96] = "Functions runner stopped";
   if (femu_fn_rt_pid_live(rt->worker_pid)) {
     pid_t pid = rt->worker_pid;
     pid_t pgid = femu_fn_rt_worker_group(rt->worker_pid, rt->worker_pgid);
@@ -1005,6 +1013,10 @@ static void rt_stop_worker(femu_fn_runtime_t *rt) {
         }
       }
     }
+    if (r == pid && WIFEXITED(status))
+      snprintf(ending, sizeof ending, "Functions runner exited with status %d", WEXITSTATUS(status));
+    if (r == pid && WIFSIGNALED(status))
+      snprintf(ending, sizeof ending, "Functions runner terminated by signal %d", WTERMSIG(status));
     /* Ensure any descendant still in the worker's dedicated process group is reaped/terminated. */
     (void)kill(-pgid, SIGKILL);
   }
@@ -1018,6 +1030,24 @@ static void rt_stop_worker(femu_fn_runtime_t *rt) {
   for (size_t i = 0U; i < rt->detached_pgid_count; i++) {
     if (femu_fn_rt_pid_live(rt->detached_pgids[i])) (void)kill(-rt->detached_pgids[i], SIGKILL);
   }
+  if (rt->draining_exit) {
+    rt_on_stderr_readable(rt);
+    if (rt->stderr_fd >= 0) rt_publish_stderr(rt, NULL, 0);
+    if (rt->stderr_len > 0U) {
+      femu_fn_outbox_append_log(&rt->outbox, rt_now_virtual_ms(rt), "STDERR", "", "", rt->stderr_line, rt->stderr_len);
+      rt->stderr_len = 0U;
+    }
+    fprintf(stderr, "error: %s\n", ending);
+    femu_fn_outbox_append_log(&rt->outbox, rt_now_virtual_ms(rt), "ERROR", "", "", ending, strlen(ending));
+    rt_publish_stderr(rt, ending, strlen(ending));
+    rt_publish_stderr(rt, "\n", 1U);
+    rt->draining_exit = false;
+  }
+  if (rt->stderr_fd >= 0) {
+    femu_event_loop_del(&rt->srv->loop, rt->stderr_fd);
+    femu_fd_close_safe(&rt->stderr_fd);
+  }
+  rt->stderr_len = 0U;
   rt->detached_pgid_count = 0U;
   rt->worker_pid = -1;
   rt->worker_pgid = -1;
@@ -2783,6 +2813,8 @@ static bool rt_replace_node(femu_fn_runtime_t *rt) {
   return true;
 }
 
+static uint64_t rt_source_fingerprint(const femu_fn_runtime_t *rt);
+
 static void rt_recover_after_worker_death(femu_fn_runtime_t *rt, const char *reason) {
   if (rt_replace_node(rt)) return;
   uint64_t now_v_ms = rt_now_virtual_ms(rt);
@@ -2812,6 +2844,8 @@ static void rt_recover_after_worker_death(femu_fn_runtime_t *rt, const char *rea
         i = FEMU_FN_FIFO_NEXT(&rt->outbox, i);
     }
   }
+  rt->recovering = true;
+  rt->draining_exit = true;
   rt_stop_worker(rt);
   if (rt_is_stopping(rt)) {
     return;
@@ -2823,21 +2857,18 @@ static void rt_recover_after_worker_death(femu_fn_runtime_t *rt, const char *rea
                                          &restarts);
   rt->restart_window_start_ms = window_start;
   rt->restarts_in_window = restarts;
-  if (!restart) {
-    femu_fn_outbox_append_log(&rt->outbox,
-                              now_v_ms,
-                              "ERROR",
-                              "",
-                              "",
-                              "Functions worker exceeded 5 crashes within 30s; supervisor halted restarts",
-                              74U);
-    return;
-  }
   char serr[256] = {0};
-  (void)rt_spawn_worker(rt, serr, sizeof(serr));
+  rt->startup_failed = false;
+  rt->startup_err[0] = 0;
+  if (restart && rt_spawn_worker(rt, serr, sizeof serr)) return;
+  rt->restart_paused = true;
+  rt->paused_fingerprint = rt_source_fingerprint(rt);
+  rt->next_source_check_ms = rt_mono_ms() + 500U;
+  const char *notice = restart ? "Functions runner spawn failed; retrying after cooldown or source edit"
+                               : "Functions runner exceeded 5 crashes within 30s; restarting after cooldown or source edit";
+  fprintf(stderr, "warning: %s%s%s\n", notice, serr[0] ? ": " : "", serr);
+  femu_fn_outbox_append_log(&rt->outbox, now_v_ms, "ERROR", "", "", notice, strlen(notice));
 }
-
-static void rt_on_stderr_readable(femu_fn_runtime_t *rt);
 
 /* Add one line to the startup error, as far as it fits. */
 static void rt_startup_note(femu_fn_runtime_t *rt, const char *text, size_t len) {
@@ -2895,7 +2926,7 @@ static void rt_on_stdout_readable(femu_fn_runtime_t *rt) {
     }
     if (got == 4U) {
       if (rt_replace_node(rt)) return;
-      if (!rt->hello_received) {
+      if (!rt->hello_received && !rt->recovering) {
         if (rt->stderr_fd >= 0) rt_on_stderr_readable(rt);
         rt->startup_failed = true;
         rt_startup_exit(rt);
@@ -2969,7 +3000,7 @@ static void rt_publish_stderr(femu_fn_runtime_t *rt, const char *bytes, size_t n
 
 static void rt_on_stderr_readable(femu_fn_runtime_t *rt) {
   char buf[4096];
-  for (int iter = 0; iter < 8 && rt->stderr_fd >= 0; iter++) {
+  for (unsigned iter = 0; iter < (rt->draining_exit ? 256U : 8U) && rt->stderr_fd >= 0; iter++) {
     ssize_t r = read(rt->stderr_fd, buf, sizeof(buf));
     uint32_t got = femu_fn_rt_read_step((int64_t)r, r < 0 && errno == EINTR,
                                         r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
@@ -2992,6 +3023,7 @@ static void rt_on_stderr_readable(femu_fn_runtime_t *rt) {
       femu_fd_close_safe(&rt->stderr_fd);
       return;
     }
+    if (rt->draining_exit) (void)fwrite(buf, 1U, (size_t)r, stderr);
     rt_publish_stderr(rt, buf, (size_t)r);
     for (ssize_t i = 0; i < r; i++) {
       char c = buf[i];
@@ -3003,7 +3035,7 @@ static void rt_on_stderr_readable(femu_fn_runtime_t *rt) {
           if (!rt->cors_note_shown && rt_strict(rt) && !rt->srv->services.profile.functions_allow_localhost_origins &&
               rt->stderr_len >= sizeof prefix - 1U && !memcmp(rt->stderr_line, prefix, sizeof prefix - 1U)) {
             rt->cors_note_shown = true;
-            fprintf(stderr, "%.*s\n", (int)rt->stderr_len, rt->stderr_line);
+            if (!rt->draining_exit) fprintf(stderr, "%.*s\n", (int)rt->stderr_len, rt->stderr_line);
           }
           femu_fn_outbox_append_log(
               &rt->outbox, rt_now_virtual_ms(rt), "STDERR", "", "", rt->stderr_line, rt->stderr_len);
@@ -3069,11 +3101,11 @@ static bool rt_wait_for_hello(femu_fn_runtime_t *rt, uint64_t timeout_ms, char *
 #ifdef FEMU_TEST_ALLOC_COUNTERS
   if (femu_fn_test_wait_deadline) femu_fn_test_wait_deadline(rt->stdout_fd, &deadline);
 #endif
-  while (!rt_is_stopping(rt) && !rt->hello_received && !rt->startup_failed) {
+  while (!rt_is_stopping(rt) && !rt->hello_received && !rt->startup_failed && !rt->restart_paused) {
     /* A sibling can hold the reactor past the deadline with our hello already in the pipe. */
     rt_on_stdout_readable(rt);
     rt_on_stderr_readable(rt);
-    if (!femu_fn_rt_hello_wait(rt_is_stopping(rt), rt->hello_received, rt->startup_failed, rt_mono_ms() < deadline)) break;
+    if (rt->restart_paused || !femu_fn_rt_hello_wait(rt_is_stopping(rt), rt->hello_received, rt->startup_failed, rt_mono_ms() < deadline)) break;
     /* Admission is closed during startup, so a waiting client keeps its listener readable and the event
      * loop would return at once. Sleep on the worker's pipes instead, then let the server notice a stop
      * request without blocking. */

@@ -4912,3 +4912,7 @@ native/services/femu_fs_webchannel_server.c	wc_count_listener femu_fs_webchannel
 native/io/femu_server.c	warn_listener_rewind	variadic: Walk the server's separate connection and stream tables and write stderr. femu_warn_rewind proves the decision. Checked by engine_diagnostics.py.
 native/functions/femu_functions_runtime.c	rt_reload_rejection	variadic: Copy a bounded IPC slice to runtime storage and write escaped stderr. femu_reload_notice proves suppression. Checked by functions_python.py.
 native/hosting/femu_hosting.c	local_sdk_version	syscall: Reads a bounded package.json with fstat/read and decodes arena-backed JSON. hosting_sdk_component proves the header byte scan. test_cov_hosting_rc checks missing metadata and a linked package.
+native/functions/femu_fn_rt_triggers_control.inc	rt_source_fingerprint	syscall: JSON arena lifetime and filesystem snapshots are checked by functions_http.test.mjs.
+native/functions/femu_fn_rt_triggers_control.inc	rt_source_tree	syscall: Directory traversal and file metadata depend on the host filesystem. functions_http.test.mjs checks source edits during cooldown.
+native/functions/femu_fn_rt_triggers_control.inc	rt_resume_worker	syscall: Poll source directories and spawn a runner on a reactor tick. functions_http.test.mjs checks both wakeups.
+native/functions/femu_fn_rt_proxy_blocking.inc	rt_http_recovering	syscall: Wait for the replacement process handshake before choosing a response. functions_http.test.mjs covers pending and resumed requests.

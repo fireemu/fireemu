@@ -197,6 +197,14 @@ class Hints(unittest.TestCase):
             for term in ("86400", "24", "firestore.ttlSweepIntervalSeconds", "POST /v1/firestore/ttl:sweep", "deletedDocumentCount"):
                 self.assertIn(term, page.read_text(), str(page))
 
+    def test_index_parse_location(self):
+        (self.root / "firebase.json").write_text('{"firestore":{"indexes":"firestore.indexes.json"}}')
+        (self.root / "firestore.indexes.json").write_text('{\n"indexes": [}\n')
+        for command in (["up", "--plan"], ["doctor"]):
+            result = self.cli(*command, code=1)
+            self.assertEqual(result.stderr.count("firestore.indexes.json"), 1, result.stderr)
+            self.assertIn("line 2", result.stderr)
+
     def test_index_preflight(self):
         for filename, config in (("firebase.json", {"firestore": {"indexes": "missing.json"}}),
                                  ("fireemu.json", {"schemaVersion": 1, "firestore": {"indexFile": "missing.json"}})):

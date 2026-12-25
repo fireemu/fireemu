@@ -541,6 +541,29 @@ static FEMU_TEST_NOINLINE void test_cov_fn_rt_rules_worker_and_dispatch(void) {
 
   uint64_t ns = 0U;
   uint32_t nr = 0U;
+  /* Exhaust the runner-resume.pict product, including both sides of the deadline. */
+  const uint64_t elapsed[] = {0U, 29999U, 30000U, 30001U};
+  for (unsigned flags = 0; flags < 4; ++flags) {
+    for (unsigned j = 0; j < 4; ++j) {
+      CHECK(femu_fn_rt_resume(flags & 1U, 100U + elapsed[j], 100U, flags & 2U) ==
+            ((flags & 1U) && ((flags & 2U) || j >= 2U)));
+    }
+  }
+  /* Check both policies against an unbounded deadline, including wraparound. */
+  const uint64_t starts[] = {0U, 1U, 100U, UINT64_MAX - 30000U, UINT64_MAX};
+  for (unsigned i = 0; i < sizeof starts / sizeof *starts; ++i) {
+    uint64_t start = starts[i];
+    const uint64_t times[] = {0U, start - 1U, start, start + 1U, start + 29999U, start + 30000U, UINT64_MAX};
+    for (unsigned j = 0; j < sizeof times / sizeof *times; ++j) {
+      uint64_t now = times[j];
+      bool due = now < start || (unsigned __int128)now >= (unsigned __int128)start + 30000U;
+      CHECK(femu_fn_rt_resume(true, now, start, false) == due);
+      CHECK(femu_fn_rt_restart_plan(now, start, 5U, &ns, &nr) == due);
+      CHECK(ns == (due ? now : start) && nr == (due ? 1U : 5U));
+    }
+  }
+  CHECK(femu_fn_rt_resume(true, 99U, 100U, false));
+  CHECK(femu_fn_rt_restart_plan(30100U, 100U, 5U, &ns, &nr) && ns == 30100U && nr == 1U);
   CHECK(femu_fn_rt_restart_plan(1000U, 2000U, 5U, &ns, &nr) && ns == 1000U && nr == 1U);
   CHECK(femu_fn_rt_restart_plan(40000U, 1000U, 5U, &ns, &nr) && ns == 40000U && nr == 1U);
   CHECK(femu_fn_rt_restart_plan(5000U, 1000U, 4U, &ns, &nr) && ns == 1000U && nr == 5U);

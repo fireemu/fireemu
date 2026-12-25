@@ -1523,6 +1523,113 @@ static void rt_expire_attempts(femu_fn_runtime_t *rt, uint64_t now_m_ms, uint64_
   }
 }
 
+/* The normal source watcher lives in the dead process. Poll only during cooldown. */
+static uint64_t rt_source_tree(char *path, size_t root, size_t used, unsigned depth, const femu_json_val_t *ignore,
+                               bool python, uint64_t seed) {
+  DIR *dir = opendir(path);
+  if (!dir) return 0;
+  uint64_t tree = 0;
+  struct dirent *entry;
+  while ((entry = readdir(dir)) != NULL) {
+    const char *name = entry->d_name;
+    if (!strcmp(name, ".") || !strcmp(name, "..") || !strcmp(name, ".git") || !strcmp(name, "node_modules") ||
+        !strcmp(name, "__pycache__") || (python && root == used && !strcmp(name, "venv"))) continue;
+    size_t n = strlen(name), overhead;
+    if (!femu_fn_rt_join_room(true, used, n, PATH_MAX, &overhead)) continue;
+    path[used] = '/';
+    memcpy(path + used + 1U, name, n + 1U);
+    const uint8_t *relative = (const uint8_t *)path + root + 1U;
+    size_t len = used - root + n;
+    /* Match the exact paths and wildcard suffixes used by femu_isolation.mjs. */
+    bool skip = false;
+    for (size_t i = 0; i < ignore->u.array_val.count && !skip; ++i) {
+      const femu_json_val_t *item = &ignore->u.array_val.items[i];
+      if (item->kind != FEMU_JSON_STRING) continue;
+      femu_slice_t pattern = item->u.str_val;
+      while (pattern.len >= 2U && !memcmp(pattern.ptr, "./", 2U)) {
+        pattern.ptr += 2U;
+        pattern.len -= 2U;
+      }
+      while (pattern.len >= 3U && !memcmp(pattern.ptr, "**/", 3U)) {
+        pattern.ptr += 3U;
+        pattern.len -= 3U;
+      }
+      if (pattern.len && pattern.ptr[0] == '*') {
+        ++pattern.ptr;
+        --pattern.len;
+        skip = pattern.len <= len && !memcmp(relative + len - pattern.len, pattern.ptr, pattern.len);
+      } else {
+        skip = femu_fn_rt_bytes_eq(relative, len, pattern.ptr, pattern.len);
+      }
+    }
+    if (skip) continue;
+    struct stat st;
+#ifdef _WIN32
+    if (stat(path, &st)) continue;
+#else
+    if (lstat(path, &st)) continue;
+#endif
+    if (S_ISDIR(st.st_mode) && depth)
+      tree ^= rt_source_tree(path, root, used + n + 1U, depth - 1U, ignore, python, seed);
+    if (!S_ISREG(st.st_mode)) continue;
+    uint64_t metadata[] = {(uint64_t)st.st_size, (uint64_t)st.st_ino, (uint64_t)st.st_mtime, (uint64_t)st.st_ctime,
+#ifdef __APPLE__
+                           (uint64_t)st.st_mtimespec.tv_nsec, (uint64_t)st.st_ctimespec.tv_nsec
+#elif !defined(_WIN32)
+                           (uint64_t)st.st_mtim.tv_nsec, (uint64_t)st.st_ctim.tv_nsec
+#endif
+    };
+    /* Directory enumeration order is unspecified. Ignore directory timestamps so ignored writes stay invisible. */
+    tree ^= femu_fn_fnv((const uint8_t *)metadata, sizeof metadata, femu_fn_fnv(relative, len, seed));
+  }
+  closedir(dir);
+  return tree;
+}
+
+static uint64_t rt_source_fingerprint(const femu_fn_runtime_t *rt) {
+  uint64_t tree = 0;
+  for (size_t i = 0; i < rt->source_count; ++i) {
+    femu_arena_t arena;
+    if (!femu_arena_init(&arena, 8192U)) continue;
+    femu_json_val_t ignore;
+    if (femu_json_parse(femu_slice_from_cstr(rt->sources[i].ignore), &arena, &ignore) == FEMU_JSON_OK &&
+        ignore.kind == FEMU_JSON_ARRAY) {
+      char path[PATH_MAX];
+      size_t root = strlen(rt->sources[i].path);
+      memcpy(path, rt->sources[i].path, root + 1U);
+      tree ^= rt_source_tree(path, root, root, 16U, &ignore, rt->sources[i].python, 14695981039346656037ULL ^ i);
+    }
+    femu_arena_destroy(&arena);
+  }
+  return tree;
+}
+
+static void rt_resume_worker(femu_fn_runtime_t *rt, uint64_t now_m_ms) {
+  if (!rt->recovering || rt_is_stopping(rt)) return;
+  /* A rejected replacement manifest can close the process before the stdout EOF callback. */
+  if (rt->startup_failed && rt->worker_pid <= 0 && !rt->restart_paused) {
+    rt_recover_after_worker_death(rt, "replacement runner failed to start");
+    return;
+  }
+  if (rt->restart_paused) {
+    bool edited = false;
+    if (now_m_ms >= rt->next_source_check_ms) {
+      rt->next_source_check_ms = now_m_ms + 500U;
+      edited = rt_source_fingerprint(rt) != rt->paused_fingerprint;
+    }
+    if (femu_fn_rt_resume(rt->restart_paused, now_m_ms, rt->restart_window_start_ms, edited)) {
+      rt->restart_window_start_ms = now_m_ms;
+      rt->restarts_in_window = 0U;
+      char err[256] = {0};
+      rt->restart_paused = !rt_spawn_worker(rt, err, sizeof err);
+      if (rt->restart_paused) {
+        rt->paused_fingerprint = rt_source_fingerprint(rt);
+        fprintf(stderr, "warning: Functions runner restart failed: %s\n", err);
+      }
+    }
+  }
+}
+
 void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
   if (!rt) return;
 
@@ -1531,6 +1638,7 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
   uint64_t now_v_ms = now_ms_i64 >= 0 ? (uint64_t)now_ms_i64 : 0ULL;
   uint64_t now_m_ms = rt_mono_ms();
 
+  rt_resume_worker(rt, now_m_ms);
   rt_auth_admit_pending(rt);
 
   /* 1. Fire due Cron/Groc schedules when following real time & promote due retries */
@@ -1789,6 +1897,8 @@ bool femu_fn_runtime_reset_epoch_and_respawn(femu_fn_runtime_t *rt,
   if (!rt) return true;
   uint64_t now_ms = rt_now_virtual_ms(rt);
   rt_abort_all_http_proxies(rt, false);
+  rt->recovering = rt->restart_paused = false;
+  rt->restarts_in_window = 0U;
   rt_stop_worker(rt);
   femu_fn_outbox_bump_epoch_and_clear(&rt->outbox, session_reset, now_ms);
   rt_auth_pending_clear(rt);
@@ -2190,10 +2300,10 @@ static void rt_runtime_status_fields(const femu_fn_runtime_t *rt, fn_dynbuf_t *o
   fn_db_printf(out, ",\"pending\":%u,\"running\":%u,\"retryWaiting\":%u,\"succeeded\":%" PRIu64
                    ",\"deadLettered\":%" PRIu64 ",\"catchUpPending\":%s,\"tasksInFlight\":%u"
                    ",\"overlapRejected\":%" PRIu64
-                   ",\"runnerAlive\":%s,\"epoch\":%" PRIu64,
+                   ",\"runnerAlive\":%s,\"restartPaused\":%s,\"epoch\":%" PRIu64,
                activity.pending, running, activity.retry_waiting, box->succeeded_events_total, box->dead_lettered_events_total,
                catch_up ? "true" : "false",
-               activity.tasks_in_flight, rejected, runner_alive ? "true" : "false", box->epoch - 1U);
+               activity.tasks_in_flight, rejected, runner_alive ? "true" : "false", rt->restart_paused ? "true" : "false", box->epoch - 1U);
   fn_db_printf(out, ",\"authEventsPending\":%u", rt->auth_pending_count);
   rt_ui_causality(rt, out);
   rt_ui_string(out, "timeZoneDatabase", femu_tzdb_version);

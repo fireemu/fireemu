@@ -357,6 +357,37 @@ func TestFirestoreClientOptions(t *testing.T) {
 	}
 }
 
+func TestAwaitIdlePausedRunner(t *testing.T) {
+	statuses := make(chan map[string]any, 4)
+	statuses <- map[string]any{"runnerAlive": false, "restartPaused": false}
+	statuses <- map[string]any{"runnerAlive": false, "restartPaused": true}
+	statuses <- map[string]any{"runnerAlive": false, "restartPaused": true, "deadLettered": 1}
+	statuses <- map[string]any{"runnerAlive": false, "restartPaused": false, "deadLettered": 1}
+	close(statuses)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, ":awaitIdle") {
+			json.NewEncoder(w).Encode(map[string]any{})
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{"idle": true, "status": <-statuses})
+	}))
+	defer srv.Close()
+	world := fireemu.Start(t, fireemu.Options{BinaryPath: buildMockDaemon(t, srv.URL, filepath.Join(t.TempDir(), "args")), NoConfigDiscovery: true})
+	world.Endpoints["functions"] = fireemu.Endpoint{}
+	if _, err := world.AwaitIdleWithOptions("", 0, fireemu.AwaitIdleOptions{FailOnError: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := world.AwaitIdle("", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := world.AwaitIdleWithOptions("", 0, fireemu.AwaitIdleOptions{FailOnError: true}); err == nil || !strings.Contains(err.Error(), "runner unavailable") {
+		t.Fatalf("expected unavailable runner, got %v", err)
+	}
+	if _, err := world.AwaitIdleWithOptions("", 0, fireemu.AwaitIdleOptions{FailOnError: true}); err == nil || !strings.Contains(err.Error(), "1 dead-lettered") {
+		t.Fatalf("expected retained failure, got %v", err)
+	}
+}
+
 func TestAwaitIdleFailures(t *testing.T) {
 	var calls int
 	// Already failed, unchanged, new event, new task, idle-only dead letter.

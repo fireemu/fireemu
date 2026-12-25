@@ -4,6 +4,7 @@
 #include "femu_process_group.h"
 #include "femu_hosting_config.h"
 #include "femu_cli_exec.h"
+#include "femu_cli_config_scan.h"
 #include "femu_cli_boundary_rules.h"
 #include "femu_cli_discovery.h"
 #include "femu_cli_exec_service_rules.h"
@@ -1555,7 +1556,11 @@ static bool check_plan_files(execution *x, const char *cwd) {
       free(svc);
       free(text);
       if (!ok) {
-        femu_diagnostic_line("error: %s: %s", indexes, detail);
+        size_t length = strlen(indexes);
+        if (cli_config_prefix(indexes, length, detail, strlen(detail)) && detail[length] == ':')
+          femu_diagnostic_line("error: %s", detail);
+        else
+          femu_diagnostic_line("error: %s: %s", indexes, detail);
         return false;
       }
       x->files[x->file_count].setting = db ? "firestore.indexes" : "firestore.indexFile";
