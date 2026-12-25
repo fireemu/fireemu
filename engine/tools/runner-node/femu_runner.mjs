@@ -2331,6 +2331,39 @@ function stripInternalHeader(req, lowerName) {
   }
 }
 
+const TASK_IDENTITY_HEADER = "x-fireemu-task-identity";
+const taskAuthScope = new AsyncLocalStorage();
+let taskAuthEnvInstalled = false;
+
+function runWithTaskAuth(run) {
+  return taskAuthScope.run({ hideNext: true }, run);
+}
+
+function installTaskAuthEnvironment() {
+  if (taskAuthEnvInstalled) return;
+  const real = process.env;
+  process.env = new Proxy(real, {
+    get: (env, prop) => {
+      const store = taskAuthScope.getStore();
+      if (prop === "FUNCTIONS_EMULATOR" && store?.hideNext) {
+        store.hideNext = false;
+        return undefined;
+      }
+      return env[prop];
+    },
+    set: (env, prop, value) => {
+      env[prop] = value;
+      return true;
+    },
+    deleteProperty: (env, prop) => delete env[prop],
+    defineProperty: (env, prop, descriptor) => {
+      if ("value" in descriptor) env[prop] = descriptor.value;
+      return true;
+    },
+  });
+  taskAuthEnvInstalled = true;
+}
+
 function startLoopbackHttpServer(functionsMap, manifest, httpsErrorCtors) {
   const secretBuf = Buffer.from(process.env.FIREEMU_RUNNER_SECRET || "", "utf8");
   const expectedProject = process.env.GCLOUD_PROJECT || "";
@@ -2354,6 +2387,8 @@ function startLoopbackHttpServer(functionsMap, manifest, httpsErrorCtors) {
     stripInternalHeader(req, "x-fireemu-runner-secret");
     const taskDispatch = req.headers["x-fireemu-task-dispatch"] === "1";
     stripInternalHeader(req, "x-fireemu-task-dispatch");
+    const taskIdentity = req.headers[TASK_IDENTITY_HEADER] === "1";
+    stripInternalHeader(req, TASK_IDENTITY_HEADER);
 
     // Extract daemon-verified callable identity & App Check headers and strip them before user handler runs.
     let verifiedAuth = null;
@@ -2558,8 +2593,11 @@ function startLoopbackHttpServer(functionsMap, manifest, httpsErrorCtors) {
       });
 
       try {
+        const invoke = () => (taskDispatch && taskIdentity && spec.trigger?.type === "tasks"
+          ? runWithTaskAuth(() => fn(req, res))
+          : fn(req, res));
         await Promise.race([
-          Promise.resolve(fn(req, res)).then(() => finishedPromise),
+          Promise.resolve(invoke()).then(() => finishedPromise),
           finishedPromise,
         ]);
       } catch (err) {
@@ -2618,7 +2656,11 @@ function invokeTask(spec, msg, server) {
     if (msg.attempt > 1) headers["x-cloudtasks-taskretryreason"] = "";
   }
   const additionalTaskHeaders = new Map();
-  const forbidden = new Set(["host", "connection", "content-length", "expect", "transfer-encoding", "trailer",
+  const forbidden = new Set([
+    "x-fireemu-runner-secret", "x-fireemu-task-identity", "x-fireemu-invocation-id",
+    "x-fireemu-credential-verified", "x-fireemu-appcheck-verified", "x-fireemu-blocking-request-id",
+    "x-fireemu-verified-auth", "x-fireemu-verified-appcheck", "x-fireemu-owner-token", "x-fireemu-task-dispatch",
+    "host", "connection", "content-length", "expect", "transfer-encoding", "trailer",
     "te", "upgrade", "keep-alive", "proxy-authorization", "proxy-authenticate"]);
   for (const [name, value] of Object.entries(msg.event.headers || {})) {
     const lower = name.toLowerCase();
@@ -2627,7 +2669,7 @@ function invokeTask(spec, msg, server) {
       const previous = additionalTaskHeaders.get(lower) ?? [];
       previous.push(value);
       additionalTaskHeaders.set(lower, previous);
-    } else if (!lower.startsWith("x-fireemu-") && !forbidden.has(lower)) {
+    } else if ((msg.taskStrict || !lower.startsWith("x-fireemu-")) && !forbidden.has(lower)) {
       headers[lower] = value;
     }
   }
@@ -2636,6 +2678,7 @@ function invokeTask(spec, msg, server) {
     headers[name] = values;
   }
   if (msg.taskStrict && msg.event.oidc) {
+    headers[TASK_IDENTITY_HEADER] = "1";
     headers.authorization = localTaskAuthorization(msg.event.oidc, msg.taskEpochSeconds);
   }
   headers["x-fireemu-runner-secret"] = process.env.FIREEMU_RUNNER_SECRET || "";
@@ -3078,6 +3121,7 @@ async function main() {
     expressApp.enable("trust proxy");
     parseJsonBody = jsonMiddleware(express);
   }
+  installTaskAuthEnvironment();
   const modNs = await loadUserModule(args.source);
   const httpsErrorCtors = await resolveHttpsErrorCtors(args.source);
   const collected = collectFunctions(modNs);

@@ -8,6 +8,12 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [1.1.10] - 2026-12-26
+
+### Fixed
+
+- **Functions (`strict` Task Queue delivery)**: ported `task-auth` (`FUNCTIONS_EMULATOR` single-read hiding for `onTaskDispatched` OIDC `context.auth`) and explicit internal-header filtering (preserving custom headers such as `x-fireemu-*` probes) to `femu_runner.mjs` so single-codebase supervised runners match production Task Queue delivery parity. (Supersedes unpublished tag `v1.1.9`.)
+
 ## [1.1.9] - 2026-12-25
 
 ### Added
@@ -2426,7 +2432,8 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - The `strict` and `firebase` compatibility profiles, the Capability Manifest, and the Compatibility Contract pinned to firebase-tools 15.28.2.
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
-[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.1.9...HEAD
+[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.1.10...HEAD
+[1.1.10]: https://github.com/fireemu/fireemu/compare/v1.1.9...v1.1.10
 [1.1.9]: https://github.com/fireemu/fireemu/compare/v1.1.8...v1.1.9
 [1.1.8]: https://github.com/fireemu/fireemu/compare/v1.1.7...v1.1.8
 [1.1.7]: https://github.com/fireemu/fireemu/compare/v1.1.6...v1.1.7
