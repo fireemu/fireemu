@@ -8,6 +8,40 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [1.1.2] - 2026-12-25
+
+### Added
+
+- **CLI & Test World DX improvements**:
+  - `fireemu exec` now defaults `METADATA_SERVER_DETECTION=none` when unset (preserving any caller-supplied value, including empty string) so offline and CI runs of Google Cloud SDKs do not stall for ~20s waiting on `169.254.169.254`.
+  - `fireemu up --plan` now populates resolved `paths` for config, Rules, and Index files and compiles/validates configured Firestore Rules and Indexes during preflight.
+  - `--write-missing-indexes` now formats `firestore.indexes.json` as 2-space indented JSON with a trailing newline and prints a diagnostic note when the written file is not referenced under `firestore.indexes` in `firebase.json`.
+  - Go Test World SDK (`sdks/go/fireemu`): add `World.FirestoreClientOptions()` and `OwnerCredentials` so `t.Parallel()` Go tests can connect to isolated `TestWorld` instances without mutating process-global environment variables.
+  - Swift Test World SDK (`sdks/swift`): add `Sendable` `controlData()` methods on `TestWorld` and `ClonedTestWorld` for Swift 6 `@MainActor` strict concurrency callers, and fix the `clockStart:`/`profile:` argument order in `sdks/swift/README.md`.
+
+### Fixed
+
+- **Functions packaging, Node/Python runners, and multi-codebase support**:
+  - Bundle the 7 Node supervisor modules (`engine/tools/runner-node/*.mjs`) into every platform package (`build-platform.mjs`, `verify-publish-inputs.mjs`) and `flake.nix`, fixing multi-codebase Functions startup in distributed binaries.
+  - Inject `PUBSUB_EMULATOR_HOST` into Node.js Functions workers started via `fireemu up` / `fireemu exec` (preventing 60s timeouts to `pubsub.googleapis.com`).
+  - Treat non-finite deployment `platformOptions` (`minInstances`, `maxInstances`, `availableMemoryMb` set to `NaN` / `±Infinity`) as unset in the Node runner so exports using `Number(process.env.UNSET) ?? 0` load instead of being ignored.
+  - Add `"tasks"` trigger dispatch (including `strict` epoch-seconds `X-CloudTasks-TaskETA`, `User-Agent: Google-Cloud-Tasks`, local OIDC `Authorization` JWT synthesis, and forbidden-header filtering), fix multi-region HTTP/tasks routing for 2nd+ regions, deduplicate isolated function worker launches across regions on reload, and fix `emulator` Auth blocking `KeyError: 'jwt'` in the Python runner.
+- **Storage compatibility (`strict` & `emulator`, Java/Node/Python SDKs)**:
+  - Decompress `Content-Encoding: gzip` request bodies across `multipart/related`, `uploadType=media`, copy, resumable upload initiation, and JSON bucket/object metadata requests (with PAL-verified size caps: 413 on overflow, 400 on corrupt gzip).
+  - Support `X-HTTP-Method-Override` (`PATCH`/`DELETE`/`PUT`) on Storage JSON API bucket and object routes so Java `storage.update()` succeeds instead of returning 501.
+  - Accept `location`, `locationType`, `storageClass`, and unset `null` optional fields (such as Java's `"retentionPolicy": null`) on `strict` `POST /storage/v1/b`, accept matching `name` on `strict` bucket `PATCH`, route `/b` and `/storage/v1/b` list/create/delete properly in `strict`, return `409 Conflict` on duplicate bucket creation, and parse boolean query flags (`versions=True`, `includeTrailingDelimiter=TRUE`) case-insensitively.
+- **Firestore compatibility (`strict` & `emulator`)**:
+  - Emit database-scoped shared resume tokens on multi-target gRPC `Listen` streams and allow both document and query targets to resume from them without false `bad resume token` errors.
+  - Truncate returned `readTime` timestamps to microsecond precision (never earlier than the last commit) and accept `readTime` values within the 1-hour retention window prior to daemon start.
+  - Include the Firestore Admin database catalog and delete cooldowns in default-session `snapshot restore` / `resetState()`.
+  - Accept protobuf integer enum values for `compositeFilter.op` and `fieldFilter.op` in REST structured queries and allow `$alt` query parameters on `strict` REST GET requests.
+  - Support `orderBy(__name__)` cursor + `sum`/`avg` aggregations in `emulator` and `missingIndexes: "report"` while preserving production's explicit rejection in `strict` (with OOM-safe error formatting).
+- **Auth, Hosting, Pub/Sub, and CLI reliability**:
+  - Accept unsigned custom tokens with empty signature regardless of JWT `alg` (such as Java Admin SDK `{"alg":"RS256"}`) when no trusted `auth.customToken` signer is configured, return `validSince` for anonymous users in `emulator` `accounts:lookup`, answer loopback `OPTIONS` preflights on Auth emulator management routes (`/emulator/v1/projects/*/oobCodes`) with CORS `204`, and support importing official `auth_export/accounts-<tenantId>.json` files (while refusing destructive `--export-on-exit` overwrite when tenant accounts would be lost).
+  - Enable extglob matching consistently across Hosting redirects, headers, and rewrites in both profiles.
+  - Include `subscription_properties.message_ordering_enabled` in `emulator` Pub/Sub `StreamingPullResponse` messages.
+  - Accept quoted numeric strings for `emulators.<service>.port` in `firebase.json`, isolate named Enterprise DB editions from `(default)`, auto-start RTDB when `firebase.json` declares `database.rules`, respect configured UI ports in `exec --ui`, print the resolved index path in `--write-missing-indexes` banners and `(none)` when 0 functions are loaded, add actionable `--functions` guidance to `extensions` warnings, tighten diagnostic bundle `?create_composite=` redaction exemption to `https://console.firebase.google.com/` URLs, guard non-TTY POSIX `exec` children against orphan leaks on parent `SIGKILL` (verified with `CliExec.tla`), and always call `reset_state()` on the first test in `sdks/python`'s `pytest_plugin.py`.
+
 ## [1.1.1] - 2026-12-25
 
 ### Fixed
@@ -2282,6 +2316,7 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
 [Unreleased]: https://github.com/fireemu/fireemu/compare/v1.1.1...HEAD
+[1.1.2]: https://github.com/fireemu/fireemu/compare/v1.1.1...v1.1.2
 [1.1.1]: https://github.com/fireemu/fireemu/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/fireemu/fireemu/compare/v1.0.4...v1.1.0
 [1.0.4]: https://github.com/fireemu/fireemu/compare/v1.0.3...v1.0.4
