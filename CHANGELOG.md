@@ -8,6 +8,43 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [1.1.6] - 2026-12-25
+
+### Added
+
+- **Cloud Storage JSON API (`moveTo` & `batch`)**:
+  - Implement atomic object move (`POST /storage/v1/b/{bucket}/o/{src}/moveTo/o/{dst}`) in both `strict` and `emulator` profiles with full precondition enforcement and rollback on mid-flight error.
+  - Implement `POST /batch/storage/v1` (`multipart/mixed`, up to 100 parts / 10 MiB, PAL-proved parser with per-part arena rewind) enforcing per-part Auth/App Check/bucket rules and outer `Origin` isolation.
+- **Emulator UI compiler (`pulsec` v0.13.6)**:
+  - Compile the Solid Emulator UI with `@pulsec/vite` / `@pulsec/vitest` / `@pulsec/check` / `@pulsec/lint` / `@pulsec/analyzer` (removing `vite-plugin-solid`), shrinking the embedded gzipped JS bundle by an additional 10.4 KB (`139,241 B` → `128,827 B`) while preserving SVG namespaces (`icons.test.tsx`).
+
+### Fixed
+
+- **Cloud Tasks (`enqueue` response)**: return Cloud Tasks v2 `Task` resource JSON (`name`, `httpRequest`, `scheduleTime`, `createTime`, plus `task.name` on the unversioned Python Admin SDK route) so `firebase-admin` Python SDK `task_queue().enqueue()` succeeds cleanly.
+- **Cloud Storage bucket parity & diagnostics**:
+  - Normalize redundant leading slashes (`//storage/v1/b`) when `STORAGE_EMULATOR_HOST` has a trailing `/` (fixing Python `google-cloud-storage` `create_bucket`).
+  - Align `emulator` profile bucket `POST` (create + 409 duplicate), `GET` (list), `PATCH` (`labels`), and `DELETE` (including 409 non-empty) with `strict`, and return informative JSON messages on `501 Not Implemented` (`compose` and unsupported operations).
+- **Firebase Auth**:
+  - Allow password-only Admin SDK `createUser({ password })` without `email`.
+  - Support `application/x-www-form-urlencoded` on client Identity Toolkit endpoints (with strict percent-decoding/pair validation and `{`-prefixed JSON passthrough for `curl -d` compatibility, preserving strict rejection under `productionExact`).
+  - Accept matching `"tenantId"` fields inside official `auth_export/accounts-<tenantId>.json` rows during `--import` while rejecting mismatched or root-level `tenantId` values.
+  - Align unsigned custom token handling (`alg: RS256` empty signature vs `alg: none`) symmetrically when `auth.customTokenSigners` is configured with `auth.allowUnsignedCustomTokens` enabled (outside `productionExact`).
+  - Include `Access-Control-Allow-Origin` and `Vary: Origin` on admitted loopback-origin `GET /emulator/v1/projects/$P/{oobCodes,verificationCodes,config}` responses and allow `OPTIONS .../config` preflight.
+- **Firestore & RTDB**:
+  - Allow exact `/documents` root in `emulator` profile gRPC `Listen` requests (`firedart` compatibility) while keeping `strict` and malformed paths rejected.
+  - Factor transaction lock wait deadlines into the event-loop wakeup timer (verified with `FirestoreTxPoll.tla`) so contended transactions wake promptly and `:rollback` completes cleanly on the same connection.
+  - Diagnose `strict` RTDB project-ID token mismatches with an explicit error description and a one-time stderr hint naming `--project` and `--profile emulator`.
+- **CLI, Hosting, Control API, and UI**:
+  - Warn and start with empty indexes when `firebase.json` references a missing `firestore.indexes` file in `emulator` profile (or with `--write-missing-indexes`), and provide actionable guidance in `strict`.
+  - Detect default UI port `4000` collisions with other configured services (such as `emulators.hub.port: 4000`) consistently in `up` and `up --plan`, skipping default UI cleanly instead of failing with `Address in use`.
+  - Fix `--write-missing-indexes` JSON key ordering (`indexes` before `fieldOverrides`; `collectionGroup`, `queryScope`, `fields`), suppress the extensions warning for empty `extensions: {}`, print the actual subcommand (`exec`/`up`) on init errors, and fix an out-of-bounds read in RTDB rule missing-file diagnostics.
+  - Fix Hosting negated extglob matching (`**/*.!(html|js|css)` on `/assets/a.min.js` and `/assets/a.png`, and `source: "/!(api)/**"` rewrites).
+  - Add descriptive error messages to Control API snapshot name/limit errors and `clockRunDue` virtual timer errors, and return `200 {"functions":[]}` on `/ui/api/control/v1/sessions/default/functions` when Functions is not configured.
+- **Test World SDKs (`sdks/swift`, `sdks/dart`, `sdks/python`, `sdks/jvm`, `sdks/go`)**:
+  - Add Swift 6 `#isolation` support across `withTestWorld`, `control`, `awaitIdle`, and all `clock*` methods for `@MainActor` callers, plus Linux Swift 6 `Sendable` test fixes.
+  - Fail fast with an explicit error containing the path when `FIREEMU_BINARY_PATH` is set to a non-existent or non-executable path in Swift and Dart SDKs.
+  - Remove hardcoded `parents[4]` repo-depth assumption in Python Test World tests and ensure `python -m unittest` runs all discovery tests; expand Swift, JVM, and Go SDK READMEs.
+
 ## [1.1.5] - 2026-12-25
 
 ### Fixed
@@ -2337,7 +2374,8 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - The `strict` and `firebase` compatibility profiles, the Capability Manifest, and the Compatibility Contract pinned to firebase-tools 15.28.2.
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
-[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.1.1...HEAD
+[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.1.6...HEAD
+[1.1.6]: https://github.com/fireemu/fireemu/compare/v1.1.5...v1.1.6
 [1.1.5]: https://github.com/fireemu/fireemu/compare/v1.1.4...v1.1.5
 [1.1.4]: https://github.com/fireemu/fireemu/compare/v1.1.3...v1.1.4
 [1.1.3]: https://github.com/fireemu/fireemu/compare/v1.1.2...v1.1.3
