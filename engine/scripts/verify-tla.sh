@@ -1096,6 +1096,8 @@ schedule_tlc_violation PubsubPullWake own_reading NoLostWake
 schedule_tlc_violation PubsubPullWake late_count NoLostWake
 schedule_tlc_violation PubsubPullWake no_count NoLostWake
 schedule_tlc_violation PubsubPullWake forget NoLostWake
+schedule_tlc UiReplace "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation UiReplace rebase NoSilentReplace
 # femu-registry-end
 if [ "$TLA_SELECTED" -eq 0 ]; then
   echo "verify-tla: shard $TLA_SHARD/$TLA_SHARDS holds none of the $TLA_ENTRIES registered configurations" >&2

@@ -468,3 +468,29 @@ it("keeps the inspected object in the URL and restores it on navigation", async 
   await waitFor(() => expect(reloaded.queryByTestId("object-detail")).toBeNull());
   await waitFor(() => expect(new URLSearchParams(window.location.search).get("object")).toBeNull());
 });
+
+it("refreshes objects while preserving the upload path and stops on disposal", async () => {
+  vi.useFakeTimers();
+  try {
+    const old = info("docs/old", "application/octet-stream");
+    vi.mocked(storage.listObjects).mockReturnValue(okAsync({ items: [old] }));
+    vi.mocked(storage.getObject).mockReturnValue(okAsync(old));
+    const ui = mount();
+    await vi.advanceTimersByTimeAsync(0);
+    fireEvent.click(ui.getByText("old"));
+    await vi.advanceTimersByTimeAsync(0);
+    fireEvent.click(ui.getByTestId("object-edit-metadata"));
+    fireEvent.input(ui.getByTestId("object-metadata-editor"), { target: { value: "unfinished" } });
+    fireEvent.input(ui.getByTestId("upload-subpath"), { target: { value: "draft" } });
+    vi.mocked(storage.listObjects).mockReturnValue(okAsync({ items: [info("docs/new")] }));
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(ui.getByTestId("object-row-docs/new")).toBeTruthy();
+    expect(ui.getByTestId("object-metadata-editor")).toHaveProperty("value", "unfinished");
+    expect(ui.getByTestId("upload-subpath")).toHaveProperty("value", "draft");
+    ui.unmount();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(storage.listObjects).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.useRealTimers();
+  }
+});

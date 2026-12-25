@@ -1,3 +1,4 @@
+import { createLivePoll } from "../lib/livePoll";
 import {
   createEffect,
   createMemo,
@@ -54,7 +55,18 @@ const Editor: Component<{
   const [query, setQuery] = createSignal("");
   const [probeSource, setProbeSource] = createSignal("null");
   const [probe, setProbe] = createSignal<TextReply>();
+  const [conflict, setConflict] = createSignal(false);
+  let baseline: string | undefined;
   let revision = 0;
+  const edit = (value: string) => {
+    if (draft() === null) baseline = data.data()?.body;
+    revision++;
+    setDraft(value);
+  };
+  createLivePoll(async () => {
+    if (!pending() && !data.loading() && (tab() === "all" || tab() === "data"))
+      await data.refetch();
+  });
   let rulesRevision = 0;
   let alive = true;
   onCleanup(() => {
@@ -67,7 +79,20 @@ const Editor: Component<{
   const source = () => draft() ?? data.data()?.body ?? "null";
   const rulesSource = () => rulesDraft() ?? rules.data()?.body ?? "{}";
   const tree = createMemo(() => parseRtdbTree(data.data()?.body ?? "null", props.path));
-  const mutate = async (which: "data" | "rules", operation: DataMethod) => {
+  const reloadLatest = async () => {
+    if (pending()) return;
+    const atRevision = revision;
+    setPending(true);
+    setError(null);
+    await data.refetch();
+    if (!alive) return;
+    setPending(false);
+    if (!data.error() && revision === atRevision) {
+      setDraft(null);
+      setConflict(false);
+    }
+  };
+  const mutate = async (which: "data" | "rules", operation: DataMethod, overwrite = false) => {
     if (pending()) return;
     const submitted = which === "rules" ? rulesSource() : source();
     const atRevision = which === "rules" ? rulesRevision : revision;
@@ -82,6 +107,26 @@ const Editor: Component<{
       }
     }
     setPending(true);
+    if (which === "data" && operation === "PUT" && !overwrite) {
+      const original = draft() === null ? data.data()?.body : baseline;
+      const current = await databaseRead(props.scope, props.path);
+      if (!alive) return;
+      if (current.isErr()) {
+        setPending(false);
+        setError(current.error.message);
+        return;
+      }
+      if (current.value.body !== original) {
+        if (draft() === null) {
+          baseline = original;
+          setDraft(submitted);
+        }
+        data.replace(current.value);
+        setConflict(true);
+        setPending(false);
+        return;
+      }
+    }
     const result = await (which === "rules"
       ? databaseSaveRules(props.scope, submitted)
       : databaseWrite(
@@ -99,7 +144,9 @@ const Editor: Component<{
           if (atRevision === rulesRevision) setRulesDraft(null);
           void rules.refetch();
         } else {
+          setConflict(false);
           if (operation !== "PATCH") {
+            baseline = reply.body;
             data.replace(reply);
             if (atRevision === revision) setDraft(null);
             void data.refetch();
@@ -228,14 +275,7 @@ const Editor: Component<{
                   </div>
                 )}
               </Show>
-              <CodeEditorToolbar
-                value={source()}
-                onFormat={(formatted) => {
-                  revision++;
-                  setDraft(formatted);
-                }}
-                testId="database-data-format"
-              />
+              <CodeEditorToolbar value={source()} onFormat={edit} testId="database-data-format" />
               <label class="label" for="database-source">
                 {t("database.json")}
               </label>
@@ -244,11 +284,21 @@ const Editor: Component<{
                 class="input mono h-56"
                 spellcheck={false}
                 value={source()}
-                onInput={(event) => {
-                  revision++;
-                  setDraft(event.currentTarget.value);
-                }}
+                onInput={(event) => edit(event.currentTarget.value)}
               />
+              <Show when={conflict()}>
+                <div class="callout callout-warning" role="alert">
+                  {t("database.conflict")}
+                  <div class="mt-2 flex flex-wrap gap-2">
+                    <AsyncButton disabled={pending()} onClick={() => mutate("data", "PUT", true)}>
+                      {t("database.overwrite")}
+                    </AsyncButton>
+                    <AsyncButton disabled={pending()} onClick={reloadLatest}>
+                      {t("database.reloadLatest")}
+                    </AsyncButton>
+                  </div>
+                </div>
+              </Show>
               <div class="mt-2 flex flex-wrap gap-2">
                 <AsyncButton
                   disabled={pending()}

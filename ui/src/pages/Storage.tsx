@@ -1,3 +1,4 @@
+import { createLivePoll } from "../lib/livePoll";
 import { A, useNavigate, useParams, useSearchParams } from "@solidjs/router";
 import {
   createEffect,
@@ -397,15 +398,20 @@ const Storage: Component = () => {
   };
   // Folders and objects share one listing: a row is either a prefix or an object.
   type Entry = { kind: "folder"; name: string } | { kind: "object"; object: ObjectInfo };
-  const list = createPagedList<Entry>((token) =>
-    listObjects(bucket(), prefix(), token).map((page) => ({
-      items: [
-        ...(page.prefixes ?? []).map((name): Entry => ({ kind: "folder", name })),
-        ...(page.items ?? []).map((object): Entry => ({ kind: "object", object })),
-      ],
-      nextToken: page.nextPageToken,
-    })),
+  const list = createPagedList<Entry>(
+    (token) =>
+      listObjects(bucket(), prefix(), token).map((page) => ({
+        items: [
+          ...(page.prefixes ?? []).map((name): Entry => ({ kind: "folder", name })),
+          ...(page.items ?? []).map((object): Entry => ({ kind: "object", object })),
+        ],
+        nextToken: page.nextPageToken,
+      })),
+    (entry) => (entry.kind === "folder" ? "folder:" + entry.name : "object:" + entry.object.name),
   );
+  createLivePoll(async () => {
+    if (!list.loading() && !list.refreshing()) await list.refresh();
+  });
   const folders = () => list.items().flatMap((e) => (e.kind === "folder" ? [e.name] : []));
   const objects = () => list.items().flatMap((e) => (e.kind === "object" ? [e.object] : []));
   const [error, setError] = createSignal<string | null>(null);

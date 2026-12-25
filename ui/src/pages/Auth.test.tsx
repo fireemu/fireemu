@@ -190,6 +190,7 @@ describe("Auth codes", () => {
     const before = vi.mocked(auth.listOobCodes).mock.calls.length;
     await vi.advanceTimersByTimeAsync(CODE_POLL_MS * 3);
     expect(vi.mocked(auth.listOobCodes).mock.calls.length).toBe(before);
+    expect(auth.listUsers).toHaveBeenCalledTimes(1);
     hidden.mockRestore();
     await vi.advanceTimersByTimeAsync(CODE_POLL_MS);
     expect(vi.mocked(auth.listOobCodes).mock.calls.length).toBe(before + 1);
@@ -269,4 +270,51 @@ describe("Auth user lookup", () => {
     expect(ui.queryByTestId("auth-search-empty")).toBeNull();
     expect(ui.queryByTestId("clear-user-search")).toBeNull();
   });
+});
+
+it("refreshes users without resetting the add form and stops on disposal", async () => {
+  const ui = mount();
+  await vi.advanceTimersByTimeAsync(0);
+  fireEvent.click(ui.getByTestId("add-user"));
+  const email = ui.getByTestId("new-user-email") as HTMLInputElement;
+  fireEvent.input(email, { target: { value: "draft@example.org" } });
+  vi.mocked(auth.listUsers).mockReturnValue(okAsync({ users: [{ localId: "external" }] }));
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(ui.getByTestId("user-row-external")).toBeTruthy();
+  expect(ui.getByTestId("new-user-email")).toHaveProperty("value", "draft@example.org");
+  ui.unmount();
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(auth.listUsers).toHaveBeenCalledTimes(2);
+});
+
+it("does not overlap slow user polls or submit an unfinished lookup", async () => {
+  const ui = mount();
+  await vi.advanceTimersByTimeAsync(0);
+  fireEvent.input(ui.getByTestId("user-search"), { target: { value: "unfinished" } });
+  vi.mocked(auth.listUsers).mockReturnValue(
+    ResultAsync.fromSafePromise(new Promise<auth.UserPage>(() => {})),
+  );
+  await vi.advanceTimersByTimeAsync(15000);
+  expect(auth.lookupUser).not.toHaveBeenCalled();
+  expect(auth.listUsers).toHaveBeenCalledTimes(2);
+});
+
+it("preserves a delete confirmation opened during a user poll", async () => {
+  const user = { localId: "current" };
+  vi.mocked(auth.listUsers).mockReturnValueOnce(okAsync({ users: [user] }));
+  const ui = mount();
+  await vi.advanceTimersByTimeAsync(0);
+  let finish!: (page: auth.UserPage) => void;
+  vi.mocked(auth.listUsers).mockReturnValueOnce(
+    ResultAsync.fromSafePromise(
+      new Promise<auth.UserPage>((resolve) => {
+        finish = resolve;
+      }),
+    ),
+  );
+  await vi.advanceTimersByTimeAsync(5000);
+  fireEvent.click(ui.getByTestId("delete-user-current"));
+  finish({ users: [{ ...user }, { localId: "external" }] });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(ui.getByTestId("delete-user-current-confirm")).toBeTruthy();
 });

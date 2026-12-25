@@ -123,6 +123,10 @@ export const en = {
   "database.open": "Open path",
   "database.json": "JSON source",
   "database.rulesSource": "Rules JSON source",
+  "database.conflict":
+    "Data changed externally since you started editing. Overwrite the server data or reload the latest value and discard your draft.",
+  "database.overwrite": "Overwrite anyway",
+  "database.reloadLatest": "Reload latest",
   "database.replace": "Replace data",
   "database.patch": "Patch data",
   "database.replaceRules": "Replace Rules",
