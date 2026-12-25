@@ -592,8 +592,8 @@ export function createSession(
       new Map(),
       { harness: true },
     );
-    // Until fireemu serves buckets.insert, its Storage emulator treats every bucket as present.
-    if (ctx.target.kind === "local" && answer.status === 501) return;
+    // Local fireemu may already hold the default/declared bucket (409) or not serve buckets.insert in emulator profile (501).
+    if (ctx.target.kind === "local" && (answer.status === 501 || answer.status === 409)) return;
     if (answer.status !== 200)
       throw fatal(`bucket create: HTTP ${answer.status} ${answer.text.slice(0, 300)}`);
   }
