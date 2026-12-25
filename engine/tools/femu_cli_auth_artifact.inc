@@ -175,7 +175,7 @@ static bool artifact_entries_known(int fd, const char *first, const char *second
       femu_slice_t raw = {0};
       char *data = artifact_read_limited(fd, name, &raw, tenants->remaining);
       if (!data && errno == EFBIG) {
-        snprintf(tenants->oversized, sizeof tenants->oversized, "%s", name);
+        snprintf(tenants->oversized, sizeof tenants->oversized, "%.*s", (int)(sizeof tenants->oversized - 1U), name);
         (void)closedir(directory);
         errno = EFBIG;
         return false;

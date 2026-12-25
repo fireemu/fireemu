@@ -8,6 +8,12 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [1.1.3] - 2026-12-25
+
+### Fixed
+
+- **Windows (`win32-x64`) release build**: fix `-Werror=format-truncation` in `femu_cli_auth_artifact.inc` when copying `dirent.d_name` (260 bytes on Windows) into the 256-byte `oversized` diagnostic buffer.
+
 ## [1.1.2] - 2026-12-25
 
 ### Added
@@ -2316,6 +2322,7 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
 [Unreleased]: https://github.com/fireemu/fireemu/compare/v1.1.1...HEAD
+[1.1.3]: https://github.com/fireemu/fireemu/compare/v1.1.2...v1.1.3
 [1.1.2]: https://github.com/fireemu/fireemu/compare/v1.1.1...v1.1.2
 [1.1.1]: https://github.com/fireemu/fireemu/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/fireemu/fireemu/compare/v1.0.4...v1.1.0
