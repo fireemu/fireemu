@@ -1,0 +1,4 @@
+Profile	Operation	Token	Target
+strict	reset	valid	query
+emulator	restore	valid	document
+strict	clear	tampered	query

@@ -458,6 +458,9 @@ typedef struct {
   uint64_t next_write_stream_seq;
   uint64_t history_versions, history_bytes;
   femu_fs_timeline_t *fs_timelines;
+  /* スナップショットには含めず、置換時だけ観測済みの最大時刻を下限に反映する。 */
+  femu_i128_t fs_high_ns;
+  femu_i128_t fs_floor_ns;
   /* The instant the databases came to exist: the earliest request time this service has seen.
    * A `read_time` before it reads the initial state while it is retained (`femu_fs_read_window`). */
   bool has_fs_created_ns;

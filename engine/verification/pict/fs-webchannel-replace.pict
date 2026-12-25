@@ -1,0 +1,4 @@
+Profile: strict, emulator
+Operation: reset, restore, clear
+Token: valid, tampered
+Target: document, query

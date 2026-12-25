@@ -1,4 +1,5 @@
 #include "femu_wc_document_resume_policy.h"
+#include "femu_fs_timeline_policy.h"
 #include "femu_wc_target_order.h"
 #include "femu_stream_epoch.h"
 #include "femu_tx_pal.h"
@@ -563,12 +564,14 @@ static femu_svc_err_t fs_advance_commit_clock(femu_services_t *svc, femu_slice_t
                                                femu_i128_t commit_ns) {
   femu_fs_timeline_t *timeline = fs_timeline_prepare_commit(svc, project, db);
   if (!timeline) return FEMU_SVC_ERR_OOM;
+  svc->fs_high_ns = fs_timeline_now(true, svc->fs_high_ns, commit_ns);
   timeline->commit_ns = commit_ns;
   timeline->has_commit = true;
   return FEMU_SVC_OK;
 }
 
 static void record_firestore_commit(femu_services_t *svc, femu_fs_timeline_t *item, femu_i128_t commit_ns) {
+  svc->fs_high_ns = fs_timeline_now(true, svc->fs_high_ns, commit_ns);
   item->commit_ns = commit_ns;
   item->has_commit = true;
   svc->mutation_seq++;
@@ -759,6 +762,8 @@ bool femu_services_init_with_csprng(femu_services_t *svc,
   svc->next_token_version = 1ULL;
   svc->next_storage_gen = 1ULL;
   svc->next_upload_seq = 1ULL;
+  svc->fs_high_ns = femu_i128_from_sec_nanos(-62135596800LL, 0U);
+  svc->fs_floor_ns = svc->fs_high_ns;
   svc->db_incarnation = 1ULL;
   svc->stream_epoch = 1ULL;
   svc->mutation_seq = 0ULL;
@@ -1466,6 +1471,7 @@ void femu_services_auth_quota_drop_project(femu_services_t *svc, femu_slice_t pr
 void femu_services_bump_incarnation(femu_services_t *svc) {
   if (svc == NULL) return;
   svc->stream_epoch++;
+  (void)femu_i128_checked_add(svc->fs_high_ns, femu_i128_from_i64(1000LL), &svc->fs_floor_ns);
   femu_svc_replace_generation(svc->db_incarnation, svc->mutation_seq, &svc->db_incarnation, &svc->mutation_seq);
   for (femu_fs_timeline_t *item = svc->fs_timelines; item; item = item->next) {
     item->generation = svc->db_incarnation;
@@ -1481,6 +1487,7 @@ static femu_i128_t next_firestore_commit_ns(const femu_services_t *svc, femu_sli
   uint32_t aligned_nanos = femu_svc_align_micros(ts.nanos);
   femu_i128_t aligned = femu_i128_from_sec_nanos(ts.seconds, aligned_nanos);
   const femu_fs_timeline_t *item = fs_timeline_lookup(svc, project, database);
+  aligned = fs_timeline_now(true, svc->fs_floor_ns, aligned);
   if (item == NULL) return aligned;
   if (femu_svc_bump_clock(item->has_commit, item->has_commit ? femu_i128_cmp(aligned, item->commit_ns) : 0)) {
     femu_i128_t bumped;
