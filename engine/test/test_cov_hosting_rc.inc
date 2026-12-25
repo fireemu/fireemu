@@ -5,6 +5,7 @@
  */
 
 #include "femu_hosting.h"
+#include "femu_sdk_path.h"
 #include "femu_hosting_config.h"
 #include "femu_firebase_json.h"
 #include "femu_functions_runtime.h"
@@ -647,13 +648,22 @@ static FEMU_TEST_NOINLINE void test_cov_hosting_rc_hosting_routes_and_headers(vo
     cov_hr_write_text_at(root, "node_modules/firebase/firebase-auth.js", "modularSDK()");
     CHECK(symlinkat("firebase-app-compat.js", root, "node_modules/firebase/firebase-link-compat.js") == 0);
     CHECK(symlinkat("firebase-app-compat.js", root, "node_modules/firebase/firebase-link.js") == 0);
+    CHECK(hosting_sdk_notice(false, false));
+    CHECK(!hosting_sdk_notice(false, true));
+    CHECK(!hosting_sdk_notice(true, false));
+    CHECK(!hosting_sdk_notice(true, true));
+    CHECK(!h.sdk_version_noted);
     for (int linked = 0; linked < 2; ++linked) {
       if (linked) {
+        cov_hr_write_text_at(root, "node_modules/firebase/package.json", "{\"version\":\"12.3.4\"}");
         CHECK(renameat(root, "node_modules/firebase", root, "package") == 0);
         CHECK(symlinkat("../package", root, "node_modules/firebase") == 0);
       }
       cov_hr_hosting_exchange_ex(srv, "GET", "/__/firebase/10.0.0/firebase-app-compat.js", NULL, 0U, true, resp, sizeof(resp));
       CHECK(cov_hr_hosting_status(resp) == 200 && strstr(resp, "application/javascript; charset=utf-8") && strstr(resp, "localSDK()"));
+      CHECK(h.sdk_version_noted);
+      CHECK(strstr(resp, "X-Fireemu-Sdk-Source: local-node-modules") != NULL);
+      CHECK((strstr(resp, "X-Fireemu-Sdk-Version: 12.3.4") != NULL) == (linked != 0));
       const char *unsupported[] = {"firebase-auth.js", "firebase--compat.js", "firebase-link.js", "firebase-link-compat.js", "firebase-missing-compat.js"};
       for (size_t i = 0; i < sizeof(unsupported)/sizeof(*unsupported); ++i) {
         char url[128];
@@ -669,6 +679,7 @@ static FEMU_TEST_NOINLINE void test_cov_hosting_rc_hosting_routes_and_headers(vo
       CHECK(cov_hr_hosting_status(resp) != 200 && !strstr(resp, "localSDK()"));
     }
     CHECK(unlinkat(root, "node_modules/firebase", 0) == 0);
+    CHECK(unlinkat(root, "package/package.json", 0) == 0);
     CHECK(unlinkat(root, "package/firebase-link.js", 0) == 0);
     CHECK(unlinkat(root, "package/firebase-link-compat.js", 0) == 0);
     CHECK(unlinkat(root, "package/firebase-app-compat.js", 0) == 0);

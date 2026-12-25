@@ -359,8 +359,8 @@ func TestFirestoreClientOptions(t *testing.T) {
 
 func TestAwaitIdleFailures(t *testing.T) {
 	var calls int
-	// Consecutive before/after pairs: clean, event, task, idle response only.
-	counts := [][2]int{{2, 5}, {2, 5}, {2, 5}, {3, 5}, {3, 5}, {3, 6}, {3, 6}, {3, 6}}
+	// Already failed, unchanged, new event, new task, idle-only dead letter.
+	counts := [][2]int{{2, 5}, {2, 5}, {3, 5}, {3, 6}, {3, 6}}
 	var mu sync.Mutex
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
@@ -375,13 +375,11 @@ func TestAwaitIdleFailures(t *testing.T) {
 			return
 		}
 		idle := map[string]any{"idle": true}
-		switch calls {
-		case 7:
+		if calls == 4 {
 			idle["deadLettered"] = 4
-		case 9:
-			idle["status"] = map[string]any{"deadLettered": 0, "tasks": map[string]int{"failedTotal": 1}}
-		case 10:
-			idle["status"] = map[string]any{"deadLettered": 1, "tasks": map[string]int{"failedTotal": 0}}
+		}
+		if calls == 5 {
+			idle["status"] = map[string]any{"deadLettered": 1, "tasks": map[string]int{"failedTotal": 1}}
 		}
 		json.NewEncoder(w).Encode(idle)
 	}))
@@ -399,15 +397,23 @@ func TestAwaitIdleFailures(t *testing.T) {
 		t.Error("unexpected status requests")
 	}
 	mu.Unlock()
-	for _, want := range []string{"", "1 dead-lettered", "1 failed task", "1 dead-lettered", "1 failed task", "1 dead-lettered"} {
+	for _, want := range []string{"2 dead-lettered", "", "1 dead-lettered", "1 failed task", "1 dead-lettered"} {
 		_, err := world.AwaitIdleWithOptions("", 0, fireemu.AwaitIdleOptions{FailOnError: true})
 		if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
 			t.Fatalf("want %q, got %v", want, err)
 		}
 	}
+	for _, reset := range []func() error{world.ResetState, func() error { return world.Restore("saved") }} {
+		if err := reset(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := world.AwaitIdleWithOptions("", 0, fireemu.AwaitIdleOptions{FailOnError: true}); err == nil || !strings.Contains(err.Error(), "1 failed task") {
+			t.Fatal(err)
+		}
+	}
 	mu.Lock()
 	defer mu.Unlock()
-	if calls != len(counts)+2 {
+	if calls != len(counts) {
 		t.Errorf("unexpected status requests: %d", calls)
 	}
 }

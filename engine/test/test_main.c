@@ -17253,6 +17253,31 @@ static FEMU_TEST_NOINLINE void test_m7_r3_firestore_trigger_change_detection(voi
   const char *doc_path = "/v1/projects/p1/databases/(default)/documents/items/d1";
   const char *commit_path = "/v1/projects/p1/databases/(default)/documents:commit";
 
+  /* Suite and managed imports share this staging path, including duplicate keys. */
+  femu_slice_t project = femu_slice_from_cstr("p1"), db = femu_slice_from_cstr("(default)");
+  femu_slice_t projects[] = {project, project, project}, dbs[] = {db, db, db};
+  femu_slice_t paths[] = {femu_slice_from_cstr("items/a"), femu_slice_from_cstr("items/b"), femu_slice_from_cstr("items/a")};
+  femu_value_t maps[] = {{.kind = FEMU_VAL_MAP}, {.kind = FEMU_VAL_MAP}, {.kind = FEMU_VAL_MAP}};
+  femu_cow_btree_t staged;
+  femu_i128_t commit;
+  for (unsigned strict = 0; strict < 2; ++strict) {
+    femu_profile_set(&svc.profile, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    CHECK(femu_fs_managed_stage_import(&svc, project, db, projects, dbs, paths, maps, 3U,
+                                       now, &arena, &staged, &commit, NULL) == FEMU_SVC_OK);
+    femu_fs_managed_commit_delete(&svc, project, db, &staged, commit);
+    CHECK(log.calls == 0U);
+    femu_slice_t seed = femu_slice_from_cstr("projects/p1/databases/(default)/documents/items/a");
+    femu_fs_doc_t doc;
+    CHECK(femu_fs_get_doc(&svc, seed, NULL, true, now, &arena, &doc) == FEMU_SVC_OK);
+    femu_value_t x = {.kind = FEMU_VAL_INT64, .u.int64_val = 1};
+    femu_map_entry_t entry = {femu_slice_from_cstr("x"), &x};
+    femu_value_t fields = {.kind = FEMU_VAL_MAP, .u.map_val = {.entries = &entry, .count = 1U}};
+    CHECK(femu_fs_update_doc(&svc, seed, &fields, NULL, NULL, NULL, true, now, &arena, &doc) == FEMU_SVC_OK);
+    CHECK(log.calls == 1U && log.had_before && log.had_after && log.after_x == 1);
+    memset(&log, 0, sizeof(log));
+  }
+  femu_profile_set(&svc.profile, FEMU_PROFILE_EMULATOR);
+
   /* Create x=0: one `created` change. */
   CHECK(r3_fs_rest(&svc, &arena, now, "PATCH", doc_path, "{\"fields\":{\"x\":{\"integerValue\":\"0\"}}}", &body) == 200U);
   CHECK(log.calls == 1U && !log.had_before && log.had_after && log.after_x == 0);

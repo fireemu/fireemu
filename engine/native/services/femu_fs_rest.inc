@@ -1884,13 +1884,7 @@ femu_svc_err_t femu_fs_managed_stage_import(femu_services_t *svc, femu_slice_t p
     changes[i].after = femu_slice_from_bytes(NULL, 0U);
     changes[i].has_after = false;
     changes[i].has_transform = false;
-
-    if (svc->on_fs_stage_mutated != NULL) {
-      if (!svc->on_fs_stage_mutated(svc->trigger_ctx, doc_name, exists ? &cur : NULL, &ndoc, NULL, true, commit_ns)) {
-        femu_fs_managed_abort_delete(svc, out_staged);
-        return FEMU_SVC_ERR_RESOURCE_EXHAUSTED;
-      }
-    }
+    /* Imports restore data without staging Functions events. */
   }
 
   /* M3: Resolve `changes[i].after` from the final staged B-tree AFTER all upserts complete so

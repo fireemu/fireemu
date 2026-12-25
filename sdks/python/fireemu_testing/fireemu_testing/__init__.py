@@ -360,6 +360,9 @@ class TestWorld:
         self._has_baseline = False
         self._baseline_error: Exception | None = None
         self._checkpoint_seq = 0
+        self._failure_lock = threading.Lock()
+        self._failure_epoch = 0
+        self._checked_failures = (0, 0)
         self.descriptor: dict[str, Any] = {}
         self.endpoints: dict[str, Endpoint] = {}
         self.environment: dict[str, str] = {}
@@ -553,7 +556,8 @@ class TestWorld:
         if not isinstance(fail_on_error, bool):
             raise TypeError("fail_on_error must be a boolean")
         path = "/v1/sessions/default/functions"
-        before = self.control("GET", path) if fail_on_error and "functions" in self.endpoints else None
+        with self._failure_lock:
+            epoch = self._failure_epoch
         idle = self._control(
             "POST",
             "/v1/sessions/default:awaitIdle",
@@ -561,17 +565,24 @@ class TestWorld:
             _await_idle_request_timeout(self._request_timeout_s, timeout_seconds),
         )
 
-        if before is not None:
+        if "functions" in self.endpoints:
             after = idle.get("status") if isinstance(idle, dict) else None
             if not isinstance(after, dict):
+                if not fail_on_error:
+                    return idle
                 after = self.control("GET", path)
                 idle_dead = (idle.get("deadLettered") or 0) if isinstance(idle, dict) else 0
                 dead = max(after.get("deadLettered") or 0, idle_dead)
             else:
                 dead = after.get("deadLettered") or 0
-            events = dead - (before.get("deadLettered") or 0)
-            tasks = ((after.get("tasks") or {}).get("failedTotal") or 0) - ((before.get("tasks") or {}).get("failedTotal") or 0)
-            if events > 0 or tasks > 0:
+            failed = (after.get("tasks") or {}).get("failedTotal") or 0
+            with self._failure_lock:
+                if epoch != self._failure_epoch:
+                    return idle
+                prev_dead, prev_failed = self._checked_failures
+                events, tasks = dead - prev_dead, failed - prev_failed
+                self._checked_failures = (max(dead, prev_dead), max(failed, prev_failed))
+            if fail_on_error and (events > 0 or tasks > 0):
                 raise RuntimeError(f"background functions failed during await_idle: {max(events, 0)} dead-lettered event(s), {max(tasks, 0)} failed task(s)")
         return idle
 
@@ -581,9 +592,7 @@ class TestWorld:
             raise RuntimeError(
                 f"TestWorld cannot reset_state: startup baseline snapshot was not captured{detail}"
             ) from self._baseline_error
-        encoded = urllib.parse.quote(_BASELINE_SNAPSHOT, safe="")
-        self.control("POST", f"/v1/sessions/default/snapshots/{encoded}:restore", {"waitForFunctions": True})
-        return self
+        return self.restore(_BASELINE_SNAPSHOT)
 
     def rebaseline(self) -> TestWorld:
         """Atomically recapture the startup baseline snapshot after suite-level setup."""
@@ -608,6 +617,9 @@ class TestWorld:
             raise ValueError("checkpoint name must be non-empty")
         encoded = urllib.parse.quote(name, safe="")
         self.control("POST", f"/v1/sessions/default/snapshots/{encoded}:restore", {"waitForFunctions": True})
+        with self._failure_lock:
+            self._failure_epoch += 1
+            self._checked_failures = (0, 0)
         return self
 
     def delete_checkpoint(self, name: str) -> None:
@@ -714,6 +726,9 @@ class ClonedWorld(TestWorld):
         self._close_lock = threading.Lock()
         self._disposed = False
         self._checkpoint_seq = 0
+        self._failure_lock = threading.Lock()
+        self._failure_epoch = 0
+        self._checked_failures = (0, 0)
         self._request_timeout_s = parent._request_timeout_s
         self._cwd = parent._cwd
         self.project_id = desc.get("projectId") or parent.project_id

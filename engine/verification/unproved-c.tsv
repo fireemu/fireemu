@@ -4911,3 +4911,4 @@ native/services/femu_storage_strict_ops.inc	se_surplus_slashes	pal-bug: femu_sli
 native/services/femu_fs_webchannel_server.c	wc_count_listener femu_fs_webchannel_listeners	fnptr: Count live Listen sessions through the hub visitor callback and its opaque context. Checked by engine_diagnostics.py.
 native/io/femu_server.c	warn_listener_rewind	variadic: Walk the server's separate connection and stream tables and write stderr. femu_warn_rewind proves the decision. Checked by engine_diagnostics.py.
 native/functions/femu_functions_runtime.c	rt_python_rejection	variadic: Copy a bounded IPC slice to runtime storage and write escaped stderr. femu_reload_notice proves suppression. Checked by functions_python.py.
+native/hosting/femu_hosting.c	local_sdk_version	syscall: Reads a bounded package.json with fstat/read and decodes arena-backed JSON. hosting_sdk_component proves the header byte scan. test_cov_hosting_rc checks missing metadata and a linked package.

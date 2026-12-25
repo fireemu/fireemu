@@ -105,7 +105,7 @@ npx fireemu up
 4. **Rewrite.** `rewrites`에서 일치하는 항목이 응답합니다. `destination` 파일은 200으로 제공되고(`/404.html`로의 rewrite는 404로 응답합니다), `function` 또는 `run` 규칙은 로컬 Functions 런타임으로 전달됩니다.
 5. **찾을 수 없음.** public 디렉터리의 `404.html`이 상태 404로 제공되며, 없으면 내장 페이지가 제공됩니다. `strict`에서는 fireemu의 짧은 대체 페이지이고, `emulator`에서는 "Cannot GET" 페이지입니다.
 
-`/__/firebase/<version>/<file>`(호스팅되는 Firebase SDK 스크립트)은 Fireemu가 다운로드하지 않으므로 503으로 응답합니다. 번들된 SDK를 사용하거나 직접 제공하는 사본을 사용하십시오.
+오프라인에서는 `/__/firebase/<version>/firebase-*-compat.js`를 `node_modules/firebase/`에서 제공합니다. 설치 버전이 URL과 다르면 처음 한 번 알립니다. 출처는 `X-Fireemu-Sdk-Source`로, 확인된 버전은 `X-Fireemu-Sdk-Version`으로 표시합니다. 모듈식 SDK나 없는 파일에는 설치 또는 번들 안내와 함께 503을 반환합니다.
 
 ## 함수로의 rewrite
 
@@ -172,7 +172,7 @@ Hosting은 두 호환성 프로필에서 다르게 응답합니다.
 
 - **Brotli 콘텐츠 인코딩.** 프로덕션은 `Accept-Encoding`에 `br`이 있는 요청에 `br`로 응답합니다. `strict`는 헤더에 `gzip`도 있으면 gzip으로, 없으면 파일 그대로 응답합니다.
 - **100~1,500바이트 파일의 gzip 본문 길이.** 다른 deflate 인코더를 사용하는 `strict`에서 1~5바이트 더 깁니다. 두 응답이 같은 본문의 gzip이고 길이 차이가 8바이트 이하인 동안에만 이 차이를 허용합니다(조정자 판정 27).
-- **호스팅되는 SDK 파일**(`/__/firebase/<version>/` 아래).
+- 원격 SDK 다운로드.
 - **프로덕션의 기본 404 페이지와 호스팅되는 `/__/auth/handler` 페이지의 본문.** 이들의 바이트는 배포하지 않으므로, `strict`는 프로덕션이 보낸 상태와 헤더로 fireemu용으로 작성된 페이지를 제공합니다.
 - **`apiKey`와 `projectId` 외의 `init.json` 키.**
 - **https의 `Strict-Transport-Security` 헤더**와 미리보기 채널의 `X-Robots-Tag`.
@@ -196,7 +196,7 @@ Hosting은 두 호환성 프로필에서 다르게 응답합니다.
 - `hosting.source`(웹 프레임워크)와 `public`이 없는 모든 사이트.
 - App Hosting. `--only apphosting`은 보류 항목으로 거부됩니다. [제한 사항](../../compatibility/limitations/)을 참고하십시오.
 - [키 표](#hosting-객체의-키)에 없는 키는 처리되지 않습니다. `appAssociation: "AUTO"`는 `strict`에서만 두 개의 association 문서를 생성하며, `public`에 둔 파일은 다른 파일과 똑같이 제공됩니다.
-- `/__/firebase/<version>/` 아래의 호스팅되는 SDK 스크립트, 배포된 Cloud Run 서비스, 배포된 함수(실서비스로의 폴백 없음).
+- 원격 SDK 다운로드, 배포된 Cloud Run 서비스, 배포된 함수(실서비스로의 폴백 없음).
 - `emulator`에서는 확장자가 없거나 알 수 없는 파일이 `application/octet-stream`으로 제공됩니다. `strict`에서는 `text/plain; charset=utf-8`이며, 압축되면 `text/html; charset=UTF-8`입니다. 사용자 지정 헤더 규칙의 `Content-Type`은 Fireemu가 고른 값을 대체합니다.
 
 ## 검증 현황

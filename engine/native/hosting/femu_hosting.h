@@ -22,6 +22,7 @@ struct femu_hosting {
   const char *project_dir;
   char *descriptor;
   char *ui;
+  bool sdk_version_noted;
 };
 bool femu_hosting_prepare(femu_server_t *, const femu_server_config_t *);
 bool femu_hosting_describe(femu_server_t *, const char *);

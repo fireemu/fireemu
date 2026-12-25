@@ -872,7 +872,7 @@ static void redirect(request *r, int status, const char *target, bool configured
   respond(r, status, &f, body, r->head && !strict(r) ? 0 : strlen(body), configured && !strict(r));
 }
 
-static void file_response(request *r, int fd, const char *path, int status, bool rewritten, bool sdk) {
+static void file_response(request *r, int fd, const char *path, int status, bool rewritten, const char *sdk) {
   struct stat st;
   if (fstat(fd, &st) || st.st_size < 0 || (uint64_t)st.st_size > SIZE_MAX) {
     close(fd);
@@ -880,6 +880,10 @@ static void file_response(request *r, int fd, const char *path, int status, bool
   }
   size_t len = (size_t)st.st_size, offset = 0;
   fields f = {0};
+  if (sdk) {
+    set(&f, "X-Fireemu-Sdk-Source", "local-node-modules");
+    if (*sdk) set(&f, "X-Fireemu-Sdk-Version", sdk);
+  }
   char tag[67] = "", modified[64], range[128];
   const char *match = header(r->arena, r->req, "if-none-match");
   bool has_match = femu_http1_get_header(r->req, "if-none-match", NULL);
@@ -1158,7 +1162,7 @@ static bool static_route(request *r) {
                                            &keep);
     if (strict(r) && kind == 1 && clean && slash < 0 && !trailing) answer = 0U;
     if (answer == 0U) {
-      file_response(r, fd, file, kind == 0 && !strcmp(path, "/404.html") && !strict(r) ? 404 : 200, false, false);
+      file_response(r, fd, file, kind == 0 && !strcmp(path, "/404.html") && !strict(r) ? 404 : 200, false, NULL);
       return true;
     }
     close(fd);
@@ -1323,7 +1327,7 @@ static void init(request *r, bool script) {
 static void missing(request *r) {
   int fd = localized(r, "/404.html");
   if (fd == -2) return hosting_oom(r);
-  if (fd >= 0) return file_response(r, fd, "/404.html", 404, false, false);
+  if (fd >= 0) return file_response(r, fd, "/404.html", 404, false, NULL);
   if (strict(r)) {
     static const char page[] = "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>404 Not Found</title>\n</head>\n<body>\n<h1>404 Not Found</h1>\n<p>No file or rule of this local site answers the requested path.</p>\n</body>\n</html>\n";
     fields f = {0};
@@ -1370,6 +1374,35 @@ static char *dot_segment_target(femu_arena_t *a, const char *path) {
   if (!out) return NULL;
   out[hosting_dot_normalize(s, len, start, (uint8_t *)out, len + 2U)] = '\0';
   return out;
+}
+
+/* Unknown versions still identify their local source. Keep manifest I/O bounded. */
+static const char *local_sdk_version(request *r, int package, const uint8_t *sdk, size_t requested_len) {
+  femu_arena_t *a = r->arena;
+  const char *version = "";
+  int manifest = femu_hosting_open(package, "package.json");
+  if (manifest >= 0) {
+    struct stat st;
+    if (!fstat(manifest, &st) && st.st_size > 0 && st.st_size <= 65536) {
+      size_t size = (size_t)st.st_size;
+      uint8_t *buf = femu_arena_alloc(a, size);
+      json metadata;
+      if (buf && read(manifest, buf, size) == (ssize_t)size &&
+          femu_json_parse(femu_slice_from_bytes(buf, size), a, &metadata) == FEMU_JSON_OK) {
+        const char *value = str(a, get(&metadata, "version"));
+        if (value && hosting_sdk_component((const uint8_t *)value, strlen(value)) == strlen(value))
+          version = value;
+      }
+    }
+    close(manifest);
+  }
+  if (hosting_sdk_notice(r->srv->hosting->sdk_version_noted,
+                         hosting_bytes_eq(sdk, requested_len, (const uint8_t *)version, strlen(version)))) {
+    r->srv->hosting->sdk_version_noted = true;
+    fprintf(stderr, "note: Hosting requested Firebase SDK %.*s, serving %s from node_modules/firebase\n",
+            (int)requested_len, (const char *)sdk, *version ? version : "local version (unknown)");
+  }
+  return version;
 }
 
 void femu_hosting_handle(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req) {
@@ -1428,8 +1461,12 @@ void femu_hosting_handle(femu_server_t *srv, femu_conn_t *c, const femu_http1_re
         char local[256] = {0};
         memcpy(local, sdk + file, n - file);
         int fd = femu_hosting_open(package, local);
+        if (fd >= 0) {
+          const char *version = local_sdk_version(r, package, sdk, file - 1U);
+          close(package);
+          return file_response(r, fd, r->path, 200, false, version);
+        }
         close(package);
-        if (fd >= 0) return file_response(r, fd, r->path, 200, false, true);
       }
     }
     return message(r, 503, NULL, "Offline Hosting requires firebase-*-compat.js in node_modules/firebase. Install the firebase npm package and use compat bundles, or bundle the modular SDK with your app bundler.");
@@ -1485,7 +1522,7 @@ void femu_hosting_handle(femu_server_t *srv, femu_conn_t *c, const femu_http1_re
     if (dest) {
       int fd = asset(a, r->site, dest);
       if (fd == -2) return hosting_oom(r);
-      if (fd >= 0) return file_response(r, fd, dest, !strcmp(dest, "/404.html") ? 404 : 200, true, false);
+      if (fd >= 0) return file_response(r, fd, dest, !strcmp(dest, "/404.html") ? 404 : 200, true, NULL);
     } else if (get(rule, "function") || get(rule, "run")) return forward(r, rule);
     break;
   }

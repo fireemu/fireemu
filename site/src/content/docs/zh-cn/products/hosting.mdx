@@ -105,7 +105,7 @@ npx fireemu up
 4. **重写。** 匹配的 `rewrites` 条目应答：`destination` 文件以 200 提供（重写到 `/404.html` 时应答 404），`function` 或 `run` 规则被转发到本地 Functions 运行时。
 5. **未找到。** 以状态 404 提供 public 目录中的 `404.html`，若没有则提供内置页面：在 `strict` 下是一个简短的 fireemu 替代页面，在 `emulator` 下是 "Cannot GET" 页面。
 
-`/__/firebase/<version>/<file>`（托管的 Firebase SDK 脚本）以 503 应答，因为 Fireemu 从不下载它们：请使用打包的 SDK 或你自己提供的副本。
+离线时，Fireemu 从 `node_modules/firebase/` 提供 `/__/firebase/<version>/firebase-*-compat.js`。安装版本与 URL 不符时会提示一次。响应头 `X-Fireemu-Sdk-Source` 标明来源，版本已知时还会返回 `X-Fireemu-Sdk-Version`。模块化脚本或缺失的文件会返回 503，并提示如何安装或打包。
 
 ## 重写到函数
 
@@ -172,7 +172,7 @@ Hosting 生产环境的两种行为会让本地开发体验变差，因此默认
 
 - **Brotli 内容编码。** 生产环境对 `Accept-Encoding` 包含 `br` 的请求应答 `br`；`strict` 在该标头同时包含 `gzip` 时应答 gzip，不包含时应答原样文件。
 - **100 到 1,500 字节文件的 gzip 正文长度。** 在 `strict` 中长 1 到 5 字节，因为它使用另一种 deflate 编码器。仅当两个应答都是同一正文的 gzip 且长度相差不超过 8 字节时，该差异才被豁免（coordinator ruling 27）。
-- `/__/firebase/<version>/` 下的**托管 SDK 文件**。
+- 远程下载 SDK。
 - **生产环境默认 404 页面和托管的 `/__/auth/handler` 页面的正文。** 它们的字节未随附，因此 `strict` 提供为 fireemu 编写的页面，并带有生产环境发送的状态码和标头。
 - `apiKey` 和 `projectId` 之外的 **`init.json` 键**。
 - **https 的 `Strict-Transport-Security` 标头**以及预览渠道的 `X-Robots-Tag`。
@@ -196,7 +196,7 @@ Hosting 生产环境的两种行为会让本地开发体验变差，因此默认
 - `hosting.source`（Web 框架）以及任何没有 `public` 的站点。
 - App Hosting。`--only apphosting` 作为延后项被拒绝；参见[限制](../../compatibility/limitations/)。
 - [键的表格](#hosting-对象的键)之外的键不会被处理。`appAssociation: "AUTO"` 仅在 `strict` 下生成两个关联文档；你放在 `public` 中的文件与其他文件一样被提供。
-- `/__/firebase/<version>/` 下的托管 SDK 脚本、已部署的 Cloud Run 服务和已部署的函数（没有实时回退）。
+- 远程下载 SDK、已部署的 Cloud Run 服务和已部署的函数（没有实时回退）。
 - 在 `emulator` 下，无扩展名或扩展名未知的文件以 `application/octet-stream` 提供。在 `strict` 下为 `text/plain; charset=utf-8`，压缩时为 `text/html; charset=UTF-8`。自定义标头规则的 `Content-Type` 会替换 Fireemu 选择的类型。
 
 ## 验证状态

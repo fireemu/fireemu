@@ -105,7 +105,7 @@ Una solicitud se gestiona en este orden:
 4. **Rewrites.** Una entrada coincidente de `rewrites` responde: un archivo `destination` se sirve con 200 (un rewrite a `/404.html` responde 404), y una regla `function` o `run` se reenvía al runtime local de Functions.
 5. **No encontrado.** Se sirve `404.html` del directorio público con estado 404 o, sin uno, una página integrada: un breve sustituto de fireemu bajo `strict`, y una página "Cannot GET" bajo `emulator`.
 
-`/__/firebase/<version>/<file>` (los scripts alojados del SDK de Firebase) se responde con 503, porque Fireemu nunca los descarga: usa un SDK empaquetado o una copia que sirvas tú mismo.
+Sin conexión, Fireemu sirve `/__/firebase/<version>/firebase-*-compat.js` desde `node_modules/firebase/`. La versión instalada puede diferir de la URL. Fireemu avisa la primera vez y envía `X-Fireemu-Sdk-Source` y, si se conoce, `X-Fireemu-Sdk-Version`. Los archivos modulares o ausentes devuelven 503 con consejos de instalación o empaquetado.
 
 ## Rewrites a funciones
 
@@ -172,7 +172,7 @@ Los registros de cierre ([corpus principal](https://github.com/fireemu/fireemu/b
 
 - **Codificación de contenido Brotli.** Producción responde `br` a una solicitud cuyo `Accept-Encoding` contiene `br`; `strict` responde gzip cuando el encabezado también contiene `gzip` y el archivo tal cual cuando no.
 - **La longitud del cuerpo gzip de un archivo de 100 a 1500 bytes.** Es de 1 a 5 bytes más larga en `strict`, que usa otro codificador deflate. La diferencia se excusa solo mientras ambas respuestas sean gzip del mismo cuerpo y las longitudes difieran como máximo en 8 bytes (dictamen del coordinador 27).
-- **Los archivos alojados del SDK** bajo `/__/firebase/<version>/`.
+- Descargas remotas del SDK.
 - **El cuerpo de la página 404 predeterminada de producción y de la página alojada `/__/auth/handler`.** Sus bytes no se distribuyen, así que `strict` sirve páginas escritas para fireemu con el estado y los encabezados que envió producción.
 - **Las claves de `init.json`** más allá de `apiKey` y `projectId`.
 - **El encabezado `Strict-Transport-Security` de https** y el `X-Robots-Tag` del canal de vista previa.
@@ -196,7 +196,7 @@ Algunas respuestas de strict provienen de una lectura de las grabaciones, no de 
 - `hosting.source` (frameworks web) y cualquier sitio sin `public`.
 - App Hosting. `--only apphosting` se rechaza por diferido; consulta [Limitaciones](../../compatibility/limitations/).
 - Las claves distintas de las de la [tabla de claves](#claves-del-objeto-hosting) no se tienen en cuenta. `appAssociation: "AUTO"` genera los dos documentos de asociación solo bajo `strict`; un archivo que coloques en `public` se sirve como cualquier otro.
-- Los scripts alojados del SDK bajo `/__/firebase/<version>/`, los servicios de Cloud Run desplegados y las funciones desplegadas (sin respaldo en vivo).
+- Descargas remotas del SDK, los servicios de Cloud Run desplegados y las funciones desplegadas (sin respaldo en vivo).
 - Bajo `emulator`, un archivo sin extensión o con una extensión desconocida se sirve como `application/octet-stream`. Bajo `strict`, es `text/plain; charset=utf-8`, o `text/html; charset=UTF-8` cuando está comprimido. El `Content-Type` de una regla de encabezado personalizada reemplaza al que elige Fireemu.
 
 ## Estado de la verificación

@@ -189,6 +189,12 @@ schedule_tlc_violation() {
 
 FEMU_SUMMARY_RE='^tla-summary:'
 # femu-registry-begin: Between here and femu-registry-end is only verification registration. Each entry's cache key includes its own args and inputs, so this block is excluded from the script ID (adding one entry preserves other stamps).
+schedule_tlc WorldObservations "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation WorldObservations snapshot Observed
+schedule_tlc_violation WorldObservations reset Observed
+schedule_tlc_violation WorldObservations init Observed
+schedule_tlc_violation WorldObservations repeat Observed
+schedule_tlc_violation WorldObservations seed Observed
 schedule_tlc HostingListeners "$TLC_WORKERS_LIGHT"
 schedule_tlc HostingProxyFin "$TLC_WORKERS_LIGHT"
 schedule_tlc TlaCachePublication "$TLC_WORKERS_LIGHT"

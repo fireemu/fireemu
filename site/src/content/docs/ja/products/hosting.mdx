@@ -105,7 +105,7 @@ npx fireemu up
 4. **リライト。** `rewrites`に一致するエントリがあれば応答します。`destination`のファイルは200で配信され(`/404.html`へのリライトは404を返します)、`function`または`run`のルールはローカルのFunctionsランタイムに転送されます。
 5. **見つからない場合。** publicディレクトリの`404.html`がステータス404で配信されます。ない場合は組み込みのページが返ります。`strict`ではfireemu用の短い代替ページ、`emulator`では「Cannot GET」ページです。
 
-`/__/firebase/<version>/<file>`(ホストされたFirebase SDKスクリプト)には503を返します。Fireemuはこれをダウンロードしないためです。バンドルしたSDKか、自分で配信するコピーを使ってください。
+オフラインでは`/__/firebase/<version>/firebase-*-compat.js`を`node_modules/firebase/`から配信します。URLの指定と異なる版を配信する場合があり、初回に通知します。配信元は`X-Fireemu-Sdk-Source`、判明した版は`X-Fireemu-Sdk-Version`で確認できます。モジュラー版やファイルがない場合は、インストールやバンドル方法の案内とともに503を返します。
 
 ## 関数へのリライト
 
@@ -172,7 +172,7 @@ Hostingの本番の挙動のうち2つはローカル開発を不便にするた
 
 - **Brotliコンテンツエンコーディング。** 本番は`Accept-Encoding`に`br`を含むリクエストに`br`で応答します。`strict`は、ヘッダーに`gzip`も含まれていればgzipで、含まれていなければファイルそのままで応答します。
 - **100から1,500バイトのファイルのgzipボディの長さ。** `strict`では別のdeflateエンコーダーを使うため、1から5バイト長くなります。この差異は、両方の応答が同じボディのgzipであり、長さの差が最大8バイトである間に限って許容されます(コーディネーター裁定27)。
-- **`/__/firebase/<version>/`配下のホストされたSDKファイル。**
+- SDKのリモートダウンロード。
 - **本番のデフォルトの404ページと、ホストされた`/__/auth/handler`ページのボディ。** これらのバイト列は同梱していないため、`strict`は本番が送ったステータスとヘッダーを付けて、fireemu用に書いたページを配信します。
 - **`apiKey`と`projectId`以外の`init.json`のキー。**
 - **httpsの`Strict-Transport-Security`ヘッダーと、プレビューチャンネルの`X-Robots-Tag`。**
@@ -196,7 +196,7 @@ Hostingの本番の挙動のうち2つはローカル開発を不便にするた
 - `hosting.source`(Webフレームワーク)と、`public`のないサイト。
 - App Hosting。`--only apphosting`は延期として拒否されます。[制限事項](../../compatibility/limitations/)を参照してください。
 - [キーの表](#hostingオブジェクトのキー)にないキーは処理されません。`appAssociation: "AUTO"`は`strict`でのみ2つのassociationドキュメントを生成します。`public`に置いたファイルは他のファイルと同様に配信されます。
-- `/__/firebase/<version>/`配下のホストされたSDKスクリプト、デプロイ済みのCloud Runサービス、デプロイ済みの関数(ライブへのフォールバックはありません)。
+- SDKのリモートダウンロード、デプロイ済みのCloud Runサービス、デプロイ済みの関数(ライブへのフォールバックはありません)。
 - `emulator`では、拡張子なしまたは未知の拡張子のファイルは`application/octet-stream`として配信されます。`strict`では`text/plain; charset=utf-8`、圧縮時は`text/html; charset=UTF-8`です。カスタムヘッダールールの`Content-Type`は、Fireemuが選ぶものを置き換えます。
 
 ## 検証ステータス

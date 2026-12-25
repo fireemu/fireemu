@@ -208,7 +208,7 @@ export interface TestWorldSnapshotStats {
 }
 
 export interface AwaitIdleOptions {
-  /** Reject new dead letters and task failures during awaitIdle (default false). */
+  /** Reject dead letters and task failures since the last idle status, restore or reset (default false). */
   readonly failOnError?: boolean;
   /** `runnable` excludes future schedules and retry backoff. Defaults to `all` for awaitIdle and `runnable` for advanceAndSettle. */
   readonly scope?: 'all' | 'runnable';

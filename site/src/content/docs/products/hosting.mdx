@@ -105,7 +105,7 @@ A request is handled in this order:
 4. **Rewrites.** A matching entry of `rewrites` answers: a `destination` file is served with 200 (a rewrite to `/404.html` answers 404), and a `function` or `run` rule is forwarded to the local Functions runtime.
 5. **Not found.** `404.html` from the public directory is served with status 404 or, without one, a built-in page: a short fireemu stand-in under `strict`, and a "Cannot GET" page under `emulator`.
 
-`/__/firebase/<version>/<file>` (the hosted Firebase SDK scripts) is answered with 503, because Fireemu never downloads them: use a bundled SDK or a copy you serve yourself.
+Offline, Fireemu serves `/__/firebase/<version>/firebase-*-compat.js` from `node_modules/firebase/`. The installed version can differ from the URL. Check `X-Fireemu-Sdk-Source` and, when known, `X-Fireemu-Sdk-Version`. Fireemu logs the first mismatch. Modular scripts and missing bundles return 503 with a hint to install Firebase or bundle the SDK.
 
 ## Rewrites to functions
 
@@ -172,7 +172,7 @@ The closure records ([parent corpus](https://github.com/fireemu/fireemu/blob/mai
 
 - **Brotli content encoding.** Production answers `br` to a request whose `Accept-Encoding` holds `br`; `strict` answers gzip when the header also holds `gzip` and the file as it is when it does not.
 - **The length of the gzip body of a file of 100 to 1,500 bytes.** It is 1 to 5 bytes longer in `strict`, which uses another deflate encoder. The difference is excused only while both answers are gzip of the same body and the lengths differ by at most 8 bytes (coordinator ruling 27).
-- **The hosted SDK files** under `/__/firebase/<version>/`.
+- Remote SDK downloads.
 - **The body of production's default 404 page and of the hosted `/__/auth/handler` page.** Their bytes are not shipped, so `strict` serves pages written for fireemu with the status and headers production sent.
 - **The `init.json` keys** beyond `apiKey` and `projectId`.
 - **The `Strict-Transport-Security` header of https** and the preview channel's `X-Robots-Tag`.
@@ -196,7 +196,7 @@ Some strict answers come from a reading of the recordings, not from an observati
 - `hosting.source` (web frameworks) and any site without `public`.
 - App Hosting. `--only apphosting` is refused as deferred; see [Limitations](../../compatibility/limitations/).
 - Keys other than those in the [table of keys](#keys-of-the-hosting-object) are not acted on. `appAssociation: "AUTO"` generates the two association documents under `strict` only; a file you place in `public` is served like any other.
-- The hosted SDK scripts under `/__/firebase/<version>/`, deployed Cloud Run services and deployed functions (no live fallback).
+- Remote SDK downloads, deployed Cloud Run services and deployed functions (no live fallback).
 - Under `emulator`, a file with no extension or an unknown extension is served as `application/octet-stream`. Under `strict`, it is `text/plain; charset=utf-8`, or `text/html; charset=UTF-8` when compressed. The `Content-Type` of a custom header rule replaces the one Fireemu chooses.
 
 ## Verification status

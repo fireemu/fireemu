@@ -2346,6 +2346,10 @@ function installTaskAuthEnvironment() {
     get: (env, prop) => {
       const store = taskAuthScope.getStore();
       if (prop === "FUNCTIONS_EMULATOR" && store?.hideNext) {
+        // withInit runs user code before the v1/v2 SDK checks task identity.
+        // Inspect only the immediate caller, never an enclosing dispatch frame.
+        const caller = new Error().stack?.split?.("\n", 3)[2];
+        if (!/[\\/]firebase-functions[\\/]lib[\\/](?:esm[\\/])?(?:common|v1|v2)[\\/]providers[\\/]tasks\.[cm]?js:\d+:\d+\)?$/.test(caller)) return env[prop];
         store.hideNext = false;
         return undefined;
       }

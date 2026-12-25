@@ -661,20 +661,22 @@ class IdleFailureTests(unittest.TestCase):
             self.assertEqual(request.call_count, 2)
             with self.assertRaises(TypeError):
                 world.await_idle(fail_on_error=1)
-            request.side_effect = [baseline, {"idle": True}, baseline]
-            self.assertTrue(world.await_idle(fail_on_error=True)["idle"])
-            empty = {"deadLettered": None, "tasks": None}
-            request.side_effect = [empty, {"idle": True, "status": {"tasks": {"failedTotal": None}}, "deadLettered": 9}]
-            self.assertTrue(world.await_idle(fail_on_error=True)["idle"])
-            for idle, after, message in [
-                ({"idle": True, "status": {"deadLettered": 3, "tasks": None}}, {"deadLettered": 0}, "1 dead-lettered"),
-                ({"idle": True, "status": {"deadLettered": None, "tasks": {"failedTotal": 5}}}, {"tasks": {"failedTotal": 0}}, "1 failed task"),
-                ({}, {"deadLettered": 3}, "1 dead-lettered"),
-                ({"deadLettered": 3}, baseline, "1 dead-lettered"),
-                ({}, {"tasks": {"failedTotal": 5}}, "1 failed task"),
-            ]:
-                request.side_effect = [baseline, idle, after]
-                with self.assertRaisesRegex(RuntimeError, message):
+            world._has_baseline = True
+            for reset in (lambda: None, world.reset_state, lambda: world.restore("saved")):
+                request.side_effect = None
+                reset()
+                request.side_effect = [{"idle": True}, baseline]
+                with self.assertRaisesRegex(RuntimeError, "2 dead-lettered.*4 failed task"):
+                    world.await_idle(fail_on_error=True)
+                request.side_effect = [{"idle": True, "status": baseline}]
+                self.assertTrue(world.await_idle(fail_on_error=True)["idle"])
+                request.side_effect = [{"idle": True, "status": {"deadLettered": None, "tasks": None}}]
+                self.assertTrue(world.await_idle(fail_on_error=True)["idle"])
+                request.side_effect = [{"deadLettered": 3}, baseline]
+                with self.assertRaisesRegex(RuntimeError, "1 dead-lettered"):
+                    world.await_idle(fail_on_error=True)
+                request.side_effect = [{"status": {"tasks": {"failedTotal": 5}}}]
+                with self.assertRaisesRegex(RuntimeError, "1 failed task"):
                     world.await_idle(fail_on_error=True)
 
 

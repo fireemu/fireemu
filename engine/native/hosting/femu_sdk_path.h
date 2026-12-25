@@ -1,5 +1,6 @@
 #ifndef FEMU_SDK_PATH_H
 #define FEMU_SDK_PATH_H
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include "pal.h"
@@ -39,4 +40,10 @@ static inline size_t hosting_sdk_filename(_array const uint8_t *s, size_t n, siz
   return sep + 1U;
 }
 #undef SDK_COMPAT
+
+static inline bool hosting_sdk_notice(bool noted, bool matches)
+  _ensures(return == (!noted && !matches))
+{
+  return !noted && !matches;
+}
 #endif

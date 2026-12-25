@@ -17,7 +17,24 @@ test("takes only the exact marker and removes all raw copies", () => {
   }
 });
 
-test("only the first get is hidden, including across awaits and timers", async () => {
+const sdkRead = (sdk, key = "FUNCTIONS_EMULATOR", suffix = "") => Function("env", `return env[${JSON.stringify(key)}];\n//# sourceURL=/node_modules/firebase-functions/lib/${sdk}/providers/tasks.js${suffix}`);
+test("onInit reads cannot consume the provider check", async () => {
+  const fake = target();
+  installTaskAuthEnvironment(fake);
+  for (const sdk of ["common", "v1", "v2"]) for (const reads of [0, 1, 5]) for (const pause of [false, true]) {
+    await runWithTaskAuth(async () => {
+      for (let i = 0; i < reads; i++) assert.equal(fake.env.FUNCTIONS_EMULATOR, "true");
+      if (pause) await Promise.resolve();
+      assert.equal(sdkRead(sdk, "OTHER")(fake.env), "1");
+      assert.equal(sdkRead(sdk, "FUNCTIONS_EMULATOR", ":1:2-user")(fake.env), "true");
+      assert.equal(sdkRead(sdk)(fake.env), undefined);
+      assert.equal(sdkRead(sdk)(fake.env), "true");
+      assert.equal(fake.env.FUNCTIONS_EMULATOR, "true");
+    });
+  }
+});
+
+test("only the first provider get is hidden, including across awaits and timers", async () => {
   const fake = target();
   installTaskAuthEnvironment(fake);
   assert.equal(fake.env.FUNCTIONS_EMULATOR, "true");
@@ -27,7 +44,7 @@ test("only the first get is hidden, including across awaits and timers", async (
     assert.equal(Object.getOwnPropertyDescriptor(fake.env, "FUNCTIONS_EMULATOR").value, "true");
     assert.equal(fake.env.OTHER, "1");
     assert.equal(fake.env[Symbol.toStringTag], undefined);
-    assert.equal(fake.env.FUNCTIONS_EMULATOR, undefined);
+    assert.equal(sdkRead("common")(fake.env), undefined);
     assert.equal(fake.env.FUNCTIONS_EMULATOR, "true");
     await Promise.resolve();
     assert.equal(fake.env.FUNCTIONS_EMULATOR, "true");
@@ -44,7 +61,7 @@ test("concurrent scopes consume independent reads while a sibling sees the flag"
   const gate = new Promise(resolve => { release = resolve; });
   const run = () => runWithTaskAuth(async () => {
     await gate;
-    return [fake.env.FUNCTIONS_EMULATOR, fake.env.FUNCTIONS_EMULATOR];
+    return [sdkRead("common")(fake.env), fake.env.FUNCTIONS_EMULATOR];
   });
   const a = run(), b = run();
   assert.equal(fake.env.FUNCTIONS_EMULATOR, "true");
@@ -84,5 +101,5 @@ test("on the real process.env writes, deletes and children still work, and the f
     });`;
   const run = spawnSync(process.execPath, ["-e", script], { encoding: "utf8" });
   assert.equal(run.status, 0, run.stderr);
-  assert.deepEqual(JSON.parse(run.stdout), { outside: "true", inside: null, target: null, child: "sd" });
+  assert.deepEqual(JSON.parse(run.stdout), { outside: "true", inside: "true", target: null, child: "sd" });
 });

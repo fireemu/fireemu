@@ -36,7 +36,17 @@ function supervise(command,args,options){
   if(options.commandOwner)child.on('message',message=>{if(message?.type==='command-exit')commandResult=message;});
   child.stdin?.on('error',()=>{});
   child.stdout?.on('data',data=>{output=(output+data).slice(-65536);});
-  child.stderr?.on('data',data=>{errorOutput=(errorOutput+data).slice(-65536);});
+  let pending='';
+  const forward=line=>{
+    if(/^(warning|note):/.test(line))process.stderr.write(line+'\n');
+  };
+  child.stderr?.setEncoding('utf8').on('data',data=>{
+    errorOutput=(errorOutput+data).slice(-65536);
+    if(options.commandOwner)return;
+    const lines=(pending+data).split('\n');
+    pending=lines.pop().slice(0,65536);
+    for(const line of lines)forward(line);
+  }).on('end',()=>forward(pending));
   const exited=new Promise(resolve=>{
     child.once('error',error=>{result={error};resolve(result);});
     child.once('close',(code,signal)=>{result??=commandResult?.error?{error:Error(commandResult.error)}:commandResult??{code,signal};resolve(result);});
@@ -238,6 +248,18 @@ function assembleWorld(core){
   const control=(method,path,body)=>waitsForIdle(method,path)
     ?queue.waiting(async signal=>{check(core);return requestFor(core.current,method,path,body,anySignal(idleSignal(body),signal));})
     :queue.ordered(async()=>{check(core);return requestFor(core.current,method,path,body);});
+  let lastCheckedFailures={deadLettered:0,tasksFailed:0};
+  const failureDetail=async(active,signal)=>{
+    for(const endpoint of ['invocations','history']){
+      try{
+        const data=await requestFor(active,'GET',`/v1/sessions/default/functions/${endpoint}`,undefined,anySignal(signal,AbortSignal.timeout(1000)));
+        const rows=Array.isArray(data)?data:data?.invocations??data?.history;
+        const row=rows?.findLast(entry=>entry.error||/^(failed|error|timeout)/i.test(entry.outcome??entry.status))??data?.deadLetters?.at(-1);
+        if(row)return ` (${row.function??row.functionName??'unknown'}: ${String(row.error?.message??row.error??row.outcome??row.status).slice(0,240)})`;
+      }catch{/* Diagnostics are optional on older daemons. */}
+    }
+    return '';
+  };
   const awaitIdle=async(settings={})=>{
     const {scope='all',timeoutSeconds=30,failOnError=false}=settings;
     if(typeof failOnError!=='boolean')throw TypeError('failOnError must be a boolean');
@@ -245,16 +267,28 @@ function assembleWorld(core){
     if(typeof timeoutSeconds!=='number'||!Number.isFinite(timeoutSeconds)||timeoutSeconds<0||timeoutSeconds>600)throw TypeError('timeoutSeconds must be a number from 0 through 600');
     const body={scope,timeoutSeconds};
     const path='/v1/sessions/default:awaitIdle';
-    if(!failOnError||!functionsSelected(core.services))return control('POST',path,body);
+    if(!functionsSelected(core.services))return control('POST',path,body);
     return queue.waiting(async signal=>{
       check(core);
       const active=core.current;
       const counts=async()=>failureCounts(await requestFor(active,'GET','/v1/sessions/default/functions',undefined,signal));
-      const before=await counts();
+
       const idle=await requestFor(active,'POST',path,body,anySignal(idleSignal(body),signal));
+      if(!failOnError&&idle?.status==null)return idle;
       const after=idle?.status==null?await counts():failureCounts(idle.status);
       if(idle?.status==null)after.deadLettered=Math.max(after.deadLettered,Number(idle?.deadLettered??0));
-      checkFailures(before,after,'awaitIdle');
+      const before=lastCheckedFailures;
+      lastCheckedFailures={
+        deadLettered:Math.max(before.deadLettered,after.deadLettered),
+        tasksFailed:Math.max(before.tasksFailed,after.tasksFailed),
+      };
+      if(failOnError){
+        try{checkFailures(before,after,'awaitIdle');}
+        catch(error){
+          error.message+=await failureDetail(active,signal);
+          throw error;
+        }
+      }
       return idle;
     });
   };
@@ -319,7 +353,7 @@ function assembleWorld(core){
   const restoreSnapshot=name=>requestFor(
     core.current,'POST',`/v1/sessions/default/snapshots/${encodeURIComponent(name)}:restore`,{waitForFunctions:true},
     AbortSignal.timeout(options.requestTimeoutMs??80_000),
-  );
+  ).then(()=>{lastCheckedFailures=failureCounts();});
   const restoreBaseline=async()=>{
     if(!core.current.hasBaseline){
       throw Error(`test world cannot reset state: startup baseline snapshot was not captured${core.current.baselineError?.message?` (${core.current.baselineError.message})`:''}`,{cause:core.current.baselineError});
@@ -611,6 +645,7 @@ function assembleWorld(core){
       return queue.exclusive(async()=>{
         check(core);
         await core.restart(restoreBaseline);
+        lastCheckedFailures=failureCounts();
         lastAppliedEnv=core.current.environment;
         for(const target of ownedEnvTargets){
           const stack=globalEnvInjectionStacks.get(target);

@@ -53,7 +53,22 @@ const handler = async (req, res, auth) => {
   const timer = await new Promise(resolve => setTimeout(() => resolve(process.env.FUNCTIONS_EMULATOR), 1));
   res.json({first: first ?? null, later, timer, auth: auth ?? null, marker: 'x-fireemu-task-identity' in req.headers});
 };
+const dispatch = require('./node_modules/firebase-functions/lib/common/providers/tasks.js');
+let initialized;
+const onInit = cb => () => { initialized ??= cb(); };
+const init = onInit(() => process.env.FUNCTIONS_EMULATOR);
 const task = (req, res) => {
+  init();
+  if (initialized !== 'true') throw Error('onInit missed emulator flag');
+  return dispatch(req, res, handler);
+};
+task.__endpoint = {platform:'gcfv1', taskQueueTrigger:{}};
+const http = (req, res) => handler(req, res);
+http.__endpoint = {platform:'gcfv1', httpsTrigger:{}};
+module.exports = {task, http};
+`;
+const provider = `
+module.exports = (req, res, handler) => {
   let auth;
   if (!process.env.FUNCTIONS_EMULATOR && req.headers.authorization?.startsWith('Bearer ')) {
     const payload = req.headers.authorization.slice(7).split('.')[1];
@@ -61,16 +76,13 @@ const task = (req, res) => {
   }
   return handler(req, res, auth);
 };
-task.__endpoint = {platform:'gcfv1', taskQueueTrigger:{}};
-const http = (req, res) => handler(req, res);
-http.__endpoint = {platform:'gcfv1', httpsTrigger:{}};
-module.exports = {task, http};
 `;
 
 async function start(t, {profile}={}) {
   const dir=await mkdtemp(join(tmpdir(),'fireemu-generation-'));
   const put=async(p,content)=>{const path=join(dir,p);await mkdir(dirname(path),{recursive:true});await writeFile(path,content);};
   await put('package.json',JSON.stringify({private:true,main:'index.cjs'}));await put('index.cjs',fixtureSource);
+  await put('node_modules/firebase-functions/lib/common/providers/tasks.js', provider);
   await put('node_modules/express/package.json',JSON.stringify({name:'express',version:'5.0.0',main:'index.cjs'}));
   await put('node_modules/express/index.cjs',expressDouble);
   await put('node_modules/firebase-functions/package.json',JSON.stringify({name:'firebase-functions',version:'7.3.2',main:'index.cjs',exports:{'.':'./index.cjs','./https':'./https.cjs','./v2/options':'./options.cjs'}}));
@@ -103,23 +115,23 @@ async function start(t, {profile}={}) {
 test('strict marked tasks build auth while the handler and timer see the flag', {timeout:10000}, async t => {
   const f = await start(t, {profile:'strict'});
   for (let i = 0; i < 2; i++) {
-    const response = await f.httpCall('task', {}, {headers:{'x-fireemu-task-identity':'1', authorization:'Bearer e30.eyJzdWIiOiJ0YXNrIn0.'}});
+    const response = await f.httpCall('task', {}, {headers:{'x-fireemu-task-identity':'1', authorization:'Bearer e30.eyJ1aWQiOiJ0YXNrIn0.'}});
     assert.equal(response.status, 200);
-    assert.deepEqual(JSON.parse(response.text), {first:'true', later:'true', timer:'true', auth:{sub:'task'}, marker:false});
+    assert.deepEqual(JSON.parse(response.text), {first:'true', later:'true', timer:'true', auth:{uid:'task'}, marker:false});
   }
-  for (const headers of [{authorization:'Bearer e30.eyJzdWIiOiJ0YXNrIn0.'}, {'x-fireemu-task-identity':'yes', authorization:'Bearer e30.eyJzdWIiOiJ0YXNrIn0.'}]) {
+  for (const headers of [{authorization:'Bearer e30.eyJ1aWQiOiJ0YXNrIn0.'}, {'x-fireemu-task-identity':'yes', authorization:'Bearer e30.eyJ1aWQiOiJ0YXNrIn0.'}]) {
     const response = await f.httpCall('task', {}, {headers});
     assert.equal(response.status, 200);
     assert.deepEqual(JSON.parse(response.text), {first:'true', later:'true', timer:'true', auth:null, marker:false});
   }
-  const response = await f.httpCall('http', {}, {headers:{'x-fireemu-task-identity':'1', authorization:'Bearer e30.eyJzdWIiOiJ0YXNrIn0.'}});
+  const response = await f.httpCall('http', {}, {headers:{'x-fireemu-task-identity':'1', authorization:'Bearer e30.eyJ1aWQiOiJ0YXNrIn0.'}});
   assert.equal(response.status, 200);
   assert.deepEqual(JSON.parse(response.text), {first:'true', later:'true', timer:'true', auth:null, marker:false});
 });
 
 test('emulator profile removes the marker without hiding the flag', {timeout:10000}, async t => {
   const f = await start(t, {profile:'emulator'});
-  const response = await f.httpCall('task', {}, {headers:{'x-fireemu-task-identity':'1', authorization:'Bearer e30.eyJzdWIiOiJ0YXNrIn0.'}});
+  const response = await f.httpCall('task', {}, {headers:{'x-fireemu-task-identity':'1', authorization:'Bearer e30.eyJ1aWQiOiJ0YXNrIn0.'}});
   assert.equal(response.status, 200);
   assert.deepEqual(JSON.parse(response.text), {first:'true', later:'true', timer:'true', auth:null, marker:false});
 });

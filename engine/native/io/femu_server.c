@@ -1459,7 +1459,8 @@ static bool init_appcheck(femu_server_t *srv, const femu_server_config_t *cfg) {
  * debug-token management routes check the control token themselves on every method. `false` leaves the request to
  * the ordinary routing (not an App Check route, or App Check is not enabled). */
 static bool serve_appcheck_route(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req) {
-  bool cert = srv_bytes_eq(req->path_raw.ptr, req->path_raw.len, (const uint8_t *)FEMU_AUTH_CERT_PATH, sizeof(FEMU_AUTH_CERT_PATH) - 1U);
+  bool cert = srv_bytes_eq(req->path_raw.ptr, req->path_raw.len, (const uint8_t *)FEMU_AUTH_CERT_PATH, sizeof(FEMU_AUTH_CERT_PATH) - 1U) ||
+              (femu_bearer_session_signs(&srv->services) && femu_slice_eq(req->path_raw, femu_slice_from_cstr(FEMU_AUTH_SESSION_CERT_PATH)));
   bool shared = femu_bearer_session_signs(&srv->services) && femu_slice_eq(req->path_raw, femu_slice_from_cstr("/v1/jwks"));
   bool appcheck = femu_appcheck_is_served(srv->services.appcheck) && femu_appcheck_is_route(req->path_raw);
   if (!cert && !shared && !appcheck) return false;

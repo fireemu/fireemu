@@ -357,6 +357,7 @@ def auth_certificates(binary, signing):
         if signing == "unsigned-emulator":
             assert url is None and certs == {}
             return
+        assert d.call(addr, "GET", "/identitytoolkit/v3/relyingparty/publicKeys") == (200, certs)
         assert url == "http://" + addr + "/v1/jwks"
         status, keys = d.call(addr, "GET", "/v1/jwks")
         assert status == 200

@@ -22,6 +22,12 @@ async function startMockClockWorld(t, initialTasksMs, failure, services = ['fire
         res.writeHead(status, { 'content-type': 'application/json', 'content-length': buf.length });
         res.end(buf);
       };
+      if (req.url === '/v1/sessions/default/functions/invocations' && failure === 'restoreTask') {
+        return send(200, {invocations:[{functionName:'dispatch', error:{message:'task error'}}]});
+      }
+      if (req.url === '/v1/sessions/default/functions/history') return send(200, {history:[
+        { function:'seed', outcome:'failed: boom' }, { function:'later', outcome:'success' },
+      ]});
       if (req.url === '/v1/sessions/default/functions') {
         if (!services.some(service => service.split(':')[0] === 'functions')) {
           return send(404, { error: { message: 'NOT_FOUND : no functions runtime is configured' } });
@@ -48,8 +54,9 @@ async function startMockClockWorld(t, initialTasksMs, failure, services = ['fire
         return send(200, { clock: { clock: new Date(nowMs).toISOString(), frozen: true } });
       }
       if (req.url === '/v1/sessions/default:awaitIdle' || req.url === '/v1/sessions/default/functions:awaitIdle') {
+        if (failure === 'nullStatus') return send(200, {idle:true, status:null, deadLettered:7});
         const pending = tasks.filter(tk => !tk.fired);
-        if (failure?.startsWith('restore')) return send(200, { idle: true, status: {
+        if (failure?.startsWith('restore')) return send(200, { idle: true, deadLettered:99, status: {
           deadLettered: Number(failure === 'restoreEvent'), tasks: { failedTotal: Number(failure === 'restoreTask') },
         } });
         if (pending.length === 0) return send(200, failure === "idle" ? { idle: true, deadLettered: 4 } : { idle: true });
@@ -96,6 +103,7 @@ async function startMockClockWorld(t, initialTasksMs, failure, services = ['fire
   t.after(() => rm(dir, { recursive: true, force: true }));
   const bin = join(dir, 'mock-fireemu');
   const script = `#!/bin/sh
+${failure === 'warn' ? "printf 'prefix warning: ignore\\nwarning: first\\nnote: second\\n' >&2" : ""}
 ready=""
 while [ $# -gt 0 ]; do
   if [ "$1" = "--ready-file" ]; then ready="$2"; shift 2; continue; fi
@@ -267,18 +275,52 @@ test('wireBrowser installs only the public browser payload before navigation', a
 test('awaitIdle checks only new failures when requested', async t => {
   for (const failure of ['restoreEvent', 'restoreTask']) {
     const { world, getStatusCalls } = await startMockClockWorld(t, [], failure, ['functions']);
-    await assert.rejects(world.awaitIdle({ failOnError: true }), failure === 'restoreTask' ? /1 failed task/ : /1 dead-lettered/);
-    assert.equal(getStatusCalls(), 1);
+    await assert.rejects(world.awaitIdle({ failOnError: true }), failure === 'restoreTask' ? /1 failed task.*dispatch.*task error/ : /1 dead-lettered/);
+    assert.equal(getStatusCalls(), 0);
+    await world.resetState();
+    const results = await Promise.allSettled([world.awaitIdle({failOnError:true}), world.awaitIdle({failOnError:true})]);
+    assert.equal(results.filter(result => result.status === 'rejected').length, 1);
+    await world.resetState();
+    await world.awaitIdle();
+    assert.ok((await world.awaitIdle({failOnError:true})).idle);
   }
   for (const failure of ['event', 'task', 'idle']) {
     const { world } = await startMockClockWorld(t, failure === 'idle' ? [] : [0], failure, ['functions']);
     await assert.rejects(world.awaitIdle({ failOnError: 1 }), /boolean/);
     await assert.rejects(world.awaitIdle({ scope: 'runnable', failOnError: true }),
-      failure === 'task' ? /awaitIdle: 1 failed task/ : /awaitIdle: 1 dead-lettered/);
+      failure === 'task' ? /6 failed task/ : /awaitIdle: 4 dead-lettered/);
     assert.ok((await world.awaitIdle()).idle);
     assert.ok((await world.awaitIdle({ failOnError: false })).idle);
     if (failure !== 'idle') assert.ok((await world.awaitIdle({ failOnError: true })).idle);
   }
   const { world } = await startMockClockWorld(t, []);
   assert.ok((await world.awaitIdle({ failOnError: true })).idle);
+});
+
+test('completed failures are reported once per world and again after restore or reset', async t => {
+  const { world } = await startMockClockWorld(t, [], 'event', ['functions']);
+  await world.checkpoint('saved');
+  for (const reset of [async () => {}, () => world.restore('saved'), () => world.resetState(), () => world.reset()]) {
+    await reset();
+    await assert.rejects(world.awaitIdle({failOnError:true}), /3 dead-lettered.*5 failed task.*seed.*boom/);
+    assert.ok((await world.awaitIdle({failOnError:true})).idle);
+  }
+});
+
+test('daemon diagnostics forward only warnings and notes', async t => {
+  const lines = [];
+  const stub = t.mock.method(process.stderr, 'write', line => { lines.push(line); return true; });
+  await startMockClockWorld(t, [], 'warn');
+  stub.mock.restore();
+  assert.deepEqual(lines, ['warning: first\n', 'note: second\n']);
+});
+
+test('legacy idle responses without status skip default probes and report the larger dead-letter count', async t => {
+  for (const failure of ['nullStatus', 'idle']) {
+    const { world, getStatusCalls } = await startMockClockWorld(t, [], failure, ['functions']);
+    await world.awaitIdle();
+    assert.equal(getStatusCalls(), 0);
+    await assert.rejects(world.awaitIdle({failOnError:true}), failure === 'idle' ? /4 dead-lettered/ : /7 dead-lettered/);
+    assert.equal(getStatusCalls(), 1);
+  }
 });

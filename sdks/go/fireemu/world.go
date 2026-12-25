@@ -90,9 +90,11 @@ type World struct {
 	hasBaseline   bool
 	baselineError error
 
-	mu            sync.Mutex
-	closed        bool
-	checkpointSeq int
+	mu                          sync.Mutex
+	closed                      bool
+	checkpointSeq               int
+	failureEpoch                uint64
+	checkedEvents, checkedTasks float64
 }
 
 var endpointEnvVars = map[string]string{
@@ -481,22 +483,20 @@ func (w *World) awaitIdle(ctx context.Context, scope string, timeoutSeconds int,
 	const path = "/v1/sessions/default/functions"
 	_, functions := w.Endpoints["functions"]
 	check := opts.FailOnError && functions
-	var events, tasks float64
-	if check {
-		before, err := w.request(ctx, "GET", path, nil)
-		if err != nil {
-			return nil, err
-		}
-		events, tasks = failureCounts(before)
-	}
+	w.mu.Lock()
+	epoch := w.failureEpoch
+	w.mu.Unlock()
 	idle, err := w.control(ctx, "POST", "/v1/sessions/default:awaitIdle", map[string]any{
 		"scope":          scope,
 		"timeoutSeconds": timeoutSeconds,
 	}, awaitIdleRequestTimeout(w.client.Timeout, timeoutSeconds))
-	if err != nil || !check {
+	if err != nil || !functions {
 		return idle, err
 	}
 	after, ok := idle["status"].(map[string]any)
+	if !ok && !check {
+		return idle, nil
+	}
 	var idleEvents float64
 	if !ok {
 		after, err = w.request(ctx, "GET", path, nil)
@@ -506,8 +506,16 @@ func (w *World) awaitIdle(ctx context.Context, scope string, timeoutSeconds int,
 		idleEvents, _ = failureCounts(idle)
 	}
 	endEvents, endTasks := failureCounts(after)
-	newEvents, newTasks := max(endEvents, idleEvents)-events, endTasks-tasks
-	if newEvents > 0 || newTasks > 0 {
+	w.mu.Lock()
+	if epoch != w.failureEpoch {
+		w.mu.Unlock()
+		return idle, nil
+	}
+	endEvents = max(endEvents, idleEvents)
+	newEvents, newTasks := endEvents-w.checkedEvents, endTasks-w.checkedTasks
+	w.checkedEvents, w.checkedTasks = max(w.checkedEvents, endEvents), max(w.checkedTasks, endTasks)
+	w.mu.Unlock()
+	if check && (newEvents > 0 || newTasks > 0) {
 		return nil, fmt.Errorf("background functions failed during AwaitIdle: %.0f dead-lettered event(s), %.0f failed task(s)", max(newEvents, 0), max(newTasks, 0))
 	}
 	return idle, nil
@@ -528,8 +536,7 @@ func (w *World) resetState(ctx context.Context) error {
 		}
 		return errors.New("fireemu World cannot ResetState: startup baseline snapshot was not captured")
 	}
-	_, err := w.request(ctx, "POST", "/v1/sessions/default/snapshots/"+url.PathEscape(baselineSnapshot)+":restore", map[string]any{"waitForFunctions": true})
-	return err
+	return w.restore(ctx, baselineSnapshot)
 }
 
 // Rebaseline atomically recaptures the startup baseline snapshot after suite-level setup.
@@ -581,6 +588,12 @@ func (w *World) restore(ctx context.Context, name string) error {
 		return errors.New("checkpoint name must be non-empty")
 	}
 	_, err := w.request(ctx, "POST", "/v1/sessions/default/snapshots/"+url.PathEscape(name)+":restore", map[string]any{"waitForFunctions": true})
+	if err == nil {
+		w.mu.Lock()
+		w.failureEpoch++
+		w.checkedEvents, w.checkedTasks = 0, 0
+		w.mu.Unlock()
+	}
 	return err
 }
 
