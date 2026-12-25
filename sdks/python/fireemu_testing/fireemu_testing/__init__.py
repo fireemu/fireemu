@@ -13,6 +13,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -304,6 +305,63 @@ class TestWorldClock:
         return {"clock": clock, "timers": timers, "idle": idle}
 
 
+class _Diagnostics:
+    def __init__(self, output: Any = None) -> None:
+        self.output = output
+        self.pending = bytearray()
+        self.drop = False
+
+    def write(self, data: bytes) -> None:
+        for index, part in enumerate(data.split(b"\n")):
+            if index:
+                self.finish()
+            if self.drop:
+                continue
+            take = min(len(part), max(0, 8 - len(self.pending)))
+            self.pending.extend(part[:take])
+            if len(self.pending) == 8 and not self.pending.startswith((b"warning:", b"note:")):
+                self.drop = True
+            else:
+                self.pending.extend(part[take:take + 131072 - len(self.pending)])
+
+    def finish(self) -> None:
+        if self.pending.startswith((b"warning:", b"note:")):
+            try:
+                (sys.stderr if self.output is None else self.output).write(self.pending.decode("utf-8", "replace") + "\n")
+            except (OSError, ValueError, AttributeError):
+                pass
+        self.pending.clear()
+        self.drop = False
+
+
+def _drain_stderr(stream: Any, path: Path) -> None:
+    diagnostics = _Diagnostics()
+    try:
+        log = path.open("wb", buffering=0)
+    except OSError:
+        log = None
+    try:
+        with stream:
+            while data := stream.read1(16384):
+                if log is not None:
+                    try:
+                        log.write(data)
+                    except OSError:
+                        try:
+                            log.close()
+                        except OSError:
+                            pass
+                        log = None
+                diagnostics.write(data)
+    finally:
+        diagnostics.finish()
+        if log is not None:
+            try:
+                log.close()
+            except OSError:
+                pass
+
+
 class TestWorld:
     """Isolated fireemu daemon managed via `--ready-file` and `--owner-stdin`."""
 
@@ -354,7 +412,7 @@ class TestWorld:
         self._cwd = str(cwd) if cwd is not None else None
         self._dir = Path(tempfile.mkdtemp(prefix="fireemu-py-world-"))
         self._proc: subprocess.Popen[bytes] | None = None
-        self._stderr_file: Any = None
+        self._reader: threading.Thread | None = None
         self._stderr_path = self._dir / "daemon.stderr.log"
         self._disposed = False
         self._has_baseline = False
@@ -432,22 +490,28 @@ class TestWorld:
         args.extend(self._extra_args)
 
         try:
-            self._stderr_file = open(self._stderr_path, "wb")
             daemon_env = {k: v for k, v in os.environ.items() if k not in _MANAGED_ENV_VARS}
             self._proc = subprocess.Popen(
                 args,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL,
-                stderr=self._stderr_file,
+                stderr=subprocess.PIPE,
                 cwd=self._cwd,
                 env=daemon_env,
             )
+            reader = threading.Thread(target=_drain_stderr, args=(self._proc.stderr, self._stderr_path), daemon=True)
+            reader.start()
+            self._reader = reader
             deadline = time.monotonic() + self._startup_timeout_s
             # tmt:ignore the clock never reads the deadline's exact instant in a way a test can fix
             while time.monotonic() < deadline:
                 if self._proc.poll() is not None:
-                    self._stderr_file.flush()
-                    stderr = self._stderr_path.read_text(encoding="utf-8", errors="replace")
+                    reader.join(timeout=2.0)
+                    self._reader = None
+                    try:
+                        stderr = self._stderr_path.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        stderr = ""
                     raise RuntimeError(f"fireemu exited before becoming ready: {stderr}")
                 if ready_file.is_file():
                     try:
@@ -709,12 +773,8 @@ class TestWorld:
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait(timeout=5.0)
-            if self._stderr_file is not None:
-                try:
-                    self._stderr_file.close()
-                except OSError:
-                    pass
-                self._stderr_file = None
+            if self._reader is not None:
+                self._reader.join(timeout=2.0)
         shutil.rmtree(self._dir, ignore_errors=True)
 
     def __enter__(self) -> TestWorld:

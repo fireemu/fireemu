@@ -1,6 +1,7 @@
 package io.fireemu.testing;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.URI;
 import java.net.URLEncoder;
@@ -42,6 +43,7 @@ public final class TestWorld implements AutoCloseable {
 
     private final String projectId;
     private final Path tempDir;
+    private final Thread stderrReader;
     private final Process process;
     private final OutputStream stdin;
     private final HttpClient httpClient;
@@ -110,16 +112,18 @@ public final class TestWorld implements AutoCloseable {
             pb.directory(options.workDir().toFile());
         }
         pb.redirectOutput(ProcessBuilder.Redirect.DISCARD);
-        pb.redirectError(stderrFile.toFile());
 
         this.process = pb.start();
         this.stdin = process.getOutputStream();
-        this.httpClient = HttpClient.newBuilder()
-            .followRedirects(HttpClient.Redirect.NEVER)
-            .connectTimeout(Duration.ofSeconds(10))
-            .build();
-
+        this.stderrReader = new Thread(() -> drainDiagnostics(process.getErrorStream(), stderrFile),
+                "fireemu-stderr-" + process.pid());
+        stderrReader.setDaemon(true);
+        stderrReader.start();
         try {
+            this.httpClient = HttpClient.newBuilder()
+                .followRedirects(HttpClient.Redirect.NEVER)
+                .connectTimeout(Duration.ofSeconds(10))
+                .build();
             Map<String, Object> desc = waitForReady(readyFile, stderrFile, options.startupTimeout());
             String controlUrl = String.valueOf(desc.get("controlUrl")).replaceAll("/+$", "");
             this.controlOrigin = URI.create(controlUrl);
@@ -203,13 +207,98 @@ public final class TestWorld implements AutoCloseable {
         throw new IllegalStateException("fireemu binary not found on PATH or FIREEMU_BINARY_PATH");
     }
 
+    private static final class DiagnosticLine extends java.io.ByteArrayOutputStream {
+        private static final int LIMIT = 128 * 1024;
+        private boolean drop;
+
+        void append(byte[] chunk, int start, int len) {
+            if (drop) return;
+            int head = Math.min(len, Math.max(0, 8 - size()));
+            write(chunk, start, head);
+            if (size() < 8) return;
+            if (size() == 8 && !matches(toString(StandardCharsets.UTF_8))) {
+                drop = true;
+                return;
+            }
+            write(chunk, start + head, Math.min(len - head, LIMIT - size()));
+        }
+
+        private boolean matches(String line) {
+            return line.startsWith("warning:") || line.startsWith("note:");
+        }
+
+        void forward() {
+            String line = toString(StandardCharsets.UTF_8);
+            if (matches(line)) System.err.print(line + "\n");
+            reset();
+            drop = false;
+        }
+    }
+
+    private static void drainDiagnostics(InputStream input, Path file) {
+        var pending = new DiagnosticLine();
+        OutputStream destination;
+        try {
+            destination = Files.newOutputStream(file);
+        } catch (IOException ignored) {
+            destination = OutputStream.nullOutputStream();
+        }
+        try (InputStream stream = input; OutputStream log = destination) {
+            byte[] chunk = new byte[16384];
+            int count;
+            boolean logging = true;
+            while (!Thread.currentThread().isInterrupted() && (count = stream.read(chunk)) != -1) {
+                if (logging) {
+                    try {
+                        log.write(chunk, 0, count);
+                    } catch (IOException ignored) {
+                        logging = false;
+                    }
+                }
+                int start = 0;
+                for (int i = 0; i < count; i++) {
+                    if (chunk[i] == '\n') {
+                        pending.append(chunk, start, i - start);
+                        pending.forward();
+                        start = i + 1;
+                    }
+                }
+                pending.append(chunk, start, count - start);
+            }
+        } catch (IOException ignored) {
+            // The process may have closed its streams during teardown.
+        } finally {
+            pending.forward();
+        }
+    }
+
+    private boolean diagnosticsWaited;
+
+    private void awaitDiagnostics() throws InterruptedException {
+        if (diagnosticsWaited) return;
+        diagnosticsWaited = true;
+        try {
+            stderrReader.join(2000);
+        } finally {
+            if (stderrReader.isAlive()) stderrReader.interrupt();
+        }
+    }
+
     @SuppressWarnings("unchecked")
     private Map<String, Object> waitForReady(Path readyFile, Path stderrFile, Duration timeout)
             throws IOException, InterruptedException {
         long deadline = System.nanoTime() + timeout.toNanos();
         while (System.nanoTime() < deadline) {
             if (!process.isAlive()) {
-                String stderr = Files.exists(stderrFile) ? Files.readString(stderrFile) : "";
+                awaitDiagnostics();
+                String stderr = "";
+                if (Files.exists(stderrFile)) {
+                    try {
+                        stderr = new String(Files.readAllBytes(stderrFile), StandardCharsets.UTF_8);
+                    } catch (IOException ignored) {
+                        // Preserve the daemon exit code if the temporary log is unreadable.
+                    }
+                }
                 throw new IllegalStateException("fireemu exited before ready (" + process.exitValue() + "): " + stderr);
             }
             if (Files.isRegularFile(readyFile)) {
@@ -394,16 +483,22 @@ public final class TestWorld implements AutoCloseable {
         } catch (IOException ignored) {
         }
         if (process.isAlive()) {
-            process.destroy();
+            // Process.destroy() also closes the stderr pipe before the reader can drain it.
+            process.toHandle().destroy();
             try {
                 if (!process.waitFor(5, TimeUnit.SECONDS)) {
-                    process.destroyForcibly();
+                    process.toHandle().destroyForcibly();
                     process.waitFor(5, TimeUnit.SECONDS);
                 }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                process.destroyForcibly();
+                process.toHandle().destroyForcibly();
             }
+        }
+        try {
+            awaitDiagnostics();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
         deleteRecursively(tempDir);
     }

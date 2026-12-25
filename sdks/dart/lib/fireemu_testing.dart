@@ -7,6 +7,7 @@ library fireemu_testing;
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 const String _baselineSnapshot = '__fireemu_baseline__';
 
@@ -82,6 +83,7 @@ class TestWorld {
 
   final Directory? _tempDir;
   final Process? _process;
+  final Future<void> Function()? _stderrDone;
   final TestWorld? _parent;
   final HttpClient _httpClient;
   final Duration _requestTimeout;
@@ -102,6 +104,7 @@ class TestWorld {
     required this.hostingUrl,
     Directory? tempDir,
     Process? process,
+    Future<void> Function()? stderrDone,
     TestWorld? parent,
     required HttpClient httpClient,
     required Duration requestTimeout,
@@ -111,6 +114,7 @@ class TestWorld {
     Object? baselineError,
   })  : _tempDir = tempDir,
         _process = process,
+        _stderrDone = stderrDone,
         _parent = parent,
         _httpClient = httpClient,
         _requestTimeout = requestTimeout,
@@ -189,8 +193,8 @@ class TestWorld {
       args,
       workingDirectory: options.workingDirectory,
     );
-    final stderrBuf = StringBuffer();
-    process.stderr.transform(utf8.decoder).listen(stderrBuf.write);
+    final stderrBuf = BytesBuilder();
+    final stderrDone = _drainStderr(process, stderrBuf);
     process.stdout.drain<void>();
 
     int? exitCode;
@@ -204,7 +208,10 @@ class TestWorld {
         readyFile: readyFile,
         timeout: options.startupTimeout,
         getExitCode: () => exitCode,
-        getStderr: () => stderrBuf.toString(),
+        getStderr: () async {
+          await stderrDone();
+          return utf8.decode(stderrBuf.takeBytes(), allowMalformed: true);
+        },
       );
 
       final controlUrlStr = (desc['controlUrl'] as String).replaceAll(RegExp(r'/+$'), '');
@@ -244,6 +251,7 @@ class TestWorld {
         hostingUrl: hostingUrl,
         tempDir: tempDir,
         process: process,
+        stderrDone: stderrDone,
         httpClient: httpClient,
         requestTimeout: options.requestTimeout,
         controlOrigin: controlOrigin,
@@ -266,10 +274,7 @@ class TestWorld {
       return world;
     } catch (_) {
       httpClient.close(force: true);
-      try {
-        await process.stdin.close();
-      } catch (_) {}
-      process.kill();
+      await _stop(process, stderrDone);
       if (await tempDir.exists()) {
         await tempDir.delete(recursive: true);
       }
@@ -305,18 +310,93 @@ class TestWorld {
     throw StateError('fireemu binary not found on PATH or FIREEMU_BINARY_PATH');
   }
 
+  static Future<void> Function() _drainStderr(Process process, BytesBuilder log) {
+    // Prevent asynchronous EPIPE/broken-pipe writes to parent stderr from crashing the isolate.
+    stderr.done.ignore();
+    final done = Completer<void>();
+    final pending = <int>[];
+    var drop = false;
+    bool matches(String line) =>
+        line.startsWith('warning:') || line.startsWith('note:');
+
+    void append(List<int> chunk, int start, int end) {
+      if (drop) return;
+      final head = (start + 8 - pending.length).clamp(start, end);
+      pending.addAll(chunk.getRange(start, head));
+      if (pending.length < 8) return;
+      if (pending.length == 8 && !matches(String.fromCharCodes(pending))) {
+        drop = true;
+        return;
+      }
+      final limit = (head + 128 * 1024 - pending.length).clamp(head, end);
+      pending.addAll(chunk.getRange(head, limit));
+    }
+
+    void forward() {
+      final line = utf8.decode(pending, allowMalformed: true);
+      if (!drop && matches(line)) {
+        try {
+          stderr.write('$line\n');
+        } catch (_) {
+          // A closed diagnostic sink must not obstruct teardown.
+        }
+      }
+      pending.clear();
+      drop = false;
+    }
+
+    final subscription = process.stderr.listen((chunk) {
+      final remaining = 1024 * 1024 - log.length;
+      if (remaining > 0) {
+        log.add(chunk.length <= remaining ? chunk : chunk.sublist(0, remaining));
+      }
+      var start = 0;
+      for (var i = 0; i < chunk.length; i++) {
+        if (chunk[i] != 10) continue;
+        append(chunk, start, i);
+        forward();
+        start = i + 1;
+      }
+      append(chunk, start, chunk.length);
+    }, onError: (Object _) {}, onDone: () {
+      forward();
+      done.complete();
+    });
+
+    Future<void>? wait;
+    return () => wait ??= done.future.timeout(const Duration(seconds: 2),
+        onTimeout: () {
+      forward();
+      unawaited(subscription.cancel().catchError((Object _) {}));
+    });
+  }
+
+  static Future<void> _stop(Process process, Future<void> Function() stderrDone) async {
+    try {
+      await process.stdin.close();
+    } catch (_) {}
+    process.kill(ProcessSignal.sigterm);
+    try {
+      await process.exitCode.timeout(const Duration(seconds: 5));
+    } on TimeoutException {
+      process.kill(ProcessSignal.sigkill);
+      await process.exitCode;
+    }
+    await stderrDone();
+  }
+
   static Future<Map<String, dynamic>> _waitForReady({
     required Process process,
     required File readyFile,
     required Duration timeout,
     required int? Function() getExitCode,
-    required String Function() getStderr,
+    required Future<String> Function() getStderr,
   }) async {
     final deadline = DateTime.now().add(timeout);
     while (DateTime.now().isBefore(deadline)) {
       final code = getExitCode();
       if (code != null) {
-        throw StateError('fireemu exited before ready ($code): ${getStderr()}');
+        throw StateError('fireemu exited before ready ($code): ${await getStderr()}');
       }
       if (await readyFile.exists()) {
         try {
@@ -566,15 +646,7 @@ class TestWorld {
     _closed = true;
     final proc = _process;
     if (proc != null) {
-      try {
-        await proc.stdin.close();
-      } catch (_) {}
-      proc.kill(ProcessSignal.sigterm);
-      try {
-        await proc.exitCode.timeout(const Duration(seconds: 5));
-      } catch (_) {
-        proc.kill(ProcessSignal.sigkill);
-      }
+      await _stop(proc, _stderrDone!);
     }
     _httpClient.close(force: true);
     final dir = _tempDir;

@@ -225,19 +225,37 @@ func New(opts Options) (*World, error) {
 	cmd := exec.Command(bin, args...)
 	cmd.Dir = opts.WorkDir
 	cmd.Env = scrubbedAmbientEnv(nil)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	stdin, err := cmd.StdinPipe()
+	stderr := diagnostics{output: os.Stderr}
+	cmd.WaitDelay = 2 * time.Second
+	// WaitDelay alone cannot interrupt a copy blocked writing to the parent.
+	input, writer, err := os.Pipe()
 	if err != nil {
 		_ = os.RemoveAll(dir)
 		return nil, err
 	}
+	defer writer.Close()
+	cmd.Stderr = writer
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		input.Close()
+		_ = os.RemoveAll(dir)
+		return nil, err
+	}
 	if err := cmd.Start(); err != nil {
+		input.Close()
 		_ = stdin.Close()
 		_ = os.RemoveAll(dir)
 		return nil, err
 	}
 
+	writer.Close()
+	drained := make(chan struct{})
+	go func() {
+		defer close(drained)
+		defer input.Close()
+		_, _ = io.Copy(&stderr, input)
+		stderr.finish()
+	}()
 	exited := make(chan error, 1)
 	w := &World{
 		ProjectID: projectID,
@@ -254,14 +272,22 @@ func New(opts Options) (*World, error) {
 		workDir: opts.WorkDir,
 	}
 
-	go func() { exited <- cmd.Wait() }()
+	go func() {
+		err := cmd.Wait()
+		select {
+		case <-drained:
+		case <-time.After(cmd.WaitDelay):
+			input.Close()
+		}
+		exited <- err
+	}()
 
 	deadline := time.Now().Add(startupTimeout)
 	for time.Now().Before(deadline) {
 		select {
 		case err := <-exited:
 			_ = os.RemoveAll(dir)
-			return nil, fmt.Errorf("fireemu exited before ready (%v): %s", err, stderr.String())
+			return nil, fmt.Errorf("fireemu exited before ready (%v): %s", err, stderr.message())
 		default:
 		}
 		raw, err := os.ReadFile(readyFile)
@@ -290,6 +316,56 @@ func New(opts Options) (*World, error) {
 	}
 	_ = w.Close()
 	return nil, errors.New("fireemu test world startup timed out")
+}
+
+type diagnostics struct {
+	mu      sync.Mutex
+	log     bytes.Buffer
+	drop    bool
+	pending []byte
+	output  io.Writer
+}
+
+func (d *diagnostics) message() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.log.String()
+}
+
+func (d *diagnostics) matches() bool {
+	return bytes.HasPrefix(d.pending, []byte("warning:")) || bytes.HasPrefix(d.pending, []byte("note:"))
+}
+
+func (d *diagnostics) Write(data []byte) (int, error) {
+	d.mu.Lock()
+	d.log.Write(data[:min(len(data), (1<<20)-d.log.Len())])
+	d.mu.Unlock()
+	n := len(data)
+	for {
+		line, rest, found := bytes.Cut(data, []byte("\n"))
+		if !d.drop {
+			head := min(len(line), max(0, 8-len(d.pending)))
+			d.pending = append(d.pending, line[:head]...)
+			d.drop = len(d.pending) == 8 && !d.matches()
+			if !d.drop {
+				line = line[head:]
+				d.pending = append(d.pending, line[:min(len(line), (128<<10)-len(d.pending))]...)
+			}
+		}
+		if !found {
+			return n, nil
+		}
+		d.finish()
+		data = rest
+	}
+}
+
+func (d *diagnostics) finish() {
+	if d.matches() {
+		_, _ = d.output.Write(append(d.pending, '\n'))
+	}
+	d.drop = false
+	d.pending = d.pending[:0]
 }
 
 func parseEndpoint(raw string) Endpoint {

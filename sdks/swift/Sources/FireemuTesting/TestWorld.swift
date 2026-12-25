@@ -103,6 +103,54 @@ private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
     }
 }
 
+private let diagnosticLock = NSLock()
+
+struct DiagnosticLine {
+    private(set) var pending = Data()
+
+    var matches: Bool {
+        pending.starts(with: "warning:".utf8) || pending.starts(with: "note:".utf8)
+    }
+
+    mutating func append(_ bytes: Data) {
+        let head = bytes.prefix(max(0, 8 - pending.count))
+        pending.append(head)
+        guard matches else { return }
+        pending.append(bytes.dropFirst(head.count).prefix(131072 - pending.count))
+    }
+
+    mutating func forward() {
+        if matches {
+            pending.append(10)
+            diagnosticLock.lock()
+            try? FileHandle.standardError.write(contentsOf: pending)
+            diagnosticLock.unlock()
+        }
+        pending.removeAll(keepingCapacity: false)
+    }
+}
+
+private func drainDiagnostics(_ input: FileHandle, log: FileHandle) {
+    defer {
+        try? input.close()
+        try? log.close()
+    }
+    var line = DiagnosticLine()
+    while true {
+        let chunk = input.availableData
+        if chunk.isEmpty { break }
+        try? log.write(contentsOf: chunk)
+        var start = chunk.startIndex
+        for index in chunk.indices where chunk[index] == 10 {
+            line.append(chunk[start..<index])
+            line.forward()
+            start = index + 1
+        }
+        line.append(chunk[start...])
+    }
+    line.forward()
+}
+
 /// Isolated Fireemu daemon managed via `--ready-file` and `--owner-stdin`.
 public final class TestWorld: @unchecked Sendable {
     private static let baselineSnapshot = "__fireemu_baseline__"
@@ -128,6 +176,7 @@ public final class TestWorld: @unchecked Sendable {
 
     private let stateLock = NSLock()
     private let tempDir: URL
+    private let stderrDone = DispatchGroup()
     private let process: Process
     private let stdinPipe: Pipe
     private let session: URLSession
@@ -189,7 +238,8 @@ public final class TestWorld: @unchecked Sendable {
         let pipe = Pipe()
         proc.standardInput = pipe
         proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = stderrHandle
+        let diagnostics = Pipe()
+        proc.standardError = diagnostics
 
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = options.requestTimeoutSeconds
@@ -200,11 +250,25 @@ public final class TestWorld: @unchecked Sendable {
         self.controlToken = ""
 
         do {
-            try proc.run()
+            do {
+                try proc.run()
+            } catch {
+                try? diagnostics.fileHandleForWriting.close()
+                try? diagnostics.fileHandleForReading.close()
+                try? stderrHandle.close()
+                throw error
+            }
+            try? diagnostics.fileHandleForWriting.close()
+            stderrDone.enter()
+            Thread.detachNewThread { [stderrDone] in
+                defer { stderrDone.leave() }
+                drainDiagnostics(diagnostics.fileHandleForReading, log: stderrHandle)
+            }
             let desc = try Self.waitForReady(
                 process: proc,
                 readyFile: readyFile,
                 stderrFile: stderrFile,
+                stderrDone: { self.waitForDiagnostics() },
                 timeout: options.startupTimeoutSeconds
             )
             guard let controlUrlStr = desc["controlUrl"] as? String,
@@ -260,13 +324,15 @@ public final class TestWorld: @unchecked Sendable {
         process: Process,
         readyFile: URL,
         stderrFile: URL,
+        stderrDone: () -> Void,
         timeout: TimeInterval
     ) throws -> [String: Any] {
         let deadline = Date().addingTimeInterval(timeout)
         // tmt:ignore[comparison-boundary] the clock never reads the deadline's exact instant in a way a test can fix
         while Date() < deadline {
             if !process.isRunning {
-                let stderr = (try? String(contentsOf: stderrFile, encoding: .utf8)) ?? ""
+                stderrDone()
+                let stderr = String(decoding: (try? Data(contentsOf: stderrFile)) ?? Data(), as: UTF8.self)
                 throw TestWorldError.startupFailed("fireemu exited before ready (\(process.terminationStatus)): \(stderr)")
             }
             if let data = try? Data(contentsOf: readyFile),
@@ -558,6 +624,14 @@ public final class TestWorld: @unchecked Sendable {
         )
     }
 
+    private var waitedForDiagnostics = false
+
+    private func waitForDiagnostics() {
+        guard !waitedForDiagnostics else { return }
+        waitedForDiagnostics = true
+        _ = stderrDone.wait(timeout: .now() + 2.0)
+    }
+
     public func dispose() {
         let shouldClose: Bool = stateLock.withLock {
             if closed { return false }
@@ -575,8 +649,10 @@ public final class TestWorld: @unchecked Sendable {
             }
             if process.isRunning {
                 kill(process.processIdentifier, SIGKILL)
+                process.waitUntilExit()
             }
         }
+        waitForDiagnostics()
         session.invalidateAndCancel()
         try? FileManager.default.removeItem(at: tempDir)
     }
