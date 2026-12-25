@@ -176,4 +176,17 @@ static inline uint32_t femu_exec_json_escape(uint8_t byte)
   return byte < 32U ? 256U : 0U;
 }
 
+
+static inline bool femu_exec_check_env(bool python, bool custom, size_t sources)
+  _ensures(return == (!python || custom || sources > 1))
+{
+  return !python || custom || sources > 1U;
+}
+
+static inline bool femu_exec_missing_index_refused(bool firebase, bool strict, bool write_missing)
+  _ensures(return == (!firebase || (strict && !write_missing)))
+{
+  return !firebase || (strict && !write_missing);
+}
+
 #endif

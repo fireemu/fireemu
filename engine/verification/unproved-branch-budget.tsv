@@ -27,7 +27,7 @@ native/functions/femu_functions_runtime.c	rt_spawn_worker	95
 native/hosting/femu_hosting.c	match_pattern	48
 native/io/femu_firebase_json.c	fbj_emulators	40
 native/io/femu_server.c	drain_http1_requests	60
-native/io/femu_server.c	femu_server_init_with_suite_import	89
+native/io/femu_server.c	femu_server_init_with_suite_import	88
 native/io/femu_server.c	handle_control_http1	99
 native/io/femu_server.c	handle_firestore_http1	57
 native/io/femu_server.c	on_conn_readable	55

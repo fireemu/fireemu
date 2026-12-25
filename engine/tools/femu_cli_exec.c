@@ -17,6 +17,7 @@
 #include "femu_svc_ascii.h"
 #include "femu_cli_hub_clients.h"
 #include "femu_appcheck.h"
+#include "femu_functions.h"
 #include "femu_functions_discovery.h"
 #include "femu_functions_python.h"
 #include "femu_hub_policy.h"
@@ -1514,10 +1515,10 @@ static bool check_plan_files(execution *x, const char *cwd) {
     }
     if (*indexes) {
       char detail[1024] = "cannot read the index file";
-      char *text = read_regular_config(indexes, NULL);
-      if (!text && errno == ENOENT && db) {
-        if (x->cfg.profile.kind == FEMU_PROFILE_STRICT && !x->write_indexes) {
-          femu_diagnostic_line("error: %s: cannot read the index file; create {\"indexes\":[],\"fieldOverrides\":[]} or pass --write-missing-indexes", indexes);
+      char *text = read_regular_config(indexes, NULL, FEMU_CONFIG_MAX_BYTES);
+      if (!text && errno == ENOENT) {
+        if (femu_exec_missing_index_refused(db != NULL, x->cfg.profile.kind == FEMU_PROFILE_STRICT, x->write_indexes != NULL)) {
+          femu_diagnostic_line("error: %s: cannot read the index file; create {\"indexes\":[],\"fieldOverrides\":[]}%s", indexes, db ? " or pass --write-missing-indexes" : "");
           return false;
         }
         femu_diagnostic_line("warning: %s: index file missing; starting with empty indexes", indexes);
@@ -1866,7 +1867,7 @@ static bool packages_missing(const char *source) {
 static bool check_functions(const execution *run, function_plan *x) {
   const char *runtime = x->runtime;
   if (!femu_functions_runtime_supported(runtime)) {
-    fprintf(stderr, "error: unsupported runtime %s; expected nodejs<major> or python310 to python315\n", runtime);
+    fprintf(stderr, "error: the Functions codebase \"%s\": unsupported runtime %s; expected nodejs<major> or python310 to python315\n", x->name, runtime);
     return false;
   }
   const char *original_source = x->function_source;
@@ -1879,6 +1880,34 @@ static bool check_functions(const execution *run, function_plan *x) {
   if (runner == FEMU_EXEC_MISSING_SOURCE)
     return asprintf(&x->function_error, "the Functions codebase \"%s\": source \"%s\" is not a directory", x->name,
                     x->function_source) >= 0;
+  char detail[2048] = {0};
+  if (femu_exec_check_env(x->is_python, run->cfg.functions_runner != NULL, run->plan_count)) {
+    femu_fn_env_t env;
+    if (!femu_fn_dotenv_load_dir(x->function_source, run->id, &env, detail, sizeof detail))
+      return asprintf(&x->function_error, "the Functions codebase \"%s\": %s", x->name, detail) >= 0;
+    femu_fn_env_destroy(&env);
+  }
+  if (run->cfg.has_functions_manifest) {
+    const char *path = run->cfg.functions_manifest;
+    char *manifest = read_regular_config(path, NULL, FEMU_FN_MAX_FRAME_BYTES);
+    if (!manifest)
+      return asprintf(&x->function_error, "the Functions codebase \"%s\": functions manifest %s: %s",
+                      x->name, path, strerror(errno)) >= 0;
+    femu_fn_registry_t registry;
+    femu_fn_registry_init(&registry);
+    bool valid = femu_fn_registry_load_worker(&registry, true, run->cfg.profile.functions_task_retry_defaults_production,
+                                              run->cfg.profile.kind == FEMU_PROFILE_STRICT, NULL, manifest,
+                                              strlen(manifest), "", 0, detail, sizeof detail);
+    free(manifest);
+    if (!valid) {
+      int written = asprintf(&x->function_error, "the Functions codebase \"%s\": functions manifest %s: %s%s%s%s",
+                             x->name, path, registry.failed_name[0] ? "function " : "", registry.failed_name,
+                             registry.failed_name[0] ? ": " : "", detail);
+      femu_fn_registry_destroy(&registry);
+      return written >= 0;
+    }
+    femu_fn_registry_destroy(&registry);
+  }
   if (runner == FEMU_EXEC_CUSTOM) {
     char dir[PATH_MAX], executable[PATH_MAX];
     if (realpath(x->function_source, dir) && femu_resolve_custom_runner(run->cfg.functions_runner[0], dir, executable))
@@ -1990,7 +2019,7 @@ static int execute(execution *x, bool validate_only) {
     struct stat st;
     const char *source = x->plans[i].function_source;
     if (stat(source, &st) || !S_ISDIR(st.st_mode)) {
-      femu_diagnostic_line("error: Functions source \"%s\" is not an accessible directory. Check the path or use --only to exclude functions (for example, --only auth,firestore).", source);
+      femu_diagnostic_line("error: the Functions codebase \"%s\": Functions source \"%s\" is not an accessible directory. Check the path or use --only to exclude functions (for example, --only auth,firestore).", x->plans[i].name, source);
       return 1;
     }
   }

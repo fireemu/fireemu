@@ -195,6 +195,7 @@ static inline uint32_t server_rbuf_append_action(size_t roff, size_t rlen, size_
 #include "femu_bearer.h"
 #include "femu_crypto.h"
 #include "femu_functions_runtime.h"
+#include "femu_firebase_json.h"
 #include "femu_fn_await.h"
 #include "femu_json.h"
 #include "femu_calendar_duration.h"
@@ -6353,19 +6354,15 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
         sizeof(fn_err));
     if (srv->fn_rt == NULL) {
       if (!srv->refused_function_count) {
+        if (cfg->codebase_count <= 1)
+          femu_diagnostic_line("error: loading Functions codebase \"%s\"", cfg->codebase_count ? cfg->codebases->name : "default");
         const char *p = fn_err[0] ? fn_err : "unknown error";
-        const char *nl = strchr(p, '\n');
-        if (nl == NULL) {
-          femu_diagnostic_line("femu_server_init: failed starting Functions runtime: %s", p);
-        } else {
-          femu_diagnostic_line("femu_server_init: failed starting Functions runtime: %.*s", (int)(nl - p), p);
-          for (const char *line = nl + 1; *line != '\0';) {
-            const char *next = strchr(line, '\n');
-            size_t len = next != NULL ? (size_t)(next - line) : strlen(line);
-            femu_diagnostic_line("  %.*s", (int)len, line);
-            if (next == NULL) break;
-            line = next + 1;
-          }
+        size_t len = strcspn(p, "\n");
+        femu_diagnostic_line("femu_server_init: failed starting Functions runtime: %.*s", (int)len, p);
+        while (p[len] && p[len + 1]) {
+          p += len + 1;
+          len = strcspn(p, "\n");
+          femu_diagnostic_line("  %.*s", (int)len, p);
         }
       }
       femu_server_destroy(srv);

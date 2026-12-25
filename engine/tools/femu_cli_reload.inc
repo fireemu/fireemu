@@ -143,7 +143,7 @@ static void up_poll_watch(femu_server_t *srv, up_watch_t *watch, uint64_t now) {
   size_t cap = sizeof(fallback);
   reason[0] = '\0';
   errno = 0;
-  char *text = read_regular_config(watch->path, &info);
+  char *text = read_regular_config(watch->path, &info, FEMU_CONFIG_MAX_BYTES);
   if (!text) failure = errno ? errno : EINVAL;
   if (!failure) {
     femu_slice_t source = femu_slice_from_cstr(text);

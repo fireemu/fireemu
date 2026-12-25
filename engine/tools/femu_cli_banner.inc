@@ -88,7 +88,7 @@ static void banner_dead_letters(const up_owned_t *o, const femu_server_t *s) {
   puts("@gcp-sa-pubsub.iam.gserviceaccount.com");
 }
 
-static void banner_database(const up_owned_t *o, const femu_profile_t *p) {
+static void banner_database(const up_owned_t *o, const femu_profile_t *p, const char *addr) {
   fputs("  database rules:   ", stdout);
   for (size_t i = 0; i < o->rtdb.count; i++)
     printf("%s%s <- %s", i ? ", " : "", o->rtdb.items[i].instance, o->rtdb.items[i].path);
@@ -96,9 +96,12 @@ static void banner_database(const up_owned_t *o, const femu_profile_t *p) {
     "every request is allowed (database.defaultAccess = open",
     "only the owner credential reads and writes (database.defaultAccess = locked"
   };
-  printf("%s%s, %s)\n", o->rtdb.count ? "; another instance: " : "none in firebase.json, so ",
+  uint32_t policy = banner_rules_policy(o->rtdb.count != 0, p->database_default_access_locked);
+  printf("%s%s, %s)\n", policy == BANNER_RULES_FILE ? "; another instance: " : "none in firebase.json, so ",
          access[(unsigned)p->database_default_access_locked],
          femu_profile_development_default_source(p, FEMU_DEVDEF_DATABASE_DEFAULT_ACCESS));
+  for (size_t i = 0; i < o->rtdb.count; ++i)
+    printf("  database REST:    http://%s/.json?ns=%s\n", addr, o->rtdb.items[i].instance);
 }
 
 static void banner_rules(const up_owned_t *o, const femu_server_config_t *cfg) {
@@ -250,7 +253,7 @@ static void up_banner(femu_server_t *s, const femu_server_config_t *cfg, const u
   if (ports[FEMU_PRODUCT_DATABASE]) {
     banner_address(addr, hosts->database, ports[FEMU_PRODUCT_DATABASE]);
     printf("  database:         %s   FIREBASE_DATABASE_EMULATOR_HOST=%s\n", addr, addr);
-    banner_database(o, p);
+    banner_database(o, p, addr);
   } else puts("  database:         not started (configure emulators.database / --database-port, or --only database)");
   uint32_t hub = banner_bind_status(ports[FEMU_HUB_SLOT] != 0, cfg->product_ports[FEMU_HUB_SLOT].enabled);
   if (hub == BANNER_BOUND) {

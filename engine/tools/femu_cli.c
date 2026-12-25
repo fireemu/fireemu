@@ -9,6 +9,7 @@
 #include "femu_cli_doctor.h"
 #include "femu_cli_init.h"
 #include "femu_cli_exec.h"
+#include "femu_cli_boundary_rules.h"
 #ifndef _WIN32
 #include "femu_cli_diagnostic.h"
 #include <poll.h>
@@ -995,19 +996,19 @@ static int cmd_diff_wire(void) {
   return 0;
 }
 
-/* Read one regular configuration or rules file, rejecting embedded NULs and inputs larger than 1 MiB. */
-char *read_regular_config(const char *path, struct stat *info) {
+/* Read one regular configuration or rules file, rejecting embedded NULs and inputs above the specified byte limit. */
+char *read_regular_config(const char *path, struct stat *info, size_t limit) {
   struct stat local;
   if (!info) info = &local;
   FILE *fp = femu_open_regular(path, info);
   if (fp == NULL) return NULL;
-  enum { k_max = 1024 * 1024 };
-  char *buf = (char *)malloc((size_t)k_max + 1U);
-  size_t n = buf != NULL ? femu_read_regular(buf, (size_t)k_max + 1U, fp) : 0U;
+  size_t capacity = femu_cli_reserve_size(limit, 1U, SIZE_MAX);
+  char *buf = capacity ? (char *)malloc(capacity) : NULL;
+  size_t n = buf != NULL ? femu_read_regular(buf, capacity, fp) : 0U;
   bool failed = buf && ferror(fp);
-  bool nul = buf && !failed && n <= (size_t)k_max && cli_first_nul(buf, n) < n;
+  bool nul = buf && !failed && n <= limit && cli_first_nul(buf, n) < n;
   int error = 0;
-  switch (cli_config_read_problem(buf != NULL, failed, n, (size_t)k_max, nul)) {
+  switch (cli_config_read_problem(buf != NULL, failed, n, limit, nul)) {
     case CLI_READ_OOM: error = ENOMEM; break;
     case CLI_READ_ERROR: error = errno ? errno : EIO; break;
     case CLI_READ_LARGE: error = EFBIG; break;
@@ -1036,7 +1037,7 @@ void print_config_note(void *ctx, const char *text) {
  * the reference's `error: <path>: <why>`. A source that does not compile is refused here, before anything
  * listens. */
 char *read_compiled_rules(const char *path, size_t *out_len, bool production, femu_cel_ruleset_t **keep) {
-  char *text = read_regular_config(path, NULL);
+  char *text = read_regular_config(path, NULL, FEMU_CONFIG_MAX_BYTES);
   if (text == NULL) {
     femu_diagnostic_line("error: %s: cannot read the rules file", path);
     return NULL;
@@ -1483,7 +1484,7 @@ static bool apply_up_project(femu_server_config_t *cfg, up_owned_t *o, const cha
 /* Declares the databases `firebase.json` names in the services before anything is served. */
 static int up_load_index_file(femu_server_t *srv, up_owned_t *owner, size_t slot, uint8_t digest[32], const char *database, const char *path) {
   char fallback[UP_REASON_CAP];
-  char *text = read_regular_config(path, NULL);
+  char *text = read_regular_config(path, NULL, FEMU_CONFIG_MAX_BYTES);
   if (text == NULL) {
     if (slot < FEMU_FIREBASE_JSON_MAX_DATABASES &&
         cli_index_input(false, false, 0, FEMU_CONFIG_MAX_BYTES, errno == ENOENT) == CLI_INDEX_NEW) return -1;
@@ -1516,7 +1517,7 @@ static bool up_validate_database_rules(up_owned_t *o) {
   for (size_t i = 0U; i < count; i++) {
     const char *path = o->rtdb.items[i].path;
     const char *instance = o->rtdb.items[i].instance;
-    char *text = read_regular_config(path, NULL);
+    char *text = read_regular_config(path, NULL, FEMU_CONFIG_MAX_BYTES);
     char *detail = NULL;
     size_t len = 0U;
     bool ok = text && femu_rtdb_db_load_rules(tmp, femu_slice_from_cstr(instance), femu_slice_from_cstr(text), &detail, &len);
@@ -2299,7 +2300,7 @@ static int cmd_up(int argc, char **argv) {
     } else if (strcmp(argv[i], "--app-check-config") == 0 && i + 1 < argc) {
       /* A JSON document with an `appCheck` section (the reference's configuration file shape) */
       free(appcheck_config);
-      appcheck_config = read_regular_config(argv[++i], NULL);
+      appcheck_config = read_regular_config(argv[++i], NULL, FEMU_CONFIG_MAX_BYTES);
       if (appcheck_config == NULL) {
         femu_diagnostic_line("femu_cli up: cannot read --app-check-config '%s'", argv[i]);
         up_owned_free(owned);
@@ -2448,7 +2449,7 @@ static int cmd_up(int argc, char **argv) {
     bool valid = false;
     if (!sites) {
       fprintf(stderr, "error: --test-world-hosting-roots requires configured Hosting sites\n");
-    } else if (!(owned->hosting_roots_data = read_regular_config(hosting_roots_path, NULL))) {
+    } else if (!(owned->hosting_roots_data = read_regular_config(hosting_roots_path, NULL, FEMU_CONFIG_MAX_BYTES))) {
       femu_diagnostic_line("error: cannot read %s: %s", hosting_roots_path, strerror(errno));
     } else {
       femu_json_val_t *roots = &owned->hosting.ignore_roots;

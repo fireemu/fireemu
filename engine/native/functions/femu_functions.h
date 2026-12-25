@@ -332,6 +332,7 @@ typedef struct {
   uint32_t count;
   uint32_t cap;
   femu_fn_def_t *defs;
+  char failed_name[sizeof(((femu_fn_def_t *)0)->name)]; /* Valid after a failed manifest load. */
   char *ignored_json; /* Owned worker diagnostics, published with this registry. */
 } femu_fn_registry_t;
 

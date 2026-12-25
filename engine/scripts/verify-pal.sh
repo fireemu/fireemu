@@ -182,6 +182,8 @@ schedule_kernels() {
 FEMU_SUMMARY_RE='^pal-summary:'
 # femu-registry-begin: Between here and femu-registry-end is only verification registration. Each entry's cache key includes its own args and inputs, so this block is excluded from the script ID (adding one entry preserves other stamps).
 
+verify_kernel "femu_rtdb_namespace_hints" "native/rtdb/femu_rtdb_rest_scan.h" femu_rtdb_namespace_hints
+verify_kernel "femu_exec_check_env" "tools/femu_cli_exec_plan_rules.h" femu_exec_check_env femu_exec_missing_index_refused
 verify_kernel "femu_wire_scalar" "native/wire/femu_wire.c" ascii_tolower host_hexdig host_reg_char is_tchar hex_digit_value hex_val http1_skip_ows http1_token_end wire_append_10 wire_append_16 wire_delimiter ipv6_group_end ipv4_append percent_pair
 verify_kernel "femu_ps_pb_wire_scalar" "native/pubsub/femu_ps_pb_wire.c" kind_is_varint kind_wire card_is_list kind_is_bytes kind_is_number kind_is_message pb_field_end
 verify_kernel "femu_json_esf_scalar" "native/json/femu_json_esf.c" fs_js_is_alnum
