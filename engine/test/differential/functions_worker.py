@@ -73,9 +73,9 @@ exports.probe.__endpoint = {platform:"gcfv2", httpsTrigger:{},
 """
 
 
-def check(binary, modules, root, row, node_dir):
+def check(binary, modules, root, row, node_dir, default_limit=False):
     strict = row["Profile"] == "strict"
-    limit = 10 if row["File"] == "env.local" else 8
+    limit = 9 if default_limit else 10 if row["File"] == "env.local" else 8
     src = root / "functions"
     src.mkdir()
     (src / "node_modules").symlink_to(modules)
@@ -87,7 +87,7 @@ def check(binary, modules, root, row, node_dir):
     with (src / ".env").open("a") as out:
         out.write(f"APP_VALUE=file\nAPP_LIMIT={limit}\n")
     cfg = {"schemaVersion": 1, "profile": row["Profile"], "functions": {"source": "functions"}}
-    if limit != 8:
+    if not default_limit:
         cfg["functions"]["maxGlobalConcurrency"] = limit
     if strict:
         cfg["firebaseJson"] = "firebase.json"
@@ -101,7 +101,8 @@ def check(binary, modules, root, row, node_dir):
     args = [binary, "up", "--project", PROJECT, "--config", "config.json", "--only", "auth,functions,firestore",
             "--runner-script", ROOT / "tools/runner-node/femu_runner.mjs", "--owner-stdin", "--ready-file",
             "ready.json", "--http-port", "0", "--firestore-port", "0", "--functions-port", "0", "--tasks-port", "0", "--ui-port", "auto"]
-    with subprocess.Popen(args, cwd=root, env=env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as child:
+    with (root / "stderr.log").open("w") as log, subprocess.Popen(
+            args, cwd=root, env=env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=log) as child:
         try:
             hosts = wait_ready(root / "ready.json", child, "worker")["environment"]
             auth = int(hosts["FIREBASE_AUTH_EMULATOR_HOST"].split(":")[-1])
@@ -132,8 +133,12 @@ def check(binary, modules, root, row, node_dir):
                         assert probe("?count")["n"] == 2
                     list(pool.map(signup, [f"user{i}" for i in range(limit)]))
                     assert probe()["peak"] == limit
+                    if default_limit:
+                        return
                     signup("loop0")
                     assert probe()["denied"]
+                    output = (root / "stderr.log").read_text()
+                    assert output.count(f"hint: function concurrency limit reached (functions.maxGlobalConcurrency = {limit})") == 1, output
                 if limit == 8:
                     # Each reply takes 750 ms. The innermost call returns after the outer two-second deadline.
                     with ThreadPoolExecutor(4) as pool:
@@ -144,6 +149,9 @@ def check(binary, modules, root, row, node_dir):
                         for future in futures:
                             future.result()
                 assert probe()["pid"] == initial["pid"]
+        except Exception:
+            print((root / "stderr.log").read_text(), file=sys.stderr)
+            raise
         finally:
             child.stdin.close()
             try:
@@ -162,3 +170,7 @@ if __name__ == "__main__":
             with tempfile.TemporaryDirectory() as directory:
                 check(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), Path(directory), case, os.path.dirname(node))
                 print("PASS", case)
+    with tempfile.TemporaryDirectory() as directory:
+        check(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), Path(directory),
+              {"Profile": "emulator", "File": "env", "Parent": "yes"}, os.path.dirname(node), default_limit=True)
+        print("PASS nine concurrent signups with the default limit")

@@ -1755,6 +1755,13 @@ static inline uint32_t femu_fn_rt_blocking_woken(bool stopping, bool discovered,
   return stopping || !hello || port == 0U || !found ? 3U : 0U;
 }
 
+/* A depth-only refusal cannot be fixed by raising the shared limit. */
+static inline bool femu_fn_rt_concurrency_hint(uint64_t running, uint64_t limit, bool warned, bool console)
+  _ensures(return == (running >= limit && !warned && console))
+{
+  return running >= limit && !warned && console;
+}
+
 /* Independent Auth calls share the same worker budget as HTTP calls. */
 static inline uint32_t femu_fn_rt_run_refusal(uint64_t running, uint64_t limit)
   _ensures(return == (running >= limit ? 1 : 0))

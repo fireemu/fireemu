@@ -15596,6 +15596,7 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
   CHECK(admission_rows != NULL);
   unsigned admission_checks = 0U;
   unsigned owner_checks = 0U;
+  CHECK(srv.functions_max_running == 80U);
   uint64_t saved_global = srv.functions_max_running;
   for (unsigned phase = 0U; phase < 2U; phase++) {
     if (phase == 1U) {

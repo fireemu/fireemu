@@ -5,6 +5,24 @@
 #include <stdint.h>
 #include "pal.h"
 
+/* A quoted validator may have the weak prefix. Return the number of leading bytes to skip. */
+static inline size_t femu_storage_validator_prefix(_array const uint8_t *s, size_t n)
+  _requires(n <= s._length)
+  _ensures(return == (n >= 4 && s[0] == 87 && s[1] == 47 && s[2] == 34 && s[n-1] == 34 ? 3 :
+                      n >= 2 && s[0] == 34 && s[n-1] == 34 ? 1 : 0))
+  _ensures(return == 0 || return < n)
+{
+  if (n >= 4U && s[0] == 'W' && s[1] == '/' && s[2] == '"' && s[n-1U] == '"') return 3U;
+  if (n >= 2U && s[0] == '"' && s[n-1U] == '"') return 1U;
+  return 0U;
+}
+
+static inline bool femu_storage_ui_guard(bool patch, bool forwarded)
+  _ensures(return == (patch && forwarded))
+{
+  return patch && forwarded;
+}
+
 /* A negative Match can never succeed. A negative NotMatch is absent, while an unreadable parameter is a 400. */
 static inline uint32_t femu_storage_guard_kind(bool supplied, bool parsed, int64_t number, bool negative_test, _out uint64_t *value)
   _ensures(return == (!supplied ? 0 : !parsed ? 1 : number < 0 && negative_test ? 0 : 2))

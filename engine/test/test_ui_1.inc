@@ -1011,6 +1011,30 @@ static FEMU_TEST_NOINLINE void test_ui_1_auth_front(void) {
 /* Reference `storage_front_lists_uploads_downloads_and_deletes`, `buckets_are_listed_per_session_project...`. */
 static FEMU_TEST_NOINLINE void test_ui_1_storage_front(void) {
   femu_server_t srv;
+  for (unsigned strict = 0; strict < 2; strict++) {
+    femu_profile_t profile;
+    femu_profile_init(&profile);
+    femu_profile_set(&profile, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    femu_server_config_t cfg = {.project_id = "demo-ui", .profile = &profile, .storage_port_enabled = true};
+    femu_ui_enable(&cfg, 0U);
+    CHECK(femu_server_init(&srv, &cfg));
+    CHECK(srv.bound_storage_port != 0U);
+    char upload_headers[256];
+    snprintf(upload_headers, sizeof(upload_headers), "%sContent-Type: text/plain\r\n", ui1_token(&srv));
+    ui1_send_ex(&srv, "POST", "/ui/api/storage/upload/storage/v1/b/demo-ui.appspot.com/o?uploadType=media&name=dir%2Fhello.txt",
+                "127.0.0.1:4000", upload_headers, "hello", 5U, UI1_RESP);
+    CHECK(ui1_status(g_ui1_resp) == 200U);
+    ui1_api(&srv, "PATCH", "/ui/api/storage/storage/v1/b/demo-ui.appspot.com/o/dir%2Fhello.txt?ifMetagenerationMatch=999",
+            "{\"contentType\":\"text/html\"}", UI1_RESP);
+    CHECK(ui1_status(g_ui1_resp) == 412U);
+    ui1_api(&srv, "PATCH", "/ui/api/storage/storage/v1/b/demo-ui.appspot.com/o/dir%2Fhello.txt?ifGenerationMatch=0",
+            "{\"contentType\":\"text/html\"}", UI1_RESP);
+    CHECK(ui1_status(g_ui1_resp) == 412U);
+    ui1_api(&srv, "PATCH", "/ui/api/storage/storage/v1/b/demo-ui.appspot.com/o/dir%2Fhello.txt?ifMetagenerationMatch=1",
+            "{\"contentType\":\"text/html\"}", UI1_RESP);
+    CHECK(ui1_status(g_ui1_resp) == 200U);
+    femu_server_destroy(&srv);
+  }
   ui1_start(&srv);
   ui1_api(&srv, "GET", "/ui/api/storage/buckets", NULL, UI1_RESP);
   CHECK(ui1_is(g_ui1_resp, 200U,

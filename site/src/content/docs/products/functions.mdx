@@ -7,6 +7,8 @@ import Facts from '../../../components/Facts.astro';
 
 Fireemu loads the Functions codebases declared in `firebase.json` and runs them with Node.js. The Eventarc and Cloud Tasks emulators start with a loaded codebase. Python codebases (`python310` to `python315`) run too; see [Cloud Functions (Python)](../functions-python/). Unless a section says otherwise, this page describes Node.js codebases.
 
+HTTP requests, blocking Auth calls, background events and tasks share a limit of 80 concurrent invocations. Set `functions.maxGlobalConcurrency` in `fireemu.toml` to change it. Blocking Auth calls also have a nesting limit of 32.
+
 <Facts items={[
   { label: 'Status', value: 'Supported' },
   { label: 'Default port', value: '5001' },

@@ -245,6 +245,21 @@ static FEMU_TEST_NOINLINE void test_strict_storage_guards(void) {
   char gen[64], q[256], tmp[128];
   CHECK(ss_guard_upload(&e.w, "g.bin", "&ifGenerationMatch=0") == 200U);
   CHECK(ss_field(&e.w, "generation", gen, sizeof(gen))[0] != '\0');
+  char tag[64], quoted[80], weak[88];
+  CHECK(ss_field(&e.w, "etag", tag, sizeof(tag))[0] != '\0');
+  snprintf(quoted, sizeof(quoted), "\"%s\"", tag);
+  snprintf(weak, sizeof(weak), "W/%s", quoted);
+  const char *validators[] = {tag, quoted, weak, "*", "different"};
+  for (unsigned media = 0; media < 2; media++) {
+    const char *path = media ? "/download/storage/v1/b/" SS_BUCKET "/o/g.bin" : "/storage/v1/b/" SS_BUCKET "/o/g.bin";
+    for (unsigned i = 0; i < 5; i++) {
+      femu_http_header_t headers[] = {{femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")},
+                                      {femu_slice_from_cstr("If-None-Match"), femu_slice_from_cstr(validators[i])}};
+      CHECK(sp_call(&e.w, "GET", path, media ? "alt=media" : "", headers, 2U, femu_slice_from_cstr("")) ==
+            (i == 4 ? 200U : 304U));
+      CHECK(i == 4 ? (media ? ss_body_is(&e.w, "hello") : e.w.body.len > 0U) : e.w.body.len == 0U);
+    }
+  }
   /* A second upload guarded by `ifGenerationMatch=0` fails: the object exists. */
   CHECK(ss_guard_upload(&e.w, "g.bin", "&ifGenerationMatch=0") == 412U);
   CHECK(ss_body_is(&e.w, kSs412Body));

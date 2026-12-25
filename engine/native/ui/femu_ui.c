@@ -1434,6 +1434,8 @@ static femu_product_verdict_t front_storage(femu_server_t *srv, ui_ctx_t *ctx, f
   }
   /* The headers the Storage handler reads (reference `storage`), refused when they carry a control character. */
   ui_buf_t extra = {0};
+  if (femu_slice_eq(req->method, femu_slice_from_cstr("PATCH")))
+    buf_puts(&extra, "X-Fireemu-UI-Storage-Patch: 1\r\n");
   static const char *const k_forwarded[] = {"content-type", "content-range", "range", "x-upload-content-type"};
   static const char *const k_spelled[] = {"Content-Type", "Content-Range", "Range", "X-Upload-Content-Type"};
   for (size_t i = 0U; i < sizeof(k_forwarded) / sizeof(k_forwarded[0]); i++) {

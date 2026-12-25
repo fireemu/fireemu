@@ -1630,6 +1630,30 @@ static bool se_gcs_object_strict(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
     if (!se_preconditions(c, "if", &pre)) return true;
     se_pre_outcome_t outcome = se_pre_check(&pre, &m);
     if (outcome != SE_PRE_OK) return se_pre_refuse(c, outcome, media);
+    femu_slice_t validators;
+    if (se_hdr(c, "if-none-match", &validators)) {
+      char encoded[40];
+      size_t n = femu_storage_production_etag(m.generation, m.metageneration, encoded, sizeof(encoded));
+      femu_slice_t tag = femu_slice_from_bytes((const uint8_t *)encoded, n);
+      if (media && m.mpu_tag.len) {
+        tag = femu_storage_media_tag(SE_MEDIA_GCS, m.mpu_tag.len, m.metageneration) == 2U ? m.mpu_tag : se_etag(c->arena, &m);
+        if (!tag.ptr) return se_oom(c);
+      }
+      size_t prefix = femu_storage_validator_prefix(tag.ptr, tag.len);
+      femu_slice_t opaque = femu_slice_from_bytes(tag.ptr + prefix, tag.len - prefix - (prefix != 0U));
+      for (size_t at = 0U; at < validators.len;) {
+        size_t lo, hi;
+        size_t end = femu_storage_list_item(validators.ptr, at, validators.len, &lo, &hi);
+        femu_slice_t item = femu_slice_from_bytes(validators.ptr + lo, hi - lo);
+        size_t skip = femu_storage_validator_prefix(item.ptr, item.len);
+        femu_slice_t value = femu_slice_from_bytes(item.ptr + skip, item.len - skip - (skip != 0U));
+        if (se_is(item, "*") || femu_slice_eq(value, opaque)) {
+          se_hdr_made(c, "etag", femu_svc_arena_dup(c->arena, tag));
+          return se_pre_refuse(c, SE_PRE_NOT_MODIFIED, media);
+        }
+        if (!femu_storage_delimiter_next(end, validators.len, &at)) break;
+      }
+    }
     return reply == 5U ? se_send_media_as(c, &m, SE_MEDIA_GCS) : se_reply_gcs_object(c, &m);
   }
   if (!se_preconditions(c, "if", &pre)) return true;
@@ -1693,7 +1717,14 @@ static bool se_gcs_object(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
   if ((!selected || femu_storage_retry_live(c->strict, selected, found)) &&
       !se_load(c, false, 0ULL, bucket, name, &m, &found)) return se_oom(c);
   if (!found) return se_gcs_no_such_object(c, bucket, name, false);
-  return se_save_gcs_metadata(c, &m, doc, patch, SE_PRE_OK);
+  femu_slice_t marker;
+  se_pre_outcome_t outcome = SE_PRE_OK;
+  if (femu_storage_ui_guard(patch, se_hdr(c, "x-fireemu-ui-storage-patch", &marker) && se_is(marker, "1"))) {
+    se_pre_t pre;
+    if (!se_read_preconditions(c, "if", &pre)) return true;
+    outcome = se_pre_check(&pre, &m);
+  }
+  return se_save_gcs_metadata(c, &m, doc, patch, outcome);
 }
 
 /* A copy into a bucket of another project crosses a tenancy boundary only with the owner credential, in both

@@ -14,7 +14,7 @@ native/codec/femu_pb_binary.c	merge	47
 native/functions/femu_eventarc.c	femu_ea_convert	61
 native/functions/femu_eventarc_strict.c	handle_publish	46
 native/functions/femu_fn_rt_proxy_blocking.inc	femu_fn_runtime_handle_rewrite	91
-native/functions/femu_fn_rt_proxy_blocking.inc	rt_cb_auth_blocking	153
+native/functions/femu_fn_rt_proxy_blocking.inc	rt_cb_auth_blocking	149
 native/functions/femu_fn_rt_triggers_control.inc	femu_fn_runtime_create	53
 native/functions/femu_fn_rt_triggers_control.inc	femu_fn_runtime_handle_control_http1	63
 native/functions/femu_fn_rt_triggers_control.inc	rt_cb_fs_stage_mutated	48
