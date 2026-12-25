@@ -8,6 +8,12 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [1.1.8] - 2026-12-25
+
+### Fixed
+
+- **Cloud Tasks (`strict` production parity)**: keep `strict` create-task responses strictly matching production Cloud Tasks v2 (`{"name": ...}` without the official-emulator `"task"` wrapper) while preserving `"task": {"name": ...}` in `emulator` profile for Firebase Admin SDK emulator-mode compatibility. (Supersedes unpublished tags `v1.1.6`–`v1.1.7`.)
+
 ## [1.1.7] - 2026-12-25
 
 ### Fixed
@@ -2380,7 +2386,8 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - The `strict` and `firebase` compatibility profiles, the Capability Manifest, and the Compatibility Contract pinned to firebase-tools 15.28.2.
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
-[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.1.7...HEAD
+[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.1.8...HEAD
+[1.1.8]: https://github.com/fireemu/fireemu/compare/v1.1.7...v1.1.8
 [1.1.7]: https://github.com/fireemu/fireemu/compare/v1.1.6...v1.1.7
 [1.1.6]: https://github.com/fireemu/fireemu/compare/v1.1.5...v1.1.6
 [1.1.5]: https://github.com/fireemu/fireemu/compare/v1.1.4...v1.1.5
