@@ -285,7 +285,13 @@ class TestWorld {
       return explicit;
     }
     final envBin = Platform.environment['FIREEMU_BINARY_PATH'];
-    if (envBin != null && envBin.isNotEmpty && File(envBin).existsSync()) {
+    if (envBin != null && envBin.isNotEmpty) {
+      final stat = FileStat.statSync(envBin);
+      if (stat.type != FileSystemEntityType.file ||
+          (!Platform.isWindows && (stat.mode & 0x49) == 0)) {
+        throw ArgumentError(
+            'FIREEMU_BINARY_PATH not found or not executable: $envBin');
+      }
       return envBin;
     }
     final pathEnv = Platform.environment['PATH'] ?? '';

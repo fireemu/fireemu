@@ -86,6 +86,11 @@ public enum TestWorldError: Error, LocalizedError {
     }
 }
 
+private func decodeControl(_ data: Data) -> [String: Any] {
+    if data.isEmpty { return [:] }
+    return ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any]) ?? [:]
+}
+
 private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
     func urlSession(
         _ session: URLSession,
@@ -232,18 +237,16 @@ public final class TestWorld: @unchecked Sendable {
         dispose()
     }
 
-    private static func resolveBinary(_ explicit: String?) throws -> String {
-        if let explicit, !explicit.isEmpty {
-            guard FileManager.default.isExecutableFile(atPath: explicit) else {
-                throw TestWorldError.binaryNotFound("fireemu binary not found or not executable: \(explicit)")
+    static func resolveBinary(_ explicit: String?, environment: [String: String] = ProcessInfo.processInfo.environment) throws -> String {
+        if let path = [explicit, environment["FIREEMU_BINARY_PATH"]].compactMap({ $0 }).first(where: { !$0.isEmpty }) {
+            var directory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: path, isDirectory: &directory),
+                  !directory.boolValue, FileManager.default.isExecutableFile(atPath: path) else {
+                throw TestWorldError.binaryNotFound("fireemu binary not found or not executable: \(path)")
             }
-            return explicit
+            return path
         }
-        if let envBin = ProcessInfo.processInfo.environment["FIREEMU_BINARY_PATH"], !envBin.isEmpty,
-           FileManager.default.isExecutableFile(atPath: envBin) {
-            return envBin
-        }
-        let pathEnv = ProcessInfo.processInfo.environment["PATH"] ?? ""
+        let pathEnv = environment["PATH"] ?? ""
         for dir in pathEnv.split(separator: ":") {
             let candidate = "\(dir)/fireemu"
             if FileManager.default.isExecutableFile(atPath: candidate) {
@@ -312,11 +315,6 @@ public final class TestWorld: @unchecked Sendable {
         max(requestTimeout, TimeInterval(timeoutSeconds) + awaitIdleRequestMargin)
     }
 
-    @discardableResult
-    public func control(method: String, path: String, body: [String: Any]? = nil) async throws -> [String: Any] {
-        try await control(method: method, path: path, body: body, timeout: requestTimeout)
-    }
-
     fileprivate func isClosed() -> Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
@@ -331,18 +329,26 @@ public final class TestWorld: @unchecked Sendable {
         return "cp-\(seq)-\(UUID().uuidString.prefix(8).lowercased())"
     }
 
-    private func control(method: String, path: String, body: [String: Any]?, timeout: TimeInterval) async throws -> [String: Any] {
-        let data = try await sendControl(method: method, path: path, body: body, timeout: timeout)
-        if data.isEmpty { return [:] }
-        return ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any]) ?? [:]
+    #if compiler(>=6.0)
+    @discardableResult
+    public func control(method: String, path: String, body: [String: Any]? = nil, isolation: isolated (any Actor)? = #isolation) async throws -> [String: Any] {
+        let bytes = try body.map { try JSONSerialization.data(withJSONObject: $0) }
+        return decodeControl(try await controlData(method: method, path: path, body: bytes))
     }
+    #else
+    @discardableResult
+    public func control(method: String, path: String, body: [String: Any]? = nil) async throws -> [String: Any] {
+        let bytes = try body.map { try JSONSerialization.data(withJSONObject: $0) }
+        return decodeControl(try await controlData(method: method, path: path, body: bytes))
+    }
+    #endif
 
     /// Send JSON bytes and return the raw response for decoding on the caller's actor.
     public func controlData(method: String, path: String, body: Data? = nil) async throws -> Data {
         try await sendControl(method: method, path: path, body: body, timeout: requestTimeout)
     }
 
-    private func sendControl(method: String, path: String, body: Any?, timeout: TimeInterval) async throws -> Data {
+    private func sendControl(method: String, path: String, body: Data?, timeout: TimeInterval) async throws -> Data {
         if isClosed() { throw TestWorldError.disposed }
         guard path.hasPrefix("/"), !path.hasPrefix("//") else {
             throw TestWorldError.invalidArgument("control path must start with '/': \(path)")
@@ -361,7 +367,7 @@ public final class TestWorld: @unchecked Sendable {
         req.setValue("Bearer \(controlToken)", forHTTPHeaderField: "Authorization")
         if let body {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = try (body as? Data) ?? JSONSerialization.data(withJSONObject: body)
+            req.httpBody = body
         }
         let (data, response) = try await session.data(for: req)
         guard let http = response as? HTTPURLResponse else {
@@ -435,9 +441,15 @@ public final class TestWorld: @unchecked Sendable {
         try await control(method: "POST", path: "/v1/sessions/default/clock:set", body: ["instant": instant, "allowBackwards": allowBackwards])
     }
 
+    #if compiler(>=6.0)
+    public func clockAdvance(milliseconds: Int64, isolation: isolated (any Actor)? = #isolation) async throws -> [String: Any] {
+        try await control(method: "POST", path: "/v1/sessions/default/clock:advance", body: ["millis": milliseconds])
+    }
+    #else
     public func clockAdvance(milliseconds: Int64) async throws -> [String: Any] {
         try await control(method: "POST", path: "/v1/sessions/default/clock:advance", body: ["millis": milliseconds])
     }
+    #endif
 
     public func clockAdvanceTo(instant: String) async throws -> [String: Any] {
         try await control(method: "POST", path: "/v1/sessions/default/clock:advanceTo", body: ["instant": instant])
@@ -450,17 +462,27 @@ public final class TestWorld: @unchecked Sendable {
         return try await control(method: "POST", path: "/v1/sessions/default/clock:runDue", body: ["budget": budget])
     }
 
+    #if compiler(>=6.0)
+    public func awaitIdle(scope: String = "runnable", timeoutSeconds: Int = 20, isolation: isolated (any Actor)? = #isolation) async throws -> [String: Any] {
+        decodeControl(try await idleData(scope: scope, timeoutSeconds: timeoutSeconds))
+    }
+    #else
     public func awaitIdle(scope: String = "runnable", timeoutSeconds: Int = 20) async throws -> [String: Any] {
+        decodeControl(try await idleData(scope: scope, timeoutSeconds: timeoutSeconds))
+    }
+    #endif
+
+    private func idleData(scope: String, timeoutSeconds: Int) async throws -> Data {
         guard scope == "runnable" || scope == "all" else {
             throw TestWorldError.invalidArgument("scope must be 'runnable' or 'all'")
         }
         guard (0...600).contains(timeoutSeconds) else {
             throw TestWorldError.invalidArgument("timeoutSeconds must be between 0 and 600")
         }
-        return try await control(
+        return try await sendControl(
             method: "POST",
             path: "/v1/sessions/default:awaitIdle",
-            body: ["scope": scope, "timeoutSeconds": timeoutSeconds],
+            body: try JSONSerialization.data(withJSONObject: ["scope": scope, "timeoutSeconds": timeoutSeconds]),
             timeout: Self.awaitIdleRequestTimeout(requestTimeout: requestTimeout, timeoutSeconds: timeoutSeconds)
         )
     }
@@ -558,19 +580,26 @@ public final class ClonedTestWorld: @unchecked Sendable {
         self.parent = parent
     }
 
+    #if compiler(>=6.0)
+    @discardableResult
+    public func control(method: String, path: String, body: [String: Any]? = nil, isolation: isolated (any Actor)? = #isolation) async throws -> [String: Any] {
+        let bytes = try body.map { try JSONSerialization.data(withJSONObject: $0) }
+        return decodeControl(try await controlData(method: method, path: path, body: bytes))
+    }
+    #else
     @discardableResult
     public func control(method: String, path: String, body: [String: Any]? = nil) async throws -> [String: Any] {
-        let data = try await sendControl(method: method, path: path, body: body)
-        if data.isEmpty { return [:] }
-        return ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any]) ?? [:]
+        let bytes = try body.map { try JSONSerialization.data(withJSONObject: $0) }
+        return decodeControl(try await controlData(method: method, path: path, body: bytes))
     }
+    #endif
 
     /// Send JSON bytes and return the raw response for decoding on the caller's actor.
     public func controlData(method: String, path: String, body: Data? = nil) async throws -> Data {
         try await sendControl(method: method, path: path, body: body)
     }
 
-    private func sendControl(method: String, path: String, body: Any?) async throws -> Data {
+    private func sendControl(method: String, path: String, body: Data?) async throws -> Data {
         let isDisposed = stateLock.withLock { closed }
         if isDisposed || parent.isClosed() { throw TestWorldError.disposed }
         guard path.hasPrefix("/"), !path.hasPrefix("//") else {
@@ -588,7 +617,7 @@ public final class ClonedTestWorld: @unchecked Sendable {
         req.setValue("Bearer \(controlToken)", forHTTPHeaderField: "Authorization")
         if let body {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = try (body as? Data) ?? JSONSerialization.data(withJSONObject: body)
+            req.httpBody = body
         }
         let (data, response) = try await session.data(for: req)
         guard let http = response as? HTTPURLResponse else {
@@ -618,6 +647,17 @@ public final class ClonedTestWorld: @unchecked Sendable {
     }
 }
 
+#if compiler(>=6.0)
+public func withTestWorld<T>(
+    options: TestWorldOptions = TestWorldOptions(),
+    isolation: isolated (any Actor)? = #isolation,
+    _ body: (TestWorld) async throws -> T
+) async throws -> T {
+    let world = try await TestWorld(options: options)
+    defer { world.dispose() }
+    return try await body(world)
+}
+#else
 public func withTestWorld<T>(
     options: TestWorldOptions = TestWorldOptions(),
     _ body: (TestWorld) async throws -> T
@@ -626,3 +666,4 @@ public func withTestWorld<T>(
     defer { world.dispose() }
     return try await body(world)
 }
+#endif

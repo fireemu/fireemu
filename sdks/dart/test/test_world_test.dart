@@ -5,6 +5,35 @@ import 'package:fireemu_testing/fireemu_testing.dart';
 import 'package:test/test.dart';
 
 void main() {
+  test('invalid FIREEMU_BINARY_PATH is reported without PATH fallback', () async {
+    final dir = await Directory.systemTemp.createTemp('fireemu-env-');
+    addTearDown(() => dir.delete(recursive: true));
+    final binary = File('${dir.path}/invalid-fireemu');
+    final probe = File('${dir.path}/probe.dart');
+    await probe.writeAsString('''
+import 'package:fireemu_testing/fireemu_testing.dart';
+Future<void> main() async {
+  try {
+    await TestWorld.start();
+  } on ArgumentError catch (error) {
+    print(error);
+    return;
+  }
+  throw StateError('expected invalid binary');
+}
+''');
+    for (final exists in [false, true]) {
+      if (exists) await binary.create();
+      final result = await Process.run(
+        Platform.resolvedExecutable,
+        ['--packages=.dart_tool/package_config.json', probe.path],
+        environment: {'FIREEMU_BINARY_PATH': binary.path, 'PATH': dir.path},
+      );
+      expect(result.exitCode, 0, reason: result.stderr.toString());
+      expect(result.stdout, contains(binary.path));
+    }
+  }, skip: Platform.isWindows);
+
   test('lifecycle, clock, rebaseline, and validation guards with mock daemon', () async {
     if (Platform.isWindows) return;
 
