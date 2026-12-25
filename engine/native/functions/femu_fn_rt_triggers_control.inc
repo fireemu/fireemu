@@ -2852,7 +2852,7 @@ static const char *const k_task_retry_fields[] = {"maxAttempts", "maxRetryDurati
 static void rt_task_strict_answer(fn_dynbuf_t *out, const char *name, femu_slice_t url, const femu_json_val_t *http,
                                   femu_slice_t encoded, femu_slice_t schedule, femu_slice_t creation, femu_slice_t deadline,
                                   bool full, const femu_json_val_t *retry, const femu_fn_event_record_t *record,
-                                  femu_arena_t *arena) {
+                                  femu_slice_t admin_name, femu_arena_t *arena) {
   fn_db_puts(out, "{\n  \"name\": ");
   fn_db_put_json_str(out, name, strlen(name));
   fn_db_puts(out, ",\n  \"httpRequest\": {\n    \"url\": ");
@@ -2912,6 +2912,11 @@ static void rt_task_strict_answer(fn_dynbuf_t *out, const char *name, femu_slice
   fn_db_puts(out, ",\n  \"dispatchDeadline\": ");
   fn_db_put_json_str(out, (const char *)deadline.ptr, deadline.len);
   if (record) rt_task_attempt_summary(out, record, schedule);
+  if (admin_name.ptr) {
+    fn_db_puts(out, ",\n  \"task\":{\"name\":");
+    fn_db_put_json_str(out, (const char *)admin_name.ptr, admin_name.len);
+    fn_db_puts(out, "}");
+  }
   fn_db_printf(out, ",\n  \"view\": \"%s\"", full ? "FULL" : "BASIC");
   if (retry != NULL && retry->kind == FEMU_JSON_OBJECT) {
     fn_db_puts(out, ",\n  \"retryConfig\": {");
@@ -3123,7 +3128,7 @@ static uint16_t rt_task_strict_fields(const femu_fn_def_t *queue, const femu_jso
 }
 
 static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queue, const femu_json_val_t *request,
-                                const char *base, femu_arena_t *arena, fn_dynbuf_t *answer, const char **error) {
+                                const char *base, bool admin_route, femu_arena_t *arena, fn_dynbuf_t *answer, const char **error) {
   /* The reference reserves the count after queue lookup, including explicitly named or refused tasks. */
   uint64_t reservation = ++rt->next_task;
   bool strict = rt_strict(rt);
@@ -3283,6 +3288,9 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
     }
   }
   char creation[FEMU_RFC3339_MAX_BYTES], deadline_text[32];
+  femu_slice_t resource = femu_slice_from_cstr(name);
+  femu_slice_t leaf = femu_slice_from_cstr(id);
+  femu_mut_slice_t emulator_key = {0};
   uint64_t strict_deadline_seconds = 0U;
   if (strict) {
     int64_t fallback = (int64_t)rt->srv->functions_task_deadline_seconds;
@@ -3329,31 +3337,22 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
       return 400U;
     }
     schedule = femu_slice_from_cstr(clock_text);
-  }
-  if (strict) {
+
     uint64_t task_size = encoded != NULL && encoded->kind == FEMU_JSON_STRING ? (encoded->u.str_val.len / 4U) * 3U : 0U;
-    const femu_json_val_t *headers = rt_task_field(http, "headers");
     if (headers != NULL && headers->kind == FEMU_JSON_OBJECT) {
-      for (size_t i = 0U; i < headers->u.object_val.count; i++) {
+      for (size_t i = 0U; i < headers->u.object_val.count && task_size <= 1048576U; i++) {
         const femu_json_member_t *header = &headers->u.object_val.members[i];
         size_t value = header->value->kind == FEMU_JSON_STRING ? header->value->u.str_val.len : 0U;
         task_size = femu_fn_rt_payload_charge(task_size, header->key.len, value);
-        if (task_size > 1048576U) break;
       }
     }
     if (task_size > 1048576U) {
       *error = "Task size too large";
       return 400U;
     }
-  }
-  if (strict) {
     uint16_t failure = rt_task_decode_request(encoded, true, arena, &dispatch_body, &body_json, error);
     if (failure != 0U) return failure;
-  }
-  femu_slice_t resource = femu_slice_from_cstr(name);
-  femu_slice_t leaf = femu_slice_from_cstr(id);
-  femu_mut_slice_t emulator_key = {0};
-  if (!strict) {
+  } else {
     if (given_name != NULL && given_name->kind == FEMU_JSON_STRING) {
       resource = given_name->u.str_val;
       if (resource.len && resource.ptr[0] == '/') {
@@ -3438,39 +3437,62 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
   }
   fn_db_puts(&metadata, "}");
 
+  /* Firebase Admin uses the unversioned endpoint and strips a leading slash from task.name. */
+  femu_slice_t admin_name = {0};
+  if (admin_route) {
+    uint8_t *path = resource.len < SIZE_MAX ? femu_arena_alloc(arena, resource.len + 1U) : NULL;
+    if (!path) answer->oom = true;
+    else {
+      path[0] = '/';
+      if (resource.len) memcpy(path + 1U, resource.ptr, resource.len);
+      admin_name = femu_slice_from_bytes(path, resource.len + 1U);
+    }
+  }
+  const femu_json_val_t *view = rt_task_field(request, "responseView");
+  bool full = view && view->kind == FEMU_JSON_STRING && femu_slice_eq(view->u.str_val, femu_slice_from_cstr("FULL"));
   if (strict) {
-    const femu_json_val_t *view = rt_task_field(request, "responseView");
-    bool full = view != NULL && view->kind == FEMU_JSON_STRING && femu_fn_rt_bytes_eq(view->u.str_val.ptr, view->u.str_val.len, RT_LIT("FULL"));
     femu_json_val_t retry = {.kind = FEMU_JSON_NULL};
     if (fields.retry_text.len != 0U && femu_json_parse(fields.retry_text, arena, &retry) != FEMU_JSON_OK) answer->oom = true;
     rt_task_strict_answer(answer, name, femu_slice_from_cstr(uri), http, encoded->u.str_val,
         femu_slice_from_cstr(clock_text), femu_slice_from_cstr(creation), femu_slice_from_cstr(deadline_text), full, &retry,
-        NULL, arena);
+        NULL, admin_name, arena);
   } else {
-    fn_db_puts(answer, "{\"task\":{\"name\":");
-    {
-      char *path = resource.len < SIZE_MAX ? femu_arena_alloc(arena, resource.len + 1U) : NULL;
-      if (path == NULL) {
-        answer->oom = true;
-      } else {
-        path[0] = '/';
-        if (resource.len != 0U) memcpy(path + 1U, resource.ptr, resource.len);
-        fn_db_put_json_str(answer, path, resource.len + 1U);
-      }
+    /* CreateTask returns a Task directly. Keep dispatch metadata independent of the response view. */
+    if (femu_format_rfc3339(instant, true, creation, NULL) != FEMU_CLOCK_OK) {
+      free(emulator_key.ptr);
+      fn_db_free(&metadata);
+      *error = "clock instant cannot be represented as createTime";
+      return 400U;
     }
+    fn_db_puts(answer, "{\"name\":");
+    fn_db_put_json_str(answer, (const char *)resource.ptr, resource.len);
     fn_db_puts(answer, ",\"httpRequest\":{\"url\":");
     fn_db_put_json_str(answer, uri, strlen(uri));
-    fn_db_puts(answer, ",\"body\":");
-    fn_db_append(answer, (const char *)body_json.ptr, body_json.len);
-    fn_db_puts(answer, ",\"headers\":");
+    fn_db_puts(answer, ",\"httpMethod\":\"POST\",\"headers\":");
     rt_task_headers(answer, headers);
-    fn_db_puts(answer, "},\"scheduleTime\":");
-    if (schedule.ptr != NULL) {
-      fn_db_put_json_str(answer, (const char *)schedule.ptr, schedule.len);
-    } else {
-      fn_db_puts(answer, "null");
+    if (full) {
+      fn_db_puts(answer, ",\"body\":");
+      fn_db_put_json_str(answer, (const char *)dispatch_body.ptr, dispatch_body.len);
     }
-    fn_db_puts(answer, "}}");
+    fn_db_puts(answer, "},\"scheduleTime\":");
+    if (!schedule.ptr) schedule = femu_slice_from_cstr(creation);
+    fn_db_put_json_str(answer, (const char *)schedule.ptr, schedule.len);
+    fn_db_puts(answer, ",\"createTime\":");
+    fn_db_put_json_str(answer, creation, strlen(creation));
+    if (admin_name.ptr) {
+      fn_db_puts(answer, ",\"task\":{\"name\":");
+      fn_db_put_json_str(answer, (const char *)admin_name.ptr, admin_name.len);
+      fn_db_puts(answer, ",\"httpRequest\":{\"url\":");
+      fn_db_put_json_str(answer, uri, strlen(uri));
+      fn_db_puts(answer, ",\"body\":");
+      fn_db_append(answer, (const char *)body_json.ptr, body_json.len);
+      fn_db_puts(answer, ",\"headers\":");
+      rt_task_headers(answer, headers);
+      fn_db_puts(answer, "},\"scheduleTime\":");
+      fn_db_put_json_str(answer, (const char *)schedule.ptr, schedule.len);
+      fn_db_puts(answer, "}");
+    }
+    fn_db_puts(answer, "}");
   }
 
   femu_fn_def_t delivery = *queue;
@@ -3734,7 +3756,7 @@ uint16_t femu_fn_ui_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *def, con
   for (uint32_t i = 0; i < rt->task_definition_count; i++) {
     const femu_fn_def_t *queue = &rt->task_definitions[i];
     if (strcmp(queue->name, def->name) || strcmp(queue->region, def->region)) continue;
-    status = rt_task_enqueue(rt, queue, request, NULL, arena, &answer, &error);
+    status = rt_task_enqueue(rt, queue, request, NULL, false, arena, &answer, &error);
     break;
   }
   uint32_t plan = femu_fn_rt_enqueue_plan(status == 200U, answer.len != 0U, rt_strict(rt));
@@ -3956,7 +3978,7 @@ static uint16_t rt_task_get(femu_fn_runtime_t *rt, const femu_fn_def_t *queue, f
         !schedule || schedule->kind != FEMU_JSON_STRING || !deadline || deadline->kind != FEMU_JSON_STRING ||
         !body || body->kind != FEMU_JSON_STRING) break;
     rt_task_strict_answer(answer, name, url->u.str_val, &task, body->u.str_val, schedule->u.str_val,
-        creation->u.str_val, deadline->u.str_val, full, rt_task_field(&task, "retryConfig"), record, arena);
+        creation->u.str_val, deadline->u.str_val, full, rt_task_field(&task, "retryConfig"), record, (femu_slice_t){0}, arena);
     return 200U;
   }
   rt_task_name_state_t held = rt_task_name_state(rt, queue, femu_slice_from_cstr(id), femu_slice_from_cstr(name));
@@ -4137,7 +4159,7 @@ static uint16_t rt_task_batch(femu_fn_runtime_t *rt, const femu_fn_def_t *queue,
     fn_dynbuf_t task;
     fn_db_init(&task, 0U);
     (void)snprintf(base, sizeof(base), "requests[%zu]", i);
-    uint16_t status = rt_task_enqueue(rt, queue, entry, base, arena, &task, &message);
+    uint16_t status = rt_task_enqueue(rt, queue, entry, base, false, arena, &task, &message);
     if (status == 200U) {
       fn_db_puts(&tasks, tasks.len != 0U ? ",\n      " : "\n      ");
       rt_task_indent(&tasks, task.buf, task.len, "      ");
@@ -4393,7 +4415,7 @@ static femu_product_verdict_t rt_tasks_request(femu_server_t *srv, void *ctx, fe
       error = "the functions listener is not bound, so a task queue has no default URI";
     } else {
       status = batch ? rt_task_batch(rt, queue, &parsed, path_form == 4U, &arena, &answer, &error)
-                     : rt_task_enqueue(rt, queue, &parsed, NULL, &arena, &answer, &error);
+                     : rt_task_enqueue(rt, queue, &parsed, NULL, !versioned, &arena, &answer, &error);
       production_response = strict;
       reason = k_reasons[femu_fn_rt_status_index(status)];
     }

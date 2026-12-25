@@ -258,6 +258,20 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_implicit_database(void) {
       CHECK(st == (strict ? 5U : 0U));
       if (strict) CHECK(msg != NULL && strcmp(msg, kMissing) == 0);
       femu_services_listen_stream_destroy(ls);
+      /* Only emulator gRPC accepts the exact documents root as a database. */
+      const char *roots[] = {FSC_NAME, FSC_NAME "/c/a", FSC_NAME "/documents"};
+      for (size_t k = 0; k < 3U; ++k) {
+        rn = sf_listen_request_in(req, roots[k], FSC_NAME "/c/a");
+        ls = femu_services_listen_stream_create(&c.svc);
+        CHECK(ls != NULL);
+        framed = NULL;
+        flen = 0U;
+        CHECK(femu_services_listen_stream_step(&c.svc, ls, femu_slice_from_cstr("Bearer owner"), femu_slice_from_bytes(req, rn),
+                                               c.now, &c.arena, &st, &msg, &framed, &flen));
+        free(framed);
+        CHECK(st == (!strict && k == 0U ? FEMU_GRPC_OK : FEMU_GRPC_INVALID_ARGUMENT));
+        femu_services_listen_stream_destroy(ls);
+      }
     }
     /* `(default)` always exists. */
     CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/c/a", "", "owner", "{\"fields\":{}}", &rb) == 200U);

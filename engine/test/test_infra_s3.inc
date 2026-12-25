@@ -1174,6 +1174,7 @@ static FEMU_TEST_NOINLINE void test_infra_s3_session_clock(void) {
   femu_server_route_reply_t unavailable = {0};
   CHECK(femu_control_sessions_route(&srv, &due_request, true, due, &unavailable));
   CHECK(unavailable.status == 400U);
+  CHECK(memmem(unavailable.body.ptr, unavailable.body.len, "functions.clock.timers", 22U));
   /* The quoted zone makes the error exactly fill the frame buffer, then exceed it by one byte. */
   for (size_t extra = 0; extra <= 1U; extra++) {
     char zone[38], body[128], expected[160];

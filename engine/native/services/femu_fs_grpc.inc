@@ -4997,6 +4997,12 @@ bool femu_services_listen_stream_step_to(femu_services_t *svc,
   }
 
   femu_slice_t proj, db;
+  /* firedart uses the documents root. Only accept that exact parent on emulator gRPC streams. */
+  femu_slice_t relative;
+  if ((has_add || (ls->bound_db && has_rem)) && !ls->webchannel && svc->profile.kind == FEMU_PROFILE_EMULATOR &&
+      parse_parent_resource_name(db_res, &proj, &db, &relative) && !relative.len) {
+    db_res.len -= sizeof("/documents") - 1U;
+  }
   if (!ls->bound_db) {
     if (!parse_database_resource_name(db_res, &proj, &db)) {
       grpc_database_refusal(arena, db_res, "Listen requires database on first request", out_grpc_status, out_grpc_msg);
@@ -5072,15 +5078,12 @@ bool femu_services_listen_stream_step_to(femu_services_t *svc,
     ls->database_id[db.len] = '\0';
     ls->database_id_len = db.len;
     ls->bound_db = true;
-  } else if (db_res.len > 0U) {
-    femu_slice_t proj, db;
-    if (!parse_database_resource_name(db_res, &proj, &db) ||
+  } else if (db_res.len && (!parse_database_resource_name(db_res, &proj, &db) ||
         !femu_slice_eq(proj, femu_slice_from_bytes((const uint8_t *)ls->project_id, ls->project_id_len)) ||
-        !femu_slice_eq(db, femu_slice_from_bytes((const uint8_t *)ls->database_id, ls->database_id_len))) {
-      *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
-      *out_grpc_msg = "Listen database mismatch";
-      return true;
-    }
+        !femu_slice_eq(db, femu_slice_from_bytes((const uint8_t *)ls->database_id, ls->database_id_len)))) {
+    *out_grpc_status = FEMU_GRPC_INVALID_ARGUMENT;
+    *out_grpc_msg = "Listen database mismatch";
+    return true;
   }
 
   if (has_add && fs_grpc_fault(svc, ls_project, "firestore.read", ls->webchannel, out_grpc_status, out_grpc_msg))

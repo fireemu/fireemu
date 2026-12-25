@@ -434,7 +434,11 @@ static bool tx_wait_settle(femu_server_t *srv, tx_wait_saved_t saved, uint64_t *
   srv->services.fault_retry = saved.retry;
   srv->services.tx_wait_owner = saved.owner;
   srv->services.tx_wait_contended = saved.contended;
-  if (contended && tx_wait_now_ms() < *deadline_ms && !tx_wait_virtual_over(srv, virtual_start)) return true;
+  if (contended && tx_wait_now_ms() < *deadline_ms && !tx_wait_virtual_over(srv, virtual_start)) {
+    /* Share the reactor wakeup with Write tokens so even an unbounded poll retries on time. */
+    srv->next_write_token_deadline_ms = flow_earlier_deadline(srv->next_write_token_deadline_ms, *deadline_ms);
+    return true;
+  }
   femu_services_tx_wait_cancel(&srv->services, *owner);
   *owner = 0ULL;
   *deadline_ms = 0ULL;
@@ -1641,7 +1645,7 @@ void femu_server_clock_command(femu_server_t *srv, const femu_http1_req_t *req, 
   }
   if (refusal == 4U) {
     clock_response(srv, reply, 400U, "Bad Request",
-                   "{\"error\":{\"code\":400,\"message\":\"virtual application timers are unavailable\"}}");
+                   "{\"error\":{\"code\":400,\"message\":\"virtual application timers are unavailable: start Node.js Functions with functions.clock.date and functions.clock.timers set to virtual\"}}");
     return;
   }
   if (jbody.kind != FEMU_JSON_OBJECT) jbody = (femu_json_val_t){.kind = FEMU_JSON_OBJECT};
@@ -2075,12 +2079,12 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
     femu_store_err_t se = femu_btree_check_checkpoint(&srv->store, jname->u.str_val);
     if (se == FEMU_STORE_ERR_INVALID_SNAPSHOT_NAME) {
       send_http1_json(srv, c, 400U, "Bad Request",
-                      "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\"}}", ka);
+                      "{\"error\":{\"code\":400,\"status\":\"INVALID_ARGUMENT\",\"message\":\"snapshot name must be 1-64 characters from [A-Za-z0-9._-]\"}}", ka);
       return;
     }
     if (se == FEMU_STORE_ERR_SNAPSHOT_LIMIT) {
       send_http1_json(srv, c, 429U, "Too Many Requests",
-                      "{\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\"}}", ka);
+                      "{\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"snapshot limit reached for this session. Please delete an existing snapshot first.\"}}", ka);
       return;
     }
     if (se != FEMU_STORE_OK) {
@@ -2342,7 +2346,7 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
   if (femu_slice_eq(m, femu_slice_from_cstr("POST")) &&
       femu_slice_eq(p, femu_slice_from_cstr("/v1/sessions/default/clock:runDue"))) {
     send_http1_json(srv, c, 400U, "Bad Request",
-                    "{\"error\":{\"code\":400,\"message\":\"virtual application timers are unavailable\"}}", ka);
+                    "{\"error\":{\"code\":400,\"message\":\"virtual application timers are unavailable: start Node.js Functions with functions.clock.date and functions.clock.timers set to virtual\"}}", ka);
     return;
   }
 

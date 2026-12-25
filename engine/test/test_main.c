@@ -3863,6 +3863,18 @@ static FEMU_TEST_NOINLINE void test_m3_r2_review_regressions(void) {
                        &rem_val));
   CHECK(srv.store.snapshots[0].valid); /* Named snapshot `snap_pipe` untouched! */
 
+  for (unsigned i = 0; i <= FEMU_BTREE_MAX_SNAPSHOTS; ++i) {
+    char body[64];
+    int len = snprintf(body, sizeof(body), "{\"name\":\"%s%u\"}", i ? "snap" : "bad/", i);
+    n = snprintf(req, sizeof(req), "POST /v1/sessions/default/snapshots HTTP/1.1\r\nHost: localhost\r\n"
+                 "Content-Length: %d\r\nConnection: close\r\n\r\n%s", len, body);
+    (void)loopback_exchange(&srv, srv.bound_http_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+    if (!i) CHECK(strstr((char *)resp, "400 Bad Request") && strstr((char *)resp, "\"message\":\"snapshot name"));
+    else if (i == FEMU_BTREE_MAX_SNAPSHOTS)
+      CHECK(strstr((char *)resp, "429 Too Many Requests") && strstr((char *)resp, "delete an existing snapshot"));
+    else CHECK(strstr((char *)resp, "200 OK"));
+  }
+
   /* 4. HTTP/2 Protocol & Split-`DATA` Flow Control:
         (a) Missing initial `SETTINGS` -> `GOAWAY(PROTOCOL_ERROR)`
         (b) Duplicate empty `:method` (`""` then `"POST"`) rejected in HPACK
@@ -9073,6 +9085,34 @@ static FEMU_TEST_NOINLINE void test_m5_e2e_tx_agg_vector_grpc_streaming(void) {
   m5_h2_send_grpc_msg(write_fd, &srv, 3U, bg3_pb, bg3n, true);
   m5_h2_pump_collect(write_fd, &srv, w_rx, &w_rx_len, sizeof(w_rx), 3U, 3U, true, &wcol);
   CHECK(wcol.got_end_stream && wcol.grpc_status == 0 && wcol.grpc_msg_count == 3U);
+
+  /* A direct BatchGet selector must survive the gRPC round trip, including the fractional second. */
+  uint8_t stamp[20], expected_time[24];
+  size_t stamp_len = m5_pb_varint_field(stamp, 1U, FEMU_DEFAULT_CLOCK_START_UNIX_SECS + 1U);
+  stamp_len += m5_pb_varint_field(stamp + stamp_len, 2U, 123456000U);
+  size_t expected_len = m5_pb_bytes(expected_time, 4U, stamp, stamp_len);
+  bg3n = m5_pb_cstr(bg3_pb, 1U, "projects/demo-m5/databases/(default)");
+  bg3n += m5_pb_cstr(bg3_pb + bg3n, 2U, "projects/demo-m5/databases/(default)/documents/tfs/d1");
+  bg3n += m5_pb_bytes(bg3_pb + bg3n, 7U, stamp, stamp_len);
+  m5_h2_open_grpc_stream(write_fd, &srv, 5U, "/google.firestore.v1.Firestore/BatchGetDocuments", NULL);
+  m5_h2_send_grpc_msg(write_fd, &srv, 5U, bg3_pb, bg3n, true);
+  m5_h2_pump_collect(write_fd, &srv, w_rx, &w_rx_len, sizeof(w_rx), 5U, 1U, true, &wcol);
+  CHECK(wcol.grpc_status == 0 && wcol.grpc_msg_count == 1U && wcol.data_concat[5] == 0x0aU);
+  CHECK(memmem(wcol.data_concat, wcol.data_len, expected_time, expected_len));
+
+  /* firedart sends the documents root as the Listen database. */
+  int dart_fd = m5_h2_open(&srv, fport);
+  m5_h2_open_grpc_stream(dart_fd, &srv, 1U, "/google.firestore.v1.Firestore/Listen", NULL);
+  size_t dn = m5_pb_cstr(qt_pb, 2U, "projects/demo-m5/databases/(default)/documents/live/d1");
+  tgn = m5_pb_bytes(tgt_pb, 3U, qt_pb, dn);
+  tgn += m5_pb_varint_field(tgt_pb + tgn, 5U, 8U);
+  lrn = m5_pb_cstr(lreq_pb, 1U, "projects/demo-m5/databases/(default)/documents");
+  lrn += m5_pb_bytes(lreq_pb + lrn, 2U, tgt_pb, tgn);
+  m5_h2_send_grpc_msg(dart_fd, &srv, 1U, lreq_pb, lrn, false);
+  size_t dart_len = 0U;
+  m5_h2_pump_collect(dart_fd, &srv, w_rx, &dart_len, sizeof(w_rx), 1U, 4U, false, &wcol);
+  CHECK(!wcol.got_end_stream && memmem(wcol.data_concat, wcol.data_len, "live/d1", 7U));
+  close(dart_fd);
 
   /* Update `live/d2` to `v = 1` (leaving `v >= 10` filter) and delete `live/d1` via HTTP/1.1 -> `listen_fd` receives diffs! */
   static const char kLeaveFilter[] = "{\"fields\":{\"v\":{\"integerValue\":\"1\"}}}";
@@ -15032,12 +15072,15 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
                         name, schedule);
     CHECK(size > 0 && (size_t)size < sizeof(task_body));
     n = snprintf(req, sizeof(req),
-                 "POST /projects/demo-m7/locations/us-central1/queues/taskDelivery/tasks HTTP/1.1\r\n"
+                 "POST /%sprojects/demo-m7/locations/us-central1/queues/taskDelivery/tasks HTTP/1.1\r\n"
                  "Host: localhost\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
-                 size, task_body);
+                 named ? "v2/" : "", size, task_body);
     rlen = loopback_exchange_eof(&srv, task_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
     CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
-    CHECK(strstr((const char *)resp, "\"task\":{\"name\":\"/projects/demo-m7/locations/us-central1/queues/taskDelivery/tasks/") != NULL);
+    CHECK(strstr((const char *)resp, "\r\n\r\n{\"name\":\"projects/demo-m7/locations/us-central1/queues/taskDelivery/tasks/") != NULL);
+    CHECK(strstr((const char *)resp, "\"createTime\":\"") && strstr((const char *)resp, "\"httpRequest\":{") &&
+          strstr((const char *)resp, "\"scheduleTime\":\""));
+    CHECK((strstr((const char *)resp, "\"task\":{\"name\":\"/projects/demo-m7/locations/us-central1/queues/taskDelivery/tasks/") != NULL) == (named == 0U));
     CHECK(strstr((const char *)resp, named == 0U ? "/taskDelivery/tasks/3" : "/taskDelivery/tasks/4") != NULL);
   }
 
@@ -15287,6 +15330,7 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
             strstr((const char *)resp, "Task.dispatchDeadline must be between [15s, 30m].") != NULL);
     } else {
       CHECK(strstr((const char *)resp, "200 OK") != NULL && strstr((const char *)resp, "\"httpMethod\": \"POST\"") != NULL);
+      CHECK(strstr((const char *)resp, "\"task\":{\"name\":\"/projects/demo-m7/locations/us-central1/queues/taskDelivery/tasks/"));
       CHECK(strstr((const char *)resp, regular_deadline ? "\"dispatchDeadline\": \"15.500s\"" : "\"dispatchDeadline\": \"45s\"") != NULL);
       CHECK(strstr((const char *)resp, someday ? "\"scheduleTime\": \"2023-11-14T22:15:02Z\"" :
                                                 "\"scheduleTime\": \"2023-11-14T22:15:00Z\"") != NULL);
@@ -26438,6 +26482,10 @@ static FEMU_TEST_NOINLINE void test_fs_tx_lock_wait_loopback(void) {
   int held = fsw_send(&srv, fport, "POST", FSW_DOCS ":commit", kSet100);
   CHECK(fsw_poll(&srv, held, resp, sizeof(resp), 150) == 0U);
   CHECK(fsw_held_count(&srv) == 1U);
+  int timeout = -1;
+  CHECK(femu_server_turn_begin(&srv, &timeout));
+  CHECK(timeout >= 0 && timeout <= (int)srv.tx_contention_wait_ms);
+  CHECK(femu_server_turn_end(&srv, 0));
   /* Other requests are served meanwhile, including a read of the locked document. */
   fsw_http(&srv, fport, "GET", FSW_DOCS "/tx/counter", "", resp, sizeof(resp));
   CHECK(strstr((const char *)resp, "200 OK") != NULL && strstr((const char *)resp, "\"0\"") != NULL);
@@ -26471,6 +26519,24 @@ static FEMU_TEST_NOINLINE void test_fs_tx_lock_wait_loopback(void) {
   snprintf(body, sizeof(body), "{\"transaction\":\"%s\"}", tok);
   fsw_http(&srv, fport, "POST", FSW_DOCS ":rollback", body, resp, sizeof(resp));
   CHECK(strstr((const char *)resp, "200 OK") != NULL);
+
+  /* A pipelined rollback on the same keep-alive socket needs its own complete response after contention. */
+  fsw_begin_and_read(&srv, fport, tok, sizeof(tok));
+  snprintf(body, sizeof(body), "{\"transaction\":\"%s\"}", tok);
+  char pipeline[2048];
+  int bytes = snprintf(pipeline, sizeof(pipeline),
+      "POST " FSW_DOCS ":commit HTTP/1.1\r\nHost: localhost\r\nContent-Length: %zu\r\n\r\n%s"
+      "POST " FSW_DOCS ":rollback HTTP/1.1\r\nHost: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+      strlen(kSet100), kSet100, strlen(body), body);
+  CHECK(bytes > 0 && (size_t)bytes < sizeof(pipeline));
+  held = m7_connect_loopback(fport);
+  m7_send_all(&srv, held, pipeline, (size_t)bytes);
+  CHECK(fsw_poll(&srv, held, resp, sizeof(resp), 2000) > 0U);
+  const char *aborted = strstr((const char *)resp, "409 Conflict");
+  const char *rollback = aborted ? strstr(aborted, "HTTP/1.1 200 OK") : NULL;
+  CHECK(rollback && strstr(rollback, "\r\n\r\n{}"));
+  CHECK(fsw_held_count(&srv) == 0U);
+  close(held);
 
   /* 3. A held commit whose client goes away leaves no wait record and no held request. */
   srv.tx_contention_wait_ms = 15000U;
