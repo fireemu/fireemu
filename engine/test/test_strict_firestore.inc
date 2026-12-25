@@ -661,6 +661,33 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_token_acceptance(void) {
   static const char kOauth[] = "Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie "
                                "or other valid authentication credential. See "
                                "https://developers.google.com/identity/sign-in/web/devconsole-project.";
+  /* Listen probes the default project before the first request names the actual database. Only a refusal
+   * for an actual target may consume the once-per-daemon warning. */
+  {
+    sf_ctx_t c;
+    sf_open(&c, FEMU_PROFILE_STRICT);
+    sf_allow_all(&c);
+    const char *authz = sf_id_token(&c, kTyp, "", "");
+    femu_grpc_listen_stream_t *ls = femu_services_listen_stream_create(&c.svc);
+    CHECK(ls != NULL);
+    femu_services_listen_stream_open(&c.svc, ls, femu_slice_from_cstr(authz), femu_slice_from_cstr("other-proj"),
+                                     c.now, &c.arena);
+    CHECK(femu_services_listen_stream_is_end_user(ls));
+    uint8_t req[512];
+    size_t rn = sf_listen_request(req, FSC_NAME "/c/a");
+    uint32_t st = 99U;
+    const char *msg = NULL;
+    uint8_t *framed = NULL;
+    size_t flen = 0U;
+    CHECK(femu_services_listen_stream_step(&c.svc, ls, femu_slice_from_cstr(authz), femu_slice_from_bytes(req, rn),
+                                           c.now, &c.arena, &st, &msg, &framed, &flen));
+    CHECK(st == FEMU_GRPC_OK && !c.svc.fs_cross_project_noted);
+    free(framed);
+    femu_services_listen_stream_destroy(ls);
+    CHECK(sf_grpc_get(&c, authz, "projects/other-proj/databases/(default)/documents/c/a", &msg) == 7U);
+    CHECK(c.svc.fs_cross_project_noted);
+    sf_close(&c);
+  }
   for (int strict = 0; strict <= 1; strict++) {
     for (int exact = 0; exact <= 1; exact++) {
       sf_ctx_t c;

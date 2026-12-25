@@ -304,6 +304,12 @@ Under both profiles, a file holds at most 200 composite indexes, 100 fields per 
 
 The `emulator` profile does not refuse these entries, because the official emulator never reads the file. It reads the composite field modes of an entry with the precedence and truthiness `firebase deploy` uses, and ignores the search configuration of a field override that also sets an order or array mode.
 
+## Time to live (TTL)
+
+An expired document stays readable until a sweep deletes it. By default, Fireemu checks for expired documents every 24 hours (86400 seconds) on the emulator clock. For shorter tests, set `firestore.ttlSweepIntervalSeconds = 60` in `fireemu.toml`. The interval accepts whole seconds from 1 to 259200.
+
+To test deletion without waiting for the next interval, advance the emulator clock past the document’s TTL timestamp and send `POST /v1/firestore/ttl:sweep` to the control API. The response field `deletedDocumentCount` gives the number of documents deleted in that sweep.
+
 ## Query limits
 
 Under the `strict` profile, the Standard edition query limits are enforced as production enforces them. Setting `firestore.enforceLimits` to `false` lets queries pass that production refuses, so leave it on unless you have a specific reason.

@@ -2833,6 +2833,8 @@ static void rt_startup_exit(femu_fn_runtime_t *rt) {
                          rt->source_count == 1U ? rt->sources[0].path : "the Functions source directory";
     int length = snprintf(hint, sizeof hint, "hint: run npm install in %s", source);
     rt_startup_note(rt, hint, femu_fn_rt_printed_len(length, sizeof hint));
+    const char skip[] = "hint: skip Functions with --only firestore,auth";
+    rt_startup_note(rt, skip, sizeof skip - 1U);
   }
   rt_startup_note(rt, rt->startup_log, strlen(rt->startup_log));
   rt_startup_note(rt, printed, strlen(printed));

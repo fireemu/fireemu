@@ -164,10 +164,13 @@ def main(native, rust, plans_only=False):
             assert failed["functions"][0]["error"] in failed["errors"]
         manifest = Path(directory) / "package.json"
         manifest.write_text("{}")
+        entry = Path(directory) / "index.js"
+        entry.write_text("")
         codebase = ["exec", "--plan", "--json", "--functions", ".", "--", "true"]
         unavailable = observe(local, directory, codebase, {"FIREEMU_NODE": "/nonexistent", "FIREEMU_RUNNER_NODE": str(config)}, 1)
         assert "Node.js" in unavailable["errors"][0]
         assert "unsupported runtime" not in unavailable["errors"][0]
+        entry.unlink()
         manifest.unlink()
         plan = ["exec", "--plan", "--json", *AUTH, "--import", "snapshot", "true"]
         compare(plan, 1)

@@ -51,11 +51,12 @@ static inline uint8_t femu_tn_disabled(bool disabled, bool authenticates, bool s
 }
 
 /* Sign-in checks are independent of the switches for creating an anonymous account and for linking credentials. */
-static inline uint8_t femu_tn_signin(bool password, bool password_on, bool link, bool link_on, bool strict)
-  _ensures(return == (password && !password_on ? (strict ? 4 : 5) : (link && !link_on ? 5 : 0)))
+static inline uint8_t femu_tn_signin(bool password, bool password_on, bool link, bool link_on, bool strict, bool phone)
+  _ensures(return == (password && !password_on ? (strict ? 4 : 5) : (link && !link_on ? 5 : (phone ? 7 : 0))))
 {
   if (password && !password_on) return strict ? FEMU_TN_PASSWORD_DISABLED : FEMU_TN_DISALLOWED;
-  return link && !link_on ? FEMU_TN_DISALLOWED : FEMU_TN_NO_DENIAL;
+  if (link && !link_on) return FEMU_TN_DISALLOWED;
+  return phone ? FEMU_TN_UNSUPPORTED : FEMU_TN_NO_DENIAL;
 }
 
 /* resetPassword always requires passwords. sendOobCode for PASSWORD_RESET checks the password switch only in the emulator. */

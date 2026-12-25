@@ -7,6 +7,16 @@
 #include "pal.h"
 #include "femu_svc_ascii.h"
 
+/* Number of arguments occupied by a global option, without crossing the child separator. */
+enum { FEMU_GLOBAL_OTHER, FEMU_GLOBAL_SINGLE, FEMU_GLOBAL_PAIR, FEMU_GLOBAL_MISSING };
+static inline uint32_t femu_exec_global_width(bool single, bool paired, bool value)
+  _ensures(return == (single ? 1 : !paired ? 0 : value ? 2 : 3))
+{
+  if (single) return FEMU_GLOBAL_SINGLE;
+  if (!paired) return FEMU_GLOBAL_OTHER;
+  return value ? FEMU_GLOBAL_PAIR : FEMU_GLOBAL_MISSING;
+}
+
 /* The borrowed argument includes its terminating NUL. A prefix is not a project flag. */
 static inline bool femu_cli_project_flag(_array const char *arg)
   _requires(arg._length > 0 && arg[arg._length - 1] == 0)

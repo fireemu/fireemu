@@ -305,6 +305,8 @@ schedule_tlc_violation FirestoreTxLocks no_cancel WaitRecordsBelongToWaiters
 schedule_tlc_violation FirestoreTxLocks no_deadlock NoWaitCycle
 schedule_tlc_violation FirestoreTxLocks retry_keeps RetriedHoldsNothing
 schedule_tlc FsTtl "$TLC_WORKERS_LIGHT"
+schedule_tlc FsTtlTurn "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FsTtlTurn single Drained
 schedule_tlc FsManagedFragments "$TLC_WORKERS_LIGHT"
 schedule_tlc FirestoreNoop "$TLC_WORKERS_LIGHT"
 schedule_tlc FirestoreWriteTerminal "$TLC_WORKERS_LIGHT"

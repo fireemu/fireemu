@@ -297,6 +297,12 @@ Fireemu 按照 `firebase deploy` 读取这些形式的方式读取它们：
 
 `emulator` profile 不会拒绝这些条目，因为官方模拟器从不读取该文件。它按照 `firebase deploy` 使用的优先级和真值判断读取条目的复合字段模式，并忽略同时设置了 order 或 array 模式的字段覆盖的搜索配置。
 
+## 存活时间（TTL）
+
+过期文档在被删除前仍可读取。默认情况下，Fireemu 按模拟器时钟每 24 小时（86400 秒）检查一次过期文档。要在测试中将间隔缩短到一分钟，请在 `fireemu.toml` 中设置 `firestore.ttlSweepIntervalSeconds = 60`。间隔必须是 1 到 259200 之间的整数，单位为秒。
+
+要立即验证删除行为，请将时钟推进到 TTL 时间戳之后，再向控制 API 发送 `POST /v1/firestore/ttl:sweep`。响应中的 `deletedDocumentCount` 表示本次删除的文档数。
+
 ## 查询限制
 
 在 `strict` profile 下，Standard 版的查询限制会像生产环境那样被强制执行。将 `firestore.enforceLimits` 设置为 `false` 会让生产环境拒绝的查询通过，因此除非有特定理由，否则请保持开启。

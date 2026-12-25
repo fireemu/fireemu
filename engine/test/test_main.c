@@ -27012,17 +27012,18 @@ static FEMU_TEST_NOINLINE void test_fs_conformance_query_validation(void) {
   CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"where\":" FSC_FF("a", "NOT_IN", "{\"arrayValue\":{}}") "}", &rb) == 400U);
   CHECK(fsc_query(&svc, &arena, now, "{" FSC_Q_FROM ",\"where\":" FSC_FF("tags", "ARRAY_CONTAINS_ANY", FSC_I("1")) "}", &rb) == 400U);
 
-  /* At most 30 disjunctions: 30 IN values pass, 31 do not; AND multiplies. */
-  {
+  /* The emulator enforces both membership limits, even with production limits disabled. */
+  for (int limit = 10; limit <= 30; limit += 20) {
     char q[4096];
-    for (int cnt = 30; cnt <= 31; cnt++) {
+    for (int cnt = limit; cnt <= limit + 1; cnt++) {
       size_t p = (size_t)snprintf(q, sizeof(q), "{" FSC_Q_FROM ",\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"a\"},"
-                                                "\"op\":\"IN\",\"value\":{\"arrayValue\":{\"values\":[");
+                                                "\"op\":\"%s\",\"value\":{\"arrayValue\":{\"values\":[", limit == 10 ? "NOT_IN" : "IN");
       for (int i = 0; i < cnt; i++) {
         p += (size_t)snprintf(q + p, sizeof(q) - p, "%s{\"integerValue\":\"%d\"}", i > 0 ? "," : "", i);
       }
       p += (size_t)snprintf(q + p, sizeof(q) - p, "]}}}}}");
-      CHECK(fsc_query(&svc, &arena, now, q, &rb) == (cnt == 30 ? 200U : 400U));
+      CHECK(fsc_query(&svc, &arena, now, q, &rb) == (cnt == limit ? 200U : 400U));
+      if (cnt > limit) CHECK(fsc_has(rb, "INVALID_ARGUMENT"));
     }
   }
   CHECK(fsc_query(&svc, &arena, now,

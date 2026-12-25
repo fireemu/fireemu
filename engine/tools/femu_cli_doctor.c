@@ -801,7 +801,7 @@ int femu_cli_doctor(int argc, char **argv) {
     return 2;
   }
   char *plan[] = {argv[0], "up", "--plan", NULL};
-  if (femu_cli_exec(3, plan, true)) return 1;
+  if (femu_cli_exec(3, plan, true, NULL)) return 1;
   puts("ok configuration               up --plan passed");
   bool ok = report();
   if (mode == FEMU_DOCTOR_CONNECT) {

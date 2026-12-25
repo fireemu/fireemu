@@ -5,6 +5,7 @@
 #include "femu_auth_account_bytes.h"
 #include "femu_auth_account_view.h"
 #include "femu_auth_refresh_rules.h"
+#include "femu_auth_oidc_policy.h"
 #include "femu_auth_js_rules.h"
 #include "femu_auth_hook_rules.h"
 #include "femu_auth_claim_rules.h"
@@ -1361,7 +1362,7 @@ static bool auth_oidc_refresh_record(femu_arena_t *arena, femu_slice_t provider,
   femu_json_val_t kind = {.kind = FEMU_JSON_STRING, .u.str_val = second != NULL ? second->kind : femu_slice_from_cstr("")};
   femu_json_val_t identifier = {.kind = FEMU_JSON_STRING, .u.str_val = second != NULL ? second->enrollment_id : femu_slice_from_cstr("")};
   femu_json_member_t fields[] = {
-      {femu_slice_from_cstr("attributes"), attributes},
+      {femu_slice_from_cstr("attributes"), attributes != NULL ? attributes : &empty},
       {femu_slice_from_cstr("claims"), claims != NULL ? claims : &empty},
       {femu_slice_from_cstr("provider"), &provider_json},
       {femu_slice_from_cstr("second_factor"), &kind},
@@ -1677,11 +1678,11 @@ static bool issue_user_tokens_ex(const femu_services_t *svc,
   }
   /* Keep the original field count. The version byte separates this MAC input from legacy custom claims (JSON objects). */
   if (sign_in_provider.len != 0U) {
-    static const femu_json_val_t empty = {.kind = FEMU_JSON_OBJECT};
     femu_slice_t record, session, encoded;
     femu_sbuf_t payload;
     femu_sbuf_init(&payload, arena, 128U);
-    if (!auth_oidc_refresh_record(arena, sign_in_provider, &empty, claims_format == 2U ? session_claims_opt : NULL,
+    if (!auth_oidc_refresh_record(arena, sign_in_provider, sign_in_attributes,
+                                  claims_format == 2U ? session_claims_opt : NULL,
                                   second_factor, &record) ||
         !femu_sbuf_put_byte(&payload, 1U) || !femu_sbuf_put(&payload, record.ptr, record.len) ||
         !femu_sbuf_finish_arena(&payload, &session) ||
@@ -3032,58 +3033,105 @@ static bool auth_oidc_link_refusal(const auth_oidc_verified_t *v, bool email_ver
   return auth_oidc_reply_base(v, email_verified, extra, arena, out_status, out_reason, out_content_type, out_body);
 }
 
-static bool parse_idp_assertion(femu_slice_t raw_tok,
+static femu_svc_err_t parse_idp_assertion(femu_slice_t raw_tok, femu_slice_t saml_response,
                                 femu_slice_t provider_id,
                                 femu_arena_t *arena,
                                 femu_slice_t *out_sub,
                                 femu_slice_t *out_email,
                                 bool *out_email_verified,
                                 femu_slice_t *out_dname,
-                                femu_slice_t *out_photo, femu_json_val_t *out_claims) {
+                                femu_slice_t *out_photo, femu_json_val_t *out_claims,
+                                femu_json_val_t *attributes, femu_slice_t *raw_field) {
+  femu_slice_t raw_info = {0};
   *out_sub = femu_slice_from_cstr("");
   *out_email = femu_slice_from_cstr("");
   *out_email_verified = femu_slice_eq(provider_id, femu_slice_from_cstr("google.com"));
   *out_dname = femu_slice_from_cstr("");
   *out_photo = femu_slice_from_cstr("");
 
-  femu_slice_t json_sl = raw_tok;
-  // tmt:ignore[comparison-boundary,integer-threshold] the token is never empty here, and a one-byte token is refused by either path
-  if (raw_tok.len > 0U && raw_tok.ptr[0] != '{') {
-    /* Try 3-part JWT `header.payload.sig` */
-    size_t d1 = femu_svc_find(raw_tok.ptr, 0U, raw_tok.len, (uint8_t)'.');
-    if (d1 == raw_tok.len) return false;
-    size_t d2 = femu_svc_find(raw_tok.ptr, d1 + 1U, raw_tok.len, (uint8_t)'.');
-    if (d2 == raw_tok.len) return false;
-    if (femu_base64url_decode(femu_slice_from_bytes(raw_tok.ptr + d1 + 1U, d2 - d1 - 1U), arena, &json_sl) !=
-        FEMU_CRYPTO_OK) {
-      return false;
+  uint32_t mode = femu_oidc_provider_mode(false,
+        femu_svc_prefix(provider_id.ptr, provider_id.len, (const uint8_t *)"oidc.", 5U),
+        femu_svc_prefix(provider_id.ptr, provider_id.len, (const uint8_t *)"saml.", 5U), false);
+  uint32_t credential = femu_oidc_fixture_credential(provider_id.len != 0U, raw_tok.len != 0U,
+      mode == FEMU_OIDC_SAML, saml_response.len != 0U);
+  if (!credential) return FEMU_SVC_ERR_UNAUTHENTICATED;
+  if (credential == 1U) {
+    femu_slice_t json_sl = raw_tok;
+    // tmt:ignore[comparison-boundary,integer-threshold] the token is never empty here, and a one-byte token is refused by either path
+    if (raw_tok.len > 0U && raw_tok.ptr[0] != '{') {
+      /* Try 3-part JWT `header.payload.sig` */
+      size_t d1 = femu_svc_find(raw_tok.ptr, 0U, raw_tok.len, (uint8_t)'.');
+      if (d1 == raw_tok.len) return FEMU_SVC_ERR_INVALID_ARGUMENT;
+      size_t d2 = femu_svc_find(raw_tok.ptr, d1 + 1U, raw_tok.len, (uint8_t)'.');
+      if (d2 == raw_tok.len) return FEMU_SVC_ERR_INVALID_ARGUMENT;
+      if (femu_base64url_decode(femu_slice_from_bytes(raw_tok.ptr + d1 + 1U, d2 - d1 - 1U), arena, &json_sl) !=
+          FEMU_CRYPTO_OK) {
+        return FEMU_SVC_ERR_INVALID_ARGUMENT;
+      }
     }
+    femu_json_val_t ja;
+    if (femu_json_parse(json_sl, arena, &ja) != FEMU_JSON_OK || ja.kind != FEMU_JSON_OBJECT) {
+      return FEMU_SVC_ERR_INVALID_ARGUMENT;
+    }
+    *out_claims = ja;
+    const femu_json_val_t *jsub = femu_json_object_get(&ja, femu_slice_from_cstr("sub"));
+    if (jsub == NULL) jsub = femu_json_object_get(&ja, femu_slice_from_cstr("rawId"));
+    if (jsub == NULL) jsub = femu_json_object_get(&ja, femu_slice_from_cstr("user_id"));
+    if (jsub == NULL || jsub->kind != FEMU_JSON_STRING || jsub->u.str_val.len == 0U) return FEMU_SVC_ERR_INVALID_ARGUMENT;
+    *out_sub = jsub->u.str_val;
+
+    const femu_json_val_t *jem = femu_json_object_get(&ja, femu_slice_from_cstr("email"));
+    if (jem != NULL && jem->kind == FEMU_JSON_STRING) *out_email = jem->u.str_val;
+    const femu_json_val_t *jev = femu_json_object_get(&ja, femu_slice_from_cstr("email_verified"));
+    if (jev == NULL) jev = femu_json_object_get(&ja, femu_slice_from_cstr("emailVerified"));
+    if (jev != NULL && jev->kind == FEMU_JSON_BOOL) *out_email_verified = jev->u.bool_val;
+
+    const femu_json_val_t *jdn = femu_json_object_get(&ja, femu_slice_from_cstr("displayName"));
+    if (jdn == NULL) jdn = femu_json_object_get(&ja, femu_slice_from_cstr("name"));
+    if (jdn != NULL && jdn->kind == FEMU_JSON_STRING) *out_dname = jdn->u.str_val;
+
+    const femu_json_val_t *jph = femu_json_object_get(&ja, femu_slice_from_cstr("photoUrl"));
+    if (jph == NULL) jph = femu_json_object_get(&ja, femu_slice_from_cstr("picture"));
+    if (jph != NULL && jph->kind == FEMU_JSON_STRING) *out_photo = jph->u.str_val;
   }
-  femu_json_val_t ja;
-  if (femu_json_parse(json_sl, arena, &ja) != FEMU_JSON_OK || ja.kind != FEMU_JSON_OBJECT) {
-    return false;
+  if (mode == FEMU_OIDC_SAML) {
+    const femu_json_val_t *statements = femu_json_object_get(out_claims, femu_slice_from_cstr("attributes"));
+    if (!statements) statements = femu_json_object_get(out_claims, femu_slice_from_cstr("attributeStatements"));
+    femu_slice_t name = {0};
+    if (saml_response.ptr) {
+      femu_json_val_t response;
+      if (femu_json_parse(saml_response, arena, &response) != FEMU_JSON_OK)
+        return FEMU_SVC_ERR_INVALID_ARGUMENT;
+      const femu_json_val_t *assertion = femu_json_object_get(&response, femu_slice_from_cstr("assertion"));
+      const femu_json_val_t *subject = femu_json_object_get(assertion, femu_slice_from_cstr("subject"));
+      name = auth_json_str_member(subject, "nameId");
+      statements = femu_json_object_get(assertion, femu_slice_from_cstr("attributeStatements"));
+    }
+    if (!femu_oidc_fixture_saml_valid(saml_response.ptr != NULL,
+          name.len && !femu_auth_has_control(name.ptr, name.len), statements != NULL, statements && statements->kind == FEMU_JSON_OBJECT))
+      return FEMU_SVC_ERR_INVALID_ARGUMENT;
+    if (name.len) {
+      *out_sub = name;
+      *out_email = name;
+      *out_email_verified = true;
+    }
+    if (statements) *attributes = *statements;
+    if (credential == 2U) *out_claims = *attributes;
+    if (femu_json_write(attributes, arena, &raw_info) != FEMU_JSON_OK) return FEMU_SVC_ERR_OOM;
+  } else if (mode == FEMU_OIDC_PROVIDER) {
+    auth_oidc_verified_t source = {.claims = *out_claims};
+    if (!auth_oidc_sign_in_attributes(&source, arena, attributes) ||
+        femu_json_write(out_claims, arena, &raw_info) != FEMU_JSON_OK) return FEMU_SVC_ERR_OOM;
   }
-  *out_claims = ja;
-  const femu_json_val_t *jsub = femu_json_object_get(&ja, femu_slice_from_cstr("sub"));
-  if (jsub == NULL) jsub = femu_json_object_get(&ja, femu_slice_from_cstr("rawId"));
-  if (jsub == NULL) jsub = femu_json_object_get(&ja, femu_slice_from_cstr("user_id"));
-  if (jsub == NULL || jsub->kind != FEMU_JSON_STRING || jsub->u.str_val.len == 0U) return false;
-  *out_sub = jsub->u.str_val;
-
-  const femu_json_val_t *jem = femu_json_object_get(&ja, femu_slice_from_cstr("email"));
-  if (jem != NULL && jem->kind == FEMU_JSON_STRING) *out_email = jem->u.str_val;
-  const femu_json_val_t *jev = femu_json_object_get(&ja, femu_slice_from_cstr("email_verified"));
-  if (jev == NULL) jev = femu_json_object_get(&ja, femu_slice_from_cstr("emailVerified"));
-  if (jev != NULL && jev->kind == FEMU_JSON_BOOL) *out_email_verified = jev->u.bool_val;
-
-  const femu_json_val_t *jdn = femu_json_object_get(&ja, femu_slice_from_cstr("displayName"));
-  if (jdn == NULL) jdn = femu_json_object_get(&ja, femu_slice_from_cstr("name"));
-  if (jdn != NULL && jdn->kind == FEMU_JSON_STRING) *out_dname = jdn->u.str_val;
-
-  const femu_json_val_t *jph = femu_json_object_get(&ja, femu_slice_from_cstr("photoUrl"));
-  if (jph == NULL) jph = femu_json_object_get(&ja, femu_slice_from_cstr("picture"));
-  if (jph != NULL && jph->kind == FEMU_JSON_STRING) *out_photo = jph->u.str_val;
-  return true;
+  /* Both the pending MFA response and the completed sign-in use this JSON field. */
+  if (raw_info.ptr) {
+    femu_sbuf_t field;
+    femu_sbuf_init(&field, arena, 128U);
+    (void)femu_sbuf_puts(&field, ",\"rawUserInfo\":");
+    (void)femu_sbuf_put_json_str(&field, raw_info);
+    if (!femu_sbuf_finish_arena(&field, raw_field)) return FEMU_SVC_ERR_OOM;
+  }
+  return FEMU_SVC_OK;
 }
 
 /* --- Custom Token Sign-In (`identity_toolkit.rs`, `sign_in_with_custom_token`, emulator profile) --- */
@@ -3282,13 +3330,13 @@ static const char *auth_custom_token_time_refusal(const femu_services_t *svc,
   return buf;
 }
 
-/* The refusal of a custom token's claims under production's rules, or NULL (`sign_in_with_custom_token`,
+/* Both profiles check tenant identity. Production also checks UID and developer claims (`sign_in_with_custom_token`,
  * 10350-10414): a `tenant_id` this project is not, then the user (1 to 128 characters), then `claims` (an object
  * without an empty or reserved name; no size bound). `buf` holds a composed message. */
 /* The marker `auth_production_custom_token_refusal` returns for production's 500 backend error. */
 static const char kAuthCustomTokenBackendError[] = "BACKEND_ERROR";
 
-static const char *auth_production_custom_token_refusal(const femu_json_val_t *payload,
+static const char *auth_production_custom_token_refusal(const femu_json_val_t *payload, bool production,
                                                         femu_slice_t uid, bool named,
                                                         const femu_json_val_t **out_claims,
                                                         char *buf,
@@ -3297,11 +3345,12 @@ static const char *auth_production_custom_token_refusal(const femu_json_val_t *p
   const femu_json_val_t *tenant = femu_json_object_get(payload, femu_slice_from_cstr("tenant_id"));
   femu_slice_t current = auth_tenant_current();
   bool string = tenant != NULL && tenant->kind == FEMU_JSON_STRING;
-  uint32_t tenant_error = femu_auth_custom_tenant(tenant != NULL, string, current.len > 0U,
+  uint32_t tenant_error = femu_auth_custom_tenant(production, tenant != NULL, string, current.len > 0U,
                                                  string && current.len > 0U && femu_slice_eq(tenant->u.str_val, current));
   if (tenant_error == 1U) return "INVALID_CUSTOM_TOKEN : tenant_id must be a string";
   if (tenant_error == 2U) return "TENANT_ID_MISMATCH : Specified tenant ID does not match the custom token.";
   if (tenant_error == 3U) return kAuthCustomTokenBackendError;
+  if (!production) return NULL;
   size_t chars = uid.len == 0U ? 0U : femu_auth_utf8_chars(uid.ptr, uid.len);
   uint32_t uid_error = femu_auth_custom_length(named, chars, FEMU_AUTH_CUSTOM_TOKEN_UID_MAX_CHARS);
   if (uid_error == 1U) return "MISSING_IDENTIFIER";
@@ -3370,10 +3419,9 @@ static bool auth_sign_in_with_custom_token(femu_services_t *svc,
     if (!auth_custom_token_uid(&payload, arena, &uid, &named)) {
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
     }
-    if (production) {
-      refusal = auth_production_custom_token_refusal(&payload, uid, named, &developer_claims, claims_refusal,
-                                                     sizeof(claims_refusal));
-    } else {
+    refusal = auth_production_custom_token_refusal(&payload, production, uid, named, &developer_claims, claims_refusal,
+                                                   sizeof(claims_refusal));
+    if (!production && refusal == NULL) {
       refusal = femu_auth_uid_refusal_text(femu_auth_uid_refusal(uid.ptr, uid.len, FEMU_AUTH_CUSTOM_TOKEN_UID_MAX_CHARS));
       if (refusal == NULL) {
         if (!auth_custom_token_developer_claims(&payload, arena, &developer_claims, claims_refusal,

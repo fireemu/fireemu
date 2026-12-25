@@ -574,6 +574,32 @@ static FEMU_TEST_NOINLINE void test_strict_auth_tenants_emulator(void) {
   CHECK(strcmp(sat_token_tenant(&e, tok), a) == 0);
   CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "e@example.com", NULL)) == 400U);
   CHECK(sac_client(&e, "signInWithPassword", sat_password_body(&e, "e@example.com", a)) == 200U);
+  char phone[256];
+  snprintf(phone, sizeof(phone), "{\"tenantId\":\"%s\",\"phoneNumber\":\"+16505550101\"}", a);
+  CHECK(sa2_refused_with(&e, sac_client(&e, "sendVerificationCode", phone), "UNSUPPORTED_TENANT_OPERATION"));
+  CHECK(sa2_refused_with(&e, sac_client(&e, "signInWithPhoneNumber", phone), "UNSUPPORTED_TENANT_OPERATION"));
+
+  const char *other = sat_create(&e, "{\"displayName\":\"emu-other\"}");
+  char custom[512];
+  snprintf(custom, sizeof(custom), "{\"tenantId\":\"%s\",\"token\":\"{\\\"uid\\\":\\\"ct1\\\",\\\"tenant_id\\\":\\\"%s\\\"}\"}", a, other);
+  CHECK(sa2_refused_with(&e, sac_client(&e, "signInWithCustomToken", custom),
+                         "TENANT_ID_MISMATCH : Specified tenant ID does not match the custom token."));
+  snprintf(custom, sizeof(custom), "{\"tenantId\":\"%s\",\"token\":\"{\\\"uid\\\":\\\"ct1\\\",\\\"tenant_id\\\":\\\"%s\\\"}\"}", a, a);
+  CHECK(sac_client(&e, "signInWithCustomToken", custom) == 200U);
+  CHECK(strcmp(sat_token_tenant(&e, sa2_member(&e, "idToken")), a) == 0);
+
+  /* Linking an anonymous project user preserves the UID and consumes the code once. */
+  CHECK(sac_client(&e, "signUp", "{}") == 200U);
+  const char *anon = sa2_member(&e, "localId");
+  const char *id = sa2_member(&e, "idToken");
+  CHECK(anon[0] && id[0]);
+  CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/accounts:sendOobCode",
+                       "{\"requestType\":\"EMAIL_SIGNIN\",\"email\":\"upgrade@example.com\",\"returnOobLink\":true}") == 200U);
+  char link[4096];
+  snprintf(link, sizeof(link), "{\"email\":\"upgrade@example.com\",\"oobCode\":\"%s\",\"idToken\":\"%s\"}", sa2_member(&e, "oobCode"), id);
+  CHECK(sac_client(&e, "signInWithEmailLink", link) == 200U);
+  CHECK(strcmp(sa2_member(&e, "localId"), anon) == 0 && sac_has(&e, "\"isNewUser\":false"));
+  CHECK(sa2_refused_with(&e, sac_client(&e, "signInWithEmailLink", link), "INVALID_OOB_CODE"));
   /* The project's account of the same address stays the project's. */
   (void)sat_sign_up(&e, "p@example.com", NULL, NULL);
   CHECK(sac_owner(&e, "DELETE", sat_path(&e, "/identitytoolkit.googleapis.com/v2/projects/p1", a, ""), "", "") == 200U);

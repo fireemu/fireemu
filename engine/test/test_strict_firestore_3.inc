@@ -2401,6 +2401,37 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_ttl_sweep(void) {
   }
   CHECK(!ferror(rows) && tested >= 11);
   fclose(rows);
+
+  /* A single clock jump crosses two full delete batches and one partial batch. */
+  femu_server_config_t cfg = {.project_id = "p1", .pinned_clock = true,
+                              .clock_start = femu_i128_from_sec_nanos(1704067201, 0)};
+  femu_server_t *srv = calloc(1, sizeof(*srv));
+  CHECK(srv && femu_server_init(srv, &cfg));
+  CHECK(femu_server_step(srv, 0) && srv->ttl_sweep_initialized);
+  femu_arena_t *arena = &srv->scratch_arena;
+  femu_slice_t rb;
+  uint16_t status;
+  bool mutated;
+  CHECK(femu_fs_admin_http1(&srv->services, femu_slice_from_cstr("PATCH"),
+                            femu_slice_from_cstr(SF2_DBS "/(default)/collectionGroups/logs/fields/end"),
+                            femu_slice_from_cstr("updateMask=ttlConfig"), femu_slice_from_cstr("{\"ttlConfig\":{}}"),
+                            femu_slice_from_cstr("Bearer owner"), cfg.clock_start, arena, &status, &rb, &mutated));
+  CHECK(status == 200 && mutated);
+  const char *expired = "{\"fields\":{\"end\":{\"timestampValue\":\"2024-01-01T01:00:00Z\"}}}";
+  for (unsigned i = 0; i < 2500; ++i) {
+    char path[128];
+    snprintf(path, sizeof(path), FSC_DOCS "/logs/%04u", i);
+    femu_arena_reset_state(arena);
+    CHECK(fsc_req(&srv->services, arena, cfg.clock_start, "PATCH", path, "", "owner", expired, &rb) == 200);
+  }
+  CHECK(femu_vclock_advance(&srv->clock, femu_i128_from_sec_nanos(86400, 0), femu_i128_zero()) == FEMU_CLOCK_OK);
+  CHECK(femu_server_step(srv, 0));
+  femu_i128_t after = femu_i128_from_sec_nanos(1704153601, 0);
+  CHECK(femu_i128_cmp(srv->next_ttl_sweep_ns, after) > 0);
+  size_t remaining;
+  CHECK(femu_fs_admin_ttl_sweep(&srv->services, femu_slice_from_cstr("p1"), after, &remaining) && remaining == 0);
+  femu_server_destroy(srv);
+  free(srv);
 }
 
 static FEMU_TEST_NOINLINE void test_strict_firestore_3_grpc_admin(void) {

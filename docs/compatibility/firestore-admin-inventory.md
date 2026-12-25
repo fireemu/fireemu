@@ -14,3 +14,5 @@ The catalog contains databases that have already been registered by local Firest
 Each database uses a stable local projection: `name`, `locationId`, `type`, `concurrencyMode`, `versionRetentionPeriod`, `appEngineIntegrationMode`, `pointInTimeRecoveryEnablement`, `deleteProtectionState`, `databaseEdition`, `realtimeUpdatesMode`, and `enhancedTextSearchQueryMode`. Fields whose production semantics require a UUID or per-project billing state (`uid`, `freeTier`) are omitted because the local registry does not model them. The values describe the bounded Standard/Native local model. They are not a production parity claim.
 
 The implementation is intentionally limited. Enterprise databases and Admin create/update/delete, indexes, TTL, backups, import/export, restore, and long-running operations are not served. The pinned Discovery input is `spec/compatibility/upstream/2026-09-09-retry/discovery.json`; the historical database projection v2 is used only as a bounded field reference.
+
+For automatic expiration and manual deletion of expired documents, see [Firestore TTL](firestore-ttl.md).

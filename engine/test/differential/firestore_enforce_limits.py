@@ -499,8 +499,11 @@ def main() -> None:
         for idx, ((profile, enforce), kinds) in enumerate(grouped.items()):
             got = probe_combo(native, profile, enforce, kinds, root / f"native-{idx}")
             want = probe_combo(reference, profile, enforce, kinds, root / f"rust-{idx}")
+            # firebase-tools 16.0.1 rejects 11 operands even when the historical Rust emulator permits them.
+            if profile == "emulator" and "not_in_11" in kinds:
+                want["queries"]["not_in_11"] = (400, "'NOT_IN' supports up to 10 comparison values.")
             assert got == want, ((profile, enforce, kinds), "\nNATIVE:", got, "\nRUST:", want)
-        print(f"firestore.enforceLimits (6 error cases, 18 standard/enterprise edge cases) and {len(rows)} PICT rows matched Rust")
+        print(f"firestore.enforceLimits (6 error cases, 18 standard/enterprise edge cases) and {len(rows)} PICT rows matched the expected limits")
 
 
 if __name__ == "__main__":

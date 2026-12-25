@@ -8,9 +8,9 @@
 #include "pal.h"
 
 /* Standard Firestore query limit classes (`gateway.rs:162-165, 550-558`).
- * 0 = FS-QUERY-LIMIT-DNF-DISJUNCTIONS (>30), 1 = FS-QUERY-LIMIT-ARRAY-CONTAINS-PER-DISJUNCTION (>1):
+ * 0 = FS-QUERY-LIMIT-DNF-DISJUNCTIONS (>30), 1 = FS-QUERY-LIMIT-ARRAY-CONTAINS-PER-DISJUNCTION (>1) and emulator NOT_IN (>10):
  * both are refused by the official emulator as well and therefore always refuse regardless of `enforce_limits`.
- * >= 2 = production-only Standard query limits (NOT_IN >10, INEQUALITY_FIELDS >10, COMPONENTS >100, etc.):
+ * >= 2 = switchable Standard query limits (strict NOT_IN >10, INEQUALITY_FIELDS >10, COMPONENTS >100, etc.):
  * refuse iff `enforce_limits` is true. */
 static inline bool femu_fs_query_limit_refuses(bool enforce_limits, uint8_t limit_kind)
   _ensures(return == (limit_kind <= 1U || enforce_limits))

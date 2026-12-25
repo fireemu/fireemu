@@ -7,7 +7,7 @@
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { timingSafeEqual } from "node:crypto";
-import { existsSync, readFileSync, writeSync } from "node:fs";
+import { existsSync, statSync, readFileSync, writeSync } from "node:fs";
 import { STATUS_CODES, createServer, request as localHttpRequest } from "node:http";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { dirname, join, resolve } from "node:path";
@@ -2931,25 +2931,13 @@ async function resolveHttpsErrorCtors(sourceDir) {
 
 async function loadUserModule(sourceDir) {
   const pkgPath = join(sourceDir, "package.json");
-  let entryRel = "index.js";
-  let isModulePkg = false;
-  if (existsSync(pkgPath)) {
-    const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
-    isModulePkg = pkg.type === "module";
-    if (typeof pkg.main === "string" && pkg.main.length > 0) {
-      entryRel = pkg.main;
-    } else if (typeof pkg.exports === "string" && pkg.exports.length > 0) {
-      entryRel = pkg.exports;
-    } else if (existsSync(join(sourceDir, "index.mjs"))) {
-      entryRel = "index.mjs";
-    }
-  } else if (existsSync(join(sourceDir, "index.mjs"))) {
-    entryRel = "index.mjs";
-  }
-
+  const pkg = existsSync(pkgPath) ? JSON.parse(readFileSync(pkgPath, "utf8")) : {};
+  const isModulePkg = pkg.type === "module";
+  const entryRel = [pkg.main, pkg.exports].find(value => typeof value === "string" && value.length) ??
+    ["index.mjs", "index.js", "lib/index.js"].find(name => existsSync(join(sourceDir, name))) ?? "index.js";
   const entryAbs = resolve(sourceDir, entryRel);
-  if (!existsSync(entryAbs)) {
-    throw new Error(`Functions entrypoint not found at ${entryAbs}`);
+  if (!statSync(entryAbs, { throwIfNoEntry: false })?.isFile()) {
+    throw new Error(`Functions entrypoint not found at ${entryAbs}; run npm run build in ${sourceDir} or skip Functions with --only firestore,auth`);
   }
   if (isModulePkg || entryAbs.endsWith(".mjs")) {
     return await import(pathToFileURL(entryAbs).href);
