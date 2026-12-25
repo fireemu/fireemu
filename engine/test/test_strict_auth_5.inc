@@ -3315,7 +3315,7 @@ static void sa5_cli_attribute_files(void) {
     CHECK(femu_auth_artifact_check_accounts(femu_slice_from_cstr(bad_row), &e.arena) != NULL);
   }
   uint64_t before = e.svc.next_token_version;
-  static const char *const bad[] = {"[]", "false", "{", "{}x", "{\\\"\\\":true}", "{\\\"a\\\":1,\\\"email\\\":0}"};
+  static const char *const bad[] = {"[]", "false", "{", "{}x", "{\\\"\\\":true}", "{\\\"a\\\":1,\\\"aud\\\":0}"};
   for (size_t i = 0U; i < sizeof(bad) / sizeof(bad[0]); i++) {
     const char *doc = sa5_fmt(&e, format, bad[i]);
     const char *err = femu_auth_artifact_import_accounts(&e.svc, femu_slice_from_cstr(doc), &e.arena);

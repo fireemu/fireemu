@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render } from "@solidjs/testing-library";
 import { errAsync, okAsync, ResultAsync } from "neverthrow";
-import { ClockPanel, FaultPlanPanel, SnapshotsPanel } from "./Runtime";
+import { ClockPanel, FaultPlanPanel, ServiceResourcesView, SnapshotsPanel } from "./Runtime";
 import { appState } from "../state";
 import { waitFor } from "@solidjs/testing-library";
 import * as control from "../api/control";
@@ -415,4 +415,28 @@ describe("Snapshot restore", () => {
     fireEvent.click(clock.getByTestId("toggle-clock-mode"));
     await waitFor(() => expect(control.freezeClock).toHaveBeenCalledWith("default"));
   });
+});
+
+it("renders missing snapshot measurements without hiding zero", () => {
+  const root = { kind: "snapshot", id: "__fireemu_baseline__", outstanding: false };
+  const ui = render(() => (
+    <ServiceResourcesView
+      service={{
+        service: "firestore",
+        gauges: [],
+        refusals: [],
+        roots: {
+          total: 2,
+          truncated: false,
+          items: [
+            { ...root, count: null, bytes: null },
+            { ...root, id: "empty", count: 0, bytes: 0 },
+          ],
+        },
+      }}
+    />
+  ));
+  expect(ui.getAllByText("—")).toHaveLength(2);
+  expect(ui.getByText("0")).toBeTruthy();
+  expect(ui.getByText("0 B")).toBeTruthy();
 });

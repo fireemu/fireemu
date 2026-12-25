@@ -222,6 +222,7 @@ static bool auth_redeem_refresh_token(const femu_services_t *svc,
     if (femu_json_parse(femu_slice_from_bytes(metadata.ptr + 1U, metadata.len - 1U), arena, &row) != FEMU_JSON_OK) return true;
     out_refresh_session->provider = auth_json_str_member(&row, "provider");
     if (!out_refresh_session->provider.len) return true;
+    out_refresh_session->claims = femu_json_object_get(&row, femu_slice_from_cstr("claims"));
     out_refresh_session->second.kind = auth_json_str_member(&row, "second_factor");
     out_refresh_session->second.enrollment_id = auth_json_str_member(&row, "second_factor_identifier");
   } else if (has_session) {

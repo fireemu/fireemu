@@ -1,0 +1,27 @@
+{
+  "observedAt": "2026-12-25T09:27:50Z",
+  "rounds": 2,
+  "roundDiffs": 0,
+  "endpoint": "identitytoolkit.googleapis.com/v1/projects/<PROJECT_ID>/accounts:update (customAttributes)",
+  "cases": {
+    "email": {
+      "status": 200
+    },
+    "email_verified": {
+      "status": 200
+    },
+    "identities": {
+      "status": 200
+    },
+    "phone_number": {
+      "status": 200
+    },
+    "sign_in_provider": {
+      "status": 200
+    },
+    "sub_control": {
+      "status": 400,
+      "errorMessage": "FORBIDDEN_CLAIM : sub"
+    }
+  }
+}

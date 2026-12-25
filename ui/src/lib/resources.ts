@@ -18,8 +18,8 @@ export type Refusal = { reason: string; count: number };
 export type RetentionRoot = {
   kind: string;
   id: string;
-  count: number;
-  bytes: number;
+  count: number | null;
+  bytes: number | null;
   outstanding: boolean;
 };
 

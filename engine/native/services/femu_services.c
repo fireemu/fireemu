@@ -4282,10 +4282,10 @@ static void fs_rules_log_denial(femu_services_t *svc,
   fflush(stderr);
 }
 
-static inline femu_i128_t femu_fs_rules_request_time(const femu_services_t *svc, femu_i128_t now_ns) {
+static inline femu_i128_t femu_fs_rules_request_time(const femu_services_t *svc, femu_i128_t now_ns, bool commit) {
   if (svc->profile.kind != FEMU_PROFILE_EMULATOR) return now_ns;
   femu_timestamp_t ts = femu_services_i128_to_ts(now_ns);
-  return femu_i128_from_sec_nanos(ts.seconds, femu_fs_request_nanos((uint32_t)ts.nanos, true));
+  return femu_i128_from_sec_nanos(ts.seconds, femu_fs_request_nanos((uint32_t)ts.nanos, commit));
 }
 
 static femu_svc_err_t check_firestore_rules_query(femu_services_t *svc,
@@ -4356,7 +4356,8 @@ static femu_svc_err_t check_firestore_rules_query(femu_services_t *svc,
   ereq.method = method;
   ereq.path_segs = segs;
   ereq.path_seg_count = scnt;
-  ereq.request_time = femu_fs_rules_request_time(svc, now);
+  /* A write's REQUEST_TIME and the rule evaluating that value share the aligned commit instant. */
+  ereq.request_time = femu_fs_rules_request_time(svc, now, after_tree != NULL);
   if (auth != NULL) ereq.auth = *auth;
   ereq.has_existing_resource = (resources & 1U) != 0U;
   ereq.existing_resource = ereq.has_existing_resource ? &ex_res : NULL;

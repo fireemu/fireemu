@@ -1269,7 +1269,7 @@ static bool auth_service_at(const uint8_t *buf, size_t len, size_t at) {
 }
 
 static bool public_auth_route(femu_slice_t path) {
-  return auth_service_at(path.ptr, path.len, 0U) ||
+  return auth_service_at(path.ptr, path.len, 0U) || femu_bearer_is_jwks_path(path) ||
          femu_slice_eq(path, femu_slice_from_cstr("/emulator/action")) ||
          femu_slice_eq(path, femu_slice_from_cstr("/emulator/auth/handler")) ||
          femu_slice_eq(path, femu_slice_from_cstr("/emulator/auth/iframe"));

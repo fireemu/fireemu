@@ -1048,6 +1048,13 @@ static FEMU_TEST_NOINLINE void test_wiring_1_jwks(void) {
     s3_send(&srv, port, "GET", "/.well-known/jwks.json/", NULL, NULL, 0U, resp, sizeof(resp));
     CHECK(strstr(resp, "\"keys\"") == NULL && strstr(resp, "HTTP/1.1 200 ") != resp);
     femu_server_destroy(&srv);
+    cfg.firestore_disabled = true;
+    CHECK(femu_server_init(&srv, &cfg) && srv.firestore_listen_fd < 0);
+    for (size_t i = 0; i < 2; i++) {
+      s3_send(&srv, srv.bound_http_port, "GET", k_paths[i], NULL, NULL, 0U, resp, sizeof(resp));
+      CHECK(strstr(resp, "HTTP/1.1 200 OK\r\n") == resp && strstr(resp, "\"keys\":[") != NULL);
+    }
+    femu_server_destroy(&srv);
   }
   femu_arena_destroy(&arena);
 }
