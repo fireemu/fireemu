@@ -25,7 +25,6 @@ static const char *auth_admin_create_parse(const femu_services_t *svc,
   if (out->password.ptr != NULL) {
     const char *weak = femu_auth_password_refusal_text(femu_auth_password_refusal(out->password.ptr, out->password.len));
     if (weak != NULL) return weak;
-    if (out->email.ptr == NULL) return "INVALID_ARGUMENT : password requires an email";
     /* The account's password is set as a change (`set_password`, store.rs 5052-5059). */
     weak = auth_config_password_policy_refusal(svc, out->password, false, NULL, arena);
     if (weak != NULL) return weak;
