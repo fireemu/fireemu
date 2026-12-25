@@ -20,7 +20,7 @@ test("takes only the exact marker and removes all raw copies", () => {
 const sdkRead = (sdk, key = "FUNCTIONS_EMULATOR", suffix = "") => Function("env", `return env[${JSON.stringify(key)}];\n//# sourceURL=/node_modules/firebase-functions/lib/${sdk}/providers/tasks.js${suffix}`);
 test("onInit reads cannot consume the provider check", async () => {
   const fake = target();
-  installTaskAuthEnvironment(fake);
+  installTaskAuthEnvironment(fake, { hasUnbundledSdk: true });
   for (const sdk of ["common", "v1", "v2"]) for (const reads of [0, 1, 5]) for (const pause of [false, true]) {
     await runWithTaskAuth(async function initCallback() {
       for (let i = 0; i < reads; i++) assert.equal(fake.env.FUNCTIONS_EMULATOR, "true");
@@ -36,7 +36,7 @@ test("onInit reads cannot consume the provider check", async () => {
 
 test("only the first provider get is hidden, including across awaits and timers", async () => {
   const fake = target();
-  installTaskAuthEnvironment(fake);
+  installTaskAuthEnvironment(fake, { hasUnbundledSdk: true });
   assert.equal(fake.env.FUNCTIONS_EMULATOR, "true");
   await runWithTaskAuth(async () => {
     assert.equal("FUNCTIONS_EMULATOR" in fake.env, true);
@@ -56,7 +56,7 @@ test("only the first provider get is hidden, including across awaits and timers"
 
 test("concurrent scopes consume independent reads while a sibling sees the flag", async () => {
   const fake = target();
-  installTaskAuthEnvironment(fake);
+  installTaskAuthEnvironment(fake, { hasUnbundledSdk: true });
   let release;
   const gate = new Promise(resolve => { release = resolve; });
   const run = () => runWithTaskAuth(async () => {
@@ -73,9 +73,9 @@ test("concurrent scopes consume independent reads while a sibling sees the flag"
 test("writes and deletes go to the real environment, and installing twice changes nothing", () => {
   const fake = target();
   const real = fake.env;
-  installTaskAuthEnvironment(fake);
+  installTaskAuthEnvironment(fake, { hasUnbundledSdk: true });
   const view = fake.env;
-  installTaskAuthEnvironment(fake);
+  installTaskAuthEnvironment(fake, { hasUnbundledSdk: true });
   assert.equal(fake.env, view);
   fake.env.NEW = "x";
   assert.equal(real.NEW, "x");
@@ -105,17 +105,18 @@ test("on the real process.env writes, deletes and children still work, and the f
 });
 
 test("task auth survives custom V8 settings and bundled providers", () => {
-  const fake = target();
-  installTaskAuthEnvironment(fake);
   const { stackTraceLimit, prepareStackTrace } = Error;
   try {
-    for (const read of [sdkRead("common"), env => env.FUNCTIONS_EMULATOR]) {
+    for (const hasUnbundledSdk of [true, false]) {
+      const fake = target();
+      installTaskAuthEnvironment(fake, { hasUnbundledSdk });
+      const read = hasUnbundledSdk ? sdkRead("common") : env => env.FUNCTIONS_EMULATOR;
       for (const limit of [0, 1, 10]) for (const format of [prepareStackTrace, () => "custom", (_, sites) => sites]) {
         Error.stackTraceLimit = limit;
         Error.prepareStackTrace = format;
         runWithTaskAuth(() => {
           function initCallback() { return fake.env.FUNCTIONS_EMULATOR; }
-          assert.equal(initCallback(), "true");
+          if (hasUnbundledSdk) assert.equal(initCallback(), "true");
           assert.equal(read(fake.env), undefined);
           assert.equal(read(fake.env), "true");
           assert.equal(Error.stackTraceLimit, limit);
@@ -131,12 +132,30 @@ test("task auth survives custom V8 settings and bundled providers", () => {
 
 test("user reads nested under an SDK provider leave its identity check pending", () => {
   const fake = target();
-  installTaskAuthEnvironment(fake);
+  installTaskAuthEnvironment(fake, { hasUnbundledSdk: true });
   const dispatch = Function("env", "user", `
     return [user(), env.FUNCTIONS_EMULATOR];
     //# sourceURL=/node_modules/firebase-functions/lib/esm/common/providers/tasks.mjs
   `);
   runWithTaskAuth(() => {
     assert.deepEqual(dispatch(fake.env, () => fake.env.FUNCTIONS_EMULATOR), ["true", undefined]);
+  });
+});
+
+test("read-only stack formatter leaves the provider check pending", () => {
+  const fake = target();
+  installTaskAuthEnvironment(fake, { hasUnbundledSdk: true });
+  const descriptor = Object.getOwnPropertyDescriptor(Error, "prepareStackTrace");
+  const limit = Error.stackTraceLimit;
+  runWithTaskAuth(() => {
+    try {
+      Object.defineProperty(Error, "prepareStackTrace", { writable: false, configurable: true });
+      assert.equal(fake.env.FUNCTIONS_EMULATOR, "true");
+      assert.equal(Error.stackTraceLimit, limit);
+    } finally {
+      if (descriptor) Object.defineProperty(Error, "prepareStackTrace", descriptor);
+      else delete Error.prepareStackTrace;
+    }
+    assert.equal(sdkRead("common")(fake.env), undefined);
   });
 });

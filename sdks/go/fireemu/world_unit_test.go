@@ -397,7 +397,7 @@ func TestAwaitIdleFailures(t *testing.T) {
 		t.Error("unexpected status requests")
 	}
 	mu.Unlock()
-	for _, want := range []string{"2 dead-lettered", "", "1 dead-lettered", "1 failed task", "1 dead-lettered", "4 dead-lettered event(s), 6 failed task", "0 dead-lettered event(s), 1 failed task"} {
+	for _, want := range []string{"2 dead-lettered", "", "1 dead-lettered", "1 failed task", "1 dead-lettered", "0 dead-lettered event(s), 6 failed task", ""} {
 		_, err := world.AwaitIdleWithOptions("", 0, fireemu.AwaitIdleOptions{FailOnError: true})
 		if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
 			t.Fatalf("want %q, got %v", want, err)
@@ -415,5 +415,67 @@ func TestAwaitIdleFailures(t *testing.T) {
 	defer mu.Unlock()
 	if calls != len(counts) {
 		t.Errorf("unexpected status requests: %d", calls)
+	}
+}
+
+func TestAwaitIdleSessionResetAndLateResponse(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	rows := make(chan [3]int, 8)
+	for _, row := range [][3]int{{1, 2, 3}, {2, 2, 0}, {2, 3, 0}, {2, 2, 1}, {2, 3, 2}, {1, 9, 9}, {2, 3, 2}, {3, 1, 0}} {
+		rows <- row
+	}
+	close(rows)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, ":awaitIdle") {
+			w.Write([]byte("{}"))
+			return
+		}
+		row := <-rows
+		if row[2] == 1 {
+			close(started)
+			<-release
+		}
+		json.NewEncoder(w).Encode(map[string]any{"status": map[string]any{"epoch": row[0], "deadLettered": row[1], "tasks": map[string]int{"failedTotal": row[2]}}})
+	}))
+	defer srv.Close()
+	world := fireemu.Start(t, fireemu.Options{BinaryPath: buildMockDaemon(t, srv.URL, filepath.Join(t.TempDir(), "args")), NoConfigDiscovery: true})
+	world.Endpoints["functions"] = fireemu.Endpoint{}
+	check := func() error {
+		_, err := world.AwaitIdleWithOptions("", 0, fireemu.AwaitIdleOptions{FailOnError: true})
+		return err
+	}
+	if _, err := world.AwaitIdle("", 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(); err == nil || !strings.Contains(err.Error(), "1 dead-lettered event(s), 0 failed task") {
+		t.Fatalf("new event: %v", err)
+	}
+	late := make(chan error, 1)
+	go func() { late <- check() }()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("late request did not start")
+	}
+	err := check()
+	close(release)
+	if err == nil || !strings.Contains(err.Error(), "0 dead-lettered event(s), 2 failed task") {
+		t.Fatalf("new tasks: %v", err)
+	}
+	if err := <-late; err != nil {
+		t.Fatal(err)
+	}
+	if err := check(); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(); err == nil || !strings.Contains(err.Error(), "1 dead-lettered") {
+		t.Fatalf("restored event: %v", err)
 	}
 }

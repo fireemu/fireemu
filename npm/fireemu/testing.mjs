@@ -275,15 +275,22 @@ function assembleWorld(core){
       if(!failOnError&&idle?.status==null)return idle;
       const status=idle?.status??await requestFor(active,'GET','/v1/sessions/default/functions',undefined,signal);
       const previous=lastCheckedFailures;
-      const reset=status?.epoch!=null&&previous.epoch!=null&&status.epoch!==previous.epoch;
-      const before=reset?failureCounts():{...previous};
+      const known=status?.epoch!=null&&previous.epoch!=null;
+      if(known&&status.epoch<previous.epoch)return idle;
+      const newer=known&&status.epoch>previous.epoch;
+      const before={...previous};
+      if(newer)before.tasksFailed=0;
       const after=failureCounts(status);
       if(status?.deadLettered==null&&(idle?.status!=null||idle?.deadLettered==null))after.deadLettered=before.deadLettered;
       if(status?.tasks?.failedTotal==null)after.tasksFailed=before.tasksFailed;
       if(idle?.status==null)after.deadLettered=Math.max(after.deadLettered,Number(idle?.deadLettered??0));
-      if(after.deadLettered<before.deadLettered)before.deadLettered=0;
-      if(after.tasksFailed<before.tasksFailed)before.tasksFailed=0;
-      lastCheckedFailures={...after,epoch:status?.epoch??previous.epoch};
+      if((newer||status?.epoch==null)&&after.deadLettered<before.deadLettered)before.deadLettered=0;
+      if(status?.epoch==null&&after.tasksFailed<before.tasksFailed)before.tasksFailed=0;
+      lastCheckedFailures={
+        deadLettered:Math.max(before.deadLettered,after.deadLettered),
+        tasksFailed:Math.max(before.tasksFailed,after.tasksFailed),
+        epoch:status?.epoch??previous.epoch,
+      };
       if(failOnError){
         try{checkFailures(before,after,'awaitIdle');}
         catch(error){

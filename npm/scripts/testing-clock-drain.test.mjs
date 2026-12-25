@@ -23,7 +23,11 @@ async function startMockClockWorld(t, initialTasksMs, failure, services = ['fire
         res.end(buf);
       };
       if (Array.isArray(failure)) {
-        if (req.url.endsWith(':awaitIdle')) return send(200, {idle:true, status:failure.shift()});
+        if (req.url.endsWith(':awaitIdle')) {
+          const status = failure.shift();
+          if (typeof status === 'function') return status(value => send(200, {idle:true, status:value}));
+          return send(200, {idle:true, status});
+        }
         if (req.url.endsWith('/invocations')) {
           const result = failure.length ? {outcome:'http 500'} : {status:429};
           return send(200, {invocations:[{function:'dispatch', ...result}, {status:200}]});
@@ -332,14 +336,27 @@ test('legacy idle responses without status skip default probes and report the la
   }
 });
 
-test('awaitIdle recognizes daemon epoch changes and independent counter drops', async t => {
-  const statuses = [[1,2,3], [2,2,3], [2,1,3], [2,1,0], [2,1,1]].map(
-    ([epoch, deadLettered, failedTotal]) => ({epoch, deadLettered, tasks:{failedTotal}}));
+test('awaitIdle retains session dead letters and ignores late responses', async t => {
+  let started;
+  const pending = new Promise(resolve => { started = resolve; });
+  const status = (epoch, deadLettered, failedTotal) => ({epoch, deadLettered, tasks:{failedTotal}});
+  const statuses = [status(1,2,3), status(2,2,0), status(2,3,0), started, status(2,3,2),
+    status(1,9,9), status(2,3,2), status(3,1,0), status(3,1,1)];
   const {world} = await startMockClockWorld(t, [], statuses, ['functions']);
   await world.awaitIdle();
   const check = () => world.awaitIdle({failOnError:true});
-  await assert.rejects(check(), /2 dead-lettered.*3 failed task.*dispatch.*http 500/);
-  await assert.rejects(check(), /1 dead-lettered event\(s\) \(dispatch/);
   await check();
+  await assert.rejects(check(), /1 dead-lettered event\(s\) \(dispatch.*http 500/);
+  const late = check();
+  const release = await pending;
+  try {
+    await assert.rejects(check(), /2 failed task/);
+  } finally {
+    release(status(2,2,1));
+  }
+  await late;
+  await check();
+  await check();
+  await assert.rejects(check(), /1 dead-lettered/);
   await assert.rejects(check(), /awaitIdle: 1 failed task.*dispatch.*429/);
 });

@@ -359,7 +359,7 @@ startupTrace('argv parsed');
 const sourceDir = resolve(args.source);
 startupTrace('source resolved');
 process.env.FUNCTIONS_EMULATOR = process.env.FUNCTIONS_EMULATOR || "true";
-installTaskAuthEnvironment();
+installTaskAuthEnvironment(process, { sourceDir });
 process.env.FUNCTION_TARGET = process.env.FUNCTION_TARGET || "";
 process.env.FUNCTION_SIGNATURE_TYPE = process.env.FUNCTION_SIGNATURE_TYPE || "";
 process.env.K_SERVICE = process.env.K_SERVICE || "";

@@ -512,9 +512,15 @@ func (w *World) awaitIdle(ctx context.Context, scope string, timeoutSeconds int,
 		w.mu.Unlock()
 		return idle, nil
 	}
-	if current, present := after["epoch"].(float64); present {
-		if w.checkedEpoch != nil && *w.checkedEpoch != current {
-			w.checkedEvents, w.checkedTasks = 0, 0
+	current, present := after["epoch"].(float64)
+	newer := present && w.checkedEpoch != nil && current > *w.checkedEpoch
+	if present {
+		if w.checkedEpoch != nil && current < *w.checkedEpoch {
+			w.mu.Unlock()
+			return idle, nil
+		}
+		if newer {
+			w.checkedTasks = 0
 		}
 		w.checkedEpoch = &current
 	}
@@ -526,14 +532,14 @@ func (w *World) awaitIdle(ctx context.Context, scope string, timeoutSeconds int,
 	if tasks["failedTotal"] == nil {
 		endTasks = w.checkedTasks
 	}
-	if endEvents < w.checkedEvents {
+	if (newer || !present) && endEvents < w.checkedEvents {
 		w.checkedEvents = 0
 	}
-	if endTasks < w.checkedTasks {
+	if !present && endTasks < w.checkedTasks {
 		w.checkedTasks = 0
 	}
 	newEvents, newTasks := endEvents-w.checkedEvents, endTasks-w.checkedTasks
-	w.checkedEvents, w.checkedTasks = endEvents, endTasks
+	w.checkedEvents, w.checkedTasks = max(w.checkedEvents, endEvents), max(w.checkedTasks, endTasks)
 	w.mu.Unlock()
 	if check && (newEvents > 0 || newTasks > 0) {
 		return nil, fmt.Errorf("background functions failed during AwaitIdle: %.0f dead-lettered event(s), %.0f failed task(s)", max(newEvents, 0), max(newTasks, 0))

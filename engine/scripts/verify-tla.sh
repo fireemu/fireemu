@@ -193,6 +193,7 @@ schedule_tlc WorldObservations "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation WorldObservations snapshot Observed
 schedule_tlc_violation WorldObservations reset Observed
 schedule_tlc_violation WorldObservations daemon Observed
+schedule_tlc_violation WorldObservations session Observed
 schedule_tlc_violation WorldObservations init Observed
 schedule_tlc_violation WorldObservations repeat Observed
 schedule_tlc_violation WorldObservations seed Observed

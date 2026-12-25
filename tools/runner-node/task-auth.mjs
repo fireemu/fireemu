@@ -1,6 +1,8 @@
 // The daemon sets this marker only for strict-profile dispatches and removes caller-supplied copies.
 // The runner removes it before the function sees the request. Only the SDK's first read is hidden,
 // so the handler and its timers continue to see "true".
+import { createRequire } from "node:module";
+import { dirname, join, resolve } from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
 
 export const TASK_IDENTITY_HEADER = "x-fireemu-task-identity";
@@ -26,32 +28,51 @@ export function runWithTaskAuth(run) {
   return scope.run({ hideNext: true }, run);
 }
 
-export function installTaskAuthEnvironment(target = process) {
+function hasTaskSdk(sourceDir) {
+  const require = createRequire(join(sourceDir, "package.json"));
+  try {
+    require.resolve("firebase-functions");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isTaskProviderRead() {
+  try {
+    const { stackTraceLimit, prepareStackTrace } = Error;
+    try {
+      Error.stackTraceLimit = 2;
+      Error.prepareStackTrace = (_, frames) => frames;
+      const trace = {};
+      Error.captureStackTrace(trace, isTaskProviderRead);
+      const caller = trace.stack[1]; // Skip the proxy getter.
+      const file = caller?.getFileName() ?? caller?.getScriptNameOrSourceURL() ?? "";
+      return /\/firebase-functions\/lib\/(?:[^/]+\/)*providers\/tasks\.[cm]?js$/.test(file.replaceAll("\\", "/"));
+    } finally {
+      try {
+        Error.stackTraceLimit = stackTraceLimit;
+      } finally {
+        Error.prepareStackTrace = prepareStackTrace;
+      }
+    }
+  } catch {
+    // Hardened runtimes may disallow stack inspection. Keep the flag visible.
+    return false;
+  }
+}
+
+export function installTaskAuthEnvironment(target = process, {
+  sourceDir = process.argv[1] ? dirname(resolve(process.argv[1])) : process.cwd(),
+  hasUnbundledSdk = hasTaskSdk(sourceDir),
+} = {}) {
   if (installed.has(target)) return;
   const real = target.env;
   target.env = new Proxy(real, {
     get: (env, prop) => {
       const store = scope.getStore();
       if (prop === "FUNCTIONS_EMULATOR" && store?.hideNext) {
-        // Capture structured frames synchronously, before restoring the user's stack settings.
-        const { stackTraceLimit, prepareStackTrace } = Error;
-        let sites;
-        try {
-          Error.stackTraceLimit = 16;
-          Error.prepareStackTrace = (_, frames) => frames;
-          const trace = {};
-          Error.captureStackTrace(trace);
-          sites = trace.stack.slice(1); // Skip this proxy getter.
-        } finally {
-          Error.prepareStackTrace = prepareStackTrace;
-          Error.stackTraceLimit = stackTraceLimit;
-        }
-        const file = site => (site.getFileName() ?? site.getScriptNameOrSourceURL() ?? "").replaceAll("\\", "/");
-        const provider = sites.findIndex(site => /\/firebase-functions\/lib\/(?:[^/]+\/)*providers\/tasks\.[cm]?js$/.test(file(site)));
-        // A bundled provider has no SDK path. Skip initialization, then hide one read.
-        if (provider > 0 || (provider < 0 && sites.some(site =>
-          /withInit|initCallback|onInit/.test(site.getFunctionName() ?? "") || /\/common\/onInit\b/.test(file(site))
-        ))) return env[prop];
+        if (hasUnbundledSdk && !isTaskProviderRead()) return env[prop];
         store.hideNext = false;
         return undefined;
       }

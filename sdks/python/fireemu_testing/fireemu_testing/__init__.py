@@ -582,18 +582,22 @@ class TestWorld:
                     return idle
                 prev_dead, prev_failed, prev_epoch = self._checked_failures
                 daemon_epoch = after.get("epoch")
-                if daemon_epoch is not None and prev_epoch is not None and daemon_epoch != prev_epoch:
-                    prev_dead = prev_failed = 0
+                known = daemon_epoch is not None and prev_epoch is not None
+                if known and daemon_epoch < prev_epoch:
+                    return idle
+                newer = known and daemon_epoch > prev_epoch
+                if newer:
+                    prev_failed = 0
                 if dead is None:
                     dead = prev_dead
                 if failed is None:
                     failed = prev_failed
-                if dead < prev_dead:
+                if (newer or daemon_epoch is None) and dead < prev_dead:
                     prev_dead = 0
-                if failed < prev_failed:
+                if daemon_epoch is None and failed < prev_failed:
                     prev_failed = 0
                 events, tasks = dead - prev_dead, failed - prev_failed
-                self._checked_failures = (dead, failed, daemon_epoch if daemon_epoch is not None else prev_epoch)
+                self._checked_failures = (max(dead, prev_dead), max(failed, prev_failed), daemon_epoch if daemon_epoch is not None else prev_epoch)
             if fail_on_error and (events > 0 or tasks > 0):
                 raise RuntimeError(f"background functions failed during await_idle: {max(events, 0)} dead-lettered event(s), {max(tasks, 0)} failed task(s)")
         return idle

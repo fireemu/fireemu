@@ -647,6 +647,43 @@ class AwaitIdleTimeoutTests(unittest.TestCase):
 
 
 class IdleFailureTests(unittest.TestCase):
+    def test_session_reset_and_late_idle(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        from fireemu_testing import TestWorld
+
+        with mock.patch.object(TestWorld, "_start"):
+            world = TestWorld(binary_path=sys.executable)
+        self.addCleanup(world.dispose)
+        world.endpoints["functions"] = mock.Mock()
+        started, release = Event(), Event()
+        responses = iter([(1, 2, 3), (2, 2, 0), (2, 3, 0), (2, 2, 1), (2, 3, 2), (1, 9, 9), (2, 3, 2), (3, 1, 0)])
+
+        def respond(*args, **kwargs):
+            epoch, dead, failed = next(responses)
+            if failed == 1:
+                started.set()
+                self.assertTrue(release.wait(5))
+            return {"status": {"epoch": epoch, "deadLettered": dead, "tasks": {"failedTotal": failed}}}
+
+        with mock.patch.object(world, "_control", side_effect=respond), ThreadPoolExecutor(1) as pool:
+            world.await_idle()
+            world.await_idle(fail_on_error=True)
+            with self.assertRaisesRegex(RuntimeError, "1 dead-lettered.*0 failed task"):
+                world.await_idle(fail_on_error=True)
+            late = pool.submit(world.await_idle, fail_on_error=True)
+            try:
+                self.assertTrue(started.wait(5))
+                with self.assertRaisesRegex(RuntimeError, "0 dead-lettered.*2 failed task"):
+                    world.await_idle(fail_on_error=True)
+            finally:
+                release.set()
+            late.result()
+            world.await_idle(fail_on_error=True)
+            world.await_idle(fail_on_error=True)
+            with self.assertRaisesRegex(RuntimeError, "1 dead-lettered"):
+                world.await_idle(fail_on_error=True)
+
     def test_check_new_failures(self):
         from fireemu_testing import TestWorld
 
@@ -662,9 +699,10 @@ class IdleFailureTests(unittest.TestCase):
             with self.assertRaises(TypeError):
                 world.await_idle(fail_on_error=1)
             request.side_effect = [{"status": dict(baseline, epoch=1)}, {"status": dict(baseline, epoch=2)},
-                                   {"status": {"deadLettered": 1, "tasks": {"failedTotal": 4}}}, {"status": {"deadLettered": 0, "tasks": {"failedTotal": 0}}}]
+                                   {"status": {"deadLettered": 1, "tasks": {"failedTotal": 4}}},
+                                   {"status": {"deadLettered": 1, "tasks": {"failedTotal": 3}}}, {"status": {"deadLettered": 0, "tasks": {"failedTotal": 0}}}]
             world.await_idle()
-            for expected in ("2 dead-lettered.*4 failed task", "1 dead-lettered.*0 failed task"):
+            for expected in ("0 dead-lettered.*4 failed task", "1 dead-lettered.*0 failed task", "0 dead-lettered.*3 failed task"):
                 with self.assertRaisesRegex(RuntimeError, expected):
                     world.await_idle(fail_on_error=True)
             world.await_idle()

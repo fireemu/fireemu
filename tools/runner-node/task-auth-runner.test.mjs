@@ -45,7 +45,7 @@ module.exports.json = options => (req,res,next) => {
 };
 for(const name of ['text','urlencoded','raw'])module.exports[name]=()=> (_req,_res,next)=>next();
 `;
-const fixtureSource = `
+const fixtureSource = bundled => `
 const handler = async (req, res, auth) => {
   const first = process.env.FUNCTIONS_EMULATOR;
   await Promise.resolve();
@@ -53,13 +53,17 @@ const handler = async (req, res, auth) => {
   const timer = await new Promise(resolve => setTimeout(() => resolve(process.env.FUNCTIONS_EMULATOR), 1));
   res.json({first: first ?? null, later, timer, auth: auth ?? null, marker: 'x-fireemu-task-identity' in req.headers});
 };
+${bundled ? provider.replace('module.exports =', 'const dispatch =') : `
 const dispatch = require('./node_modules/firebase-functions/lib/common/providers/tasks.js');
 let initialized;
 const onInit = cb => function withInit() { initialized ??= cb(); };
-const init = onInit(() => { Error.stackTraceLimit = 0; Error.prepareStackTrace = () => "custom"; return process.env.FUNCTIONS_EMULATOR; });
-const task = (req, res) => {
+const init = onInit(() => { Error.stackTraceLimit = 0; Error.prepareStackTrace = () => "custom"; return require("./nested.cjs"); });
+`}
+const task = async (req, res) => {
+  ${bundled ? '' : `
   init();
-  if (initialized !== 'true') throw Error('onInit missed emulator flag');
+  if (await initialized !== 'true') throw Error('onInit missed emulator flag');
+  `}
   return dispatch(req, res, handler);
 };
 task.__endpoint = {platform:'gcfv1', taskQueueTrigger:{}};
@@ -78,17 +82,24 @@ module.exports = (req, res, handler) => {
 };
 `;
 
-async function start(t, {profile, bundled}={}) {
+async function start(t, {profile, bundled, timer}={}) {
   const dir=await mkdtemp(join(tmpdir(),'fireemu-generation-'));
   const put=async(p,content)=>{const path=join(dir,p);await mkdir(dirname(path),{recursive:true});await writeFile(path,content);};
-  await put('package.json',JSON.stringify({private:true,main:'index.cjs'}));await put('index.cjs', bundled ? fixtureSource.replace(/const dispatch = require.*;/, provider.replace('module.exports =', 'const dispatch =')) : fixtureSource);
-  await put('node_modules/firebase-functions/lib/common/providers/tasks.js', provider);
+  await put('package.json',JSON.stringify({private:true,main:'index.cjs'}));
+  await put('index.cjs', fixtureSource(bundled));
+  await put('nested.cjs', 'module.exports = require("./read.cjs");');
+  await put('read.cjs', timer
+    ? 'module.exports = new Promise(resolve => setTimeout(() => resolve(process.env.FUNCTIONS_EMULATOR), 1));'
+    : 'module.exports = process.env.FUNCTIONS_EMULATOR;');
   await put('node_modules/express/package.json',JSON.stringify({name:'express',version:'5.0.0',main:'index.cjs'}));
   await put('node_modules/express/index.cjs',expressDouble);
-  await put('node_modules/firebase-functions/package.json',JSON.stringify({name:'firebase-functions',version:'7.3.2',main:'index.cjs',exports:{'.':'./index.cjs','./https':'./https.cjs','./v2/options':'./options.cjs'}}));
-  await put('node_modules/firebase-functions/index.cjs','module.exports={};');
-  await put('node_modules/firebase-functions/options.cjs','exports.getGlobalOptions=()=>({});');
-  await put('node_modules/firebase-functions/https.cjs',`exports.HttpsError=class extends Error {constructor(code,message){super(message);this.code=code;this.httpErrorCode={canonicalName:'INVALID_ARGUMENT',status:400};}};`);
+  if (!bundled) {
+    await put('node_modules/firebase-functions/lib/common/providers/tasks.js', provider);
+    await put('node_modules/firebase-functions/package.json',JSON.stringify({name:'firebase-functions',version:'7.3.2',main:'index.cjs',exports:{'.':'./index.cjs','./https':'./https.cjs','./v2/options':'./options.cjs'}}));
+    await put('node_modules/firebase-functions/index.cjs','module.exports={};');
+    await put('node_modules/firebase-functions/options.cjs','exports.getGlobalOptions=()=>({});');
+    await put('node_modules/firebase-functions/https.cjs',`exports.HttpsError=class extends Error {constructor(code,message){super(message);this.code=code;this.httpErrorCode={canonicalName:'INVALID_ARGUMENT',status:400};}};`);
+  }
   const child=spawn(process.execPath,[runner,'--source',dir],{env:{PATH:process.env.PATH,GCLOUD_PROJECT:project,FIREEMU_RUNNER_SECRET:secret,
     ...(profile ? {FIREEMU_HTTP_PROFILE:profile} : {})},stdio:['pipe','pipe','pipe']});
   const frames=[];let pending=Buffer.alloc(0),stderr='',outcome,parseError;const clients=[];
@@ -112,8 +123,8 @@ async function start(t, {profile, bundled}={}) {
 }
 
 
-for (const bundled of [true, false]) test('bundled=' + bundled + ': strict marked tasks build auth while the handler and timer see the flag', {timeout:10000}, async t => {
-  const f = await start(t, {profile:'strict', bundled});
+for (const [bundled, timer] of [[true,false], [false,false], [false,true]]) test('bundled=' + bundled + ', timer=' + timer + ': strict marked tasks build auth while the handler and timer see the flag', {timeout:10000}, async t => {
+  const f = await start(t, {profile:'strict', bundled, timer});
   for (let i = 0; i < 2; i++) {
     const response = await f.httpCall('task', {}, {headers:{'x-fireemu-task-identity':'1', authorization:'Bearer e30.eyJ1aWQiOiJ0YXNrIn0.'}});
     assert.equal(response.status, 200);

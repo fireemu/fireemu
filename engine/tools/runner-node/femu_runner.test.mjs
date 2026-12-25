@@ -349,20 +349,16 @@ test("queued drains run after a timer throws", async () => {
   }, { FIREEMU_CLOCK_FOLLOWING: "0", FIREEMU_CLOCK_ELAPSED_NANOS: "0" });
 });
 
-test("bundled cold task preserves init and handler flags under custom stack settings", async () => {
+test("bundled cold task hides only the first read under custom stack settings", async () => {
   await withRunner(`
-    function initCallback() {
+    exports.queue = Object.assign((req, res) => {
       Error.stackTraceLimit = 1;
       Error.prepareStackTrace = (_, sites) => sites;
-      return process.env.FUNCTIONS_EMULATOR;
-    }
-    exports.queue = Object.assign((req, res) => {
-      const init = initCallback();
       const auth = !process.env.FUNCTIONS_EMULATOR && req.headers.authorization;
-      res.end(JSON.stringify([init, auth, process.env.FUNCTIONS_EMULATOR]));
+      res.end(JSON.stringify([auth, process.env.FUNCTIONS_EMULATOR]));
     }, { __endpoint: { platform: "gcfv2", taskQueueTrigger: {} } });
   `, async (_, call) => {
     const result = await call("us-central1", "queue", {}, { "x-fireemu-task-dispatch": "1", "x-fireemu-task-identity": "1", authorization: "Bearer task" });
-    assert.deepEqual(JSON.parse(result.body), ["true", "Bearer task", "true"]);
+    assert.deepEqual(JSON.parse(result.body), ["Bearer task", "true"]);
   }, { FIREEMU_HTTP_PROFILE: "strict", FUNCTIONS_EMULATOR: "true" });
 });
