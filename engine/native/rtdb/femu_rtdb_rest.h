@@ -241,7 +241,8 @@ typedef enum {
   FEMU_RTDB_TOKEN_VALID,
   FEMU_RTDB_TOKEN_INVALID,
   FEMU_RTDB_TOKEN_RESOURCE_FAILURE,
-  FEMU_RTDB_TOKEN_FOREIGN
+  FEMU_RTDB_TOKEN_FOREIGN,
+  FEMU_RTDB_TOKEN_PROJECT_MISMATCH
 } femu_rtdb_token_result_t;
 
 /* Valid when `token` names a user of the project of `ns` at `now_ms`. On success, `*claims` is JSON text in `arena`. */

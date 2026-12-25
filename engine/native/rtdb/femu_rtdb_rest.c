@@ -615,6 +615,7 @@ typedef struct {
   femu_rtdb_output_t output;
   femu_rtdb_access_t access;
   bool foreign_token;
+  bool project_mismatch;
   /* `auth` as the rules see it (`Access::auth`): a user's, an administrator's override, else NULL (null). */
   const femu_rtdb_json_t *auth;
   femu_rtdb_err_t patch_error;
@@ -892,6 +893,8 @@ static bool token_names_user(rest_call_t *call, femu_slice_t token, const femu_r
   femu_rtdb_token_result_t result = options->id_tokens != NULL
       ? options->id_tokens(options->id_tokens_ctx, token, call->ns, call->now_ms, call->arena, &claims)
       : femu_rtdb_jwt_claims_text(token, call->arena, &claims);
+  call->project_mismatch = result == FEMU_RTDB_TOKEN_PROJECT_MISMATCH;
+  if (call->project_mismatch) return false;
   if (result == FEMU_RTDB_TOKEN_FOREIGN) {
     call->foreign_token = true;
     return false;

@@ -1698,6 +1698,12 @@ static void rt_ws_port_case(bool stall, bool reset) {
   femu_vclock_init_following(&srv.clock, femu_i128_zero(), femu_i128_zero());
   femu_profile_init(&srv.services.profile);
   femu_profile_set(&srv.services.profile, FEMU_PROFILE_EMULATOR);
+  if (!stall) {
+    strcpy(srv.project_id, "demo-test");
+    srv.services.project_id = femu_slice_from_cstr(srv.project_id);
+    srv.services.profile.token_acceptance = FEMU_TOKEN_ACCEPTANCE_VERIFIED;
+    srv.services.profile.auth_allow_cross_project_id_tokens = false;
+  }
   size_t port = FEMU_PRODUCT_DATABASE;
   srv.product_ops[port] = &femu_rtdb_product_ops;
   srv.product_ctx[port] = femu_rtdb_product_ops.create(&srv);
@@ -1733,6 +1739,31 @@ static void rt_ws_port_case(bool stall, bool reset) {
   CHECK(got > 4 && !memcmp(buf, "\x8a\x02hi", 4));
   CHECK(si_count(buf, (size_t)got, "\"p\":\"rows/x\",\"d\":1") == 1);
   CHECK(si_count(buf, (size_t)got, "\"s\":\"ok\"") == 1);
+  if (!stall) {
+    /* Unsigned SDK mock with aud=demo-other and sub=u. */
+    static const uint8_t mismatch[] = "{\"t\":\"d\",\"d\":{\"a\":\"auth\",\"b\":{\"cred\":\"eyJhbGciOiJub25lIiwidHlwZSI6IkpXVCJ9.eyJhdWQiOiJkZW1vLW90aGVyIiwic3ViIjoidSJ9.\"}}}";
+    FILE *notes = tmpfile();
+    int saved = dup(STDERR_FILENO);
+    CHECK(notes && saved >= 0 && dup2(fileno(notes), STDERR_FILENO) >= 0);
+    int rejected = 0, explained = 0;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      n = si_client_frame(buf, true, FEMU_WS_OP_TEXT, mismatch, sizeof(mismatch) - 1U, mask);
+      CHECK(write(fds[1], buf, n) == (ssize_t)n);
+      femu_product_port_on_readable(&srv, &conn);
+      got = read(fds[1], buf, sizeof(buf));
+      rejected += got > 0 && si_count(buf, (size_t)got, "invalid_token") == 1;
+      explained += got > 0 && si_count(buf, (size_t)got, "Auth token project") == 1;
+    }
+    fflush(stderr);
+    CHECK(dup2(saved, STDERR_FILENO) >= 0);
+    close(saved);
+    rewind(notes);
+    n = fread(buf, 1, sizeof(buf), notes);
+    fclose(notes);
+    CHECK(rejected == 2 && explained == 2);
+    CHECK(si_count(buf, n, "note:") == 1 && si_count(buf, n, "--project demo-other") == 1);
+    CHECK(si_count(buf, n, "demo-test") == 1 && si_count(buf, n, "--profile emulator") == 1);
+  }
   if (stall) {
     while (write(fds[0], buf, sizeof(buf)) > 0) {}
     CHECK(errno == EAGAIN || errno == EWOULDBLOCK);

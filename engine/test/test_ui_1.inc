@@ -1137,6 +1137,8 @@ static FEMU_TEST_NOINLINE void test_ui_1_unwired(void) {
   CHECK(ui1_is(g_ui1_resp, 200U, "{}\n"));
   ui1_api(&srv, "GET", "/ui/api/functions", NULL, UI1_RESP);
   CHECK(ui1_is(g_ui1_resp, 200U, "{\"configured\":false,\"deadLetters\":[],\"functions\":[],\"history\":[]}"));
+  ui1_api(&srv, "GET", "/ui/api/control/v1/sessions/default/functions", NULL, UI1_RESP);
+  CHECK(ui1_is(g_ui1_resp, 200U, "{\"functions\":[]}"));
   static const char k_no_runtime[] = "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND : no functions runtime is configured\"}}";
   /* Reference `sse::functions_logs`: the runtime check answers before the stream starts. */
   ui1_api(&srv, "GET", "/ui/api/functions/logs", NULL, UI1_RESP);
