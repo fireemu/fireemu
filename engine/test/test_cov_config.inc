@@ -935,11 +935,11 @@ static FEMU_TEST_NOINLINE void test_cov_fbj_sections_and_errors(void) {
   CHECK(!femu_firebase_json_parse(femu_slice_from_cstr("{\"auth\":{\"passwordPolicy\":{}}}"), "firebase.json", ".", &fb, NULL, NULL, err, sizeof(err)));
   CHECK(strstr(err, "auth.passwordPolicy") != NULL);
 
-  /* Unknown top-level key note vs known keys */
+  /* An empty extensions map has nothing to start. */
   memset(&notes, 0, sizeof(notes));
   CHECK(femu_firebase_json_parse(femu_slice_from_cstr("{\"firestore\":{},\"extensions\":{},\"hosting\":{}}"),
                                   "firebase.json", ".", &fb, cov_cfg_note_cb, &notes, err, sizeof(err)));
-  CHECK(notes.count == 1U && cov_cfg_notes_has(&notes, "extensions in firebase.json"));
+  CHECK(notes.count == 0U);
   free(fb.databases);
 
   /* Firestore section */

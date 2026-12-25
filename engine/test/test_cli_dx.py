@@ -93,7 +93,39 @@ class Hints(unittest.TestCase):
             services = json.loads(plan.stdout)["services"]
             self.assertEqual(next(x["start"] for x in services if x["name"] == "database"), not flags)
 
+    def test_initialize_server_command(self):
+        for command, flags in (("up", ["--owner-stdin"]), ("exec", ["--", "true"])):
+            result = self.cli(command, "--project", "bad/id", *flags, code=1)
+            self.assertIn(f"femu_cli {command}: failed to initialize server", result.stderr)
+
+    def test_ui_collision(self):
+        for explicit in (False, True):
+            emulators = {"hub": {"port": 4000}, "ui": {"enabled": True}}
+            if explicit:
+                emulators["ui"]["port"] = 4000
+            (self.root / "firebase.json").write_text(json.dumps({"emulators": emulators}))
+            for flags in (("--plan", "--json"), ("--owner-stdin",)):
+                result = self.cli("up", "--only", "firestore", "--firestore-port", "0", "--logging-port", "0",
+                                  *flags, code=int(explicit))
+                self.assertIn("UI port 4000", result.stderr)
+                if not explicit and "--plan" in flags:
+                    services = {s["name"]: s for s in json.loads(result.stdout)["services"]}
+                    self.assertFalse(services["ui"]["start"])
+                    self.assertTrue(services["hub"]["start"])
+
+    def test_missing_index_file(self):
+        (self.root / "firebase.json").write_text('{"firestore":{"indexes":"missing.json"}}')
+        for profile, extra in (("emulator", []), ("strict", []), ("strict", ["--write-missing-indexes"])):
+            for flags in (["--plan"], ["--owner-stdin"]):
+                refused = profile == "strict" and not extra
+                result = self.cli("up", "--only", "firestore", "--profile", profile, *PORTS, *extra, *flags,
+                                  code=(1 if "--plan" in flags else 2) if refused else 0)
+                self.assertIn("--write-missing-indexes" if refused else "warning:", result.stderr)
+                self.assertIn("missing.json", result.stderr)
+
     def test_extensions_hint(self):
+        (self.root / "firebase.json").write_text('{"extensions":{}}')
+        self.assertNotIn("extensions in firebase.json", self.cli("up", "--plan").stderr)
         (self.root / "firebase.json").write_text('{"extensions":{"example":"local"}}')
         warning = self.cli("up", "--plan").stderr
         for hint in ("extensions", "not started", "--functions <ext>/functions", "functions/.env"):
@@ -164,12 +196,20 @@ child.wait()
 
     def test_written_indexes(self):
         config = self.root / "firebase.json"
+        entry = {"collectionGroup": "other", "queryScope": "COLLECTION",
+                 "fields": [{"fieldPath": "a", "order": "ASCENDING"}, {"fieldPath": "b", "order": "DESCENDING"}]}
+        (self.root / "indexes.json").write_text(json.dumps({"fieldOverrides": [], "indexes": [entry]}, sort_keys=True))
         config.write_text("{}")
         query = Path(__file__).resolve().with_name("test_cli_config_boundaries.py")
         result = self.cli("exec", "--firebase-json", config, "--only", "firestore", *PORTS,
                           "--write-missing-indexes=indexes.json", "--", sys.executable, query, "query")
         output = (self.root / "indexes.json").read_text()
-        self.assertEqual(output, json.dumps(json.loads(output), indent=2) + "\n")
+        expected = {"indexes": [entry], "fieldOverrides": [{"collectionGroup": "items", "fieldPath": "score",
+                    "indexes": [{"order": "ASCENDING", "queryScope": "COLLECTION"},
+                                {"order": "DESCENDING", "queryScope": "COLLECTION"},
+                                {"arrayConfig": "CONTAINS", "queryScope": "COLLECTION"},
+                                {"order": "ASCENDING", "queryScope": "COLLECTION_GROUP"}]}]}
+        self.assertEqual(output, json.dumps(expected, indent=2) + "\n")
         self.assertRegex(result.stderr, r"(note|warning): .*firestore\.indexes")
         config.write_text('{"firestore":{"indexes":"./linked.json"}}')
         (self.root / "linked.json").write_text('{"indexes":[]}')

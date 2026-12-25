@@ -1485,6 +1485,8 @@ static int up_load_index_file(femu_server_t *srv, up_owned_t *owner, size_t slot
   char fallback[UP_REASON_CAP];
   char *text = read_regular_config(path, NULL);
   if (text == NULL) {
+    if (slot < FEMU_FIREBASE_JSON_MAX_DATABASES &&
+        cli_index_input(false, false, 0, FEMU_CONFIG_MAX_BYTES, errno == ENOENT) == CLI_INDEX_NEW) return -1;
     femu_diagnostic_line("error: %s: cannot read the index file", path);
     return 2;
   }
@@ -1525,7 +1527,11 @@ static bool up_validate_database_rules(up_owned_t *o) {
       uint32_t reason = cli_rule_diagnostic(detail != NULL, text != NULL, trimmed, INT_MAX, &precision);
       const char *message = reason == CLI_RULE_DETAIL ? detail :
                             reason == CLI_RULE_LOAD_FAILURE ? "cannot load rules" : "cannot read rules file";
-      femu_diagnostic_line("%s:%.*s", path, (int)precision, message);
+      if (reason == CLI_RULE_DETAIL) {
+        femu_diagnostic_line("%s:%.*s", path, (int)precision, detail);
+      } else {
+        femu_diagnostic_line("%s:%s", path, message);
+      }
       free(text);
       all_ok = false;
     } else {
@@ -1557,7 +1563,11 @@ static bool up_load_database_rules(femu_server_t *srv, const up_owned_t *o) {
       uint32_t reason = cli_rule_diagnostic(detail != NULL, text != NULL, trimmed, INT_MAX, &precision);
       const char *message = reason == CLI_RULE_DETAIL ? detail :
                             reason == CLI_RULE_LOAD_FAILURE ? "cannot load rules" : "cannot read rules file";
-      femu_diagnostic_line("%s:%.*s", path, (int)precision, message);
+      if (reason == CLI_RULE_DETAIL) {
+        femu_diagnostic_line("%s:%.*s", path, (int)precision, detail);
+      } else {
+        femu_diagnostic_line("%s:%s", path, message);
+      }
     }
     free(detail);
     if (!ok) return false;
@@ -1612,11 +1622,19 @@ static int up_declare_firebase_json(femu_server_t *srv, up_owned_t *o, const cha
     }
   }
   /* Each database's `firestore.indexes.json` (reference `daemon.rs` 2553 and 2627, `control.rs` `load_index_file`): its
-   * composite indexes are the database's from the start; a file that cannot be read or is refused stops the start. */
+   * composite indexes are the database's from the start; only a missing file can be treated as empty. */
   for (size_t i = 0U; i < o->firebase_json.database_count; i++) {
     const femu_firebase_json_database_t *db = &o->firebase_json.databases[i];
     if (db->indexes[0] == '\0') continue;
     int status = up_load_index_file(srv, o, i, o->index_digest[i], db->database, db->indexes);
+    if (status == -1) {
+      if (srv->services.profile.kind == FEMU_PROFILE_STRICT && !*output) {
+        femu_diagnostic_line("error: %s: cannot read the index file; create {\"indexes\":[],\"fieldOverrides\":[]} or pass --write-missing-indexes", db->indexes);
+        return 2;
+      }
+      femu_diagnostic_line("warning: %s: index file missing; starting with empty indexes", db->indexes);
+      continue;
+    }
     if (status) return status;
   }
   return 0;
@@ -1768,6 +1786,27 @@ static bool merge_indexes(femu_arena_t *arena, femu_slice_t input, const femu_mi
       break;
     }
     if (i == overrides.array->u.array_val.count && !index_append(arena, &overrides, &entry, added)) return false;
+  }
+  /* Lookup and deduplication require sorted keys. Reorder only the final display copies. */
+  static const char *const order[] = {"indexes", "fieldOverrides", "collectionGroup", "queryScope", "fields"};
+  for (size_t i = 0; i <= composite.array->u.array_val.count; ++i) {
+    femu_json_val_t *obj = i ? &composite.items[i - 1] : &root;
+    if (obj->kind != FEMU_JSON_OBJECT || !obj->u.object_val.count) continue;
+    size_t n = obj->u.object_val.count;
+    femu_json_member_t *members = femu_arena_alloc(arena, n * sizeof(*members));
+    if (!members) return false;
+    memcpy(members, obj->u.object_val.members, n * sizeof(*members));
+    size_t at = 0;
+    for (size_t k = i ? 2 : 0; k < (i ? 5U : 2U); ++k) {
+      for (size_t j = at; j < n; ++j) {
+        if (!femu_slice_eq(members[j].key, femu_slice_from_cstr(order[k]))) continue;
+        femu_json_member_t first = members[j];
+        memmove(members + at + 1, members + at, (j - at) * sizeof(*members));
+        members[at++] = first;
+        break;
+      }
+    }
+    obj->u.object_val.members = members;
   }
   femu_sbuf_t formatted;
   femu_sbuf_init(&formatted, arena, 4096U);
@@ -2152,7 +2191,8 @@ static int cmd_up(int argc, char **argv) {
   cfg.max_worlds = (uint32_t)owned->config.max_worlds;
   bool has_hub_port_flag = false, hub_auto = false;
   uint16_t hub_port = 4400U;
-  bool has_ui_port_flag = false;
+  bool has_ui_port_flag = false, ui_auto = false;
+  uint16_t ui_port = 0U;
   if (config_path != NULL && !apply_up_config(&cfg, owned)) {
     up_owned_free(owned);
     return 1;
@@ -2289,19 +2329,13 @@ static int cmd_up(int argc, char **argv) {
       ++i;
     } else if (strcmp(argv[i], "--ui-port") == 0 && i + 1 < argc) {
       /* The Emulator UI (reference `main.rs` 2096-2100): a port, `auto` (any free port) or 0 (off); defaults to best-effort 4000. */
-      uint16_t ui_port = 0U;
       has_ui_port_flag = true;
-      if (strcmp(argv[i + 1], "auto") == 0) {
-        femu_ui_enable(&cfg, 0U);
-      } else if (!femu_cli_parse_port(argv[i + 1], &ui_port)) {
+      ui_auto = !strcmp(argv[i + 1], "auto");
+      if (!ui_auto && !femu_cli_parse_port(argv[i + 1], &ui_port)) {
         femu_cli_port_error("--ui-port", argv[i + 1]);
         free(appcheck_config);
         up_owned_free(owned);
         return 2;
-      } else if (ui_port != 0U) {
-        femu_ui_enable(&cfg, ui_port);
-      } else {
-        memset(&cfg.product_ports[FEMU_UI_PRODUCT_SLOT], 0, sizeof(cfg.product_ports[FEMU_UI_PRODUCT_SLOT]));
       }
       ++i;
     } else if (strcmp(argv[i], "--log-verbosity") == 0 && i + 1 < argc) {
@@ -2573,16 +2607,32 @@ static int cmd_up(int argc, char **argv) {
           .settings = &hub_exporter, .ready_env = "FIREBASE_EMULATOR_HUB",
           .best_effort = femu_hub_best_effort(has_hub_port_flag, hub_config, hub_firebase)};
     }
-    if (!has_ui_port_flag) {
-      bool canonical = owned->has_config && owned->config.has_ui_port;
-      bool firebase = owned->has_firebase_json && owned->firebase_json.has_ui;
-      uint16_t port = cli_launch_port(4000U, canonical, owned->config.ui_port,
-                                      firebase && owned->firebase_json.has_ui_port, owned->firebase_json.ui_port, false, 0U);
-      uint32_t ui = cli_ui_listener(port, canonical, firebase, owned->firebase_json.has_ui_enabled, owned->firebase_json.ui_enabled);
-      if (ui != CLI_UI_DISABLED) {
-        femu_ui_enable(&cfg, port);
-        cfg.product_ports[FEMU_UI_PRODUCT_SLOT].best_effort = ui == CLI_UI_DEFAULT;
+    bool canonical = owned->has_config && owned->config.has_ui_port;
+    bool firebase = owned->has_firebase_json && owned->firebase_json.has_ui;
+    bool pinned = has_ui_port_flag || canonical || (firebase && owned->firebase_json.has_ui_port);
+    uint16_t port = cli_launch_port(4000U, canonical, owned->config.ui_port,
+                                    firebase && owned->firebase_json.has_ui_port, owned->firebase_json.ui_port,
+                                    has_ui_port_flag, ui_port);
+    uint32_t ui = cli_ui_listener(port, canonical, firebase && !has_ui_port_flag,
+                                  owned->firebase_json.has_ui_enabled, owned->firebase_json.ui_enabled);
+    bool collision = (!cfg.auth_disabled && port == cfg.http_port) ||
+                     (!cfg.firestore_disabled && port == cfg.firestore_port) ||
+                     (!cfg.storage_disabled && cfg.storage_port_enabled && port == cfg.storage_port) ||
+                     (cfg.hosting_config && port == cfg.hosting_port) || (starts_functions && port == cfg.functions_port) ||
+                     (cfg.logging_enabled && port == cfg.logging_port);
+    for (size_t id = 0; id < FEMU_SERVER_MAX_PRODUCT_PORTS; ++id)
+      collision |= cfg.product_ports[id].enabled && cfg.product_ports[id].port == port;
+    if (ui != CLI_UI_DISABLED && collision) {
+      if (pinned) {
+        fprintf(stderr, "error: UI port %u conflicts with another service; choose a different --ui-port\n", (unsigned)port);
+        free(appcheck_config);
+        up_owned_free(owned);
+        return 1;
       }
+      fprintf(stderr, "note: skipping UI because another service uses the default UI port 4000\n");
+    } else if (ui_auto || ui != CLI_UI_DISABLED) {
+      femu_ui_enable(&cfg, port);
+      cfg.product_ports[FEMU_UI_PRODUCT_SLOT].best_effort = !pinned;
     }
     if (cfg.product_ports[FEMU_PRODUCT_PUBSUB].enabled) {
       /* `configured_pubsub_handle` (daemon.rs:3040): the profile, the token, the dead-letter grant rule, the project
@@ -2712,6 +2762,7 @@ static int cmd_up(int argc, char **argv) {
 
   cfg.defer_ready = true;
   femu_server_t srv;
+  const char *command = !strcmp(argv[1], "__exec-daemon") ? "exec" : "up";
   bool started = femu_server_init_with_suite_import(&srv, &cfg, import_document,
                                                     import_accounts ? &artifact_config.project : NULL,
                                                     suite.root >= 0 ? suite_restore : NULL, &suite);
@@ -2723,7 +2774,7 @@ static int cmd_up(int argc, char **argv) {
     if (srv.refused_function_count) {
       fprintf(stderr, "error: the Functions codebase \"default\": functions.isolation \"function\" starts one runner process per function, and this codebase serves %" PRIu64 " (the limit is 64); set functions.isolation to \"codebase\" (the default) to serve this codebase from one process\n", srv.refused_function_count);
     } else if (!suite.diagnosed && !srv.bind_failure_reported) {
-      fprintf(stderr, "femu_cli up: failed to initialize server\n");
+      fprintf(stderr, "femu_cli %s: failed to initialize server\n", command);
     }
     free(appcheck_config);
     up_owned_free(owned);
@@ -2790,7 +2841,7 @@ static int cmd_up(int argc, char **argv) {
     fprintf(stderr, "note: strict profile does not inherit host environment variables into Functions; set functions.passthroughEnv = [\"VAR_NAME\"] or FIREEMU_FN_PASSTHROUGH_ENV to forward specific variables.\n");
   if (!log_quiet) {
     up_banner(&srv, &cfg, owned, &selection, config_path, firebase_json_flag, hub_port, write_indexes,
-              !strcmp(argv[1], "__exec-daemon") ? "exec" : "up", debug);
+              command, debug);
     fflush(stdout);
   }
   /* Queue the banner before publishing readiness. A captured stream may still be draining. */

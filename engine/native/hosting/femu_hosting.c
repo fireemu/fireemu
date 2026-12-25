@@ -367,6 +367,7 @@ static int match_pattern(const char *pattern, bool regex, const char *path,
   if (negate) { s++; len--; }
   const char *excluded = NULL;
   size_t excluded_len = 0;
+  uint32_t excluded_group = 0;
   if (!regex) {
     size_t skip = hosting_glob_prefix(s, len);
     s += skip;
@@ -390,12 +391,16 @@ static int match_pattern(const char *pattern, bool regex, const char *path,
           const char *start = (const char *)s + at + 2U;
           size_t width = strspn(start, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_|-");
           if (start[width] == ')' && width && n + width + 7U <= sizeof(expr) &&
-              (s[at] != '!' || (start[width + 1U] == 0 && (at == 0U || s[at - 1U] == '/')))) {
+              (s[at] != '!' || (!excluded && (start[width + 1U] == 0 || start[width + 1U] == '/')))) {
             if (s[at] == '!') {
+              /* Capture only the negated part, even after a dot or before a directory separator. */
+              if (!hosting_glob_fits(HG_NAME, 0, n, GLOB_EXPR_CAP, names.count, FEMU_RE2_MAX_GROUPS)) return 0;
+              excluded_group = ++names.count;
+              names.at[excluded_group] = names.len[excluded_group] = 0;
               excluded = start;
               excluded_len = width;
-              memcpy(expr + n, "[^/]*", 5U);
-              n += 5U;
+              memcpy(expr + n, "([^/]*)", 7U);
+              n += 7U;
             } else {
               memcpy(expr + n, "(?:", 3U);
               n += 3U;
@@ -459,11 +464,10 @@ static int match_pattern(const char *pattern, bool regex, const char *path,
 #endif
   if (err != FEMU_RE2_OK) return err == FEMU_RE2_ERR_OOM ? -1 : 0;
   if (ok && excluded) {
-    const char *last = strrchr(path, '/');
-    last = last ? last + 1 : path;
+    femu_slice_t part = matches[excluded_group];
     for (size_t i = 0; i < excluded_len;) {
       size_t width = strcspn(excluded + i, "|)");
-      if (width == strlen(last) && !memcmp(last, excluded + i, width)) ok = false;
+      if (part.ptr && width == part.len && hosting_same_at(part.ptr, part.len, 0, (const uint8_t *)excluded, excluded_len, i, width)) ok = false;
       i += width + 1U;
     }
   }

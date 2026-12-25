@@ -104,6 +104,11 @@ void test_hosting(void) {
   CHECK(femu_firebase_json_parse(femu_slice_from_cstr("{\"hosting\":{\"public\":\".\",\"rewrites\":[{\"regex\":\"x{2\"}]}}"),
                                  "firebase.json", ".", &fb, NULL, NULL, error, sizeof(error)));
   CHECK(!fb.has_hosting && strstr(fb.hosting_reason, "x{2\n     ^^\nerror: unclosed counted repetition"));
+  CHECK(!femu_hosting_match("**/*.!(html|js|css)", false, "/assets/a.min.js", NULL, NULL, 0));
+  CHECK(!femu_hosting_match("**/*.!(html|js|css)", false, "/assets/a.html", NULL, NULL, 0));
+  CHECK(!femu_hosting_match("**/*.!(html|js|css)", false, "/assets/a.css", NULL, NULL, 0));
+  CHECK(femu_hosting_match("/!(api)/:id", false, "/foo/42", "/new/:id", out, sizeof(out)));
+  CHECK(!strcmp(out, "/new/42"));
   CHECK(femu_hosting_match("/api/**", false, "/api", NULL, NULL, 0));
   CHECK(!femu_hosting_match("/api/**", false, "/apis", NULL, NULL, 0));
   CHECK(femu_hosting_match("^/(?:foo|bar)$", true, "/bar", NULL, NULL, 0));
@@ -407,6 +412,14 @@ static void hosting_requests(int root) {
     for (int j = 0; j < (i == 3 ? 100 : 1); j++) CHECK(write(fd, files[i], strlen(files[i])) == (ssize_t)strlen(files[i]));
     close(fd);
   }
+  femu_json_val_t negated;
+  CHECK(femu_json_parse(femu_slice_from_cstr(
+      "{\"headers\":[{\"source\":\"**/*.!(html|js|css)\",\"headers\":[{\"key\":\"X-Test\",\"value\":\"matched\"}]}],"
+      "\"rewrites\":[{\"source\":\"/!(api)/**\",\"destination\":\"/page.html\"}]}"), &hosting.arena, &negated) == FEMU_JSON_OK);
+  site.config = &negated;
+  exchange_asset(srv, "/foo/a", NULL, NULL, 200, NULL, "page.html");
+  exchange_asset(srv, "/api/a", NULL, NULL, 404, NULL, NULL);
+  exchange_asset(srv, "/assets/a.png", NULL, NULL, 200, "X-Test: matched", "page.html");
   cases = fopen("verification/pict/hosting_extglob.tsv", "r");
   CHECK(cases && fgets(row, sizeof(row), cases));
   const char *patterns[] = {"!(foo)", "@(a|b)", "+(x)", "?(x)", "*(x)"};

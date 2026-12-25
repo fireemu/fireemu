@@ -107,7 +107,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_firebase_json_shapes(void
 
   /* Every other section is named once, in key order. */
   notes[0] = '\0';
-  CHECK(sf2_parse("{\"storage\":{\"rules\":\"s\"},\"emulators\":{},\"hosting\":{},\"extensions\":{}}", "/w", &fb, notes, err, sizeof(err)));
+  CHECK(sf2_parse("{\"storage\":{\"rules\":\"s\"},\"emulators\":{},\"hosting\":{},\"extensions\":{\"example\":\"local\"}}", "/w", &fb, notes, err, sizeof(err)));
   CHECK(strcmp(notes, "extensions in firebase.json are not started locally. Load the extension source with --functions <ext>/functions and put parameters in functions/.env\n") == 0);
   CHECK(strcmp(fb.hosting_reason, "hosting.public must be a string") == 0 && !fb.has_hosting);
   CHECK(fb.storage_count == 1U && fb.storage[0].target[0] == '\0' && strcmp(fb.storage[0].rules, "/w/s") == 0);
@@ -2158,10 +2158,10 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_cli_firebase_json(void) {
     const char *const a[] = SF2_UP("--config", cfg_emulator, "--firebase-json", fb_bad_idx);
     CHECK(ci_run_cli(a, out, sizeof(out), errout, sizeof(errout)) == 1);
     CHECK(strcmp(errout, "error: index without collectionGroup\n") == 0);
-    const char *const b[] = SF2_UP("--config", cfg_emulator, "--firebase-json", fb_missing_idx);
+    const char *const b[] = SF2_UP("--config", cfg_strict, "--firebase-json", fb_missing_idx);
     CHECK(ci_run_cli(b, out, sizeof(out), errout, sizeof(errout)) == 2);
     char want[300];
-    snprintf(want, sizeof(want), "error: %s/missing.indexes.json: cannot read the index file\n", sub);
+    snprintf(want, sizeof(want), "error: %s/missing.indexes.json: cannot read the index file; create {\"indexes\":[],\"fieldOverrides\":[]} or pass --write-missing-indexes\n", sub);
     CHECK(strcmp(errout, want) == 0);
   }
   /* Strict refuses a database id production could not create; the emulator profile takes it as a declaration
