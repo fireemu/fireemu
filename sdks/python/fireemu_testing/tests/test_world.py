@@ -6,11 +6,28 @@ from pathlib import Path
 
 from fireemu_testing import create_test_world
 
-REPO_ROOT = Path(__file__).resolve().parents[4]
-DEFAULT_BINARY = Path(os.environ.get("FIREEMU_TEST_BINARY", REPO_ROOT / "target" / "debug" / "fireemu"))
+
+def _test_binary(source: Path) -> Path | None:
+    if override := os.environ.get("FIREEMU_TEST_BINARY"):
+        return Path(override)
+    for root in source.resolve().parents:
+        if (root / "sdks/python/fireemu_testing/pyproject.toml").is_file() and (root / "Package.swift").is_file():
+            return root / "target/debug/fireemu"
+    return None
 
 
-@unittest.skipUnless(DEFAULT_BINARY.is_file(), "requires built fireemu binary")
+def test_standalone_binary_discovery(monkeypatch):
+    monkeypatch.delenv("FIREEMU_TEST_BINARY", raising=False)
+    source = Path(__file__).resolve().anchor
+    assert _test_binary(Path(source) / "test_world.py") is None
+    monkeypatch.setenv("FIREEMU_TEST_BINARY", "custom/fireemu")
+    assert _test_binary(Path(source) / "test_world.py") == Path("custom/fireemu")
+
+
+DEFAULT_BINARY = _test_binary(Path(__file__))
+
+
+@unittest.skipUnless(DEFAULT_BINARY is not None and DEFAULT_BINARY.is_file(), "requires built fireemu binary")
 class PythonTestWorldTests(unittest.TestCase):
     def test_state_rewind_checkpoints_and_clock(self):
         with create_test_world(

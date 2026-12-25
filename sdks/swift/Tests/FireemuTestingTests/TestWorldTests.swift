@@ -2,7 +2,39 @@ import Foundation
 import XCTest
 @testable import FireemuTesting
 
-final class TestWorldTests: XCTestCase {
+final class TestWorldTests: XCTestCase, @unchecked Sendable {
+    func testInvalidBinaryEnvironment() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        for exists in [false, true] {
+            if exists { try Data().write(to: file) }
+            XCTAssertThrowsError(try TestWorld.resolveBinary(nil, environment: ["FIREEMU_BINARY_PATH": file.path])) {
+                XCTAssertTrue($0.localizedDescription.contains(file.path))
+            }
+        }
+    }
+
+    #if compiler(>=6.0)
+    @MainActor
+    func testMainActorWorld() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let binary = try writeMockDaemon(in: dir, pid: "os.getpid()", hostingUrl: "")
+        try await withTestWorld(options: options(binary)) { world in
+            MainActor.assertIsolated()
+            let data = try await world.controlData(method: "GET", path: "/health/ready")
+            XCTAssertFalse(data.isEmpty)
+            let status = try await world.control(method: "GET", path: "/health/ready")
+            let clock = try await world.clockAdvance(milliseconds: 1)
+            let idle = try await world.awaitIdle()
+            for response in [status, clock, idle] {
+                XCTAssertEqual(response["ok"] as? Bool, true)
+            }
+        }
+    }
+    #endif
+
     func testEndpointParsingAndOptionsDefaults() {
         let opts = TestWorldOptions()
         XCTAssertEqual(opts.projectId, "demo-fireemu")
@@ -331,6 +363,10 @@ final class TestWorldTests: XCTestCase {
 
     @MainActor
     private static func checkControlData(_ world: TestWorld, _ clone: ClonedTestWorld) async throws {
+        #if compiler(>=6.0)
+        let status = try await clone.control(method: "GET", path: "/health/ready")
+        XCTAssertEqual(status["ok"] as? Bool, true)
+        #endif
         for data in [try await world.controlData(method: "GET", path: "/health/ready"),
                      try await clone.controlData(method: "GET", path: "/health/ready")] {
             XCTAssertTrue(try JSONSerialization.jsonObject(with: data) is [String: Any])

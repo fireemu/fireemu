@@ -8,7 +8,7 @@ Add Fireemu to your `Package.swift` dependencies:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/fireemu/fireemu", from: "1.0.5"),
+    .package(url: "https://github.com/fireemu/fireemu", from: "1.1.5"),
 ],
 targets: [
     .testTarget(
@@ -48,3 +48,29 @@ try await withTestWorld(
     try await world.resetState()
 }
 ```
+
+## Swift 6 and MainActor
+
+The package requires Swift 5.9 or later. Version 1.1.5 includes the raw JSON API introduced in 1.1.2. With the actor isolation support in this checkout, you can also use dictionary responses directly in a main-actor test.
+
+```swift
+import FireemuTesting
+import Foundation
+import XCTest
+
+final class ClockTests: XCTestCase {
+    @MainActor
+    func testClock() async throws {
+        try await withTestWorld(options: TestWorldOptions(
+            clockStart: "2026-01-31T23:59:00Z"
+        )) { world in
+            _ = try await world.clockAdvance(milliseconds: 60_000)
+            _ = try await world.awaitIdle()
+            let data = try await world.controlData(method: "GET", path: "/health/ready")
+            XCTAssertTrue(try JSONSerialization.jsonObject(with: data) is [String: Any])
+        }
+    }
+}
+```
+
+Both the world and its clones accept an optional JSON `Data` body in `controlData` and return the response bytes for decoding on your actor.
