@@ -2134,6 +2134,10 @@ static bool se_gcs_bucket(se_ctx_t *c, femu_slice_t bucket, bool create) {
         return se_gcs_err(c, 400U, se_fmt(c, "bucket name must be %.*s", (int)bucket.len, (const char *)bucket.ptr), "invalid");
       }
       if (field == 0U) {
+        if (create && value->kind == FEMU_JSON_NULL && !se_is(key, "location") && !se_is(key, "locationType") &&
+            !se_is(key, "storageClass") && !se_is(key, "softDeletePolicy")) {
+          continue;
+        }
         return se_gcs_err(c, 400U, se_fmt(c, "unsupported bucket field: %.*s", (int)key.len, (const char *)key.ptr),
                           "invalid");
       }
