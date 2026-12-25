@@ -95,7 +95,7 @@ static inline uint32_t femu_storage_ac_firebase(uint32_t method, size_t n, bool 
  * route), 0 anything else. */
 static inline uint32_t femu_storage_ac_resource(uint32_t method, size_t k, bool canonical, bool object, uint32_t tail)
   _ensures(k == 1 ==> return == ((method == 1 && !canonical) ? 4 : 0))
-  _ensures(k == 2 ==> return == ((method == 1 || method == 2) ? (canonical ? 6 : 7) : (canonical && method == 3) ? 6 : 0))
+  _ensures(k == 2 ==> return == ((method == 1 || method == 2) ? (canonical ? 6 : 7) : 0))
   _ensures(k == 3 ==> return == ((method == 1 && object) ? 5 : 0))
   _ensures(k == 4 ==> return == ((object && (method == 1 || method == 2 || method == 3 || method == 5)) ? 8 : 0))
   _ensures(k == 5 ==> return == ((object && method == 4 && tail == 1) ? 9 : 0))
@@ -106,7 +106,7 @@ static inline uint32_t femu_storage_ac_resource(uint32_t method, size_t k, bool 
 {
   if (k == 1U) return method == 1U && !canonical ? 4U : 0U;
   if (k == 2U) {
-    if (method != 1U && method != 2U) return canonical && method == 3U ? 6U : 0U;
+    if (method != 1U && method != 2U) return 0U;
     return canonical ? 6U : 7U;
   }
   if (!object) return 0U;

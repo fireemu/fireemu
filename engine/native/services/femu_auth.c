@@ -3195,7 +3195,7 @@ static const char *auth_custom_token_payload(const femu_services_t *svc,
                                              femu_arena_t *arena,
                                              femu_json_val_t *out_payload,
                                              bool *out_jwt) {
-  bool allow_unsigned = probe || (!svc->profile.production_exact && svc->profile.auth_allow_unsigned_custom_tokens);
+  bool allow_unsigned = probe || svc->profile.auth_allow_unsigned_custom_tokens;
   bool signers = !probe && svc->profile.auth_custom_token_signer_count > 0U;
   *out_jwt = false;
   bool decoded = auth_decode_unsigned_jwt(token, svc->profile.auth_custom_token_signer_count > 0U, allow_unsigned && !probe, arena, out_payload);

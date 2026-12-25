@@ -187,13 +187,13 @@ static FEMU_TEST_NOINLINE void test_s7c_provisioning_matrix(void) {
   CHECK(served == 32U);
 }
 
-/* Ports `strict_bucket_delete_removes_a_created_bucket` (storage_cors.rs:1919): the emulator profile keeps the
- * official emulator's 501 for `DELETE` of a bucket; strict creates, refuses to delete a bucket that holds an object
+/* Ports `strict_bucket_delete_removes_a_created_bucket` (storage_cors.rs:1919): both profiles return 404 when
+ * deleting a missing bucket on the canonical route; strict creates, refuses to delete a bucket that holds an object
  * (409), then deletes it, and a second delete is the 404 of a bucket that is gone. */
 static FEMU_TEST_NOINLINE void test_s7c_bucket_delete(void) {
   s2_env_t s;
   s3_open_profile(&s, false);
-  CHECK(s3_call(&s, "DELETE", "/storage/v1/b/created-run", "") == 501U);
+  CHECK(s3_call(&s, "DELETE", "/storage/v1/b/created-run", "") == 404U);
   s2_close(&s);
 
   s3_open(&s);

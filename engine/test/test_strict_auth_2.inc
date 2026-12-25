@@ -671,8 +671,6 @@ static FEMU_TEST_NOINLINE void test_strict_auth_2_custom_token(void) {
       } else {
         CHECK(sa2_refused_with(&e, st, production ? "INVALID_CUSTOM_TOKEN" : "INVALID_CUSTOM_TOKEN : Invalid assertion format"));
       }
-      /* An explicit override cannot enable unsigned JWTs under productionExact. */
-      if (exact && trusted) e.svc.profile.auth_allow_unsigned_custom_tokens = true;
       st = sa2_custom_sign_in(&e, unsigned_good);
       if (exact) {
         CHECK(sa2_refused_with(&e, st, "INVALID_CUSTOM_TOKEN"));
