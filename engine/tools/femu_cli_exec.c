@@ -859,6 +859,14 @@ static bool prepare(const execution *x, femu_slice_t bytes) {
        install("FIREEMU_CONTROL_URL", field(&doc, "controlUrl"), "/v1/") &&
        install("GCLOUD_PROJECT", field(env, "GCLOUD_PROJECT"), "") &&
        install("GOOGLE_CLOUD_PROJECT", field(env, "GOOGLE_CLOUD_PROJECT"), "") && firebase_config(x, &arena);
+  /* The signing session can publish this URL even when only the control listener is bound. */
+  const femu_json_val_t *jwks = ok ? field(env, "FIREEMU_AUTH_JWKS_URL") : NULL;
+  if (jwks) ok = install("FIREEMU_AUTH_JWKS_URL", jwks, "");
+#ifdef _WIN32
+  else if (ok) ok = _putenv_s("FIREEMU_AUTH_JWKS_URL", "") == 0;
+#else
+  else if (ok) ok = unsetenv("FIREEMU_AUTH_JWKS_URL") == 0;
+#endif
   for (size_t i = 0; ok && i < ROUTES; ++i) {
     const femu_json_val_t *v = field(env, routes[i].key);
     uint32_t action = femu_exec_install_rule(v != NULL, x->deny, x->values[i] != NULL, x->allowed[i], x->quiet, x->started[routes[i].service]);

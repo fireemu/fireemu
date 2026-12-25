@@ -19,6 +19,7 @@ struct femu_hosting {
   size_t count;
   struct femu_site *sites;
   char url[128];
+  const char *project_dir;
   char *descriptor;
   char *ui;
 };

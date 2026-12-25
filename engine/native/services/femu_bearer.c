@@ -1,4 +1,5 @@
 #include "femu_bearer.h"
+#include "femu_auth_keys.h"
 
 #include "femu_auth_view.h"
 #include "femu_services_internal.h"
@@ -322,7 +323,9 @@ bool femu_bearer_serve_jwks(femu_services_t *svc,
                             const char **out_reason,
                             const char **out_content_type,
                             femu_slice_t *out_body) {
-  if (!femu_bearer_is_jwks_path(req->path_raw)) return false;
+  bool cert = femu_slice_eq(req->path_raw, femu_slice_from_cstr(FEMU_AUTH_CERT_PATH));
+  bool shared = femu_slice_eq(req->path_raw, femu_slice_from_cstr("/v1/jwks"));
+  if (!cert && !shared && !femu_bearer_is_jwks_path(req->path_raw)) return false;
   if (!femu_auth_text_is(req->method.ptr, req->method.len, (const uint8_t *)"GET", 3U)) {
     return femu_auth_view_reply_identity_error(arena, 405U, "Method Not Allowed", "METHOD_NOT_ALLOWED", out_status, out_reason,
                                      out_content_type, out_body);
@@ -332,7 +335,7 @@ bool femu_bearer_serve_jwks(femu_services_t *svc,
   *out_content_type = "application/json";
   if (!femu_bearer_session_signs(svc)) {
     /* An unsigned session has no key (reference: `store.signer()` is `None`). */
-    *out_body = femu_slice_from_cstr("{\"keys\":[]}");
+    *out_body = femu_slice_from_cstr(cert ? "{}" : "{\"keys\":[]}");
     return true;
   }
   /* The key is drawn on first use; a client may ask for it before any token exists. */
@@ -342,6 +345,49 @@ bool femu_bearer_serve_jwks(femu_services_t *svc,
     return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
   }
   femu_rsa2048_public_modulus(&svc->auth_session_key, n_be);
+  if (cert) {
+    /* Fixed-width DER for a 2048-bit modulus (positive INTEGER with a leading zero).
+     * Use the same certificate across virtual clock changes, from 1950 through 9999. */
+#define AUTH_SHA256_RSA "\x30\x0d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0b\x05\x00"
+#define AUTH_NAME "\x30\x12\x31\x10\x30\x0e\x06\x03\x55\x04\x03\x0c\x07" "fireemu"
+    static const uint8_t prefix[] =
+        "\x30\x82\x02\x9f" /* Certificate */
+        "\x30\x82\x01\x87\xa0\x03\x02\x01\x02\x02\x01\x01" /* TBSCertificate, v3, serial 1 */
+        AUTH_SHA256_RSA AUTH_NAME
+        "\x30\x20\x17\x0d" "500101000000Z" "\x18\x0f" "99991231235959Z"
+        AUTH_NAME
+        "\x30\x82\x01\x22\x30\x0d\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01\x05\x00"
+        "\x03\x82\x01\x0f\x00\x30\x82\x01\x0a\x02\x82\x01\x01\x00";
+    static const uint8_t exponent[] = {2, 3, 1, 0, 1};
+    static const uint8_t algorithm[] = AUTH_SHA256_RSA "\x03\x82\x01\x01\x00";
+#undef AUTH_SHA256_RSA
+#undef AUTH_NAME
+    enum { modulus = sizeof(prefix)-1, exp_at = modulus + FEMU_RSA2048_BYTES,
+           tbs_end = exp_at + sizeof(exponent), sig_at = tbs_end + sizeof(algorithm)-1 };
+    uint8_t der[sig_at + FEMU_RSA2048_BYTES];
+    _Static_assert(tbs_end == 8 + 0x187 && sizeof(der) == 4 + 0x29f, "DER sequence lengths");
+    memcpy(der, prefix, modulus);
+    memcpy(der + modulus, n_be, sizeof(n_be));
+    memcpy(der + exp_at, exponent, sizeof(exponent));
+    memcpy(der + tbs_end, algorithm, sizeof(algorithm)-1);
+    femu_slice_t pem;
+    if (!femu_rsa2048_sign_pkcs1_sha256(&svc->auth_session_key, femu_slice_from_bytes(der + 4, tbs_end - 4), der + sig_at) ||
+        femu_base64_std_encode(femu_slice_from_bytes(der, sizeof(der)), arena, &pem) != FEMU_CRYPTO_OK)
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    femu_sbuf_t map;
+    femu_sbuf_init(&map, arena, pem.len + 192U);
+    femu_sbuf_puts(&map, "{\"");
+    femu_sbuf_puts(&map, svc->auth_session_kid);
+    femu_sbuf_puts(&map, "\":\"-----BEGIN CERTIFICATE-----\\n");
+    for (size_t i = 0; i < pem.len; i += 64U) {
+      femu_sbuf_put(&map, pem.ptr + i, femu_auth_pem_line(pem.len - i));
+      femu_sbuf_puts(&map, "\\n");
+    }
+    femu_sbuf_puts(&map, "-----END CERTIFICATE-----\\n\"}");
+    if (!femu_sbuf_finish_arena(&map, out_body))
+      return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
+    return true;
+  }
   if (femu_base64url_encode(femu_slice_from_bytes(n_be, sizeof(n_be)), arena, &n_b64) != FEMU_CRYPTO_OK) {
     return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
   }

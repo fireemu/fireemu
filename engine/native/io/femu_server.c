@@ -193,6 +193,7 @@ static inline uint32_t server_rbuf_append_action(size_t roff, size_t rlen, size_
 #include "FemuPbWire.h"
 #include "femu_appcheck.h"
 #include "femu_bearer.h"
+#include "femu_auth_keys.h"
 #include "femu_crypto.h"
 #include "femu_functions_runtime.h"
 #include "femu_firebase_json.h"
@@ -1435,11 +1436,41 @@ static bool init_appcheck(femu_server_t *srv, const femu_server_config_t *cfg) {
  * debug-token management routes check the control token themselves on every method. `false` leaves the request to
  * the ordinary routing (not an App Check route, or App Check is not enabled). */
 static bool serve_appcheck_route(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req) {
-  if (!femu_appcheck_is_served(srv->services.appcheck) || !femu_appcheck_is_route(req->path_raw)) return false;
+  bool cert = srv_bytes_eq(req->path_raw.ptr, req->path_raw.len, (const uint8_t *)FEMU_AUTH_CERT_PATH, sizeof(FEMU_AUTH_CERT_PATH) - 1U);
+  bool shared = femu_bearer_session_signs(&srv->services) && femu_slice_eq(req->path_raw, femu_slice_from_cstr("/v1/jwks"));
+  bool appcheck = femu_appcheck_is_served(srv->services.appcheck) && femu_appcheck_is_route(req->path_raw);
+  if (!cert && !shared && !appcheck) return false;
   uint16_t status = 500U;
   const char *reason = "Internal Server Error";
   femu_slice_t body = femu_slice_from_bytes(NULL, 0U);
   femu_i128_t now = femu_vclock_sample(&srv->clock, os_monotonic_ns());
+  if (cert || shared) {
+    const char *type = "application/json";
+    if (!femu_bearer_serve_jwks(&srv->services, req, &srv->scratch_arena, &status, &reason, &type, &body)) return false;
+    /* The Auth and App Check listeners share a port. Preserve both kids on the common alias. */
+    if (shared && appcheck && status == 200U) {
+      femu_slice_t other = {0};
+      if (!femu_appcheck_handle_http1(srv->services.appcheck, req, false, femu_slice_from_cstr(srv->project_id),
+                                      now, &srv->scratch_arena, &status, &reason, &other)) return false;
+      if (status != 200U) body = other;
+      else if (other.len > sizeof("{\"keys\":[]}") - 1U) {
+        size_t prefix = sizeof("{\"keys\":[") - 1U;
+        size_t len = body.len - 1U + other.len - prefix;
+        uint8_t *both = femu_arena_alloc(&srv->scratch_arena, len);
+        if (!both) {
+          send_http1_json(srv, c, 500U, "Internal Server Error", "{}", req->keep_alive);
+          return true;
+        }
+        memcpy(both, body.ptr, body.len - 2U);
+        both[body.len - 2U] = ',';
+        memcpy(both + body.len - 1U, other.ptr + prefix, other.len - prefix);
+        body = femu_slice_from_bytes(both, len);
+      }
+    }
+    femu_http_header_t cache = {femu_slice_from_cstr("Cache-Control"), femu_slice_from_cstr("public, max-age=3600")};
+    send_http1_slice(srv, c, status, reason, type, cert && status == 200U ? &cache : k_no_store, 1U, body, req->keep_alive);
+    return true;
+  }
   if (!femu_appcheck_handle_http1(srv->services.appcheck, req, request_token_matches(srv, req),
                                   femu_slice_from_cstr(srv->project_id), now, &srv->scratch_arena, &status, &reason,
                                   &body)) {
@@ -6413,6 +6444,9 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
       femu_server_destroy(srv);
       return false;
     }
+    char auth_keys[160] = "";
+    snprintf(auth_keys, sizeof(auth_keys), ",\"FIREEMU_AUTH_JWKS_URL\":\"http://%s:%u/v1/jwks\"", control_host,
+             (unsigned)srv->bound_http_port);
     char appcheck_env[160] = "";
     if (femu_appcheck_is_served(srv->services.appcheck)) {
       unsigned port = (unsigned)srv->bound_http_port;
@@ -6486,9 +6520,10 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
       snprintf(hosting_env, sizeof(hosting_env), ",\"FIREEMU_HOSTING_HOST\":\"%s:%u\"",
                connectable_host(cfg->hosts.hosting, hosting_host, sizeof(hosting_host)), srv->bound_hosting_port);
     char env[sizeof(hosting_env) + sizeof(firestore_env) + sizeof(auth_env) + sizeof(storage_env) + sizeof(functions_env) +
-             sizeof(product_env) + sizeof(appcheck_env) + sizeof(discovery) + sizeof(log_env)];
-    int count = snprintf(env, sizeof(env), "%s%s%s%s%s%s%s%s%s",
-                         firestore_env, auth_env, storage_env, functions_env, hosting_env, product_env, appcheck_env, discovery, log_env);
+             sizeof(product_env) + sizeof(auth_keys) + sizeof(appcheck_env) + sizeof(discovery) + sizeof(log_env)];
+    int count = snprintf(env, sizeof(env), "%s%s%.*s%s%s%s%s%s%s%s",
+                         firestore_env, auth_env, (int)femu_auth_jwks_extent(femu_bearer_session_signs(&srv->services), sizeof(auth_keys)),
+                         auth_keys, storage_env, functions_env, hosting_env, product_env, appcheck_env, discovery, log_env);
     int dn = -1;
     if ((size_t)nf < sizeof(firestore_env) && (size_t)na < sizeof(auth_env) &&
         (size_t)ne < sizeof(functions_env) && (size_t)nu < sizeof(functions_url) &&

@@ -122,7 +122,8 @@ femu_slice_t femu_bearer_refusal_text(const femu_bearer_result_t *result, femu_a
 
 /* --- JWKS --- */
 
-/* Whether `path` (without its query) is one of the two places the session's JWKS is served. */
+#define FEMU_AUTH_CERT_PATH "/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com"
+/* Auth-only JWKS routes. The shared /v1/jwks alias is dispatched on the control listener. */
 bool femu_bearer_is_jwks_path(femu_slice_t path);
 
 /* Answers a request to a JWKS path: `GET` is `{"keys":[...]}` with the session key's public half (no key for a

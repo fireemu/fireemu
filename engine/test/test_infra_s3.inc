@@ -506,8 +506,11 @@ static FEMU_TEST_NOINLINE void test_infra_s3_firebase_json_emulators(void) {
       "firebase.json", "/w", &fb, ci_collect_note, notes, err, sizeof(err)));
   CHECK(fb.has_firestore_port && fb.firestore_port == 8080U);
   CHECK(fb.has_ui && fb.has_ui_enabled && fb.ui_enabled);
-  CHECK(strcmp(notes, "emulators.singleProjectMode in firebase.json is not read by fireemu and is ignored\n") == 0);
+  CHECK(notes[0] == '\0');
   CHECK(fb.has_database && !fb.has_database_port);
+  CHECK(femu_firebase_json_parse(femu_slice_from_cstr("{\"emulators\":{\"unknownProduct\":true}}"),
+                                 "firebase.json", "/w", &fb, ci_collect_note, notes, err, sizeof(err)));
+  CHECK(strstr(notes, "emulators.unknownProduct") != NULL);
 
   CHECK(femu_firebase_json_parse(
       femu_slice_from_cstr("{\"emulators\":{\"auth\":{\"port\":0},\"firestore\":{\"host\":\"localhost\"},"

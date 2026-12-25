@@ -1,0 +1,20 @@
+#ifndef FEMU_AUTH_KEYS_H
+#define FEMU_AUTH_KEYS_H
+#include <stdbool.h>
+#include <stddef.h>
+#include "pal.h"
+
+/* Number of bytes (ready JSON) or entries (worker environment) to publish. */
+static inline size_t femu_auth_jwks_extent(bool signs, size_t extent)
+  _ensures(return == (signs ? extent : 0))
+{
+  return signs ? extent : 0U;
+}
+
+/* RFC 7468 wraps the base64 body at 64 characters. */
+static inline size_t femu_auth_pem_line(size_t remaining)
+  _ensures(return == (remaining < 64 ? remaining : 64))
+{
+  return remaining < 64U ? remaining : 64U;
+}
+#endif

@@ -748,8 +748,8 @@ static bool fbj_emulators(fbj_ctx_t *c, const femu_json_val_t *section, bool all
         break;
       }
     }
-    if (which == OTHER && c->out->strict_keys &&
-        !femu_slice_eq(key, femu_slice_from_cstr("singleProjectMode")) &&
+    bool single_project = femu_slice_eq(key, femu_slice_from_cstr("singleProjectMode"));
+    if (which == OTHER && c->out->strict_keys && !single_project &&
         !femu_slice_eq(key, femu_slice_from_cstr("dataconnect")) &&
         !femu_slice_eq(key, femu_slice_from_cstr("apphosting")))
       return fbj_fail(c, "firebase.json: unknown key emulators.%.*s", (int)(key.len > 200U ? 200U : key.len), (const char *)key.ptr);
@@ -767,7 +767,7 @@ static bool fbj_emulators(fbj_ctx_t *c, const femu_json_val_t *section, bool all
         fbj_note(c, "warning: unknown key emulators.%s.%.*s ignored", names[which], width, (const char *)field.ptr);
       }
     }
-    if (which == HOSTING) continue;
+    if (which == HOSTING || single_project) continue;
     femu_bind_hosts_t *hosts = &c->out->hosts;
     char *const host_dest[] = {NULL, hosts->auth, hosts->firestore, hosts->functions, hosts->storage, hosts->database,
                                hosts->pubsub, hosts->tasks, hosts->eventarc, hosts->hub, hosts->ui, c->out->logging_host};

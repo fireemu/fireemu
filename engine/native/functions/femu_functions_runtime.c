@@ -189,6 +189,7 @@ static const char *const k_reasons[] = {"Internal Server Error", "OK", "Bad Requ
 
 #include "femu_appcheck.h"
 #include "femu_config_port_source.h"
+#include "femu_auth_keys.h"
 #include "femu_crypto.h"
 #include "femu_fn_message_ids.h"
 #include "femu_fn_subscription.h"
@@ -1254,6 +1255,9 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
   snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_CLOCK_INSTANT_NANOS=%s", inst_dec);
   snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_CLOCK_ELAPSED_NANOS=%s", el_dec);
   snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_CLOCK_FOLLOWING=%d", rt->srv->clock.following ? 1 : 0);
+  snprintf(fixed_vars[n_fixed], 512U, "FIREEMU_AUTH_JWKS_URL=http://%s:%u/v1/jwks",
+           femu_server_connect_host(rt->srv->bind_hosts.auth, host_buf), (unsigned)rt->srv->bound_http_port);
+  n_fixed += femu_auth_jwks_extent(rt->srv->services.profile.id_token_signing_session_rsa, 1U);
   if (femu_appcheck_is_served(rt->srv->services.appcheck)) {
     /* The daemon owns the question and the answer; the runner only asks (reference `functions.rs`, and
      * `tools/runner-node/femu_admin_app_check.mjs`). Without App Check there are no tokens of this daemon to verify. */

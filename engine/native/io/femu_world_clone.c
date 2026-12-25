@@ -12,6 +12,7 @@
 #endif
 
 #include "femu_appcheck.h"
+#include "femu_config_port_source.h"
 #include "femu_functions_runtime.h"
 #include "femu_product_registry.h"
 #include "femu_ps_service.h"
@@ -440,6 +441,11 @@ static void put_environment(femu_sbuf_t *b, const femu_server_t *world) {
   if (world->bound_product_port[FEMU_PRODUCT_EVENTARC] != 0U) {
     (void)snprintf(text, sizeof(text), ",\"CLOUD_EVENTARC_EMULATOR_HOST\":\"http://127.0.0.1:%u\"",
                    (unsigned)world->bound_product_port[FEMU_PRODUCT_EVENTARC]);
+    (void)femu_sbuf_puts(b, text);
+  }
+  uint16_t jwks_port = femu_selected_port(!world->services.profile.id_token_signing_session_rsa, world->bound_http_port);
+  if (jwks_port) {
+    (void)snprintf(text, sizeof(text), ",\"FIREEMU_AUTH_JWKS_URL\":\"http://127.0.0.1:%u/v1/jwks\"", (unsigned)jwks_port);
     (void)femu_sbuf_puts(b, text);
   }
   if (femu_appcheck_is_served(world->services.appcheck)) {
