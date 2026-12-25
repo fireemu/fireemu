@@ -28,27 +28,28 @@ export function runWithTaskAuth(run) {
   return scope.run({ hideNext: true }, run);
 }
 
-function hasTaskSdk(sourceDir) {
-  const require = createRequire(join(sourceDir, "package.json"));
+const TASK_PROVIDER_RE = /\/firebase-functions\/lib\/(?:[^/]+\/)*providers\/tasks\.[cm]?js$/;
+const FIREBASE_SDK_LIB_RE = /\/firebase-functions\/lib\//;
+
+function hasLoadedTaskProvider(sourceDir) {
   try {
-    require.resolve("firebase-functions");
-    return true;
+    const req = createRequire(join(sourceDir, "package.json"));
+    return Object.keys(req.cache).some((id) => TASK_PROVIDER_RE.test(id.replaceAll("\\", "/")));
   } catch {
     return false;
   }
 }
 
-function isTaskProviderRead() {
+function shouldHideTaskEmulatorFlag(explicitUnbundled, sourceDir) {
+  let frames;
   try {
     const { stackTraceLimit, prepareStackTrace } = Error;
     try {
-      Error.stackTraceLimit = 2;
-      Error.prepareStackTrace = (_, frames) => frames;
+      Error.stackTraceLimit = 32;
+      Error.prepareStackTrace = (_, sites) => sites;
       const trace = {};
-      Error.captureStackTrace(trace, isTaskProviderRead);
-      const caller = trace.stack[1]; // Skip the proxy getter.
-      const file = caller?.getFileName() ?? caller?.getScriptNameOrSourceURL() ?? "";
-      return /\/firebase-functions\/lib\/(?:[^/]+\/)*providers\/tasks\.[cm]?js$/.test(file.replaceAll("\\", "/"));
+      Error.captureStackTrace(trace, shouldHideTaskEmulatorFlag);
+      frames = Array.isArray(trace.stack) ? trace.stack : [];
     } finally {
       try {
         Error.stackTraceLimit = stackTraceLimit;
@@ -57,14 +58,26 @@ function isTaskProviderRead() {
       }
     }
   } catch {
-    // Hardened runtimes may disallow stack inspection. Keep the flag visible.
-    return false;
+    // Hardened runtimes may disallow stack inspection. Keep the flag visible when unbundled is forced.
+    return explicitUnbundled === false;
   }
+  const caller = frames[1]; // Skip the proxy getter.
+  const callerFile = (caller?.getFileName() ?? caller?.getScriptNameOrSourceURL() ?? "").replaceAll("\\", "/");
+  if (TASK_PROVIDER_RE.test(callerFile)) return true;
+  if (explicitUnbundled === true) return false;
+  if (explicitUnbundled === undefined) {
+    if (hasLoadedTaskProvider(sourceDir)) return false;
+    for (let i = 1; i < frames.length; i++) {
+      const f = (frames[i]?.getFileName() ?? frames[i]?.getScriptNameOrSourceURL() ?? "").replaceAll("\\", "/");
+      if (FIREBASE_SDK_LIB_RE.test(f)) return false;
+    }
+  }
+  return true;
 }
 
 export function installTaskAuthEnvironment(target = process, {
   sourceDir = process.argv[1] ? dirname(resolve(process.argv[1])) : process.cwd(),
-  hasUnbundledSdk = hasTaskSdk(sourceDir),
+  hasUnbundledSdk = undefined,
 } = {}) {
   if (installed.has(target)) return;
   const real = target.env;
@@ -72,7 +85,7 @@ export function installTaskAuthEnvironment(target = process, {
     get: (env, prop) => {
       const store = scope.getStore();
       if (prop === "FUNCTIONS_EMULATOR" && store?.hideNext) {
-        if (hasUnbundledSdk && !isTaskProviderRead()) return env[prop];
+        if (!shouldHideTaskEmulatorFlag(hasUnbundledSdk, sourceDir)) return env[prop];
         store.hideNext = false;
         return undefined;
       }
