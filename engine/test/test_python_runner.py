@@ -404,10 +404,12 @@ class RegionalDelivery(unittest.TestCase):
 
         @https_fn.on_request(region=["us-central1", "asia-northeast1"])
         def echo(req):
-            return https_fn.Response("ok")
+            return https_fn.Response(json.dumps([req.script_root, req.path, req.environ["RAW_URI"], req.environ["REQUEST_URI"]]))
 
         functions = {"echo": echo}
         client = Client(RunnerRouter(functions, build_manifest(functions), "demo", "secret"))
+        with client.get("/demo/us-central1/echo/a%20b?q=%2F", headers={"x-fireemu-runner-secret": "secret"}) as response:
+            self.assertEqual(response.get_json(force=True), ["", "/a b", "/a%20b?q=%2F", "/a%20b?q=%2F"])
         for region, status in [("us-central1", 200), ("asia-northeast1", 200), ("unknown", 404)]:
             response = client.get(f"/demo/{region}/echo", headers={"x-fireemu-runner-secret": "secret"})
             self.assertEqual(response.status_code, status)

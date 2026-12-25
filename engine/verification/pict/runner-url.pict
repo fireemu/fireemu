@@ -1,0 +1,3 @@
+Generation: 1, 2
+Ingress: direct, hosting
+Path: root, nested, query, redirect

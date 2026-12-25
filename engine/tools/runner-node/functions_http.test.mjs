@@ -126,3 +126,63 @@ for (const row of rows.trim().split("\n").slice(1)) {
     }
   });
 }
+
+const urlRows = await readFile(new URL("../../verification/pict/runner-url.tsv", import.meta.url), "utf8");
+for (const generation of ["1", "2"]) {
+  test(`gen${generation} function-relative URLs through Hosting and direct requests`, async (t) => {
+    const root = await mkdtemp(join(tmpdir(), "functions-url-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    await mkdir(join(root, "public"));
+    await mkdir(join(root, "functions"));
+    await writeFile(join(root, "functions/package.json"), '{"main":"index.js"}');
+    await writeFile(join(root, "functions/index.js"), `
+      exports.echo = Object.assign((req, res) => {
+        if (req.url === "/dir") {
+          res.writeHead(301, { location: req.originalUrl + "/" });
+          return res.end();
+        }
+        res.end(JSON.stringify([req.url, req.originalUrl]));
+      }, { __endpoint: { platform: "gcfv${generation}", httpsTrigger: {} } });
+    `);
+    await writeFile(join(root, "firebase.json"), JSON.stringify({
+      hosting: { public: "public", rewrites: [{ source: "**", function: "echo" }] },
+    }));
+    const bin = new URL("../../build/femu_cli", import.meta.url).pathname;
+    const child = spawn(bin, ["up", "--only", "hosting,functions", "--project", "demo-http",
+      "--firebase-json", "firebase.json", "--functions", "functions", "--owner-stdin",
+      "--runner-script", new URL("./femu_runner.mjs", import.meta.url).pathname,
+      "--hosting-port", "0", "--functions-port", "0", "--http-port", "0", "--ui-port", "auto",
+      "--hub-port", "auto", "--logging-port", "0", "--ready-file", "ready.json"],
+      { cwd: root, env: { PATH: process.env.PATH, HOME: root, TMPDIR: root } });
+    const closed = new Promise(resolve => child.once("close", resolve));
+    let log = "";
+    for (const stream of [child.stdout, child.stderr]) stream.on("data", data => { log += data; });
+    try {
+      let ready;
+      for (let i = 0; i < 200 && child.exitCode === null && !ready; i++) {
+        await delay(50);
+        ready = await readFile(join(root, "ready.json"), "utf8").catch(() => null);
+      }
+      assert.ok(ready, log);
+      const { environment } = JSON.parse(ready);
+      for (const row of urlRows.trim().split(/\r?\n/).slice(1)) {
+        const [gen, ingress, kind] = row.split("\t");
+        if (gen !== generation) continue;
+        const path = { root: "", nested: "/web/child", query: "/web?q=%2F&q=b", redirect: "/dir" }[kind];
+        const host = ingress === "hosting" ? environment.FIREEMU_HOSTING_HOST
+          : environment.FIREEMU_FUNCTIONS_HOST + "/demo-http/us-central1/echo";
+        const response = await fetch("http://" + host + path, { redirect: "manual" });
+        if (kind === "redirect") {
+          assert.equal(response.status, 301, row);
+          assert.equal(response.headers.get("location"), "/dir/", row);
+        } else {
+          assert.equal(response.status, 200, row);
+          assert.deepEqual(await response.json(), [path || "/", path || "/"], row);
+        }
+      }
+    } finally {
+      child.stdin.end();
+      await closed;
+    }
+  });
+}

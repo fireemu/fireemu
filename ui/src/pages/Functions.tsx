@@ -1245,7 +1245,7 @@ const Functions: Component = () => {
     }),
   );
   return (
-    <div>
+    <div class="[&_.card]:min-w-0 [&_.card]:overflow-x-auto">
       <h1 class="page-title mb-4">{t("functions.title")}</h1>
       <ErrorBanner message={error() ?? (o() ? errorOf(overview()) : null)} />
       <Notice message={notice()} />
@@ -1322,7 +1322,7 @@ const Functions: Component = () => {
             <div
               class={
                 openDrawerKey()
-                  ? "grid gap-4 xl:grid-cols-[minmax(0,1fr)_26rem] xl:items-start"
+                  ? "grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1fr)_26rem] xl:items-start"
                   : ""
               }
             >
@@ -1456,7 +1456,7 @@ const Functions: Component = () => {
               })
             }
           />
-          <div class="grid gap-4 xl:grid-cols-2">
+          <div class="grid grid-cols-1 gap-4 xl:grid-cols-2">
             <Section
               title={t("functions.status")}
               actions={

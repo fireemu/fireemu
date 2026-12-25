@@ -70,7 +70,14 @@ export function materializeLocal(
   return firebaseJson;
 }
 
-async function startFireemu({ binary, profile, root, firebaseJson, productionExact, extraConfig }) {
+export async function startFireemu({
+  binary,
+  profile,
+  root,
+  firebaseJson,
+  productionExact,
+  extraConfig,
+}) {
   const ready = join(root, "ready.json");
   const profilePath = join(root, "profile.json");
   writeFileSync(
@@ -120,7 +127,7 @@ async function startFireemu({ binary, profile, root, firebaseJson, productionExa
   throw new Error("fireemu readiness deadline: " + log.text.slice(-2000));
 }
 
-async function stop(child) {
+export async function stop(child) {
   child.stdin.end();
   await Promise.race([
     new Promise((r) => child.once("exit", r)),
@@ -134,7 +141,7 @@ async function stop(child) {
 
 /** One request to the Tasks listener, answered as `{status, json, text}` (json is null when the body is not JSON). */
 async function send(tasksHost, request) {
-  const url = request.url.replace("https://cloudtasks.googleapis.com/v2", `http://${tasksHost}`);
+  const url = request.url.replace("https://cloudtasks.googleapis.com", `http://${tasksHost}`);
   const response = await fetch(url, {
     method: request.method,
     headers: { "content-type": "application/json", authorization: "Bearer owner" },

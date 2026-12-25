@@ -277,3 +277,16 @@ test("saving a Firestore rename preserves the original numeric wire value", asyn
   const document = (await api(request, "GET", `${DOCS}/dogfood/numeric`)) as { fields: unknown };
   expect(document.fields).toEqual({ after: value });
 });
+
+for (const route of ["/runtime", "/functions"]) {
+  test(`${route} fits a 390px viewport`, async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(`/ui${route}`);
+    await expect(
+      page.getByTestId(route === "/runtime" ? "session-table" : "function-table"),
+    ).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(
+      390,
+    );
+  });
+}

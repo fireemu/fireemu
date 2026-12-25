@@ -1260,7 +1260,7 @@ const LimitsCapabilitiesPanel: Component = () => {
 };
 
 const Runtime: Component = () => (
-  <div>
+  <div class="[&_.card]:min-w-0 [&_.card]:overflow-x-auto">
     <h1 class="page-title mb-3">{t("runtime.title")}</h1>
     <SectionNav
       label={t("runtime.sectionNav")}
@@ -1276,7 +1276,7 @@ const Runtime: Component = () => (
     <div class="callout callout-info mb-4" role="note" data-testid="runtime-fireemu-only">
       {t("runtime.fireemuOnly")}
     </div>
-    <div class="grid gap-4 xl:grid-cols-2">
+    <div class="grid grid-cols-1 gap-4 xl:grid-cols-2">
       <div>
         <ClockPanel />
         <SessionsPanel />

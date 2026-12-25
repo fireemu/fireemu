@@ -2509,8 +2509,8 @@ function startLoopbackHttpServer(functionsMap, manifest, httpsErrorCtors) {
       return;
     }
 
-    req.originalUrl = origUrl;
     req.url = `/${restPath}${queryPart}`;
+    req.originalUrl = req.url;
     try {
       decorateExpressLike(req, res, rawBody);
     } catch (err) {

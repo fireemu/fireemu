@@ -2009,6 +2009,7 @@ static void cov_fnrt_task_addresses(femu_server_t *srv, bool strict) {
       const char *body = version ? cov_fnrt_versioned(srv, "POST", "", request, rows[i].status)
                                  : cov_fnrt_tasks(srv, "POST", "", request, rows[i].status);
       if (rows[i].status == 200U) {
+        CHECK((strstr(body, "\"task\":{\"name\":\"/" COV_FNRT_QUEUE "/tasks/") != NULL) == !version);
         /* The task keeps the address that this process calls. */
         CHECK(strstr(body, local) != NULL && strstr(body, "cloudfunctions") == NULL);
       } else {
