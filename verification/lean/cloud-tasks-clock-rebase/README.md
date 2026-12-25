@@ -6,7 +6,7 @@ The Rust replayer invokes the public integer helper. Surrounding request parsing
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-adapter-functions/tests/fixtures/lean-cloud-tasks-clock-rebase.corpus
+lake exe corpus > ../../../tools/runner-fixtures/lean-cloud-tasks-clock-rebase.corpus
 ```
 
 From the repository root, run `cargo test -p fireemu-adapter-functions --test cloud_tasks_clock_rebase_lean_corpus`.

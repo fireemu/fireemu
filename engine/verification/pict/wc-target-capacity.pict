@@ -1,0 +1,5 @@
+Transport: webchannel, grpc
+Profile: emulator, strict
+Sequence: grow, full, overflow, reuse, assign
+Order: sequential, shuffled
+IF [Sequence] = "assign" THEN [Transport] = "grpc" AND [Order] = "sequential";

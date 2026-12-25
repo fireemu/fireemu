@@ -1,0 +1,12 @@
+Method	Target	Body
+POST	/	fixed
+PUT	/file	chunked
+PUT	/search?q=a	empty
+POST	/search?q=a	chunked
+PATCH	/search?q=a	fixed
+PUT	/file	fixed
+PATCH	/file	empty
+PUT	/	chunked
+PATCH	/	chunked
+POST	/	empty
+POST	/file	chunked

@@ -74,6 +74,33 @@ await withTestWorld(
 - 하나의 테스트 안에서 함께 존재해야 하는 월드는 `Promise.allSettled`로 만들고 `finally`에서 dispose합니다.
 - `Promise.all([createTestWorld(), ...])` 뒤에 `try/finally`를 두면, 하나의 생성이 실패할 때 이미 시작된 월드가 누수됩니다([테스트 월드 가이드](https://github.com/fireemu/fireemu/blob/main/docs/test-worlds.md#create-parallel-worlds) 참조).
 
+## 데이터를 채운 월드 복제
+
+한 월드에 데이터를 한 번 채운 뒤 테스트마다 그 복제본을 사용할 수 있습니다. `world.clone()`은 자체 `id`, 포트, 시계, 자격 증명을 가지고 부모의 현재 데이터에서 시작하는 또 다른 월드를 반환합니다. 복제본의 변경은 부모나 다른 복제본에 영향을 주지 않습니다.
+
+```ts
+import { withClonedWorld, withTestWorld } from 'fireemu/testing';
+
+await withTestWorld({ services: ['auth', 'firestore'] }, async (world) => {
+  await world.run(process.execPath, ['./seed.mjs']);
+  await Promise.all([
+    withClonedWorld(world, (clone) => clone.run(process.execPath, ['./checkout.test.mjs'])),
+    withClonedWorld(world, async (clone) => {
+      await clone.clock.advance({ days: 30 });
+      await clone.run(process.execPath, ['./expiry.test.mjs']);
+    }),
+  ]);
+});
+```
+
+- 복제본은 부모의 데몬 안에서 실행되고 변경되지 않은 데이터를 부모와 공유하므로, 다시 시작하거나 데이터를 다시 채울 필요가 없습니다.
+- 부모의 Firestore, Auth, Storage, Realtime Database, Pub/Sub 데이터와 Security Rules를 이어받습니다. Hosting, UI, Hub, 이름 있는 체크포인트는 복제되지 않습니다.
+- 부모가 Functions를 실행 중이면 복제본에서 어떻게 처리할지 지정하십시오. `{ functions: 'isolate' }`는 복제본의 엔드포인트와 시계를 사용하는 전용 워커를 시작합니다. `{ functions: 'none' }`은 Functions 없이 데이터만 복제하며 훨씬 빠릅니다. 어느 쪽도 대기 중이거나 실행 중인 작업은 복사하지 않으므로 먼저 부모에서 `awaitIdle()`을 호출하십시오.
+- `clone.dispose()`는 복제본을 닫습니다. `withClonedWorld`는 콜백이 예외를 던질 때도 자동으로 dispose합니다. 부모를 dispose하거나 부모의 `reset()`을 호출하면 복제본도 dispose됩니다.
+- `clone.reset()`과 `clone.resetState()`는 같은 포트에서 복제본을 생성 당시 상태로 되돌립니다.
+- 데몬 하나는 기본적으로 복제본을 최대 32개까지 유지하며(`daemon.maxWorlds` 또는 `FIREEMU_MAX_WORLDS`로 최대 1024까지 조정 가능), 복제본을 다시 복제할 수는 없습니다(HTTP 409).
+- 복제본은 부모 데몬의 단일 이벤트 루프를 공유하므로, 여러 복제본에서 무거운 쿼리를 병렬 실행하면 서로 대기하게 됩니다. 무거운 병렬 테스트는 `createTestWorld()`나 `withTestWorld()`로 데몬을 분리하십시오.
+
 ## Hosting 사이트 테스트
 
 `hosting`을 선택하면 `firebase.json`에 지정된 사이트를 월드에 할당된 포트로 제공할 수 있습니다. Functions로 요청을 재작성하는 경우 `functions`와 해당 함수에서 사용하는 서비스도 선택하세요.
@@ -257,7 +284,11 @@ Admin Auth처럼 환경에서 에뮬레이터 호스트를 읽는 클라이언�
 
 ## Python / Go
 
-참고 [Python and Go](https://fireemu.github.io/fireemu/guides/test-worlds/#python-and-go).
+참고 [Python / Go / Swift](https://fireemu.github.io/guides/test-worlds/#other-languages-python-go-jvm-swift-dart).
+
+Go에서 `World.FirestoreClientOptions()`는 `OwnerCredentials`를 사용해 프로세스 전역 환경 변수를 변경하지 않고 각 `t.Parallel()` 테스트를 별도의 Firestore 인스턴스에 연결합니다.
+
+Swift 6에서는 `@MainActor`에서 `TestWorld`와 `ClonedTestWorld`의 `controlData()`를 호출해 `Sendable`을 준수하는 `Data`로 응답을 받을 수 있습니다.
 
 ## TypeScript
 
@@ -294,6 +325,21 @@ UI는 기본적으로 비활성화되어 있습니다. 디버그 UI에서 월드
 ## 내보내기와 가져오기
 
 테스트 월드를 내보내고 그 데이터를 새 월드로 가져오려면 `hub: true`를 활성화하십시오. [독립된 테스트 월드 내보내기](../data/#독립-테스트-월드-내보내기)를 참조하십시오.
+
+## 장애 주입
+
+`world.faults`를 사용하면 선택한 Firestore, Storage, Functions 작업이 실패하거나 지연되거나 반복되도록 하여 재시도 및 오류 처리를 테스트할 수 있습니다.
+
+```ts
+await world.faults.set([
+  { match: { operation: 'firestore.commit', nth: 1 }, action: { type: 'returnError', code: 'ABORTED' } },
+]);
+// 테스트 대상 코드를 실행한 뒤 장애가 발생했는지 확인합니다.
+const { fired } = await world.faults.get();
+await world.faults.clear();
+```
+
+지원되는 모든 작업, 매치 키, 액션은 [장애 주입 가이드](https://github.com/fireemu/fireemu/blob/main/docs/fault-injection.md)를 참조하십시오.
 
 ## 스냅샷 비용
 

@@ -1,0 +1,4 @@
+framing	action	value
+single	p	small
+split	m	large
+continuation	echo	unicode

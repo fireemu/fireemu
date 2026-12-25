@@ -10,6 +10,7 @@ Die gängigen `fireemu`-Befehle und ihre Optionen. Die Blöcke unten sind der Hi
 | [`init`](#init) | Erstellt `fireemu.toml` im aktuellen Verzeichnis |
 | [`up`](#up) | Startet die Emulatoren und hält sie am Laufen, bis `Ctrl+C` gedrückt wird (Alias: `emulators:start`) |
 | [`exec`](#exec) | Startet die Emulatoren, führt einen Befehl aus und beendet sie (Alias: `emulators:exec`) |
+| [`ctl`](#ctl) | Sendet eine authentifizierte Anfrage an die Control API einer laufenden Suite oder gibt ein geschwärztes Diagnose-Bundle aus (`ctl diagnose`) |
 | [`emulators:export`](#emulatorsexport) | Exportiert den Zustand einer laufenden Suite in ein Verzeichnis |
 | [`doctor`](#doctor) | Prüft die Installation: Binärdatei, UI, Functions-Runner, Node.js |
 | [`capabilities`](#capabilities) | Gibt das Capability-Manifest des aufgelösten Profils als JSON aus |
@@ -140,11 +141,15 @@ With "shell script" (the official form) the script is run by the system shell. W
 options: every option of `up` (listed under up above), and:
   --ui
         Start the UI while the command runs (exec does not start it otherwise, as in `firebase emulators:exec`). --ui-port overrides.
+  --dump-on-failure <path>
+        When the command (or --seed) fails or is ended by a signal, write a diagnostic bundle to this file before the emulators stop: the services, recent Security Rules denials, missing indexes, Functions errors and warnings, as JSON. Credentials are replaced by [REDACTED], so the file can be kept as a CI artifact; it is readable by its owner only. Nothing is written when the command succeeds, and the exit status stays the command's. Default: none.
   -h, --help
         Print this help and exit.
 ```
 
 ### Einen Lauf planen
+
+`fireemu up --plan` zeigt unter `paths` die aufgelösten Pfade der Konfigurations-, Regel- und Indexdateien an und prüft vor dem Start die konfigurierten Firestore-Regeln und -Indizes.
 
 `--plan` bei `up` oder `exec` löst den Lauf genau so auf, wie es der Start tut, gibt aus, was er tun würde, und startet nichts. `--json` gibt denselben Plan als JSON aus (`planVersion` 1). Führen Sie es vor einem CI-Job aus, um zu sehen, was eine Kommandozeile und eine Konfiguration zusammen ergeben:
 
@@ -173,6 +178,26 @@ Der Befehl endet mit Status 1, wobei der Plan trotzdem ausgegeben wird, wenn der
 - `--allow-inherited-emulator-env <NAME>` behält eine absichtlich, zum Beispiel `PUBSUB_EMULATOR_HOST`, wenn eine Suite bewusst das Pub/Sub einer anderen verwendet. Es unterdrückt Warnung und Ablehnung für diese Variable, kann wiederholt werden und lehnt einen Namen ab, der keine Emulator-Variable ist. [`--plan`](#einen-lauf-planen) listet jede geerbte Variable und was mit ihr geschieht.
 
 Die Prüfung erkennt jede Emulator-Host-Variable, die die SDKs von Firebase und Google Cloud lesen, einschließlich `DATA_CONNECT_EMULATOR_HOST` und `FIREBASE_DATA_CONNECT_EMULATOR_HOST` für einen Dienst, den Fireemu nicht bereitstellt und der nie gestartet wird. Der Hub und der Logging-Emulator sind Best-Effort (ein belegter Standardport deaktiviert sie nur): Die Prüfung vor dem Start behandelt sie als gestartet, und sobald die Listener gebunden sind, läuft die Prüfung erneut gegen die, die tatsächlich gebunden wurden, bevor ein Functions-Runner oder Befehl startet. Eine Überschreibung `functions.runner` wird mit durch `[redacted]` ersetzten Argumenten angezeigt, weil diese Credentials enthalten können.
+
+## ctl
+
+```text
+fireemu ctl - send an authenticated request to a running suite's Control API
+
+usage:
+  fireemu ctl [--project <id>] <GET|POST|PUT|PATCH|DELETE> <path> [json-body]
+  fireemu ctl [--project <id>] diagnose
+
+Sends an authenticated HTTP request (using the running suite's control token from the Emulator Hub locator) to the Control API and prints the JSON response.
+
+`diagnose` prints the diagnostic bundle that `exec --dump-on-failure` writes: the services, recent Security Rules denials, missing indexes, Functions errors and warnings, with credentials replaced by [REDACTED].
+
+options:
+  -P, --project <id>
+        Project ID or .firebaserc alias of the running suite to send the Control API request to. Default: the project resolved from discovered configuration and .firebaserc (including a linked firebaseJson), else demo-app.
+  -h, --help
+        Print this help and exit.
+```
 
 ## emulators:export
 

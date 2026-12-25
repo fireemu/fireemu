@@ -1,0 +1,4 @@
+Profile: strict, emulator
+Parameter: size, token, both
+Last: valid, empty, bare, malformed
+Location: adjacent, encoded, after32

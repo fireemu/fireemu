@@ -65,11 +65,13 @@ def endpoint(target: str, origin: str | None) -> str:
     return str(origin)
 
 
-BUILD_COMMAND = ["cargo", "build", "--locked", "-p", "fireemu", "--message-format=json"]
+BUILD_COMMAND = ["make", "-C", "engine", "-j4", "build/femu_cli"]
+# The build recorded with the inputs of the archived Rust implementation (legacy/rust-v0).
+RUST_BUILD_COMMAND = ["cargo", "build", "--locked", "-p", "fireemu", "--message-format=json"]
 
-# The limit below is a hang guard, not a performance budget: a cold worktree with an
-# empty target/ legitimately needs many minutes to build fireemu from scratch, so the
-# default is generous enough that a slow first build never looks like a failure.
+# The limit below is a hang guard, not a performance budget: a cold worktree builds the
+# whole engine, so the default is generous enough that a slow first build never looks
+# like a failure.
 BUILD_TIMEOUT_VARIABLE = "FIREEMU_BUILD_TIMEOUT_SECONDS"
 DEFAULT_BUILD_TIMEOUT_SECONDS = 1800
 
@@ -103,11 +105,11 @@ def run_build(
             timeout=limit,
         )
     except subprocess.TimeoutExpired as error:
-        # subprocess.run kills and reaps the child before re-raising, so no cargo
+        # subprocess.run kills and reaps the child before re-raising, so no build
         # process survives this path.
         raise TimeoutError(
             f"the artifact build did not finish within {limit} seconds; warm the "
-            "build with `cargo build -p fireemu` in this worktree, or raise "
+            "build with `make -C engine build/femu_cli` in this worktree, or raise "
             f"{BUILD_TIMEOUT_VARIABLE}"
         ) from error
 
@@ -169,8 +171,9 @@ def stop_owned_child(output: Path, nonce: str, parent: int) -> None:
 
 
 def validate_build(receipt: dict, artifact: str, inputs: dict) -> None:
+    engine = any(name.startswith("engine/") for name in inputs)
     require(
-        receipt.get("command") == BUILD_COMMAND
+        receipt.get("command") == (BUILD_COMMAND if engine else RUST_BUILD_COMMAND)
         and receipt.get("exitCode") == 0
         and receipt.get("artifactSha256") == artifact
         and receipt.get("inputs") == inputs,
@@ -545,57 +548,21 @@ def reject_mutation_artifact(path: Path) -> None:
             raise ValueError("mutation output cannot be adopted by normal verification")
 
 
-def validate_normal_build(workspace: Path, environment: dict) -> None:
-    metadata = subprocess.run(
-        [
-            "cargo",
-            "metadata",
-            "--offline",
-            "--locked",
-            "--no-deps",
-            "--format-version",
-            "1",
-        ],
-        cwd=workspace,
-        env=environment,
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=60,
-    )
-    value = json.loads(metadata.stdout)
-    for key in ("target_directory", "build_directory"):
-        reject_mutation_artifact(Path(value[key]))
-
-
 def build_artifact() -> tuple[Path, dict]:
     inputs = runtime_inputs(ROOT)
+    binary = ROOT / "engine/build/femu_cli"
+    reject_mutation_artifact(binary)
     # Read the limit from the full environment: it steers this Python supervisor, so the
-    # sanitized child environment deliberately never carries it into cargo.
+    # sanitized child environment deliberately never carries it into the build.
     limit = build_timeout(dict(os.environ))
-    validate_normal_build(ROOT, sanitized_environment(dict(os.environ)))
-    completed = run_build(BUILD_COMMAND, sanitized_environment(dict(os.environ)), limit)
-    messages = [json.loads(line) for line in completed.stdout.splitlines()]
-    paths = [
-        Path(message["executable"])
-        for message in messages
-        if message.get("reason") == "compiler-artifact"
-        and message.get("target", {}).get("name") == "fireemu"
-        and message.get("executable")
-    ]
-    require(
-        len(paths) == 1 and inputs == runtime_inputs(ROOT),
-        "build output or input stability mismatch",
-    )
-    reject_mutation_artifact(paths[0])
-    return paths[0], {
+    run_build(BUILD_COMMAND, sanitized_environment(dict(os.environ)), limit)
+    require(inputs == runtime_inputs(ROOT), "source changed during the build")
+    return binary, {
         "command": BUILD_COMMAND,
         "exitCode": 0,
-        "artifactSha256": sha(paths[0].read_bytes()),
+        "artifactSha256": sha(binary.read_bytes()),
         "inputs": inputs,
-        "rustc": subprocess.check_output(
-            ["rustc", "--version"], cwd=ROOT, text=True
-        ).strip(),
+        "compiler": subprocess.check_output(["cc", "--version"], text=True).splitlines()[0],
     }
 
 

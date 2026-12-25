@@ -8,6 +8,6 @@ The checked cases compile and evaluate Rules text with two nested match scopes, 
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-rules/tests/fixtures/lean-rules-lexical-functions.corpus
+lake exe corpus > lean-rules-lexical-functions.corpus
 cargo nextest run -p fireemu-core-rules --test rules_lexical_functions_lean_corpus
 ```

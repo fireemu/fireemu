@@ -289,7 +289,9 @@ function email(){}; email.run=(event)=>({ displayName: String(event.data === und
 email.__endpoint={platform:'gcfv2',blockingTrigger:{eventType:'providers/cloud.auth/eventTypes/user.beforeSendEmail'}};
 function sms(){}; sms.run=()=>({});
 sms.__endpoint={platform:'gcfv2',blockingTrigger:{eventType:'providers/cloud.auth/eventTypes/user.beforeSendSms'}};
-module.exports={email,sms};
+function emailV1(){}; emailV1.run=(...args)=>({ displayName: args.length + ':' + args[0]?.eventType });
+emailV1.__endpoint={platform:'gcfv1',blockingTrigger:{eventType:'providers/cloud.auth/eventTypes/user.beforeSendEmail'}};
+module.exports={email,sms,emailV1};
 `;
 
 test("email and SMS blocking functions are discovered as blocking triggers", { timeout: 20000 }, async () => {
@@ -307,6 +309,12 @@ test("email and SMS blocking functions are discovered as blocking triggers", { t
     // The handler runs without a user.
     assert.equal(reply.status, 200);
     assert.deepEqual(reply.body, { userRecord: { displayName: "true", updateMask: "displayName" } });
+    // A first generation handler of an event without a user takes the context alone.
+    const first = await call(port, "emailV1", undefined, secret, {
+      data: { jwt: token({ event_type: "beforeSendEmail", email_type: "EMAIL_SIGN_IN", email: "a@example.com" }) },
+    });
+    assert.equal(first.status, 200);
+    assert.equal(first.body.userRecord.displayName, "1:beforeSendEmail");
   } finally {
     await stop(child);
     await rm(source, { recursive: true, force: true });

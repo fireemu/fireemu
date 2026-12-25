@@ -1,0 +1,4 @@
+Encoding: Canonical, Relaxed, InvalidAlphabet, Empty
+Payload: Valid, Invalid
+Queue: Task, Missing
+IF [Encoding] IN {"InvalidAlphabet","Empty"} THEN [Payload] = "Invalid";

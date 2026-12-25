@@ -1,0 +1,5 @@
+# The wall time and the source reading are independent on virtual clock resume.
+State: Frozen, Following, Missing
+Sync: Local, Wall
+Time: Equal, Before, After
+Range: Open, Capped

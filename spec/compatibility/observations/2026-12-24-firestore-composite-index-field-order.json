@@ -1,0 +1,1115 @@
+{
+  "observedAt": "2026-12-24T14:06:12Z",
+  "databaseEdition": "STANDARD",
+  "indexCreation": [
+    {
+      "collectionGroup": "c_first",
+      "fields": [
+        {
+          "fieldPath": "tags",
+          "arrayConfig": "CONTAINS"
+        },
+        {
+          "fieldPath": "owner",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "createdAt",
+          "order": "DESCENDING"
+        }
+      ],
+      "createStatus": 200
+    },
+    {
+      "collectionGroup": "c_mid",
+      "fields": [
+        {
+          "fieldPath": "a",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "tags",
+          "arrayConfig": "CONTAINS"
+        },
+        {
+          "fieldPath": "b",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "createdAt",
+          "order": "DESCENDING"
+        }
+      ],
+      "createStatus": 200
+    },
+    {
+      "collectionGroup": "c_eq_desc",
+      "fields": [
+        {
+          "fieldPath": "tags",
+          "arrayConfig": "CONTAINS"
+        },
+        {
+          "fieldPath": "owner",
+          "order": "DESCENDING"
+        },
+        {
+          "fieldPath": "createdAt",
+          "order": "DESCENDING"
+        }
+      ],
+      "createStatus": 200
+    },
+    {
+      "collectionGroup": "c_after_ord",
+      "fields": [
+        {
+          "fieldPath": "owner",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "createdAt",
+          "order": "DESCENDING"
+        },
+        {
+          "fieldPath": "tags",
+          "arrayConfig": "CONTAINS"
+        }
+      ],
+      "createStatus": 200
+    },
+    {
+      "collectionGroup": "c_ineq",
+      "fields": [
+        {
+          "fieldPath": "tags",
+          "arrayConfig": "CONTAINS"
+        },
+        {
+          "fieldPath": "owner",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "score",
+          "order": "ASCENDING"
+        }
+      ],
+      "createStatus": 200
+    },
+    {
+      "collectionGroup": "c_merge",
+      "fields": [
+        {
+          "fieldPath": "tags",
+          "arrayConfig": "CONTAINS"
+        },
+        {
+          "fieldPath": "a",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "createdAt",
+          "order": "DESCENDING"
+        }
+      ],
+      "createStatus": 200
+    },
+    {
+      "collectionGroup": "c_merge",
+      "fields": [
+        {
+          "fieldPath": "b",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "createdAt",
+          "order": "DESCENDING"
+        }
+      ],
+      "createStatus": 200
+    },
+    {
+      "collectionGroup": "c_merge_no_order",
+      "fields": [
+        {
+          "fieldPath": "tags",
+          "arrayConfig": "CONTAINS"
+        },
+        {
+          "fieldPath": "a",
+          "order": "ASCENDING"
+        }
+      ],
+      "createStatus": 200
+    },
+    {
+      "collectionGroup": "c_vec_contains_first",
+      "fields": [
+        {
+          "fieldPath": "tags",
+          "arrayConfig": "CONTAINS"
+        },
+        {
+          "fieldPath": "owner",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "emb",
+          "vectorConfig": {
+            "dimension": 3,
+            "flat": {}
+          }
+        }
+      ],
+      "createStatus": 200
+    },
+    {
+      "collectionGroup": "c_vec_eq_rev",
+      "fields": [
+        {
+          "fieldPath": "b",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "a",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "emb",
+          "vectorConfig": {
+            "dimension": 3,
+            "flat": {}
+          }
+        }
+      ],
+      "createStatus": 200
+    },
+    {
+      "collectionGroup": "c_vec_eq_desc",
+      "fields": [
+        {
+          "fieldPath": "owner",
+          "order": "DESCENDING"
+        },
+        {
+          "fieldPath": "emb",
+          "vectorConfig": {
+            "dimension": 3,
+            "flat": {}
+          }
+        }
+      ],
+      "createStatus": 200
+    }
+  ],
+  "queries": {
+    "c_first_aca_eq_order_desc": {
+      "status": 200,
+      "ok": true,
+      "structuredQuery": {
+        "from": [
+          {
+            "collectionId": "c_first"
+          }
+        ],
+        "where": {
+          "compositeFilter": {
+            "op": "AND",
+            "filters": [
+              {
+                "fieldFilter": {
+                  "field": {
+                    "fieldPath": "tags"
+                  },
+                  "op": "ARRAY_CONTAINS_ANY",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "a"
+                        },
+                        {
+                          "stringValue": "b"
+                        }
+                      ]
+                    }
+                  }
+                }
+              },
+              {
+                "fieldFilter": {
+                  "field": {
+                    "fieldPath": "owner"
+                  },
+                  "op": "EQUAL",
+                  "value": {
+                    "stringValue": "u1"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "orderBy": [
+          {
+            "field": {
+              "fieldPath": "createdAt"
+            },
+            "direction": "DESCENDING"
+          }
+        ]
+      }
+    },
+    "c_first_ac_eq_order_desc": {
+      "status": 200,
+      "ok": true,
+      "structuredQuery": {
+        "from": [
+          {
+            "collectionId": "c_first"
+          }
+        ],
+        "where": {
+          "compositeFilter": {
+            "op": "AND",
+            "filters": [
+              {
+                "fieldFilter": {
+                  "field": {
+                    "fieldPath": "tags"
+                  },
+                  "op": "ARRAY_CONTAINS",
+                  "value": {
+                    "stringValue": "a"
+                  }
+                }
+              },
+              {
+                "fieldFilter": {
+                  "field": {
+                    "fieldPath": "owner"
+                  },
+                  "op": "EQUAL",
+                  "value": {
+                    "stringValue": "u1"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "orderBy": [
+          {
+            "field": {
+              "fieldPath": "createdAt"
+            },
+            "direction": "DESCENDING"
+          }
+        ]
+      }
+    },
+    "c_first_ac_eq_order_asc_negative": {
+      "status": 400,
+      "ok": false,
+      "errorStatus": "FAILED_PRECONDITION",
+      "errorMessage": "The query requires an index. You can create it here: https://console.firebase.google.com/v1/r/project/<PROJECT_ID>/firestore/databases/obs-idx-261224/indexes?create_composite=<REDACTED_BLOB>",
+      "structuredQuery": {
+        "from": [
+          {
+            "collectionId": "c_first"
+          }
+        ],
+        "where": {
+          "compositeFilter": {
+            "op": "AND",
+            "filters": [
+              {
+                "fieldFilter": {
+                  "field": {
+                    "fieldPath": "tags"
+                  },
+                  "op": "ARRAY_CONTAINS",
+                  "value": {
+                    "stringValue": "a"
+                  }
+                }
+              },
+              {
+                "fieldFilter": {
+                  "field": {
+                    "fieldPath": "owner"
+                  },
+                  "op": "EQUAL",
+                  "value": {
+                    "stringValue": "u1"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "orderBy": [
+          {
+            "field": {
+              "fieldPath": "createdAt"
+            },
+            "direction": "ASCENDING"
+          }
+        ]
+      }
+    },
+    "c_first_eq_only_no_contains_negative": {
+      "status": 400,
+      "ok": false,
+      "errorStatus": "FAILED_PRECONDITION",
+      "errorMessage": "The query requires an index. You can create it here: https://console.firebase.google.com/v1/r/project/<PROJECT_ID>/firestore/databases/obs-idx-261224/indexes?create_composite=<REDACTED_BLOB>",
+      "structuredQuery": {
+        "from": [
+          {
+            "collectionId": "c_first"
+          }
+        ],
+        "where": {
+          "fieldFilter": {
+            "field": {
+              "fieldPath": "owner"
+            },
+            "op": "EQUAL",
+            "value": {
+              "stringValue": "u1"
+            }
+          }
+        },
+        "orderBy": [
+          {
+            "field": {
+              "fieldPath": "createdAt"
+            },
+            "direction": "DESCENDING"
+          }
+        ]
+      }
+    },
+    "c_mid_ac_eqs_order_desc": {
+      "status": 200,
+      "ok": true,
+      "structuredQuery": {
+        "from": [
+          {
+            "collectionId": "c_mid"
+          }
+        ],
+        "where": {
+          "compositeFilter": {
+            "op": "AND",
+            "filters": [
+              {
+                "fieldFilter": {
+                  "field": {
+                    "fieldPath": "a"
+                  },
+                  "op": "EQUAL",
+                  "value": {
+                    "integerValue": "1"
+                  }
+                }
+              },
+              {
+                "fieldFilter": {
+                  "field": {
+                    "fieldPath": "b"
+                  },
+                  "op": "EQUAL",
+                  "value": {
+                    "integerValue": "2"
+                  }
+                }
+              },
+              {
+                "fieldFilter": {
+                  "field": {
+                    "fieldPath": "tags"
+                  },
+                  "op": "ARRAY_CONTAINS",
+                  "value": {
+                    "stringValue": "x"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "orderBy": [
+          {
+            "field": {
+              "fieldPath": "createdAt"
+            },
+            "direction": "DESCENDING"
+          }
+        ]
+      }
+    },
+    "c_mid_aca_eqs_order_desc": {
+      "status": 200,
+      "ok": true,
+      "structuredQuery": {
+        "from": [
+          {
+            "collectionId": "c_mid"
+          }
+        ],
+        "where": {
+          "compositeFilter": {
+            "op": "AND",
+            "filters": [
+              {
+                "fieldFilter": {
+                  "field": {
+                    "fieldPath": "a"
+                  },
+                  "op": "EQUAL",
+                  "value": {
+                    "integerValue": "1"
+                  }
+                }
+              },
+              {
+                "fieldFilter": {
+                  "field": {
+                    "fieldPath": "b"
+                  },
+                  "op": "EQUAL",
+                  "value": {
+                    "integerValue": "2"
+                  }
+                }
+              },
+              {
+                "fieldFilter": {
+                  "field": {
+                    "fieldPath": "tags"
+                  },
+                  "op": "ARRAY_CONTAINS_ANY",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "x"
+                        },
+                        {
+                          "stringValue": "y"
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "orderBy": [
+          {
+            "field": {
+              "fieldPath": "createdAt"
+            },
+            "direction": "DESCENDING"
+          }
+        ]
+      }
+    },
+    "c_eq_desc_ac_order_desc": {
+      "status": 200,
+      "ok": true,
+      "structuredQuery": {
+        "from": [
+          {
+            "collectionId": "c_eq_desc"
+          }
+        ],
+        "where": {
+          "compositeFilter": {
+            "op": "AND",
+            "filters": [
+              {
+                "fieldFilter": {
+                  "field": {
+                    "fieldPath": "tags"
+                  },
+                  "op": "ARRAY_CONTAINS",
+                  "value": {
+                    "stringValue": "a"
+                  }
+                }
+              },
+              {
+                "fieldFilter": {
+                  "field": {
+                    "fieldPath": "owner"
+                  },
+                  "op": "EQUAL",
+                  "value": {
+                    "stringValue": "u1"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "orderBy": [
+          {
+            "field": {
+              "fieldPath": "createdAt"
+            },
+            "direction": "DESCENDING"
+          }
+        ]
+      }
+    },
+    "c_eq_desc_aca_order_desc": {
+      "status": 200,
+      "ok": true,
+      "structuredQuery": {
+        "from": [
+          {
+            "collectionId": "c_eq_desc"
+          }
+        ],
+        "where": {
+          "compositeFilter": {
+            "op": "AND",
+            "filters": [
+              {
+                "fieldFilter": {
+                  "field": {
+                    "fieldPath": "tags"
+                  },
+                  "op": "ARRAY_CONTAINS_ANY",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "a"
+                        },
+                        {
+                          "stringValue": "b"
+                        }
+                      ]
+                    }
+                  }
+                }
+              },
+              {
+                "fieldFilter": {
+                  "field": {
+                    "fieldPath": "owner"
+                  },
+                  "op": "EQUAL",
+                  "value": {
+                    "stringValue": "u1"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "orderBy": [
+          {
+            "field": {
+              "fieldPath": "createdAt"
+            },
+            "direction": "DESCENDING"
+          }
+        ]
+      }
+    },
+    "c_after_ord_ac_eq_order_desc": {
+      "status": 400,
+      "ok": false,
+      "errorStatus": "FAILED_PRECONDITION",
+      "errorMessage": "The query requires an index. You can create it here: https://console.firebase.google.com/v1/r/project/<PROJECT_ID>/firestore/databases/obs-idx-261224/indexes?create_composite=<REDACTED_BLOB>",
+      "structuredQuery": {
+        "from": [
+          {
+            "collectionId": "c_after_ord"
+          }
+        ],
+        "where": {
+          "compositeFilter": {
+            "op": "AND",
+            "filters": [
+              {
+                "fieldFilter": {
+                  "field": {
+                    "fieldPath": "tags"
+                  },
+                  "op": "ARRAY_CONTAINS",
+                  "value": {
+                    "stringValue": "a"
+                  }
+                }
+              },
+              {
+                "fieldFilter": {
+                  "field": {
+                    "fieldPath": "owner"
+                  },
+                  "op": "EQUAL",
+                  "value": {
+                    "stringValue": "u1"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "orderBy": [
+          {
+            "field": {
+              "fieldPath": "createdAt"
+            },
+            "direction": "DESCENDING"
+          }
+        ]
+      }
+    },
+    "c_ineq_ac_eq_gt": {
+      "status": 200,
+      "ok": true,
+      "structuredQuery": {
+        "from": [
+          {
+            "collectionId": "c_ineq"
+          }
+        ],
+        "where": {
+          "compositeFilter": {
+            "op": "AND",
+            "filters": [
+              {
+                "fieldFilter": {
+                  "field": {
+                    "fieldPath": "tags"
+                  },
+                  "op": "ARRAY_CONTAINS",
+                  "value": {
+                    "stringValue": "a"
+                  }
+                }
+              },
+              {
+                "fieldFilter": {
+                  "field": {
+                    "fieldPath": "owner"
+                  },
+                  "op": "EQUAL",
+                  "value": {
+                    "stringValue": "u1"
+                  }
+                }
+              },
+              {
+                "fieldFilter": {
+                  "field": {
+                    "fieldPath": "score"
+                  },
+                  "op": "GREATER_THAN",
+                  "value": {
+                    "integerValue": "10"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "c_merge_two_composites_order_desc": {
+      "status": 200,
+      "ok": true,
+      "structuredQuery": {
+        "from": [
+          {
+            "collectionId": "c_merge"
+          }
+        ],
+        "where": {
+          "compositeFilter": {
+            "op": "AND",
+            "filters": [
+              {
+                "fieldFilter": {
+                  "field": {
+                    "fieldPath": "tags"
+                  },
+                  "op": "ARRAY_CONTAINS",
+                  "value": {
+                    "stringValue": "x"
+                  }
+                }
+              },
+              {
+                "fieldFilter": {
+                  "field": {
+                    "fieldPath": "a"
+                  },
+                  "op": "EQUAL",
+                  "value": {
+                    "integerValue": "1"
+                  }
+                }
+              },
+              {
+                "fieldFilter": {
+                  "field": {
+                    "fieldPath": "b"
+                  },
+                  "op": "EQUAL",
+                  "value": {
+                    "integerValue": "2"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "orderBy": [
+          {
+            "field": {
+              "fieldPath": "createdAt"
+            },
+            "direction": "DESCENDING"
+          }
+        ]
+      }
+    },
+    "c_merge_no_order_composite_and_single": {
+      "status": 200,
+      "ok": true,
+      "structuredQuery": {
+        "from": [
+          {
+            "collectionId": "c_merge_no_order"
+          }
+        ],
+        "where": {
+          "compositeFilter": {
+            "op": "AND",
+            "filters": [
+              {
+                "fieldFilter": {
+                  "field": {
+                    "fieldPath": "tags"
+                  },
+                  "op": "ARRAY_CONTAINS",
+                  "value": {
+                    "stringValue": "x"
+                  }
+                }
+              },
+              {
+                "fieldFilter": {
+                  "field": {
+                    "fieldPath": "a"
+                  },
+                  "op": "EQUAL",
+                  "value": {
+                    "integerValue": "1"
+                  }
+                }
+              },
+              {
+                "fieldFilter": {
+                  "field": {
+                    "fieldPath": "b"
+                  },
+                  "op": "EQUAL",
+                  "value": {
+                    "integerValue": "2"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "c_vec_contains_first_ac": {
+      "status": 200,
+      "ok": true,
+      "structuredQuery": {
+        "from": [
+          {
+            "collectionId": "c_vec_contains_first"
+          }
+        ],
+        "where": {
+          "compositeFilter": {
+            "op": "AND",
+            "filters": [
+              {
+                "fieldFilter": {
+                  "field": {
+                    "fieldPath": "tags"
+                  },
+                  "op": "ARRAY_CONTAINS",
+                  "value": {
+                    "stringValue": "a"
+                  }
+                }
+              },
+              {
+                "fieldFilter": {
+                  "field": {
+                    "fieldPath": "owner"
+                  },
+                  "op": "EQUAL",
+                  "value": {
+                    "stringValue": "u1"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "findNearest": {
+          "vectorField": {
+            "fieldPath": "emb"
+          },
+          "queryVector": {
+            "mapValue": {
+              "fields": {
+                "__type__": {
+                  "stringValue": "__vector__"
+                },
+                "value": {
+                  "arrayValue": {
+                    "values": [
+                      {
+                        "doubleValue": 1.0
+                      },
+                      {
+                        "doubleValue": 0.0
+                      },
+                      {
+                        "doubleValue": 0.0
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "distanceMeasure": "COSINE",
+          "limit": 5
+        }
+      }
+    },
+    "c_vec_contains_first_aca": {
+      "status": 200,
+      "ok": true,
+      "structuredQuery": {
+        "from": [
+          {
+            "collectionId": "c_vec_contains_first"
+          }
+        ],
+        "where": {
+          "compositeFilter": {
+            "op": "AND",
+            "filters": [
+              {
+                "fieldFilter": {
+                  "field": {
+                    "fieldPath": "tags"
+                  },
+                  "op": "ARRAY_CONTAINS_ANY",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "a"
+                        },
+                        {
+                          "stringValue": "b"
+                        }
+                      ]
+                    }
+                  }
+                }
+              },
+              {
+                "fieldFilter": {
+                  "field": {
+                    "fieldPath": "owner"
+                  },
+                  "op": "EQUAL",
+                  "value": {
+                    "stringValue": "u1"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "findNearest": {
+          "vectorField": {
+            "fieldPath": "emb"
+          },
+          "queryVector": {
+            "mapValue": {
+              "fields": {
+                "__type__": {
+                  "stringValue": "__vector__"
+                },
+                "value": {
+                  "arrayValue": {
+                    "values": [
+                      {
+                        "doubleValue": 1.0
+                      },
+                      {
+                        "doubleValue": 0.0
+                      },
+                      {
+                        "doubleValue": 0.0
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "distanceMeasure": "COSINE",
+          "limit": 5
+        }
+      }
+    },
+    "c_vec_eq_rev": {
+      "status": 200,
+      "ok": true,
+      "structuredQuery": {
+        "from": [
+          {
+            "collectionId": "c_vec_eq_rev"
+          }
+        ],
+        "where": {
+          "compositeFilter": {
+            "op": "AND",
+            "filters": [
+              {
+                "fieldFilter": {
+                  "field": {
+                    "fieldPath": "a"
+                  },
+                  "op": "EQUAL",
+                  "value": {
+                    "integerValue": "1"
+                  }
+                }
+              },
+              {
+                "fieldFilter": {
+                  "field": {
+                    "fieldPath": "b"
+                  },
+                  "op": "EQUAL",
+                  "value": {
+                    "integerValue": "2"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "findNearest": {
+          "vectorField": {
+            "fieldPath": "emb"
+          },
+          "queryVector": {
+            "mapValue": {
+              "fields": {
+                "__type__": {
+                  "stringValue": "__vector__"
+                },
+                "value": {
+                  "arrayValue": {
+                    "values": [
+                      {
+                        "doubleValue": 1.0
+                      },
+                      {
+                        "doubleValue": 0.0
+                      },
+                      {
+                        "doubleValue": 0.0
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "distanceMeasure": "COSINE",
+          "limit": 5
+        }
+      }
+    },
+    "c_vec_eq_desc": {
+      "status": 400,
+      "ok": false,
+      "errorStatus": "FAILED_PRECONDITION",
+      "errorMessage": "Missing vector index configuration. Please create the required index with the following gcloud command: gcloud firestore indexes composite create --project=<PROJECT_ID> --database=\"obs-idx-261224\" --collection-group=c_vec_eq_desc --query-scope=COLLECTION --field-config=order=ASCENDING,field-path=owner --field-config=vector-config='{\"dimension\":\"3\",\"flat\": \"{}\"}',field-path=emb",
+      "structuredQuery": {
+        "from": [
+          {
+            "collectionId": "c_vec_eq_desc"
+          }
+        ],
+        "where": {
+          "fieldFilter": {
+            "field": {
+              "fieldPath": "owner"
+            },
+            "op": "EQUAL",
+            "value": {
+              "stringValue": "u1"
+            }
+          }
+        },
+        "findNearest": {
+          "vectorField": {
+            "fieldPath": "emb"
+          },
+          "queryVector": {
+            "mapValue": {
+              "fields": {
+                "__type__": {
+                  "stringValue": "__vector__"
+                },
+                "value": {
+                  "arrayValue": {
+                    "values": [
+                      {
+                        "doubleValue": 1.0
+                      },
+                      {
+                        "doubleValue": 0.0
+                      },
+                      {
+                        "doubleValue": 0.0
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "distanceMeasure": "COSINE",
+          "limit": 5
+        }
+      }
+    }
+  },
+  "singleFieldOverrides": "default"
+}

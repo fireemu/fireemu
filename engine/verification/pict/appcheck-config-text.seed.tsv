@@ -1,0 +1,10 @@
+Section	Text	Message	Profile	Encoding
+block	plain	short	default	literal
+block	embeddedNul	short	default	escaped
+block	utf8	boundary	strict	literal
+services	embeddedNul	long	emulator	escaped
+services	plain	fit	default	literal
+firstApp	utf8	over	strict	escaped
+firstApp	leadingNul	short	emulator	escaped
+lastApp	trailingNul	long	strict	literal
+lastApp	utf8	boundary	default	literal

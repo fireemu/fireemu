@@ -1,0 +1,5 @@
+# pict-order: 3
+Profile: emulator, strict
+Selection: firestore, storage
+Spill: off, on
+Operation: firebaseWrite, mediaWrite, missingDelete, unknownDelete, malformedWrite

@@ -1,0 +1,7 @@
+class	fault	position	kind	place	spelling	other
+literal	none	none	read	root	plain	none
+name	unknown	start	read	named	plain	none
+regex	syntax	middle	validate	wildcard	escaped	none
+method	type	end	write	deep	multiline	second-error
+string	syntax	end	read	root	escaped	second-error
+member	none	none	write	wildcard	comment	index

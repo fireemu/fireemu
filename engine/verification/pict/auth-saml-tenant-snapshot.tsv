@@ -1,0 +1,11 @@
+Restore	Membership	LiveSettings
+named	retained	edited
+named	retained	removed
+named	recreated	present
+named	discarded	present
+daemon	retained	edited
+daemon	retained	removed
+daemon	recreated	present
+daemon	discarded	present
+named	retained	replaced
+daemon	retained	replaced

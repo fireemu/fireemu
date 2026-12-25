@@ -3,6 +3,8 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
+import { readRepositoryFile } from "../src/legacy-rust.mjs";
+
 const closure = JSON.parse(
   readFileSync(
     new URL("../../spec/compatibility/closure/SCHEDULED-FUNCTIONS.json", import.meta.url),
@@ -334,10 +336,7 @@ test("overlap policy keeps the frozen cases and verifies the W3 rows on the fina
     assert.equal(row.status, "PASS");
     for (const reference of row.tests) {
       const [path, name] = reference.split(":");
-      assert.ok(
-        readFileSync(new URL(`../../${path}`, import.meta.url), "utf8").includes(`fn ${name}(`),
-        reference,
-      );
+      assert.ok(readRepositoryFile(path).toString("utf8").includes(`fn ${name}(`), reference);
     }
   }
 });

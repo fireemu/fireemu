@@ -6,7 +6,7 @@ The Lean laws cover the half-open time window, hits preserving the original armi
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-pubsub/tests/fixtures/lean-pubsub-rest-negative-cache.corpus
+lake exe corpus > lean-pubsub-rest-negative-cache.corpus
 ```
 
 From the workspace root, run `cargo nextest run -p fireemu-core-pubsub -E 'binary(pubsub_rest_negative_cache_lean_corpus)'`.

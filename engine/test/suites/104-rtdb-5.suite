@@ -1,0 +1,16 @@
+# Per-file test selection unit for tmtc (test_files in tmt.toml). List one suite name from test/test_main.c per line.
+# Groups run in filename order, so assign lower numbers to faster groups.
+test_rtdb_5_reference_trace
+test_rtdb_5_pict_trace
+test_rtdb_5_access_default
+test_rtdb_5_access_strict
+test_rtdb_5_access_routes
+test_rtdb_5_namespaces
+test_rtdb_5_paths
+test_rtdb_5_server
+test_rtdb_5_limits
+test_rtdb_5_kernels
+test_rtdb_5_request_table
+test_rtdb_5_edges_trace
+test_rtdb_5_route_edges
+test_rtdb_5_out_of_memory

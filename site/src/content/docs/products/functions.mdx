@@ -5,7 +5,7 @@ description: Run Cloud Functions for Firebase locally and test HTTP, callable, e
 
 import Facts from '../../../components/Facts.astro';
 
-Fireemu loads the Functions codebases declared in `firebase.json` and runs them with Node.js. The Eventarc and Cloud Tasks emulators start with a loaded codebase. Python codebases (`python310` to `python314`) run too; see [Cloud Functions (Python)](../functions-python/). Unless a section says otherwise, this page describes Node.js codebases.
+Fireemu loads the Functions codebases declared in `firebase.json` and runs them with Node.js. The Eventarc and Cloud Tasks emulators start with a loaded codebase. Python codebases (`python310` to `python315`) run too; see [Cloud Functions (Python)](../functions-python/). Unless a section says otherwise, this page describes Node.js codebases.
 
 <Facts items={[
   { label: 'Status', value: 'Supported' },
@@ -51,6 +51,8 @@ connectFunctionsEmulator(getFunctions(app), '127.0.0.1', 5001);
 ```
 
 Under `fireemu exec`, `FIREEMU_FUNCTIONS_HOST` holds the `host:port` for your command (see [Environment variables](../../reference/environment-variables/)).
+
+When Pub/Sub is running, `fireemu up` and `fireemu exec` pass `PUBSUB_EMULATOR_HOST` to Node.js Functions workers.
 
 ## Supported triggers
 

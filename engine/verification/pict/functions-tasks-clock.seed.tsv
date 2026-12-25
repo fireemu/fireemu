@@ -1,0 +1,5 @@
+CallerTimes	Origin	RelativeTime
+ClockOrWall	Logical	Future
+ClockOrWall	Wall	Past
+ClockOrWall	Wall	Future
+Clock	Wall	Future

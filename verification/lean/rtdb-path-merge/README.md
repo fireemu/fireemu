@@ -8,7 +8,7 @@ Lean proves that overlap is symmetric and reflexive, a refused transaction keeps
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-database/tests/fixtures/lean-rtdb-path-merge.corpus
+lake exe corpus > ../../../engine/test/data/rtdb/lean-rtdb-path-merge.corpus
 ```
 
 From the repository root, run `cargo nextest run -p fireemu-core-database --test rtdb_path_merge_lean_corpus`.

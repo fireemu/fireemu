@@ -1,0 +1,4 @@
+Profile: emulator, strict
+Direction: ascending, descending
+Field: plain, quoted, ordinary, mixed, tie, missing, name, project, three
+Plan: full, window, after, singleton, empty, projected, projectLast

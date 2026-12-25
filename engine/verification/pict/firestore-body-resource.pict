@@ -1,0 +1,4 @@
+# pict-order: 3
+Profile: emulator, strict
+Method: batchGet, runQuery, runAggregationQuery, batchWrite, listCollectionIds, partitionQuery
+Body: match, omitted, mismatch, number, null

@@ -8,7 +8,7 @@ The 340 vectors cover both dot policies, every hidden/visible layout up to three
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu/tests/fixtures/lean-hosting-globstar-traversal.corpus
+lake exe corpus > lean-hosting-globstar-traversal.corpus
 cd ../../..
 cargo nextest run -p fireemu --test hosting_globstar_traversal_lean_corpus
 ```

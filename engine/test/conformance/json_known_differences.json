@@ -1,0 +1,11 @@
+{
+ "diagnostics": {
+  "classes": ["reserved RawValue key with integer 1"],
+  "why": "With raw_value enabled, serde_json::Value interprets a leading $serde_json::private::RawValue as embedded JSON and rejects an integer payload. This is a serde data-model convention, not JSON syntax. Keep the key as an ordinary member, as server.rs ordered_refresh_json does, so an object cannot silently become a scalar."
+ },
+ "serde_json": {
+  "classes": ["serde_json rounds this decimal to a neighbouring double"],
+  "files": ["test_parsing/i_number_very_big_negative_int.json"],
+  "why": "serde_json is built without its float_roundtrip feature in the reference, so from_slice reads some decimals (1.00000000000000011102230246251565404236316680908203125, 2.2250738585072011e-308, long integers past 2^64) to the double next to the nearest one. The server rounds to nearest-even (Python's float() agrees, checked per number by classify_value). Matching serde_json's approximate algorithm would make the server wrong for every other reader; kept."
+ }
+}

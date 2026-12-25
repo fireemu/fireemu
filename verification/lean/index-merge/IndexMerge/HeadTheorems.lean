@@ -182,51 +182,120 @@ theorem base_merge_kept (q : Query) (s : ISet) (p : Policy) (e : Edition) (ms : 
   unfold decideHead
   cases gate p e <;> simp [h, hp, hf]
 
+/-- Two related carriers of the form the search ends in leave no carrier that stands alone, and not
+the absence of one either. -/
+theorem carrierChoice_multiple {r : Req} {s : ISet} {coll : Nat} {group : Bool} {t : Field}
+    (h : 2 ≤ (relatedCarriers r s coll true).length ∨
+      (relatedCarriers r s coll true = [] ∧ 2 ≤ (relatedCarriers r s coll false).length)) :
+    carrierChoice r s coll group t ≠ .noCarrier ∧
+      ∀ idx, carrierChoice r s coll group t ≠ .member idx true := by
+  unfold carrierChoice
+  dsimp only
+  rcases h with h | ⟨h0, h⟩
+  · have h1 : ((relatedCarriers r s coll true).length == 1) = false := by simp; omega
+    have he : (relatedCarriers r s coll true).isEmpty = false := by
+      cases hl : relatedCarriers r s coll true <;> simp [hl] at h ⊢
+    rw [h1, he]
+    split <;> simp
+    split <;> simp
+  · have h1 : ((relatedCarriers r s coll false).length == 1) = false := by simp; omega
+    have he : (relatedCarriers r s coll false).isEmpty = false := by
+      cases hl : relatedCarriers r s coll false <;> simp [hl] at h ⊢
+    rw [h0, h1, he]
+    simp
+    split <;> simp
+
+/-- A related carrier, none of them qualified. -/
+theorem carrierChoice_unqualified {r : Req} {s : ISet} {coll : Nat} {group : Bool} {t : Field}
+    (hrelated : relatedCarriers r s coll true ++ relatedCarriers r s coll false ≠ [])
+    (hnone : ∀ idx ∈ relatedCarriers r s coll true ++ relatedCarriers r s coll false,
+      qualifiedCarrier r coll group t idx = false) :
+    carrierChoice r s coll group t = .unavailable := by
+  have hf : ∀ last, (relatedCarriers r s coll last).filter (qualifiedCarrier r coll group t) = [] := by
+    intro last
+    rw [List.filter_eq_nil_iff]
+    intro idx hidx
+    have := hnone idx (by cases last <;> simp [hidx])
+    simp [this]
+  unfold carrierChoice
+  simp only [hf]
+  split
+  · rename_i he
+    simp only [Bool.and_eq_true, List.isEmpty_iff] at he
+    simp [he.1, he.2] at hrelated
+  · rfl
+
 /-- Two or more related carriers preserve any served base merge for the implicit-order
 carrier shape, including the base member order. -/
 theorem multiple_related_carriers_keep_implicit_plan
-    (q : Query) (s : ISet) (p : Policy) (e : Edition) (ms : List Index)
-    (t : Field) (first second : Index) (rest : List Index)
+    (q : Query) (s : ISet) (p : Policy) (e : Edition) (ms : List Index) (t : Field)
     (horder : q.orderBy = []) (hgroup : q.group = false)
     (hcontains : (reqOf q).contains = some t)
-    (hcarriers : relatedCarriers (reqOf q) s q.coll t = first :: second :: rest)
+    (hcarriers : 2 ≤ (relatedCarriers (reqOf q) s q.coll true).length ∨
+      (relatedCarriers (reqOf q) s q.coll true = [] ∧
+        2 ≤ (relatedCarriers (reqOf q) s q.coll false).length))
     (hbase : decideBase q s p e = .merge ms) :
     decideHead q s p e .plain = .merge ms := by
   apply base_merge_kept q s p e ms .plain hbase
   · simp [arrayFirst, horder, hcontains]
     split <;> simp
-  simp [recordedPlan, horder, hgroup, hcontains, hcarriers]
-  exact fun _ two _ => two
+  obtain ⟨hno, halone⟩ := carrierChoice_multiple (group := false) (t := t) hcarriers
+  simp only [recordedPlan, horder, hgroup, hcontains]
+  cases hc : carrierChoice (reqOf q) s q.coll false t with
+  | noCarrier => exact absurd hc hno
+  | unavailable =>
+    simp
+    exact fun _ two _ => two
+  | member idx alone =>
+    cases alone with
+    | true => exact absurd hc (halone idx)
+    | false =>
+      simp
+      exact fun _ two _ => two
 
-/-- A lone related index outside the qualifying scope, prefix or suffix keeps the base
+/-- Related indexes that all fall outside the qualifying scope, prefix or suffix keep the base
 merge for the implicit-order carrier shape. -/
 theorem unqualified_carrier_keeps_implicit_plan
-    (q : Query) (s : ISet) (p : Policy) (e : Edition) (ms : List Index)
-    (t : Field) (idx : Index)
+    (q : Query) (s : ISet) (p : Policy) (e : Edition) (ms : List Index) (t : Field)
     (horder : q.orderBy = []) (hgroup : q.group = false)
     (hcontains : (reqOf q).contains = some t)
-    (hname : nameDirOf (reqOf q).order = .asc)
-    (hrelated : relatedCarriers (reqOf q) s q.coll t = [idx])
-    (hqualified : carryingComposites (reqOf q) s q.coll false t = [])
+    (hrelated : relatedCarriers (reqOf q) s q.coll true ++
+      relatedCarriers (reqOf q) s q.coll false ≠ [])
+    (hqualified : ∀ idx ∈ relatedCarriers (reqOf q) s q.coll true ++
+      relatedCarriers (reqOf q) s q.coll false,
+      qualifiedCarrier (reqOf q) q.coll false t idx = false)
     (hbase : decideBase q s p e = .merge ms) :
     decideHead q s p e .plain = .merge ms := by
   apply base_merge_kept q s p e ms .plain hbase
   · simp [arrayFirst, horder, hcontains]
     split <;> simp
-  simp [recordedPlan, recordedMerge, horder, hgroup, hcontains, hname, hrelated, hqualified]
+  simp [recordedPlan, horder, hgroup, hcontains, carrierChoice_unqualified hrelated hqualified]
   exact fun _ two _ => two
 
 /-! ## Coverage by kind of the recorded merges -/
 
-theorem mem_servedPrefix_fields {r : Req} {idx : Index} {f : Field}
-    (h : f ∈ servedPrefix r idx) :
-    ∃ fld ∈ idx.fields, fld.path = f ∧ fld.mode.ordered = true := by
-  unfold servedPrefix at h
-  obtain ⟨fld, hfld, rfl⟩ := List.mem_map.mp h
-  have hP := List.all_eq_true.mp (List.all_takeWhile (l := idx.fields)
-    (p := fun f => r.eq.contains f.path && f.mode.ordered)) fld hfld
-  simp only [Bool.and_eq_true] at hP
-  exact ⟨fld, List.takeWhile_subset _ hfld, rfl, hP.2⟩
+/-- The chosen carrier is a configured composite that serves its equalities and the array field. -/
+theorem carrierChoice_member {r : Req} {s : ISet} {coll : Nat} {group : Bool} {t : Field}
+    {idx : Index} {alone : Bool} (h : carrierChoice r s coll group t = .member idx alone) :
+    idx ∈ s.composites ∧ qualifiedCarrier r coll group t idx = true := by
+  have key : ∀ last, idx ∈ (relatedCarriers r s coll last).filter (qualifiedCarrier r coll group t) →
+      idx ∈ s.composites ∧ qualifiedCarrier r coll group t idx = true := by
+    intro last hm
+    obtain ⟨h1, h2⟩ := List.mem_filter.mp hm
+    exact ⟨(List.mem_filter.mp h1).1, h2⟩
+  unfold carrierChoice at h
+  dsimp only at h
+  split at h
+  · rename_i i hl
+    cases h
+    exact key true (by rw [hl]; exact List.mem_singleton_self _)
+  · contradiction
+  · split at h
+    · rename_i i hl
+      cases h
+      exact key false (by rw [hl]; exact List.mem_singleton_self _)
+    · contradiction
+    · split at h <;> contradiction
 
 theorem automaticMembers_spec {s : ISet} {coll : Nat} {group : Bool} {m : Mode}
     {fs : List Field} {ms : List Index} (h : automaticMembers s coll group m fs = some ms) :
@@ -273,29 +342,29 @@ theorem recorded_kinds {r : Req} {s : ISet} {coll : Nat} {group : Bool} {ms : Li
         · contradiction
       · -- (b)
         split at h
-        · rename_i idx hcar
+        · rename_i idx alone hcar
           obtain ⟨ms0, hms0, rfl⟩ := Option.map_eq_some_iff.mp h
           rw [automaticMembers_spec hms0]
-          have hmem : idx ∈ carryingComposites r s coll group t := by
-            rw [hcar]; exact List.mem_singleton_self _
-          unfold carryingComposites at hmem
-          have hcond := (List.mem_filter.mp hmem).2
-          simp only [relatedCarrier, Bool.and_eq_true, beq_iff_eq] at hcond
+          have hq := (carrierChoice_member hcar).2
+          simp only [qualifiedCarrier, Bool.and_eq_true] at hq
+          have hfields := fields_of_serves hq.2
           refine ⟨fun f hf => ?_, fun t' ht' => ?_⟩
-          · by_cases hsp : (servedPrefix r idx).contains f = true
+          · by_cases hsp : (orderedPaths (heldPrefix r false idx.fields)).contains f = true
             · obtain ⟨fld, hfld, hfp⟩ :=
-                mem_servedPrefix_fields (List.contains_iff_mem.mp hsp)
+                hfields.1 f (List.mem_eraseDups.mpr (List.contains_iff_mem.mp hsp))
               exact ⟨idx, List.mem_cons_self, fld, hfld, hfp⟩
-            · have hnot : (!(servedPrefix r idx).contains f) = true := by simpa using hsp
+            · have hnot : (!(orderedPaths (heldPrefix r false idx.fields)).contains f) = true := by
+                simpa using hsp
               obtain ⟨mi, hmi, hfld⟩ :=
                 automatic_member_field (coll := coll) (group := group) (m := .asc)
-                  (fs := (sortFields r.eq).filter (fun f => !(servedPrefix r idx).contains f))
+                  (fs := (sortFields r.eq).filter
+                    (fun f => !(orderedPaths (heldPrefix r false idx.fields)).contains f))
                   (List.mem_filter.mpr ⟨mem_sortFields.mpr hf, hnot⟩) rfl
               exact ⟨mi, List.mem_cons_of_mem _ hmi, hfld⟩
           · rw [ht] at ht'
             cases ht'
-            exact ⟨idx, List.mem_cons_self, ⟨t, .contains⟩,
-              List.mem_of_getElem? hcond.1.2.2, rfl, rfl⟩
+            obtain ⟨fld, hfld, hfp⟩ := hfields.2 t rfl
+            exact ⟨idx, List.mem_cons_self, fld, hfld, hfp⟩
         · contradiction
 
 /-- A different relevant configuration excludes this particular row even when another row applies. -/
@@ -350,17 +419,23 @@ theorem head_outside_serving_catalogs (q : Query) (s : ISet) (p : Policy) (e : E
     cases hg : q.group with
     | false => simp [earlierCompletion, mergeGate, Pinned.mergeGate, hg]; rfl
     | true =>
-      have noCarrier (t : Field) : carryingComposites (reqOf q) s q.coll true t = [] := by
-        apply List.filter_eq_nil_iff.mpr
-        intro i _
-        cases hs : i.scope <;> simp [compositeServes, hs]
+      have noCarrier (t : Field) (i : Index) (alone : Bool) :
+          carrierChoice (reqOf q) s q.coll true t ≠ .member i alone := by
+        intro hc
+        have := (carrierChoice_member hc).2
+        cases hs : i.scope <;> simp [qualifiedCarrier, compositeServes, hs] at this
       cases hd : nameDirOf (reqOf q).order with
       | asc =>
         have noMerge : recordedMerge (reqOf q) s q.coll true = none := by
           unfold recordedMerge
           split
           · rfl
-          · cases (reqOf q).contains <;> simp [hd, noCarrier]
+          · cases (reqOf q).contains with
+            | none => rfl
+            | some t =>
+              cases hc : carrierChoice (reqOf q) s q.coll true t with
+              | member i alone => exact absurd hc (noCarrier t i alone)
+              | noCarrier | unavailable => simp [hd, hc]
         simp [earlierCompletion, mergeGate, Pinned.mergeGate, hg, hd, noMerge]
       | desc =>
         by_cases hn : (reqOf q).eq.length = 2 <;>
@@ -416,6 +491,46 @@ theorem head_eq_pinned_off_gate (q : Query) (s : ISet) (p : Policy) (e : Edition
     decideHead q s p e source = Pinned.decideHead q s p e source := by
   rcases offGate with hp | rfl <;> simp_all [decideHead, Pinned.decideHead, gate, Pinned.gate]
 
+theorem canonicalCarrier_fields {i : Index} {f : IField} (h : f ∈ (canonicalCarrier i).fields) :
+    f ∈ i.fields := by
+  unfold canonicalCarrier at h
+  split at h
+  · rename_i hf
+    rw [hf]
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at h ⊢
+    exact h.symm
+  · exact h
+
+/-- The configured index has every field of the recorded carrier it stands for. -/
+theorem catalogEntry_fields {s : ISet} {m : Index} {f : IField} (h : f ∈ m.fields) :
+    f ∈ (catalogEntry s m).fields := by
+  unfold catalogEntry
+  cases hf : s.composites.find? (fun i => i == m || canonicalCarrier i == m) with
+  | none => exact h
+  | some i =>
+    have := List.find?_some hf
+    simp only [Bool.or_eq_true, beq_iff_eq] at this
+    rcases this with rfl | rfl
+    · exact h
+    · exact canonicalCarrier_fields h
+
+/-- Every row of the serving catalogs names a member for each filter, by its own kind. -/
+theorem servingRows_kinds {q : Query} {source : QuerySource} {row : ServingCatalog × List Index}
+    (hm : row ∈ servingRows q source) :
+    (∀ f ∈ (reqOf q).eq, ∃ m ∈ row.2, ∃ fld ∈ m.fields, fld.path = f ∧ fld.mode.ordered = true) ∧
+      (∀ t, (reqOf q).contains = some t →
+        ∃ m ∈ row.2, ∃ fld ∈ m.fields, fld.path = t ∧ fld.mode = .contains) := by
+  unfold servingRows at hm
+  split at hm <;> try dsimp only at hm
+  · split at hm <;> simp_all [singleFieldIndex, Mode.ordered]
+  · split at hm
+    · simp at hm
+    · simp only [List.mem_append] at hm
+      rcases hm with (hm | hm) | hm <;> split at hm <;>
+        simp_all [singleFieldIndex, Mode.ordered]
+      rcases hm with rfl | rfl <;> simp
+  · simp at hm
+
 theorem completion_kinds {q : Query} {s : ISet} {source : QuerySource} {ms : List Index}
     (h : recordedCompletion q s source = some ms) :
     (∀ f ∈ (reqOf q).eq, ∃ m ∈ ms, ∃ fld ∈ m.fields, fld.path = f ∧ fld.mode.ordered = true) ∧
@@ -424,17 +539,12 @@ theorem completion_kinds {q : Query} {s : ISet} {source : QuerySource} {ms : Lis
   unfold recordedCompletion at h
   rcases Option.or_eq_some_iff.mp h with found | ⟨_, old⟩
   · obtain ⟨row, hrow, rfl⟩ := Option.map_eq_some_iff.mp found
-    have hm := List.mem_of_find?_eq_some hrow
-    unfold servingRows at hm
-    split at hm <;> try dsimp only at hm
-    · split at hm <;> simp_all [singleFieldIndex, Mode.ordered]
-    · split at hm
-      · simp at hm
-      · simp only [List.mem_append] at hm
-        rcases hm with (hm | hm) | hm <;> split at hm <;>
-          simp_all [singleFieldIndex, Mode.ordered]
-        rcases hm with rfl | rfl <;> simp
-    · simp at hm
+    obtain ⟨heq, harray⟩ := servingRows_kinds (List.mem_of_find?_eq_some hrow)
+    refine ⟨fun f hf => ?_, fun t ht => ?_⟩
+    · obtain ⟨m, hm, fld, hfld, h⟩ := heq f hf
+      exact ⟨_, List.mem_map_of_mem hm, fld, catalogEntry_fields hfld, h⟩
+    · obtain ⟨m, hm, fld, hfld, h⟩ := harray t ht
+      exact ⟨_, List.mem_map_of_mem hm, fld, catalogEntry_fields hfld, h⟩
   · unfold earlierCompletion at old
     dsimp only at old
     split at old

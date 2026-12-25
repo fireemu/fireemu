@@ -20,3 +20,8 @@ paths:
       # Same official key as above: the Java Admin SDK smoke job runs third-party SDK code and
       # takes a read-only cache token. Remove once actionlint knows it.
       - 'unexpected key "cache-mode" for "job" section'
+  .github/workflows/upstream-watch.yml:
+    ignore:
+      # Same official key as above: upstream-watch jobs disable Actions cache access (`cache-mode: none`)
+      # to isolate untrusted upstream feeds and OIDC AI triage. Remove once actionlint knows it.
+      - 'unexpected key "cache-mode" for "job" section'

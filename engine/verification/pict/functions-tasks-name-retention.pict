@@ -1,0 +1,3 @@
+Length: Short, Long
+Retention: Immediate, Production
+Moment: Finished, BeforeExpiry, AtExpiry

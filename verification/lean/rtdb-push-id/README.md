@@ -10,7 +10,7 @@ The corpus crosses three clock relations, three suffix shapes, three timestamp b
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-database/tests/fixtures/lean-rtdb-push-id.corpus
+lake exe corpus > ../../../engine/test/data/rtdb/lean-rtdb-push-id.corpus
 ```
 
 From the repository root, run `cargo nextest run -p fireemu-core-database --test rtdb_push_id_lean_corpus`.

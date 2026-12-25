@@ -1,0 +1,9 @@
+Strict	Period	Last	Sweep	Cursor	Oldest	Method	Tail	Size
+No	Empty	Zero	Initial	Future	Available	Get	Empty	Thin
+Yes	Borrow	Carry	Forward	Past	ExhaustedTie	Post	Name	Exact
+Yes	Positive	Maximum	Forward	Past	Spent	Get	Slash	Maximum
+Yes	Equal	Full	Reverse	Current	Tied	Unknown	Bare	Larger
+No	Positive	Carry	Initial	Current	Tied	Post	Slash	Thin
+No	Borrow	Maximum	Forward	Future	Available	Get	Name	Exact
+Yes	Empty	Zero	Forward	Current	Available	Post	Empty	Larger
+Yes	Positive	Full	Reverse	Past	ExhaustedTie	Post	Bare	Maximum

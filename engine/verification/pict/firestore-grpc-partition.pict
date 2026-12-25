@@ -1,0 +1,6 @@
+Profile: strict, emulator
+Scope: group, collection, omitted, multiple, kindless
+Filter: none, isNull, notNull, missing, invalid, field
+Order: implicit, key, zero, desc, keyThenField, bad, negative, field, duplicate, missing
+Cursor: none, startNumber, endTwo, startReference
+Request: normal, badToken, zeroCount, negativeSize, ancestor

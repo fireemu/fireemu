@@ -1,0 +1,4 @@
+# pict-order: 3
+Attachment: local, external, long, detached
+Delivery: empty, queued, leased
+Holders: log, fanout, shared, seek

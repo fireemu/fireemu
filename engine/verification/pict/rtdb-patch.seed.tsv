@@ -1,0 +1,13 @@
+base	entries	print	etag	auth	profile
+p	one	none	none	none	emulator-open
+p	one	none	none	owner	strict-open
+root	five-hashed	none	none	owner	strict-locked
+p	overlap	none	none	owner	emulator-open
+p	empties-node	none	none	owner	emulator-open
+p	sv-increment	none	none	owner	strict-open
+p	empty	silent	none	owner	emulator-open
+p	one	none	none	bearer-other	strict-open
+p	one	none	none	none	strict-locked
+p	nested-shared	pretty	none	owner	strict-open
+p	priority-absent	none	none	owner	emulator-open
+p	one	none	if-match	owner	emulator-open

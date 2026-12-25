@@ -1,0 +1,41 @@
+# targeted-mutation-c configuration (flat key = value format)
+build_cmd = "sh scripts/tmt-build.sh"
+test_cmd = "./build/test_main"
+# Run test/suites/*.suite one at a time, judging only by files that reach the mutant (stop on first kill).
+test_files = "test/suites/*.suite"
+test_file_cmd = "FEMU_TEST_SUITE_FILE={file} ./build/test_main"
+include = "native/base/*.c"
+include = "native/codec/*.c"
+include = "native/store/*.c"
+include = "native/json/*.c"
+include = "native/crypto/*.c"
+include = "native/hosting/*.c"
+include = "native/io/*.c"
+include = "native/toml/*.c"
+include = "native/wire/*.c"
+include = "native/re2/*.c"
+include = "native/cel/*.c"
+include = "native/services/*.c"
+include = "native/services/*.inc"
+include = "native/functions/*.c"
+include = "native/pubsub/*.c"
+include = "native/rtdb/*.c"
+exclude = "native/codec/generated/*"
+exclude = "native/json/generated/*"
+exclude = "native/crypto/generated/*"
+exclude = "native/wire/generated/*"
+exclude = "native/re2/generated/*"
+exclude = "native/cel/generated/*"
+exclude = "native/services/generated/*"
+exclude = "native/functions/generated/*"
+exclude = "native/pubsub/generated/*"
+# The differential-oracle driver (femu_cli diff-pubsub) is test tooling, checked by make diff-test.
+exclude = "native/pubsub/femu_ps_diff.c"
+deterministic = true
+timeout_as_killed = true
+# Baseline timeout limit. The 120s default runs out when other worktree checks or mutations overlap,
+# stopping before judging a single mutant (4 times during 2026-12-09..10). Alone it finishes in 20..70s, so judgment strength is unchanged.
+baseline_timeout = 600
+# Tests are mostly waiting and use little CPU (32 concurrent ran with no failures, 2026-12-09). Leave headroom for builds at 16.
+jobs = 16
+profile = "targeted"

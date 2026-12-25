@@ -622,6 +622,8 @@ export async function closureEvidence(options) {
             p.sourceCommit,
             "HEAD",
             "--",
+            "engine/Makefile",
+            "engine/native",
             "crates",
             "Cargo.toml",
             "Cargo.lock",

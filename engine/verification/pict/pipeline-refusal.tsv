@@ -1,0 +1,7 @@
+Stage	Style	Profile
+select	camel	strict
+limit	camel	emulator
+distinct	snake	strict
+distinct	camel	emulator
+limit	snake	strict
+select	snake	emulator

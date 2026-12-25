@@ -3,6 +3,7 @@ package fireemu_test
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,6 +15,11 @@ import (
 	"time"
 
 	"github.com/fireemu/fireemu/sdks/go/fireemu"
+	gtransport "google.golang.org/api/transport/grpc"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/health"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/metadata"
 )
 
 func buildMockDaemon(t *testing.T, controlURL string, argsLog string) string {
@@ -303,5 +309,50 @@ func TestDiscoveredConfigSuppressesTheDefaultClock(t *testing.T) {
 			t.Fatalf("fireemu.toml present=%v: --clock-start passed=%v in:\n%s", hasToml, got, raw)
 		}
 		_ = world.Close()
+	}
+}
+
+func TestFirestoreClientOptions(t *testing.T) {
+	if _, err := (&fireemu.World{}).FirestoreClientOptions(); err == nil {
+		t.Fatal("missing Firestore endpoint accepted")
+	}
+	for _, name := range []string{"first", "second"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			before := os.Getenv("FIRESTORE_EMULATOR_HOST")
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := grpc.NewServer(grpc.UnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+				if got := metadata.ValueFromIncomingContext(ctx, "authorization"); len(got) != 1 || got[0] != "Bearer owner" {
+					t.Errorf("authorization = %v", got)
+				}
+				return handler(ctx, req)
+			}))
+			probe := health.NewServer()
+			probe.SetServingStatus(name, healthpb.HealthCheckResponse_SERVING)
+			healthpb.RegisterHealthServer(server, probe)
+			go server.Serve(listener)
+			defer server.Stop()
+			w := fireemu.World{Environment: map[string]string{"FIRESTORE_EMULATOR_HOST": listener.Addr().String()}}
+			opts, err := w.FirestoreClientOptions()
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			conn, err := gtransport.Dial(ctx, opts...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if _, err := healthpb.NewHealthClient(conn).Check(ctx, &healthpb.HealthCheckRequest{Service: name}); err != nil {
+				t.Fatal(err)
+			}
+			if os.Getenv("FIRESTORE_EMULATOR_HOST") != before {
+				t.Fatal("changed FIRESTORE_EMULATOR_HOST")
+			}
+		})
 	}
 }

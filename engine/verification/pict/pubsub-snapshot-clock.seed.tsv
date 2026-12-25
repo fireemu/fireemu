@@ -1,0 +1,14 @@
+Profile	Move	Source	State	Age
+emulator	Advance	Default	Snapshot	Before
+emulator	Advance	Default	Snapshot	Exact
+emulator	Advance	Default	Snapshot	After
+strict	Named	Default	Snapshot	Exact
+strict	Set	Other	Snapshot	Exact
+emulator	AdvanceTo	Other	Snapshot	Late
+emulator	Advance	Default	Pending	Before
+emulator	Advance	Default	Pending	Exact
+strict	Advance	Default	Pending	Late
+strict	Named	Other	Pending	After
+emulator	Advance	Default	Ordered	Exact
+emulator	Advance	Default	Lease	Exact
+strict	Named	Other	Lease	Late

@@ -1,0 +1,3 @@
+Profile: Strict, Emulator
+Input: Page, Overflow, Read, EmptyRead, ReadMonth, ReadOffset, ReadFraction, Oneof, Transaction, EmptyTransaction, ShowMissing
+Presence: Single, Duplicate

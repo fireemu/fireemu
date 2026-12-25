@@ -1,0 +1,3 @@
+Attributes: empty, scalar, nested
+Factor: phone, totp
+Lifecycle: valid, expired, consumed

@@ -74,6 +74,33 @@ Der Client `fireemu/control` funktioniert auch in `fireemu exec`-Befehlen und te
 - Welten, die innerhalb eines Tests nebeneinander bestehen müssen, werden mit `Promise.allSettled` erstellt und in `finally` freigegeben.
 - `Promise.all([createTestWorld(), ...])` gefolgt von `try/finally` lässt die Welten, die gestartet wurden, auslaufen (leaken), wenn eine Erstellung fehlschlägt (siehe die [Anleitung zu Testwelten](https://github.com/fireemu/fireemu/blob/main/docs/test-worlds.md#create-parallel-worlds)).
 
+## Eine vorbereitete Welt klonen
+
+Befüllen Sie eine Welt einmal mit Daten und geben Sie jedem Test eine Kopie davon. `world.clone()` liefert eine weitere Welt mit eigener `id`, eigenen Ports, eigener Uhr und eigenen Zugangsdaten, die mit den aktuellen Daten der Ausgangswelt beginnt. Änderungen in einem Klon erreichen weder die Ausgangswelt noch andere Klone.
+
+```ts
+import { withClonedWorld, withTestWorld } from 'fireemu/testing';
+
+await withTestWorld({ services: ['auth', 'firestore'] }, async (world) => {
+  await world.run(process.execPath, ['./seed.mjs']);
+  await Promise.all([
+    withClonedWorld(world, (clone) => clone.run(process.execPath, ['./checkout.test.mjs'])),
+    withClonedWorld(world, async (clone) => {
+      await clone.clock.advance({ days: 30 });
+      await clone.run(process.execPath, ['./expiry.test.mjs']);
+    }),
+  ]);
+});
+```
+
+- Ein Klon läuft im Daemon der Ausgangswelt und teilt unveränderte Daten mit ihr. Ein zweiter Start oder erneutes Befüllen entfällt.
+- Er übernimmt die Daten von Firestore, Auth, Storage, Realtime Database und Pub/Sub sowie die Security Rules. Hosting, die UI, der Hub und benannte Checkpoints werden nicht kopiert.
+- Wenn die Ausgangswelt Functions ausführt, geben Sie an, was der Klon erhält. `{ functions: 'isolate' }` startet einen eigenen Worker für den Klon, der dessen Endpunkte und Uhr verwendet. `{ functions: 'none' }` klont die Daten ohne Functions und ist deutlich schneller. Noch wartende oder laufende Arbeit wird in keinem Fall kopiert; rufen Sie daher zuerst `awaitIdle()` auf der Ausgangswelt auf.
+- `clone.dispose()` schließt den Klon. `withClonedWorld` übernimmt das für Sie, auch wenn der Callback einen Fehler wirft. Wird die Ausgangswelt freigegeben oder ihr `reset()` aufgerufen, werden auch ihre Klone freigegeben.
+- `clone.reset()` und `clone.resetState()` versetzen den Klon auf denselben Ports in den Zustand bei seiner Erstellung zurück.
+- Ein Daemon hält standardmäßig bis zu 32 Klone (über `daemon.maxWorlds` oder `FIREEMU_MAX_WORLDS` bis 1024 konfigurierbar), und ein Klon lässt sich nicht erneut klonen (HTTP 409).
+- Klone teilen sich die einzelne Event-Loop des Ausgangs-Daemons. Parallele rechenintensive Abfragen über mehrere Klone hinweg blockieren sich gegenseitig; verwenden Sie für schwere parallele Tests stattdessen eigene Daemons über `createTestWorld()` oder `withTestWorld()`.
+
 ## Eine Hosting-Website testen
 
 Wählen Sie `hosting`, um die Websites aus `firebase.json` über Ports Ihrer Testwelt bereitzustellen. Wenn Hosting Anfragen an Functions umschreibt, wählen Sie auch `functions` und die von diesen Funktionen verwendeten Dienste aus.
@@ -257,7 +284,11 @@ Clients, die ihren Emulator-Host aus der Umgebung lesen, etwa Admin Auth, lassen
 
 ## Python / Go
 
-Siehe [Python and Go](https://fireemu.github.io/fireemu/guides/test-worlds/#python-and-go).
+Siehe [Python / Go / Swift](https://fireemu.github.io/guides/test-worlds/#other-languages-python-go-jvm-swift-dart).
+
+In Go verwendet `World.FirestoreClientOptions()` die `OwnerCredentials`, um jeden `t.Parallel()`-Test mit einer eigenen Firestore-Instanz zu verbinden, ohne die prozessweiten Umgebungsvariablen zu ändern.
+
+In Swift 6 können Sie von `@MainActor` aus `controlData()` auf `TestWorld` und `ClonedTestWorld` aufrufen. Die Antwort hat den Typ `Data`, der dem Protokoll `Sendable` entspricht.
 
 ## TypeScript
 
@@ -294,6 +325,21 @@ Ein interaktives Beispiel finden Sie unter [Testwelten](https://github.com/firee
 ## Export und Import
 
 Aktivieren Sie `hub: true`, um eine Testwelt zu exportieren und ihre Daten in eine frische zu importieren; siehe [Unabhängige Testwelten exportieren](../data/#unabhängige-testwelten-exportieren).
+
+## Fehler injizieren
+
+`world.faults` lässt ausgewählte Firestore-, Storage- und Functions-Operationen fehlschlagen, verzögern oder wiederholen, um Retry- und Fehlerbehandlung zu testen:
+
+```ts
+await world.faults.set([
+  { match: { operation: 'firestore.commit', nth: 1 }, action: { type: 'returnError', code: 'ABORTED' } },
+]);
+// Führen Sie den zu testenden Code aus und prüfen Sie dann, ob der Fehler ausgelöst wurde.
+const { fired } = await world.faults.get();
+await world.faults.clear();
+```
+
+Alle Operationen, Match-Keys und Aktionen sind im [Leitfaden zur Fehlerinjektion](https://github.com/fireemu/fireemu/blob/main/docs/fault-injection.md) beschrieben.
 
 ## Kosten des Snapshots
 

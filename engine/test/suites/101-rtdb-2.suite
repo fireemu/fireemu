@@ -1,0 +1,12 @@
+# Per-file test selection unit for tmtc (test_files in tmt.toml). List one suite name from test/test_main.c per line.
+# Groups run in filename order, so assign lower numbers to faster groups.
+test_rtdb_2_lean_node_json_shape
+test_rtdb_2_lean_path_merge
+test_rtdb_2_tree_reference_cases
+test_rtdb_2_key_encoding
+test_rtdb_2_scope_and_snapshots
+test_rtdb_2_oom_atomicity
+test_rtdb_2_limits
+test_rtdb_2_json_helpers
+test_rtdb_2_golden_scripts
+test_rtdb_2_mutation_boundaries

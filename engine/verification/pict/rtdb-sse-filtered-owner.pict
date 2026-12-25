@@ -1,0 +1,4 @@
+method: PUT, DELETE, POST, PATCH
+effect: hidden, stable, shift
+keys: object, array
+IF [method] = "POST" AND [effect] = "shift" THEN [keys] = "object";

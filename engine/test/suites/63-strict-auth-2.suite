@@ -1,0 +1,18 @@
+# Per-file test selection unit for tmtc (test_files in tmt.toml). List one suite name from test/test_main.c per line.
+test_strict_auth_2_config
+test_strict_auth_2_session_rsa
+test_strict_auth_2_refresh
+test_strict_auth_2_custom_token
+test_strict_auth_2_api_keys
+test_strict_auth_2_account_fields
+test_strict_auth_2_password_policy
+test_strict_auth_2_api_key_pict
+test_strict_auth_2_blocking_failure
+test_strict_auth_2_policy_edges
+test_strict_auth_2_token_shapes
+test_strict_auth_2_mutation_edges
+test_strict_auth_2_config_edges
+test_strict_auth_2_profile_claims
+test_strict_auth_2_blocking_499
+test_strict_auth_2_caller_routes
+test_strict_auth_2_session_key_wiped

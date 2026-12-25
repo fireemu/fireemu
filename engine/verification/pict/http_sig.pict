@@ -1,0 +1,3 @@
+Method: POST, PUT, PATCH
+Target: /, /file, /search?q=a
+Body: fixed, chunked, empty

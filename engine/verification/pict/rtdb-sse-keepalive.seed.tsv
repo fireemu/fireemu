@@ -1,0 +1,5 @@
+protocol	initial	session
+http11	small	same
+http11	large	same
+http10	large	same
+http10	small	reconnect

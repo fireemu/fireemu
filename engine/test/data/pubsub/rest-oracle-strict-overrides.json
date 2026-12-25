@@ -1,0 +1,366 @@
+[
+ {
+  "set": "main-strict",
+  "name": "topic-method-not-allowed",
+  "status": 404,
+  "type": "text/html; charset=UTF-8",
+  "answer": "<!DOCTYPE html>\n<html lang=en>\n  <meta charset=utf-8>\n  <meta name=viewport content=\"initial-scale=1, minimum-scale=1, width=device-width\">\n  <title>Error 404 (Not Found)!!1</title>\n  <style>\n    *{margin:0;padding:0}html,code{font:15px/22px arial,sans-serif}html{background:#fff;color:#222;padding:15px}body{margin:7% auto 0;max-width:390px;min-height:180px;padding:30px 0 15px}* > body{background:url(//www.google.com/images/errors/robot.png) 100% 5px no-repeat;padding-right:205px}p{margin:11px 0 22px;overflow:hidden}ins{color:#777;text-decoration:none}a img{border:0}@media screen and (max-width:772px){body{background:none;margin-top:0;max-width:none;padding-right:0}}#logo{background:url(//www.google.com/images/branding/googlelogo/1x/googlelogo_color_150x54dp.png) no-repeat;margin-left:-5px}@media only screen and (min-resolution:192dpi){#logo{background:url(//www.google.com/images/branding/googlelogo/2x/googlelogo_color_150x54dp.png) no-repeat 0% 0%/100% 100%;-moz-border-image:url(//www.google.com/images/branding/googlelogo/2x/googlelogo_color_150x54dp.png) 0}}@media only screen and (-webkit-min-device-pixel-ratio:2){#logo{background:url(//www.google.com/images/branding/googlelogo/2x/googlelogo_color_150x54dp.png) no-repeat;-webkit-background-size:100% 100%}}#logo{display:inline-block;height:54px;width:150px}\n  </style>\n  <a href=//www.google.com/><span id=logo aria-label=Google></span></a>\n  <p><b>404.</b> <ins>That\u2019s an error.</ins>\n  <p>The requested URL <code>/v1/projects/demo-app/topics/orders</code> was not found on this server.  <ins>That\u2019s all we know.</ins>\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Unexpected end of string. Expected an object key or }.\\n\\n^\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-trailing",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Parsing terminated before end of input.\\n{} x\\n   ^\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-x1",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Message too deep. Max recursion depth reached for key ''\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-x3",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Invalid unicode code point.\\n\\\"\\\\udc00\\\"\\n ^\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-x4",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Invalid low surrogate.\\n\\\"\\\\ud800\\\\u0041\\\"\\n ^\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-x5",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Missing low surrogate.\\n\\\"\\\\ud800x\\\"\\n ^\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-x6",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Number exceeds the range of double.\\n1e99999999999\\n^\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-x8",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Unable to parse number.\\n-\\n^\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-x9",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Unable to parse number.\\n-a\\n^\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-x10",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Parsing terminated before end of input.\\n 1 2\\n   ^\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-x11",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Number exceeds the range of double.\\n10000000000000000000\\n^\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-x12",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Unexpected token.\\ntx}\\n^\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-x14",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Invalid escape sequence.\\n\\\"\\\\u12G4\\\"\\n ^\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-x15",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Closing quote expected in string.\\n\\n^\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-x16",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"topic must be an object\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-x17",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Unable to parse number.\\n[1e+]\\n ^\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-0",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Unexpected end of string. Expected : between key:value pair.\\n\\n^\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-1",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Unexpected end of string. Expected a value.\\n\\n^\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-2",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Unexpected end of string. Expected , or } after key:value pair.\\n1\\n ^\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-3",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Unexpected end of string. Expected an object key or }.\\n\\n^\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-4",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Unexpected end of string. Expected a value or ] within an array.\\n\\n^\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-5",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Unexpected end of string. Expected , or ] after array value.\\n1\\n ^\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-6",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Unexpected end of string. Expected a value or ] within an array.\\n\\n^\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-7",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Unexpected token.\\ntru\\n^\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-8",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Unexpected end of string. Expected , or ] after array value.\\n\\n^\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-9",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Unexpected end of string. Expected , or ] after array value.\\n\\n^\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-10",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Closing quote expected in string.\\n\\n^\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-11",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"topic must be an object\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-12",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Unable to parse number.\\n1e\\n^\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-13",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Unexpected token.\\nnul\\n^\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-14",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Expected : between key:value pair.\\n{\\\"a\\\" 1}\\n     ^\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-15",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Unknown name \\\"a\\\": Cannot find field.\",\n    \"status\": \"INVALID_ARGUMENT\",\n    \"details\": [\n      {\n        \"@type\": \"type.googleapis.com/google.rpc.BadRequest\",\n        \"fieldViolations\": [\n          {\n            \"description\": \"Invalid JSON payload received. Unknown name \\\"a\\\": Cannot find field.\"\n          }\n        ]\n      }\n    ]\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-16",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Expected , or } after key:value pair.\\n{\\\"a\\\":1 \\\"b\\\":2}\\n       ^\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-17",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Expected , or ] after array value.\\n[1 2]\\n   ^\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-18",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Unexpected token.\\n}\\n^\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-19",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Unexpected token.\\n,]\\n^\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-20",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Octal/hex numbers are not valid JSON values.\\n{\\\"a\\\":01}\\n     ^\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-21",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Unknown name \\\"a\\\": Cannot find field.\",\n    \"status\": \"INVALID_ARGUMENT\",\n    \"details\": [\n      {\n        \"@type\": \"type.googleapis.com/google.rpc.BadRequest\",\n        \"fieldViolations\": [\n          {\n            \"description\": \"Invalid JSON payload received. Unknown name \\\"a\\\": Cannot find field.\"\n          }\n        ]\n      }\n    ]\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-22",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Missing low surrogate.\\n\\\"\\\\ud800\\\"}\\n ^\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-23",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Unknown name \\\"a\\\": Cannot find field.\",\n    \"status\": \"INVALID_ARGUMENT\",\n    \"details\": [\n      {\n        \"@type\": \"type.googleapis.com/google.rpc.BadRequest\",\n        \"fieldViolations\": [\n          {\n            \"description\": \"Invalid JSON payload received. Unknown name \\\"a\\\": Cannot find field.\"\n          }\n        ]\n      }\n    ]\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-24",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Number exceeds the range of double.\\n{\\\"a\\\":1e999}\\n     ^\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-25",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Unexpected end of string. Expected a value.\\n\\n^\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-26",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Unable to parse number.\\n{\\\"a\\\":-}\\n     ^\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-27",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Unexpected token.\\ntx}\\n^\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-28",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Expected an object key or }.\\n{,}\\n ^\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-29",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Unknown name \\\"a\\\": Cannot find field.\",\n    \"status\": \"INVALID_ARGUMENT\",\n    \"details\": [\n      {\n        \"@type\": \"type.googleapis.com/google.rpc.BadRequest\",\n        \"fieldViolations\": [\n          {\n            \"description\": \"Invalid JSON payload received. Unknown name \\\"a\\\": Cannot find field.\"\n          }\n        ]\n      }\n    ]\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-30",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"topic must be an object\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-31",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Unexpected end of string. Expected a value.\\n\\n^\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "bad-json-32",
+  "status": 400,
+  "type": "application/json; charset=UTF-8",
+  "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid JSON payload received. Unexpected token.\\n}\\n^\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "unknown-route-post",
+  "status": 404,
+  "type": "text/html; charset=UTF-8",
+  "answer": "<!DOCTYPE html>\n<html lang=en>\n  <meta charset=utf-8>\n  <meta name=viewport content=\"initial-scale=1, minimum-scale=1, width=device-width\">\n  <title>Error 404 (Not Found)!!1</title>\n  <style>\n    *{margin:0;padding:0}html,code{font:15px/22px arial,sans-serif}html{background:#fff;color:#222;padding:15px}body{margin:7% auto 0;max-width:390px;min-height:180px;padding:30px 0 15px}* > body{background:url(//www.google.com/images/errors/robot.png) 100% 5px no-repeat;padding-right:205px}p{margin:11px 0 22px;overflow:hidden}ins{color:#777;text-decoration:none}a img{border:0}@media screen and (max-width:772px){body{background:none;margin-top:0;max-width:none;padding-right:0}}#logo{background:url(//www.google.com/images/branding/googlelogo/1x/googlelogo_color_150x54dp.png) no-repeat;margin-left:-5px}@media only screen and (min-resolution:192dpi){#logo{background:url(//www.google.com/images/branding/googlelogo/2x/googlelogo_color_150x54dp.png) no-repeat 0% 0%/100% 100%;-moz-border-image:url(//www.google.com/images/branding/googlelogo/2x/googlelogo_color_150x54dp.png) 0}}@media only screen and (-webkit-min-device-pixel-ratio:2){#logo{background:url(//www.google.com/images/branding/googlelogo/2x/googlelogo_color_150x54dp.png) no-repeat;-webkit-background-size:100% 100%}}#logo{display:inline-block;height:54px;width:150px}\n  </style>\n  <a href=//www.google.com/><span id=logo aria-label=Google></span></a>\n  <p><b>404.</b> <ins>That\u2019s an error.</ins>\n  <p>The requested URL <code>/v1/projects/demo-app/things</code> was not found on this server.  <ins>That\u2019s all we know.</ins>\n"
+ },
+ {
+  "set": "main-strict",
+  "name": "too-deep",
+  "status": 404,
+  "type": "text/html; charset=UTF-8",
+  "answer": "<!DOCTYPE html>\n<html lang=en>\n  <meta charset=utf-8>\n  <meta name=viewport content=\"initial-scale=1, minimum-scale=1, width=device-width\">\n  <title>Error 404 (Not Found)!!1</title>\n  <style>\n    *{margin:0;padding:0}html,code{font:15px/22px arial,sans-serif}html{background:#fff;color:#222;padding:15px}body{margin:7% auto 0;max-width:390px;min-height:180px;padding:30px 0 15px}* > body{background:url(//www.google.com/images/errors/robot.png) 100% 5px no-repeat;padding-right:205px}p{margin:11px 0 22px;overflow:hidden}ins{color:#777;text-decoration:none}a img{border:0}@media screen and (max-width:772px){body{background:none;margin-top:0;max-width:none;padding-right:0}}#logo{background:url(//www.google.com/images/branding/googlelogo/1x/googlelogo_color_150x54dp.png) no-repeat;margin-left:-5px}@media only screen and (min-resolution:192dpi){#logo{background:url(//www.google.com/images/branding/googlelogo/2x/googlelogo_color_150x54dp.png) no-repeat 0% 0%/100% 100%;-moz-border-image:url(//www.google.com/images/branding/googlelogo/2x/googlelogo_color_150x54dp.png) 0}}@media only screen and (-webkit-min-device-pixel-ratio:2){#logo{background:url(//www.google.com/images/branding/googlelogo/2x/googlelogo_color_150x54dp.png) no-repeat;-webkit-background-size:100% 100%}}#logo{display:inline-block;height:54px;width:150px}\n  </style>\n  <a href=//www.google.com/><span id=logo aria-label=Google></span></a>\n  <p><b>404.</b> <ins>That\u2019s an error.</ins>\n  <p>The requested URL <code>/v1/projects/demo-app/topics/a/b/c</code> was not found on this server.  <ins>That\u2019s all we know.</ins>\n"
+ }
+]

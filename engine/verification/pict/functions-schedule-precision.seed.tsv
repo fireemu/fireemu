@@ -1,0 +1,8 @@
+Profile	Trigger	Fraction
+strict	manual	whole
+strict	manual	nanos
+emulator	manual	nanos
+strict	manual	first
+emulator	manual	last
+strict	scheduler	last
+emulator	scheduler	nanos

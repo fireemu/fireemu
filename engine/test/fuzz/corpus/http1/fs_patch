@@ -1,0 +1,6 @@
+PATCH /v1/projects/demo-project/databases/(default)/documents/items/d1?updateMask.fieldPaths=score&currentDocument.exists=true HTTP/1.1
+Host: localhost:8080
+Authorization: Bearer owner
+Content-Length: 41
+
+{"fields":{"score":{"integerValue":"7"}}}

@@ -1,0 +1,5 @@
+Restore: named, daemon
+Membership: retained, recreated, discarded
+LiveSettings: edited, removed, replaced, present
+IF [Membership] = "retained" THEN [LiveSettings] <> "present";
+IF [Membership] <> "retained" THEN [LiveSettings] = "present";

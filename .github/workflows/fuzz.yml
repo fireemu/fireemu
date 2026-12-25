@@ -1,14 +1,14 @@
 name: fuzz
 
-# Coverage-guided fuzzing (libFuzzer through cargo-fuzz, AddressSanitizer on) of the readers that
-# take bytes from a client or from an import directory. See docs/fuzzing.md.
+# Fuzzing of the engine's readers of untrusted bytes (engine/test/fuzz/fuzz_targets.c), built with
+# AddressSanitizer and UndefinedBehaviorSanitizer.
 #
+# - replay: every input of the committed corpus (engine/test/fuzz/corpus), once per target.
+# - explore: a bounded libFuzzer search per target, from the same corpus.
 # - Triggers: a nightly schedule and manual dispatch. No push or pull_request trigger: a bounded
 #   random search is not a merge gate, and a finding is fixed like any other defect report.
-# - No caches. Each run starts from the committed seeds in fuzz/seeds, so a branch dispatch can
-#   never leave inputs behind for a later run on main.
-# - The fuzz package pins its own nightly in fuzz/rust-toolchain.toml; the shipped workspace keeps
-#   the stable release.
+# - No caches. Each run starts from the committed corpus, so a branch dispatch can never leave
+#   inputs behind for a later run on main.
 on:
   schedule:
     - cron: '47 2 * * *'
@@ -17,7 +17,7 @@ on:
       seconds:
         type: number
         default: 300
-        description: Seconds per target (10 to 3600)
+        description: Search seconds per target (10 to 3600)
 
 permissions:
   contents: read
@@ -27,35 +27,38 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  libfuzzer:
-    name: libfuzzer (${{ matrix.os }})
+  replay:
+    name: replay the corpus (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 150
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # Every target on Linux; on macOS only the ACL calls, which exist nowhere else.
-          - os: ubuntu-24.04
-            targets: ''
-          - os: macos-latest
-            targets: fd_acl
-    env:
-      RUSTC_WRAPPER: ''
-      SECONDS_PER_TARGET: ${{ inputs.seconds || 300 }}
+        os: [ubuntu-24.04, macos-latest]
     steps:
       - uses: actions/checkout@v4.4.0
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@v1
+      - run: make -C engine fuzz-replay
+
+  explore:
+    name: libFuzzer (${{ matrix.shard }}/4)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    env:
+      SECONDS_PER_TARGET: ${{ inputs.seconds || 300 }}
+      SHARD: ${{ matrix.shard }}
+      TOTAL_SHARDS: "4"
+    steps:
+      - uses: actions/checkout@v4.4.0
         with:
-          toolchain: nightly-2026-08-21 # Keep in sync with fuzz/rust-toolchain.toml.
-      - uses: taiki-e/install-action@v2.87.30
-        with:
-          tool: cargo-fuzz@0.13.2
-      - name: Run the fuzz targets
-        env:
-          TARGETS: ${{ matrix.targets }}
+          persist-credentials: false
+      # The corpus has one directory per target, named after it.
+      - name: Run the fuzz targets of this shard
         run: |
           set -euo pipefail
           case "$SECONDS_PER_TARGET" in
@@ -65,13 +68,21 @@ jobs:
             echo "seconds must be between 10 and 3600" >&2
             exit 2
           fi
-          # shellcheck disable=SC2086 # TARGETS is a fixed, space-separated list from the matrix.
-          tools/ci/fuzz-run.sh "$SECONDS_PER_TARGET" $TARGETS
+          mapfile -t targets < <(find engine/test/fuzz/corpus -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort)
+          ran=0
+          failed=0
+          for i in "${!targets[@]}"; do
+            if (( i % TOTAL_SHARDS + 1 != SHARD )); then continue; fi
+            ran=$((ran + 1))
+            sh engine/scripts/run-fuzz.sh fuzz "$SECONDS_PER_TARGET" "${targets[$i]}" || failed=1
+          done
+          test "$ran" -gt 0
+          exit "$failed"
       - uses: actions/upload-artifact@v7.0.2
         if: failure()
         with:
-          name: fuzz-findings-${{ matrix.os }}
+          name: fuzz-findings-${{ matrix.shard }}
           path: |
-            fuzz/artifacts/
-            fuzz/target/logs/
+            engine/build/fuzz/artifacts/
+            engine/build/fuzz/*.log
           if-no-files-found: warn

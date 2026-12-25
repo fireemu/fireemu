@@ -6,10 +6,12 @@ import IndexMerge.HeadTheorems
 `spec_implies_broad`: every merge the algorithm makes is also a merge under `BroadSpec`, where a
 member is any index the planner's own single-index rules accept for some equality fields and,
 optionally, the array field. The converse is false; the counterexamples below are findings,
-and none of them has a recorded production verdict:
+and none of them has a recorded production verdict for the base decision alone:
 
-- `broad_composite_with_array_field`: a composite that carries the array field never joins a
-  merge, although it serves its equality fields and the array field on its own.
+- `broad_composite_with_array_field`: with `__name__` alone in the order, a composite that carries
+  the array field never joins the base merge, although it serves its equality fields and the array
+  field on its own. With another field ordered it does (`ordered_carrier_merges`, recorded
+  2026-12-24).
 - `broad_opposite_direction_automatic`: the single-index rule serves `a == x ORDER BY __name__
   DESC` with `a`'s ascending automatic index (an equality prefix serves either direction), but
   a merge takes an automatic index only in the requested `__name__` direction.
@@ -29,6 +31,10 @@ These are facts about the base decision. The last section states the head decisi
 (`IndexMerge/Head.lean`) on the recorded shapes F1 (`head_f1`), F3 (`head_f3`), F2
 (`head_f2_refused`) and the single-equality refusal (`head_single_equality_refused`), and on
 their neighbours. In `first_attempt_conflation` both equality sources keep the base plan when the other equality field has both directions.
+
+`ordered_carrier_merges`, `ordered_carrier_position`, `ordered_carrier_direction_refused`,
+`ordered_shared_path_needs_both_kinds` and `ordered_carrier_repeated_equality_refused` state the
+merge with a composite that carries the array field under an order other than `__name__`.
 
 Fields are numbers: 1 is `a`, 2 is `b`, 3 is `tags`, 4 is `e`; collection group 0.
 -/
@@ -90,29 +96,50 @@ theorem auto_of_contains_member {r : Req} {s : ISet} {coll : Nat} {group : Bool}
   simp [hm, hdir, modeFor]
 
 theorem single_of_member {r : Req} (hwf : WF r) (hc : r.contains ≠ some NAME) {s : ISet}
-    {coll : Nat} {group : Bool} {m : Index} {S : List Field} (h : Member r s coll group m S) :
-    ∃ S' c, SingleServes r s coll group m S' c ∧ ∀ x ∈ S, x ∈ S' ∨ c = some x := by
+    {coll : Nat} {group : Bool} {m : Index} {S : List Want} (h : Member r s coll group m S) :
+    ∃ S' c, SingleServes r s coll group m S' c ∧ ∀ x ∈ S, x.path ∈ S' ∨ c = some x.path := by
+  have names : nameOnly r = true → ∀ o ∈ r.order, o.path = NAME := fun h o ho => by
+    simpa using (List.all_eq_true.mp h) o ho
   cases h with
-  | composite _ S hidx hne hS hserves =>
-    exact ⟨S, none, ⟨Or.inl hne, hS, Or.inl rfl, Or.inr ⟨hidx, hserves⟩⟩, fun x hx => Or.inl hx⟩
+  | composite _ S c hidx hne hS hcon _ hserves =>
+    refine ⟨S, c, ⟨hne, hS, ?_, Or.inr ⟨hidx, hserves⟩⟩, fun x hx => ?_⟩
+    · rcases hcon with h | h
+      · exact Or.inl h
+      · rcases asked_contains (r := r) with ha | ⟨ha, _⟩
+        · exact Or.inl (h.trans ha)
+        · exact Or.inr (h.trans ha)
+    · rcases mem_cover.mp hx with ⟨f, hf, rfl⟩ | ⟨t, ht, rfl⟩
+      · exact Or.inl hf
+      · exact Or.inr ht
   | automatic f hf hall hm =>
     have hfn : f ≠ NAME := fun e => hwf.name_not_eq (e ▸ hf)
     refine ⟨[f], none, ⟨Or.inl (by simp), by simpa using hf, Or.inl rfl,
-      Or.inl (auto_of_automatic_member hfn hall hm)⟩, fun x hx => Or.inl hx⟩
+      Or.inl (auto_of_automatic_member hfn (names hall) hm)⟩, fun x hx => ?_⟩
+    simp at hx
+    exact Or.inl (by simp [hx, Want.path])
   | arrayContains c hcon hall hdir hm =>
     have hcn : c ≠ NAME := fun e => hc (e ▸ hcon)
     refine ⟨[], some c, ⟨Or.inr rfl, by simp, Or.inr hcon.symm,
-      Or.inl (auto_of_contains_member hcn hall hdir hm)⟩, fun x hx => ?_⟩
+      Or.inl (auto_of_contains_member hcn (names hall) hdir hm)⟩, fun x hx => ?_⟩
     simp at hx
-    exact Or.inr (by rw [hx])
+    right
+    rw [hx]
+    unfold arrayWant
+    split <;> rfl
 
 theorem spec_implies_broad {r : Req} (hwf : WF r) (hc : r.contains ≠ some NAME) {s : ISet}
     {coll : Nat} {group : Bool} (h : MergeSpec r s coll group) : BroadSpec r s coll group := by
   obtain ⟨h2, ho, hcov⟩ := h
   refine ⟨h2, ho, fun x hx => ?_⟩
-  obtain ⟨m, S, hm, hxS⟩ := hcov x hx
+  obtain ⟨w, hw, hpath⟩ : ∃ w, Wanted r w ∧ w.path = x := by
+    rcases hx with hx | hx
+    · exact ⟨.eq x, Or.inl ⟨x, hx, rfl⟩, rfl⟩
+    · refine ⟨arrayWant r x, Or.inr ⟨x, hx, rfl⟩, ?_⟩
+      unfold arrayWant
+      split <;> rfl
+  obtain ⟨m, S, hm, hxS⟩ := hcov w hw
   obtain ⟨S', c, hs, hcover⟩ := single_of_member hwf hc hm
-  exact ⟨m, S', c, hs, hcover x hxS⟩
+  exact ⟨m, S', c, hs, hpath ▸ hcover w hxS⟩
 
 /-! ## Counterexamples -/
 
@@ -134,7 +161,7 @@ theorem broad_composite_with_array_field :
       decideReq f1Req f1Set 0 false .production .standard =
         .missing (requiredIndex f1Req 0 false) := by
   refine ⟨⟨by decide, rfl, fun x hx => ?_⟩, by decide, by decide⟩
-  simp only [Wanted, f1Req, List.mem_cons, List.not_mem_nil, or_false,
+  simp only [WantedPath, f1Req, List.mem_cons, List.not_mem_nil, or_false,
     Option.some.injEq] at hx
   rcases hx with (rfl | rfl) | rfl
   · exact ⟨f1Composite, [1], some 3, by unfold SingleServes subReqC; decide, Or.inl (by simp)⟩
@@ -151,7 +178,7 @@ theorem broad_opposite_direction_automatic :
       decideReq f2Req f2Set 0 false .production .standard =
         .missing (requiredIndex f2Req 0 false) := by
   refine ⟨⟨by decide, rfl, fun x hx => ?_⟩, by decide, by decide⟩
-  simp only [Wanted, f2Req, List.mem_cons, List.not_mem_nil, or_false,
+  simp only [WantedPath, f2Req, List.mem_cons, List.not_mem_nil, or_false,
     reduceCtorEq] at hx
   rcases hx with (rfl | rfl)
   · exact ⟨singleFieldIndex 0 false 1 .asc .desc, [1], none,
@@ -169,7 +196,7 @@ theorem broad_contains_with_descending_name :
       decideReq f3Req f3Set 0 false .production .standard =
         .missing (requiredIndex f3Req 0 false) := by
   refine ⟨⟨by decide, rfl, fun x hx => ?_⟩, by decide, by decide⟩
-  simp only [Wanted, f3Req, List.mem_cons, List.not_mem_nil, or_false,
+  simp only [WantedPath, f3Req, List.mem_cons, List.not_mem_nil, or_false,
     Option.some.injEq] at hx
   rcases hx with rfl | rfl
   · exact ⟨singleFieldIndex 0 false 1 .desc .desc, [1], none,
@@ -217,8 +244,70 @@ theorem repeated_single_equality_refused :
     let r : Req := ⟨[1], none, nameAsc, false⟩
     let s : ISet := ⟨[⟨0, .collection, [⟨1, .asc⟩, ⟨1, .asc⟩]⟩], fun _ _ => []⟩
     decideReq r s 0 false .production .standard = .missing (requiredIndex r 0 false) ∧
-      (greedy [] (candidates r s 0 false)).1 = [1] := by
+      (greedy [] (candidates r s 0 false)).1 = [.eq 1] := by
   constructor <;> decide
+
+/-! ## A composite that carries the array field, under an order other than `__name__`
+
+Fields as above; `e` descending plays `createdAt`. `orderedSet` leaves only the composites and the
+built-in single-field indexes, none of which may join a merge ordered by `e`. -/
+
+def orderedReq : Req := ⟨[1, 2], some 3, [⟨4, .desc⟩, ⟨NAME, .desc⟩], false⟩
+def tagsAE : Index := ⟨0, .collection, [⟨3, .contains⟩, ⟨1, .asc⟩, ⟨4, .desc⟩]⟩
+def aTagsE : Index := ⟨0, .collection, [⟨1, .asc⟩, ⟨3, .contains⟩, ⟨4, .desc⟩]⟩
+def tagsE : Index := ⟨0, .collection, [⟨3, .contains⟩, ⟨4, .desc⟩]⟩
+def aEDesc : Index := ⟨0, .collection, [⟨1, .asc⟩, ⟨4, .desc⟩]⟩
+def bEDesc : Index := ⟨0, .collection, [⟨2, .asc⟩, ⟨4, .desc⟩]⟩
+def orderedSet (composites : List Index) : ISet := ⟨composites, fun _ _ => stdModes⟩
+
+/-- Recorded (2026-12-24, `c_merge_two_composites_order_desc`): served by the two composites, and
+by neither alone. -/
+theorem ordered_carrier_merges :
+    decideReq orderedReq (orderedSet [tagsAE, bEDesc]) 0 false .production .standard =
+        .merge [tagsAE, bEDesc] ∧
+      decideReq orderedReq (orderedSet [tagsAE]) 0 false .production .standard =
+        .missing (requiredIndex orderedReq 0 false) ∧
+      decideReq orderedReq (orderedSet [bEDesc]) 0 false .production .standard =
+        .missing (requiredIndex orderedReq 0 false) := by
+  refine ⟨by decide, by decide, by decide⟩
+
+/-- The array field may stand after an equality, or alone. -/
+theorem ordered_carrier_position :
+    decideReq orderedReq (orderedSet [aTagsE, bEDesc]) 0 false .production .standard =
+        .merge [aTagsE, bEDesc] ∧
+      decideReq orderedReq (orderedSet [aEDesc, bEDesc, tagsE]) 0 false .production .standard =
+        .merge [aEDesc, bEDesc, tagsE] := by
+  constructor <;> decide
+
+/-- Every member shares the order: one in the other direction, or with the array field after it,
+covers nothing. -/
+theorem ordered_carrier_direction_refused :
+    ∀ carrier ∈ ([⟨0, .collection, [⟨3, .contains⟩, ⟨1, .asc⟩, ⟨4, .asc⟩]⟩,
+        ⟨0, .collection, [⟨1, .asc⟩, ⟨4, .desc⟩, ⟨3, .contains⟩]⟩] : List Index),
+      decideReq orderedReq (orderedSet [carrier, bEDesc]) 0 false .production .standard =
+        .missing (requiredIndex orderedReq 0 false) := by
+  decide
+
+/-- `a == 1 AND tags == [..] AND tags array-contains 1 ORDER BY e DESC`: the equality on `tags` and
+the array filter on `tags` each need a member of their kind. -/
+def sharedReq : Req := ⟨[1, 3], some 3, [⟨4, .desc⟩, ⟨NAME, .desc⟩], false⟩
+def tagsEqE : Index := ⟨0, .collection, [⟨3, .asc⟩, ⟨4, .desc⟩]⟩
+
+theorem ordered_shared_path_needs_both_kinds :
+    decideReq sharedReq (orderedSet [aEDesc, tagsEqE]) 0 false .production .standard =
+        .missing (requiredIndex sharedReq 0 false) ∧
+      decideReq sharedReq (orderedSet [aEDesc, tagsE]) 0 false .production .standard =
+        .missing (requiredIndex sharedReq 0 false) ∧
+      decideReq sharedReq (orderedSet [aEDesc, tagsEqE, tagsE]) 0 false .production .standard =
+        .merge [aEDesc, tagsEqE, tagsE] := by
+  refine ⟨by decide, by decide, by decide⟩
+
+/-- A carrier that repeats an equality is no member. -/
+theorem ordered_carrier_repeated_equality_refused :
+    decideReq orderedReq (orderedSet
+        [⟨0, .collection, [⟨1, .asc⟩, ⟨3, .contains⟩, ⟨1, .asc⟩, ⟨4, .desc⟩]⟩, bEDesc])
+        0 false .production .standard = .missing (requiredIndex orderedReq 0 false) := by
+  decide
 
 /-! ## The head decision on the recorded shapes and their neighbours
 
@@ -360,6 +449,20 @@ theorem head_two_carriers :
         .missing (requiredIndex (reqOf qF1) 0 false) ∧
       guardOf qF1 (f1TwoSet bTags) .production .standard = .b := by
   refine ⟨by decide, by decide, by decide, by decide, by decide, by decide⟩
+
+/-- The array field at the head of the carrier (2026-12-24, `c_merge_no_order_composite_and_single`):
+the member is the index as configured. A carrier of the recorded form is preferred to it. -/
+def tagsA : Index := ⟨0, .collection, [⟨3, .contains⟩, ⟨1, .asc⟩]⟩
+
+theorem head_array_first_carrier :
+    decideHead qF1 { f1Set with composites := [tagsA] } .production .standard =
+        .merge [tagsA, singleFieldIndex 0 false 2 .asc .asc] ∧
+      decideHead qF1 { f1Set with composites := [tagsA, f1Composite] } .production .standard =
+        .merge [f1Composite, singleFieldIndex 0 false 2 .asc .asc] ∧
+      decideHead qF1 (f1TwoSet bTags) .production .standard = .merge [bTags, f1Composite] ∧
+      decideHead qF1 { f1TwoSet bTags with composites := [tagsA, bTags] } .production .standard =
+        .merge [bTags, tagsA] := by
+  refine ⟨by decide, by decide, by decide, by decide⟩
 
 /-- Merge7 and merge8 serve the collection F1 query with a group carrier. -/
 def f1GroupCarrierSet : ISet :=

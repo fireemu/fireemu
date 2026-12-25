@@ -67,21 +67,7 @@ public final class JavaAdminSmoke {
    * is removed as soon as the mismatch is gone. The steps after each one cover the rest of the
    * flow on a path that avoids the mismatch.
    */
-  static final Map<String, String> KNOWN_MISMATCHES =
-      Map.of(
-          // firebase-admin's EmulatorCryptoSigner mints alg RS256 with an empty signature;
-          // fireemu's unsigned exception (auth.allowUnsignedCustomTokens) accepts alg none only.
-          "auth custom token exchange",
-          "signInWithCustomToken: HTTP 400 {\"error\":{\"code\":400,\"errors\":[{\"domain\":"
-              + "\"global\",\"message\":\"INVALID_CUSTOM_TOKEN\"",
-          // google-api-client gzips request bodies by default (Content-Encoding: gzip);
-          // fireemu reads the compressed bytes as the multipart body.
-          "storage upload with the SDK defaults",
-          "Payload size invalid. Expected 2-3 payloads. Actual size: 0",
-          // NetHttpTransport cannot send PATCH, so google-api-client sends POST with
-          // X-HTTP-Method-Override: PATCH; fireemu's JSON API object route answers 501.
-          "storage metadata update",
-          "501 Not Implemented\nPOST http://");
+  static final Map<String, String> KNOWN_MISMATCHES = Map.of();
 
   private JavaAdminSmoke() {}
 

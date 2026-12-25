@@ -1,0 +1,6 @@
+Profile	Method	Clause
+strict	RunQuery	from
+strict	RunAggregationQuery	wide
+emulator	Listen	empty
+emulator	RunQuery	text
+strict	RunQuery	nan

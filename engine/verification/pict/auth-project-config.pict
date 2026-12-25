@@ -1,0 +1,3 @@
+Profile: emulator, strict
+Subject: default, unregistered, registered
+Method: GET, PATCH

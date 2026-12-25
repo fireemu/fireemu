@@ -1,0 +1,11 @@
+Functions	Asked	Room	Firestore	Auth	Storage	StoragePort	Database	PubSub	Tasks	Eventarc
+running	isolate	yes	on	on	on	shared	on	on	on	on
+running	isolate	yes	off	off	off	shared	off	off	off	off
+running	isolate	yes	on	on	on	own	on	on	on	on
+running	none	yes	on	on	on	shared	on	on	on	on
+running	unsaid	yes	on	on	on	shared	on	on	on	on
+running	unknown	yes	on	on	on	shared	on	on	on	on
+running	isolate	no	on	on	on	shared	on	on	on	on
+none	isolate	yes	on	on	on	shared	on	on	on	on
+none	unsaid	yes	on	on	on	shared	on	on	on	on
+none	none	yes	on	on	on	shared	on	on	on	on

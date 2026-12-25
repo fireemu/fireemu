@@ -524,10 +524,10 @@ for (const form of ['endpoint', 'legacy']) {
   });
 
   test(`v1 ${form}: a Storage legacy context has the members and forms of the recorded production context`, { timeout: 10000 }, async t => {
-    // Production (observed 2026-10-01, crates/fireemu-adapter-functions/tests/fixtures/production-storage-finalize-frames.json):
+    // Production (observed 2026-10-01, tools/runner-fixtures/production-storage-finalize-frames.json):
     // eventId is a seventeen-digit decimal string without a suffix, the timestamp has exactly three fraction digits and
     // is later than the object's timeCreated (91 ms in the recording), the resource has no generation suffix and a `type`.
-    const recorded = JSON.parse(await readFile(new URL('../../crates/fireemu-adapter-functions/tests/fixtures/production-storage-finalize-frames.json', import.meta.url), 'utf8'));
+    const recorded = JSON.parse(await readFile(new URL('../runner-fixtures/production-storage-finalize-frames.json', import.meta.url), 'utf8'));
     const context = recorded.gen1.context;
     const bucket = recorded.gen1.data.bucket;
     const f = await start(t, [stEntry('onFinalize', `projects/_/buckets/${bucket}`, form)]);
@@ -594,6 +594,18 @@ for (const form of ['endpoint', 'legacy']) {
   });
 }
 
+test('v2 Auth: the handler receives the CloudEvent as it is', { timeout: 10000 }, async t => {
+  const type = 'google.firebase.auth.user.v2.deleted';
+  const f = await start(t, [{ name: 'gone', __endpoint: { platform: 'gcfv2',
+    eventTrigger: { eventType: type, eventFilters: { tenantid: 'acme-1' }, retry: false } } }]);
+  const event = { specversion: '1.0', id: 'e1', type, time: '2026-01-02T03:04:05.000Z', subject: 'users/u1', tenantid: 'acme-1',
+    source: '//identitytoolkit.googleapis.com/projects/demo-app', data: { oldValue: { uid: 'u1', metadata: { createTime: '2026-01-02T03:04:05Z' } } } };
+  assert.equal((await f.invoke('gone', 'auth', event)).ok, true);
+  const [call] = await f.calls();
+  assert.deepEqual(call.data, event);
+  assert.equal(call.context, undefined);
+});
+
 test('v2 explicit database/document and bucket filters are not interpreted as v1 resource strings', { timeout: 10000 }, async t => {
   const document = 'documents/{doc}/databases/{id}';
   const f = await start(t, [
@@ -609,7 +621,7 @@ test('v2 explicit database/document and bucket filters are not interpreted as v1
 
 // Storage event shapes of the FE v5 production recording (run functions-events-formal-20261004T182904Z-a9621bfae74fe9bc,
 // 2026-10-04): the handler prints what it receives, so the member order is the order the handler was handed.
-const v5Storage = JSON.parse(await readFile(new URL('../../crates/fireemu-adapter-functions/tests/fixtures/production-storage-v5-frames.json', import.meta.url), 'utf8'));
+const v5Storage = JSON.parse(await readFile(new URL('../runner-fixtures/production-storage-v5-frames.json', import.meta.url), 'utf8'));
 const v5Frame = insertId => v5Storage.frames.find(f => f.insertId === insertId);
 const alphabetical = value => Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
 
@@ -697,7 +709,7 @@ module.exports = {object: fn};
   }
 });
 
-const v5Orders = JSON.parse(await readFile(new URL('../../crates/fireemu-adapter-functions/tests/fixtures/production-storage-v5-v2-member-orders.json', import.meta.url), 'utf8'));
+const v5Orders = JSON.parse(await readFile(new URL('../runner-fixtures/production-storage-v5-v2-member-orders.json', import.meta.url), 'utf8'));
 
 test('v2: every one of the 44 recorded Storage frames is handed over in its recorded member order (FE v5, finalize, delete, metadataUpdate and archive, with timeDeleted and metadata)', { timeout: 30000 }, async t => {
   assert.equal(v5Orders.frames.length, 44);
@@ -739,7 +751,7 @@ for (const form of ['endpoint', 'legacy']) {
 // same message (the following index). The recorded handler prints the context through the recorder's own report.js `v1Context()`, which builds a
 // new object with its members in a fixed order: the order of the five members is the recorder's, not evidence of production's. What is evidence is
 // the values, the member set, and the order inside `resource` (an object the recorder passes through: name, service, type).
-const pubsubFrames = JSON.parse(await readFile(new URL('../../crates/fireemu-adapter-functions/tests/fixtures/production-pubsub-v5-v7-frames.json', import.meta.url), 'utf8')).frames;
+const pubsubFrames = JSON.parse(await readFile(new URL('../runner-fixtures/production-pubsub-v5-v7-frames.json', import.meta.url), 'utf8')).frames;
 for (const form of ['endpoint', 'legacy']) {
   test(`v1 ${form}: every recorded production Pub/Sub context is what the runner hands a handler: the same members and values, and the resource members in production's order`, { timeout: 10000 }, async t => {
     const topic = 'projects/fireemu-oracle-events/topics/fe-events-primary';

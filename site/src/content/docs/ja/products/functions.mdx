@@ -5,7 +5,7 @@ description: Cloud Functions for Firebaseをローカルで実行し、HTTP、ca
 
 import Facts from '../../../../components/Facts.astro';
 
-Fireemuは`firebase.json`で宣言されたFunctionsコードベースを読み込み、Node.jsで実行します。Eventarc/Cloud Tasksエミュレータは、コードベースが読み込まれると起動します。Pythonコードベース(`python310`から`python314`)も実行できます。詳しくは[Cloud Functions (Python)](../functions-python/)を参照してください。特に断りがない限り、このページはNode.jsコードベースについて説明します。
+Fireemuは`firebase.json`で宣言されたFunctionsコードベースを読み込み、Node.jsで実行します。Eventarc/Cloud Tasksエミュレータは、コードベースが読み込まれると起動します。Pythonコードベース(`python310`から`python315`)も実行できます。詳しくは[Cloud Functions (Python)](../functions-python/)を参照してください。特に断りがない限り、このページはNode.jsコードベースについて説明します。
 
 <Facts items={[
   { label: 'ステータス', value: '対応済み' },
@@ -51,6 +51,8 @@ connectFunctionsEmulator(getFunctions(app), '127.0.0.1', 5001);
 ```
 
 `fireemu exec`の下では、`FIREEMU_FUNCTIONS_HOST`がコマンドに渡す`host:port`を保持します([環境変数](../../reference/environment-variables/)を参照)。
+
+Pub/Subの起動時には、`fireemu up`と`fireemu exec`がNode.jsのFunctionsワーカーに`PUBSUB_EMULATOR_HOST`を渡します。
 
 ## 対応するトリガー
 

@@ -1,0 +1,14 @@
+Forms	Dependencies	Interface	Cache	Failure
+Primary	Empty	None	Cold	Never
+Impl	One	First	Warm	Never
+Both	Multiple	First	Disabled	Never
+Both	Empty	None	Cold	Second
+Primary	Multiple	None	Warm	Dep
+Impl	One	None	Disabled	First
+Primary	Empty	First	Cold	Middle
+Both	Multiple	None	Warm	Last
+Primary	Empty	None	Warm	Silent
+Impl	One	First	Warm	OnlyInterface
+Missing	Empty	None	Cold	Never
+Primary	Multiple	All	Warm	Never
+Impl	Empty	ExceptLast	Disabled	Never

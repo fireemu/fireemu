@@ -1,0 +1,4 @@
+Profile: emulator, strict
+Work: event, task, mixed
+Phase: failed, before, running, drained
+Scope: default, all, runnable

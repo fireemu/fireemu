@@ -1,0 +1,4 @@
+Profile: strict, emulator
+Path: full, short
+Name: plain, escaped
+Update: text, empty, omitted, malformed, missing, stale

@@ -1,0 +1,4 @@
+# PICT model for events.delivery and events.maxAttempts config validation and show.
+Profile: strict, emulator
+Delivery: omit, exactly_once, at_least_once
+MaxAttempts: omit, zero, one, seven, huge

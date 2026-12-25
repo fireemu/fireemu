@@ -77,7 +77,7 @@ export function generateFormula({ version, checksums, repo = "fireemu/fireemu" }
 
   return `class Fireemu < Formula
   desc "Single-binary local Firebase emulator targeting production Firebase behavior"
-  homepage "https://fireemu.github.io/fireemu/"
+  homepage "https://fireemu.github.io/"
   version "${cleanVersion}"
   license "Apache-2.0"
 

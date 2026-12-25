@@ -1,0 +1,360 @@
+"""Check the diagnostic bundle end to end: `exec --dump-on-failure`, `ctl diagnose`, and what neither may ever contain."""
+
+import concurrent.futures
+import csv
+import json
+import os
+from pathlib import Path
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+CLI = Path("build/femu_cli").resolve()
+COMBINATIONS = Path(__file__).resolve().parent.parent / "verification/pict/diag-dump.tsv"
+PORTS = [flag for name in ("http", "firestore", "storage", "database", "logging", "functions", "tasks", "eventarc", "pubsub")
+         for flag in (f"--{name}-port", "0")] + ["--hub-port", "auto"]
+BUNDLE = "/v1/sessions/default/diagnostics/bundle"
+PEM_LINE = "MIIEvQIBADANBgkqhkiG9w0B/QEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKj"
+# None of these may reach a bundle, whatever carried it into the daemon.
+CANARIES = ["secret-jwt-123", "oob-secret", "AIzaSecret", "hunter2", "sess-canary", "refresh-canary", "client-canary",
+            "appcheck-canary", "cookie-canary", "split-canary", PEM_LINE[:30], "short-pem-tail", "second-pem-tail", "url-canary", "YXBwOmJhc2ljLWNhbmFyeQ", "password", "controlToken", "Bearer"]
+FILES = {
+    "firebase.json": json.dumps({
+        "firestore": {"rules": "firestore.rules", "indexes": "indexes.json"},
+        "storage": {"rules": "storage.rules"},
+        "database": {"rules": "database.rules.json"},
+    }),
+    "indexes.json": '{"indexes": [], "fieldOverrides": []}',
+    "firestore.rules": "rules_version = '2'; service cloud.firestore { match /databases/{db}/documents "
+                       "{ match /open/{id} { allow read, write: if true; } } }",
+    "storage.rules": "rules_version = '2'; service firebase.storage { match /b/{bucket}/o { match /open/{id} { allow read; } } }",
+    "database.rules.json": '{"rules": {"open": {".read": true}}}',
+    "fireemu.json": json.dumps({"schemaVersion": 1, "firebaseJson": "firebase.json",
+                                "functions": {"source": "codebase", "runner": [sys.executable, "runner.py"]}}),
+    "codebase/package.json": '{"name": "fixture"}',
+}
+# Speaks the worker protocol far enough to log, then writes to standard error as a crashing library would.
+RUNNER = r'''
+import json, sys
+
+def frame(value):
+    data = json.dumps(value).encode()
+    sys.stdout.buffer.write(str(len(data)).encode() + b"\n" + data)
+    sys.stdout.buffer.flush()
+
+def log(level, message):
+    frame({"type": "log", "level": level, "functionName": "charge", "invocationId": "inv-1", "message": message})
+
+frame({"type": "hello", "runner": "fixture", "httpPort": 0,
+       "appCheck": {"firebaseFunctionsVersion": "0.0.0-fixture", "instrumentation": "ok", "debugFeatures": "verified",
+                    "debugMode": False, "authHeaders": ["x-callable-context-auth", "x-original-auth"]},
+       "manifest": {"functions": [{"name": "charge", "generation": 2, "trigger": {"type": "http", "callable": False}}]}})
+log("info", "an ordinary line")
+log("error", "TypeError: card is undefined at charge (index.js:12:3)")
+log("ERROR", "request failed with Authorization: Bearer secret-jwt-123")
+log("error", json.dumps({"refreshToken": "refresh-canary", "client_secret": "client-canary"}))
+log("error", "Set-Cookie: session=cookie-canary; X-Firebase-AppCheck: appcheck-canary")
+log("error", "connect failed: postgres://app:url-canary@db/x")
+log("error", "sent Basic YXBwOmJhc2ljLWNhbmFyeQ==")
+log("error", "cannot load https://example.test/@scope/pkg")
+log("warn", "retrying https://example.test/?oobCode=oob-secret&apiKey=AIzaSecret")
+log("warning", "deprecated option")
+sys.stderr.write("ReferenceError: stripe is not defined\npassword:\nsplit-canary\nafter the value\n"
+                 "-----BEGIN PRIVATE KEY-----\n" + "@PEM@\n" * 3 + "short-pem-tail==\n"
+                 "-----End Private Key----------begin private key-----\nsecond-pem-tail\n-----end private key-----\nafter the key\n")
+sys.stderr.flush()
+while header := sys.stdin.buffer.readline():
+    data = sys.stdin.buffer.read(int(header))
+    if not data or json.loads(data).get("type") == "shutdown":
+        break
+'''.replace("@PEM@", PEM_LINE)
+# The command under test: it is refused by every service, then ends as argv says.
+CLIENT = r'''
+import json, os, signal, sys, time
+from urllib.error import HTTPError
+from urllib.parse import quote
+from urllib.request import Request, urlopen
+
+def call(method, url, body=None, bearer=None):
+    headers = {"Content-Type": "application/json"}
+    if bearer:
+        headers["Authorization"] = "Bearer " + bearer
+    try:
+        with urlopen(Request(url, body, headers, method=method), timeout=10) as reply:
+            return reply.status
+    except HTTPError as error:
+        error.read()
+        return error.code
+
+documents = "http://" + os.environ["FIRESTORE_EMULATOR_HOST"] + "/v1/projects/demo-diag/databases/(default)/documents"
+storage = "http://" + os.environ["FIREBASE_STORAGE_EMULATOR_HOST"] + "/v0/b/demo-diag.appspot.com/o"
+database = "http://" + os.environ["FIREBASE_DATABASE_EMULATOR_HOST"]
+query = {"structuredQuery": {"from": [{"collectionId": "orders"}], "orderBy": [
+    {"field": {"fieldPath": "total"}, "direction": "ASCENDING"}, {"field": {"fieldPath": "password"}, "direction": "DESCENDING"}]}}
+seen = [
+    call("GET", documents + "/orders/o1"),
+    call("GET", documents + "/orders/" + quote("password=hunter2")),
+    call("GET", documents + "/orders/" + quote("Bearer secret-jwt-123")),
+    call("GET", documents + "/orders/" + quote("sessionInfo:sess-canary")),
+    call("POST", documents + "/users/u1:runQuery", json.dumps({"structuredQuery": {"from": [{"collectionId": "notes"}]}}).encode()),
+    call("GET", storage + "/private%2Fa.txt"),
+    call("GET", storage + "/" + quote("t?oobCode=oob-secret&apiKey=AIzaSecret", safe="")),
+    call("GET", database + "/orders.json?ns=demo-diag-default-rtdb"),
+    call("PUT", database + "/orders/o1.json?ns=demo-diag-default-rtdb", b"1"),
+    call("PATCH", database + "/orders.json?ns=demo-diag-default-rtdb", b'{"o2": 2}'),
+    call("POST", documents + ":runQuery", json.dumps(query).encode(), "owner"),
+]
+print(json.dumps(seen), flush=True)
+if sys.argv[1] == "signal":
+    os.kill(os.getpid(), signal.SIGTERM)
+    time.sleep(10)
+sys.exit(int(sys.argv[1]))
+'''
+
+
+def ask(url, method="GET", headers=None):
+    try:
+        with urlopen(Request(url, None, headers or {}, method=method), timeout=10) as reply:
+            return reply.status, reply.read().decode(), reply.headers
+    except HTTPError as error:
+        return error.code, error.read().decode(), error.headers
+
+
+class Bundle(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.tmp = self.root / "tmp"
+        self.tmp.mkdir(0o700)
+        self.env = {k: v for k, v in os.environ.items()
+                    if not k.startswith(("FIREBASE_", "FIREEMU_", "FIRESTORE_", "GCLOUD_", "GOOGLE_"))}
+        self.env["TMPDIR"] = str(self.tmp)
+        (self.root / "codebase").mkdir()
+        for name, text in {**FILES, "codebase/runner.py": RUNNER, "client.py": CLIENT}.items():
+            (self.root / name).write_text(text)
+
+    def exec(self, *options, command, only="firestore,storage,database,functions", profile="strict"):
+        return subprocess.run([CLI, "exec", "--project", "demo-diag", "--profile", profile, "--only", only, *PORTS, *options,
+                               "--", *command], cwd=self.root, env=self.env, stdin=subprocess.DEVNULL, capture_output=True,
+                              text=True, timeout=60)
+
+    def client(self, end):
+        return [sys.executable, "client.py", end]
+
+    def assert_clean(self, text):
+        for canary in CANARIES:
+            self.assertNotIn(canary.lower(), text.lower())
+
+    def check_bundle(self, text):
+        self.assert_clean(text)
+        bundle = json.loads(text)
+        self.assertEqual(set(bundle), {"schemaVersion", "fireemuVersion", "profile", "productionExact", "edition", "uptimeMs",
+                                       "services", "rulesDenials", "missingIndexes", "functionErrors", "warnings"})
+        self.assertEqual((bundle["schemaVersion"], bundle["profile"], bundle["edition"]), (1, "strict", "standard"))
+        self.assertEqual("fireemu " + bundle["fireemuVersion"], subprocess.check_output([CLI, "--version"], text=True).strip())
+        self.assertIs(type(bundle["productionExact"]), bool)
+        self.assertGreaterEqual(bundle["uptimeMs"], 0)
+        self.assertLess(bundle["uptimeMs"], 60000)
+        services = bundle["services"]
+        for name in ("auth", "firestore", "storage", "database", "functions"):
+            self.assertTrue(services[name]["enabled"] or name == "auth", (name, services))
+            if services[name]["enabled"]:
+                self.assertGreater(services[name]["port"], 0)
+        self.assertEqual(services["hosting"], {"enabled": False})
+
+        denials = [(d["service"], d["method"], d["path"]) for d in bundle["rulesDenials"]]
+        for expected in (("firestore", "get", "orders/o1"), ("firestore", "get", "orders/[REDACTED]"),
+                         ("firestore", "list", "users/u1/notes"),
+                         ("storage", "get", "private/a.txt"), ("storage", "get", "t?[REDACTED]"),
+                         ("database", "read", "/orders"), ("database", "write", "/orders/o1"), ("database", "update", "/orders")):
+            self.assertIn(expected, denials)
+        first = next(d for d in bundle["rulesDenials"] if d["path"] == "orders/o1")
+        self.assertEqual({k: first[k] for k in ("database", "signedIn", "reason", "count")},
+                         {"database": "(default)", "signedIn": False, "reason": "no allow rule matched", "count": 1})
+
+        self.assertEqual(len(bundle["missingIndexes"]), 1, bundle["missingIndexes"])
+        missing = bundle["missingIndexes"][0]
+        self.assertEqual((missing["project"], missing["index"]["collectionGroup"]), ("demo-diag", "orders"))
+        self.assertEqual([f["fieldPath"] for f in missing["index"]["fields"]], ["total", "[REDACTED]", "__name__"])
+
+        errors = [(e["source"], e["message"]) for e in bundle["functionErrors"]]
+        self.assertEqual([m for s, m in errors if s == "log"], [
+            "TypeError: card is undefined at charge (index.js:12:3)", "request failed with [REDACTED]", '{"[REDACTED]',
+            "Set-[REDACTED]", "connect failed: postgres[REDACTED]", "sent [REDACTED]", "cannot load https://example.test/@scope/pkg"])
+        self.assertEqual([m for s, m in errors if s == "stderr"], [
+            "ReferenceError: stripe is not defined", "[REDACTED]", "[REDACTED]", "after the value"] + ["[REDACTED]"] * 8
+            + ["after the key"])
+        self.assertEqual({e.get("function") for e in bundle["functionErrors"] if e["source"] == "log"}, {"charge"})
+        notes = [w["message"] for w in bundle["warnings"]]
+        self.assertIn("retrying https://example.test/?[REDACTED]", notes)
+        self.assertIn("deprecated option", notes)
+        return bundle
+
+    def test_dump_on_failure(self):
+        dump = self.root / "bundle.json"
+        for end, code in (("3", 3), ("signal", 128 + signal.SIGTERM)):
+            with self.subTest(end=end):
+                # An older bundle is replaced, and one that anybody could read does not stay so.
+                dump.write_text("stale")
+                dump.chmod(0o644)
+                run = self.exec("--dump-on-failure", dump, command=self.client(end))
+                self.assertEqual(run.returncode, code, (run.stdout, run.stderr))
+                self.assertIn(f"note: diagnostic bundle written to {dump}\n", run.stderr)
+                self.assertEqual(run.stderr.count("diagnostic bundle"), 1)
+                self.assertEqual(stat.S_IMODE(dump.stat().st_mode), 0o600)
+                refused = json.loads(next(line for line in run.stdout.splitlines() if line.startswith("[")))
+                self.assertTrue(all(code >= 400 for code in refused), refused)
+                self.check_bundle(dump.read_text())
+        self.assertEqual([p.name for p in self.root.glob("bundle.json*")], ["bundle.json"])
+
+    def test_no_dump(self):
+        dump = self.root / "bundle.json"
+        run = self.exec("--dump-on-failure=" + str(dump), command=self.client("0"))
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertNotIn("diagnostic", run.stderr)
+        self.assertFalse(dump.exists())
+        run = self.exec(command=["false"], only="firestore")
+        self.assertEqual(run.returncode, 1, run.stderr)
+        self.assertNotIn("diagnostic", run.stderr)
+
+    def test_dump_problems(self):
+        """A bundle that cannot be written is reported and changes neither the file in the way nor the exit status."""
+        other = self.root / "other"
+        other.write_text("keep")
+        link = self.root / "link.json"
+        link.symlink_to(other)
+        directory = self.root / "directory"
+        directory.mkdir()
+        for target in (link, directory, self.root / "absent/bundle.json"):
+            with self.subTest(target=target.name):
+                run = self.exec("--dump-on-failure", target, command=["sh", "-c", "exit 7"], only="firestore")
+                self.assertEqual(run.returncode, 7, run.stderr)
+                self.assertIn(f"error: cannot write the diagnostic bundle to {target}: ", run.stderr)
+        self.assertEqual(other.read_text(), "keep")
+        self.assertTrue(link.is_symlink())
+        # A failed seed command is a failed run.
+        dump = self.root / "seed.json"
+        run = self.exec("--seed", "exit 4", "--dump-on-failure", dump, command=["true"], only="firestore")
+        self.assertEqual(run.returncode, 1, run.stderr)
+        self.assertEqual(json.loads(dump.read_text())["schemaVersion"], 1)
+
+    def test_dump_combinations(self):
+        """Every row of the table: how the option is written, how the run ends, what is at the target, which services run."""
+        with COMBINATIONS.open(newline="") as table:
+            rows = list(csv.DictReader(table, delimiter="\t"))
+        self.assertGreaterEqual(len(rows), 25)
+
+        def run(numbered):
+            number, row = numbered
+            home = self.root / f"row{number}"
+            home.mkdir()
+            target = {"orphan": home / "none/bundle.json"}.get(row["Target"], home / "bundle.json")
+            if row["Target"] == "file":
+                target.write_text("stale")
+            elif row["Target"] == "link":
+                (home / "other").write_text("keep")
+                target.symlink_to(home / "other")
+            elif row["Target"] == "directory":
+                target.mkdir()
+            before = sorted(p.name for p in home.iterdir())
+            options = ["--dump-on-failure", target] if row["Form"] == "space" else [f"--dump-on-failure={target}"]
+            if row["End"] == "seed":
+                options += ["--seed", "exit 4"]
+            script, code = {"zero": ("exit 0", 0), "one": ("exit 1", 1), "high": ("exit 200", 200), "seed": ("exit 0", 1),
+                            "signal": ("kill -TERM $$", 128 + signal.SIGTERM)}[row["End"]]
+            only = "firestore" if row["Services"] == "firestore" else "firestore,storage,database,functions"
+            return row, home, target, before, code, self.exec(*options, command=["sh", "-c", script], only=only)
+
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            for row, home, target, before, code, done in pool.map(run, enumerate(rows)):
+                with self.subTest(**row):
+                    self.assertEqual(done.returncode, code, done.stderr)
+                    wanted, writable = row["End"] != "zero", row["Target"] in ("absent", "file")
+                    self.assertEqual(done.stderr.count(f"note: diagnostic bundle written to {target}\n"), wanted and writable)
+                    self.assertEqual(done.stderr.count(f"error: cannot write the diagnostic bundle to {target}: "),
+                                     wanted and not writable)
+                    self.assertEqual(sorted(p.name for p in home.iterdir()),
+                                     ["bundle.json"] if wanted and row["Target"] == "absent" else before)
+                    if wanted and writable:
+                        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+                        enabled = {k for k, v in json.loads(target.read_text())["services"].items() if v["enabled"]}
+                        self.assertEqual("storage" in enabled, row["Services"] == "all")
+                    elif row["Target"] == "file":
+                        self.assertEqual(target.read_text(), "stale")
+                    elif row["Target"] == "link":
+                        self.assertTrue(target.is_symlink())
+                        self.assertEqual((home / "other").read_text(), "keep")
+
+    def test_usage(self):
+        for args, message in (
+                (["exec", "--dump-on-failure"], "--dump-on-failure needs a file"),
+                (["exec", "--dump-on-failure", "--", "true"], "--dump-on-failure needs a file"),
+                (["exec", "--dump-on-failure", "", "--", "true"], "--dump-on-failure needs a file"),
+                (["exec", "--dump-on-failure=", "--", "true"], "--dump-on-failure needs a non-empty value"),
+                (["exec", "--attach", "--dump-on-failure", "x", "--", "true"], "exec --attach does not accept --dump-on-failure"),
+                (["up", "--dump-on-failure", "x"], "--dump-on-failure"),
+                (["up", "--seed", "true", "--dump-on-failure", "x"], "works with exec, not up"),
+                (["ctl", "diagnose", "extra"], "ctl diagnose takes no argument")):
+            with self.subTest(args=args):
+                run = subprocess.run([CLI, *args], cwd=self.root, env=self.env, stdin=subprocess.DEVNULL, capture_output=True,
+                                     text=True, timeout=30)
+                self.assertEqual(run.returncode, 2, run.stderr)
+                self.assertIn(message, run.stderr)
+        for topic, text in (("exec", "--dump-on-failure <path>"), ("ctl", "diagnose")):
+            self.assertIn(text, subprocess.check_output([CLI, topic, "--help"], text=True, env=self.env))
+
+    def test_control_route(self):
+        """The route wants the control token on loopback too, and `ctl diagnose` prints what it answers."""
+        ready, log = self.root / "ready.json", self.root / "up.log"
+        with log.open("wb") as sink, subprocess.Popen(
+                [CLI, "up", "--project", "demo-diag", "--profile", "strict", "--only", "firestore,storage,database,functions",
+                 *PORTS, "--owner-stdin", "--ready-file", ready], cwd=self.root, env=self.env, stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL, stderr=sink) as daemon:
+            try:
+                deadline = time.monotonic() + 20
+                while not ready.exists():
+                    self.assertTrue(daemon.poll() is None and time.monotonic() < deadline, log.read_text())
+                    time.sleep(.02)
+                run = json.loads(ready.read_text())
+                url, token = run["controlUrl"].rstrip("/") + BUNDLE, run["controlToken"]
+                for headers in ({}, {"Authorization": "Bearer owner"}, {"Authorization": "Bearer " + token[:-1]},
+                                {"Authorization": token}, {"Cookie": "controlToken=" + token},
+                                {"Sec-Fetch-Site": "same-origin"}, {"Origin": "http://localhost:5000"}):
+                    for method in ("GET", "POST"):
+                        status, body, reply = ask(url, method, headers)
+                        self.assertIn(status, (401, 403), (method, headers, body))
+                        self.assertNotIn("schemaVersion", body)
+                self.assertEqual(ask(url + "?token=" + token)[0], 403)
+                owner = {"Authorization": "Bearer " + token}
+                self.assertEqual(ask(url, "POST", owner)[0], 405)
+                client = subprocess.run(self.client("0"), cwd=self.root, env={**self.env, **run["environment"]},
+                                        capture_output=True, text=True, timeout=30)
+                self.assertEqual(client.returncode, 0, client.stderr)
+                status, body, reply = ask(url, "GET", owner)
+                self.assertEqual((status, reply["Cache-Control"]), (200, "no-store"))
+                self.assertNotIn(token, body)
+                bundle = self.check_bundle(body)
+                printed = subprocess.run([CLI, "ctl", "--project", "demo-diag", "diagnose"], cwd=self.root, env=self.env,
+                                         capture_output=True, text=True, timeout=30)
+                self.assertEqual(printed.returncode, 0, printed.stderr)
+                shown = json.loads(printed.stdout)
+                self.assertGreaterEqual(shown.pop("uptimeMs"), bundle.pop("uptimeMs"))
+                self.assertEqual(shown, bundle)
+                daemon.stdin.close()
+                self.assertEqual(daemon.wait(15), 0, log.read_text())
+            finally:
+                if daemon.poll() is None:
+                    daemon.kill()
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
+        CLI = Path(sys.argv.pop(1)).resolve()
+    unittest.main()

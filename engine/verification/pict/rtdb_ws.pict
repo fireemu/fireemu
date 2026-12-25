@@ -1,0 +1,3 @@
+framing: single, split, continuation
+action: p, m, echo
+value: small, large, unicode

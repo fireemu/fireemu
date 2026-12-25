@@ -1,0 +1,6 @@
+POST /v1/projects/demo-project/databases/(default)/documents:commit HTTP/1.1
+Host: localhost:8080
+Authorization: Bearer owner
+Content-Length: 174
+
+{"writes":[{"transform":{"document":"projects/demo-project/databases/(default)/documents/items/d1","fieldTransforms":[{"fieldPath":"t","setToServerValue":"REQUEST_TIME"}]}}]}

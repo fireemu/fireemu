@@ -49,7 +49,7 @@ OWNED_RUNNERS = {
 OWNED_RUNNER_HELPER = ROOT / "tools/compat-inventory/owned_runner.py"
 SOURCE_RE = re.compile(r"[0-9a-f]{40}\Z")
 SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
-BUILD_COMMAND = ["cargo", "build", "--locked", "-p", "fireemu", "--message-format=json"]
+BUILD_COMMAND = ["make", "-C", "engine", "-j4", "build/femu_cli"]
 EXPECTED_CLEANUP = {"uidAbsent": True, "emailAbsent": True}
 
 

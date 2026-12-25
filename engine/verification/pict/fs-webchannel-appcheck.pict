@@ -1,0 +1,9 @@
+Source: none, http, form, query
+Credential: missing, invalid, valid, duplicate
+Replacement: none, same, invalid, different, rotated
+Database: same, other
+IF [Source] = "none" THEN [Credential] = "missing";
+IF [Source] <> "none" THEN [Credential] <> "missing";
+IF [Credential] = "duplicate" THEN [Source] = "http";
+IF [Credential] <> "valid" THEN [Replacement] = "none";
+IF [Database] = "other" THEN [Credential] = "valid" AND [Replacement] = "none";

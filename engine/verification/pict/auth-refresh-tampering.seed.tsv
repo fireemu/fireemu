@@ -1,0 +1,13 @@
+Profile	Scope	Part	Change	Clock
+exact	project	mac	flip	same
+exact	tenant	tenant	other	same
+exact	tenant	incarnation	other	later
+exact	project	uid	other	same
+exact	tenant	uid	other	same
+exact	custom	claims	flip	same
+exact	custom	claims	remove	later
+exact	custom	claims	other	same
+exact	project	mac	cut	same
+exact	tenant	mac	empty	same
+strict	custom	mac	remove	same
+strict	tenant	tenant	remove	same

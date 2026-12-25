@@ -1,0 +1,3 @@
+Profile: strict, emulator, exact
+Authentication: absent, permissive, production
+Credentials: absent, empty

@@ -1,0 +1,4 @@
+# pict-order: 3
+Command: init, up, emulators:start, exec, emulators:exec, env, clock, ctl, emulators:export, doctor, capabilities, config, show, lint, schema, help, version
+Shape: normal, help, topic, unknown, missing, invalid
+Suite: absent, live

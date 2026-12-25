@@ -13,6 +13,9 @@ from pathlib import Path
 import boundaries
 import pytest
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "compat-inventory"))
+from legacy_rust import is_legacy, read_bytes as read_legacy_bytes, read_text as read_legacy  # noqa: E402
+
 NONCE = "a" * 32
 FAMILIES = [
     "collection-id", "document-id", "subcollection-depth", "document-name",
@@ -149,7 +152,8 @@ def test_full_inventory_keeps_existing_four_limits_separate_and_is_not_execution
     existing = {c["limitId"] for c in value["separateExistingCoverage"]}
     assert len(ids) == 11 and len(existing) == 4 and not ids & existing
     for item in value["separateExistingCoverage"]:
-        assert (boundaries.ROOT / item["source"]).is_file()
+        source = item["source"]
+        assert read_legacy_bytes(source) if is_legacy(source) else (boundaries.ROOT / source).is_file()
     assert value["productionExecuted"] is False
     assert value["authorizesProduction"] is False
     assert value["nativeExecuted"] is False
@@ -217,7 +221,7 @@ def test_real_cli_writes_new_local_input_without_overwriting(tmp_path):
 
 def test_native_source_declares_all_three_handlers_for_every_family():
     # This is source wiring, not a successful Rust compilation or test run.
-    source = (boundaries.ROOT / "crates/fireemu-adapter-grpc/tests/write_boundary_corpus.rs").read_text()
+    source = read_legacy("crates/fireemu-adapter-grpc/tests/write_boundary_corpus.rs")
     families = re.findall(r'boundaries!\([\s\w,]*"([\w-]+)"\s*\);', source)
     assert sorted(families) == sorted(FAMILIES)
     assert 'exercise($patch' not in source

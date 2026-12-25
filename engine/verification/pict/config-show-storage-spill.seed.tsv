@@ -1,0 +1,5 @@
+Profile	Input	Storage
+emulator	json	omitted
+strict	firebase	both
+exact	toml	spill
+exact	json	boundary

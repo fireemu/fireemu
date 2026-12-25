@@ -1,0 +1,4 @@
+Profile: Emulator, Strict, Exact
+Origin: Absent, Enabled, Disabled, Combined
+Update: Enable, Disable, Clear, Parent, Other, Combined
+Publication: Fresh, Replace

@@ -1,0 +1,4 @@
+Type	Form	Group
+int32	packed	absent
+bool	mixed	before
+fixed64	unpacked	after

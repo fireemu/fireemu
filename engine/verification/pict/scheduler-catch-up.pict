@@ -1,0 +1,5 @@
+Profile: strict, emulator
+Running: None, Same
+Due: 999, 1000, 1001, 2001
+
+IF [Profile] = "strict" AND [Running] = "Same" THEN [Due] <> 2001;

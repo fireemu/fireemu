@@ -1,0 +1,8 @@
+Profile	Phase	Listing
+Emulator	EnabledOverwrite	Versions
+Emulator	Disabled	Versions
+Emulator	DisabledOverwrite	Versions
+Strict	DisabledOverwrite	Versions
+Emulator	DisabledOverwrite	Live
+Strict	Disabled	Live
+Strict	EnabledOverwrite	Live

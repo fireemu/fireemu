@@ -1,0 +1,3 @@
+Field: Id, Name, Phone, ClearPhone
+Boundary: Nul, C0End, AfterC0, BeforeDel, Del, C1Start, C1End, AfterC1
+Profile: Emulator, Strict, Exact

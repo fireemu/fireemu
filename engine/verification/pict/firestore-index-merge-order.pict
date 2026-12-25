@@ -1,0 +1,22 @@
+# pict-order: 3
+# An ordered query served by two composites: one carries the array field, its partner covers the other equalities.
+# Read by test_strict_firestore_4_index_merge_order_pict.
+# MEMBER: the query's array filter. POS: where the carrier holds the CONTAINS field (alone: it holds no equality).
+# EQ_DIR: the direction of the carrier's equality field. ORDER: the query's ordered field. SUFFIX: how the carrier
+# carries it. PARTNER: the other composite (overlap: it carries the array field too). SHARED: an equality on the array
+# field itself, covered or not by an ordered entry of the partner. SCOPE: the indexes' scope against the query's.
+# CATALOG: the order the two were created in. KIND: the request.
+MEMBER:  contains, containsany, any2
+POS:     first, middle, last, alone, after_order, doubled
+EQ_DIR:  asc, desc
+ORDER:   asc, desc, range
+SUFFIX:  match, wrong_direction, missing
+PARTNER: match, overlap, wrong_direction, missing
+SHARED:  no, uncovered, covered
+SCOPE:   same, group_index, collection_index
+CATALOG: carrier_first, partner_first
+KIND:    query, count
+
+IF [POS] = "alone" THEN [EQ_DIR] = "asc" AND [PARTNER] <> "overlap";
+IF [POS] = "after_order" THEN [SUFFIX] <> "missing";
+IF [PARTNER] = "missing" THEN [CATALOG] = "carrier_first" AND [SHARED] <> "covered";

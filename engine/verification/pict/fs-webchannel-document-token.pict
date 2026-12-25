@@ -1,0 +1,4 @@
+Profile: emulator, strict
+Document: missing, existing
+Source: initial-global, initial-current, update-global
+IF [Source] = "update-global" THEN [Document] = "existing";

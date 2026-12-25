@@ -1,0 +1,7 @@
+Profile	Repeat	Factors	Explicit
+strict	overwrite	two	prior
+emulator	overwrite	two	prior
+strict	overwrite	one	none
+emulator	once	two	none
+emulator	overwrite	one	prior
+strict	once	one	none

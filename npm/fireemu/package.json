@@ -9,7 +9,7 @@
     "firestore",
     "testing"
   ],
-  "homepage": "https://fireemu.github.io/fireemu/",
+  "homepage": "https://fireemu.github.io/",
   "bugs": "https://github.com/fireemu/fireemu/issues",
   "license": "Apache-2.0",
   "repository": {
@@ -33,6 +33,9 @@
     "testing-snapshot.mjs",
     "testing-queue.mjs",
     "testing-clock.mjs",
+    "testing-config.mjs",
+    "testing-copy-warning.mjs",
+    "testing-faults.mjs",
     "testing-process.mjs",
     "README.md",
     "LICENSE",

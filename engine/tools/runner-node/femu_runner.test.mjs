@@ -1,0 +1,304 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { symlink, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+const RUNNER = fileURLToPath(new URL("./femu_runner.mjs", import.meta.url));
+const PROJECT = "demo-runner";
+const SECRET = "runner-test-secret";
+
+// Load `source` in a real runner and pass its manifest and a caller for its loopback port to `body`.
+async function withRunner(source, body, env = {}, modules) {
+  const root = await mkdtemp(join(tmpdir(), "femu-runner-"));
+  await writeFile(join(root, "package.json"), '{"main":"index.cjs"}');
+  await writeFile(join(root, "index.cjs"), source);
+  if (modules) await symlink(modules, join(root, "node_modules"));
+  const child = spawn(process.execPath, [RUNNER, "--source", root], {
+    env: { ...process.env, ...env, GCLOUD_PROJECT: PROJECT, FIREEMU_RUNNER_SECRET: SECRET, FIREBASE_CONFIG: `{"projectId":"${PROJECT}"}` },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const closed = new Promise((resolve) => child.once("close", resolve));
+  try {
+    let diagnostics = "";
+    const results = new Map();
+    const hello = await new Promise((resolve, reject) => {
+      let buf = Buffer.alloc(0);
+      child.stderr.on("data", (chunk) => { diagnostics += chunk; });
+      child.once("error", reject);
+      child.once("close", (code) => reject(new Error(`runner exited ${code}: ${diagnostics}`)));
+      child.stdout.on("data", (chunk) => {
+        buf = Buffer.concat([buf, chunk]);
+        for (let nl; (nl = buf.indexOf(10)) >= 0;) {
+          const end = nl + 1 + Number(buf.subarray(0, nl));
+          if (buf.length < end) return;
+          const message = JSON.parse(buf.subarray(nl + 1, end));
+          buf = buf.subarray(end);
+          if (message.type === "hello") resolve(message);
+          if (message.type === "result") results.get(message.invocationId)?.(message);
+        }
+      });
+    });
+    const call = async (region, name, data = {}) => {
+      const response = await fetch(`http://127.0.0.1:${hello.httpPort}/${PROJECT}/${region}/${name}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-fireemu-runner-secret": SECRET },
+        body: JSON.stringify({ data }),
+      });
+      return { status: response.status, body: await response.text() };
+    };
+    // Deliver one background event as the daemon does.
+    const invoke = (name, trigger, event) => new Promise((resolve) => {
+      const invocationId = `inv-${results.size}`;
+      results.set(invocationId, resolve);
+      const frame = JSON.stringify({ type: "invoke", invocationId, function: name, entryPoint: name, trigger, event });
+      child.stdin.write(`${Buffer.byteLength(frame)}\n${frame}`);
+    });
+    await body(hello.manifest, call, hello.httpPort, () => diagnostics, invoke);
+  } finally {
+    child.stdin.end();
+    const timer = setTimeout(() => child.kill("SIGKILL"), 5000);
+    await closed;
+    clearTimeout(timer);
+    await rm(root, { recursive: true, force: true });
+  }
+}
+
+const REGIONS = ["us-west1", "us-east1"];
+
+test("every declared region of an export is registered and served", async () => {
+  const source = `
+    const regions = ${JSON.stringify(REGIONS)};
+    const http = () => (req, res) => res.end("http");
+    const callable = () => Object.assign(() => {}, { run: () => "callable" });
+    const list = (value) => ({ value: () => value });
+    exports.http2 = Object.assign(http(), { __endpoint: { platform: "gcfv2", region: regions, httpsTrigger: {} } });
+    exports.call2 = Object.assign(callable(), { __endpoint: { platform: "gcfv2", region: regions, callableTrigger: {} } });
+    exports.http1 = Object.assign(http(), { __endpoint: { platform: "gcfv1", region: regions, httpsTrigger: {} } });
+    exports.call1 = Object.assign(callable(), { __endpoint: { platform: "gcfv1", region: regions, callableTrigger: {} } });
+    exports.old1 = Object.assign(http(), { __trigger: { regions, httpsTrigger: {} } });
+    exports.oldcall1 = Object.assign(callable(), {
+      __trigger: { regions, httpsTrigger: {}, labels: { "deployment-callable": "true" } } });
+    exports.direct = Object.assign(http(), { __femuTrigger: { region: regions, trigger: { type: "http" } } });
+    exports.param = Object.assign(http(), { __endpoint: { platform: "gcfv2", region: list(regions), httpsTrigger: {} } });
+    exports.repeated = Object.assign(http(), {
+      __endpoint: { platform: "gcfv2", region: [...regions, regions[0]], httpsTrigger: {} } });
+    exports.single = Object.assign(http(), { __endpoint: { platform: "gcfv2", region: "us-west1", httpsTrigger: {} } });
+    exports.none = Object.assign(http(), { __endpoint: { platform: "gcfv2", region: [], httpsTrigger: {} } });
+    exports.queue2 = Object.assign(http(), { __endpoint: { platform: "gcfv2", region: regions, taskQueueTrigger: {} } });
+    exports.queue1 = Object.assign(http(), { __trigger: { regions, taskQueueTrigger: {} } });
+  `;
+  await withRunner(source, async (manifest, call) => {
+    const placed = {};
+    for (const fn of manifest.functions) (placed[fn.name] ??= []).push(fn.region);
+    const both = ["http2", "call2", "http1", "call1", "old1", "oldcall1", "direct", "param", "repeated", "queue2", "queue1"];
+    assert.deepEqual(placed, {
+      ...Object.fromEntries(both.map((name) => [name, REGIONS])), single: ["us-west1"], none: ["us-central1"],
+    });
+    assert(manifest.functions.every((fn) => !("regions" in fn)));
+
+    for (const name of both.filter((entry) => !entry.startsWith("queue"))) {
+      const expected = name.includes("call") ? '{"result":"callable"}' : "http";
+      for (const region of REGIONS) assert.deepEqual(await call(region, name), { status: 200, body: expected }, `${name} ${region}`);
+      assert.equal((await call("us-central1", name)).status, 404, name);
+    }
+    assert.equal((await call("us-east1", "single")).status, 404);
+    assert.equal((await call("us-central1", "none")).status, 200);
+  });
+});
+
+test("a trigger without a regional address keeps one registration, so one event runs it once", async () => {
+  const source = `
+    const regions = ${JSON.stringify(REGIONS)};
+    const define = (name, options) => { exports[name] = Object.assign(
+      async () => { throw new Error("ran"); }, options); };
+    const pubsub = { eventType: "google.pubsub.topic.publish", resource: "projects/${PROJECT}/topics/t" };
+    define("topic1", { __endpoint: { platform: "gcfv1", region: regions,
+      eventTrigger: { eventType: pubsub.eventType, eventFilters: { resource: pubsub.resource } } } });
+    define("topic2", { __endpoint: { platform: "gcfv2", region: regions,
+      eventTrigger: { eventType: "google.cloud.pubsub.topic.v1.messagePublished", eventFilters: { topic: "t" } } } });
+    define("old", { __trigger: { regions, eventTrigger: pubsub } });
+    define("direct", { __femuTrigger: { region: regions, trigger: { type: "pubsub", topic: "t" } } });
+    define("tick", { __endpoint: { platform: "gcfv2", region: regions, scheduleTrigger: { schedule: "every 5 minutes" } } });
+    define("before", { __endpoint: { platform: "gcfv2", region: regions,
+      blockingTrigger: { eventType: "providers/cloud.auth/eventTypes/user.beforeCreate", options: {} } } });
+  `;
+  await withRunner(source, async (manifest) => {
+    assert.deepEqual(manifest.functions.map((fn) => [fn.name, fn.region, fn.trigger.type]), [
+      ["topic1", "pubsub"], ["topic2", "pubsub"], ["old", "pubsub"], ["direct", "pubsub"], ["tick", "schedule"],
+      ["before", "blockingAuth"],
+    ].map(([name, type]) => [name, REGIONS[0], type]));
+    assert(manifest.functions.every((fn) => !("regions" in fn)));
+    assert.deepEqual(manifest.ignored ?? [], []);
+  });
+});
+
+test("2nd gen Auth user events keep their tenant filter and reach the handler as CloudEvents", async () => {
+  const created = "google.firebase.auth.user.v2.created";
+  const deleted = "google.firebase.auth.user.v2.deleted";
+  const source = `
+    // A rejected event is the way a handler hands its argument back.
+    const define = (name, eventTrigger) => { exports[name] = Object.assign(
+      async (event) => { throw new Error("got " + JSON.stringify(event)); },
+      { __endpoint: { platform: "gcfv2", region: ["us-central1"], eventTrigger } }); };
+    define("created", { eventType: "${created}", eventFilters: {}, retry: true, region: "global" });
+    define("deleted", { eventType: "${deleted}", eventFilters: { tenantid: "acme-1" }, retry: false, region: "global" });
+    define("param", { eventType: "${created}", eventFilters: { tenantid: { value: () => "acme-2" } }, retry: false });
+    define("empty", { eventType: "${created}", eventFilters: { tenantid: "" }, retry: false });
+    define("custom", { eventType: "${created}", channel: "locations/us-central1/channels/c", eventFilters: {} });
+  `;
+  await withRunner(source, async (manifest, _call, _port, _diagnostics, invoke) => {
+    const spec = (name) => manifest.functions.find((fn) => fn.name === name);
+    assert.deepEqual(spec("created").trigger, { type: "auth", eventType: created });
+    assert.equal(spec("created").retry, true);
+    assert.equal(spec("created").region, "us-central1");
+    assert.deepEqual(spec("deleted").trigger, { type: "auth", eventType: deleted, tenantId: "acme-1" });
+    assert.deepEqual(spec("param").trigger, { type: "auth", eventType: created, tenantId: "acme-2" });
+    assert.deepEqual(spec("empty").trigger, { type: "auth", eventType: created });
+    assert.equal(spec("custom").trigger.type, "eventarc");
+    assert.deepEqual(manifest.ignored ?? [], []);
+
+    const event = { specversion: "1.0", id: "e1", source: `//identitytoolkit.googleapis.com/projects/${PROJECT}`,
+      type: deleted, time: "2026-01-02T03:04:05.000Z", subject: "users/u1", tenantid: "acme-1",
+      data: { oldValue: { uid: "u1", metadata: { createTime: "2026-01-02T03:04:05Z" } } } };
+    const result = await invoke("deleted", "auth", event);
+    assert.equal(result.ok, false);
+    assert.deepEqual(JSON.parse(JSON.stringify(result).match(/got (\{.*?\}\}\}\})/)[1].replaceAll('\\"', '"')), event);
+  });
+});
+
+const BLOCKING = `
+  const events = "providers/cloud.auth/eventTypes/user.";
+  // A rejected call is the only way a handler can hand its arguments back.
+  const echo = (...args) => { throw Object.assign(new Error(JSON.stringify({ count: args.length, args })),
+    { code: "invalid-argument", httpErrorCode: { canonicalName: "INVALID_ARGUMENT", status: 400 } }); };
+  for (const generation of [1, 2]) {
+    for (const event of ["beforeCreate", "beforeSignIn", "beforeSendEmail", "beforeSendSms"]) {
+      exports[event + generation] = Object.assign((...args) => echo(...args), {
+        __endpoint: { platform: "gcfv" + generation, blockingTrigger: { eventType: events + event } } });
+    }
+  }
+`;
+
+function jwt(claims) {
+  const part = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
+  return `${part({ alg: "none" })}.${part(claims)}.`;
+}
+
+async function received(call, name, data) {
+  const { status, body } = await call("us-central1", name, data);
+  assert.equal(status, 400, body);
+  const { count, args } = JSON.parse(JSON.parse(body).error.message);
+  return { count, args, event: args.at(-1) };
+}
+
+test("blocking events carry additionalUserInfo and the sign-in method", async () => {
+  await withRunner(BLOCKING, async (_manifest, call) => {
+    const signIn = async (name, method, rawUserInfo, extra = {}) => {
+      const token = { jwt: jwt({ event_id: "e", event_type: name.slice(0, -1), sign_in_method: method, raw_user_info: rawUserInfo,
+        user_record: { uid: "u", email: "a@example.com" }, ...extra }) };
+      const plain = { user: { uid: "u", email: "a@example.com" }, context: {
+        eventType: `providers/cloud.auth/eventTypes/user.${name.slice(0, -1)}`, signInMethod: method, rawUserInfo } };
+      const fromToken = await received(call, name, token);
+      const fromPlain = await received(call, name, plain);
+      assert.equal(fromToken.count, name.endsWith("1") ? 2 : 1);
+      assert.equal((name.endsWith("1") ? fromToken.args[0] : fromToken.event.data).uid, "u");
+      assert.equal(fromPlain.event.eventType, fromToken.event.eventType);
+      const { recaptchaScore, ...info } = fromToken.event.additionalUserInfo;
+      assert.deepEqual(fromPlain.event.additionalUserInfo, info);
+      return fromToken.event;
+    };
+    const prefix = "providers/cloud.auth/eventTypes/user.";
+    for (const generation of [1, 2]) {
+      const created = await signIn(`beforeCreate${generation}`, "password", undefined, { recaptcha_score: 0.5 });
+      assert.equal(created.eventType, `${prefix}beforeCreate:password`);
+      assert.deepEqual(created.additionalUserInfo, { providerId: "password", isNewUser: true, recaptchaScore: 0.5 });
+
+      const github = await signIn(`beforeSignIn${generation}`, "github.com", '{"login":"octo","id":1}');
+      assert.equal(github.eventType, `${prefix}beforeSignIn:github.com`);
+      assert.deepEqual(github.additionalUserInfo,
+        { providerId: "github.com", profile: { login: "octo", id: 1 }, username: "octo", isNewUser: false });
+    }
+    const twitter = await signIn("beforeCreate2", "twitter.com", '{"screen_name":"bird"}');
+    assert.equal(twitter.additionalUserInfo.username, "bird");
+    const link = await signIn("beforeSignIn2", "emailLink", "not json");
+    assert.equal(link.eventType, `${prefix}beforeSignIn:emailLink`);
+    assert.deepEqual(link.additionalUserInfo, { providerId: "password", isNewUser: false });
+    const bare = await signIn("beforeCreate2", undefined, undefined);
+    assert.equal(bare.eventType, `${prefix}beforeCreate`);
+  });
+});
+
+test("email and SMS events carry the address and no user", async () => {
+  await withRunner(BLOCKING, async (_manifest, call) => {
+    const prefix = "providers/cloud.auth/eventTypes/user.";
+    for (const generation of [1, 2]) {
+      const token = { jwt: jwt({ event_id: "e", event_type: "beforeSendEmail", email: "a@example.com", email_type: "PASSWORD_RESET" }) };
+      const plain = { user: {}, context: { eventType: `${prefix}beforeSendEmail`, email: "a@example.com", emailType: "PASSWORD_RESET" } };
+      for (const data of [token, plain]) {
+        const { count, event } = await received(call, `beforeSendEmail${generation}`, data);
+        assert.equal(count, 1);
+        assert.equal(event.eventType, `${prefix}beforeSendEmail`);
+        assert.equal(event.emailType, "PASSWORD_RESET");
+        assert.equal(event.data, undefined);
+        assert.deepEqual(event.additionalUserInfo, { isNewUser: false, email: "a@example.com" });
+      }
+      const sms = await received(call, `beforeSendSms${generation}`,
+        { jwt: jwt({ event_id: "e", event_type: "beforeSendSms", sign_in_method: "phone", phone_number: "+15550100" }) });
+      assert.equal(sms.count, 1);
+      assert.equal(sms.event.eventType, `${prefix}beforeSendSms:phone`);
+      assert.deepEqual(sms.event.additionalUserInfo, { providerId: "phone", isNewUser: false, phoneNumber: "+15550100" });
+    }
+  });
+});
+
+const modules = process.env.FIREEMU_TEST_NODE_MODULES;
+for (const enabled of [false, true]) {
+  test(`strict SDK CORS with loopback extension ${enabled}`, { skip: !modules && "Set FIREEMU_TEST_NODE_MODULES to the SDK smoke node_modules directory" }, async () => {
+    await withRunner(`
+      const {onRequest, onCall} = require("firebase-functions/v2/https");
+      const handler = (req, res) => res.end("ok");
+      const cors = ["https://prod.example"];
+      exports.http = onRequest({cors}, handler);
+      exports.wild = onRequest({cors: "*"}, handler);
+      exports.allowed = onRequest({cors: /^https?:/}, handler);
+      exports.multiple = onRequest({cors: [...cors, "https://other.example"]}, handler);
+      exports.text = onRequest({cors: cors[0]}, handler);
+      exports.regex = onRequest({cors: /^https:\\/\\/prod[.]example$/}, handler);
+      exports.off = onRequest({cors: false}, handler);
+      exports.plain = onRequest(handler);
+      exports.call = onCall({cors}, () => "ok");
+      exports.disabled = onCall({cors: false}, () => "ok");
+    `, async (_, __, port, diagnostics) => {
+      const local = ["http://localhost:3000", "http://127.0.0.1:5173", "http://[::1]:3000", "https://localhost", "https://localhost:65535"];
+      for (const name of ["wild", "allowed"]) {
+        const response = await fetch(`http://127.0.0.1:${port}/${PROJECT}/us-central1/${name}`, {
+          headers: { origin: local[0], "x-fireemu-runner-secret": SECRET },
+        });
+        await response.text();
+        assert.equal(response.headers.get("access-control-allow-origin"), name === "wild" ? "*" : local[0]);
+      }
+      for (const name of ["off", "plain", "disabled", "http", "multiple", "text", "regex", "call"]) {
+        const active = !["off", "plain", "disabled"].includes(name);
+        for (const origin of ["https://evil.example", "http://localhost.evil.example", "http://127.0.0.1.evil.com",
+          "http://localhost:65536", "http://localhost/", "https://prod.example", ...local]) {
+          for (const method of ["OPTIONS", name === "call" || name === "disabled" ? "POST" : "GET"]) {
+            const r = await fetch(`http://127.0.0.1:${port}/${PROJECT}/us-central1/${name}`, {
+              method, headers: { origin, "x-fireemu-runner-secret": SECRET, "content-type": "application/json" },
+              body: method === "POST" ? '{"data":{}}' : undefined,
+            });
+            await r.text();
+            const granted = active && (origin === "https://prod.example" || enabled && local.includes(origin));
+            assert.equal(r.headers.get("access-control-allow-origin") === origin, granted, JSON.stringify({name, origin, method}));
+            if (granted && local.includes(origin)) assert.match(r.headers.get("vary"), /\bOrigin\b/i);
+            if (!active) assert.equal(r.headers.get("access-control-allow-origin"), null);
+          }
+        }
+        if (!active) assert.doesNotMatch(diagnostics(), /allowLocalhostOrigins/);
+      }
+      assert.equal(diagnostics().split("functions.allowLocalhostOrigins").length - 1, enabled ? 0 : 1);
+    }, { FIREEMU_HTTP_PROFILE: "strict", FIREEMU_FN_ALLOW_LOCALHOST_ORIGINS: String(Number(enabled)) }, modules);
+  });
+}

@@ -1,0 +1,6 @@
+Clock: Host, Zero, Carry, Maximum
+Scope: Missing, Named, Default, Full
+Hook: Absent, One, Wrong, OtherRegion, Duplicate, Disabled
+Controls: Disabled, All, Subset, Stopping
+Data: Missing, Empty, Quoted, Invalid, Nested
+Rows: Empty, Single, Multiple, Truncated

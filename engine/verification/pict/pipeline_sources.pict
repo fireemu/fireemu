@@ -1,0 +1,5 @@
+# pict-order: 4
+Profile: emulator, strict
+Placement: outer, union
+Transport: REST, gRPC
+Source: collection, collection_group, documents, database

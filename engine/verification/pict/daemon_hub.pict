@@ -1,0 +1,3 @@
+Port: default, auto, disabled, explicit, firebase, busy, conflict
+UI: auto, disabled
+Origin: absent, local, foreign

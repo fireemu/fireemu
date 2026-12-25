@@ -24,9 +24,6 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
   conformance:
     runs-on: ubuntu-latest
@@ -36,10 +33,8 @@ jobs:
       # fails on a shallow clone.
       - uses: actions/checkout@v4.4.0
         with:
+          persist-credentials: false
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@v1
-        with:
-          toolchain: stable
       - uses: pnpm/action-setup@v4.3.0
         with:
           version: 10.32.1
@@ -80,16 +75,18 @@ jobs:
           pnpm -C conformance run fmt:check
 
       - name: build fireemu
-        run: cargo build --release -p fireemu
+        run: |
+          sudo apt-get update && sudo apt-get install -y musl-tools
+          scripts/build-engine.sh --out build/fireemu
 
       - name: replay against the committed fixtures
         env:
-          FIREEMU_BIN: ${{ github.workspace }}/target/release/fireemu
+          FIREEMU_BIN: ${{ github.workspace }}/build/fireemu
         run: pnpm -C conformance run check
 
       - name: replay the Firestore semantics matrix against the committed baseline
         env:
-          FIREEMU_BIN: ${{ github.workspace }}/target/release/fireemu
+          FIREEMU_BIN: ${{ github.workspace }}/build/fireemu
         run: pnpm -C conformance run firestore:check
 
       # The strict profile (productionExact) serves the HOSTING production corpus on loopback and must
@@ -97,13 +94,13 @@ jobs:
       # runs this test too, but skips it without a binary.
       - name: strict replay of the Hosting recordings
         env:
-          FIREEMU_BIN: ${{ github.workspace }}/target/release/fireemu
+          FIREEMU_BIN: ${{ github.workspace }}/build/fireemu
         run: node --test conformance/src/hosting-production/strict-replay.test.mjs
 
       # The same for the task queue program: strict (productionExact) against the two recordings of 2026-11-11.
       - name: strict replay of the task queue recordings
         env:
-          FIREEMU_BIN: ${{ github.workspace }}/target/release/fireemu
+          FIREEMU_BIN: ${{ github.workspace }}/build/fireemu
         run: node --test conformance/src/task-queue-production/strict-replay.test.mjs
 
       # The same for the FS-DATA-WRITE Batch 3 recordings of 2026-11-17 (the two production attempts of
@@ -111,7 +108,7 @@ jobs:
       # Write-stream delete): strict against all 64 recipes, in both local attempts.
       - name: strict replay of the Batch 3 write-limit recordings
         env:
-          FIREEMU_BIN: ${{ github.workspace }}/target/release/fireemu
+          FIREEMU_BIN: ${{ github.workspace }}/build/fireemu
         run: node --test conformance/src/fs-write-limits-replay.test.mjs
 
       # `record` re-derives the fixtures from the official emulators. It never commits: a
@@ -120,7 +117,7 @@ jobs:
       - name: re-record against the official Local Emulator Suite
         if: inputs.mode == 'record'
         env:
-          FIREEMU_BIN: ${{ github.workspace }}/target/release/fireemu
+          FIREEMU_BIN: ${{ github.workspace }}/build/fireemu
         run: pnpm -C conformance run oracle
 
       - name: report the fixture diff

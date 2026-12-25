@@ -1,0 +1,4 @@
+Profile: Strict, Emulator, Exact
+Credentials: Anonymous, Password, Upgrade, MissingEmail, MissingPassword
+Display: Omitted, Null, Number, Array, Object, Text, Nul, C0Last, Del, C1First, C1Last
+LocalId: Omitted, Null, Text, Number

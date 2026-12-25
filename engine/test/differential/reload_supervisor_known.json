@@ -1,0 +1,17 @@
+{
+  "queryScope": {
+    "reference": "error: unsupported queryScope BAD\n\r\u001b[31m\n",
+    "native": "error: unsupported queryScope BAD\\x0a\\x0d\\x1b[31m\n",
+    "reason": "Escape untrusted index scope bytes to prevent forged log lines and terminal commands."
+  },
+  "fieldPath": {
+    "reference": "error: field override BAD\n\r\u001b[31m: ttl must be a boolean\n",
+    "native": "error: field override BAD\\x0a\\x0d\\x1b[31m: ttl must be a boolean\n",
+    "reason": "Escape untrusted field names to prevent forged log lines and terminal commands."
+  },
+  "indexPath": {
+    "reference": "error: <dir>/BAD\n\r\u001b[31m.json: No such file or directory (os error 2)\n",
+    "native": "error: firebase.json: firestore.indexes must be a path without control characters\n",
+    "reason": "Reject control characters in configured paths before opening files or printing the path."
+  }
+}

@@ -1,0 +1,11 @@
+Profile	Order	Check	Action	Value
+Emulator	Ascending	Disabled	DeleteFirst	Simple
+Emulator	Descending	Disabled	DeleteAll	Path
+Emulator	Middle	Enabled	DeleteMiddle	Colon
+Emulator	Middle	Disabled	Replace	Simple
+Strict	Ascending	Enabled	DeleteFirst	Simple
+Strict	Descending	Disabled	DeleteAll	Path
+Strict	Middle	Enabled	Replace	Colon
+Exact	Ascending	Disabled	Refresh	Simple
+Exact	Descending	Enabled	DeleteMiddle	Path
+Exact	Middle	Disabled	DeleteFirst	Colon

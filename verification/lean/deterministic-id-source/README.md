@@ -1,6 +1,6 @@
 # Deterministic ID streams in Lean 4
 
-This model specifies the public `DeterministicIdSource` and `SplitMix64` behavior in [determinism.rs](../../../crates/fireemu-core-types/src/determinism.rs). Its history projection defines the ordinal of each call by counting occurrences of its kind in the prefix. The mixing functions operate on exact 64-bit words. The packed identifier pairs the derived stream key with a mixed counter.
+This model specifies the public `DeterministicIdSource` and `SplitMix64` behavior in [determinism.rs](https://github.com/fireemu/fireemu/blob/legacy/rust-v0/crates/fireemu-core-types/src/determinism.rs). Its history projection defines the ordinal of each call by counting occurrences of its kind in the prefix. The mixing functions operate on exact 64-bit words. The packed identifier pairs the derived stream key with a mixed counter.
 
 ## Properties
 
@@ -16,7 +16,7 @@ The mathematical history has natural-number length, while the executable API wra
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-types/tests/fixtures/lean-deterministic-id-source.corpus
+lake exe corpus > lean-deterministic-id-source.corpus
 ```
 
 Run `cargo nextest run -p fireemu-core-types -E 'binary(deterministic_id_source_lean_corpus)'` from the repository root. The test replays the complete session, seed and interleaving matrix and the seeded raw and bounded draw cases. The ordinary Rust tests only read the checked-in corpus.

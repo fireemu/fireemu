@@ -17,10 +17,18 @@ function replaceOnce(source, before, after, name) {
   return source.slice(0, first) + after + source.slice(first + before.length);
 }
 
+function wrapCorsImport(source) {
+  return source.replace(
+    'import cors from "cors";',
+    `import originalCors from "cors"; const cors = ${REGISTRY}.wrapCors ? ${REGISTRY}.wrapCors(originalCors) : originalCors;`,
+  );
+}
+
 function transform(source, name) {
   if (name === "commonHttps") {
-    let next = replaceOnce(
-      source,
+    let next = wrapCorsImport(source);
+    next = replaceOnce(
+      next,
       "function onCallHandler(options, handler, version) {",
       "function fireemuOriginalOnCallHandler(options, handler, version) {",
       "onCallHandler",
@@ -73,6 +81,12 @@ export async function load(url, context, nextLoad) {
   const source = Buffer.isBuffer(result.source)
     ? result.source.toString("utf8")
     : String(result.source ?? "");
+  if (name === "httpCors") {
+    return {
+      ...result,
+      source: wrapCorsImport(source),
+    };
+  }
   try {
     const transformed = transform(source, name);
     return {

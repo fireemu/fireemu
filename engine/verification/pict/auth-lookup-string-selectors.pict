@@ -1,0 +1,4 @@
+Profile: Strict, Emulator, Exact
+Field: localId, email, phoneNumber
+Shape: String, Array, Repeated
+Match: Hit, Miss

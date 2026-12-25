@@ -18,7 +18,7 @@ import { Tabs, TabItem } from '@astrojs/starlight/components';
 | Linux（Alpine・distrolessを含むglibc/musl環境） | x86-64、arm64 |
 | Windows 10以降 | x86-64 |
 
-Node.jsのCloud Functionsを動かすには、コードベースに`firebase-functions` v6またはv7が必要です。Pythonコードベースの場合は、Python 3.10〜3.14と`firebase-functions`を導入した専用`venv`を用意してください（macOS/Linux対応。詳しくは[Cloud Functions（Python）](../../products/functions-python/)を参照）。
+Node.jsのCloud Functionsを動かすには、コードベースに`firebase-functions` v6またはv7が必要です。Pythonコードベースの場合は、Python 3.10〜3.15と`firebase-functions`を導入した専用`venv`を用意してください（macOS/Linux対応。詳しくは[Cloud Functions（Python）](../../products/functions-python/)を参照）。
 
 ## インストール
 
@@ -64,17 +64,17 @@ GitHub Releasesから単体バイナリを取得し、`SHA256SUMS`を自動検�
 
 ```sh
 # macOS / Linux
-curl -fsSL https://fireemu.github.io/fireemu/install.sh | sh
+curl -fsSL https://fireemu.github.io/install.sh | sh
 
 # バージョン固定とGitHub Build Provenance検証を有効化（gh CLIが必要）
-FIREEMU_VERSION=0.74.0 FIREEMU_VERIFY_ATTESTATION=1 \
-  sh -c "$(curl -fsSL https://fireemu.github.io/fireemu/install.sh)"
+FIREEMU_VERSION=1.0.0 FIREEMU_VERIFY_ATTESTATION=1 \
+  sh -c "$(curl -fsSL https://fireemu.github.io/install.sh)"
 ```
 
 Windows（PowerShell）の場合:
 
 ```powershell
-irm https://fireemu.github.io/fireemu/install.ps1 | iex
+irm https://fireemu.github.io/install.ps1 | iex
 ```
 
 `mise`や`aqua`で宣言的にバージョン固定・検証したい場合は[`packaging/aqua/registry.yaml`](https://github.com/fireemu/fireemu/blob/main/packaging/aqua/registry.yaml)を利用できます。[GitHub Releases](https://github.com/fireemu/fireemu/releases)からアーカイブと`SHA256SUMS`を直接取得することも可能です。

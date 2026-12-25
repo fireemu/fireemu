@@ -1,0 +1,10 @@
+Profile	Auth	Firestore	Storage	Dotenv
+strict	off	off	off	absent
+emulator	on	off	off	absent
+emulator	off	on	off	absent
+strict	off	on	on	fixture
+strict	on	off	on	fixture
+emulator	on	on	off	fixture
+emulator	off	off	on	fixture
+emulator	on	on	on	fixture
+strict	on	on	on	absent

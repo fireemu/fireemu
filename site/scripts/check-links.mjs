@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { localeCodes, splitLocale } from '../src/i18n/locales.mjs';
 
 const dist = fileURLToPath(new URL('../dist/', import.meta.url));
-const base = (process.env.FIREEMU_SITE_BASE ?? '/fireemu').replace(/\/$/, '');
+const base = (process.env.FIREEMU_SITE_BASE ?? '/').replace(/\/$/, '');
 
 /** Every index.html under dist, without following links into asset folders. */
 function pages(dir, out = []) {
@@ -19,7 +19,7 @@ function pages(dir, out = []) {
 		if (name === '_astro' || name === 'pagefind') continue;
 		const path = join(dir, name);
 		if (statSync(path).isDirectory()) pages(path, out);
-		else if (name.endsWith('.html')) out.push(path);
+		else if (name.endsWith('.html') && !/^google[0-9a-f]+\.html$/i.test(name)) out.push(path);
 	}
 	return out;
 }

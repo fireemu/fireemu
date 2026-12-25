@@ -49,7 +49,8 @@ def test_rehash_cannot_turn_preparation_into_authority(report,field):
 
 def test_source_and_historical_hashes_are_exact_and_immutable(report):
     for path,expected in (report['sourceBinding']|report['historicalReferences']).items():
-        assert hashlib.sha256((p.ROOT/path).read_bytes()).hexdigest()==expected
+        payload=p.read_legacy(path) if p.is_legacy(path) else (p.ROOT/path).read_bytes()
+        assert hashlib.sha256(payload).hexdigest()==expected
 
 
 def test_safe_publication_does_not_overwrite_or_follow_links(report,tmp_path):
@@ -66,6 +67,7 @@ def test_missing_or_symlink_source_is_not_accepted(tmp_path):
     (tmp_path/'alias').symlink_to(tmp_path/'source')
     with pytest.raises(ValueError):p.source_binding(tmp_path,('alias',))
     with pytest.raises(FileNotFoundError):p.source_binding(tmp_path,('missing',))
+    with pytest.raises(FileNotFoundError):p.source_binding(tmp_path,('crates/missing.rs',))
 
 @pytest.mark.parametrize('nonce',[None,'A'*32,'a'*31,'a'*33,False,'../outside'])
 def test_nonce_is_strict(nonce):

@@ -1,0 +1,11 @@
+# Per-file test selection unit for tmtc (test_files in tmt.toml). List one suite name from test/test_main.c per line.
+# Verifies processing time scales linearly on MiB-scale inputs for base layers (HTTP/1, HPACK, gRPC, WebSocket, RE2, JSON, Hosting); fails on quadratic growth.
+test_base_scale_http1
+test_base_scale_hpack
+test_base_scale_grpc
+test_base_scale_ws
+test_base_scale_re2
+test_base_scale_json
+test_base_scale_hosting
+test_base_scale_codec
+test_base_scale_server_chunked

@@ -1,0 +1,11 @@
+# Per-file test selection unit for tmtc (test_files in tmt.toml). List one suite name from test/test_main.c per line.
+# Groups run in filename order, so assign lower numbers to faster groups.
+test_appcheck_rsa_primitives
+test_appcheck_configuration
+test_appcheck_exchange_and_jwks
+test_appcheck_verifier
+test_appcheck_admission_and_observations
+test_appcheck_debug_token_management
+test_appcheck_server_enforced
+test_appcheck_default_reset_entropy
+test_appcheck_server_disabled

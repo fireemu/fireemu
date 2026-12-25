@@ -1,7 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import {
 	AREAS,
+	archivedEvidence,
 	productSurfaceRows,
 	productionAreaRows,
 	verifiedAreaCount,
@@ -154,6 +156,49 @@ test('Remote Config is registered as a production compatibility area', async () 
 	assert.ok(row.knownDifferences.some((reason) => reason.includes("scoped Installations fixture")));
 	const trigger = record.conditions.find((condition) => condition.conditionId === 'REMOTE-CONFIG/publish-trigger');
 	assert.ok(trigger?.localEvidence?.includes('crates/fireemu/tests/functions_remote_config.rs'));
+	assert.ok(row.archivedEvidence.some(({ href }) =>
+		href === 'https://github.com/fireemu/fireemu/blob/legacy/rust-v0/crates/fireemu/tests/functions_remote_config.rs'));
+});
+
+test('archived Rust evidence links to the archive branch, and nothing else does', () => {
+	const base = 'https://github.com/fireemu/fireemu/blob/legacy/rust-v0/';
+	for (const [text, path] of [
+		['crates/a/tests/b.rs', 'crates/a/tests/b.rs'],
+		['crates/a/tests/b.rs#some_test', 'crates/a/tests/b.rs'],
+		['crates/a/tests/b.rs:some_test', 'crates/a/tests/b.rs'],
+		['crates/a/tests/b.rs: 3 passed', 'crates/a/tests/b.rs'],
+		['verification/quint/Model.qnt', 'verification/quint/Model.qnt'],
+		['verification/kani/proof.rs', 'verification/kani/proof.rs'],
+		['legacy/rust-v0:tools/old/check.rs#check', 'tools/old/check.rs'],
+	]) {
+		assert.deepEqual(archivedEvidence(text), { path, href: base + path }, text);
+	}
+	for (const text of [
+		'verification/tla/Model.tla',
+		'verification/requirements/requirements.json',
+		'tools/old/check.rs',
+		'see crates/a/tests/b.rs',
+		'legacy/rust-v0:',
+		'legacy/rust-v0:/etc/passwd',
+	]) {
+		assert.equal(archivedEvidence(text), null, text);
+	}
+});
+
+test('an area lists each archived file it cites once', () => {
+	const [row] = productionAreaRows([
+		closure('RTDB', ['VERIFIED'], { tests: ['crates/b.rs#x', 'crates/a.rs', { also: 'crates/b.rs#y' }, 'docs/a.md'] }),
+	]);
+	assert.deepEqual(row.archivedEvidence.map(({ path }) => path), ['crates/a.rs', 'crates/b.rs']);
+});
+
+test('the site links exactly the archived files the closure lock pins', async () => {
+	const { findRepoRoot } = await import('./compat.mjs');
+	const lock = JSON.parse(await readFile(`${findRepoRoot()}/spec/compatibility/closure/record-digests.json`, 'utf8'));
+	const rows = productionAreaRows((await loadRepositoryData()).closures);
+	const linked = new Set(rows.flatMap((row) => row.archivedEvidence.map(({ path }) => path)));
+	assert.deepEqual([...linked].sort(), Object.keys(lock.legacyRust.records).sort());
+	assert.equal(lock.legacyRust.ref, 'legacy/rust-v0');
 });
 
 test('the repository root is found from a nested directory and refused outside a checkout', async () => {

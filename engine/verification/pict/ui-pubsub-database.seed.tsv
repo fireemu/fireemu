@@ -1,0 +1,5 @@
+Service	Enabled	Method	Input
+pubsub	on	GET	valid
+database	on	GET	valid
+pubsub	off	GET	valid
+database	off	GET	valid

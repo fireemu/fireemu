@@ -1,0 +1,6 @@
+Child: nonempty, nullable, alternative
+Width: small, before, at, last, past
+Quantifier: plus, open
+Fold: off, on
+
+IF [Child] = "alternative" THEN [Width] IN {"small", "at"};

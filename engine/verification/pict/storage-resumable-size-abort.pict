@@ -1,0 +1,4 @@
+Profile: strict, emulator
+Dialect: firebase, gcs
+Case: declared, accumulate, finalize
+IF [Case] = "declared" THEN [Dialect] = "gcs";

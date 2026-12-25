@@ -33,7 +33,7 @@ The toolchain is pinned in `lean-toolchain`; `elan` downloads it on first use.
 
 ```sh
 lake build                 # checks every proof and builds the generator
-lake exe corpus > ../../../crates/fireemu-core-firestore/tests/fixtures/lean-value-order.corpus
+lake exe corpus > lean-value-order.corpus
 ```
 
 The Rust side is `crates/fireemu-core-firestore/tests/value_order_lean_corpus.rs`: it reads

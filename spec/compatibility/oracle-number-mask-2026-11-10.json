@@ -2294,6 +2294,7 @@
           "997840628ebebf463ecd54eb8eaca8b6073c82eb607fd74ad2a11588896f81a7"
         ]
       ],
+      "editedAfterCascade": true,
       "postSha256": "df61c79268896483f8c8b786aa980105b4f844ef44054b1467c2f310faa814af",
       "preSha256": "9bbea6642a3788c38209c5fd24a8758d1cd17abf40732579e4cf0ab73739d282"
     },
@@ -3700,6 +3701,7 @@
           "fbe0fc272778b71f287c7f67a79acacaf5191fd79e1f44140b701cf592020645"
         ]
       ],
+      "editedAfterCascade": true,
       "postSha256": "b3bea4c9f392b486f8ab508e4151d2c55c258c0337768f6274daa7bf0a6251dc",
       "preSha256": "2159688a7df4b843dab26acfd96016a50b6c3f656ea1b809d476d1066955c67e"
     },
@@ -3714,6 +3716,7 @@
           "fbe0fc272778b71f287c7f67a79acacaf5191fd79e1f44140b701cf592020645"
         ]
       ],
+      "editedAfterCascade": true,
       "maskedOccurrences": 1,
       "maskedOffsets": [
         4071

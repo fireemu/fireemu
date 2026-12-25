@@ -1,0 +1,5 @@
+Fault: Timeline, PubSub
+Target: New, Replace
+Listener: Open, Closed
+
+IF [Fault] = "PubSub" THEN [Listener] = "Open";

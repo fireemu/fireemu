@@ -1,0 +1,20 @@
+# Per-file test selection unit for tmtc (test_files in tmt.toml). List one suite name from test/test_main.c per line.
+# Groups run in filename order, so assign lower numbers to faster groups.
+test_rtdb_4_parse_reference
+test_rtdb_4_numbers
+test_rtdb_4_strings
+test_rtdb_4_lone_surrogates
+test_rtdb_4_key_positions
+test_rtdb_4_members_official
+test_rtdb_4_members_union
+test_rtdb_4_java_double
+test_rtdb_4_render
+test_rtdb_4_tree_answers
+test_rtdb_4_body_decode
+test_rtdb_4_body_read
+test_rtdb_4_push_fits
+test_rtdb_4_limits
+test_rtdb_4_tsv_member_order
+test_rtdb_4_tsv_member_tables
+test_rtdb_4_tsv_invalid_utf8
+test_rtdb_4_golden

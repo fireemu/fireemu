@@ -8,7 +8,7 @@ The proofs state fixed-width hexadecimal rendering, equal preimages for an integ
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-database/tests/fixtures/lean-rtdb-node-hash.corpus
+lake exe corpus > ../../../engine/test/data/rtdb/lean-rtdb-node-hash.corpus
 ```
 
 From the repository root, run `cargo nextest run -p fireemu-core-database --test rtdb_node_hash_lean_corpus`.

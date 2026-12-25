@@ -64,7 +64,7 @@ Run from this directory with the pinned toolchain.
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-firestore/tests/fixtures/lean-single-index.corpus
+lake exe corpus > lean-single-index.corpus
 ```
 
 The Rust replay and proptest properties are in `crates/fireemu-core-firestore/tests/single_index_lean_corpus.rs`. They check planner answers, scan plans, missing reports, candidate and suggested definition checks, and the direct composite predicate. The Rust build needs only the checked-in corpus.

@@ -10,6 +10,6 @@ The three case axes are Rules version, layout, and path. Each row includes the r
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-rules/tests/fixtures/lean-rules-path-pattern.corpus
+lake exe corpus > lean-rules-path-pattern.corpus
 cargo test -p fireemu-core-rules --test rules_path_pattern_lean_corpus
 ```

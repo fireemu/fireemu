@@ -1,0 +1,7 @@
+Profile	Mode	DefaultQuota	TempQuota	Clock
+strict	enforce	2	none	frozen
+emulator	observe	1	none	realtime
+strict	enforce	2	active_higher	frozen
+strict	enforce	2	active_zero	frozen
+strict	enforce	1	expired	frozen
+emulator	off	1	none	frozen

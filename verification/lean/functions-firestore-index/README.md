@@ -8,7 +8,7 @@ From this directory:
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-functions/tests/fixtures/lean-functions-firestore-index.corpus
+lake exe corpus > lean-functions-firestore-index.corpus
 ```
 
 From the workspace root:

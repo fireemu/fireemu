@@ -1,0 +1,12 @@
+Field	Text	Size	Profile	Pair
+projectId	plain	short	emulator	single
+projectId	nul	short	strict	sibling
+projectId	nul	short	emulator	numberConflict
+appId	nul	short	emulator	sibling
+appId	nul	short	strict	duplicate
+projectId	c0	short	strict	single
+appId	c0	short	emulator	single
+projectId	c1	exact	strict	single
+appId	unicode	exact	emulator	single
+projectId	unicode	over	strict	single
+appId	unicode	over	emulator	single

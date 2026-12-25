@@ -1,0 +1,11 @@
+# Bounds and round trips over a long run: HPACK table, uploads, codes, session snapshots (test/test_rc9_stability.inc).
+test_hpack_ring_matches_model
+test_storage_uploads_expire
+test_storage_uploads_follow_their_session
+test_session_snapshot_field_config
+test_default_snapshot_admin_catalog
+test_auth_codes_are_bounded
+test_auth_enrollment_codes_are_bounded
+test_storage_class_restores
+test_storage_spill_directory
+test_hub_export_warnings

@@ -4,7 +4,7 @@
     "cleanupBound": true,
     "configurationComparison": "separate-evidence",
     "tool": "tools/auth-saved-reference-replay/replay.py",
-    "toolSha256": "acdd3aac4b9e8d8b4c57f096a8509ed71ba2edc6d4517e71e523e53e6880de30",
+    "toolSha256": "d9e481c813655040481f9ef0cc197f973ed2d75eff8c5ca5647fddab9d97f6f3",
     "typedScalarComparison": true
   },
   "corpora": [
@@ -67,7 +67,7 @@
     "toolSha256": "124b6cc4b6bfd8b7826f347ae5ba68f33356c2190d76c14a84c5af5e03c76449",
     "ownedRunnerHelper": {
       "tool": "tools/compat-inventory/owned_runner.py",
-      "toolSha256": "8a59b2d08b9ec9d65c7bd70a01a6ccd71b4f091e726b68c24cf6e9e7d5822c2d"
+      "toolSha256": "93a319b58b21b56579a1fff10b1167477d3495fc7ede8afd98b5efd5fc68a4aa"
     },
     "ownedRunners": [
       {

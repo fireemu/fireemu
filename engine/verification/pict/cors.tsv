@@ -1,0 +1,16 @@
+Config	Env	Profile
+absent	absent	strict
+true	absent	strict
+absent	true	strict
+absent	1	emulator
+absent	false	strict
+false	true	emulator
+true	0	emulator
+true	true	strict
+true	1	strict
+true	false	emulator
+false	absent	emulator
+absent	0	strict
+false	1	strict
+false	0	emulator
+false	false	strict

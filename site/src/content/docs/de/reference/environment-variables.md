@@ -7,7 +7,7 @@ Diese Liste stammt aus dem Quellcode der Binärdatei `fireemu` und des npm-Paket
 
 ## Von `fireemu exec` gesetzt
 
-`exec` übergibt seinem Befehl die Variablen der laufenden Emulatoren und sonst nichts Eigenes. Namen und Formate folgen dem, was `firebase emulators:exec` schreibt.
+`exec` übergibt dem Befehl die Variablen der laufenden Emulatoren im Format von `firebase emulators:exec`. Nur wenn `METADATA_SERVER_DETECTION` nicht gesetzt ist, setzt `exec` die Variable auf `none`. Auch eine leere Zeichenfolge bleibt erhalten. So entfällt offline die Wartezeit von rund 20 Sekunden bei der Suche der Google Cloud SDKs nach dem GCE-Metadatenserver.
 
 Variablen für Emulatoren, die nicht ausgewählt sind, bleiben so, wie Ihre Umgebung sie hatte, sodass ein fehlender Emulator ein SDK nie versehentlich in die Produktion schickt. `exec` gibt für jede eine Warnung aus, und `--deny-inherited-emulator-env` lehnt den Lauf stattdessen ab (siehe [Geerbte Emulator-Variablen](../cli/#geerbte-emulator-variablen)).
 

@@ -1,0 +1,8 @@
+Profile	Route	Shape
+emulator	patch	single
+strict	runQuery	before
+emulator	patch	after
+strict	commit	map
+strict	batchWrite	sentinel
+emulator	transform	array
+strict	patch	empty

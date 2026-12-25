@@ -1,0 +1,4 @@
+Isolation: function, codebase
+Exports: none, two, limit, over
+Manifest: discovered, alpha, empty
+IF [Exports] = "none" THEN [Manifest] <> "alpha";

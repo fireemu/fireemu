@@ -1,0 +1,7 @@
+Profile	Location
+emulator	unset
+strict	unset
+strict	eur3
+emulator	eur3
+strict	opaque_escape
+strict	zwsp_bom

@@ -1,0 +1,3 @@
+Scope: none, one, all
+Attachment: local, external, detached
+SourceChange: publish, drop

@@ -1,0 +1,20 @@
+[
+  {
+    "input": "Mon, 01 Jan 1601 00:00:00 GMT",
+    "native": "Mon, 01 Jan 1601 00:00:00 GMT",
+    "reference": "invalid",
+    "reason": "RFC 9110 IMF-fixdate permits this four-digit year. Rust httpdate 1.0.3 only accepts years from 1970."
+  },
+  {
+    "input": "Wed, 01 Jan 1969 00:00:00 GMT",
+    "native": "Wed, 01 Jan 1969 00:00:00 GMT",
+    "reference": "invalid",
+    "reason": "Hosting must read its own Last-Modified dates before the Unix epoch. Rust httpdate 1.0.3 rejects them."
+  },
+  {
+    "input": "Wed, 31 Dec 1969 23:59:59 GMT",
+    "native": "Wed, 31 Dec 1969 23:59:59 GMT",
+    "reference": "invalid",
+    "reason": "The instant represented by time_t -1 is a valid Last-Modified date. Rust httpdate 1.0.3 rejects pre-epoch dates."
+  }
+]

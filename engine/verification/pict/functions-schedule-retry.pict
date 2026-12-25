@@ -1,0 +1,4 @@
+Profile: strict, emulator
+Count: 0, 1, 4
+Window: 0, 5, 6
+Backoff: default, linear, zeroPair, capped

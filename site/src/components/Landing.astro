@@ -48,6 +48,20 @@ const perfCards = [
 		figure: formatReductionPercent(bench.headline.peakMemoryMiB),
 	},
 ];
+if (bench.headline.binarySizeMiB !== undefined && bench.headline.officialBinarySizeMiB !== undefined) {
+	const sizeMetric = {
+		fireemuMedian: bench.headline.binarySizeMiB,
+		officialMedian: bench.headline.officialBinarySizeMiB,
+		advantageClaimAllowed: true,
+	};
+	perfCards.push({
+		...bars(sizeMetric),
+		label: t('landing.perf.binarySize.label'),
+		fireemu: formatMetricValue(bench.headline.binarySizeMiB, 'MiB'),
+		official: formatMetricValue(bench.headline.officialBinarySizeMiB, 'MiB'),
+		figure: formatReductionPercent(sizeMetric),
+	});
+}
 const perfCaption = t(
 	bench.fireemu.profile === bench.fireemu.defaultProfile ? 'landing.perf.captionDefault' : 'landing.perf.caption',
 	{
@@ -69,7 +83,7 @@ const startCommandsBrew = `brew install fireemu/tap/fireemu
 fireemu init
 fireemu up`;
 
-const startCommandsShell = `curl -fsSL https://fireemu.github.io/fireemu/install.sh | sh
+const startCommandsShell = `curl -fsSL https://fireemu.github.io/install.sh | sh
 fireemu init
 fireemu up`;
 
@@ -336,6 +350,14 @@ const resources = [
 							</div>
 						))
 					}
+					{bench.headline.binarySizeMiB !== undefined && bench.headline.officialBinarySizeMiB === undefined && (
+						<div class="lp-perf-card">
+							<dt class="lp-perf-label">{t('landing.perf.binarySize.label')}</dt>
+							<dd class="lp-perf-stat">
+								<span class="lp-perf-figure">{formatMetricValue(bench.headline.binarySizeMiB, 'MiB')}</span>
+							</dd>
+						</div>
+					)}
 				</dl>
 				<p class="lp-perf-caption">
 					<Fragment set:html={perfCaption} />

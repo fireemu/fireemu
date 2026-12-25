@@ -1,0 +1,4 @@
+# pict-order: 3
+Profile: strict, emulator
+Protocol: rest, grpc
+Step: initial, second, identical, commit, batch, delete, txCommit, txDelete

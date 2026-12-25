@@ -119,7 +119,7 @@ An entry point that awaits a virtual timer during top-level module initializatio
 
 ## Move the clock by calendar units
 
-`world.clock.advance` also takes an ISO 8601 duration or calendar units, and `world.clock.to` moves to the start or end of a day, month or year. Calendar units and anchors use `timeZone`, else the world's `scheduler.defaultTimeZone`, else UTC; the rules are in [Time and scheduled functions](https://fireemu.github.io/fireemu/guides/time/#move-the-clock-by-a-duration-or-to-a-calendar-boundary).
+`world.clock.advance` also takes an ISO 8601 duration or calendar units, and `world.clock.to` moves to the start or end of a day, month or year. Calendar units and anchors use `timeZone`, else the world's `scheduler.defaultTimeZone`, else UTC; the rules are in [Time and scheduled functions](https://fireemu.github.io/guides/time/#move-the-clock-by-a-duration-or-to-a-calendar-boundary).
 
 ```js
 await world.clock.advance({ months: 1 });                      // January 31 becomes February 28 or 29
@@ -207,17 +207,29 @@ await withTestWorld(settings, async world => {
 
 Each world owns one daemon, OS-assigned service ports, a control token, private temporary directories and a creation snapshot of configuration, Rules, indexes, Functions sources, dependency links and optional import data. Even the same project ID is independent across worlds. Logging is disabled in this helper. Hub and UI listeners are disabled by default and can be enabled explicitly with `hub: true` and `ui: true`, respectively. Defaults are a pinned `2026-01-01T00:00:00Z`, seed 1, virtual Date/Tasks and native JavaScript timers.
 
-`config` accepts a configuration object or a path to `fireemu.toml`, `fireemu.json` or `firebase.json`. TOML is parsed by the same native loader as the CLI (including case-insensitive `.toml` extensions); keep the npm helper and native binary at the same version. Canonical resource paths remain relative to `cwd`, while `firebaseJson` is relative to the configuration file and its resource paths are relative to that Firebase file. You can reuse `fireemu init` output directly: `createTestWorld({ cwd: process.cwd(), config: 'fireemu.toml' })`. In v0.23.0 the helper accepts only JSON files or objects; when staying on that release, keep JSON as the single configuration source and pass its path explicitly rather than maintaining a TOML copy.
+`config` accepts a configuration object or a path to `fireemu.toml`, `fireemu.json` or `firebase.json`. TOML is parsed by the same native loader as the CLI (including case-insensitive `.toml` extensions); keep the npm helper and native binary at the same version. Canonical resource paths remain relative to `cwd`, while `firebaseJson` is relative to the configuration file and its resource paths are relative to that Firebase file. You can reuse `fireemu init` output directly: `createTestWorld({ cwd: process.cwd(), config: 'fireemu.toml' })`. A configuration object needs no `schemaVersion`: the helper fills in `schemaVersion: 1`, without changing your object, when the object has a setting that only a fireemu configuration knows, as in `createTestWorld({ config: { firestore: { missingIndexes: 'report' } } })`. An object can hold `firebase.json` content instead. Do not mix the two: an object with both a fireemu setting and a `firebase.json` key, such as `firestore.rules`, is rejected, so pass the settings as `config` and the Firebase file as `firebaseJson`. An object whose keys are valid in both files, such as `{ storage: { rules: 'storage.rules' } }`, is read as `firebase.json` content unless it has `schemaVersion: 1`. Configuration files still need their own `schemaVersion`. In v0.23.0 the helper accepts only JSON files or objects; when staying on that release, keep JSON as the single configuration source and pass its path explicitly rather than maintaining a TOML copy.
 
-`firebaseJson`, `functionsSource`, `cwd`, `import`, `projectId`, `clockStart`, `seed`, `services` and `clock` select the initial inputs. `binaryPath` can select a development binary. Input files and linked Functions dependencies are copied before readiness; later caller changes do not affect reset. This has an upfront disk/time cost for large dependency graphs. Pass `functionsSnapshotMode: 'symlink-deps'` to copy Functions sources while symlinking `node_modules`, `venv`, and `.venv` instead of duplicating them; dependencies are then shared with your workspace and must remain installed while the world runs. Do not put a world's temporary directory inside its Functions source.
+`firebaseJson`, `functionsSource`, `cwd`, `import`, `projectId`, `clockStart`, `seed`, `services` and `clock` select the initial inputs. `binaryPath` can select a development binary. Input files and linked Functions dependencies are copied before readiness; later caller changes do not affect reset. This has an upfront disk/time cost for large dependency graphs. `functionsSnapshotMode` can avoid most of it: see [Choose a Functions snapshot mode](#choose-a-functions-snapshot-mode). Do not put a world's temporary directory inside its Functions source.
 
 ### In-memory reset and checkpoints
 
 Fireemu v0.69.0 adds `world.resetState()` and `world.reset({ mode: 'state' })`. They restore the startup session snapshot while keeping the daemon generation and its endpoints. `world.reset()` uses restart mode, which also recreates the generation files from the authored inputs captured at startup. Use `checkpoint(name?)`, `restore(name)`, and `deleteCheckpoint(name)` to manage additional in-memory restore points. If you load Security Rules or seed data at runtime after startup (for example, calling `@firebase/rules-unit-testing`'s `initializeTestEnvironment()` in `beforeAll`), call `await world.rebaseline()` (or `await fx.rebaseline()` with `fireemu/vitest`) at the end of `beforeAll` so subsequent `resetState()` calls restore to the post-setup baseline instead of discarding the runtime-loaded rules. The baseline counts against the session snapshot budget. Wait for idle work before capturing a checkpoint. Reset and restore wait for previously started Functions runners. Their default request deadline is 80 seconds, and `requestTimeoutMs` overrides it.
 
-The Fireemu package provides `fireemu/vitest` and `fireemu/playwright`. The Vitest integration uses a suite-level world and requires sequential tests when automatic resets are enabled. The Playwright integration exposes a worker world and a test fixture that resets it. Both integrations default to state reset. The [test worlds guide](https://fireemu.github.io/fireemu/guides/test-worlds/#fixtures-for-vitest-and-playwright) includes example setup.
+The Fireemu package provides `fireemu/vitest` and `fireemu/playwright`. The Vitest integration uses a suite-level world and requires sequential tests when automatic resets are enabled. The Playwright integration exposes a worker world and a test fixture that resets it. Both integrations default to state reset. The [test worlds guide](https://fireemu.github.io/guides/test-worlds/#fixtures-for-vitest-and-playwright) includes example setup.
 
-Python and Go wrappers live in [the Python SDK directory](../sdks/python/fireemu_testing/) and [the Go module](../sdks/go/fireemu/). They launch a local Fireemu binary, pin `daemon.clockStart` to `2026-01-01T00:00:00Z` by default (matching JavaScript; override with `clock_start` / `ClockStart`, or drop the pin with `clock_start=None` in Python / `RealtimeClock: true` in Go, which leaves the clock to real time unless a configuration file pins it; without an explicit value they also leave the clock to a configuration file the daemon loads, whether named with `--config` or discovered as `fireemu.toml` / `fireemu.json` in the working directory), and expose in-memory reset and checkpoint helpers. Their `awaitIdle` request, like those of the JVM, Swift and Dart wrappers, waits at least the requested `timeoutSeconds` plus five seconds, whatever the request timeout. See the SDK links and setup in the [test worlds guide](https://fireemu.github.io/fireemu/guides/test-worlds/#python-and-go).
+Python and Go wrappers live in [the Python SDK directory](../sdks/python/fireemu_testing/) and [the Go module](../sdks/go/fireemu/). They launch a local Fireemu binary, pin `daemon.clockStart` to `2026-01-01T00:00:00Z` by default (matching JavaScript; override with `clock_start` / `ClockStart`, or drop the pin with `clock_start=None` in Python / `RealtimeClock: true` in Go, which leaves the clock to real time unless a configuration file pins it; without an explicit value they also leave the clock to a configuration file the daemon loads, whether named with `--config` or discovered as `fireemu.toml` / `fireemu.json` in the working directory), and expose in-memory reset and checkpoint helpers. Their `awaitIdle` request, like those of the JVM, Swift and Dart wrappers, waits at least the requested `timeoutSeconds` plus five seconds, whatever the request timeout. See the SDK links and setup in the [test worlds guide](https://fireemu.github.io/guides/test-worlds/#python-and-go).
+
+## Inject faults
+
+`world.faults` makes chosen Firestore, Storage and Functions operations fail, slow down or repeat, to test retry and error handling:
+
+```js
+await world.faults.set([
+  { match: { operation: 'firestore.commit', nth: 1 }, action: { type: 'returnError', code: 'ABORTED' } },
+]);
+```
+
+See [Fault injection](fault-injection.md) for the operations, match keys and actions.
 
 ## What a snapshot copies, and what it costs
 
@@ -234,6 +246,38 @@ const { initial, generations } = world.snapshotStats;
 `initial` is the one-time copy of your inputs; each entry of `generations` is the copy that starts that generation (the first creation and every `reset()`), without daemon start-up time. Counts include generated configuration files. Set `FIREEMU_TEST_WORLD_STATS=1` to print one line per copy to stderr while diagnosing a slow start.
 
 Each generation copy uses copy-on-write when the platform allows it and a plain copy otherwise: on macOS the creation snapshot is cloned with `cp -c` (APFS); on Linux every file is first requested as a reflink (btrfs, XFS with reflink) and falls back to a byte copy on file systems that refuse. Windows copies. Either way the generation owns its bytes: writes in one generation never reach the snapshot, the caller's files or another generation. `method` is `clone`, `copy` or `mixed`. On macOS the initial copy of your project copies bytes, because it filters and rewrites dependency links file by file.
+
+### Choose a Functions snapshot mode
+
+`functionsSnapshotMode` sets what a world does with each Functions source directory and with the `node_modules` directories above it:
+
+| Mode | Source files | Dependency directories | Choose it when |
+| --- | --- | --- | --- |
+| `'copy'` (default) | Copied | Copied. A `venv` or `.venv` at the top of a Python codebase is linked, because virtual environments cannot be moved. | You want full isolation: a `pnpm install` or an edit during the test run does not reach the world. |
+| `'symlink-deps'` | Copied | `node_modules`, `venv` and `.venv` are linked to your workspace. | Dependencies are large, as in a monorepo whose root `node_modules` serves every package. |
+| `'in-place'` | Used from your workspace | Used from your workspace | The source directory is itself large or generated, and nothing changes it during the run. |
+
+The faster modes give up isolation:
+
+- With `'symlink-deps'`, dependencies must stay installed and unchanged while the world runs. Functions code that writes into `node_modules` writes into your workspace and is seen by other worlds.
+- With `'in-place'`, the same applies to the source files too. `reset()` starts from the files as they are then, not as they were when the world was created, and files that Functions code writes next to its source stay in your workspace.
+
+```js
+const world = await createTestWorld({
+  functionsSource: './packages/functions',
+  functionsSnapshotMode: 'symlink-deps',
+});
+```
+
+In `'copy'` mode the helper prints one warning per process to stderr when the copy of the Functions sources and their dependencies exceeds 5,000 files, 100 MiB or 2 seconds:
+
+```text
+fireemu: functionsSnapshotMode "copy" copied 48210 files (612.4 MiB) in 9.8s; set functionsSnapshotMode: "symlink-deps" for faster world creation in monorepos.
+```
+
+If no dependency directory was copied, the warning suggests removing unused files from the source directory or using `'in-place'` instead. Import data, Hosting files and `NODE_PATH` roots do not count, because the mode does not change how they are copied.
+
+### Snapshot budgets and NODE_PATH
 
 `snapshotTimeoutMs` accepts an integer from 1 through 2,147,483,647 milliseconds and sets a separate 60-second default budget for copying the initial inputs and preparing the first generation. The same budget applies to each reset generation preparation. `startupTimeoutMs` remains a separate 60-second default budget for daemon readiness after preparation. During initial creation, a snapshot timeout or cancellation rejects before returning a world handle, waits for active file copies to settle, removes the partial world directory, and names the snapshot phase in the error. The helper uses abortable file streams so a large individual file can be cancelled during copying; configuration files must resolve to regular files, while copied trees may contain directories, regular files and supported dependency links. Unsupported filesystem entries are rejected. Cleanup includes read-only copied directories without changing the source directory modes. To resolve a snapshot timeout, narrow unused dependencies or raise `snapshotTimeoutMs`; raising `startupTimeoutMs` does not extend snapshot preparation. A reset retires the old generation before preparing the next one, so a preparation timeout does not leave the old daemon running.
 
@@ -503,3 +547,20 @@ Pass `--project` explicitly: the export command does not infer it from `GCLOUD_P
 Reset retires the old listener and locator and creates fresh credentials. Import inputs are copied at creation, so subsequent edits or removal of the caller's export directory do not change reset behavior. Dispose removes world-owned files and listeners; exports placed outside `world.directory` remain caller-owned. Export security and I/O failures reject `world.run` with the command’s exit status and error output.
 
 This export covers Auth users and password credentials, Firestore documents, Storage object bytes and metadata, and Realtime Database data (select `database` in `services`; `world.endpoints.database` and `FIREBASE_DATABASE_EMULATOR_HOST` route to it). It is not a whole-world snapshot: App Check state, virtual clocks, Functions process state and validity of previously issued tokens are not preserved by this workflow.
+
+## Cloning a seeded world via HTTP (`/v1/worlds`)
+
+Non-JavaScript test suites (Go, Python, Rust, etc.) can clone a seeded daemon directly through the control API using the parent daemon's `Authorization: Bearer <controlToken>` header (each created clone returns its own `controlToken` for control calls against that clone):
+
+- `POST /v1/worlds` — creates a copy-on-write clone of the daemon's current state (Firestore, Auth, Storage, Realtime Database, Pub/Sub, and Security Rules) on fresh loopback ports and returns `{ id, endpoints, environment, controlToken }`. When the parent daemon runs Functions, pass `{ "functions": "isolate" }` to give the clone a Functions worker of its own or `{ "functions": "none" }` to clone the data without Functions; a request that says neither is refused with HTTP 409, and so is `isolate` when the parent runs no Functions.
+- `GET /v1/worlds` — lists active clone IDs on the daemon.
+- `DELETE /v1/worlds/{id}` — closes the clone's listeners and releases its copy-on-write references.
+
+Notes when driving `/v1/worlds` directly over HTTP:
+
+- With `"functions": "isolate"`, the response arrives once the clone's worker is ready. `endpoints` and `environment` then also name the clone's `functions`, `tasks` and `eventarc` ports. The worker loads the parent's Functions source as it is on disk at that moment, is told the endpoints of the clone only, follows the clone's virtual clock, and ends when the clone is deleted. Each such clone costs one runner start and its memory, so prefer `none` for tests that need no triggers. If the Functions do not load, the answer is HTTP 500 with the runner's message and no clone is left behind.
+- Events, tasks and scheduled runs that the parent has not finished are not copied. Call `awaitIdle` on the parent before cloning. The Functions debugger stays attached to the parent alone.
+- While a clone waits for its worker, during its start or a blocking function, the parent and the other clones keep answering, except that the parent's control port (which also serves Auth) answers when the wait is over.
+- The clone source is always the daemon itself (`parent` is not a request field; cloning a clone returns HTTP 409). One daemon holds up to 32 active clones by default (configurable from 1 to 1024 via `daemon.maxWorlds` in `fireemu.toml` or `FIREEMU_MAX_WORLDS`; HTTP 429 above the limit or near `RLIMIT_NOFILE`). Each active clone allocates its own connection pool (~3 MB at default `daemon.maxConnections` when Database and Pub/Sub are enabled), so size `daemon.maxWorlds` and `daemon.maxConnections` according to host RAM.
+- The JavaScript `fireemu/testing` helper automatically captures a baseline snapshot right after `POST /v1/worlds` so `clone.reset()` / `clone.resetState()` restores the clone to its creation state. Calling the raw `POST /v1/sessions/default/reset` endpoint on a clone clears the clone to empty state and drops its snapshots; for direct HTTP callers, either capture a named snapshot after creation or dispose and create a fresh clone per test.
+- Clones share the parent daemon's single event loop. For CPU-heavy queries running concurrently across many workers, start separate daemons (`createTestWorld()` / `withTestWorld()` or separate `fireemu up` processes) instead of sharing one daemon.

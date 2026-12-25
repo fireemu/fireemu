@@ -86,7 +86,7 @@ The list holds at most 1,000 entries. When more distinct indexes were missing, a
 A request named a `Host` that Fireemu does not answer, as a defence against DNS rebinding. The answer is HTTP 403 with status `PERMISSION_DENIED`:
 
 ```text
-fireemu does not answer Host "evil.example": as a defence against DNS rebinding it answers localhost, IP addresses, names under .internal and the names listed in network.allowedHosts (...) (single-label names too with network.allowNonLoopbackHosts); see https://fireemu.github.io/fireemu/guides/ci-and-containers/#host-names-the-emulators-answer
+fireemu does not answer Host "evil.example": as a defence against DNS rebinding it answers localhost, IP addresses, names under .internal and the names listed in network.allowedHosts (...) (single-label names too with network.allowNonLoopbackHosts); see https://fireemu.github.io/guides/ci-and-containers/#host-names-the-emulators-answer
 ```
 
 If a client of yours uses that name (a tunnel, a name in `/etc/hosts`, a Compose service name), list it:
@@ -132,6 +132,22 @@ Start with `--log-verbosity debug`, which also prints the resolved configuration
 - for a compatibility issue, whether you compared against production Firebase or the official emulator, and the expected and actual results.
 
 Remove credentials and personal information before sharing configuration files or logs.
+
+## Failure diagnostic bundle
+
+To collect Security Rules denials (Firestore, Realtime Database, and Storage), missing composite indexes, and Functions errors in one redacted JSON report when a CI run fails, pass `--dump-on-failure <path>` to `exec`:
+
+```sh
+npx fireemu exec --dump-on-failure ./fireemu-diag.json -- npm test
+```
+
+The file is written atomically with mode `0600` only when the command exits non-zero or is terminated by a signal (symlinks, directories, and FIFOs are refused). To fetch the same redacted bundle from a running suite, run:
+
+```sh
+npx fireemu ctl diagnose
+```
+
+Tokens, PEM private keys, cookies, JSON passwords, and URL-embedded credentials are redacted automatically before writing or returning the bundle.
 
 ## Related
 

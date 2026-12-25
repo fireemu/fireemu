@@ -1,0 +1,7 @@
+Config	Env	Token
+default	unset	good
+on	unset	good
+off	unset	good
+on	false	good
+off	true	good
+on	unset	bad

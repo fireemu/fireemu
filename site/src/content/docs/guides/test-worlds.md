@@ -87,6 +87,33 @@ The `fireemu/control` client also works in `fireemu exec` commands and shares UR
 - Worlds that must coexist inside one test are created with `Promise.allSettled` and disposed in `finally`.
 - `Promise.all([createTestWorld(), ...])` followed by `try/finally` leaks the worlds that started when one creation fails (see the [test worlds guide](https://github.com/fireemu/fireemu/blob/main/docs/test-worlds.md#create-parallel-worlds)).
 
+## Clone a seeded world
+
+Seed one world, then give each test a copy of it. `world.clone()` returns another world with its own `id`, ports, clock and credentials that starts from the parent's current data. Changes in a clone never reach the parent or another clone.
+
+```ts
+import { withClonedWorld, withTestWorld } from 'fireemu/testing';
+
+await withTestWorld({ services: ['auth', 'firestore'] }, async (world) => {
+  await world.run(process.execPath, ['./seed.mjs']);
+  await Promise.all([
+    withClonedWorld(world, (clone) => clone.run(process.execPath, ['./checkout.test.mjs'])),
+    withClonedWorld(world, async (clone) => {
+      await clone.clock.advance({ days: 30 });
+      await clone.run(process.execPath, ['./expiry.test.mjs']);
+    }),
+  ]);
+});
+```
+
+- A clone runs inside the parent's daemon and shares unchanged data with it, so it needs no second startup or seeding.
+- It starts with the parent's Firestore, Auth, Storage, Realtime Database and Pub/Sub data and its Security Rules. Hosting, the UI, the Hub and named checkpoints are not copied.
+- When the parent runs Functions, say what the clone gets. `{ functions: 'isolate' }` starts a worker for the clone alone, on the clone's endpoints and clock; `{ functions: 'none' }` clones the data without Functions and is much faster. Neither copies work that is still queued or running, so call `awaitIdle()` on the parent first.
+- `clone.dispose()` closes the clone, and `withClonedWorld` calls it for you, also when the callback throws. Disposing the parent or calling `reset()` on it disposes its clones too.
+- `clone.reset()` and `clone.resetState()` return the clone to the state it was made with, on the same ports.
+- One daemon holds up to 32 clones by default (configurable up to 1024 via `daemon.maxWorlds` or `FIREEMU_MAX_WORLDS`), and a clone cannot be cloned (HTTP 409).
+- Clones share the parent daemon's single event loop, so heavy queries running concurrently in several clones contend for the same CPU thread. For CPU-heavy parallel tests, give each worker its own daemon with `createTestWorld()` or `withTestWorld()`.
+
 ## Test a Hosting site
 
 Select `hosting` to serve the sites in `firebase.json` on ports assigned to your world. Include `functions` for Functions rewrites and select the services that those functions use.
@@ -304,6 +331,10 @@ In addition to `fireemu/testing` for JavaScript and TypeScript, Fireemu ships li
 | **Swift** | [`sdks/swift`](https://github.com/fireemu/fireemu/tree/main/sdks/swift) | Swift Package Manager (`FireemuTesting`, `Foundation` only) |
 | **Dart / Flutter** | [`sdks/dart`](https://github.com/fireemu/fireemu/tree/main/sdks/dart) | `fireemu_testing` (`dart:io` only) |
 
+In Go, `World.FirestoreClientOptions()` uses `OwnerCredentials` to connect each `t.Parallel()` test to its own Firestore instance without changing process-wide environment variables.
+
+In Swift 6, `@MainActor` callers can use `controlData()` on `TestWorld` and `ClonedTestWorld` to receive the response as `Data`, which conforms to `Sendable`.
+
 To install the Python package from a source checkout before a release:
 
 ```sh
@@ -326,7 +357,7 @@ fireemu_world, fireemu = make_pytest_fixtures(
 
 | Wrapper | Default clock | Pin a custom instant | Follow real time |
 | --- | --- | --- | --- |
-| JavaScript (`fireemu/testing`) | Pinned at `2026-01-01T00:00:00Z` | `clockStart: '2026-03-01T08:31:00Z'` | `config: { schemaVersion: 1, daemon: { clock: 'realtime' } }` |
+| JavaScript (`fireemu/testing`) | Pinned at `2026-01-01T00:00:00Z` | `clockStart: '2026-03-01T08:31:00Z'` | `config: { daemon: { clock: 'realtime' } }` |
 | Python (`fireemu_testing`) | Pinned at `2026-01-01T00:00:00Z` | `clock_start="2026-03-01T08:31:00Z"` | `clock_start=None` |
 | Go (`sdks/go/fireemu`) | Pinned at `2026-01-01T00:00:00Z` | `ClockStart: "2026-03-01T08:31:00Z"` | `RealtimeClock: true` |
 
@@ -369,6 +400,21 @@ See [test worlds](https://github.com/fireemu/fireemu/blob/main/docs/test-worlds.
 
 Enable `hub: true` to export a test world and import its data into a fresh one; see [Export independent test worlds](../data/#export-independent-test-worlds).
 
+## Inject faults
+
+`world.faults` makes chosen Firestore, Storage and Functions operations fail, slow down or repeat, so a test can exercise retry and error handling:
+
+```ts
+await world.faults.set([
+  { match: { operation: 'firestore.commit', nth: 1 }, action: { type: 'returnError', code: 'ABORTED' } },
+]);
+// Run the code under test, then check that the fault fired.
+const { fired } = await world.faults.get();
+await world.faults.clear();
+```
+
+See the [fault injection guide](https://github.com/fireemu/fireemu/blob/main/docs/fault-injection.md) for the operations, match keys and actions.
+
 ## Snapshot cost
 
 A world copies Functions sources, dependency links and `NODE_PATH` roots only when it loads Functions: `services` omitted (the default selection includes Functions when the configuration names a source or manifest), or listing `functions` or `functions:<codebase>`.
@@ -388,7 +434,7 @@ const { initial, generations } = world.snapshotStats;
 console.log(initial.functions, initial.files, initial.elapsedMs, generations.at(-1).method);
 ```
 
-Generation copies use copy-on-write where the platform supports it (macOS `cp -c` on APFS; reflinks on Linux file systems that allow them) and a plain copy otherwise; each generation owns its bytes either way. For large Functions dependency trees (`node_modules`, `venv`, `.venv`), pass `functionsSnapshotMode: 'symlink-deps'` to copy Functions source files while symlinking dependency directories instead of duplicating them; dependencies are then shared with your workspace and must remain installed while the world runs. See [what a snapshot copies](https://github.com/fireemu/fireemu/blob/main/docs/test-worlds.md#what-a-snapshot-copies-and-what-it-costs).
+Generation copies use copy-on-write where the platform supports it (macOS `cp -c` on APFS; reflinks on Linux file systems that allow them) and a plain copy otherwise; each generation owns its bytes either way. For large Functions dependency trees (`node_modules`, `venv`, `.venv`), pass `functionsSnapshotMode: 'symlink-deps'` to copy Functions source files while symlinking dependency directories instead of duplicating them; dependencies are then shared with your workspace and must remain installed while the world runs. `functionsSnapshotMode: 'in-place'` copies neither. The default `'copy'` mode prints one warning when the copy exceeds 5,000 files, 100 MiB or 2 seconds. See [Functions snapshot modes](https://github.com/fireemu/fireemu/blob/main/docs/test-worlds.md#choose-a-functions-snapshot-mode) for the trade-offs and [what a snapshot copies](https://github.com/fireemu/fireemu/blob/main/docs/test-worlds.md#what-a-snapshot-copies-and-what-it-costs).
 
 ## Snapshots and timeouts
 

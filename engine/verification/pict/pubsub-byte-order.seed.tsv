@@ -1,0 +1,12 @@
+Prefix	Order	Bytes
+Empty	Equal	Zero
+Empty	Shorter	Zero
+Empty	Longer	Zero
+Empty	Less	Sign
+Empty	Greater	Sign
+Short	Equal	Sign
+Short	Less	Zero
+Long	Greater	High
+Long	Shorter	High
+Long	Longer	High
+Long	Equal	High

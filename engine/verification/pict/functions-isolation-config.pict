@@ -1,0 +1,3 @@
+Profile: emulator, strict, exact
+Isolation: absent, codebase, function, empty, other, number, null
+Runner: absent, custom

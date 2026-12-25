@@ -1,0 +1,6 @@
+Scope	Policy	Source
+deferred	omitted	worker
+unsupported	omitted	worker
+mixed	report	worker
+mixed	refuse	file
+empty	omitted	file

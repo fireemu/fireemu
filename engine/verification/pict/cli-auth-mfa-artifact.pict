@@ -1,0 +1,4 @@
+Profile: Emulator, Strict, Exact
+Factors: Phone, Totp, Mixed
+Source: File, REST
+IF [Profile] <> "Emulator" AND [Source] = "REST" THEN [Factors] = "Phone";

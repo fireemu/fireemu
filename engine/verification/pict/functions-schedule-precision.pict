@@ -1,0 +1,3 @@
+Profile: strict, emulator
+Trigger: manual, scheduler
+Fraction: whole, millis, micros, first, nanos, last

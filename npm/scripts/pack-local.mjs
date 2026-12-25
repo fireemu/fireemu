@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // The local proof that the published packages work: build this host's platform package from
-// `target/release/fireemu` and pack both tarballs, exactly as the release workflow does.
+// the local engine build and pack both tarballs, exactly as the release workflow does.
 //
-//   cargo build --release -p fireemu        # after `pnpm -C ui build`, so the UI is embedded
+//   scripts/build-engine.sh --ui-dist ui/dist --out build/fireemu
 //   node npm/scripts/pack-local.mjs
 //
 // Then install what it produced somewhere empty and run it:
@@ -47,11 +47,14 @@ function main() {
       `fireemu publishes no package for ${process.platform}-${process.arch}; nothing to pack here`,
     );
   }
-  const binary = join(repoRoot, "target", "release", `fireemu${platform.exe}`);
+  const engine = join(repoRoot, "engine", "build", `femu_cli${platform.exe}`);
+  const binary = statSync(engine, { throwIfNoEntry: false })?.isFile()
+    ? engine
+    : join(repoRoot, "target", "release", `fireemu${platform.exe}`);
   if (!statSync(binary, { throwIfNoEntry: false })?.isFile()) {
     throw new Error(
       `no release binary at ${binary}. Run: pnpm -C ui install && pnpm -C ui build && ` +
-        "cargo build --release -p fireemu",
+        "scripts/build-engine.sh --ui-dist ui/dist --out build/fireemu",
     );
   }
 

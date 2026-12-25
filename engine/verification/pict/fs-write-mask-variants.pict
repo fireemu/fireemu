@@ -1,0 +1,5 @@
+Profile: emulator, strict
+Route: commit, batchWrite
+Shape: array-union, array-remove, partial-mask, nonobject-mask, unknown-mask-key, bool-enum, zero-enum, double-zero-enum
+Layout: update, standalone
+IF [Shape] = "partial-mask" THEN [Layout] = "update";

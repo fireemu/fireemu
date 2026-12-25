@@ -1,0 +1,9 @@
+Auth: guest, anonymous, user
+Rule: read, write, validate
+Data: number, string, absent
+Filter: IN, NOT_IN, ARRAY_CONTAINS_ANY, range, composite, none
+Size: 1, 10, 11, 30, 31
+Order: implicit, asc, desc
+Cursor: none, start, end
+Scope: collection, group
+Limit: 1, 5, all

@@ -1,0 +1,6 @@
+Align: 1, 2, 4, 8, 16
+Size: 0, 1, 7, 8, 13, 16, 5000
+Access: last_read, last_write, past_read, past_write, before_read
+Life: fresh, restore_same, reset, restore_earlier
+
+IF [Size] = 0 THEN [Access] NOT IN {"last_read", "last_write"};

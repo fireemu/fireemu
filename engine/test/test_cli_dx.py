@@ -1,0 +1,827 @@
+"""Check the hints the CLI prints when a project is set up in a way that surprises its user."""
+
+import base64
+import contextlib
+import csv
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+from differential.config_show_functions import RUNNER, http_function
+
+CLI = Path("build/femu_cli").resolve()
+TABLE = Path(__file__).resolve().parents[1] / "verification/pict/cli_unruled.tsv"
+PORTS = [flag for name in ("http", "firestore", "storage", "database", "logging", "functions", "tasks", "eventarc")
+         for flag in (f"--{name}-port", "0")] + ["--hub-port", "auto"]
+REFUSED = (400, 401, 403)  # Cloud Storage answers 400 for a bucket that never had rules.
+CLOCK_NOTE = 'note: Functions Date is "real"; set functions.clock.date = "virtual" to advance Date.now() inside functions.\n'
+OPEN_RULES = {
+    "firestore": ("firestore.rules", "rules_version = '2'; service cloud.firestore { match /databases/{db}/documents "
+                  "{ match /{document=**} { allow read, write: if true; } } }"),
+    "storage": ("storage.rules", "rules_version = '2'; service firebase.storage { match /b/{bucket}/o "
+                "{ match /{path=**} { allow read, write: if true; } } }"),
+    "database": ("database.rules.json", '{"rules": {".read": true, ".write": true}}'),
+}
+# Makes every symbolic link look like another user's: creating a real one takes a second account. The constructor leaves
+# a mark, because a static or hardened binary ignores the library.
+FOREIGN_LINKS = r"""
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <unistd.h>
+__attribute__((constructor)) static void loaded(void) {
+  const char *mark = getenv("FOREIGN_LINKS_MARK");
+  int fd = mark ? open(mark, O_CREAT | O_WRONLY, 0600) : -1;
+  if (fd >= 0) close(fd);
+}
+static int foreign(int result, struct stat *st) {
+  if (!result && S_ISLNK(st->st_mode)) st->st_uid = geteuid() + 4321;
+  return result;
+}
+#ifdef __APPLE__
+static int replaced(const char *path, struct stat *st) { return foreign(lstat(path, st), st); }
+__attribute__((used, section("__DATA,__interpose"))) static const struct { const void *to, *from; } entry = {
+  (const void *)replaced, (const void *)lstat};
+#else
+int lstat(const char *path, struct stat *st) {
+  int (*real)(const char *, struct stat *) = (int (*)(const char *, struct stat *))dlsym(RTLD_NEXT, "lstat");
+  return foreign(real(path, st), st);
+}
+#endif
+"""
+
+
+def call(method, url, body=None, bearer=None):
+    headers = {"Content-Type": "application/json"}
+    if bearer:
+        headers["Authorization"] = "Bearer " + bearer
+    try:
+        with urlopen(Request(url, None if body is None else body.encode(), headers, method=method), timeout=10) as reply:
+            return reply.status, reply.read().decode()
+    except HTTPError as error:
+        return error.code, error.read().decode()
+
+
+class Hints(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.tmp = self.root / "tmp"
+        self.tmp.mkdir(0o700)
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("FIREBASE_", "FIREEMU_", "FIRESTORE_", "GCLOUD_"))}
+        self.env["TMPDIR"] = str(self.tmp)
+
+    def test_database_rules_selection(self):
+        name, rules = OPEN_RULES["database"]
+        (self.root / name).write_text(rules)
+        (self.root / "firebase.json").write_text(json.dumps({"database": {"rules": name}}))
+        for flags in ((), ("--only", "auth")):
+            plan = self.cli("up", "--plan", "--json", *flags)
+            services = json.loads(plan.stdout)["services"]
+            self.assertEqual(next(x["start"] for x in services if x["name"] == "database"), not flags)
+
+    def test_extensions_hint(self):
+        (self.root / "firebase.json").write_text('{"extensions":{"example":"local"}}')
+        warning = self.cli("up", "--plan").stderr
+        for hint in ("extensions", "not started", "--functions <ext>/functions", "functions/.env"):
+            self.assertIn(hint, warning)
+
+    def test_empty_functions_banner(self):
+        self.functions()
+        (self.root / "codebase/discovery.json").write_text('{"functions":[]}')
+        result = self.exec_only("--config", "settings.json", "--only", "functions", "--functions-port", "0")
+        self.assertIn("  functions loaded: (none)", result.stdout.splitlines())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX process groups")
+    def test_exec_killed_non_tty(self):
+        mark = self.root / "command.pid"
+        script = """import os, pathlib, subprocess, sys
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"])
+pathlib.Path("command.pid").write_text(str(os.getpid()))
+child.wait()
+"""
+        with subprocess.Popen([CLI, "exec", "--only", "auth", *PORTS, "--", sys.executable, "-c", script],
+                              cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
+            try:
+                deadline = time.monotonic() + 10
+                while not mark.exists() or not mark.read_text():
+                    self.assertIsNone(proc.poll())
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(.02)
+                child = int(mark.read_text())
+                self.assertEqual(os.getpgid(child), child)
+                proc.kill()
+                # EOF requires the daemon, command and grandchild to release stdout.
+                # A zombie can still have a group ID until the system reaps it.
+                proc.communicate(timeout=5)
+            except BaseException:
+                if proc.poll() is None:
+                    proc.kill()
+                if mark.exists() and mark.read_text():
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(int(mark.read_text()), 9)
+                raise
+
+    def test_metadata_detection(self):
+        name = "METADATA_SERVER_DETECTION"
+        self.env.pop(name, None)
+        for expected in ("none", "custom", ""):
+            if expected != "none":
+                self.env[name] = expected
+            result = self.cli("exec", "--only", "firestore", *PORTS, "--", sys.executable, "-c",
+                              f"import os; print(repr(os.getenv('{name}')))")
+            self.assertIn(repr(expected), result.stdout.splitlines())
+
+    def test_preflight_files(self):
+        config = self.root / "firebase.json"
+        rules = self.root / "firestore.rules"
+        indexes = self.root / "firestore.indexes.json"
+        config.write_text(json.dumps({"firestore": {"rules": rules.name, "indexes": indexes.name}}))
+        rules.write_text(OPEN_RULES["firestore"][1])
+        indexes.write_text('{"indexes":[]}')
+        args = ("up", "--plan", "--json", "--firebase-json", config)
+        paths = json.loads(self.cli(*args).stdout)["paths"]
+        self.assertTrue({config, rules, indexes} <= {Path(p["resolved"]) for p in paths})
+        for path, invalid in ((rules, "invalid"), (indexes, '{"indexes":[{}]}')):
+            original = path.read_text()
+            path.write_text(invalid)
+            self.assertIn(path.name, self.cli(*args, code=1).stderr)
+            path.write_text(original)
+
+    def test_written_indexes(self):
+        config = self.root / "firebase.json"
+        config.write_text("{}")
+        query = Path(__file__).resolve().with_name("test_cli_config_boundaries.py")
+        result = self.cli("exec", "--firebase-json", config, "--only", "firestore", *PORTS,
+                          "--write-missing-indexes=indexes.json", "--", sys.executable, query, "query")
+        output = (self.root / "indexes.json").read_text()
+        self.assertEqual(output, json.dumps(json.loads(output), indent=2) + "\n")
+        self.assertRegex(result.stderr, r"(note|warning): .*firestore\.indexes")
+        config.write_text('{"firestore":{"indexes":"./linked.json"}}')
+        (self.root / "linked.json").write_text('{"indexes":[]}')
+        linked = self.cli("exec", "--firebase-json", config, "--only", "firestore", *PORTS,
+                          "--write-missing-indexes=linked.json", "--", sys.executable, query, "query")
+        self.assertIn("fieldOverrides", json.loads((self.root / "linked.json").read_text()))
+        self.assertNotRegex(linked.stderr, r"(note|warning): .*firestore\.indexes")
+
+    def cli(self, *args, code=0):
+        result = subprocess.run([CLI, *args], cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, code, (args, result.stdout, result.stderr))
+        return result
+
+    @contextlib.contextmanager
+    def up(self, *args, name="up"):
+        """Run `fireemu up` until the block ends; the yielded dict holds its ready file and later its stderr."""
+        ready = self.root / f"{name}.ready.json"
+        log = self.root / f"{name}.log"
+        with log.open("wb") as sink, subprocess.Popen(
+                [CLI, "up", *args, *PORTS, "--owner-stdin", "--ready-file", ready], cwd=self.root, env=self.env,
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=sink) as proc:
+            try:
+                deadline = time.monotonic() + 15
+                while not ready.exists():
+                    self.assertTrue(proc.poll() is None and time.monotonic() < deadline, log.read_text())
+                    time.sleep(.02)
+                run = json.loads(ready.read_text())
+                yield run
+                proc.stdin.close()
+                self.assertEqual(proc.wait(15), 0, log.read_text())
+                run["stderr"] = log.read_text()
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+
+    def functions(self, clock=None):
+        source = self.root / "codebase"
+        source.mkdir()
+        (source / "runner.py").write_text(RUNNER)
+        (source / "package.json").write_text('{"name":"fixture"}')
+        (source / "discovery.json").write_text(json.dumps({"functions": [http_function("probe")]}))
+        settings = {"schemaVersion": 1, "functions": {"source": "codebase", "runner": [sys.executable, "runner.py"]}}
+        if clock:
+            settings["functions"]["clock"] = {"date": clock}
+        (self.root / "settings.json").write_text(json.dumps(settings))
+
+    def lock_database(self, locked):
+        """Without rules the Realtime Database is open unless this setting locks it, in either profile."""
+        access = "locked" if locked else "open"
+        (self.root / "fireemu.json").write_text(json.dumps({"schemaVersion": 1, "firebaseJson": "firebase.json",
+                                                            "database": {"defaultAccess": access}}))
+
+    def test_unruled_reminder(self):
+        script = self.root / "client.py"
+        script.write_text(CLIENT)
+        with TABLE.open(newline="") as stream:
+            rows = list(csv.DictReader(stream, delimiter="\t"))
+        self.assertTrue(rows)
+        for row in rows:
+            with self.subTest(**row):
+                ruled = {"none": (), "firestore": ("firestore",), "all": tuple(OPEN_RULES)}[row["rules"]]
+                for name in ruled:
+                    (self.root / OPEN_RULES[name][0]).write_text(OPEN_RULES[name][1])
+                (self.root / "firebase.json").write_text(json.dumps({name: {"rules": OPEN_RULES[name][0]} for name in ruled}))
+                self.lock_database(row["profile"] == "strict")
+                options = ["--project", "demo-dx", "--only", "firestore,storage,database", "--profile", row["profile"],
+                           "--log-verbosity", row["verbosity"]]
+                if row["command"] == "exec":
+                    result = self.cli("exec", *options, *PORTS, "--", sys.executable, script, row["caller"])
+                    statuses, stderr = json.loads(result.stdout.splitlines()[-1]), result.stderr
+                else:
+                    with self.up(*options) as run:
+                        printed = subprocess.run([sys.executable, script, row["caller"]], capture_output=True, text=True, timeout=30,
+                                                 env={**self.env, **run["environment"]}, check=True).stdout
+                    statuses, stderr = json.loads(printed), run["stderr"]
+                refused = {name: sum(status in REFUSED for status in codes) for name, codes in statuses.items()}
+                judged = row["profile"] == "strict" and row["caller"] == "anonymous"
+                expected = {name: 0 if not judged or name in ruled else len(codes) for name, codes in statuses.items()}
+                self.assertEqual(refused, expected, statuses)
+                reminded = row["command"] == "exec" and row["verbosity"] != "quiet" and any(expected.values())
+                self.assertEqual("no Security Rules are configured" in stderr, reminded, stderr)
+                for name, (file, rules) in OPEN_RULES.items():
+                    count = expected[name]
+                    line = f"  {count} request{'' if count == 1 else 's'} without {file};"
+                    self.assertEqual(line in stderr, reminded and count > 0, (name, stderr))
+                    self.assertEqual(rules in stderr, reminded and count > 0, (name, stderr))
+
+    def test_storage_rules_in_firestore_file(self):
+        """A rules file of both services decides Storage too, so a refusal there is not for want of rules."""
+        (self.root / "client.py").write_text(CLIENT)
+        (self.root / "firebase.json").write_text('{"firestore": {"rules": "firestore.rules"}}')
+        (self.root / "firestore.rules").write_text(OPEN_RULES["firestore"][1] + "\nservice firebase.storage { match /b/{bucket}/o "
+                                                   "{ match /{path=**} { allow read, write: if false; } } }\n")
+        result = self.cli("exec", "--project", "demo-dx", "--only", "firestore,storage,database", "--profile", "strict", *PORTS,
+                          "--", sys.executable, "client.py", "anonymous")
+        self.assertEqual(json.loads(result.stdout.splitlines()[-1])["storage"], [403])
+        self.assertNotIn("no Security Rules", result.stderr)
+
+    def test_printed_rules_work(self):
+        script = self.root / "client.py"
+        script.write_text(CLIENT)
+        (self.root / "firebase.json").write_text("{}")
+        self.lock_database(True)
+        options = ["exec", "--project", "demo-dx", "--only", "firestore,storage,database", "--profile", "strict", *PORTS,
+                   "--", sys.executable, script, "anonymous"]
+        stderr = self.cli(*options).stderr
+        blocks = re.findall(r"without (\S+); firebase\.json: (.+); \1:\n    (.+)\n", stderr)
+        self.assertEqual(len(blocks), 3, stderr)
+        for file, _, rules in blocks:
+            (self.root / file).write_text(rules + "\n")
+        (self.root / "firebase.json").write_text("{" + ", ".join(entry for _, entry, _ in blocks) + "}")
+        result = self.cli(*options)
+        self.assertNotIn("no Security Rules", result.stderr)
+        self.assertFalse(any(status in REFUSED for codes in json.loads(result.stdout.splitlines()[-1]).values() for status in codes))
+
+    def test_functions_clock(self):
+        for clock, noted in ((None, True), ("real", True), ("virtual", False)):
+            with self.subTest(clock=clock):
+                if (self.root / "codebase").exists():
+                    for file in (self.root / "codebase").iterdir():
+                        file.unlink()
+                    (self.root / "codebase").rmdir()
+                self.functions(clock)
+                with self.up("--config", "settings.json", "--project", "demo-dx", "--only", "functions") as run:
+                    for _ in range(2):
+                        result = self.cli("clock", "advance", "1h", "--project", "demo-dx")
+                        self.assertIn("clock", json.loads(result.stdout))
+                        self.assertEqual(result.stderr, CLOCK_NOTE if noted else "")
+                    self.assertEqual(self.cli("clock", "--project", "demo-dx").stderr, "")
+                # Whoever drives the Control API directly reads the daemon's log, which says it once.
+                self.assertEqual(run["stderr"].count(CLOCK_NOTE), int(noted), run["stderr"])
+
+    def test_clock_without_functions(self):
+        with self.up("--project", "demo-dx", "--only", "firestore") as run:
+            self.assertEqual(self.cli("clock", "advance", "1h", "--project", "demo-dx").stderr, "")
+        self.assertNotIn("Functions Date", run["stderr"])
+
+    def test_plan_runtime(self):
+        (self.root / "firebase.json").write_text('{"functions": {"source": "functions"}}')
+        source = self.root / "functions"
+        source.mkdir()
+        cases = (
+            (("pubspec.yaml",), "Dart (pubspec.yaml)"),
+            ((), "no Node.js or Python entry file"),
+            (("README.md",), "no Node.js or Python entry file"),
+            (("package.json",), None),
+            (("index.js",), None),
+            (("index.mjs",), None),
+            (("main.py",), None),
+            (("requirements.txt",), None),
+            (("package.json", "pubspec.yaml"), None),
+        )
+        for files, problem in cases:
+            with self.subTest(files=files):
+                for file in source.iterdir():
+                    file.unlink()
+                for name in files:
+                    (source / name).write_text("{}" if name == "package.json" else "")
+                command = ["up", "--project", "demo-dx", "--only", "functions", "--plan"]
+                plans = [subprocess.run([CLI, *command, *extra], cwd=self.root, env=self.env, stdin=subprocess.DEVNULL,
+                                        capture_output=True, text=True, timeout=30) for extra in ((), ("--json",))]
+                text, document = plans[0].stdout, json.loads(plans[1].stdout)
+                service = next(entry for entry in document["services"] if entry["name"] == "functions")
+                row = next(line.split() for line in text.splitlines() if line.startswith("  functions "))
+                if problem is None:
+                    # Python may be missing on this machine, which is another error.
+                    self.assertNotIn("unsupported runtime", text + plans[0].stderr)
+                    self.assertEqual(row[1], "start")
+                    self.assertTrue(service["start"])
+                    continue
+                self.assertEqual([plan.returncode for plan in plans], [1, 1])
+                self.assertEqual(row[1], "unsupported")
+                self.assertNotIn("Node.js:", text)
+                self.assertIn(problem, text + plans[0].stderr)
+                self.assertFalse(service["start"])
+                self.assertIsNone(document["functions"][0]["language"])
+                self.assertIn("unsupported runtime", document["functions"][0]["error"])
+
+    def marked_source(self, base=None):
+        """A Functions source that needs no package and leaves a mark when its code is loaded."""
+        source = (base or self.root) / "functions"
+        source.mkdir()
+        mark = self.root / "loaded"
+        (source / "package.json").write_text('{"main": "index.js"}')
+        (source / "index.js").write_text(f"require('fs').writeFileSync({json.dumps(str(mark))}, '');\n"
+                                         "const fn = (req, res) => res.end(); fn.__trigger = {httpsTrigger: {}}; exports.probe = fn;\n")
+        return mark
+
+    def exec_only(self, *args, code=0):
+        return self.cli("exec", *args, "--project", "demo-dx", "--ui-port", "0", "--hub-port", "0", "--logging-port", "0",
+                        "--", "true", code=code)
+
+    def test_untrusted_firebase_json_runs_no_code(self):
+        mark = self.marked_source()
+        path = self.root / "firebase.json"
+        path.write_text('{"functions": {}}')
+        settings = self.root / "fireemu.json"
+        only = ("--only", "functions")
+        # The same tree loads the function once it is trusted.
+        self.exec_only(*only)
+        self.assertTrue(mark.exists())
+        mark.unlink()
+        for file_mode, dir_mode, canonical in ((0o666, 0o700, False), (0o666, 0o700, True), (0o600, 0o777, False),
+                                               (0o600, 0o777, True), (0o666, 0o777, False), (0o666, 0o777, True)):
+            with self.subTest(file=oct(file_mode), dir=oct(dir_mode), canonical=canonical):
+                if canonical:
+                    settings.write_text('{"schemaVersion": 1}')
+                path.chmod(file_mode)
+                self.root.chmod(dir_mode)
+                try:
+                    stopped = self.exec_only(*only)
+                    self.assertIn("config discovery skipped", stopped.stderr)
+                    self.assertIn("firebase.json", stopped.stderr)
+                    plan = self.cli("exec", *only, "--project", "demo-dx", "--plan", "--json", "--", "true")
+                    self.assertEqual(json.loads(plan.stdout)["functions"], [])
+                    with self.up(*only, "--project", "demo-dx") as run:
+                        pass
+                    self.assertIn("config discovery skipped", run["stderr"])
+                    self.assertFalse(mark.exists())
+                    # The option names the file, so the user has judged it.
+                    self.exec_only(*only, "--firebase-json", "firebase.json")
+                    self.assertTrue(mark.exists())
+                    mark.unlink()
+                finally:
+                    self.root.chmod(0o700)
+                    path.chmod(0o600)
+                    settings.unlink(missing_ok=True)
+
+    def refused(self, mark, *args, skipped="config discovery skipped"):
+        """exec, its plan and up all skip the configuration and load no Functions code."""
+        only = ("--only", "functions", *args)
+        self.assertIn(skipped, self.exec_only(*only).stderr)
+        plan = self.cli("exec", *only, "--project", "demo-dx", "--plan", "--json", "--", "true")
+        self.assertEqual(json.loads(plan.stdout)["functions"], [])
+        with self.up(*only, "--project", "demo-dx") as run:
+            pass
+        self.assertIn(skipped, run["stderr"])
+        self.assertFalse(mark.exists())
+
+    def accepted(self, mark, *args):
+        only = ("--only", "functions", *args)
+        self.assertNotIn("config discovery skipped", self.exec_only(*only).stderr)
+        self.assertTrue(mark.exists())
+        mark.unlink()
+        with self.up(*only, "--project", "demo-dx") as run:
+            self.assertTrue(mark.exists())
+        self.assertNotIn("config discovery skipped", run["stderr"])
+        mark.unlink()
+
+    def test_untrusted_linked_firebase_json_runs_no_code(self):
+        """A discovered configuration does not vouch for the file that its firebaseJson names."""
+        shared = self.root / "shared"
+        shared.mkdir(0o755)
+        mark = self.marked_source(shared)
+        linked = shared / "deploy.json"
+        linked.write_text('{"functions": {}}')
+        toml, plain = self.root / "fireemu.toml", self.root / "fireemu.json"
+        texts = ((toml, 'schemaVersion = 1\nfirebaseJson = "shared/deploy.json"\n'),
+                 (plain, '{"schemaVersion": 1, "firebaseJson": "shared/deploy.json"}'))
+        for settings, text in texts:
+            settings.write_text(text)
+            # The group may write, as it does under umask 002.
+            for file_mode, dir_mode, trusted in ((0o644, 0o755, True), (0o664, 0o775, True),
+                                                 (0o666, 0o755, False), (0o644, 0o777, False)):
+                with self.subTest(settings=settings.name, file=oct(file_mode), dir=oct(dir_mode)):
+                    linked.chmod(file_mode)
+                    shared.chmod(dir_mode)
+                    mark.unlink(missing_ok=True)
+                    if trusted:
+                        self.accepted(mark)
+                        continue
+                    self.refused(mark, skipped="config discovery skipped ./shared/deploy.json")
+                    shown = self.cli("config", "show")
+                    self.assertIn("config discovery skipped ./shared/deploy.json", shown.stderr)
+                    # The user has judged a file that an option names, and what it links to.
+                    self.accepted(mark, "--config", settings.name)
+                    self.accepted(mark, "--firebase-json", "shared/deploy.json")
+            settings.unlink()
+        mark.unlink(missing_ok=True)
+        # A refused link does not make the firebase.json of the working directory its substitute.
+        plain.write_text(texts[1][1])
+        (self.root / "functions").symlink_to(shared / "functions")
+        (self.root / "firebase.json").write_text('{"functions": {}}')
+        self.refused(mark, skipped="config discovery skipped ./shared/deploy.json")
+
+    def test_link_of_another_user_runs_no_code(self):
+        """A foreign link to a trusted file would run the code beside the link."""
+        library, loaded = self.root / "foreign.so", self.root / "foreign.loaded"
+        source = self.root / "foreign.c"
+        source.write_text(FOREIGN_LINKS)
+        compiler = shutil.which(os.environ.get("CC", "cc"))
+        if not compiler:
+            self.skipTest("no C compiler")
+        subprocess.run([compiler, "-shared", "-fPIC", "-o", library, source, *([] if sys.platform == "darwin" else ["-ldl"])], check=True)
+        mark = self.marked_source()
+        victim = self.root / "victim"
+        victim.mkdir()
+        (victim / "firebase.json").write_text('{"functions": {}}')
+        (victim / "fireemu.json").write_text('{"schemaVersion": 1, "functions": {"source": "functions"}}')
+        firebase, settings, deploy = (self.root / name for name in ("firebase.json", "fireemu.json", "deploy.json"))
+        cases = {
+            "discovered": ({firebase: "firebase.json"}, None),
+            "beside a configuration": ({firebase: "firebase.json"}, '{"schemaVersion": 1}'),
+            "named by a configuration": ({deploy: "firebase.json"}, '{"schemaVersion": 1, "firebaseJson": "deploy.json"}'),
+            "configuration": ({settings: "fireemu.json"}, None),
+        }
+        trusted = dict(self.env)
+        preload = "DYLD_INSERT_LIBRARIES" if sys.platform == "darwin" else "LD_PRELOAD"
+        for name, (links, text) in cases.items():
+            with self.subTest(link=name):
+                if text:
+                    settings.write_text(text)
+                for link, target in links.items():
+                    link.symlink_to(victim / target)
+                try:
+                    self.env = dict(trusted)
+                    self.accepted(mark)
+                    self.env.update({preload: str(library), "FOREIGN_LINKS_MARK": str(loaded)})
+                    self.cli("--version")
+                    if not loaded.exists():
+                        self.skipTest("this binary does not load the library")
+                    # exec passes over a fireemu.json it does not trust without a word, and the up it starts warns.
+                    self.refused(mark)
+                finally:
+                    mark.unlink(missing_ok=True)
+                    for link in {*links, settings}:
+                        link.unlink(missing_ok=True)
+
+    def test_trusted_firebase_json_beside_a_configuration(self):
+        mark = self.marked_source()
+        (self.root / "firebase.json").write_text('{"functions": {}}')
+        (self.root / "fireemu.json").write_text('{"schemaVersion": 1}')
+        self.exec_only("--only", "functions")
+        self.assertTrue(mark.exists())
+        mark.unlink()
+        with self.up("--only", "functions", "--project", "demo-dx"):
+            self.assertTrue(mark.exists())
+
+    def test_worker_startup_failure_names_its_cause(self):
+        source = self.root / "functions"
+        source.mkdir()
+        (source / "package.json").write_text('{"main": "index.js"}')
+        (self.root / "firebase.json").write_text('{"functions": {}}')
+        # Expected texts, the exit status and whether an installation helps.
+        cases = {
+            "const x = ;": (["SyntaxError", "index.js:1"], 1, False),
+            "throw new Error('boom at load')": (["boom at load"], 1, False),
+            "require('not-installed-package')": (["Cannot find module 'not-installed-package'"], 1, True),
+            "require('./not-written')": (["Cannot find module './not-written'"], 1, False),
+            "process.exit(3)": ([], 3, False),
+        }
+        runners = Path(__file__).resolve().parents[2]
+        for runner in ("tools/runner-node/index.mjs", "engine/tools/runner-node/femu_runner.mjs"):
+            self.env["FIREEMU_RUNNER_NODE"] = str(runners / runner)
+            for code, (texts, status, install) in cases.items():
+                with self.subTest(runner=runner, code=code):
+                    (source / "index.js").write_text(code)
+                    stderr = self.exec_only("--only", "functions", code=1).stderr
+                    if status == 3 and "femu_runner" in runner:
+                        # Its supervisor reports the function's process and ends with a status of its own.
+                        status, texts = 1, ["Functions worker exited"]
+                    self.assertIn(f"worker exited with status {status} before sending hello", stderr)
+                    for text in texts:
+                        self.assertIn(text, stderr)
+                    self.assertEqual("hint: run npm install in " in stderr, install, stderr)
+                    if install:
+                        self.assertRegex(stderr, r"hint: run npm install in .*functions\n")
+
+    def node_named(self, directory, code=None, script=None):
+        """An executable `node` in `directory`: a program that ends with `code`, a script, or a link to the real one."""
+        directory.mkdir(parents=True)
+        node = directory / "node"
+        if code is not None:
+            source = self.root / "ends.c"
+            source.write_text(f"int main(void) {{ return {code}; }}\n")
+            subprocess.run(["cc", source, "-o", node], check=True, capture_output=True)
+        elif script is not None:
+            node.write_text(script)
+            node.chmod(0o755)
+        else:
+            node.symlink_to(self.real_node())
+        return node
+
+    def real_node(self):
+        found = subprocess.run(["node", "-p", "process.execPath"], capture_output=True, text=True, timeout=30)
+        self.assertEqual(found.returncode, 0, found.stderr)
+        return found.stdout.strip()
+
+    def test_worker_starts_on_a_node_that_works(self):
+        """The worker's hello stands for the version check of the first Node. The checks run when it does not come."""
+        source = self.root / "functions"
+        source.mkdir()
+        (source / "package.json").write_text('{"main": "index.js"}')
+        (source / "index.js").write_text("")
+        (self.root / "firebase.json").write_text('{"functions": {}}')
+        self.env["FIREEMU_RUNNER_NODE"] = str(Path(__file__).resolve().parents[2] / "engine/tools/runner-node/femu_runner.mjs")
+        real, path = self.real_node(), self.env["PATH"]
+        self.node_named(self.root / "volta/tools/image/node/1/bin")
+        calls = self.root / "calls"
+        shim = f'#!/bin/sh\ncase "$1" in --version) kind=version;; -p) kind=probe;; *) kind=worker;; esac\necho $kind >> "{calls}"\nexec "{real}" "$@"\n'
+        broken = self.node_named(self.root / "broken", code=3)
+        failing = self.node_named(self.root / "failing", script="#!/bin/sh\nexit 126\n")
+        working = self.node_named(self.root / "shim", script=shim)
+        self.node_named(self.root / "first")
+        for first in ("first", "broken", "failing", "shim"):
+            with self.subTest(first=first):
+                self.env["PATH"] = f"{self.root / first}{os.pathsep}{path}"
+                self.env["VOLTA_HOME"] = str(self.root / "volta")
+                stderr = self.exec_only("--only", "functions", "--functions-port", "0").stderr
+                self.assertNotIn("before sending hello", stderr)
+        # A shim is asked for its version, and runs the worker next. A slow machine may have it checked after that.
+        self.assertEqual(calls.read_text().split()[:2], ["version", "worker"])
+        for node in (broken, failing):
+            with self.subTest(only=node.parent.name):
+                self.env["FIREEMU_NODE"] = str(node)
+                stderr = self.exec_only("--only", "functions", "--functions-port", "0", code=1).stderr
+                self.assertIn("node executable not found in PATH", stderr)
+                self.assertNotIn("before sending hello", stderr)
+        # Code that fails on a Node that works is still the code's failure.
+        self.env["FIREEMU_NODE"] = str(working)
+        (source / "index.js").write_text("throw new Error('boom at load')")
+        self.assertIn("before sending hello", self.exec_only("--only", "functions", "--functions-port", "0", code=1).stderr)
+
+    def test_credentials_sandbox(self):
+        """The Admin SDK of a function finds placeholders, never the credentials of the host."""
+        source = self.root / "functions"
+        source.mkdir()
+        seen = self.root / "seen.json"
+        (source / "package.json").write_text('{"main": "index.js"}')
+        (source / "index.js").write_text(
+            "const fs = require('fs'); const path = process.env.GOOGLE_APPLICATION_CREDENTIALS;\n"
+            f"fs.writeFileSync({json.dumps(str(seen))}, JSON.stringify({{path, text: fs.readFileSync(path, 'utf8'),"
+            " gcloud: process.env.CLOUDSDK_CONFIG, entries: fs.readdirSync(process.env.CLOUDSDK_CONFIG)}));\n")
+        (self.root / "firebase.json").write_text('{"functions": {}}')
+        host = self.root / "host-credentials.json"
+        host.write_text('{"type": "service_account", "private_key": "host-secret"}')
+        home = self.root / "gcloud"
+        home.mkdir()
+        (home / "application_default_credentials.json").write_text('{"refresh_token": "host-secret"}')
+        self.env.update(GOOGLE_APPLICATION_CREDENTIALS=str(host), CLOUDSDK_CONFIG=str(home))
+        self.exec_only("--only", "functions,firestore")
+        run = json.loads(seen.read_text())
+        self.assertEqual(json.loads(run["text"]), {"type": "authorized_user", "client_id": "fireemu-emulator",
+                                                   "client_secret": "fireemu-emulator", "refresh_token": "fireemu-emulator"})
+        self.assertNotEqual(run["path"], str(host))
+        self.assertNotEqual(run["gcloud"], str(home))
+        self.assertEqual(run["entries"], [])
+        self.assertNotIn("host-secret", seen.read_text())
+
+    def test_config_option_takes_firebase_json(self):
+        mark = self.marked_source()
+        deployment = '{\n  // The emulators of this project.\n  "functions": {}, "emulators": {"functions": {"port": 0}}\n}'
+        named, other = self.root / "firebase.json", self.root / "deploy.json"
+        for path in (named, other):
+            path.write_text(deployment)
+            with self.subTest(path=path.name):
+                self.exec_only("--no-config-discovery", "--config", path.name, "--only", "functions")
+                self.assertTrue(mark.exists())
+                mark.unlink()
+                with self.up("--config", path.name, "--only", "functions", "--project", "demo-dx"):
+                    self.assertTrue(mark.exists())
+                mark.unlink()
+                plan = self.cli("up", "--config", path.name, "--plan", "--json", "--project", "demo-dx")
+                self.assertEqual(len(json.loads(plan.stdout)["functions"]), 1)
+                path.unlink()
+        # A fireemu configuration stays one whatever its name, and one without its version is still refused.
+        named = self.root / "work" / "firebase.json"
+        named.parent.mkdir()
+        named.write_text('{"schemaVersion": 1, "profile": "emulator"}')
+        plan = self.cli("exec", "--config", "work/firebase.json", "--plan", "--json", "--", "true")
+        self.assertEqual(json.loads(plan.stdout)["profile"], "emulator")
+        other.write_text('{"profile": "emulator", "functions": {"source": "functions"}}')
+        self.assertIn("schemaVersion must be 1", self.exec_only("--config", "deploy.json", code=1).stderr)
+        self.assertFalse(mark.exists())
+
+    def test_task_with_a_production_url_runs_here(self):
+        source = self.root / "functions"
+        source.mkdir()
+        mark = self.root / "ran"
+        (source / "package.json").write_text('{"main": "index.js"}')
+        (source / "index.js").write_text(
+            f"const work = (req, res) => {{ require('fs').writeFileSync({json.dumps(str(mark))}, JSON.stringify(req.body)); res.end(); }};\n"
+            "work.__femuTrigger = {generation: 2, trigger: {type: 'tasks'}}; exports.work = work;\n")
+        (self.root / "firebase.json").write_text('{"functions": {}}')
+        self.env["FIREEMU_RUNNER_NODE"] = str(Path(__file__).resolve().parents[1] / "tools/runner-node/femu_runner.mjs")
+        body = base64.b64encode(b'{"data": {"n": 1}}').decode()
+        for profile in ("strict", "emulator"):
+            with self.subTest(profile=profile), self.up("--only", "functions", "--project", "demo-dx", "--profile", profile,
+                                                        name=profile) as run:
+                queue = f"http://{run['environment']['CLOUD_TASKS_EMULATOR_HOST']}/v2/projects/demo-dx/locations/us-central1/queues/work/tasks"
+
+                def create(url):
+                    return call("POST", queue, json.dumps({"task": {"httpRequest": {
+                        "url": url, "headers": {"Content-Type": "application/json"}, "body": body}}}))
+                status, refusal = create("https://us-central1-demo-other.cloudfunctions.net/work")
+                self.assertEqual((status, json.loads(refusal)["error"]["status"]), (400, "INVALID_ARGUMENT"))
+                self.assertEqual(create("https://us-central1-demo-dx.cloudfunctions.net/work")[0], 200)
+                deadline = time.monotonic() + 15
+                while not mark.exists() and time.monotonic() < deadline:
+                    time.sleep(.02)
+                time.sleep(.05)
+                self.assertEqual(json.loads(mark.read_text()), {"data": {"n": 1}})
+                mark.unlink()
+
+    def test_missing_packages(self):
+        source = self.root / "work" / "functions"
+        source.mkdir(parents=True)
+        (self.root / "firebase.json").write_text('{"functions": {"source": "work/functions"}}')
+        (source / "index.js").write_text("")
+        package = source / "package.json"
+        warning = 'warning: the Functions codebase "default" has no node_modules; run npm install in '
+        commands = (("up", "--plan"), ("up", "--plan", "--json"), ("exec", "--plan", "--", "true"), ("doctor",))
+
+        def warned():
+            found = [subprocess.run([CLI, *command], cwd=self.root, env=self.env, stdin=subprocess.DEVNULL, capture_output=True,
+                                    text=True, timeout=30).stderr.count(warning) for command in commands]
+            self.assertEqual(len(set(found)), 1, found)
+            return found[0]
+
+        package.write_text('{"dependencies": {"firebase-functions": "*"}}')
+        self.assertEqual(warned(), 1)
+        for ready in (source / "node_modules", self.root / "work" / "node_modules", self.root / "node_modules"):
+            ready.mkdir()
+            self.assertEqual(warned(), 0, ready)
+            ready.rmdir()
+        (self.root / "work" / ".pnp.cjs").write_text("")
+        self.assertEqual(warned(), 0)
+        (self.root / "work" / ".pnp.cjs").unlink()
+        for text in ("{}", '{"dependencies": {}}', "not json"):
+            package.write_text(text)
+            self.assertEqual(warned(), 0, text)
+
+    def test_unknown_command(self):
+        cases = {"start": "up", "serve": "up", "emulators": "up", "run": "exec", "test": "exec", "export": "emulators:export",
+                 "ui": "up", "exce": "exec", "clok": "clock", "doctr": "doctor", "confgi": "config", "emulators:strat": "emulators:start",
+                 "deploy": None, "x": None, "": None}
+        for typed, command in cases.items():
+            for tail in ((), ("--help",), ("extra",)):
+                with self.subTest(typed=typed, tail=tail):
+                    hint = f" Did you mean '{command}'?" if command else ""
+                    result = self.cli(typed, *tail, code=2)
+                    self.assertEqual(result.stderr, f"error: unknown command '{typed}'.{hint} Run 'fireemu --help' for usage.\n")
+                    self.assertEqual(result.stdout, "")
+        for args in ((), ("--bad",)):
+            self.assertIn("usage: fireemu init", self.cli(*args, code=2).stderr)
+        # A control character in the name must not reach the terminal.
+        self.assertNotIn("\x1b", self.cli("\x1b[31mup", code=2).stderr)
+
+    def test_hub_locator(self):
+        with self.up("--project", "demo-dx", "--only", "firestore", name="first") as first:
+            pid = json.loads((self.tmp / "hub-demo-dx.json").read_text())["pid"]
+            with self.up("--project", "demo-dx", "--only", "firestore", name="second") as second:
+                pass
+            with self.up("--project", "demo-other", "--only", "firestore", name="other") as other:
+                pass
+        self.assertIn("note: another fireemu instance is already running for project 'demo-dx'; pass a distinct --project to run "
+                      "instances in parallel.", second["stderr"])
+        self.assertIn(f"(pid {pid})", second["stderr"])
+        for run in (first, other):
+            self.assertNotIn("another fireemu instance", run["stderr"])
+            self.assertNotIn("Hub locator", run["stderr"])
+
+    def test_hub_locator_blocked(self):
+        (self.tmp / "hub-demo-dx.json").mkdir()
+        with self.up("--project", "demo-dx", "--only", "firestore") as run:
+            pass
+        self.assertIn("cannot publish the Hub locator at", run["stderr"])
+        self.assertNotIn("another fireemu instance", run["stderr"])
+
+    def test_mixed_database_edition(self):
+        (self.root / "firebase.json").write_text(json.dumps({"firestore": [
+            {"database": "(default)"}, {"database": "entdb", "edition": "enterprise"}]}))
+        result = self.cli("exec", "--project", "demo-dx", "--only", "firestore", "--profile", "strict", *PORTS, "--", "true")
+        self.assertIn("edition: standard", result.stdout)
+
+    def test_ui_port_strings(self):
+        for value in ("0", "7778", "65535", "", "+1", "-1", " 1", "1x", "1\x002", "65536"):
+            with self.subTest(value=value):
+                (self.root / "firebase.json").write_text(json.dumps({"emulators": {"ui": {"port": value}}}))
+                valid = value in ("0", "7778", "65535")
+                result = self.cli("exec", "--project", "demo-dx", "--ui", "--plan", "--json", "--", "true", code=0 if valid else 1)
+                if not valid:
+                    self.assertIn("emulators.ui.port", result.stderr)
+
+    def test_exec_ui_configured_port(self):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+        (self.root / "firebase.json").write_text(json.dumps({"emulators": {"ui": {"port": str(port)}}}))
+        result = self.cli("exec", "--project", "demo-dx", "--only", "firestore", "--ui", *PORTS, "--", "true")
+        self.assertIn(f":{port}/ui", result.stdout)
+
+    def test_index_recording_banner(self):
+        for file in (None, "custom.indexes.json"):
+            if file:
+                (self.root / file).write_text('{"indexes":[]}')
+                (self.root / "firebase.json").write_text(json.dumps({"firestore": {"indexes": file}}))
+            result = self.cli("exec", "--project", "demo-dx", "--only", "firestore", "--profile", "strict",
+                              "--write-missing-indexes", *PORTS, "--", "true")
+            self.assertIn(f"{file or 'firestore.indexes.json'} on exit", result.stdout)
+
+    def test_edition_hint(self):
+        body = '{"structuredPipeline":{"pipeline":{"stages":[{"name":"collection","args":[{"referenceValue":"/c"}]}]}}}'
+        replies = {}
+        for verbosity, edition in (("info", "standard"), ("quiet", "standard"), ("info", "enterprise")):
+            with self.subTest(verbosity=verbosity, edition=edition):
+                (self.root / "settings.json").write_text(json.dumps({"schemaVersion": 1, "firestore": {"edition": edition}}))
+                with self.up("--config", "settings.json", "--project", "demo-dx", "--only", "firestore", "--profile", "strict",
+                             "--log-verbosity", verbosity) as run:
+                    documents = f"http://{run['environment']['FIRESTORE_EMULATOR_HOST']}/v1/projects/demo-dx/databases/(default)/documents"
+                    self.assertEqual(call("GET", documents + "/c", bearer="owner")[0], 200)
+                    replies[verbosity, edition] = [call("POST", documents + ":executePipeline", body, "owner") for _ in range(2)]
+                hinted = verbosity == "info" and edition == "standard"
+                self.assertEqual(run["stderr"].count('firestore.edition = "enterprise"'), int(hinted), run["stderr"])
+        refused = replies["info", "standard"]
+        self.assertEqual(refused, replies["quiet", "standard"])
+        self.assertEqual(refused[0], refused[1])
+        self.assertEqual(refused[0][0], 400)
+        self.assertNotIn("firestore.edition", refused[0][1])
+        self.assertEqual(replies["info", "enterprise"][0][0], 200, replies)
+
+
+CLIENT = '''
+import json, os, sys
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+def status(method, url, body=None):
+    headers = {"Content-Type": "application/json"}
+    if sys.argv[1] == "owner":
+        headers["Authorization"] = "Bearer owner"
+    try:
+        with urlopen(Request(url, body, headers, method=method), timeout=10) as reply:
+            return reply.status
+    except HTTPError as error:
+        return error.code
+
+firestore = "http://" + os.environ["FIRESTORE_EMULATOR_HOST"] + "/v1/projects/demo-dx/databases/(default)/documents"
+storage = "http://" + os.environ["FIREBASE_STORAGE_EMULATOR_HOST"] + "/v0/b/demo-dx.appspot.com/o"
+database = "http://" + os.environ["FIREBASE_DATABASE_EMULATOR_HOST"]
+print(json.dumps({
+    "firestore": [status("PATCH", firestore + "/c/a", b'{"fields":{}}'), status("GET", firestore + "/c/a"),
+                  status("POST", firestore + ":runQuery", b'{"structuredQuery":{"from":[{"collectionId":"c"}]}}')],
+    "storage": [status("POST", storage + "?name=a.txt", b"x")],
+    "database": [status("PUT", database + "/a.json?ns=demo-dx-default-rtdb", b"1"),
+                 status("GET", database + "/a.json?ns=demo-dx-default-rtdb"),
+                 status("PATCH", database + "/a.json?ns=demo-dx-default-rtdb", b'{"b":1}')],
+}))
+'''
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
+        CLI = Path(sys.argv.pop(1)).resolve()
+    unittest.main()

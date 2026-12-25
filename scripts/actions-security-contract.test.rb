@@ -20,9 +20,9 @@ class ActionsSecurityContractTest < Minitest::Test
           - uses: actions/checkout@#{PIN}
             with:
               persist-credentials: false
-          - uses: Swatinem/rust-cache@#{PIN}
+          - uses: actions/setup-node@#{PIN}
             with:
-              save-if: "false"
+              node-version: "24"
           - run: |
               npm view firebase-admin version
               npm view firebase version
@@ -42,17 +42,18 @@ class ActionsSecurityContractTest < Minitest::Test
     ActionsSecurityContract.violations(source, name: "ci.yml", lock: ActionsLockContract.read(File.expand_path("..", __dir__)))
   end
 
-  def functions_python_job
-    CI[/^  functions-python:.*?(?=^  # tools\/sdk-smoke-go)/m]
-  end
-
-  def test_the_python_functions_job_runs_third_party_code_read_only_and_without_credentials
-    job = functions_python_job
-    assert job, "the functions-python job is in ci.yml"
+  def test_the_admin_sdk_smoke_jobs_run_third_party_code_read_only_and_without_credentials
     assert_empty ci_errors(CI)
-    refute_empty ci_errors(CI.sub(job, job.sub("cache-mode: read", "cache-mode: write")))
-    refute_empty ci_errors(CI.sub(job, job.sub("persist-credentials: false", "persist-credentials: true")))
-    refute_empty ci_errors(CI.sub(job, job.sub('save-if: "false"', 'save-if: "true"')))
+    %w[sdk-smoke-python sdk-smoke-go].each do |name|
+      job = CI[/^  #{name}:.*?(?=^  [a-z])/m]
+      assert job, "the #{name} job is in ci.yml"
+      cache = "    steps:\n      - uses: actions/cache@v6.1.0\n"
+      {
+        "write access" => job.sub("cache-mode: read", "cache-mode: write"),
+        "credentials" => job.sub("persist-credentials: false", "persist-credentials: true"),
+        "cache action" => job.sub("    steps:\n", cache),
+      }.each { |label, changed| refute_empty ci_errors(CI.sub(job) { changed }), "#{name}: #{label}" }
+    end
   end
 
   def test_real_workflows
@@ -70,8 +71,8 @@ class ActionsSecurityContractTest < Minitest::Test
   end
 
   def test_a_tag_is_accepted_only_with_its_commit_in_the_lockfile
-    tagged = BASE.sub("actions/checkout@#{PIN}", "actions/checkout@v4.4.0").sub("Swatinem/rust-cache@#{PIN}", "Swatinem/rust-cache@v2.9.3")
-    keys = %w[actions/checkout@v4.4.0 swatinem/rust-cache@v2.9.3]
+    tagged = BASE.sub("actions/checkout@#{PIN}", "actions/checkout@v4.4.0").sub("actions/setup-node@#{PIN}", "actions/setup-node@v4.4.0")
+    keys = %w[actions/checkout@v4.4.0 actions/setup-node@v4.4.0]
     dependencies = keys.map { |key| [key, { "commit" => "sha1-#{PIN}" }] }.to_h
     lock = ->(workflows, deps = dependencies) { ActionsLockContract.parse(YAML.dump("workflows" => workflows, "dependencies" => deps)) }
     path = ".github/workflows/sdk-latest.yml"
@@ -80,7 +81,7 @@ class ActionsSecurityContractTest < Minitest::Test
     refute_empty errors(tagged)
     refute_empty ActionsSecurityContract.violations(tagged, name: "sdk-latest.yml", lock: lock.call(".github/workflows/ci.yml" => keys))
     refute_empty ActionsSecurityContract.violations(tagged, name: "sdk-latest.yml", lock: lock.call(path => keys.first(1)))
-    refute_empty ActionsSecurityContract.violations(tagged, name: "sdk-latest.yml", lock: lock.call({ path => keys }, dependencies.merge(keys.last => { "ref" => "v2.9.3" })))
+    refute_empty ActionsSecurityContract.violations(tagged, name: "sdk-latest.yml", lock: lock.call({ path => keys }, dependencies.merge(keys.last => { "ref" => "v4.4.0" })))
     # The lockfile never covers a reusable workflow call.
     call = "jobs:\n  call:\n    uses: owner/repo/.github/workflows/check.yml@v1\n"
     key = "owner/repo/.github/workflows/check.yml@v1"
@@ -118,7 +119,7 @@ class ActionsSecurityContractTest < Minitest::Test
     refute_empty errors(BASE.sub("cache-mode: read", "cache-mode: read\n    cache-mode: write"))
     refute_empty errors(BASE.sub("contents: read", "contents: read\n  contents: write"))
     assert errors(BASE.sub("- run: |", "- cache-mode: read\n        run: |")).any? { |error| error.include?("invalid location") }
-    refute_empty errors(BASE.sub("cache-mode: read", "cache-mode: &mode read").sub("save-if: \"false\"", "save-if: *mode"))
+    refute_empty errors(BASE.sub("cache-mode: read", "cache-mode: &mode read").sub("node-version: \"24\"", "node-version: *mode"))
   end
 
   def test_latest_sdk_and_checkout_guards_are_preserved
@@ -126,11 +127,33 @@ class ActionsSecurityContractTest < Minitest::Test
       refute_empty errors(BASE.sub(command, "removed")), command
     end
     refute_empty errors(BASE.sub("persist-credentials: false", "persist-credentials: true"))
-    refute_empty errors(BASE.sub('save-if: "false"', 'save-if: "true"'))
+    assert errors(BASE.sub('node-version: "24"', "cache: npm")).any? { |e| e.include?("must not use a cache action") }
+    assert errors(BASE.sub("actions/setup-node@", "actions/cache/save@")).any? { |e| e.include?("must not use a cache action") }
   end
 
   def test_release_cache_isolation
     source = "jobs:\n  build:\n    steps:\n      - uses: actions/setup-node@#{PIN}\n        with:\n          cache: npm\n"
     assert errors(source, "release.yml").any? { |e| e.include?("must not consume") }
+  end
+
+  def test_upstream_watch_security_contract_and_negative_mutations
+    uw_path = File.expand_path("../.github/workflows/upstream-watch.yml", __dir__)
+    uw = File.read(uw_path)
+    lock = ActionsLockContract.read(File.expand_path("..", __dir__))
+    # Validate negative mutations against the contract
+    {
+      "pull_request trigger" => uw.sub("schedule:", "pull_request:\n  schedule:"),
+      "missing repo guard" => uw.sub("github.repository == 'fireemu/fireemu'", "true"),
+      "triage issues write" => uw.sub("id-token: write", "id-token: write\n      issues: write"),
+      "open-issues id-token" => uw.sub("issues: write", "issues: write\n      id-token: write"),
+      "missing environment on triage" => uw.sub("    environment: upstream-watch\n", ""),
+      "persist-credentials true" => uw.sub("persist-credentials: false", "persist-credentials: true"),
+      "cache-mode write" => uw.sub("cache-mode: none", "cache-mode: write"),
+    }.each do |label, mutated|
+      refute_empty ActionsSecurityContract.violations(mutated, name: "upstream-watch.yml", lock: lock), "upstream-watch mutation should fail: #{label}"
+    end
+    # Another workflow must not reference environment: upstream-watch
+    steal = "jobs:\n  steal:\n    environment: upstream-watch\n    steps:\n      - uses: actions/checkout@#{PIN}\n"
+    assert errors(steal, "other.yml").any? { |e| e.include?("only upstream-watch.yml") }
   end
 end

@@ -10,7 +10,7 @@ The model proves group lengths, eight-symbol padding alignment, and independence
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-auth/tests/fixtures/lean-auth-base32.corpus
+lake exe corpus > lean-auth-base32.corpus
 ```
 
 From the repository root, run `cargo nextest run -p fireemu-core-auth --test auth_base32_lean_corpus`. Encoding rows contain input hexadecimal and expected text. Decoding rows include the case tags, input text, and exact output bytes or invalid byte offset. The replay handles every line after the declared row count and uses no Lean executable.

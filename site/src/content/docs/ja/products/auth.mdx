@@ -428,6 +428,8 @@ curl -X POST http://127.0.0.1:9099/v1/sessions/default/clock:advance -H 'content
 
 ## マルチテナンシー
 
+`--import`は公式エミュレータの`auth_export/accounts-<tenantId>.json`を読み込みます。上書きによってテナントのアカウントが失われる場合、Fireemuは`--export-on-exit`による上書きを拒否します。
+
 マルチテナンシーはデフォルトでオンなので、先に何かを有効にしなくても、Admin APIでテナントを作成でき、`auth.tenants`も読み込まれます。`productionExact`では、新しいプロジェクトは本番と同様の状態で開始し、Admin APIまたはファイルで`multiTenant.allowTenants`を有効にするまで、テナントは拒否されます。どちらの場合も、`auth.multiTenant.allowTenants: false`でオフにできます。`auth.tenants`の各エントリは、Admin v2の`Tenant`ドキュメントに`tenantId`を加えたものです。
 
 <Tabs syncKey="config-format">

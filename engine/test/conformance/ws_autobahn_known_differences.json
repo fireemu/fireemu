@@ -1,0 +1,11 @@
+{
+  "expected_total": 301,
+  "expected_informational": ["7.1.6", "7.13.1", "7.13.2"],
+  "non_strict": {
+    "6.4.1": "RFC 6455 section 8.1 permits validating UTF-8 on complete text messages instead of failing fast on an intermediate fragment; both native/wire/femu_ws.c and the Rust reference websocket.rs validate UTF-8 when the final fragment completes the message.",
+    "6.4.2": "RFC 6455 section 8.1 permits validating UTF-8 on complete text messages instead of failing fast on an intermediate fragment; both native/wire/femu_ws.c and the Rust reference websocket.rs validate UTF-8 when the final fragment completes the message.",
+    "6.4.3": "RFC 6455 section 8.1 permits validating UTF-8 on complete text messages instead of failing fast on an intermediate fragment; both native/wire/femu_ws.c and the Rust reference websocket.rs validate UTF-8 when the final fragment completes the message.",
+    "6.4.4": "RFC 6455 section 8.1 permits validating UTF-8 on complete text messages instead of failing fast on an intermediate fragment; both native/wire/femu_ws.c and the Rust reference websocket.rs validate UTF-8 when the final fragment completes the message."
+  },
+  "failed": {}
+}

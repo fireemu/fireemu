@@ -11,7 +11,7 @@ import { prepareLauncher } from './prepare-launcher.mjs';
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const compiler = process.env.FIREEMU_TYPESCRIPT_PATH ?? join(root, 'ui/node_modules/.bin/tsc');
 const consumer = `
-import { createTestWorld, withTestWorld, type TestWorld, type TestWorldHostingSite, type TestWorldOptions } from 'fireemu/testing';
+import { createTestWorld, withClonedWorld, withTestWorld, type CloneWorldOptions, type FaultRule, type TestWorld, type TestWorldHostingSite, type TestWorldOptions } from 'fireemu/testing';
 import { createControlClient } from 'fireemu/control';
 type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
 type Check<T extends true> = T;
@@ -60,6 +60,18 @@ const sync = withTestWorld({}, w => w.projectId);
 const asyncValue = withTestWorld({}, async w => ({ generation: w.generation }));
 type Sync = Check<Equal<typeof sync, Promise<string>>>;
 type Async = Check<Equal<typeof asyncValue, Promise<{ generation: number }>>>;
+const cloneOptions: CloneWorldOptions = { name: 'trial', functions: 'none' };
+const cloned: TestWorld = await world.clone();
+await world.clone(cloneOptions);
+type Cloned = Check<Equal<ReturnType<typeof withClonedWorld<number>>, Promise<number>>>;
+const clonedId: string = await withClonedWorld(world, w => w.id);
+const clonedGeneration: number = await withClonedWorld(world, { functions: 'none' }, async w => w.generation);
+// @ts-expect-error a clone cannot run Functions
+world.clone({ functions: 'all' });
+// @ts-expect-error unknown clone option
+world.clone({ label: 'trial' });
+// @ts-expect-error withClonedWorld requires a callback
+withClonedWorld(world, { functions: 'none' });
 const result = await world.run('node', ['--version'] as const, { cwd: '/', env, stdio: 'pipe', signal: new AbortController().signal });
 const code: number | null = result.code;
 const signal: string | null = result.signal;
@@ -116,6 +128,50 @@ const method: 'copy' | 'clone' | 'mixed' = stats.generations[0]!.method;
 const elapsed: number = stats.initial.elapsedMs;
 // @ts-expect-error statistics are readonly
 stats.initial.files = 1;
+await createTestWorld({ config: { firestore: { missingIndexes: 'report' } } });
+const faultRules: readonly FaultRule[] = [
+  { match: { operation: 'firestore.commit', nth: 1 }, action: { type: 'returnError', code: 'ABORTED' } },
+  { match: { operation: 'firestore.commit' }, action: { type: 'transactionConflict' } },
+  { match: { operation: 'firestore.read' }, action: { type: 'delay', seconds: 30 } },
+  { match: { operation: 'firestore.beginTransaction' }, action: { type: 'timeout' } },
+  { match: { operation: 'storage.upload' }, action: { type: 'returnError', code: '503' } },
+  { match: { operation: 'storage.upload' }, action: { type: 'transactionConflict' } },
+  { match: { operation: 'storage.read' }, action: { type: 'dropConnection' } },
+  { match: { operation: 'functions.invoke', function: 'onItem', eventType: 'type', nth: 2 }, action: { type: 'crashRunner' } },
+  { match: { operation: 'functions.invoke' }, action: { type: 'deadLetter' } },
+  { match: { operation: 'functions.deliver', function: 'onItem' }, action: { type: 'duplicate', count: 2 } },
+];
+const installedRules: number = (await world.faults.set(faultRules)).rules;
+const faultReport = await world.faults.get();
+const installedPlan = faultReport.plan;
+if (installedPlan) {
+  const nth: number | null = installedPlan.rules[0]!.match.nth;
+}
+const firedAction: string | undefined = faultReport.fired[0]?.action;
+const occurrences: number | undefined = faultReport.counters['firestore.commit'];
+const clearedFaults: void = await world.faults.clear();
+// @ts-expect-error a read cannot conflict
+world.faults.set([{ match: { operation: 'firestore.read' }, action: { type: 'transactionConflict' } }]);
+// @ts-expect-error only event deliveries can be duplicated
+world.faults.set([{ match: { operation: 'functions.invoke' }, action: { type: 'duplicate', count: 1 } }]);
+// @ts-expect-error a delivery can only be duplicated
+world.faults.set([{ match: { operation: 'functions.deliver' }, action: { type: 'timeout' } }]);
+// @ts-expect-error only invocations reach the runner
+world.faults.set([{ match: { operation: 'storage.upload' }, action: { type: 'crashRunner' } }]);
+// @ts-expect-error Firestore operations have no function
+world.faults.set([{ match: { operation: 'firestore.commit', function: 'onItem' }, action: { type: 'timeout' } }]);
+// @ts-expect-error Firestore faults return a status name
+world.faults.set([{ match: { operation: 'firestore.commit' }, action: { type: 'returnError', code: '503' } }]);
+// @ts-expect-error a status is a string
+world.faults.set([{ match: { operation: 'storage.read' }, action: { type: 'returnError', code: 503 } }]);
+// @ts-expect-error unknown status name
+world.faults.set([{ match: { operation: 'storage.read' }, action: { type: 'returnError', code: 'BROKEN' } }]);
+// @ts-expect-error unknown match key
+world.faults.set([{ match: { operation: 'firestore.commit', times: 2 }, action: { type: 'timeout' } }]);
+// @ts-expect-error unknown operation
+world.faults.set([{ match: { operation: 'auth.signIn' }, action: { type: 'timeout' } }]);
+// @ts-expect-error frozen faults
+world.faults.clear = async () => {};
 const client = createControlClient({ origin: 'http://localhost:9000', token: 'capability' });
 createControlClient({ apiBaseUrl: 'http://localhost:9000/v1/', token: 'capability', env, requestTimeoutMs: 10 });
 createControlClient({ env });
@@ -241,7 +297,7 @@ test('packed public subpaths type-check in isolated strict NodeNext and Bundler 
       try { run(resolve(compiler), ['-p', join(directory, 'tsconfig.json')], { cwd: directory }); }
       catch (error) { throw new Error(`${moduleResolution} consumer failed:\n${error.stdout?.toString()}${error.stderr?.toString()}`, { cause: error }); }
     }
-    run(process.execPath, ['--input-type=module', '-e', "import {createTestWorld,withTestWorld} from 'fireemu/testing'; import {createControlClient} from 'fireemu/control'; if (![createTestWorld,withTestWorld,createControlClient].every(f => typeof f === 'function')) throw Error('public ESM import failed');"], { cwd: directory });
+    run(process.execPath, ['--input-type=module', '-e', "import {createTestWorld,withClonedWorld,withTestWorld} from 'fireemu/testing'; import {createControlClient} from 'fireemu/control'; if (![createTestWorld,withClonedWorld,withTestWorld,createControlClient].every(f => typeof f === 'function')) throw Error('public ESM import failed');"], { cwd: directory });
   } finally {
     if (artifactDirectory) {
       mkdirSync(artifactDirectory, { recursive: true });

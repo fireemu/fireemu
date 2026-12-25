@@ -154,3 +154,13 @@ test('performance.md latest comparison stays synchronized with latest.json', () 
 	assert.ok(doc.includes(String(data.headline.startupMs.fireemuMedian)), 'missing startup fireemuMedian');
 	assert.ok(doc.includes(String(data.headline.idleMemoryMiB.fireemuMedian)), 'missing idleMemory fireemuMedian');
 });
+
+test('binary size is optional and must be positive when supplied', () => {
+	const data = structuredClone(loadLatestBenchmark());
+	data.headline.binarySizeMiB = 1.5;
+	assert.equal(loadLatestBenchmark(data).headline.binarySizeMiB, 1.5);
+	for (const invalid of [0, -1, Infinity, '1', null]) {
+		data.headline.binarySizeMiB = invalid;
+		assert.throws(() => loadLatestBenchmark(data), /binarySizeMiB/);
+	}
+});

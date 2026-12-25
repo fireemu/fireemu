@@ -1,0 +1,4 @@
+Profile: Strict, Emulator
+Prefix: None, Empty, Repeated
+Key: Camel, Snake, Encoded
+Value: One, Escaped, Missing, Blank, Extra, Malformed

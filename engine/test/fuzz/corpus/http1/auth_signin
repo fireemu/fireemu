@@ -1,0 +1,5 @@
+POST /identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=fake HTTP/1.1
+Host: localhost:8080
+Content-Length: 72
+
+{"email":"a@example.com","password":"secret12","returnSecureToken":true}

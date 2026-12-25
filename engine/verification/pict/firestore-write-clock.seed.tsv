@@ -1,0 +1,5 @@
+Profile	Protocol	Step
+strict	rest	initial
+emulator	rest	identical
+strict	grpc	txDelete
+emulator	grpc	batch

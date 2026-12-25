@@ -1,0 +1,3 @@
+Config: default, on, off
+Env: unset, true, false
+Token: good, bad

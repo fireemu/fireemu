@@ -1,0 +1,5 @@
+Profile: strict, emulator
+RPC: unary, stream, trailing-metadata, half-close, response-before-half-close
+Bytes: ordinary, 10485760, 10485761, 11534336, 11534337
+IF [RPC] IN {"unary", "stream"} THEN [Bytes] <> "ordinary" ELSE [Bytes] = "ordinary";
+IF [RPC] = "stream" THEN [Bytes] IN {"10485760", "10485761"};

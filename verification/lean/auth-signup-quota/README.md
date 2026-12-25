@@ -12,7 +12,7 @@ The state model projects one key and one held reservation with a temporary probe
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-auth/tests/fixtures/lean-auth-signup-quota.corpus
+lake exe corpus > lean-auth-signup-quota.corpus
 ```
 
 From the repository root, run `cargo nextest run -p fireemu-core-auth --test auth_signup_quota_lean_corpus`. Configuration rows use integers and expected error tags. Window and override rows specify logical nanoseconds. Trace rows describe the initial offer, the offer while it is held, finalizer and replay outcomes, retained counts, and the next offer. The replay requires no Lean executable.

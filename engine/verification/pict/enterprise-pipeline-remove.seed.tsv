@@ -1,0 +1,6 @@
+Profile	Paths	Plan
+emulator	v	full
+strict	__name__	full
+emulator	v.x	full
+strict	multiple	after
+emulator	missing	before

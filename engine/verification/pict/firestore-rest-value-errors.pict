@@ -1,0 +1,4 @@
+Profile: emulator, strict
+Route: commit, query
+Value: integer, unknown, timestamp-range, timestamp-zone, bytes, geo-boundary, latitude, longitude, short-reference, marker-reference, empty-reference, odd-reference, reference-before-conversion, foreign-reference, nested-array, array-through-map, depth-19, depth-20, depth-21, oversized, vector-19, vector-20, vector-21, vector-then-unknown, double-then-unknown, bad-double-text, null-then-unknown, bad-null-text, bad-null-number, null-name, null-number, array-extra, map-extra, array-extra-only, map-extra-only, vector-extra, timestamp-then-unknown, zone-then-unknown, map-none, map-null, map-empty, array-none, array-null, array-empty
+IF [Route] = "query" THEN [Value] IN {"integer", "unknown", "timestamp-range", "foreign-reference"};

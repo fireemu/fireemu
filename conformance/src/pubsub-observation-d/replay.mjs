@@ -3,6 +3,7 @@ import { writeFileSync, mkdirSync, lstatSync } from "node:fs";
 import { resolve, dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { execFileSync } from "node:child_process";
+import { isLegacy, readArchivedFiles } from "../legacy-rust.mjs";
 import { pinnedBytes } from "../pubsub-observation-b/replay.mjs";
 import { sameVirtualInstant } from "../pubsub-observation-b/replay-core.mjs";
 import {
@@ -89,11 +90,15 @@ function compiledInputs(pin) {
     !Object.hasOwn(manifest.files ?? {}, "crates/fireemu-core-pubsub/src/iam.rs")
   )
     throw new Error("D compiled input coverage refused");
+  // The archived Rust inputs are read from their archive, under the same pins.
+  const archived = readArchivedFiles(Object.keys(manifest.files).filter(isLegacy));
   let bytes = 0;
   for (const [path, sha] of Object.entries(manifest.files)) {
     const target = resolve(root, path);
     if (!target.startsWith(`${root}/`)) throw new Error("compiled input path refused");
-    bytes += pinned(target, sha, 20_000_000).length;
+    const input = archived.get(path) ?? pinned(target, sha, 20_000_000);
+    if (digest(input) !== sha) throw new Error("input byte pin refused");
+    bytes += input.length;
     if (bytes > 20_000_000) throw new Error("compiled input byte bound");
   }
 }

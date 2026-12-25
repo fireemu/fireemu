@@ -10,7 +10,7 @@ From this directory:
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-events/tests/fixtures/lean-event-retry.corpus
+lake exe corpus > lean-event-retry.corpus
 ```
 
 From the repository root, run `cargo nextest run -p fireemu-core-events --test event_retry_lean_corpus`. The Rust replay uses the checked-in fixture alone.

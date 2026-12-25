@@ -1,6 +1,6 @@
 # fireemu-testing
 
-Lightweight, zero-dependency Python & `pytest` Test World wrapper for [Fireemu](https://fireemu.github.io/fireemu/).
+Lightweight, zero-dependency Python & `pytest` Test World wrapper for [Fireemu](https://fireemu.github.io/).
 
 ## Prerequisites
 

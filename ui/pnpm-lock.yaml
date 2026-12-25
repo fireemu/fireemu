@@ -27,20 +27,20 @@ importers:
         specifier: ^1.62.1
         version: 1.62.1
       '@pulsec/analyzer':
-        specifier: 0.4.16
-        version: 0.4.16(typescript@7.0.2)
+        specifier: 0.4.22
+        version: 0.4.22(typescript@7.0.2)
       '@pulsec/check':
-        specifier: 0.7.2
-        version: 0.7.2(typescript@7.0.2)
+        specifier: 0.8.5
+        version: 0.8.5(typescript@7.0.2)
       '@pulsec/lint':
-        specifier: 0.6.3
-        version: 0.6.3(typescript@7.0.2)
+        specifier: 0.7.5
+        version: 0.7.5(typescript@7.0.2)
       '@pulsec/vite':
-        specifier: 0.3.20
-        version: 0.3.20(typescript@7.0.2)(vite@8.3.5(@types/node@26.4.0)(jiti@2.7.0))
+        specifier: 0.3.26
+        version: 0.3.26(typescript@7.0.2)(vite@8.3.5(@types/node@26.4.0)(jiti@2.7.0))
       '@pulsec/vitest':
-        specifier: 0.3.20
-        version: 0.3.20(typescript@7.0.2)(vite@8.3.5(@types/node@26.4.0)(jiti@2.7.0))(vitest@4.1.12(@types/node@26.4.0)(jsdom@30.0.1)(vite@8.3.5(@types/node@26.4.0)(jiti@2.7.0)))
+        specifier: 0.3.26
+        version: 0.3.26(typescript@7.0.2)(vite@8.3.5(@types/node@26.4.0)(jiti@2.7.0))(vitest@4.1.12(@types/node@26.4.0)(jsdom@30.0.1)(vite@8.3.5(@types/node@26.4.0)(jiti@2.7.0)))
       '@solidjs/testing-library':
         specifier: ^0.8.10
         version: 0.8.10(@solidjs/router@1.0.0(solid-js@1.9.17))(solid-js@1.9.17)
@@ -417,32 +417,32 @@ packages:
     engines: {node: '>=20'}
     hasBin: true
 
-  '@pulsec/analyzer@0.4.16':
-    resolution: {integrity: sha512-bMRkSZJG+vyu/c6urdr+iBng3r6aiZla1IBGagUKQ8aeNi/aYMQFdOUVBXvlhZIzE4YiPatwF7TcLUcx311TEg==}
+  '@pulsec/analyzer@0.4.22':
+    resolution: {integrity: sha512-EY43RBib6murwTU8fAfGHn0LMEOCn2zY9wExULY9ZyC89sA3YyAlo2+Yipa2rwM/IaCVvqWz9cJJSJt4e0suMw==}
     engines: {node: ^22.18.0 || >=24.11.0}
     hasBin: true
 
-  '@pulsec/check@0.7.2':
-    resolution: {integrity: sha512-Gf7ndUTBUHkHhUrjbfMp+Cs7zM8tiH/PX6CS0brzBl3hry65ct24x8nairMvZK8IAL++BhOCwxNn0U/H5/c9PA==}
+  '@pulsec/check@0.8.5':
+    resolution: {integrity: sha512-3XFr8diyzEptF/4n7ka7RIsksYDYcUVtmkpj7gK6pQQ08c1c+hKaShxHlWb83ZVNIWWa9ZMv98V6yAPK/oncbQ==}
     engines: {node: ^22.18.0 || >=24.11.0}
     hasBin: true
     peerDependencies:
       typescript: '>=5.9.3 <8'
 
-  '@pulsec/darwin-arm64@0.12.4':
-    resolution: {integrity: sha512-vvC08A0yMhuOsAN9H+4MDB3Ig+AbXmBQMY+RL9Peyjz9s5E76wx291JD4859OoWZ7F8clBTIGaf26ZynBcAmGw==}
+  '@pulsec/darwin-arm64@0.13.6':
+    resolution: {integrity: sha512-vAoHAsH5R+SH0wwsBeGyUToi6Oj+P53n3ySfpH+yz7zMqY6iXBPo1fdSwccvGNvo367/rXCqDR9jd1r1FKRy7g==}
     engines: {node: ^22.18.0 || >=24.11.0}
     cpu: [arm64]
     os: [darwin]
 
-  '@pulsec/darwin-x64@0.12.4':
-    resolution: {integrity: sha512-WgRjeXfAhXFZ/5V/9vz85V15BLGidZk0xdXIY4C0oQBx9AK5LNqpHbXoQD0HuTd7DSEKfOCI7VKk1aF9/4QteQ==}
+  '@pulsec/darwin-x64@0.13.6':
+    resolution: {integrity: sha512-tib48Ea88cnC000FMhJzEqAjDbJPO0cPwMC8Y6xgg9TrzGZAFDgxCX6MDpkmRpim3Iii91fNPLbVccYmjhkiDw==}
     engines: {node: ^22.18.0 || >=24.11.0}
     cpu: [x64]
     os: [darwin]
 
-  '@pulsec/lint@0.6.3':
-    resolution: {integrity: sha512-jKq6h0eAd55sk14nZcYJKWOsBNBkuLu+s8/U/v94kEl0KnotmNQ6gpVhsqkcqPD/gWVlWiN9xqQG3s0SDV6axw==}
+  '@pulsec/lint@0.7.5':
+    resolution: {integrity: sha512-BBBGe3BL/rhT/EoSzxpA0afmjGUqSM4TmN6IgW1+G6b5+wazkkeO8fxnAYxSC2OWvxwKpBsjTvvXncD7MR1AQQ==}
     engines: {node: ^22.18.0 || >=24.11.0}
     hasBin: true
     peerDependencies:
@@ -452,58 +452,58 @@ packages:
       eslint:
         optional: true
 
-  '@pulsec/linux-arm64-gnu@0.12.4':
-    resolution: {integrity: sha512-NyhGNnMQyKTTi9BSi+A/Qhsd2PqajMj6jiuHP2tgZGB6bLLetCL8mn23rljEYHVg2Mk2nT3BqYfBr60yjnSLBw==}
+  '@pulsec/linux-arm64-gnu@0.13.6':
+    resolution: {integrity: sha512-pq48DZXnu/G05c+q65yTgvsiaMRQqyyN71VHCL2DzgopjNX1jwGQHkAVv3sonOkw1JZKz5n3Aof3cpTR6nEbgg==}
     engines: {node: ^22.18.0 || >=24.11.0}
     cpu: [arm64]
     os: [linux]
     libc: [glibc]
 
-  '@pulsec/linux-arm64-musl@0.12.4':
-    resolution: {integrity: sha512-9yLa6A1HYcMa+7T1Q9eqB88L41DGYxKbGzFAdB62xZ6aSBASqwfc4qUOsGsjXHNNJtRocU4MShAunWzgHue6uw==}
+  '@pulsec/linux-arm64-musl@0.13.6':
+    resolution: {integrity: sha512-R03ZFPLPyVp6ENy3yjkmKv7QO7mgeEt3cina8I0HNySPKXp/6iNST4qn1WdmlC080B5V7s+hLANc1X8Eo8qnAQ==}
     engines: {node: ^22.18.0 || >=24.11.0}
     cpu: [arm64]
     os: [linux]
     libc: [musl]
 
-  '@pulsec/linux-x64-gnu@0.12.4':
-    resolution: {integrity: sha512-lEPXPtNliUURJl4fxzTZ2v/m9ao+9v6rjSPYUWhyTgGEp64ZbAJ5c1rNVj8guunxW4ivjcG5qKZqXe/PyRzCXQ==}
+  '@pulsec/linux-x64-gnu@0.13.6':
+    resolution: {integrity: sha512-Rbw1rsuF6g3VJorQnDe24YlsBumqpL+SbIufKbTW2oUNg3TYvgblOXGeCJpml73m5mmatOgopr+SZfgHfCug5g==}
     engines: {node: ^22.18.0 || >=24.11.0}
     cpu: [x64]
     os: [linux]
     libc: [glibc]
 
-  '@pulsec/linux-x64-musl@0.12.4':
-    resolution: {integrity: sha512-dJbkNIRw/P4w/yNFkJIbZBFActcfWXpHfoLQoUOb/9gqfBNSavRFT+SCkUsIq0NKC9iUvAUG52Euai0YWAlZiw==}
+  '@pulsec/linux-x64-musl@0.13.6':
+    resolution: {integrity: sha512-EZtTZOLEOqCakN5NTL3fD9aStEx5ZvWxomhpprmCoQR/bvfYpKqgfNrXMckXXMKa+artd3WjNB12VwIM9NHJkw==}
     engines: {node: ^22.18.0 || >=24.11.0}
     cpu: [x64]
     os: [linux]
     libc: [musl]
 
-  '@pulsec/vite@0.3.20':
-    resolution: {integrity: sha512-+ny5Z/1MboM2uMvzvJobrsSJ/ZZwV0tO1fVAcviWhKId3BtuxcPr69yvK+Elx6wDkQmoXKQy0gQDEWOC3PiXGw==}
+  '@pulsec/vite@0.3.26':
+    resolution: {integrity: sha512-M3lnO7CC4+Iy6aC1bTCie0Mo+Vg3CiRP2MvK7NURbmHaIgzNNFN662/9nM0T6AA96m1o3zw5o1gIzL6xhud9Og==}
     engines: {node: ^22.18.0 || >=24.11.0}
     peerDependencies:
-      '@pulsec/css': ^0.1.2
+      '@pulsec/css': ^0.1.8
       vite: '>=5.0.0'
     peerDependenciesMeta:
       '@pulsec/css':
         optional: true
 
-  '@pulsec/vitest@0.3.20':
-    resolution: {integrity: sha512-lxv605KeYTftNcC7lLdInUyN26xXTebTwUvjB2JuP4HPlZvcC41ARiCr+WRPE2bdpx8Kn+GUbHaniSAXPRDpBA==}
+  '@pulsec/vitest@0.3.26':
+    resolution: {integrity: sha512-MPmetxgY+q2pt9R9l5XPpvTJzSE74/o1QoyYONFdCtKi9idUjztsM9FHcE1chJkJFJTrTc8qSXnfTWMLlAsFaA==}
     engines: {node: ^22.18.0 || >=24.11.0}
     peerDependencies:
       vitest: '>=2.0.0'
 
-  '@pulsec/win32-arm64-msvc@0.12.4':
-    resolution: {integrity: sha512-kaiOulIRSdggWB4Ck2sCzo+hylcv+dMoSOKyPdvyEz8wk4gLeo5cS6++UnnLtpInpvdJsiTQ7b4cpqOBxlQAIg==}
+  '@pulsec/win32-arm64-msvc@0.13.6':
+    resolution: {integrity: sha512-IT3C0FkKzIkfQP158zho0hKB+M/0b6df0adAvcgXpY2bDXmfkYiDK0TxSeBMoA3tr/P1phBTtfCY1LAdEEptog==}
     engines: {node: ^22.18.0 || >=24.11.0}
     cpu: [arm64]
     os: [win32]
 
-  '@pulsec/win32-x64-msvc@0.12.4':
-    resolution: {integrity: sha512-f4HagNNVJcknIP5Io03hOr0Ahb994Cgnb+fTAXgicLIV32HBwoUREQTn4bKrolx0k8Wg0GNDBPz5Lfn8PNIWig==}
+  '@pulsec/win32-x64-msvc@0.13.6':
+    resolution: {integrity: sha512-hfbg3DeFad1V0tIvcXlqILy9NJp4PTzoH+B7ExjQffg/R26zGNbeeGDcVj8hpe3M5Ywy5PBps+0JszVvlAEfNQ==}
     engines: {node: ^22.18.0 || >=24.11.0}
     cpu: [x64]
     os: [win32]
@@ -1265,8 +1265,8 @@ packages:
     resolution: {integrity: sha512-Qb1gy5OrP5+zDf2Bvnzdl3jsTf1qXVMazbvCoKhtKqVs4/YK4ozX4gKQJJVyNe+cajNPn0KoC0MC3FUmaHWEmQ==}
     engines: {node: ^10.13.0 || ^12.13.0 || ^14.15.0 || >=15.0.0}
 
-  pulsec@0.12.4:
-    resolution: {integrity: sha512-Pi4i5LgrSHFTlJidd28+eLO6qBA+Dz5UyTl/I88cCcyfKSo0sc8reRA/LzMWPm9dvMJvJi7E1kMs0KVgNaRsmg==}
+  pulsec@0.13.6:
+    resolution: {integrity: sha512-/Uld9OZglFurp5dDT5m20J4YQK70GNwNg4DaUTSoYP6vXFUxIMtfPVUCTW/irs6lbpxZaAca3mhQnFniJJUBmQ==}
     engines: {node: ^22.18.0 || >=24.11.0}
     os: [darwin, linux, win32]
     hasBin: true
@@ -1700,67 +1700,67 @@ snapshots:
     dependencies:
       playwright: 1.62.1
 
-  '@pulsec/analyzer@0.4.16(typescript@7.0.2)':
+  '@pulsec/analyzer@0.4.22(typescript@7.0.2)':
     dependencies:
-      pulsec: 0.12.4(typescript@7.0.2)
+      pulsec: 0.13.6(typescript@7.0.2)
     transitivePeerDependencies:
       - typescript
 
-  '@pulsec/check@0.7.2(typescript@7.0.2)':
+  '@pulsec/check@0.8.5(typescript@7.0.2)':
     dependencies:
       typescript: 7.0.2
     optionalDependencies:
-      '@pulsec/darwin-arm64': 0.12.4
-      '@pulsec/darwin-x64': 0.12.4
-      '@pulsec/linux-arm64-gnu': 0.12.4
-      '@pulsec/linux-arm64-musl': 0.12.4
-      '@pulsec/linux-x64-gnu': 0.12.4
-      '@pulsec/linux-x64-musl': 0.12.4
+      '@pulsec/darwin-arm64': 0.13.6
+      '@pulsec/darwin-x64': 0.13.6
+      '@pulsec/linux-arm64-gnu': 0.13.6
+      '@pulsec/linux-arm64-musl': 0.13.6
+      '@pulsec/linux-x64-gnu': 0.13.6
+      '@pulsec/linux-x64-musl': 0.13.6
 
-  '@pulsec/darwin-arm64@0.12.4':
+  '@pulsec/darwin-arm64@0.13.6':
     optional: true
 
-  '@pulsec/darwin-x64@0.12.4':
+  '@pulsec/darwin-x64@0.13.6':
     optional: true
 
-  '@pulsec/lint@0.6.3(typescript@7.0.2)':
+  '@pulsec/lint@0.7.5(typescript@7.0.2)':
     dependencies:
-      '@pulsec/check': 0.7.2(typescript@7.0.2)
+      '@pulsec/check': 0.8.5(typescript@7.0.2)
       typescript: 7.0.2
 
-  '@pulsec/linux-arm64-gnu@0.12.4':
+  '@pulsec/linux-arm64-gnu@0.13.6':
     optional: true
 
-  '@pulsec/linux-arm64-musl@0.12.4':
+  '@pulsec/linux-arm64-musl@0.13.6':
     optional: true
 
-  '@pulsec/linux-x64-gnu@0.12.4':
+  '@pulsec/linux-x64-gnu@0.13.6':
     optional: true
 
-  '@pulsec/linux-x64-musl@0.12.4':
+  '@pulsec/linux-x64-musl@0.13.6':
     optional: true
 
-  '@pulsec/vite@0.3.20(typescript@7.0.2)(vite@8.3.5(@types/node@26.4.0)(jiti@2.7.0))':
+  '@pulsec/vite@0.3.26(typescript@7.0.2)(vite@8.3.5(@types/node@26.4.0)(jiti@2.7.0))':
     dependencies:
-      pulsec: 0.12.4(typescript@7.0.2)
+      pulsec: 0.13.6(typescript@7.0.2)
       vite: 8.3.5(@types/node@26.4.0)(jiti@2.7.0)
     transitivePeerDependencies:
       - typescript
 
-  '@pulsec/vitest@0.3.20(typescript@7.0.2)(vite@8.3.5(@types/node@26.4.0)(jiti@2.7.0))(vitest@4.1.12(@types/node@26.4.0)(jsdom@30.0.1)(vite@8.3.5(@types/node@26.4.0)(jiti@2.7.0)))':
+  '@pulsec/vitest@0.3.26(typescript@7.0.2)(vite@8.3.5(@types/node@26.4.0)(jiti@2.7.0))(vitest@4.1.12(@types/node@26.4.0)(jsdom@30.0.1)(vite@8.3.5(@types/node@26.4.0)(jiti@2.7.0)))':
     dependencies:
-      '@pulsec/vite': 0.3.20(typescript@7.0.2)(vite@8.3.5(@types/node@26.4.0)(jiti@2.7.0))
-      pulsec: 0.12.4(typescript@7.0.2)
+      '@pulsec/vite': 0.3.26(typescript@7.0.2)(vite@8.3.5(@types/node@26.4.0)(jiti@2.7.0))
+      pulsec: 0.13.6(typescript@7.0.2)
       vitest: 4.1.12(@types/node@26.4.0)(jsdom@30.0.1)(vite@8.3.5(@types/node@26.4.0)(jiti@2.7.0))
     transitivePeerDependencies:
       - '@pulsec/css'
       - typescript
       - vite
 
-  '@pulsec/win32-arm64-msvc@0.12.4':
+  '@pulsec/win32-arm64-msvc@0.13.6':
     optional: true
 
-  '@pulsec/win32-x64-msvc@0.12.4':
+  '@pulsec/win32-x64-msvc@0.13.6':
     optional: true
 
   '@rolldown/binding-android-arm-eabi@1.2.15':
@@ -2333,16 +2333,16 @@ snapshots:
       ansi-styles: 5.2.0
       react-is: 17.0.2
 
-  pulsec@0.12.4(typescript@7.0.2):
+  pulsec@0.13.6(typescript@7.0.2):
     optionalDependencies:
-      '@pulsec/darwin-arm64': 0.12.4
-      '@pulsec/darwin-x64': 0.12.4
-      '@pulsec/linux-arm64-gnu': 0.12.4
-      '@pulsec/linux-arm64-musl': 0.12.4
-      '@pulsec/linux-x64-gnu': 0.12.4
-      '@pulsec/linux-x64-musl': 0.12.4
-      '@pulsec/win32-arm64-msvc': 0.12.4
-      '@pulsec/win32-x64-msvc': 0.12.4
+      '@pulsec/darwin-arm64': 0.13.6
+      '@pulsec/darwin-x64': 0.13.6
+      '@pulsec/linux-arm64-gnu': 0.13.6
+      '@pulsec/linux-arm64-musl': 0.13.6
+      '@pulsec/linux-x64-gnu': 0.13.6
+      '@pulsec/linux-x64-musl': 0.13.6
+      '@pulsec/win32-arm64-msvc': 0.13.6
+      '@pulsec/win32-x64-msvc': 0.13.6
       typescript: 7.0.2
 
   punycode@2.3.1: {}

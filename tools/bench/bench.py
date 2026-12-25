@@ -416,7 +416,8 @@ def metadata(args,c):
           'binary_sha256':sha(args.fireemu),'binary_version':capture([args.fireemu,'--version']),
           'firebase_version':None if args.baseline_fireemu else capture([shutil.which('node'),args.firebase_cli,'--version']),
           'conformance_lock_sha256':sha(root/'conformance/pnpm-lock.yaml'),
-          'cargo_lock_sha256':sha(root/'Cargo.lock'),
+          'binaryBytes':Path(args.fireemu).stat().st_size,
+          'engine_makefile_sha256':sha(root/'engine/Makefile'),
           'harness_sha256':{str(p.relative_to(HERE)):sha(p) for p in sorted(HERE.glob('*')) if p.suffix in ['.py','.mjs','.json','.c']},
           'exec_helper_sha256':sha(ensure_launcher()),'exec_helper_accounting':'included in cgroup peak, no persistent supervisor in engine cgroup',
           'sampling_interval_ms':args.sample_ms,'recovery_seconds':args.recovery_seconds}
@@ -477,7 +478,9 @@ def main():
             p.error(f'--strict-cache requires exactly 1 Storage JAR in {cache}, found {len(storage_jars)}')
         jars+=storage_jars
     all_cache_jars_before={} if args.baseline_fireemu else {p.name:sha(p) for p in sorted(cache.glob('*.jar'))}
-    meta=metadata(args,c);meta['jars']={p.name:sha(p) for p in jars};meta['cache_jars']=all_cache_jars_before;dump(out/'manifest.json',meta)
+    meta=metadata(args,c);meta['jars']={p.name:sha(p) for p in jars};meta['cache_jars']=all_cache_jars_before
+    if jars: meta['officialJarBytes']=sum(p.stat().st_size for p in jars)
+    dump(out/'manifest.json',meta)
     failures=0
     roles=('baseline-fireemu','candidate-fireemu') if args.baseline_fireemu else ('official','fireemu')
     for block,discard,order in paired_orders(c['pairs'],c['discardPairs'],plan['seed'],roles):

@@ -1,0 +1,8 @@
+Profile	Block	Only
+default	missing	all
+strict	missing	all
+exact	missing	all
+strict	registered	all
+strict	registered	auth
+strict	registered	firestore
+strict	off	functions

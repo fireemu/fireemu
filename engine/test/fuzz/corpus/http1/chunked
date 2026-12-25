@@ -1,0 +1,8 @@
+POST /v1/projects/demo-project/databases/(default)/documents/items HTTP/1.1
+Host: localhost
+Transfer-Encoding: chunked
+
+2
+{}
+0
+

@@ -31,7 +31,7 @@ import { DEV_VERSION, packageName, platformByName } from "./platforms.mjs";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
-/** The Python runner sources every platform package ships, as paths below `tools/runner-python/`. */
+/** The Python runner sources every platform package ships, as paths below `engine/tools/runner-python/`. */
 export const PYTHON_RUNNER_FILES = [
   "runner.py",
   "fireemu_runner/__init__.py",
@@ -47,12 +47,24 @@ export const PYTHON_RUNNER_FILES = [
   "fireemu_runner/framing.py",
   "fireemu_runner/main.py",
   "fireemu_runner/manifest.py",
+  "fireemu_runner/reload.py",
   "fireemu_runner/request_view.py",
   "fireemu_runner/scheduler.py",
   "fireemu_runner/serve.py",
 ];
 
-/** The runner sources every platform package ships. */
+/** The Node supervisor sources every platform package ships, as paths below `engine/tools/runner-node/`. */
+export const SUPERVISOR_RUNNER_FILES = [
+  "femu_runner.mjs",
+  "femu_isolation.mjs",
+  "femu_admin_app_check.mjs",
+  "femu_callable_app_check.mjs",
+  "femu_callable_app_check_loader.mjs",
+  "femu_task_deadline.mjs",
+  "femu_task_identity.mjs",
+];
+
+/** The Node runner sources every platform package ships, as paths below `tools/runner-node/`. */
 export const RUNNER_FILES = [
   "index.mjs",
   "clock.mjs",
@@ -75,6 +87,7 @@ export const RUNNER_FILES = [
   "invocation-error.mjs",
   "schedule-delivery.mjs",
   "task-auth.mjs",
+  "task-dispatch.mjs",
 ];
 
 function parseArgs(argv) {
@@ -95,7 +108,7 @@ export function platformManifest(platform, version) {
     name: packageName(platform),
     version,
     description: `The fireemu daemon for ${platform.name}`,
-    homepage: "https://fireemu.github.io/fireemu/",
+    homepage: "https://fireemu.github.io/",
     repository: {
       type: "git",
       url: "git+https://github.com/fireemu/fireemu.git",
@@ -118,7 +131,7 @@ export function platformReadme(platform, version) {
   return `# ${packageName(platform)}
 
 The [fireemu](https://www.npmjs.com/package/fireemu) daemon built for \`${platform.name}\`
-(Rust target \`${platform.target}\`), version ${version}.
+(target \`${platform.target}\`), version ${version}.
 
 ${platform.notes}
 
@@ -159,11 +172,14 @@ export function buildPlatformPackage({ platformName, binaryPath, outDir, version
   for (const file of RUNNER_FILES) {
     copyFileSync(join(repoRoot, "tools", "runner-node", file), join(runnerOut, file));
   }
+  for (const file of SUPERVISOR_RUNNER_FILES) {
+    copyFileSync(join(repoRoot, "engine", "tools", "runner-node", file), join(runnerOut, file));
+  }
 
   // The Python runner sits beside it, `bin/runner-python/runner.py`, the layout the daemon looks for.
   for (const file of PYTHON_RUNNER_FILES) {
     mkdirSync(dirname(join(out, "bin", "runner-python", file)), { recursive: true });
-    copyFileSync(join(repoRoot, "tools", "runner-python", file), join(out, "bin", "runner-python", file));
+    copyFileSync(join(repoRoot, "engine", "tools", "runner-python", file), join(out, "bin", "runner-python", file));
   }
 
   writeFileSync(

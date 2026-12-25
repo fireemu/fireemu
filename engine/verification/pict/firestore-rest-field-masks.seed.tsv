@@ -1,0 +1,14 @@
+Profile	Endpoint	Path
+strict	Get	None
+strict	Get	Simple
+strict	Get	EmptySegment
+emulator	Get	EmptySegment
+strict	Commit	EmptySegment
+emulator	Commit	EmptySegment
+strict	Commit	QuotedDot
+strict	Commit	Below
+strict	Commit	Limit
+strict	Commit	OverSegment
+emulator	List	EmptySegment
+strict	List	EmptyPath
+strict	List	Limit

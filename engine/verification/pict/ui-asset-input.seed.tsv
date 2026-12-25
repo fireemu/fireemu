@@ -1,0 +1,11 @@
+name	prefix	page	config	nonce
+root	none	both	blank	absent
+index	many	both	script	normal
+marker	slash	short	lt	short
+parent	slash	first	plain	normal
+doubledot	many	missing	script	normal
+known	slash	both	plain	normal
+missing	none	first	lt	short
+directory	none	missing	blank	absent
+encoded	many	first	script	short
+dotted_dir	slash	short	plain	normal

@@ -1,0 +1,4 @@
+Profile	ProductionExact	DenialLog
+strict	true	omit
+strict	true	off
+emulator	omit	summary

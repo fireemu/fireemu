@@ -1,0 +1,4 @@
+Profile: Emulator, Strict, Exact
+Sign: Positive, Negative
+Value: Midpoint, UpperEven, Neighbors, Tenths, Scientific, Ordinary, Random
+Shape: Direct, Nested

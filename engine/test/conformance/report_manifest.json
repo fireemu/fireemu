@@ -1,0 +1,1157 @@
+{
+  "schema_version": 1,
+  "excluded_targets": {
+    "conformance": {
+      "kind": "aggregate",
+      "reason": "Aggregate target for standalone spec and library conformance checks."
+    },
+    "conformance-reference": {
+      "kind": "aggregate",
+      "reason": "Aggregate target for protocol, wire, and daemon checks against FEMU_FIREEMU_REFERENCE."
+    },
+    "conformance-slow": {
+      "kind": "aggregate",
+      "reason": "Aggregate target for slow or VM-isolated suites (conformance-h2spec, conformance-ws-autobahn, conformance-re2-exhaustive, diff-test-public-rest)."
+    },
+    "conformance-all": {
+      "kind": "aggregate",
+      "reason": "Umbrella aggregate target covering conformance, conformance-reference, and conformance-slow."
+    },
+    "conformance-oracle": {
+      "kind": "helper",
+      "reason": "Build helper that compiles tools/conformance-oracle."
+    },
+    "conformance-wpt-url": {
+      "kind": "helper",
+      "reason": "Fetch helper that downloads pinned web-platform-tests urltestdata.json."
+    },
+    "conformance-report": {
+      "kind": "helper",
+      "reason": "Report generator target that produces build/conformance-report.{md,json}."
+    }
+  },
+  "targets": [
+    {
+      "target": "conformance-unicode",
+      "tier": "standalone",
+      "aggregates": ["conformance", "conformance-all"],
+      "component": "Unicode mapping, segmentation, JSON5 identifiers and calendar boundaries",
+      "source_dirs": ["native/base/", "native/services/"],
+      "oracle_kind": "spec",
+      "oracle_name": "Unicode NormalizationTest, WordBreakTest, SpecialCasing, CaseFolding, JSON5 and Python datetime",
+      "oracle_version": "18.0.0, 17.0.0, 18.0.0, 9.0.0",
+      "requires": [],
+      "parser": "checks_with_known"
+    },
+    {
+      "target": "conformance-http-sig",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "HTTP requests, multipart bodies, Hosting and GCS V4 signed URLs",
+      "source_dirs": [
+        "native/wire/",
+        "native/services/",
+        "native/hosting/"
+      ],
+      "oracle_kind": "spec+library",
+      "oracle_name": "httparse, multer, Python email, httpdate, llhttp, superstatic, fireemu range, form and signature verification, googleapis/conformance-tests",
+      "oracle_version": "1.10.1, 3.1.0, stdlib, 1.0.3, 9.3.0, 10.0.0, 33fe3b84d, bd81c3038308",
+      "requires": ["FEMU_REFERENCE_REPO"],
+      "parser": "checks_with_known"
+    },
+    {
+      "target": "conformance-http1-framing",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "HTTP/1.1 request framing and refusals (RFC 9112 sections 2-7)",
+      "source_dirs": [
+        "native/wire/"
+      ],
+      "oracle_kind": "spec+library",
+      "oracle_name": "RFC 9112/9110 model, hyper server with fireemu host_guard, llhttp request corpus",
+      "oracle_version": "RFC 9112, 1.11.0, 33fe3b84d, 9.3.0",
+      "requires": [],
+      "parser": "conformance_http1_framing"
+    },
+    {
+      "target": "conformance-urls",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "URL, Host & Push endpoint",
+      "source_dirs": [
+        "native/pubsub/",
+        "native/services/",
+        "native/io/",
+        "native/wire/"
+      ],
+      "oracle_kind": "spec+library",
+      "oracle_name": "WPT urltestdata.json, Node WHATWG URL, Rust http::Uri & fireemu URL predicates",
+      "oracle_version": "wpt c48bc075, http 1.5.0, fireemu 0.80.2",
+      "requires": [],
+      "parser": "conformance_urls"
+    },
+    {
+      "target": "conformance-origin",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "Browser Origin policy",
+      "source_dirs": [
+        "native/wire/"
+      ],
+      "oracle_kind": "spec+library",
+      "oracle_name": "WPT urltestdata.json, Node WHATWG URL, fireemu-core-session origin_is_local",
+      "oracle_version": "wpt c48bc075, fireemu 0.80.2",
+      "requires": [],
+      "parser": "conformance_origin"
+    },
+    {
+      "target": "conformance-disposition",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "Storage Content-Disposition",
+      "source_dirs": [
+        "native/services/"
+      ],
+      "oracle_kind": "spec+library",
+      "oracle_name": "RFC 5987 / RFC 2231 (Python email.utils), fireemu storage.rs",
+      "oracle_version": "RFC 5987, fireemu 0.80.2",
+      "requires": [],
+      "parser": "checks_with_known"
+    },
+    {
+      "target": "conformance-toml",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "TOML configuration parser",
+      "source_dirs": [
+        "native/io/"
+      ],
+      "oracle_kind": "spec+library",
+      "oracle_name": "toml-test, Rust toml / toml_parser / toml_datetime",
+      "oracle_version": "toml-test v2.2.0, toml 0.9.12, toml_parser 1.1.5, toml_datetime 0.7.5",
+      "requires": [],
+      "parser": "conformance_toml"
+    },
+    {
+      "target": "conformance-hpack",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "HTTP/2 HPACK decoder",
+      "source_dirs": [
+        "native/wire/"
+      ],
+      "oracle_kind": "spec+library",
+      "oracle_name": "RFC 7541 Appendix C, hpack-test-case, Go x/net/http2/hpack, Rust h2",
+      "oracle_version": "RFC 7541, hpack-test-case 8a1406e7, x/net v0.61.0, h2 0.4.19",
+      "requires": [],
+      "parser": "conformance_hpack"
+    },
+    {
+      "target": "conformance-h2rules",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "HTTP/2 frame rules (PICT)",
+      "source_dirs": [
+        "native/wire/",
+        "native/io/"
+      ],
+      "oracle_kind": "spec",
+      "oracle_name": "RFC 9113 frame & stream state rules (PICT)",
+      "oracle_version": "RFC 9113",
+      "requires": [],
+      "parser": "scenarios_failures"
+    },
+    {
+      "target": "conformance-crypto",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "Crypto & password hashing",
+      "source_dirs": [
+        "native/crypto/"
+      ],
+      "oracle_kind": "spec+library",
+      "oracle_name": "NIST CAVP, Wycheproof, RFC 1321/3720/4226/4648/6238/7693/7914/9106, Python hashlib/hmac/zlib/base64, OpenSSL, htpasswd",
+      "oracle_version": "Wycheproof c0cfeee0, NIST CAVP, RFC vectors, system OpenSSL & Python",
+      "requires": [],
+      "parser": "conformance_crypto"
+    },
+    {
+      "target": "conformance-jwt",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "JWT / compact JWS",
+      "source_dirs": [
+        "native/crypto/"
+      ],
+      "oracle_kind": "spec+library",
+      "oracle_name": "RFC 7515/7518/7519, Python hmac, fireemu-core-auth decode_unsigned",
+      "oracle_version": "RFC 7515/7518/7519, fireemu 0.80.2",
+      "requires": [],
+      "parser": "conformance_jwt"
+    },
+    {
+      "target": "conformance-tz",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "IANA time zone calendar",
+      "source_dirs": [
+        "native/functions/"
+      ],
+      "oracle_kind": "spec+library",
+      "oracle_name": "IANA tzdb TZif & CPython zoneinfo",
+      "oracle_version": "tzdb 2026f, CPython zoneinfo",
+      "requires": [],
+      "parser": "conformance_tz"
+    },
+    {
+      "target": "conformance-json",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "JSON parser & f64 formatter",
+      "source_dirs": [
+        "native/json/"
+      ],
+      "oracle_kind": "spec+library",
+      "oracle_name": "JSONTestSuite (RFC 8259), Rust serde_json & fireemu-core-types json.rs",
+      "oracle_version": "JSONTestSuite 1ef36fa0, serde_json 1.0.157, fireemu 0.80.2",
+      "requires": [],
+      "parser": "conformance_json"
+    },
+    {
+      "target": "conformance-google-json",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "Google JSON refusal renderer",
+      "source_dirs": [
+        "native/json/"
+      ],
+      "oracle_kind": "library",
+      "oracle_name": "femu-diff-oracle google-json",
+      "oracle_version": "fireemu 0.80.2",
+      "requires": [],
+      "parser": "conformance_google_json"
+    },
+    {
+      "target": "conformance-json-esf",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "Firestore ESF JSON diagnostics",
+      "source_dirs": [
+        "native/json/"
+      ],
+      "oracle_kind": "library",
+      "oracle_name": "femu-diff-oracle json-esf",
+      "oracle_version": "fireemu 0.80.2",
+      "requires": [],
+      "parser": "conformance_json_esf"
+    },
+    {
+      "target": "conformance-ws",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "WebSocket framing & handshake",
+      "source_dirs": [
+        "native/wire/"
+      ],
+      "oracle_kind": "spec+library",
+      "oracle_name": "RFC 6455 (Autobahn §1-7,9 cases) & fireemu websocket.rs",
+      "oracle_version": "RFC 6455, fireemu 0.80.2",
+      "requires": [],
+      "parser": "conformance_ws"
+    },
+    {
+      "target": "conformance-re2",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "Security Rules regex (RE2)",
+      "source_dirs": [
+        "native/re2/"
+      ],
+      "oracle_kind": "spec+library",
+      "oracle_name": "Go/RE2 testdata (re2-search, re2-exhaustive) & fireemu-core-rules regex",
+      "oracle_version": "Go regexp (Unicode 17.0.0), RE2 2026-12-08 (Unicode 15.1.0), fireemu 0.80.2",
+      "requires": [],
+      "parser": "conformance_re2"
+    },
+    {
+      "target": "conformance-utf8",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "UTF-8 & UTF-16 primitives",
+      "source_dirs": [
+        "native/base/"
+      ],
+      "oracle_kind": "spec+library",
+      "oracle_name": "RFC 3629, Markus Kuhn corpus, Python strict UTF-8 decoder & Rust std::str::Utf8Error",
+      "oracle_version": "RFC 3629, CPython, rustc std",
+      "requires": [],
+      "parser": "conformance_utf8"
+    },
+    {
+      "target": "conformance-misc",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "RFC 3339 time, Storage glob, XML escape",
+      "source_dirs": [
+        "native/io/",
+        "native/services/"
+      ],
+      "oracle_kind": "spec+library",
+      "oracle_name": "RFC 3339, XML 1.0 (Python xml.etree), fireemu time.rs / glob.rs / xml_escape",
+      "oracle_version": "RFC 3339, XML 1.0, fireemu 0.80.2",
+      "requires": [],
+      "parser": "conformance_misc"
+    },
+    {
+      "target": "diff-proto-conformance",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "Firestore protobuf wire codec",
+      "source_dirs": [
+        "native/codec/",
+        "native/services/"
+      ],
+      "oracle_kind": "library",
+      "oracle_name": "prost & fireemu-proto-firestore generated types",
+      "oracle_version": "prost 0.13.5, fireemu 0.80.2",
+      "requires": [],
+      "parser": "diff_proto_conformance"
+    },
+    {
+      "target": "diff-cel-fuzz",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "Security Rules (CEL) engine",
+      "source_dirs": [
+        "native/cel/",
+        "native/re2/"
+      ],
+      "oracle_kind": "library",
+      "oracle_name": "fireemu-core-rules (emulator & strict profiles)",
+      "oracle_version": "fireemu 0.80.2",
+      "requires": [],
+      "parser": "diff_cel_fuzz"
+    },
+    {
+      "target": "diff-query-fuzz",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "Firestore queries, indexes and aggregates, RTDB rules, Remote Config and Pipeline",
+      "source_dirs": [
+        "native/services/",
+        "native/rtdb/"
+      ],
+      "oracle_kind": "spec+library",
+      "oracle_name": "fireemu query, rules and lexical libraries, JSON5, Unicode and CPython zoneinfo",
+      "oracle_version": "fireemu 0.80.2, json5 1.3.8, Unicode 17.0.0, tzdb 2026f",
+      "requires": [],
+      "parser": "checks_with_known"
+    },
+    {
+      "target": "diff-order-fuzz",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "Firestore canonical value ordering",
+      "source_dirs": [
+        "native/codec/"
+      ],
+      "oracle_kind": "library",
+      "oracle_name": "fireemu-core-firestore canonical_cmp",
+      "oracle_version": "fireemu 0.80.2",
+      "requires": [],
+      "parser": "diff_order_fuzz"
+    },
+    {
+      "target": "diff-btree-fuzz",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "CoW B+Tree key-value store",
+      "source_dirs": [
+        "native/store/"
+      ],
+      "oracle_kind": "library",
+      "oracle_name": "Rust std::collections::BTreeMap reference model",
+      "oracle_version": "rustc std",
+      "requires": [],
+      "parser": "diff_btree_fuzz"
+    },
+    {
+      "target": "diff-pipeline-double",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "diff-test",
+        "conformance-all"
+      ],
+      "component": "RTDB / Pipeline Java double formatter",
+      "source_dirs": [
+        "native/rtdb/",
+        "native/services/"
+      ],
+      "oracle_kind": "library",
+      "oracle_name": "fireemu RTDB Java double formatter (pipeline_double.rs)",
+      "oracle_version": "fireemu 0.80.2",
+      "requires": [],
+      "parser": "diff_pipeline_double"
+    },
+    {
+      "target": "diff-test",
+      "tier": "standalone",
+      "aggregates": [
+        "verify-all"
+      ],
+      "component": "Core differential oracle (codec, store, rules, services, pubsub, rtdb)",
+      "source_dirs": [
+        "native/base/",
+        "native/codec/",
+        "native/store/",
+        "native/json/",
+        "native/crypto/",
+        "native/io/",
+        "native/wire/",
+        "native/re2/",
+        "native/cel/",
+        "native/services/",
+        "native/pubsub/",
+        "native/rtdb/"
+      ],
+      "oracle_kind": "library",
+      "oracle_name": "femu-diff-oracle (fireemu-core-* crates) & RTDB regex differential scripts",
+      "oracle_version": "fireemu 0.80.2",
+      "requires": [],
+      "parser": "diff_test"
+    },
+    {
+      "target": "diff-reload-supervisor",
+      "tier": "reference",
+      "aggregates": [
+        "conformance-reference",
+        "conformance-all"
+      ],
+      "component": "Firestore rules reload supervisor",
+      "source_dirs": [
+        "tools/",
+        "native/services/"
+      ],
+      "oracle_kind": "product",
+      "oracle_name": "fireemu daemon (rules reload warnings & recovery)",
+      "oracle_version": "fireemu 0.80.2",
+      "requires": [
+        "FEMU_FIREEMU_REFERENCE"
+      ],
+      "parser": "diff_reload_supervisor"
+    },
+    {
+      "target": "conformance-proto-grpc",
+      "tier": "reference",
+      "aggregates": [
+        "conformance",
+        "conformance-reference",
+        "conformance-all"
+      ],
+      "component": "Firestore protobuf gRPC status/message",
+      "source_dirs": [
+        "native/codec/",
+        "native/services/"
+      ],
+      "oracle_kind": "product",
+      "oracle_name": "fireemu daemon (h2c gRPC responses)",
+      "oracle_version": "fireemu 0.80.2",
+      "requires": [
+        "FEMU_FIREEMU_REFERENCE"
+      ],
+      "parser": "cases_differences"
+    },
+    {
+      "target": "conformance-h2frames",
+      "tier": "reference",
+      "aggregates": [
+        "conformance-reference",
+        "conformance-all"
+      ],
+      "component": "HTTP/2 frame conformance (wire)",
+      "source_dirs": [
+        "native/wire/",
+        "native/io/"
+      ],
+      "oracle_kind": "spec+product",
+      "oracle_name": "RFC 9113 & fireemu daemon (h2 0.4.19 / hyper 1.11.0)",
+      "oracle_version": "RFC 9113, fireemu 0.80.2",
+      "requires": [
+        "FEMU_FIREEMU_REFERENCE"
+      ],
+      "parser": "conformance_h2frames"
+    },
+    {
+      "target": "conformance-grpc",
+      "tier": "reference",
+      "aggregates": [
+        "conformance-reference",
+        "conformance-all"
+      ],
+      "component": "Firestore gRPC interop (Go client)",
+      "source_dirs": [
+        "native/wire/",
+        "native/io/",
+        "native/services/"
+      ],
+      "oracle_kind": "product",
+      "oracle_name": "grpc-go & cloud.google.com/go/firestore against fireemu daemon",
+      "oracle_version": "grpc-go 1.86.0, firestore 1.29.2, fireemu 0.80.2",
+      "requires": [
+        "FEMU_FIREEMU_REFERENCE"
+      ],
+      "parser": "scenarios_failures"
+    },
+    {
+      "target": "conformance-grpc-java",
+      "tier": "reference",
+      "aggregates": [
+        "conformance-reference",
+        "conformance-all"
+      ],
+      "component": "Firestore gRPC interop (Java Netty client)",
+      "source_dirs": [
+        "native/wire/",
+        "native/io/",
+        "native/services/"
+      ],
+      "oracle_kind": "product",
+      "oracle_name": "grpc-java (Netty) & grpc-google-cloud-firestore-v1 against fireemu daemon",
+      "oracle_version": "grpc-java 1.83.0, firestore-v1 3.47.0, fireemu 0.80.2",
+      "requires": [
+        "FEMU_FIREEMU_REFERENCE"
+      ],
+      "parser": "scenarios_failures"
+    },
+    {
+      "target": "conformance-storage-xml-mpu-sdk",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "Cloud Storage XML multipart upload, cancellation and failure cleanup",
+      "source_dirs": [
+        "native/services/"
+      ],
+      "oracle_kind": "spec+library",
+      "oracle_name": "Cloud Storage XML API and Python transfer_manager.upload_chunks_concurrently",
+      "oracle_version": "google-cloud-storage 2.19.0, google-resumable-media 2.7.2",
+      "requires": [
+        "uv"
+      ],
+      "parser": "storage_xml_mpu_sdk"
+    },
+    {
+      "target": "conformance-sdk",
+      "tier": "reference",
+      "aggregates": [
+        "conformance-reference",
+        "conformance-all"
+      ],
+      "component": "Firebase JS SDK interop (Firestore WebChannel/gRPC/Lite, RTDB WS/LP/SSE, Auth, Storage, Admin)",
+      "source_dirs": [
+        "native/services/",
+        "native/rtdb/",
+        "native/io/",
+        "native/wire/"
+      ],
+      "oracle_kind": "product",
+      "oracle_name": "firebase 12.18.0 & firebase-admin 14.3.0 (Node + headless Chromium) against fireemu daemon & official fixtures",
+      "oracle_version": "firebase 12.18.0, firebase-admin 14.3.0, playwright 1.62.1, fireemu 33fe3b84d",
+      "requires": [
+        "FEMU_FIREEMU_REFERENCE",
+        "FEMU_REFERENCE_REPO",
+        "node"
+      ],
+      "parser": "conformance_sdk"
+    },
+    {
+      "target": "diff-pipeline-refusals",
+      "tier": "reference",
+      "aggregates": [
+        "conformance-reference",
+        "diff-test",
+        "conformance-all"
+      ],
+      "component": "Firestore Enterprise Pipeline REST refusals",
+      "source_dirs": [
+        "native/services/"
+      ],
+      "oracle_kind": "product",
+      "oracle_name": "fireemu daemon (Enterprise REST pipeline)",
+      "oracle_version": "fireemu 0.80.2",
+      "requires": [
+        "FEMU_FIREEMU_REFERENCE"
+      ],
+      "parser": "diff_pipeline_refusals"
+    },
+    {
+      "target": "diff-rtdb-0800",
+      "tier": "reference",
+      "aggregates": [
+        "conformance-reference",
+        "diff-test",
+        "conformance-all"
+      ],
+      "component": "RTDB 0.80.2 startup, writes, rules & HTTP/1 errors",
+      "source_dirs": [
+        "native/rtdb/",
+        "native/io/"
+      ],
+      "oracle_kind": "product",
+      "oracle_name": "fireemu daemon (RTDB HTTP/1 & CLI)",
+      "oracle_version": "fireemu 0.80.2",
+      "requires": [
+        "FEMU_FIREEMU_REFERENCE"
+      ],
+      "parser": "diff_rtdb_0800"
+    },
+    {
+      "target": "diff-google-json",
+      "tier": "reference",
+      "aggregates": [
+        "conformance-reference",
+        "diff-test",
+        "conformance-all"
+      ],
+      "component": "Remote Config Google JSON quoting",
+      "source_dirs": [
+        "native/json/",
+        "native/services/"
+      ],
+      "oracle_kind": "product",
+      "oracle_name": "fireemu daemon (Remote Config REST)",
+      "oracle_version": "fireemu 0.80.2",
+      "requires": [
+        "FEMU_FIREEMU_REFERENCE"
+      ],
+      "parser": "diff_google_json"
+    },
+    {
+      "target": "diff-query-transform",
+      "tier": "reference",
+      "aggregates": [
+        "conformance-reference",
+        "conformance-all"
+      ],
+      "component": "Firestore Enterprise Pipeline transforms",
+      "source_dirs": [
+        "native/services/"
+      ],
+      "oracle_kind": "product",
+      "oracle_name": "fireemu daemon (Firestore REST ExecutePipeline)",
+      "oracle_version": "fireemu 0.80.2",
+      "requires": [
+        "FEMU_FIREEMU_REFERENCE"
+      ],
+      "parser": "checks_with_known"
+    },
+    {
+      "target": "diff-test-firestore-pipeline",
+      "tier": "reference",
+      "aggregates": [
+        "conformance-reference",
+        "conformance-all"
+      ],
+      "component": "Firestore Standard Pipeline gRPC",
+      "source_dirs": [
+        "native/services/"
+      ],
+      "oracle_kind": "product",
+      "oracle_name": "fireemu daemon (Firestore gRPC ExecutePipeline)",
+      "oracle_version": "fireemu 0.80.2",
+      "requires": [
+        "FEMU_FIREEMU_REFERENCE"
+      ],
+      "parser": "diff_test_firestore_pipeline"
+    },
+    {
+      "target": "diff-test-firestore-rest-h2c",
+      "tier": "reference",
+      "aggregates": [
+        "conformance-reference",
+        "conformance-all"
+      ],
+      "component": "Firestore REST over h2c",
+      "source_dirs": [
+        "native/io/",
+        "native/wire/",
+        "native/services/"
+      ],
+      "oracle_kind": "product",
+      "oracle_name": "fireemu daemon (Firestore REST h2c)",
+      "oracle_version": "fireemu 0.80.2",
+      "requires": [
+        "FEMU_FIREEMU_REFERENCE"
+      ],
+      "parser": "diff_test_firestore_rest_h2c"
+    },
+    {
+      "target": "conformance-h2spec",
+      "tier": "slow",
+      "aggregates": [
+        "conformance-slow",
+        "conformance-all"
+      ],
+      "component": "HTTP/2 server compliance (h2spec VM)",
+      "source_dirs": [
+        "native/wire/",
+        "native/io/"
+      ],
+      "oracle_kind": "spec",
+      "oracle_name": "h2spec (RFC 7540/9113 & RFC 7541) in disposable VM",
+      "oracle_version": "h2spec v2.6.0 (70ac2294)",
+      "requires": [
+        "zig",
+        "go",
+        "sbx"
+      ],
+      "parser": "conformance_h2spec"
+    },
+    {
+      "target": "diff-test-public-rest",
+      "tier": "slow",
+      "aggregates": [
+        "conformance-slow",
+        "conformance-all"
+      ],
+      "component": "Public REST, CLI, Auth, Storage, Pub/Sub, RTDB, UI & Functions E2E differential",
+      "source_dirs": [
+        "native/services/",
+        "native/io/",
+        "native/functions/",
+        "native/pubsub/",
+        "native/rtdb/",
+        "native/ui/",
+        "native/hosting/"
+      ],
+      "oracle_kind": "product",
+      "oracle_name": "fireemu daemon & CLI (public-rest-core + public-rest-functions + public-rest-dotenv)",
+      "oracle_version": "fireemu 0.80.2",
+      "requires": [
+        "FEMU_FIREEMU_REFERENCE",
+        "FEMU_REFERENCE_REPO"
+      ],
+      "parser": "diff_test_public_rest"
+    },
+    {
+      "target": "conformance-toml-spec",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "TOML library (spec)",
+      "source_dirs": [
+        "native/toml/"
+      ],
+      "oracle_kind": "spec",
+      "oracle_name": "toml-test valid and invalid files (typed values)",
+      "oracle_version": "toml-test v2.2.0 (TOML 1.1.0 list)",
+      "requires": [],
+      "parser": "conformance_toml_spec"
+    },
+    {
+      "target": "conformance-toml-library",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "TOML library diagnostics",
+      "source_dirs": [
+        "native/toml/"
+      ],
+      "oracle_kind": "library",
+      "oracle_name": "toml_parser parse_document, toml DeTable::parse / from_str",
+      "oracle_version": "toml_parser 1.1.5, toml 0.9.12",
+      "requires": [],
+      "parser": "conformance_toml_library"
+    },
+    {
+      "target": "conformance-proto-diag",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "Firestore protobuf decode diagnostics",
+      "source_dirs": [
+        "native/codec/"
+      ],
+      "oracle_kind": "library",
+      "oracle_name": "prost::Message::decode on the 43 generated request types",
+      "oracle_version": "prost 0.13.5, fireemu-proto-firestore 33fe3b84d",
+      "requires": [],
+      "parser": "conformance_proto_diag"
+    },
+    {
+      "target": "conformance-grpc-diag",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "gRPC framing diagnostics",
+      "source_dirs": [
+        "native/wire/"
+      ],
+      "oracle_kind": "library",
+      "oracle_name": "tonic in-memory server (raw and Firestore-normalised status)",
+      "oracle_version": "tonic 0.13.1",
+      "requires": [],
+      "parser": "conformance_grpc_diag"
+    },
+    {
+      "target": "conformance-cel-programs",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "Security Rules programs and diagnostics",
+      "source_dirs": [
+        "native/cel/",
+        "native/re2/"
+      ],
+      "oracle_kind": "spec+library",
+      "oracle_name": "fireemu_core_rules, official-emulator recordings, cel-spec simple tests (98 shared cases)",
+      "oracle_version": "fireemu 33fe3b84d, cel-spec 3dd81622",
+      "requires": [],
+      "parser": "conformance_cel_programs"
+    },
+    {
+      "target": "conformance-own-grammars",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "RTDB JSON, Auth customAttributes and Eventarc ordered JSON",
+      "source_dirs": [
+        "native/rtdb/",
+        "native/services/",
+        "native/functions/"
+      ],
+      "oracle_kind": "library",
+      "oracle_name": "fireemu and Gson",
+      "oracle_version": "fireemu 33fe3b84d, Gson 2.11.0",
+      "requires": [
+        "java"
+      ],
+      "parser": "conformance_own_grammars"
+    },
+    {
+      "target": "conformance-oracle-sources",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "Reference code copied into the oracles",
+      "source_dirs": [
+        "tools/conformance-oracle/",
+        "tools/diff-oracle/"
+      ],
+      "oracle_kind": "library",
+      "oracle_name": "reference source files and excerpts (SHA-256)",
+      "oracle_version": "fireemu 33fe3b84d",
+      "requires": [],
+      "parser": "conformance_oracle_sources"
+    },
+    {
+      "target": "conformance-oracle-deps",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "Oracle Cargo.lock version alignment",
+      "source_dirs": [
+        "tools/diff-oracle/",
+        "tools/conformance-oracle/",
+        "tools/grpc-oracle/",
+        "tools/http-sig-oracle/"
+      ],
+      "oracle_kind": "library",
+      "oracle_name": "reference Cargo.lock protocol/parser crate pins",
+      "oracle_version": "fireemu 33fe3b84d",
+      "requires": [],
+      "parser": "conformance_oracle_deps"
+    },
+    {
+      "target": "conformance-re2-exhaustive",
+      "tier": "slow",
+      "aggregates": [
+        "conformance-slow",
+        "conformance-all"
+      ],
+      "component": "Security Rules regex (full RE2 exhaustive)",
+      "source_dirs": [
+        "native/re2/"
+      ],
+      "oracle_kind": "spec+library",
+      "oracle_name": "Go/RE2 full re2-exhaustive.txt.bz2 (107,012 patterns) & fireemu-core-rules regex",
+      "oracle_version": "Go regexp (Unicode 17.0.0), RE2 2026-12-08 (Unicode 15.1.0), fireemu 0.80.2",
+      "requires": [],
+      "parser": "conformance_re2_exhaustive"
+    },
+    {
+      "target": "conformance-ws-autobahn",
+      "tier": "slow",
+      "aggregates": [
+        "conformance-slow",
+        "conformance-all"
+      ],
+      "component": "WebSocket server compliance (Autobahn TestSuite VM)",
+      "source_dirs": [
+        "native/wire/"
+      ],
+      "oracle_kind": "spec",
+      "oracle_name": "Autobahn TestSuite (RFC 6455 sections 1-7, 9-10) in disposable VM",
+      "oracle_version": "crossbario/autobahn-testsuite 25.10.1",
+      "requires": [
+        "zig",
+        "sbx"
+      ],
+      "parser": "conformance_ws_autobahn"
+    },
+    {
+      "target": "conformance-proto-priority",
+      "tier": "reference",
+      "aggregates": [
+        "conformance-reference",
+        "conformance-all"
+      ],
+      "component": "Firestore protobuf error precedence",
+      "source_dirs": [
+        "native/codec/",
+        "native/services/"
+      ],
+      "oracle_kind": "product",
+      "oracle_name": "fireemu (h2c gRPC responses)",
+      "oracle_version": "fireemu 0.80.2",
+      "requires": [
+        "FEMU_FIREEMU_REFERENCE",
+        "pict-check",
+        "uv"
+      ],
+      "parser": "conformance_proto_priority"
+    },
+    {
+      "target": "conformance-proto-binary",
+      "tier": "slow",
+      "aggregates": [
+        "conformance-slow",
+        "conformance-all"
+      ],
+      "component": "TestAllTypesProto3 binary input and output",
+      "source_dirs": [
+        "native/codec/"
+      ],
+      "oracle_kind": "spec",
+      "oracle_name": "Google protobuf conformance_test_runner",
+      "oracle_version": "v21.12 (f0dc78d7e6e331b8c6bb2d5283e06aa26883ca7c)",
+      "requires": [
+        "sbx",
+        "protoc",
+        "uv",
+        "pict-check",
+        "curl"
+      ],
+      "parser": "cases_differences"
+    },
+    {
+      "target": "conformance-managed",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "Firestore managed export",
+      "source_dirs": [
+        "native/services/"
+      ],
+      "oracle_kind": "library",
+      "oracle_name": "goleveldb journal, protoc and Firebase emulator fixtures",
+      "oracle_version": "v1.0.0 and 1.22.0",
+      "requires": [
+        "FEMU_REFERENCE_REPO",
+        "protoc",
+        "go"
+      ],
+      "parser": "cases_differences"
+    },
+    {
+      "target": "conformance-pretty",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "JSON pretty printing",
+      "source_dirs": [
+        "native/services/"
+      ],
+      "oracle_kind": "library",
+      "oracle_name": "serde_json::to_string_pretty",
+      "oracle_version": "1.0.157",
+      "requires": [
+        "cargo"
+      ],
+      "parser": "cases_differences"
+    },
+    {
+      "target": "conformance-seeded",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "Seeded RSA and ChaCha20",
+      "source_dirs": [
+        "native/crypto/"
+      ],
+      "oracle_kind": "spec+library",
+      "oracle_name": "rand_chacha, rsa and RFC 8439",
+      "oracle_version": "0.3.1 and 0.9.10",
+      "requires": [
+        "cargo"
+      ],
+      "parser": "cases_differences"
+    },
+    {
+      "target": "conformance-character",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "RTDB regex case handling",
+      "source_dirs": [
+        "native/rtdb/"
+      ],
+      "oracle_kind": "library",
+      "oracle_name": "Java Character",
+      "oracle_version": "JDK 21",
+      "requires": [
+        "java"
+      ],
+      "parser": "cases_differences"
+    },
+    {
+      "target": "conformance-data",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "Fixture provenance and Hosting content types",
+      "source_dirs": [
+        "test/data/",
+        "native/hosting/"
+      ],
+      "oracle_kind": "library",
+      "oracle_name": "Reference fixtures, captures and generated tables",
+      "oracle_version": "fireemu 33fe3b84d",
+      "requires": [
+        "FEMU_REFERENCE_REPO"
+      ],
+      "parser": "conformance_data"
+    },
+    {
+      "target": "conformance-schedule",
+      "tier": "standalone",
+      "aggregates": [
+        "conformance",
+        "conformance-all"
+      ],
+      "component": "Functions cron, groc and dotenv",
+      "source_dirs": [
+        "native/functions/"
+      ],
+      "oracle_kind": "library",
+      "oracle_name": "fireemu, robfig/cron and firebase-tools",
+      "oracle_version": "33fe3b84d, 3.0.1 and 15.28.2",
+      "requires": [
+        "FEMU_REFERENCE_REPO",
+        "go",
+        "rustc",
+        "node",
+        "curl"
+      ],
+      "parser": "checks_with_known"
+    }
+  ]
+}

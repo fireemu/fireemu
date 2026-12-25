@@ -1,0 +1,134 @@
+name: upstream-watch
+
+on:
+  schedule:
+    - cron: '17 2 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run (do not create or update GitHub Issues)'
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: upstream-watch
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    if: github.repository == 'fireemu/fireemu' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    cache-mode: none
+    permissions:
+      contents: read
+      issues: read
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - name: Collect upstream Firebase/GCP changes and deterministic contract diffs
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          mkdir -p /tmp/upstream-watch
+          python3 tools/upstream-watch/collect.py \
+            --repo-root . \
+            --out-candidates /tmp/upstream-watch/candidates.json \
+            --out-state /tmp/upstream-watch/state-snapshot.json
+      - name: Upload collect artifacts
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: upstream-watch-collect
+          path: |
+            /tmp/upstream-watch/candidates.json
+            /tmp/upstream-watch/state-snapshot.json
+          retention-days: 1
+
+  triage:
+    needs: [collect]
+    if: github.repository == 'fireemu/fireemu' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    cache-mode: none
+    environment: upstream-watch
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - name: Download collect artifacts
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: upstream-watch-collect
+          path: /tmp/upstream-watch
+      - name: Run two-pass OIDC AI triage with hard budget caps
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          OPENAI_IDENTITY_PROVIDER_ID: ${{ vars.OPENAI_IDENTITY_PROVIDER_ID }}
+          OPENAI_SERVICE_ACCOUNT_ID: ${{ vars.OPENAI_SERVICE_ACCOUNT_ID }}
+          OPENAI_OIDC_AUDIENCE: ${{ vars.OPENAI_OIDC_AUDIENCE }}
+          ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+          ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+          ANTHROPIC_WORKSPACE_ID: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
+          ANTHROPIC_OIDC_AUDIENCE: ${{ vars.ANTHROPIC_OIDC_AUDIENCE }}
+          UPSTREAM_WATCH_RUN_BUDGET_USD: ${{ vars.UPSTREAM_WATCH_RUN_BUDGET_USD }}
+          UPSTREAM_WATCH_MAX_MONTHLY_RUNS: ${{ vars.UPSTREAM_WATCH_MAX_MONTHLY_RUNS }}
+          UPSTREAM_WATCH_MAX_ITEMS_PER_RUN: ${{ vars.UPSTREAM_WATCH_MAX_ITEMS_PER_RUN }}
+          UPSTREAM_WATCH_MAX_PASS2_PER_RUN: ${{ vars.UPSTREAM_WATCH_MAX_PASS2_PER_RUN }}
+          UPSTREAM_WATCH_PASS1_MODEL: ${{ vars.UPSTREAM_WATCH_PASS1_MODEL }}
+          UPSTREAM_WATCH_PASS2_MODEL: ${{ vars.UPSTREAM_WATCH_PASS2_MODEL }}
+        run: |
+          python3 tools/upstream-watch/triage.py \
+            --repo-root . \
+            --in-candidates /tmp/upstream-watch/candidates.json \
+            --out-triage /tmp/upstream-watch/triage.json
+      - name: Upload triage artifact
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: upstream-watch-triage
+          path: /tmp/upstream-watch/triage.json
+          retention-days: 1
+
+  open-issues:
+    needs: [collect, triage]
+    if: github.repository == 'fireemu/fireemu' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    cache-mode: none
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - name: Download collect artifacts
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: upstream-watch-collect
+          path: /tmp/upstream-watch
+      - name: Download triage artifact
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: upstream-watch-triage
+          path: /tmp/upstream-watch
+      - name: Open sanitized English issues and update state issue
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run != false }}
+        run: |
+          python3 tools/upstream-watch/open_issues.py \
+            --repo-root . \
+            --in-candidates /tmp/upstream-watch/candidates.json \
+            --in-triage /tmp/upstream-watch/triage.json \
+            --in-state /tmp/upstream-watch/state-snapshot.json

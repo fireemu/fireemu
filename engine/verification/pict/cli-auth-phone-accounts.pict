@@ -1,0 +1,3 @@
+Profile: Strict, Emulator, Exact
+Primary: Absent, Distinct, Shared
+Factor: Absent, Different, Primary

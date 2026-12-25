@@ -18,7 +18,7 @@ Mantén los ajustes específicos de Fireemu en `fireemu.toml` en lugar de en `fi
 <TabItem label="TOML">
 
 ```toml
-#:schema https://raw.githubusercontent.com/fireemu/fireemu/v0.64.0/spec/config/fireemu.schema.json
+#:schema https://raw.githubusercontent.com/fireemu/fireemu/v1.0.0/spec/config/fireemu.schema.json
 # Configuration schema version: 1.
 schemaVersion = 1
 # Compatibility profile: "strict" or "emulator".
@@ -66,6 +66,8 @@ El descubrimiento tiene estos efectos:
 - `fireemu capabilities` también informa del perfil de un `fireemu.toml` descubierto.
 
 Si dependías del comportamiento anterior, en el que se ignoraba un `firebase.json` situado junto a tus pruebas, pasa `--no-config-discovery`.
+
+En `firebase.json`, basta con declarar `database.rules` para iniciar Realtime Database. Los puertos de los servicios admiten cadenas numéricas como `"7778"`. Ni configurar `emulators.firestore` ni asignar la edición Enterprise a una base de datos con nombre cambia la edición de `(default)` a Enterprise.
 
 ## Rutas relativas
 
@@ -142,7 +144,7 @@ Fireemu valida contra su esquema incluido y no descarga la URL de la anotación.
 
 Los archivos TOML usan el mismo JSON Schema, validación y valores predeterminados que los archivos JSON.
 
-- Empieza un archivo con `#:schema https://raw.githubusercontent.com/fireemu/fireemu/v0.64.0/spec/config/fireemu.schema.json` (`v0.64.0` es un ejemplo; usa el tag de la versión que ejecutas) para seleccionar el esquema en Taplo o Even Better TOML.
+- Empieza un archivo con `#:schema https://raw.githubusercontent.com/fireemu/fireemu/v1.0.0/spec/config/fireemu.schema.json` (`v1.0.0` es un ejemplo; usa el tag de la versión que ejecutas) para seleccionar el esquema en Taplo o Even Better TOML.
 - Pon entre comillas los valores de marca de tiempo. Los datetimes de TOML se rechazan indicando el nombre de la clave porque el esquema no tiene un tipo datetime.
 
 TOML no tiene `null`. Para cada ajuste anulable de abajo, omite la clave en su tabla contenedora; para los elementos anulables de un array, omite el elemento. Conserva la tabla o el array contenedor cuando su presencia sea intencionada. Los arrays vacíos y las tablas vacías conservan su significado existente.

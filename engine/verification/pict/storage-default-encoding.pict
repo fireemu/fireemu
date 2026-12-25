@@ -1,0 +1,5 @@
+Profile: strict, emulator
+Listener: shared, dedicated
+Route: fbMultipart, fbResumable, fbMedia, gcsMultipart
+Encoding: omitted, empty, gzip
+IF [Route] = "fbMedia" THEN [Encoding] = "omitted";

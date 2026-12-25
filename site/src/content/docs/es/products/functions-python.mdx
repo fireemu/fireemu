@@ -8,7 +8,7 @@ import Facts from '../../../../components/Facts.astro';
 Fireemu ejecuta codebases de Python junto a los de Node.js. Esta página trata lo específico de Python. La página [Cloud Functions](../functions/) describe el runner de Node.js; las secciones de esa página que también se aplican a los codebases de Python, como [App Check en callables](../functions/#app-check-en-callables), lo indican.
 
 <Facts items={[
-  { label: 'Runtimes', value: 'python310 a python314' },
+  { label: 'Runtimes', value: 'python310 a python315' },
   { label: 'SDK probado', value: 'firebase-functions 0.6.0' },
   { label: 'Plataformas', value: 'Linux y macOS' },
   { label: 'Verificación en producción', value: 'Casos registrados en seis familias de eventos', href: 'compatibility/#verificación-contra-producción' },
@@ -25,7 +25,7 @@ Fireemu ejecuta codebases de Python junto a los de Node.js. Esta página trata l
 
 Un codebase es de Python cuando se cumple una de estas condiciones (el orden que usa la CLI de Firebase):
 
-- su `runtime` en `firebase.json` es `python310`, `python311`, `python312`, `python313` o `python314`;
+- su `runtime` en `firebase.json` es `python310`, `python311`, `python312`, `python313`, `python314` o `python315`;
 - no declara ningún `runtime`, no tiene `package.json` y tiene un `requirements.txt`.
 
 Fireemu lo ejecuta con el intérprete del propio entorno virtual del codebase, siempre `<source>/venv/bin/python`. Nunca crea el entorno ni instala paquetes:

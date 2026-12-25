@@ -58,6 +58,16 @@ Firestore checks queries against the indexes declared in `firestore.indexes.json
 - If you want tests to keep running while you backfill missing indexes, set `firestore.missingIndexes = "report"`. Queries execute normally and each missing index is printed once per database to stderr, with production's refusal text and the `firestore.indexes.json` entry to add. `productionExact` does not override this setting.
 - For `OR` queries that need multiple branch indexes, supplementary diagnostics on stderr list every missing branch index together so you can add them in one pass (deduplicated with a bounded cache). Under `strict` with `"refuse"`, the SDK error still includes the first creation link; under the `emulator` profile, the query runs.
 
+**Recording missing indexes automatically**
+
+When `fireemu exec` finishes under `strict`, it prints how many queries were rejected for missing indexes (including repeated queries). To collect those definitions in one pass, rerun the same suite in recording mode:
+
+```sh
+fireemu exec --profile strict --write-missing-indexes -- npm test
+```
+
+Recording mode lets the rejected queries run and merges the missing definitions into the configured index file (falling back to `firestore.indexes.json`). Pass `--write-missing-indexes=path/to/indexes.json` to target a specific database's file. Review the diff and rerun without the flag to verify under normal `strict` enforcement; recording never deploys indexes to Firebase.
+
 ### Settings that mirror your production project
 
 If your production Firebase project uses non-default settings, configure those directly instead of changing the profile:
@@ -67,6 +77,14 @@ If your production Firebase project uses non-default settings, configure those d
 | `auth.improvedEmailPrivacy` | Email enumeration protection is enabled by default, matching new production projects. Set it to `false` only if your production project disables it; sign-ins then return `EMAIL_NOT_FOUND` and `INVALID_PASSWORD`. |
 | `auth.mfa` | Multi-factor configuration. `strict` enables SMS and TOTP by default for convenience; `productionExact` starts with MFA off, matching a fresh production project ([Authentication MFA](../../products/auth/#multi-factor-authentication)). |
 | `firestore.enforceLimits` | Enforces Standard edition query limits, as production always does. Keep it enabled unless you intentionally want to bypass those limits; under `strict`, this key toggles only query limits. |
+
+**Local migration settings**
+
+If local tests need narrower relaxations under `strict`, enable only the keys they require in `fireemu.toml`:
+
+- `functions.passthroughEnv` (default `[]`): forwards named host environment variables (for example `["APP_MODE"]`) into Functions before dotenv files are loaded. Reserved names and credential variables are rejected.
+- `functions.allowLocalhostOrigins` (default `false`): admits HTTP and HTTPS origins on `localhost`, `127.0.0.1`, and `[::1]` in strict Node Functions CORS allowlists.
+- `auth.allowCrossProjectIdTokens` (default `false`): for cross-project tests only; lets Firestore, Storage, and Realtime Database Security Rules validate an ID token against the project in the token's audience even when it differs from the target project.
 
 ## Differences from the official CLI
 

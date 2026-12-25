@@ -1,0 +1,8 @@
+Integer	Frame	Start	Tag	Type	Presence
+Zero	Empty	Zero	Name	Length	Missing
+LastSingle	Single	End	Name	Length	Fresh
+FirstPair	Even	Zero	Entry	Length	Fresh
+LastPair	Odd	Middle	Entry	Length	Duplicate
+FirstTriple	Full	End	Unknown	Fixed	Missing
+HighBit	Full	Zero	Name	Varint	Duplicate
+Maximum	Full	Middle	Entry	Length	Duplicate

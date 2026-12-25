@@ -1,0 +1,4 @@
+Profile: strict, emulator
+Dialect: firebase, gcs
+Case: below, exact, above, cancel, fault, promote_fault, quota, large
+IF [Case] = "large" THEN [Profile] = "strict" AND [Dialect] = "gcs";

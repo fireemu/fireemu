@@ -1,0 +1,3 @@
+data.parent().child('k').exists()
+{"k":1}
+k

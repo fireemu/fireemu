@@ -10,7 +10,7 @@ pnpm -C site check:links  # after a build: every internal link and #anchor resol
 pnpm -C site preview   # serves site/dist locally
 ```
 
-The compatibility pages are generated at build time from `spec/compatibility/contract.json`, `spec/compatibility/closure/*.json` and `crates/fireemu/src/capabilities.json`. A new production area, surface state or capability prefix fails the build until `src/data/compat.mjs` describes it.
+The compatibility pages are generated at build time from `spec/compatibility/contract.json`, `spec/compatibility/closure/*.json` and `spec/capabilities.json`. A new production area, surface state or capability prefix fails the build until `src/data/compat.mjs` describes it.
 
 `build` passes `--force`, which drops Astro's content cache. Without it, pages whose source did not change keep their cached HTML, and after a change to the code block settings in `astro.config.mjs` they point at a stylesheet that no longer exists.
 

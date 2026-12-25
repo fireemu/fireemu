@@ -120,7 +120,7 @@ function consumeState(value) {
 }
 
 /// Installs the hooks and returns what the runner should report.
-export function instrumentCallables(sourceDir) {
+export function instrumentCallables(sourceDir, wrapCors) {
   const require = createRequire(join(sourceDir, "package.json"));
   let root;
   let version;
@@ -139,18 +139,45 @@ export function instrumentCallables(sourceDir) {
     );
   }
 
-  const loaded = {};
-  for (const [key, relative] of Object.entries(MODULES)) {
+  // Bind only the SDK's HTTPS/callable provider modules to the CORS wrapper while restoring the
+  // application's own `cors` module export immediately afterwards.
+  let restoredCors;
+  let corsEntry;
+  if (wrapCors) {
     try {
-      // Required by absolute path on purpose: these are internal modules the package's
-      // `exports` map does not publish, and the realpath is the same module instance the
-      // provider modules themselves hold.
-      loaded[key] = require(join(root, relative));
-    } catch (e) {
-      return unsupported(
-        `firebase-functions ${version} has no ${relative}: ${e?.message ?? e}`,
-      );
+      const provider = join(root, "lib/v2/providers/https.js");
+      const sdkRequire = createRequire(provider);
+      restoredCors = sdkRequire("cors");
+      corsEntry = sdkRequire.cache[sdkRequire.resolve("cors")];
+      corsEntry.exports = wrapCors(restoredCors);
+    } catch {
+      corsEntry = undefined;
     }
+  }
+
+  const loaded = {};
+  try {
+    for (const [key, relative] of Object.entries(MODULES)) {
+      try {
+        // Required by absolute path on purpose: these are internal modules the package's
+        // `exports` map does not publish, and the realpath is the same module instance the
+        // provider modules themselves hold.
+        loaded[key] = require(join(root, relative));
+      } catch (e) {
+        return unsupported(
+          `firebase-functions ${version} has no ${relative}: ${e?.message ?? e}`,
+        );
+      }
+    }
+    if (corsEntry) {
+      try {
+        require(join(root, "lib/v2/providers/https.js"));
+      } catch {
+        // v2 provider is optional for older or partial layouts.
+      }
+    }
+  } finally {
+    if (corsEntry) corsEntry.exports = restoredCors;
   }
 
   const debugFeatures = probeDebugFeatures(loaded.debug);
@@ -231,6 +258,7 @@ export function instrumentCallables(sourceDir) {
   const esmLoaded = new Set();
   const esmFailed = new Map();
   const registry = Object.freeze({
+    wrapCors,
     observe,
     carry,
     moduleLoaded(name) {
@@ -253,6 +281,9 @@ export function instrumentCallables(sourceDir) {
       name,
     ]),
   );
+  if (wrapCors) {
+    esmTargets[pathToFileURL(join(root, "lib/esm/v2/providers/https.mjs")).href] = "httpCors";
+  }
   register(new URL("./callable-app-check-loader.mjs", import.meta.url), {
     data: { targets: esmTargets },
   });

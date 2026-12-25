@@ -1,0 +1,445 @@
+/* The short ways through a query against the plain one: an early stop, a bounded heap and rows returned as stored must
+ * answer with the same bytes as a full scan, a full sort and a decoded row (`femu_fs_debug_query_reference`). */
+
+size_t femu_fs_debug_query_visits(void);
+size_t femu_fs_debug_query_raw_rows(void);
+void femu_fs_debug_query_reference(bool on);
+
+typedef struct {
+  uint8_t b[16384];
+  size_t n;
+} qf_pb_t;
+
+static uint32_t qf_seed;
+static uint32_t qf_rand(uint32_t below) {
+  qf_seed = qf_seed * 1664525U + 1013904223U;
+  return (qf_seed >> 8) % below;
+}
+
+static void qf_byte(qf_pb_t *p, uint8_t v) {
+  CHECK(p->n < sizeof(p->b));
+  if (p->n < sizeof(p->b)) p->b[p->n++] = v;
+}
+
+static void qf_raw(qf_pb_t *p, const void *s, size_t n) {
+  for (size_t i = 0U; i < n; i++) qf_byte(p, ((const uint8_t *)s)[i]);
+}
+
+static void qf_varint(qf_pb_t *p, uint64_t v) {
+  for (; v >= 128U; v >>= 7) qf_byte(p, (uint8_t)(v | 128U));
+  qf_byte(p, (uint8_t)v);
+}
+
+static void qf_len(qf_pb_t *p, uint32_t field, const void *s, size_t n) {
+  qf_varint(p, field << 3 | 2U);
+  qf_varint(p, n);
+  qf_raw(p, s, n);
+}
+
+static void qf_text(qf_pb_t *p, uint32_t field, const char *s) { qf_len(p, field, s, strlen(s)); }
+
+/* A map entry `field: { 1: key, 2: value }`. */
+static void qf_entry(qf_pb_t *p, uint32_t field, const char *key, const qf_pb_t *value) {
+  qf_pb_t *e = calloc(1U, sizeof(*e));
+  qf_text(e, 1U, key);
+  qf_len(e, 2U, value->b, value->n);
+  qf_len(p, field, e->b, e->n);
+  free(e);
+}
+
+static void qf_int(qf_pb_t *p, int64_t v) {
+  qf_byte(p, 0x10U);
+  qf_varint(p, (uint64_t)v);
+}
+
+static void qf_double(qf_pb_t *p, double v) {
+  qf_byte(p, 0x19U);
+  qf_raw(p, &v, 8U);
+}
+
+static void qf_vector(qf_pb_t *p, size_t dims, bool ints) {
+  qf_pb_t *map = calloc(4U, sizeof(*map)), *list = map + 1, *item = map + 2, *value = map + 3;
+  qf_text(value, 17U, "__vector__");
+  qf_entry(map, 1U, "__type__", value);
+  for (size_t i = 0U; i < dims; i++) {
+    item->n = 0U;
+    if (ints && i == 0U) qf_int(item, 3);
+    else qf_double(item, (double)i * 0.5);
+    qf_len(list, 1U, item->b, item->n);
+  }
+  value->n = 0U;
+  qf_len(value, 9U, list->b, list->n);
+  qf_entry(map, 1U, "value", value);
+  qf_len(p, 6U, map->b, map->n);
+  free(map);
+}
+
+/* One random value. The keys of its maps ascend, unless `odd` asks for the forms an encoder does not write. */
+static void qf_value(qf_pb_t *p, uint32_t depth, bool odd) {
+  static const char *const words[] = {"", "a", "zeta", "\xc3\xa9\xe6\x97\xa5", "a longer piece of text to carry along"};
+  static const char *const keys[] = {"A", "a", "b", "b.c", "long-key-name", "\xc3\xa9"};
+  qf_pb_t *t = calloc(2U, sizeof(*t)), *u = t + 1;
+  uint32_t kind = qf_rand(depth < 4U ? 13U : 9U);
+  if (odd && qf_rand(12U) == 0U) {
+    switch (qf_rand(10U)) {
+      case 0U: qf_raw(p, "\x10\x85\x00", 3U); break;                 /* a long varint */
+      case 1U: qf_raw(p, "\x08\x05", 2U); break;                     /* a boolean of five */
+      case 2U: qf_vector(p, 3U, true); break;                        /* a vector with an integer */
+      case 3U: qf_raw(p, "\x10\x01\x10\x02", 4U); break;             /* one value after another */
+      case 4U: qf_raw(p, "\x8a\x01\x81\x00\x78", 5U); break;         /* a long length */
+      case 5U: qf_raw(p, "\x52\x04\x08\x00\x10\x00", 6U); break;     /* a timestamp with its zeros */
+      case 6U: qf_raw(p, "\x32\x0c\x0a\x04\x0a\x00\x12\x00\x0a\x04\x0a\x00\x12\x00", 14U); break; /* no value */
+      case 7U: qf_raw(p, "\x8a\x01\x02" "a\xff", 5U); break;       /* a text that is not UTF-8 */
+      case 8U: qf_raw(p, "\x2a\x01\xc3", 3U); break;                /* nor is this reference */
+      default: qf_raw(p, "\x42\x09\x09\x00\x00\x00\x00\x00\x00\x59\x40", 11U); break; /* latitude 100 */
+    }
+    free(t);
+    return;
+  }
+  switch (kind) {
+    case 0U: qf_raw(p, "\x58\x00", 2U); break;
+    case 1U: qf_raw(p, qf_rand(2U) ? "\x08\x01" : "\x08\x00", 2U); break;
+    case 2U: qf_int(p, qf_rand(2U) ? (int64_t)qf_rand(100000U) - 50000 : (qf_rand(2U) ? INT64_MIN : INT64_MAX)); break;
+    case 3U: qf_double(p, qf_rand(4U) ? (double)qf_rand(1000U) / 7.0 : (qf_rand(2U) ? -0.0 : (double)NAN)); break;
+    case 4U: qf_text(p, 17U, words[qf_rand(5U)]); break;
+    case 5U: qf_text(p, 18U, words[qf_rand(3U)]); break;
+    case 6U: qf_text(p, 5U, FSC_NAME "/c/other"); break;
+    case 7U: { /* a timestamp; a zero is left out */
+      uint32_t s = qf_rand(3U), ns = qf_rand(3U);
+      if (s) { qf_byte(t, 0x08U); qf_varint(t, s == 1U ? 1700000000U : (uint64_t)-5LL); }
+      if (ns) { qf_byte(t, 0x10U); qf_varint(t, ns * 1000U); }
+      qf_len(p, 10U, t->b, t->n);
+      break;
+    }
+    case 8U: { /* a point; an encoder writes its zeros, others may leave them out */
+      double lat = qf_rand(3U) ? 12.5 : 0.0, lng = qf_rand(3U) ? -170.25 : 0.0;
+      if (lat != 0.0 || !odd) { qf_byte(t, 0x09U); qf_raw(t, &lat, 8U); }
+      if (lng != 0.0 || !odd) { qf_byte(t, 0x11U); qf_raw(t, &lng, 8U); }
+      qf_len(p, 8U, t->b, t->n);
+      break;
+    }
+    case 9U: qf_vector(p, qf_rand(6U), false); break;
+    case 10U: { /* an array, without an array directly in it */
+      for (uint32_t i = qf_rand(4U); i > 0U; i--) {
+        u->n = 0U;
+        do {
+          u->n = 0U;
+          qf_value(u, depth + 1U, odd);
+        } while (u->n > 0U && u->b[0] == 0x4aU);
+        qf_len(t, 1U, u->b, u->n);
+      }
+      qf_len(p, 9U, t->b, t->n);
+      break;
+    }
+    default: { /* a map, often empty */
+      uint32_t skip = qf_rand(3U);
+      for (uint32_t i = 0U; skip > 0U && i < 6U; i++) {
+        if (qf_rand(3U) < skip) continue;
+        u->n = 0U;
+        qf_value(u, depth + 1U, odd);
+        qf_entry(t, 1U, keys[odd && qf_rand(8U) == 0U ? qf_rand(6U) : i], u);
+      }
+      qf_len(p, 6U, t->b, t->n);
+      break;
+    }
+  }
+  free(t);
+}
+
+/* Stores the entries of a document as they are, past every write path, so that rows no writer makes are read too. */
+static void qf_store(sf_ctx_t *c, const char *id, const qf_pb_t *entries) {
+  static const uint8_t header[28] = {'F', 'P', 'B', '2', 1, 2, 3, 4, 0, 0, 0, 0, 5, 0, 0, 0, 1, 2, 3, 4, 0, 0, 0, 0, 6, 0, 0, 0};
+  qf_pb_t *row = calloc(1U, sizeof(*row));
+  qf_raw(row, header, sizeof(header));
+  qf_raw(row, entries->b, entries->n);
+  char name[256];
+  snprintf(name, sizeof(name), FSC_NAME "/%s", id);
+  CHECK(femu_btree_upsert(&c->tree, femu_slice_from_cstr(name), femu_slice_from_bytes(row->b, row->n), NULL) == FEMU_STORE_OK);
+  free(row);
+}
+
+/* Runs the query on both ways and compares the status, the message and every byte. The answer of the short way stays in
+ * `*out` when it is asked for. */
+static uint32_t qf_same(sf_ctx_t *c, const qf_pb_t *query, uint8_t **out, size_t *out_len) {
+  qf_pb_t *req = calloc(1U, sizeof(*req));
+  qf_text(req, 1U, FSC_NAME);
+  qf_len(req, 2U, query->b, query->n);
+  uint8_t *framed[2] = {NULL, NULL};
+  size_t len[2] = {0U, 0U};
+  uint32_t status[2] = {99U, 99U};
+  char message[2][256] = {"", ""};
+  for (int plain = 0; plain < 2; plain++) {
+    const char *text = NULL;
+    bool mutated = false;
+    femu_fs_debug_query_reference(plain != 0);
+    CHECK(femu_services_dispatch_grpc_framed(
+        &c->svc, femu_slice_from_cstr("/google.firestore.v1.Firestore/RunQuery"), femu_slice_from_cstr("Bearer owner"),
+        femu_slice_from_bytes(req->b, req->n), c->now, &c->arena, &status[plain], &text, &framed[plain], &len[plain], &mutated));
+    snprintf(message[plain], sizeof(message[plain]), "%s", text ? text : "");
+    femu_arena_destroy(&c->arena);
+    CHECK(femu_arena_init(&c->arena, 262144U));
+  }
+  femu_fs_debug_query_reference(false);
+  CHECK(status[0] == status[1] && strcmp(message[0], message[1]) == 0);
+  CHECK(len[0] == len[1] && (len[0] == 0U || memcmp(framed[0], framed[1], len[0]) == 0));
+  free(req);
+  free(framed[1]);
+  if (out) {
+    *out = framed[0];
+    *out_len = len[0];
+  } else {
+    free(framed[0]);
+  }
+  return status[0];
+}
+
+static void qf_from(qf_pb_t *q, const char *collection, bool group) {
+  qf_pb_t *from = calloc(1U, sizeof(*from));
+  qf_text(from, 2U, collection);
+  if (group) qf_raw(from, "\x18\x01", 2U);
+  qf_len(q, 2U, from->b, from->n);
+  free(from);
+}
+
+static void qf_field(qf_pb_t *p, uint32_t field, const char *path) {
+  uint8_t ref[64];
+  size_t n = strlen(path);
+  ref[0] = 0x12U;
+  ref[1] = (uint8_t)n;
+  memcpy(ref + 2, path, n);
+  qf_len(p, field, ref, n + 2U);
+}
+
+static void qf_order(qf_pb_t *q, const char *path, bool descending) {
+  qf_pb_t *order = calloc(1U, sizeof(*order));
+  qf_field(order, 1U, path);
+  qf_byte(order, 0x10U);
+  qf_byte(order, descending ? 2U : 1U);
+  qf_len(q, 4U, order->b, order->n);
+  free(order);
+}
+
+static void qf_window(qf_pb_t *q, uint32_t offset, uint32_t limit) {
+  if (limit != UINT32_MAX) {
+    uint8_t wrapped[8] = {0x08U, (uint8_t)(limit | 128U), (uint8_t)(limit >> 7)};
+    qf_len(q, 5U, wrapped, 3U);
+  }
+  if (offset) {
+    qf_byte(q, 0x30U);
+    qf_varint(q, offset);
+  }
+}
+
+static size_t qf_names(const uint8_t *framed, size_t len, char *out, size_t cap) {
+  static const char prefix[] = FSC_NAME "/";
+  size_t count = 0U, used = 0U;
+  out[0] = '\0';
+  for (size_t i = 0U; i + sizeof(prefix) < len; i++) {
+    /* The name is the first field of the document. */
+    if (framed[i] != 0x0aU || memcmp(framed + i + 2U, prefix, sizeof(prefix) - 1U) != 0) continue;
+    size_t n = framed[i + 1U] - (sizeof(prefix) - 1U);
+    used += (size_t)snprintf(out + used, cap - used, "%s%.*s", count ? "," : "", (int)n, (const char *)framed + i + 1U + sizeof(prefix));
+    count++;
+  }
+  return count;
+}
+
+/* `orderBy(__name__, desc).limit(n)` reads n documents from the end, plus its offset. With `__id<n>__` names, which
+ * sort by number before every other name, the order is the numeric one. */
+static FEMU_TEST_NOINLINE void test_fs_query_name_descending(void) {
+  sf_ctx_t c;
+  sf_open(&c, FEMU_PROFILE_EMULATOR);
+  qf_pb_t *p = calloc(3U, sizeof(*p)), *value = p + 1, *q = p + 2;
+  qf_int(value, 7);
+  qf_entry(p, 1U, "v", value);
+  char id[64], names[512];
+  for (int i = 0; i < 500; i++) {
+    snprintf(id, sizeof(id), "c/d%03d", i);
+    qf_store(&c, id, p);
+  }
+  /* Documents below the last ones, and a neighbour: none of them is a result. */
+  qf_store(&c, "c/d499/sub/x", p);
+  qf_store(&c, "c0/d", p);
+  static const struct { bool descending; uint32_t offset, limit; const char *want; size_t count; } cases[] = {
+      {true, 0U, 3U, "c/d499,c/d498,c/d497", 3U}, {true, 2U, 2U, "c/d497,c/d496", 2U},
+      {false, 0U, 3U, "c/d000,c/d001,c/d002", 3U}, {false, 1U, 1U, "c/d001", 1U},
+      {true, 499U, 5U, "c/d000", 1U}, {true, 500U, 5U, "", 0U}};
+  for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    q->n = 0U;
+    qf_from(q, "c", false);
+    qf_order(q, "__name__", cases[i].descending);
+    qf_window(q, cases[i].offset, cases[i].limit);
+    uint8_t *framed;
+    size_t len, before = femu_fs_debug_query_visits();
+    CHECK(qf_same(&c, q, &framed, &len) == 0U);
+    CHECK(qf_names(framed, len, names, sizeof(names)) == cases[i].count && strcmp(names, cases[i].want) == 0);
+    free(framed);
+    /* The plain way visits the collection whole: 500 documents and the one below a document. */
+    size_t visits = femu_fs_debug_query_visits() - before - 501U;
+    size_t window = cases[i].offset + cases[i].limit;
+    CHECK(visits <= (window < 500U ? window + 1U : 501U));
+    CHECK(window >= 500U || visits >= window);
+  }
+  static const char *const mixed[] = {"n/__id9__", "n/__id10__", "n/__id-3__", "n/10", "n/9", "n/a", "n/B"};
+  for (size_t i = 0U; i < sizeof(mixed) / sizeof(mixed[0]); i++) qf_store(&c, mixed[i], p);
+  for (int descending = 0; descending < 2; descending++) {
+    q->n = 0U;
+    qf_from(q, "n", false);
+    qf_order(q, "__name__", descending != 0);
+    qf_window(q, 0U, 5U);
+    uint8_t *framed;
+    size_t len;
+    CHECK(qf_same(&c, q, &framed, &len) == 0U);
+    (void)qf_names(framed, len, names, sizeof(names));
+    CHECK(strcmp(names, descending ? "n/a,n/B,n/9,n/10,n/__id10__" : "n/__id-3__,n/__id9__,n/__id10__,n/10,n/9") == 0);
+    free(framed);
+  }
+  free(p);
+  sf_close(&c);
+}
+
+/* Random collections with many ties under all orders, offsets, limits and cursors. A `limitToLast` reaches the server as the
+ * reversed order with a limit, so both directions of every order cover it. */
+static FEMU_TEST_NOINLINE void test_fs_query_bounded_heap(void) {
+  qf_pb_t *p = calloc(4U, sizeof(*p)), *value = p + 1, *q = p + 2, *cursor = p + 3;
+  static const uint32_t limits[] = {1U, 2U, 7U, 40U, 200U, UINT32_MAX};
+  static const uint32_t offsets[] = {0U, 1U, 13U, 150U};
+  size_t refused = 0U, ran = 0U;
+  for (uint32_t set = 0U; set < 13U; set++) {
+    sf_ctx_t c;
+    sf_open(&c, FEMU_PROFILE_EMULATOR);
+    qf_seed = 20261224U + set;
+    uint32_t count = set == 12U ? 0U : 1U + qf_rand(160U);
+    for (uint32_t i = 0U; i < count; i++) {
+      char id[64];
+      p->n = value->n = 0U;
+      qf_int(value, (int64_t)qf_rand(5U));
+      if (qf_rand(10U)) qf_entry(p, 1U, "a", value);
+      value->n = 0U;
+      if (qf_rand(2U)) qf_int(value, (int64_t)qf_rand(3U));
+      else qf_text(value, 17U, qf_rand(2U) ? "x" : "y");
+      qf_entry(p, 1U, "b", value);
+      snprintf(id, sizeof(id), "%s/%s%u", qf_rand(3U) ? "c" : (qf_rand(2U) ? "p/1/c" : "p-0/1/c"), set % 3U == 2U ? "" : "d", qf_rand(1000U));
+      if (set % 4U == 3U && qf_rand(4U) == 0U) snprintf(id, sizeof(id), "c/__id%u__", qf_rand(100U));
+      qf_store(&c, id, p);
+    }
+    /* Every combination of these seven choices once, dealt out over twelve collections. The last one is empty. */
+    for (uint32_t k = set % 12U; k < 4U * 2U * 2U * 4U * 2U * 6U * 4U; k += 12U) {
+      uint32_t orders = k % 4U, down = k / 4U % 2U, name = k / 8U % 2U, sides = k / 16U % 4U, group = k / 64U % 2U;
+      uint32_t limit = limits[k / 128U % 6U], offset = offsets[k / 768U];
+      q->n = 0U;
+      qf_from(q, "c", group != 0U);
+      if (orders != 0U) qf_order(q, orders == 3U ? "b" : "a", down != 0U);
+      if (orders == 2U) qf_order(q, "b", qf_rand(2U) != 0U);
+      if (name) qf_order(q, "__name__", down != 0U);
+      for (uint32_t side = 7U; (orders == 1U || orders == 2U) && side < 9U; side++) {
+        if ((sides >> (side - 7U) & 1U) == 0U) continue;
+        cursor->n = value->n = 0U;
+        qf_int(value, (int64_t)qf_rand(5U));
+        qf_len(cursor, 1U, value->b, value->n);
+        if (qf_rand(2U)) qf_raw(cursor, "\x10\x01", 2U);
+        qf_len(q, side, cursor->b, cursor->n);
+      }
+      qf_window(q, offset, limit);
+      ran++;
+      if (qf_same(&c, q, NULL, NULL) != 0U) refused++;
+    }
+    sf_close(&c);
+  }
+  CHECK(refused == 0U && ran == 3072U + 256U);
+  free(p);
+}
+
+/* Rows of every kind of value, whole and through a mask. Half of the collections hold forms no encoder writes: those
+ * rows are decoded, and answer, or fail, as before. */
+static FEMU_TEST_NOINLINE void test_fs_query_raw_rows(void) {
+  static const char *const fields[] = {"a", "b", "c", "m", "z"};
+  static const char *const masks[] = {"a", "m", "z", "missing", "m.b", "__name__", "`b`"};
+  qf_pb_t *p = calloc(5U, sizeof(*p)), *value = p + 1, *q = p + 2, *select = p + 3, *ref = p + 4;
+  size_t refused = 0U, kept_canonical = 0U, rows_canonical = 0U, kept_odd = 0U;
+  for (uint32_t set = 0U; set < 160U; set++) {
+    sf_ctx_t c;
+    sf_open(&c, FEMU_PROFILE_EMULATOR);
+    qf_seed = 7919U * (set + 1U);
+    bool odd = set % 2U != 0U;
+    uint32_t rows = 1U + qf_rand(6U);
+    for (uint32_t i = 0U; i < rows; i++) {
+      p->n = 0U;
+      uint32_t from = odd && qf_rand(4U) == 0U ? 1U : 0U; /* out of order */
+      for (uint32_t f = 0U; f < 5U; f++) {
+        if (qf_rand(4U) == 0U) continue;
+        value->n = 0U;
+        qf_value(value, 0U, odd);
+        qf_entry(p, 1U, fields[from ? 4U - f : f], value);
+      }
+      char id[32];
+      snprintf(id, sizeof(id), "c/d%u", i);
+      qf_store(&c, id, p);
+    }
+    for (uint32_t round = 0U; round < 6U; round++) {
+      q->n = select->n = 0U;
+      for (uint32_t m = round == 0U ? 0U : 1U + qf_rand(3U); m > 0U; m--) {
+        ref->n = 0U;
+        qf_text(ref, 2U, masks[qf_rand(round < 4U ? 4U : 7U)]);
+        qf_len(select, 2U, ref->b, ref->n);
+      }
+      if (round) qf_len(q, 1U, select->b, select->n);
+      qf_from(q, "c", false);
+      size_t before = femu_fs_debug_query_raw_rows();
+      uint32_t status = qf_same(&c, q, NULL, NULL);
+      size_t kept = femu_fs_debug_query_raw_rows() - before;
+      if (odd) {
+        kept_odd += kept;
+        if (status) refused++;
+      } else {
+        CHECK(status == 0U);
+        if (round < 4U) {
+          rows_canonical += rows;
+          kept_canonical += kept;
+        }
+      }
+    }
+    sf_close(&c);
+  }
+  /* Every row an encoder writes takes the short way, and the odd ones both. */
+  if (kept_canonical != rows_canonical || kept_odd == 0U || refused == 0U)
+    fprintf(stderr, "raw rows: %zu of %zu kept, %zu odd ones, %zu refused\n", kept_canonical, rows_canonical, kept_odd, refused);
+  CHECK(kept_canonical == rows_canonical && kept_odd > 0U && refused > 0U);
+  free(p);
+}
+
+/* What a client writes is stored in the form that is returned as it is, whatever order its fields came in. */
+static FEMU_TEST_NOINLINE void test_fs_query_raw_written(void) {
+  sf_ctx_t c;
+  sf_open(&c, FEMU_PROFILE_EMULATOR);
+  sf7_put(&c, "c/one", "\"z\":{\"mapValue\":{\"fields\":{\"y\":{\"integerValue\":\"-1\"},\"b\":{\"arrayValue\":{\"values\":["
+                       "{\"mapValue\":{}},{\"stringValue\":\"\"}]}}}}},\"a\":{\"timestampValue\":\"2026-12-24T00:00:00.5Z\"},"
+                       "\"g\":{\"geoPointValue\":{\"latitude\":0,\"longitude\":1}},\"n\":{\"nullValue\":null},"
+                       "\"e\":{\"mapValue\":{}},\"v\":{\"mapValue\":{\"fields\":{\"value\":{\"arrayValue\":{\"values\":["
+                       "{\"doubleValue\":1},{\"doubleValue\":0.5}]}},\"__type__\":{\"stringValue\":\"__vector__\"}}}}");
+  qf_pb_t *q = calloc(1U, sizeof(*q));
+  qf_from(q, "c", false);
+  size_t before = femu_fs_debug_query_raw_rows();
+  CHECK(qf_same(&c, q, NULL, NULL) == 0U);
+  CHECK(femu_fs_debug_query_raw_rows() - before == 1U);
+  /* The deepest nesting a document may have, and one level more than the decoder reads. */
+  for (int extra = 0; extra < 3; extra++) {
+    qf_pb_t *p = calloc(3U, sizeof(*p)), *inner = p + 1, *outer = p + 2;
+    if (extra == 2) qf_vector(inner, 2U, false);
+    else qf_int(inner, 1);
+    for (int level = 0; level < 20 + (extra == 1); level++) {
+      qf_pb_t *map = calloc(1U, sizeof(*map));
+      qf_entry(map, 1U, "k", inner);
+      outer->n = 0U;
+      qf_len(outer, 6U, map->b, map->n);
+      *inner = *outer;
+      free(map);
+    }
+    qf_entry(p, 1U, "deep", inner);
+    qf_store(&c, "c/one", p);
+    CHECK((qf_same(&c, q, NULL, NULL) == 0U) == (extra != 1));
+    free(p);
+  }
+  free(q);
+  sf_close(&c);
+}

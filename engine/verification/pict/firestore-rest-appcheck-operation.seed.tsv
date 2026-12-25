@@ -1,0 +1,6 @@
+Profile	Mode	Route
+strict	unenforced	get
+strict	enforced	create
+emulator	unenforced	beginTransaction
+emulator	enforced	request
+emulator	unenforced	encodedColon

@@ -4,6 +4,6 @@ The reference retains the first 32 distinct observed names and emits at most one
 
 ~~~sh
 lake build
-lake exe corpus > ../../../crates/fireemu-adapter-support/tests/fixtures/lean-adapter-notice-limit.corpus
+lake exe corpus > lean-adapter-notice-limit.corpus
 cargo test -p fireemu-adapter-support --test adapter_notice_limit_lean_corpus
 ~~~

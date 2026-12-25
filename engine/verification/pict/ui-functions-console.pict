@@ -1,0 +1,5 @@
+# Every combination: test/differential/ui_functions_console.py sends each.
+# pict-order: 3
+Runtime: on, off
+Route: logs, alerts, echo:invoke, job:enqueue, missing:invoke, trigger
+Method: GET, POST

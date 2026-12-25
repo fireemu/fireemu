@@ -1,0 +1,6 @@
+Profile: Emulator, Strict
+Source: Rust, Native, Unsupported, Malformed
+Destination: Fresh, Occupied, Absent
+Lifecycle: OwnerEof, Term, StartupRefusal
+IF [Source] IN {"Unsupported", "Malformed"} OR [Destination] = "Occupied" THEN [Lifecycle] = "StartupRefusal";
+IF [Lifecycle] = "StartupRefusal" THEN [Source] IN {"Unsupported", "Malformed"} OR [Destination] = "Occupied";

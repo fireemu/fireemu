@@ -466,9 +466,110 @@ def reviewBoundaryCases : List Case :=
   c.guard == .none && c.decision == c.baseDecision &&
     (c.source == .sharedArray || c.decision == .missing (requiredIndex (reqOf c.query) c.query.coll c.query.group))
 
+/-! ## The array field's place in a prefix (2026-12-24)
+
+The recorded rows are `fieldOrderRows`. These are their neighbours, and random configurations over
+composites that hold the array field at every place. The other generators keep their pool, so their
+cases stay as they were. -/
+
+def orderedCarrierCases : List Case :=
+  let q (filters : List Filter) (orderBy : List OrderC) := query qx filters orderBy
+  let abt := [eqF "a", eqF "b", hasF "tags"]
+  let up := [asc "e"]
+  let tagsA := ix qx [("tags", .contains), ("a", .asc), ("e", .asc)]
+  let aTags := ix qx [("a", .asc), ("tags", .contains), ("e", .asc)]
+  let tagsE := ix qx [("tags", .contains), ("e", .asc)]
+  let tagsEqE := ix qx [("tags", .asc), ("e", .asc)]
+  let aE := ix qx [("a", .asc), ("e", .asc)]
+  let bE := ix qx [("b", .asc), ("e", .asc)]
+  let c (label : String) (query : Query) (composites : List Index) : Case :=
+    shapeCase s!"ordered-carrier/{label}" query { composites }
+  let shared := [eqF "a", eqF "tags", hasF "tags"]
+  [ c "array-first" (q abt up) [tagsA, bE],
+    c "array-last" (q abt up) [aTags, bE],
+    c "array-middle" (q [eqF "a", eqF "b", eqF "c", hasF "tags"] up)
+      [ix qx [("a", .asc), ("tags", .contains), ("b", .asc), ("e", .asc)], ix qx [("c", .asc), ("e", .asc)]],
+    c "array-alone" (q abt up) [aE, bE, tagsE],
+    c "reversed-insertion" (q abt up) [bE, tagsA],
+    c "contains-any" (q [eqF "a", eqF "b", containsAnyF "tags"] up) [tagsA, bE],
+    c "range" (q (abt ++ [gtF "e"]) []) [tagsA, bE],
+    c "explicit-name" (q abt [asc "e", desc "__name__"])
+      [ix qx [("tags", .contains), ("a", .asc), ("e", .asc), ("__name__", .desc)],
+       ix qx [("b", .asc), ("e", .asc), ("__name__", .desc)]],
+    c "name-mismatch" (q abt [asc "e", desc "__name__"]) [tagsA, bE],
+    c "direction-mismatch" (q abt [desc "e"]) [tagsA, bE],
+    c "one-direction-mismatch" (q abt up) [ix qx [("tags", .contains), ("a", .asc), ("e", .desc)], bE],
+    c "array-after-order" (q abt up) [ix qx [("a", .asc), ("e", .asc), ("tags", .contains)], bE],
+    c "array-twice" (q abt up)
+      [ix qx [("tags", .contains), ("a", .asc), ("tags", .contains), ("e", .asc)], bE],
+    c "repeated-equality" (q abt up)
+      [ix qx [("a", .asc), ("tags", .contains), ("a", .asc), ("e", .asc)], bE],
+    c "carrier-without-array-filter" (q [eqF "a", eqF "b"] up) [tagsA, bE],
+    c "no-array-member" (q abt up) [aE, bE],
+    c "no-equality-member" (q abt up) [tagsA],
+    c "two-carriers" (q abt up) [tagsA, ix qx [("b", .asc), ("tags", .contains), ("e", .asc)]],
+    c "group-scope-carrier" (q abt up) [ix qx [("tags", .contains), ("a", .asc), ("e", .asc)] .group, bE],
+    c "group-query" { q abt up with group := true }
+      [ix qx [("tags", .contains), ("a", .asc), ("e", .asc)] .group, ix qx [("b", .asc), ("e", .asc)] .group],
+    c "shared-path-equality-only" (q shared up) [aE, tagsEqE],
+    c "shared-path-array-only" (q shared up) [aE, tagsE],
+    c "shared-path-both" (q shared up) [aE, tagsEqE, tagsE],
+    c "shared-path-one-composite" (q shared up)
+      [ix qx [("tags", .asc), ("tags", .contains), ("e", .asc)], aE],
+    c "name-only-ascending" (q abt [asc "__name__"]) [tagsA, bE],
+    shapeCase "carrier/array-first" (q abt []) (f1Config [ix qx [("tags", .contains), ("a", .asc)]]),
+    shapeCase "carrier/array-first-descending-name" (q abt [desc "__name__"])
+      (f1Config [ix qx [("tags", .contains), ("a", .asc)]]),
+    shapeCase "carrier/both-forms" (q abt []) (f1Config [ix qx [("tags", .contains), ("a", .asc)], aTagsC]),
+    shapeCase "carrier/automatic-plan-array-first" (q abt [])
+      { composites := [ix qx [("tags", .contains), ("a", .asc)]] },
+    shapeCase "carrier/automatic-plan-unqualified-first" (q abt [])
+      { composites := [ix qx [("tags", .contains), ("a", .desc)], aTagsC] } ]
+
+def carrierPool : List Index := [
+  ix qx [("tags", .contains), ("a", .asc), ("e", .asc)],
+  ix qx [("a", .asc), ("tags", .contains), ("e", .asc)],
+  ix qx [("b", .asc), ("e", .asc)],
+  ix qx [("tags", .contains), ("b", .asc), ("e", .desc)],
+  ix qx [("a", .asc), ("e", .desc)],
+  ix qx [("tags", .contains), ("a", .asc)],
+  ix qx [("b", .asc), ("tags", .contains)],
+  ix qx [("a", .asc), ("tags", .contains), ("b", .asc), ("e", .asc)],
+  ix qx [("tags", .contains), ("e", .asc)],
+  ix qx [("tags", .asc), ("e", .asc)],
+  ix qx [("a", .asc), ("tags", .contains), ("a", .asc), ("e", .asc)],
+  ix qx [("c", .asc), ("tags", .contains), ("e", .asc), ("__name__", .desc)],
+  ix qx [("a", .asc), ("e", .asc), ("tags", .contains)],
+  ix qx [("tags", .contains), ("c", .desc), ("e", .asc)],
+  ix qx [("tags", .contains), ("a", .asc), ("e", .asc)] .group,
+  ix qx [("a", .asc), ("a", .asc), ("e", .asc)]]
+
+/-- Every query has the array filter; half the equality sets include one on the same field. -/
+def carrierEqSets : List (List String) :=
+  [["a"], ["a", "b"], ["b", "c"], ["a", "b", "c"], ["a", "tags"], ["tags"], ["a", "b", "tags"], ["a", "c"]]
+
+def carrierRandomCases (n : Nat) : List Case :=
+  (List.range n).map fun i =>
+    let d := draws (i + 1000003) 24
+    let pick (k m : Nat) : Nat := d[k]! % m
+    let composites := (carrierPool.zipIdx.filter fun (_, j) => pick j 1000 < 300).map (·.1)
+    let modes := modeConfigs[if pick 16 2 == 0 then 0 else pick 17 modeConfigs.length]!
+    let eqs := carrierEqSets[pick 18 carrierEqSets.length]!
+    let shape := orderShapes[pick 19 orderShapes.length]!
+    let ctx := pick 20 10
+    let (policy, edition) : Policy × Edition :=
+      if ctx < 8 then (.production, .standard) else if ctx == 8 then (.report, .standard)
+      else (.emulator, .standard)
+    { label := s!"carrier-random/{i}"
+      query := mkQuery eqs false true (pick 21 6 == 0) shape
+      config := { composites := if pick 22 2 == 0 then composites.reverse else composites
+                  defaults := modes.1, overrides := modes.2 }
+      policy, edition }
+
 def main : IO Unit := do
   let all := productionRows ++ pictRows.map pictCase ++ productCases ++ shapeCases ++
-    randomCases 3000 ++ obs2P1Rows ++ obs2MergeRows ++ carrierBoundaryCases ++ obs2bRows ++ reviewBoundaryCases
+    randomCases 3000 ++ obs2P1Rows ++ obs2MergeRows ++ carrierBoundaryCases ++ obs2bRows ++ reviewBoundaryCases ++
+    fieldOrderRows ++ orderedCarrierCases ++ carrierRandomCases 1500
   let g := all.foldl Gen.add {}
   IO.println "# Golden corpus of the Lean index-merge model (verification/lean/index-merge)."
   IO.println "# Generated by `lake exe corpus`; do not edit. The format is in Main.lean."

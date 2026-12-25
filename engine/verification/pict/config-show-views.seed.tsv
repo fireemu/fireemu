@@ -1,0 +1,5 @@
+Profile	Filter	Apps	Ignored
+strict	explicit	registered	unset
+strict	changed	enabled	auth
+exact	both	absent	trace
+emulator	reversed	registered	nested

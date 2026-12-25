@@ -1,0 +1,6 @@
+Profile	Filter	Settings
+emulator	all	defaults
+strict	all	defaults
+exact	all	defaults
+exact	changed	mixed
+strict	explicit	appcheck

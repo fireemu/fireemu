@@ -1,0 +1,17 @@
+Operation	First	Second	Carry	Final	Slot
+Capture	Ready	Ready	Ready	Ready	Missing
+Capture	Failed	Ready	Ready	Ready	Declared
+Capture	Ready	Failed	Ready	Ready	Last
+Capture	Ready	Ready	Ready	Failed	Middle
+Restore	Ready	Ready	Ready	Ready	Declared
+Restore	Ready	Failed	Ready	Ready	Middle
+Restore	Ready	Ready	Failed	Ready	Missing
+Restore	Ready	Ready	Ready	Failed	Last
+Reset	Ready	Ready	Ready	Ready	Last
+Reset	Ready	Ready	Failed	Ready	Declared
+Reset	Ready	Ready	Ready	Failed	Missing
+Reset	Failed	Failed	Failed	Failed	Missing
+Capture	Failed	Ready	Failed	Ready	Middle
+Reset	Failed	Failed	Ready	Ready	Middle
+Restore	Failed	Failed	Failed	Failed	Declared
+Restore	Failed	Ready	Failed	Failed	Last

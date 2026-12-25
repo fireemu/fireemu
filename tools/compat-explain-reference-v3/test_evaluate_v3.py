@@ -9,6 +9,9 @@ from typing import Any
 import pytest
 
 HERE = Path(__file__).parent
+ROOT = Path(__file__).resolve().parents[2]
+# Private logs live in the main checkout, which holds linked worktrees under .worktree/.
+MAIN = ROOT.parents[1] if ROOT.parent.name == ".worktree" else ROOT
 SPEC = importlib.util.spec_from_file_location("reference_v3", HERE / "evaluate.py")
 assert SPEC is not None
 e = importlib.util.module_from_spec(SPEC)
@@ -192,7 +195,7 @@ def test_directory_hashes_reject_tampering(tmp_path, change):
 @pytest.fixture(scope="module")
 def saved():
     e = evaluator()
-    base = Path("/Users/tk/work/firebase-emulator")
+    base = MAIN
     logs = base / "docs.local/logs/2026-09-14"
     roots = {
         "production": logs / "campaign-explain-production-109a9b45",
@@ -519,7 +522,7 @@ def published_comparison():
         e.ROOT / "spec/compatibility/broad-runs/query-explain-reference-summary-v3.json"
     )
     summary = json.loads(summary_path.read_bytes())
-    directory = Path("/Users/tk/work/firebase-emulator/docs.local/logs/2026-09-14")
+    directory = MAIN / "docs.local/logs/2026-09-14"
     for candidate in directory.glob("query-explain-reevaluation-v3-*.json"):
         if e.sha(candidate.read_bytes()) == summary["comparisonArtifactSha256"]:
             return e, candidate, summary_path

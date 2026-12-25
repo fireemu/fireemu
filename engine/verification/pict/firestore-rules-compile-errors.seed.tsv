@@ -1,0 +1,9 @@
+Profile	Database	Source
+emulator	Default	Missing
+strict	Default	Missing
+emulator	Named	Trivia
+strict	Named	Nested
+emulator	Default	Valid
+strict	Named	Valid
+emulator	Default	Other
+strict	Named	Other

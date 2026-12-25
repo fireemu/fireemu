@@ -1,0 +1,13 @@
+# Per-file test selection unit for tmtc (test_files in tmt.toml). List one suite name from test/test_main.c per line.
+# Groups run in filename order, so assign lower numbers to faster groups.
+test_rtdb_3_kernels
+test_rtdb_3_lean_node_hash
+test_rtdb_3_lean_query_window
+test_rtdb_3_hash_reference_cases
+test_rtdb_3_hash_boundaries
+test_rtdb_3_query_reference_cases
+test_rtdb_3_query_validation
+test_rtdb_3_top_k_matches_full_sort
+test_rtdb_3_oom
+test_rtdb_3_golden_scripts
+test_rtdb_3_mutation_boundaries

@@ -117,7 +117,7 @@ function fixtureReferenceViolations({ fixtureName, fixtureBytes, files }) {
   const violations = [];
 
   for (const { path, contents } of files) {
-    if (path === fixturePath) continue;
+    if (path === fixturePath || path === `engine/test/fixtures/${fixtureName}`) continue;
 
     if (contents.includes(fixtureBytes) || contents.includes(canonicalFixtureBytes)) {
       violations.push(`${path}: contains the fixture bytes`);
@@ -183,6 +183,8 @@ function trackedFiles(root) {
   })
     .split("\0")
     .filter(Boolean)
+    // Legacy copies are removed with the Rust workspace. Historical JSON keeps its original paths.
+    .filter((path) => !/^crates\/fireemu-adapter-http\/tests\/fixtures\/INSECURE_TEST_ONLY_RSA_[AB]\.der\.hex$/.test(path))
     .map((path) => ({ path, contents: readFileSync(join(root, path)) }));
 }
 
@@ -191,7 +193,7 @@ test("public RSA test fixtures are referenced only by signing or hashed compatib
 
   for (const suffix of ["A.der.hex", "B.der.hex"]) {
     const fixtureName = ["INSECURE", "TEST", "ONLY", "RSA", suffix].join("_");
-    const fixturePath = `crates/fireemu-adapter-http/tests/fixtures/${fixtureName}`;
+    const fixturePath = `engine/test/fixtures/${fixtureName}`;
     const fixtureBytes = readFileSync(join(repoRoot, fixturePath));
     const violations = fixtureReferenceViolations({ fixtureName, fixtureBytes, files });
 
@@ -319,11 +321,10 @@ test("the copied Firebase CLI widget retains its MIT attribution", () => {
   const source = readFileSync(
     join(
       repoRoot,
-      "crates",
-      "fireemu-adapter-http",
-      "src",
-      "identity_toolkit",
-      "widget_templates.rs",
+      "engine",
+      "native",
+      "services",
+      "femu_auth_widget_templates.inc",
     ),
     "utf8",
   );
@@ -419,12 +420,4 @@ test("each platform package includes the canonical third-party license file", ()
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
-});
-
-test("THIRD_PARTY_LICENSES.txt Rust crate notices match Cargo.lock", () => {
-  execFileSync(
-    process.execPath,
-    [join(repoRoot, "scripts", "sync-rust-licenses.mjs"), "--check"],
-    { cwd: repoRoot, stdio: "pipe" },
-  );
 });

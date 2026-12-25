@@ -1,0 +1,3 @@
+Profile: strict, emulator
+Phase: empty, running, pending, retry, running_again, complete
+Tasks: absent, present

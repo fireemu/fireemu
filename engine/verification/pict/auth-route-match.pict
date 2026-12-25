@@ -1,0 +1,4 @@
+Host: 0, 1
+Path: accounts, collection, project, malformed
+Project: 0, 1, 6
+Method: 0, 2, 6, 7

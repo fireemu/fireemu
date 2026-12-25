@@ -1,0 +1,4 @@
+Prefix: Slash, Bare, Double, Version
+Path: Valid, MaxProject, LongProject, NoProject, NoLocation, NoChannel, ExtraSegment
+Leaf: Null, False, Escaped, Number, Incomplete, BadLiteral
+End: Exact, Space, Extra

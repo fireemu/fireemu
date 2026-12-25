@@ -4,6 +4,6 @@ The numerical reference describes the effective millisecond schedule. It proves 
 
 ~~~sh
 lake build
-lake exe corpus > ../../../crates/fireemu-adapter-support/tests/fixtures/lean-adapter-accept-backoff.corpus
+lake exe corpus > lean-adapter-accept-backoff.corpus
 cargo test -p fireemu-adapter-support --test adapter_accept_backoff_lean_corpus
 ~~~

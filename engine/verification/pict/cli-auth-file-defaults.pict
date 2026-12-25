@@ -1,0 +1,7 @@
+Profile: Emulator, Strict, Exact
+Created: Absent, Epoch, Decimal, Plus, Negative, Min, Max, Underflow, Null, Empty
+Since: Absent, Decimal, Plus, Min, Max, Overflow, Null, Number
+Factor: Absent, Explicit, Inherit
+Member: Valid, Omitted, DisplayNull, PhotoNull, EmailNull, VerifiedNull, DisabledNull
+IF [Created] IN {"Min", "Max"} THEN [Factor] <> "Inherit";
+IF [Member] IN {"EmailNull", "VerifiedNull", "Omitted"} THEN [Factor] = "Absent";

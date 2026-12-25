@@ -1,0 +1,3 @@
+Location: Local, ForeignProject, ForeignRegion
+Queue: Task, Http, Missing
+Request: Discovery, Valid, InvalidBase64

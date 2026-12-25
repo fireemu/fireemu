@@ -8,7 +8,7 @@ From this directory:
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-adapter-functions/tests/fixtures/lean-functions-eventarc-verbatim.corpus
+lake exe corpus > ../../../tools/runner-fixtures/lean-functions-eventarc-verbatim.corpus
 ```
 
 From the workspace root:

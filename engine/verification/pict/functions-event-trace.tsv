@@ -1,0 +1,5 @@
+Profile	Trigger	Failures
+strict	finalized	1
+strict	deleted	2
+emulator	finalized	2
+emulator	deleted	1

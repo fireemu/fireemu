@@ -1,8 +1,5 @@
 name: ci
 
-# The documentation site has its own workflow (pages.yml). Site-only changes
-# skip CI, except the docs pages: a test in crates/fireemu checks that their
-# TOML and JSON configuration tabs agree.
 on:
   pull_request:
     paths:
@@ -10,7 +7,7 @@ on:
       - "!site/**"
       - "site/src/content/docs/**"
   push:
-    branches: [main]
+    branches: [main, v1-rc]
     paths:
       - "**"
       - "!site/**"
@@ -24,34 +21,14 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  CARGO_TERM_COLOR: always
-
 jobs:
   lint:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
-    env:
-      CARGO_TARGET_DIR: target/normal
     steps:
       - uses: actions/checkout@v4.4.0
-      - uses: dtolnay/rust-toolchain@v1
         with:
-          toolchain: stable
-          components: rustfmt, clippy
-      - name: the pinned toolchain is the one in use
-        run: rustc --version | tee /dev/stderr | grep -q "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
-      - uses: Swatinem/rust-cache@v2.9.3
-        with:
-          shared-key: pr-normal
-          workspaces: . -> target/normal
-          cache-bin: "false"
-          save-if: "false"
-      - uses: taiki-e/install-action@v2.87.30
-        with:
-          tool: cargo-deny
-      - name: CI workflow topology and cache ownership
-        run: ruby scripts/ci-workflow-contract.rb
+          persist-credentials: false
+          fetch-depth: 0
       # Workflows name actions by tag; .github/workflows/actions.lock fixes the commit each one runs at,
       # for our steps and for the actions those actions use. The contract reads the lockfile offline;
       # --verify also asks upstream that every locked commit is still what its ref can reach.
@@ -63,256 +40,86 @@ jobs:
         run: |
           gh extension install github/gh-actions-lock --pin v0.4.1
           gh actions-lock --verify
-      - name: Kani workflow contract
-        run: ruby scripts/kani-ci-contract.test.rb
-      # txn04-replay replaced a stored binary digest; this keeps it unskippable and failing the run on failure.
-      - name: Txn-04 replay job contract
-        run: ruby scripts/txn04-replay-contract.test.rb
-      - name: heavy-verification workflow contract and helpers
+      - name: cache access, credentials and release cache isolation of the workflows
         run: |
-          ruby scripts/heavy-verification-contract.rb
-          ruby scripts/heavy-verification-contract.test.rb
-          python3 -m unittest discover -s tools/ci -p 'test_*.py'
-          shellcheck tools/ci/heavy-run.sh tools/ci/heavy-run.test.sh scripts/heavy-verification-plan.test.sh tools/ci/nextest-private-tmpdir.sh
-          tools/ci/heavy-run.test.sh
-          scripts/heavy-verification-plan.test.sh
-      - name: App Check fixture close ordering
-        run: python3 crates/fireemu-adapter-functions/tests/test_fake_admin_runner_close.py
-      - name: fmt
-        run: cargo fmt --all --check
-      - name: clippy
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-      - name: docs
-        run: cargo doc --workspace --no-deps
-        env:
-          RUSTDOCFLAGS: -D warnings
-      - name: cargo deny
-        run: cargo deny check
-      - name: core crates have zero external normal dependencies
-        run: scripts/check-core-deps.sh
-      - name: Cargo session isolation contract
-        run: env -u CARGO_TARGET_DIR scripts/cargo-session.test.sh
-      - name: Nix flake drift-prevention contract
+          ruby scripts/actions-security-contract.rb
+          ruby scripts/actions-security-contract.test.rb
+          python3 -m unittest discover -s tools/upstream-watch -p 'test_*.py'
+      - name: install and run actionlint
         run: |
-          ruby scripts/flake-contract.rb
-          ruby scripts/flake-contract.test.rb
+          curl -fsSL --retry 3 https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz -o "$RUNNER_TEMP/actionlint.tar.gz"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint"
+      - run: python3 engine/scripts/check-proved-c.py
+      - run: python3 engine/scripts/test-check-proved-c.py
+      - run: python3 engine/scripts/check-tla-registry.py
+      - run: python3 engine/scripts/test-check-tla-registry.py
 
   test:
-    name: tests (ubuntu-latest ${{ matrix.shard }})
     runs-on: ubuntu-latest
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: ["1/2", "2/2"]
-    env:
-      CARGO_TARGET_DIR: target/normal
     steps:
       - uses: actions/checkout@v4.4.0
-      - uses: dtolnay/rust-toolchain@v1
         with:
-          toolchain: stable
-      - name: the pinned toolchain is the one in use
-        run: rustc --version | tee /dev/stderr | grep -q "$(sed -n 's/^channel = \"\(.*\)\"/\1/p' rust-toolchain.toml)"
-      - uses: Swatinem/rust-cache@v2.9.3
+          persist-credentials: false
+      - name: Run the C engine suites
+        run: |
+          # The suites also execute build/femu_cli, so both targets are built.
+          make -C engine -j"$(nproc)" build/test_main build/femu_cli
+          FEMU_SUITES_JOBS="$(nproc)" sh engine/scripts/run-suites.sh "$PWD/engine/build/test_main"
+
+  test-asan:
+    name: C engine suites (ASan + UBSan)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4.4.0
         with:
-          shared-key: pr-normal
-          workspaces: . -> target/normal
-          cache-bin: "false"
-          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == '1/2' }}
-      - uses: taiki-e/install-action@v2.87.30
+          persist-credentials: false
+      - name: Run the C engine suites under ASan + UBSan
+        run: |
+          FEMU_SUITES_JOBS="$(nproc)" make -C engine -j"$(nproc)" test-asan
+
+  # One release build of the daemon, with the Emulator UI embedded, for every job below that runs it.
+  # Those jobs take the binary of this commit from the artifact instead of compiling it again.
+  build-daemon:
+    name: build the daemon
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4.4.0
         with:
-          tool: cargo-nextest@0.9.143
-      # The Functions runtime tests load the pinned real firebase-functions SDK from the conformance
-      # install (crates/fireemu-adapter-functions/tests/runtime.rs, FE_SOURCE_SDK_ROOT overrides it).
+          persist-credentials: false
       - uses: pnpm/action-setup@v4.3.0
         with:
           version: "10.32.1"
-      - name: the pinned real SDK for the Functions runtime tests
-        run: pnpm -C conformance install --frozen-lockfile
-      - name: tests (profile pr, retries 0)
-        run: cargo nextest run --workspace --profile pr --partition count:${{ matrix.shard }}
-      - name: RTDB rules route refuses a real non-loopback peer
-        if: matrix.shard == '1/2'
-        env:
-          FIREEMU_REQUIRE_NON_LOOPBACK_TEST: "1"
-        run: cargo nextest run -p fireemu-adapter-database --test server --profile pr --no-capture -E 'test(the_rules_route_answers_loopback_peers_only_however_its_path_is_written)'
-      - name: limit catalog matches generated constants
-        if: matrix.shard == '1/2'
-        run: cargo run -p limit-catalog-gen -- check
-      - name: requirement / mutant / loom traceability
-        if: matrix.shard == '1/2'
-        run: cargo run -p traceability-check
-      - name: compatibility contract, manifest and public claim
-        if: matrix.shard == '1/2'
-        run: cargo run -p compat-check
-      - name: canonical config schema and examples
-        if: matrix.shard == '1/2'
-        run: cargo run -p config-schema-check
-
-  verify:
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@v4.4.0
-      - uses: dtolnay/rust-toolchain@v1
-        with:
-          toolchain: stable
-      - name: the pinned toolchain is the one in use
-        run: rustc --version | tee /dev/stderr | grep -q "$(sed -n 's/^channel = \"\(.*\)\"/\1/p' rust-toolchain.toml)"
-      # On main pushes, formal-verification.yml runs Loom unconditionally (including site-only
-      # pushes that skip ci.yml) and refreshes pr-loom; run Loom here on PRs and manual dispatches.
-      - uses: Swatinem/rust-cache@v2.9.3
-        if: github.event_name != 'push'
-        env:
-          RUSTFLAGS: --cfg loom -D warnings
-        with:
-          shared-key: pr-loom
-          workspaces: . -> target/loom
-          cache-bin: "false"
-          save-if: "false"
-      - name: generated protobuf code matches vendored protos
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y protobuf-compiler
-          cargo run -p proto-gen -- check
-        env:
-          CARGO_TARGET_DIR: target/verify
-      - name: loom scenarios
-        if: github.event_name != 'push'
-        run: cargo test -p fireemu-verification-loom --release --target-dir target/loom
-        env:
-          RUSTFLAGS: --cfg loom -D warnings
-
-  pr:
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    env:
-      CARGO_TARGET_DIR: target/minimal
-    steps:
-      - uses: actions/checkout@v4.4.0
-        with:
-          # The selftest verifies harness lineage, which needs the history.
-          fetch-depth: 0
-          filter: blob:none
-      - uses: dtolnay/rust-toolchain@v1
-        with:
-          toolchain: stable
-          components: rustfmt
-      - uses: Swatinem/rust-cache@v2.9.3
-        with:
-          shared-key: pr-minimal
-          workspaces: . -> target/minimal
-          cache-bin: "false"
-      - uses: pnpm/action-setup@v4.3.0
-        with:
-          version: 10.32.1
       - uses: actions/setup-node@v4.4.0
         with:
           node-version: 24
-      - uses: actions/setup-python@v5.6.0
-        with:
-          python-version: '3.13'
-      - uses: astral-sh/setup-uv@v6.8.0
-      - name: install frozen conformance dependencies
-        run: pnpm -C conformance install --frozen-lockfile
-      # The federation fixtures' tests need the req validity flags of OpenSSL 3.4.
-      - name: pinned OpenSSL for the frozen federation certificate fixtures
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+      - name: build the UI bundle
         run: |
-          sh npm/scripts/install-federation-openssl.sh "$RUNNER_TEMP/fireemu-federation-openssl"
-          echo "$RUNNER_TEMP/fireemu-federation-openssl/bin" >> "$GITHUB_PATH"
-          echo "FIREEMU_FEDERATION_OPENSSL_DIR=$RUNNER_TEMP/fireemu-federation-openssl/bin" >> "$GITHUB_ENV"
-      - name: conformance selftest
-        run: pnpm -C conformance selftest
-      - name: CI workflow cost contract
-        run: ruby scripts/ci-workflow-contract.rb
-      - name: fmt
-        run: cargo fmt --all --check
-      - name: compile every target
-        run: cargo check --workspace --all-targets
+          pnpm -C ui install --frozen-lockfile
+          pnpm -C ui build
+      - name: build the daemon with the UI embedded
+        run: |
+          sudo apt-get update && sudo apt-get install -y musl-tools
+          scripts/build-engine.sh --ui-dist ui/dist --out target/release/fireemu
+          target/release/fireemu --version
+      # The paths keep their place under the workspace root (their common parent), so a download into
+      # the workspace restores target/release/fireemu and ui/dist. The artifact drops the executable bit.
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: fireemu-daemon
+          path: |
+            target/release/fireemu
+            ui/dist
+          if-no-files-found: error
+          retention-days: 7
 
-  # The platforms fireemu publishes binaries for, so a change that only breaks one of them is
-  # caught before a tag is cut rather than during a release. Every job in this workflow runs on
-  # pull requests, on pushes to main and on demand; the `pr` job is the quick format-and-compile
-  # status, and runtime tests run here and in the `lint`, `test` and `verify` jobs, and locally
-  # through scripts/local-regression-gate (docs/development.md).
-  #
-  # Linux arm64 is not here: it shares this source with linux x64 and is exercised in the
-  # release workflow, which builds and tests it on a native arm64 runner.
-  platforms:
-    name: tests (${{ matrix.os }}${{ matrix.shard && format(' {0}', matrix.shard) || '' }})
-    needs: [lint]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 180
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-latest
-            shard: 1/2
-          - os: macos-latest
-            shard: 2/2
-          - os: windows-latest
-            shard: ''
-    steps:
-      - uses: actions/checkout@v4.4.0
-      - uses: dtolnay/rust-toolchain@v1
-        with:
-          toolchain: stable
-      - uses: taiki-e/install-action@v2.87.30
-        with:
-          tool: cargo-nextest@0.9.143
-      - uses: Swatinem/rust-cache@v2.9.3
-        with:
-          key: ${{ matrix.os }}
-      # Cargo authority resolves the locked Linux projection with `--offline`. A host build does
-      # not populate another target's registry sources, so fetch the whole locked graph first.
-      - name: fetch locked dependency graph for offline authority checks
-        if: runner.os == 'macOS'
-        run: cargo fetch --locked
-      # The Functions runtime tests load the pinned real firebase-functions SDK from the conformance
-      # install (crates/fireemu-adapter-functions/tests/runtime.rs); Windows runs the lib tests only.
-      - uses: pnpm/action-setup@v4.3.0
-        if: runner.os == 'macOS'
-        with:
-          version: "10.32.1"
-      - name: the pinned real SDK for the Functions runtime tests
-        if: runner.os == 'macOS'
-        run: pnpm -C conformance install --frozen-lockfile
-      # The process-census integration suites shell out to `ps` and `kill` to prove that a
-      # daemon leaves nothing running; they are POSIX-only by construction, so Windows runs the
-      # in-crate unit tests. Making them portable is tracked in the distribution issue.
-      # The Functions runner tests start a real Node and a real Python child, four at once, and they
-      # are the first executions of those interpreters on a freshly provisioned runner. A first start
-      # pages the image in from disk with an idle CPU: 4 to 22 s on 24 fresh VMs, and 60 s or more on two
-      # runs of 2026-11-06, past the 60 s hello wait. Pay it here, where nothing has a deadline.
-      - name: warm the interpreters the runner tests start
-        if: runner.os == 'Windows'
-        shell: bash
-        timeout-minutes: 10
-        run: |
-          time node -e "for (const m of ['fs','http','net','crypto','path','os','child_process','readline','url','util','events']) require('node:' + m)"
-          time python3 -c "import http.server, json, os, pathlib, socketserver, sys, threading, time"
-      - name: tests
-        shell: bash
-        run: |
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            # The private Quint authority and its traceability CLI supervise Unix process groups;
-            # production libraries remain in this native Windows test run.
-            cargo nextest run --workspace --exclude fireemu-verification-quint --exclude traceability-check --lib --profile pr
-            cargo nextest run -p fireemu --bin fireemu --test exec_windows --profile pr
-          else
-            cargo nextest run --workspace --profile pr --partition count:${{ matrix.shard }}
-          fi
-
-  # The Functions runner is Node code that shapes every event the emulator delivers. Its tests
-  # (tools/runner-node/*.test.mjs, including the 44-frame production member-order test that guards the
-  # Storage event shape) load the pinned real firebase-functions SDK from the conformance install.
-  # The waits in the two process-level files follow the child's progress, not a fixed wall clock,
-  # so a busy runner does not fail them (tools/runner-node/load-independent-wait.mjs).
   runner-node:
     name: runner node tests (${{ matrix.os }})
-    needs: [lint]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
@@ -324,12 +131,16 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
       - uses: pnpm/action-setup@v4.3.0
         with:
           version: "10.32.1"
       - uses: actions/setup-node@v4.4.0
         with:
           node-version: 24
+          cache: pnpm
+          cache-dependency-path: conformance/pnpm-lock.yaml
       - name: the pinned real SDK for the runner tests
         run: pnpm -C conformance install --frozen-lockfile
       # tools/sdk-smoke pins the same firebase-functions 7.3.2 as the conformance install; the SDK
@@ -353,44 +164,45 @@ jobs:
       FIREEMU_REQUIRE_BROWSER: "1"
     steps:
       - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4.4.0
         with:
           node-version: 24
       - name: the pinned SDKs for the database smoke tests
         run: npm ci --prefix tools/sdk-smoke-database --ignore-scripts
+      # The browser build follows the locked Playwright version. The install step below stays unconditional:
+      # it downloads nothing on a hit, and it always installs the system libraries, which are not cached.
+      - uses: actions/cache@v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-${{ hashFiles('tools/sdk-smoke-database/package-lock.json') }}
       - name: Chromium for the residual page tests
         run: npx --prefix tools/sdk-smoke-database playwright install --with-deps chromium
       - name: database smoke tests
         run: npm test --prefix tools/sdk-smoke-database
 
   # tools/sdk-smoke-python: the Python Admin SDK (firebase-admin, google-cloud-firestore) against a
-  # fireemu built from this commit, under `fireemu exec` so the clients get the emulator hosts the
+  # fireemu of this commit, under `fireemu exec` so the clients get the emulator hosts the
   # command really receives. ubuntu-24.04's system python3 is 3.12, so no setup action is needed; the
   # requirements are hash-locked. The suite runs under the default profile and under strict.
   sdk-smoke-python:
     # Bound cache tokens even when the Python SDK code under `fireemu exec` calls the cache API.
     cache-mode: read
     name: Python Admin SDK smoke
+    needs: [build-daemon]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    env:
-      CARGO_TARGET_DIR: target/normal
     steps:
       - uses: actions/checkout@v4.4.0
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@v1
+      - name: the daemon built from this commit
+        uses: actions/download-artifact@v8.0.2
         with:
-          toolchain: stable
-      # Keep the action-level save guard too, as sdk-latest.yml does, while reading the shared pr-normal cache.
-      - uses: Swatinem/rust-cache@v2.9.3
-        with:
-          shared-key: pr-normal
-          workspaces: . -> target/normal
-          cache-bin: "false"
-          save-if: "false"
-      - name: build fireemu from this commit
-        run: cargo build --locked -p fireemu
+          name: fireemu-daemon
+          path: .
+      - run: chmod +x target/release/fireemu
       - name: the pinned Python SDKs
         run: |
           set -eu
@@ -399,127 +211,35 @@ jobs:
           "$RUNNER_TEMP/sdk-smoke-python/bin/pip" install --require-hashes -r tools/sdk-smoke-python/requirements.txt
       - name: Python Admin SDK smoke (default profile)
         run: |
-          target/normal/debug/fireemu exec --project demo-app --hub-port 0 -- \
+          target/release/fireemu exec --project demo-app --hub-port 0 -- \
             "$RUNNER_TEMP/sdk-smoke-python/bin/python" -m pytest -p no:cacheprovider tools/sdk-smoke-python
       - name: Python Admin SDK smoke (strict profile)
         run: |
-          target/normal/debug/fireemu exec --config tools/sdk-smoke-python/fireemu.strict.json --project demo-app --hub-port 0 -- \
+          target/release/fireemu exec --config tools/sdk-smoke-python/fireemu.strict.json --project demo-app --hub-port 0 -- \
             "$RUNNER_TEMP/sdk-smoke-python/bin/python" -m pytest -p no:cacheprovider tools/sdk-smoke-python
 
-  # The Txn-04 recorded comparison on this commit's binary. The committed record
-  # (spec/compatibility/broad-runs/fs-transaction-expiry-retry-04-recorded-comparison-v1.json) binds
-  # both production recordings, their projection and the strict superseded cases; this job builds
-  # fireemu from the checkout exactly as the local regeneration did (debug, --locked, -p fireemu
-  # --bin fireemu), replays the 13 cases in both profiles on loopback with the control clock, and
-  # fails when any answer differs from production (strict: outside the superseded cases). It sends
-  # no production request and reads no secret. The result names this commit and binary sha256.
-  txn04-replay:
-    name: Txn-04 replay (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-latest]
-    steps:
-      - uses: actions/checkout@v4.4.0
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@v1
-        with:
-          toolchain: stable
-      - uses: Swatinem/rust-cache@v2.9.3
-        with:
-          key: txn04-replay-${{ matrix.os }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: astral-sh/setup-uv@v6.8.0
-      - name: build fireemu from this commit
-        run: cargo build --locked -p fireemu --bin fireemu
-      - name: replay both profiles against the recorded production answers
-        run: |
-          uv run --project tools/compat-inventory --locked --python 3.12.13 \
-            tools/compat-broad/fs-write-txn/txn04_current_replay.py \
-            --binary target/debug/fireemu --dep-info target/debug/fireemu.d --out "$RUNNER_TEMP/txn04-replay"
-      - name: keep the result
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v7.0.2
-        with:
-          name: txn04-replay-${{ matrix.os }}
-          path: ${{ runner.temp }}/txn04-replay/result.json
-          if-no-files-found: error
-          retention-days: 1
-
-  # tools/runner-python and tools/sdk-smoke-functions-python: the Python Functions runner with the real
-  # firebase-functions SDK (hash-locked in the fixture) under a fireemu built from this commit. The
-  # runner's own tests, the daemon's tests that start the real runner (they need the fixture's venv and
-  # are `#[ignore]`d without it), and the end-to-end checks under `fireemu exec` in both profiles.
-  # ubuntu-24.04's system python3 is 3.12, so no setup action is needed.
-  functions-python:
-    # Bound cache tokens even when Python code under `fireemu exec` calls the cache API.
-    cache-mode: read
-    name: Python Functions runner
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    env:
-      CARGO_TARGET_DIR: target/normal
-    steps:
-      - uses: actions/checkout@v4.4.0
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@v1
-        with:
-          toolchain: stable
-      # Keep the action-level save guard too, as sdk-latest.yml does, while reading the shared pr-normal cache.
-      - uses: Swatinem/rust-cache@v2.9.3
-        with:
-          shared-key: pr-normal
-          workspaces: . -> target/normal
-          cache-bin: "false"
-          save-if: "false"
-      - name: the pinned Python SDK in the fixture's virtual environment
-        run: |
-          set -eu
-          python3 -c 'import sys; assert sys.version_info[:2] == (3, 12), sys.version'
-          python3 -m venv tools/sdk-smoke-functions-python/venv
-          tools/sdk-smoke-functions-python/venv/bin/pip install --require-hashes -r tools/sdk-smoke-functions-python/requirements.txt
-      - name: the runner's tests with the real SDK
-        run: tools/sdk-smoke-functions-python/venv/bin/python -m pytest -p no:cacheprovider tools/runner-python/tests
-      - name: the daemon with the real Python runner
-        run: cargo test --locked -p fireemu --test functions_python -- --include-ignored
-
-  # tools/sdk-smoke-go: the Go Admin SDK (firebase.google.com/go/v4 with cloud.google.com/go/firestore
-  # and cloud.google.com/go/storage, versions locked in go.mod/go.sum) against a fireemu built from this
-  # commit, under `fireemu exec` with the defaults and with the strict exact configuration. The smoke's
-  # guard refuses to start unless every emulator host variable those SDKs read names a loopback host,
-  # and its offline tests run first. No credential is used: the SDKs run in their emulator modes.
   sdk-smoke-go:
     name: Go Admin SDK smoke
+    needs: [build-daemon]
     # The job runs third-party SDK code: bound its cache tokens to reads.
     cache-mode: read
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    env:
-      CARGO_TARGET_DIR: target/normal
     steps:
       - uses: actions/checkout@v4.4.0
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@v1
-        with:
-          toolchain: stable
       # setup-go reads the exact `toolchain` line of go.mod and exports GOTOOLCHAIN=local.
       - uses: actions/setup-go@v6.5.0
         with:
           go-version-file: tools/sdk-smoke-go/go.mod
           cache: false
-      - uses: Swatinem/rust-cache@v2.9.3
+      - name: the daemon built from this commit
+        uses: actions/download-artifact@v8.0.2
         with:
-          shared-key: pr-normal
-          workspaces: . -> target/normal
-          cache-bin: "false"
-          save-if: "false"
-      - name: build fireemu from this commit
-        run: cargo build --locked -p fireemu
+          name: fireemu-daemon
+          path: .
+      - run: chmod +x target/release/fireemu
       - name: Go smoke format, vet and offline guard tests
         run: |
           set -eu
@@ -531,24 +251,20 @@ jobs:
           go build -o "$RUNNER_TEMP/sdk-smoke-go" .
       - name: Go Admin SDK smoke (default configuration)
         id: go-default
-        run: target/normal/debug/fireemu exec --project demo-app --hub-port 0 -- "$RUNNER_TEMP/sdk-smoke-go"
+        run: target/release/fireemu exec --project demo-app --hub-port 0 -- "$RUNNER_TEMP/sdk-smoke-go"
       # A failure of the default run must not hide the strict run.
       - name: Go Admin SDK smoke (strict exact configuration)
         if: ${{ !cancelled() && steps.go-default.conclusion != 'skipped' }}
-        run: target/normal/debug/fireemu exec --config tools/sdk-smoke-go/fireemu.strict.json --project demo-app --hub-port 0 -- "$RUNNER_TEMP/sdk-smoke-go"
+        run: target/release/fireemu exec --config tools/sdk-smoke-go/fireemu.strict.json --project demo-app --hub-port 0 -- "$RUNNER_TEMP/sdk-smoke-go"
 
-  # The packages a release would publish, built from this commit and installed the way a user
-  # installs them: offline, from the packed tarballs, under a path with a space and non-ASCII
-  # characters, through a symlink and from a read-only directory. `pack-local.mjs` is what a
-  # developer runs before a tag; running it here keeps the packaging from rotting between tags.
   package:
+    needs: [build-daemon]
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4.4.0
-      - uses: dtolnay/rust-toolchain@v1
         with:
-          toolchain: stable
+          persist-credentials: false
       - uses: pnpm/action-setup@v4.3.0
         with:
           version: "10.32.1"
@@ -556,23 +272,18 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
-          cache-dependency-path: ui/pnpm-lock.yaml
-      - uses: Swatinem/rust-cache@v2.9.3
+          cache-dependency-path: |
+            ui/pnpm-lock.yaml
+            conformance/pnpm-lock.yaml
+      - name: the daemon built from this commit
+        uses: actions/download-artifact@v8.0.2
         with:
-          key: package
+          name: fireemu-daemon
+          path: .
+      - run: chmod +x target/release/fireemu
+      # The type tests compile their consumers with the TypeScript of the ui install.
       - run: pnpm -C ui install --frozen-lockfile
-      - run: pnpm -C ui build
-      - run: node --test npm/scripts/distribution-licenses.test.mjs
-      - run: node --test npm/scripts/prepare-launcher.test.mjs
-      - run: node --test npm/scripts/release-metadata.test.mjs
-      - run: node --test npm/scripts/matrix.test.mjs
-      - run: node --test npm/scripts/verify-publish-inputs.test.mjs
-      - run: node --test npm/scripts/publish-package.test.mjs
-      - run: node --test npm/scripts/changelog-section.test.mjs
-      - run: node --test npm/scripts/control.test.mjs npm/scripts/testing-snapshot.test.mjs npm/scripts/testing-config.test.mjs npm/scripts/testing-queue.test.mjs npm/scripts/testing-clock-settle.test.mjs npm/scripts/testing-worlds.test.mjs
-      - run: node --test npm/scripts/types-consumer.test.mjs
-      - run: node --test npm/scripts/types-exports.test.mjs
-      - run: cargo build --release --locked -p fireemu
+      - run: node --test npm/**/*.test.mjs
       - run: pnpm -C conformance install --frozen-lockfile
       - name: Test World Rules, Hosting, and Remote Config with the release daemon
         env:
@@ -589,14 +300,14 @@ jobs:
       - run: node npm/scripts/pack-local.mjs
       - run: node npm/scripts/verify-install.mjs --dist npm/dist
 
-  # Emulator UI gate (UI-PARITY-05): unit tests, lint, format, the adapter-ui browser-policy
-  # tests, and the Playwright E2E (parity flows plus the security suite -- CSP, DNS-rebinding
-  # via Host/Origin, download disposition, and bounded reads) against a real daemon.
   ui:
+    needs: [build-daemon]
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
       - uses: pnpm/action-setup@v4.3.0
         with:
           version: "10.32.1"
@@ -604,7 +315,15 @@ jobs:
         with:
           node-version: "22"
           cache: pnpm
-          cache-dependency-path: ui/pnpm-lock.yaml
+          cache-dependency-path: |
+            ui/pnpm-lock.yaml
+            conformance/pnpm-lock.yaml
+      - name: the daemon built from this commit
+        uses: actions/download-artifact@v8.0.2
+        with:
+          name: fireemu-daemon
+          path: .
+      - run: chmod +x target/release/fireemu
       - name: install UI dependencies
         run: pnpm -C ui install --frozen-lockfile
       - name: install Functions fixture dependencies
@@ -621,21 +340,12 @@ jobs:
         run: pnpm -C ui fmt:check
       - name: unit tests
         run: pnpm -C ui test
-      - name: build the UI bundle
-        run: pnpm -C ui build
-      - uses: dtolnay/rust-toolchain@v1
+      # The browser build follows the locked Playwright version. The install step below stays unconditional:
+      # it downloads nothing on a hit, and it always installs the system libraries, which are not cached.
+      - uses: actions/cache@v6.1.0
         with:
-          toolchain: stable
-      - uses: taiki-e/install-action@v2.87.30
-        with:
-          tool: cargo-nextest@0.9.143
-      - uses: Swatinem/rust-cache@v2.9.3
-        with:
-          key: ui
-      - name: adapter-ui tests (browser policy, streams, downloads)
-        run: cargo nextest run -p fireemu-adapter-ui
-      - name: build the daemon with the UI embedded
-        run: cargo build --release -p fireemu
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-${{ hashFiles('ui/pnpm-lock.yaml') }}
       - name: install the Playwright browser
         run: pnpm -C ui exec playwright install --with-deps chromium
       - name: browser E2E (parity flows and the security suite)

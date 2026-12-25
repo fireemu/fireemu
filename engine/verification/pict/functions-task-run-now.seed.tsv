@@ -1,0 +1,13 @@
+Profile	Selector	Length
+strict	id	short
+strict	full	max
+strict	id	max
+emulator	full	short
+strict	omitted	short
+emulator	null	short
+strict	empty	short
+emulator	number	short
+strict	absent	short
+strict	foreign	short
+emulator	repeated	short
+strict	nulSuffix	short

@@ -82,6 +82,8 @@ apiMode = "native"
 
 ## 복합 인덱스
 
+`strict`에서는 `(tags CONTAINS, owner ASC, createdAt DESC)`처럼 첫 `orderBy` 필드 앞이라면 `array-contains` 또는 `array-contains-any` 필드를 등호 조건 필드 앞뒤나 사이에 둘 수 있습니다. 정렬 순서가 같은 색인을 병합하거나 벡터 색인을 사전 필터링할 때도 같은 규칙이 적용됩니다.
+
 프로덕션은 복합 인덱스가 정의되지 않은 쿼리를 거부합니다. 공식 에뮬레이터는 복합 인덱스를 확인하지 않고 모든 쿼리를 실행하므로, 누락된 인덱스는 쿼리가 프로덕션에 도달했을 때 처음 드러납니다. Fireemu는 프로덕션과 같이 `firestore.indexes.json`(`firebase.json`에서 참조)에 선언된 인덱스를 기준으로 각 쿼리를 확인합니다.
 
 | `firestore.missingIndexes` | 동작 |
@@ -199,6 +201,8 @@ npx fireemu exec -- sh -c '
 
 v0.69.0부터 `fireemu exec --write-missing-indexes -- npm test`는 테스트 중 발견한 인덱스를 종료할 때 추가합니다. 이름 있는 데이터베이스는 `--write-missing-indexes=<file>`로 출력 경로를 지정합니다.
 
+`--write-missing-indexes`는 JSON을 공백 두 칸으로 들여쓰고 끝에 줄바꿈을 추가합니다. `firebase.json`의 `firestore.indexes`가 출력 파일을 참조하지 않으면 경고가 표시됩니다.
+
 ### `firestore.indexes.json` 검사
 
 `strict`에서 Fireemu는 `firebase deploy`가 거부하는 내용을 시작할 때 거부합니다. Fireemu가 실행되는 중에 파일이 바뀌면 이전 인덱스를 유지합니다. 메시지는 항목을 지목하며 `./firestore.indexes.json: indexes[0] (collection group notes): ...`처럼 파일 경로로 시작합니다. 아래의 각 거부는 그 원인이 되는 항목과 프로덕션이 받아들이는 항목을 함께 보여 줍니다.
@@ -309,6 +313,8 @@ Fireemu는 `firebase deploy`가 읽는 방식대로 다음 형식을 읽습니�
 자격 증명 또는 [App Check](../app-check/) 때문에 거부된 WebChannel Listen 또는 Write 개시는 HTTP 전송 협상을 200으로 완료한 다음, Web SDK가 읽을 수 있는 종료 `UNAUTHENTICATED` 또는 `PERMISSION_DENIED` 프로토콜 오류를 전달합니다. 유효하지 않거나 다른 앱의 App Check 대체 토큰은 보유 중이던 문서를 다시 전송하지 않고 종료 오류만 받습니다. 거부된 개시는 허용된 세션 용량을 소비하지 않습니다. 이 전송 동작은 SDK 프로토콜을 따르며, 기록된 프로덕션 호환성 주장은 아닙니다.
 
 ## 트랜잭션과 이력
+
+`readTime`은 마이크로초 정밀도로 반환됩니다. 지난 1시간 이내라면 데몬 시작 전의 시각도 `readTime`으로 지정할 수 있습니다.
 
 프로덕션과 마찬가지로 Fireemu는 지난 1시간 동안 기록된 문서의 모든 버전을 보관하므로, `read_time` 읽기, 읽기 전용 트랜잭션, 재개된 리스너가 이를 볼 수 있습니다. 트랜잭션은 프로덕션과 같이 읽은 대상에 잠금을 겁니다. 경합하는 gRPC 및 WebChannel 쓰기는 런타임 워커를 점유하지 않고 대기합니다. 대기 중인 Commit을 취소하면 해당 요청의 데드락 대기는 끝나지만, 그 트랜잭션은 커밋, 롤백 또는 만료될 때까지 읽기 잠금을 유지합니다.
 

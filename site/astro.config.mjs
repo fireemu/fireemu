@@ -5,13 +5,15 @@ import { fileURLToPath } from 'node:url';
 import { codeThemes } from './src/data/code-themes.mjs';
 import { codeBreaks } from './src/data/code-breaks.mjs';
 import { localeFragments } from './src/data/locale-fragments.mjs';
+import { canonicalOrigin } from './src/data/canonical-origin.mjs';
 import { locales } from './src/i18n/locales.mjs';
 import { translateSidebar } from './src/i18n/sidebar.mjs';
 
 // The deployment target is set by the Pages workflow. The defaults build for
-// https://fireemu.github.io/fireemu/, the project page of the repository.
+// https://fireemu.github.io/ (the root domain published by fireemu/fireemu.github.io).
 const site = process.env.FIREEMU_SITE_URL ?? 'https://fireemu.github.io';
-const base = process.env.FIREEMU_SITE_BASE ?? '/fireemu';
+const base = process.env.FIREEMU_SITE_BASE ?? '/';
+const basePrefix = base === '/' ? '' : base.replace(/\/+$/, '');
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 
@@ -20,7 +22,7 @@ export default defineConfig({
 	base,
 	trailingSlash: 'always',
 	vite: {
-		// The compatibility pages read spec/ and crates/ from the repository root.
+		// The compatibility pages read spec/ from the repository root.
 		server: { fs: { allow: [repoRoot] } },
 	},
 	integrations: [
@@ -36,8 +38,8 @@ export default defineConfig({
 			defaultLocale: 'root',
 			locales,
 			head: [
-				{ tag: 'link', attrs: { rel: 'icon', href: `${base}/favicon.ico`, sizes: '48x48' } },
-				{ tag: 'link', attrs: { rel: 'apple-touch-icon', href: `${base}/apple-touch-icon.png` } },
+				{ tag: 'link', attrs: { rel: 'icon', href: `${basePrefix}/favicon.ico`, sizes: '48x48' } },
+				{ tag: 'link', attrs: { rel: 'apple-touch-icon', href: `${basePrefix}/apple-touch-icon.png` } },
 			],
 			editLink: { baseUrl: 'https://github.com/fireemu/fireemu/edit/main/site/' },
 			lastUpdated: false,
@@ -147,5 +149,7 @@ export default defineConfig({
 		codeBreaks(),
 		// Links into translated pages use the translated heading ids (src/data/locale-fragments.mjs).
 		localeFragments(base),
+		// Legacy subpath builds (/fireemu) point canonical/hreflang/og:url to the root domain.
+		canonicalOrigin(site, base),
 	],
 });

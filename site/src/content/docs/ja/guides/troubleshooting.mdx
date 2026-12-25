@@ -77,7 +77,7 @@ FAILED_PRECONDITION : <n> quer(y|ies) of this project were served with a missing
 リクエストが、Fireemuが応答しない`Host`を指していました。DNSリバインディングに対する防御です。応答は、ステータス`PERMISSION_DENIED`のHTTP 403です。
 
 ```text
-fireemu does not answer Host "evil.example": as a defence against DNS rebinding it answers localhost, IP addresses, names under .internal and the names listed in network.allowedHosts (...) (single-label names too with network.allowNonLoopbackHosts); see https://fireemu.github.io/fireemu/guides/ci-and-containers/#host-names-the-emulators-answer
+fireemu does not answer Host "evil.example": as a defence against DNS rebinding it answers localhost, IP addresses, names under .internal and the names listed in network.allowedHosts (...) (single-label names too with network.allowNonLoopbackHosts); see https://fireemu.github.io/guides/ci-and-containers/#host-names-the-emulators-answer
 ```
 
 クライアントがその名前を使う場合(トンネル、`/etc/hosts`の名前、Composeのサービス名)は、列挙してください。
@@ -123,6 +123,22 @@ Fireemuは、名前ごとに1回、標準エラーに`refused Host`の警告も�
 - 互換性の問題の場合は、本番のFirebaseと比較したのか公式エミュレーターと比較したのか、および期待された結果と実際の結果。
 
 設定ファイルやログを共有する前に、認証情報と個人情報を取り除いてください。
+
+## 失敗時の診断バンドル
+
+CIのテスト失敗時にSecurity Rulesの拒否履歴（Firestore・Realtime Database・Storage）、不足している複合インデックス、Functionsのエラーを伏せ字済みの1つのJSONレポートへ保存するには、`exec`に`--dump-on-failure <path>`を渡します。
+
+```sh
+npx fireemu exec --dump-on-failure ./fireemu-diag.json -- npm test
+```
+
+コマンドが非0終了またはシグナル終了したときのみ、パーミッション`0600`で原子的に書き出されます（シンボリックリンク・ディレクトリ・FIFOは拒否されます）。起動中のスイートから同じ診断バンドルを取得するには次を実行します。
+
+```sh
+npx fireemu ctl diagnose
+```
+
+トークン、PEM秘密鍵、Cookie、JSON内のパスワード、URL埋め込み認証情報は、書き出し・返却前に自動で伏せ字化されます。
 
 ## 関連
 

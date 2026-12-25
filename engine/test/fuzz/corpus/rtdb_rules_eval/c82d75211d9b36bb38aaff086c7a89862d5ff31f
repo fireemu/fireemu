@@ -1,0 +1,3 @@
+auth != null && auth.uid == 'u1'
+{"a":1}
+k

@@ -1,0 +1,4 @@
+Profile: emulator, strict
+Email: unset, disabled, passwordRequired
+Anonymous: unset, disabled
+Phone: unset, disabled, testNumbers

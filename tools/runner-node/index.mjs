@@ -27,6 +27,7 @@ import { blockingFailure } from "./blocking-error.mjs";
 import { blockingEvent, loadIdentityParsers, portedIdentityParsers } from "./blocking-event.mjs";
 import { blockingResult } from "./blocking-response.mjs";
 import { boundLogMessage, createInvocationLogger } from "./log-context.mjs";
+import { invokeTask } from "./task-dispatch.mjs";
 import { installTaskAuthEnvironment, runWithTaskAuth, takeTaskIdentityMarker } from "./task-auth.mjs";
 import { invocationFailure } from "./invocation-error.mjs";
 import { InvocationBudget, readFrames } from "./protocol.mjs";
@@ -563,12 +564,11 @@ function resolvedBoolean(value, field) {
   return resolved;
 }
 
-function firstRegion(ep) {
+// Every region the export declares, in declaration order and once each, or undefined without a declaration.
+function declaredRegions(ep) {
   const resolved = resolvedOption(ep.region, "region");
   if (resolved === undefined) return undefined;
-  // Preserve this runner's existing first-region policy. This is not a new
-  // multi-region deployment implementation. Validate the list rather than
-  // allowing malformed later entries to be silently hidden by selection.
+  // Validate the whole list: a malformed later entry must not be hidden.
   const values = Array.isArray(resolved)
     ? resolved.map(region => resolvedOption(region, "region"))
     : [resolved];
@@ -577,12 +577,31 @@ function firstRegion(ep) {
       throw new Error("region did not resolve to a non-empty string");
     }
   }
-  return values[0];
+  return [...new Set(values)];
 }
 
-function resolvedNonNegativeInteger(value, field) {
+// `region` is the first declared region. `regions` lists all of them for `regionalSpecs` and never reaches the manifest.
+function setRegions(base, regions) {
+  if (!regions?.length) return;
+  base.region = regions[0];
+  base.regions = regions;
+}
+
+// An export that callers reach by URL gets one manifest entry for each region it declares, because the region is part
+// of the URL (or of the queue name). An event, a schedule and a blocking call have no regional address here. They keep
+// one entry, so that one event runs the handler once.
+const REGIONAL_TRIGGERS = new Set(["http", "tasks"]);
+
+function regionalSpecs({ regions, ...spec }) {
+  if (!regions || !REGIONAL_TRIGGERS.has(spec.trigger?.type)) return [spec];
+  return regions.map(region => ({ ...spec, region }));
+}
+
+function resolvedNonNegativeInteger(value, field, { treatNonFiniteAsUnset = false } = {}) {
   const resolved = resolvedOption(value, field);
   if (resolved === undefined) return undefined;
+  // firebase-functions serializes deployment platformOptions as JSON, where NaN / +-Infinity become null (unset).
+  if (treatNonFiniteAsUnset && typeof resolved === "number" && !Number.isFinite(resolved)) return undefined;
   if (!Number.isSafeInteger(resolved) || resolved < 0) {
     throw new Error(`${field} did not resolve to a non-negative integer`);
   }
@@ -622,6 +641,12 @@ function triggerFilters(value) {
   }
   return Object.freeze(output);
 }
+
+// The CloudEvent types of the 2nd gen `onUserCreated` and `onUserDeleted`.
+const AUTH_USER_V2_EVENTS = new Set([
+  "google.firebase.auth.user.v2.created",
+  "google.firebase.auth.user.v2.deleted",
+]);
 
 const SCHEDULE_RETRY_FIELDS = new Set([
   "retryCount", "maxRetrySeconds", "minBackoffSeconds", "maxBackoffSeconds", "maxDoublings",
@@ -719,11 +744,11 @@ function platformOptions(ep) {
   );
   if (preserveExternalChanges !== undefined)
     options.preserveExternalChanges = Boolean(preserveExternalChanges);
-  const availableMemoryMb = resolvedNonNegativeInteger(ep.availableMemoryMb, "availableMemoryMb");
+  const availableMemoryMb = resolvedNonNegativeInteger(ep.availableMemoryMb, "availableMemoryMb", { treatNonFiniteAsUnset: true });
   if (availableMemoryMb !== undefined) options.availableMemoryMb = availableMemoryMb;
-  const minInstances = resolvedNonNegativeInteger(ep.minInstances, "minInstances");
+  const minInstances = resolvedNonNegativeInteger(ep.minInstances, "minInstances", { treatNonFiniteAsUnset: true });
   if (minInstances !== undefined) options.minInstances = minInstances;
-  const maxInstances = resolvedNonNegativeInteger(ep.maxInstances, "maxInstances");
+  const maxInstances = resolvedNonNegativeInteger(ep.maxInstances, "maxInstances", { treatNonFiniteAsUnset: true });
   if (maxInstances !== undefined) options.maxInstances = maxInstances;
   const ingressSettings = resolvedOption(ep.ingressSettings, "ingressSettings");
   if (ingressSettings !== undefined) options.ingressSettings = ingressSettings;
@@ -981,8 +1006,7 @@ function describe(name, fn, instrumentation) {
     // The pinned SDK uses literal zero for unset/default timeout. Do not turn
     // an Expression resolving to zero into a zero-length native deadline.
     if (timeout !== undefined && timeout > 0) base.timeoutSeconds = timeout;
-    const region = firstRegion(ep);
-    if (region) base.region = region;
+    setRegions(base, declaredRegions(ep));
     if (ep.taskQueueTrigger) return describeTaskQueue(base, ep.taskQueueTrigger);
     if (ep.httpsTrigger) return { ...base, trigger: { type: "http", callable: false } };
     if (ep.callableTrigger) return { ...base, trigger: callable() };
@@ -1009,8 +1033,7 @@ function describe(name, fn, instrumentation) {
   if (ep && Object.keys(ep).length > 0) {
     const deployment = platformOptions(ep);
     if (deployment) base.platformOptions = deployment;
-    const region = firstRegion(ep);
-    if (region) base.region = region;
+    setRegions(base, declaredRegions(ep));
     const timeout = resolvedNonNegativeInteger(ep.timeoutSeconds, "timeoutSeconds");
     // The pinned SDK uses literal zero for unset/default timeout. Do not turn
     // an Expression resolving to zero into a zero-length native deadline.
@@ -1073,6 +1096,12 @@ function describe(name, fn, instrumentation) {
           },
         };
       }
+      if (AUTH_USER_V2_EVENTS.has(type) && et.channel === undefined) {
+        // The SDK itself skips tenant users for `IS_NOT_TENANT` and declares no filter for it.
+        const tenantId = triggerString(triggerRecord(et.eventFilters, "eventFilters").tenantid, "eventFilters.tenantid",
+          { optional: true, allowEmpty: true });
+        return { ...base, trigger: { type: "auth", eventType: type, ...(tenantId ? { tenantId } : {}) } };
+      }
       if (type === "google.firebase.remoteconfig.remoteConfig.v1.updated" && et.channel === undefined) {
         return { ...base, trigger: { type: "remoteConfig" } };
       }
@@ -1127,7 +1156,7 @@ function describe(name, fn, instrumentation) {
   const t = fn.__trigger;
   if (t) {
     if (t.timeout) base.timeoutSeconds = Number(String(t.timeout).replace(/s$/, "")) || undefined;
-    if (t.regions?.length) base.region = t.regions[0];
+    if (t.regions?.length) setRegions(base, [...new Set(t.regions)]);
     if (t.taskQueueTrigger) return describeTaskQueue(base, t.taskQueueTrigger);
     if (t.httpsTrigger) {
       return {
@@ -1210,6 +1239,49 @@ function storageObjectInRecordedOrder(data) {
 /** Whether the daemon runs the strict profile (production's behaviour where the official emulator differs). */
 const strictProfile = () => process.env.FIREEMU_HTTP_PROFILE === "strict";
 
+// Use the raw Origin header. URL parsing would canonicalize alternate IP spellings and strip paths.
+function loopbackOrigin(origin) {
+  if (typeof origin !== "string") return false;
+  const match = /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::([0-9]{1,5}))?$/i.exec(origin);
+  return !!match && (match[1] === undefined || Number(match[1]) <= 65535);
+}
+
+const allowLocalhostOrigins = process.env.FIREEMU_FN_ALLOW_LOCALHOST_ORIGINS === "1";
+let warnedLoopbackCors = false;
+
+// Wrap only the SDK's `cors` middleware under `strict`, preserving `cors: false`, `cors: true`,
+// `cors: "*"`, and every non-loopback origin unchanged.
+function wrapCors(cors) {
+  return (options) => {
+    const original = cors(options);
+    const policy = options?.origin;
+    if (
+      !(
+        (typeof policy === "string" && policy && policy !== "*") ||
+        (Array.isArray(policy) && policy.length) ||
+        policy instanceof RegExp
+      )
+    ) {
+      return original;
+    }
+    return (req, res, next) => {
+      const origin = req.headers.origin;
+      if (!loopbackOrigin(origin)) return original(req, res, next);
+      if (allowLocalhostOrigins) return cors({ ...options, origin: true })(req, res, next);
+      const name = req.__femuFunctionName;
+      res.once("finish", () => {
+        const granted = res.getHeader("access-control-allow-origin");
+        if (warnedLoopbackCors || granted === "*" || granted === origin) return;
+        warnedLoopbackCors = true;
+        process.stderr.write(
+          `note: strict profile did not grant CORS to loopback origin '${origin}'${name ? ` on function '${name}'` : ""}. Set functions.allowLocalhostOrigins = true or FIREEMU_FN_ALLOW_LOCALHOST_ORIGINS=true for development.\n`,
+        );
+      });
+      return original(req, res, next);
+    };
+  };
+}
+
 function v1Context(msg) {
   const event = msg.event;
   switch (msg.trigger) {
@@ -1252,7 +1324,7 @@ function v1Context(msg) {
         )
           ? `projects/${event.project}/databases/${event.database}/documents/${event.document}`
           : event.source,
-        params: event.params || {},
+        params: msg.params || event.params || {},
         // Production's Gen1 Firestore context has an empty `notSupported` member (all 60 recorded frames).
         notSupported: {},
       };
@@ -1432,19 +1504,20 @@ async function makeHttpServer(functions, manifest) {
     const spec = manifest.functions.find(
       (f) =>
         f.name === req.params.name &&
+        (f.region || "us-central1") === req.params.region &&
         (f.trigger?.type === "http" ||
           f.trigger?.type === "tasks" ||
           f.trigger?.type === "blockingAuth"),
     );
     const fn = spec && functions.get(spec.entryPoint);
-    const region = spec?.region || "us-central1";
-    if (!fn || (project && req.params.project !== project) || req.params.region !== region) {
+    if (!fn || (project && req.params.project !== project)) {
       res
         .status(404)
         .send(`no HTTP function ${req.params.project}/${req.params.region}/${req.params.name}`);
       return;
     }
     // Guard nested callable wrappers for every non-callable entry, including task queues.
+    req.__femuFunctionName = spec.name;
     markNonCallableRequest(req, {
       strict: strictProfile(),
       nonCallableHttp: spec.trigger?.type !== "http" || spec.trigger.callable !== true,
@@ -1522,7 +1595,11 @@ async function makeHttpServer(functions, manifest) {
             : undefined;
           const user = parsed ? parsed.user : req.body?.data?.user;
           const context = parsed ? parsed.context : req.body?.data?.context || {};
-          const value = await (spec.generation === 1 ? fn.run(user, context) : fn.run({ ...context, data: user }));
+          // An email or SMS event carries no user, and a first generation handler gets its context alone.
+          const userless = /beforeSend(Email|Sms)/.test(spec.trigger.eventType);
+          const value = await (spec.generation !== 1
+            ? fn.run({ ...context, data: user })
+            : userless ? fn.run(context) : fn.run(user, context));
           if (lifetime.canStart()) {
             // Materialization can call user getters/toJSON. Keep it inside this
             // function's secret/logger environment, not the next queue entry's.
@@ -1623,11 +1700,16 @@ function writtenFirestoreEvent(event) {
   return { ...event, datacontenttype: "application/protobuf", data: Buffer.from(writtenFirestoreCodec.encode(message).finish()) };
 }
 
-async function invoke(functions, manifest, msg) {
-  const spec = manifest.functions.find((f) => f.name === msg.function);
+async function invoke(functions, manifest, msg, httpPort) {
+  // An export in several regions has an entry for each. They share the handler and differ in the region alone.
+  const named = manifest.functions.filter((f) => f.name === msg.function);
+  const spec = named.find((f) => (f.region || "us-central1") === msg.event?.region) ?? named[0];
   if (!spec) throw new Error("unknown function");
   if (msg.entryPoint !== undefined && msg.entryPoint !== spec.entryPoint) {
     throw new Error("entry point does not match the function manifest");
+  }
+  if (msg.trigger === "tasks" && spec.trigger?.type === "tasks" && httpPort) {
+    return invokeTask(spec, msg, httpPort);
   }
   if (msg.trigger !== spec.trigger?.type ||
       !["schedule", "database", "firestore", "storage", "pubsub", "eventarc", "auth", "remoteConfig"].includes(msg.trigger)) {
@@ -1673,6 +1755,7 @@ async function invoke(functions, manifest, msg) {
         case "storage":
           await fn({ ...msg.event, data: storageObjectInRecordedOrder(msg.event.data) });
           return;
+        case "auth":
         case "remoteConfig":
         case "pubsub":
           await fn(msg.event);
@@ -1691,13 +1774,11 @@ async function invoke(functions, manifest, msg) {
           await fn(msg.event);
           return;
         }
-        case "auth":
-          throw new Error("Auth user events are delivered to v1 auth.user() handlers only");
         default:
           throw new Error(`unsupported trigger ${msg.trigger}`);
       }
     },
-    msg.invocationId,
+    msg.logInvocationId ?? msg.invocationId,
   );
 }
 
@@ -1745,6 +1826,9 @@ async function main() {
         adminChannel.deliver(msg);
         return;
       }
+      if (msg.type === "worker:recycle") {
+        return;
+      }
       if (msg.type === "shutdown") {
         explicitShutdown = true;
         adminChannel.dispose();
@@ -1781,12 +1865,13 @@ async function main() {
       // Retire on overflow; never report an unexecuted request as successful or
       // retry uncertain in-flight side effects inside this runner.
       const release = activeInvocations.reserve(msg.invocationId, payloadBytes);
-      invoke(functions, manifest, msg)
-        .then(() => send({ type: "result", invocationId: msg.invocationId, ok: true }))
+      invoke(functions, manifest, msg, httpPort)
+        .then(status => send({ type: "result", invocationId: msg.invocationId, ok: true,
+          taskStatus: msg.trigger === "tasks" ? status : undefined }))
         .catch((error) => {
           const failure = invocationFailure(error);
           try {
-            log("error", failure.diagnostic, msg.invocationId, msg.function);
+            log("error", failure.diagnostic, msg.logInvocationId ?? msg.invocationId, msg.function);
           } catch {
             // Diagnostic output cannot suppress the invocation's failure result.
           }
@@ -1794,6 +1879,8 @@ async function main() {
             type: "result",
             invocationId: msg.invocationId,
             ok: false,
+            taskStatus: msg.trigger === "tasks" ? error?.taskStatus : undefined,
+            taskTimedOut: msg.trigger === "tasks" && error?.taskTimedOut === true ? true : undefined,
             error: failure.message,
           });
         })
@@ -1815,7 +1902,7 @@ async function main() {
   // Before any user code loads: the callable options are only observable as a callable is
   // declared (spec 13.4).
   startupTrace('callable instrumentation start');
-  const instrumentation = instrumentCallables(sourceDir);
+  const instrumentation = instrumentCallables(sourceDir, strictProfile() ? wrapCors : undefined);
   startupTrace('callable instrumentation complete');
   startupTrace('admin app check instrumentation start');
   adminAppCheck = await instrumentAdminAppCheck(sourceDir, adminChannel);
@@ -1886,7 +1973,7 @@ async function main() {
   // `ignored` array with its region, its trigger type and its product scope, and the daemon
   // decides what to do with it.
   manifest = {
-    functions: described.filter((d) => !d.ignored && !d.omitted),
+    functions: described.filter((d) => !d.ignored && !d.omitted).flatMap(regionalSpecs),
     ignored: described
       .filter((d) => d.ignored)
       .map((d) => ({

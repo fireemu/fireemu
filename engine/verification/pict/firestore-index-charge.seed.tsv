@@ -1,0 +1,9 @@
+Profile	Surface	Charge
+strict	commit	delete_minimum
+strict	batch_write	delete_minimum
+strict	rest_delete	delete_minimum
+strict	commit	commit_sum
+strict	commit	create_budget
+strict	commit	too_many_entries
+strict	commit	entry_too_large
+strict	commit	fits

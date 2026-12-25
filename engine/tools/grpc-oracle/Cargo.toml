@@ -1,0 +1,15 @@
+[package]
+name = "grpc-oracle"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+tonic = { version = "=0.13.1", default-features = false, features = ["codegen"] }
+bytes = "=1.12.1"
+http = "=1.5.0"
+http-body-util = "0.1"
+tokio = { version = "=1.53.3", features = ["rt"] }
+serde_json = "=1.0.157"
+
+[workspace]

@@ -1,0 +1,9 @@
+Field	Text	Position	Size	Profile
+projectId	plain	first	short	emulator
+projectId	newline	last	short	emulator
+appId	del	last	short	emulator
+appId	c1low	middle	short	strict
+appId	c1high	last	exact	strict
+projectId	c0	first	exact	strict
+projectId	quote	middle	exact	strict
+appId	unicode	last	exact	emulator

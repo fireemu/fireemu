@@ -1,0 +1,492 @@
+[
+  {
+    "name": "basic/self_eval_zeroish/self_eval_int_zero",
+    "expr": "0",
+    "expected": 0
+  },
+  {
+    "name": "basic/self_eval_zeroish/self_eval_string_empty",
+    "expr": "''",
+    "expected": ""
+  },
+  {
+    "name": "basic/self_eval_zeroish/self_eval_string_empty_quotes",
+    "expr": "\"\"",
+    "expected": ""
+  },
+  {
+    "name": "basic/self_eval_zeroish/self_eval_bool_false",
+    "expr": "false",
+    "expected": false
+  },
+  {
+    "name": "basic/self_eval_zeroish/self_eval_null",
+    "expr": "null",
+    "expected": null
+  },
+  {
+    "name": "basic/self_eval_nonzeroish/self_eval_int_nonzero",
+    "expr": "42",
+    "expected": 42
+  },
+  {
+    "name": "basic/self_eval_nonzeroish/self_eval_string_excl",
+    "expr": "\"!\"",
+    "expected": "!"
+  },
+  {
+    "name": "basic/self_eval_nonzeroish/self_eval_bool_true",
+    "expr": "true",
+    "expected": true
+  },
+  {
+    "name": "logic/conditional/true_case",
+    "expr": "true ? 1 : 2",
+    "expected": 1
+  },
+  {
+    "name": "logic/conditional/false_case",
+    "expr": "false ? 'foo' : 'bar'",
+    "expected": "bar"
+  },
+  {
+    "name": "logic/AND/all_true",
+    "expr": "true && true",
+    "expected": true
+  },
+  {
+    "name": "logic/AND/all_false",
+    "expr": "false && false",
+    "expected": false
+  },
+  {
+    "name": "logic/AND/false_left",
+    "expr": "false && true",
+    "expected": false
+  },
+  {
+    "name": "logic/AND/false_right",
+    "expr": "true && false",
+    "expected": false
+  },
+  {
+    "name": "logic/OR/all_true",
+    "expr": "true || true",
+    "expected": true
+  },
+  {
+    "name": "logic/OR/all_false",
+    "expr": "false || false",
+    "expected": false
+  },
+  {
+    "name": "logic/OR/false_left",
+    "expr": "false || true",
+    "expected": true
+  },
+  {
+    "name": "logic/OR/false_right",
+    "expr": "true || false",
+    "expected": true
+  },
+  {
+    "name": "logic/NOT/not_true",
+    "expr": "!true",
+    "expected": false
+  },
+  {
+    "name": "logic/NOT/not_false",
+    "expr": "!false",
+    "expected": true
+  },
+  {
+    "name": "comparisons/eq_literal/eq_int",
+    "expr": "1 == 1",
+    "expected": true
+  },
+  {
+    "name": "comparisons/eq_literal/not_eq_int",
+    "expr": "-1 == 1",
+    "expected": false
+  },
+  {
+    "name": "comparisons/eq_literal/eq_string",
+    "expr": "'' == \"\"",
+    "expected": true
+  },
+  {
+    "name": "comparisons/eq_literal/not_eq_string",
+    "expr": "'a' == 'b'",
+    "expected": false
+  },
+  {
+    "name": "comparisons/eq_literal/not_eq_string_case",
+    "expr": "'abc' == 'ABC'",
+    "expected": false
+  },
+  {
+    "name": "comparisons/eq_literal/eq_string_unicode",
+    "expr": "'ίσος' == 'ίσος'",
+    "expected": true
+  },
+  {
+    "name": "comparisons/eq_literal/not_eq_string_unicode_ascii",
+    "expr": "'a' == 'à'",
+    "expected": false
+  },
+  {
+    "name": "comparisons/eq_literal/eq_null",
+    "expr": "null == null",
+    "expected": true
+  },
+  {
+    "name": "comparisons/eq_literal/eq_bool",
+    "expr": "true == true",
+    "expected": true
+  },
+  {
+    "name": "comparisons/eq_literal/not_eq_bool",
+    "expr": "false == true",
+    "expected": false
+  },
+  {
+    "name": "comparisons/eq_literal/eq_list_empty",
+    "expr": "[] == []",
+    "expected": true
+  },
+  {
+    "name": "comparisons/eq_literal/eq_list_numbers",
+    "expr": "[1, 2, 3] == [1, 2, 3]",
+    "expected": true
+  },
+  {
+    "name": "comparisons/eq_literal/not_eq_list_order",
+    "expr": "[1, 2, 3] == [1, 3, 2]",
+    "expected": false
+  },
+  {
+    "name": "comparisons/ne_literal/ne_int",
+    "expr": "24 != 42",
+    "expected": true
+  },
+  {
+    "name": "comparisons/ne_literal/not_ne_int",
+    "expr": "1 != 1",
+    "expected": false
+  },
+  {
+    "name": "comparisons/ne_literal/ne_string",
+    "expr": "'abc' != ''",
+    "expected": true
+  },
+  {
+    "name": "comparisons/ne_literal/not_ne_string",
+    "expr": "'abc' != 'abc'",
+    "expected": false
+  },
+  {
+    "name": "comparisons/ne_literal/ne_bool",
+    "expr": "false != true",
+    "expected": true
+  },
+  {
+    "name": "comparisons/ne_literal/not_ne_bool",
+    "expr": "true != true",
+    "expected": false
+  },
+  {
+    "name": "comparisons/ne_literal/not_ne_null",
+    "expr": "null != null",
+    "expected": false
+  },
+  {
+    "name": "comparisons/ne_literal/ne_list_empty",
+    "expr": "[] != [1]",
+    "expected": true
+  },
+  {
+    "name": "comparisons/ne_literal/not_ne_list_empty",
+    "expr": "[] != []",
+    "expected": false
+  },
+  {
+    "name": "comparisons/lt_literal/lt_int",
+    "expr": "-1 < 0",
+    "expected": true
+  },
+  {
+    "name": "comparisons/lt_literal/not_lt_int",
+    "expr": "0 < 0",
+    "expected": false
+  },
+  {
+    "name": "comparisons/lt_literal/lt_string",
+    "expr": "'a' < 'b'",
+    "expected": true
+  },
+  {
+    "name": "comparisons/lt_literal/not_lt_string_same",
+    "expr": "'abc' < 'abc'",
+    "expected": false
+  },
+  {
+    "name": "comparisons/gt_literal/gt_int",
+    "expr": "42 > -42",
+    "expected": true
+  },
+  {
+    "name": "comparisons/gt_literal/not_gt_int",
+    "expr": "0 > 0",
+    "expected": false
+  },
+  {
+    "name": "comparisons/gt_literal/gt_string_case",
+    "expr": "'abc' > 'aBc'",
+    "expected": true
+  },
+  {
+    "name": "comparisons/gt_literal/not_gt_string_empty_to_empty",
+    "expr": "'' > ''",
+    "expected": false
+  },
+  {
+    "name": "comparisons/lte_literal/lte_int_lt",
+    "expr": "0 <= 1",
+    "expected": true
+  },
+  {
+    "name": "comparisons/lte_literal/lte_int_eq",
+    "expr": "1 <= 1",
+    "expected": true
+  },
+  {
+    "name": "comparisons/lte_literal/not_lte_int_gt",
+    "expr": "1 <= -1",
+    "expected": false
+  },
+  {
+    "name": "comparisons/lte_literal/lte_string_empty",
+    "expr": "'' <= ''",
+    "expected": true
+  },
+  {
+    "name": "comparisons/lte_literal/lte_string_lexicographical",
+    "expr": "'aBc' <= 'abc'",
+    "expected": true
+  },
+  {
+    "name": "comparisons/gte_literal/gte_int_gt",
+    "expr": "0 >= -1",
+    "expected": true
+  },
+  {
+    "name": "comparisons/gte_literal/gte_int_eq",
+    "expr": "999 >= 999",
+    "expected": true
+  },
+  {
+    "name": "comparisons/gte_literal/not_gte_int_lt",
+    "expr": "999 >= 1000",
+    "expected": false
+  },
+  {
+    "name": "comparisons/gte_literal/gte_string_empty",
+    "expr": "'' >= ''",
+    "expected": true
+  },
+  {
+    "name": "comparisons/gte_literal/not_gte_string_lexicographical",
+    "expr": "'abc' >= 'abd'",
+    "expected": false
+  },
+  {
+    "name": "integer_math/int64_math/add_positive_positive",
+    "expr": "40 + 2",
+    "expected": 42
+  },
+  {
+    "name": "integer_math/int64_math/add_positive_negative",
+    "expr": "42 + (-7)",
+    "expected": 35
+  },
+  {
+    "name": "integer_math/int64_math/add_negative_negative",
+    "expr": "-4 + (-2)",
+    "expected": -6
+  },
+  {
+    "name": "integer_math/int64_math/sub_positive_positive",
+    "expr": "42 - 12",
+    "expected": 30
+  },
+  {
+    "name": "integer_math/int64_math/sub_positive_negative",
+    "expr": "42 - (-22)",
+    "expected": 64
+  },
+  {
+    "name": "integer_math/int64_math/sub_negative_negative",
+    "expr": "-42 - (-12)",
+    "expected": -30
+  },
+  {
+    "name": "integer_math/int64_math/multiply_positive_positive",
+    "expr": "42 * 2",
+    "expected": 84
+  },
+  {
+    "name": "integer_math/int64_math/multiply_positive_negative",
+    "expr": "40 * (-2)",
+    "expected": -80
+  },
+  {
+    "name": "integer_math/int64_math/multiply_negative_negative",
+    "expr": "-30 * (-2)",
+    "expected": 60
+  },
+  {
+    "name": "integer_math/int64_math/divide_positive_positive",
+    "expr": "42 / 2",
+    "expected": 21
+  },
+  {
+    "name": "integer_math/int64_math/divide_positive_negative",
+    "expr": "-20 / 2",
+    "expected": -10
+  },
+  {
+    "name": "integer_math/int64_math/divide_negative_negative",
+    "expr": "-80 / (-2)",
+    "expected": 40
+  },
+  {
+    "name": "integer_math/int64_math/mod_positive_positive",
+    "expr": "47 % 5",
+    "expected": 2
+  },
+  {
+    "name": "integer_math/int64_math/mod_positive_negative",
+    "expr": "43 % (-5)",
+    "expected": 3
+  },
+  {
+    "name": "integer_math/int64_math/mod_negative_negative",
+    "expr": "-42 % (-5)",
+    "expected": -2
+  },
+  {
+    "name": "integer_math/int64_math/mod_negative_positive",
+    "expr": "-3 % 5",
+    "expected": -3
+  },
+  {
+    "name": "integer_math/int64_math/unary_minus_pos",
+    "expr": "-(42)",
+    "expected": -42
+  },
+  {
+    "name": "integer_math/int64_math/unary_minus_neg",
+    "expr": "-(-42)",
+    "expected": 42
+  },
+  {
+    "name": "integer_math/int64_math/negative_zero",
+    "expr": "-(0)",
+    "expected": 0
+  },
+  {
+    "name": "integer_math/int64_math/double_negative",
+    "expr": "-(-42)",
+    "expected": 42
+  },
+  {
+    "name": "integer_math/int64_math/multiply_zero",
+    "expr": "15 * 0",
+    "expected": 0
+  },
+  {
+    "name": "integer_math/int64_math/add_left_identity",
+    "expr": "0 + 17",
+    "expected": 17
+  },
+  {
+    "name": "integer_math/int64_math/add_right_identity",
+    "expr": " 29 + 0",
+    "expected": 29
+  },
+  {
+    "name": "integer_math/int64_math/add_commutative",
+    "expr": "75 + 15 == 15 + 75",
+    "expected": true
+  },
+  {
+    "name": "integer_math/int64_math/add_associative",
+    "expr": "5 + (15 + 20) == (5 + 15) + 20",
+    "expected": true
+  },
+  {
+    "name": "integer_math/int64_math/mul_left_identity",
+    "expr": "1 * 45",
+    "expected": 45
+  },
+  {
+    "name": "integer_math/int64_math/mul_right_identity",
+    "expr": "-25 * 1",
+    "expected": -25
+  },
+  {
+    "name": "integer_math/int64_math/mul_commutative",
+    "expr": "15 * 25 == 25 * 15",
+    "expected": true
+  },
+  {
+    "name": "integer_math/int64_math/mul_associative",
+    "expr": "15 * (23 * 88) == (15 * 23) * 88",
+    "expected": true
+  },
+  {
+    "name": "integer_math/int64_math/add_mul_distribute",
+    "expr": "5 * (15 + 25)  == 5 * 15 + 5 * 25",
+    "expected": true
+  },
+  {
+    "name": "lists/index/zero_based",
+    "expr": "[7, 8, 9][0]",
+    "expected": 7
+  },
+  {
+    "name": "lists/index/singleton",
+    "expr": "['foo'][0]",
+    "expected": "foo"
+  },
+  {
+    "name": "lists/index/middle",
+    "expr": "[0, 1, 1, 2, 3, 5, 8, 13][4]",
+    "expected": 3
+  },
+  {
+    "name": "lists/index/last",
+    "expr": "['George', 'John', 'Paul', 'Ringo'][3]",
+    "expected": "Ringo"
+  },
+  {
+    "name": "lists/in/empty",
+    "expr": "7 in []",
+    "expected": false
+  },
+  {
+    "name": "lists/in/first",
+    "expr": "'alpha' in ['alpha', 'beta', 'gamma']",
+    "expected": true
+  },
+  {
+    "name": "lists/in/middle",
+    "expr": "3 in [5, 4, 3, 2, 1]",
+    "expected": true
+  },
+  {
+    "name": "lists/in/missing",
+    "expr": "'hawaiian' in ['meat', 'veggie', 'margarita', 'cheese']",
+    "expected": false
+  }
+]

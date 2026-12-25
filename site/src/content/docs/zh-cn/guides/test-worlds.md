@@ -74,6 +74,33 @@ await withTestWorld(
 - 必须在一个测试中共存的世界，用 `Promise.allSettled` 创建，并在 `finally` 中释放。
 - `Promise.all([createTestWorld(), ...])` 后接 `try/finally`，会在某次创建失败时泄漏已启动的世界（见[测试世界指南](https://github.com/fireemu/fireemu/blob/main/docs/test-worlds.md#create-parallel-worlds)）。
 
+## 克隆已填充数据的世界
+
+只需为一个世界填充一次数据，然后让每个测试使用它的副本。`world.clone()` 返回另一个世界，它有自己的 `id`、端口、时钟和凭据，并从父世界的当前数据开始。克隆中的更改不会影响父世界或其他克隆。
+
+```ts
+import { withClonedWorld, withTestWorld } from 'fireemu/testing';
+
+await withTestWorld({ services: ['auth', 'firestore'] }, async (world) => {
+  await world.run(process.execPath, ['./seed.mjs']);
+  await Promise.all([
+    withClonedWorld(world, (clone) => clone.run(process.execPath, ['./checkout.test.mjs'])),
+    withClonedWorld(world, async (clone) => {
+      await clone.clock.advance({ days: 30 });
+      await clone.run(process.execPath, ['./expiry.test.mjs']);
+    }),
+  ]);
+});
+```
+
+- 克隆在父世界的守护进程中运行，并与其共享未更改的数据，因此无需再次启动或填充数据。
+- 它继承父世界的 Firestore、Auth、Storage、Realtime Database 和 Pub/Sub 数据以及 Security Rules。Hosting、UI、Hub 和命名检查点不会被复制。
+- 如果父世界正在运行 Functions，请指定克隆的处理方式。`{ functions: 'isolate' }` 会为该克隆单独启动一个 worker，使用克隆自己的端点和时钟；`{ functions: 'none' }` 只克隆数据，不带 Functions，速度快得多。两者都不会复制仍在排队或运行中的工作，因此请先在父世界上调用 `awaitIdle()`。
+- `clone.dispose()` 关闭克隆。`withClonedWorld` 会替你释放它，回调抛出异常时也是如此。释放父世界或调用其 `reset()` 时，它的克隆也会被释放。
+- `clone.reset()` 和 `clone.resetState()` 会让克隆在相同端口上恢复到创建时的状态。
+- 一个守护进程默认最多可容纳 32 个克隆（可通过 `daemon.maxWorlds` 或 `FIREEMU_MAX_WORLDS` 调整至最多 1024 个），且克隆不能再被克隆（HTTP 409）。
+- 克隆共享父守护进程的单个事件循环，因此多个克隆同时执行重型查询时会互相等待。对于计算密集的并行测试，请使用 `createTestWorld()` 或 `withTestWorld()` 分配独立守护进程。
+
 ## 测试 Hosting 网站
 
 选择 `hosting` 后，`firebase.json` 中的网站会通过分配给测试世界的端口提供服务。如果网站将请求重写到 Cloud Functions，请同时选择 `functions` 以及这些函数使用的服务。
@@ -257,7 +284,11 @@ export const test = base.extend<{ db: Firestore }, { world: TestWorld }>({
 
 ## Python / Go
 
-参阅 [Python and Go](https://fireemu.github.io/fireemu/guides/test-worlds/#python-and-go).
+参阅 [Python / Go / Swift](https://fireemu.github.io/guides/test-worlds/#other-languages-python-go-jvm-swift-dart).
+
+在 Go 中，`World.FirestoreClientOptions()` 使用 `OwnerCredentials`，让每个 `t.Parallel()` 测试连接到独立的 Firestore 实例，无需更改进程全局环境变量。
+
+在 Swift 6 中，`@MainActor` 上的调用方可调用 `TestWorld` 和 `ClonedTestWorld` 的 `controlData()`，以符合 `Sendable` 的 `Data` 类型接收响应。
 
 ## TypeScript
 
@@ -294,6 +325,21 @@ UI 默认禁用。要在调试 UI 中检查某个世界，向 `createTestWorld()
 ## 导出与导入
 
 启用 `hub: true` 即可导出一个测试世界，并将其数据导入一个新的世界；见[导出相互独立的测试世界](../data/#export-independent-test-worlds)。
+
+## 注入故障
+
+`world.faults` 可以让指定的 Firestore、Storage 和 Functions 操作失败、延迟或重复，以便测试重试与错误处理逻辑：
+
+```ts
+await world.faults.set([
+  { match: { operation: 'firestore.commit', nth: 1 }, action: { type: 'returnError', code: 'ABORTED' } },
+]);
+// 运行被测代码，然后检查故障是否已触发。
+const { fired } = await world.faults.get();
+await world.faults.clear();
+```
+
+所有支持的操作、匹配键与动作请参见[故障注入指南](https://github.com/fireemu/fireemu/blob/main/docs/fault-injection.md)。
 
 ## 快照开销
 

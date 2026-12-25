@@ -7,12 +7,15 @@ We benchmark Fireemu and Google's official Firestore emulator on the same SDK wo
 
 ## Results
 
-**Latest published comparison (homepage headline).** Measured on `ubuntu-24.04` (3 runners × 6 paired trials, `standard` tier) on 2026-12-01 comparing Fireemu `0.74.0` (`eebf2f86c`) in the default `strict` profile against `firebase-tools` `15.37.0` (`cloud-firestore-emulator-v1.22.0.jar`). Raw snapshot: [`site/src/data/benchmarks/latest.json`](https://github.com/fireemu/fireemu/blob/main/site/src/data/benchmarks/latest.json) · [workflow run](https://github.com/fireemu/fireemu/actions/runs/46670525748).
+**Latest published comparison (homepage headline).** Measured on `ubuntu-24.04` (3 runners × 6 paired trials, `standard` tier) on 2026-12-25 comparing Fireemu `1.1.5` (`7e8291154`) in the default `strict` profile against `firebase-tools` `16.0.1` (`cloud-firestore-emulator-v1.23.0.jar`). Raw snapshot: [`site/src/data/benchmarks/latest.json`](https://github.com/fireemu/fireemu/blob/main/site/src/data/benchmarks/latest.json) · [workflow run](https://github.com/fireemu/fireemu/actions/runs/51719094739).
 
-| Metric | Official emulator (`15.37.0`) | Fireemu (`0.74.0`, `strict`) | Ratio |
+| Metric | Official emulator (`16.0.1`) | Fireemu (`1.1.5`, `strict`) | Ratio |
 |---|---:|---:|---:|
-| Startup until SDK-ready (Firestore) | 2,224.43 ms | 101.85 ms | 22.02× faster |
-| Idle memory with empty database (PSS) | 390.32 MiB | 15.96 MiB | 24.44× smaller |
+| Startup until SDK-ready (Firestore) | 3,309.51 ms | 147.13 ms | 21.95× faster |
+| Idle memory with empty database (PSS) | 389.27 MiB | 7.46 MiB | 52.23× smaller |
+| Peak memory during trial (cgroup) | 891.76 MiB | 52.04 MiB | 16.35× smaller |
+| Firestore throughput across 20 workloads | — | — | 1.17× to 14.35× higher |
+| Binary size (`linux-x64` static vs Firestore JAR alone, excl. JVM & CLI) | 133.42 MiB | 7.16 MiB | 18.64× smaller |
 
 **Historical comparison (`emulator` profile).** Measured from a single `standard` tier run at commit `f3b942c` against the Firestore emulator bundled with `firebase-tools` 15.28.2 on JDK 21.0.8. Ratios come from five paired trials; absolute numbers vary by hardware and runner load.
 

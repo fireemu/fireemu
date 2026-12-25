@@ -1,0 +1,12 @@
+Stage	Position	Expected
+structure	start	none
+structure	eof	literal
+structure	lf	empty
+structure	crlf	mixed
+structure	cr	description
+structure	bom	clean
+structure	nul	none
+table	unicode	clean
+value	eof	clean
+table	middle	mixed
+value	lf	empty

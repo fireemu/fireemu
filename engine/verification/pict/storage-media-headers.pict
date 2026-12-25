@@ -1,0 +1,7 @@
+# pict-order: 3
+Metadata: 0, 8, 9, 32
+Range: none, window, unsatisfiable
+Encoding: none, set
+Origin: none, set
+Tokens: none, set
+Read: firebase, json

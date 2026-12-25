@@ -1,0 +1,6 @@
+Profile	Order	Name	Photo
+Strict	Forward	Empty	Empty
+Emulator	Reverse	Empty	Text
+Exact	Reverse	Missing	Empty
+Strict	Reverse	Text	Missing
+Emulator	Forward	Missing	Missing

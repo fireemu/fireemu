@@ -8,6 +8,6 @@ The Rust replay calls `Coverage::record` and `ExprValue::of` with the four UTF-8
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-rules/tests/fixtures/lean-rules-coverage-previews.corpus
+lake exe corpus > lean-rules-coverage-previews.corpus
 cargo nextest run -p fireemu-core-rules --test rules_coverage_previews_lean_corpus
 ```

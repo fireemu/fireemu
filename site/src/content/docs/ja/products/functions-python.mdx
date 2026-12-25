@@ -8,7 +8,7 @@ import Facts from '../../../../components/Facts.astro';
 FireemuはNode.jsのコードベースと並べてPythonのコードベースを実行します。このページではPython固有の内容を扱います。Node.jsランナーについては[Cloud Functions](../functions/)のページで説明しており、そこにある節のうちPythonコードベースにも当てはまるもの([callableでのApp Check](../functions/#callableでのapp-check)など)は、その旨が記されています。
 
 <Facts items={[
-  { label: 'ランタイム', value: 'python310からpython314' },
+  { label: 'ランタイム', value: 'python310からpython315' },
   { label: 'テスト済みSDK', value: 'firebase-functions 0.6.0' },
   { label: 'プラットフォーム', value: 'LinuxとmacOS' },
   { label: '本番検証', value: '6つのイベントファミリーの記録済みケース', href: 'compatibility/#production-verification' },
@@ -25,7 +25,7 @@ FireemuはNode.jsのコードベースと並べてPythonのコードベースを
 
 次のいずれかに当てはまるコードベースがPythonです(Firebase CLIが使う順序です)。
 
-- `firebase.json`の`runtime`が`python310`、`python311`、`python312`、`python313`、`python314`のいずれかである。
+- `firebase.json`の`runtime`が`python310`、`python311`、`python312`、`python313`、`python314`、`python315`のいずれかである。
 - `runtime`が宣言されておらず、`package.json`がなく、`requirements.txt`がある。
 
 Fireemuは、コードベース自身の仮想環境のインタープリター、つまり常に`<source>/venv/bin/python`で実行します。環境の作成やパッケージのインストールは行いません。

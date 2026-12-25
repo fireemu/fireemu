@@ -1,0 +1,9 @@
+Count	First	Second
+Zero	Exact	Exact
+One	Exact	Other
+One	Other	Exact
+Two	Longer	Exact
+Two	Exact	Exact
+Two	Embedded	Other
+Two	Embedded	Exact
+Two	Longer	Other

@@ -97,7 +97,7 @@ const sdkRoot = process.env.FE_SOURCE_SDK_ROOT
   ?? fileURLToPath(new URL('../../conformance/node_modules/firebase-functions', import.meta.url));
 
 
-const corpusPath = process.env.FE_FIRESTORE_CORPUS ?? new URL('../../crates/fireemu-adapter-functions/tests/fixtures/firestore-protobuf.json', import.meta.url);
+const corpusPath = process.env.FE_FIRESTORE_CORPUS ?? new URL('../runner-fixtures/firestore-protobuf.json', import.meta.url);
 const corpus = JSON.parse(await readFile(corpusPath, 'utf8'));
 for (const profile of ['strict', 'emulator']) {
   test(`Rust Firestore bytes through the real SDK: ${profile}`, { timeout: 30000 }, async t => {

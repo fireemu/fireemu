@@ -2463,13 +2463,10 @@ test("R11 generated proof combinations agree with an independent six-condition m
 // run.mjs (`recordProduction`), so the replay uses that value.
 test("the historical FS-DATA-WRITE replay waits for a held writer longer than strict holds it, as the production recording did", () => {
   const root = fileURLToPath(new URL("../..", import.meta.url));
-  const localSource = readFileSync(join(root, "crates/fireemu-adapter-grpc/src/local.rs"), "utf8");
-  const strictWait =
-    /STRICT_CONTENTION_WAIT: std::time::Duration =\s*std::time::Duration::from_secs\((\d+)\)/.exec(
-      localSource,
-    );
-  assert.ok(strictWait, "the strict contention wait is a whole number of seconds");
-  const strictWaitMs = Number(strictWait[1]) * 1000;
+  const header = readFileSync(join(root, "engine/native/io/femu_server.h"), "utf8");
+  const strictWait = /^#define FEMU_SERVER_TX_CONTENTION_WAIT_STRICT_MS (\d+)U$/m.exec(header);
+  assert.ok(strictWait, "the strict contention wait is in milliseconds");
+  const strictWaitMs = Number(strictWait[1]);
   const probeSource = readFileSync(join(root, "conformance/src/firestore-probe/run.mjs"), "utf8");
   const recorded =
     /FIRESTORE_PROBE_TARGET: "production"[\s\S]*?FIRESTORE_PROBE_TIMEOUT_MS: "(\d+)"/.exec(

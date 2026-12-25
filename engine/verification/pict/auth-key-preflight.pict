@@ -1,0 +1,3 @@
+Profile: emulator, strict
+Key: known, unknown
+Tenant: none, query, empty, body, refresh

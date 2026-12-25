@@ -1,0 +1,7 @@
+Profile	Owner	Operation
+Strict	Second	Keep
+Strict	First	Same
+Emulator	Second	Null
+Emulator	First	Clear
+Exact	First	SetClear
+Strict	Second	New

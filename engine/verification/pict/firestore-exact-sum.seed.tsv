@@ -1,0 +1,11 @@
+Profile	Order	Values
+emulator	DESCENDING	PositiveCancel
+strict	DESCENDING	PositiveCancel
+emulator	ASCENDING	NegativeCancel
+strict	ASCENDING	NegativeCancel
+strict	DESCENDING	FinalTie
+emulator	DESCENDING	FinalOverflow
+emulator	DESCENDING	MixedPrefix
+strict	ASCENDING	NonNumeric
+strict	ASCENDING	Empty
+strict	ASCENDING	InRange

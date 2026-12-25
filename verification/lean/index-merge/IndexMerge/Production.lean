@@ -25,6 +25,10 @@ Sources:
   `conformance/src/fs-query-index-merge/corpus.mjs`. Every query row and every plan row is
   listed; a served plan row also names the members.
 
+- `spec/compatibility/observations/2026-12-24-firestore-composite-index-field-order.json`: the place
+  of the array field in a composite's prefix, and the merge of a composite that carries it
+  (`fieldOrderRows`; the four vector-search rows are outside the model).
+
 Rows outside the model and therefore not listed: OR queries and other DNF expansions with
 different disjuncts (`or-of-single-fields`, `or-needing-composite`), aggregations
 (`sum-with-composite`, `sum-missing-composite`, `count-missing-composite`), the component-limit
@@ -572,6 +576,42 @@ def obs2bRows : List Case :=
     row is2Cfg "order-a-desc" true [] [desc "a"]
   ]
 
+/-! ## `2026-12-24-firestore-composite-index-field-order.json` -/
+
+def fieldOrderConfig : Config :=
+  { composites := [
+      ix (cid "c_first") [("tags", .contains), ("owner", .asc), ("createdAt", .desc)],
+      ix (cid "c_mid") [("a", .asc), ("tags", .contains), ("b", .asc), ("createdAt", .desc)],
+      ix (cid "c_eq_desc") [("tags", .contains), ("owner", .desc), ("createdAt", .desc)],
+      ix (cid "c_after_ord") [("owner", .asc), ("createdAt", .desc), ("tags", .contains)],
+      ix (cid "c_ineq") [("tags", .contains), ("owner", .asc), ("score", .asc)],
+      ix (cid "c_merge") [("tags", .contains), ("a", .asc), ("createdAt", .desc)],
+      ix (cid "c_merge") [("b", .asc), ("createdAt", .desc)],
+      ix (cid "c_merge_no_order") [("tags", .contains), ("a", .asc)]] }
+
+def fieldOrderRows : List Case :=
+  let row (name coll : String) (served : Bool) (filters : List Filter)
+      (orderBy : List OrderC := []) : Case :=
+    { label := s!"2026-12-24-field-order#{name}"
+      query := query (cid coll) filters orderBy
+      config := fieldOrderConfig
+      production := some (served, s!"2026-12-24-field-order#{name}") }
+  let t := hasF "tags"
+  let any := Filter.containsAny (fid "tags")
+  let newest := [desc "createdAt"]
+  [ row "c_first_aca_eq_order_desc" "c_first" true [any, eqF "owner"] newest,
+    row "c_first_ac_eq_order_desc" "c_first" true [t, eqF "owner"] newest,
+    row "c_first_ac_eq_order_asc_negative" "c_first" false [t, eqF "owner"] [asc "createdAt"],
+    row "c_first_eq_only_no_contains_negative" "c_first" false [eqF "owner"] newest,
+    row "c_mid_ac_eqs_order_desc" "c_mid" true [eqF "a", eqF "b", t] newest,
+    row "c_mid_aca_eqs_order_desc" "c_mid" true [eqF "a", eqF "b", any] newest,
+    row "c_eq_desc_ac_order_desc" "c_eq_desc" true [t, eqF "owner"] newest,
+    row "c_eq_desc_aca_order_desc" "c_eq_desc" true [any, eqF "owner"] newest,
+    row "c_after_ord_ac_eq_order_desc" "c_after_ord" false [t, eqF "owner"] newest,
+    row "c_ineq_ac_eq_gt" "c_ineq" true [t, eqF "owner", gtF "score"],
+    row "c_merge_two_composites_order_desc" "c_merge" true [t, eqF "a", eqF "b"] newest,
+    row "c_merge_no_order_composite_and_single" "c_merge_no_order" true [t, eqF "a", eqF "b"] ]
+
 /-- The members a decision plans, without `__name__` fields. -/
 def Decision.planFields : Decision → List (List IField)
   | .use i => [i.fields.filter (·.path != NAME)]
@@ -595,6 +635,8 @@ def productionDisagreements : List String :=
 
 #guard obs2bRows.length == 118
 #guard productionDisagreements == []
+#guard fieldOrderRows.length == 12
+#guard fieldOrderRows.all Case.agreesWithProduction
 #guard obs2P1Rows.length == 13
 #guard obs2P1Rows.all Case.agreesWithProduction
 #guard obs2MergeRows.length == 17

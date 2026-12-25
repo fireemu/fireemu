@@ -1,0 +1,7 @@
+# The same function spelling can occur in multiple C translation units.
+Inventory: Exception, Legacy
+Match: Exact, OtherFile, OtherFunction
+Symbol: Global, Static
+Path: Absolute, Relative
+Test: Once, Zero, Absent, Many
+CLI: Absent, Zero, Once, Many

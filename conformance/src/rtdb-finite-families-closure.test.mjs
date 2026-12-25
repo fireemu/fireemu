@@ -2,13 +2,13 @@
 // committed records only, performs no network request and starts no process.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { readdirSync } from "node:fs";
 import { test } from "node:test";
 
-const read = (path) => readFileSync(new URL(`../../${path}`, import.meta.url));
+import { readRepositoryFile as read, repositoryFileExists as exists } from "./legacy-rust.mjs";
+
 const json = (path) => JSON.parse(read(path));
 const sha = (path) => createHash("sha256").update(read(path)).digest("hex");
-const exists = (path) => existsSync(new URL(`../../${path}`, import.meta.url));
 
 /** The lineage name of the observer manifest pin (`observerManifestSha256`). */
 const MANIFEST = "observerManifestSha256";

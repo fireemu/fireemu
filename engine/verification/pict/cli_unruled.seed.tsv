@@ -1,0 +1,8 @@
+command	profile	rules	verbosity	caller
+exec	strict	none	info	anonymous
+exec	strict	firestore	info	anonymous
+exec	strict	all	info	anonymous
+exec	strict	none	quiet	anonymous
+exec	strict	none	info	owner
+exec	emulator	none	info	anonymous
+up	strict	none	info	anonymous

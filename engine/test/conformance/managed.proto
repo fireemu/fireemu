@@ -1,0 +1,65 @@
+// Projection of the legacy Datastore EntityProto and Firestore export metadata.
+// Fields outside the generated cases remain visible as unknowns in protoc text.
+syntax = "proto2";
+
+message Path {
+  repeated group Element = 1 {
+    required string type = 2;
+    required string name = 4;
+  }
+}
+
+message Reference {
+  required string app = 13;
+  required Path path = 14;
+  optional string database_id = 23;
+}
+
+message PropertyValue {
+  optional bytes string_value = 3;
+}
+
+message Property {
+  required string name = 3;
+  required bool multiple = 4;
+  required PropertyValue value = 5;
+}
+
+message EntityProto {
+  required Reference key = 13;
+  repeated Property raw_property = 15;
+  required Path entity_group = 16;
+}
+
+message Overall {
+  message Key {
+    required int32 kind = 1;
+    required int32 namespace = 3;
+  }
+  message Entry {
+    required Key key = 1;
+    required string file = 2;
+    required int64 documents = 3;
+    required int64 size = 4;
+  }
+  required Entry entry = 1;
+}
+
+message Partition {
+  message Header {
+    required string name = 1;
+    required int64 start = 2;
+    required int64 end = 3;
+  }
+  message Schema {
+    required string kind = 1;
+  }
+  message Body {
+    required string kind = 1;
+    repeated string output = 2;
+    required Schema schema = 3;
+    required int64 version = 5;
+  }
+  required Header header = 1;
+  required Body body = 2;
+}

@@ -1,0 +1,9 @@
+Ordering	Lease	Allocation
+On	Held	Granted
+On	Held	Denied
+On	Delayed	Granted
+On	Delayed	Denied
+Off	Held	Granted
+Off	Held	Denied
+Off	Delayed	Granted
+Off	Delayed	Denied

@@ -109,14 +109,26 @@ test("v6.x ResetValue without symbol tag is treated as unset across all platform
         },
       };
       exports.withExpr = withExpr;
+
+      const withNaN = async () => {};
+      withNaN.__endpoint = {
+        platform: "gcfv1",
+        availableMemoryMb: Number.NaN,
+        minInstances: Number.NaN,
+        maxInstances: Number.POSITIVE_INFINITY,
+        httpsTrigger: {},
+      };
+      exports.withNaN = withNaN;
       `,
     );
     const runner = spawnRunner(dir);
     try {
       const hello = await runner.waitForFrame((f) => f.type === "hello");
       const names = hello.manifest.functions.map((f) => f.name).sort();
-      assert.deepEqual(names, ["v6Default", "withExpr"]);
+      assert.deepEqual(names, ["v6Default", "withExpr", "withNaN"]);
       assert.equal(hello.manifest.ignored.length, 0);
+      const nanFn = hello.manifest.functions.find((f) => f.name === "withNaN");
+      assert.equal(nanFn.platformOptions, undefined);
       const v6 = hello.manifest.functions.find((f) => f.name === "v6Default");
       assert.equal(v6.platformOptions, undefined);
       const expr = hello.manifest.functions.find((f) => f.name === "withExpr");

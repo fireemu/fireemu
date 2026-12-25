@@ -1,0 +1,4 @@
+Flag: auth, http, firestore, functions, storage, database, pubsub, tasks, ui
+Sign: none, plus, minus, repeated
+Padding: none, extra, long
+Body: empty, zero, one, max, over, bad, initialSpace, finalSpace, automatic

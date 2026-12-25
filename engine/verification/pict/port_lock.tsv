@@ -1,0 +1,8 @@
+Depth	Exit	Diagnostic
+direct	success	none
+nested	failure	numeric
+direct	failure	symbolic
+nested	success	none
+nested	success	symbolic
+direct	success	numeric
+nested	failure	none

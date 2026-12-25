@@ -1,0 +1,22 @@
+# pict-order: 3
+# Which composite index serves a query: the index's prefix holds the equality fields and the array field in any order,
+# the ordered fields follow. Read by test_strict_firestore_4_index_prefix_pict.
+# MEMBER: the query's array filter. EQ: its equality fields. POS: where the index holds the CONTAINS field.
+# EQ_ORDER / EQ_DIR: the order of two equality fields, and the direction of the last one, in the index.
+# ORDER: the query's ordered field. SUFFIX: how the index carries it. NAME: the index's own `__name__`.
+# SCOPE: the index's scope against the query's. KIND: the request.
+MEMBER:   none, contains, any
+EQ:       0, 1, 2
+POS:      absent, first, middle, last, after_order, doubled
+EQ_ORDER: canonical, reversed
+EQ_DIR:   asc, desc
+ORDER:    none, asc, desc, range
+SUFFIX:   match, wrong_direction, missing
+NAME:     implied, explicit, opposite
+SCOPE:    same, group_index, collection_index
+KIND:     query, count, nearest
+
+IF [EQ] = 0 THEN [MEMBER] <> "none" AND [EQ_DIR] = "asc" AND [POS] <> "last";
+IF [EQ] < 2 THEN [EQ_ORDER] = "canonical" AND [POS] <> "middle";
+IF [ORDER] = "none" THEN [SUFFIX] = "match";
+IF [POS] = "after_order" THEN [ORDER] <> "none" AND [SUFFIX] <> "missing";

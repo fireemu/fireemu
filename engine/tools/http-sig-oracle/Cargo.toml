@@ -1,0 +1,25 @@
+[package]
+name = "http-sig-oracle"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+rsa = "=0.9.10"
+serde_json = "=1.0.157"
+sha2 = { version = "=0.10.9", features = ["oid"] }
+httparse = "=1.10.1"
+httpdate = "=1.0.3"
+multer = "=3.1.0"
+futures-util = "0.3"
+tokio = { version = "=1.53.3", features = ["rt", "time", "io-util", "macros", "test-util"] }
+bytes = "=1.12.1"
+http-body-util = "=0.1.5"
+http = "=1.5.0"
+hyper = { version = "=1.11.0", features = ["server", "http1"] }
+hyper-util = { version = "=0.1.20", default-features = false, features = ["tokio"] }
+
+[build-dependencies]
+sha2 = "=0.10.9"
+
+[workspace]

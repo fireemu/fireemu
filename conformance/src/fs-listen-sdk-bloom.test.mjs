@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 
@@ -12,15 +12,13 @@ import {
   sdkBloomVectors,
   sdkFilter,
 } from "./fs-listen/sdk-bloom.mjs";
+import { readRepositoryFile } from "./legacy-rust.mjs";
 import { tempDir } from "./test-tmpdir.mjs";
 
-const FIXTURE = new URL(
-  "../../crates/fireemu-adapter-grpc/tests/fixtures/sdk-bloom-vectors.json",
-  import.meta.url,
-);
+const FIXTURE = "crates/fireemu-adapter-grpc/tests/fixtures/sdk-bloom-vectors.json";
 
 test("the committed bloom vectors are exactly what the pinned SDK's own BloomFilter produces", () => {
-  const committed = JSON.parse(readFileSync(FIXTURE, "utf8"));
+  const committed = JSON.parse(readRepositoryFile(FIXTURE).toString("utf8"));
   assert.deepEqual(committed, sdkBloomVectors());
 });
 

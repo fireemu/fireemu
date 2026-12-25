@@ -6,5 +6,5 @@ The Lean reference parses document event path patterns and matches relative path
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-core-functions/tests/fixtures/lean-functions-event-pattern.corpus
+lake exe corpus > lean-functions-event-pattern.corpus
 ```

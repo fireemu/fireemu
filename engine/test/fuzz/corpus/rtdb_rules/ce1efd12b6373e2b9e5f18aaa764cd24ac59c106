@@ -1,0 +1,1 @@
+auth.token.email.matches(/.*@x[.]com$/i)

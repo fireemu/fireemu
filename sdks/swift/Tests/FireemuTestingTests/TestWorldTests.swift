@@ -314,6 +314,8 @@ final class TestWorldTests: XCTestCase {
             hostingUrl: "http://127.0.0.1:18085",
             beforeReady: """
             import signal, time
+            if hasattr(signal, "pthread_sigmask"):
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
             def _term(*_):
                 time.sleep(0.3)
                 Path("\(marker.path)").write_text("done")
@@ -325,5 +327,110 @@ final class TestWorldTests: XCTestCase {
         let world = try await TestWorld(options: options(mockBin))
         world.dispose()
         XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path))
+    }
+
+    @MainActor
+    private static func checkControlData(_ world: TestWorld, _ clone: ClonedTestWorld) async throws {
+        for data in [try await world.controlData(method: "GET", path: "/health/ready"),
+                     try await clone.controlData(method: "GET", path: "/health/ready")] {
+            XCTAssertTrue(try JSONSerialization.jsonObject(with: data) is [String: Any])
+        }
+    }
+
+    func testProfileCloneAndConcurrentSendableAccess() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fireemu-swift-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let serverScript = tmpDir.appendingPathComponent("mock_fireemu.py")
+        let argsFile = tmpDir.appendingPathComponent("args.txt")
+        let py = """
+        import http.server, json, os, sys, threading
+        from pathlib import Path
+        args = sys.argv[1:]
+        Path(\(String(reflecting: argsFile.path))).write_text("\\n".join(args))
+        ready_file = Path(args[args.index("--ready-file") + 1])
+        deleted = []
+        seq = [0]
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def _reply(self, obj):
+                b = json.dumps(obj).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+            def do_GET(self):
+                self._reply({"ok": True, "deleted": deleted})
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or "0")
+                if n: self.rfile.read(n)
+                if self.path == "/v1/worlds":
+                    seq[0] += 1
+                    cid = f"w-{seq[0]}"
+                    self._reply({
+                        "id": cid,
+                        "controlToken": "clone-tok",
+                        "endpoints": {"control": f"127.0.0.1:{s.server_address[1]}"},
+                        "environment": {"FIRESTORE_EMULATOR_HOST": f"127.0.0.1:{20000 + seq[0]}"},
+                    })
+                    return
+                self._reply({"ok": True})
+            def do_DELETE(self):
+                deleted.append(self.path)
+                self._reply({"ok": True})
+        s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        port = s.server_address[1]
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        ready_file.write_text(json.dumps({
+            "schemaVersion": 1,
+            "pid": os.getpid(),
+            "projectId": "demo-swift",
+            "controlUrl": f"http://127.0.0.1:{port}",
+            "controlToken": "mock-token",
+            "environment": {"FIRESTORE_EMULATOR_HOST": "127.0.0.1:18084"},
+        }))
+        sys.stdin.read()
+        s.shutdown()
+        """
+        try py.write(to: serverScript, atomically: true, encoding: .utf8)
+        let mockBin = tmpDir.appendingPathComponent("fireemu")
+        try "#!/bin/sh\nexec /usr/bin/python3 \"\(serverScript.path)\" \"$@\"\n"
+            .write(to: mockBin, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockBin.path)
+
+        try await withTestWorld(
+            options: TestWorldOptions(
+                binaryPath: mockBin.path,
+                projectId: "demo-swift",
+                services: ["firestore"],
+                noConfigDiscovery: true,
+                profile: "emulator"
+            )
+        ) { world in
+            // Concurrent Sendable access from TaskGroup (Swift 6 strict concurrency check)
+            let cloneIds = try await withThrowingTaskGroup(of: String.self) { group in
+                for _ in 0..<4 {
+                    group.addTask {
+                        let clone = try await world.clone(functions: "none")
+                        try await Self.checkControlData(world, clone)
+                        let cid = clone.id
+                        try await clone.dispose()
+                        return cid
+                    }
+                }
+                var ids: [String] = []
+                for try await cid in group { ids.append(cid) }
+                return ids
+            }
+            XCTAssertEqual(cloneIds.count, 4)
+            let state = try await world.control(method: "GET", path: "/v1/deleted")
+            let deleted = (state["deleted"] as? [String]) ?? []
+            XCTAssertEqual(deleted.count, 4)
+        }
+        let passedArgs = try String(contentsOf: argsFile, encoding: .utf8)
+        XCTAssertTrue(passedArgs.contains("--profile\nemulator"))
     }
 }

@@ -1,0 +1,4 @@
+Profile: strict, emulator
+Shape: query, composite, aggregate
+Operator: name, number, lower, badName, numericText, boolean, fraction, object, array, zero, unknown, overflow, null, absent
+Field: path, absent, null, scalar, missingPath, wrongPath, empty, invalid, alias

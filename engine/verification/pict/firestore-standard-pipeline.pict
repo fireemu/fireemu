@@ -1,0 +1,4 @@
+Profile: emulator, strict
+Edition: default, standard, enterprise
+Caller: owner, anonymous
+Database: default, named

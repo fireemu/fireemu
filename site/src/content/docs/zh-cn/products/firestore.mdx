@@ -82,6 +82,8 @@ apiMode = "native"
 
 ## 复合索引
 
+在 `strict` 下，`array-contains` 或 `array-contains-any` 字段可以放在首个 `orderBy` 字段之前的任意位置，包括等值字段之间，例如 `(tags CONTAINS, owner ASC, createdAt DESC)`。此规则也适用于排序一致的索引合并和向量索引的预过滤。
+
 生产环境会拒绝其复合索引未定义的查询。官方模拟器不检查复合索引并运行每个查询，因此缺失的索引要等查询到达生产环境时才会首次暴露。Fireemu 与生产环境一样，根据 `firestore.indexes.json`（由 `firebase.json` 引用）中声明的索引检查每个查询。
 
 | `firestore.missingIndexes` | 行为 |
@@ -199,6 +201,8 @@ npx fireemu exec -- sh -c '
 
 从 v0.69.0 开始，`fireemu exec --write-missing-indexes -- npm test` 会在退出时追加测试中发现的索引。对于命名数据库，请通过 `--write-missing-indexes=<file>` 指定输出路径。
 
+`--write-missing-indexes` 写入的 JSON 使用两个空格缩进，末尾带换行符。如果 `firebase.json` 中的 `firestore.indexes` 未引用输出文件，Fireemu 会发出警告。
+
 ### 对 `firestore.indexes.json` 的检查
 
 在 `strict` 下，Fireemu 在启动时拒绝 `firebase deploy` 会拒绝的内容。当文件在 Fireemu 运行期间发生变化时，它会保留之前的索引。消息会指明条目，并以文件路径开头，例如 `./firestore.indexes.json: indexes[0] (collection group notes): ...`。下面的每种拒绝都会展示导致它的条目以及生产环境接受的条目。
@@ -309,6 +313,8 @@ Fireemu 按照 `firebase deploy` 读取这些形式的方式读取它们：
 因凭据或 [App Check](../app-check/) 而被拒绝的 WebChannel Listen 或 Write 打开请求，会以 200 完成 HTTP 传输协商，然后传递 Web SDK 可以读取的终止性 `UNAUTHENTICATED` 或 `PERMISSION_DENIED` 协议错误。无效的或来自其他应用的 App Check 替换只会收到其终止性错误，而不会重放保留的文档。被拒绝的打开请求不会占用已准入会话的容量。此传输行为遵循 SDK 协议；它不是经记录的生产环境一致性声明。
 
 ## 事务与历史
+
+返回的 `readTime` 精确到微秒。只要在过去一小时内，请求中的 `readTime` 就可以早于守护进程的启动时间。
 
 与生产环境一样，Fireemu 会保留过去一小时内写入的文档的每个版本，因此 `read_time` 读取、只读事务或恢复的监听器都可以看到它。事务会锁定它读取的内容，与生产环境相同。存在争用的 gRPC 和 WebChannel 写入会在不占用运行时 worker 的情况下等待。取消正在等待的 Commit 会结束该请求的死锁等待；其事务会保持读锁，直到提交、回滚或过期。
 

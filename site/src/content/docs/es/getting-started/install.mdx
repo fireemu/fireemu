@@ -18,7 +18,7 @@ Instala el paquete npm `fireemu`, crea `fireemu.toml` y luego inicia los emulado
 | Linux (cualquier distribución glibc o musl, incluidas Alpine y distroless) | x86-64, arm64 |
 | Windows 10 o posterior | x86-64 |
 
-Para ejecutar Cloud Functions también necesitas `firebase-functions` v6 o v7 en el codebase. Un codebase de Python necesita Python 3.10 a 3.14 y su propio `venv` con `firebase-functions` (macOS y Linux; consulta [Cloud Functions](../../products/functions-python/)).
+Para ejecutar Cloud Functions también necesitas `firebase-functions` v6 o v7 en el codebase. Un codebase de Python necesita Python 3.10 a 3.15 y su propio `venv` con `firebase-functions` (macOS y Linux; consulta [Cloud Functions](../../products/functions-python/)).
 
 ## Instalación
 
@@ -54,13 +54,13 @@ Instala el binario independiente directamente desde GitHub Releases con verifica
 
 ```sh
 # macOS / Linux
-curl -fsSL https://fireemu.github.io/fireemu/install.sh | sh
+curl -fsSL https://fireemu.github.io/install.sh | sh
 ```
 
 En Windows (PowerShell):
 
 ```powershell
-irm https://fireemu.github.io/fireemu/install.ps1 | iex
+irm https://fireemu.github.io/install.ps1 | iex
 ```
 
 También puedes fijar y verificar versiones de forma declarativa con `mise` / `aqua` mediante [`packaging/aqua/registry.yaml`](https://github.com/fireemu/fireemu/blob/main/packaging/aqua/registry.yaml).

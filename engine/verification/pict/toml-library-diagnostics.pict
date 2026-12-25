@@ -1,0 +1,4 @@
+# Stage selects the underlying document. A structural fault can take priority.
+Stage: structure, table, value
+Position: start, middle, eof, lf, crlf, cr, bom, unicode, nul
+Expected: none, empty, literal, description, mixed, clean

@@ -1,0 +1,9 @@
+Epoch	Fraction	Seconds	Count	Case	Space
+Zero	Zero	Two	One	Lower	Bare
+Invalid	Full	Limit	None	Other	Empty
+Minimum	Tiny	Three	Partial	Mixed	White
+Last	Full	Four	Many	Mixed	Padded
+Normal	Milli	Two	One	Lower	White
+Before	Micro	Three	Many	Other	Bare
+Before	Nano	Four	Partial	Lower	Padded
+Last	Zero	Limit	One	Mixed	Empty

@@ -1,0 +1,6 @@
+Profile: default, strict, emulator
+Enabled: absent, no, yes
+Service: auth, firestore, storage, database
+Mode: off, unenforced, enforced, typo, empty, null, number, bool, object, array
+Other: none, firstUnknown, lastUnknown, anotherService
+StorageRequests: absent, loopback, capability, typo, null, number, array

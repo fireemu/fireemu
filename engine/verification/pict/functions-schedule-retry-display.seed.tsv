@@ -1,0 +1,11 @@
+Profile	Source	Options
+emulator	v1	defaults
+emulator	v2	defaults
+emulator	manifest	defaults
+strict	v1	custom
+strict	v2	custom
+strict	manifest	custom
+emulator	v1	fractions
+emulator	v2	fractions
+emulator	manifest	overflow
+emulator	manifest	large

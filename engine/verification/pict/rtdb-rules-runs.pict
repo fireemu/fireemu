@@ -1,0 +1,7 @@
+Body: literal, class, nullable, prefix, wide, mixed
+Search: exact, trailing, leading, both
+Length: small, below, above
+Fold: off, on
+
+IF [Length] <> "small" AND [Search] IN {"leading", "both"} THEN [Body] = "literal";
+IF [Length] <> "small" THEN [Body] IN {"literal", "class", "wide"};

@@ -1,0 +1,3 @@
+Profile: emulator, strict, exact
+Input: json, toml, firebase
+Storage: omitted, budget, spill, both, boundary

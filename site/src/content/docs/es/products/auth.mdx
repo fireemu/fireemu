@@ -428,6 +428,8 @@ La función está activa por defecto en ambos perfiles. `auth.totp.revealCodes =
 
 ## Multi-tenancy
 
+`--import` lee los archivos `auth_export/accounts-<tenantId>.json` del emulador oficial. Fireemu impide que `--export-on-exit` sobrescriba una exportación si se perderían cuentas de inquilinos.
+
 Multi-tenancy está activada de forma predeterminada, así que la Admin API crea tenants y `auth.tenants` se carga sin habilitar nada antes. Con `productionExact`, un proyecto nuevo empieza como en producción, con los tenants rechazados hasta que `multiTenant.allowTenants` se habilite mediante la Admin API o en el archivo. `auth.multiTenant.allowTenants: false` la desactiva en cualquiera de los dos casos. Cada entrada de `auth.tenants` es un documento `Tenant` de Admin v2 más su `tenantId`:
 
 <Tabs syncKey="config-format">

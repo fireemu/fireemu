@@ -122,11 +122,11 @@ export function runOfficial({ variant, outPath, timeoutMs = 600_000 }) {
 export function runTestd({ variant, outPath, config, timeoutMs = 600_000 }) {
   const binary =
     process.env.FIREEMU_BIN ??
-    ["target/release/fireemu", "target/debug/fireemu"]
+    ["engine/build/femu_cli", "target/release/fireemu", "target/debug/fireemu"]
       .map((p) => join(REPO_ROOT, p))
       .find((p) => existsSync(p));
   if (!binary) {
-    throw new Error("fireemu is not built: run `cargo build -p fireemu` (or set FIREEMU_BIN)");
+    throw new Error("fireemu is not built: run `make -C engine build/femu_cli` (or set FIREEMU_BIN)");
   }
   return runSupervisor({
     name: `testd/${variant}`,

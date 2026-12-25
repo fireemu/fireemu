@@ -11,8 +11,6 @@ def make_pytest_fixtures(**world_kwargs: Any):
     """Create a `(fireemu_world, fireemu)` pair of pytest fixtures (session-scoped world + per-test state rewind)."""
     import pytest  # type: ignore[import-not-found]
 
-    used = {"first": True}
-
     @pytest.fixture(scope="session")
     def fireemu_world() -> Iterator[TestWorld]:
         with create_test_world(**world_kwargs) as world:
@@ -20,10 +18,7 @@ def make_pytest_fixtures(**world_kwargs: Any):
 
     @pytest.fixture()
     def fireemu(fireemu_world: TestWorld) -> TestWorld:
-        if used["first"]:
-            used["first"] = False
-        else:
-            fireemu_world.reset_state()
+        fireemu_world.reset_state()
         return fireemu_world
 
     return fireemu_world, fireemu

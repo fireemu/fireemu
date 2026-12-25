@@ -1,0 +1,6 @@
+Profile	Operator	Owner
+strict	IS_NULL	match
+emulator	IS_NULL	match
+strict	IS_NULL	duplicate
+strict	OTHER_FIELD	match
+strict	IS_NOT_NULL	match

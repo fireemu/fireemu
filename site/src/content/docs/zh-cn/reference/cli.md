@@ -10,6 +10,7 @@ description: 查阅 fireemu 命令行的命令和选项。
 | [`init`](#init) | 在当前目录中创建 `fireemu.toml` |
 | [`up`](#up) | 启动模拟器并保持运行，直到按下 `Ctrl+C`（别名：`emulators:start`） |
 | [`exec`](#exec) | 启动模拟器，运行命令，然后停止它们（别名：`emulators:exec`） |
+| [`ctl`](#ctl) | 向正在运行的套件的 Control API 发送经过身份验证的请求，或打印脱敏诊断包（`ctl diagnose`） |
 | [`emulators:export`](#emulatorsexport) | 将正在运行的套件的状态导出到目录 |
 | [`doctor`](#doctor) | 检查安装：二进制文件、UI、Functions 运行器、Node.js |
 | [`capabilities`](#capabilities) | 以 JSON 格式打印所解析 profile 的能力清单 |
@@ -140,11 +141,15 @@ With "shell script" (the official form) the script is run by the system shell. W
 options: every option of `up` (listed under up above), and:
   --ui
         Start the UI while the command runs (exec does not start it otherwise, as in `firebase emulators:exec`). --ui-port overrides.
+  --dump-on-failure <path>
+        When the command (or --seed) fails or is ended by a signal, write a diagnostic bundle to this file before the emulators stop: the services, recent Security Rules denials, missing indexes, Functions errors and warnings, as JSON. Credentials are replaced by [REDACTED], so the file can be kept as a CI artifact; it is readable by its owner only. Nothing is written when the command succeeds, and the exit status stays the command's. Default: none.
   -h, --help
         Print this help and exit.
 ```
 
 ### 规划一次运行
+
+`fireemu up --plan` 在 `paths` 中列出解析后的配置、规则和索引文件路径，并在启动前验证配置的 Firestore 规则和索引。
 
 在 `up` 或 `exec` 上使用 `--plan` 会完全按照启动时的方式解析本次运行，打印它将执行的操作，但不启动任何内容。`--json` 以 JSON 格式（`planVersion` 1）打印相同的计划。在 CI 作业之前运行它，可以查看命令行与配置组合后的结果：
 
@@ -173,6 +178,26 @@ npx fireemu up --plan --json --only firestore,auth --project demo-ci
 - `--allow-inherited-emulator-env <NAME>` 有意保留某个变量，例如当一个套件有意使用另一个套件的 Pub/Sub 时的 `PUBSUB_EMULATOR_HOST`。它会消除该变量的警告和拒绝，可以重复使用，并且会拒绝不是模拟器变量的名称。[`--plan`](#规划一次运行) 会列出每个继承的变量及其处理方式。
 
 该检查识别 Firebase 和 Google Cloud SDK 读取的每个模拟器主机变量，包括用于 Fireemu 不提供（因而永远不会启动）的服务的 `DATA_CONNECT_EMULATOR_HOST` 和 `FIREBASE_DATA_CONNECT_EMULATOR_HOST`。Hub 和 Logging 模拟器是尽力而为的（默认端口被占用只会禁用它们）：启动前检查将它们视为已启动，并在监听器绑定后、任何 Functions 运行器或命令启动之前，针对实际绑定成功的监听器再次运行检查。`functions.runner` 覆盖会显示为参数被替换为 `[redacted]` 的形式，因为参数可能包含凭据。
+
+## ctl
+
+```text
+fireemu ctl - send an authenticated request to a running suite's Control API
+
+usage:
+  fireemu ctl [--project <id>] <GET|POST|PUT|PATCH|DELETE> <path> [json-body]
+  fireemu ctl [--project <id>] diagnose
+
+Sends an authenticated HTTP request (using the running suite's control token from the Emulator Hub locator) to the Control API and prints the JSON response.
+
+`diagnose` prints the diagnostic bundle that `exec --dump-on-failure` writes: the services, recent Security Rules denials, missing indexes, Functions errors and warnings, with credentials replaced by [REDACTED].
+
+options:
+  -P, --project <id>
+        Project ID or .firebaserc alias of the running suite to send the Control API request to. Default: the project resolved from discovered configuration and .firebaserc (including a linked firebaseJson), else demo-app.
+  -h, --help
+        Print this help and exit.
+```
 
 ## emulators:export
 

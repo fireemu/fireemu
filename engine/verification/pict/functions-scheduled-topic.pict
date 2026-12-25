@@ -1,0 +1,5 @@
+Profile: emulator, strict
+Generation: 1, 2
+Region: us-central1, europe-west1
+Shape: alone, first, last, separate
+Listener: open, closed

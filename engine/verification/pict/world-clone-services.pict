@@ -1,0 +1,10 @@
+# The services a daemon runs when a test world is made of it (test_world_clone_services). Each one the daemon serves
+# must be served by the world on a port of its own, and each one it does not must be absent from the world's answer.
+Firestore: on, off
+Auth: on, off
+Storage: on, off
+StoragePort: shared, own
+Database: off, on
+PubSub: off, on
+AppCheck: off, on
+ControlAuth: open, required

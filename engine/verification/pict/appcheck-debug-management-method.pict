@@ -1,0 +1,3 @@
+App: Known, Unknown
+Route: Collection, Item
+Method: GET, POST, DELETE, PATCH, PUT

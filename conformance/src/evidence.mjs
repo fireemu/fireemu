@@ -378,9 +378,9 @@ export async function digestFile(path) {
 export function resolveFireemuBinary() {
   const candidates = process.env.FIREEMU_BIN
     ? [resolve(REPO_ROOT, process.env.FIREEMU_BIN)]
-    : [join(REPO_ROOT, "target/release/fireemu"), join(REPO_ROOT, "target/debug/fireemu")];
+    : [join(REPO_ROOT, "engine/build/femu_cli"), join(REPO_ROOT, "target/release/fireemu"), join(REPO_ROOT, "target/debug/fireemu")];
   const binary = candidates.find((path) => existsSync(path));
-  if (!binary) throw new Error("fireemu is not built: run cargo build -p fireemu");
+  if (!binary) throw new Error("fireemu is not built: run make -C engine build/femu_cli");
   return binary;
 }
 
@@ -402,9 +402,10 @@ const sourceTreeDigest = async () => {
   return "sha256-" + createHash("sha256").update(entries.join("\n")).digest("hex");
 };
 
-const cargoVersion = async () => {
-  const cargo = await readFile(join(REPO_ROOT, "Cargo.toml"), "utf8");
-  return cargo.match(/^\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"/m)?.[1] ?? null;
+const engineManifest = "engine/native/services/femu_version.h";
+const engineVersion = async () => {
+  const header = await readFile(join(REPO_ROOT, engineManifest), "utf8");
+  return header.match(/^#define FEMU_VERSION "([^"]+)"/m)?.[1] ?? null;
 };
 
 const fileRecord = async (path, label) => {
@@ -436,7 +437,7 @@ const findPackageManifest = async (artifactPath) => {
         return { ...record, name: manifest.name, version: manifest.version ?? null };
       }
     } catch {
-      // A direct cargo build has no adjacent npm package; use the source package below.
+      // A direct build has no adjacent npm package; use the source package below.
     }
   }
   return null;
@@ -614,8 +615,8 @@ export async function collectEvidence({
     git(["rev-parse", "HEAD"]),
     sourceTreeDigest(),
     git(["status", "--porcelain", "--untracked-files=no"]),
-    cargoVersion(),
-    fileRecord(join(REPO_ROOT, "crates/fireemu/Cargo.toml"), "crates/fireemu/Cargo.toml"),
+    engineVersion(),
+    fileRecord(join(REPO_ROOT, engineManifest), engineManifest),
     fileRecord(join(CONFORMANCE_DIR, "pnpm-lock.yaml"), "conformance/pnpm-lock.yaml"),
     fileRecord(configPath, configPath ? repoFile(resolve(configPath)) : null),
     fileRecord(rulesPath, rulesPath ? repoFile(resolve(rulesPath)) : null),
@@ -646,7 +647,7 @@ export async function collectEvidence({
     package: {
       name: "fireemu",
       version: process.env.FIREEMU_PACKAGE_VERSION ?? packageManifest?.version ?? sourceVersion,
-      manifest: packageManifest?.file ?? "crates/fireemu/Cargo.toml",
+      manifest: packageManifest?.file ?? engineManifest,
       manifestDigest: packageManifest?.sha256 ?? sourceManifest?.sha256 ?? null,
       integrity,
     },

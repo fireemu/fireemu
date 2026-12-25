@@ -1,0 +1,15 @@
+Text	Bounds	Strict	Control	Integer	Factor	Unit
+plain	full	no	clean	zero	nil	ns
+pair	first	yes	nul	min	negative	w
+pair	second	yes	del	max	positive	w
+pair	first	no	tab	one	min	h
+pair	second	no	crlf	neg	max	d
+pair_twice	low_to_high	no	repeated	sqrt	same	ms
+pair_twice	low_to_high	yes	vertical	sqrt_next	same	s
+isolated_hi	full	yes	tab	one	nil	ns
+isolated_lo	full	no	nul	neg	negative	m
+mixed	across	yes	clean	max	max	ns
+invalid	empty	yes	del	min	min	us
+empty	empty	yes	crlf	min	positive	empty
+plain	reversed	no	vertical	zero	negative	us
+plain	past	yes	repeated	max	positive	ns

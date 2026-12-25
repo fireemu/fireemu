@@ -1,0 +1,17 @@
+Target	Duration	Reader
+Named	Seconds	Default
+Named	Millis	Issuer
+Named	Both	Sibling
+Named	Absent	Default
+Named	Negative	Default
+Missing	Seconds	Default
+Deleted	Seconds	Sibling
+Missing	Millis	Sibling
+Missing	Negative	Sibling
+Missing	Both	Issuer
+Deleted	Seconds	Issuer
+Deleted	Both	Default
+Deleted	Absent	Issuer
+Deleted	Millis	Default
+Missing	Absent	Sibling
+Deleted	Negative	Issuer

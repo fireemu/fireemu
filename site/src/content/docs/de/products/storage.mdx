@@ -48,6 +48,10 @@ FIREBASE_STORAGE_EMULATOR_HOST=127.0.0.1:9199           # host:port, no scheme
 
 Siehe [Ihre App verbinden](../../getting-started/connect/) und die [Umgebungsvariablen](../../reference/environment-variables/).
 
+Die JSON API von Storage akzeptiert `Content-Encoding: gzip` für Multipart-Uploads, Medienuploads und JSON-Metadaten. Bucket- und Objektrouten unterstützen `X-HTTP-Method-Override` mit `PATCH`, `DELETE` oder `PUT`.
+
+Unter `strict` können Sie beim Erstellen eines Buckets `location`, `storageClass` und `locationType` angeben. Existiert der Bucket bereits, gibt der Aufruf `409 Conflict` zurück.
+
 ## Konfigurieren
 
 Alle Storage-Einstellungen sind optional. Diese Datei setzt jede davon:

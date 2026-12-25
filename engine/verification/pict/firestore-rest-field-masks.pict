@@ -1,0 +1,3 @@
+Profile: strict, emulator
+Endpoint: Get, List, BatchGet, Patch, Commit, BatchWrite
+Path: None, Simple, QuotedDot, EmptySegment, EmptyPath, Special, Reserved, Quote, Escape, Control, Below, Limit, OverSegment, OverTotal

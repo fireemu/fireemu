@@ -3,7 +3,7 @@ import IndexMerge.Head
 /-!
 # The head decision at 433e44f83
 
-The two planners share the base model and the unchanged data types `QuerySource` and `PlanChange`. The decision functions below are frozen at 433e44f83.
+The two planners share the base model and the unchanged data types `QuerySource` and `PlanChange`. The decision functions below are frozen at 433e44f83, with one exception: which composites a prefix admits, and with it which carriers there are, follows the observation of 2026-12-24 in both planners (`recordedMerge` and `recordedPlan` are the head's), so the comparison stays about the rules added since.
 -/
 
 namespace IM.Pinned
@@ -66,54 +66,9 @@ def mergeGate (q : Query) (source : QuerySource) : Bool :=
 
 /-! ## The recorded merge (a) and (b) -/
 
-/-- The automatic index of each field, `(f m, __name__ m)`, when every field has it enabled. -/
-def automaticMembers (s : ISet) (coll : Nat) (group : Bool) (m : Mode) (fs : List Field) :
-    Option (List Index) :=
-  if fs.all (fun f => !isExempt s coll f group && hasMode s coll f group m) then
-    some (fs.map fun f => singleFieldIndex coll group f m m)
-  else none
-
-/-- A composite is related to this carrier shape if it uses the same collection, a
-nonempty prefix of the query's equalities, and then the query's contains field. -/
-def relatedCarrier (r : Req) (coll : Nat) (t : Field) (idx : Index) : Bool :=
-  let sp := servedPrefix r idx
-  idx.coll == coll && !sp.isEmpty && idx.fields[sp.length]? == some ⟨t, .contains⟩
-
-def relatedCarriers (r : Req) (s : ISet) (coll : Nat) (t : Field) : List Index :=
-  s.composites.filter (relatedCarrier r coll t)
-
-/-- A qualifying carrier also has collection scope, an ascending equality prefix and
-serves that prefix and the contains field with the query's order. -/
-def carryingComposites (r : Req) (s : ISet) (coll : Nat) (group : Bool) (t : Field) :
-    List Index :=
-  s.composites.filter fun idx =>
-    let sp := servedPrefix r idx
-    idx.scope == .collection && (idx.fields.take sp.length).all (·.mode == .asc) &&
-      relatedCarrier r coll t idx &&
-      compositeServes idx ⟨sp, some t, r.order, false⟩ coll group
-
-/-- The members of the recorded merge, when it applies. -/
+/-- The members of the recorded merge, when it applies: the head's. -/
 def recordedMerge (r : Req) (s : ISet) (coll : Nat) (group : Bool) : Option (List Index) :=
-  if wantedCount r < 2 || r.eqOrdered || !(r.order.all (·.path == NAME)) then none
-  else
-    match r.contains with
-    | none => none
-    | some t =>
-      let eqs := sortFields r.eq
-      if nameDirOf r.order == .desc then
-        -- (a): the contains index first, then the equality fields' descending indexes.
-        if !isExempt s coll t group && hasMode s coll t group .contains then
-          (automaticMembers s coll group .desc eqs).map fun ms =>
-            singleFieldIndex coll group t .contains .desc :: ms
-        else none
-      else
-        -- (b): the unique carrier, then the remaining ascending automatic members.
-        match carryingComposites r s coll group t with
-        | [idx] =>
-          let sp := servedPrefix r idx
-          (automaticMembers s coll group .asc (eqs.filter (fun f => !sp.contains f))).map
-            fun ms => idx :: ms
-        | _ => none
+  IM.recordedMerge r s coll group
 
 /-! ## The single-equality refusal (c) -/
 
@@ -182,42 +137,10 @@ def PlanChange.guard : PlanChange → Guard
 def PlanChange.members : PlanChange → List Index
   | .reverse ms | .shared ms | .carrier ms => ms
 
-/-- The recorded ascending member orders and shared-array plans. Each requires the exact
-baseline automatic members. A carrier wins over those members only for row 32's shape. -/
+/-- The recorded ascending member orders and shared-array plans: the head's. -/
 def recordedPlan (q : Query) (s : ISet) (source : QuerySource) (base : List Index) :
     Option PlanChange :=
-  let r := reqOf q
-  let nm := modeFor (nameDirOf r.order)
-  let automatic := fun f m => singleFieldIndex q.coll false f m nm
-  let eqs := sortFields r.eq
-  let ordered := eqs.map (automatic · nm)
-  let explicitName := q.orderBy.length == 1 && q.orderBy.all (·.path == NAME)
-  let implicitCarrierShape := q.orderBy.isEmpty && eqs.length == 2 && r.contains.isSome
-  let explicitReverseShape := explicitName && nm == .asc &&
-    ((eqs.length == 1 && r.contains.isSome) || (eqs.length == 2 && r.contains.isNone))
-  if q.group then none
-  else if source == .sharedArray && explicitName && eqs.length == 2 &&
-      q.filters.length == 3 && q.filters.all Filter.plainAtom && ordered == base then
-    match r.contains with
-    | some t =>
-      if eqs.contains t && hasMode s q.coll t false .contains then
-        let others := eqs.filter (· != t)
-        some (.shared (automatic t .contains :: others.map (automatic · nm) ++ [automatic t nm]))
-      else none
-    | none => none
-  else if source == .plain && (Query.conjunction q) && (implicitCarrierShape || explicitReverseShape) then
-    let members := ordered ++ (r.contains.toList.map (automatic · .contains))
-    if members != base then none
-    else if implicitCarrierShape then
-      match r.contains with
-      | none => none
-      | some t =>
-        match relatedCarriers r s q.coll t with
-        | [] => some (.reverse members.reverse)
-        | [_] => (recordedMerge r s q.coll false).map PlanChange.carrier
-        | _ => none
-    else some (.reverse members.reverse)
-  else none
+  IM.recordedPlan q s source base
 
 /-- Which override fires for a query, if any. -/
 def guardOf (q : Query) (s : ISet) (p : Policy) (e : Edition)

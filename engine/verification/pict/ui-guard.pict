@@ -1,0 +1,9 @@
+# The Emulator UI's browser policy (native/ui/femu_ui.c femu_ui_guard, reference crates/fireemu-adapter-ui lib.rs
+# guard and server.rs respond): one request to the UI port per row. test/test_ui_1.inc test_ui_1_guard_pict works
+# out the expected answer from the reference's order of checks.
+method: GET, POST, OPTIONS
+area:   root, page, asset, api_config, api_hosting
+host:   loopback_ip, localhost, ipv6, suffix_localhost, foreign, missing, repeated
+origin: none, loopback, foreign, null, repeated
+token:  right, none, wrong, lower_scheme, query_only
+target: plain, control

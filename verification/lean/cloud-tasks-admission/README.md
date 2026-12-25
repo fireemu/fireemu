@@ -6,7 +6,7 @@ The model covers 15-second and 30-minute deadline endpoints, a zero deadline's d
 
 ```sh
 lake build
-lake exe corpus > ../../../crates/fireemu-adapter-functions/tests/fixtures/lean-cloud-tasks-admission.corpus
+lake exe corpus > ../../../tools/runner-fixtures/lean-cloud-tasks-admission.corpus
 ```
 
 From the repository root, run `cargo test -p fireemu-adapter-functions --test cloud_tasks_admission_lean_corpus`.

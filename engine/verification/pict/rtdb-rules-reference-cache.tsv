@@ -1,0 +1,16 @@
+Selection	Identity	Entry	Save	Reference
+enabled	match	valid	writable	stable
+enabled	match	corrupt	writable	stable
+enabled	match	absent	blocked	stable
+enabled	executable	valid	writable	stable
+enabled	input_order	valid	writable	stable
+enabled	input_framing	valid	writable	stable
+cold	match	valid	writable	stable
+enabled	match	absent	writable	transient
+cold	executable	corrupt	blocked	transient
+cold	executable	absent	blocked	transient
+cold	input_order	absent	blocked	transient
+cold	input_framing	absent	blocked	transient
+enabled	input_framing	corrupt	writable	stable
+cold	executable	valid	blocked	transient
+cold	input_order	corrupt	blocked	transient

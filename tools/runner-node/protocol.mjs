@@ -53,6 +53,7 @@ function decodeMessage(payload) {
     }
     return message;
   }
+  if (message.type === 'worker:recycle') return message;
   if (message.type !== 'invoke' || !text(message.invocationId) ||
       !text(message.function) || !text(message.trigger) || !object(message.event) ||
       (message.entryPoint !== undefined && !text(message.entryPoint))) {

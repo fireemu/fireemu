@@ -1,0 +1,10 @@
+relation	effect	gate
+same	writes	bypass
+nested	writes	silent
+above	writes	rules
+whole	writes	bypass
+whole	equal	rules
+same	absent_nulls	bypass
+disjoint	writes	bypass
+foreign	writes	rules
+same	writes	denied

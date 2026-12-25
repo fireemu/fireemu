@@ -1,0 +1,7 @@
+Profile: Emulator, Strict
+Route: Emulator, Admin
+Setting: Privacy, Duplicate, Signup, Deletion, Combined
+Value: Enabled, Disabled
+Destination: Fresh, Replace
+StartupOverride: Default, Opposite
+IF [Route] = "Emulator" THEN [Setting] IN {"Privacy", "Duplicate"};

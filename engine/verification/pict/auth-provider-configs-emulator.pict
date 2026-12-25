@@ -1,0 +1,5 @@
+# pict-order: 3
+Kind: Oidc, Saml, Default
+Scope: Project, Tenant
+Prefix: Admin, V2
+IF [Scope] = "Tenant" THEN [Prefix] = "V2";

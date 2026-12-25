@@ -1,0 +1,3 @@
+Profile: strict, emulator
+Max: absent, body_number, body_string, body_bad, query_wins
+Token: absent, body, query_wins

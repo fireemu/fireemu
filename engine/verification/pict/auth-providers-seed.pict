@@ -1,0 +1,4 @@
+# PICT model for auth.providers (oidc and saml seeds).
+Profile: strict, emulator
+Oidc: omit, null, empty, one
+Saml: omit, null, empty, one

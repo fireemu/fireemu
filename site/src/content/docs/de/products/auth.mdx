@@ -428,6 +428,8 @@ Die Anzeige ist in beiden Profilen standardmäßig aktiv. `auth.totp.revealCodes
 
 ## Mandantenfähigkeit
 
+`--import` liest die Dateien `auth_export/accounts-<tenantId>.json` des offiziellen Emulators. Fireemu verweigert das Überschreiben eines Exports mit `--export-on-exit`, wenn dabei Mandantenkonten verloren gingen.
+
 Mandantenfähigkeit ist standardmäßig an, sodass die Admin-API Mandanten anlegt und `auth.tenants` lädt, ohne vorher etwas zu aktivieren. Mit `productionExact` startet ein neues Projekt wie die Produktion, wobei Mandanten abgelehnt werden, bis `multiTenant.allowTenants` über die Admin-API oder in der Datei aktiviert wird. `auth.multiTenant.allowTenants: false` schaltet sie in beiden Fällen aus. Jeder Eintrag von `auth.tenants` ist ein Admin-v2-Dokument `Tenant` plus seine `tenantId`:
 
 <Tabs syncKey="config-format">

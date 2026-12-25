@@ -68,29 +68,10 @@ No credential is configured. `FirebaseOptions` requires one, so the smoke passes
 
 A step listed in `JavaAdminSmoke.KNOWN_MISMATCHES` must fail with the recorded text: if it
 fails differently, or passes, the run fails, so an entry is removed as soon as fireemu changes.
-The step after each covers the rest of the flow on a path that avoids the mismatch. They are
-findings for fireemu, not fixed here:
 
-1. **Custom token exchange.** In emulator mode firebase-admin signs custom tokens with
-   `CryptoSigners.EmulatorCryptoSigner`, whose signature is empty, under the header
-   `FirebaseTokenFactory` always writes (`alg: RS256`). fireemu's development exception for
-   unsigned custom tokens (`auth.allowUnsignedCustomTokens`, default true) accepts `alg: none`
-   only (`fireemu_core_auth::jwt::decode_token`), so the token is refused with
-   `INVALID_CUSTOM_TOKEN` in both profiles (`INVALID_CUSTOM_TOKEN : Invalid assertion format`
-   under `"profile": "emulator"`). The official Auth emulator accepts any `alg` with a warning
-   (firebase-tools `src/emulator/auth/operations.ts`, `signInWithCustomToken`).
-2. **Upload with the SDK defaults.** google-api-client compresses request bodies unless told
-   not to (`AbstractGoogleClientRequest.disableGZipContent` is false by default and
-   `buildHttpRequest` then sets `GZipEncoding`), so `storage.create` sends the multipart body
-   with `Content-Encoding: gzip`. fireemu parses the compressed bytes as the multipart body and
-   answers `400 Payload size invalid. Expected 2-3 payloads. Actual size: 0` (`Unexpected number
-   of parts in request body` under the emulator profile). With
-   `BlobTargetOption.disableGzipContent()` the same upload succeeds.
-3. **Metadata update.** `storage.update` is a JSON API `PATCH`. The default transport,
-   `NetHttpTransport` (`HttpTransportOptions.DefaultHttpTransportFactory`), does not support
-   `PATCH` (`SUPPORTED_METHODS`), so google-api-client's `MethodOverride` sends `POST` with
-   `X-HTTP-Method-Override: PATCH`. fireemu's JSON API object route answers `501 Not
-   Implemented`; it honours the override only on the Firebase Storage API's `PUT`.
+Currently `KNOWN_MISMATCHES` is empty: all previously recorded mismatches (unsigned `alg: RS256`
+custom tokens, gzip-encoded Storage uploads, and `X-HTTP-Method-Override: PATCH` metadata
+updates) were resolved in fireemu v1.1.5.
 
 ## Supply chain
 

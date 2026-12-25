@@ -1,0 +1,5 @@
+Profile: strict, emulator
+Selector: id, full, omitted, null, empty, number, absent, foreign, repeated, nulSuffix
+Length: short, max
+
+IF [Profile] = "emulator" THEN [Length] = "short";

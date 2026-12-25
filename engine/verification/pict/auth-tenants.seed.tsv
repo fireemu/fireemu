@@ -1,0 +1,4 @@
+Profile	ProductionExact	AllowTenants	IdFormat	Tenants
+strict	omit	omit	omit	readable_one
+strict	true	true	omit	generated_one
+emulator	omit	false	readable	readable_one

@@ -46,7 +46,7 @@ export const PLATFORMS = [
     cross: true,
     notes:
       "macOS 13 or newer on Intel. Cross-compiled from the Apple silicon runner against the " +
-      "same universal SDK; its unit tests run on the arm64 host, which builds the same code.",
+      "same universal SDK; the release checks run on the arm64 build.",
   },
   {
     name: "linux-x64",
@@ -74,12 +74,12 @@ export const PLATFORMS = [
     name: "win32-x64",
     os: "win32",
     cpu: "x64",
-    target: "x86_64-pc-windows-msvc",
+    target: "x86_64-pc-windows-gnu",
     exe: ".exe",
     runner: "windows-latest",
     cross: false,
     notes:
-      "Windows 10 or newer, x64. The process-census integration suites are POSIX-only; the unit tests run here.",
+      "Windows 10 or newer, x64. Statically linked with MinGW64.",
   },
 ];
 

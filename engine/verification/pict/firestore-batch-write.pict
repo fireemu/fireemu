@@ -1,0 +1,3 @@
+Variant: missing-operation, no-operation, empty-field-name, reserved-field-name, undecodable-value, bad-timestamp, unknown-value-kind, two-fields-bad-integer, bad-integer, competing-values, precondition, valid
+Position: middle, first, last
+State: absent, existing

@@ -1,12 +1,21 @@
 // Unix command group owner. The application runs in a separate process, so its code
 // cannot block this native lifecycle loop or consume the parent's lifetime pipe.
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 
 const [command, ...args] = process.argv.slice(2);
+const windows = process.platform === 'win32';
 let stopping = false;
+let child;
 function retire() {
   if (stopping) return;
   stopping = true;
+  if (windows) {
+    if (child?.pid && child.exitCode === null && child.signalCode === null) {
+      try { child.kill(); } catch {}
+      try { spawnSync('taskkill', ['/T', '/F', '/PID', String(child.pid)], { stdio: 'ignore' }); } catch {}
+    }
+    process.exit(0);
+  }
   // This process remains the group's leader until escalation, preventing ID reuse.
   try { process.kill(-process.pid, 'SIGTERM'); } catch {}
   setTimeout(() => {
@@ -18,7 +27,7 @@ process.on('SIGINT', retire);
 process.stdin.on('end', retire);
 process.stdin.on('error', retire);
 process.stdin.resume();
-const child = spawn(command, args, {stdio:['ignore','inherit','inherit']});
+child = spawn(command, args, {stdio:['ignore','inherit','inherit']});
 function finish(result) {
   if (process.connected) process.send(result, retire);
   else retire();

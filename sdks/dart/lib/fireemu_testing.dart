@@ -46,6 +46,7 @@ class TestWorldOptions {
   final bool noConfigDiscovery;
   final String? importDir;
   final String? clockStart;
+  final String? profile;
   final bool ui;
   final Duration startupTimeout;
   final Duration requestTimeout;
@@ -61,6 +62,7 @@ class TestWorldOptions {
     this.noConfigDiscovery = false,
     this.importDir,
     this.clockStart,
+    this.profile,
     this.ui = false,
     this.startupTimeout = const Duration(seconds: 30),
     this.requestTimeout = const Duration(seconds: 80),
@@ -72,13 +74,15 @@ class TestWorldOptions {
 /// Isolated Fireemu daemon managed via `--ready-file` and `--owner-stdin`.
 class TestWorld {
   final String projectId;
+  final String? cloneId;
   final Map<String, Endpoint> endpoints;
   final Map<String, String> environment;
   final String? uiUrl;
   final String? hostingUrl;
 
-  final Directory _tempDir;
-  final Process _process;
+  final Directory? _tempDir;
+  final Process? _process;
+  final TestWorld? _parent;
   final HttpClient _httpClient;
   final Duration _requestTimeout;
   final Uri _controlOrigin;
@@ -91,12 +95,14 @@ class TestWorld {
 
   TestWorld._({
     required this.projectId,
+    this.cloneId,
     required this.endpoints,
     required this.environment,
     required this.uiUrl,
     required this.hostingUrl,
-    required Directory tempDir,
-    required Process process,
+    Directory? tempDir,
+    Process? process,
+    TestWorld? parent,
     required HttpClient httpClient,
     required Duration requestTimeout,
     required Uri controlOrigin,
@@ -105,6 +111,7 @@ class TestWorld {
     Object? baselineError,
   })  : _tempDir = tempDir,
         _process = process,
+        _parent = parent,
         _httpClient = httpClient,
         _requestTimeout = requestTimeout,
         _controlOrigin = controlOrigin,
@@ -168,6 +175,9 @@ class TestWorld {
     }
     if (options.clockStart != null && options.clockStart!.isNotEmpty) {
       args.addAll(['--clock-start', options.clockStart!]);
+    }
+    if (options.profile != null && options.profile!.isNotEmpty) {
+      args.addAll(['--profile', options.profile!]);
     }
     if (options.services.contains('hosting')) {
       args.addAll(['--hosting-port', '0']);
@@ -471,21 +481,99 @@ class TestWorld {
     );
   }
 
+  /// Creates an isolated copy-on-write clone inside the same daemon via `POST /v1/worlds`.
+  Future<TestWorld> clone({String? functions}) async {
+    final reqBody = <String, dynamic>{};
+    if (functions != null && functions.isNotEmpty) {
+      reqBody['functions'] = functions;
+    }
+    final desc = await control('POST', '/v1/worlds', body: reqBody);
+    final id = desc['id'] as String?;
+    final token = desc['controlToken'] as String?;
+    final rawEndpoints = desc['endpoints'];
+    final controlHost = rawEndpoints is Map ? rawEndpoints['control'] as String? : null;
+    if (id == null || id.isEmpty || token == null || token.isEmpty || controlHost == null || controlHost.isEmpty) {
+      throw StateError('invalid clone descriptor returned by /v1/worlds');
+    }
+    final controlUrlStr = (controlHost.contains('://') ? controlHost : 'http://$controlHost')
+        .replaceAll(RegExp(r'/+$'), '');
+    final env = <String, String>{};
+    final rawEnv = desc['environment'];
+    if (rawEnv is Map) {
+      for (final entry in rawEnv.entries) {
+        if (entry.key != null && entry.value != null) {
+          env[entry.key.toString()] = entry.value.toString();
+        }
+      }
+    }
+    final parsedEndpoints = <String, Endpoint>{
+      'control': _parseEndpoint(controlUrlStr),
+    };
+    for (final entry in _endpointEnvMap.entries) {
+      final v = env[entry.value];
+      if (v != null && v.isNotEmpty) {
+        parsedEndpoints[entry.key] = _parseEndpoint(v);
+      }
+    }
+    final child = TestWorld._(
+      projectId: projectId,
+      cloneId: id,
+      endpoints: Map.unmodifiable(parsedEndpoints),
+      environment: Map.unmodifiable(env),
+      uiUrl: null,
+      hostingUrl: null,
+      parent: this,
+      httpClient: HttpClient()..connectionTimeout = const Duration(seconds: 10),
+      requestTimeout: _requestTimeout,
+      controlOrigin: Uri.parse(controlUrlStr),
+      controlToken: token,
+      hasBaseline: false,
+    );
+    try {
+      await child.control(
+        'POST',
+        '/v1/sessions/default/snapshots',
+        body: {'name': _baselineSnapshot},
+      );
+      child._hasBaseline = true;
+    } catch (err) {
+      child._hasBaseline = false;
+      child._baselineError = err;
+    }
+    return child;
+  }
+
   Future<void> dispose() async {
     if (_closed) return;
+    if (_parent != null && cloneId != null) {
+      if (_parent!._closed) {
+        _closed = true;
+        _httpClient.close(force: true);
+        return;
+      }
+      final encoded = Uri.encodeComponent(cloneId!);
+      await _parent!.control('DELETE', '/v1/worlds/$encoded');
+      _closed = true;
+      _httpClient.close(force: true);
+      return;
+    }
     _closed = true;
-    try {
-      await _process.stdin.close();
-    } catch (_) {}
-    _process.kill(ProcessSignal.sigterm);
-    try {
-      await _process.exitCode.timeout(const Duration(seconds: 5));
-    } catch (_) {
-      _process.kill(ProcessSignal.sigkill);
+    final proc = _process;
+    if (proc != null) {
+      try {
+        await proc.stdin.close();
+      } catch (_) {}
+      proc.kill(ProcessSignal.sigterm);
+      try {
+        await proc.exitCode.timeout(const Duration(seconds: 5));
+      } catch (_) {
+        proc.kill(ProcessSignal.sigkill);
+      }
     }
     _httpClient.close(force: true);
-    if (await _tempDir.exists()) {
-      await _tempDir.delete(recursive: true);
+    final dir = _tempDir;
+    if (dir != null && await dir.exists()) {
+      await dir.delete(recursive: true);
     }
   }
 }

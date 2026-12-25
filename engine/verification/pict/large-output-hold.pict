@@ -1,0 +1,11 @@
+# Pipelined requests over one HTTP/1 connection: which answers are over the queue limit, and what the client does.
+# Tail: the first bytes of one more request, whose rest is sent after the answers.
+Port: firestore, database
+First: large, small
+Second: large, small, none
+Third: large, small, none
+Reader: at_once, late, in_pieces
+Input: stays_open, half_closed, close_header
+Tail: none, partial
+
+IF [Second] = "none" THEN [Third] = "none";

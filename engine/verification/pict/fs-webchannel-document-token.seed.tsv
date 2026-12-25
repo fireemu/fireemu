@@ -1,0 +1,7 @@
+Profile	Document	Source
+emulator	existing	initial-global
+emulator	existing	initial-current
+strict	existing	initial-global
+strict	existing	initial-current
+emulator	existing	update-global
+strict	existing	update-global

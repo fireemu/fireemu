@@ -38,7 +38,8 @@ async function commandVersion(runCommand, command, args) {
 export async function runLocalCheck({ root, run: runCommand = run }) {
   const runInRoot = (command, args, capture, allowedCodes) =>
     runCommand(command, args, capture, allowedCodes, root);
-  await runInRoot("cargo", ["build", "--locked", "-p", "fireemu"]);
+  const executablePath = process.env.FIREEMU_BIN ?? "engine/build/femu_cli";
+  if (!process.env.FIREEMU_BIN) await runInRoot("make", ["-C", "engine", "build/femu_cli"]);
   const sourceHead = await commandVersion(runInRoot, "git", ["rev-parse", "HEAD"]);
   const status = await commandVersion(runInRoot, "git", [
     "status",
@@ -48,26 +49,23 @@ export async function runLocalCheck({ root, run: runCommand = run }) {
   if (status)
     throw new Error("tracked source worktree is dirty; refusing to run the local checker");
 
-  const binary = join(root, "target/debug/fireemu");
+  const binary = resolve(root, executablePath);
   const executableSha256 = await sha256(binary);
   const configSha256 = await sha256(join(root, config));
   const runtimeInputs = Object.fromEntries(
     await Promise.all(
       [
-        "Cargo.toml",
-        "Cargo.lock",
+        "engine/Makefile",
         runner,
         "conformance/src/firestore-probe/sandbox-session.mjs",
       ].map(async (path) => [path, await sha256(join(root, path))]),
     ),
   );
   const commandVersions = {
-    cargo: await commandVersion(runInRoot, "cargo", ["--version"]),
     node: await commandVersion(runInRoot, "node", ["--version"]),
-    rustc: await commandVersion(runInRoot, "rustc", ["--version"]),
   };
   const { output } = await runCommand(
-    join(root, "target/debug/fireemu"),
+    binary,
     [
       "exec",
       "--config",
@@ -125,7 +123,7 @@ export async function runLocalCheck({ root, run: runCommand = run }) {
     `${JSON.stringify(
       {
         sourceHead,
-        executablePath: "target/debug/fireemu",
+        executablePath,
         executableSha256,
         executableSha256After,
         config,

@@ -1,0 +1,6 @@
+Profile	Stage	Read
+Emulator	WithLive	Metadata
+Emulator	WithLive	Media
+Emulator	AfterDelete	Metadata
+Emulator	AfterDelete	Media
+Strict	AfterDelete	Media

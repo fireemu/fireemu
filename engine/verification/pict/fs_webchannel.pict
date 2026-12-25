@@ -1,0 +1,14 @@
+# Combinations of Firestore WebChannel requests (native/services/femu_fs_webchannel.c). Reference is `Hub::handle` in webchannel.rs and body limits in `serve.rs`.
+# Session is the owner of the SID referenced by the request: none (no SID), live (live session of the same kind and origin), unknown (nonexistent SID), other_kind (Write/Listen mismatch), other_origin (session opened from another origin), ended (terminated).
+# test_fs_webchannel_pict_rows runs every row, checking that another client's SID cannot be read, written, or terminated (the other session remains intact).
+Profile: strict, emulator
+Kind: listen, write
+Request: handshake, forward, backchannel, terminate, oversized
+Session: none, live, unknown, other_kind, other_origin, ended
+Body: empty, small, exact_limit, over_limit
+
+IF [Request] = "handshake" THEN [Session] = "none";
+IF [Request] IN {"forward", "backchannel", "oversized"} THEN [Session] <> "none";
+IF [Request] = "oversized" THEN [Body] = "over_limit";
+IF [Body] = "over_limit" THEN [Request] = "oversized";
+IF [Request] IN {"backchannel", "terminate"} THEN [Body] = "empty";

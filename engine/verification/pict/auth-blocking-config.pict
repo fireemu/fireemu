@@ -1,0 +1,5 @@
+Profile: emulator, strict
+GlobalForward: omit, false, true
+BlockingShape: omit, empty, triggers_only, forward_false, forward_id_token, full
+
+IF [GlobalForward] <> "true" THEN [BlockingShape] <> "forward_id_token" AND [BlockingShape] <> "full";

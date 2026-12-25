@@ -1,6 +1,6 @@
 // Package fireemu provides a lightweight Go testing.TB wrapper for fireemu Test Worlds.
 //
-// It uses only the Go standard library and speaks the `fireemu up --ready-file ... --owner-stdin`
+// It speaks the `fireemu up --ready-file ... --owner-stdin`
 // readiness contract and Control REST API.
 package fireemu
 
@@ -23,6 +23,10 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"google.golang.org/api/option"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 const (
@@ -584,4 +588,30 @@ func timeoutOrDefault(configured, fallback time.Duration) time.Duration {
 		return fallback
 	}
 	return configured
+}
+
+// OwnerCredentials authenticates as the emulator owner. Use only with a local emulator.
+type OwnerCredentials struct{}
+
+// GetRequestMetadata attaches the owner token to each RPC.
+func (OwnerCredentials) GetRequestMetadata(context.Context, ...string) (map[string]string, error) {
+	return map[string]string{"authorization": "Bearer owner"}, nil
+}
+
+// RequireTransportSecurity permits plaintext emulator connections.
+func (OwnerCredentials) RequireTransportSecurity() bool { return false }
+
+// FirestoreClientOptions returns options for firestore.NewClient(ctx, w.ProjectID, opts...).
+// Leave FIRESTORE_EMULATOR_HOST unset so the Firestore SDK uses this world's endpoint.
+func (w *World) FirestoreClientOptions() ([]option.ClientOption, error) {
+	host := w.Environment["FIRESTORE_EMULATOR_HOST"]
+	if host == "" {
+		return nil, errors.New("fireemu: Firestore is not running in this world")
+	}
+	return []option.ClientOption{
+		option.WithEndpoint(host),
+		option.WithoutAuthentication(),
+		option.WithGRPCDialOption(grpc.WithTransportCredentials(insecure.NewCredentials())),
+		option.WithGRPCDialOption(grpc.WithPerRPCCredentials(OwnerCredentials{})),
+	}, nil
 }

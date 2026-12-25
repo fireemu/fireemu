@@ -82,6 +82,8 @@ apiMode = "native"
 
 ## 複合インデックス
 
+`strict`では、`(tags CONTAINS, owner ASC, createdAt DESC)`のように、最初の`orderBy`フィールドより前なら、`array-contains`または`array-contains-any`のフィールドを等価条件のフィールドの前後や間に置けます。並び順が一致するインデックスのマージやベクトルインデックスの事前フィルタにも同じ規則が適用されます。
+
 本番は、複合インデックスが定義されていないクエリを拒否します。公式エミュレータは複合インデックスを確認せずにすべてのクエリを実行するため、インデックスの不足はクエリが本番に到達して初めて表面化します。Fireemuは本番と同様に、`firestore.indexes.json`（`firebase.json`から参照）で宣言されたインデックスに対して各クエリを確認します。
 
 | `firestore.missingIndexes` | 挙動 |
@@ -200,6 +202,8 @@ missingIndexes = "report"
 
 v0.69.0以降、`fireemu exec --write-missing-indexes -- npm test`はテスト中に見つかったインデックスを終了時に追記します。名前付きデータベースを対象にする場合は`--write-missing-indexes=<file>`で出力先を指定してください。
 
+`--write-missing-indexes`はJSONをスペース2個でインデントし、末尾に改行を付けます。`firebase.json`の`firestore.indexes`が出力ファイルを参照していない場合は警告を表示します。
+
 ### `firestore.indexes.json`のチェック
 
 `strict`では、`firebase deploy`が拒否するものをFireemuも起動時に拒否します。Fireemuの実行中にファイルが変更された場合は、以前のインデックスを保持します。メッセージにはエントリが示され、`./firestore.indexes.json: indexes[0] (collection group notes): ...`のようにファイルのパスで始まります。以下の各拒否は、原因となるエントリと、本番が受け入れるエントリとあわせて示しています。
@@ -310,6 +314,8 @@ Fireemuは、次の形式を`firebase deploy`と同じように読み取りま�
 認証情報または[App Check](../app-check/)のために拒否されたWebChannelのListenまたはWriteのオープンは、HTTPトランスポートのネゴシエーションを200で完了し、その後、Web SDKが読み取れる終端の`UNAUTHENTICATED`または`PERMISSION_DENIED`プロトコルエラーを返します。無効なApp Checkの置き換え、または別のアプリのApp Checkの置き換えは、保持されたドキュメントを再送せず、終端のエラーだけを受け取ります。拒否されたオープンは、受け入れ済みセッションの容量を消費しません。このトランスポートの挙動はSDKプロトコルに従うものであり、記録された本番との互換性を主張するものではありません。
 
 ## トランザクションと履歴
+
+`readTime`はマイクロ秒精度で返されます。過去1時間以内なら、デーモンの起動前の時刻も`readTime`に指定できます。
 
 本番と同様に、Fireemuは直近1時間に書き込まれたドキュメントのすべてのバージョンを保持するため、`read_time`読み取り、読み取り専用トランザクション、再開されたリスナーがそれらを参照できます。トランザクションは、本番と同様に、読み取ったものをロックします。競合するgRPCとWebChannelの書き込みは、ランタイムワーカーを占有せずに待機します。待機中のCommitをキャンセルすると、そのリクエストのデッドロック待機は終了しますが、そのトランザクションは、コミット、ロールバック、または期限切れになるまで読み取りロックを保持します。
 

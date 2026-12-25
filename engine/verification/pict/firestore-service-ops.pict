@@ -1,0 +1,4 @@
+Transport: rest_json_v1, h2c_grpc_v1
+ValueMix: scalars_all, nested_map_array_ts, bytes_geopoint_ref, vector_sentinel
+WriteAndMask: create_doc, patch_update_mask, patch_precond_exists_ok, delete_precond_fail_412, commit_batch_transform
+QueryMode: point_get_with_mask, list_documents_paged, structured_query_composite_order_cursor, rules_denied_403

@@ -1,0 +1,6 @@
+{"case": "own", "storage": [401, "invalid ID token: token subject is not a known user"], "storage_meta": [401, "invalid ID token: token subject is not a known user"], "firestore": 200}
+{"case": "foreign", "storage": [403, "Permission denied."], "storage_meta": [403, "Permission denied."], "firestore": 403}
+{"case": "foreign-no-sub", "storage": [403, "Permission denied."], "storage_meta": [403, "Permission denied."], "firestore": 403}
+{"case": "foreign-tenant", "storage": [403, "Permission denied."], "storage_meta": [403, "Permission denied."], "firestore": 403}
+{"case": "own-other-user", "storage": [401, "invalid ID token: token subject is not a known user"], "storage_meta": [401, "invalid ID token: token subject is not a known user"], "firestore": 403}
+{"case": "empty-aud", "storage": [403, "Permission denied."], "storage_meta": [403, "Permission denied."], "firestore": 403}

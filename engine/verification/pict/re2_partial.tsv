@@ -1,0 +1,17 @@
+Body	Outer	Text
+emptyFirst	star	run
+lazyStar	star	run
+lazyStar	twicePlus	mixed
+lazyOptional	bounded	empty
+lazyOptional	twicePlus	run
+emptyFirst	twicePlus	empty
+lazyStar	bounded	run
+emptyFirst	optional	mixed
+lazyStar	optional	empty
+lazyOptional	optional	run
+lazyOptional	plus	run
+lazyOptional	star	empty
+lazyOptional	star	mixed
+lazyStar	plus	empty
+emptyFirst	bounded	mixed
+emptyFirst	plus	mixed

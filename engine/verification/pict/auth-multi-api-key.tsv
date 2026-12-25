@@ -1,0 +1,13 @@
+Profile	DefaultKeys	NamedSession	Route	KeyKind
+strict	none	registered	idtk_signup	unknown_key
+emulator	none	registered	idtk_signup	unknown_key
+strict	none	registered	securetoken	unknown_key
+strict	none	registered	idtk_signup	session_key
+strict	declared	registered	idtk_signup	default_key
+strict	none	none	idtk_signup	unknown_key
+strict	none	registered	admin_scoped	unknown_key
+emulator	declared	registered	securetoken	session_key
+emulator	declared	none	admin_scoped	default_key
+strict	declared	none	securetoken	default_key
+emulator	declared	none	admin_scoped	unknown_key
+strict	none	registered	admin_scoped	session_key

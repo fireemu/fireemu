@@ -1,0 +1,10 @@
+# Per-file test selection unit for tmtc (test_files in tmt.toml). List one suite name from test/test_main.c per line.
+# Groups run in filename order, so assign lower numbers to faster groups.
+test_mut_core_boundaries
+test_mut_core_cel_values
+test_mut_core_cel_call_graph
+test_mut_core_hashes
+test_mut_core_base32_hotp
+test_mut_core_rsa_limbs
+test_mut_core_chunked
+test_mut_core_h2_status_origin

@@ -1,0 +1,3 @@
+Hook: beforeCreate, beforeSignIn
+Update: unchanged, disabled, issuer, client, unrelated
+Profile: strict, exact

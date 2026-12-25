@@ -77,7 +77,7 @@ FAILED_PRECONDITION : <n> quer(y|ies) of this project were served with a missing
 请求指定了 Fireemu 不响应的 `Host`，这是针对 DNS rebinding 的防护。响应为 HTTP 403，状态为 `PERMISSION_DENIED`：
 
 ```text
-fireemu does not answer Host "evil.example": as a defence against DNS rebinding it answers localhost, IP addresses, names under .internal and the names listed in network.allowedHosts (...) (single-label names too with network.allowNonLoopbackHosts); see https://fireemu.github.io/fireemu/guides/ci-and-containers/#host-names-the-emulators-answer
+fireemu does not answer Host "evil.example": as a defence against DNS rebinding it answers localhost, IP addresses, names under .internal and the names listed in network.allowedHosts (...) (single-label names too with network.allowNonLoopbackHosts); see https://fireemu.github.io/guides/ci-and-containers/#host-names-the-emulators-answer
 ```
 
 如果你的某个客户端使用该名称（隧道、`/etc/hosts` 中的名称、Compose 服务名），请将其列出：
@@ -123,6 +123,22 @@ Fireemu 还会在标准错误上写出 `refused Host` 警告，每个名称一�
 - 对于兼容性问题，说明你是与生产环境 Firebase 还是与官方模拟器进行比较，以及预期结果和实际结果。
 
 在分享配置文件或日志之前，请移除凭据和个人信息。
+
+## 失败诊断包
+
+要在 CI 运行失败时将安全规则拒绝记录（Firestore、Realtime Database 和 Storage）、缺失的复合索引以及 Functions 错误收集到一份已脱敏的 JSON 报告中，请向 `exec` 传入 `--dump-on-failure <path>`：
+
+```sh
+npx fireemu exec --dump-on-failure ./fireemu-diag.json -- npm test
+```
+
+仅当命令以非零状态码退出或被信号终止时，才会以 `0600` 权限原子写入该文件（拒绝符号链接、目录和 FIFO）。要从正在运行的套件获取相同的脱敏诊断包，请运行：
+
+```sh
+npx fireemu ctl diagnose
+```
+
+令牌、PEM 私钥、Cookie、JSON 中的密码以及 URL 中嵌入的凭据都会自动脱敏。
 
 ## 相关内容
 

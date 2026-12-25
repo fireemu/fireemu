@@ -1,6 +1,6 @@
 # Fireemu JVM Test World SDK (Java / Kotlin)
 
-Zero-dependency Java 11+ / Kotlin Test World wrapper and JUnit 5 extension for [Fireemu](https://fireemu.github.io/fireemu/).
+Zero-dependency Java 11+ / Kotlin Test World wrapper and JUnit 5 extension for [Fireemu](https://fireemu.github.io/).
 
 ## Prerequisites
 

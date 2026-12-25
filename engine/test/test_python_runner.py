@@ -1,0 +1,379 @@
+"""Unit tests of the bundled Python runner (tools/runner-python/fireemu_runner).
+
+    python3 -B test/test_python_runner.py        (from engine/, part of `make test`)
+
+The source supervision tests need only the standard library. The Auth trigger tests need `firebase-functions` 0.7.0 or later,
+the first release with `on_user_created` and `on_user_deleted`, and are skipped without it.
+"""
+
+import contextlib
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import tracemalloc
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools" / "runner-python"))
+os.environ.setdefault("GCLOUD_PROJECT", "demo-proj")
+
+from fireemu_runner import framing, reload  # noqa: E402
+
+try:
+    from firebase_functions import identity_fn, options
+
+    AUTH_EVENTS = hasattr(identity_fn, "on_user_created")
+except ImportError:
+    AUTH_EVENTS = False
+
+
+class Ignored(unittest.TestCase):
+    """`functions.ignore` as firebase-tools' `createIgnoreMatcher` reads it: minimatch 3 with `matchBase` and `dot`."""
+
+    def check(self, pattern, matching, others):
+        for path in matching:
+            self.assertTrue(reload.ignored(path, [pattern], "/src/fn"), f"{pattern} should cover {path}")
+        for path in others:
+            self.assertFalse(reload.ignored(path, [pattern], "/src/fn"), f"{pattern} should not cover {path}")
+
+    def test_a_pattern_without_a_slash_names_the_last_segment(self):
+        self.check("build", ["build", "a/build"], ["build.py", "build/a.py", "rebuild"])
+        self.check("*.log", ["x.log", "a/b/x.log", ".log"], ["x.log.py", "log"])
+        self.check("firebase-debug.*.log", ["firebase-debug.1.log"], ["firebase-debug.log"])
+        self.check("?.py", ["a.py", "d/b.py"], ["ab.py"])
+
+    def test_a_pattern_with_a_slash_is_anchored(self):
+        self.check("deployment/*", ["deployment/a", "deployment/.env"], ["deployment", "x/deployment/a", "deployment/a/b"])
+        self.check("a/*/c", ["a/b/c"], ["a/c", "a/b/b/c"])
+
+    def test_globstars_cross_directories(self):
+        self.check("**/dist/**", ["dist/a", "a/dist/b/c", "a/b/dist/.x"], ["dist", "a/dist", "distant/a"])
+        self.check("deployment/**", ["deployment/a", "deployment/a/b"], ["deployment", "x/deployment/a"])
+        self.check("a/**/z", ["a/z", "a/b/z", "a/b/c/z"], ["a", "z", "a/zz"])
+        self.check("**/node", ["node", "a/node"], ["a/node/b"])
+
+    def test_braces_and_classes(self):
+        self.check("{dist,out}/*.js", ["dist/a.js", "out/b.js"], ["src/a.js", "dist/a/b.js"])
+        self.check("v{1..3}", ["v1", "a/v3"], ["v4", "v"])
+        self.check("[ab].py", ["a.py", "b.py"], ["c.py"])
+        self.check("[!ab].py", ["c.py"], ["a.py"])
+
+    def test_negation_covers_everything_else(self):
+        self.check("!*.py", ["a.js", "dir"], ["a.py", "dir/a.py"])
+
+    def test_an_absolute_pattern_names_the_path_on_disk(self):
+        self.check("/src/fn/out/**", ["out/a"], ["other/a"])
+
+    def test_comments_blank_entries_and_no_patterns(self):
+        self.check("#build", [], ["#build", "build"])
+        self.check("", [], ["a", "a/b"])
+        self.assertFalse(reload.ignored("a", []))
+        self.assertTrue(reload.ignored("a/x.pyc", ["b", "a/*.pyc"]))
+
+    def test_a_capture_changes_only_with_covered_sources(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "main.py").write_text("one")
+            for name in ("deployment", "pkg/dist"):
+                (root / name).mkdir(parents=True)
+            patterns = ["deployment/*", "**/dist/**"]
+            before = reload.capture(root, patterns=patterns)[0]
+            (root / "deployment" / "out.json").write_text("x")
+            (root / "pkg" / "dist" / "bundle.py").write_text("x")
+            self.assertEqual(reload.capture(root, patterns=patterns)[0], before)
+            (root / "pkg" / "helper.py").write_text("x")
+            self.assertNotEqual(reload.capture(root, patterns=patterns)[0], before)
+
+    def test_an_unusable_pattern_covers_nothing_and_is_reported_once(self):
+        # A reversed range is no regular expression, and an unclosed class is a literal bracket.
+        for pattern in ("[z-a]", "![z-a]", "a/[z-a]/*", "@([z-a]|b)"):
+            reload._compile_glob.cache_clear()
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                self.check(pattern, [], ["a", "z", "b", "a/b", "main.py"])
+            self.assertEqual(stderr.getvalue().count("\n"), 1, stderr.getvalue())
+            self.assertIn(repr(pattern), stderr.getvalue())
+        self.check("[]", ["[]"], ["a", "main.py"])
+        self.check("[ab", ["[ab"], ["a", "b"])
+        # The usable patterns beside it still count.
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertTrue(reload.ignored("x.log", ["[z-a]", "*.log"], "/src/fn"))
+
+    def test_brace_expansion_is_bounded(self):
+        self.check("v{1..256}", ["v1", "v256"], ["v257"])
+        self.check("v{256..1}", ["v1", "v256"], ["v0"])
+        self.check("{a,b}" * 8, ["abababab"], ["ababababa"])
+        for pattern in ("v{1..257}", "v{257..1}", "!v{1..257}", "{1..999999}{1..999999}{1..999999}", "{a,b}" * 9,
+                        "{a,b}" * 4000, "{" + ",".join("x" * 257) + "}", "{{1..200},{1..200}}", "{" * 5000 + "}" * 5000):
+            reload._compile_glob.cache_clear()
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                self.check(pattern, [], ["v1", "11", "x", "ababababa", "main.py"])
+            self.assertIn("is not a usable pattern", stderr.getvalue())
+            self.assertLess(len(stderr.getvalue()), 512)
+
+    def test_a_wide_range_is_refused_before_it_is_written_out(self):
+        reload._compile_glob.cache_clear()
+        tracemalloc.start()
+        self.addCleanup(tracemalloc.stop)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertFalse(reload.ignored("v1", ["v{-999999..999999}"], "/src/fn"))
+        self.assertLess(tracemalloc.get_traced_memory()[1], 1 << 20)
+
+
+class Snapshots(unittest.TestCase):
+    def test_one_worker_per_name(self):
+        first = {"name": "echo", "region": "us"}
+        other = {"name": "work"}
+        plan = [first, other, dict(first, region="asia"), other]
+        self.assertEqual(list(reload._worker_specs(plan)), [first, other])
+
+    """A snapshot of the source lies in another directory, and the patterns still name the source."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.source = Path(directory.name).resolve() / "fn"
+        (self.source / "out").mkdir(parents=True)
+        (self.source / "venv").mkdir()
+        (self.source / "main.py").write_text("one")
+        (self.source / "out" / "a.txt").write_text("x")
+        self.snapshot = self.source.parent / "snapshot"
+        # Every one of these reads differently against the snapshot's own path.
+        self.rooted = [f"{self.source}/out/**", "**/fn/out/**", "!**/fn/main.py", f"{self.source}/main.py"]
+
+    def test_the_source_and_its_snapshot_have_one_stamp(self):
+        self.snapshot.mkdir()
+        reload.capture(self.source, self.snapshot)
+        for patterns in [[], ["out/**"], *([pattern] for pattern in self.rooted)]:
+            with self.subTest(patterns=patterns):
+                expected = reload.capture(self.source, patterns=patterns)[0]
+                self.assertEqual(reload.capture(self.snapshot, patterns=patterns, match_root=self.source)[0], expected)
+        for pattern in self.rooted:
+            self.assertNotEqual(reload.capture(self.snapshot, patterns=[pattern])[0],
+                                reload.capture(self.source, patterns=[pattern])[0], pattern)
+
+    def test_an_edit_reloads_under_rooted_patterns(self):
+        """Run the supervisor with a worker that only says hello, and answer it as the daemon does."""
+        script = self.source.parent / "runner.py"
+        script.write_text(
+            "import json, os, sys\n"
+            f"sys.path.insert(0, {str(Path(reload.__file__).resolve().parents[1])!r})\n"
+            "from fireemu_runner import framing, reload\n"
+            "if 'FIREEMU_SNAPSHOT_SOURCE' not in os.environ:\n"
+            "    sys.exit(reload.supervise(sys.argv[1:]))\n"
+            "text = open(os.path.join(os.environ['FIREEMU_SNAPSHOT_SOURCE'], 'main.py')).read()\n"
+            "framing.FrameWriter(sys.stdout.buffer).write({'type': 'hello', 'manifest': {'functions': []}, 'httpPort': None, 'text': text})\n"
+            "sys.stdin.buffer.read()\n")
+        environment = {key: value for key, value in os.environ.items() if not key.startswith("FIREEMU_")}
+        process = subprocess.Popen([sys.executable, "-B", str(script), "--source", str(self.source)], env=environment,
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        watchdog = threading.Timer(60, process.kill)
+        watchdog.start()
+        errors = []
+        drain = threading.Thread(target=lambda: errors.append(process.stderr.read()))
+        drain.start()
+        try:
+            writer = framing.FrameWriter(process.stdin)
+
+            def expect(kind):
+                payload = framing.read_payload(process.stdout)
+                self.assertIsNotNone(payload, "the supervisor ended")
+                message = json.loads(payload)
+                self.assertEqual(message["type"], kind)
+                return message
+
+            def load(generation):
+                expect("python:refresh")
+                writer.write({"type": "python:environment", "ignore": [self.rooted[0], self.rooted[1], "[z-a]"],
+                              "variables": {}, "secrets": {}})
+                text = expect("hello")["text"]
+                writer.write({"type": "python:accept", "generation": generation})
+                self.assertTrue(expect("python:activated")["ok"])
+                return text
+
+            self.assertEqual(load(1), "one")
+            (self.source / "out" / "a.txt").write_text("a covered edit")
+            (self.source / "main.py").write_text("two")
+            self.assertEqual(load(2), "two")
+            writer.write({"type": "shutdown"})
+            self.assertEqual(process.wait(timeout=30), 0)
+        finally:
+            watchdog.cancel()
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            drain.join()
+            process.stdin.close()
+            process.stdout.close()
+            process.stderr.close()
+        self.assertNotIn(b"changed during snapshot", errors[0])
+
+
+@unittest.skipUnless(AUTH_EVENTS, "needs firebase-functions 0.7.0")
+class AuthEvents(unittest.TestCase):
+    CREATED = "google.firebase.auth.user.v2.created"
+    DELETED = "google.firebase.auth.user.v2.deleted"
+
+    def trigger(self, function):
+        from fireemu_runner import manifest
+
+        # The endpoint as the SDK declares it, which is what the runner reads.
+        event_trigger = function.__firebase_endpoint__.eventTrigger
+        return manifest._event_trigger(event_trigger)
+
+    def deliver(self, function, event):
+        from fireemu_runner import dispatch
+
+        dispatch._deliver("auth", function, event)
+
+    def event(self, kind, user, **attributes):
+        return {
+            "specversion": "1.0", "id": "e1", "type": f"google.firebase.auth.user.v2.{kind}",
+            "source": "//identitytoolkit.googleapis.com/projects/demo-proj", "subject": "users/u1",
+            "time": "2026-01-02T03:04:05.678Z", "datacontenttype": "application/json",
+            "data": {"oldValue" if kind == "deleted" else "value": user}, **attributes,
+        }
+
+    USER = {
+        "uid": "u1", "email": "a@example.com", "emailVerified": True, "disabled": False, "customClaims": {"role": "x"},
+        "metadata": {"createTime": "2026-01-02T03:04:05Z", "lastSignInTime": "2026-01-02T03:04:06Z"},
+        "providerData": [{"uid": "a@example.com", "providerId": "password", "email": "a@example.com"}],
+    }
+
+    def test_the_manifest_keeps_a_tenant_filter(self):
+        def handler(event):
+            del event
+
+        self.assertEqual(self.trigger(identity_fn.on_user_created()(handler)), {"type": "auth", "eventType": self.CREATED})
+        self.assertEqual(self.trigger(identity_fn.on_user_deleted(tenant_id="acme-1")(handler)),
+                         {"type": "auth", "eventType": self.DELETED, "tenantId": "acme-1"})
+        self.assertEqual(self.trigger(identity_fn.on_user_created(tenant_id=options.IS_NOT_TENANT)(handler)),
+                         {"type": "auth", "eventType": self.CREATED})
+
+    def test_the_handler_gets_the_user(self):
+        seen = []
+        self.deliver(identity_fn.on_user_created()(seen.append), self.event("created", self.USER))
+        self.deliver(identity_fn.on_user_deleted()(seen.append), self.event("deleted", self.USER, tenantid="acme-1"))
+        self.assertEqual([event.type for event in seen], [self.CREATED, self.DELETED])
+        self.assertEqual([event.tenant_id for event in seen], [None, "acme-1"])
+        for event in seen:
+            self.assertEqual((event.data.uid, event.data.email, event.subject), ("u1", "a@example.com", "users/u1"))
+            self.assertEqual(event.data.provider_data[0].uid, "a@example.com")
+            self.assertEqual(event.data.metadata.creation_time.isoformat(), "2026-01-02T03:04:05+00:00")
+            self.assertEqual(event.data.custom_claims, {"role": "x"})
+
+    def test_the_sdk_skips_tenant_users_for_is_not_tenant(self):
+        seen = []
+        function = identity_fn.on_user_created(tenant_id=options.IS_NOT_TENANT)(seen.append)
+        self.deliver(function, self.event("created", self.USER, tenantid="acme-1"))
+        self.assertEqual(seen, [])
+        self.deliver(function, self.event("created", self.USER))
+        self.assertEqual(len(seen), 1)
+
+
+@unittest.skipUnless("firebase_functions" in sys.modules, "requires firebase-functions")
+class RegionalDelivery(unittest.TestCase):
+    def test_http_regions(self):
+        from firebase_functions import https_fn
+        from fireemu_runner.manifest import build_manifest
+        from fireemu_runner.serve import RunnerRouter
+        from werkzeug.test import Client
+
+        @https_fn.on_request(region=["us-central1", "asia-northeast1"])
+        def echo(req):
+            return https_fn.Response("ok")
+
+        functions = {"echo": echo}
+        client = Client(RunnerRouter(functions, build_manifest(functions), "demo", "secret"))
+        for region, status in [("us-central1", 200), ("asia-northeast1", 200), ("unknown", 404)]:
+            response = client.get(f"/demo/{region}/echo", headers={"x-fireemu-runner-secret": "secret"})
+            self.assertEqual(response.status_code, status)
+            response.close()
+
+    def test_task_headers(self):
+        import base64
+        from itertools import product
+        from fireemu_runner.dispatch import _deliver_task
+
+        for strict, retry, oidc in product((False, True), repeat=3):
+            seen = {}
+            def handler(request):
+                seen.update(request.headers)
+                return "ok"
+
+            schedule = "1970-01-01T00:00:01.123456789Z"
+            event = {"id": "id", "body": "e30=", "scheduleTime": schedule,
+                     "headers": {"User-Agent": "custom", "X-Google-Test": "custom", "Authorization": "custom",
+                                 "Host": "bad.example", "X-CloudTasks-TaskName": "custom"}}
+            if oidc:
+                event["oidc"] = {"serviceAccountEmail": "worker@example.com", "audience": "local"}
+            message = {"event": event, "taskStrict": strict, "attempt": 1 + retry, "taskEpochSeconds": 123}
+            if retry:
+                message.update(taskPreviousResponse=503, taskRetryReason="unavailable")
+            self.assertEqual(_deliver_task(handler, message, {"name": "work"}), 200)
+            headers = {key.lower(): value for key, value in seen.items()}
+            self.assertNotEqual(headers["host"], "bad.example")
+            self.assertEqual(headers["x-cloudtasks-taskname"], "id")
+            self.assertEqual(headers["user-agent"], "Google-Cloud-Tasks" if strict else "custom")
+            self.assertEqual(headers["x-cloudtasks-tasketa"], "1.123456" if strict else schedule)
+            self.assertEqual(headers.get("x-google-test"), None if strict else "custom")
+            self.assertEqual(headers.get("x-cloudtasks-taskretryreason"), "unavailable" if strict and retry else None)
+            if strict and oidc:
+                header, payload, signature = headers["authorization"].split(".")
+                self.assertEqual((header, signature), ("Bearer eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0", ""))
+                self.assertEqual(json.loads(base64.urlsafe_b64decode(payload + "==")), {
+                    "aud": "local", "email": "worker@example.com", "email_verified": True,
+                    "iat": 123, "exp": 3723, "iss": "https://accounts.google.com", "sub": "03169121373824157188"})
+            else:
+                self.assertEqual(headers["authorization"], "custom")
+
+    def test_sparse_task_headers(self):
+        from fireemu_runner.dispatch import _deliver_task
+
+        event = {"id": "id", "body": "e30=", "scheduleTime": "1969-12-31T23:59:59.500Z",
+                 "oidc": {"serviceAccountEmail": "worker@example.com", "audience": "local"}}
+        for extra, reason in [({"attempt": 2}, ""), ({"taskPreviousResponse": 503}, ""), ({"taskRetryReason": "busy"}, "busy")]:
+            def handler(request):
+                self.assertEqual(request.headers["X-CloudTasks-TaskRetryReason"], reason)
+                self.assertEqual(request.headers["X-CloudTasks-TaskETA"], "-0.500000")
+                self.assertTrue(request.headers["Authorization"].startswith("Bearer "))
+                return "ok"
+
+            _deliver_task(handler, {"event": event, "taskStrict": True, **extra}, {"name": "work"})
+
+    def test_task_delivery(self):
+        import base64
+        from firebase_functions import tasks_fn
+        from fireemu_runner.dispatch import Dispatcher
+        from fireemu_runner.manifest import build_manifest
+
+        seen = []
+
+        @tasks_fn.on_task_dispatched()
+        def work(req):
+            if req.data == "fail":
+                raise RuntimeError("task rejected")
+            seen.append((req.data, req.raw_request.headers["X-CloudTasks-TaskName"]))
+
+        functions = {"work": work}
+        worker = Dispatcher(functions, build_manifest(functions), None)
+        event = {"body": base64.b64encode(b'{"data":42}').decode(), "id": "job"}
+        message = {"trigger": "tasks", "function": "work", "event": event}
+        metadata = {}
+        self.assertIsNone(worker._deliver_held(message, metadata))
+        self.assertEqual(metadata["taskStatus"], 200)
+        self.assertEqual(seen, [(42, "job")])
+        event["body"] = base64.b64encode(b'{"data":"fail"}').decode()
+        with self.assertLogs(level="WARNING"):
+            self.assertIsNotNone(worker._deliver_held(message, metadata))
+        self.assertEqual(metadata["taskStatus"], 500)
+        self.assertEqual(len(seen), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
