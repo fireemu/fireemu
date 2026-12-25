@@ -642,19 +642,39 @@ static FEMU_TEST_NOINLINE void test_cov_hosting_rc_hosting_routes_and_headers(vo
     h.project_dir = tmp;
     CHECK(mkdirat(root, "node_modules", 0700) == 0);
     CHECK(mkdirat(root, "node_modules/firebase", 0700) == 0);
-    cov_hr_write_text_at(root, "node_modules/firebase/firebase-app.js", "localSDK()");
-    CHECK(symlinkat("firebase-app.js", root, "node_modules/firebase/firebase-link.js") == 0);
-    cov_hr_hosting_exchange_ex(srv, "GET", "/__/firebase/10.0.0/firebase-app.js", NULL, 0U, true, resp, sizeof(resp));
-    CHECK(cov_hr_hosting_status(resp) == 200 && strstr(resp, "application/javascript; charset=utf-8") && strstr(resp, "localSDK()"));
-    const char *bad[] = {"/__/firebase/../firebase-app.js", "/__/firebase/10/sub/firebase-app.js",
-                         "/__/firebase/10/%2ffirebase-app.js", "/__/firebase/10/firebase-link.js"};
+    cov_hr_write_text_at(root, "node_modules/firebase/firebase-app-compat.js", "localSDK()");
+    cov_hr_write_text_at(root, "node_modules/firebase/firebase--compat.js", "emptyName()");
+    cov_hr_write_text_at(root, "node_modules/firebase/firebase-auth.js", "modularSDK()");
+    CHECK(symlinkat("firebase-app-compat.js", root, "node_modules/firebase/firebase-link-compat.js") == 0);
+    CHECK(symlinkat("firebase-app-compat.js", root, "node_modules/firebase/firebase-link.js") == 0);
+    for (int linked = 0; linked < 2; ++linked) {
+      if (linked) {
+        CHECK(renameat(root, "node_modules/firebase", root, "package") == 0);
+        CHECK(symlinkat("../package", root, "node_modules/firebase") == 0);
+      }
+      cov_hr_hosting_exchange_ex(srv, "GET", "/__/firebase/10.0.0/firebase-app-compat.js", NULL, 0U, true, resp, sizeof(resp));
+      CHECK(cov_hr_hosting_status(resp) == 200 && strstr(resp, "application/javascript; charset=utf-8") && strstr(resp, "localSDK()"));
+      const char *unsupported[] = {"firebase-auth.js", "firebase--compat.js", "firebase-link.js", "firebase-link-compat.js", "firebase-missing-compat.js"};
+      for (size_t i = 0; i < sizeof(unsupported)/sizeof(*unsupported); ++i) {
+        char url[128];
+        snprintf(url, sizeof url, "/__/firebase/10/%.90s", unsupported[i]);
+        cov_hr_hosting_exchange_ex(srv, "GET", url, NULL, 0U, true, resp, sizeof(resp));
+        CHECK(cov_hr_hosting_status(resp) == 503 && strstr(resp, "firebase-*-compat.js") && strstr(resp, "bundler"));
+      }
+    }
+    const char *bad[] = {"/__/firebase/../firebase-app-compat.js", "/__/firebase/10/sub/firebase-app-compat.js",
+                         "/__/firebase/10/%2ffirebase-app-compat.js"};
     for (size_t i = 0; i < sizeof(bad)/sizeof(*bad); ++i) {
       cov_hr_hosting_exchange_ex(srv, "GET", bad[i], NULL, 0U, true, resp, sizeof(resp));
       CHECK(cov_hr_hosting_status(resp) != 200 && !strstr(resp, "localSDK()"));
     }
-    CHECK(unlinkat(root, "node_modules/firebase/firebase-link.js", 0) == 0);
-    CHECK(unlinkat(root, "node_modules/firebase/firebase-app.js", 0) == 0);
-    CHECK(unlinkat(root, "node_modules/firebase", AT_REMOVEDIR) == 0);
+    CHECK(unlinkat(root, "node_modules/firebase", 0) == 0);
+    CHECK(unlinkat(root, "package/firebase-link.js", 0) == 0);
+    CHECK(unlinkat(root, "package/firebase-link-compat.js", 0) == 0);
+    CHECK(unlinkat(root, "package/firebase-app-compat.js", 0) == 0);
+    CHECK(unlinkat(root, "package/firebase--compat.js", 0) == 0);
+    CHECK(unlinkat(root, "package/firebase-auth.js", 0) == 0);
+    CHECK(unlinkat(root, "package", AT_REMOVEDIR) == 0);
     CHECK(unlinkat(root, "node_modules", AT_REMOVEDIR) == 0);
 
     cov_hr_hosting_exchange_ex(srv, "GET", "/__/auth/handler", NULL, 0U, true, resp, sizeof(resp));

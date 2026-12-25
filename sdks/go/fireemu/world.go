@@ -496,12 +496,16 @@ func (w *World) awaitIdle(ctx context.Context, scope string, timeoutSeconds int,
 	if err != nil || !check {
 		return idle, err
 	}
-	after, err := w.request(ctx, "GET", path, nil)
-	if err != nil {
-		return nil, err
+	after, ok := idle["status"].(map[string]any)
+	var idleEvents float64
+	if !ok {
+		after, err = w.request(ctx, "GET", path, nil)
+		if err != nil {
+			return nil, err
+		}
+		idleEvents, _ = failureCounts(idle)
 	}
 	endEvents, endTasks := failureCounts(after)
-	idleEvents, _ := failureCounts(idle)
 	newEvents, newTasks := max(endEvents, idleEvents)-events, endTasks-tasks
 	if newEvents > 0 || newTasks > 0 {
 		return nil, fmt.Errorf("background functions failed during AwaitIdle: %.0f dead-lettered event(s), %.0f failed task(s)", max(newEvents, 0), max(newTasks, 0))

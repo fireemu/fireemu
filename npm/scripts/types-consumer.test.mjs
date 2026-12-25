@@ -11,7 +11,7 @@ import { prepareLauncher } from './prepare-launcher.mjs';
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const compiler = process.env.FIREEMU_TYPESCRIPT_PATH ?? join(root, 'ui/node_modules/.bin/tsc');
 const consumer = `
-import { createTestWorld, withClonedWorld, withTestWorld, type CloneWorldOptions, type FaultRule, type TestWorld, type TestWorldHostingSite, type TestWorldOptions } from 'fireemu/testing';
+import { createTestWorld, withClonedWorld, withTestWorld, type BrowserInitArgument, type CloneWorldOptions, type FaultRule, type TestWorld, type TestWorldHostingSite, type TestWorldOptions } from 'fireemu/testing';
 import { createControlClient } from 'fireemu/control';
 type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
 type Check<T extends true> = T;
@@ -30,7 +30,7 @@ const readonlyOptions: TestWorldOptions = options;
 // @ts-expect-error service selections are readonly inputs
 readonlyOptions.services?.push('auth');
 const world = await createTestWorld(options);
-await world.wireBrowser({ async addInitScript() {} }, { globalName: 'myWorld' });
+await world.wireBrowser({ async addInitScript(_script, arg: BrowserInitArgument) { const name: string = arg.name; } }, { globalName: 'myWorld' });
 await world.awaitIdle({ failOnError: true });
 // @ts-expect-error failOnError must be boolean
 await world.awaitIdle({ failOnError: 1 });

@@ -28,12 +28,15 @@ static inline size_t hosting_sdk_component(_array const uint8_t *s, size_t n)
 #undef SDK_BYTE
 
 /* Offset of the filename in version/filename, or n for a missing separator or invalid suffix. */
+#define SDK_COMPAT(s,n) (s[n-10] == 45 && s[n-9] == 99 && s[n-8] == 111 && s[n-7] == 109 && s[n-6] == 112 && s[n-5] == 97 && s[n-4] == 116 && s[n-3] == 46 && s[n-2] == 106 && s[n-1] == 115)
 static inline size_t hosting_sdk_filename(_array const uint8_t *s, size_t n, size_t sep)
   _requires(n <= s._length && sep <= n)
-  _ensures(return == ((sep > 0 && n - sep >= 5 && s[sep] == 47 && s[n-3] == 46 && s[n-2] == 106 && s[n-1] == 115) ? sep + 1 : n))
+  _ensures(return == ((sep > 0 && n - sep >= 21 && s[sep] == 47 && SDK_COMPAT(s,n)) ? sep + 1 : n))
 {
-  if (sep == 0U || n - sep < 5U) return n;
-  if (s[sep] != 47U || s[n-3] != 46U || s[n-2] != 106U || s[n-1] != 115U) return n;
+  /* Slash, firebase-, at least one name byte, and -compat.js. */
+  if (sep == 0U || n - sep < 21U) return n;
+  if (s[sep] != 47U || !SDK_COMPAT(s,n)) return n;
   return sep + 1U;
 }
+#undef SDK_COMPAT
 #endif

@@ -491,6 +491,7 @@ export interface CloneWorldOptions {
 }
 
 export interface WireBrowserOptions {
+  /** Must be non-empty. The names __proto__, constructor and prototype are reserved. */
   readonly globalName?: string;
 }
 
@@ -498,7 +499,7 @@ export interface BrowserTarget {
   addInitScript(script: (arg: BrowserInitArgument) => void, arg: BrowserInitArgument): Promise<unknown> | void;
 }
 
-interface BrowserInitArgument {
+export interface BrowserInitArgument {
   name: string;
   payload: Pick<TestWorld, 'endpoints' | 'sdkConfig' | 'projectId'> & { profile: string };
 }

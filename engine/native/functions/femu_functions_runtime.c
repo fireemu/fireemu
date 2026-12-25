@@ -375,6 +375,7 @@ struct femu_fn_runtime {
     bool python;
     uint8_t rejection[1024];
     size_t rejection_len;
+    bool has_rejection;
     uint64_t revision;
   } sources[FEMU_FN_CODEBASE_LIMIT];
   uint8_t owner[FEMU_FN_MAX_FUNCTIONS];
@@ -2230,11 +2231,12 @@ static void rt_source_owners(femu_fn_runtime_t *rt, const femu_json_val_t *frame
 
 static void rt_python_rejection(femu_fn_runtime_t *rt, size_t index, femu_slice_t message) {
   size_t len = (size_t)femu_fn_rt_clip(message.len, sizeof rt->sources[index].rejection);
-  bool same = femu_fn_rt_bytes_eq(rt->sources[index].rejection, rt->sources[index].rejection_len, message.ptr, len);
+  bool same = rt->sources[index].has_rejection && femu_fn_rt_bytes_eq(rt->sources[index].rejection, rt->sources[index].rejection_len, message.ptr, len);
   uint32_t notice = femu_reload_notice(same, rt->hello_received);
   if (!notice) return;
   memcpy(rt->sources[index].rejection, message.ptr, len);
   rt->sources[index].rejection_len = len;
+  rt->sources[index].has_rejection = true;
   fn_dynbuf_t quoted;
   fn_db_init(&quoted, 256U);
   fn_db_put_json_str(&quoted, (const char *)message.ptr, len);
@@ -2341,7 +2343,7 @@ static void rt_python_activated(femu_fn_runtime_t *rt, const femu_json_val_t *fr
     }
     return;
   }
-  rt->sources[0].rejection_len = 0U;
+  rt->sources[0].has_rejection = false;
   uint64_t old = rt->python_generation++;
   rt->sources[0].revision = old;
   rt->trigger_generation = old;
@@ -2384,7 +2386,7 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
     bool given = id && id->kind == FEMU_JSON_INT64;
     if (femu_fn_rt_owner_index(given, given ? id->u.int64_val : 0, rt->source_count)) {
       size_t index = (size_t)id->u.int64_val;
-      rt->sources[index].rejection_len = 0U;
+      rt->sources[index].has_rejection = false;
       ++rt->sources[index].revision;
       ++rt->trigger_generation;
       fprintf(stderr, "note: functions[%s]: reloaded generation %" PRIu64 "\n", rt->sources[index].name, rt->sources[index].revision);

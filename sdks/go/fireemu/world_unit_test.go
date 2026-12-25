@@ -366,14 +366,22 @@ func TestAwaitIdleFailures(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		if strings.HasSuffix(r.URL.Path, "/functions") {
-			pair := counts[calls]
+			var pair [2]int
+			if calls < len(counts) {
+				pair = counts[calls]
+			} // Later GETs simulate a restore to zero.
 			calls++
 			json.NewEncoder(w).Encode(map[string]any{"deadLettered": pair[0], "tasks": map[string]int{"failedTotal": pair[1]}})
 			return
 		}
 		idle := map[string]any{"idle": true}
-		if calls == 7 {
+		switch calls {
+		case 7:
 			idle["deadLettered"] = 4
+		case 9:
+			idle["status"] = map[string]any{"deadLettered": 0, "tasks": map[string]int{"failedTotal": 1}}
+		case 10:
+			idle["status"] = map[string]any{"deadLettered": 1, "tasks": map[string]int{"failedTotal": 0}}
 		}
 		json.NewEncoder(w).Encode(idle)
 	}))
@@ -391,10 +399,15 @@ func TestAwaitIdleFailures(t *testing.T) {
 		t.Error("unexpected status requests")
 	}
 	mu.Unlock()
-	for _, want := range []string{"", "1 dead-lettered", "1 failed task", "1 dead-lettered"} {
+	for _, want := range []string{"", "1 dead-lettered", "1 failed task", "1 dead-lettered", "1 failed task", "1 dead-lettered"} {
 		_, err := world.AwaitIdleWithOptions("", 0, fireemu.AwaitIdleOptions{FailOnError: true})
 		if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
 			t.Fatalf("want %q, got %v", want, err)
 		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if calls != len(counts)+2 {
+		t.Errorf("unexpected status requests: %d", calls)
 	}
 }

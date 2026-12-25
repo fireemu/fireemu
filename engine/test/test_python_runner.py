@@ -146,6 +146,17 @@ class Snapshots(unittest.TestCase):
         # Every one of these reads differently against the snapshot's own path.
         self.rooted = [f"{self.source}/out/**", "**/fn/out/**", "!**/fn/main.py", f"{self.source}/main.py"]
 
+    def test_discovery_skips_dependency_frames(self):
+        for folder in ("venv", ".venv", "lib/site-packages", "lib/dist-packages"):
+            with self.subTest(folder=folder):
+                dependency = compile("raise ValueError('bad')", str(self.source / folder / "dep.py"), "exec")
+                try:
+                    exec(compile("exec(dependency)", str(self.source / "main.py"), "exec"), {"dependency": dependency})
+                except ValueError as error:
+                    self.assertEqual(diagnostics.discovery_failure(error, self.source), "main.py:1: ValueError: bad")
+                else:
+                    self.fail("dependency did not raise")
+
     def test_discovery_reports_the_innermost_user_frame(self):
         path = self.source / "out" / "handlers.py"
         try:

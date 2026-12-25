@@ -283,7 +283,7 @@ export async function supervise({
     child.once("exit", () => {
       // A lone shared worker uses the daemon's established restart and manifest reconciliation path.
       const restart = published && !isolated && bases.length === 1 && workers.get(bases[0].key) === worker;
-      fail(new Error("Functions worker exited"));
+      // Buffered Python diagnostics can still arrive before close.
       if (restart) stop(1, true);
     });
     child.once("close", () => fail(new Error("Functions worker exited")));

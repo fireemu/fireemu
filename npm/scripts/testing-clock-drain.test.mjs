@@ -9,7 +9,7 @@ import { createTestWorld } from '../fireemu/testing.mjs';
 async function startMockClockWorld(t, initialTasksMs, failure, services = ['firestore']) {
   const tasks = initialTasksMs.map((dueAtMs, i) => ({ id: i, dueAtMs, fired: false }));
   let nowMs = Date.parse('2026-01-01T00:00:00Z');
-  let advanceCalls = 0;
+  let advanceCalls = 0, statusCalls = 0;
 
   const server = http.createServer((req, res) => {
     const chunks = [];
@@ -26,6 +26,8 @@ async function startMockClockWorld(t, initialTasksMs, failure, services = ['fire
         if (!services.some(service => service.split(':')[0] === 'functions')) {
           return send(404, { error: { message: 'NOT_FOUND : no functions runtime is configured' } });
         }
+        statusCalls++;
+        if (failure?.startsWith('restore')) return send(200, { deadLettered: 0, tasks: { failedTotal: 0 } });
         const finished = tasks.some(task => task.fired);
         return send(200, {
           deadLettered: 3 + Number(finished && failure === 'event'),
@@ -47,6 +49,9 @@ async function startMockClockWorld(t, initialTasksMs, failure, services = ['fire
       }
       if (req.url === '/v1/sessions/default:awaitIdle' || req.url === '/v1/sessions/default/functions:awaitIdle') {
         const pending = tasks.filter(tk => !tk.fired);
+        if (failure?.startsWith('restore')) return send(200, { idle: true, status: {
+          deadLettered: Number(failure === 'restoreEvent'), tasks: { failedTotal: Number(failure === 'restoreTask') },
+        } });
         if (pending.length === 0) return send(200, failure === "idle" ? { idle: true, deadLettered: 4 } : { idle: true });
         if (body.scope === 'runnable') {
           const runnable = pending.filter(tk => tk.dueAtMs <= nowMs);
@@ -110,7 +115,7 @@ cat >/dev/null
     noConfigDiscovery: true,
   });
   t.after(() => world.dispose());
-  return { world, tasks, getAdvanceCalls: () => advanceCalls };
+  return { world, tasks, getStatusCalls: () => statusCalls, getAdvanceCalls: () => advanceCalls };
 }
 
 test('clock.drain executes a 15-minute task in one step under default budget', async t => {
@@ -254,12 +259,17 @@ test('wireBrowser installs only the public browser payload before navigation', a
     } });
   }
   await assert.rejects(world.wireBrowser({}), /addInitScript/);
-  for (const globalName of ['', '  ', 42, '__proto__']) {
+  for (const globalName of ['', '  ', 42, '__proto__', 'constructor', 'prototype']) {
     await assert.rejects(world.wireBrowser(target, { globalName }), /globalName/);
   }
 });
 
 test('awaitIdle checks only new failures when requested', async t => {
+  for (const failure of ['restoreEvent', 'restoreTask']) {
+    const { world, getStatusCalls } = await startMockClockWorld(t, [], failure, ['functions']);
+    await assert.rejects(world.awaitIdle({ failOnError: true }), failure === 'restoreTask' ? /1 failed task/ : /1 dead-lettered/);
+    assert.equal(getStatusCalls(), 1);
+  }
   for (const failure of ['event', 'task', 'idle']) {
     const { world } = await startMockClockWorld(t, failure === 'idle' ? [] : [0], failure, ['functions']);
     await assert.rejects(world.awaitIdle({ failOnError: 1 }), /boolean/);

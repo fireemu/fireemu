@@ -59,6 +59,8 @@ def discovery_failure(error, source, function=None):
             relative = os.path.relpath(filename, source)
             if relative == ".." or relative.startswith(".." + os.sep):
                 continue
+            if {"venv", ".venv", "site-packages", "dist-packages"}.intersection(relative.split(os.sep)[:-1]):
+                continue
             location = relative + (f":{line}" if line else "") + ": "
             if not function and name and not name.startswith("<"):
                 function = name

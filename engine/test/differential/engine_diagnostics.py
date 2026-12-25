@@ -21,7 +21,7 @@ def check():
             [binary, "up", "--only", "firestore,storage", "--project", PROJECT, "--http-port", "0",
              "--firestore-port", "0", "--storage-port", "0", "--owner-stdin", "--ready-file", ready],
             stdin=subprocess.PIPE, stderr=err, stdout=subprocess.DEVNULL,
-            env=dict(os.environ, FIREEMU_STORAGE_REQUEST_LOG="1"),
+            env=dict(os.environ, FIREEMU_TRACE_STORAGE="yes"),
         ) as child:
             try:
                 deadline = time.monotonic() + 10

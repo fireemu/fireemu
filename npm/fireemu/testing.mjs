@@ -252,8 +252,8 @@ function assembleWorld(core){
       const counts=async()=>failureCounts(await requestFor(active,'GET','/v1/sessions/default/functions',undefined,signal));
       const before=await counts();
       const idle=await requestFor(active,'POST',path,body,anySignal(idleSignal(body),signal));
-      const after=await counts();
-      after.deadLettered=Math.max(after.deadLettered,Number(idle?.deadLettered??0));
+      const after=idle?.status==null?await counts():failureCounts(idle.status);
+      if(idle?.status==null)after.deadLettered=Math.max(after.deadLettered,Number(idle?.deadLettered??0));
       checkFailures(before,after,'awaitIdle');
       return idle;
     });
@@ -550,7 +550,7 @@ function assembleWorld(core){
       if(typeof target?.addInitScript!=='function')throw TypeError('target must provide addInitScript');
       if(!settings||typeof settings!=='object'||Array.isArray(settings))throw TypeError('options must be an object');
       const {globalName='__FIREEMU__'}=settings;
-      if(typeof globalName!=='string'||!globalName.trim()||globalName==='__proto__')throw TypeError('globalName must be a non-empty string other than __proto__');
+      if(typeof globalName!=='string'||!globalName.trim()||['__proto__','constructor','prototype'].includes(globalName))throw TypeError('globalName must be a non-empty string other than __proto__, constructor or prototype');
       const {endpoints,sdkConfig,projectId}=world;
       const profile=core.config.profile??'strict';
       await target.addInitScript(({name,payload})=>{window[name]=payload;},{name:globalName,payload:{endpoints,sdkConfig,projectId,profile}});

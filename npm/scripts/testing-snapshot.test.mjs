@@ -2092,3 +2092,21 @@ test('streamCopyThresholdBytes boundary routes threshold-1 to fast copyFile and 
   await prepareGeneration(snap, join(worldDir, 'gen-2'));
   assert.equal(cloneAttempts, 1, 'second generation skips failed tree clone');
 });
+
+test('Hosting generations retain only regular compat bundles from a linked package', async t => {
+  const f = await fixture(t);
+  await mkdir(join(f.root, 'node_modules'));
+  await symlink(f.modules, join(f.root, 'node_modules/firebase'), 'junction');
+  const name = 'firebase-app-compat.js';
+  await writeFile(join(f.modules, name), 'original');
+  await writeFile(join(f.modules, 'firebase-auth.js'), 'modular');
+  await symlink(name, join(f.modules, 'firebase-link-compat.js'));
+  const snapshot = await snapshotInputs({ cwd: f.root, services: ['hosting'], config: { hosting: { public: 'source' } } }, f.world);
+  await unlink(join(f.modules, name));
+  for (const label of ['start', 'restart']) {
+    const generation = await prepareGeneration(snapshot, join(f.world, label));
+    const sdk = join(generation.cwd, 'node_modules/firebase');
+    assert.deepEqual(await readdir(sdk), [name]);
+    assert.equal(await readFile(join(sdk, name), 'utf8'), 'original');
+  }
+});

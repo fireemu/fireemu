@@ -663,7 +663,12 @@ class IdleFailureTests(unittest.TestCase):
                 world.await_idle(fail_on_error=1)
             request.side_effect = [baseline, {"idle": True}, baseline]
             self.assertTrue(world.await_idle(fail_on_error=True)["idle"])
+            empty = {"deadLettered": None, "tasks": None}
+            request.side_effect = [empty, {"idle": True, "status": {"tasks": {"failedTotal": None}}, "deadLettered": 9}]
+            self.assertTrue(world.await_idle(fail_on_error=True)["idle"])
             for idle, after, message in [
+                ({"idle": True, "status": {"deadLettered": 3, "tasks": None}}, {"deadLettered": 0}, "1 dead-lettered"),
+                ({"idle": True, "status": {"deadLettered": None, "tasks": {"failedTotal": 5}}}, {"tasks": {"failedTotal": 0}}, "1 failed task"),
                 ({}, {"deadLettered": 3}, "1 dead-lettered"),
                 ({"deadLettered": 3}, baseline, "1 dead-lettered"),
                 ({}, {"tasks": {"failedTotal": 5}}, "1 failed task"),

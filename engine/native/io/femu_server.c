@@ -3054,8 +3054,8 @@ static void handle_storage_port_http1(femu_server_t *srv, femu_conn_t *c, const 
   c->paused_reentrant = true;
   srv->services.current_remote_peer = c->remote_peer;
   /* Log only the path, never the query (which can contain a download token). */
-  const char *trace = getenv("FIREEMU_STORAGE_REQUEST_LOG");
-  if (trace && strcmp(trace, "1") == 0) {
+  const char *trace = getenv("FIREEMU_TRACE_STORAGE");
+  if (trace != NULL && trace[0] != '\0') {
     femu_slice_t path = req->path_raw;
     size_t skip = femu_storage_log_offset(path.ptr, path.len);
     femu_diagnostic_line("[storage] %.*s %.*s", (int)req->method.len, (const char *)req->method.ptr,

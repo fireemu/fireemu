@@ -323,6 +323,7 @@ test("HTTP client disconnect during acquire or body upload does not crash superv
     if (req.url.endsWith("?exit")) {
       // Keep the socket open so only the child exit can settle this request.
       betaChild.emit("exit", 1, null);
+      betaChild.emit("close", 1, null);
       return;
     }
     if (req.url.endsWith("/beta")) betaCount++;
@@ -892,7 +893,7 @@ async function crashingWorkers(options, source) {
       if (req.url.endsWith("?partial")) res.write("half");
       else if (!req.url.endsWith("?crash")) return res.end("ok");
       killed = new Promise(resolve => { child.kill = () => { resolve(); return true; }; });
-      reportExit = () => child.emit("exit", 33, null);
+      reportExit = () => { child.emit("exit", 33, null); child.emit("close", 33, null); };
       server.close();
       setTimeout(() => server.closeAllConnections(), req.url.endsWith("?partial") ? 30 : 0);
     });
@@ -1027,7 +1028,11 @@ test("Python reload failures identify the managed codebase without publishing it
         const message = initial ? { type: "hello", httpPort: 0, manifest: { functions: [] } }
           : { type: "python:failure", message: "main.py:7: SyntaxError" };
         initial = false;
-        queueMicrotask(() => child.sendToParent(message));
+        queueMicrotask(() => {
+          if (message.type === "python:failure") child.emit("exit", 1, null);
+          child.sendToParent(message);
+          if (message.type === "python:failure") child.emit("close", 1, null);
+        });
         return child;
       },
       send: message => {

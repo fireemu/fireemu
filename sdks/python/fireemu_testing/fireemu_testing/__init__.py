@@ -562,9 +562,14 @@ class TestWorld:
         )
 
         if before is not None:
-            after = self.control("GET", path)
-            events = max(after.get("deadLettered", 0), idle.get("deadLettered", 0)) - before.get("deadLettered", 0)
-            tasks = after.get("tasks", {}).get("failedTotal", 0) - before.get("tasks", {}).get("failedTotal", 0)
+            after = idle.get("status")
+            if after is None:
+                after = self.control("GET", path)
+                dead = max(after.get("deadLettered") or 0, idle.get("deadLettered") or 0)
+            else:
+                dead = after.get("deadLettered") or 0
+            events = dead - (before.get("deadLettered") or 0)
+            tasks = ((after.get("tasks") or {}).get("failedTotal") or 0) - ((before.get("tasks") or {}).get("failedTotal") or 0)
             if events > 0 or tasks > 0:
                 raise RuntimeError(f"background functions failed during await_idle: {max(events, 0)} dead-lettered event(s), {max(tasks, 0)} failed task(s)")
         return idle

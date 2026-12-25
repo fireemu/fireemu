@@ -549,6 +549,17 @@ export async function snapshotInputs(options, root, signal=options.signal, progr
       }
     }
     if(withHosting){
+      const sdk=join(base,'node_modules','firebase');
+      let entries=[];
+      try{entries=await checked(signal,()=>readdir(sdk,{withFileTypes:true}));}
+      catch(error){if(error.code!=='ENOENT'&&error.code!=='ENOTDIR')throw error;}
+      for(const entry of entries){
+        if(!entry.isFile()||!/^firebase-[a-zA-Z0-9_.-]+-compat\.js$/.test(entry.name)||entry.name.includes('..'))continue;
+        const target=join(baseline,'node_modules','firebase');
+        await checked(signal,()=>mkdir(target,{recursive:true,mode:0o700}));
+        const text=await readRegularFile(join(sdk,entry.name),signal,(path,flags)=>open(path,flags|(fsConstants.O_NOFOLLOW??0)));
+        await writeTracked(join(target,entry.name),text);
+      }
       const sites=Array.isArray(value.hosting)?value.hosting:[value.hosting];
       const hostingRoots=[];
       for(const site of sites){
