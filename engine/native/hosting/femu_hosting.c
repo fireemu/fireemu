@@ -12,6 +12,7 @@
 #endif
 #include "femu_hosting.h"
 #include "femu_hosting_config.h"
+#include "femu_sdk_path.h"
 #include "femu_hosting_date.h"
 #include "femu_hosting_request_scan.h"
 #include "femu_hosting_decide.h"
@@ -145,6 +146,9 @@ bool femu_hosting_prepare(femu_server_t *srv, const femu_server_config_t *cfg) {
   h->descriptor = femu_arena_alloc(a, 65536);
   if (!h->sites || !h->descriptor) return false;
   char base[4096];
+  if (!femu_firebase_json_join(cfg->hosting_config, ".", base, sizeof(base))) return false;
+  h->project_dir = copy(a, femu_slice_from_cstr(base));
+  if (!h->project_dir) return false;
   for (size_t i = 0; i < n; i++) {
     site *s = &h->sites[i];
     const json *v = multi ? item(sites, i) : sites;
@@ -868,7 +872,7 @@ static void redirect(request *r, int status, const char *target, bool configured
   respond(r, status, &f, body, r->head && !strict(r) ? 0 : strlen(body), configured && !strict(r));
 }
 
-static void file_response(request *r, int fd, const char *path, int status, bool rewritten) {
+static void file_response(request *r, int fd, const char *path, int status, bool rewritten, bool sdk) {
   struct stat st;
   if (fstat(fd, &st) || st.st_size < 0 || (uint64_t)st.st_size > SIZE_MAX) {
     close(fd);
@@ -965,6 +969,7 @@ static void file_response(request *r, int fd, const char *path, int status, bool
       }
     }
   } else if (vary) set(&f, "Vary", "Accept-Encoding");
+  if (sdk) type = "application/javascript; charset=utf-8";
   set(&f, "Content-Type", type);
   if (status == 404 && !custom(r, &f, "/404.html", status)) {
     close(fd);
@@ -1153,7 +1158,7 @@ static bool static_route(request *r) {
                                            &keep);
     if (strict(r) && kind == 1 && clean && slash < 0 && !trailing) answer = 0U;
     if (answer == 0U) {
-      file_response(r, fd, file, kind == 0 && !strcmp(path, "/404.html") && !strict(r) ? 404 : 200, false);
+      file_response(r, fd, file, kind == 0 && !strcmp(path, "/404.html") && !strict(r) ? 404 : 200, false, false);
       return true;
     }
     close(fd);
@@ -1318,7 +1323,7 @@ static void init(request *r, bool script) {
 static void missing(request *r) {
   int fd = localized(r, "/404.html");
   if (fd == -2) return hosting_oom(r);
-  if (fd >= 0) return file_response(r, fd, "/404.html", 404, false);
+  if (fd >= 0) return file_response(r, fd, "/404.html", 404, false, false);
   if (strict(r)) {
     static const char page[] = "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>404 Not Found</title>\n</head>\n<body>\n<h1>404 Not Found</h1>\n<p>No file or rule of this local site answers the requested path.</p>\n</body>\n</html>\n";
     fields f = {0};
@@ -1407,8 +1412,24 @@ void femu_hosting_handle(femu_server_t *srv, femu_conn_t *c, const femu_http1_re
     set(&f, "Cache-Control", "max-age=1800");
     return respond(r, 200, &f, page, sizeof(page)-1, true);
   }
-  if (!strncmp(r->path, "/__/firebase/", 13) && strchr(r->path + 13, '/'))
-    return message(r, 503, NULL, "External Firebase SDK downloads are unavailable offline");
+  if (!strncmp(r->path, "/__/firebase/", 13) && strchr(r->path + 13, '/')) {
+    const uint8_t *sdk = req->path_raw.ptr + 13;
+    size_t n = req->path_raw.len - 13U;
+    size_t file = hosting_sdk_filename(sdk, n, hosting_sdk_component(sdk, n));
+    /* Match browser bundles by name. Never interpret the version as a filesystem path. */
+    if (srv->hosting->project_dir && n - file <= 255U && n - file > 12U &&
+        !memcmp(sdk + file, "firebase-", 9U) && hosting_sdk_component(sdk + file, n - file) == n - file) {
+      char local[sizeof("node_modules/firebase/") + 255U] = "node_modules/firebase/";
+      memcpy(local + sizeof("node_modules/firebase/") - 1U, sdk + file, n - file);
+      int root = open(srv->hosting->project_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+      if (root >= 0) {
+        int fd = femu_hosting_open(root, local);
+        close(root);
+        if (fd >= 0) return file_response(r, fd, r->path, 200, false, true);
+      }
+    }
+    return message(r, 503, NULL, "External Firebase SDK downloads are unavailable offline. Install the local \"firebase\" npm package (node_modules/firebase) or bundle the Firebase SDK into your app.");
+  }
   const json *rules = get(v, "redirects");
   for (size_t i = 0; i < count(rules); i++) {
     const json *rule = item(rules, i);
@@ -1460,7 +1481,7 @@ void femu_hosting_handle(femu_server_t *srv, femu_conn_t *c, const femu_http1_re
     if (dest) {
       int fd = asset(a, r->site, dest);
       if (fd == -2) return hosting_oom(r);
-      if (fd >= 0) return file_response(r, fd, dest, !strcmp(dest, "/404.html") ? 404 : 200, true);
+      if (fd >= 0) return file_response(r, fd, dest, !strcmp(dest, "/404.html") ? 404 : 200, true, false);
     } else if (get(rule, "function") || get(rule, "run")) return forward(r, rule);
     break;
   }

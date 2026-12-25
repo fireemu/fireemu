@@ -33,6 +33,7 @@ class Daemon:
     def __init__(self, ready, log):
         env = ready["environment"]
         self.log = log
+        self.env = env
         self.control, self.token = urlsplit(ready["controlUrl"]).netloc, ready["controlToken"]
         self.database = env.get("FIREBASE_DATABASE_EMULATOR_HOST")
         self.firestore = env.get("FIRESTORE_EMULATOR_HOST")
@@ -338,7 +339,61 @@ def database_connections(binary, configured, opened, refused):
                 ws.close()
 
 
+def auth_certificates(binary, signing):
+    with daemon(binary, config={"auth": {"idTokenSigning": signing}}, only="auth") as d:
+        addr = d.env["FIREBASE_AUTH_EMULATOR_HOST"]
+        url = d.env.get("FIREEMU_AUTH_JWKS_URL")
+        path = "/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com"
+        conn = http.client.HTTPConnection(addr, timeout=10)
+        try:
+            conn.request("GET", path)
+            reply = conn.getresponse()
+            assert reply.getheader("Content-Type") == "application/json"
+            assert reply.getheader("Cache-Control") == "public, max-age=3600"
+            status, certs = reply.status, json.loads(reply.read())
+        finally:
+            conn.close()
+        assert status == 200, (status, certs)
+        if signing == "unsigned-emulator":
+            assert url is None and certs == {}
+            return
+        assert url == "http://" + addr + "/v1/jwks"
+        status, keys = d.call(addr, "GET", "/v1/jwks")
+        assert status == 200
+        kid, = certs
+        assert any(key["kid"] == kid for key in keys["keys"])
+        status, data = d.call(addr, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp?key=fake",
+                              {"returnSecureToken": True})
+        assert status == 200, data
+        message, signature = data["idToken"].rsplit(".", 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cert = root / "cert.pem"
+            cert.write_text(certs[kid])
+            subprocess.run(["openssl", "verify", "-check_ss_sig", "-CAfile", cert, cert], check=True)
+            public = subprocess.check_output(["openssl", "x509", "-in", cert, "-pubkey", "-noout"])
+            (root / "public").write_bytes(public)
+            (root / "sig").write_bytes(base64.urlsafe_b64decode(signature + "=="))
+            subprocess.run(["openssl", "dgst", "-sha256", "-verify", "public", "-signature", "sig"],
+                           cwd=root, input=message.encode(), check=True)
+
+
+def shared_auth_keys(binary):
+    config = {"auth": {"idTokenSigning": "session-rsa"}, "appCheck": {"enabled": True}}
+    with daemon(binary, config=config, only="firestore,appcheck") as d:
+        assert "FIREBASE_AUTH_EMULATOR_HOST" not in d.env
+        assert d.env["FIREEMU_AUTH_JWKS_URL"] == "http://" + d.control + "/v1/jwks"
+        status, shared = d.call(d.control, "GET", "/v1/jwks")
+        assert status == 200
+        status, app = d.call(d.control, "GET", "/v1beta/jwks")
+        assert status == 200 and len(app["keys"]) == 1
+        assert len(shared["keys"]) == 2 and app["keys"][0] in shared["keys"]
+
+
 def scenarios():
+    yield shared_auth_keys,
+    for signing in ("unsigned-emulator", "session-rsa"):
+        yield auth_certificates, signing
     for profile in ("strict", "emulator"):
         yield storage_rules_read_the_owner, profile
         yield sessions_inherit_database_rules, profile

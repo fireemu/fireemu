@@ -638,7 +638,24 @@ static FEMU_TEST_NOINLINE void test_cov_hosting_rc_hosting_routes_and_headers(vo
     srv->auth_disabled = false;
 
     cov_hr_hosting_exchange_ex(srv, "GET", "/__/firebase/10.0.0/firebase-app.js", NULL, 0U, true, resp, sizeof(resp));
-    CHECK(cov_hr_hosting_status(resp) == 503);
+    CHECK(cov_hr_hosting_status(resp) == 503 && strstr(resp, "node_modules/firebase"));
+    h.project_dir = tmp;
+    CHECK(mkdirat(root, "node_modules", 0700) == 0);
+    CHECK(mkdirat(root, "node_modules/firebase", 0700) == 0);
+    cov_hr_write_text_at(root, "node_modules/firebase/firebase-app.js", "localSDK()");
+    CHECK(symlinkat("firebase-app.js", root, "node_modules/firebase/firebase-link.js") == 0);
+    cov_hr_hosting_exchange_ex(srv, "GET", "/__/firebase/10.0.0/firebase-app.js", NULL, 0U, true, resp, sizeof(resp));
+    CHECK(cov_hr_hosting_status(resp) == 200 && strstr(resp, "application/javascript; charset=utf-8") && strstr(resp, "localSDK()"));
+    const char *bad[] = {"/__/firebase/../firebase-app.js", "/__/firebase/10/sub/firebase-app.js",
+                         "/__/firebase/10/%2ffirebase-app.js", "/__/firebase/10/firebase-link.js"};
+    for (size_t i = 0; i < sizeof(bad)/sizeof(*bad); ++i) {
+      cov_hr_hosting_exchange_ex(srv, "GET", bad[i], NULL, 0U, true, resp, sizeof(resp));
+      CHECK(cov_hr_hosting_status(resp) != 200 && !strstr(resp, "localSDK()"));
+    }
+    CHECK(unlinkat(root, "node_modules/firebase/firebase-link.js", 0) == 0);
+    CHECK(unlinkat(root, "node_modules/firebase/firebase-app.js", 0) == 0);
+    CHECK(unlinkat(root, "node_modules/firebase", AT_REMOVEDIR) == 0);
+    CHECK(unlinkat(root, "node_modules", AT_REMOVEDIR) == 0);
 
     cov_hr_hosting_exchange_ex(srv, "GET", "/__/auth/handler", NULL, 0U, true, resp, sizeof(resp));
     CHECK(cov_hr_hosting_status(resp) == 404);
