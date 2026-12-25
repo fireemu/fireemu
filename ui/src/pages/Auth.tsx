@@ -1,3 +1,4 @@
+import { createLivePoll } from "../lib/livePoll";
 import {
   createEffect,
   createMemo,
@@ -539,21 +540,40 @@ const AuthScope: Component<{ project: string }> = (props) => {
     onCleanup(() => window.clearInterval(timer));
   });
 
-  const load = async (token?: string) => {
+  let userTable: HTMLTableElement | undefined;
+  const confirmingDelete = () => userTable?.querySelector('[role="alertdialog"]');
+  const load = async (token?: string, background = false) => {
     if (!active) return;
     const generation = ++loadGeneration;
-    setLoading(true);
-    setError(null);
-    const q = query().trim();
-    const r = q && !token ? await lookupUser(project(), q) : await listUsers(project(), token);
+    if (!background) {
+      setLoading(true);
+      setError(null);
+    }
+    const q = background ? appliedQuery() : query().trim();
+    let r = q && !token ? await lookupUser(project(), q) : await listUsers(project(), token);
+    if (background && !q && r.isOk()) {
+      const collected = [...(r.value.users ?? [])];
+      let next = r.value.nextPageToken;
+      while (next && collected.length < users().length) {
+        if (!active || generation !== loadGeneration) return;
+        r = await listUsers(project(), next);
+        if (r.isErr()) return;
+        collected.push(...(r.value.users ?? []));
+        next = r.value.nextPageToken;
+      }
+      r = r.map((page) => ({ ...page, users: collected }));
+    }
     if (!active || generation !== loadGeneration) return;
+    if (background && confirmingDelete()) return;
     setLoading(false);
     r.match(
       (page) => {
         setAppliedQuery(token ? "" : q);
         const updated = page.users?.find((user) => user.localId === selected());
         if (updated) setSelectedRecord(updated);
-        setUsers(token ? [...users(), ...(page.users ?? [])] : (page.users ?? []));
+        const incoming = page.users ?? [];
+        if (!background || JSON.stringify(incoming) !== JSON.stringify(users()))
+          setUsers(token ? [...users(), ...incoming] : incoming);
         setNextToken(q ? undefined : page.nextPageToken);
       },
       (e) => {
@@ -562,11 +582,14 @@ const AuthScope: Component<{ project: string }> = (props) => {
           setUsers([]);
           setNextToken(undefined);
         } else {
-          setError(e.message);
+          if (!background) setError(e.message);
         }
       },
     );
   };
+  createLivePoll(async () => {
+    if (!loading() && !confirmingDelete()) await load(undefined, true);
+  });
   const refreshAll = async () => {
     await load();
     if (!active) return;
@@ -735,7 +758,7 @@ const AuthScope: Component<{ project: string }> = (props) => {
                 aria-label={t("auth.users")}
                 tabindex="0"
               >
-                <table class="table" data-testid="user-table">
+                <table ref={userTable} class="table" data-testid="user-table">
                   <thead>
                     <tr>
                       <th>{t("auth.uid")}</th>

@@ -173,9 +173,9 @@ describe("database scoped editor", () => {
 it("keeps the acknowledged data visible while its follow-up read is held", async () => {
   const h = mount();
   const editor = await h.findByLabelText("JSON source");
-  vi.mocked(api.databaseRead).mockImplementation(() =>
-    ResultAsync.fromSafePromise(new Promise<TextReply>(() => {})),
-  );
+  vi.mocked(api.databaseRead)
+    .mockReturnValueOnce(okAsync(reply("null")))
+    .mockImplementation(() => ResultAsync.fromSafePromise(new Promise<TextReply>(() => {})));
   fireEvent.input(editor, { target: { value: " -0 " } });
   fireEvent.click(h.getByTestId("database-save"));
   await h.findByText("Database data saved");
@@ -262,4 +262,73 @@ it("keeps Retry available on non-disabled 503 and 500 server errors when Realtim
   await h.findByText(/Session registry unavailable/);
   expect(h.queryByTestId("database-unavailable")).toBeNull();
   expect(h.getByRole("button", { name: "Retry" })).toBeTruthy();
+});
+
+it("refreshes the tree without rebasing edits and stops on disposal", async () => {
+  vi.useFakeTimers();
+  try {
+    const ui = mount();
+    await vi.advanceTimersByTimeAsync(0);
+    fireEvent.input(ui.getByLabelText("JSON source"), { target: { value: "123" } });
+    vi.mocked(api.databaseRead).mockReturnValue(okAsync(reply('{"external":1}')));
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(ui.getByTestId("database-tree-child-external")).toBeTruthy();
+    expect(ui.getByLabelText("JSON source")).toHaveProperty("value", "123");
+    fireEvent.click(ui.getByTestId("database-save"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ui.getByText("Overwrite anyway")).toBeTruthy();
+    ui.unmount();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(api.databaseRead).toHaveBeenCalledTimes(3);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each([
+  [false, false, "reload"],
+  [true, false, "overwrite"],
+  [true, true, "reload"],
+  [false, true, "overwrite"],
+] as const)("checks changed=%s manual refresh=%s action=%s", async (changed, manual, action) => {
+  const ui = mount();
+  const editor = await ui.findByLabelText("JSON source");
+  fireEvent.input(editor, { target: { value: "123" } });
+  if (changed) vi.mocked(api.databaseRead).mockReturnValue(okAsync(reply("42")));
+  if (manual) {
+    fireEvent.click(ui.getByTestId("database-data-refresh"));
+    await waitFor(() =>
+      expect(ui.queryByTestId("database-data-refresh")?.hasAttribute("disabled")).toBe(false),
+    );
+  }
+  fireEvent.click(ui.getByTestId("database-save"));
+  if (changed) {
+    const overwrite = await ui.findByText("Overwrite anyway");
+    expect(api.databaseWrite).not.toHaveBeenCalled();
+    expect(editor).toHaveProperty("value", "123");
+    if (action === "reload") {
+      vi.mocked(api.databaseRead).mockReturnValue(okAsync(reply("43")));
+      fireEvent.click(ui.getByText("Reload latest"));
+      await waitFor(() => expect(editor).toHaveProperty("value", "43"));
+      expect(api.databaseWrite).not.toHaveBeenCalled();
+      expect(ui.queryByText("Overwrite anyway")).toBeNull();
+      return;
+    }
+    fireEvent.click(overwrite);
+  }
+  await waitFor(() =>
+    expect(api.databaseWrite).toHaveBeenCalledWith(expect.anything(), "/", "PUT", "123"),
+  );
+  expect(api.databaseWrite).toHaveBeenCalledTimes(1);
+});
+
+it("fails closed if the comparison read fails", async () => {
+  const ui = mount();
+  const editor = await ui.findByLabelText("JSON source");
+  fireEvent.input(editor, { target: { value: "123" } });
+  vi.mocked(api.databaseRead).mockReturnValue(errAsync({ status: 503, message: "offline" }));
+  fireEvent.click(ui.getByTestId("database-save"));
+  await ui.findByText("offline");
+  expect(api.databaseWrite).not.toHaveBeenCalled();
+  expect(editor).toHaveProperty("value", "123");
 });
