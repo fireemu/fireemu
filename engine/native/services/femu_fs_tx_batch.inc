@@ -933,7 +933,7 @@ _Static_assert(sizeof(((femu_services_t *)0)->rolled_back_ids) / sizeof(uint64_t
 _Static_assert(sizeof(((femu_tx_query_rec_t *)0)->req_fields) / sizeof(femu_slice_t) == 5U, "Required query fields");
 
 /* An instant as Firestore writes it: whole microseconds, as a read time in a request must be. */
-static femu_i128_t fs_micros_instant(femu_i128_t at) {
+femu_i128_t femu_fs_micros_instant(femu_i128_t at) {
   femu_timestamp_t ts = femu_services_i128_to_ts(at);
   return femu_i128_from_sec_nanos(ts.seconds, femu_svc_align_micros(ts.nanos));
 }
@@ -942,7 +942,7 @@ static femu_i128_t fs_micros_instant(femu_i128_t at) {
  * first, so that a commit within the same microsecond is still seen. */
 static femu_i128_t fs_timeline_read_instant(femu_fs_timeline_t *item, femu_i128_t now) {
   bool committed = item != NULL && item->has_commit;
-  femu_i128_t aligned = fs_micros_instant(now);
+  femu_i128_t aligned = femu_fs_micros_instant(now);
   if (!item) return aligned;
   aligned = fs_timeline_now(true, item->floor_ns, aligned);
   femu_i128_t read = fs_timeline_now(committed, committed ? item->commit_ns : aligned, aligned);
@@ -1004,7 +1004,7 @@ static femu_svc_err_t fs_check_read_time(femu_services_t *svc, femu_slice_t proj
   bool has_created = svc->has_grpc_fs_created_ns || svc->has_fs_created_ns;
   /* The first request's instant is compared as an answer shows it: its own read time is not before it. */
   int32_t creation = has_created
-                         ? femu_i128_cmp(at, fs_micros_instant(svc->has_grpc_fs_created_ns ? svc->grpc_fs_created_ns : svc->fs_created_ns))
+                         ? femu_i128_cmp(at, femu_fs_micros_instant(svc->has_grpc_fs_created_ns ? svc->grpc_fs_created_ns : svc->fs_created_ns))
                          : 0;
   femu_i128_t oldest;
   bool retained = femu_i128_checked_sub(now, femu_i128_from_sec_nanos(3600, 0U), &oldest);

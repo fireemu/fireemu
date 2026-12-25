@@ -44,6 +44,7 @@
 #include "femu_functions_event_trace.h"
 #include "femu_fn_node_start.h"
 #include "femu_fn_runtime_rules.h"
+#include "femu_diagnostic_policy.h"
 #include "femu_fn_runtime_policy.h"
 #include "femu_fn_runtime_task_policy.h"
 #include "femu_fn_runtime_decimal.h"
@@ -371,6 +372,8 @@ struct femu_fn_runtime {
   struct {
     char name[64], path[PATH_MAX], ignore[8192], runtime[64];
     bool python;
+    uint8_t rejection[1024];
+    size_t rejection_len;
     uint64_t revision;
   } sources[FEMU_FN_CODEBASE_LIMIT];
   uint8_t owner[FEMU_FN_MAX_FUNCTIONS];
@@ -2221,8 +2224,37 @@ static void rt_source_owners(femu_fn_runtime_t *rt, const femu_json_val_t *frame
   }
 }
 
+static void rt_python_rejection(femu_fn_runtime_t *rt, size_t index, femu_slice_t message) {
+  size_t len = (size_t)femu_fn_rt_clip(message.len, sizeof rt->sources[index].rejection);
+  bool same = femu_fn_rt_bytes_eq(rt->sources[index].rejection, rt->sources[index].rejection_len, message.ptr, len);
+  uint32_t notice = femu_reload_notice(same, rt->hello_received);
+  if (!notice) return;
+  memcpy(rt->sources[index].rejection, message.ptr, len);
+  rt->sources[index].rejection_len = len;
+  fn_dynbuf_t quoted;
+  fn_db_init(&quoted, 256U);
+  fn_db_put_json_str(&quoted, (const char *)message.ptr, len);
+  fprintf(stderr, "warning: functions[%s]: Python reload rejected: %s (%s)\n", rt->sources[index].name,
+          quoted.oom ? "discovery failed" : quoted.buf,
+          notice == 2U ? "previous generation continues serving" : "no previous generation available");
+  fn_db_free(&quoted);
+}
+
 /* The supervisor inherits only daemon-owned variables. Rebuild dotenv for each immutable generation. */
 static void rt_python_refresh(femu_fn_runtime_t *rt, const femu_json_val_t *request) {
+  const femu_json_val_t *failure = femu_json_object_get(request, femu_slice_from_cstr("failure"));
+  if (failure && failure->kind == FEMU_JSON_STRING) {
+    if (rt->is_python) {
+      rt_python_rejection(rt, 0U, failure->u.str_val);
+    } else if (rt->supervise_sources) {
+      const femu_json_val_t *id = femu_json_object_get(request, femu_slice_from_cstr("index"));
+      bool given = id && id->kind == FEMU_JSON_INT64;
+      if (femu_fn_rt_owner_index(given, given ? id->u.int64_val : 0, rt->source_count) && rt->sources[id->u.int64_val].python)
+        rt_python_rejection(rt, (size_t)id->u.int64_val, failure->u.str_val);
+    }
+    return;
+  }
+  if (!rt->is_python) return;
   const femu_json_val_t *name = femu_json_object_get(request, femu_slice_from_cstr("snapshot"));
   char path[512];
   if (!name || name->kind != FEMU_JSON_STRING ||
@@ -2232,7 +2264,7 @@ static void rt_python_refresh(femu_fn_runtime_t *rt, const femu_json_val_t *requ
   char error[512] = {0};
   fn_dynbuf_t frame;
   fn_db_init(&frame, 512U);
-  fn_db_printf(&frame, "{\"type\":\"python:environment\",\"ignore\":%s", rt->python_ignore);
+  fn_db_printf(&frame, "{\"type\":\"python:environment\",\"diagnostics\":true,\"ignore\":%s", rt->python_ignore);
   if (femu_fn_dotenv_load_dir(path, rt->srv->project_id, &env, error, sizeof error)) {
     rt_append_environment(&frame, &env);
     femu_fn_env_destroy(&env);
@@ -2305,6 +2337,7 @@ static void rt_python_activated(femu_fn_runtime_t *rt, const femu_json_val_t *fr
     }
     return;
   }
+  rt->sources[0].rejection_len = 0U;
   uint64_t old = rt->python_generation++;
   rt->sources[0].revision = old;
   rt->trigger_generation = old;
@@ -2347,6 +2380,7 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
     bool given = id && id->kind == FEMU_JSON_INT64;
     if (femu_fn_rt_owner_index(given, given ? id->u.int64_val : 0, rt->source_count)) {
       size_t index = (size_t)id->u.int64_val;
+      rt->sources[index].rejection_len = 0U;
       ++rt->sources[index].revision;
       ++rt->trigger_generation;
       fprintf(stderr, "note: functions[%s]: reloaded generation %" PRIu64 "\n", rt->sources[index].name, rt->sources[index].revision);
@@ -2354,7 +2388,7 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
     femu_arena_destroy(&arena);
     return;
   }
-  if (rt->is_python && femu_slice_eq(mtype, femu_slice_from_cstr("python:refresh"))) {
+  if (femu_slice_eq(mtype, femu_slice_from_cstr("python:refresh"))) {
     rt_python_refresh(rt, &root);
     femu_arena_destroy(&arena);
     return;
@@ -2469,7 +2503,7 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
           if (reload) {
             const char reject[] = "{\"type\":\"python:reject\"}";
             (void)rt_send_ipc_json(rt, reject, sizeof reject - 1U);
-            fprintf(stderr, "[functions] reload refused: %s\n", merr[0] ? merr : "trigger manifest changed");
+            rt_python_rejection(rt, 0U, femu_slice_from_cstr(merr[0] ? merr : "trigger manifest changed"));
             femu_arena_destroy(&arena);
             return;
           }

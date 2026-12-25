@@ -44,3 +44,27 @@ def is_async_handler(function) -> bool:
         return inspect.iscoroutinefunction(inspect.unwrap(function))
     except ValueError:  # a cycle of __wrapped__ links: not something this can decide
         return False
+
+
+def discovery_failure(error, source, function=None):
+    """Use Python's structured location, preferring the innermost user frame."""
+    try:
+        frames = [(f.filename, f.lineno, f.name) for f in traceback.extract_tb(error.__traceback__)]
+        if isinstance(error, SyntaxError) and error.filename:
+            frames.append((error.filename, error.lineno, None))
+        location = ""
+        for filename, line, name in reversed(frames):
+            if filename.startswith("<"):
+                continue
+            relative = os.path.relpath(filename, source)
+            if relative == ".." or relative.startswith(".." + os.sep):
+                continue
+            location = relative + (f":{line}" if line else "") + ": "
+            if not function and name and not name.startswith("<"):
+                function = name
+            break
+        label = f"{function}: " if function else ""
+        reason = error.msg if isinstance(error, SyntaxError) else str(error)
+        return rewrite_snapshot_paths(f"{location}{label}{type(error).__name__}: {reason}")[:1024]
+    except BaseException:
+        return type(error).__name__

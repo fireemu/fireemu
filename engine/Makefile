@@ -534,6 +534,7 @@ test: test-fs-grpc-wire test-report-script test-re2-tables test-python-runner ch
 	@if command -v node >/dev/null 2>&1; then node --test tools/runner-node/functions_http.test.mjs; fi
 	python3 -B test/differential/denial_backpressure.py build/femu_cli
 	python3 -B test/differential/firestore_webchannel_replace.py build/femu_cli
+	python3 -B test/differential/engine_diagnostics.py
 	python3 -B test/auth_withdraw_race.py
 	@$(MAKE) --no-print-directory test-cli-hub-clients
 	python3 -B test/test_cli_config_boundaries.py build/femu_cli

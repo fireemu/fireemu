@@ -340,6 +340,7 @@ def supervise(args):
     writer = FrameWriter(sys.stdout.buffer)
     inbox = queue.Queue(maxsize=128)
     active = candidate = previous = plan = None
+    diagnostics = False
     retired = []
     clock = json.loads(os.environ.get("FIREEMU_CLOCK_JSON", "{}"))
     clock_anchor = time.monotonic_ns()
@@ -479,6 +480,8 @@ def supervise(args):
                     raise ValueError("Python worker failed discovery")
                 continue
             kind = message["type"]
+            if worker is sender and worker and kind == "python:failure" and "hello" in expected:
+                raise ValueError(message.get("message") or "Python worker failed discovery")
             if worker is sender and kind in expected:
                 return message
             if worker:
@@ -586,6 +589,7 @@ def supervise(args):
                     full_stamp, _ = capture(source, candidate.root)
                     writer.write({"type": "python:refresh", "snapshot": candidate.root.name})
                     settings = receive(("python:environment",))
+                    diagnostics = settings.get("diagnostics", False)
                     patterns = settings["ignore"]
                     if "variables" not in settings:
                         raise ValueError("invalid Functions dotenv")
@@ -643,7 +647,11 @@ def supervise(args):
                             for name in active.workers:
                                 state(name, True)
             except (OSError, ValueError, RuntimeError, queue.Empty) as exc:
-                print(f"[functions] {exc or 'Python discovery timed out'}", file=sys.stderr)
+                message = str(exc) or "Python discovery timed out"
+                if diagnostics:
+                    writer.write({"type": "python:refresh", "failure": message[:1024]})
+                else:
+                    print(f"[functions] {message}", file=sys.stderr)
                 if active is None:
                     return 1
             finally:
