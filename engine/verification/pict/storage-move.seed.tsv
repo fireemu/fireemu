@@ -1,0 +1,11 @@
+Profile	Versioning	Target	Source	Guard	Slash
+Strict	Off	Absent	Live	None	Plain
+Emulator	Off	Absent	Live	None	Plain
+Strict	On	Live	Live	None	Plain
+Emulator	On	Live	Live	None	Encoded
+Strict	Off	Live	Live	TargetZero	Plain
+Emulator	Off	Live	Live	TargetZero	Plain
+Strict	Off	Live	Live	TargetMatch	Encoded
+Emulator	Off	Absent	Live	SourceMismatch	Plain
+Strict	Off	Same	Live	None	Plain
+Strict	Off	Absent	Missing	None	Plain

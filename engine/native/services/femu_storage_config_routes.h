@@ -84,12 +84,13 @@ static inline bool sr_fallback(uint32_t method, bool internal, bool firebase, bo
   return internal || firebase || storage || upload || (method == 3U && download);
 }
 
-/* The App Check resource classifier takes 1 for ACL, 2 for a copy destination and zero for any other tail. */
-static inline uint32_t sr_resource_tail(bool acl, bool copy, bool bucket, bool object)
-  _ensures(return == (acl ? 1 : copy && bucket && object ? 2 : 0))
+/* The App Check resource classifier takes 1 for ACL, 2 for a copy destination, 3 for a move and zero for any other tail. */
+static inline uint32_t sr_resource_tail(bool acl, bool copy, bool bucket, bool object, bool move)
+  _ensures(return == (acl ? 1 : copy && bucket && object ? 2 : move ? 3 : 0))
 {
   if (acl) return 1U;
-  return copy && bucket && object ? 2U : 0U;
+  if (copy && bucket && object) return 2U;
+  return move ? 3U : 0U;
 }
 
 /* A download includes the object name. An upload ends at its object collection. */

@@ -27739,7 +27739,7 @@ static FEMU_TEST_NOINLINE void test_storage_port_firebase_dialect(void) {
   CHECK(sp_ct_is(&w, "text/plain; charset=utf-8") && femu_slice_eq(w.body, femu_slice_from_cstr("Bad Request")));
   CHECK(sp_text(&w, "GET", "/v0", "", NULL, NULL, NULL) == 200U);
   CHECK(sp_text(&w, "DELETE", "/v0/b/b1", "", NULL, NULL, NULL) == 501U);
-  CHECK(femu_slice_eq(w.body, femu_slice_from_cstr("Not Implemented")));
+  CHECK(sp_body_has(&w, "Unsupported Storage operation: DELETE /v0/b/b1"));
 
   /* Metadata: merge, clear by null, stringify scalars; a missing object is a refusal, not a 404. */
   CHECK(sp_text(&w, "PATCH", "/v0/b/b1/o/dir%2Fhello.txt", "", NULL, "application/json",
@@ -28444,8 +28444,10 @@ static FEMU_TEST_NOINLINE void test_storage_port_json_api_dialect(void) {
   CHECK(sp_text(&w, "POST", "/storage/v1/b/b1/o/closed%2Fg.txt/acl", "", NULL, "application/json",
                 "{\"entity\":\"allUsers\",\"role\":\"READER\"}") == 200U);
 
+  /* A bucket is created on the canonical spelling. */
+  CHECK(sp_text(&w, "POST", "/storage/v1/b", "project=p", NULL, "application/json", "{\"name\":\"nb\"}") == 200U);
+
   /* Surface this profile does not serve. */
-  CHECK(sp_text(&w, "POST", "/storage/v1/b", "project=p", NULL, "application/json", "{\"name\":\"nb\"}") == 501U);
   CHECK(sp_text(&w, "POST", "/storage/v1/b/b1/o/x/compose", "", NULL, "application/json", "{}") == 501U);
 
   /* Multipart and resumable uploads. */
@@ -32101,6 +32103,7 @@ static FEMU_TEST_NOINLINE void test_http1_origin_live(void) {
 #include "test_strict_auth_8.inc"
 #include "test_oidc_refresh_attributes.inc"
 #include "test_strict_storage_7.inc"
+#include "test_strict_storage_8.inc"
 #include "test_s7C.inc"
 #include "test_s7A.inc"
 #include "test_s7B.inc"
@@ -32658,6 +32661,7 @@ void test_google_json(void);
   FEMU_TEST_SUITES_STRICT_AUTH_8(X) \
   FEMU_TEST_SUITES_OIDC_REFRESH_ATTRIBUTES(X) \
   FEMU_TEST_SUITES_STRICT_STORAGE_7(X) \
+  FEMU_TEST_SUITES_STRICT_STORAGE_8(X) \
   FEMU_TEST_SUITES_S7C(X) \
   FEMU_TEST_SUITES_S7A(X) \
   FEMU_TEST_SUITES_S7B(X) \

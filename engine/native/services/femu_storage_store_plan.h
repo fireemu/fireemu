@@ -154,17 +154,18 @@ static inline uint32_t femu_storage_bucket_operation(bool create, bool exists, b
 }
 
 /* Dispatch labels (1), uniform access (2), accepted fields that change nothing here (3), versioning (4), a patch that
- * names another bucket (5), or the unsupported-field refusal (0). `same` says that `name` is the bucket's own. */
+ * names another bucket (5), or the unsupported-field refusal (0). `same` says that `name` is the bucket's own. The
+ * emulator profile sets uniform access only at a creation. */
 static inline uint32_t femu_storage_bucket_field(bool strict, bool create, bool labels, bool iam, bool placement,
                                               bool zero_retention, bool name, bool same, bool versioning)
-  _ensures(return == (strict && labels ? 1 : strict && iam ? 2 :
+  _ensures(return == (labels ? 1 : (strict || create) && iam ? 2 :
                       create && (placement || zero_retention || name) ? 3 :
-                      strict && name ? (same ? 3 : 5) : versioning ? 4 : 0))
+                      name ? (same ? 3 : 5) : versioning ? 4 : 0))
 {
-  if (strict && labels) return 1U;
-  if (strict && iam) return 2U;
+  if (labels) return 1U;
+  if ((strict || create) && iam) return 2U;
   if (create && (placement || zero_retention || name)) return 3U;
-  if (strict && name) return same ? 3U : 5U;
+  if (name) return same ? 3U : 5U;
   return versioning ? 4U : 0U;
 }
 

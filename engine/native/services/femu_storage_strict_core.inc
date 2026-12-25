@@ -33,6 +33,8 @@ typedef struct {
   /* The Firebase dialect (`/v0`): `production_framing` treats only the JSON API's answers further. */
   bool fb_dialect;
   bool gcs_upload_event;
+  /* A move removes the source and writes the destination: the first write leaves its events for the second to commit. */
+  bool hold_events;
   /* What the strict framing needs from the request (`production_shape`); `wire` stays NONE for an uncovered shape. */
   femu_st_shape_t shape;
   /* The buckets the route names, for the strict bucket checks after App Check (`invalid_bucket_refusal`,
@@ -194,6 +196,23 @@ static bool se_gcs_err(se_ctx_t *c, uint16_t status, femu_slice_t msg, const cha
   femu_slice_t out;
   if (!femu_sbuf_finish_arena(&b, &out)) return se_oom(c);
   return se_reply(c, status, SE_CT_JSON, out);
+}
+
+/* The 501 of an operation this server does not have, naming it. A path that is no plain text or is long is left out. */
+static bool se_not_implemented(se_ctx_t *c) {
+  static const char k_compose[] = "/compose";
+  const size_t n = sizeof(k_compose) - 1U;
+  femu_slice_t method = c->req->method, path = c->req->path_raw, msg;
+  if (!c->fb_dialect && femu_storage_method_code(method.ptr, method.len) == 4U && path.len > n &&
+      femu_svc_same(path.ptr + (path.len - n), n, (const uint8_t *)k_compose, n)) {
+    msg = femu_slice_from_cstr("Storage compose is not implemented in fireemu");
+  } else if (method.len <= 32U && path.len <= 512U && femu_storage_batch_target_text(path.ptr, path.len)) {
+    msg = se_fmt(c, "Unsupported Storage operation: %.*s %.*s", (int)method.len, (const char *)method.ptr, (int)path.len,
+                 (const char *)path.ptr);
+  } else {
+    msg = femu_slice_from_cstr("Unsupported Storage operation");
+  }
+  return c->fb_dialect ? se_fb_err(c, 501U, msg) : se_gcs_err(c, 501U, msg, "notImplemented");
 }
 
 /* A Google-fronted error: two-space pretty JSON and an upper-case charset. */
@@ -1274,7 +1293,7 @@ static bool se_remove(se_ctx_t *c, const se_obj_meta_t *m, bool archived, bool s
   uint32_t signal = femu_storage_batch_signal(action == 1U ? SE_EV_ARCHIVE : SE_EV_DELETE, written,
                                              svc->on_trigger_batch_abort != NULL, svc->on_trigger_batch_commit != NULL);
   if (signal == 1U) svc->on_trigger_batch_abort(svc->trigger_ctx);
-  if (signal == 2U) svc->on_trigger_batch_commit(svc->trigger_ctx);
+  if (signal == 2U && !c->hold_events) svc->on_trigger_batch_commit(svc->trigger_ctx);
   if (!written) (void)se_oom(c);
   return written;
 }

@@ -1688,14 +1688,14 @@ static FEMU_TEST_NOINLINE void test_strict_storage5_method_override(void) {
     CHECK(s5_stored(&s, "copy.txt") && s5_stored(&s, "a.txt"));
     CHECK(s5_req(&s, "POST", S5_OBJ, S5_OVER("DELETE"), "") == 204U);
     CHECK(!s5_stored(&s, "a.txt"));
-    /* A bucket: `versioning` in both profiles, and in strict the other fields too. */
+    /* A bucket: `versioning` and `labels` in both profiles. */
     const char *bucket = "/storage/v1/b/" SS_BUCKET;
     CHECK(s5_req(&s, "POST", bucket, S5_OVER("PATCH"), "{\"versioning\":{\"enabled\":true}}") == 200U);
     const femu_json_val_t *enabled = s3_at(s3_body(&s), "versioning.enabled");
     CHECK(enabled != NULL && enabled->kind == FEMU_JSON_BOOL && enabled->u.bool_val);
-    CHECK(s5_req(&s, "POST", bucket, S5_OVER("PATCH"), "{\"labels\":{\"k\":\"2\"}}") == (strict ? 200U : 400U));
+    CHECK(s5_req(&s, "POST", bucket, S5_OVER("PATCH"), "{\"labels\":{\"k\":\"2\"}}") == 200U);
+    CHECK(s3_str_is(&s, "labels.k", "2"));
     if (strict) {
-      CHECK(s3_str_is(&s, "labels.k", "2"));
       CHECK(s5_req(&s, "POST", "/storage/v1/b", S5_OVER("PATCH"), "{\"name\":\"over-made\"}") == 200U);
       CHECK(s5_req(&s, "POST", "/storage/v1/b/over-made", S5_OVER("DELETE"), "") == 204U);
       CHECK(s5_req(&s, "GET", "/storage/v1/b/over-made", S5_NONE, "") == 404U);

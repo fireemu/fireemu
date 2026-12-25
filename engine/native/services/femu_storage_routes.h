@@ -91,7 +91,8 @@ static inline uint32_t femu_storage_ac_firebase(uint32_t method, size_t n, bool 
 }
 
 /* The same for a JSON API path: `k` segments from `b` on, `canonical` after `/storage/v1`. `object` says that the third
- * one is `o`, `tail` what follows the object: 1 `acl`, 2 a copy to another object, 0 anything else. */
+ * one is `o`, `tail` what follows the object: 1 `acl`, 2 a copy to another object, 3 a move within the bucket (a copy's
+ * route), 0 anything else. */
 static inline uint32_t femu_storage_ac_resource(uint32_t method, size_t k, bool canonical, bool object, uint32_t tail)
   _ensures(k == 1 ==> return == ((method == 1 && !canonical) ? 4 : 0))
   _ensures(k == 2 ==> return == ((method == 1 || method == 2) ? (canonical ? 6 : 7) : 0))
@@ -100,7 +101,8 @@ static inline uint32_t femu_storage_ac_resource(uint32_t method, size_t k, bool 
   _ensures(k == 5 ==> return == ((object && method == 4 && tail == 1) ? 9 : 0))
   _ensures(k == 6 ==> return == ((object && method == 3 && tail == 1) ? 10 : 0))
   _ensures(k == 9 ==> return == ((object && method == 4 && tail == 2) ? 11 : 0))
-  _ensures((k == 0 || k == 7 || k == 8 || k > 9) ==> return == 0)
+  _ensures(k == 7 ==> return == ((object && method == 4 && tail == 3) ? 11 : 0))
+  _ensures((k == 0 || k == 8 || k > 9) ==> return == 0)
 {
   if (k == 1U) return method == 1U && !canonical ? 4U : 0U;
   if (k == 2U) {
@@ -112,6 +114,7 @@ static inline uint32_t femu_storage_ac_resource(uint32_t method, size_t k, bool 
   if (k == 4U) return (method >= 1U && method <= 3U) || method == 5U ? 8U : 0U;
   if (k == 5U) return method == 4U && tail == 1U ? 9U : 0U;
   if (k == 6U) return method == 3U && tail == 1U ? 10U : 0U;
+  if (k == 7U) return method == 4U && tail == 3U ? 11U : 0U;
   return k == 9U && method == 4U && tail == 2U ? 11U : 0U;
 }
 
@@ -142,17 +145,17 @@ static inline uint32_t femu_storage_ac_profile(bool strict, uint32_t method, uin
 }
 
 /* What a bucket path of the JSON API asks (`k` segments from `b` on): 1 the list of buckets, 2 one bucket, 3 its
- * creation, 0 none of these. Strict serves both spellings alike; the emulator profile keeps the official emulator's
- * routes. */
+ * creation, 0 none of these. Strict serves both spellings alike. The emulator profile lists on both, and creates, reads
+ * and patches on the canonical one, the one the server SDKs send; the short one keeps the official emulator's routes. */
 static inline uint32_t femu_storage_bucket_request(bool strict, bool canonical, uint32_t method, size_t k)
-  _ensures(return == ((k == 1 && (strict || !canonical) && method == 1) ? 1
+  _ensures(return == ((k == 1 && method == 1) ? 1
                       : (k == 2 && (strict || canonical) && (method == 1 || method == 2)) ? 2
                       : (k == 2 && strict && method == 3) ? 2
-                      : (k == 1 && strict && method == 4) ? 3 : 0))
+                      : (k == 1 && (strict || canonical) && method == 4) ? 3 : 0))
 {
   if (k == 1U) {
-    if (method == 1U) return strict || !canonical ? 1U : 0U;
-    return strict && method == 4U ? 3U : 0U;
+    if (method == 1U) return 1U;
+    return (strict || canonical) && method == 4U ? 3U : 0U;
   }
   if (k != 2U) return 0U;
   if (method == 1U || method == 2U) return strict || canonical ? 2U : 0U;
