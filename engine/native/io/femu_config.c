@@ -2689,7 +2689,10 @@ static bool read_appcheck_services(cfg_ctx_t *c, const femu_json_val_t *services
     bool valid = entry->value->kind == FEMU_JSON_STRING && entry->value->u.str_val.len != 0U &&
                  femu_appcheck_parse_mode(entry->value->u.str_val.ptr, entry->value->u.str_val.len, &mode);
     uint32_t problem = femu_appcheck_service_problem(known, valid, enabled, mode == FEMU_APPCHECK_MODE_OFF, disabled != NULL);
-    if (problem == 1U) return cfg_fail_text(c, "unknown config key appCheck.services.", key, "");
+    if (problem == 1U)
+      return cfg_fail_text(c, "unknown config key appCheck.services.", key,
+                           " (supported: auth, firestore, storage; callable Functions enforce per function; "
+                           "RTDB enforcement and limited-use token replay protection are not implemented)");
     if (problem == 2U) {
       return cfg_fail(c, "appCheck.services.%.*s must be one of off, unenforced, enforced", (int)key.len, (const char *)key.ptr);
     }

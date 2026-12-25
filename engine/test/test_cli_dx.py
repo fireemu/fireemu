@@ -84,6 +84,41 @@ class Hints(unittest.TestCase):
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("FIREBASE_", "FIREEMU_", "FIRESTORE_", "GCLOUD_"))}
         self.env["TMPDIR"] = str(self.tmp)
 
+    def test_appcheck_services(self):
+        config = self.root / "fireemu.toml"
+        for key in ("database", "rtdb", "functions"):
+            with self.subTest(key=key):
+                config.write_text(f'schemaVersion = 1\n[appCheck]\nenabled = true\n[appCheck.services]\n{key} = "enforced"\n')
+                error = self.cli("up", "--plan", "--config", str(config), code=1).stderr
+                self.assertIn(f"unknown config key appCheck.services.{key}", error)
+                self.assertIn("supported: auth, firestore, storage", error)
+                self.assertIn("RTDB enforcement", error)
+                self.assertIn("limited-use token replay protection", error)
+
+    def test_appcheck_plan(self):
+        config = self.root / "fireemu.toml"
+        config.write_text('schemaVersion = 1\n[appCheck]\nenabled = true\n[appCheck.services]\n'
+                          'auth = "unenforced"\nfirestore = "enforced"\nstorage = "enforced"\n')
+        args = ("up", "--plan", "--config", str(config))
+        plan = self.cli(*args).stdout
+        self.assertIn("auth=unenforced, firestore=enforced, storage=enforced", plan)
+        self.assertIn("limited-use token replay protection", plan)
+        services = json.loads(self.cli(*args, "--only", "firestore", "--json").stdout)["services"]
+        note = next(item["note"] for item in services if item["name"] == "appcheck")
+        self.assertIn("auth=off, firestore=enforced, storage=off", note)
+
+    def test_export_pubsub_note(self):
+        for only in ("auth", "auth,pubsub"):
+            with self.subTest(only=only):
+                result = self.cli("exec", "--only", only, "--http-port", "0", "--hub-port", "auto",
+                                  "--logging-port", "0", "--pubsub-port", "0", "--export-on-exit", only, "--", "true")
+                self.assertIn("exported to ", result.stdout)
+                notes = [line for line in result.stdout.splitlines() if "Pub/Sub topics" in line]
+                self.assertEqual(len(notes), int("pubsub" in only))
+                if notes:
+                    self.assertIn("subscriptions", notes[0])
+                    self.assertIn("POST /v1/sessions/default/snapshots", notes[0])
+
     def test_database_rules_selection(self):
         name, rules = OPEN_RULES["database"]
         (self.root / name).write_text(rules)
@@ -517,7 +552,7 @@ child.wait()
         settings = self.root / "fireemu.json"
         only = ("--only", "functions")
         # The same tree loads the function once it is trusted.
-        self.exec_only(*only)
+        self.exec_only(*only, "--functions-port", "0")
         self.assertTrue(mark.exists())
         mark.unlink()
         for file_mode, dir_mode, canonical in ((0o666, 0o700, False), (0o666, 0o700, True), (0o600, 0o777, False),
@@ -538,7 +573,7 @@ child.wait()
                     self.assertIn("config discovery skipped", run["stderr"])
                     self.assertFalse(mark.exists())
                     # The option names the file, so the user has judged it.
-                    self.exec_only(*only, "--firebase-json", "firebase.json")
+                    self.exec_only(*only, "--firebase-json", "firebase.json", "--functions-port", "0")
                     self.assertTrue(mark.exists())
                     mark.unlink()
                 finally:
@@ -559,7 +594,7 @@ child.wait()
 
     def accepted(self, mark, *args):
         only = ("--only", "functions", *args)
-        self.assertNotIn("config discovery skipped", self.exec_only(*only).stderr)
+        self.assertNotIn("config discovery skipped", self.exec_only(*only, "--functions-port", "0").stderr)
         self.assertTrue(mark.exists())
         mark.unlink()
         with self.up(*only, "--project", "demo-dx") as run:
