@@ -95,6 +95,7 @@
                 ./engine/scripts/outlined-symbols.txt
                 (pkgs.lib.fileset.fileFilter (file: file.hasExt "c" || file.hasExt "h" || file.hasExt "inc") ./engine/tools)
                 ./tools/runner-node
+                ./engine/tools/runner-node
                 ./engine/tools/runner-python
               ];
             };
@@ -123,6 +124,8 @@
               install -Dm755 engine/build/femu_cli $out/bin/fireemu
               mkdir -p $out/runner-node $out/runner-python
               find tools/runner-node -maxdepth 1 -type f -name '*.mjs' ! -name '*.test.mjs' -exec cp {} $out/runner-node/ \;
+              cp engine/tools/runner-node/{femu_runner,femu_isolation,femu_admin_app_check,femu_callable_app_check,femu_callable_app_check_loader,femu_task_deadline,femu_task_identity}.mjs $out/runner-node/
+              ln -s ../runner-node $out/bin/runner-node
               cp engine/tools/runner-python/runner.py $out/runner-python/
               cp -r engine/tools/runner-python/fireemu_runner $out/runner-python/
               runHook postInstall
@@ -132,6 +135,7 @@
             installCheckPhase = ''
               runHook preInstallCheck
               test "$($out/bin/fireemu --version)" = "fireemu ${version}"
+              test -f "$out/bin/runner-node/femu_runner.mjs"
               runHook postInstallCheck
             '';
 

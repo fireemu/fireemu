@@ -513,6 +513,20 @@ def main():
                         response = client.connection.getresponse()
                         body = json.loads(response.read())
                         assert response.status == 200 and body["users"][0]["displayName"] == (tenant or ACCOUNT["displayName"]), body
+            config = directory / "fireemu.json"
+            before = {file: file.read_bytes() for file in (tenants / "auth_export").iterdir()}
+            for selection in ("auth", "auth,firestore"):
+                command = launch(native, False, config, directory / "tenant-ready.json",
+                                 ["--import", str(tenants), "--export-on-exit"], args.portctl)
+                command[command.index("--only") + 1] = selection
+                result = subprocess.run(command, input=b"", capture_output=True, timeout=10)
+                assert result.returncode and b"tenant" in result.stderr.replace(str(tenants).encode(), b""), result
+                assert all(file.read_bytes() == data for file, data in before.items())
+            with (tenants / "auth_export/accounts-big.json").open("wb") as oversized:
+                oversized.truncate(67108865)
+            command = launch(native, False, config, directory / "tenant-ready.json", ["--import", str(tenants)], args.portctl)
+            result = subprocess.run(command, input=b"", capture_output=True, timeout=10)
+            assert result.returncode and b"accounts-big.json" in result.stderr and b"67108864" in result.stderr, result
             for index, case in enumerate(replacements, 1):
                 if case["Profile"].lower() != profile:
                     continue

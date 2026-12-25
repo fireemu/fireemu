@@ -126,6 +126,12 @@ class Ignored(unittest.TestCase):
 
 
 class Snapshots(unittest.TestCase):
+    def test_one_worker_per_name(self):
+        first = {"name": "echo", "region": "us"}
+        other = {"name": "work"}
+        plan = [first, other, dict(first, region="asia"), other]
+        self.assertEqual(list(reload._worker_specs(plan)), [first, other])
+
     """A snapshot of the source lies in another directory, and the patterns still name the source."""
 
     def setUp(self):
@@ -288,6 +294,57 @@ class RegionalDelivery(unittest.TestCase):
             response = client.get(f"/demo/{region}/echo", headers={"x-fireemu-runner-secret": "secret"})
             self.assertEqual(response.status_code, status)
             response.close()
+
+    def test_task_headers(self):
+        import base64
+        from itertools import product
+        from fireemu_runner.dispatch import _deliver_task
+
+        for strict, retry, oidc in product((False, True), repeat=3):
+            seen = {}
+            def handler(request):
+                seen.update(request.headers)
+                return "ok"
+
+            schedule = "1970-01-01T00:00:01.123456789Z"
+            event = {"id": "id", "body": "e30=", "scheduleTime": schedule,
+                     "headers": {"User-Agent": "custom", "X-Google-Test": "custom", "Authorization": "custom",
+                                 "Host": "bad.example", "X-CloudTasks-TaskName": "custom"}}
+            if oidc:
+                event["oidc"] = {"serviceAccountEmail": "worker@example.com", "audience": "local"}
+            message = {"event": event, "taskStrict": strict, "attempt": 1 + retry, "taskEpochSeconds": 123}
+            if retry:
+                message.update(taskPreviousResponse=503, taskRetryReason="unavailable")
+            self.assertEqual(_deliver_task(handler, message, {"name": "work"}), 200)
+            headers = {key.lower(): value for key, value in seen.items()}
+            self.assertNotEqual(headers["host"], "bad.example")
+            self.assertEqual(headers["x-cloudtasks-taskname"], "id")
+            self.assertEqual(headers["user-agent"], "Google-Cloud-Tasks" if strict else "custom")
+            self.assertEqual(headers["x-cloudtasks-tasketa"], "1.123456" if strict else schedule)
+            self.assertEqual(headers.get("x-google-test"), None if strict else "custom")
+            self.assertEqual(headers.get("x-cloudtasks-taskretryreason"), "unavailable" if strict and retry else None)
+            if strict and oidc:
+                header, payload, signature = headers["authorization"].split(".")
+                self.assertEqual((header, signature), ("Bearer eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0", ""))
+                self.assertEqual(json.loads(base64.urlsafe_b64decode(payload + "==")), {
+                    "aud": "local", "email": "worker@example.com", "email_verified": True,
+                    "iat": 123, "exp": 3723, "iss": "https://accounts.google.com", "sub": "03169121373824157188"})
+            else:
+                self.assertEqual(headers["authorization"], "custom")
+
+    def test_sparse_task_headers(self):
+        from fireemu_runner.dispatch import _deliver_task
+
+        event = {"id": "id", "body": "e30=", "scheduleTime": "1969-12-31T23:59:59.500Z",
+                 "oidc": {"serviceAccountEmail": "worker@example.com", "audience": "local"}}
+        for extra, reason in [({"attempt": 2}, ""), ({"taskPreviousResponse": 503}, ""), ({"taskRetryReason": "busy"}, "busy")]:
+            def handler(request):
+                self.assertEqual(request.headers["X-CloudTasks-TaskRetryReason"], reason)
+                self.assertEqual(request.headers["X-CloudTasks-TaskETA"], "-0.500000")
+                self.assertTrue(request.headers["Authorization"].startswith("Bearer "))
+                return "ok"
+
+            _deliver_task(handler, {"event": event, "taskStrict": True, **extra}, {"name": "work"})
 
     def test_task_delivery(self):
         import base64

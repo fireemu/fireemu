@@ -181,7 +181,13 @@ static bool suite_prepare(suite_import_t *s, const char *path, const char *proje
           limit = FEMU_IMPORT_MAX_ACCOUNT_BYTES;
           allowed = (*data = artifact_read_limited(auth, file, accounts, s->tenants.remaining)) != NULL;
         }
-        if (!allowed && errno == EFBIG) suite_over_file(s, file, limit);
+        if (!allowed && errno == EFBIG) {
+          if (s->tenants.oversized[0]) {
+            femu_diagnostic_line("error: --import %s: %s exceeds the %" PRIu64 " byte total Auth account import limit",
+                                 path, s->tenants.oversized, (uint64_t)FEMU_IMPORT_MAX_ACCOUNT_BYTES);
+            s->diagnosed = true;
+          } else suite_over_file(s, file, limit);
+        }
         if (auth >= 0) close(auth);
       }
     } else close(root);

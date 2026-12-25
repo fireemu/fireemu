@@ -324,6 +324,15 @@ class Generation:
         self.snapshot.cleanup()
 
 
+def _worker_specs(functions):
+    # Regional entries share one process and its complete manifest.
+    seen = set()
+    for item in functions:
+        if item["name"] not in seen:
+            seen.add(item["name"])
+            yield item
+
+
 def supervise(args):
     index = args.index("--source") + 1
     source = Path(args[index]).resolve(strict=True)
@@ -598,7 +607,7 @@ def supervise(args):
                         specs = {}
                         for spec in hello["manifest"]["functions"]:
                             specs.setdefault(spec["name"], []).append(spec)
-                        for item in plan["functions"]:
+                        for item in _worker_specs(plan["functions"]):
                             name = item["name"]
                             if name not in specs:
                                 raise ValueError("isolated function removed")

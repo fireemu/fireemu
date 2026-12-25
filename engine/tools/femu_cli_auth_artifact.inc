@@ -132,7 +132,10 @@ typedef struct {
   femu_arena_t *arena;
   artifact_tenant_t *head;
   size_t remaining;
+  char oversized[NAME_MAX + 1U];
 } artifact_tenants_t;
+
+static const char k_tenant_refusal[] = "cannot overwrite Auth tenant accounts; choose a different export directory";
 
 static bool artifact_entries_known(int fd, const char *first, const char *second, const char *third,
                                    artifact_tenants_t *tenants) {
@@ -157,12 +160,26 @@ static bool artifact_entries_known(int fd, const char *first, const char *second
         (third != NULL && strcmp(name, third) == 0)) {
       continue;
     }
+    /* A scan without an arena checks the destination without reading any accounts. */
+    if (tenants && !tenants->arena) {
+      size_t len = strlen(name);
+      if (len < 14U || memcmp(name, "accounts-", 9U) || strcmp(name + len - 5U, ".json")) continue;
+      (void)closedir(directory);
+      errno = ENOTSUP;
+      return false;
+    }
     /* Only imports may consume tenant files. Publication cannot replace them. */
     size_t len = strlen(name);
     if (tenants && len > 14U && !memcmp(name, "accounts-", 9U) && !strcmp(name + len - 5U, ".json") &&
         femu_auth_tenant_id_ok((const uint8_t *)name + 9U, len - 14U)) {
       femu_slice_t raw = {0};
       char *data = artifact_read_limited(fd, name, &raw, tenants->remaining);
+      if (!data && errno == EFBIG) {
+        snprintf(tenants->oversized, sizeof tenants->oversized, "%s", name);
+        (void)closedir(directory);
+        errno = EFBIG;
+        return false;
+      }
       if (data) {
         artifact_tenant_t *entry_data = femu_arena_alloc(tenants->arena, sizeof(*entry_data));
         uint8_t *id = femu_arena_alloc(tenants->arena, len - 14U);
@@ -630,7 +647,22 @@ static bool artifact_parent_trusted(int fd, bool *below_shared) {
   return false;
 }
 
-static bool artifact_target_allowed(int root, const char *auth_project) {
+static bool artifact_target_allowed(int root, const artifact_destination_t *target) {
+  const char *auth_project = target->auth_project;
+  if (target->sections & ART_AUTH) {
+    int auth = openat(root, k_artifact_auth, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (auth >= 0) {
+      artifact_tenants_t scan = {0};
+      bool safe = artifact_entries_known(auth, NULL, NULL, NULL, &scan);
+      int cause = errno;
+      (void)close(auth);
+      if (!safe) {
+        errno = cause;
+        return false;
+      }
+    } else if (errno != ENOENT) return false;
+  }
+  errno = 0;
   bool empty = artifact_entries_known(root, NULL, NULL, NULL, NULL);
   struct stat manifest;
   bool regular = !empty && !fstatat(root, k_artifact_manifest, &manifest, AT_SYMLINK_NOFOLLOW) &&
@@ -664,9 +696,10 @@ static bool artifact_prepare_destination(artifact_destination_t *target, const c
   }
   int root = openat(target->parent, target->name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   if (root < 0) return false;
-  bool allowed = artifact_target_allowed(root, target->auth_project);
+  bool allowed = artifact_target_allowed(root, target);
+  int cause = errno;
   (void)close(root);
-  if (!allowed) errno = EEXIST;
+  if (!allowed) errno = cause == ENOTSUP ? ENOTSUP : EEXIST;
   return allowed;
 }
 
@@ -821,8 +854,11 @@ static const char *artifact_publish(const artifact_destination_t *target, artifa
     struct stat opened;
     if (previous < 0 || fstat(previous, &opened) ||
         !artifact_identity(opened.st_dev, opened.st_ino, target->expected.st_dev, target->expected.st_ino) ||
-        (below_shared && !artifact_trusted(&opened, false)) ||
-        !artifact_target_allowed(previous, target->auth_project)) goto done;
+        (below_shared && !artifact_trusted(&opened, false))) goto done;
+    if (!artifact_target_allowed(previous, target)) {
+      if (errno == ENOTSUP) error = k_tenant_refusal;
+      goto done;
+    }
   }
   error = "cannot create the private export stage";
   uint64_t nonce;

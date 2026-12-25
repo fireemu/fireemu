@@ -468,7 +468,7 @@ static const char *hub_export(femu_server_t *srv, const char *path, femu_hub_omi
       case HUB_TARGET_FILE: error = "the export target is not a directory"; break;
       case HUB_TARGET_UNTRUSTED: error = "the export directory or its parent is not trusted"; break;
       case HUB_TARGET_OCCUPIED: error = "the export directory is not empty and holds no firebase-export-metadata.json"; break;
-      default: error = "cannot prepare the export destination"; break;
+      default: error = cause == ENOTSUP ? k_tenant_refusal : "cannot prepare the export destination"; break;
     }
   }
   if (target.parent >= 0) close(target.parent);

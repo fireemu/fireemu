@@ -2677,7 +2677,9 @@ static int cmd_up(int argc, char **argv) {
                                                 cfg.product_ports[FEMU_PRODUCT_DATABASE].enabled);
   }
   if (export_dir != NULL && !artifact_prepare_destination(&destination, export_dir)) {
-    femu_diagnostic_line("femu_cli up: unsupported export destination '%s': %s", export_dir, strerror(errno));
+    int cause = errno;
+    const char *reasons[] = {strerror(cause), k_tenant_refusal};
+    femu_diagnostic_line("femu_cli up: unsupported export destination '%s': %s", export_dir, reasons[cause == ENOTSUP]);
     if (destination.parent >= 0) (void)close(destination.parent);
     free(appcheck_config);
     up_owned_free(owned);

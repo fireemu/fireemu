@@ -5643,7 +5643,8 @@ bool femu_services_listen_stream_step_to(femu_services_t *svc,
     } else if (resume == FEMU_FS_LISTEN_QUERY_TOKEN) {
       if (resume_tok_sl.len == 16U &&
           femu_tx_unpack_u64_be(resume_tok_sl.ptr) == snapshot_version &&
-          memcmp(resume_tok_sl.ptr + 8U, slot->target_tag8, 8U) == 0) {
+          (memcmp(resume_tok_sl.ptr + 8U, slot->target_tag8, 8U) == 0 ||
+           memcmp(resume_tok_sl.ptr + 8U, ls->wc_database_tag, 8U) == 0)) {
         skip_all_initial = true;
       } else {
         /* Mutations/deletions or target/DB mismatch: emit RESET so the client synchronizes. */

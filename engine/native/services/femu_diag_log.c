@@ -12,20 +12,34 @@ size_t femu_diag_shown(femu_slice_t text, bool key) {
   if (text.len == 0U) return 0U;
   const uint8_t *names = (const uint8_t *)k_names;
   size_t n = femu_diag_cut(names, sizeof k_names - 1U, text.ptr, text.len, key);
-  if (key || n == text.len) return n;
+  if (key) return n;
 
-  /* The wide run can start at "composite=" because '=' belongs to base64.
-   * Exempt only the index blob, never a preceding credential or a later parameter. */
+  /* Even a short value on a different host must be hidden. Never skip an earlier credential. */
   static const char marker[] = "?create_composite=";
-  size_t start = n;
-  if (n >= sizeof("?create_") - 1U && text.len - n >= sizeof("composite=") - 1U &&
-      !memcmp(text.ptr + n - (sizeof("?create_") - 1U), marker, sizeof marker - 1U))
-    start += sizeof("composite=") - 1U;
-  else if (n < sizeof marker - 1U || memcmp(text.ptr + n - (sizeof marker - 1U), marker, sizeof marker - 1U))
-    return n;
-  size_t end = femu_diag_index_end(text.ptr, text.len, start);
-  if (end - start < FEMU_DIAG_RUN || femu_diag_listed(names, sizeof k_names - 1U, text.ptr, text.len, start, false)) return n;
-  return end + femu_diag_cut(names, sizeof k_names - 1U, text.ptr + end, text.len - end, false);
+  static const char origin[] = "https://console.firebase.google.com/";
+  size_t pos = 0U;
+  while (pos < n) {
+    const uint8_t *mark = memchr(text.ptr + pos, '?', n - pos);
+    if (!mark) return n;
+    pos = (size_t)(mark - text.ptr);
+    if (text.len - pos < sizeof marker - 1U) return n;
+    if (memcmp(mark, marker, sizeof marker - 1U)) {
+      pos++;
+      continue;
+    }
+    size_t start = pos + sizeof marker - 1U;
+    size_t url = pos;
+    while (url && text.ptr[url - 1U] > 32U && text.ptr[url - 1U] != 127U) url--;
+    if (pos - url < sizeof origin - 1U || memcmp(text.ptr + url, origin, sizeof origin - 1U))
+      return n < start ? n : start;
+    pos = start;
+    if (n != start && n != start - (sizeof("composite=") - 1U)) continue;
+    size_t end = femu_diag_index_end(text.ptr, text.len, start);
+    if (end - start < FEMU_DIAG_RUN || femu_diag_listed(names, sizeof k_names - 1U, text.ptr, text.len, start, false)) return n;
+    n = end + femu_diag_cut(names, sizeof k_names - 1U, text.ptr + end, text.len - end, false);
+    pos = end;
+  }
+  return n;
 }
 
 /* `text`, NUL-terminated in `out`. One that does not fit is redacted first, then cut at a character and marked. */

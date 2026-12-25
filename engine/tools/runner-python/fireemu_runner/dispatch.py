@@ -1,6 +1,9 @@
 """Invocation frames: checked against the manifest, run on their own thread, answered with a result."""
 
 import base64
+import datetime
+import json
+import time
 import os
 import threading
 
@@ -59,26 +62,60 @@ _SIGNATURE_TYPES = {"schedule": "http", "tasks": "http"}
 _TASK_APP = flask.Flask("fireemu-tasks")
 
 
+def _task_eta(schedule):
+    instant = datetime.datetime.fromisoformat(schedule.replace("Z", "+00:00"))
+    delta = instant - datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
+    micros = delta // datetime.timedelta(microseconds=1)
+    seconds, fraction = divmod(abs(micros), 1_000_000)
+    return f"{'-' if micros < 0 else ''}{seconds}.{fraction:06d}"
+
+
+def _task_authorization(identity, issued):
+    email = identity["serviceAccountEmail"]
+    subject = 1
+    for byte in email.encode():
+        subject = (subject * 1_099_511_628_211 + byte) % (1 << 64)
+    claims = {"aud": identity["audience"], "email": email, "email_verified": True,
+              "exp": issued + 3600, "iat": issued, "iss": "https://accounts.google.com",
+              "sub": str(subject % 10**19).zfill(20)}
+
+    def encode(value):
+        raw = json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode()
+        return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+    header = encode({"alg": "none", "typ": "JWT"})
+    return f"Bearer {header}.{encode(claims)}."
+
+
 def _deliver_task(function, message: dict, spec: dict) -> int:
     event = message["event"]
     region = event.get("region", spec.get("region", "us-central1"))
     project = os.environ.get("GCLOUD_PROJECT", "")
     name = spec["name"]
+    strict = message.get("taskStrict")
     headers = {
         "content-type": "application/json",
-        "x-cloudtasks-queuename": name if message.get("taskStrict") else f"queue:{project}-{region}-{name}",
+        "x-cloudtasks-queuename": name if strict else f"queue:{project}-{region}-{name}",
         "x-cloudtasks-taskname": event["id"],
         "x-cloudtasks-taskretrycount": str(max(0, message.get("attempt", 1) - 1)),
         "x-cloudtasks-taskexecutioncount": str(message.get("taskExecutionCount", 0)),
     }
     if event.get("scheduleTime"):
-        headers["x-cloudtasks-tasketa"] = event["scheduleTime"]
+        headers["x-cloudtasks-tasketa"] = _task_eta(event["scheduleTime"]) if strict else event["scheduleTime"]
+    if strict:
+        headers["user-agent"] = "Google-Cloud-Tasks"
+        if message.get("attempt", 1) > 1 or "taskPreviousResponse" in message or "taskRetryReason" in message:
+            headers["x-cloudtasks-taskretryreason"] = message.get("taskRetryReason", "")
     if "taskPreviousResponse" in message:
         headers["x-cloudtasks-taskpreviousresponse"] = str(message["taskPreviousResponse"])
     for key, value in (event.get("headers") or {}).items():
         key = key.lower()
+        if strict and (key == "user-agent" or key.startswith(("x-google-", "x-appengine-"))):
+            continue
         if not key.startswith(("x-fireemu-", "x-cloudtasks-")) and key not in ("host", "content-length", "transfer-encoding"):
             headers[key] = value
+    if strict and event.get("oidc"):
+        headers["authorization"] = _task_authorization(event["oidc"], message.get("taskEpochSeconds", int(time.time())))
     body = base64.b64decode(event["body"], validate=True)
     with _TASK_APP.test_request_context("/", method="POST", headers=headers, data=body):
         response = _TASK_APP.make_response(function(flask.request._get_current_object()))

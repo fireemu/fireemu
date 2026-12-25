@@ -1140,12 +1140,12 @@ static FEMU_TEST_NOINLINE void test_fs_listen_targets_resume(void) {
       sf7_listen_add(&l, "p1", i, i == 0U ? "r/a" : "r/b", false);
       CHECK(l.refusals == 0U && l.resets == 1U && l.documents == 1U && l.currents == 1U);
     }
-    /* A query beside a document: its own token when it is alone, a fresh start from a shared one. Never a refusal. */
+    /* A query beside a document: resume from both the shared token and its own token. Never a refusal. */
     sf7_listen_add(&l, "p1", 2U, "r", true);
     CHECK(l.documents == 2U && l.refusals == 0U);
     sf7_listen_reconnect(&l);
     sf7_listen_add(&l, "p1", 2U, "r", true);
-    CHECK(l.refusals == 0U && l.currents == 1U && l.documents == 2U && l.resets == 1U && l.filters == 1U);
+    CHECK(l.refusals == 0U && l.currents == 1U && l.documents == 0U && l.resets == 0U && l.filters == 1U);
     sf7_listen_reconnect(&l);
     sf7_listen_add(&l, "p1", 2U, "r", true);
     CHECK(l.refusals == 0U && l.currents == 1U && l.documents == 0U && l.resets == 0U && l.filters == 1U);
@@ -1169,8 +1169,18 @@ static FEMU_TEST_NOINLINE void test_fs_listen_targets_resume(void) {
       sf7_listen_add(&l, "p1", 0U, "r/a", false);
       CHECK(l.refusals == (strict ? 1U : 0U) && (strict || l.resets == 1U));
     }
+    sf7_listen_reconnect(&l);
+    memcpy(l.token[2], shared, shared_len);
+    l.token_len[2] = shared_len;
+    sf7_listen_add(&l, "p2", 2U, "r", true);
+    CHECK(l.resets == 1U && l.refusals == 0U);
     /* A reset of the project ends every token's life, not the client's: it starts over. */
     femu_services_bump_incarnation(&c.svc);
+    sf7_listen_reconnect(&l);
+    memcpy(l.token[2], shared, shared_len);
+    l.token_len[2] = shared_len;
+    sf7_listen_add(&l, "p1", 2U, "r", true);
+    CHECK(l.resets == 1U && l.refusals == 0U);
     sf7_listen_reconnect(&l);
     memcpy(l.token[0], shared, shared_len);
     l.token_len[0] = shared_len;

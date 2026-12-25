@@ -3280,6 +3280,7 @@ static const char *fs_key_index_message(const femu_structured_query_t *q, femu_a
   for (size_t i = q->order_count; i > 0U && !femu_slice_eq(q->order_by[i - 1U].field_path, femu_slice_from_cstr("__name__")); i--) {
     femu_slice_t path = q->order_by[i - 1U].field_path;
     fields = fs_fmt(arena, "%.*s%s%s", (int)path.len, (const char *)path.ptr, fields[0] == '\0' ? "" : ", ", fields);
+    if (!fields) return NULL;
   }
   return fs_fmt(arena, "This query requires an index with fields [%s] after __name__ and Firestore does not currently support "
                        "such an index. Please try the query again with additional ordering on those fields.", fields);
@@ -3321,14 +3322,17 @@ static femu_svc_err_t fs_index_gate(femu_services_t *svc,
                                      query->end_at.present ? query->end_at.value_count : 0U)) {
     shape = FEMU_SVC_ERR_INVALID_ARGUMENT;
   }
+  bool message_oom = false;
   const char *unindexable = NULL;
   if (shape == FEMU_SVC_OK && aggregation) {
     femu_structured_query_t norm_q;
     femu_slice_t req_fields[5];
     size_t req_cnt = 0U;
     shape = prepare_aggregation_query_plan(svc, query, aggs, agg_count, arena, &norm_q, NULL, req_fields, &req_cnt);
-    if (shape == FEMU_SVC_OK && choice == FEMU_FS_INDEX_POLICY_PRODUCTION && norm_q.fields_after_key)
+    if (shape == FEMU_SVC_OK && choice == FEMU_FS_INDEX_POLICY_PRODUCTION && norm_q.fields_after_key) {
       unindexable = fs_key_index_message(&norm_q, arena);
+      message_oom = unindexable == NULL;
+    }
   }
   if (shape == FEMU_SVC_OK) {
     shape = validate_find_nearest_clause(svc, query);
@@ -3337,6 +3341,7 @@ static femu_svc_err_t fs_index_gate(femu_services_t *svc,
   svc->fs_err_detail_code = saved_code;
   svc->observed_limit_warning_count = saved_warn_cnt;
   if (shape != FEMU_SVC_OK) return FEMU_SVC_OK;
+  if (message_oom) return FEMU_SVC_ERR_OOM;
   if (unindexable != NULL) return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, unindexable);
   femu_fs_index_set_t set;
   if (!femu_fs_admin_planning_set(svc, proj, db, now, arena, &set)) return FEMU_SVC_ERR_OOM;
