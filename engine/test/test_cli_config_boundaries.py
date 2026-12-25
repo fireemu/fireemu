@@ -172,6 +172,8 @@ def firebase_config(cli, root):
     project.mkdir()
     (project / "functions").mkdir()
     (project / "functions" / "index.js").write_text("")
+    (project / "firestore.rules").write_text("rules_version = '2';\nservice cloud.firestore { match /databases/{d}/documents { match /{p=**} { allow read, write: if false; } } }\n")
+    (project / "firestore.indexes.json").write_text('{"indexes":[],"fieldOverrides":[]}\n')
     path = project / "firebase.json"
     comments = {"line": "// line\n", "block": "/* block\ncomment */", "none": ""}
     for row in cases("firebase"):
