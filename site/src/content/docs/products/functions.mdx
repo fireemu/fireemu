@@ -52,6 +52,8 @@ connectFunctionsEmulator(getFunctions(app), '127.0.0.1', 5001);
 
 Under `fireemu exec`, `FIREEMU_FUNCTIONS_HOST` holds the `host:port` for your command (see [Environment variables](../../reference/environment-variables/)).
 
+When Pub/Sub is running, `fireemu up` and `fireemu exec` pass `PUBSUB_EMULATOR_HOST` to Node.js Functions workers.
+
 ## Supported triggers
 
 These are the Node.js `firebase-functions` exports. See the [Functions support inventory](https://github.com/fireemu/fireemu/blob/main/docs/functions-export-inventory.md) for support by trigger type and export.

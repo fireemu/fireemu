@@ -7,7 +7,7 @@ description: Fireemu가 명령과 Functions 코드를 위해 설정하는 환경
 
 ## `fireemu exec`가 설정하는 변수
 
-`exec`는 실행 중인 에뮬레이터의 변수를 명령에 전달하며, 그 외에 자체적으로 추가하는 것은 없습니다. 이름과 형식은 `firebase emulators:exec`가 기록하는 것을 따릅니다.
+`exec`는 실행 중인 에뮬레이터의 변수를 `firebase emulators:exec`와 같은 형식으로 명령에 전달합니다. `METADATA_SERVER_DETECTION`이 설정되지 않은 경우에만 `none`으로 설정하며 빈 문자열도 그대로 유지합니다. 이렇게 하면 오프라인에서 Google Cloud SDK가 GCE 메타데이터 서버를 찾느라 약 20초를 기다리는 일을 피할 수 있습니다.
 
 선택되지 않은 에뮬레이터의 변수는 환경에 있던 그대로 남으므로, 에뮬레이터가 없다고 해서 SDK가 실수로 프로덕션으로 향하는 일은 없습니다. `exec`는 각 변수에 대해 경고를 출력하며, `--deny-inherited-emulator-env`는 대신 실행을 거부합니다([상속된 에뮬레이터 변수](../cli/#상속된-에뮬레이터-변수) 참조).
 

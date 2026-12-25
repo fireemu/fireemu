@@ -294,6 +294,10 @@ JavaScript / TypeScript向けの`fireemu/testing`に加え、インストール�
 | **Swift** | [`sdks/swift`](https://github.com/fireemu/fireemu/tree/main/sdks/swift) | Swift Package Manager（`FireemuTesting`、`Foundation`のみ） |
 | **Dart / Flutter** | [`sdks/dart`](https://github.com/fireemu/fireemu/tree/main/sdks/dart) | `fireemu_testing`（`dart:io`のみ） |
 
+Goの`World.FirestoreClientOptions()`は`OwnerCredentials`を使い、プロセス全体の環境変数を変更せずに、`t.Parallel()`で実行する各テストを個別のFirestoreインスタンスに接続できます。
+
+Swift 6では、`@MainActor`から`TestWorld`と`ClonedTestWorld`の`controlData()`を呼び出すと、`Sendable`に準拠した`Data`として応答を受け取れます。
+
 ## TypeScript
 
 `fireemu/testing`と`fireemu/control`は、strictの`NodeNext`とバンドラーのモジュール解決向けの型宣言を同梱しています。サブパスを直接インポートしてください。別の型パッケージは不要です。

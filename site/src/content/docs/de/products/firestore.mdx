@@ -82,6 +82,8 @@ Die übrigen Schlüssel von `firestore` sind dort beschrieben, wo sie zutreffen:
 
 ## Zusammengesetzte Indizes
 
+Unter `strict` darf das Feld für `array-contains` oder `array-contains-any` vor, zwischen oder nach den Gleichheitsfeldern stehen, solange es vor dem ersten `orderBy`-Feld steht, etwa in `(tags CONTAINS, owner ASC, createdAt DESC)`. Das gilt auch beim Zusammenführen von Indizes mit gleicher Sortierung und für Vorfilter von Vektorindizes.
+
 Die Produktion lehnt eine Abfrage ab, deren zusammengesetzter Index nicht definiert ist. Der offizielle Emulator prüft zusammengesetzte Indizes nicht und führt jede Abfrage aus, sodass ein fehlender Index erst auffällt, wenn die Abfrage die Produktion erreicht. Fireemu prüft jede Abfrage gegen die in `firestore.indexes.json` deklarierten Indizes (auf die `firebase.json` verweist), wie es die Produktion tut.
 
 | `firestore.missingIndexes` | Verhalten |
@@ -199,6 +201,8 @@ npx fireemu exec -- sh -c '
 
 Ab v0.69.0 ergänzt `fireemu exec --write-missing-indexes -- npm test` die im Test gefundenen Indizes. Verwenden Sie für eine benannte Datenbank einen expliziten Pfad mit `--write-missing-indexes=<file>`.
 
+`--write-missing-indexes` schreibt JSON mit zwei Leerzeichen pro Einrückungsebene und einem abschließenden Zeilenumbruch. Fireemu warnt, wenn `firestore.indexes` in `firebase.json` nicht auf die Ausgabedatei verweist.
+
 ### Prüfungen von `firestore.indexes.json`
 
 Unter `strict` lehnt Fireemu beim Start ab, was `firebase deploy` ablehnt. Ändert sich die Datei, während Fireemu läuft, behält es die vorherigen Indizes. Die Meldung nennt den Eintrag und beginnt mit dem Pfad der Datei, wie in `./firestore.indexes.json: indexes[0] (collection group notes): ...`. Jede Ablehnung unten wird mit dem Eintrag gezeigt, der sie auslöst, und einem, den die Produktion akzeptiert.
@@ -309,6 +313,8 @@ Die Produktion beendet den nativen gRPC-Stream `Listen` eines Endbenutzers eine 
 Das Öffnen eines WebChannel-Listen oder -Write, das wegen Credentials oder [App Check](../app-check/) abgelehnt wird, schließt die HTTP-Transportaushandlung mit 200 ab und liefert dann einen terminalen Protokollfehler `UNAUTHENTICATED` oder `PERMISSION_DENIED`, den das Web SDK lesen kann. Ein ungültiges Ersatz-Token oder das einer anderen App bei App Check erhält nur seinen terminalen Fehler, ohne zurückgehaltene Dokumente erneut abzuspielen. Abgelehnte Öffnungen verbrauchen keine Kapazität zugelassener Sitzungen. Dieses Transportverhalten folgt dem SDK-Protokoll; es ist keine aufgezeichnete Aussage zur Parität mit der Produktion.
 
 ## Transaktionen und Verlauf
+
+Fireemu gibt `readTime` mit Mikrosekundengenauigkeit zurück. Ein angeforderter `readTime`-Wert darf vor dem Start des Daemons liegen, sofern er innerhalb der letzten Stunde liegt.
 
 Wie die Produktion behält Fireemu jede Version eines Dokuments, die in der letzten Stunde geschrieben wurde, sodass ein `read_time`-Lesezugriff, eine schreibgeschützte Transaktion oder ein fortgesetzter Listener sie sehen kann. Transaktionen sperren, was sie lesen, wie es die Produktion tut. Umkämpfte gRPC- und WebChannel-Schreibvorgänge warten, ohne Runtime-Worker zu belegen. Das Abbrechen eines wartenden Commit beendet das Deadlock-Warten dieser Anfrage; ihre Transaktion behält Lesesperren, bis sie committet, zurückgerollt wird oder abläuft.
 

@@ -428,6 +428,8 @@ The reveal is on by default in both profiles. `auth.totp.revealCodes = false`, o
 
 ## Multi-tenancy
 
+`--import` reads the official emulator’s `auth_export/accounts-<tenantId>.json` files. Fireemu refuses to overwrite an export with `--export-on-exit` if doing so would discard tenant accounts.
+
 Multi-tenancy is on by default, so the Admin API creates tenants and `auth.tenants` loads without enabling anything first. With `productionExact` a new project starts as production does, with tenants refused until `multiTenant.allowTenants` is enabled through the Admin API or in the file. `auth.multiTenant.allowTenants: false` turns it off in either case. Each entry of `auth.tenants` is an Admin v2 `Tenant` document plus its `tenantId`:
 
 <Tabs syncKey="config-format">

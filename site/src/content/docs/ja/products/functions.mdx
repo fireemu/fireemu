@@ -52,6 +52,8 @@ connectFunctionsEmulator(getFunctions(app), '127.0.0.1', 5001);
 
 `fireemu exec`の下では、`FIREEMU_FUNCTIONS_HOST`がコマンドに渡す`host:port`を保持します([環境変数](../../reference/environment-variables/)を参照)。
 
+Pub/Subの起動時には、`fireemu up`と`fireemu exec`がNode.jsのFunctionsワーカーに`PUBSUB_EMULATOR_HOST`を渡します。
+
 ## 対応するトリガー
 
 以下はNode.jsの`firebase-functions`のエクスポートです。トリガーの種類とエクスポートごとの対応状況は、[Functions対応インベントリ](https://github.com/fireemu/fireemu/blob/main/docs/functions-export-inventory.md)を参照してください。

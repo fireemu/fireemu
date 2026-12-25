@@ -67,6 +67,8 @@ El descubrimiento tiene estos efectos:
 
 Si dependías del comportamiento anterior, en el que se ignoraba un `firebase.json` situado junto a tus pruebas, pasa `--no-config-discovery`.
 
+En `firebase.json`, basta con declarar `database.rules` para iniciar Realtime Database. Los puertos de los servicios admiten cadenas numéricas como `"7778"`. Ni configurar `emulators.firestore` ni asignar la edición Enterprise a una base de datos con nombre cambia la edición de `(default)` a Enterprise.
+
 ## Rutas relativas
 
 Una ruta relativa se resuelve contra un directorio distinto según el archivo en el que esté escrita:

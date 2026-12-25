@@ -284,7 +284,11 @@ Clients, die ihren Emulator-Host aus der Umgebung lesen, etwa Admin Auth, lassen
 
 ## Python / Go
 
-Siehe [Python and Go](https://fireemu.github.io/guides/test-worlds/#python-and-go).
+Siehe [Python / Go / Swift](https://fireemu.github.io/guides/test-worlds/#other-languages-python-go-jvm-swift-dart).
+
+In Go verwendet `World.FirestoreClientOptions()` die `OwnerCredentials`, um jeden `t.Parallel()`-Test mit einer eigenen Firestore-Instanz zu verbinden, ohne die prozessweiten Umgebungsvariablen zu ändern.
+
+In Swift 6 können Sie von `@MainActor` aus `controlData()` auf `TestWorld` und `ClonedTestWorld` aufrufen. Die Antwort hat den Typ `Data`, der dem Protokoll `Sendable` entspricht.
 
 ## TypeScript
 

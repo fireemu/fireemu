@@ -67,6 +67,8 @@ Die Erkennung hat diese Auswirkungen:
 
 Wenn Sie sich auf das alte Verhalten verlassen haben, bei dem eine `firebase.json` neben Ihren Tests ignoriert wurde, übergeben Sie `--no-config-discovery`.
 
+In `firebase.json` genügt `database.rules`, um Realtime Database zu starten. Für Dienstports sind auch Ziffernfolgen wie `"7778"` zulässig. Weder `emulators.firestore` noch die Enterprise-Edition einer benannten Datenbank stellt `(default)` auf Enterprise um.
+
 ## Relative Pfade
 
 Ein relativer Pfad wird gegen ein anderes Verzeichnis aufgelöst, je nachdem, in welcher Datei er steht:

@@ -7,7 +7,7 @@ description: 查阅 Fireemu 为您的命令和 Functions 代码设置的环境�
 
 ## 由 `fireemu exec` 设置
 
-`exec` 为其命令提供正在运行的模拟器的变量，除此之外不设置自己的任何变量。名称和格式遵循 `firebase emulators:exec` 写入的内容。
+`exec` 按 `firebase emulators:exec` 的格式向命令传递运行中的模拟器变量。仅当未设置 `METADATA_SERVER_DETECTION` 时，才将其设为 `none`，已设置的值（包括空字符串）保持不变。这样可避免 Google Cloud SDK 离线查找 GCE 元数据服务器时等待约 20 秒。
 
 未选中的模拟器的变量保持您环境中的原样，因此缺失的模拟器绝不会意外地让 SDK 连到生产环境。`exec` 会为每个这样的变量打印一条警告，而 `--deny-inherited-emulator-env` 则会拒绝运行（参见 [继承的模拟器变量](../cli/#继承的模拟器变量)）。
 

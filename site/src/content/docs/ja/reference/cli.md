@@ -153,6 +153,8 @@ options: every option of `up` (listed under up above), and:
 
 ### 実行を計画する
 
+`fireemu up --plan`は設定、ルール、インデックスの各ファイルの解決済みパスを`paths`に表示し、指定されたFirestoreのルールとインデックスを起動前に検証します。
+
 `up`または`exec`に`--plan`を付けると、起動時とまったく同じように実行を解決し、何を行うかを出力して、何も起動しません。`--json`は同じプランをJSON(`planVersion` 1)で出力します。CIジョブの前に実行すると、コマンドラインと設定がどのような結果になるかを確認できます。
 
 ```sh

@@ -149,6 +149,8 @@ options: every option of `up` (listed under up above), and:
 
 ### 실행 계획 확인
 
+`fireemu up --plan`은 설정, 규칙, 색인 파일의 경로를 해석해 `paths`에 표시하고 시작 전에 설정된 Firestore 규칙과 색인을 검증합니다.
+
 `up` 또는 `exec`의 `--plan`은 시작할 때와 정확히 같은 방식으로 실행을 확정하고, 수행할 작업을 출력하며, 아무것도 시작하지 않습니다. `--json`은 같은 계획을 JSON으로 출력합니다(`planVersion` 1). CI 작업 전에 실행하면 명령줄과 구성이 합쳐져 어떤 결과가 되는지 확인할 수 있습니다.
 
 ```sh

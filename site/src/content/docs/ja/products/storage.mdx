@@ -48,6 +48,10 @@ FIREBASE_STORAGE_EMULATOR_HOST=127.0.0.1:9199           # host:port, no scheme
 
 [アプリを接続する](../../getting-started/connect/)と[環境変数](../../reference/environment-variables/)を参照してください。
 
+StorageのJSON APIは、マルチパートアップロード、メディアアップロード、JSONメタデータで`Content-Encoding: gzip`を受け付けます。バケットとオブジェクトの操作では、`X-HTTP-Method-Override`に`PATCH`、`DELETE`、`PUT`を指定できます。
+
+`strict`ではバケット作成時に`location`、`storageClass`、`locationType`を指定できます。同じ名前のバケットを再度作成すると`409 Conflict`が返ります。
+
 ## 設定
 
 Storageの設定はすべて省略可能です。次のファイルは、そのすべてを設定しています。

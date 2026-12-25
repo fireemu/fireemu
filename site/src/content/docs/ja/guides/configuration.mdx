@@ -67,6 +67,8 @@ firebaseJson = "firebase.json"
 
 テストと同じディレクトリにある`firebase.json`を無視していた以前の挙動が必要な場合は、`--no-config-discovery`を指定してください。
 
+`firebase.json`では`database.rules`だけを指定してもRealtime Databaseが起動します。各サービスのポートには`"7778"`のような数字の文字列も使えます。`emulators.firestore`を設定したり、名前付きデータベースにEnterpriseを指定したりしても、`(default)`はEnterpriseに切り替わりません。
+
 ## 相対パス
 
 相対パスは、書かれているファイルによって、異なるディレクトリを基準に解決されます。

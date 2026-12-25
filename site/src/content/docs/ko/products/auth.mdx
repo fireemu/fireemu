@@ -428,6 +428,8 @@ curl -X POST http://127.0.0.1:9099/v1/sessions/default/clock:advance -H 'content
 
 ## 멀티 테넌시
 
+`--import`는 공식 에뮬레이터의 `auth_export/accounts-<tenantId>.json` 파일을 읽습니다. 기존 내보내기 데이터를 덮어쓰면 테넌트 계정이 사라지는 경우 Fireemu는 `--export-on-exit`의 덮어쓰기를 거부합니다.
+
 멀티 테넌시는 기본적으로 켜져 있으므로, 먼저 아무것도 활성화하지 않아도 Admin API로 테넌트를 생성할 수 있고 `auth.tenants`가 로드됩니다. `productionExact`에서는 새 프로젝트가 프로덕션과 같은 상태로 시작하며, Admin API나 파일에서 `multiTenant.allowTenants`를 활성화하기 전까지 테넌트가 거부됩니다. `auth.multiTenant.allowTenants: false`는 어느 경우든 멀티 테넌시를 끕니다. `auth.tenants`의 각 항목은 Admin v2 `Tenant` 문서에 `tenantId`를 더한 것입니다.
 
 <Tabs syncKey="config-format">

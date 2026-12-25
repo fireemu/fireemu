@@ -331,6 +331,10 @@ In addition to `fireemu/testing` for JavaScript and TypeScript, Fireemu ships li
 | **Swift** | [`sdks/swift`](https://github.com/fireemu/fireemu/tree/main/sdks/swift) | Swift Package Manager (`FireemuTesting`, `Foundation` only) |
 | **Dart / Flutter** | [`sdks/dart`](https://github.com/fireemu/fireemu/tree/main/sdks/dart) | `fireemu_testing` (`dart:io` only) |
 
+In Go, `World.FirestoreClientOptions()` uses `OwnerCredentials` to connect each `t.Parallel()` test to its own Firestore instance without changing process-wide environment variables.
+
+In Swift 6, `@MainActor` callers can use `controlData()` on `TestWorld` and `ClonedTestWorld` to receive the response as `Data`, which conforms to `Sendable`.
+
 To install the Python package from a source checkout before a release:
 
 ```sh

@@ -428,6 +428,8 @@ curl -X POST http://127.0.0.1:9099/v1/sessions/default/clock:advance -H 'content
 
 ## 多租户
 
+`--import` 可读取官方模拟器的 `auth_export/accounts-<tenantId>.json` 文件。如果覆盖已有导出会导致租户账号丢失，Fireemu 会拒绝 `--export-on-exit` 的覆盖操作。
+
 多租户默认开启，因此 Admin API 可以创建租户，`auth.tenants` 也无需先启用任何内容即可加载。使用 `productionExact` 时，新项目与生产环境一样开始，在通过 Admin API 或在文件中启用 `multiTenant.allowTenants` 之前，租户会被拒绝。在任一情况下，`auth.multiTenant.allowTenants: false` 都会将其关闭。`auth.tenants` 的每个条目是一个 Admin v2 `Tenant` 文档加上其 `tenantId`：
 
 <Tabs syncKey="config-format">

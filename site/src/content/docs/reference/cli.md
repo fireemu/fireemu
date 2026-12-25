@@ -155,6 +155,8 @@ options: every option of `up` (listed under up above), and:
 
 ### Plan a run
 
+`fireemu up --plan` lists resolved configuration, rules and index file paths in `paths` and checks the configured Firestore rules and indexes before startup.
+
 `--plan` on `up` or `exec` resolves the run exactly as start-up does, prints what it would do and starts nothing. `--json` prints the same plan as JSON (`planVersion` 1). Run it before a CI job to see what a command line and a configuration add up to:
 
 ```sh

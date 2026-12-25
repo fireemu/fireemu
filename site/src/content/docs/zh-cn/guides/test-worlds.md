@@ -284,7 +284,11 @@ export const test = base.extend<{ db: Firestore }, { world: TestWorld }>({
 
 ## Python / Go
 
-参阅 [Python and Go](https://fireemu.github.io/guides/test-worlds/#python-and-go).
+参阅 [Python / Go / Swift](https://fireemu.github.io/guides/test-worlds/#other-languages-python-go-jvm-swift-dart).
+
+在 Go 中，`World.FirestoreClientOptions()` 使用 `OwnerCredentials`，让每个 `t.Parallel()` 测试连接到独立的 Firestore 实例，无需更改进程全局环境变量。
+
+在 Swift 6 中，`@MainActor` 上的调用方可调用 `TestWorld` 和 `ClonedTestWorld` 的 `controlData()`，以符合 `Sendable` 的 `Data` 类型接收响应。
 
 ## TypeScript
 

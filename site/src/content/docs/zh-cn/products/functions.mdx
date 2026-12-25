@@ -52,6 +52,8 @@ connectFunctionsEmulator(getFunctions(app), '127.0.0.1', 5001);
 
 在 `fireemu exec` 下，`FIREEMU_FUNCTIONS_HOST` 为你的命令保存 `host:port`（参见[环境变量](../../reference/environment-variables/)）。
 
+运行 Pub/Sub 时，`fireemu up` 和 `fireemu exec` 会将 `PUBSUB_EMULATOR_HOST` 传给 Node.js Functions 工作进程。
+
 ## 支持的触发器
 
 以下是 Node.js `firebase-functions` 的导出。按触发器类型和导出划分的支持情况，参见 [Functions 支持清单](https://github.com/fireemu/fireemu/blob/main/docs/functions-export-inventory.md)。

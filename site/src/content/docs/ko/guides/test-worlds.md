@@ -284,7 +284,11 @@ Admin Auth처럼 환경에서 에뮬레이터 호스트를 읽는 클라이언�
 
 ## Python / Go
 
-참고 [Python and Go](https://fireemu.github.io/guides/test-worlds/#python-and-go).
+참고 [Python / Go / Swift](https://fireemu.github.io/guides/test-worlds/#other-languages-python-go-jvm-swift-dart).
+
+Go에서 `World.FirestoreClientOptions()`는 `OwnerCredentials`를 사용해 프로세스 전역 환경 변수를 변경하지 않고 각 `t.Parallel()` 테스트를 별도의 Firestore 인스턴스에 연결합니다.
+
+Swift 6에서는 `@MainActor`에서 `TestWorld`와 `ClonedTestWorld`의 `controlData()`를 호출해 `Sendable`을 준수하는 `Data`로 응답을 받을 수 있습니다.
 
 ## TypeScript
 

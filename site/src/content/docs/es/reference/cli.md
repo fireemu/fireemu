@@ -149,6 +149,8 @@ options: every option of `up` (listed under up above), and:
 
 ### Planificar una ejecución
 
+`fireemu up --plan` muestra en `paths` las rutas resueltas de los archivos de configuración, reglas e índices y valida las reglas y los índices de Firestore configurados antes del inicio.
+
 `--plan` en `up` o `exec` resuelve la ejecución exactamente como lo hace el arranque, imprime lo que haría y no inicia nada. `--json` imprime el mismo plan como JSON (`planVersion` 1). Ejecútalo antes de un trabajo de CI para ver en qué se traducen una línea de comandos y una configuración:
 
 ```sh

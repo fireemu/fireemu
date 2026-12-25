@@ -82,6 +82,8 @@ The other `firestore` keys are described where they apply:
 
 ## Composite indexes
 
+In `strict`, the `array-contains` or `array-contains-any` field can appear anywhere among the equality fields before the first `orderBy` field, as in `(tags CONTAINS, owner ASC, createdAt DESC)`. The same rule applies to index merges with matching sort order and to vector index prefilters.
+
 Production refuses a query whose composite index is not defined. The official emulator does not check composite indexes and runs every query, so a missing index first shows up when the query reaches production. Fireemu checks each query against the indexes declared in `firestore.indexes.json` (referenced from `firebase.json`), as production does.
 
 | `firestore.missingIndexes` | Behavior |
@@ -206,6 +208,8 @@ fireemu exec --only firestore --write-missing-indexes -- npm test
 
 Fireemu uses the configured indexes file for `(default)` or `firestore.indexes.json` if none is configured. To collect from one named database, pass `--write-missing-indexes=path/to/indexes.json` and exercise that database alone. A run that reports missing indexes for more than one database refuses to write. The merge preserves existing definitions and field overrides. Give simultaneous runs separate output files.
 
+`--write-missing-indexes` writes JSON with two-space indentation and a final newline. Fireemu warns if `firestore.indexes` in `firebase.json` does not reference the output file.
+
 ### Checks on `firestore.indexes.json`
 
 Under `strict`, Fireemu refuses at start-up what `firebase deploy` refuses. When the file changes while Fireemu runs, it keeps the previous indexes. The message names the entry and starts with the path of the file, as in `./firestore.indexes.json: indexes[0] (collection group notes): ...`. Each refusal below is shown with the entry that causes it and one that production accepts.
@@ -316,6 +320,8 @@ Production ends an end user's native gRPC `Listen` stream with `INTERNAL` an hou
 A WebChannel Listen or Write opening that is refused for credentials or [App Check](../app-check/) completes HTTP transport negotiation with 200 and then delivers a terminal `UNAUTHENTICATED` or `PERMISSION_DENIED` protocol error that the Web SDK can read. An invalid or different-app App Check replacement receives only its terminal error, without replaying retained documents. Refused openings do not consume admitted-session capacity. This transport behavior follows the SDK protocol; it is not a recorded production-parity claim.
 
 ## Transactions and history
+
+Fireemu returns `readTime` with microsecond precision. A requested `readTime` can precede daemon startup if it falls within the last hour.
 
 Like production, Fireemu keeps every version of a document written in the last hour, so a `read_time` read, a read-only transaction or a resumed listener can see it. Transactions lock what they read, as production does. Contended gRPC and WebChannel writes wait without occupying runtime workers. Canceling a waiting Commit ends that request's deadlock wait; its transaction keeps read locks until it commits, rolls back or expires.
 

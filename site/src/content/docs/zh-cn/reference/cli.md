@@ -149,6 +149,8 @@ options: every option of `up` (listed under up above), and:
 
 ### 规划一次运行
 
+`fireemu up --plan` 在 `paths` 中列出解析后的配置、规则和索引文件路径，并在启动前验证配置的 Firestore 规则和索引。
+
 在 `up` 或 `exec` 上使用 `--plan` 会完全按照启动时的方式解析本次运行，打印它将执行的操作，但不启动任何内容。`--json` 以 JSON 格式（`planVersion` 1）打印相同的计划。在 CI 作业之前运行它，可以查看命令行与配置组合后的结果：
 
 ```sh

@@ -48,6 +48,10 @@ FIREBASE_STORAGE_EMULATOR_HOST=127.0.0.1:9199           # host:port, no scheme
 
 参见[连接你的应用](../../getting-started/connect/)和[环境变量](../../reference/environment-variables/)。
 
+Storage JSON API 支持对多部分上传、媒体上传和 JSON 元数据请求使用 `Content-Encoding: gzip`。存储桶和对象路由支持通过 `X-HTTP-Method-Override` 指定 `PATCH`、`DELETE` 或 `PUT`。
+
+在 `strict` 下，创建存储桶时可指定 `location`、`storageClass` 和 `locationType`。重复创建同名存储桶会返回 `409 Conflict`。
+
 ## 配置
 
 所有 Storage 设置都是可选的。下面的文件设置了其中每一项：

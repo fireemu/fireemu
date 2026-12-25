@@ -67,6 +67,8 @@ Discovery has these effects:
 
 If you relied on the old behavior, where a `firebase.json` next to your tests was ignored, pass `--no-config-discovery`.
 
+In `firebase.json`, `database.rules` alone starts Realtime Database. Service ports accept numeric strings such as `"7778"`. Neither `emulators.firestore` nor an Enterprise edition on a named database switches `(default)` to Enterprise.
+
 ## Relative paths
 
 A relative path resolves against a different directory depending on the file it is written in:
