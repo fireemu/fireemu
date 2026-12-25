@@ -889,8 +889,8 @@ export async function supervise({
         }
       } catch (error) {
         if (stopped) return;
-        if (base.python) emit({ type: "python:refresh", index, failure: error.message.slice(0, 1024) });
-        else console.error("[functions] reload refused:", base.name, error.message);
+        if (!base.python) console.error("[functions] reload refused:", base.name, error.message);
+        emit({ type: base.python ? "python:refresh" : "sources:rejected", index, failure: error.message.slice(0, 1024) });
       }
     }
     if (!stopped) watcher = setTimeout(scan, 300);

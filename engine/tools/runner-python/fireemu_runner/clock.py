@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import datetime as _datetime_mod
 import json
+import sys
 import threading
 import time as _time_mod
 from typing import Any
@@ -107,6 +108,10 @@ class RuntimeClock:
             return clock.current_instant_nanos()
 
         def _virtual_time() -> float:
+            # gRPC passes absolute deadlines to C-core, which uses the system clock.
+            # Check the caller at use time so lazy imports need no global import hook.
+            if sys._getframe(1).f_globals.get("__name__", "").startswith("grpc."):
+                return _REAL_TIME()
             return clock.current_instant_nanos() / _NANOS_PER_SEC
 
         class _VirtualDatetime(_REAL_DATETIME):

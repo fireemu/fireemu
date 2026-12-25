@@ -19,6 +19,7 @@ export type TriggerInfo =
       event: string;
       tokenPolicy: { accessToken: boolean; idToken: boolean; refreshToken: boolean };
     }
+  | { kind: "remoteConfig" }
   | { kind: "pubsub"; topic: string }
   | { kind: "auth"; event: string }
   | { kind: "storage"; event: string; bucket: string | null }

@@ -178,7 +178,32 @@ export const subscribe = (
   path: string,
   onEvent: (event: SseEvent) => void,
   onClose: (error?: string) => void,
+  reconnect = false,
 ): (() => void) => {
+  if (reconnect) {
+    let stopped = false;
+    let timer: number | undefined;
+    let delay = 250;
+    let abort: () => void;
+    const connect = () => {
+      const started = performance.now();
+      abort = subscribe(path, onEvent, (error) => {
+        if (stopped) return;
+        onClose(error);
+        if (stopped) return;
+        // A stream repeatedly closing just after ready must still back off.
+        if (performance.now() - started >= 10000) delay = 250;
+        timer = window.setTimeout(connect, delay);
+        delay = Math.min(delay * 2, 10000);
+      });
+    };
+    connect();
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+      abort();
+    };
+  }
   const controller = new AbortController();
   void (async () => {
     try {

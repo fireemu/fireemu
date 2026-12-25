@@ -13,6 +13,7 @@ import sys
 
 import flask
 from functions_framework import crash_handler, read_request
+from werkzeug.wsgi import LimitedStream, get_content_length
 from werkzeug.serving import WSGIRequestHandler, make_server
 
 from .diagnostics import ASYNC_HANDLER, describe, is_async_handler
@@ -138,6 +139,12 @@ class RunnerRouter:
             return self._plain(start_response, "404 Not Found", f"no HTTP function {parts[1]}/{region}/{name}")
         environ["SCRIPT_NAME"] = environ.get("SCRIPT_NAME", "") + "/".join(parts[:4])
         environ["PATH_INFO"] = "/" + "/".join(parts[4:])
+        # Nested Flask requests and functions-framework's final drain must share
+        # one EOF boundary. Werkzeug already terminates dechunked input.
+        length = get_content_length(environ)
+        if length is not None:
+            environ["wsgi.input"] = LimitedStream(environ["wsgi.input"], length)
+            environ["wsgi.input_terminated"] = True
         environ["fireemu.function"] = route[0]
         if is_async_handler(route[0]):
             # Production answers 500 as well (the coroutine is not a response); this says why.

@@ -31,6 +31,9 @@ it("preserves a publish draft and focus on refresh but resets it when its target
       </tbody>
     </table>
   ));
+  setFunctions([{ ...initial, trigger: { kind: "remoteConfig" } }]);
+  expect(ui.container.textContent).toContain("Remote Config (onConfigUpdated)");
+  setFunctions([initial]);
   fireEvent.click(ui.getByTestId("publish-consume"));
   const message = ui.getByLabelText("Message (JSON or text)") as HTMLTextAreaElement;
   message.focus();
