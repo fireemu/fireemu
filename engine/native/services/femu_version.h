@@ -2,7 +2,7 @@
 #define FEMU_VERSION_H
 
 #ifndef FEMU_VERSION
-#define FEMU_VERSION "1.1.8"
+#define FEMU_VERSION "1.1.9"
 #endif
 
 /* Release builds supply the complete tag, including its leading v. */

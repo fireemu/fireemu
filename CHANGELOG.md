@@ -8,6 +8,46 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [1.1.9] - 2026-12-25
+
+### Added
+
+- **Test Worlds & Playwright DX (`npm/fireemu`, Python/Go SDKs)**:
+  - Added `world.wireBrowser(target, options?)` to inject public `endpoints`, `sdkConfig`, `projectId`, and `profile` into Playwright `BrowserContext`/`Page` via `addInitScript` without boilerplate.
+  - Added opt-in `failOnError: true` (`fail_on_error=True` in Python, `AwaitIdleWithOptions` `FailOnError: true` in Go; default `false`) on `awaitIdle` to fail immediately when background triggers dead-letter or tasks fail, reading `status` directly from the `awaitIdle` response.
+  - Added `clone()` / `Clone()` helper parity to the Python and Go Test World SDKs.
+- **Auth (`session-rsa` JWKS & X.509 cert map)**:
+  - Exposed `FIREEMU_AUTH_JWKS_URL` in Test World / `fireemu exec` / Functions runtime environments when `auth.idTokenSigning = "session-rsa"` is enabled.
+  - Served `/v1/jwks` and Google's X.509 public-certificate map `/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com` on the Auth port so SSR/Edge verifiers can verify RS256 ID tokens directly.
+- **Hosting (offline compat SDK fallback)**:
+  - Served `/__/firebase/<ver>/firebase-*-compat.js` from local `node_modules/firebase/` (including pnpm symlinked package directories and Test World snapshots) when offline, and added an actionable 503 hint for missing or modular bundles.
+- **Diagnostics & Migration DX**:
+  - Emitted a concise stderr warning when `resetState`, `restore`, or `clock:set`/`clock:advance` (`allowBackwards`) rewinds Firestore `readTime` while active listeners are connected.
+  - Added a deduplicated 1-line CLI diagnostic on Python Functions hot-reload rejection (codebase, relative path, line, function when known, and whether the previous generation continues serving).
+  - Normalized leading `//storage/`, `//upload/storage/`, and `//download/storage/` paths in `FIREEMU_TRACE_STORAGE` request logs.
+  - Added `--plan`/`doctor` pre-checks for missing `firestore.indexes.json`, unbuilt Functions entrypoints, and reserved `EXT_*` env vars, accepted common `firebase-tools` flags (`--debug`, `--non-interactive`, `--token`, `--account`, `-c`, leading `--project`) with a 1-line notice, and clarified App Check supported services, RTDB namespace hints, and `--export-on-exit` Pub/Sub checkpoint notes.
+- **Emulator UI**:
+  - Auto-refreshed Auth, RTDB, and Storage lists every 5s and added an external-change conflict warning before RTDB "Replace data".
+
+### Changed
+
+- **Functions (`functions.maxGlobalConcurrency`)**: raised the default from `8` to `80` and added an actionable saturation `hint:` for Blocking Auth invocations.
+- **`firebase.json` (`emulators.singleProjectMode`)**: silently ignored `emulators.singleProjectMode` without emitting redundant warnings.
+
+### Fixed
+
+- **Auth (`strict` production parity & `emulator` parity)**:
+  - Aligned reserved custom claims to production's 16 forbidden claims (allowing `email`, `email_verified`, `phone_number`, `identities`, and `sign_in_provider` per live production observation) and kept authoritative account attributes in ID tokens without duplicate keys.
+  - Preserved custom claims across token refresh in `emulator`, preserved fixture SAML/OIDC `sign_in_attributes`/`rawUserInfo`, validated persistent `nameId` emails, accepted empty `SAMLResponse=`, and aligned `emulator` anonymous email-link UID and cross-tenant checks.
+- **Firestore**:
+  - Rejected same-commit `[delete(d), update(d)]` with `400 INVALID_ARGUMENT` matching live production observation.
+  - Resynced stale WebChannel resume tokens, maintained a per-database `readTime` floor across `resetState`/`restore` with `allowBackwards` rewind tracking, kept fixed-clock `emulator` `REQUEST_TIME` monotonic (+1µs), looped TTL sweeps in 2,500-doc batches, suppressed false `strict` cross-project warnings, and enforced `not-in` > 10 in `emulator`.
+- **Functions**:
+  - Enabled single-codebase hot-reload, aligned Express 4/5 `req`/`res` parity (`etag=false`, `trust proxy`), awaited `clock:runDue` drain with error isolation, resolved CommonJS directory/extensionless `"main"` entrypoints, and failed serving/non-Python workers immediately on `exit` while bounding Python discovery drain.
+- **Storage & UI**:
+  - Supported GCS JSON `GET` `If-None-Match` `304` (strong ETag / `*`), enforced `emulator` 412 preconditions on UI Storage PATCH, and guarded Runtime UI null bytes and Auth editor `deleteAttribute`.
+- **Swift SDK**: fixed Swift 6 strict concurrency (`sending T`) on `withTestWorld`.
+
 ## [1.1.8] - 2026-12-25
 
 ### Fixed
@@ -2386,7 +2426,8 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - The `strict` and `firebase` compatibility profiles, the Capability Manifest, and the Compatibility Contract pinned to firebase-tools 15.28.2.
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
-[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.1.8...HEAD
+[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.1.9...HEAD
+[1.1.9]: https://github.com/fireemu/fireemu/compare/v1.1.8...v1.1.9
 [1.1.8]: https://github.com/fireemu/fireemu/compare/v1.1.7...v1.1.8
 [1.1.7]: https://github.com/fireemu/fireemu/compare/v1.1.6...v1.1.7
 [1.1.6]: https://github.com/fireemu/fireemu/compare/v1.1.5...v1.1.6
