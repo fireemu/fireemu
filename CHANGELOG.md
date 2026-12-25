@@ -10,6 +10,10 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [1.1.3] - 2026-12-25
 
+### Changed
+
+- **Embedded Emulator UI size (-413 KB binary)**: deterministically compress embedded UI JS/CSS assets with gzip level 9 (`mtime=0`, keeping `index.html` uncompressed for config/CSP nonce injection), consolidate the 20 split JS chunks into a single bundle with `modulePreload: false`, serve pre-compressed bytes with `Content-Encoding: gzip` and `Vary: Accept-Encoding` when clients accept gzip (using the PAL-proved `Accept-Encoding` negotiation), and inflate on the fly for non-gzip clients while preserving `FEMU_NO_ZLIB` builds.
+
 ### Fixed
 
 - **Windows (`win32-x64`) release build**: fix `-Werror=format-truncation` in `femu_cli_auth_artifact.inc` when copying `dirent.d_name` (260 bytes on Windows) into the 256-byte `oversized` diagnostic buffer.
