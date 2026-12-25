@@ -1618,11 +1618,18 @@ static bool rt_load_worker_manifest(femu_fn_runtime_t *rt,
     bool integer = id && id->kind == FEMU_JSON_INT64;
     char reason[FEMU_FN_STARTUP_ERROR_CAP];
     snprintf(reason, sizeof reason, "%s", err);
-    if (femu_fn_rt_owner_index(integer, integer ? id->u.int64_val : 0, rt->source_count))
-      snprintf(err, err_cap, "the Functions codebase \"%s\": function \"%s\": %s",
-               rt->sources[id->u.int64_val].name, next->failed_name, reason);
-    else
-      snprintf(err, err_cap, "function \"%s\": %s", next->failed_name, reason);
+    size_t cap = err_cap > 0U ? err_cap - 1U : 0U;
+    int prefix = femu_fn_rt_owner_index(integer, integer ? id->u.int64_val : 0, rt->source_count)
+                     ? snprintf(err, err_cap, "the Functions codebase \"%s\": function \"%s\": ",
+                                rt->sources[id->u.int64_val].name, next->failed_name)
+                     : snprintf(err, err_cap, "function \"%s\": ", next->failed_name);
+    if (prefix > 0 && (size_t)prefix < cap) {
+      size_t rem = cap - (size_t)prefix;
+      size_t rlen = strlen(reason);
+      if (rlen > rem) rlen = rem;
+      memcpy(err + prefix, reason, rlen);
+      err[(size_t)prefix + rlen] = '\0';
+    }
   }
   if (ok && rt->srv->events_max_attempts > 0U) {
     for (uint32_t i = 0U; i < next->count; i++) {
