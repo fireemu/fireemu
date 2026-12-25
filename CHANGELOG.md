@@ -8,6 +8,12 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [1.1.5] - 2026-12-25
+
+### Fixed
+
+- **Release conformance runner**: remove the legacy `markLocalBucket` pre-creation workaround from `conformance/src/fs-config-lifecycle/run.mjs` now that `strict` Storage serves `POST /storage/v1/b` natively, keeping the digest-pinned `session.mjs` harness unchanged. (Supersedes unpublished tags `v1.1.2`–`v1.1.4`.)
+
 ## [1.1.4] - 2026-12-25
 
 ### Fixed
@@ -2332,6 +2338,7 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
 [Unreleased]: https://github.com/fireemu/fireemu/compare/v1.1.1...HEAD
+[1.1.5]: https://github.com/fireemu/fireemu/compare/v1.1.4...v1.1.5
 [1.1.4]: https://github.com/fireemu/fireemu/compare/v1.1.3...v1.1.4
 [1.1.3]: https://github.com/fireemu/fireemu/compare/v1.1.2...v1.1.3
 [1.1.2]: https://github.com/fireemu/fireemu/compare/v1.1.1...v1.1.2
