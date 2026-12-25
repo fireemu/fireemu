@@ -1086,6 +1086,8 @@ schedule_tlc Diagnostic "$TLC_WORKERS_LIGHT"
 schedule_tlc FnDatabase "$TLC_WORKERS_LIGHT"
 schedule_tlc FsAdminReply "$TLC_WORKERS_LIGHT"
 schedule_tlc FunctionsCodebases "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FunctionsCodebases legacy Watching
+schedule_tlc_violation FunctionsCodebases candidate Consistent
 schedule_tlc GsonReader "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation GsonReader stall Progress
 schedule_tlc_violation GsonReader growth Capacity

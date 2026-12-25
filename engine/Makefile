@@ -531,6 +531,7 @@ test: test-fs-grpc-wire test-report-script test-re2-tables test-python-runner ch
 	python3 -B test/run_suites_hang.py
 	@if command -v node >/dev/null 2>&1; then node --test tools/runner-node/femu_isolation.test.mjs tools/runner-node/femu_runner.test.mjs tools/runner-node/femu_task_deadline.test.mjs tools/runner-node/femu_task_identity.test.mjs tools/conformance/storage-probe-audit.test.mjs; fi
 	@$(MAKE) --no-print-directory -j$(JOBS) build/test_main build/femu_cli
+	@if command -v node >/dev/null 2>&1; then node --test tools/runner-node/functions_http.test.mjs; fi
 	python3 -B test/differential/denial_backpressure.py build/femu_cli
 	python3 -B test/differential/firestore_webchannel_replace.py build/femu_cli
 	python3 -B test/auth_withdraw_race.py

@@ -5456,7 +5456,7 @@ bool femu_fn_runtime_handle_control_http1(femu_fn_runtime_t *rt,
   return false;
 }
 
-static bool rt_locate_runner_script(const char *override_path, bool multiple, char *out_buf, size_t out_cap) {
+static bool rt_locate_runner_script(const char *override_path, bool supervised, char *out_buf, size_t out_cap) {
   if (override_path && override_path[0] != '\0') {
     if (access(override_path, R_OK) == 0) {
       char *rp = realpath(override_path, NULL);
@@ -5473,7 +5473,7 @@ static bool rt_locate_runner_script(const char *override_path, bool multiple, ch
   if (!runner.source || !femu_fn_rt_printed((int64_t)strlen(runner.path), out_cap))
     return false;
   /* Only automatic discovery may select a sibling. Keep explicit runner overrides authoritative. */
-  if (multiple && (!strcmp(runner.path, runner.beside[0]) || !strcmp(runner.path, runner.beside[1]))) {
+  if (supervised && (!strcmp(runner.path, runner.beside[0]) || !strcmp(runner.path, runner.beside[1]))) {
     char *base = strrchr(runner.path, '/');
     if (base && !strcmp(base + 1, "index.mjs")) {
       *base = '\0';
@@ -5632,7 +5632,9 @@ femu_fn_runtime_t *femu_fn_runtime_create(femu_server_t *srv,
       return NULL;
     }
   } else if ((runner == NULL || runner_script_override != NULL || codebase_count > 1) &&
-      !rt_locate_runner_script(runner_script_override, codebase_count > 1, rt->runner_script, sizeof(rt->runner_script))) {
+      !rt_locate_runner_script(runner_script_override,
+                               femu_fn_rt_supervises(false, codebase_count, runner != NULL, true),
+                               rt->runner_script, sizeof(rt->runner_script))) {
     if (err_buf && err_cap > 0U) snprintf(err_buf, err_cap, "femu_runner.mjs not found");
     free(rt);
     return NULL;
