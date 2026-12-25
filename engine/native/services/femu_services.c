@@ -688,6 +688,19 @@ bool femu_fs_timeline_capture(const femu_services_t *svc, const femu_slice_t *pr
   return fs_timeline_copy_list(svc, project, svc->fs_timelines, out);
 }
 
+void femu_fs_timeline_rewind(femu_services_t *svc, femu_i128_t now) {
+  femu_timestamp_t ts = femu_services_i128_to_ts(now);
+  femu_i128_t floor = femu_i128_from_sec_nanos(ts.seconds, femu_svc_align_micros(ts.nanos));
+  /* Reset and the next commit each advance their respective watermark by one microsecond. */
+  femu_i128_t previous;
+  if (!femu_i128_checked_sub(floor, femu_i128_from_i64(1000LL), &previous)) return;
+  for (femu_fs_timeline_t *item = svc->fs_timelines; item; item = item->next) {
+    item->floor_ns = fs_timeline_rewound(item->floor_ns, floor, floor);
+    item->high_ns = fs_timeline_rewound(item->high_ns, floor, previous);
+    if (item->has_commit) item->commit_ns = fs_timeline_rewound(item->commit_ns, floor, previous);
+  }
+}
+
 void femu_fs_timeline_replace(femu_services_t *svc, const femu_slice_t *project, femu_fs_timeline_t *list, bool advance) {
   femu_fs_timeline_t **at = &svc->fs_timelines;
   while (*at != NULL) {
@@ -707,6 +720,8 @@ void femu_fs_timeline_replace(femu_services_t *svc, const femu_slice_t *project,
           item->next = list;
           target = list = item;
         }
+        /* A named snapshot may predate a rewind of the shared clock. */
+        if (target->has_commit) target->commit_ns = fs_timeline_rewound(target->commit_ns, item->high_ns, item->high_ns);
         (void)femu_i128_checked_add(item->high_ns, femu_i128_from_i64(1000LL), &target->floor_ns);
         target->high_ns = fs_timeline_now(target->has_commit, target->commit_ns, target->floor_ns);
         if (target == item) continue;

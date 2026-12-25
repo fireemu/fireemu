@@ -18,6 +18,16 @@ static inline femu_i128_t fs_timeline_now(bool committed, femu_i128_t commit, fe
   return now;
 }
 
+static inline femu_i128_t fs_timeline_rewound(femu_i128_t value, femu_i128_t now, femu_i128_t replacement)
+  _ensures(FEMU_FS_BEFORE(now.hi, now.lo, value.hi, value.lo) ==>
+           (return.hi == replacement.hi && return.lo == replacement.lo))
+  _ensures(!FEMU_FS_BEFORE(now.hi, now.lo, value.hi, value.lo) ==>
+           (return.hi == value.hi && return.lo == value.lo))
+{
+  if (FEMU_FS_BEFORE(now.hi, now.lo, value.hi, value.lo)) return replacement;
+  return value;
+}
+
 static inline void fs_note_request_time(bool *known, femu_i128_t *first, femu_i128_t now)
   _ensures(*known)
   _ensures((!_old(*known) || FEMU_FS_BEFORE(now.hi, now.lo, _old(first->hi), _old(first->lo))) ==>

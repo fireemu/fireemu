@@ -2,14 +2,15 @@
 
 import base64
 import csv
+import json
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from firestore_listen_query import ROOT, query_target
 from firestore_webchannel_document import (
-    DATABASE, Subscription, add_target, boundary, daemon, documents, event_sequence, request,
+    DATABASE, STAMP, Subscription, add_target, boundary, daemon, documents, event_sequence, request,
     resume_finished, set_value, target_change, value,
 )
 
@@ -85,9 +86,51 @@ def exercise(binary, profile, operation, kind, scope):
             previous = current
 
 
+def rewind(binary, reset_first):
+    with daemon(binary, "strict", False) as ready:
+        host = ready["environment"]["FIRESTORE_EMULATOR_HOST"]
+
+        def control(path, **body):
+            status, _, data = request(urlsplit(ready["controlUrl"]).netloc, "POST",
+                                      "/v1/sessions" + path, json.dumps(body), token=ready["controlToken"])
+            assert status == 200, (status, data)
+
+        def commit(database):
+            write = {"update": {"name": database + "/documents/items/a", "fields": {}},
+                     "updateTransforms": [{"fieldPath": "ts", "setToServerValue": "REQUEST_TIME"}]}
+            status, _, data = request(host, "POST", "/v1/" + database + "/documents:commit",
+                                      json.dumps({"writes": [write]}))
+            assert status == 200, data
+            result = json.loads(data)["writeResults"][0]
+            assert instant(result["transformResults"][0]["timestampValue"]) == instant(result["updateTime"]), result
+            return instant(result["updateTime"])
+
+        named = "projects/demo-rewind/databases/(default)"
+        control("", name="named", project="demo-rewind")
+        control("/default/clock:freeze")
+        control("/default/clock:advance", seconds=30 * 86400)
+        for database in (DATABASE, named):
+            assert commit(database) == instant(STAMP) + timedelta(days=30)
+        control("/named/snapshots", name="future")
+        if reset_first:
+            control("/default/reset")
+        control("/default/clock:set", instant=STAMP, allowBackwards=True)
+        if not reset_first:
+            control("/default/reset")
+        control("/named/reset" if reset_first else "/named/snapshots/future:restore")
+        for database in (DATABASE, named):
+            assert commit(database) == instant(STAMP), database
+            status, _, data = request(host, "POST", "/v1/" + database + "/documents:batchGet",
+                                      json.dumps({"documents": [database + "/documents/items/a"]}))
+            assert status == 200 and instant(json.loads(data)[0]["readTime"]) == instant(STAMP), data
+            assert commit(database) == instant(STAMP) + timedelta(microseconds=1), database
+
+
 if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("Assertions required")
+    for reset_first in (True, False):
+        rewind(Path(sys.argv[1]).resolve(), reset_first)
     table = Path(__file__).resolve().parents[2] / "verification/pict/fs-webchannel-replace.tsv"
     with table.open() as stream:
         for case in csv.DictReader(stream, delimiter="\t"):

@@ -9,6 +9,7 @@ import type { OobCodeInfo } from "../api/auth";
 vi.mock("../api/auth", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../api/auth")>()),
   listUsers: vi.fn(),
+  updateUser: vi.fn(),
   lookupUser: vi.fn(),
   listOobCodes: vi.fn(),
   listVerificationCodes: vi.fn(),
@@ -317,4 +318,37 @@ it("preserves a delete confirmation opened during a user poll", async () => {
   finish({ users: [{ ...user }, { localId: "external" }] });
   await vi.advanceTimersByTimeAsync(0);
   expect(ui.getByTestId("delete-user-current-confirm")).toBeTruthy();
+});
+
+it("keeps profile attributes added by a poll after the editor opened", async () => {
+  const user = { localId: "current" };
+  vi.mocked(auth.listUsers).mockReturnValueOnce(okAsync({ users: [user] }));
+  const ui = mount();
+  await vi.advanceTimersByTimeAsync(0);
+  fireEvent.click(ui.getByText("current"));
+  vi.mocked(auth.listUsers).mockReturnValue(okAsync({
+    users: [{ ...user, displayName: "External", photoUrl: "https://example.org/photo" }],
+  }));
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(ui.getByTestId("user-row-current").textContent).toContain("External");
+  fireEvent.input(ui.getByTestId("edit-email"), { target: { value: "new@example.org" } });
+  const update = vi.mocked(auth.updateUser).mockReturnValueOnce(okAsync(user));
+  fireEvent.click(ui.getByTestId("edit-save"));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(update.mock.lastCall?.[1]).toMatchObject({ email: "new@example.org" });
+  expect(update.mock.lastCall?.[1]).not.toHaveProperty("deleteAttribute");
+});
+
+it("keeps existing profile attributes when saving an unrelated edit", async () => {
+  const user = { localId: "current", displayName: "Current", photoUrl: "https://example.org/photo" };
+  vi.mocked(auth.listUsers).mockReturnValueOnce(okAsync({ users: [user] }));
+  const ui = mount();
+  await vi.advanceTimersByTimeAsync(0);
+  fireEvent.click(ui.getByText("current"));
+  fireEvent.input(ui.getByTestId("edit-email"), { target: { value: "new@example.org" } });
+  const update = vi.mocked(auth.updateUser).mockReturnValueOnce(okAsync(user));
+  fireEvent.click(ui.getByTestId("edit-save"));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(update.mock.lastCall?.[1]).toMatchObject(user);
+  expect(update.mock.lastCall?.[1]).not.toHaveProperty("deleteAttribute");
 });

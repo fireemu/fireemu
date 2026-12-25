@@ -790,6 +790,7 @@ const femu_fs_timeline_t *femu_fs_timeline_resources(const femu_fs_timeline_t *i
 bool femu_fs_timeline_capture(const femu_services_t *svc, const femu_slice_t *project, femu_fs_timeline_t **out);
 bool femu_fs_timeline_clone_list(const femu_fs_timeline_t *list, femu_fs_timeline_t **out);
 void femu_fs_timeline_list_destroy(femu_fs_timeline_t *list);
+void femu_fs_timeline_rewind(femu_services_t *svc, femu_i128_t now);
 void femu_fs_timeline_replace(femu_services_t *svc, const femu_slice_t *project, femu_fs_timeline_t *list, bool advance);
 void femu_fs_timeline_reset_database(femu_services_t *svc, femu_slice_t project, femu_slice_t database, bool keep_commit);
 

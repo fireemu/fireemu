@@ -652,3 +652,81 @@ describe("paged row update races", () => {
     });
   });
 });
+
+it("keeps the next page when a five-second poll arrives during more", async () => {
+  vi.useFakeTimers();
+  try {
+    const { calls, fetchPage } = controlled();
+    const list = createPagedList(fetchPage);
+    const load = list.load();
+    calls[0]!.d.resolve({ items: ["a"], nextToken: "next" });
+    await load;
+    const more = list.more();
+    setTimeout(() => void list.refresh(), 5000);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(calls).toHaveLength(2);
+    calls[1]!.d.resolve({ items: ["b"] });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(list.items()).toEqual(["a", "b"]);
+    calls[2]!.d.resolve({ items: ["a", "b"] });
+    await more;
+    expect(list.items()).toEqual(["a", "b"]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each([true, false])(
+  "defers a queued poll until both reads finish (page first: %s)",
+  async (pageFirst) => {
+    const { calls, fetchPage } = controlled();
+    const list = createPagedList(fetchPage);
+    const load = list.load();
+    calls[0]!.d.resolve({ items: ["a"], nextToken: "next" });
+    await load;
+    const first = list.refresh();
+    void list.refresh();
+    const more = list.more();
+    const finishRefresh = () => calls[1]!.d.resolve({ items: ["a"], nextToken: "next" });
+    const finishPage = () => calls[2]!.d.resolve({ items: ["b"] });
+    const completed = vi.fn();
+    if (pageFirst) {
+      void more.then(completed);
+      finishPage();
+    } else {
+      void first.then(completed);
+      finishRefresh();
+    }
+    await tick();
+    expect(completed).toHaveBeenCalledOnce();
+    expect(calls).toHaveLength(3);
+    if (pageFirst) finishRefresh();
+    else finishPage();
+    await tick();
+    calls[3]!.d.resolve({ items: ["a", "b"] });
+    await Promise.all([first, more]);
+    expect(list.items()).toEqual(["a", "b"]);
+  },
+);
+
+it("does not release a new target's page when the old page finishes", async () => {
+  const { calls, fetchPage } = controlled();
+  const list = createPagedList(fetchPage);
+  const first = list.load();
+  calls[0]!.d.resolve({ items: ["old"], nextToken: "old-next" });
+  await first;
+  const old = list.more();
+  const second = list.load();
+  calls[2]!.d.resolve({ items: ["new"], nextToken: "new-next" });
+  await second;
+  const more = list.more();
+  calls[1]!.d.resolve({ items: ["obsolete"] });
+  await old;
+  const poll = list.refresh();
+  expect(calls).toHaveLength(4);
+  calls[3]!.d.resolve({ items: ["b"] });
+  await tick();
+  expect(list.items()).toEqual(["new", "b"]);
+  calls[4]!.d.resolve({ items: ["new", "b"] });
+  await Promise.all([more, poll]);
+});

@@ -298,6 +298,7 @@ static femu_clock_err_t publish_clock_transition(femu_server_t *srv, femu_vclock
 
   femu_i128_t prev_now = femu_vclock_sample(&srv->clock, reading);
   srv->clock = *trial;
+  if (femu_i128_cmp(trial_now, prev_now) < 0) femu_fs_timeline_rewind(&srv->services, trial_now);
   femu_ps_port_clock_changed(srv);
   bool synced = femu_fn_runtime_on_clock_changed(srv->fn_rt, femu_i128_cmp(trial_now, prev_now) > 0);
   if (settled) *settled = synced;

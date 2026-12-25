@@ -1590,6 +1590,31 @@ static FEMU_TEST_NOINLINE void test_rtdb_13_pict_patch_response_cap(void) {
 
 /* The rules of one namespace never judge another; a namespace without rules follows the rules mode. */
 static FEMU_TEST_NOINLINE void test_rtdb_13_rest_namespaces(void) {
+  {
+    femu_rtdb_db_t *db = rt13_rest_db(false, false, NULL);
+    CHECK(rt5_do(db, "PUT", "/.settings/rules.json?ns=a", RT5_OWNER, "{\"rules\":{\".read\":true}}") == 200U);
+    FILE *notes = tmpfile();
+    int saved = dup(STDERR_FILENO);
+    CHECK(notes && saved >= 0 && dup2(fileno(notes), STDERR_FILENO) >= 0);
+    for (int i = 0; i < 33; ++i) {
+      char path[64];
+      snprintf(path, sizeof(path), "/x.json?ns=other%d", i);
+      CHECK(rt5_do(db, "GET", path, NULL, NULL) == 200U);
+      CHECK(rt5_do(db, "GET", path, NULL, NULL) == 200U);
+    }
+    fflush(stderr);
+    CHECK(dup2(saved, STDERR_FILENO) >= 0);
+    close(saved);
+    rewind(notes);
+    for (int i = 0; i < 32; ++i) {
+      char line[256], expected[64];
+      snprintf(expected, sizeof(expected), "ns=other%d has no rules loaded", i);
+      CHECK(fgets(line, sizeof(line), notes) && strstr(line, expected));
+    }
+    CHECK(fgetc(notes) == EOF);
+    fclose(notes);
+    rt5_end(db);
+  }
   for (int locked = 0; locked < 2; locked++) {
     femu_rtdb_db_t *db = rt13_rest_db(false, locked == 1, NULL);
     CHECK(rt5_do(db, "PUT", "/.settings/rules.json?ns=a", RT5_OWNER, "{\"rules\":{\".read\":false,\".write\":false}}") == 200U);
@@ -1601,10 +1626,21 @@ static FEMU_TEST_NOINLINE void test_rtdb_13_rest_namespaces(void) {
     /* The namespace a Host header names is judged by its own rules. */
     CHECK(rt13_denied(rt5_do(db, "GET", "/x.json", "Host: a.firebaseio.com", NULL)));
     CHECK(rt5_do(db, "GET", "/x.json", "Host: b.firebaseio.com", NULL) == 200U);
+    FILE *notes = tmpfile();
+    int saved = dup(STDERR_FILENO);
+    CHECK(notes && saved >= 0 && dup2(fileno(notes), STDERR_FILENO) >= 0);
     unsigned status = rt5_do(db, "GET", "/x.json?ns=c", NULL, NULL);
     CHECK(locked == 1 ? rt13_denied(status) : status == 200U);
     status = rt5_do(db, "GET", "/x.json?ns=c", "Authorization: Bearer any", NULL);
     CHECK(locked == 1 ? rt13_denied(status) : status == 200U);
+    fflush(stderr);
+    CHECK(dup2(saved, STDERR_FILENO) >= 0);
+    close(saved);
+    rewind(notes);
+    char line[512];
+    CHECK(fgets(line, sizeof(line), notes) && strstr(line, "ns=c has no rules loaded"));
+    CHECK(fgetc(notes) == EOF);
+    fclose(notes);
     /* Under locked access an administrator other than the owner is judged by the rules. */
     status = rt5_do(db, "GET", "/x.json?ns=a", "Authorization: Bearer any", NULL);
     CHECK(locked == 1 ? rt13_denied(status) : status == 200U);

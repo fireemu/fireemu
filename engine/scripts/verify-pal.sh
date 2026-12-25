@@ -1733,7 +1733,7 @@ verify_kernel "femu_storage_inflate_plan" "native/services/femu_storage_inflate_
 verify_kernel "femu_storage_bucket_place" "native/services/femu_storage_bucket_place.h" femu_storage_place_char femu_storage_place_word femu_storage_place_upper femu_storage_place_copy femu_storage_region_form femu_storage_location_type
 verify_kernel "femu_storage_form_separators" "native/services/femu_storage_form_separators.h" form_trim_matches form_find form_find_delimiter
 # svc3-c10
-verify_kernel "femu_fs_timeline_policy" "native/services/femu_fs_timeline_policy.h" fs_timeline_now fs_note_request_time
+verify_kernel "femu_fs_timeline_policy" "native/services/femu_fs_timeline_policy.h" fs_timeline_now fs_timeline_rewound fs_note_request_time
 verify_kernel "femu_fs_path_policy" "native/services/femu_fs_path_policy.h" http_request_is_firestore
 # svc4-c10
 verify_kernel "femu_fs_listing_order" "native/services/femu_fs_listing_order.h" femu_fs_listing_order_slots femu_fs_listing_record_error

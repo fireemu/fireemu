@@ -41,6 +41,7 @@ export const createPagedList = <T>(
   const [stale, setStale] = createSignal<string | null>(null);
   let generation = 0;
   let activeRead: Promise<void> | undefined;
+  let activeMore: Promise<void> | undefined;
   let refreshPending = false;
   let itemRevision = 0;
   const newerItems = new Map<string, { revision: number; item: T }>();
@@ -84,6 +85,7 @@ export const createPagedList = <T>(
     const revisionAtStart = itemRevision;
     const mine = ++generation;
     refreshPending = false;
+    activeMore = undefined;
     newerItems.clear();
     batch(() => {
       setItems([]);
@@ -116,6 +118,10 @@ export const createPagedList = <T>(
   };
 
   const refresh = (): Promise<void> => {
+    if (activeMore) {
+      refreshPending = true;
+      return activeMore;
+    }
     if (activeRead) {
       refreshPending = true;
       return activeRead;
@@ -144,15 +150,13 @@ export const createPagedList = <T>(
           }
           setRefreshing(false);
         });
-      } while (refreshPending);
+      } while (refreshPending && !activeMore);
       activeRead = undefined;
     })();
     return activeRead;
   };
 
-  const more = async (): Promise<void> => {
-    const token = nextToken();
-    if (!token) return;
+  const append = async (token: string): Promise<void> => {
     const revisionAtStart = itemRevision;
     const mine = generation;
     const r = await fetchPage(token);
@@ -168,6 +172,19 @@ export const createPagedList = <T>(
       },
       (e) => setStale(e.message),
     );
+  };
+
+  const more = (): Promise<void> => {
+    if (activeMore) return activeMore;
+    const token = nextToken();
+    if (!token) return Promise.resolve();
+    const mine = generation;
+    activeMore = append(token).finally(() => {
+      if (mine !== generation) return;
+      activeMore = undefined;
+      if (refreshPending && !activeRead) return refresh();
+    });
+    return activeMore;
   };
 
   const updateItem = (item: T): boolean => {

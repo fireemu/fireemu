@@ -134,6 +134,8 @@ struct femu_rtdb_db {
   size_t index_cap;
   /* The rules loaded for each namespace (`self.rules`). */
   femu_rtdb_rules_store_t *loaded;
+  size_t hinted_count;
+  char hinted[32][FEMU_RTDB_NAMESPACE_MAX_BYTES + 1U];
   /* Reusable scratch arena for non-reentrant REST calls (avoids per-request malloc/free). */
   femu_arena_t rest_arena;
   bool rest_arena_busy;
@@ -2167,6 +2169,27 @@ static bool check_index(rest_call_t *call, const femu_rtdb_query_t *query, femu_
   return false;
 }
 
+static void warn_namespace_once(femu_rtdb_db_t *db, femu_slice_t ns) {
+  const femu_rtdb_rules_store_t *loaded = db->loaded;
+  if (loaded == NULL || db->hinted_count >= sizeof(db->hinted) / sizeof(db->hinted[0])) return;
+  size_t hints = femu_rtdb_namespace_hints(femu_rtdb_rules_store_get(loaded, ns, NULL) != NULL,
+                                           femu_rtdb_rules_store_count(loaded));
+  if (!hints) return;
+  for (size_t i = 0; i < db->hinted_count; ++i) {
+    if (femu_slice_eq(ns, femu_slice_from_cstr(db->hinted[i]))) return;
+  }
+  char *name = db->hinted[db->hinted_count++];
+  memcpy(name, ns.ptr, ns.len);
+  name[ns.len] = '\0';
+  fprintf(stderr, "rtdb: ns=%s has no rules loaded; rules apply to ", name);
+  for (size_t i = 0; i < hints; ++i) {
+    femu_slice_t text;
+    femu_slice_t bound = femu_rtdb_rules_store_at(loaded, i, &text);
+    fprintf(stderr, "%sns=%.*s", i ? ", " : "", (int)bound.len, (const char *)bound.ptr);
+  }
+  fputc('\n', stderr);
+}
+
 /* `dispatch`: one request's path through the checks, in the official emulator's order. */
 static void dispatch(rest_call_t *call) {
   const femu_rtdb_request_t *request = call->request;
@@ -2213,15 +2236,7 @@ static void dispatch(rest_call_t *call) {
     return;
   }
   call->ns = femu_slice_from_bytes(ns, ns_len);
-  const femu_rtdb_rules_store_t *loaded = call->db->loaded;
-  size_t hints = femu_rtdb_namespace_hints(femu_rtdb_rules_store_get(loaded, call->ns, NULL) != NULL,
-                                            femu_rtdb_rules_store_count(loaded));
-  for (size_t i = 0; i < hints; ++i) {
-    femu_slice_t text;
-    femu_slice_t bound = femu_rtdb_rules_store_at(loaded, i, &text);
-    fprintf(stderr, "rtdb: ns=%.*s has no rules loaded; rules apply to ns=%.*s\n",
-            (int)ns_len, (const char *)ns, (int)bound.len, (const char *)bound.ptr);
-  }
+  warn_namespace_once(db, call->ns);
   int operation = rest_method(method.ptr, method.len);
   if (operation == 6) {
     reset_answer(call->response);

@@ -262,8 +262,8 @@ const UserEditor: Component<{
       return;
     }
     const deleteAttribute: string[] = [];
-    if (!displayName() && props.user.displayName) deleteAttribute.push("DISPLAY_NAME");
-    if (!photoUrl() && props.user.photoUrl) deleteAttribute.push("PHOTO_URL");
+    if (!displayName() && initial.displayName) deleteAttribute.push("DISPLAY_NAME");
+    if (!photoUrl() && initial.photoUrl) deleteAttribute.push("PHOTO_URL");
     await apply({
       ...(email() ? { email: email() } : {}),
       ...(password() ? { password: password() } : {}),
