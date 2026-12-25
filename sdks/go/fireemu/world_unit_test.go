@@ -360,7 +360,7 @@ func TestFirestoreClientOptions(t *testing.T) {
 func TestAwaitIdleFailures(t *testing.T) {
 	var calls int
 	// Already failed, unchanged, new event, new task, idle-only dead letter.
-	counts := [][2]int{{2, 5}, {2, 5}, {3, 5}, {3, 6}, {3, 6}}
+	counts := [][2]int{{2, 5}, {2, 5}, {3, 5}, {3, 6}, {3, 6}, {4, 6}, {4, 1}}
 	var mu sync.Mutex
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
@@ -371,14 +371,14 @@ func TestAwaitIdleFailures(t *testing.T) {
 				pair = counts[calls]
 			} // Later GETs simulate a restore to zero.
 			calls++
-			json.NewEncoder(w).Encode(map[string]any{"deadLettered": pair[0], "tasks": map[string]int{"failedTotal": pair[1]}})
+			json.NewEncoder(w).Encode(map[string]any{"epoch": calls / 6, "deadLettered": pair[0], "tasks": map[string]int{"failedTotal": pair[1]}})
 			return
 		}
 		idle := map[string]any{"idle": true}
 		if calls == 4 {
 			idle["deadLettered"] = 4
 		}
-		if calls == 5 {
+		if calls == len(counts) {
 			idle["status"] = map[string]any{"deadLettered": 1, "tasks": map[string]int{"failedTotal": 1}}
 		}
 		json.NewEncoder(w).Encode(idle)
@@ -397,7 +397,7 @@ func TestAwaitIdleFailures(t *testing.T) {
 		t.Error("unexpected status requests")
 	}
 	mu.Unlock()
-	for _, want := range []string{"2 dead-lettered", "", "1 dead-lettered", "1 failed task", "1 dead-lettered"} {
+	for _, want := range []string{"2 dead-lettered", "", "1 dead-lettered", "1 failed task", "1 dead-lettered", "4 dead-lettered event(s), 6 failed task", "0 dead-lettered event(s), 1 failed task"} {
 		_, err := world.AwaitIdleWithOptions("", 0, fireemu.AwaitIdleOptions{FailOnError: true})
 		if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
 			t.Fatalf("want %q, got %v", want, err)

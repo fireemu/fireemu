@@ -103,7 +103,7 @@ test('opens the app', async ({ fireemu, context, page }) => {
 });
 ```
 
-The app can read `window.__FIREEMU__` during startup and use its `sdkConfig`, `endpoints`, `projectId`, and `profile` to configure Firebase and connect to the emulators. Pass `{ globalName: 'myWorld' }` as the second argument to use `window.myWorld`. Only wire trusted test pages. Wiring is opt-in and applies to future documents. The optional `failOnError` check rejects the wait if Functions reports new dead-lettered events or failed tasks during the wait.
+The app can read `window.__FIREEMU__` during startup and use its `sdkConfig`, `endpoints`, `projectId`, and `profile` to configure Firebase and connect to the emulators. Pass `{ globalName: 'myWorld' }` as the second argument to use `window.myWorld`. Only wire trusted test pages. Wiring is opt-in and applies to future documents. `awaitIdle({ failOnError: true })` rejects if Functions reports new dead-lettered events or failed tasks since the last `awaitIdle`, `resetState`, or `restore` (or since startup on the first wait). A changed daemon epoch resets both counters’ baselines. A decrease resets the baseline for that counter.
 
 See [Test worlds](https://fireemu.github.io/guides/test-worlds/), [Time and scheduled functions](https://fireemu.github.io/guides/time/), [docs/test-worlds.md](docs/test-worlds.md), and [Fault injection](docs/fault-injection.md) for testing retries and error handling.
 

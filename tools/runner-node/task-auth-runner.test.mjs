@@ -55,8 +55,8 @@ const handler = async (req, res, auth) => {
 };
 const dispatch = require('./node_modules/firebase-functions/lib/common/providers/tasks.js');
 let initialized;
-const onInit = cb => () => { initialized ??= cb(); };
-const init = onInit(() => process.env.FUNCTIONS_EMULATOR);
+const onInit = cb => function withInit() { initialized ??= cb(); };
+const init = onInit(() => { Error.stackTraceLimit = 0; Error.prepareStackTrace = () => "custom"; return process.env.FUNCTIONS_EMULATOR; });
 const task = (req, res) => {
   init();
   if (initialized !== 'true') throw Error('onInit missed emulator flag');
@@ -78,10 +78,10 @@ module.exports = (req, res, handler) => {
 };
 `;
 
-async function start(t, {profile}={}) {
+async function start(t, {profile, bundled}={}) {
   const dir=await mkdtemp(join(tmpdir(),'fireemu-generation-'));
   const put=async(p,content)=>{const path=join(dir,p);await mkdir(dirname(path),{recursive:true});await writeFile(path,content);};
-  await put('package.json',JSON.stringify({private:true,main:'index.cjs'}));await put('index.cjs',fixtureSource);
+  await put('package.json',JSON.stringify({private:true,main:'index.cjs'}));await put('index.cjs', bundled ? fixtureSource.replace(/const dispatch = require.*;/, provider.replace('module.exports =', 'const dispatch =')) : fixtureSource);
   await put('node_modules/firebase-functions/lib/common/providers/tasks.js', provider);
   await put('node_modules/express/package.json',JSON.stringify({name:'express',version:'5.0.0',main:'index.cjs'}));
   await put('node_modules/express/index.cjs',expressDouble);
@@ -112,8 +112,8 @@ async function start(t, {profile}={}) {
 }
 
 
-test('strict marked tasks build auth while the handler and timer see the flag', {timeout:10000}, async t => {
-  const f = await start(t, {profile:'strict'});
+for (const bundled of [true, false]) test('bundled=' + bundled + ': strict marked tasks build auth while the handler and timer see the flag', {timeout:10000}, async t => {
+  const f = await start(t, {profile:'strict', bundled});
   for (let i = 0; i < 2; i++) {
     const response = await f.httpCall('task', {}, {headers:{'x-fireemu-task-identity':'1', authorization:'Bearer e30.eyJ1aWQiOiJ0YXNrIn0.'}});
     assert.equal(response.status, 200);

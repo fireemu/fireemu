@@ -661,6 +661,13 @@ class IdleFailureTests(unittest.TestCase):
             self.assertEqual(request.call_count, 2)
             with self.assertRaises(TypeError):
                 world.await_idle(fail_on_error=1)
+            request.side_effect = [{"status": dict(baseline, epoch=1)}, {"status": dict(baseline, epoch=2)},
+                                   {"status": {"deadLettered": 1, "tasks": {"failedTotal": 4}}}, {"status": {"deadLettered": 0, "tasks": {"failedTotal": 0}}}]
+            world.await_idle()
+            for expected in ("2 dead-lettered.*4 failed task", "1 dead-lettered.*0 failed task"):
+                with self.assertRaisesRegex(RuntimeError, expected):
+                    world.await_idle(fail_on_error=True)
+            world.await_idle()
             world._has_baseline = True
             for reset in (lambda: None, world.reset_state, lambda: world.restore("saved")):
                 request.side_effect = None

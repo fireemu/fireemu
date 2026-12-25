@@ -94,6 +94,7 @@ type World struct {
 	closed                      bool
 	checkpointSeq               int
 	failureEpoch                uint64
+	checkedEpoch                *float64
 	checkedEvents, checkedTasks float64
 }
 
@@ -511,9 +512,28 @@ func (w *World) awaitIdle(ctx context.Context, scope string, timeoutSeconds int,
 		w.mu.Unlock()
 		return idle, nil
 	}
+	if current, present := after["epoch"].(float64); present {
+		if w.checkedEpoch != nil && *w.checkedEpoch != current {
+			w.checkedEvents, w.checkedTasks = 0, 0
+		}
+		w.checkedEpoch = &current
+	}
 	endEvents = max(endEvents, idleEvents)
+	if after["deadLettered"] == nil && (ok || idle["deadLettered"] == nil) {
+		endEvents = w.checkedEvents
+	}
+	tasks, _ := after["tasks"].(map[string]any)
+	if tasks["failedTotal"] == nil {
+		endTasks = w.checkedTasks
+	}
+	if endEvents < w.checkedEvents {
+		w.checkedEvents = 0
+	}
+	if endTasks < w.checkedTasks {
+		w.checkedTasks = 0
+	}
 	newEvents, newTasks := endEvents-w.checkedEvents, endTasks-w.checkedTasks
-	w.checkedEvents, w.checkedTasks = max(w.checkedEvents, endEvents), max(w.checkedTasks, endTasks)
+	w.checkedEvents, w.checkedTasks = endEvents, endTasks
 	w.mu.Unlock()
 	if check && (newEvents > 0 || newTasks > 0) {
 		return nil, fmt.Errorf("background functions failed during AwaitIdle: %.0f dead-lettered event(s), %.0f failed task(s)", max(newEvents, 0), max(newTasks, 0))
@@ -591,6 +611,7 @@ func (w *World) restore(ctx context.Context, name string) error {
 	if err == nil {
 		w.mu.Lock()
 		w.failureEpoch++
+		w.checkedEpoch = nil
 		w.checkedEvents, w.checkedTasks = 0, 0
 		w.mu.Unlock()
 	}

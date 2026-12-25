@@ -33,10 +33,25 @@ export function installTaskAuthEnvironment(target = process) {
     get: (env, prop) => {
       const store = scope.getStore();
       if (prop === "FUNCTIONS_EMULATOR" && store?.hideNext) {
-        // withInit runs user code before the v1/v2 SDK checks task identity.
-        // Inspect only the immediate caller, never an enclosing dispatch frame.
-        const caller = new Error().stack?.split?.("\n", 3)[2];
-        if (!/[\\/]firebase-functions[\\/]lib[\\/](?:esm[\\/])?(?:common|v1|v2)[\\/]providers[\\/]tasks\.[cm]?js:\d+:\d+\)?$/.test(caller)) return env[prop];
+        // Capture structured frames synchronously, before restoring the user's stack settings.
+        const { stackTraceLimit, prepareStackTrace } = Error;
+        let sites;
+        try {
+          Error.stackTraceLimit = 16;
+          Error.prepareStackTrace = (_, frames) => frames;
+          const trace = {};
+          Error.captureStackTrace(trace);
+          sites = trace.stack.slice(1); // Skip this proxy getter.
+        } finally {
+          Error.prepareStackTrace = prepareStackTrace;
+          Error.stackTraceLimit = stackTraceLimit;
+        }
+        const file = site => (site.getFileName() ?? site.getScriptNameOrSourceURL() ?? "").replaceAll("\\", "/");
+        const provider = sites.findIndex(site => /\/firebase-functions\/lib\/(?:[^/]+\/)*providers\/tasks\.[cm]?js$/.test(file(site)));
+        // A bundled provider has no SDK path. Skip initialization, then hide one read.
+        if (provider > 0 || (provider < 0 && sites.some(site =>
+          /withInit|initCallback|onInit/.test(site.getFunctionName() ?? "") || /\/common\/onInit\b/.test(file(site))
+        ))) return env[prop];
         store.hideNext = false;
         return undefined;
       }

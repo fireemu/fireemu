@@ -362,7 +362,7 @@ class TestWorld:
         self._checkpoint_seq = 0
         self._failure_lock = threading.Lock()
         self._failure_epoch = 0
-        self._checked_failures = (0, 0)
+        self._checked_failures = (0, 0, None)
         self.descriptor: dict[str, Any] = {}
         self.endpoints: dict[str, Endpoint] = {}
         self.environment: dict[str, str] = {}
@@ -567,21 +567,33 @@ class TestWorld:
 
         if "functions" in self.endpoints:
             after = idle.get("status") if isinstance(idle, dict) else None
+            idle_dead = None
             if not isinstance(after, dict):
                 if not fail_on_error:
                     return idle
                 after = self.control("GET", path)
-                idle_dead = (idle.get("deadLettered") or 0) if isinstance(idle, dict) else 0
-                dead = max(after.get("deadLettered") or 0, idle_dead)
-            else:
-                dead = after.get("deadLettered") or 0
-            failed = (after.get("tasks") or {}).get("failedTotal") or 0
+                idle_dead = idle.get("deadLettered") if isinstance(idle, dict) else None
+            dead = after.get("deadLettered")
+            if idle_dead is not None:
+                dead = max(dead or 0, idle_dead)
+            failed = (after.get("tasks") or {}).get("failedTotal")
             with self._failure_lock:
                 if epoch != self._failure_epoch:
                     return idle
-                prev_dead, prev_failed = self._checked_failures
+                prev_dead, prev_failed, prev_epoch = self._checked_failures
+                daemon_epoch = after.get("epoch")
+                if daemon_epoch is not None and prev_epoch is not None and daemon_epoch != prev_epoch:
+                    prev_dead = prev_failed = 0
+                if dead is None:
+                    dead = prev_dead
+                if failed is None:
+                    failed = prev_failed
+                if dead < prev_dead:
+                    prev_dead = 0
+                if failed < prev_failed:
+                    prev_failed = 0
                 events, tasks = dead - prev_dead, failed - prev_failed
-                self._checked_failures = (max(dead, prev_dead), max(failed, prev_failed))
+                self._checked_failures = (dead, failed, daemon_epoch if daemon_epoch is not None else prev_epoch)
             if fail_on_error and (events > 0 or tasks > 0):
                 raise RuntimeError(f"background functions failed during await_idle: {max(events, 0)} dead-lettered event(s), {max(tasks, 0)} failed task(s)")
         return idle
@@ -619,7 +631,7 @@ class TestWorld:
         self.control("POST", f"/v1/sessions/default/snapshots/{encoded}:restore", {"waitForFunctions": True})
         with self._failure_lock:
             self._failure_epoch += 1
-            self._checked_failures = (0, 0)
+            self._checked_failures = (0, 0, None)
         return self
 
     def delete_checkpoint(self, name: str) -> None:
@@ -728,7 +740,7 @@ class ClonedWorld(TestWorld):
         self._checkpoint_seq = 0
         self._failure_lock = threading.Lock()
         self._failure_epoch = 0
-        self._checked_failures = (0, 0)
+        self._checked_failures = (0, 0, None)
         self._request_timeout_s = parent._request_timeout_s
         self._cwd = parent._cwd
         self.project_id = desc.get("projectId") or parent.project_id

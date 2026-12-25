@@ -22,7 +22,7 @@ test("onInit reads cannot consume the provider check", async () => {
   const fake = target();
   installTaskAuthEnvironment(fake);
   for (const sdk of ["common", "v1", "v2"]) for (const reads of [0, 1, 5]) for (const pause of [false, true]) {
-    await runWithTaskAuth(async () => {
+    await runWithTaskAuth(async function initCallback() {
       for (let i = 0; i < reads; i++) assert.equal(fake.env.FUNCTIONS_EMULATOR, "true");
       if (pause) await Promise.resolve();
       assert.equal(sdkRead(sdk, "OTHER")(fake.env), "1");
@@ -101,5 +101,42 @@ test("on the real process.env writes, deletes and children still work, and the f
     });`;
   const run = spawnSync(process.execPath, ["-e", script], { encoding: "utf8" });
   assert.equal(run.status, 0, run.stderr);
-  assert.deepEqual(JSON.parse(run.stdout), { outside: "true", inside: "true", target: null, child: "sd" });
+  assert.deepEqual(JSON.parse(run.stdout), { outside: "true", inside: null, target: null, child: "sd" });
+});
+
+test("task auth survives custom V8 settings and bundled providers", () => {
+  const fake = target();
+  installTaskAuthEnvironment(fake);
+  const { stackTraceLimit, prepareStackTrace } = Error;
+  try {
+    for (const read of [sdkRead("common"), env => env.FUNCTIONS_EMULATOR]) {
+      for (const limit of [0, 1, 10]) for (const format of [prepareStackTrace, () => "custom", (_, sites) => sites]) {
+        Error.stackTraceLimit = limit;
+        Error.prepareStackTrace = format;
+        runWithTaskAuth(() => {
+          function initCallback() { return fake.env.FUNCTIONS_EMULATOR; }
+          assert.equal(initCallback(), "true");
+          assert.equal(read(fake.env), undefined);
+          assert.equal(read(fake.env), "true");
+          assert.equal(Error.stackTraceLimit, limit);
+          assert.equal(Error.prepareStackTrace, format);
+        });
+      }
+    }
+  } finally {
+    Error.stackTraceLimit = stackTraceLimit;
+    Error.prepareStackTrace = prepareStackTrace;
+  }
+});
+
+test("user reads nested under an SDK provider leave its identity check pending", () => {
+  const fake = target();
+  installTaskAuthEnvironment(fake);
+  const dispatch = Function("env", "user", `
+    return [user(), env.FUNCTIONS_EMULATOR];
+    //# sourceURL=/node_modules/firebase-functions/lib/esm/common/providers/tasks.mjs
+  `);
+  runWithTaskAuth(() => {
+    assert.deepEqual(dispatch(fake.env, () => fake.env.FUNCTIONS_EMULATOR), ["true", undefined]);
+  });
 });

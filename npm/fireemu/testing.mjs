@@ -254,8 +254,8 @@ function assembleWorld(core){
       try{
         const data=await requestFor(active,'GET',`/v1/sessions/default/functions/${endpoint}`,undefined,anySignal(signal,AbortSignal.timeout(1000)));
         const rows=Array.isArray(data)?data:data?.invocations??data?.history;
-        const row=rows?.findLast(entry=>entry.error||/^(failed|error|timeout)/i.test(entry.outcome??entry.status))??data?.deadLetters?.at(-1);
-        if(row)return ` (${row.function??row.functionName??'unknown'}: ${String(row.error?.message??row.error??row.outcome??row.status).slice(0,240)})`;
+        const row=rows?.findLast(entry=>entry.error||/^(failed|error|timeout|http\s+[45]\d\d\b)/i.test(entry.outcome??entry.status)||Number(entry.status)>=400)??data?.deadLetters?.at(-1);
+        if(row)return ` (${row.function??row.functionName??'unknown'}: ${String(row.error?.message??row.error??(Number(row.status)>=400?row.status:row.outcome??row.status)).slice(0,240)})`;
       }catch{/* Diagnostics are optional on older daemons. */}
     }
     return '';
@@ -271,17 +271,19 @@ function assembleWorld(core){
     return queue.waiting(async signal=>{
       check(core);
       const active=core.current;
-      const counts=async()=>failureCounts(await requestFor(active,'GET','/v1/sessions/default/functions',undefined,signal));
-
       const idle=await requestFor(active,'POST',path,body,anySignal(idleSignal(body),signal));
       if(!failOnError&&idle?.status==null)return idle;
-      const after=idle?.status==null?await counts():failureCounts(idle.status);
+      const status=idle?.status??await requestFor(active,'GET','/v1/sessions/default/functions',undefined,signal);
+      const previous=lastCheckedFailures;
+      const reset=status?.epoch!=null&&previous.epoch!=null&&status.epoch!==previous.epoch;
+      const before=reset?failureCounts():{...previous};
+      const after=failureCounts(status);
+      if(status?.deadLettered==null&&(idle?.status!=null||idle?.deadLettered==null))after.deadLettered=before.deadLettered;
+      if(status?.tasks?.failedTotal==null)after.tasksFailed=before.tasksFailed;
       if(idle?.status==null)after.deadLettered=Math.max(after.deadLettered,Number(idle?.deadLettered??0));
-      const before=lastCheckedFailures;
-      lastCheckedFailures={
-        deadLettered:Math.max(before.deadLettered,after.deadLettered),
-        tasksFailed:Math.max(before.tasksFailed,after.tasksFailed),
-      };
+      if(after.deadLettered<before.deadLettered)before.deadLettered=0;
+      if(after.tasksFailed<before.tasksFailed)before.tasksFailed=0;
+      lastCheckedFailures={...after,epoch:status?.epoch??previous.epoch};
       if(failOnError){
         try{checkFailures(before,after,'awaitIdle');}
         catch(error){

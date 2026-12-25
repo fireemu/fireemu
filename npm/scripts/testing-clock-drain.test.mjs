@@ -22,6 +22,13 @@ async function startMockClockWorld(t, initialTasksMs, failure, services = ['fire
         res.writeHead(status, { 'content-type': 'application/json', 'content-length': buf.length });
         res.end(buf);
       };
+      if (Array.isArray(failure)) {
+        if (req.url.endsWith(':awaitIdle')) return send(200, {idle:true, status:failure.shift()});
+        if (req.url.endsWith('/invocations')) {
+          const result = failure.length ? {outcome:'http 500'} : {status:429};
+          return send(200, {invocations:[{function:'dispatch', ...result}, {status:200}]});
+        }
+      }
       if (req.url === '/v1/sessions/default/functions/invocations' && failure === 'restoreTask') {
         return send(200, {invocations:[{functionName:'dispatch', error:{message:'task error'}}]});
       }
@@ -323,4 +330,16 @@ test('legacy idle responses without status skip default probes and report the la
     await assert.rejects(world.awaitIdle({failOnError:true}), failure === 'idle' ? /4 dead-lettered/ : /7 dead-lettered/);
     assert.equal(getStatusCalls(), 1);
   }
+});
+
+test('awaitIdle recognizes daemon epoch changes and independent counter drops', async t => {
+  const statuses = [[1,2,3], [2,2,3], [2,1,3], [2,1,0], [2,1,1]].map(
+    ([epoch, deadLettered, failedTotal]) => ({epoch, deadLettered, tasks:{failedTotal}}));
+  const {world} = await startMockClockWorld(t, [], statuses, ['functions']);
+  await world.awaitIdle();
+  const check = () => world.awaitIdle({failOnError:true});
+  await assert.rejects(check(), /2 dead-lettered.*3 failed task.*dispatch.*http 500/);
+  await assert.rejects(check(), /1 dead-lettered event\(s\) \(dispatch/);
+  await check();
+  await assert.rejects(check(), /awaitIdle: 1 failed task.*dispatch.*429/);
 });
