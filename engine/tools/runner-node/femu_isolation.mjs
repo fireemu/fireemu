@@ -200,6 +200,7 @@ export async function supervise({
         executable = join(venv, "bin/python");
         args = [base.python];
         delete env.FIREEMU_PYTHON_WATCH;
+        env.FIREEMU_PYTHON_REPORT_DISCOVERY = "1";
         const config = JSON.parse(env.FIREBASE_CONFIG);
         config.databaseURL = "https://" + config.projectId + "-default-rtdb.firebaseio.com";
         Object.assign(env, {
@@ -320,7 +321,8 @@ export async function supervise({
     };
     const reader = new Reader(message => {
       if (stopped || worker.failed) return;
-      if (message.type === "sources:refresh" || message.type === "sources:published") return;
+      if (message.type === "sources:refresh" || message.type === "sources:published" || message.type === "python:refresh") return;
+      if (base?.python && message.type === "python:failure") return fail(new Error(message.message));
       if (message.type === "hello") {
         if (spec && !message.manifest.functions.some(f => f.name === spec.name)) {
           fail(new Error("Function missing from worker manifest"));
@@ -874,7 +876,9 @@ export async function supervise({
           throw error;
         }
       } catch (error) {
-        if (!stopped) console.error("[functions] reload refused:", base.name, error.message);
+        if (stopped) return;
+        if (base.python) emit({ type: "python:refresh", index, failure: error.message.slice(0, 1024) });
+        else console.error("[functions] reload refused:", base.name, error.message);
       }
     }
     if (!stopped) watcher = setTimeout(scan, 300);

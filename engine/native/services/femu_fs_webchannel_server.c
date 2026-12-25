@@ -506,6 +506,19 @@ void femu_fs_webchannel_abort(femu_server_t *srv) {
   femu_wc_visit_sessions(st->hub, FEMU_WC_WRITE, wc_abort_listen, &now_ms);
 }
 
+static void wc_count_listener(void *ctx, femu_wc_hub_t *hub, femu_wc_session_t *session) {
+  (void)hub;
+  (void)session;
+  ++*(size_t *)ctx;
+}
+
+size_t femu_fs_webchannel_listeners(void *webchannel) {
+  wc_server_state_t *st = webchannel;
+  size_t count = 0U;
+  if (st) femu_wc_visit_sessions(st->hub, FEMU_WC_LISTEN, wc_count_listener, &count);
+  return count;
+}
+
 void femu_fs_webchannel_notify(femu_server_t *srv, femu_i128_t now) {
   wc_server_state_t *st = (wc_server_state_t *)srv->webchannel;
   if (!st) return;

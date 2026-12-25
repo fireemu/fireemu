@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -1008,5 +1008,39 @@ test("a codebase may deploy one export to several regions, but two codebases may
     await assert.rejects(start(["default", "other"]), /Duplicate function name across codebases: alpha/);
   } finally {
     await rm(folder, { recursive: true, force: true });
+  }
+});
+
+test("Python reload failures identify the managed codebase without publishing it", async () => {
+  const source = await mkdtemp(join(tmpdir(), "femu-python-"));
+  const stdin = new PassThrough();
+  const sent = [];
+  const base = { name: "analytics", python: "runner.py", source, ignore: [], secrets: {},
+    variables: { FIREBASE_CONFIG: '{"projectId":"demo-test"}' } };
+  let initial = true;
+  try {
+    await supervise({
+      managed: true, isolated: false, Reader: TestReader, localSecrets: new Map(), admitted: () => true, stdin,
+      onSigterm: () => {}, exit: () => {},
+      spawnImpl: () => {
+        const child = makeFakeChild();
+        const message = initial ? { type: "hello", httpPort: 0, manifest: { functions: [] } }
+          : { type: "python:failure", message: "main.py:7: SyntaxError" };
+        initial = false;
+        queueMicrotask(() => child.sendToParent(message));
+        return child;
+      },
+      send: message => {
+        sent.push(message);
+        if (message.type === "sources:refresh") queueMicrotask(() => stdin.write(encodeFrame({ type: "sources:plan", sources: [base] })));
+      },
+    });
+    await writeFile(join(source, "main.py"), "if :");
+    for (let i = 0; i < 50 && !sent.some(m => m.failure); i++) await new Promise(r => setTimeout(r, 50));
+    assert.deepEqual(sent.filter(m => m.failure), [{ type: "python:refresh", index: 0, failure: "main.py:7: SyntaxError" }]);
+    assert.ok(!sent.some(m => m.type === "sources:published"));
+  } finally {
+    stdin.write(encodeFrame({ type: "shutdown" }));
+    await rm(source, { recursive: true, force: true });
   }
 });

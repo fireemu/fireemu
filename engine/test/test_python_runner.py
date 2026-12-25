@@ -21,7 +21,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools" / "runner-python"))
 os.environ.setdefault("GCLOUD_PROJECT", "demo-proj")
 
-from fireemu_runner import framing, reload  # noqa: E402
+from fireemu_runner import diagnostics, framing, reload  # noqa: E402
 
 try:
     from firebase_functions import identity_fn, options
@@ -145,6 +145,16 @@ class Snapshots(unittest.TestCase):
         self.snapshot = self.source.parent / "snapshot"
         # Every one of these reads differently against the snapshot's own path.
         self.rooted = [f"{self.source}/out/**", "**/fn/out/**", "!**/fn/main.py", f"{self.source}/main.py"]
+
+    def test_discovery_reports_the_innermost_user_frame(self):
+        path = self.source / "out" / "handlers.py"
+        try:
+            exec(compile("def load():\n    raise ImportError('missing package')\nload()", str(path), "exec"), {})
+        except ImportError as error:
+            self.assertEqual(diagnostics.discovery_failure(error, self.source),
+                             "out/handlers.py:2: load: ImportError: missing package")
+        else:
+            self.fail("fixture did not fail discovery")
 
     def test_the_source_and_its_snapshot_have_one_stamp(self):
         self.snapshot.mkdir()

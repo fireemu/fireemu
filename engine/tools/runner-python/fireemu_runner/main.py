@@ -175,8 +175,11 @@ def run(argv) -> int:
         return 1
     try:
         functions = load_codebase(args.source)
-    except BaseException:  # a failing import in user code is reported with its traceback
-        sys.stderr.write(diagnostics.rewrite_snapshot_paths(traceback.format_exc()))
+    except BaseException as error:
+        if os.environ.get("FIREEMU_SNAPSHOT_SOURCE") or os.environ.get("FIREEMU_PYTHON_REPORT_DISCOVERY"):
+            writer.write({"type": "python:failure", "message": diagnostics.discovery_failure(error, args.source, args.function)})
+        else:
+            sys.stderr.write(diagnostics.rewrite_snapshot_paths(traceback.format_exc()))
         return 1
     # A dedicated runner (`--function`) names its function; otherwise the call is the one the daemon has always seen.
     options: dict = {"runtime_clock": runtime_clock, "inspector_port": inspector_port}

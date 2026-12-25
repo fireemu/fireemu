@@ -149,6 +149,13 @@ Path(__file__).with_suffix("." + revision).write_text(str(os.getpid()))
 if revision == "invalid":
     sys.exit(1)
 writer = FrameWriter(sys.stdout.buffer)
+if revision.startswith("broken"):
+    from fireemu_runner.diagnostics import discovery_failure
+    try:
+        compile("pass\nif :", str(Path.cwd() / "main.py"), "exec")
+    except SyntaxError as error:
+        writer.write({"type": "python:failure", "message": discovery_failure(error, Path.cwd(), "hello")})
+    sys.exit(1)
 names = ["changed"] if revision == "changed" else ["a", "b"]
 if "--function" in sys.argv:
     names = [sys.argv[sys.argv.index("--function") + 1]]
@@ -402,15 +409,33 @@ def check_daemon_reload(args, root, env):
             wait_for((root / "ready.json").exists)
             first = pid("one")
             revision = root / "functions/revision"
+            if args[0] != REFERENCE:
+                for label in ("broken1", "broken2"):
+                    revision.write_text(label)
+                    failed = pid(label)
+                    wait_for(lambda: not alive(failed))
+                wait_for(lambda: "main.py:2" in log.read_text())
+                lines = [line for line in log.read_text().splitlines() if "main.py:2" in line]
+                assert len(lines) == 1 and all(word in lines[0] for word in
+                    ("functions[default]", "hello", "SyntaxError", "previous generation continues serving")), lines
             revision.write_text("changed")
             rejected = pid("changed")
             wait_for(lambda: not alive(rejected))
             assert alive(first), log.read_text()
+            if args[0] != REFERENCE:
+                wait_for(lambda: "trigger manifest changed" in log.read_text())
+                revision.write_text("broken3")
+                wait_for(lambda: log.read_text().count("main.py:2") == 2)
             revision.write_text("two")
             accepted = pid("two")
             wait_for(lambda: not alive(first))
             assert alive(accepted), log.read_text()
             if args[0] != REFERENCE:
+                revision.write_text("broken4")
+                wait_for(lambda: log.read_text().count("main.py:2") == 3)
+                revision.write_text("two")
+                wait_for(lambda: not alive(accepted))
+                accepted = pid("two")
                 from functions_auth_pending import request
                 descriptor = json.loads((root / "ready.json").read_text())
                 control = descriptor["controlUrl"].split("/v1", 1)[0].rstrip("/") + "/v1/sessions/default/clock:advance"

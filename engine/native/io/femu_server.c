@@ -214,6 +214,7 @@ static inline uint32_t server_rbuf_append_action(size_t roff, size_t rlen, size_
 #include "femu_stream_flow.h"
 #include "femu_h2_rest.h"
 #include "femu_server_decide.h"
+#include "femu_diagnostic_policy.h"
 
 #define TAG_LISTEN_CONTROL   ((void *)(uintptr_t)1U)
 #define TAG_LISTEN_FIRESTORE ((void *)(uintptr_t)2U)
@@ -292,6 +293,27 @@ static void on_timer_fired(const femu_timer_entry_t *entry, void *user_ctx) {
 static size_t expire_h2_listen_streams(femu_server_t *srv, bool force_all, femu_i128_t now,
                                        const femu_conn_t *exclude_flush);
 
+/* Count streams before restore aborts them. A WebChannel session may be between polls. */
+static void warn_listener_rewind(femu_server_t *srv, femu_i128_t before, femu_i128_t after) {
+  if (femu_i128_cmp(after, before) >= 0) return;
+  before = femu_fs_micros_instant(before);
+  after = femu_fs_micros_instant(after);
+  size_t count = femu_fs_webchannel_listeners(srv->webchannel);
+  for (size_t i = 0U; i < srv->max_conns; ++i) {
+    const femu_conn_t *conn = &srv->conns[i];
+    if (!srv_firestore_h2(conn->active, conn->proto == FEMU_CONN_PROTO_H2C, conn->product_port != 0U)) continue;
+    for (size_t j = 0U; j < conn->h2_stream_slots; ++j) {
+      const femu_h2_stream_t *stream = &conn->h2_streams[j];
+      count += srv_listen_expirable(stream->active, stream->is_bidi, stream->bidi_is_listen,
+                                    stream->bidi_close_after_data, stream->listen_state != NULL);
+    }
+  }
+  if (femu_warn_rewind(before.hi, before.lo, after.hi, after.lo, count))
+    femu_diagnostic_line("warning: readTime moved backwards with %zu active Firestore listener%s. "
+                         "Reload the browser or reconnect SDK listeners and clear IndexedDB persistence if enabled.",
+                         count, count == 1U ? "" : "s");
+}
+
 /* Publish only representable clock moves and settle the daemon's existing shared timers. */
 static femu_clock_err_t publish_clock_transition(femu_server_t *srv, femu_vclock_t *trial, femu_i128_t reading,
                                                  char rfc[FEMU_RFC3339_MAX_BYTES], uint32_t *fired, bool *settled) {
@@ -299,6 +321,7 @@ static femu_clock_err_t publish_clock_transition(femu_server_t *srv, femu_vclock
   if (femu_format_control_instant(trial_now, rfc) != FEMU_CLOCK_OK) return FEMU_CLOCK_ERR_FORMAT_RANGE;
 
   femu_i128_t prev_now = femu_vclock_sample(&srv->clock, reading);
+  warn_listener_rewind(srv, prev_now, trial_now);
   srv->clock = *trial;
   if (femu_i128_cmp(trial_now, prev_now) < 0) femu_fs_timeline_rewind(&srv->services, trial_now);
   femu_ps_port_clock_changed(srv);
@@ -2249,6 +2272,7 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
       }
       /* Flushing a Listen stream can rewind the request arena. Keep the validated name in this frame. */
       femu_restore_name_t restored_name = femu_restore_save_name(sname);
+      warn_listener_rewind(srv, restore_clock.current, restore_clock.restored);
       abort_active_h2_bidi_streams(srv, c);
       srv->clock = next_clock;
       femu_ps_port_clock_changed(srv);
@@ -3029,6 +3053,14 @@ static void handle_storage_port_http1(femu_server_t *srv, femu_conn_t *c, const 
   bool saved_remote_peer = srv->services.current_remote_peer;
   c->paused_reentrant = true;
   srv->services.current_remote_peer = c->remote_peer;
+  /* Log only the path, never the query (which can contain a download token). */
+  const char *trace = getenv("FIREEMU_STORAGE_REQUEST_LOG");
+  if (trace && strcmp(trace, "1") == 0) {
+    femu_slice_t path = req->path_raw;
+    size_t skip = femu_storage_log_offset(path.ptr, path.len);
+    femu_diagnostic_line("[storage] %.*s %.*s", (int)req->method.len, (const char *)req->method.ptr,
+                         (int)(path.len - skip), (const char *)path.ptr + skip);
+  }
   (void)femu_storage_serve_http1(&srv->services, req, femu_slice_from_cstr(srv->project_id), now, &srv->scratch_arena,
                                  &st_code, &st_reason, &st_ct, &extra, &extra_cnt, &rbody, c->is_storage_port);
   srv->services.current_remote_peer = saved_remote_peer;
