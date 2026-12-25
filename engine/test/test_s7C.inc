@@ -134,17 +134,16 @@ static const s7c_prov_t k_s7c_prov[] = {
     {false, "POST", "softDeletePolicy", true}, {true, "PATCH", "other", true},
 };
 
-/* The status the reference's table expects. */
+/* The status of a row, the same in both profiles: the emulator profile creates and patches buckets as strict does. */
 static uint16_t s7c_prov_expected(const s7c_prov_t *r) {
   bool post = strcmp(r->method, "POST") == 0;
-  if (post && !r->strict) return 501U;
-  if (r->strict && post &&
+  if (post &&
       (strcmp(r->field, "name") == 0 ||
        (r->valid && (strcmp(r->field, "location") == 0 || strcmp(r->field, "softDeletePolicy") == 0)))) {
     return 200U;
   }
   /* A PATCH may repeat the bucket's own name, as the Java client's always does; no other. */
-  if (r->strict && !post && r->valid && strcmp(r->field, "name") == 0) return 200U;
+  if (!post && r->valid && strcmp(r->field, "name") == 0) return 200U;
   return 400U;
 }
 
@@ -175,35 +174,17 @@ static uint16_t s7c_prov_run(const s7c_prov_t *r) {
   return got;
 }
 
-/* Whether this build answers row `r` differently from the reference: the emulator profile's bucket PATCH is the 501
- * catch-all here (femu_storage.c:8369 serves the bucket resource only under strict), the reference's is a 400. */
-static bool s7c_prov_is_gap(const s7c_prov_t *r) { return !r->strict && strcmp(r->method, "PATCH") == 0; }
-
-/* Ports `strict_survivor_bucket_provisioning_requires_exact_method_field_and_value` (storage_cors.rs:1798) for the
- * rows this build answers as the reference does; the emulator profile's PATCH rows are in
- * `test_s7c_gap_emulator_bucket_patch`. */
+/* Ports `strict_survivor_bucket_provisioning_requires_exact_method_field_and_value` (storage_cors.rs:1798). */
 static FEMU_TEST_NOINLINE void test_s7c_provisioning_matrix(void) {
   size_t served = 0U;
   for (size_t i = 0U; i < sizeof(k_s7c_prov) / sizeof(k_s7c_prov[0]); i++) {
     const s7c_prov_t *r = &k_s7c_prov[i];
-    if (s7c_prov_is_gap(r)) continue;
     uint16_t got = s7c_prov_run(r), want = s7c_prov_expected(r);
     if (got != want) fprintf(stderr, "s7c: strict=%d %s %s valid=%d: %u, want %u\n", r->strict, r->method, r->field, r->valid, got, want);
     CHECK(got == want);
     served++;
   }
-  CHECK(served == 24U);
-}
-
-/* GAP (not registered): the same table with every row, as the reference answers it. Request `PATCH
- * /storage/v1/b/demo-app.appspot.com` with `{"<field>": <value>}` under the emulator profile (8 rows). Reference:
- * 400 (storage_cors.rs:1852-1861, the expected status of every row that is not a strict creation or a non-strict
- * POST). This build: 501 `Not Implemented`, decided by `se_route` (femu_storage.c:8369, the bucket resource only
- * under `c->strict`) and answered by `se_fallthrough`. */
-static __attribute__((unused)) FEMU_TEST_NOINLINE void test_s7c_gap_emulator_bucket_patch(void) {
-  for (size_t i = 0U; i < sizeof(k_s7c_prov) / sizeof(k_s7c_prov[0]); i++) {
-    CHECK(s7c_prov_run(&k_s7c_prov[i]) == s7c_prov_expected(&k_s7c_prov[i]));
-  }
+  CHECK(served == 32U);
 }
 
 /* Ports `strict_bucket_delete_removes_a_created_bucket` (storage_cors.rs:1919): the emulator profile keeps the

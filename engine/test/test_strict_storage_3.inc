@@ -1154,8 +1154,8 @@ static void s3_version_toggle_row(bool strict, const char *phase, bool versions)
   if (!strict) {
     CHECK(s3_str_is(&s, "etag", "===="));
     if (strcmp(phase, "EnabledOverwrite") == 0) {
-      CHECK(s3_call(&s, "PATCH", S3_B, "{\"versioning\":{\"enabled\":false},\"labels\":{}}") == 400U);
-      CHECK(s3_str_is(&s, "error.message", "unsupported bucket field: labels"));
+      CHECK(s3_call(&s, "PATCH", S3_B, "{\"versioning\":{\"enabled\":false},\"location\":\"EU\"}") == 400U);
+      CHECK(s3_str_is(&s, "error.message", "unsupported bucket field: location"));
       CHECK(s3_call(&s, "PATCH", S3_B,
                     "{\"versioning\":{\"enabled\":false},\"iamConfiguration\":{\"uniformBucketLevelAccess\":{\"enabled\":true}}}") ==
             400U);
@@ -2807,10 +2807,11 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_bucket_lifecycle(void) {
   CHECK(s3_call(&s, "GET", S3_B "/o?versions=true", "") == 200U && s3_str_is(&s, "items.0.name", "a.txt"));
   CHECK(!s3_has(&s, "items.1"));
   CHECK(s3_call(&s, "DELETE", S3_B, "") == 501U);
-  CHECK(g_s2.ct != NULL && strncmp(g_s2.ct, "text/plain", 10U) == 0 && !s2_header_is("content-length", "0"));
-  CHECK(s3_call(&s, "POST", "/storage/v1/b", "{\"name\":\"x-bucket\"}") == 501U);
-  CHECK(s3_call(&s, "GET", "/storage/v1/b", "") == 404U);
-  CHECK(s3_str_is(&s, "error.message", "No such object: storage/v1/b"));
+  CHECK(s3_str_is(&s, "error.message", "Unsupported Storage operation: DELETE " S3_B));
+  CHECK(!s2_header_is("content-length", "0"));
+  /* The bucket collection is served in both profiles: the server client libraries create and list buckets. */
+  CHECK(s3_call(&s, "POST", "/storage/v1/b", "{\"name\":\"x-bucket\"}") == 200U);
+  CHECK(s3_call(&s, "GET", "/storage/v1/b", "") == 200U && s3_str_is(&s, "kind", "storage#buckets"));
   CHECK(s3_call(&s, "POST", "/b", "{\"name\":\"x-bucket\"}") != 200U);
   CHECK(s3_call(&s, "DELETE", "/b/" S3_BUCKET, "") == 501U);
   s2_close(&s);

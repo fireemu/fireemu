@@ -9,6 +9,7 @@
 #include "femu_fs_admin_scalar.h"
 #include "femu_fs_text_scan.h"
 #include "femu_storage_routes.h"
+#include "femu_storage_batch.h"
 #include "femu_storage_answers.h"
 #include "femu_storage_lifecycle.h"
 #include "femu_capacity.h"

@@ -1,0 +1,8 @@
+# objects.move (se_gcs_move): the profile, the bucket's versioning, the destination, the source and the guard.
+# test/test_strict_storage_8.inc test_strict_storage8_move_matrix runs every row.
+Profile: Strict, Emulator
+Versioning: Off, On
+Target: Absent, Live, Same
+Source: Live, Missing
+Guard: None, SourceMatch, SourceMismatch, TargetZero, TargetMatch, TargetMismatch
+Slash: Plain, Encoded

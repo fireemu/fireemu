@@ -1,0 +1,13 @@
+# Storage strict 8: objects.move, the JSON API batch, emulator buckets, a doubled slash and 501 bodies (test/test_strict_storage_8.inc).
+test_strict_storage8_move_matrix
+test_strict_storage8_move_events
+test_strict_storage8_move_rollback
+test_strict_storage8_move_refusals
+test_strict_storage8_batch_calls
+test_strict_storage8_batch_headers
+test_strict_storage8_batch_bounds
+test_strict_storage8_batch_mangled
+test_strict_storage8_batch_app_check
+test_strict_storage8_buckets
+test_strict_storage8_double_slash
+test_strict_storage8_unsupported

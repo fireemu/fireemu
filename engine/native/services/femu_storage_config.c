@@ -654,6 +654,7 @@ static sr_kind_t sr_route(uint32_t method, femu_slice_t path, femu_arena_t *aren
   sr_split(path, true, &s);
   size_t n = s.count, b = 0U;
   sr_kind_t kind = SR_NONE;
+  size_t targets = 3U;
   if (sr_seg(&s, 0U, "v0")) {
     kind = sr_kind(femu_storage_ac_firebase(method, n, sr_seg(&s, 1U, "b") && sr_seg(&s, 3U, "o")));
     if (kind == SR_FB_ROOT) return kind;
@@ -664,7 +665,9 @@ static sr_kind_t sr_route(uint32_t method, femu_slice_t path, femu_arena_t *aren
     if (b != 0U) {
       uint32_t tail = sr_resource_tail(sr_seg(&s, b + 3U, "acl"),
                                        sr_seg(&s, b + 3U, "copyTo") || sr_seg(&s, b + 3U, "rewriteTo"),
-                                       sr_seg(&s, b + 4U, "b"), sr_seg(&s, b + 6U, "o"));
+                                       sr_seg(&s, b + 4U, "b"), sr_seg(&s, b + 6U, "o"),
+                                       sr_seg(&s, b + 3U, "moveTo") && sr_seg(&s, b + 4U, "o"));
+      if (tail == 3U) targets = 2U; /* A move's destination is where a copy names its bucket. */
       kind = sr_kind(femu_storage_ac_resource(method, n - b + 1U, b == 3U, sr_seg(&s, b + 1U, "o"), tail));
       if (kind == SR_GCS_LIST_BUCKETS) return kind;
     } else {
@@ -675,7 +678,7 @@ static sr_kind_t sr_route(uint32_t method, femu_slice_t path, femu_arena_t *aren
   }
   if (kind == SR_NONE) return sr_fallthrough(method, path, arena, bucket, oom);
   if (b >= n || !sr_decode(s.seg[b], arena, bucket, oom)) return SR_NONE;
-  for (size_t i = 0U; i < 3U; i++) {
+  for (size_t i = 0U; i < targets; i++) {
     size_t at = sr_target(kind, b, i);
     if (at == 0U) break;
     if (at >= n || !sr_decode(s.seg[at], arena, NULL, oom)) return SR_NONE;

@@ -1069,9 +1069,8 @@ static bool se_guard(se_ctx_t *c, const char *key, bool not_match, bool *has, ui
 }
 
 /* The guards named `{prefix}GenerationMatch` and so on; `false` after writing the refusal. */
-static bool se_preconditions(se_ctx_t *c, const char *prefix, se_pre_t *out) {
+static bool se_read_preconditions(se_ctx_t *c, const char *prefix, se_pre_t *out) {
   memset(out, 0, sizeof(*out));
-  if (!c->strict) return true;
   char k1[48], k2[48], k3[48], k4[48];
   (void)snprintf(k1, sizeof(k1), "%sGenerationMatch", prefix);
   (void)snprintf(k2, sizeof(k2), "%sMetagenerationMatch", prefix);
@@ -1089,6 +1088,13 @@ static bool se_preconditions(se_ctx_t *c, const char *prefix, se_pre_t *out) {
                      "invalid");
     return false;
   }
+  return true;
+}
+
+/* The same for an operation of the official emulator, whose profile reads no guard. */
+static bool se_preconditions(se_ctx_t *c, const char *prefix, se_pre_t *out) {
+  if (c->strict) return se_read_preconditions(c, prefix, out);
+  memset(out, 0, sizeof(*out));
   return true;
 }
 
@@ -1810,11 +1816,76 @@ static bool se_gcs_copy(se_ctx_t *c,
   return se_reply_json(c, 200U, out);
 }
 
+/* Takes the source out and writes the moved object as one change: both are visible together and their events are one
+ * batch, or neither happened. `false` after writing the failure. */
+static bool se_move_stored(se_ctx_t *c, const se_obj_meta_t *src, const se_obj_meta_t *moved) {
+  femu_services_t *svc = c->svc;
+  femu_cow_btree_t before;
+  femu_btree_fork_view(&svc->storage_store, &before);
+  /* The source goes first, so `storage.maxStoredBytes` does not count the bytes twice. */
+  c->hold_events = true;
+  bool removed = se_remove(c, src, false, false, true);
+  c->hold_events = false;
+  if (removed && se_put(c, moved, SE_EV_FINALIZE, NULL)) {
+    femu_btree_destroy(&before);
+    return true;
+  }
+  if (svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
+  femu_btree_adopt_fork(&svc->storage_store, &before);
+  return false;
+}
+
+/* `POST .../o/{from}/moveTo/o/{to}` (`objects.move`): a rename within a bucket. The official emulator has no such
+ * operation, so both profiles hold the guards. The object keeps its data and metadata under a new generation; public
+ * access is not carried over, as in a copy. */
+static bool se_gcs_move(se_ctx_t *c, femu_slice_t bucket, femu_slice_t from, femu_slice_t to) {
+  se_pre_t source_pre, pre;
+  if (!se_read_preconditions(c, "ifSource", &source_pre) || !se_read_preconditions(c, "if", &pre)) return true;
+  if (!se_names_ok(c, bucket, &to)) return true;
+  /* Moving an object onto itself would remove it. */
+  if (femu_slice_eq(from, to)) {
+    return se_gcs_err(c, 400U, femu_slice_from_cstr("The source and destination objects must be different."), "invalid");
+  }
+  se_obj_meta_t src;
+  bool found = false;
+  if (!se_load(c, false, 0ULL, bucket, from, &src, &found)) return se_oom(c);
+  if (!found) return se_gcs_no_such_object(c, bucket, from, false);
+  se_pre_outcome_t outcome = se_pre_check(&source_pre, &src);
+  if (outcome != SE_PRE_OK) return se_pre_refuse(c, outcome, false);
+  if (!se_upload_guard(c, bucket, to, &pre)) return true;
+  femu_slice_t bytes, json;
+  if (!se_object_bytes(c, &src, &bytes)) return se_oom(c);
+  se_obj_meta_t moved = src;
+  moved.name = to;
+  moved.public_read = false;
+  if (!se_finish_new(c, &moved, bytes) || !se_gcs_json(&moved, c->host, c->arena, &json)) return se_oom(c);
+  if (!se_move_stored(c, &src, &moved)) return true;
+  return se_reply_json(c, 200U, json);
+}
+
+/* The members of a single bucket's resource that only strict answers (`add_recorded_bucket_members`). */
+static void se_put_bucket_members(se_ctx_t *c, femu_sbuf_t *b, bool uniform, const char *now_ms) {
+  char num[32];
+  const char *ubla = uniform ? "true" : "false";
+  (void)femu_sbuf_puts(b, ",\"iamConfiguration\":{\"uniformBucketLevelAccess\":{\"enabled\":");
+  (void)femu_sbuf_puts(b, ubla);
+  (void)femu_sbuf_puts(b, "},\"bucketPolicyOnly\":{\"enabled\":");
+  (void)femu_sbuf_puts(b, ubla);
+  (void)femu_sbuf_puts(b, "},\"publicAccessPrevention\":\"inherited\"}");
+  uint64_t generation = femu_storage_bucket_generation(c->now.hi, c->now.lo);
+  (void)snprintf(num, sizeof(num), "%" PRIu64, generation);
+  se_put_field(b, "generation", femu_slice_from_cstr(num));
+  (void)femu_sbuf_puts(b, ",\"softDeletePolicy\":{\"retentionDurationSeconds\":\"604800\",\"effectiveTime\":");
+  (void)femu_sbuf_put_json_str(b, femu_slice_from_cstr(now_ms));
+  (void)femu_sbuf_puts(b, "},\"satisfiesPZI\":true");
+}
+
 /* The list stub and the detailed JSON API response have a common member order. A list entry reads its
  * configuration from the store. A single-bucket response uses the configuration already loaded by the request. */
 static bool se_put_bucket_resource(se_ctx_t *c, femu_sbuf_t *b, femu_slice_t bucket, const femu_st_bucket_conf_t *conf,
                                    bool detailed) {
   femu_st_bucket_conf_t local;
+  bool single = conf != NULL;
   if (conf == NULL) {
     if (!se_bucket_conf(c, bucket, &local)) return false;
     conf = &local;
@@ -1823,7 +1894,7 @@ static bool se_put_bucket_resource(se_ctx_t *c, femu_sbuf_t *b, femu_slice_t buc
   uint64_t revision;
   uint32_t version = femu_storage_bucket_config(detailed, conf->versioning, conf->uniform_access, conf->metageneration,
                                                &uniform, &revision);
-  uint32_t labels = femu_storage_bucket_labels(detailed, conf->label_count, conf->label_cap, conf->label_keys != NULL,
+  uint32_t labels = femu_storage_bucket_labels(single, conf->label_count, conf->label_cap, conf->label_keys != NULL,
                                               conf->label_values != NULL);
   if (labels == 2U) return false;
   char now_ms[40], etag[24], num[32];
@@ -1853,22 +1924,7 @@ static bool se_put_bucket_resource(se_ctx_t *c, femu_sbuf_t *b, femu_slice_t buc
   if (version > 0U) {
     (void)femu_sbuf_puts(b, version == 2U ? ",\"versioning\":{\"enabled\":true}" : ",\"versioning\":{\"enabled\":false}");
   }
-  if (!detailed) {
-    (void)femu_sbuf_put_byte(b, '}');
-    return true;
-  }
-  const char *ubla = uniform ? "true" : "false";
-  (void)femu_sbuf_puts(b, ",\"iamConfiguration\":{\"uniformBucketLevelAccess\":{\"enabled\":");
-  (void)femu_sbuf_puts(b, ubla);
-  (void)femu_sbuf_puts(b, "},\"bucketPolicyOnly\":{\"enabled\":");
-  (void)femu_sbuf_puts(b, ubla);
-  (void)femu_sbuf_puts(b, "},\"publicAccessPrevention\":\"inherited\"}");
-  uint64_t generation = femu_storage_bucket_generation(c->now.hi, c->now.lo);
-  (void)snprintf(num, sizeof(num), "%" PRIu64, generation);
-  se_put_field(b, "generation", femu_slice_from_cstr(num));
-  (void)femu_sbuf_puts(b, ",\"softDeletePolicy\":{\"retentionDurationSeconds\":\"604800\",\"effectiveTime\":");
-  (void)femu_sbuf_put_json_str(b, femu_slice_from_cstr(now_ms));
-  (void)femu_sbuf_puts(b, "},\"satisfiesPZI\":true");
+  if (detailed) se_put_bucket_members(c, b, uniform, now_ms);
   if (labels == 1U) {
     (void)femu_sbuf_puts(b, ",\"labels\":{");
     for (size_t i = 0U; i < conf->label_count; i++) {
@@ -3238,7 +3294,7 @@ static bool se_fallthrough(se_ctx_t *c, const se_path_t *p) {
   uint32_t phase = femu_storage_fallback_kind(verb, p->count, c->req->query_raw.len, reserved);
   if (phase == 1U) {
     if (!se_ac_gate(c)) return true;
-    return se_plain_status(c, 501U);
+    return se_not_implemented(c);
   }
   /* Multipart requests must never fall through to an ordinary object operation. */
   if (phase == 2U) {
@@ -3269,7 +3325,7 @@ static bool se_fallthrough(se_ctx_t *c, const se_path_t *p) {
   }
   /* The catch-all is an ordinary request for App Check (`Route::NotImplemented`). */
   if (!se_ac_gate(c)) return true;
-  return se_plain_status(c, 501U);
+  return se_not_implemented(c);
 }
 
 /* Records the request shape the strict framing covers (`production_shape`): the wire, and whether it is a listing or
@@ -3295,15 +3351,22 @@ static bool se_route_object(se_ctx_t *c, const se_path_t *p, size_t base) {
   uint32_t verb = femu_storage_method_code(method.ptr, method.len);
   bool copying = extra == 5U && se_seg_is(p, base + 5U, "b") && se_seg_is(p, base + 7U, "o") &&
                  (se_seg_is(p, base + 4U, "copyTo") || se_seg_is(p, base + 4U, "rewriteTo"));
+  bool moving = extra == 3U && se_seg_is(p, base + 4U, "moveTo") && se_seg_is(p, base + 5U, "o");
   bool acl = se_seg_is(p, base + 4U, "acl");
   bool uniform = acl && c->strict && extra == 1U && verb == 1U && se_uniform_access(c, bucket);
-  uint32_t action = femu_storage_object_route(verb, extra, c->strict, copying, acl, uniform);
+  uint32_t action = femu_storage_object_route(verb, extra, c->strict, copying, moving, acl, uniform);
   bool object_route = action == 1U, copy_route = action == 2U;
   if (action == 3U || action == 4U) {
     if (verb == 1U) se_shape(c, FEMU_ST_WIRE_GCS, false, false);
     se_gate(c, SE_SURFACE_JSON, bucket, femu_slice_from_cstr(""), false);
     if (!se_principal(c, true) || !se_gcs_expand(c)) return true;
     return se_gcs_acl(c, bucket, name, action == 3U ? NULL : &p->seg[base + 5U]);
+  }
+  if (action == 5U) {
+    se_shape(c, FEMU_ST_WIRE_GCS, false, false);
+    se_gate(c, SE_SURFACE_JSON, bucket, femu_slice_from_cstr(""), true);
+    if (!se_principal(c, true)) return true;
+    return se_gcs_move(c, bucket, name, p->seg[base + 6U]);
   }
   if (object_route || copy_route) se_shape(c, FEMU_ST_WIRE_GCS, false, object_route && verb == 1U);
   if (object_route) se_gate(c, SE_SURFACE_JSON, bucket, femu_slice_from_cstr(""), false);
@@ -3354,7 +3417,8 @@ static se_ac_route_t se_ac_route_of(se_ctx_t *c, const se_path_t *p) {
   } else if (long_b || short_b) {
     bool copy = object && (se_seg_is(p, base + 4U, "copyTo") || se_seg_is(p, base + 4U, "rewriteTo")) &&
                 se_seg_is(p, base + 5U, "b") && se_seg_is(p, base + 7U, "o");
-    r = femu_storage_ac_resource(m, k, long_b, object, acl ? 1U : copy ? 2U : 0U);
+    bool move = se_seg_is(p, base + 4U, "moveTo") && se_seg_is(p, base + 5U, "o");
+    r = femu_storage_ac_resource(m, k, long_b, object, acl ? 1U : copy ? 2U : move ? 3U : 0U);
   }
   if (r == 0U && m == 1U && n == 7U && se_seg_is(p, 0U, "download") && se_seg_is(p, 1U, "storage") &&
       se_seg_is(p, 2U, "v1") && se_seg_is(p, 3U, "b") && se_seg_is(p, 5U, "o")) {
@@ -3411,6 +3475,232 @@ static bool se_override_method(se_ctx_t *c, const se_path_t *p) {
   return true;
 }
 
+/* The leading slashes of `path` to drop (femu_storage_surplus_slashes): 0 unless a JSON API path follows them. */
+static size_t se_surplus_slashes(femu_slice_t path) {
+  static const char *const k_roots[] = {"storage/v1/", "upload/storage/v1/", "download/storage/v1/", "batch/storage/v1"};
+  size_t slashes = femu_storage_slashes_end(path.ptr, 0U, path.len);
+  bool api = false;
+  for (size_t i = 0U; i < sizeof(k_roots) / sizeof(k_roots[0]) && !api; i++) {
+    api = femu_svc_prefix(path.ptr + slashes, path.len - slashes, (const uint8_t *)k_roots[i], strlen(k_roots[i]));
+  }
+  return femu_storage_surplus_slashes(slashes, api);
+}
+
+/* --- JSON API Batch (`POST /batch/storage/v1`) --- */
+
+/* The next header line of `head` from `*at`: false at its end. A line without a colon has an empty name. */
+static bool se_batch_header(femu_slice_t head, size_t *at, femu_slice_t *name, femu_slice_t *value) {
+  while (*at < head.len) {
+    size_t start = *at, end = femu_svc_find(head.ptr, start, head.len, '\n');
+    *at = end < head.len ? end + 1U : end;
+    femu_slice_t line = femu_text_trim(femu_slice_from_bytes(head.ptr + start, end - start));
+    if (line.len == 0U) continue;
+    size_t colon = femu_svc_find(line.ptr, 0U, line.len, ':');
+    *name = femu_slice_from_bytes(line.ptr, colon < line.len ? colon : 0U);
+    *value = colon < line.len ? trim_ascii_ws(femu_slice_from_bytes(line.ptr + colon + 1U, line.len - colon - 1U)) : line;
+    return true;
+  }
+  return false;
+}
+
+/* Splits a part, or the request in it, at its first blank line. Without one the text is all headers. */
+static void se_batch_split(femu_slice_t text, femu_slice_t *head, femu_slice_t *rest) {
+  uint8_t bare = femu_storage_part_bare(text.ptr, 0U, text.len);
+  size_t end = bare != 0U ? 0U : femu_storage_blank_line(text.ptr, 0U, text.len);
+  size_t skip = bare != 0U ? (bare == 1U ? 2U : 1U) : end == text.len ? 0U : text.ptr[end] == '\r' ? 4U : 2U;
+  *head = femu_slice_from_bytes(text.ptr, end);
+  *rest = femu_slice_from_bytes(text.ptr + end + skip, text.len - end - skip);
+}
+
+/* A header that describes the batch request itself and not its calls. They take the others, `Authorization` and the App
+ * Check headers among them. */
+static bool se_batch_own_header(femu_slice_t name) {
+  return (name.len >= 8U && femu_svc_ieq(name.ptr, 8U, (const uint8_t *)"content-", 8U)) ||
+         ascii_ieq_cstr(name, "x-http-method-override");
+}
+
+/* A header that says who sent the batch. App Check tells a browser from a server by these (ac_storage_server_side_shape),
+ * so a call always has the batch's and never its own. */
+static bool se_batch_sender_header(femu_slice_t name) {
+  static const char *const k_sender[] = {"host", "origin", "referer", "cookie"};
+  if (name.len >= 4U && femu_svc_ieq(name.ptr, 4U, (const uint8_t *)"sec-", 4U)) return true;
+  for (size_t i = 0U; i < sizeof(k_sender) / sizeof(k_sender[0]); i++) {
+    if (ascii_ieq_cstr(name, k_sender[i])) return true;
+  }
+  return false;
+}
+
+/* The headers of a call: its own, then those of the batch request it does not name itself. False when one is malformed or
+ * they are too many. */
+static bool se_batch_headers(const se_ctx_t *c, femu_slice_t head, femu_http1_req_t *out) {
+  size_t at = 0U;
+  femu_slice_t name, value;
+  out->header_count = 0U;
+  while (se_batch_header(head, &at, &name, &value)) {
+    if (!femu_storage_batch_target_text(name.ptr, name.len) || name.len == 0U || !femu_storage_header_safe(value.ptr, value.len) ||
+        out->header_count == FEMU_HTTP1_MAX_HEADERS) return false;
+    if (!se_batch_sender_header(name)) out->headers[out->header_count++] = (femu_http_header_t){name, value};
+  }
+  const size_t own = out->header_count;
+  for (size_t i = 0U; i < c->req->header_count; i++) {
+    femu_http_header_t h = c->req->headers[i];
+    bool skip = se_batch_own_header(h.name);
+    for (size_t j = 0U; j < own && !skip; j++) {
+      skip = femu_svc_ieq(h.name.ptr, h.name.len, out->headers[j].name.ptr, out->headers[j].name.len);
+    }
+    if (skip) continue;
+    if (out->header_count == FEMU_HTTP1_MAX_HEADERS) return false;
+    out->headers[out->header_count++] = h;
+  }
+  return true;
+}
+
+/* Reads the `application/http` text of one part into a request; false when it is not a call a batch may hold. */
+static bool se_batch_request(se_ctx_t *c, femu_slice_t text, femu_http1_req_t *out) {
+  femu_slice_t head, body;
+  se_batch_split(text, &head, &body);
+  size_t end = femu_svc_find(head.ptr, 0U, head.len, '\n');
+  femu_slice_t line = femu_text_trim(femu_slice_from_bytes(head.ptr, end));
+  size_t m = femu_svc_find(line.ptr, 0U, line.len, ' ');
+  if (m == line.len) return false;
+  size_t t = femu_svc_find(line.ptr, m + 1U, line.len, ' ');
+  if (t < line.len && !femu_svc_prefix(line.ptr + t, line.len - t, (const uint8_t *)" HTTP/1.", 8U)) return false;
+  femu_slice_t target = femu_slice_from_bytes(line.ptr + m + 1U, t - m - 1U);
+  size_t path = femu_storage_batch_path(target.ptr, target.len);
+  target = femu_slice_from_bytes(target.ptr + path, target.len - path);
+  path = se_surplus_slashes(target);
+  target = femu_slice_from_bytes(target.ptr + path, target.len - path);
+  size_t q = femu_svc_find(target.ptr, 0U, target.len, '?');
+  *out = *c->req;
+  out->method = femu_slice_from_bytes(line.ptr, m);
+  out->target = target;
+  out->path_raw = femu_slice_from_bytes(target.ptr, q);
+  out->query_raw = q < target.len ? femu_slice_from_bytes(target.ptr + q + 1U, target.len - q - 1U) : femu_slice_from_cstr("");
+  femu_qparams_t query;
+  femu_slice_t alt = femu_slice_from_cstr("");
+  femu_svc_parse_qparams(out->query_raw, c->arena, &query);
+  bool media = femu_svc_get_qparam(&query, "alt", &alt) && se_is(alt, "media");
+  static const char k_api[] = "/storage/v1/";
+  if (!femu_storage_batch_call(femu_storage_method_code(out->method.ptr, m), femu_storage_batch_target_text(target.ptr, target.len),
+                               femu_svc_prefix(out->path_raw.ptr, q, (const uint8_t *)k_api, sizeof(k_api) - 1U), media)) {
+    return false;
+  }
+  size_t next = end < head.len ? end + 1U : end;
+  if (!se_batch_headers(c, femu_slice_from_bytes(head.ptr + next, head.len - next), out)) return false;
+  femu_slice_t length;
+  uint64_t bytes = 0ULL;
+  if (femu_http1_get_header(out, "content-length", &length)) {
+    if (!femu_svc_parse_u64_strict(length, &bytes) || bytes > (uint64_t)body.len) return false;
+    body.len = (size_t)bytes;
+  }
+  out->body = body;
+  return true;
+}
+
+/* Answers one call through the listener's own entry point, so its App Check, credentials and bucket checks are those of a
+ * request sent alone, and appends the answer. */
+static void se_batch_call(se_ctx_t *c, femu_slice_t part, femu_http1_req_t *sub, femu_sbuf_t *b) {
+  femu_slice_t head, text, name, value, id = femu_slice_from_cstr(""), body = femu_slice_from_bytes(NULL, 0U);
+  se_batch_split(part, &head, &text);
+  bool http = false, safe = true;
+  for (size_t at = 0U; se_batch_header(head, &at, &name, &value);) {
+    if (ascii_ieq_cstr(name, "content-type")) {
+      size_t semi = femu_svc_find(value.ptr, 0U, value.len, ';');
+      http = ascii_ieq_cstr(trim_ascii_ws(femu_slice_from_bytes(value.ptr, semi)), "application/http");
+    } else if (ascii_ieq_cstr(name, "content-id")) {
+      safe = femu_storage_header_safe(value.ptr, value.len);
+      if (safe) id = value;
+    }
+  }
+  uint16_t status = 500U;
+  const char *reason = "Internal Server Error", *ct = NULL;
+  const femu_http_header_t *headers = NULL;
+  size_t count = 0U;
+  if (http && safe && se_batch_request(c, text, sub)) {
+    (void)femu_storage_serve_http1(c->svc, sub, c->project, c->now, c->arena, &status, &reason, &ct, &headers, &count, &body, c->emu);
+  } else {
+    (void)se_gcs_err(c, 400U, femu_slice_from_cstr("A batch part must be an application/http request to /storage/v1/ without media."),
+                     "badRequest");
+    status = *c->status;
+    reason = *c->reason;
+    ct = *c->ct;
+    body = *c->body;
+  }
+  (void)femu_sbuf_puts(b, "Content-Type: application/http\r\n");
+  if (id.len > 0U) {
+    bool angled = id.ptr[0] == '<';
+    (void)femu_sbuf_puts(b, angled ? "Content-ID: <response-" : "Content-ID: response-");
+    (void)femu_sbuf_put(b, id.ptr + (angled ? 1U : 0U), id.len - (angled ? 1U : 0U));
+    (void)femu_sbuf_puts(b, "\r\n");
+  }
+  char line[96];
+  int n = snprintf(line, sizeof(line), "\r\nHTTP/1.1 %u %s\r\n", (unsigned)status, reason);
+  (void)femu_sbuf_put(b, line, femu_storage_format_length(n, sizeof(line)));
+  for (size_t i = 0U; i < count; i++) {
+    if (ascii_ieq_cstr(headers[i].name, "content-length")) continue;
+    (void)femu_sbuf_put(b, headers[i].name.ptr, headers[i].name.len);
+    (void)femu_sbuf_puts(b, ": ");
+    (void)femu_sbuf_put(b, headers[i].value.ptr, headers[i].value.len);
+    (void)femu_sbuf_puts(b, "\r\n");
+  }
+  if (ct != NULL) {
+    (void)femu_sbuf_puts(b, "Content-Type: ");
+    (void)femu_sbuf_puts(b, ct);
+    (void)femu_sbuf_puts(b, "\r\n");
+  }
+  n = snprintf(line, sizeof(line), "Content-Length: %zu\r\n\r\n", body.len);
+  (void)femu_sbuf_put(b, line, femu_storage_format_length(n, sizeof(line)));
+  (void)femu_sbuf_put(b, body.ptr, body.len);
+}
+
+/* Up to 100 JSON API calls in one `multipart/mixed` request, answered in their order. Each stands alone: one that fails
+ * leaves the others done, as in production. */
+static bool se_batch(se_ctx_t *c) {
+  femu_slice_t type = femu_slice_from_cstr(""), boundary;
+  if (!se_gcs_expand(c)) return true;
+  if (!se_hdr(c, "content-type", &type) || !extract_multipart_boundary(type, &boundary)) {
+    return se_gcs_err(c, 400U, femu_slice_from_cstr("A batch request must be multipart/mixed with a boundary."), "badRequest");
+  }
+  femu_slice_t body = c->req->body;
+  uint32_t status = femu_storage_batch_status(body.len, 1U);
+  if (status == 200U) status = femu_storage_batch_status(body.len, se_multipart_part_count(body, boundary));
+  if (status == 413U) {
+    return se_gcs_err(c, 413U, femu_slice_from_cstr("The batch request is larger than 10 MiB."), "uploadTooLarge");
+  }
+  if (status != 200U) {
+    return se_gcs_err(c, 400U, femu_slice_from_cstr("A batch request must hold 1 to 100 complete parts."), "badRequest");
+  }
+  femu_http1_req_t *sub = (femu_http1_req_t *)femu_arena_alloc(c->arena, sizeof(*sub));
+  femu_slice_t mark = se_fmt(c, "batch_%" PRIu64, c->svc->next_storage_gen);
+  femu_slice_t answer_type = se_fmt(c, "multipart/mixed; boundary=%.*s", (int)mark.len, (const char *)mark.ptr);
+  if (sub == NULL || mark.len == 0U || answer_type.len == 0U) return se_oom(c);
+  uint8_t delim[80] = {'-', '-'};
+  memcpy(delim + 2U, boundary.ptr, boundary.len); /* At most 70 bytes (femu_storage_boundary_value) */
+  size_t dlen = 2U + boundary.len, at = 0U;
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, c->arena, 4096U);
+  (void)se_find_delimiter(body, 0U, delim, dlen, &at);
+  while (!femu_storage_closing_delimiter(body.ptr, at + dlen, body.len)) {
+    size_t start = femu_svc_find(body.ptr, at + dlen, body.len, '\n'), next = 0U;
+    if (start == body.len || !se_find_delimiter(body, start + 1U, delim, dlen, &next)) break;
+    start++;
+    size_t end = femu_storage_part_content_end(body.ptr, start, next, SIZE_MAX);
+    if (end == SIZE_MAX) end = start; /* Two delimiters in a row: an empty part */
+    (void)femu_sbuf_puts(&b, "--");
+    (void)femu_sbuf_put(&b, mark.ptr, mark.len);
+    (void)femu_sbuf_puts(&b, "\r\n");
+    se_batch_call(c, femu_slice_from_bytes(body.ptr + start, end - start), sub, &b);
+    (void)femu_sbuf_puts(&b, "\r\n");
+    at = next;
+  }
+  (void)femu_sbuf_puts(&b, "--");
+  (void)femu_sbuf_put(&b, mark.ptr, mark.len);
+  (void)femu_sbuf_puts(&b, "--\r\n");
+  femu_slice_t out;
+  if (!femu_sbuf_finish_arena(&b, &out)) return se_oom(c);
+  return se_reply(c, 200U, (const char *)answer_type.ptr, out);
+}
+
 static bool se_route(se_ctx_t *c) {
   se_path_t p;
   if (!se_split_path(c, &p)) return se_plain_status(c, 400U);
@@ -3425,6 +3715,10 @@ static bool se_route(se_ctx_t *c) {
   /* The rules route is matched on the raw path, as the listener's control-token and body-size checks match it:
    * a percent-encoded or slash-padded spelling must not reach the handler past those checks. */
   if (put && se_is(c->req->path_raw, "/internal/setRules")) return se_set_rules(c);
+  /* The calls of a batch pass the gates one by one. */
+  if (post && p.count == 3U && se_seg_is(&p, 0U, "batch") && se_seg_is(&p, 1U, "storage") && se_seg_is(&p, 2U, "v1")) {
+    return se_batch(c);
+  }
 
   if (se_seg_is(&p, 0U, "v0")) {
     c->fb_dialect = true;
@@ -3477,7 +3771,7 @@ static bool se_route(se_ctx_t *c) {
   bool canonical = se_seg_is(&p, 0U, "storage") && se_seg_is(&p, 1U, "v1") && se_seg_is(&p, 2U, "b");
   size_t n = femu_storage_resource_base(p.count, canonical, se_seg_is(&p, 0U, "b"), &base);
   if (n > 0U) {
-    /* Both profiles serve canonical bucket reads and patches. Strict serves the whole resource on both spellings. */
+    /* Both profiles list, create, read and patch on the canonical spelling. Strict serves the whole resource on both. */
     uint32_t asked = femu_storage_bucket_request(c->strict, base == 2U, verb, n);
     if (asked == 1U) {
       if (!se_principal(c, true)) return true;
@@ -3771,6 +4065,19 @@ bool femu_storage_request_needs_storage_handler(const femu_services_t *svc, cons
          femu_btree_get_attached(store, key, NULL, &attachment) && attachment != NULL;
 }
 
+/* The request with one leading slash when a JSON API path has more: routing, credentials, App Check and CORS then all read
+ * the same path. NULL: out of memory. */
+static const femu_http1_req_t *se_one_slash(const femu_http1_req_t *req, femu_arena_t *arena) {
+  femu_slice_t path = req->path_raw;
+  size_t surplus = se_surplus_slashes(path);
+  if (surplus == 0U) return req;
+  femu_http1_req_t *copy = (femu_http1_req_t *)femu_arena_alloc(arena, sizeof(*copy));
+  if (copy == NULL) return NULL;
+  *copy = *req;
+  copy->path_raw = femu_slice_from_bytes(path.ptr + surplus, path.len - surplus);
+  return copy;
+}
+
 /* Hands the answer's headers out, or a 500 when one of them had no memory. */
 static bool se_finish_headers(se_ctx_t *c, const femu_http_header_t **out_headers) {
   if (c->hdr_oom) (void)se_oom(c);
@@ -3808,6 +4115,10 @@ bool femu_storage_serve_http1(femu_services_t *svc,
   c.body = out_body;
   *out_headers = NULL;
   *out_header_count = 0U;
+  const femu_http1_req_t *canonical = se_one_slash(req, arena);
+  if (canonical == NULL) return se_oom(&c);
+  req = canonical;
+  c.req = canonical;
   c.host = femu_slice_from_cstr("127.0.0.1");
   femu_slice_t host = {0};
   bool has_host = se_hdr(&c, "host", &host);
