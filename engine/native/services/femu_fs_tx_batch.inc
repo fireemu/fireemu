@@ -940,14 +940,17 @@ static femu_i128_t fs_micros_instant(femu_i128_t at) {
 
 /* When a read of the timeline happens: `now` in whole microseconds, but never before the last commit. The clock is cut
  * first, so that a commit within the same microsecond is still seen. */
-static femu_i128_t fs_timeline_read_instant(const femu_fs_timeline_t *item, femu_i128_t now) {
+static femu_i128_t fs_timeline_read_instant(femu_services_t *svc, const femu_fs_timeline_t *item, femu_i128_t now) {
   bool committed = item != NULL && item->has_commit;
   femu_i128_t aligned = fs_micros_instant(now);
-  return fs_timeline_now(committed, committed ? item->commit_ns : aligned, aligned);
+  aligned = fs_timeline_now(true, svc->fs_floor_ns, aligned);
+  femu_i128_t read = fs_timeline_now(committed, committed ? item->commit_ns : aligned, aligned);
+  svc->fs_high_ns = fs_timeline_now(true, svc->fs_high_ns, read);
+  return read;
 }
 
-static femu_i128_t eff_firestore_now(const femu_services_t *svc, femu_slice_t proj, femu_slice_t db, femu_i128_t now) {
-  return fs_timeline_read_instant(fs_timeline_lookup(svc, proj, db), now);
+static femu_i128_t eff_firestore_now(femu_services_t *svc, femu_slice_t proj, femu_slice_t db, femu_i128_t now) {
+  return fs_timeline_read_instant(svc, fs_timeline_lookup(svc, proj, db), now);
 }
 
 static femu_svc_err_t lookup_read_time_snapshot(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
