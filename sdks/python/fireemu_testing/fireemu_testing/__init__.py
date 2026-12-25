@@ -14,6 +14,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -474,6 +475,19 @@ class TestWorld:
             self.dispose()
             raise
 
+    def clone(self, *, name: str | None = None, functions: str | None = None) -> ClonedWorld:
+        """Fork this world's current state in the same daemon."""
+        body = {k: v for k, v in (("name", name), ("functions", functions)) if v}
+        desc = self.control("POST", "/v1/worlds", body)
+        world_id = desc.get("id") if isinstance(desc, dict) else None
+        if not isinstance(world_id, str) or not world_id or world_id in (".", ".."):
+            raise RuntimeError("invalid clone descriptor returned by /v1/worlds")
+        try:
+            return ClonedWorld(self, world_id, desc)
+        except Exception:
+            self.control("DELETE", "/v1/worlds/" + urllib.parse.quote(world_id, safe=""))
+            raise
+
     def _capture_baseline(self) -> None:
         try:
             self.control(
@@ -660,6 +674,75 @@ class TestWorld:
 
     def __exit__(self, exc_type, exc, tb) -> None:
         self.dispose()
+
+
+class ClonedWorld(TestWorld):
+    """A borrowed daemon session with its own endpoints and reset baseline."""
+
+    def __init__(self, parent: TestWorld, world_id: str, desc: dict[str, Any]) -> None:
+        endpoints = desc.get("endpoints")
+        control = endpoints.get("control") if isinstance(endpoints, dict) else None
+        token = desc.get("controlToken")
+        if not isinstance(control, str) or not control or not isinstance(token, str) or not token:
+            raise RuntimeError("invalid clone descriptor returned by /v1/worlds")
+        url = control if "://" in control else "http://" + control
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise RuntimeError("invalid clone control URL")
+        self.id = world_id
+        self._parent = parent
+        self._close_lock = threading.Lock()
+        self._disposed = False
+        self._checkpoint_seq = 0
+        self._request_timeout_s = parent._request_timeout_s
+        self._cwd = parent._cwd
+        self.project_id = desc.get("projectId") or parent.project_id
+        self.descriptor = dict(desc, controlUrl=url.rstrip("/"))
+        self._populate_endpoints()
+        for service, address in endpoints.items():
+            if address:
+                self.endpoints[service] = _parse_endpoint(address)
+        self.sdk_config = json.loads(self.environment.get("FIREBASE_CONFIG", "{}"))
+        self.sdk_config.setdefault("projectId", self.project_id)
+        self.clock = TestWorldClock(self)
+        self._capture_baseline()
+
+    def _control(self, method: str, path: str, body: Any, timeout_s: float) -> Any:
+        if self._parent._disposed:
+            raise RuntimeError("parent TestWorld is disposed")
+        return super()._control(method, path, body, timeout_s)
+
+    def dispose(self) -> None:
+        with self._close_lock:
+            if not self._disposed and not self._parent._disposed:
+                self._parent.control("DELETE", "/v1/worlds/" + urllib.parse.quote(self.id, safe=""))
+            self._disposed = True
+
+    close = dispose
+
+    def __enter__(self) -> ClonedWorld:
+        return self
+
+    def clock_get(self) -> dict[str, Any]:
+        return self.clock.get()
+
+    def clock_freeze(self) -> dict[str, Any]:
+        return self.clock.freeze()
+
+    def clock_resume(self) -> dict[str, Any]:
+        return self.clock.resume()
+
+    def clock_advance(self, milliseconds: int) -> dict[str, Any]:
+        return self.clock.advance(milliseconds)
+
+    def clock_advance_to(self, instant: str) -> dict[str, Any]:
+        return self.clock.advance_to(instant)
+
+    def clock_run_due(self, budget: int = 1000) -> dict[str, Any]:
+        return self.clock.run_due(budget)
+
+    def clock_set(self, instant: str, *, allow_backwards: bool = False) -> dict[str, Any]:
+        return self.clock.set(instant, allow_backwards=allow_backwards)
 
 
 def create_test_world(**kwargs: Any) -> TestWorld:

@@ -72,6 +72,7 @@ type readyDescriptor struct {
 
 // World owns an isolated fireemu daemon process and provides Control API helpers.
 type World struct {
+	parent      *World
 	ProjectID   string
 	Endpoints   map[string]Endpoint
 	Environment map[string]string
@@ -315,15 +316,18 @@ func decodeEndpoints(desc *readyDescriptor) map[string]Endpoint {
 
 // Control invokes the fireemu Control REST API and decodes the JSON response.
 func (w *World) Control(method, path string, body any) (map[string]any, error) {
-	return w.control(method, path, body, w.client.Timeout)
+	return w.control(context.Background(), method, path, body, w.client.Timeout)
+}
+
+func (w *World) isClosed() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.closed
 }
 
 // control sends one control request with the given HTTP timeout.
-func (w *World) control(method, path string, body any, timeout time.Duration) (map[string]any, error) {
-	w.mu.Lock()
-	closed := w.closed
-	w.mu.Unlock()
-	if closed {
+func (w *World) control(ctx context.Context, method, path string, body any, timeout time.Duration) (map[string]any, error) {
+	if w.isClosed() || (w.parent != nil && w.parent.isClosed()) {
 		return nil, errors.New("fireemu world is closed")
 	}
 	if !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") {
@@ -348,7 +352,7 @@ func (w *World) control(method, path string, body any, timeout time.Duration) (m
 		}
 		reader = bytes.NewReader(encoded)
 	}
-	req, err := http.NewRequest(method, targetURL.String(), reader)
+	req, err := http.NewRequestWithContext(ctx, method, targetURL.String(), reader)
 	if err != nil {
 		return nil, err
 	}
@@ -428,10 +432,7 @@ func (w *World) SetEnv(tb testing.TB) {
 // Run executes a subprocess with this world's emulator environment variables injected,
 // scrubbing inherited emulator routing variables for unselected services.
 func (w *World) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
-	w.mu.Lock()
-	closed := w.closed
-	w.mu.Unlock()
-	if closed {
+	if w.isClosed() || (w.parent != nil && w.parent.isClosed()) {
 		return nil, errors.New("fireemu world is closed")
 	}
 	cmd := exec.CommandContext(ctx, name, args...)
@@ -440,8 +441,16 @@ func (w *World) Run(ctx context.Context, name string, args ...string) ([]byte, e
 	return cmd.CombinedOutput()
 }
 
+func (w *World) request(ctx context.Context, method, path string, body any) (map[string]any, error) {
+	return w.control(ctx, method, path, body, w.client.Timeout)
+}
+
 // AwaitIdle waits until scheduled/background Functions work settles.
 func (w *World) AwaitIdle(scope string, timeoutSeconds int) (map[string]any, error) {
+	return w.awaitIdle(context.Background(), scope, timeoutSeconds)
+}
+
+func (w *World) awaitIdle(ctx context.Context, scope string, timeoutSeconds int) (map[string]any, error) {
 	if scope == "" {
 		scope = "runnable"
 	}
@@ -451,7 +460,7 @@ func (w *World) AwaitIdle(scope string, timeoutSeconds int) (map[string]any, err
 	if timeoutSeconds < 0 || timeoutSeconds > 600 {
 		return nil, fmt.Errorf("timeoutSeconds must be between 0 and 600, got %d", timeoutSeconds)
 	}
-	return w.control("POST", "/v1/sessions/default:awaitIdle", map[string]any{
+	return w.control(ctx, "POST", "/v1/sessions/default:awaitIdle", map[string]any{
 		"scope":          scope,
 		"timeoutSeconds": timeoutSeconds,
 	}, awaitIdleRequestTimeout(w.client.Timeout, timeoutSeconds))
@@ -459,19 +468,27 @@ func (w *World) AwaitIdle(scope string, timeoutSeconds int) (map[string]any, err
 
 // ResetState rewinds in-memory emulator state and virtual clock to the startup baseline.
 func (w *World) ResetState() error {
+	return w.resetState(context.Background())
+}
+
+func (w *World) resetState(ctx context.Context) error {
 	if !w.hasBaseline {
 		if w.baselineError != nil {
 			return fmt.Errorf("fireemu World cannot ResetState: startup baseline snapshot was not captured: %w", w.baselineError)
 		}
 		return errors.New("fireemu World cannot ResetState: startup baseline snapshot was not captured")
 	}
-	_, err := w.Control("POST", "/v1/sessions/default/snapshots/"+url.PathEscape(baselineSnapshot)+":restore", map[string]any{"waitForFunctions": true})
+	_, err := w.request(ctx, "POST", "/v1/sessions/default/snapshots/"+url.PathEscape(baselineSnapshot)+":restore", map[string]any{"waitForFunctions": true})
 	return err
 }
 
 // Rebaseline atomically recaptures the startup baseline snapshot after suite-level setup.
 func (w *World) Rebaseline() error {
-	if _, err := w.Control("POST", "/v1/sessions/default/snapshots", map[string]any{"name": baselineSnapshot}); err != nil {
+	return w.rebaseline(context.Background())
+}
+
+func (w *World) rebaseline(ctx context.Context) error {
+	if _, err := w.request(ctx, "POST", "/v1/sessions/default/snapshots", map[string]any{"name": baselineSnapshot}); err != nil {
 		return err
 	}
 	w.hasBaseline = true
@@ -481,6 +498,10 @@ func (w *World) Rebaseline() error {
 
 // Checkpoint captures a named in-memory snapshot (auto-named when empty) and returns its name.
 func (w *World) Checkpoint(name string) (string, error) {
+	return w.checkpoint(context.Background(), name)
+}
+
+func (w *World) checkpoint(ctx context.Context, name string) (string, error) {
 	if name == "" {
 		var suffix [4]byte
 		_, _ = rand.Read(suffix[:])
@@ -492,7 +513,7 @@ func (w *World) Checkpoint(name string) (string, error) {
 	if name == baselineSnapshot {
 		return "", errors.New("checkpoint name is reserved")
 	}
-	if _, err := w.Control("POST", "/v1/sessions/default/snapshots", map[string]any{"name": name}); err != nil {
+	if _, err := w.request(ctx, "POST", "/v1/sessions/default/snapshots", map[string]any{"name": name}); err != nil {
 		return "", err
 	}
 	return name, nil
@@ -500,40 +521,64 @@ func (w *World) Checkpoint(name string) (string, error) {
 
 // Restore rewinds emulator state to a previously captured checkpoint.
 func (w *World) Restore(name string) error {
+	return w.restore(context.Background(), name)
+}
+
+func (w *World) restore(ctx context.Context, name string) error {
 	if name == "" {
 		return errors.New("checkpoint name must be non-empty")
 	}
-	_, err := w.Control("POST", "/v1/sessions/default/snapshots/"+url.PathEscape(name)+":restore", map[string]any{"waitForFunctions": true})
+	_, err := w.request(ctx, "POST", "/v1/sessions/default/snapshots/"+url.PathEscape(name)+":restore", map[string]any{"waitForFunctions": true})
 	return err
 }
 
 // DeleteCheckpoint removes a named checkpoint to free session snapshot budget.
 func (w *World) DeleteCheckpoint(name string) error {
+	return w.deleteCheckpoint(context.Background(), name)
+}
+
+func (w *World) deleteCheckpoint(ctx context.Context, name string) error {
 	if name == "" || name == baselineSnapshot {
 		return errors.New("checkpoint name must be non-empty and non-reserved")
 	}
-	_, err := w.Control("DELETE", "/v1/sessions/default/snapshots/"+url.PathEscape(name), nil)
+	_, err := w.request(ctx, "DELETE", "/v1/sessions/default/snapshots/"+url.PathEscape(name), nil)
 	return err
 }
 
 // ClockGet returns the default session's current clock state.
 func (w *World) ClockGet() (map[string]any, error) {
-	return w.Control("GET", "/v1/sessions/default", nil)
+	return w.clockGet(context.Background())
+}
+
+func (w *World) clockGet(ctx context.Context) (map[string]any, error) {
+	return w.request(ctx, "GET", "/v1/sessions/default", nil)
 }
 
 // ClockFreeze freezes the virtual clock.
 func (w *World) ClockFreeze() (map[string]any, error) {
-	return w.Control("POST", "/v1/sessions/default/clock:freeze", map[string]any{})
+	return w.clockFreeze(context.Background())
+}
+
+func (w *World) clockFreeze(ctx context.Context) (map[string]any, error) {
+	return w.request(ctx, "POST", "/v1/sessions/default/clock:freeze", map[string]any{})
 }
 
 // ClockResume resumes the virtual clock.
 func (w *World) ClockResume() (map[string]any, error) {
-	return w.Control("POST", "/v1/sessions/default/clock:resume", map[string]any{})
+	return w.clockResume(context.Background())
+}
+
+func (w *World) clockResume(ctx context.Context) (map[string]any, error) {
+	return w.request(ctx, "POST", "/v1/sessions/default/clock:resume", map[string]any{})
 }
 
 // ClockSet sets the virtual clock to an RFC3339 instant.
 func (w *World) ClockSet(instant string, allowBackwards bool) (map[string]any, error) {
-	return w.Control("POST", "/v1/sessions/default/clock:set", map[string]any{
+	return w.clockSet(context.Background(), instant, allowBackwards)
+}
+
+func (w *World) clockSet(ctx context.Context, instant string, allowBackwards bool) (map[string]any, error) {
+	return w.request(ctx, "POST", "/v1/sessions/default/clock:set", map[string]any{
 		"instant":        instant,
 		"allowBackwards": allowBackwards,
 	})
@@ -541,20 +586,32 @@ func (w *World) ClockSet(instant string, allowBackwards bool) (map[string]any, e
 
 // ClockAdvance advances the virtual clock by d.
 func (w *World) ClockAdvance(d time.Duration) (map[string]any, error) {
-	return w.Control("POST", "/v1/sessions/default/clock:advance", map[string]any{"millis": d.Milliseconds()})
+	return w.clockAdvance(context.Background(), d)
+}
+
+func (w *World) clockAdvance(ctx context.Context, d time.Duration) (map[string]any, error) {
+	return w.request(ctx, "POST", "/v1/sessions/default/clock:advance", map[string]any{"millis": d.Milliseconds()})
 }
 
 // ClockAdvanceTo advances the virtual clock forward to an RFC3339 instant.
 func (w *World) ClockAdvanceTo(instant string) (map[string]any, error) {
-	return w.Control("POST", "/v1/sessions/default/clock:advanceTo", map[string]any{"instant": instant})
+	return w.clockAdvanceTo(context.Background(), instant)
+}
+
+func (w *World) clockAdvanceTo(ctx context.Context, instant string) (map[string]any, error) {
+	return w.request(ctx, "POST", "/v1/sessions/default/clock:advanceTo", map[string]any{"instant": instant})
 }
 
 // ClockRunDue runs up to budget due virtual timers in the Functions runner (1..10000).
 func (w *World) ClockRunDue(budget int) (map[string]any, error) {
+	return w.clockRunDue(context.Background(), budget)
+}
+
+func (w *World) clockRunDue(ctx context.Context, budget int) (map[string]any, error) {
 	if budget < 1 || budget > 10000 {
 		return nil, fmt.Errorf("budget must be between 1 and 10000, got %d", budget)
 	}
-	return w.Control("POST", "/v1/sessions/default/clock:runDue", map[string]any{"budget": budget})
+	return w.request(ctx, "POST", "/v1/sessions/default/clock:runDue", map[string]any{"budget": budget})
 }
 
 // Close shuts down the fireemu daemon and deletes its temporary directory.

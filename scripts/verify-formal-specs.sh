@@ -40,6 +40,15 @@ if [[ "$RUN_TLA" -eq 1 ]]; then
   if command -v tla2tools >/dev/null 2>&1; then
     WORKERS="${TLA_WORKERS:-2}"
     echo "==> Verifying TLA+ specifications (workers=$WORKERS)"
+    (
+      cd "$ROOT/verification/tla/sdk-clone"
+      tla2tools -workers "$WORKERS" -config Clone.cfg Clone.tla
+      if output=$(tla2tools -workers 1 -config negative.cfg Clone.tla 2>&1) || ! grep -Fq 'Invariant Isolated is violated' <<<"$output"; then
+        echo "$output" >&2
+        echo "Expected duplicate clone deletion to violate Isolated" >&2
+        exit 1
+      fi
+    )
     (cd "$ROOT/verification/tla/world-queue" && tla2tools -workers "$WORKERS" -config lanes.cfg WorldQueue.tla)
     (cd "$ROOT/verification/tla/clock-calendar-move" && tla2tools -workers "$WORKERS" -config CalendarMove.cfg CalendarMove.tla)
     (cd "$ROOT/verification/tla/clock-calendar-move" && tla2tools -workers "$WORKERS" -config PreviewGuard.cfg PreviewGuard.tla)

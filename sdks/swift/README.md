@@ -74,3 +74,34 @@ final class ClockTests: XCTestCase {
 ```
 
 Both the world and its clones accept an optional JSON `Data` body in `controlData` and return the response bytes for decoding on your actor.
+
+## Verifying the SDK
+
+Run these commands from `sdks/swift`. The full `swift test` suite launches mock servers with `/usr/bin/python3`. To run the three tests that need neither Python nor a Fireemu binary, use Swift 6:
+
+```sh
+swift test -Xswiftc -swift-version -Xswiftc 6 --filter 'test(AwaitIdleRequestTimeoutCoversTheWait|EndpointParsingAndOptionsDefaults|InvalidBinaryEnvironment)$'
+```
+
+For a Python-free live check, compile a small client and point it at an absolute executable path. The mock tests supply their own binary paths, so setting `FIREEMU_BINARY_PATH` alone does not turn them into live tests.
+
+```sh
+(
+  set -e
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  cat > "$tmp/Check.swift" <<'SWIFT'
+@main struct Check {
+    static func main() async throws {
+        try await withTestWorld { world in
+            let child = try await world.clone()
+            print(child.id)
+            try await child.dispose()
+        }
+    }
+}
+SWIFT
+  swiftc -swift-version 6 Sources/FireemuTesting/TestWorld.swift "$tmp/Check.swift" -o "$tmp/check"
+  FIREEMU_BINARY_PATH=/path/to/fireemu "$tmp/check"
+)
+```
