@@ -13,6 +13,9 @@ export default defineConfig({
     outDir: "dist",
     emptyOutDir: true,
     sourcemap: false,
+    modulePreload: false,
+    // Share one gzip dictionary across all routes in the native bundle.
+    rolldownOptions: { output: { codeSplitting: false } },
     // `dist/.vite/manifest.json` feeds scripts/size-report.mjs; the daemon's build.rs does not
     // embed the `.vite` directory.
     manifest: true,

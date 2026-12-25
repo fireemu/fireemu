@@ -22,8 +22,15 @@
 typedef struct {
   const char *path; /* relative to the app root, e.g. `assets/index-abc.js` */
   const uint8_t *bytes;
-  size_t len;
+  size_t len; /* stored bytes */
+  size_t raw_len;
+  bool is_gzip;
 } femu_ui_bundle_file_t;
+
+#ifndef FEMU_NO_ZLIB
+/* Returns an owned buffer of exactly raw_len bytes, or NULL on failure. */
+uint8_t *femu_ui_inflate_asset(const femu_ui_bundle_file_t *file);
+#endif
 
 /* The embedded app (generated). */
 extern const femu_ui_bundle_file_t femu_ui_bundle_files[];

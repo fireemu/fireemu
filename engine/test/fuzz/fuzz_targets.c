@@ -2144,7 +2144,7 @@ static int fuzz_one(const uint8_t *data, size_t size) {
   if (!femu_arena_init(&arena, size * 6U + 4096U)) return 0;
   femu_slice_t page;
   static const femu_ui_bundle_file_t k_page[1] = {
-      {"index.html", (const uint8_t *)"<html><head></head></html>", 26U}};
+      {"index.html", (const uint8_t *)"<html><head></head></html>", 26U, 26U, false}};
   FUZZ_REQUIRE(femu_ui_render_index(k_page, 1U, whole, femu_slice_from_cstr("00"), &arena, &page));
   size_t lt = 0U;
   for (size_t i = 0U; i < page.len; i++) lt += page.ptr[i] == '<' ? 1U : 0U;

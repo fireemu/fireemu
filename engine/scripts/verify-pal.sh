@@ -1935,7 +1935,7 @@ verify_kernel "femu_rtbdata_scalar" "native/rtdb/femu_rtbdata_scalar.h" rtbdata_
 verify_kernel "femu_ui_asset_scan" "native/ui/femu_ui_asset_scan.h" femu_ui_relative_offset femu_ui_dot_pair femu_ui_last_dotted
 verify_kernel "femu_ui_asset_path" "native/ui/femu_ui_assets.c" femu_ui_is_index femu_ui_is_marker femu_ui_path_classify
 verify_kernel "femu_ui_asset_type" "native/ui/femu_ui_asset_type.h" femu_ui_extension_start femu_ui_extension_type femu_ui_asset_cache_header
-verify_kernel "femu_ui_asset_render" "native/ui/femu_ui_asset_render.h" femu_ui_index_length femu_ui_config_escapes femu_ui_script_offset femu_ui_append_section
+verify_kernel "femu_ui_asset_render" "native/ui/femu_ui_asset_render.h" femu_ui_inflate_fits femu_ui_inflate_complete femu_ui_index_length femu_ui_config_escapes femu_ui_script_offset femu_ui_append_section
 verify_kernel "femu_ui_request" "native/ui/femu_ui_request.h" femu_ui_output_size femu_ui_query_field femu_ui_literal_end
 verify_kernel "femu_ui_capacity" "native/ui/femu_ui_capacity.h" femu_ui_receive_capacity femu_ui_config_capacity femu_ui_service_capacity femu_ui_decode_capacity
 verify_kernel "femu_ui_fields" "native/ui/femu_ui_fields.h" femu_ui_alert_text femu_ui_bearer_text femu_ui_database_path femu_ui_escapes_valid femu_ui_reason_text

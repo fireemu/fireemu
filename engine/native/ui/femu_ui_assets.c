@@ -5,6 +5,30 @@
 
 #include <string.h>
 
+#ifndef FEMU_NO_ZLIB
+#include <limits.h>
+#include <stdlib.h>
+#include <zlib.h>
+
+uint8_t *femu_ui_inflate_asset(const femu_ui_bundle_file_t *file) {
+  if (!femu_ui_inflate_fits(file->len, file->raw_len, UINT_MAX)) return NULL;
+  uint8_t *raw = malloc(file->raw_len ? file->raw_len : 1U);
+  if (!raw) return NULL;
+  z_stream z = {0};
+  z.next_in = (Bytef *)file->bytes;
+  z.avail_in = (uInt)file->len;
+  z.next_out = raw;
+  z.avail_out = (uInt)file->raw_len;
+  if (inflateInit2(&z, MAX_WBITS + 16) == Z_OK) {
+    int status = inflate(&z, Z_FINISH);
+    bool valid = femu_ui_inflate_complete(status == Z_STREAM_END, z.avail_in, z.total_out, file->raw_len);
+    if (inflateEnd(&z) == Z_OK && valid) return raw;
+  }
+  free(raw);
+  return NULL;
+}
+#endif
+
 /* --- The path rules (reference `assets.rs` `resolve_with`) --- */
 
 #define FEMU_UI_INDEX_AT(s, n, i) (n - (i) == 10 && (s)[i] == 105 && (s)[(i) + 1] == 110 && (s)[(i) + 2] == 100 && \

@@ -8,6 +8,9 @@
 
 #include <ctype.h>
 #include <poll.h>
+#ifndef FEMU_NO_ZLIB
+#include <zlib.h>
+#endif
 
 #include "femu_product_registry.h"
 #include "femu_ui.h"
@@ -182,11 +185,11 @@ static char g_ui1_resp[40U * 1024U * 1024U];
 /* --- The pure parts --- */
 
 static const femu_ui_bundle_file_t k_ui1_files[] = {
-    {"assets/app-1.js", (const uint8_t *)"js", 2U},
-    {"assets/app-1.css", (const uint8_t *)"css", 3U},
-    {"favicon.svg", (const uint8_t *)"<svg/>", 6U},
-    {"index.html", (const uint8_t *)"<html><head><title>t</title></head><body></body></html>", 55U},
-    {"fireemu-ui.json", (const uint8_t *)"{}", 2U},
+    {"assets/app-1.js", (const uint8_t *)"js", 2U, 2U, false},
+    {"assets/app-1.css", (const uint8_t *)"css", 3U, 3U, false},
+    {"favicon.svg", (const uint8_t *)"<svg/>", 6U, 6U, false},
+    {"index.html", (const uint8_t *)"<html><head><title>t</title></head><body></body></html>", 55U, 55U, false},
+    {"fireemu-ui.json", (const uint8_t *)"{}", 2U, 2U, false},
 };
 
 static femu_ui_asset_kind_t ui1_resolve(const char *path, size_t *index) {
@@ -276,7 +279,7 @@ static FEMU_TEST_NOINLINE void test_ui_1_asset_resolve(void) {
       "{\"x\":\"\\u003c/script>\\u003cb>\"};</script></head><body></body></html>";
   CHECK(page.len == sizeof(k_want) - 1U && memcmp(page.ptr, k_want, page.len) == 0);
   /* Without `</head>` the script goes first; without an `index.html` a minimal page is used. */
-  static const femu_ui_bundle_file_t k_headless[] = {{"index.html", (const uint8_t *)"<p>x</p>", 8U}};
+  static const femu_ui_bundle_file_t k_headless[] = {{"index.html", (const uint8_t *)"<p>x</p>", 8U, 8U, false}};
   CHECK(femu_ui_render_index(k_headless, 1U, femu_slice_from_cstr("{}"), femu_slice_from_cstr("n"), &arena, &page));
   static const char k_want2[] = "<script nonce=\"n\">window.__FIREEMU__ = {};</script><p>x</p>";
   CHECK(page.len == sizeof(k_want2) - 1U && memcmp(page.ptr, k_want2, page.len) == 0);
@@ -445,7 +448,9 @@ static FEMU_TEST_NOINLINE void test_ui_1_index_page(void) {
   ui1_start(&srv);
   char v[1024], n1[33], n2[33], want[160];
   /* A page on localhost without the token loads the app. */
-  ui1_send_ex(&srv, "GET", "/ui/", "127.0.0.1:4000", "Origin: http://127.0.0.1:4000\r\n", NULL, 0U, UI1_RESP);
+  ui1_send_ex(&srv, "GET", "/ui/", "127.0.0.1:4000", "Origin: http://127.0.0.1:4000\r\nAccept-Encoding: gzip\r\n",
+              NULL, 0U, UI1_RESP);
+  CHECK(!ui1_header(g_ui1_resp, "content-encoding", v, sizeof(v)));
   CHECK(ui1_is(g_ui1_resp, 200U, NULL));
   CHECK(ui1_header(g_ui1_resp, "content-type", v, sizeof(v)) && strcmp(v, "text/html; charset=utf-8") == 0);
   CHECK(ui1_header(g_ui1_resp, "cache-control", v, sizeof(v)) && strcmp(v, "no-cache") == 0);
@@ -572,15 +577,76 @@ static FEMU_TEST_NOINLINE void test_ui_1_static_assets(void) {
     if (strcmp(f->path, "index.html") == 0) continue;
     char target[300];
     snprintf(target, sizeof(target), "/ui/%s", f->path);
-    size_t got = ui1_send_ex(&srv, "GET", target, "localhost", NULL, NULL, 0U, UI1_RESP);
-    CHECK(ui1_is(g_ui1_resp, 200U, NULL));
+    static const struct { const char *value; bool gzip; } cases[] = {
+        {NULL, false}, {"identity", false}, {"gzip;q=0", false}, {"*;q=0", false},
+        {"gzip", true}, {"br, GZip;q=1", true}, {"*", true}, {"*, gzip;q=0", false},
+    };
+    size_t raw_len = ui1_send_ex(&srv, "GET", target, "localhost", NULL, NULL, 0U, UI1_RESP);
     const char *body = ui1_body(g_ui1_resp);
-    CHECK((size_t)(g_ui1_resp + got - body) == f->len && memcmp(body, f->bytes, f->len) == 0);
-    CHECK(ui1_header(g_ui1_resp, "content-type", v, sizeof(v)) &&
-          strcmp(v, femu_ui_content_type(femu_slice_from_cstr(f->path))) == 0);
-    CHECK(ui1_header(g_ui1_resp, "cache-control", v, sizeof(v)) &&
-          strcmp(v, strncmp(f->path, "assets/", 7U) == 0 ? "public, max-age=31536000, immutable" : "no-cache") == 0);
-    CHECK(ui1_header(g_ui1_resp, "x-frame-options", v, sizeof(v)) && strcmp(v, "DENY") == 0);
+    raw_len -= (size_t)(body - g_ui1_resp);
+    CHECK(f->raw_len == raw_len);
+#ifndef FEMU_NO_ZLIB
+    CHECK(f->is_gzip);
+    femu_ui_bundle_file_t wrong = *f;
+    wrong.raw_len++;
+    CHECK(femu_ui_inflate_asset(&wrong) == NULL);
+    wrong = *f;
+    wrong.len--;
+    CHECK(femu_ui_inflate_asset(&wrong) == NULL);
+#else
+    CHECK(!f->is_gzip);
+#endif
+    char *raw = malloc(raw_len + 1U);
+    CHECK(raw != NULL);
+    memcpy(raw, body, raw_len);
+    for (size_t j = 0; j < sizeof(cases) / sizeof(cases[0]); j++) {
+      char extra[100] = "";
+      if (cases[j].value) snprintf(extra, sizeof(extra), "Accept-Encoding: %s\r\n", cases[j].value);
+#ifdef FEMU_NO_ZLIB
+      bool gzip = false;
+#else
+      bool gzip = cases[j].gzip;
+#endif
+      for (int head = 0; head <= 1; head++) {
+        size_t got = ui1_send_ex(&srv, head ? "HEAD" : "GET", target, "localhost", extra, NULL, 0U, UI1_RESP);
+        CHECK(ui1_is(g_ui1_resp, 200U, NULL));
+        CHECK(ui1_header(g_ui1_resp, "content-encoding", v, sizeof(v)) == gzip);
+        if (gzip) CHECK(strcmp(v, "gzip") == 0);
+#ifndef FEMU_NO_ZLIB
+        CHECK(ui1_header(g_ui1_resp, "vary", v, sizeof(v)) && strcmp(v, "Accept-Encoding") == 0);
+#endif
+        size_t expected = gzip ? f->len : raw_len;
+        CHECK(ui1_header(g_ui1_resp, "content-length", v, sizeof(v)) && strtoull(v, NULL, 10) == expected);
+        body = ui1_body(g_ui1_resp);
+        CHECK((size_t)(g_ui1_resp + got - body) == (head ? 0U : expected));
+        if (!head && gzip) CHECK(memcmp(body, f->bytes, expected) == 0);
+        if (!head && !gzip) CHECK(memcmp(body, raw, expected) == 0);
+        CHECK(ui1_header(g_ui1_resp, "content-type", v, sizeof(v)) &&
+              strcmp(v, femu_ui_content_type(femu_slice_from_cstr(f->path))) == 0);
+        CHECK(ui1_header(g_ui1_resp, "cache-control", v, sizeof(v)) &&
+              strcmp(v, strncmp(f->path, "assets/", 7U) == 0 ? "public, max-age=31536000, immutable" : "no-cache") == 0);
+        CHECK(ui1_header(g_ui1_resp, "x-frame-options", v, sizeof(v)) && strcmp(v, "DENY") == 0);
+        char csp[400];
+        CHECK(ui1_header(g_ui1_resp, "content-security-policy", csp, sizeof(csp)) && strstr(csp, "script-src 'self' 'nonce-"));
+      }
+    }
+#ifndef FEMU_NO_ZLIB
+    uint8_t *decoded = malloc(raw_len + 1U);
+    CHECK(decoded != NULL);
+    z_stream z = {0};
+    z.next_in = (Bytef *)f->bytes;
+    z.avail_in = (uInt)f->len;
+    z.next_out = decoded;
+    z.avail_out = (uInt)raw_len + 1U;
+    CHECK(inflateInit2(&z, 31) == Z_OK);
+    CHECK(inflate(&z, Z_FINISH) == Z_STREAM_END && z.total_out == raw_len && z.avail_in == 0U);
+    CHECK(inflateEnd(&z) == Z_OK);
+    CHECK(memcmp(decoded, raw, raw_len) == 0);
+    free(decoded);
+#else
+    CHECK(raw_len == f->len && memcmp(raw, f->bytes, raw_len) == 0);
+#endif
+    free(raw);
     served++;
   }
   CHECK(served + 1U == femu_ui_bundle_file_count);
@@ -2768,8 +2834,8 @@ static FEMU_TEST_NOINLINE void test_ui_1_asset_edges(void) {
               FEMU_UI_ASSET_FILE &&
           idx == i);
   }
-  static const femu_ui_bundle_file_t k_two[] = {{"index.html", (const uint8_t *)"x</head>", 8U},
-                                                {"a.js", (const uint8_t *)"js", 2U}};
+  static const femu_ui_bundle_file_t k_two[] = {{"index.html", (const uint8_t *)"x</head>", 8U, 8U, false},
+                                                {"a.js", (const uint8_t *)"js", 2U, 2U, false}};
   size_t idx = 999U;
   CHECK(femu_ui_asset_resolve(femu_slice_from_cstr("a.js"), k_two, 2U, &idx) == FEMU_UI_ASSET_FILE && idx == 1U);
   CHECK(strcmp(femu_ui_content_type(femu_slice_from_cstr("a.js")), femu_ui_content_type(femu_slice_from_cstr("app.js"))) ==
@@ -2815,7 +2881,7 @@ static FEMU_TEST_NOINLINE void test_ui_1_asset_edges(void) {
     idx = SIZE_MAX;
     CHECK(femu_ui_asset_resolve(femu_slice_from_cstr(path), k_two, 2U, &idx) == kinds[name]);
     CHECK(idx == (kinds[name] == FEMU_UI_ASSET_FILE ? 1U : SIZE_MAX));
-    femu_ui_bundle_file_t file = {"index.html", (const uint8_t *)pages[page], strlen(pages[page])};
+    femu_ui_bundle_file_t file = {"index.html", (const uint8_t *)pages[page], strlen(pages[page]), strlen(pages[page]), false};
     CHECK(femu_ui_render_index(&file, 1U, femu_slice_from_cstr(raw[cfg]), femu_slice_from_cstr(tokens[key]), &arena, &out));
     const char *cut = strstr(pages[page], "</head>");
     if (!cut) cut = pages[page];

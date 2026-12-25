@@ -6,6 +6,19 @@
 #include <stdint.h>
 #include "pal.h"
 
+/* A single zlib call must fit both uInt counters and consume exactly one complete member. */
+static inline bool femu_ui_inflate_fits(size_t stored, size_t raw, size_t limit)
+  _ensures(return == (stored <= limit && raw <= limit))
+{
+  return stored <= limit && raw <= limit;
+}
+
+static inline bool femu_ui_inflate_complete(bool ended, size_t remaining, size_t written, size_t expected)
+  _ensures(return == (ended && remaining == 0 && written == expected))
+{
+  return ended && remaining == 0U && written == expected;
+}
+
 /* Each '<' is replaced by the six bytes of "\u003c". The script wrapper contributes 48 bytes. */
 static inline bool femu_ui_index_length(size_t page, size_t nonce, size_t json, size_t escaped, size_t limit, _out size_t *total)
   _ensures(return == ((_specint)page + nonce + json + (_specint)escaped * 5 + 48 <= limit))

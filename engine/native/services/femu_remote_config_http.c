@@ -1292,7 +1292,7 @@ static femu_slice_t encoding_part(femu_slice_t *rest, uint8_t delimiter) {
   return part;
 }
 
-static bool accepts_gzip(const femu_http1_req_t *req) {
+bool femu_rc_accepts_gzip(const femu_http1_req_t *req) {
   uint32_t state = RC_GZIP_ABSENT;
   for (size_t i = 0; i < req->header_count; i++) {
     femu_slice_t key = req->headers[i].name, rest = req->headers[i].value;
@@ -1326,7 +1326,7 @@ bool femu_rc_wire(femu_arena_t *arena, const femu_http1_req_t *req, femu_rc_repl
   const bool zlib = true;
 #endif
   bool compress, tag, expose;
-  bool accepted = !reply->client && reply->body.len && accepts_gzip(req);
+  bool accepted = !reply->client && reply->body.len && femu_rc_accepts_gzip(req);
   size_t expected = femu_rc_wire_plan(reply->client, reply->body.len != 0U, accepted, zlib, reply->tag.len != 0U, &compress, &tag, &expose);
   size_t n = 0;
   if (!reply->client) {

@@ -22,7 +22,7 @@ import { brotliCompressSync, constants as zlib, gzipSync } from "node:zlib";
 import { execFileSync } from "node:child_process";
 import { err, ok } from "neverthrow";
 
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 /** Fixed compression settings; a report records them so a comparison can refuse a mismatch. */
 export const COMPRESSION = Object.freeze({
@@ -150,11 +150,12 @@ function measure(content) {
   return { bytes: content.length, gzip, brotli };
 }
 
-const emptyTotal = () => ({ files: 0, bytes: 0, gzip: 0, brotli: 0 });
+const emptyTotal = () => ({ files: 0, bytes: 0, embeddedBytes: 0, gzip: 0, brotli: 0 });
 
 const add = (total, file) => {
   total.files += 1;
   total.bytes += file.bytes;
+  total.embeddedBytes += file.embeddedBytes;
   total.gzip += file.gzip;
   total.brotli += file.brotli;
 };
@@ -174,6 +175,12 @@ export async function buildReport({ dist, environment, binary = null }) {
       throw new Error(`the manifest names ${file}, which the build did not emit`);
     }
   }
+  // Node and Python may link different zlib versions. Ask the native generator for exact payload lengths.
+  const embeddedSizes = JSON.parse(
+    execFileSync("python3", [join(uiRoot, "../engine/scripts/gen-ui-bundle.py"), dist, "--sizes"], {
+      encoding: "utf8",
+    }),
+  );
   const files = [];
   const categories = Object.fromEntries(CATEGORIES.map((name) => [name, emptyTotal()]));
   const embedded = emptyTotal();
@@ -181,7 +188,13 @@ export async function buildReport({ dist, environment, binary = null }) {
     const content = readFileSync(join(dist, path));
     const sizes = measure(content);
     const cls = classes.get(path) ?? { category: "static", owners: [] };
-    const file = { path, category: cls.category, owners: cls.owners, ...sizes };
+    const file = {
+      path,
+      category: cls.category,
+      owners: cls.owners,
+      embeddedBytes: embeddedSizes[path],
+      ...sizes,
+    };
     files.push(file);
     add(categories[cls.category], file);
     add(embedded, file);
@@ -213,6 +226,7 @@ const delta = (before, after) => ({ before, after, delta: after - before });
 
 const deltas = (before, after) => ({
   bytes: delta(before?.bytes ?? 0, after?.bytes ?? 0),
+  embeddedBytes: delta(before?.embeddedBytes ?? 0, after?.embeddedBytes ?? 0),
   gzip: delta(before?.gzip ?? 0, after?.gzip ?? 0),
   brotli: delta(before?.brotli ?? 0, after?.brotli ?? 0),
 });
@@ -356,15 +370,12 @@ async function main(argv) {
     };
   }
   const report = await buildReport({ dist, environment: environmentOf(), binary });
-  const summary = (name) => {
-    const total = report.totals.categories[name];
-    return `${name.padEnd(8)} ${String(total.files).padStart(3)} files ${String(total.bytes).padStart(9)} B  gzip ${String(total.gzip).padStart(8)} B  brotli ${String(total.brotli).padStart(8)} B`;
+  const summary = (name, total) => {
+    return `${name.padEnd(8)} ${String(total.files).padStart(3)} files raw ${String(total.bytes).padStart(9)} B  embedded ${String(total.embeddedBytes).padStart(8)} B  gzip ${String(total.gzip).padStart(8)} B  brotli ${String(total.brotli).padStart(8)} B`;
   };
-  for (const name of CATEGORIES) console.log(summary(name));
+  for (const name of CATEGORIES) console.log(summary(name, report.totals.categories[name]));
   const { embedded } = report.totals;
-  console.log(
-    `embedded ${String(embedded.files).padStart(3)} files ${String(embedded.bytes).padStart(9)} B  gzip ${String(embedded.gzip).padStart(8)} B  brotli ${String(embedded.brotli).padStart(8)} B`,
-  );
+  console.log(summary("total", embedded));
   if (binary)
     console.log(`binary   ${binary.path} ${binary.bytes} B (${binary.target}, ${binary.profile})`);
   if (options.out) {
@@ -382,7 +393,7 @@ async function main(argv) {
     }
     const { embedded: total, binary: bin } = comparison.value;
     console.log(
-      `vs ${comparison.value.commits.before.slice(0, 12)}: embedded ${total.bytes.delta >= 0 ? "+" : ""}${total.bytes.delta} B, gzip ${total.gzip.delta >= 0 ? "+" : ""}${total.gzip.delta} B, brotli ${total.brotli.delta >= 0 ? "+" : ""}${total.brotli.delta} B`,
+      `vs ${comparison.value.commits.before.slice(0, 12)}: embedded ${total.embeddedBytes.delta >= 0 ? "+" : ""}${total.embeddedBytes.delta} B, raw ${total.bytes.delta >= 0 ? "+" : ""}${total.bytes.delta} B, gzip ${total.gzip.delta >= 0 ? "+" : ""}${total.gzip.delta} B, brotli ${total.brotli.delta >= 0 ? "+" : ""}${total.brotli.delta} B`,
     );
     for (const file of comparison.value.files) {
       if (file.bytes.delta !== 0 || file.status !== "kept") {

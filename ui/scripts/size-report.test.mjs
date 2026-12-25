@@ -106,6 +106,13 @@ test("a report counts every emitted file exactly once and re-aggregates identica
 
   const total = first.files.reduce((sum, file) => sum + file.bytes, 0);
   assert.equal(first.totals.embedded.bytes, total);
+  assert.equal(
+    first.totals.embedded.embeddedBytes,
+    first.files.reduce(
+      (sum, file) => sum + (file.path === "index.html" ? file.bytes : file.gzip),
+      0,
+    ),
+  );
   const byCategory = Object.values(first.totals.categories).reduce(
     (sum, entry) => sum + entry.bytes,
     0,

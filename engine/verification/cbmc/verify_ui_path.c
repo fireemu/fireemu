@@ -113,7 +113,7 @@ void proof_ui_response_headers(void) {
 
 /* Repeated keys must resolve to the first file. A missing route falls back to the index. */
 void proof_ui_asset_select(void) {
-  static const femu_ui_bundle_file_t files[] = {{"a.b", NULL, 0U}, {"app", NULL, 0U}, {"a.b", NULL, 0U}};
+  static const femu_ui_bundle_file_t files[] = {{"a.b", NULL, 0U, 0U, false}, {"app", NULL, 0U, 0U, false}, {"a.b", NULL, 0U, 0U, false}};
   uint8_t path[6];
   size_t n = nondet_size(), count = nondet_size();
   __CPROVER_assume(n <= sizeof(path) && count <= 3U);

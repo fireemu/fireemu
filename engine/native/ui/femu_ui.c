@@ -503,21 +503,24 @@ static bool draw_nonce(char out[33]) {
 /* The page's headers (reference `handle`): the app runs in no other site's frame, loads nothing from elsewhere, and
  * only its bundle and the nonced configuration script run. */
 static void reply_static(femu_server_t *srv, femu_conn_ref_t conn, bool ka, const char *content_type,
-                         const char *cache_control, const char *nonce, femu_slice_t body) {
+                         const char *cache_control, const char *nonce, femu_slice_t body, bool vary, bool gzip) {
   char csp[400];
   int n = snprintf(csp, sizeof(csp),
                    "default-src 'self'; script-src 'self' 'nonce-%s'; style-src 'self' 'unsafe-inline'; connect-src "
                    "'self'; img-src 'self' data: blob:; font-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; "
                    "form-action 'self'",
                    nonce);
-  femu_http_header_t h[5] = {
+  femu_http_header_t h[7] = {
       {femu_slice_from_cstr("cache-control"), femu_slice_from_cstr(cache_control)},
       k_nosniff,
       UI_HDR("x-frame-options", "DENY"),
       UI_HDR("referrer-policy", "no-referrer"),
       {femu_slice_from_cstr("content-security-policy"), femu_slice_from_bytes((const uint8_t *)csp, (size_t)n)},
   };
-  (void)femu_product_reply(srv, conn, 200U, "OK", content_type, h, 5U, body, ka);
+  size_t count = 5U;
+  if (vary) h[count++] = (femu_http_header_t)UI_HDR("vary", "Accept-Encoding");
+  if (gzip) h[count++] = (femu_http_header_t)UI_HDR("content-encoding", "gzip");
+  (void)femu_product_reply(srv, conn, 200U, "OK", content_type, h, count, body, ka);
 }
 
 /* --- Forwarding over loopback --- */
@@ -941,7 +944,7 @@ static void finish_config(femu_server_t *srv, ui_fwd_t *f, const ui_answer_t *a)
                                 &pa, &page)) {
         reply_error(srv, f->conn, f->keep_alive, 500U, "INTERNAL : out of memory");
       } else {
-        reply_static(srv, f->conn, f->keep_alive, "text/html; charset=utf-8", "no-cache", f->nonce, page);
+        reply_static(srv, f->conn, f->keep_alive, "text/html; charset=utf-8", "no-cache", f->nonce, page, false, false);
       }
       femu_arena_destroy(&pa);
     }
@@ -2580,8 +2583,24 @@ static femu_product_verdict_t ui_on_request(femu_server_t *srv, void *vctx, femu
     if (kind == FEMU_UI_ASSET_NOT_FOUND) return answered_error(srv, conn, req, 404U, "NOT_FOUND");
     const femu_ui_bundle_file_t *file = &femu_ui_bundle_files[index];
     femu_slice_t name = femu_slice_from_cstr(file->path);
+    bool gzip = file->is_gzip && femu_rc_accepts_gzip(req);
+    femu_slice_t body = femu_slice_from_bytes(file->bytes, file->len);
+#ifndef FEMU_NO_ZLIB
+    uint8_t *raw = NULL;
+    if (file->is_gzip && !gzip) {
+      /* The product port uses only the length for HEAD. */
+      if (!method_is(req, "HEAD")) {
+        raw = femu_ui_inflate_asset(file);
+        if (!raw) return answered_error(srv, conn, req, 500U, "INTERNAL");
+      }
+      body = femu_slice_from_bytes(raw, file->raw_len);
+    }
+#endif
     reply_static(srv, conn, req->keep_alive, femu_ui_content_type(name), femu_ui_cache_control(kind, name), nonce,
-                 femu_slice_from_bytes(file->bytes, file->len));
+                 body, file->is_gzip, gzip);
+#ifndef FEMU_NO_ZLIB
+    free(raw);
+#endif
     return FEMU_PRODUCT_REPLIED;
   }
   return answered_error(srv, conn, req, 404U, "NOT_FOUND");

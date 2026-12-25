@@ -13,7 +13,7 @@ bool nondet_bool(void);
 void proof_ui_index_render(void) {
   static const uint8_t page[] = "A</head>B";
   size_t page_len = nondet_bool() ? 9U : 1U;
-  femu_ui_bundle_file_t file = {"index.html", page, page_len};
+  femu_ui_bundle_file_t file = {"index.html", page, page_len, page_len, false};
   uint8_t nonce = nondet_u8();
   uint8_t bytes[2] = {nondet_u8(), nondet_u8()};
   size_t n = nondet_u8();
