@@ -2,6 +2,8 @@ static const char kConcurrencyHint[] =
     "hint: function concurrency limit reached (functions.maxGlobalConcurrency = %" PRIu64 "). "
     "Increase functions.maxGlobalConcurrency in fireemu.toml to run more functions concurrently.\n";
 
+#define RT_STREAM_IF_CHUNKED 3U
+
 /* --- Non-Blocking Upstream HTTP Proxy (`onRequest` & `onCall`) --- */
 
 /* How much of a chunked body has arrived, for a body forwarded while it streams: `complete_wire` bytes hold
@@ -163,7 +165,7 @@ static bool rt_parse_upstream_head(femu_fn_http_proxy_t *px) {
   return true;
 }
 
-static bool rt_parse_upstream_response_complete(femu_fn_http_proxy_t *px) {
+static bool rt_parse_upstream_response_complete(femu_fn_http_proxy_t *px, rt_chunk_progress_t *progress) {
   if (!rt_parse_upstream_head(px)) return false;
   uint32_t framing = femu_fn_rt_framing(px->no_body_status, px->has_content_length, px->is_chunked);
   if (framing == 0U) {
@@ -179,7 +181,7 @@ static bool rt_parse_upstream_response_complete(femu_fn_http_proxy_t *px) {
   if (framing == 2U) {
     size_t consumed = 0U;
     int crc = rt_parse_chunked_body(
-        px->resp_buf + px->header_end, px->resp_len - px->header_end, NULL, &consumed, NULL);
+        px->resp_buf + px->header_end, px->resp_len - px->header_end, NULL, &consumed, progress);
     if (crc < 0) {
       px->framing_error = true;
       return false;
@@ -330,7 +332,7 @@ static bool rt_head_field(const uint8_t *buf, size_t header_end, const char *nam
 }
 
 /* Whether the answer gets the callable stream's rules (reference `forward_stream_body` `strict_stream_checks`): always
- * for a callable, and for an HTTP function when the answer's first `Content-Type` is an event stream. */
+ * for a callable, and for negotiated HTTP streaming when the answer's first `Content-Type` is an event stream. */
 static bool rt_stream_strict_checks(const femu_fn_http_proxy_t *px) {
   if (px->stream_policy == RT_STREAM_CALLABLE) return true;
   femu_slice_t ct;
@@ -354,7 +356,8 @@ static bool rt_stream_encoded(const femu_fn_http_proxy_t *px) {
 /* Starts relaying a streamed answer whose head has arrived. `false` when it is refused instead (a `502` with the text
  * the reference's `simple(BAD_GATEWAY, ...)` answers); the slot is then closed. */
 static bool rt_begin_stream(femu_fn_runtime_t *rt, femu_fn_http_proxy_t *px) {
-  bool strict = rt_stream_strict_checks(px);
+  bool negotiated = px->stream_policy != RT_STREAM_IF_CHUNKED;
+  bool strict = negotiated && rt_stream_strict_checks(px);
   size_t budget;
   if (!femu_fn_rt_open_stream(strict, strict && rt_stream_encoded(px), RT_MAX_STREAMED_RESPONSE_BYTES,
                               FEMU_FN_MAX_RESPONSE_BYTES, &budget)) {
@@ -371,7 +374,7 @@ static bool rt_begin_stream(femu_fn_runtime_t *rt, femu_fn_http_proxy_t *px) {
   }
   px->streaming = true;
   px->stream_limit = budget;
-  rt_strict_default_content_type(rt, px);
+  if (negotiated) rt_strict_default_content_type(rt, px);
   return true;
 }
 
@@ -520,18 +523,26 @@ static void rt_on_proxy_io(femu_fn_runtime_t *rt, femu_fn_http_proxy_t *px, uint
       memcpy(px->resp_buf + px->resp_len, tmp, (size_t)r);
       px->resp_len += (size_t)r;
 
-      if (px->stream_policy != RT_STREAM_NONE && !px->streaming && rt_parse_upstream_head(px) &&
-          !rt_begin_stream(rt, px)) {
-        return;
+      if (!px->streaming) {
+        /* Wait for a complete first chunk before committing an unsolicited stream.
+         * An earlier EOF can still return 502 and preserve the client connection. */
+        rt_chunk_progress_t progress = {0};
+        bool negotiated = px->stream_policy == RT_STREAM_CALLABLE || px->stream_policy == RT_STREAM_PROGRESSIVE_SSE;
+        if (!negotiated && rt_parse_upstream_response_complete(px, &progress)) {
+          rt_complete_http_proxy(rt, px);
+          return;
+        }
+        /* A FIN before the first chunk leaves the read side open. Buffer the remaining chunks so
+         * the next tick cannot mistake that earlier FIN for a stream cancellation. */
+        bool buffer_after_fin = !negotiated && px->client_conn && px->client_conn->peer_eof;
+        if (!buffer_after_fin && px->stream_policy != RT_STREAM_NONE && rt_parse_upstream_head(px) &&
+            femu_fn_rt_relay(negotiated, progress.complete_wire > 0U, px->no_body_status) &&
+            !rt_begin_stream(rt, px)) return;
       }
       if (px->streaming) {
         rt_pump_stream(rt, px, false);
         if (!px->active) return;
         continue;
-      }
-      if (rt_parse_upstream_response_complete(px)) {
-        rt_complete_http_proxy(rt, px);
-        return;
       }
       if (px->framing_error) {
         rt_fail_http_proxy(
@@ -1008,13 +1019,14 @@ void femu_fn_runtime_handle_rewrite(femu_fn_runtime_t *rt, femu_conn_t *client_c
     return;
   }
   /* Reference `http.rs` `respond`: a second-generation callable streams for exactly `Accept: text/event-stream`
-   * (never its CORS preflight), a second-generation HTTP function for any caller that accepts an event stream. */
+   * (never its CORS preflight), a gen2 HTTP function also streams chunked replies regardless of Accept. */
   uint8_t stream_policy = RT_STREAM_NONE;
   uint32_t ask = femu_fn_rt_stream_ask(is_callable, is_preflight, def->generation);
   if (ask == 1U && rt_accepts_callable_stream(req)) {
     stream_policy = RT_STREAM_CALLABLE;
-  } else if (ask == 2U && rt_accepts_event_stream(req)) {
-    stream_policy = RT_STREAM_PROGRESSIVE_SSE;
+  } else if (ask == 2U) {
+    static const uint8_t http_policy[] = {RT_STREAM_IF_CHUNKED, RT_STREAM_PROGRESSIVE_SSE};
+    stream_policy = http_policy[(unsigned)rt_accepts_event_stream(req)];
   }
   femu_slice_t cors_origin = is_callable ? origin_val : femu_slice_from_bytes(NULL, 0U);
   femu_slice_t verified_auth_b64 = femu_slice_from_bytes(NULL, 0U);
@@ -1231,7 +1243,13 @@ void femu_fn_runtime_handle_rewrite(femu_fn_runtime_t *rt, femu_conn_t *client_c
   fn_db_puts(&ureq, " ");
   fn_db_append(&ureq, (const char *)req->target.ptr, req->target.len);
   fn_db_puts(&ureq, " HTTP/1.1\r\n");
-  fn_db_printf(&ureq, "Host: 127.0.0.1:%u\r\n", (unsigned)rt_function_port(rt, def));
+  char fallback[32];
+  snprintf(fallback, sizeof fallback, "127.0.0.1:%u", (unsigned)rt->srv->bound_functions_port);
+  femu_slice_t authority = femu_slice_from_cstr(fallback);
+  (void)femu_http1_get_header(req, "host", &authority);
+  fn_db_puts(&ureq, "Host: ");
+  fn_db_append(&ureq, (const char *)authority.ptr, authority.len);
+  fn_db_puts(&ureq, "\r\n");
   fn_db_printf(&ureq, "X-Fireemu-Runner-Secret: %s\r\n", rt->runner_secret);
   fn_db_puts(&ureq, "Connection: close\r\n");
   fn_db_printf(&ureq, "Content-Length: %zu\r\n", req->body.len);
@@ -1273,7 +1291,8 @@ void femu_fn_runtime_handle_rewrite(femu_fn_runtime_t *rt, femu_conn_t *client_c
      * `add_strict_forwarding_headers`); the caller's own fields were dropped above. */
     char peer[INET6_ADDRSTRLEN];
     if (rt_peer_address(client_conn, peer, sizeof(peer))) fn_db_printf(&ureq, "X-Forwarded-For: %s\r\n", peer);
-    fn_db_puts(&ureq, "X-Forwarded-Proto: https\r\n");
+    static const char *const proto[] = {"X-Forwarded-Proto: http\r\n", "X-Forwarded-Proto: https\r\n"};
+    fn_db_puts(&ureq, proto[(unsigned)femu_fn_rt_forward_https(rt->srv->services.profile.production_exact)]);
   }
   if (is_callable && verified_auth_b64.len > 0U) {
     fn_db_puts(&ureq, "Authorization: ");

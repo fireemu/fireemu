@@ -5,7 +5,10 @@ import * as api from "../api/appcheck";
 import { appState } from "../state";
 import AppCheck from "./AppCheck";
 
+const initialConfig = appState.config();
+
 afterEach(() => {
+  appState.setConfig(initialConfig);
   cleanup();
   vi.restoreAllMocks();
 });

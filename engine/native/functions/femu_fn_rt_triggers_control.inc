@@ -1544,7 +1544,7 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
   /* 3. Check active HTTP/Callable proxy deadlines */
   for (uint32_t i = 0U; i < rt->proxy_count; i++) {
     femu_fn_http_proxy_t *px = rt->proxies[i];
-    uint32_t step = femu_fn_rt_proxy_tick(px->active, px->stream_policy != RT_STREAM_NONE,
+    uint32_t step = femu_fn_rt_proxy_tick(px->active, femu_fn_rt_drop_on_fin(px->stream_policy, px->streaming),
                                           px->client_conn != NULL && px->client_conn->peer_eof, now_m_ms,
                                           px->deadline_mono_ms);
     if (step == 1U) {

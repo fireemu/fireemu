@@ -12,7 +12,7 @@ function source(version, express) {
   return `
 const handler = (req, res) => {
   if (req.path === "/status") return res.set("X-Xhr", String(req.xhr)).sendStatus(204);
-  if (req.path === "/proxy") return res.json([req.ip, req.protocol]);
+  if (req.path === "/proxy") return res.json([req.ip, req.protocol, req.get("host")]);
   res.locals.version = ${version};
   res.cookie("a", "one two").clearCookie("b").location("/next").vary("Accept").append("X-Test", "ok");
   res.jsonp([res.locals.version, !!req.hostname, !!req.ip, req.protocol, req.secure, req.xhr,
@@ -75,7 +75,7 @@ for (const row of rows.trim().split("\n").slice(1)) {
             const response = await fetch(url + "/proxy", { headers: { ...headers, ...extra } });
             assert.equal(response.status, 200);
             assert.equal(response.headers.get("etag"), null);
-            assert.deepEqual(await response.json(), [strict ? "127.0.0.1" : "192.0.2.7", "https"]);
+            assert.deepEqual(await response.json(), [strict ? "127.0.0.1" : "192.0.2.7", strict ? "http" : "https", new URL(url).host]);
           }
         }
         async function current() {
@@ -88,7 +88,7 @@ for (const row of rows.trim().split("\n").slice(1)) {
           assert.match(r.headers.get("vary"), /Accept/);
           assert.match(r.headers.get("set-cookie"), /a=one%20two.*b=;.*Expires=/i);
           const [version, ...values] = JSON.parse(body.match(/cb\((.*)\);/)[1]);
-          assert.deepEqual(values, [true, true, strict && express ? "https" : "http", strict && express, true, "json", "json", 3, 7, true]);
+          assert.deepEqual(values, [true, true, "http", false, true, "json", "json", 3, 7, true]);
           return version;
         }
         assert.equal(await current(), 1);
@@ -141,7 +141,7 @@ for (const generation of ["1", "2"]) {
           res.writeHead(301, { location: req.originalUrl + "/" });
           return res.end();
         }
-        res.end(JSON.stringify([req.url, req.originalUrl]));
+        res.end(JSON.stringify([req.url, req.originalUrl, req.headers.host, req.headers["x-forwarded-host"]]));
       }, { __endpoint: { platform: "gcfv${generation}", httpsTrigger: {} } });
     `);
     await writeFile(join(root, "firebase.json"), JSON.stringify({
@@ -177,7 +177,10 @@ for (const generation of ["1", "2"]) {
           assert.equal(response.headers.get("location"), "/dir/", row);
         } else {
           assert.equal(response.status, 200, row);
-          assert.deepEqual(await response.json(), [path || "/", path || "/"], row);
+          assert.deepEqual(await response.json(), [
+            path || "/", path || "/", environment.FIREEMU_FUNCTIONS_HOST,
+            ingress === "hosting" ? environment.FIREEMU_HOSTING_HOST : null,
+          ], row);
         }
       }
     } finally {

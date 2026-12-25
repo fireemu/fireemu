@@ -11,3 +11,24 @@ test.describe("Hosting", () => {
     await expect(page.getByTestId("hosting-url")).toHaveCount(0);
   });
 });
+
+test("contains long Hosting rules at 390px", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.route("**/api/hosting", (route) =>
+    route.fulfill({
+      json: {
+        served: true,
+        url: "http://127.0.0.1:5000/",
+        publicRoot: "/" + "dist".repeat(80),
+        publicExists: true,
+        site: {
+          public: "dist",
+          rewrites: [{ source: "/api/**", function: { functionId: "web", region: "us-central1" } }],
+        },
+      },
+    }),
+  );
+  await page.goto("/ui/hosting");
+  await expect(page.getByTestId("hosting-rewrites")).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+});

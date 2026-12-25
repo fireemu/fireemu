@@ -223,6 +223,8 @@ schedule_tlc StorageBlobOwnership "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageBlobOwnership premature-delete NoDanglingBlob
 schedule_tlc FunctionsRuntimeStream "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsRuntimeStream partial ExactProgress
+schedule_tlc_violation FunctionsRuntimeStream early FirstChunk
+schedule_tlc_violation FunctionsRuntimeStream eof EOFResponse
 schedule_tlc FunctionsRuntimeFrames "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsRuntimeFrames overwrite ExactPrefix
 schedule_tlc FunctionsConfiguredManifest "$TLC_WORKERS_LIGHT"

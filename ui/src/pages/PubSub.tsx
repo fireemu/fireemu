@@ -43,13 +43,14 @@ const PubSubScope: Component<{ project: string }> = (props) => {
   const [error, setError] = createSignal<string | null>(null);
   const [notice, setNotice] = createSignal<string | null>(null);
 
-  const [topicsRes, { refetch: refetchTopics }] = createResource(project, (p) =>
+  const activeProject = () => appState.config().pubsubEnabled !== false && project();
+  const [topicsRes, { refetch: refetchTopics }] = createResource(activeProject, (p) =>
     settle(listTopics(p)),
   );
-  const [subsRes, { refetch: refetchSubs }] = createResource(project, (p) =>
+  const [subsRes, { refetch: refetchSubs }] = createResource(activeProject, (p) =>
     settle(listSubscriptions(p)),
   );
-  const [snapsRes, { refetch: refetchSnaps }] = createResource(project, (p) =>
+  const [snapsRes, { refetch: refetchSnaps }] = createResource(activeProject, (p) =>
     settle(listPubSubSnapshots(p)),
   );
 

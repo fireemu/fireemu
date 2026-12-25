@@ -950,9 +950,9 @@ static const char *w1_json_str(femu_arena_t *arena, const femu_json_val_t *obj, 
    before any token exists; a session that does not sign has no key; another method is 405. Nothing of the private
    half is in the answer. */
 static FEMU_TEST_NOINLINE void test_wiring_1_jwks(void) {
-  for (unsigned mask = 0; mask < 128U; ++mask) {
-    bool expected = (mask & 6U) != 0 || ((mask & 1U) && (mask & 120U));
-    CHECK(femu_auth_cert_route(mask & 1U, mask & 2U, mask & 4U, mask & 8U, mask & 16U, mask & 32U, mask & 64U) == expected);
+  for (unsigned mask = 0; mask < 512U; ++mask) {
+    bool expected = (mask & 390U) != 0 || ((mask & 1U) && (mask & 120U));
+    CHECK(femu_auth_cert_route(mask & 1U, mask & 2U, mask & 4U, mask & 8U, mask & 16U, mask & 32U, mask & 64U, mask & 128U, mask & 256U) == expected);
   }
   static const char *const k_paths[] = {"/.well-known/jwks.json",
                                         "/www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com"};
@@ -1043,10 +1043,12 @@ static FEMU_TEST_NOINLINE void test_wiring_1_jwks(void) {
     static const char *const cert_paths[] = {
       "/www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com",
       "/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com",
+      "/robot/v1/metadata/x509/securetoken%40system.gserviceaccount.com",
+      "/www.googleapis.com/robot/v1/metadata/x509/securetoken%40system.gserviceaccount.com",
       "/identitytoolkit/v3/relyingparty/publicKeys", "/www.googleapis.com/identitytoolkit/v3/relyingparty/publicKeys",
       "/v1/sessionCookiePublicKeys", "/identitytoolkit.googleapis.com/v1/sessionCookiePublicKeys"
     };
-    for (size_t i = 0; i < 2U; ++i) {
+    for (size_t i = 0; i < 4U; ++i) {
       char near[128];
       strcpy(near, cert_paths[i]);
       for (size_t j = 1; near[j]; ++j) {

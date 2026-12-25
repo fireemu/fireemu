@@ -1981,6 +1981,25 @@ static inline uint32_t femu_fn_rt_stream_ask(bool callable, bool preflight, uint
   return preflight ? 0U : 1U;
 }
 
+/* Only callable (1) and progressive SSE (2) negotiate a stream before the upstream responds. */
+static inline bool femu_fn_rt_drop_on_fin(uint32_t policy, bool streaming)
+  _ensures(return == (streaming || policy == 1 || policy == 2))
+{
+  return streaming || policy == 1U || policy == 2U;
+}
+
+static inline bool femu_fn_rt_relay(bool negotiated, bool chunked, bool no_body)
+  _ensures(return == (negotiated || (chunked && !no_body)))
+{
+  return negotiated || (chunked && !no_body);
+}
+
+static inline bool femu_fn_rt_forward_https(bool production_exact)
+  _ensures(return == production_exact)
+{
+  return production_exact;
+}
+
 /* The strict front end on a callable's `Authorization`: 1 several fields get its 401 page, 2 a single credential that
  * is no verified user gets the callable envelope, 0 the call goes on. */
 static inline uint32_t femu_fn_rt_credential_verdict(bool strict, uint64_t fields, uint64_t len, bool verified)

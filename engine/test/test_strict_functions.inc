@@ -21,7 +21,7 @@ static const char kSfnIndexMjs[] =
     "const http = (fn, extra) => { fn.__femuTrigger = { generation: 2, ...extra, trigger: { type: 'http', callable: false } }; return fn; };\n"
     "const callable = (fn, extra) => { fn.__femuTrigger = { generation: 2, ...extra, trigger: { type: 'http', callable: true } }; return fn; };\n"
     "export const echo = http((req, res) => res.status(200).json({ xff: req.get('x-forwarded-for') ?? null,\n"
-    "  xfp: req.get('x-forwarded-proto') ?? null, debug: process.env.FIREBASE_DEBUG_FEATURES ?? null,\n"
+    "  xfp: req.get('x-forwarded-proto') ?? null, host: req.get('host'), debug: process.env.FIREBASE_DEBUG_FEATURES ?? null,\n"
     "  debugMode: process.env.FIREBASE_DEBUG_MODE ?? null, profile: process.env.FIREEMU_HTTP_PROFILE ?? null,\n"
     "  body: req.body ?? null }));\n"
     "export const empty = http((req, res) => { res.statusCode = 204; res.end(); });\n"
@@ -152,7 +152,7 @@ static FEMU_TEST_NOINLINE void test_strict_functions_blocking_wait(void) {
 
 /* --- Ingress (reference `http.rs` `respond`) --- */
 
-/* Strict sets `X-Forwarded-For` (the caller's address) and `X-Forwarded-Proto: https` on every request to the runner,
+/* Strict sets `X-Forwarded-For` (the caller's address) and `X-Forwarded-Proto` for the active profile on every request to the runner,
  * replacing whatever the caller sent; the emulator profile forwards the caller's fields untouched. */
 static FEMU_TEST_NOINLINE void test_strict_functions_forwarding_headers(void) {
   static char req[4096], resp[65536];
@@ -166,7 +166,15 @@ static FEMU_TEST_NOINLINE void test_strict_functions_forwarding_headers(void) {
     (void)fnac_exchange(&srv, fport, req, resp, sizeof(resp));
     CHECK(fnac_status(resp) == 200U);
     CHECK(strstr(m7_http_body((const uint8_t *)resp),
-                 strict ? "\"xff\":\"127.0.0.1\",\"xfp\":\"https\"" : "\"xff\":null,\"xfp\":null") != NULL);
+                 strict ? "\"xff\":\"127.0.0.1\",\"xfp\":\"http\"" : "\"xff\":null,\"xfp\":null") != NULL);
+
+    CHECK(strstr(resp, "\"host\":\"localhost\"") != NULL);
+    if (strict) {
+      femu_profile_set_production_exact(&srv.services.profile, true);
+      (void)fnac_exchange(&srv, fport, req, resp, sizeof(resp));
+      CHECK(strstr(resp, "\"xfp\":\"https\"") != NULL);
+      femu_profile_set_production_exact(&srv.services.profile, false);
+    }
 
     /* A forged field never reaches the function in strict, whatever its case or count. */
     sfn_get(req, sizeof(req), "echo",
@@ -174,7 +182,7 @@ static FEMU_TEST_NOINLINE void test_strict_functions_forwarding_headers(void) {
     (void)fnac_exchange(&srv, fport, req, resp, sizeof(resp));
     CHECK(fnac_status(resp) == 200U);
     CHECK(strstr(m7_http_body((const uint8_t *)resp),
-                 strict ? "\"xff\":\"127.0.0.1\",\"xfp\":\"https\"" : "\"xff\":\"203.0.113.9, 198.51.100.1, 10.0.0.1\",\"xfp\":\"http\"") !=
+                 strict ? "\"xff\":\"127.0.0.1\",\"xfp\":\"http\"" : "\"xff\":\"203.0.113.9, 198.51.100.1, 10.0.0.1\",\"xfp\":\"http\"") !=
           NULL);
 
     /* First-generation HTTP functions and callables get the same fields. */

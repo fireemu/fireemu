@@ -943,6 +943,11 @@ static FEMU_TEST_NOINLINE void test_cov_fn_rt_rules_console_and_ingress(void) {
   CHECK(femu_fn_rt_html_entity('"', true) == 4U);
   CHECK(femu_fn_rt_html_entity('\'', true) == 5U);
   CHECK(femu_fn_rt_html_entity('"', false) == 0U);
+  for (unsigned mask = 0; mask < 8; ++mask) {
+    unsigned policy = mask & 3U;
+    CHECK(femu_fn_rt_drop_on_fin(policy, mask & 4U) == ((mask & 4U) || policy == 1U || policy == 2U));
+    CHECK(femu_fn_rt_relay(mask & 1U, mask & 2U, mask & 4U) == ((mask & 1U) || mask == 2U));
+  }
   CHECK(femu_fn_rt_stream_ask(true, false, 1U) == 0U);
   CHECK(femu_fn_rt_stream_ask(false, false, 2U) == 2U);
   CHECK(femu_fn_rt_stream_ask(true, true, 2U) == 0U);
@@ -2222,13 +2227,13 @@ static FEMU_TEST_NOINLINE void test_cov_fn_rt_strict_loopback(void) {
                          "Authorization: Bearer not-a-jwt\r\n", NULL, g_cov_fnrt_resp, sizeof(g_cov_fnrt_resp));
   CHECK(cov_fnrt_status(g_cov_fnrt_resp) == 401U);
 
-  /* Restricted invoker: valid owner token -> 200 with strict X-Forwarded-Proto: https. */
+  /* Restricted invoker: valid owner token -> 200 with local X-Forwarded-Proto: http. */
   char owner_hdr[256];
   snprintf(owner_hdr, sizeof(owner_hdr), "X-Fireemu-Owner-Token: %s\r\nX-Forwarded-Proto: http\r\n", srv.control_token);
   cov_fnrt_http_exchange(&srv, srv.bound_functions_port, "GET", "/demo-fnrts/us-central1/priv",
                          owner_hdr, NULL, g_cov_fnrt_resp, sizeof(g_cov_fnrt_resp));
   CHECK(cov_fnrt_status(g_cov_fnrt_resp) == 200U);
-  CHECK(strstr(cov_fnrt_body(g_cov_fnrt_resp), "\"xfp\":\"https\"") != NULL);
+  CHECK(strstr(cov_fnrt_body(g_cov_fnrt_resp), "\"xfp\":\"http\"") != NULL);
 
   /* Strict callable credential checks: multiple Authorization headers -> 401 HTML. */
   cov_fnrt_http_exchange(&srv, srv.bound_functions_port, "POST", "/demo-fnrts/us-central1/sc",

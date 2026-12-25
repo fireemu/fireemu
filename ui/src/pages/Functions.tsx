@@ -1245,7 +1245,7 @@ const Functions: Component = () => {
     }),
   );
   return (
-    <div class="[&_.card]:min-w-0 [&_.card]:overflow-x-auto">
+    <div class="[&_.card]:min-w-0 [overflow-wrap:anywhere]">
       <h1 class="page-title mb-4">{t("functions.title")}</h1>
       <ErrorBanner message={error() ?? (o() ? errorOf(overview()) : null)} />
       <Notice message={notice()} />
@@ -1660,7 +1660,7 @@ const Functions: Component = () => {
                     </p>
                   }
                 >
-                  <div class="max-h-64 overflow-auto">
+                  <div class="table-scroll max-h-64 overflow-auto">
                     <table class="table" data-testid="invocation-table">
                       <thead>
                         <tr>

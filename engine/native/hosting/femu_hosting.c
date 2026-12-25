@@ -1248,7 +1248,7 @@ static void forward(request *r, const json *rule) {
   size_t kept = 0;
   for (size_t i = 0; i < req.header_count; i++) {
     femu_slice_t key = req.headers[i].name;
-    const char *drop[] = {"host", "connection", "transfer-encoding", "content-length", "upgrade", "cookie"};
+    const char *drop[] = {"host", "x-forwarded-host", "connection", "transfer-encoding", "content-length", "upgrade", "cookie"};
     bool skip = false;
     for (size_t j = 0; j < sizeof(drop)/sizeof(drop[0]); j++)
       if (hosting_ieq(key.ptr, key.len, (const uint8_t *)drop[j], strlen(drop[j]))) skip = true;

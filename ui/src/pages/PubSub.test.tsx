@@ -88,6 +88,20 @@ describe("PubSub page", () => {
     );
   });
 
+  it("skips all lists while disabled and loads them when enabled", async () => {
+    appState.setConfig({ ...appState.config(), pubsubEnabled: false });
+    const ui = render(() => <PubSub />);
+    expect(ui.getByTestId("pubsub-unavailable")).toBeTruthy();
+    expect(pubsub.listTopics).not.toHaveBeenCalled();
+    expect(pubsub.listSubscriptions).not.toHaveBeenCalled();
+    expect(pubsub.listPubSubSnapshots).not.toHaveBeenCalled();
+    appState.setConfig({ ...appState.config(), pubsubEnabled: true });
+    await waitFor(() => expect(ui.getByTestId("pubsub-topic-orders")).toBeTruthy());
+    expect(pubsub.listTopics).toHaveBeenCalledWith("demo-ps");
+    expect(pubsub.listSubscriptions).toHaveBeenCalledWith("demo-ps");
+    expect(pubsub.listPubSubSnapshots).toHaveBeenCalledWith("demo-ps");
+  });
+
   it("shows unavailable state when Pub/Sub returns 503", async () => {
     vi.mocked(pubsub.listTopics).mockImplementation(() =>
       errAsync({ status: 503, message: "UNAVAILABLE" }),

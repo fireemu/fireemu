@@ -67,26 +67,28 @@ const RuleTable: Component<{
       when={(props.rules?.length ?? 0) > 0}
       fallback={<p data-testid={`hosting-${props.kind}-none`}>{t(props.none)}</p>}
     >
-      <table class="table" data-testid={`hosting-${props.kind}`}>
-        <thead>
-          <tr>
-            <th>#</th>
-            <th>{t("hosting.matcher")}</th>
-            <th>{t("hosting.pattern")}</th>
-            <For each={props.columns}>{(column) => <th>{t(column)}</th>}</For>
-          </tr>
-        </thead>
-        <tbody>
-          <For each={props.rules}>
-            {(rule, index) => (
-              <tr>
-                <MatcherCells index={index()} rule={rule} />
-                {props.cells(rule)}
-              </tr>
-            )}
-          </For>
-        </tbody>
-      </table>
+      <div class="table-scroll">
+        <table class="table" data-testid={`hosting-${props.kind}`}>
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>{t("hosting.matcher")}</th>
+              <th>{t("hosting.pattern")}</th>
+              <For each={props.columns}>{(column) => <th>{t(column)}</th>}</For>
+            </tr>
+          </thead>
+          <tbody>
+            <For each={props.rules}>
+              {(rule, index) => (
+                <tr>
+                  <MatcherCells index={index()} rule={rule} />
+                  {props.cells(rule)}
+                </tr>
+              )}
+            </For>
+          </tbody>
+        </table>
+      </div>
     </Show>
   </Section>
 );
@@ -111,8 +113,8 @@ const Hosting: Component = () => {
     return value?.served ? value : undefined;
   };
   return (
-    <div>
-      <div class="mb-4 flex items-center justify-between">
+    <div class="min-w-0 [overflow-wrap:anywhere]">
+      <div class="mb-4 flex flex-wrap items-center justify-between">
         <h1 class="page-title">{t("hosting.title")}</h1>
         <AsyncButton testId="hosting-refresh" onClick={refresh}>
           {t("app.refresh")}

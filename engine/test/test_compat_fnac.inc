@@ -179,6 +179,8 @@ static const char kFnacIndexMjs[] =
     "export const events = http((req, res) => {\n"
     "  if (req.query.encoding) res.setHeader('content-encoding', req.query.encoding);\n"
     "  res.setHeader('content-type', req.query.type || 'text/event-stream');\n"
+    "  if (req.query.fixed) res.setHeader('content-length', '27');\n"
+    "  if (req.query.timed) { res.write('one'); setTimeout(() => res.write('two'), 250); setTimeout(() => res.end('three'), 500); return; }\n"
     "  res.write('data: first\\n\\n');\n"
     "  gate.sse = () => res.end('data: second\\n\\n');\n"
     "});\n"
@@ -444,22 +446,18 @@ static FEMU_TEST_NOINLINE void test_compat_fnac_stream_progress_and_abort(void) 
   close(fd);
   CHECK(fnac_dechunk(resp, n, body, sizeof(body)) == 1 && strcmp(body, "data: first\n\ndata: second\n\n") == 0);
 
-  /* Without an `Accept` that names the stream the same answer is buffered: nothing arrives before it is complete. */
-  static const char kEventsPlain[] = "GET /demo-fnac/us-central1/events HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
-  fd = m7_connect_loopback(fport);
-  m7_send_all(&srv, fd, kEventsPlain, strlen(kEventsPlain));
-  bool released = false;
-  for (int attempt = 0; attempt < 200 && !released; attempt++) {
-    n = fnac_read(&srv, fd, resp, sizeof(resp), 0U, "never", 20, &eof);
-    CHECK(n == 0U && !eof);
-    (void)fnac_exchange(&srv, fport, kRelease, side, sizeof(side));
-    released = strstr(m7_http_body((const uint8_t *)side), "\"released\":true") != NULL;
+  static const char *const accepts[] = {"Accept: */*\r\n", "Accept: text/html\r\n", ""};
+  for (size_t i = 0; i < 3; ++i) {
+    char timed[512];
+    snprintf(timed, sizeof timed, "GET /demo-fnac/us-central1/events?timed=1&type=text/html HTTP/1.1\r\nHost: localhost\r\n%sConnection: close\r\n\r\n", accepts[i]);
+    fd = m7_connect_loopback(fport);
+    m7_send_all(&srv, fd, timed, strlen(timed));
+    n = fnac_read(&srv, fd, resp, sizeof(resp), 0U, "\r\none\r\n", 10000, &eof);
+    CHECK(!eof && strstr(resp, "\r\none\r\n") && !strstr(resp, "three"));
+    n = fnac_read(&srv, fd, resp, sizeof(resp), n, NULL, 10000, &eof);
+    CHECK(eof && fnac_dechunk(resp, n, body, sizeof(body)) == 1 && strcmp(body, "onetwothree") == 0);
+    close(fd);
   }
-  CHECK(released);
-  n = fnac_read(&srv, fd, resp, sizeof(resp), 0U, NULL, 10000, &eof);
-  CHECK(eof);
-  close(fd);
-  CHECK(fnac_dechunk(resp, n, body, sizeof(body)) == 1 && strcmp(body, "data: first\n\ndata: second\n\n") == 0);
 
   fnac_stop(&srv, fn_dir);
 }
@@ -624,7 +622,7 @@ static FEMU_TEST_NOINLINE void test_compat_fnac_accept_event_stream_rule(void) {
   };
   for (size_t i = 0U; i < sizeof(k_rows) / sizeof(k_rows[0]); i++) {
     /* `Accept` comes last, so the field scan must reach the last field. */
-    int n = snprintf(req, sizeof(req), "GET /demo-fnac/us-central1/events HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n%s\r\n",
+    int n = snprintf(req, sizeof(req), "GET /demo-fnac/us-central1/events?fixed=1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n%s\r\n",
                      k_rows[i].accept);
     CHECK(n > 0 && (size_t)n < sizeof(req));
     int fd = m7_connect_loopback(fport);
@@ -648,8 +646,8 @@ static FEMU_TEST_NOINLINE void test_compat_fnac_accept_event_stream_rule(void) {
 /* Which exchanges stream, over the pairwise table of kind x generation x `Accept` x method (PICT model
  * `stream_policy.pict`, required rows in `stream_policy.seed.tsv`, the first seven rows here). A second-generation
  * callable streams for exactly `Accept: text/event-stream` and never on its preflight; a first-generation callable
- * refuses that header (the SDK's `Unsupported Accept header`); a second-generation HTTP function streams for any
- * `Accept` that names an event stream with a `q` above zero, on any method; a first-generation one never does. */
+ * refuses that header (the SDK's `Unsupported Accept header`); a second-generation HTTP function streams chunked replies
+ * on any method regardless of `Accept`; a first-generation one never does. */
 static FEMU_TEST_NOINLINE void test_compat_fnac_stream_policy_pairwise(void) {
   static const struct {
     bool callable;
@@ -707,7 +705,7 @@ static FEMU_TEST_NOINLINE void test_compat_fnac_stream_policy_pairwise(void) {
       }
       continue;
     }
-    bool progressive = k_rows[i].generation == 2U && k_rows[i].accept != NULL && strstr(k_rows[i].accept, "q=0") == NULL;
+    bool progressive = k_rows[i].generation == 2U;
     int fd = m7_connect_loopback(fport);
     m7_send_all(&srv, fd, req, (size_t)n);
     bool eof = false;
@@ -919,6 +917,42 @@ static FEMU_TEST_NOINLINE void test_compat_fnac_stream_body_framing(void) {
     (void)fnac_drain(&srv, fd, resp, sizeof(resp), 10000, &eof);
     CHECK(eof);
     close(fd);
+  }
+  /* Without Accept, a request-side FIN must still allow a delayed response, including its last chunk. */
+  femu_profile_set(&srv.services.profile, FEMU_PROFILE_STRICT);
+  static const char length[] = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+  static const char plain[] = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n";
+  static const char encoded[] = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Encoding: gzip\r\n"
+                                "Transfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n";
+  for (int chunked = 0; chunked <= 1; chunked++) {
+    plan[0] = '\0';
+    if (chunked) {
+      fnac_plan_bytes(plan, sizeof(plan), plain, strlen(plain) - 5U, 150);
+      fnac_plan_bytes(plan, sizeof(plan), "0\r\n\r\n", 5U, 150);
+    } else {
+      fnac_plan_bytes(plan, sizeof(plan), length, strlen(length), 150);
+    }
+    fd = fnac_raw_open(&srv, NULL, plan, 0);
+    CHECK(shutdown(fd, SHUT_WR) == 0);
+    n = fnac_drain(&srv, fd, resp, sizeof(resp), 5000, &eof);
+    close(fd);
+    CHECK(fnac_status(resp) == 200U);
+    CHECK(chunked ? (fnac_dechunk(resp, n, body, sizeof(body)) == 1 && strcmp(body, "ok") == 0)
+                  : strcmp(m7_http_body((const uint8_t *)resp), "ok") == 0);
+  }
+
+  /* Both segmentations must preserve the exact status line, headers and wire body. */
+  for (int gzip = 0; gzip <= 1; gzip++) {
+    const char *wire = gzip ? encoded : plain;
+    for (int split = 0; split <= 1; split++) {
+      plan[0] = '\0';
+      fnac_plan_bytes(plan, sizeof(plan), wire, strlen(wire) - (split ? 5U : 0U), 0);
+      if (split) fnac_plan_bytes(plan, sizeof(plan), "0\r\n\r\n", 5U, 150);
+      fd = fnac_raw_open(&srv, NULL, plan, 0);
+      n = fnac_drain(&srv, fd, resp, sizeof(resp), 5000, &eof);
+      close(fd);
+      CHECK(n == strlen(wire) && memcmp(resp, wire, n) == 0);
+    }
   }
   fnac_stop(&srv, fn_dir);
 }

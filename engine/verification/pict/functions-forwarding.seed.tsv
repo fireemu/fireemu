@@ -1,0 +1,3 @@
+runtime	gen	route	exact
+node	2	hosting	false
+python	1	direct	true

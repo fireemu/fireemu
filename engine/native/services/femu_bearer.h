@@ -124,13 +124,16 @@ femu_slice_t femu_bearer_refusal_text(const femu_bearer_result_t *result, femu_a
 
 #define FEMU_AUTH_SESSION_CERT_PATH "/identitytoolkit/v3/relyingparty/publicKeys"
 #define FEMU_AUTH_CERT_PATH "/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com"
+#define FEMU_AUTH_ENCODED_CERT_PATH "/robot/v1/metadata/x509/securetoken%40system.gserviceaccount.com"
 #define FEMU_CERT_INPUTS(svc, path) femu_bearer_session_signs(svc), \
     femu_slice_eq(path, femu_slice_from_cstr(FEMU_AUTH_CERT_PATH)), \
     femu_slice_eq(path, femu_slice_from_cstr("/www.googleapis.com" FEMU_AUTH_CERT_PATH)), \
     femu_slice_eq(path, femu_slice_from_cstr("/identitytoolkit/v3/relyingparty/publicKeys")), \
     femu_slice_eq(path, femu_slice_from_cstr("/www.googleapis.com/identitytoolkit/v3/relyingparty/publicKeys")), \
     femu_slice_eq(path, femu_slice_from_cstr("/v1/sessionCookiePublicKeys")), \
-    femu_slice_eq(path, femu_slice_from_cstr("/identitytoolkit.googleapis.com/v1/sessionCookiePublicKeys"))
+    femu_slice_eq(path, femu_slice_from_cstr("/identitytoolkit.googleapis.com/v1/sessionCookiePublicKeys")), \
+    femu_slice_eq(path, femu_slice_from_cstr(FEMU_AUTH_ENCODED_CERT_PATH)), \
+    femu_slice_eq(path, femu_slice_from_cstr("/www.googleapis.com" FEMU_AUTH_ENCODED_CERT_PATH))
 /* Auth-only JWKS routes. The shared /v1/jwks alias is dispatched on the control listener. */
 bool femu_bearer_is_jwks_path(femu_slice_t path);
 

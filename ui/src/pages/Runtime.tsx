@@ -405,72 +405,74 @@ export const SnapshotsPanel: Component = () => {
           when={(list()?.unwrapOr({ snapshots: [] }).snapshots.length ?? 0) > 0}
           fallback={<p class="text-sm text-muted">{t("runtime.noSnapshots")}</p>}
         >
-          <table class="table" data-testid="snapshot-table">
-            <thead>
-              <tr>
-                <th>{t("runtime.snapshotName")}</th>
-                <th>{t("overview.clock")}</th>
-                <th>{t("runtime.parts")}</th>
-                <th />
-              </tr>
-            </thead>
-            <tbody>
-              <For each={list()?.unwrapOr({ snapshots: [] }).snapshots ?? []}>
-                {(s) => (
-                  <tr>
-                    <td class="mono">{s.name}</td>
-                    <td class="mono">
-                      {s.clock}
-                      <RelativeTime value={s.clock} />
-                    </td>
-                    <td>{s.parts}</td>
-                    <td class="space-x-2 text-right">
-                      <ConfirmButton
-                        class="btn"
-                        label={t("runtime.restore")}
-                        question={t("runtime.restoreConfirm", { name: s.name })}
-                        details={t("runtime.restoreDetails", {
-                          session: session(),
-                          clock: s.clock,
-                        })}
-                        testId={`snapshot-restore-${s.name}`}
-                        // A restore puts the captured instant back on the shared clock, so it
-                        // waits for and blocks the other clock mutations like they do each other:
-                        // disabled while one is in flight (a confirmation refused by the guard
-                        // would otherwise close without restoring), and refused synchronously.
-                        disabled={appState.clockGuard.pending()}
-                        onConfirm={() =>
-                          appState.clockGuard.run(async () => {
-                            appState.invalidatePolls();
-                            const r = await restoreSnapshot(session(), s.name);
+          <div class="table-scroll">
+            <table class="table" data-testid="snapshot-table">
+              <thead>
+                <tr>
+                  <th>{t("runtime.snapshotName")}</th>
+                  <th>{t("overview.clock")}</th>
+                  <th>{t("runtime.parts")}</th>
+                  <th />
+                </tr>
+              </thead>
+              <tbody>
+                <For each={list()?.unwrapOr({ snapshots: [] }).snapshots ?? []}>
+                  {(s) => (
+                    <tr>
+                      <td class="mono">{s.name}</td>
+                      <td class="mono">
+                        {s.clock}
+                        <RelativeTime value={s.clock} />
+                      </td>
+                      <td>{s.parts}</td>
+                      <td class="space-x-2 text-right">
+                        <ConfirmButton
+                          class="btn"
+                          label={t("runtime.restore")}
+                          question={t("runtime.restoreConfirm", { name: s.name })}
+                          details={t("runtime.restoreDetails", {
+                            session: session(),
+                            clock: s.clock,
+                          })}
+                          testId={`snapshot-restore-${s.name}`}
+                          // A restore puts the captured instant back on the shared clock, so it
+                          // waits for and blocks the other clock mutations like they do each other:
+                          // disabled while one is in flight (a confirmation refused by the guard
+                          // would otherwise close without restoring), and refused synchronously.
+                          disabled={appState.clockGuard.pending()}
+                          onConfirm={() =>
+                            appState.clockGuard.run(async () => {
+                              appState.invalidatePolls();
+                              const r = await restoreSnapshot(session(), s.name);
+                              r.match(
+                                () => {
+                                  setNotice(`${t("runtime.restore")}: ${s.name}`);
+                                  appState.invalidatePolls();
+                                  void appState.refreshClock();
+                                },
+                                (e) => setError(e.message),
+                              );
+                            })
+                          }
+                        />
+                        <ConfirmButton
+                          label={t("app.delete")}
+                          question={t("runtime.deleteSnapshotConfirm", { name: s.name })}
+                          onConfirm={async () => {
+                            const r = await deleteSnapshot(session(), s.name);
                             r.match(
-                              () => {
-                                setNotice(`${t("runtime.restore")}: ${s.name}`);
-                                appState.invalidatePolls();
-                                void appState.refreshClock();
-                              },
+                              () => void refetch(),
                               (e) => setError(e.message),
                             );
-                          })
-                        }
-                      />
-                      <ConfirmButton
-                        label={t("app.delete")}
-                        question={t("runtime.deleteSnapshotConfirm", { name: s.name })}
-                        onConfirm={async () => {
-                          const r = await deleteSnapshot(session(), s.name);
-                          r.match(
-                            () => void refetch(),
-                            (e) => setError(e.message),
-                          );
-                        }}
-                      />
-                    </td>
-                  </tr>
-                )}
-              </For>
-            </tbody>
-          </table>
+                          }}
+                        />
+                      </td>
+                    </tr>
+                  )}
+                </For>
+              </tbody>
+            </table>
+          </div>
         </Show>
       </FetchState>
     </Section>
@@ -730,28 +732,30 @@ export const FaultPlanPanel: Component = () => {
           fallback={<p class="mt-3 text-sm text-muted">{t("runtime.faultPlanNone")}</p>}
         >
           {(p) => (
-            <table class="table mt-3" data-testid="fault-rules">
-              <thead>
-                <tr>
-                  <th>{t("runtime.operation")}</th>
-                  <th>{t("runtime.nth")}</th>
-                  <th>{t("runtime.function")}</th>
-                  <th>{t("runtime.action")}</th>
-                </tr>
-              </thead>
-              <tbody>
-                <For each={p().rules}>
-                  {(r) => (
-                    <tr>
-                      <td class="mono">{r.match.operation}</td>
-                      <td>{r.match.nth ?? ""}</td>
-                      <td class="mono">{r.match.function ?? ""}</td>
-                      <td class="mono">{JSON.stringify(r.action)}</td>
-                    </tr>
-                  )}
-                </For>
-              </tbody>
-            </table>
+            <div class="table-scroll">
+              <table class="table mt-3" data-testid="fault-rules">
+                <thead>
+                  <tr>
+                    <th>{t("runtime.operation")}</th>
+                    <th>{t("runtime.nth")}</th>
+                    <th>{t("runtime.function")}</th>
+                    <th>{t("runtime.action")}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <For each={p().rules}>
+                    {(r) => (
+                      <tr>
+                        <td class="mono">{r.match.operation}</td>
+                        <td>{r.match.nth ?? ""}</td>
+                        <td class="mono">{r.match.function ?? ""}</td>
+                        <td class="mono">{JSON.stringify(r.action)}</td>
+                      </tr>
+                    )}
+                  </For>
+                </tbody>
+              </table>
+            </div>
           )}
         </Show>
         <div class="mt-3">
@@ -808,70 +812,72 @@ const SessionsPanel: Component = () => {
           {t("runtime.newSession")}
         </AsyncButton>
       </div>
-      <table class="table" data-testid="session-table">
-        <thead>
-          <tr>
-            <th>{t("runtime.sessionName")}</th>
-            <th>{t("runtime.sessionProject")}</th>
-            <th />
-          </tr>
-        </thead>
-        <tbody>
-          <For each={appState.sessions()}>
-            {(s) => (
-              <tr>
-                <td class="mono">
-                  <label class="flex items-center gap-2">
-                    <input
-                      type="radio"
-                      name="session"
-                      checked={appState.session() === s.name}
-                      onChange={() => appState.setSession(s.name)}
-                    />
-                    {s.name}
-                  </label>
-                </td>
-                <td class="mono">{s.project}</td>
-                <td class="space-x-2 text-right">
-                  <ConfirmButton
-                    class="btn"
-                    label={t("runtime.reset")}
-                    question={t("runtime.resetConfirm", { name: s.name, project: s.project })}
-                    details={t("runtime.resetDetails")}
-                    testId={`session-reset-${s.name}`}
-                    onConfirm={async () => {
-                      const r = await resetSession(s.name);
-                      r.match(
-                        () => void appState.refreshClock(),
-                        (e) => setError(e.message),
-                      );
-                    }}
-                  />
-                  <Show when={s.name !== "default"}>
+      <div class="table-scroll">
+        <table class="table" data-testid="session-table">
+          <thead>
+            <tr>
+              <th>{t("runtime.sessionName")}</th>
+              <th>{t("runtime.sessionProject")}</th>
+              <th />
+            </tr>
+          </thead>
+          <tbody>
+            <For each={appState.sessions()}>
+              {(s) => (
+                <tr>
+                  <td class="mono">
+                    <label class="flex items-center gap-2">
+                      <input
+                        type="radio"
+                        name="session"
+                        checked={appState.session() === s.name}
+                        onChange={() => appState.setSession(s.name)}
+                      />
+                      {s.name}
+                    </label>
+                  </td>
+                  <td class="mono">{s.project}</td>
+                  <td class="space-x-2 text-right">
                     <ConfirmButton
-                      label={t("app.delete")}
-                      question={t("runtime.deleteSessionConfirm", { name: s.name })}
-                      testId={`session-delete-${s.name}`}
+                      class="btn"
+                      label={t("runtime.reset")}
+                      question={t("runtime.resetConfirm", { name: s.name, project: s.project })}
+                      details={t("runtime.resetDetails")}
+                      testId={`session-reset-${s.name}`}
                       onConfirm={async () => {
-                        const r = await deleteSession(s.name);
+                        const r = await resetSession(s.name);
                         r.match(
-                          () => {
-                            if (appState.session() === s.name) {
-                              appState.setSession("default");
-                            }
-                            void appState.refreshClock();
-                          },
+                          () => void appState.refreshClock(),
                           (e) => setError(e.message),
                         );
                       }}
                     />
-                  </Show>
-                </td>
-              </tr>
-            )}
-          </For>
-        </tbody>
-      </table>
+                    <Show when={s.name !== "default"}>
+                      <ConfirmButton
+                        label={t("app.delete")}
+                        question={t("runtime.deleteSessionConfirm", { name: s.name })}
+                        testId={`session-delete-${s.name}`}
+                        onConfirm={async () => {
+                          const r = await deleteSession(s.name);
+                          r.match(
+                            () => {
+                              if (appState.session() === s.name) {
+                                appState.setSession("default");
+                              }
+                              void appState.refreshClock();
+                            },
+                            (e) => setError(e.message),
+                          );
+                        }}
+                      />
+                    </Show>
+                  </td>
+                </tr>
+              )}
+            </For>
+          </tbody>
+        </table>
+      </div>
     </Section>
   );
 };
@@ -889,46 +895,48 @@ export const ServiceResourcesView: Component<{ service: ServiceResources }> = (p
         </span>
       </Show>
     </h3>
-    <table class="table">
-      <thead>
-        <tr>
-          <th>{t("runtime.gauge")}</th>
-          <th>{t("runtime.measure")}</th>
-          <th class="text-right">{t("runtime.current")}</th>
-          <th class="text-right">{t("runtime.limit")}</th>
-          <th class="text-right">{t("runtime.reclaimable")}</th>
-        </tr>
-      </thead>
-      <tbody>
-        <For each={props.service.gauges}>
-          {(gauge) => (
-            <tr>
-              <td class="mono">{gauge.id}</td>
-              <td>{gauge.measure}</td>
-              <td class="mono text-right">{formatQuantity(gauge.current, gauge.unit)}</td>
-              <td class="mono text-right">
-                {gauge.limit === null ? "" : formatQuantity(gauge.limit, gauge.unit)}
-                <Show when={saturation(gauge) !== null}>
-                  <span class="ml-1 inline-flex items-center gap-1 text-xs text-secondary">
-                    ({saturation(gauge)}%)
-                    <span
-                      class="meter"
-                      data-level={saturationLevel(saturation(gauge)!)}
-                      aria-hidden="true"
-                    >
-                      <span style={{ width: `${saturation(gauge)}%` }} />
+    <div class="table-scroll">
+      <table class="table">
+        <thead>
+          <tr>
+            <th>{t("runtime.gauge")}</th>
+            <th>{t("runtime.measure")}</th>
+            <th class="text-right">{t("runtime.current")}</th>
+            <th class="text-right">{t("runtime.limit")}</th>
+            <th class="text-right">{t("runtime.reclaimable")}</th>
+          </tr>
+        </thead>
+        <tbody>
+          <For each={props.service.gauges}>
+            {(gauge) => (
+              <tr>
+                <td class="mono">{gauge.id}</td>
+                <td>{gauge.measure}</td>
+                <td class="mono text-right">{formatQuantity(gauge.current, gauge.unit)}</td>
+                <td class="mono text-right">
+                  {gauge.limit === null ? "" : formatQuantity(gauge.limit, gauge.unit)}
+                  <Show when={saturation(gauge) !== null}>
+                    <span class="ml-1 inline-flex items-center gap-1 text-xs text-secondary">
+                      ({saturation(gauge)}%)
+                      <span
+                        class="meter"
+                        data-level={saturationLevel(saturation(gauge)!)}
+                        aria-hidden="true"
+                      >
+                        <span style={{ width: `${saturation(gauge)}%` }} />
+                      </span>
                     </span>
-                  </span>
-                </Show>
-              </td>
-              <td class="mono text-right">
-                {gauge.reclaimable > 0 ? formatQuantity(gauge.reclaimable, gauge.unit) : ""}
-              </td>
-            </tr>
-          )}
-        </For>
-      </tbody>
-    </table>
+                  </Show>
+                </td>
+                <td class="mono text-right">
+                  {gauge.reclaimable > 0 ? formatQuantity(gauge.reclaimable, gauge.unit) : ""}
+                </td>
+              </tr>
+            )}
+          </For>
+        </tbody>
+      </table>
+    </div>
     <Show when={props.service.refusals.some((r) => r.count > 0)}>
       <div class="mt-2 text-sm">
         <span class="label">{t("runtime.refusals")}</span>
@@ -949,35 +957,37 @@ export const ServiceResourcesView: Component<{ service: ServiceResources }> = (p
         when={props.service.roots.items.length > 0}
         fallback={<p class="text-sm text-muted">{t("runtime.noRoots")}</p>}
       >
-        <table class="table">
-          <thead>
-            <tr>
-              <th>{t("runtime.rootKind")}</th>
-              <th>{t("runtime.rootId")}</th>
-              <th class="text-right">{t("runtime.rootCount")}</th>
-              <th class="text-right">{t("runtime.rootBytes")}</th>
-            </tr>
-          </thead>
-          <tbody>
-            <For each={props.service.roots.items}>
-              {(root) => (
-                <tr data-outstanding={root.outstanding ? "true" : "false"}>
-                  <td class="mono">
-                    {root.kind}
-                    <Show when={root.outstanding}>
-                      <span class="badge badge-warning ml-1">{t("runtime.outstanding")}</span>
-                    </Show>
-                  </td>
-                  <td class="mono break-all">{root.id}</td>
-                  <td class="mono text-right">{root.count ?? "—"}</td>
-                  <td class="mono text-right">
-                    {root.bytes == null ? "—" : formatQuantity(root.bytes, "bytes")}
-                  </td>
-                </tr>
-              )}
-            </For>
-          </tbody>
-        </table>
+        <div class="table-scroll">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>{t("runtime.rootKind")}</th>
+                <th>{t("runtime.rootId")}</th>
+                <th class="text-right">{t("runtime.rootCount")}</th>
+                <th class="text-right">{t("runtime.rootBytes")}</th>
+              </tr>
+            </thead>
+            <tbody>
+              <For each={props.service.roots.items}>
+                {(root) => (
+                  <tr data-outstanding={root.outstanding ? "true" : "false"}>
+                    <td class="mono">
+                      {root.kind}
+                      <Show when={root.outstanding}>
+                        <span class="badge badge-warning ml-1">{t("runtime.outstanding")}</span>
+                      </Show>
+                    </td>
+                    <td class="mono break-all">{root.id}</td>
+                    <td class="mono text-right">{root.count ?? "—"}</td>
+                    <td class="mono text-right">
+                      {root.bytes == null ? "—" : formatQuantity(root.bytes, "bytes")}
+                    </td>
+                  </tr>
+                )}
+              </For>
+            </tbody>
+          </table>
+        </div>
       </Show>
     </div>
   </div>
@@ -1260,7 +1270,7 @@ const LimitsCapabilitiesPanel: Component = () => {
 };
 
 const Runtime: Component = () => (
-  <div class="[&_.card]:min-w-0 [&_.card]:overflow-x-auto">
+  <div class="[&_.card]:min-w-0 [overflow-wrap:anywhere]">
     <h1 class="page-title mb-3">{t("runtime.title")}</h1>
     <SectionNav
       label={t("runtime.sectionNav")}

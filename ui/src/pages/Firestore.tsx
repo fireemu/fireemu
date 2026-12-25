@@ -1347,47 +1347,49 @@ const CollectionView: Component<{
         empty={list.items().length === 0}
         emptyMessage={t("firestore.noDocuments")}
       >
-        <table class="table" data-testid="document-list">
-          <thead>
-            <tr>
-              <th>{t("firestore.documentId")}</th>
-              <For each={pinnedColumns()}>{(col) => <th class="mono">{col}</th>}</For>
-              <th>{t("firestore.fields")}</th>
-            </tr>
-          </thead>
-          <tbody>
-            <For each={list.items()}>
-              {(d) => (
-                <tr>
-                  <td class="mono">
-                    <A href={firestoreHref(relativePath(d.name), props.db)} class="link">
-                      {lastSegment(d.name)}
-                    </A>
-                    <Show when={!d.createTime && !d.fields}>
-                      <span class="ml-2 text-xs text-muted">({t("firestore.missing")})</span>
-                    </Show>
-                  </td>
-                  <For each={pinnedColumns()}>
-                    {(col) => {
-                      const val = () => d.fields?.[col];
-                      return (
-                        <td class="mono break-words [overflow-wrap:anywhere] text-secondary">
-                          {val() ? summarize(val()!) : "—"}
-                        </td>
-                      );
-                    }}
-                  </For>
-                  <td class="mono break-words [overflow-wrap:anywhere] text-secondary">
-                    {Object.entries(d.fields ?? {})
-                      .slice(0, 4)
-                      .map(([k, v]) => `${k}: ${summarize(v)}`)
-                      .join(", ")}
-                  </td>
-                </tr>
-              )}
-            </For>
-          </tbody>
-        </table>
+        <div class="table-scroll">
+          <table class="table" data-testid="document-list">
+            <thead>
+              <tr>
+                <th>{t("firestore.documentId")}</th>
+                <For each={pinnedColumns()}>{(col) => <th class="mono">{col}</th>}</For>
+                <th>{t("firestore.fields")}</th>
+              </tr>
+            </thead>
+            <tbody>
+              <For each={list.items()}>
+                {(d) => (
+                  <tr>
+                    <td class="mono">
+                      <A href={firestoreHref(relativePath(d.name), props.db)} class="link">
+                        {lastSegment(d.name)}
+                      </A>
+                      <Show when={!d.createTime && !d.fields}>
+                        <span class="ml-2 text-xs text-muted">({t("firestore.missing")})</span>
+                      </Show>
+                    </td>
+                    <For each={pinnedColumns()}>
+                      {(col) => {
+                        const val = () => d.fields?.[col];
+                        return (
+                          <td class="mono break-words [overflow-wrap:anywhere] text-secondary">
+                            {val() ? summarize(val()!) : "—"}
+                          </td>
+                        );
+                      }}
+                    </For>
+                    <td class="mono break-words [overflow-wrap:anywhere] text-secondary">
+                      {Object.entries(d.fields ?? {})
+                        .slice(0, 4)
+                        .map(([k, v]) => `${k}: ${summarize(v)}`)
+                        .join(", ")}
+                    </td>
+                  </tr>
+                )}
+              </For>
+            </tbody>
+          </table>
+        </div>
         <Show when={list.nextToken()}>
           <AsyncButton class="btn mt-2" onClick={list.more}>
             {t("firestore.more")}

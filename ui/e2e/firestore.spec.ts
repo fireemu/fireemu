@@ -15,6 +15,18 @@ test.describe("Firestore data browser", () => {
     await resetSession(request);
   });
 
+  for (const width of [390, 1280]) {
+    test(`contains long values at ${width}px`, async ({ page, request }) => {
+      await api(request, "PATCH", `${DOCS}/wide/item`, {
+        fields: { text: { stringValue: "W".repeat(350) } },
+      });
+      await page.setViewportSize({ width, height: 844 });
+      await gotoApp(page, "/firestore/wide");
+      await expect(page.getByTestId("document-list")).toContainText("WWWW");
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
+    });
+  }
+
   test("keeps the focused document draft across two session polls", async ({ page, request }) => {
     await api(request, "PATCH", `${DOCS}/polling/draft`, {
       fields: { value: { stringValue: "original" } },
