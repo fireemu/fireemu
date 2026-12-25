@@ -614,8 +614,7 @@ static bool resolve(execution *x) {
   x->started[LOGGING] = femu_exec_listener(x->port[LOGGING] != NULL, x->port[LOGGING] && !strcmp(x->port[LOGGING], "0"), defaults[LOGGING], true);
   x->started[UI] = femu_exec_listener(x->port[UI] != NULL, x->port[UI] && !strcmp(x->port[UI], "0"), defaults[UI],
                                       x->ui && (!fb->has_ui_enabled || fb->ui_enabled));
-  if (x->started[UI] && !x->port[UI] && !cfg->has_ui_port && !fb->has_ui_port)
-    x->note[UI] = "best effort unless the port was asked for";
+
   x->reason[FUNCTIONS] = "no Functions codebase is configured (functions in firebase.json, or --functions <dir>)";
   snprintf(x->hosting_skip, sizeof(x->hosting_skip), "skipped due to configuration error: %s", fb->hosting_reason);
   x->reason[HOSTING] = *fb->hosting_reason ? x->hosting_skip : "firebase.json has no hosting.public";
@@ -625,10 +624,12 @@ static bool resolve(execution *x) {
   x->reason[HUB] = "--hub-port 0 turns it off";
   x->reason[UI] = "off (exec starts it only with --ui; --ui-port 0 and emulators.ui.port 0 turn it off)";
   x->reason[LOGGING] = "turned off (port 0)";
+  bool ui_pinned = x->port[UI] || cfg->has_ui_port || fb->has_ui_port;
+  bool logging_pinned = x->port[LOGGING] || cfg->has_logging_port || fb->has_logging;
+  unsigned ui_port = x->port[UI] ? (unsigned)strtoul(x->port[UI], NULL, 10) : defaults[UI];
+  bool ui_collision = false;
   if (femu_hub_best_effort(x->port[HUB] != NULL, cfg->has_hub_port, fb->has_hub))
     x->note[HUB] = "best effort: a busy default port only disables discovery";
-  if (x->started[LOGGING] && !x->port[LOGGING] && !cfg->has_logging_port && !fb->has_logging)
-    x->note[LOGGING] = "best effort unless the port was asked for";
   for (int i = 0; i < DATACONNECT; ++i) {
     uint32_t reason = femu_exec_reason(x->started[i], i == HOSTING && sel.hosting, i < HUB && x->only,
                                        i == EVENTARC || i == TASKS, i == APPCHECK && (mask & FEMU_APPCHECK_TARGET_APPCHECK));
@@ -636,13 +637,27 @@ static bool resolve(execution *x) {
     else if (reason == FEMU_EXEC_HOSTING_ERROR) continue;
     else if (reason == FEMU_EXEC_NOT_SELECTED) x->reason[i] = "not in --only";
     unsigned p = x->port[i] ? (unsigned)strtoul(x->port[i], NULL, 10) : defaults[i];
+    ui_collision |= i != UI && x->started[i] && p && p == ui_port;
     uint32_t mode = femu_exec_address_mode(i == APPCHECK, i >= HUB, i == UI, x->started[i], p);
     if (mode == FEMU_EXEC_SKIP_ADDRESS) continue;
     const char *host = i == HOSTING && *fb->hosts.hosting ? fb->hosts.hosting :
                        i == HUB && *fb->hosts.hub ? fb->hosts.hub :
                        i == LOGGING && *fb->logging_host ? fb->logging_host : "127.0.0.1";
     snprintf(x->address[i], sizeof(x->address[i]), strchr(host, ':') ? "[%s]:%u" : "%s:%u", host, p);
+    if ((i == UI && !ui_pinned) || (i == LOGGING && !logging_pinned))
+      x->note[i] = "best effort unless the port was asked for";
     if (mode == FEMU_EXEC_DYNAMIC_ADDRESS) x->note[i] = "a free port is chosen at start";
+  }
+  if (x->started[UI] && ui_collision) {
+    if (ui_pinned) {
+      fprintf(stderr, "error: UI port %u conflicts with another service; choose a different --ui-port\n", ui_port);
+      return false;
+    }
+    if (x->plan) fprintf(stderr, "note: skipping UI because another service uses the default UI port 4000\n");
+    x->started[UI] = false;
+    x->address[UI][0] = 0;
+    x->note[UI] = NULL;
+    x->reason[UI] = "another service uses the default UI port 4000";
   }
   if (x->started[APPCHECK]) {
     strcpy(x->address[APPCHECK], x->started[AUTH] ? x->address[AUTH] : "127.0.0.1 (the control listener, a free port)");
@@ -1500,6 +1515,14 @@ static bool check_plan_files(execution *x, const char *cwd) {
     if (*indexes) {
       char detail[1024] = "cannot read the index file";
       char *text = read_regular_config(indexes, NULL);
+      if (!text && errno == ENOENT && db) {
+        if (x->cfg.profile.kind == FEMU_PROFILE_STRICT && !x->write_indexes) {
+          femu_diagnostic_line("error: %s: cannot read the index file; create {\"indexes\":[],\"fieldOverrides\":[]} or pass --write-missing-indexes", indexes);
+          return false;
+        }
+        femu_diagnostic_line("warning: %s: index file missing; starting with empty indexes", indexes);
+        continue;
+      }
       femu_services_t *svc = calloc(1, sizeof(*svc));
       if (svc) svc->profile = x->cfg.profile;
       bool ok = svc && text && femu_fs_admin_configure_indexes(svc, femu_slice_from_cstr(database),

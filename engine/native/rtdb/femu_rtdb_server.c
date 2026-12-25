@@ -10,6 +10,8 @@
 #include <time.h>
 
 #include "femu_bearer.h"
+#include "femu_config_decide.h"
+#include "femu_diagnostic.h"
 #include "femu_services_internal.h"
 #include "femu_session_scope.h"
 #include "femu_crypto.h"
@@ -63,6 +65,7 @@ typedef struct {
   femu_server_t *srv;
   rtdb_socket_t *sockets, *closed;
   bool dispatching;
+  bool noted_project_mismatch;
   struct lp_session *polls;
   struct lp_reply *ready;
   femu_rtdb_db_t *db;
@@ -330,7 +333,21 @@ static femu_rtdb_token_result_t verify_id_token(void *ctx, femu_slice_t token, f
   /* Only a known issuer can distinguish a foreign caller from an invalid credential.
    * A session signature can also bind an unregistered project to the shared store on opt-in. */
   if ((!allow_cross || !signs) && !femu_slice_eq(aud->u.str_val, svc->project_id) &&
-      !femu_session_is_named(svc, aud->u.str_val)) return FEMU_RTDB_TOKEN_INVALID;
+      !femu_session_is_named(svc, aud->u.str_val)) {
+    /* An unverified audience is diagnostic only. Never mark it as a verified foreign identity. */
+    if (strict && !signs && femu_slice_eq(project, svc->project_id) &&
+        aud->u.str_val.len < sizeof(server->srv->project_id) &&
+        femu_config_auth_project_ok(aud->u.str_val.ptr, aud->u.str_val.len)) {
+      if (!server->noted_project_mismatch) {
+        server->noted_project_mismatch = true;
+        femu_diagnostic_line("note: RTDB token aud '%.*s' differs from --project %s. Check the SDK project or use --project %.*s or --profile emulator.",
+                             (int)aud->u.str_val.len, (const char *)aud->u.str_val.ptr, server->srv->project_id,
+                             (int)aud->u.str_val.len, (const char *)aud->u.str_val.ptr);
+      }
+      return FEMU_RTDB_TOKEN_PROJECT_MISMATCH;
+    }
+    return FEMU_RTDB_TOKEN_INVALID;
+  }
   femu_session_store_scope_t store;
   if (!femu_session_store_enter(svc, aud->u.str_val, arena, &store)) return FEMU_RTDB_TOKEN_RESOURCE_FAILURE;
   decoded.cross_project = true;

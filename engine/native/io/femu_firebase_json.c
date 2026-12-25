@@ -1046,13 +1046,15 @@ bool femu_firebase_json_parse_selected(bool allow, femu_hosting_config_t *select
         continue;
       }
       if (femu_slice_eq(key, femu_slice_from_cstr("extensions"))) {
+        const femu_json_val_t *extensions = root.u.object_val.members[i].value;
+        if (extensions->kind == FEMU_JSON_OBJECT && !extensions->u.object_val.count) continue;
         fbj_note(&c, "extensions in firebase.json are not started locally. Load the extension source with --functions <ext>/functions and put parameters in functions/.env");
         continue;
       }
       static const char *const deployment[] = {"$schema", "auth", "remoteconfig", "remoteConfig", "dataconnect", "apphosting", "appdistribution", "flutter", "genkit"};
       bool known = false;
       for (size_t j = 0; j < sizeof deployment / sizeof *deployment; ++j)
-        if (femu_slice_eq(key, femu_slice_from_cstr(deployment[j]))) known = true;
+        known |= femu_slice_eq(key, femu_slice_from_cstr(deployment[j]));
       if (!known && out->strict_keys) {
         ok = fbj_fail(&c, "firebase.json: unknown key %.*s", (int)(key.len > 200U ? 200U : key.len), (const char *)key.ptr);
         break;

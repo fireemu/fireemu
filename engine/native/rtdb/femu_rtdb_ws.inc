@@ -918,6 +918,7 @@ static void ws_auth(ws_t *ws, rest_call_t *call, int64_t r, const ws_json_t *bod
   }
   femu_rtdb_access_t access = FEMU_RTDB_ACCESS_ANONYMOUS;
   const ws_json_t *auth = NULL;
+  bool project_mismatch = false;
   bool valid = logout, strict = ws->db->options.credentials_strict;
   if (admin) {
     int role = ws_admin_role(ws_is(cred, "owner"), strict, override ? (uint32_t)override->kind : WS_ABSENT);
@@ -951,6 +952,7 @@ static void ws_auth(ws_t *ws, rest_call_t *call, int64_t r, const ws_json_t *bod
       ws->failed = true;
       return;
     }
+    project_mismatch = verify.project_mismatch || verify.foreign_token;
     if (valid) access = FEMU_RTDB_ACCESS_USER;
   }
   bool publish;
@@ -963,7 +965,8 @@ static void ws_auth(ws_t *ws, rest_call_t *call, int64_t r, const ws_json_t *bod
     ws_recheck(ws, call->now_ms);
   } else femu_arena_destroy(&identity);
   if (reply == -1) ws_denied(ws, r);
-  else if (reply == -2) ws_error(ws, r, "invalid_token", "Could not parse auth token.");
+  else if (reply == -2) ws_error(ws, r, "invalid_token", project_mismatch
+      ? "Auth token project does not match the database project." : "Could not parse auth token.");
   else if (reply == 0) ws_error(ws, r, "ok", "unauthenticated");
   else {
     ws_json_t expires = {.kind = FEMU_RTDB_JSON_NUMBER, .number = femu_rtdb_number_int(ws_auth_expiry(call->now_ms))};

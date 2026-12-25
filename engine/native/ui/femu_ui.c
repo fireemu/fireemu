@@ -2548,6 +2548,9 @@ static femu_product_verdict_t route_api(femu_server_t *srv, ui_ctx_t *ctx, femu_
     return answered_json(srv, conn, req, 200U, srv->hosting ? srv->hosting->ui : "{\"served\":false}", false);
   }
   if (admin == 9U) return front_app_check(srv, ctx, conn, req, slice_after(rest, admin));
+  if (!srv->fn_rt && method_is(req, "GET") && femu_slice_eq(rest, femu_slice_from_cstr("control/v1/sessions/default/functions"))) {
+    return answered_json(srv, conn, req, 200U, "{\"functions\":[]}", false);
+  }
   if (admin == 8U) return front_control(srv, ctx, conn, req, slice_after(rest, admin));
   return answered_error(srv, conn, req, 404U, "NOT_FOUND");
 }
