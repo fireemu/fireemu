@@ -301,8 +301,10 @@ function assembleWorld(core){
       const body={scope,timeoutSeconds};
       const idle=await requestFor(active,'POST','/v1/sessions/default:awaitIdle',body,anySignal(idleSignal(body),signal));
       if(failOnFunctionError&&beforeFailures){
-        const afterStatus=await requestFor(active,'GET','/v1/sessions/default/functions');
-        const afterFailures=failureCounts(afterStatus);
+        const afterFailures=idle?.status==null
+          ?failureCounts(await requestFor(active,'GET','/v1/sessions/default/functions',undefined,signal))
+          :failureCounts(idle.status);
+        if(idle?.status==null)afterFailures.deadLettered=Math.max(afterFailures.deadLettered,Number(idle?.deadLettered??0));
         checkFailures(beforeFailures,afterFailures,'advanceAndSettle');
       }
       return {clock,timers,idle};

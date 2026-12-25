@@ -2234,7 +2234,7 @@ static void rt_python_rejection(femu_fn_runtime_t *rt, size_t index, femu_slice_
   bool same = rt->sources[index].has_rejection && femu_fn_rt_bytes_eq(rt->sources[index].rejection, rt->sources[index].rejection_len, message.ptr, len);
   uint32_t notice = femu_reload_notice(same, rt->hello_received);
   if (!notice) return;
-  memcpy(rt->sources[index].rejection, message.ptr, len);
+  if (len > 0U) memcpy(rt->sources[index].rejection, message.ptr, len);
   rt->sources[index].rejection_len = len;
   rt->sources[index].has_rejection = true;
   fn_dynbuf_t quoted;

@@ -562,10 +562,11 @@ class TestWorld:
         )
 
         if before is not None:
-            after = idle.get("status")
-            if after is None:
+            after = idle.get("status") if isinstance(idle, dict) else None
+            if not isinstance(after, dict):
                 after = self.control("GET", path)
-                dead = max(after.get("deadLettered") or 0, idle.get("deadLettered") or 0)
+                idle_dead = (idle.get("deadLettered") or 0) if isinstance(idle, dict) else 0
+                dead = max(after.get("deadLettered") or 0, idle_dead)
             else:
                 dead = after.get("deadLettered") or 0
             events = dead - (before.get("deadLettered") or 0)

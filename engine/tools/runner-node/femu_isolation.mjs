@@ -254,9 +254,14 @@ export async function supervise({
     const deadline = setTimeout(() => {
       fail(new Error("Functions worker startup timed out"));
     }, 15000);
+    let exitDrainTimer = null;
     const fail = error => {
       if (worker.failed) return;
       worker.failed = true;
+      if (exitDrainTimer) {
+        clearTimeout(exitDrainTimer);
+        exitDrainTimer = null;
+      }
       draining.delete(worker);
       if (worker.detached) {
         killWorkerGroup(child);
@@ -283,7 +288,14 @@ export async function supervise({
     child.once("exit", () => {
       // A lone shared worker uses the daemon's established restart and manifest reconciliation path.
       const restart = published && !isolated && bases.length === 1 && workers.get(bases[0].key) === worker;
-      // Buffered Python diagnostics can still arrive before close.
+      // Only a starting Python worker can still deliver a buffered python:failure frame before close.
+      const deferPythonDiscovery = Boolean(base?.python) && worker.port === undefined && !restart;
+      if (deferPythonDiscovery) {
+        exitDrainTimer = setTimeout(() => fail(new Error("Functions worker exited")), 100);
+        exitDrainTimer.unref?.();
+      } else {
+        fail(new Error("Functions worker exited"));
+      }
       if (restart) stop(1, true);
     });
     child.once("close", () => fail(new Error("Functions worker exited")));
