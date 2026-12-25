@@ -970,7 +970,9 @@ export const ServiceResourcesView: Component<{ service: ServiceResources }> = (p
                   </td>
                   <td class="mono break-all">{root.id}</td>
                   <td class="mono text-right">{root.count ?? "—"}</td>
-                  <td class="mono text-right">{root.bytes == null ? "—" : formatQuantity(root.bytes, "bytes")}</td>
+                  <td class="mono text-right">
+                    {root.bytes == null ? "—" : formatQuantity(root.bytes, "bytes")}
+                  </td>
                 </tr>
               )}
             </For>

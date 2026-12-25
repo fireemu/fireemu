@@ -758,7 +758,13 @@ const AuthScope: Component<{ project: string }> = (props) => {
                 aria-label={t("auth.users")}
                 tabindex="0"
               >
-                <table ref={userTable} class="table" data-testid="user-table">
+                <table
+                  ref={(el) => {
+                    userTable = el;
+                  }}
+                  class="table"
+                  data-testid="user-table"
+                >
                   <thead>
                     <tr>
                       <th>{t("auth.uid")}</th>

@@ -326,9 +326,11 @@ it("keeps profile attributes added by a poll after the editor opened", async () 
   const ui = mount();
   await vi.advanceTimersByTimeAsync(0);
   fireEvent.click(ui.getByText("current"));
-  vi.mocked(auth.listUsers).mockReturnValue(okAsync({
-    users: [{ ...user, displayName: "External", photoUrl: "https://example.org/photo" }],
-  }));
+  vi.mocked(auth.listUsers).mockReturnValue(
+    okAsync({
+      users: [{ ...user, displayName: "External", photoUrl: "https://example.org/photo" }],
+    }),
+  );
   await vi.advanceTimersByTimeAsync(5000);
   expect(ui.getByTestId("user-row-current").textContent).toContain("External");
   fireEvent.input(ui.getByTestId("edit-email"), { target: { value: "new@example.org" } });
@@ -340,7 +342,11 @@ it("keeps profile attributes added by a poll after the editor opened", async () 
 });
 
 it("keeps existing profile attributes when saving an unrelated edit", async () => {
-  const user = { localId: "current", displayName: "Current", photoUrl: "https://example.org/photo" };
+  const user = {
+    localId: "current",
+    displayName: "Current",
+    photoUrl: "https://example.org/photo",
+  };
   vi.mocked(auth.listUsers).mockReturnValueOnce(okAsync({ users: [user] }));
   const ui = mount();
   await vi.advanceTimersByTimeAsync(0);

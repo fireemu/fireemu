@@ -4,7 +4,10 @@ import urllib.request
 from unittest.mock import Mock, patch
 
 from fireemu_testing import TestWorld as World, create_test_world
-from .test_world import DEFAULT_BINARY
+try:
+    from .test_world import DEFAULT_BINARY
+except ImportError:
+    from test_world import DEFAULT_BINARY
 
 
 class CloneTests(unittest.TestCase):
