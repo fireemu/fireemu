@@ -28,7 +28,13 @@ final class TestWorldTests: XCTestCase, @unchecked Sendable {
             let status = try await world.control(method: "GET", path: "/health/ready")
             let clock = try await world.clockAdvance(milliseconds: 1)
             let idle = try await world.awaitIdle()
-            for response in [status, clock, idle] {
+            let current = try await world.clockGet()
+            let frozen = try await world.clockFreeze()
+            let set = try await world.clockSet(instant: "2026-02-01T00:00:00Z")
+            let advanced = try await world.clockAdvanceTo(instant: "2026-02-01T00:00:01Z")
+            let due = try await world.clockRunDue()
+            let resumed = try await world.clockResume()
+            for response in [status, clock, idle, current, frozen, set, advanced, due, resumed] {
                 XCTAssertEqual(response["ok"] as? Bool, true)
             }
         }

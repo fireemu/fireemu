@@ -212,7 +212,7 @@ static uint16_t s8_java(s2_env_t *s, const char *body) {
 
 /* The `i`-th part of the last batch answer, checked for its framing; empty when there are fewer. */
 static const char *s8_part(size_t i) {
-  static char all[1U << 16], *part;
+  static char all[1U << 18], *part;
   static const char k_type[] = "multipart/mixed; boundary=";
   CHECK(g_s2.ct != NULL && strncmp(g_s2.ct, k_type, sizeof(k_type) - 1U) == 0 && g_s2.body.len < sizeof(all));
   const char *boundary = g_s2.ct + sizeof(k_type) - 1U;
@@ -344,13 +344,23 @@ static FEMU_TEST_NOINLINE void test_strict_storage8_batch_bounds(void) {
   const size_t cap = 10485760U + 64U;
   char *body = (char *)malloc(cap);
   CHECK(body != NULL);
-  for (size_t calls = 100U; calls <= 101U; calls++) {
+  const size_t counts[] = {1U, 100U, 101U};
+  size_t overhead = 0U;
+  for (size_t j = 0U; j < 3U; j++) {
+    size_t calls = counts[j];
     size_t at = 0U;
     for (size_t i = 0U; i < calls; i++) {
       at += (size_t)snprintf(body + at, cap - at, "--b\r\nContent-Type: application/http\r\n\r\nGET " S3_B "/o/a.txt\r\n\r\n\r\n");
     }
     snprintf(body + at, cap - at, "--b--\r\n");
-    CHECK(s8_batch(&s, "multipart/mixed; boundary=b", body) == (calls == 100U ? 200U : 400U));
+    size_t before = s.e.arena.total_used;
+    CHECK(s8_batch(&s, "multipart/mixed; boundary=b", body) == (calls <= 100U ? 200U : 400U));
+    if (calls == 1U) overhead = s.e.arena.total_used - before - 2U * g_s2.body.len;
+    if (calls == 100U) {
+      /* Strict framing copies the response once for JSON detection. Allow for arena alignment. */
+      CHECK(s.e.arena.total_used - before <= 2U * g_s2.body.len + overhead + 64U);
+      CHECK(s8_part_has(99U, "HTTP/1.1 200 OK"));
+    }
     if (calls == 101U) CHECK(s3_str_is(&s, "error.message", "A batch request must hold 1 to 100 complete parts."));
   }
   /* The size: 10 MiB is read, one byte more is not. */

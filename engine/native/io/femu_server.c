@@ -2681,13 +2681,15 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
   bool auth_path = pe == FEMU_WIRE_OK && project_management_route(req->path_raw) && rp.custom_method.len == 0U &&
                    (rp.segment_count == 5U || (rp.segment_count == 7U &&
                     femu_slice_eq(rp.segments[4], femu_slice_from_cstr("tenants"))));
+  bool local_auth = auth_path && c->is_control && !srv->auth_disabled && !c->remote_peer &&
+                    !origin_forbidden(req, &origin) && origin.len != 0U;
+  bool auth_read = local_auth &&
+      (femu_slice_eq(rp.segments[rp.segment_count - 1U], femu_slice_from_cstr("oobCodes")) ||
+       femu_slice_eq(rp.segments[rp.segment_count - 1U], femu_slice_from_cstr("verificationCodes")) ||
+       (rp.segment_count == 5U && femu_slice_eq(rp.segments[4], femu_slice_from_cstr("config"))));
   bool auth_preflight = femu_slice_eq(req->method, femu_slice_from_cstr("OPTIONS")) &&
-      ((local_wipe && rp.segment_count == 5U) ||
-       (auth_path && c->is_control && !srv->auth_disabled && !c->remote_peer &&
-        !origin_forbidden(req, &origin) && origin.len != 0U &&
-        (femu_slice_eq(rp.segments[rp.segment_count - 1U], femu_slice_from_cstr("oobCodes")) ||
-         femu_slice_eq(rp.segments[rp.segment_count - 1U], femu_slice_from_cstr("verificationCodes")) ||
-         femu_slice_eq(rp.segments[rp.segment_count - 1U], femu_slice_from_cstr("accounts")))));
+      ((local_wipe && rp.segment_count == 5U) || auth_read ||
+       (local_auth && femu_slice_eq(rp.segments[rp.segment_count - 1U], femu_slice_from_cstr("accounts"))));
   bool action = !srv->auth_disabled && femu_slice_eq(req->method, femu_slice_from_cstr("GET")) &&
                 femu_slice_eq(req->path_raw, femu_slice_from_cstr("/emulator/action"));
   if (!action && c->is_control && srv->require_control_auth && rest_has_prefix(req->path_raw, "/emulator/") &&
@@ -2914,7 +2916,8 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
     if (close_dropped_request(srv, c)) return;
     if (handled_http1) {
       /* Reference `cors_headers` on an answered request. */
-      if (!is_priv_route && extra_cnt + FEMU_CORS_MAX_HEADERS + 1U <= sizeof(extra) / sizeof(extra[0])) {
+      if ((!is_priv_route || (auth_read && femu_slice_eq(req->method, femu_slice_from_cstr("GET")))) &&
+          extra_cnt + FEMU_CORS_MAX_HEADERS + 1U <= sizeof(extra) / sizeof(extra[0])) {
         extra_cnt += with_cors_headers(extra + extra_cnt, request_origin(req));
         extra[extra_cnt].name = femu_slice_from_cstr("Access-Control-Expose-Headers");
         extra[extra_cnt].value = femu_slice_from_cstr(kDataPortExposedHeaders);

@@ -3689,7 +3689,11 @@ static bool se_batch(se_ctx_t *c) {
     (void)femu_sbuf_puts(&b, "--");
     (void)femu_sbuf_put(&b, mark.ptr, mark.len);
     (void)femu_sbuf_puts(&b, "\r\n");
+    /* The output buffer owns a heap copy of each response before the part scratch is released. */
+    const uint32_t checkpoint = 0x53424154U; /* SBAT */
+    bool saved = femu_arena_checkpoint(c->arena, checkpoint);
     se_batch_call(c, femu_slice_from_bytes(body.ptr + start, end - start), sub, &b);
+    if (saved) (void)femu_arena_restore(c->arena, checkpoint);
     (void)femu_sbuf_puts(&b, "\r\n");
     at = next;
   }
@@ -3771,7 +3775,7 @@ static bool se_route(se_ctx_t *c) {
   bool canonical = se_seg_is(&p, 0U, "storage") && se_seg_is(&p, 1U, "v1") && se_seg_is(&p, 2U, "b");
   size_t n = femu_storage_resource_base(p.count, canonical, se_seg_is(&p, 0U, "b"), &base);
   if (n > 0U) {
-    /* Both profiles list, create, read and patch on the canonical spelling. Strict serves the whole resource on both. */
+    /* Both profiles list, create, read, patch and delete on the canonical spelling. Strict serves the whole resource on both. */
     uint32_t asked = femu_storage_bucket_request(c->strict, base == 2U, verb, n);
     if (asked == 1U) {
       if (!se_principal(c, true)) return true;

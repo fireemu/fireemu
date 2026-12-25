@@ -2806,13 +2806,13 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_bucket_lifecycle(void) {
   (void)s3_upload(&s, "a.txt", "two");
   CHECK(s3_call(&s, "GET", S3_B "/o?versions=true", "") == 200U && s3_str_is(&s, "items.0.name", "a.txt"));
   CHECK(!s3_has(&s, "items.1"));
-  CHECK(s3_call(&s, "DELETE", S3_B, "") == 501U);
-  CHECK(s3_str_is(&s, "error.message", "Unsupported Storage operation: DELETE " S3_B));
+  CHECK(s3_call(&s, "DELETE", S3_B, "") == 409U);
   CHECK(!s2_header_is("content-length", "0"));
   /* The bucket collection is served in both profiles: the server client libraries create and list buckets. */
   CHECK(s3_call(&s, "POST", "/storage/v1/b", "{\"name\":\"x-bucket\"}") == 200U);
   CHECK(s3_call(&s, "GET", "/storage/v1/b", "") == 200U && s3_str_is(&s, "kind", "storage#buckets"));
   CHECK(s3_call(&s, "POST", "/b", "{\"name\":\"x-bucket\"}") != 200U);
+  CHECK(s3_call(&s, "DELETE", "/storage/v1/b/x-bucket", "") == 204U);
   CHECK(s3_call(&s, "DELETE", "/b/" S3_BUCKET, "") == 501U);
   s2_close(&s);
 }

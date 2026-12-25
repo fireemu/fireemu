@@ -425,21 +425,45 @@ public final class TestWorld: @unchecked Sendable {
         _ = try await control(method: "DELETE", path: "/v1/sessions/default/snapshots/\(encoded)")
     }
 
+    #if compiler(>=6.0)
+    public func clockGet(isolation: isolated (any Actor)? = #isolation) async throws -> [String: Any] {
+        try await control(method: "GET", path: "/v1/sessions/default")
+    }
+    #else
     public func clockGet() async throws -> [String: Any] {
         try await control(method: "GET", path: "/v1/sessions/default")
     }
+    #endif
 
+    #if compiler(>=6.0)
+    public func clockFreeze(isolation: isolated (any Actor)? = #isolation) async throws -> [String: Any] {
+        try await control(method: "POST", path: "/v1/sessions/default/clock:freeze", body: [:])
+    }
+    #else
     public func clockFreeze() async throws -> [String: Any] {
         try await control(method: "POST", path: "/v1/sessions/default/clock:freeze", body: [:])
     }
+    #endif
 
+    #if compiler(>=6.0)
+    public func clockResume(isolation: isolated (any Actor)? = #isolation) async throws -> [String: Any] {
+        try await control(method: "POST", path: "/v1/sessions/default/clock:resume", body: [:])
+    }
+    #else
     public func clockResume() async throws -> [String: Any] {
         try await control(method: "POST", path: "/v1/sessions/default/clock:resume", body: [:])
     }
+    #endif
 
+    #if compiler(>=6.0)
+    public func clockSet(instant: String, allowBackwards: Bool = false, isolation: isolated (any Actor)? = #isolation) async throws -> [String: Any] {
+        try await control(method: "POST", path: "/v1/sessions/default/clock:set", body: ["instant": instant, "allowBackwards": allowBackwards])
+    }
+    #else
     public func clockSet(instant: String, allowBackwards: Bool = false) async throws -> [String: Any] {
         try await control(method: "POST", path: "/v1/sessions/default/clock:set", body: ["instant": instant, "allowBackwards": allowBackwards])
     }
+    #endif
 
     #if compiler(>=6.0)
     public func clockAdvance(milliseconds: Int64, isolation: isolated (any Actor)? = #isolation) async throws -> [String: Any] {
@@ -451,16 +475,31 @@ public final class TestWorld: @unchecked Sendable {
     }
     #endif
 
+    #if compiler(>=6.0)
+    public func clockAdvanceTo(instant: String, isolation: isolated (any Actor)? = #isolation) async throws -> [String: Any] {
+        try await control(method: "POST", path: "/v1/sessions/default/clock:advanceTo", body: ["instant": instant])
+    }
+    #else
     public func clockAdvanceTo(instant: String) async throws -> [String: Any] {
         try await control(method: "POST", path: "/v1/sessions/default/clock:advanceTo", body: ["instant": instant])
     }
+    #endif
 
+    #if compiler(>=6.0)
+    public func clockRunDue(budget: Int = 1000, isolation: isolated (any Actor)? = #isolation) async throws -> [String: Any] {
+        guard (1...10000).contains(budget) else {
+            throw TestWorldError.invalidArgument("budget must be between 1 and 10000")
+        }
+        return try await control(method: "POST", path: "/v1/sessions/default/clock:runDue", body: ["budget": budget])
+    }
+    #else
     public func clockRunDue(budget: Int = 1000) async throws -> [String: Any] {
         guard (1...10000).contains(budget) else {
             throw TestWorldError.invalidArgument("budget must be between 1 and 10000")
         }
         return try await control(method: "POST", path: "/v1/sessions/default/clock:runDue", body: ["budget": budget])
     }
+    #endif
 
     #if compiler(>=6.0)
     public func awaitIdle(scope: String = "runnable", timeoutSeconds: Int = 20, isolation: isolated (any Actor)? = #isolation) async throws -> [String: Any] {

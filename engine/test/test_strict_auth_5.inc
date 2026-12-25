@@ -3290,7 +3290,21 @@ static void sa5_attribute_limits(void) {
   sac_close(&e);
 }
 
+#include "femu_auth_artifact_import.h"
+
 static void sa5_cli_attribute_files(void) {
+  {
+    sac_env_t tenant_env;
+    sac_open(&tenant_env, SAC_STRICT);
+    const char *ids[] = {"123", "\"beta\"", "\"alpha\""};
+    for (size_t i = 0; i < 3U; i++) {
+      const char *text = sa5_fmt(&tenant_env, "{\"users\":[{\"localId\":\"uid\",\"tenantId\":%s}]}", ids[i]);
+      femu_slice_t doc = femu_slice_from_cstr(text);
+      CHECK(femu_auth_artifact_check_accounts(doc, &tenant_env.arena) != NULL);
+      CHECK(femu_auth_artifact_import_tenant(&tenant_env.svc, femu_slice_from_cstr("alpha"), doc, &tenant_env.arena) == (i == 2U));
+    }
+    sac_close(&tenant_env);
+  }
   const char *format = "{\"kind\":\"identitytoolkit#DownloadAccountResponse\",\"users\":["
       "{\"localId\":\"first\"},{\"localId\":\"second\",\"emailLinkSignin\":true,\"initialEmail\":\"first@example.com\",\"customAttributes\":\"%s\"}]}";
   sac_env_t e;

@@ -1053,9 +1053,12 @@ static const char *auth_read_artifact_row(const femu_json_val_t *row, const femu
   static const char *const keys[] = {
       "localId", "email", "emailVerified", "displayName", "photoUrl", "disabled", "createdAt", "validSince", "mfaInfo",
       "lastLoginAt", "lastRefreshAt", "phoneNumber", "providerUserInfo", "customAttributes",
-      "passwordHash", "salt", "passwordUpdatedAt", "customAuth", "version", "initialEmail", "emailLinkSignin",
+      "passwordHash", "salt", "passwordUpdatedAt", "customAuth", "version", "initialEmail", "emailLinkSignin", "tenantId",
   };
   if (!auth_json_only_members(row, keys, sizeof(keys) / sizeof(keys[0]))) return "unsupported Auth account fields";
+  femu_slice_t tenant;
+  if (!auth_artifact_optional_text(row, "tenantId", &tenant) ||
+      (tenant.ptr && (!svc || !tenant.len || !femu_slice_eq(tenant, auth_tenant_current())))) return invalid;
   /* The HTTP import helpers accept null as missing. The file codec requires a value of the declared type. */
   for (size_t i = 0U; i < row->u.object_val.count; i++) {
     if (row->u.object_val.members[i].value->kind == FEMU_JSON_NULL) return invalid;

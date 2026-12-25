@@ -233,4 +233,15 @@ static inline size_t hosting_lang_entry(_array const uint8_t *s, size_t len, siz
   return hosting_find_byte(s, at, stop, 45U);
 }
 
+/* Prefer the first dot before a negated extension. A second dot makes the suffix distinct
+ * from every literal alternative. The lazy quantifier adds one byte to the five-byte star. */
+static inline size_t hosting_glob_fragment_width(uint32_t kind, size_t width, uint8_t a, uint8_t b, uint8_t c)
+  _requires(width <= 8)
+  _ensures(return == ((kind == 3 && a == 46 && b == 33 && c == 40) ? 6 : width))
+  _ensures(return <= 8)
+{
+  if (kind == HG_STAR && a == 46U && b == 33U && c == 40U) return 6U;
+  return width;
+}
+
 #endif

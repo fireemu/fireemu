@@ -1017,32 +1017,49 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
       auth_is_end_user_route(rp) && !femu_slice_eq(rp->segments[0], femu_slice_from_cstr("securetoken.googleapis.com")) &&
       auth_header_value(req, "content-type", &media) &&
       femu_svc_ieq(media.ptr, femu_svc_find(media.ptr, 0U, media.len, ';'), form_type, sizeof(form_type) - 1U)) {
-    femu_qparams_t fields;
-    femu_svc_parse_qparams(req->body, arena, &fields);
-    if (arena->allocation_failed) return auth_reply_oom(arena, AUTH_OUT);
-    if (fields.count == 0U || fields.count != femu_svc_count_qparams(req->body) ||
-        femu_svc_find(req->body.ptr, 0U, req->body.len, '=') == req->body.len) {
-      return auth_reply_invalid(arena, "Malformed form", AUTH_OUT);
-    }
-    femu_sbuf_t json;
-    femu_sbuf_init(&json, arena, 256U);
-    (void)femu_sbuf_put_byte(&json, '{');
-    for (size_t i = 0U; i < fields.count; i++) {
-      if (i != 0U) (void)femu_sbuf_put_byte(&json, ',');
-      (void)femu_sbuf_put_json_str(&json, fields.keys[i]);
-      (void)femu_sbuf_put_byte(&json, ':');
-      femu_slice_t value = fields.vals[i];
-      if (femu_slice_eq(fields.keys[i], femu_slice_from_cstr("returnSecureToken")) &&
-          (femu_slice_eq(value, femu_slice_from_cstr("true")) || femu_slice_eq(value, femu_slice_from_cstr("false")))) {
-        (void)femu_sbuf_put(&json, value.ptr, value.len);
-      } else {
-        (void)femu_sbuf_put_json_str(&json, value);
+    size_t first = femu_json_skip_ws(req->body.ptr, req->body.len, 0U);
+    if (first == req->body.len || req->body.ptr[first] != '{') {
+      femu_qparams_t fields = {0};
+      femu_slice_t raw = req->body, pair;
+      while (raw.len != 0U) {
+        if (fields.count == sizeof(fields.keys) / sizeof(fields.keys[0]) || raw.ptr[0] == '&' ||
+            !femu_svc_take_qparam(&raw, &pair) || raw.len == 1U) {
+          return auth_reply_invalid(arena, "Malformed form", AUTH_OUT);
+        }
+        size_t eq;
+        size_t value = femu_svc_form_value(pair.ptr, pair.len, &eq);
+        if (eq == 0U || eq == pair.len ||
+            !femu_svc_percent_decode_ex(femu_slice_from_bytes(pair.ptr, eq), true, arena, &fields.keys[fields.count]) ||
+            !femu_svc_percent_decode_ex(femu_slice_from_bytes(pair.ptr + value, pair.len - value), true, arena, &fields.vals[fields.count])) {
+          if (arena->allocation_failed) return auth_reply_oom(arena, AUTH_OUT);
+          return auth_reply_invalid(arena, "Malformed form", AUTH_OUT);
+        }
+        fields.count++;
+        if (raw.len) {
+          raw.ptr++;
+          raw.len--;
+        }
       }
+      femu_sbuf_t json;
+      femu_sbuf_init(&json, arena, 256U);
+      (void)femu_sbuf_put_byte(&json, '{');
+      for (size_t i = 0U; i < fields.count; i++) {
+        if (i != 0U) (void)femu_sbuf_put_byte(&json, ',');
+        (void)femu_sbuf_put_json_str(&json, fields.keys[i]);
+        (void)femu_sbuf_put_byte(&json, ':');
+        femu_slice_t value = fields.vals[i];
+        if (femu_slice_eq(fields.keys[i], femu_slice_from_cstr("returnSecureToken")) &&
+            (femu_slice_eq(value, femu_slice_from_cstr("true")) || femu_slice_eq(value, femu_slice_from_cstr("false")))) {
+          (void)femu_sbuf_put(&json, value.ptr, value.len);
+        } else {
+          (void)femu_sbuf_put_json_str(&json, value);
+        }
+      }
+      (void)femu_sbuf_put_byte(&json, '}');
+      normalized = *req;
+      if (!femu_sbuf_finish_arena(&json, &normalized.body)) return auth_reply_oom(arena, AUTH_OUT);
+      req = &normalized;
     }
-    (void)femu_sbuf_put_byte(&json, '}');
-    normalized = *req;
-    if (!femu_sbuf_finish_arena(&json, &normalized.body)) return auth_reply_oom(arena, AUTH_OUT);
-    req = &normalized;
   }
   /* Production's front end routes by method and path, so a method without an RPC is a page not found before any credential
    * is read. */

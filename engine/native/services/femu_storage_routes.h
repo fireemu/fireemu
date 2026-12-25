@@ -95,7 +95,7 @@ static inline uint32_t femu_storage_ac_firebase(uint32_t method, size_t n, bool 
  * route), 0 anything else. */
 static inline uint32_t femu_storage_ac_resource(uint32_t method, size_t k, bool canonical, bool object, uint32_t tail)
   _ensures(k == 1 ==> return == ((method == 1 && !canonical) ? 4 : 0))
-  _ensures(k == 2 ==> return == ((method == 1 || method == 2) ? (canonical ? 6 : 7) : 0))
+  _ensures(k == 2 ==> return == ((method == 1 || method == 2) ? (canonical ? 6 : 7) : (canonical && method == 3) ? 6 : 0))
   _ensures(k == 3 ==> return == ((method == 1 && object) ? 5 : 0))
   _ensures(k == 4 ==> return == ((object && (method == 1 || method == 2 || method == 3 || method == 5)) ? 8 : 0))
   _ensures(k == 5 ==> return == ((object && method == 4 && tail == 1) ? 9 : 0))
@@ -106,7 +106,7 @@ static inline uint32_t femu_storage_ac_resource(uint32_t method, size_t k, bool 
 {
   if (k == 1U) return method == 1U && !canonical ? 4U : 0U;
   if (k == 2U) {
-    if (method != 1U && method != 2U) return 0U;
+    if (method != 1U && method != 2U) return canonical && method == 3U ? 6U : 0U;
     return canonical ? 6U : 7U;
   }
   if (!object) return 0U;
@@ -146,11 +146,10 @@ static inline uint32_t femu_storage_ac_profile(bool strict, uint32_t method, uin
 
 /* What a bucket path of the JSON API asks (`k` segments from `b` on): 1 the list of buckets, 2 one bucket, 3 its
  * creation, 0 none of these. Strict serves both spellings alike. The emulator profile lists on both, and creates, reads
- * and patches on the canonical one, the one the server SDKs send; the short one keeps the official emulator's routes. */
+ * patches and deletes on the canonical one, the one the server SDKs send; the short one keeps the official emulator's routes. */
 static inline uint32_t femu_storage_bucket_request(bool strict, bool canonical, uint32_t method, size_t k)
   _ensures(return == ((k == 1 && method == 1) ? 1
-                      : (k == 2 && (strict || canonical) && (method == 1 || method == 2)) ? 2
-                      : (k == 2 && strict && method == 3) ? 2
+                      : (k == 2 && (strict || canonical) && (method == 1 || method == 2 || method == 3)) ? 2
                       : (k == 1 && (strict || canonical) && method == 4) ? 3 : 0))
 {
   if (k == 1U) {
@@ -158,8 +157,7 @@ static inline uint32_t femu_storage_bucket_request(bool strict, bool canonical, 
     return (strict || canonical) && method == 4U ? 3U : 0U;
   }
   if (k != 2U) return 0U;
-  if (method == 1U || method == 2U) return strict || canonical ? 2U : 0U;
-  return strict && method == 3U ? 2U : 0U;
+  return (strict || canonical) && method >= 1U && method <= 3U ? 2U : 0U;
 }
 
 /* The end of the whole seconds of a formatted time: its point, or the `Z` at `zone`. The three digits after the point go

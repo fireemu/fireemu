@@ -104,7 +104,11 @@ void test_hosting(void) {
   CHECK(femu_firebase_json_parse(femu_slice_from_cstr("{\"hosting\":{\"public\":\".\",\"rewrites\":[{\"regex\":\"x{2\"}]}}"),
                                  "firebase.json", ".", &fb, NULL, NULL, error, sizeof(error)));
   CHECK(!fb.has_hosting && strstr(fb.hosting_reason, "x{2\n     ^^\nerror: unclosed counted repetition"));
-  CHECK(!femu_hosting_match("**/*.!(html|js|css)", false, "/assets/a.min.js", NULL, NULL, 0));
+  static const struct { const char *path; bool match; } extensions[] = {
+      {"/assets/a.min.js", true}, {"/assets/a.js", false}, {"/assets/a.b.c.png", true},
+      {"/assets/.js", false}, {"/assets/a.", true}, {"/assets/a.png", true}};
+  for (size_t i = 0; i < sizeof(extensions) / sizeof(extensions[0]); i++)
+    CHECK(femu_hosting_match("**/*.!(html|js|css)", false, extensions[i].path, NULL, NULL, 0) == extensions[i].match);
   CHECK(!femu_hosting_match("**/*.!(html|js|css)", false, "/assets/a.html", NULL, NULL, 0));
   CHECK(!femu_hosting_match("**/*.!(html|js|css)", false, "/assets/a.css", NULL, NULL, 0));
   CHECK(femu_hosting_match("/!(api)/:id", false, "/foo/42", "/new/:id", out, sizeof(out)));

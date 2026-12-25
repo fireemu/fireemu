@@ -504,6 +504,8 @@ def main():
             shutil.copytree(directory / "rust", tenants)
             for tenant in ("alpha-one", "beta"):
                 user = initial["auth_export/accounts.json"]["users"][0] | {"displayName": tenant}
+                if tenant == "alpha-one":
+                    user["tenantId"] = tenant
                 (tenants / "auth_export" / f"accounts-{tenant}.json").write_text(json.dumps({"users": [user]}))
             with running(native, False, directory / "fireemu.json", ["--import", str(tenants)], args.portctl) as address:
                 for tenant in ("alpha-one", "beta", None):

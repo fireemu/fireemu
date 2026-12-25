@@ -3,6 +3,7 @@
 import os
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from fireemu_testing import create_test_world
 
@@ -16,12 +17,14 @@ def _test_binary(source: Path) -> Path | None:
     return None
 
 
-def test_standalone_binary_discovery(monkeypatch):
-    monkeypatch.delenv("FIREEMU_TEST_BINARY", raising=False)
-    source = Path(__file__).resolve().anchor
-    assert _test_binary(Path(source) / "test_world.py") is None
-    monkeypatch.setenv("FIREEMU_TEST_BINARY", "custom/fireemu")
-    assert _test_binary(Path(source) / "test_world.py") == Path("custom/fireemu")
+class BinaryDiscoveryTests(unittest.TestCase):
+    @patch.dict(os.environ)
+    def test_standalone_binary_discovery(self):
+        os.environ.pop("FIREEMU_TEST_BINARY", None)
+        source = Path(Path(__file__).resolve().anchor) / "test_world.py"
+        self.assertIsNone(_test_binary(source))
+        os.environ["FIREEMU_TEST_BINARY"] = "custom/fireemu"
+        self.assertEqual(_test_binary(source), Path("custom/fireemu"))
 
 
 DEFAULT_BINARY = _test_binary(Path(__file__))

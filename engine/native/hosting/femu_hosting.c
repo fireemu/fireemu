@@ -354,7 +354,7 @@ typedef struct {
 static int match_pattern(const char *pattern, bool regex, const char *path,
                         const char *dest, char *out, size_t cap, bool production) {
   static const struct { const char *text; uint32_t len; } parts[] = {
-    [HG_LITERAL] = {"", 0U}, [HG_ESCAPED] = {"\\", 1U}, [HG_TAIL] = {"(?:/.*)?", 8U}, [HG_STAR] = {"[^/]*", 5U},
+    [HG_LITERAL] = {"", 0U}, [HG_ESCAPED] = {"\\", 1U}, [HG_TAIL] = {"(?:/.*)?", 8U}, [HG_STAR] = {"[^/]*?", 5U},
     [HG_DIRS] = {"(?:.*/)?", 8U}, [HG_ANY] = {".*", 2U}, [HG_QUESTION] = {"[^/]", 4U}, [HG_NAME] = {"([^/]+)", 7U},
     [HG_NAME_STAR] = {"(.*)", 4U}, [HG_OPEN] = {"(?:", 3U}, [HG_CLOSE] = {")", 1U}, [HG_OR] = {"|", 1U},
     [HG_CLASS] = {"", 0U}, [HG_NOT_CLASS] = {"[^", 2U}};
@@ -432,8 +432,10 @@ static int match_pattern(const char *pattern, bool regex, const char *path,
       if (kind == HG_OPEN) depth++;
       if (kind == HG_CLOSE) depth--;
       size_t from = hosting_glob_text_from(kind, at, end);
-      memcpy(expr + n, parts[kind].text, parts[kind].len);
-      n += parts[kind].len;
+      size_t fragment = hosting_glob_fragment_width(kind, parts[kind].len, hosting_byte_or_zero(s, len, end),
+                                                    hosting_byte_or_zero(s, len, end + 1U), hosting_byte_or_zero(s, len, end + 2U));
+      memcpy(expr + n, parts[kind].text, fragment);
+      n += fragment;
       memcpy(expr + n, s + from, end - from);
       n += end - from;
       at = end;

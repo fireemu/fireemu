@@ -13114,6 +13114,17 @@ static FEMU_TEST_NOINLINE void test_cors_with_cors(void) {
   static uint8_t resp[16384];
   char v[512], hdrs[512];
   const uint16_t fport = srv.bound_firestore_port, cport = srv.bound_http_port;
+  const char *forms[] = {"{\"email\":\"a@example.com\",\"password\":\"abc123\"}",
+                         "{\"email\":\"b@example.com\",\"password\":\"abc=123\"}", " \t\r\n{}",
+                         "email=c%40example.com&password=abc123", "a=%ZZ", "a=%2", "a=%FF", "a=1&b", "=1", "%ZZ=x",
+                         ("a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&"
+                         "a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1")};
+  for (size_t i = 0; i < sizeof(forms) / sizeof(forms[0]); i++) {
+    const char *answer = ao_send(&srv, cport, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp?key=k",
+                                 "Content-Type: application/x-www-form-urlencoded\r\n", forms[i], resp, sizeof(resp));
+    if (i < 4U) CHECK(strstr(answer, "200 OK") && strstr(answer, "localId"));
+    else CHECK(strstr(answer, "400 Bad Request") && strstr(answer, "Malformed form"));
+  }
   static const char kDocs[] = "/v1/projects/demo-test/databases/(default)/documents/cc";
   static const char *const kOrigins[] = {"http://localhost:3000", NULL};
 
@@ -13218,15 +13229,24 @@ static FEMU_TEST_NOINLINE void test_cors_with_cors(void) {
       CHECK(!og_header(r, "access-control-allow-credentials", v, sizeof(v)));
     }
   }
-  r = ao_send(&srv, cport, "OPTIONS", "/emulator/v1/projects/demo-test/oobCodes",
-              "Origin: http://localhost:3000\r\nAccess-Control-Request-Method: GET\r\nAccess-Control-Request-Headers: authorization\r\n",
-              "", resp, sizeof(resp));
-  CHECK(strstr(r, "204 No Content") != NULL);
-  cc_check_cors(r, "http://localhost:3000");
-  CHECK(og_header(r, "access-control-allow-headers", v, sizeof(v)) && !strcmp(v, "authorization"));
-  r = ao_send(&srv, cport, "GET", "/emulator/v1/projects/demo-test/oobCodes",
-              "Origin: http://localhost:3000\r\n", "", resp, sizeof(resp));
-  CHECK(strstr(r, "403 Forbidden") && strstr(r, "CONTROL_TOKEN_REQUIRED"));
+  const char *routes[] = {"/emulator/v1/projects/demo-test/oobCodes", "/emulator/v1/projects/demo-test/verificationCodes",
+                          "/emulator/v1/projects/demo-test/config"};
+  for (size_t i = 0; i < 3U; i++) {
+    r = ao_send(&srv, cport, "OPTIONS", routes[i],
+                "Origin: http://localhost:3000\r\nAccess-Control-Request-Method: GET\r\nAccess-Control-Request-Headers: authorization\r\n",
+                "", resp, sizeof(resp));
+    CHECK(strstr(r, "204 No Content"));
+    cc_check_cors(r, "http://localhost:3000");
+    CHECK(og_header(r, "access-control-allow-headers", v, sizeof(v)) && !strcmp(v, "authorization"));
+    r = ao_send(&srv, cport, "GET", routes[i], "Origin: http://localhost:3000\r\n", "", resp, sizeof(resp));
+    CHECK(strstr(r, "403 Forbidden") && strstr(r, "CONTROL_TOKEN_REQUIRED"));
+    snprintf(hdrs, sizeof(hdrs), "Origin: https://evil.example\r\nAuthorization: Bearer %s\r\n", srv.control_token);
+    og_check_refused(ao_send(&srv, cport, "GET", routes[i], hdrs, "", resp, sizeof(resp)));
+    snprintf(hdrs, sizeof(hdrs), "Origin: http://localhost:3000\r\nAuthorization: Bearer %s\r\n", srv.control_token);
+    r = ao_send(&srv, cport, "GET", routes[i], hdrs, "", resp, sizeof(resp));
+    CHECK(strstr(r, "200 OK"));
+    cc_check_cors(r, "http://localhost:3000");
+  }
   /* The data port's privileged routes keep refusing a page's preflight without CORS headers (a page needs the control
    * token there, which a preflight never carries). */
   r = ao_send(&srv, fport, "OPTIONS", "/emulator/v1/projects/demo-test/oobCodes",
