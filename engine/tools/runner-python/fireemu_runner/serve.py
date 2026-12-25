@@ -137,7 +137,11 @@ class RunnerRouter:
         route = self._routes.get((region, name))
         if route is None:
             return self._plain(start_response, "404 Not Found", f"no HTTP function {parts[1]}/{region}/{name}")
-        environ["SCRIPT_NAME"] = environ.get("SCRIPT_NAME", "") + "/".join(parts[:4])
+        environ["SCRIPT_NAME"] = ""
+        for key in ("RAW_URI", "REQUEST_URI"):
+            if key in environ:
+                path, separator, query = environ[key].partition("?")
+                environ[key] = "/" + "/".join(path.split("/", 4)[4:]) + separator + query
         environ["PATH_INFO"] = "/" + "/".join(parts[4:])
         # Nested Flask requests and functions-framework's final drain must share
         # one EOF boundary. Werkzeug already terminates dechunked input.

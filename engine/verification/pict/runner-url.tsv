@@ -1,0 +1,17 @@
+Generation	Ingress	Path
+1	direct	root
+2	hosting	redirect
+2	direct	root
+1	direct	nested
+1	hosting	redirect
+1	direct	query
+2	hosting	root
+2	hosting	query
+1	hosting	nested
+2	hosting	nested
+2	direct	query
+2	direct	nested
+1	direct	redirect
+2	direct	redirect
+1	hosting	root
+1	hosting	query

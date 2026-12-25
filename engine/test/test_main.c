@@ -15351,7 +15351,7 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
     } else {
       CHECK(strstr((const char *)resp, "200 OK") != NULL && strstr((const char *)resp, "\"httpMethod\": \"POST\"") != NULL);
       CHECK(strstr((const char *)resp, "\"name\": \"projects/demo-m7/locations/us-central1/queues/taskDelivery/tasks/"));
-      CHECK(strstr((const char *)resp, "\"task\":") == NULL);
+      CHECK(strstr((const char *)resp, "\"task\":{\"name\":\"/projects/demo-m7/locations/us-central1/queues/taskDelivery/tasks/") != NULL);
       CHECK(strstr((const char *)resp, regular_deadline ? "\"dispatchDeadline\": \"15.500s\"" : "\"dispatchDeadline\": \"45s\"") != NULL);
       CHECK(strstr((const char *)resp, someday ? "\"scheduleTime\": \"2023-11-14T22:15:02Z\"" :
                                                 "\"scheduleTime\": \"2023-11-14T22:15:00Z\"") != NULL);
@@ -31955,6 +31955,21 @@ static FEMU_TEST_NOINLINE void test_cors_marker_ends_with_reply(void) {
   static uint8_t resp[16384];
   bool closed = false;
   char req[1024];
+  const char *paths[] = {"/v1/projects/demo-test/apps/example:exchangeDebugToken",
+                         "/v1beta/projects/demo-test/apps/example:exchangeDebugToken", "/v1/capabilities"};
+  for (size_t i = 0; i < 3; ++i) {
+    for (int post = 0; post <= 1; ++post) {
+      snprintf(req, sizeof(req), "%s %s HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://localhost:3000\r\n"
+               "Authorization: Bearer %s\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+               post ? "POST" : "OPTIONS", paths[i], srv.control_token);
+      CHECK(loopback_exchange_eof(&srv, srv.bound_http_port, (const uint8_t *)req, strlen(req), resp, sizeof(resp)) > 0);
+      const char *headers[] = {"Access-Control-Allow-Origin:", "Access-Control-Allow-Credentials:", "Access-Control-Allow-Methods:"};
+      for (size_t j = 0; j < 3; ++j) {
+        const char *first = strcasestr((const char *)resp, headers[j]);
+        CHECK(first && !strcasestr(first + 1, headers[j]));
+      }
+    }
+  }
   snprintf(req, sizeof(req),
            "GET /v1/capabilities HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://localhost:3000\r\n\r\n"
            "PUT /v1/storage/rules HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: %u\r\n\r\n",

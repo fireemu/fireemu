@@ -10,6 +10,7 @@
    `fireemu/src/main.rs` `child_environment` 3330-3372 and `daemon.rs` 2832. */
 
 #include "femu_bearer.h"
+#include "femu_auth_keys.h"
 
 #define FEMU_TEST_SUITES_WIRING_1(X)       \
   X(test_wiring_1_issued_tokens)           \
@@ -949,6 +950,10 @@ static const char *w1_json_str(femu_arena_t *arena, const femu_json_val_t *obj, 
    before any token exists; a session that does not sign has no key; another method is 405. Nothing of the private
    half is in the answer. */
 static FEMU_TEST_NOINLINE void test_wiring_1_jwks(void) {
+  for (unsigned mask = 0; mask < 128U; ++mask) {
+    bool expected = (mask & 6U) != 0 || ((mask & 1U) && (mask & 120U));
+    CHECK(femu_auth_cert_route(mask & 1U, mask & 2U, mask & 4U, mask & 8U, mask & 16U, mask & 32U, mask & 64U) == expected);
+  }
   static const char *const k_paths[] = {"/.well-known/jwks.json",
                                         "/www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com"};
   static char resp[16384], first[16384];
@@ -1036,10 +1041,21 @@ static FEMU_TEST_NOINLINE void test_wiring_1_jwks(void) {
     body = strstr(resp, "\r\n\r\n");
     CHECK(strstr(resp, "HTTP/1.1 200 OK\r\n") == resp && body != NULL && strcmp(body + 4, signing ? first : "{\"keys\":[]}") == 0);
     static const char *const cert_paths[] = {
+      "/www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com",
       "/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com",
       "/identitytoolkit/v3/relyingparty/publicKeys", "/www.googleapis.com/identitytoolkit/v3/relyingparty/publicKeys",
       "/v1/sessionCookiePublicKeys", "/identitytoolkit.googleapis.com/v1/sessionCookiePublicKeys"
     };
+    for (size_t i = 0; i < 2U; ++i) {
+      char near[128];
+      strcpy(near, cert_paths[i]);
+      for (size_t j = 1; near[j]; ++j) {
+        char saved = near[j];
+        near[j] = '!';
+        CHECK(!femu_auth_cert_route(FEMU_CERT_INPUTS(&srv.services, femu_slice_from_cstr(near))));
+        near[j] = saved;
+      }
+    }
     if (signing) {
       for (size_t i = 0; i < sizeof cert_paths / sizeof cert_paths[0]; ++i) {
         for (int control = 0; control <= 1; ++control) {

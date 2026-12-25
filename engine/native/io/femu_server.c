@@ -2622,6 +2622,7 @@ static const char kDataPortExposedHeaders[] =
 static void send_cors_preflight(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req, bool data_port) {
   femu_http_header_t h[FEMU_CORS_MAX_HEADERS + 3U];
   size_t n = with_cors_headers(h, request_origin(req));
+  c->cors_reply = false; /* This preflight already supplies the complete CORS header set. */
   if (data_port) {
     h[n].name = femu_slice_from_cstr("Access-Control-Expose-Headers");
     h[n++].value = femu_slice_from_cstr(kDataPortExposedHeaders);

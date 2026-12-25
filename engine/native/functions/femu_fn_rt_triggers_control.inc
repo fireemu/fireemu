@@ -2852,7 +2852,7 @@ static const char *const k_task_retry_fields[] = {"maxAttempts", "maxRetryDurati
 static void rt_task_strict_answer(fn_dynbuf_t *out, const char *name, femu_slice_t url, const femu_json_val_t *http,
                                   femu_slice_t encoded, femu_slice_t schedule, femu_slice_t creation, femu_slice_t deadline,
                                   bool full, const femu_json_val_t *retry, const femu_fn_event_record_t *record,
-                                  femu_arena_t *arena) {
+                                  femu_slice_t admin_name, femu_arena_t *arena) {
   fn_db_puts(out, "{\n  \"name\": ");
   fn_db_put_json_str(out, name, strlen(name));
   fn_db_puts(out, ",\n  \"httpRequest\": {\n    \"url\": ");
@@ -2911,6 +2911,19 @@ static void rt_task_strict_answer(fn_dynbuf_t *out, const char *name, femu_slice
   fn_db_put_json_str(out, (const char *)creation.ptr, creation.len);
   fn_db_puts(out, ",\n  \"dispatchDeadline\": ");
   fn_db_put_json_str(out, (const char *)deadline.ptr, deadline.len);
+  if (admin_name.ptr) {
+    fn_db_puts(out, ",\"task\":{\"name\":");
+    fn_db_put_json_str(out, (const char *)admin_name.ptr, admin_name.len);
+    fn_db_puts(out, ",\"scheduleTime\":");
+    if (record && record->task_has_retry_schedule) {
+      char retry[40];
+      rt_task_timestamp_micros(record->task_retry_schedule, retry);
+      fn_db_put_json_str(out, retry, strlen(retry));
+    } else {
+      fn_db_put_json_str(out, (const char *)schedule.ptr, schedule.len);
+    }
+    fn_db_puts(out, "}");
+  }
   if (record) rt_task_attempt_summary(out, record, schedule);
   fn_db_printf(out, ",\n  \"view\": \"%s\"", full ? "FULL" : "BASIC");
   if (retry != NULL && retry->kind == FEMU_JSON_OBJECT) {
@@ -3432,8 +3445,7 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
   }
   fn_db_puts(&metadata, "}");
 
-  /* Firebase Admin uses the unversioned endpoint and reads task.name. Strict emits canonical `projects/...` (no
-   * leading slash) via `name` in `rt_task_strict_answer`; emulator keeps the leading slash for official parity. */
+  /* Firebase Admin uses the unversioned endpoint and reads task.name. Both profiles keep its leading slash. */
   femu_slice_t admin_name = {0};
   if (admin_route) {
     uint8_t *path = resource.len < SIZE_MAX ? femu_arena_alloc(arena, resource.len + 1U) : NULL;
@@ -3451,7 +3463,7 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
     if (fields.retry_text.len != 0U && femu_json_parse(fields.retry_text, arena, &retry) != FEMU_JSON_OK) answer->oom = true;
     rt_task_strict_answer(answer, name, femu_slice_from_cstr(uri), http, encoded->u.str_val,
         femu_slice_from_cstr(clock_text), femu_slice_from_cstr(creation), femu_slice_from_cstr(deadline_text), full, &retry,
-        NULL, arena);
+        NULL, admin_name, arena);
   } else {
     /* CreateTask returns a Task directly. Keep dispatch metadata independent of the response view. */
     if (femu_format_rfc3339(instant, true, creation, NULL) != FEMU_CLOCK_OK) {
@@ -3974,7 +3986,7 @@ static uint16_t rt_task_get(femu_fn_runtime_t *rt, const femu_fn_def_t *queue, f
         !schedule || schedule->kind != FEMU_JSON_STRING || !deadline || deadline->kind != FEMU_JSON_STRING ||
         !body || body->kind != FEMU_JSON_STRING) break;
     rt_task_strict_answer(answer, name, url->u.str_val, &task, body->u.str_val, schedule->u.str_val,
-        creation->u.str_val, deadline->u.str_val, full, rt_task_field(&task, "retryConfig"), record, arena);
+        creation->u.str_val, deadline->u.str_val, full, rt_task_field(&task, "retryConfig"), record, (femu_slice_t){0}, arena);
     return 200U;
   }
   rt_task_name_state_t held = rt_task_name_state(rt, queue, femu_slice_from_cstr(id), femu_slice_from_cstr(name));

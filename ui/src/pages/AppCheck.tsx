@@ -62,7 +62,7 @@ const AppCheck: Component = () => {
   );
 
   const [observed, { refetch: refetchObservations }] = createResource(
-    () => appState.session(),
+    () => enabled() && appState.session(),
     (session) => settle(appCheckObservations(session)),
   );
 
