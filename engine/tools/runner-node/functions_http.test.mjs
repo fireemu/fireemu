@@ -1,0 +1,114 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+
+const modules = process.env.FIREEMU_TEST_NODE_MODULES;
+const rows = await readFile(new URL("../../verification/pict/functions-http.tsv", import.meta.url), "utf8");
+function source(version, express) {
+  return `
+const handler = (req, res) => {
+  if (req.path === "/status") return res.set("X-Xhr", String(req.xhr)).sendStatus(204);
+  res.locals.version = ${version};
+  res.cookie("a", "one two").clearCookie("b").location("/next").vary("Accept").append("X-Test", "ok");
+  res.jsonp([res.locals.version, !!req.hostname, !!req.ip, req.protocol, req.secure, req.xhr,
+    req.is("json"), req.accepts("html", "json"), req.body.n, req.rawBody.length,
+    ${express ? 'require("express").request.isPrototypeOf(req) && require("express").response.isPrototypeOf(res)' : 'true'}]);
+};
+exports.api = ${express ? 'require("firebase-functions/v2/https").onRequest(handler)' :
+    'Object.assign(handler, { __endpoint: { platform: "gcfv2", httpsTrigger: {} } })'};`;
+}
+
+for (const row of rows.trim().split("\n").slice(1)) {
+  const [count, sdk, isolation] = row.split("\t");
+  const express = sdk === "yes";
+  test(row, { skip: express && !modules && "Set FIREEMU_TEST_NODE_MODULES for Express" }, async () => {
+    const root = await mkdtemp(join(tmpdir(), "functions-http-"));
+    try {
+      const bin = join(root, "fireemu");
+      await copyFile(new URL("../../build/femu_cli", import.meta.url), bin);
+      await mkdir(join(root, "runner-node"));
+      for (const [name, path] of [["index", "../../../tools/runner-node/index.mjs"], ["femu_runner", "./femu_runner.mjs"]]) {
+        await symlink(new URL(path, import.meta.url), join(root, "runner-node", name + ".mjs"));
+      }
+      const functions = [];
+      for (const name of ["api", "jobs"].slice(0, Number(count))) {
+        functions.push({ source: name, codebase: name, runtime: "nodejs22" });
+        await mkdir(join(root, name));
+        await writeFile(join(root, name, "package.json"), '{"main":"index.js"}');
+        if (express) await symlink(resolve(modules), join(root, name, "node_modules"));
+        await writeFile(join(root, name, "index.js"), source(1, express).replace("exports.api", "exports." + name));
+      }
+      await writeFile(join(root, "firebase.json"), JSON.stringify({ functions }));
+      await writeFile(join(root, "settings.json"), JSON.stringify({ schemaVersion: 1, functions: { isolation } }));
+      const command = isolation === "function" ? "exec" : "up";
+      const child = spawn(bin, [command, "--project", "demo-http", "--only", "functions", "--owner-stdin",
+        "--config", "settings.json", "--firebase-json", "firebase.json", "--ready-file", "ready.json",
+        "--http-port", "0", "--functions-port", "0", "--tasks-port", "0", "--eventarc-port", "0", "--ui-port", "auto", "--hub-port", "auto", "--logging-port", "0",
+        ...(command === "exec" ? ["--", process.execPath, "-e", "setTimeout(() => process.exit(1), 30000)"] : [])],
+        { cwd: root, env: { PATH: process.env.PATH, HOME: root, TMPDIR: root } });
+      let log = "";
+      for (const stream of [child.stdout, child.stderr]) stream.on("data", data => { log += data; });
+      const closed = new Promise(resolve => child.once("close", resolve));
+      try {
+        let ready;
+        for (let i = 0; i < 200 && child.exitCode === null && !ready; i++) {
+          await delay(50);
+          ready = await readFile(join(root, "ready.json"), "utf8").catch(() => null);
+        }
+        assert.ok(ready, log);
+        const info = JSON.parse(ready);
+        const url = "http://" + info.environment.FIREEMU_FUNCTIONS_HOST + "/demo-http/us-central1/api";
+        const status = await fetch(url + "/status");
+        assert.equal(status.status, 204);
+        assert.equal(status.headers.get("x-xhr"), "false");
+        assert.equal(await status.text(), "");
+        async function current() {
+          const r = await fetch(url + "?callback=cb", { method: "POST", body: '{"n":3}',
+            headers: { "Content-Type": "application/json", Accept: "application/json", "X-Requested-With": "XMLHttpRequest" } });
+          const body = await r.text();
+          assert.equal(r.status, 200, body);
+          assert.equal(r.headers.get("location"), "/next");
+          assert.equal(r.headers.get("x-test"), "ok");
+          assert.match(r.headers.get("vary"), /Accept/);
+          assert.match(r.headers.get("set-cookie"), /a=one%20two.*b=;.*Expires=/i);
+          const [version, ...values] = JSON.parse(body.match(/cb\((.*)\);/)[1]);
+          assert.deepEqual(values, [true, true, "http", false, true, "json", "json", 3, 7, true]);
+          return version;
+        }
+        assert.equal(await current(), 1);
+        if (count === "1") {
+          const file = join(root, "api/index.js");
+          for (const version of [2, 3]) {
+            await writeFile(file, source(version, express));
+            const start = Date.now();
+            while (await current() !== version) {
+              assert.ok(Date.now() - start < 2000, log);
+              await delay(50);
+            }
+            if (version === 2) {
+              await writeFile(file, "exports.api = (");
+              const logs = new URL("/v1/sessions/default/functions/logs", info.controlUrl);
+              let lines = "";
+              for (let i = 0; i < 40 && !lines.includes("reload refused"); i++) {
+                await delay(50);
+                const response = await fetch(logs, { headers: { Authorization: "Bearer " + info.controlToken } });
+                lines = await response.text();
+              }
+              assert.match(lines, /reload refused/);
+              assert.equal(await current(), 2);
+            }
+          }
+        }
+      } finally {
+        child.stdin.end();
+        await closed;
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+}

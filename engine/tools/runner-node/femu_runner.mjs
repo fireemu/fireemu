@@ -8,7 +8,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync, writeSync } from "node:fs";
-import { createServer, request as localHttpRequest } from "node:http";
+import { STATUS_CODES, createServer, request as localHttpRequest } from "node:http";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import timers from "node:timers";
@@ -1664,8 +1664,8 @@ function constantTimeSecretMatch(headerVal, expectedBuf) {
   return timingSafeEqual(candidate, expectedBuf);
 }
 
-// Use the codebase's Express parser so its strict JSON grammar and development error pages match the SDK.
-function jsonMiddleware(require) {
+// Use the codebase's Express installation, including SDK-local dependencies under pnpm.
+function loadExpress(require) {
   let express;
   try {
     express = require("express");
@@ -1676,6 +1676,10 @@ function jsonMiddleware(require) {
       return null;
     }
   }
+  return express;
+}
+
+function jsonMiddleware(express) {
   return express.json({
     limit: MAX_HTTP_BODY_BYTES,
     verify(req, _res, bytes) {
@@ -1840,8 +1844,127 @@ function mimeContentType(text) {
   return mime;
 }
 
+function matchesMediaType(pattern, value) {
+  const [type, subtype] = pattern.toLowerCase().split("/");
+  const [major, minor] = value.toLowerCase().split("/");
+  return (type === "*" || type === major) && (subtype === "*" || subtype === minor);
+}
+
+function fallbackHttp(req, res) {
+  const host = req.get("host");
+  req.hostname = host?.replace(/:\d+$/, "");
+  req.ip = req.socket.remoteAddress;
+  req.secure = !!req.socket.encrypted;
+  req.protocol = req.secure ? "https" : "http";
+  req.xhr = req.get("x-requested-with")?.toLowerCase() === "xmlhttprequest";
+  req.is = (...types) => {
+    if (!req.headers["transfer-encoding"] && !req.headers["content-length"]) return null;
+    const actual = req.get("content-type")?.split(";")[0].trim();
+    if (!actual) return false;
+    for (const type of types.flat()) {
+      if (matchesMediaType(type.includes("/") ? type : mimeLookup(type) || "", actual))
+        return type.includes("*") ? actual : type;
+    }
+    return false;
+  };
+  req.accepts = (...types) => {
+    const ranges = (req.get("accept") || "*/*").split(",").map(item => {
+      const [range, ...params] = item.trim().split(/\s*;\s*/);
+      const q = Number(params.find(p => p.startsWith("q="))?.slice(2) ?? 1);
+      return { range, q, specificity: range.split("/").filter(part => part !== "*").length };
+    });
+    if (!types.length) return ranges.filter(r => r.q > 0).sort((a, b) => b.q - a.q).map(r => r.range);
+    let best = false, quality = 0;
+    for (const type of types.flat()) {
+      const mime = type.includes("/") ? type : mimeLookup(type);
+      if (!mime) continue;
+      const match = ranges.filter(r => matchesMediaType(r.range, mime))
+        .sort((a, b) => b.specificity - a.specificity || b.q - a.q)[0];
+      if (match?.q > quality) {
+        quality = match.q;
+        best = type;
+      }
+    }
+    return best;
+  };
+  res.sendStatus = code => res.status(code).type("txt").send(STATUS_CODES[code] || String(code));
+  res.location = url => res.set("Location", encodeURI(String(url)).replace(/%25([\da-f]{2})/gi, "%$1"));
+  res.append = (name, value) => {
+    const old = res.get(name);
+    return res.set(name, old === undefined ? value : [].concat(old, value));
+  };
+  res.vary = field => {
+    const fields = String(res.get("Vary") || "").split(/,\s*/).filter(Boolean);
+    for (const name of [].concat(field)) {
+      if (!fields.some(f => f.toLowerCase() === name.toLowerCase())) fields.push(name);
+    }
+    return res.set("Vary", fields.includes("*") ? "*" : fields.join(", "));
+  };
+  res.cookie = (name, value, options = {}) => {
+    if (!/^[!#$%&'*+.^_`|~0-9a-z-]+$/i.test(name)) throw new TypeError("Invalid cookie name");
+    if (options.signed) throw new Error("Signed cookies require Express and a secret");
+    const text = typeof value === "object" ? "j:" + JSON.stringify(value) : String(value);
+    const parts = [name + "=" + encodeURIComponent(text)];
+    let expires = options.expires;
+    if (options.maxAge != null) {
+      expires = new Date(Date.now() + Number(options.maxAge));
+      parts.push("Max-Age=" + Math.floor(options.maxAge / 1000));
+    }
+    if (options.domain) parts.push("Domain=" + options.domain);
+    parts.push("Path=" + (options.path ?? "/"));
+    if (expires) parts.push("Expires=" + expires.toUTCString());
+    if (options.httpOnly) parts.push("HttpOnly");
+    if (options.secure) parts.push("Secure");
+    if (options.sameSite) parts.push("SameSite=" + (options.sameSite === true ? "Strict" : options.sameSite));
+    return res.append("Set-Cookie", parts.join("; "));
+  };
+  res.clearCookie = (name, options) => res.cookie(name, "", { ...options, maxAge: undefined, expires: new Date(1) });
+  res.jsonp = value => {
+    const name = req.query.callback;
+    const callback = (Array.isArray(name) ? name[0] : name)?.replace(/[^\[\]\w$.]/g, "");
+    if (!callback) return res.json(value);
+    const json = JSON.stringify(value)?.replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029") ?? "";
+    return res.set("X-Content-Type-Options", "nosniff").type("text/javascript")
+      .send(`/**/ typeof ${callback} === 'function' && ${callback}(${json});`);
+  };
+}
+
 function decorateExpressLike(req, res, rawBody) {
   req.rawBody = rawBody;
+  const ct = String(req.headers["content-type"] || "").toLowerCase();
+  if (rawBody.length === 0) {
+    req.body = {};
+  } else if (ct.includes("application/json") || ct.includes("+json")) {
+    if (req.body === undefined) req.body = JSON.parse(rawBody.toString("utf8"));
+  } else if (ct.includes("application/x-www-form-urlencoded")) {
+    const form = {};
+    for (const [k, v] of new URLSearchParams(rawBody.toString("utf8")).entries()) {
+      form[k] = v;
+    }
+    req.body = form;
+  } else if (ct.startsWith("text/")) {
+    req.body = rawBody.toString("utf8");
+  } else {
+    req.body = rawBody;
+  }
+
+  req.res = res;
+  res.req = req;
+  req.baseUrl = "";
+  req.params = {};
+  res.locals = Object.create(null);
+  if (expressApp) {
+    Object.setPrototypeOf(req, expressApp.request);
+    Object.setPrototypeOf(res, expressApp.response);
+    // Express 4 fills query in router middleware. Express 5 provides a getter.
+    if (!("query" in req)) {
+      const parse = expressApp.get("query parser fn");
+      const query = req.url.indexOf("?");
+      req.query = parse && query >= 0 ? parse(req.url.slice(query + 1)) : {};
+    }
+    return;
+  }
+
   const qIdx = req.url.indexOf("?");
   req.path = qIdx >= 0 ? req.url.slice(0, qIdx) : req.url;
   const qs = qIdx >= 0 ? req.url.slice(qIdx + 1) : "";
@@ -1862,23 +1985,7 @@ function decorateExpressLike(req, res, rawBody) {
     return req.headers[lower];
   };
 
-  const ct = String(req.headers["content-type"] || "").toLowerCase();
-  if (rawBody.length === 0) {
-    req.body = {};
-  } else if (ct.includes("application/json") || ct.includes("+json")) {
-    if (req.body === undefined) req.body = JSON.parse(rawBody.toString("utf8"));
-  } else if (ct.includes("application/x-www-form-urlencoded")) {
-    const form = {};
-    for (const [k, v] of new URLSearchParams(rawBody.toString("utf8")).entries()) {
-      form[k] = v;
-    }
-    req.body = form;
-  } else if (ct.startsWith("text/")) {
-    req.body = rawBody.toString("utf8");
-  } else {
-    req.body = rawBody;
-  }
-
+  fallbackHttp(req, res);
   res.status = (code) => {
     res.statusCode = code;
     return res;
@@ -2604,7 +2711,7 @@ async function deliverSchedule(fn, { jobName, scheduleTime }) {
 
 // --- Background Event Invocation (`invoke` -> `result`) ---
 let firestoreRequire;
-let parseJsonBody;
+let expressApp, parseJsonBody;
 let firestoreCodec;
 
 function eventTimestamp(text) {
@@ -2968,7 +3075,11 @@ async function main() {
   callableSdkInstalled = callableInstrumentation.sdkInstalled;
   const adminAppCheck = await instrumentAdminAppCheck(args.source, adminChannel);
   firestoreRequire = createRequire(join(args.source, "package.json"));
-  parseJsonBody = jsonMiddleware(firestoreRequire);
+  const express = loadExpress(firestoreRequire);
+  if (express) {
+    expressApp = express();
+    parseJsonBody = jsonMiddleware(express);
+  }
   const modNs = await loadUserModule(args.source);
   const httpsErrorCtors = await resolveHttpsErrorCtors(args.source);
   const collected = collectFunctions(modNs);
