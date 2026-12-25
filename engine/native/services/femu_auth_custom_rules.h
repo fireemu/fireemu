@@ -22,13 +22,12 @@ static inline uint32_t femu_auth_custom_input(bool production, bool string, size
   return production ? 2U : 1U;
 }
 
-/* A JWT without a signature is unsigned: `alg` "none", or any other name when no signer is configured, as the Admin
- * SDKs write one for an emulator. With trusted signers a token that names an algorithm is a signed one whose signature
- * is missing. A signature of any length is never unsigned. */
-static inline bool femu_auth_unsigned_jwt(bool alg_string, bool alg_none, bool signers, size_t signature_len)
-  _ensures(return == (alg_string && signature_len == 0 && (alg_none || !signers)))
+/* Java Admin SDK emulator tokens use RS256 with an empty signature. Keep other named algorithms on the
+ * verification path when signers are configured. A nonempty signature always requires verification. */
+static inline bool femu_auth_unsigned_jwt(bool alg_string, bool alg_none, bool rs256, bool signers, bool allow_unsigned, size_t signature_len)
+  _ensures(return == (alg_string && signature_len == 0 && (alg_none || !signers || (rs256 && allow_unsigned))))
 {
-  return alg_string && signature_len == 0U && (alg_none || !signers);
+  return alg_string && signature_len == 0U && (alg_none || !signers || (rs256 && allow_unsigned));
 }
 
 /* An unsigned JWT never falls through to signed verification. Configured signers take priority over JSON. */

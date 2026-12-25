@@ -18219,7 +18219,7 @@ static FEMU_TEST_NOINLINE void test_m8_admin_account_lifecycle(void) {
       {"{\"email\":\"ALICE@example.com\"}", "EMAIL_EXISTS"},
       {"{\"phoneNumber\":\"+15555550001\"}", "PHONE_NUMBER_EXISTS"},
       {"{\"phoneNumber\":\"5555550001\"}", "INVALID_PHONE_NUMBER : Invalid format."},
-      {"{\"password\":\"password123\"}", "INVALID_ARGUMENT : password requires an email"},
+      {"{\"password\":\"12345\"}", "WEAK_PASSWORD"},
       {"{\"email\":\"weak@example.com\",\"password\":\"12345\"}", "WEAK_PASSWORD"},
       {"{\"displayName\":\"a\\u0000b\"}", "INVALID_ARGUMENT : displayName must not contain control characters"},
       {"{\"photoUrl\":\"a\\u001fb\"}", "INVALID_ARGUMENT : photoUrl must not contain control characters"},

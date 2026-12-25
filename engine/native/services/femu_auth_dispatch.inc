@@ -1009,6 +1009,41 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     *out_body = femu_slice_from_cstr("{\"error\":{\"code\":413,\"message\":\"PAYLOAD_TOO_LARGE\"}}");
     return true;
   }
+  /* Normalize client forms before project and tenant selection so every handler sees the same fields. */
+  femu_http1_req_t normalized;
+  femu_slice_t media;
+  static const uint8_t form_type[] = "application/x-www-form-urlencoded";
+  if (!svc->profile.production_exact && req->body.len > 0U && req->body.len <= FEMU_AUTH_MAX_BODY_BYTES &&
+      auth_is_end_user_route(rp) && !femu_slice_eq(rp->segments[0], femu_slice_from_cstr("securetoken.googleapis.com")) &&
+      auth_header_value(req, "content-type", &media) &&
+      femu_svc_ieq(media.ptr, femu_svc_find(media.ptr, 0U, media.len, ';'), form_type, sizeof(form_type) - 1U)) {
+    femu_qparams_t fields;
+    femu_svc_parse_qparams(req->body, arena, &fields);
+    if (arena->allocation_failed) return auth_reply_oom(arena, AUTH_OUT);
+    if (fields.count == 0U || fields.count != femu_svc_count_qparams(req->body) ||
+        femu_svc_find(req->body.ptr, 0U, req->body.len, '=') == req->body.len) {
+      return auth_reply_invalid(arena, "Malformed form", AUTH_OUT);
+    }
+    femu_sbuf_t json;
+    femu_sbuf_init(&json, arena, 256U);
+    (void)femu_sbuf_put_byte(&json, '{');
+    for (size_t i = 0U; i < fields.count; i++) {
+      if (i != 0U) (void)femu_sbuf_put_byte(&json, ',');
+      (void)femu_sbuf_put_json_str(&json, fields.keys[i]);
+      (void)femu_sbuf_put_byte(&json, ':');
+      femu_slice_t value = fields.vals[i];
+      if (femu_slice_eq(fields.keys[i], femu_slice_from_cstr("returnSecureToken")) &&
+          (femu_slice_eq(value, femu_slice_from_cstr("true")) || femu_slice_eq(value, femu_slice_from_cstr("false")))) {
+        (void)femu_sbuf_put(&json, value.ptr, value.len);
+      } else {
+        (void)femu_sbuf_put_json_str(&json, value);
+      }
+    }
+    (void)femu_sbuf_put_byte(&json, '}');
+    normalized = *req;
+    if (!femu_sbuf_finish_arena(&json, &normalized.body)) return auth_reply_oom(arena, AUTH_OUT);
+    req = &normalized;
+  }
   /* Production's front end routes by method and path, so a method without an RPC is a page not found before any credential
    * is read. */
   if (strict_body && auth_admin_v2_no_rpc(rp, req->method)) return auth_reply_not_found(AUTH_OUT);

@@ -318,6 +318,22 @@ static FEMU_TEST_NOINLINE void test_strict_auth_2_session_rsa(void) {
       sac_open(&e, (sac_profile_t)p);
       e.svc.profile.id_token_signing_session_rsa = signed_mode == 1;
       bool strict = p != SAC_EMULATOR;
+      CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts", "{\"password\":\"123456\"}") == 200U);
+      CHECK(sa2_member(&e, "localId")[0] != '\0');
+      {
+        femu_http_header_t form = {femu_slice_from_cstr("Content-Type"),
+                                   femu_slice_from_cstr(signed_mode ? "Application/X-Www-Form-Urlencoded; charset=UTF-8"
+                                                                  : "application/x-www-form-urlencoded")};
+        uint16_t status = m6_dispatch_req(&e.svc, &e.arena, e.c.now, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp",
+                              "key=k", &form, 1U, femu_slice_from_cstr("email=a%40b.co&password=123456%2B+a&returnSecureToken=true"),
+                              e.c.xh, &e.c.xhc, &e.c.body);
+        CHECK(status == (p == SAC_EXACT ? 400U : 200U));
+      }
+      if (p != SAC_EXACT) {
+        CHECK(strcmp(sa2_member(&e, "email"), "a@b.co") == 0);
+        CHECK(sa2_member(&e, "idToken")[0] != '\0');
+        CHECK(sac_client(&e, "signInWithPassword", "{\"email\":\"a@b.co\",\"password\":\"123456+ a\",\"returnSecureToken\":true}") == 200U);
+      }
       CHECK(sac_client(&e, "signUp",
                        "{\"email\":\"rich@example.com\",\"password\":\"secret-1\",\"displayName\":\"Rich User\","
                        "\"returnSecureToken\":true}") == 200U);
@@ -655,7 +671,8 @@ static FEMU_TEST_NOINLINE void test_strict_auth_2_custom_token(void) {
       } else {
         CHECK(sa2_refused_with(&e, st, production ? "INVALID_CUSTOM_TOKEN" : "INVALID_CUSTOM_TOKEN : Invalid assertion format"));
       }
-      /* An unsigned token: refused under productionExact, taken otherwise. */
+      /* An explicit override cannot enable unsigned JWTs under productionExact. */
+      if (exact && trusted) e.svc.profile.auth_allow_unsigned_custom_tokens = true;
       st = sa2_custom_sign_in(&e, unsigned_good);
       if (exact) {
         CHECK(sa2_refused_with(&e, st, "INVALID_CUSTOM_TOKEN"));
@@ -663,14 +680,14 @@ static FEMU_TEST_NOINLINE void test_strict_auth_2_custom_token(void) {
         CHECK(sac_is(&e, st, 200U, "\"isNewUser\":true"));
       }
       /* The Admin SDK for Java signs with an empty signature against an emulator and still names RS256 in the header.
-       * Such a token is unsigned; with trusted signers configured it is a signed token whose signature is missing. */
+       * An enabled unsigned-token policy accepts this header even with trusted signers. */
       static const char *const kUnsignedHeaders[] = {"{\"alg\":\"RS256\"}", "{\"alg\":\"RS256\",\"typ\":\"JWT\"}",
                                                      "{\"alg\":\"HS256\"}"};
       for (size_t h = 0U; h < sizeof(kUnsignedHeaders) / sizeof(kUnsignedHeaders[0]); h++) {
         const char *uid_json = h == 0U ? "\"java-0\"" : h == 1U ? "\"java-1\"" : "\"java-2\"";
         const char *claims = sa2_ct_claims(&e, kSa2OwnSigner, uid_json, t0 - 10, 3600, ",\"claims\":{\"role\":\"admin\"}");
         st = sa2_custom_sign_in(&e, sa2_make_jwt(&e.arena, kUnsignedHeaders[h], claims, NULL));
-        if (trusted == 1) {
+        if (trusted == 1 && (exact || h == 2U)) {
           CHECK(st == 400U && sac_has(&e, "INVALID_CUSTOM_TOKEN"));
         } else if (exact) {
           CHECK(sa2_refused_with(&e, st, "INVALID_CUSTOM_TOKEN"));
@@ -748,7 +765,8 @@ static FEMU_TEST_NOINLINE void test_strict_auth_2_custom_token(void) {
         CHECK(sa2_refused_with(&e, sa2_custom_sign_in(&e, tampered), "INVALID_CUSTOM_TOKEN"));
         char *stripped = (char *)sa2_cstr(&e.arena, femu_slice_from_cstr(good));
         strrchr(stripped, '.')[1] = '\0';
-        CHECK(sa2_refused_with(&e, sa2_custom_sign_in(&e, stripped), "INVALID_CUSTOM_TOKEN : Missing signature."));
+        if (!exact) CHECK(sa2_custom_sign_in(&e, stripped) == 200U);
+        else CHECK(sa2_refused_with(&e, sa2_custom_sign_in(&e, stripped), "INVALID_CUSTOM_TOKEN : Missing signature."));
         const char *claims = sa2_ct_claims(&e, kSa2OwnSigner, "\"u-4\"", t0, 3600, "");
         CHECK(sa2_refused_with(&e,
                                sa2_custom_sign_in(&e, sa2_make_jwt(&e.arena, "{\"alg\":\"RS256\",\"kid\":\"other\"}", claims,
@@ -1416,7 +1434,8 @@ static FEMU_TEST_NOINLINE void test_strict_auth_2_token_shapes(void) {
     const char *token = sa2_make_jwt(&e.arena, variant == 2 ? "{\"alg\":\"RS256\",\"typ\":\"JWT\"}" : kSa2Rs256,
                                      sa2_ct_claims(&e, issuer, "\"shape-1\"", t0 - 10, 3600, ""), &kSa2TestSigner);
     CHECK(sa2_custom_sign_in(&e, token) == 200U);
-    /* Missing signature, and too few or too many segments. */
+    /* Require signatures even outside productionExact. */
+    e.svc.profile.auth_allow_unsigned_custom_tokens = false;
     const char *unsigned_token = sa2_make_jwt(&e.arena, kSa2Rs256, sa2_ct_claims(&e, issuer, "\"shape-2\"", t0 - 10, 3600, ""), NULL);
     CHECK(sa2_refused_with(&e, sa2_custom_sign_in(&e, unsigned_token), "INVALID_CUSTOM_TOKEN : Missing signature."));
     static const char *const kShapes[] = {"abc", "abc.def", "a.b.c.d"};
