@@ -330,3 +330,21 @@ test("overlapping drains each check due timers after the prior budget", async ()
     assert.deepEqual(runs.map(run => run.timers.executed), [1, 1, 0]);
   }, { FIREEMU_CLOCK_FOLLOWING: "0", FIREEMU_CLOCK_ELAPSED_NANOS: "0" });
 });
+
+test("queued drains run after a timer throws", async () => {
+  await withRunner(`
+    setTimeout(() => { throw new Error("timer failed"); }, 1);
+    setTimeout(() => {}, 2);
+    exports.http = Object.assign((req, res) => res.end("ok"), {
+      __endpoint: { platform: "gcfv2", region: ["us-east1"], httpsTrigger: {} }
+    });
+  `, async (_manifest, _call, _port, _log, _invoke, batch) => {
+    const [, ...runs] = await batch([
+      { type: "clock:set", instantNanos: "10000000", elapsedNanos: "10000000", following: false },
+      ...Array.from({ length: 3 }, () => ({ type: "clock:runDue", budget: 1 })),
+    ]);
+    assert.match(runs.shift().error, /timer failed/);
+    for (const run of runs) assert.equal(run.error, undefined);
+    assert.deepEqual(runs.map(run => run.timers.executed), [1, 0]);
+  }, { FIREEMU_CLOCK_FOLLOWING: "0", FIREEMU_CLOCK_ELAPSED_NANOS: "0" });
+});

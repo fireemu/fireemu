@@ -28398,46 +28398,51 @@ static FEMU_TEST_NOINLINE void test_m8_token_audience_per_project(void) {
   CHECK(aud_listen(&svc, &arena, "projects/p1/databases/(default)", "projects/p1/databases/(default)/documents/c/d",
                    tok_other) == 16U);
 
-  /* 同じバージョンでも世代が変わったら再同期し、破損したトークンは拒否する。 */
-  svc.profile.kind = FEMU_PROFILE_STRICT;
-  uint8_t resume[16] = {0};
-  for (unsigned pass = 0; pass < 5; pass++) {
-    if (pass == 2) {
-      femu_services_bump_incarnation(&svc);
-      femu_services_bump_incarnation(&svc);
-    }
-    if (pass == 3) resume[0] ^= 1U;
-    if (pass == 4) { resume[0] ^= 1U; resume[15] ^= 1U; }
-    uint8_t docs[128], target[192], req[300];
-    size_t dn = m5_pb_cstr(docs, 2U, "projects/p1/databases/(default)/documents/c/d");
-    size_t tn = m5_pb_bytes(target, 3U, docs, dn);
-    if (pass) tn += m5_pb_bytes(target + tn, 4U, resume, sizeof(resume));
-    tn += m5_pb_varint_field(target + tn, 5U, 1U);
-    size_t rn = m5_pb_cstr(req, 1U, "projects/p1/databases/(default)");
-    rn += m5_pb_bytes(req + rn, 2U, target, tn);
-    femu_grpc_listen_stream_t *ls = femu_services_listen_stream_create(&svc);
-    CHECK(ls != NULL);
-    uint32_t st = 99U;
-    const char *msg = NULL;
-    uint8_t *frames = NULL;
-    size_t len = 0U;
-    CHECK(femu_services_listen_stream_step(&svc, ls, femu_slice_from_cstr("Bearer owner"), femu_slice_from_bytes(req, rn),
-                                          now, &arena, &st, &msg, &frames, &len));
-    CHECK(st == FEMU_GRPC_OK);
-    bool reset = false, refused = false, issued = false, current = false;
-    for (size_t k = 0; k + 4 <= len; k++) {
-      if (!memcmp(frames + k, "\x08\x04\x10\x01", 4)) reset = true;
-      if (!memcmp(frames + k, "\x08\x03\x10\x01", 4)) current = true;
-      if (k + 16 <= len && !memcmp(frames + k, "bad resume token", 16)) refused = true;
-      if (!pass && k + 18 <= len && frames[k] == 0x22 && frames[k + 1] == 16) {
-        memcpy(resume, frames + k + 2, 16);
-        issued = true;
+  for (unsigned mode = 0; mode < 3; mode++) {
+    /* 同じバージョンでも世代が変わったら再同期し、破損したトークンは拒否する。 */
+    bool web = mode != 0U, strict = mode != 2U;
+    svc.profile.kind = strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR;
+    size_t token_len = web ? 48U : 16U;
+    uint8_t resume[48] = {0};
+    for (unsigned pass = 0; pass < 5; pass++) {
+      if (pass == 2) {
+        femu_services_bump_incarnation(&svc);
+        femu_services_bump_incarnation(&svc);
       }
+      if (pass == 3) resume[0] ^= 1U;
+      if (pass == 4) { resume[0] ^= 1U; resume[token_len - 1U] ^= 1U; }
+      uint8_t docs[128], target[192], req[300];
+      size_t dn = m5_pb_cstr(docs, 2U, "projects/p1/databases/(default)/documents/c/d");
+      size_t tn = m5_pb_bytes(target, 3U, docs, dn);
+      if (pass) tn += m5_pb_bytes(target + tn, 4U, resume, token_len);
+      tn += m5_pb_varint_field(target + tn, 5U, 1U);
+      size_t rn = m5_pb_cstr(req, 1U, "projects/p1/databases/(default)");
+      rn += m5_pb_bytes(req + rn, 2U, target, tn);
+      femu_grpc_listen_stream_t *ls = web ? femu_services_wc_listen_stream_create(&svc) : femu_services_listen_stream_create(&svc);
+      CHECK(ls != NULL);
+      uint32_t st = 99U;
+      const char *msg = NULL;
+      uint8_t *frames = NULL;
+      size_t len = 0U;
+      CHECK(femu_services_listen_stream_step(&svc, ls, femu_slice_from_cstr("Bearer owner"), femu_slice_from_bytes(req, rn),
+                                            now, &arena, &st, &msg, &frames, &len));
+      CHECK(st == FEMU_GRPC_OK);
+      bool reset = false, refused = false, issued = false, current = false;
+      for (size_t k = 0; k + 4 <= len; k++) {
+        if (!memcmp(frames + k, "\x08\x04\x10\x01", 4)) reset = true;
+        if (!memcmp(frames + k, "\x08\x03\x10\x01", 4)) current = true;
+        if (k + 16 <= len && !memcmp(frames + k, "bad resume token", 16)) refused = true;
+        if (!pass && k + 2 + token_len <= len && frames[k] == 0x22 && frames[k + 1] == token_len) {
+          memcpy(resume, frames + k + 2, token_len);
+          issued = true;
+        }
+      }
+      CHECK(pass || issued);
+      bool reject = strict && pass >= 3;
+      CHECK(reset == (pass >= 2 && !reject) && refused == reject && current == !reject);
+      free(frames);
+      femu_services_listen_stream_destroy(ls);
     }
-    CHECK(pass || issued);
-    CHECK(reset == (pass == 2) && refused == (pass >= 3) && current == (pass < 3));
-    free(frames);
-    femu_services_listen_stream_destroy(ls);
   }
   svc.profile.kind = FEMU_PROFILE_EMULATOR;
 

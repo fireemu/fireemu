@@ -1481,6 +1481,28 @@ static const char k_w1r_rules[] =
    成功後は元のテナントが消え、同じIDを指定して再作成しても元のアカウントは戻らない。 */
 static FEMU_TEST_NOINLINE void test_wiring_1_reset_restore_whole(void) {
   static w1r_env_t x;
+  {
+    femu_server_config_t cfg;
+    s3_config(&cfg, false, false);
+    CHECK(femu_server_init(&x.srv, &cfg));
+    femu_vclock_init_frozen(&x.srv.clock, femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 123456000U), true);
+    const char *rules = "{\"source\":\"rules_version = '2'; service cloud.firestore { match /databases/{db}/documents/c/{id} { "
+        "allow write: if request.resource.data.ts == request.time; allow read: if resource.data.ts == request.time; } }\"}";
+    CHECK(s3_is(s3_ctl(&x.srv, "PUT", "/v1/rules", NULL, rules, x.resp, sizeof(x.resp)), 200U, "{\"loaded\":true}"));
+    s3_ctl(&x.srv, "POST", "/v1/sessions/default/snapshots", NULL, "{\"name\":\"before\"}", x.resp, sizeof(x.resp));
+    CHECK(strstr(x.resp, "HTTP/1.1 200 ") == x.resp);
+    CHECK(femu_vclock_set(&x.srv.clock, femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS + 30LL * 86400LL, 123456000U),
+                          false, femu_i128_zero()) == FEMU_CLOCK_OK);
+    CHECK(w1r_data(&x, "PATCH", W1R_DOCS "future", true, "{}") == 200U);
+    s3_ctl(&x.srv, "POST", "/v1/sessions/default/snapshots/before:restore", NULL, "{}", x.resp, sizeof(x.resp));
+    CHECK(strstr(x.resp, "HTTP/1.1 200 ") == x.resp);
+    CHECK(w1r_data(&x, "POST", "/v1/projects/demo-test/databases/(default)/documents:commit", false,
+        "{\"writes\":[{\"update\":{\"name\":\"projects/demo-test/databases/(default)/documents/c/now\"},"
+        "\"updateTransforms\":[{\"fieldPath\":\"ts\",\"setToServerValue\":\"REQUEST_TIME\"}]}]}") == 200U);
+    CHECK(w1r_data(&x, "GET", W1R_DOCS "now", false, NULL) == 200U);
+    CHECK(strstr(x.resp, "\"timestampValue\":\"2026-08-29T12:01:00.123456Z\""));
+    femu_server_destroy(&x.srv);
+  }
   for (int restore = 0; restore < 2; restore++) {
     memset(&x, 0, sizeof(x));
     CHECK(femu_arena_init(&x.arena, 4U * 1024U * 1024U));
@@ -1615,7 +1637,7 @@ static FEMU_TEST_NOINLINE void test_wiring_1_unsigned_epoch(void) {
         CHECK(!w1_storage_has(&x, "eyJ"));
       }
 
-      if (restore) CHECK(femu_services_restore(&x.e.svc, femu_slice_from_cstr("cp")) == FEMU_STORE_OK);
+      if (restore) CHECK(femu_services_restore(&x.e.svc, femu_slice_from_cstr("cp"), NULL) == FEMU_STORE_OK);
       else CHECK(femu_services_reset_all(&x.e.svc));
       /* Before the account is there again: Storage refuses the token of before (no such account); Firestore does
          not read the account. */

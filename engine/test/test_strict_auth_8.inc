@@ -1098,7 +1098,7 @@ static void a8_continuation_generation_row(bool named, const char *transition, b
   } else if (strcmp(transition, "restore") == 0) {
     if (target_daemon) {
       CHECK(femu_services_checkpoint(&e->svc, snap) == FEMU_STORE_OK);
-      CHECK(femu_services_restore(&e->svc, snap) == FEMU_STORE_OK);
+      CHECK(femu_services_restore(&e->svc, snap, NULL) == FEMU_STORE_OK);
     } else {
       CHECK(femu_session_scope_capture(&e->svc, a.reg, target_id, snap, "c", NULL, NULL) == 200U);
       CHECK(femu_session_scope_restore(&e->svc, a.reg, target_id, snap, NULL) == 200U);

@@ -1078,7 +1078,7 @@ static bool sa5_legacy_row(const sa5_legacy_row_t *row) {
         CHECK(femu_services_reset_all(&e.svc));
         sa5_legacy_fixture(&e);
       } else {
-        CHECK(femu_services_restore(&e.svc, femu_slice_from_cstr("cp")) == FEMU_STORE_OK);
+        CHECK(femu_services_restore(&e.svc, femu_slice_from_cstr("cp"), NULL) == FEMU_STORE_OK);
       }
       /* The store after it has issued a legacy token of its own. */
       CHECK(strlen(sa5_legacy_sign_in(&e, "h@example.com")) > 0U);
@@ -2705,7 +2705,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_session_key_lifecycle(void) {
     CHECK(sa5_ok(&e, sac_client(&e, "signInWithPassword", "{\"email\":\"sk1@example.com\",\"password\":\"password123\",\"returnSecureToken\":true}")));
     const char *before = sa2_member(&e, "idToken");
     if (restore) {
-      CHECK(femu_services_restore(&e.svc, femu_slice_from_cstr("cp-sk")) == FEMU_STORE_OK);
+      CHECK(femu_services_restore(&e.svc, femu_slice_from_cstr("cp-sk"), NULL) == FEMU_STORE_OK);
     } else {
       CHECK(femu_services_reset_all(&e.svc));
     }

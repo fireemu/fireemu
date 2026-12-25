@@ -4828,7 +4828,7 @@ static femu_svc_err_t listen_snapshot(femu_services_t *svc, femu_grpc_listen_str
                                       femu_i128_t now, uint64_t *version, femu_i128_t *read_ns) {
   femu_slice_t project = femu_slice_from_bytes((const uint8_t *)ls->project_id, ls->project_id_len);
   femu_slice_t database = femu_slice_from_bytes((const uint8_t *)ls->database_id, ls->database_id_len);
-  const femu_fs_timeline_t *timeline = fs_timeline_get(svc, project, database);
+  femu_fs_timeline_t *timeline = fs_timeline_get(svc, project, database);
   if (timeline == NULL) return FEMU_SVC_ERR_OOM;
   /* 両トランスポートで世代を版に含める。WebChannelのMACは置換後も同じスコープで検証する。 */
   uint8_t packed[8], snapshot[8];
@@ -4852,7 +4852,7 @@ static femu_svc_err_t listen_snapshot(femu_services_t *svc, femu_grpc_listen_str
     }
   }
   /* Listen snapshots (both WebChannel and gRPC) sample the database clock without raising the commit floor. */
-  *read_ns = fs_timeline_read_instant(svc, timeline, now);
+  *read_ns = fs_timeline_read_instant(timeline, now);
   return FEMU_SVC_OK;
 }
 
@@ -5609,7 +5609,6 @@ bool femu_services_listen_stream_step_to(femu_services_t *svc,
                   memcmp(resume_tok_sl.ptr + 8U, expected, sizeof(expected)) == 0;
         }
         uint32_t action = femu_wc_resume_action(valid, strict && has_resume_tok,
-                                                ls->webchannel && resume_tok_sl.len == WC_TOKEN_BYTES,
                                                 version, snapshot_version);
         if (action == FEMU_WC_RESUME_REFUSE) {
           listen_target_clear(slot);

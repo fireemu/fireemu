@@ -1567,7 +1567,8 @@ static bool issue_user_tokens_ex(const femu_services_t *svc,
     for (size_t i = 0U; i < u->custom_claims->u.object_val.count; i++) {
       femu_slice_t ck = u->custom_claims->u.object_val.members[i].key;
       if (FEMU_AUTH_NAMED(ck, kAuthStandardClaims) ||
-          auth_strict_claim_taken(u->display_name.len > 0U, u->photo_url.len > 0U,
+          auth_strict_claim_taken(u->email.len > 0U, u->phone_number.len > 0U,
+                                  u->display_name.len > 0U, u->photo_url.len > 0U,
                                   strict && femu_slice_eq(sign_in_provider, femu_slice_from_cstr("anonymous")), ck.ptr, ck.len)) {
         continue;
       }
@@ -1590,7 +1591,8 @@ static bool issue_user_tokens_ex(const femu_services_t *svc,
     for (size_t i = 0U; i < session_claims_opt->u.object_val.count; i++) {
       femu_slice_t ck = session_claims_opt->u.object_val.members[i].key;
       if (FEMU_AUTH_NAMED(ck, kAuthStandardClaims) ||
-          auth_strict_claim_taken(u->display_name.len > 0U, u->photo_url.len > 0U,
+          auth_strict_claim_taken(u->email.len > 0U, u->phone_number.len > 0U,
+                                  u->display_name.len > 0U, u->photo_url.len > 0U,
                                   strict && femu_slice_eq(sign_in_provider, femu_slice_from_cstr("anonymous")), ck.ptr, ck.len)) {
         continue;
       }

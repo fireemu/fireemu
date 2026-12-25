@@ -58,7 +58,7 @@ def exercise(binary, profile, operation, kind, scope):
         resumed = Subscription(host, target)
         rows = resumed.until(
             lambda events: resume_finished(events) or any(target_change(e) == ("REMOVE", [2]) for e in events))
-        if kind == "tampered":
+        if kind == "tampered" and profile == "strict":
             assert event_sequence(rows) == [("REMOVE", [2])], rows
             cause = rows[0]["targetChange"]["cause"]
             assert cause["code"] == 3 and cause["message"] == "bad resume token", rows

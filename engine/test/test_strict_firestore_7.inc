@@ -715,6 +715,25 @@ static void sf7_rules(sf_ctx_t *c, const char *matches) {
 }
 
 static FEMU_TEST_NOINLINE void test_strict_firestore_7_list_proofs(void) {
+  {
+    sf_ctx_t c;
+    sf_open(&c, FEMU_PROFILE_EMULATOR);
+    c.now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 123456789U);
+    femu_slice_t rb;
+    CHECK(fsc_req(&c.svc, &c.arena, femu_i128_from_sec_nanos(1893456000LL, 0U), "PATCH",
+                  "/v1/projects/p1/databases/future/documents/t/a", "", "owner", "{}", &rb) == 200U);
+    femu_fs_timeline_reset_database(&c.svc, femu_slice_from_cstr("p1"), femu_slice_from_cstr("future"), true);
+    femu_services_bump_incarnation(&c.svc);
+    sf7_rules(&c, "match /t/{id} { allow write: if request.resource.data.ts == request.time; allow read: if resource.data.ts <= request.time; }");
+    const char *write = "{\"writes\":[{\"update\":{\"name\":\"" FSC_NAME "/t/a\"},\"updateTransforms\":[{\"fieldPath\":\"ts\",\"setToServerValue\":\"REQUEST_TIME\"}]}]}";
+    for (int i = 0; i < 2; i++) {
+      CHECK(sf7_post(&c, ":commit", NULL, write, &rb) == 200U);
+      CHECK(fsc_has(rb, i ? "12:01:00.123457Z" : "12:01:00.123456Z"));
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/t/a", "", NULL, "", &rb) == 200U);
+      CHECK(sf7_list(&c, NULL, "t", SF7_F("ts", "LESS_THAN_OR_EQUAL", "{\"timestampValue\":\"2026-08-29T12:01:00.123456Z\"}"), NULL, &rb) == 200U);
+    }
+    sf_close(&c);
+  }
   size_t wrong = 0U;
   /* The coverage report names a value known in part by its type. */
   CHECK(femu_report_composite(FEMU_CEL_VAL_PARTIAL_LIST) == femu_report_composite(FEMU_CEL_VAL_LIST));

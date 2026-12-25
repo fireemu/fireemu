@@ -458,9 +458,6 @@ typedef struct {
   uint64_t next_write_stream_seq;
   uint64_t history_versions, history_bytes;
   femu_fs_timeline_t *fs_timelines;
-  /* スナップショットには含めず、置換時だけ観測済みの最大時刻を下限に反映する。 */
-  femu_i128_t fs_high_ns;
-  femu_i128_t fs_floor_ns;
   /* The instant the databases came to exist: the earliest request time this service has seen.
    * A `read_time` before it reads the initial state while it is retained (`femu_fs_read_window`). */
   bool has_fs_created_ns;
@@ -777,7 +774,10 @@ const char *femu_auth_artifact_export_accounts(const femu_services_t *svc, femu_
 
 /* Coordinate Auth and Storage snapshots. Named sessions require filtering the default Storage view. */
 femu_store_err_t femu_services_checkpoint(femu_services_t *svc, femu_slice_t name);
-femu_store_err_t femu_services_restore(femu_services_t *svc, femu_slice_t name);
+typedef struct {
+  femu_i128_t current, restored;
+} femu_restore_clock_t;
+femu_store_err_t femu_services_restore(femu_services_t *svc, femu_slice_t name, const femu_restore_clock_t *clock);
 femu_store_err_t femu_services_delete_checkpoint(femu_services_t *svc, femu_slice_t name);
 bool femu_services_reset_all(femu_services_t *svc); /* A preparation failure leaves the old state live. */
 void femu_services_bump_incarnation(femu_services_t *svc);
@@ -790,7 +790,7 @@ const femu_fs_timeline_t *femu_fs_timeline_resources(const femu_fs_timeline_t *i
 bool femu_fs_timeline_capture(const femu_services_t *svc, const femu_slice_t *project, femu_fs_timeline_t **out);
 bool femu_fs_timeline_clone_list(const femu_fs_timeline_t *list, femu_fs_timeline_t **out);
 void femu_fs_timeline_list_destroy(femu_fs_timeline_t *list);
-void femu_fs_timeline_replace(femu_services_t *svc, const femu_slice_t *project, femu_fs_timeline_t *list);
+void femu_fs_timeline_replace(femu_services_t *svc, const femu_slice_t *project, femu_fs_timeline_t *list, bool advance);
 void femu_fs_timeline_reset_database(femu_services_t *svc, femu_slice_t project, femu_slice_t database, bool keep_commit);
 
 

@@ -117,7 +117,7 @@ static void a6_run_row(const a6_row_t *r) {
   CHECK(strcmp(was.lookup, "200") == 0 && was.firestore == 200U && was.storage == 200U);
 
   if (r->restore) {
-    CHECK(femu_services_restore(&x.e.svc, femu_slice_from_cstr("cp")) == FEMU_STORE_OK);
+    CHECK(femu_services_restore(&x.e.svc, femu_slice_from_cstr("cp"), NULL) == FEMU_STORE_OK);
     if (!r->recreate) a6_delete_u1(&x, tenant);
   } else {
     CHECK(femu_services_reset_all(&x.e.svc));
@@ -209,7 +209,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_6_refusals_kept(void) {
     for (int phase = 0; phase < 2; phase++) {
       if (phase == 1) {
         if (restore) {
-          CHECK(femu_services_restore(&x.e.svc, femu_slice_from_cstr("cp")) == FEMU_STORE_OK);
+          CHECK(femu_services_restore(&x.e.svc, femu_slice_from_cstr("cp"), NULL) == FEMU_STORE_OK);
         } else {
           CHECK(femu_services_reset_all(&x.e.svc));
           s6_reseed(&x);

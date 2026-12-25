@@ -144,13 +144,22 @@ static inline uint64_t femu_auth_uid_sequence(uint64_t sequence, bool first)
 #define FEMU_AUTH_CLAIM_PICTURE(s) (s[0] == 112 && s[1] == 105 && s[2] == 99 && s[3] == 116 && s[4] == 117 && s[5] == 114 && s[6] == 101)
 #define FEMU_AUTH_CLAIM_PROVIDER(s) (s[0] == 112 && s[1] == 114 && s[2] == 111 && s[3] == 118 && s[4] == 105 && s[5] == 100 && s[6] == 101 && s[7] == 114 && s[8] == 95 && s[9] == 105 && s[10] == 100)
 
-/* The strict profile overwrites a custom name, picture or provider_id only if it emitted the corresponding standard field. */
-static inline bool auth_strict_claim_taken(bool name, bool picture, bool anonymous, _array const uint8_t *key, size_t length)
+#define FEMU_AUTH_CLAIM_EMAIL(s) (s[0] == 101 && s[1] == 109 && s[2] == 97 && s[3] == 105 && s[4] == 108)
+#define FEMU_AUTH_CLAIM_EMAIL_VERIFIED(s) (s[0] == 101 && s[1] == 109 && s[2] == 97 && s[3] == 105 && s[4] == 108 && s[5] == 95 && s[6] == 118 && s[7] == 101 && s[8] == 114 && s[9] == 105 && s[10] == 102 && s[11] == 105 && s[12] == 101 && s[13] == 100)
+#define FEMU_AUTH_CLAIM_PHONE_NUMBER(s) (s[0] == 112 && s[1] == 104 && s[2] == 111 && s[3] == 110 && s[4] == 101 && s[5] == 95 && s[6] == 110 && s[7] == 117 && s[8] == 109 && s[9] == 98 && s[10] == 101 && s[11] == 114)
+/* Account claims take precedence only when the corresponding field was emitted. */
+static inline bool auth_strict_claim_taken(bool email, bool phone, bool name, bool picture, bool anonymous, _array const uint8_t *key, size_t length)
   _requires(length <= key._length)
-  _ensures(return == ((name && length == 4 && FEMU_AUTH_CLAIM_NAME(key)) ||
+  _ensures(return == ((email && length == 5 && FEMU_AUTH_CLAIM_EMAIL(key)) ||
+                      (email && length == 14 && FEMU_AUTH_CLAIM_EMAIL_VERIFIED(key)) ||
+                      (phone && length == 12 && FEMU_AUTH_CLAIM_PHONE_NUMBER(key)) ||
+                      (name && length == 4 && FEMU_AUTH_CLAIM_NAME(key)) ||
                       (picture && length == 7 && FEMU_AUTH_CLAIM_PICTURE(key)) ||
                       (anonymous && length == 11 && FEMU_AUTH_CLAIM_PROVIDER(key))))
 {
+  if (email && length == 5U) return FEMU_AUTH_CLAIM_EMAIL(key);
+  if (email && length == 14U) return FEMU_AUTH_CLAIM_EMAIL_VERIFIED(key);
+  if (phone && length == 12U) return FEMU_AUTH_CLAIM_PHONE_NUMBER(key);
   if (name && length == 4U) return FEMU_AUTH_CLAIM_NAME(key);
   if (picture && length == 7U) return FEMU_AUTH_CLAIM_PICTURE(key);
   return anonymous && length == 11U && FEMU_AUTH_CLAIM_PROVIDER(key);

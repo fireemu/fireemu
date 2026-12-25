@@ -201,7 +201,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage6_tenant_reset_restore(void) {
     if (restore) CHECK(femu_services_checkpoint(&x.e.svc, femu_slice_from_cstr("cp")) == FEMU_STORE_OK);
     CHECK(s6_read(&x, "Firebase", before) == 200U && s6_doc(&x, before) == 200U);
 
-    if (restore) CHECK(femu_services_restore(&x.e.svc, femu_slice_from_cstr("cp")) == FEMU_STORE_OK);
+    if (restore) CHECK(femu_services_restore(&x.e.svc, femu_slice_from_cstr("cp"), NULL) == FEMU_STORE_OK);
     else CHECK(femu_services_reset_all(&x.e.svc));
     if (!restore) {
       CHECK(sac_req(&x.e, "PATCH", W1_DOC, "", "Bearer owner", "{\"fields\":{}}") == 200U);
@@ -588,7 +588,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage6_state_matrix(void) {
         CHECK(sac_owner_post(&x.e, S6_IDTK "/accounts", "{\"localId\":\"u1\",\"email\":\"u1@example.com\",\"password\":\"password123\"}") == 200U);
       }
     } else if (epoch == 2) {
-      CHECK(femu_services_restore(&x.e.svc, femu_slice_from_cstr("cp")) == FEMU_STORE_OK);
+      CHECK(femu_services_restore(&x.e.svc, femu_slice_from_cstr("cp"), NULL) == FEMU_STORE_OK);
     }
     if (tenant_state == 2) {
       w1_delete_tenant(&x, tenant);

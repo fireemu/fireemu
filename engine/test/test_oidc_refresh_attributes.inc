@@ -181,7 +181,7 @@ static FEMU_TEST_NOINLINE void test_oidc_refresh_attributes_lifecycle(void) {
   ora_expect_refresh_refusal(&x, query, first, "TOKEN_EXPIRED");
   CHECK(sac_owner_post(&x.e, update, sa5_fmt(&x.e, "{\"localId\":\"%s\",\"validSince\":\"%lld\"}", uid, A8_NOW)) == 200U);
   (void)ora_refresh(&x, query, first, old_claims, A8_NOW);
-  CHECK(femu_services_restore(&x.e.svc, checkpoint) == FEMU_STORE_OK);
+  CHECK(femu_services_restore(&x.e.svc, checkpoint, NULL) == FEMU_STORE_OK);
   (void)ora_refresh(&x, query, first, old_claims, A8_NOW);
   ora_expect_refresh_refusal(&x, query, second, "INVALID_REFRESH_TOKEN");
 

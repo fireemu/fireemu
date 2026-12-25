@@ -259,7 +259,7 @@ static FEMU_TEST_NOINLINE void test_storage_uploads_follow_their_session(void) {
       CHECK(r9_start(svc, arena, a.x.e.c.now, buckets[i], "up.bin", sessions[i], sizeof(sessions[i])) == 200U);
     }
     if (change == R9_DEFAULT_RESET) CHECK(femu_services_reset_all(svc));
-    if (change == R9_DEFAULT_RESTORE) CHECK(femu_services_restore(svc, snap) == FEMU_STORE_OK);
+    if (change == R9_DEFAULT_RESTORE) CHECK(femu_services_restore(svc, snap, NULL) == FEMU_STORE_OK);
     if (change == R9_NAMED_RESET) CHECK(femu_session_scope_reset(svc, a.reg, p) == 200U);
     if (change == R9_NAMED_RESTORE) CHECK(femu_session_scope_restore(svc, a.reg, p, snap, NULL) == 200U);
     if (change == R9_NAMED_REMOVE) CHECK(femu_session_scope_remove(svc, a.reg, p) == 200U);
@@ -430,7 +430,7 @@ static FEMU_TEST_NOINLINE void test_default_snapshot_admin_catalog(void) {
     }
     r9_index(&a, A7_P, round == 0 ? "later" : "last");
     const char *named = r9_catalog(&a, A7_P);
-    CHECK(femu_services_restore(svc, full) == FEMU_STORE_OK);
+    CHECK(femu_services_restore(svc, full, NULL) == FEMU_STORE_OK);
     for (size_t i = 0U; i < 3U; i++) {
       CHECK(strcmp(r9_catalog(&a, own[i]), before[i]) == 0);
       r9_admin(&a, "GET", own[i], "databases/late", "", 404U);
@@ -443,7 +443,7 @@ static FEMU_TEST_NOINLINE void test_default_snapshot_admin_catalog(void) {
 
   /* The empty snapshot frees every id and takes every row away; the named session keeps its own. */
   const char *named = r9_catalog(&a, A7_P);
-  CHECK(femu_services_restore(svc, empty) == FEMU_STORE_OK);
+  CHECK(femu_services_restore(svc, empty, NULL) == FEMU_STORE_OK);
   for (size_t i = 0U; i < 3U; i++) {
     const char *cleared = r9_catalog(&a, own[i]);
     CHECK(strstr(cleared, "/indexes/") == NULL && strstr(cleared, "ttlConfig") == NULL && strstr(cleared, "/operations/") == NULL);
@@ -452,7 +452,7 @@ static FEMU_TEST_NOINLINE void test_default_snapshot_admin_catalog(void) {
   }
   CHECK(strcmp(r9_catalog(&a, A7_P), named) == 0);
   /* A policy of any project is found by its place in the list after the rows came back. */
-  CHECK(femu_services_restore(svc, full) == FEMU_STORE_OK);
+  CHECK(femu_services_restore(svc, full, NULL) == FEMU_STORE_OK);
   for (size_t i = 0U; i < 3U; i++) {
     /* It is changed in place: the two operations take less than a second row for the project would. */
     uint64_t bytes = femu_fs_admin_captured_bytes(svc->fs_admin);
@@ -464,7 +464,7 @@ static FEMU_TEST_NOINLINE void test_default_snapshot_admin_catalog(void) {
   CHECK(strstr(r9_admin(&a, "GET", A7_P, R9_DB "/collectionGroups/c/fields/expireAt", "", 200U), "ttlConfig") != NULL);
   /* A deleted snapshot is gone, and one kept until the end is freed with the service. */
   CHECK(femu_services_delete_checkpoint(svc, empty) == FEMU_STORE_OK);
-  CHECK(femu_services_restore(svc, empty) == FEMU_STORE_ERR_SNAPSHOT_NOT_FOUND);
+  CHECK(femu_services_restore(svc, empty, NULL) == FEMU_STORE_ERR_SNAPSHOT_NOT_FOUND);
   /* A reset frees the ids too, without a snapshot. */
   r9_admin(&a, "DELETE", "p1", "databases/kept", "", 200U);
   CHECK(femu_services_reset_all(svc));

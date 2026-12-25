@@ -12,6 +12,7 @@ function source(version, express) {
   return `
 const handler = (req, res) => {
   if (req.path === "/status") return res.set("X-Xhr", String(req.xhr)).sendStatus(204);
+  if (req.path === "/proxy") return res.json([req.ip, req.protocol]);
   res.locals.version = ${version};
   res.cookie("a", "one two").clearCookie("b").location("/next").vary("Accept").append("X-Test", "ok");
   res.jsonp([res.locals.version, !!req.hostname, !!req.ip, req.protocol, req.secure, req.xhr,
@@ -45,7 +46,8 @@ for (const row of rows.trim().split("\n").slice(1)) {
       await writeFile(join(root, "firebase.json"), JSON.stringify({ functions }));
       await writeFile(join(root, "settings.json"), JSON.stringify({ schemaVersion: 1, functions: { isolation } }));
       const command = isolation === "function" ? "exec" : "up";
-      const child = spawn(bin, [command, "--project", "demo-http", "--only", "functions", "--owner-stdin",
+      const strict = count === "2";
+      const child = spawn(bin, [command, "--profile", strict ? "strict" : "emulator", "--project", "demo-http", "--only", "functions", "--owner-stdin",
         "--config", "settings.json", "--firebase-json", "firebase.json", "--ready-file", "ready.json",
         "--http-port", "0", "--functions-port", "0", "--tasks-port", "0", "--eventarc-port", "0", "--ui-port", "auto", "--hub-port", "auto", "--logging-port", "0",
         ...(command === "exec" ? ["--", process.execPath, "-e", "setTimeout(() => process.exit(1), 30000)"] : [])],
@@ -66,6 +68,15 @@ for (const row of rows.trim().split("\n").slice(1)) {
         assert.equal(status.status, 204);
         assert.equal(status.headers.get("x-xhr"), "false");
         assert.equal(await status.text(), "");
+        if (express) {
+          const headers = { "X-Forwarded-For": "192.0.2.7", "X-Forwarded-Proto": "https" };
+          for (const extra of [{}, { "If-None-Match": "*" }]) {
+            const response = await fetch(url + "/proxy", { headers: { ...headers, ...extra } });
+            assert.equal(response.status, 200);
+            assert.equal(response.headers.get("etag"), null);
+            assert.deepEqual(await response.json(), [strict ? "127.0.0.1" : "192.0.2.7", "https"]);
+          }
+        }
         async function current() {
           const r = await fetch(url + "?callback=cb", { method: "POST", body: '{"n":3}',
             headers: { "Content-Type": "application/json", Accept: "application/json", "X-Requested-With": "XMLHttpRequest" } });
@@ -76,7 +87,7 @@ for (const row of rows.trim().split("\n").slice(1)) {
           assert.match(r.headers.get("vary"), /Accept/);
           assert.match(r.headers.get("set-cookie"), /a=one%20two.*b=;.*Expires=/i);
           const [version, ...values] = JSON.parse(body.match(/cb\((.*)\);/)[1]);
-          assert.deepEqual(values, [true, true, "http", false, true, "json", "json", 3, 7, true]);
+          assert.deepEqual(values, [true, true, strict && express ? "https" : "http", strict && express, true, "json", "json", 3, 7, true]);
           return version;
         }
         assert.equal(await current(), 1);

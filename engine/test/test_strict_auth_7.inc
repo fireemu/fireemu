@@ -537,7 +537,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_7_default_keeps_sessions(void) {
     const char *tok = a7_sign_in(&a, A7_P, NULL);
     CHECK(sac_req(&a.x.e, "PATCH", "/v1/projects/" A7_P "/databases/(default)/documents/c/b", "", "Bearer owner", "{\"fields\":{}}") == 200U);
     if (restore) {
-      CHECK(femu_services_restore(&a.x.e.svc, femu_slice_from_cstr("cp")) == FEMU_STORE_OK);
+      CHECK(femu_services_restore(&a.x.e.svc, femu_slice_from_cstr("cp"), NULL) == FEMU_STORE_OK);
     } else {
       CHECK(femu_services_reset_all(&a.x.e.svc));
     }

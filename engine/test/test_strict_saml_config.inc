@@ -283,7 +283,7 @@ static void samlc_transition_row(const char *operation, const char *change, bool
   if (named) {
     CHECK(femu_session_scope_restore(&e->svc, a.reg, scope, snapshot, NULL) == 200U);
   } else if (daemon_restore) {
-    CHECK(femu_services_restore(&e->svc, snapshot) == FEMU_STORE_OK);
+    CHECK(femu_services_restore(&e->svc, snapshot, NULL) == FEMU_STORE_OK);
   } else if (wipe) {
     CHECK(sac_owner(e, "DELETE", "/emulator/v1/projects/p1/accounts", "", "") == 200U);
   } else {
@@ -533,7 +533,7 @@ static void samlc_tenant_snapshot_row(bool named, const char *membership, const 
   if (named) {
     CHECK(femu_session_scope_restore(&e->svc, a.reg, scope, capture, NULL) == 200U);
   } else {
-    CHECK(femu_services_restore(&e->svc, capture) == FEMU_STORE_OK);
+    CHECK(femu_services_restore(&e->svc, capture, NULL) == FEMU_STORE_OK);
   }
   CHECK(sac_owner(e, "GET", sa5_fmt(e, "%s/saml.tenant", project_collection), "", "") == 200U);
   CHECK(sac_owner(e, "GET", item, "", "") == (edited ? 200U : 404U));

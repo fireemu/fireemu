@@ -718,7 +718,9 @@ function createVirtualClock() {
 
   async function runDue(budget = 1000) {
     // Serialize wakeups and explicit requests. Each caller gets a fresh budget and due count.
-    while (draining) await draining;
+    while (draining) {
+      try { await draining; } catch { /* The caller that started this drain reports its error. */ }
+    }
     draining = Promise.resolve().then(() => executeDue(budget));
     try {
       return await draining;
@@ -3079,6 +3081,8 @@ async function main() {
   const express = loadExpress(firestoreRequire);
   if (express) {
     expressApp = express();
+    expressApp.set("etag", false);
+    expressApp.enable("trust proxy");
     parseJsonBody = jsonMiddleware(express);
   }
   const modNs = await loadUserModule(args.source);

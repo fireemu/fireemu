@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+case "$0" in /*) ;; *) exec sh "$PWD/$0" "$@" ;; esac
 cd "$(dirname "$0")/.."
 . scripts/verify-lib.sh
 
@@ -1100,6 +1101,7 @@ schedule_tlc UiFunctionsConsole "$TLC_WORKERS_LIGHT"
 schedule_tlc Wave1bPlans "$TLC_WORKERS_LIGHT"
 schedule_tlc RunnerDrain "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation RunnerDrain reject NoBusyFailure
+schedule_tlc_violation RunnerDrain failure NoBusyFailure
 schedule_tlc PubsubPullWake "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation PubsubPullWake own_reading NoLostWake
 schedule_tlc_violation PubsubPullWake late_count NoLostWake

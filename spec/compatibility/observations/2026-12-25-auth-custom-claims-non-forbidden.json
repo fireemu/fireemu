@@ -1,8 +1,8 @@
 {
-  "observedAt": "2026-12-25T09:27:50Z",
+  "observedAt": "2026-12-25T10:01:50Z",
   "rounds": 2,
   "roundDiffs": 0,
-  "endpoint": "identitytoolkit.googleapis.com/v1/projects/<PROJECT_ID>/accounts:update (customAttributes)",
+  "endpoint": "identitytoolkit.googleapis.com/v1/projects/<PROJECT_ID>/accounts:update (customAttributes) + accounts:signInWithPassword",
   "cases": {
     "email": {
       "status": 200
@@ -22,6 +22,17 @@
     "sub_control": {
       "status": 400,
       "errorMessage": "FORBIDDEN_CLAIM : sub"
+    },
+    "id_token_precedence_with_account_email_and_email_verified_false": {
+      "customAttributesSet": {
+        "email": "spoofed@example.com",
+        "email_verified": true,
+        "role": "tester"
+      },
+      "idTokenPayloadEmailVerifiedCount": 1,
+      "idTokenEmailMatchesAccount": true,
+      "idTokenEmailVerified": false,
+      "idTokenRole": "tester"
     }
   }
 }

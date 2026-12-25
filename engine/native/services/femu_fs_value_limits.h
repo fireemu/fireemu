@@ -6,13 +6,12 @@
 #include <stdint.h>
 #include "pal.h"
 
-static inline uint32_t femu_fs_request_nanos(uint32_t nanos, bool commit)
+static inline uint32_t femu_fs_request_nanos(uint32_t nanos)
   _requires(nanos < 1000000000)
-  _ensures(return == (commit ? nanos / 1000 * 1000 : nanos / 1000000 * 1000000))
+  _ensures(return == nanos / 1000 * 1000)
   _ensures(return <= nanos)
 {
-  uint32_t unit = commit ? 1000U : 1000000U;
-  return nanos / unit * unit;
+  return nanos / 1000U * 1000U;
 }
 
 /* `0001-01-01T00:00:00Z` ..= `9999-12-31T23:59:59Z` in seconds. */

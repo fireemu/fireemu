@@ -364,7 +364,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage7_quota_over_limit(void) {
   CHECK(s7_json_put(&s, SS_BUCKET, "d", "d") == 402U);
   CHECK(s7_total(&s) == 9U);
   /* A restore brings the store back over the bound without refusing; the count follows the store. */
-  CHECK(femu_services_restore(&s.e.svc, femu_slice_from_cstr("ten")) == FEMU_STORE_OK);
+  CHECK(femu_services_restore(&s.e.svc, femu_slice_from_cstr("ten"), NULL) == FEMU_STORE_OK);
   CHECK(s7_total(&s) == 10U && s7_recount(&s, SS_BUCKET) == 10U);
   CHECK(s7_json_put(&s, SS_BUCKET, "d", "d") == 402U);
   CHECK(s7_delete(&s, SS_BUCKET, "b") == 204U);

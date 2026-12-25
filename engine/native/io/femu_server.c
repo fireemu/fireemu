@@ -2159,6 +2159,7 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
                         "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", ka);
         return;
       }
+      femu_restore_clock_t restore_clock = {femu_vclock_sample(&srv->clock, reading), srv->snap_clocks[cidx].instant};
       /* The services go first: their restore can fail (their checkpoint is missing, or memory runs out while Auth
        * stages the store that replaces the project's) and then has changed nothing. The server's own store is
        * restored only after it, from a checkpoint and a name already found valid above, which cannot fail; so a
@@ -2182,7 +2183,7 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
       void *database = femu_server_rtdb_ctx(srv);
       bool rtdb_ready = femu_rtdb_server_snapshot_reserve(database, srv->rtdb_snapshots[cidx], NULL);
       if ((srv->ps_snapshots[cidx] && !ps) || !rtdb_ready || !fs_staged || !femu_fault_clone(srv->fault_snapshots[cidx], &faults) || !femu_rc_copy(rc_next, srv->rc_snapshots[cidx]) ||
-          femu_services_restore(&srv->services, sname) != FEMU_STORE_OK) {
+          femu_services_restore(&srv->services, sname, &restore_clock) != FEMU_STORE_OK) {
         femu_fault_destroy(faults);
         femu_ps_scope_restore_free(ps);
         femu_rc_clear(rc_next);

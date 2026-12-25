@@ -338,6 +338,8 @@ struct femu_fs_timeline {
   femu_slice_t project;
   femu_slice_t database;
   bool has_commit;
+  /* Observed reads affect the next incarnation only. */
+  femu_i128_t high_ns, floor_ns;
   uint64_t generation;
   uint64_t wc_version;
   femu_i128_t commit_ns;
@@ -368,6 +370,7 @@ static femu_fs_timeline_t *fs_timeline_alloc(femu_slice_t project, femu_slice_t 
   if (item == NULL) return NULL;
   if (project.len > 0U) memcpy(item->names, project.ptr, project.len);
   if (database.len > 0U) memcpy(item->names + project.len, database.ptr, database.len);
+  item->high_ns = item->floor_ns = femu_i128_from_sec_nanos(-62135596800LL, 0U);
   item->project = femu_slice_from_bytes(item->names, project.len);
   item->database = femu_slice_from_bytes(item->names + project.len, database.len);
   return item;
@@ -564,14 +567,14 @@ static femu_svc_err_t fs_advance_commit_clock(femu_services_t *svc, femu_slice_t
                                                femu_i128_t commit_ns) {
   femu_fs_timeline_t *timeline = fs_timeline_prepare_commit(svc, project, db);
   if (!timeline) return FEMU_SVC_ERR_OOM;
-  svc->fs_high_ns = fs_timeline_now(true, svc->fs_high_ns, commit_ns);
+  timeline->high_ns = fs_timeline_now(true, timeline->high_ns, commit_ns);
   timeline->commit_ns = commit_ns;
   timeline->has_commit = true;
   return FEMU_SVC_OK;
 }
 
 static void record_firestore_commit(femu_services_t *svc, femu_fs_timeline_t *item, femu_i128_t commit_ns) {
-  svc->fs_high_ns = fs_timeline_now(true, svc->fs_high_ns, commit_ns);
+  item->high_ns = fs_timeline_now(true, item->high_ns, commit_ns);
   item->commit_ns = commit_ns;
   item->has_commit = true;
   svc->mutation_seq++;
@@ -607,6 +610,8 @@ static femu_fs_timeline_t *fs_timeline_clone(const femu_fs_timeline_t *source, b
   copy->has_commit = source->has_commit;
   copy->wc_version = source->wc_version;
   copy->commit_ns = source->commit_ns;
+  copy->high_ns = source->high_ns;
+  copy->floor_ns = source->floor_ns;
   size_t cap = femu_svc_clone_slots(retain_history, source->history != NULL, source->history_count);
   if (cap != 0U) {
     copy->history = (femu_tx_history_entry_t *)calloc(cap, sizeof(*copy->history));
@@ -683,13 +688,29 @@ bool femu_fs_timeline_capture(const femu_services_t *svc, const femu_slice_t *pr
   return fs_timeline_copy_list(svc, project, svc->fs_timelines, out);
 }
 
-void femu_fs_timeline_replace(femu_services_t *svc, const femu_slice_t *project, femu_fs_timeline_t *list) {
+void femu_fs_timeline_replace(femu_services_t *svc, const femu_slice_t *project, femu_fs_timeline_t *list, bool advance) {
   femu_fs_timeline_t **at = &svc->fs_timelines;
   while (*at != NULL) {
     femu_fs_timeline_t *item = *at;
     if (fs_timeline_in_scope(project != NULL,
           project && femu_slice_eq(item->project, *project), !project && femu_session_is_named(svc, item->project))) {
       *at = item->next;
+      if (advance) {
+        femu_fs_timeline_t *target = list;
+        while (target && !(femu_slice_eq(item->project, target->project) &&
+                           femu_slice_eq(item->database, target->database))) target = target->next;
+        if (!target) {
+          /* Reuse the key when the snapshot predates this database. Publication cannot allocate. */
+          fs_timeline_destroy_history(item);
+          item->has_commit = false;
+          item->wc_version = 0U;
+          item->next = list;
+          target = list = item;
+        }
+        (void)femu_i128_checked_add(item->high_ns, femu_i128_from_i64(1000LL), &target->floor_ns);
+        target->high_ns = fs_timeline_now(target->has_commit, target->commit_ns, target->floor_ns);
+        if (target == item) continue;
+      }
       item->next = NULL;
       femu_fs_timeline_list_destroy(item);
     } else {
@@ -716,6 +737,14 @@ void femu_fs_timeline_reset_database(femu_services_t *svc, femu_slice_t project,
   while (*at != NULL) {
     femu_fs_timeline_t *item = *at;
     if (femu_slice_eq(item->project, project) && femu_slice_eq(item->database, database)) {
+      if (keep_commit) {
+        (void)femu_i128_checked_add(item->high_ns, femu_i128_from_i64(1000LL), &item->floor_ns);
+        item->high_ns = item->floor_ns;
+        if (!item->has_commit) {
+          fs_timeline_destroy_history(item);
+          return;
+        }
+      }
       uint32_t mode = femu_svc_reset_mode(keep_commit, item->has_commit, item->history != NULL);
       if (mode != 0U) {
         if (mode == 2U) {
@@ -762,8 +791,6 @@ bool femu_services_init_with_csprng(femu_services_t *svc,
   svc->next_token_version = 1ULL;
   svc->next_storage_gen = 1ULL;
   svc->next_upload_seq = 1ULL;
-  svc->fs_high_ns = femu_i128_from_sec_nanos(-62135596800LL, 0U);
-  svc->fs_floor_ns = svc->fs_high_ns;
   svc->db_incarnation = 1ULL;
   svc->stream_epoch = 1ULL;
   svc->mutation_seq = 0ULL;
@@ -1136,7 +1163,7 @@ bool femu_services_fork(femu_services_t *child, const femu_services_t *parent, f
   }
   femu_fs_timeline_t *timelines = NULL;
   if (!femu_fs_timeline_clone_list(parent->fs_timelines, &timelines)) return false;
-  femu_fs_timeline_replace(child, NULL, timelines);
+  femu_fs_timeline_replace(child, NULL, timelines, false);
   child->fs_admin = parent->fs_admin != NULL ? femu_fs_admin_clone(parent->fs_admin) : NULL;
   if (femu_world_part(parent->fs_admin != NULL, child->fs_admin != NULL) == FEMU_WORLD_PART_MISSING) return false;
 
@@ -1279,7 +1306,7 @@ femu_store_err_t femu_services_checkpoint(femu_services_t *svc, femu_slice_t nam
   return FEMU_STORE_OK;
 }
 
-femu_store_err_t femu_services_restore(femu_services_t *svc, femu_slice_t name) {
+femu_store_err_t femu_services_restore(femu_services_t *svc, femu_slice_t name, const femu_restore_clock_t *clock) {
   int slot = find_svc_snap_slot(svc, name);
   if (slot < 0) return FEMU_STORE_ERR_SNAPSHOT_NOT_FOUND;
   /* Pre-check both B+Trees have `name` before mutating either */
@@ -1342,7 +1369,16 @@ femu_store_err_t femu_services_restore(femu_services_t *svc, femu_slice_t name) 
   svc->next_uid_seq = svc->snap_uid_seq[slot];
   svc->next_oob_seq = femu_svc_restore_sequence(svc->next_oob_seq, svc->snap_oob_seq[slot]);
   svc->next_storage_gen = svc->snap_storage_gen[slot];
-  femu_fs_timeline_replace(svc, NULL, restored);
+  bool rewind = clock && femu_i128_cmp(clock->restored, clock->current) < 0;
+  if (rewind) {
+    femu_timestamp_t ts = femu_services_i128_to_ts(clock->restored);
+    femu_i128_t floor = femu_i128_from_sec_nanos(ts.seconds, femu_svc_align_micros(ts.nanos));
+    for (femu_fs_timeline_t *item = restored; item; item = item->next) {
+      item->floor_ns = floor;
+      item->high_ns = fs_timeline_now(item->has_commit, item->commit_ns, floor);
+    }
+  }
+  femu_fs_timeline_replace(svc, NULL, restored, !rewind);
   femu_fs_admin_commit_restore_where(svc, femu_session_default_owns, svc, admin);
   femu_services_bump_incarnation(svc);
   /* Replaces the dynamic debug tokens; the rotation after it drops the replaced state's observations. */
@@ -1445,7 +1481,7 @@ bool femu_services_reset_all(femu_services_t *svc) {
   femu_session_scope_clear_uploads(svc, NULL);
   svc->next_uid_seq = 1ULL;
   svc->next_storage_gen = 1ULL;
-  femu_fs_timeline_replace(svc, NULL, NULL);
+  femu_fs_timeline_replace(svc, NULL, NULL, true);
   femu_services_bump_incarnation(svc);
   femu_appcheck_commit_scoped_reset(svc->appcheck, appcheck_default_reset_includes, svc, appcheck);
   /* The project's reset generation moves on: its used OIDC credentials are forgotten (`used_credential_key`). */
@@ -1471,7 +1507,6 @@ void femu_services_auth_quota_drop_project(femu_services_t *svc, femu_slice_t pr
 void femu_services_bump_incarnation(femu_services_t *svc) {
   if (svc == NULL) return;
   svc->stream_epoch++;
-  (void)femu_i128_checked_add(svc->fs_high_ns, femu_i128_from_i64(1000LL), &svc->fs_floor_ns);
   femu_svc_replace_generation(svc->db_incarnation, svc->mutation_seq, &svc->db_incarnation, &svc->mutation_seq);
   for (femu_fs_timeline_t *item = svc->fs_timelines; item; item = item->next) {
     item->generation = svc->db_incarnation;
@@ -1487,8 +1522,8 @@ static femu_i128_t next_firestore_commit_ns(const femu_services_t *svc, femu_sli
   uint32_t aligned_nanos = femu_svc_align_micros(ts.nanos);
   femu_i128_t aligned = femu_i128_from_sec_nanos(ts.seconds, aligned_nanos);
   const femu_fs_timeline_t *item = fs_timeline_lookup(svc, project, database);
-  aligned = fs_timeline_now(true, svc->fs_floor_ns, aligned);
   if (item == NULL) return aligned;
+  aligned = fs_timeline_now(true, item->floor_ns, aligned);
   if (femu_svc_bump_clock(item->has_commit, item->has_commit ? femu_i128_cmp(aligned, item->commit_ns) : 0)) {
     femu_i128_t bumped;
     if (femu_i128_checked_add(item->commit_ns, femu_i128_from_i64(1000LL), &bumped)) {
@@ -4289,10 +4324,15 @@ static void fs_rules_log_denial(femu_services_t *svc,
   fflush(stderr);
 }
 
-static inline femu_i128_t femu_fs_rules_request_time(const femu_services_t *svc, femu_i128_t now_ns, bool commit) {
+static inline femu_i128_t femu_fs_rules_request_time(const femu_services_t *svc, femu_i128_t now_ns,
+                                                       const femu_fs_timeline_t *timeline) {
   if (svc->profile.kind != FEMU_PROFILE_EMULATOR) return now_ns;
+  if (timeline) {
+    now_ns = fs_timeline_now(true, timeline->floor_ns, now_ns);
+    now_ns = fs_timeline_now(timeline->has_commit, timeline->commit_ns, now_ns);
+  }
   femu_timestamp_t ts = femu_services_i128_to_ts(now_ns);
-  return femu_i128_from_sec_nanos(ts.seconds, femu_fs_request_nanos((uint32_t)ts.nanos, commit));
+  return femu_i128_from_sec_nanos(ts.seconds, femu_fs_request_nanos((uint32_t)ts.nanos));
 }
 
 static femu_svc_err_t check_firestore_rules_query(femu_services_t *svc,
@@ -4364,7 +4404,7 @@ static femu_svc_err_t check_firestore_rules_query(femu_services_t *svc,
   ereq.path_segs = segs;
   ereq.path_seg_count = scnt;
   /* A write's REQUEST_TIME and the rule evaluating that value share the aligned commit instant. */
-  ereq.request_time = femu_fs_rules_request_time(svc, now, after_tree != NULL);
+  ereq.request_time = femu_fs_rules_request_time(svc, now, after_tree ? NULL : fs_timeline_lookup(svc, vw->project_id, vw->database_id));
   if (auth != NULL) ereq.auth = *auth;
   ereq.has_existing_resource = (resources & 1U) != 0U;
   ereq.existing_resource = ereq.has_existing_resource ? &ex_res : NULL;

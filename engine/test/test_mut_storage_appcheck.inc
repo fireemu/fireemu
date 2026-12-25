@@ -132,7 +132,7 @@ static FEMU_TEST_NOINLINE void test_mut_storage_default_capture(void) {
     CHECK(live->snapshots[0].entry_count == 1U && live->snapshots[0].commit_version == version);
   }
   CHECK(femu_sessions_remove(registry, request.project) == 200U);
-  CHECK(femu_services_restore(&svc, name) == FEMU_STORE_OK);
+  CHECK(femu_services_restore(&svc, name, NULL) == FEMU_STORE_OK);
   CHECK(live->entry_count == 1U && !femu_btree_get(live, other, NULL));
   femu_slice_t restored;
   CHECK(femu_btree_get(live, local, &restored) && femu_slice_eq(restored, value));

@@ -129,7 +129,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_3_reset_keeps_tenant_history(voi
     const char *email = "sdk@example.com";
     const char *old_refresh = NULL;
     (void)sat_sign_up(&e, email, tenant, &old_refresh);
-    if (restore) CHECK(femu_services_restore(&e.svc, empty) == FEMU_STORE_OK);
+    if (restore) CHECK(femu_services_restore(&e.svc, empty, NULL) == FEMU_STORE_OK);
     else CHECK(femu_services_reset_all(&e.svc));
     const char *token = sat_sign_up(&e, email, tenant, NULL);
     CHECK(strcmp(sat_token_tenant(&e, token), tenant) == 0);
@@ -158,7 +158,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_3_restore_keeps_tenant_history(v
   /* The checkpoint's tenant is deleted after it too: the restore revives it with the checkpoint's accounts. */
   CHECK(sac_owner(&e, "DELETE", sat_path(&e, "/identitytoolkit.googleapis.com/v2/projects/p1", kept, ""), "", "") == 200U);
 
-  CHECK(femu_services_restore(&e.svc, femu_slice_from_cstr("cp")) == FEMU_STORE_OK);
+  CHECK(femu_services_restore(&e.svc, femu_slice_from_cstr("cp"), NULL) == FEMU_STORE_OK);
   for (int i = 0; i < 2; i++) {
     const char *fresh = sat_create(&e, "{\"displayName\":\"atb-del-d\",\"allowPasswordSignup\":true}");
     CHECK(strcmp(fresh, gone) != 0 && strcmp(fresh, late) != 0 && strcmp(fresh, kept) != 0);
@@ -1357,7 +1357,24 @@ static FEMU_TEST_NOINLINE void test_strict_auth_3_refresh_custom_session(void) {
     for (int i = 0; i < 3; i++) {
       const char *payload = sa3_refreshed_claims(&env, rt);
       CHECK(payload && strstr(payload, "\"developer\":true") && strstr(payload, "\"sign_in_provider\":\"custom\""));
+      CHECK(strstr(payload, "\"email_verified\":true") && strstr(payload, "\"email\":\"a@b.co\""));
+      CHECK(strstr(strstr(payload, "\"email_verified\":") + 1, "\"email_verified\":") == NULL);
       rt = sa2_member(&env, "refresh_token");
+    }
+    CHECK(sac_owner_post(&env, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts",
+        "{\"localId\":\"protected\",\"email\":\"real@example.com\",\"emailVerified\":false,\"phoneNumber\":\"+16505550123\",\"password\":\"password123\"}") == 200U);
+    CHECK(sac_owner_post(&env, kSa3Update,
+        "{\"localId\":\"protected\",\"customAttributes\":\"{\\\"email_verified\\\":true,\\\"email\\\":\\\"spoof@x\\\",\\\"phone_number\\\":\\\"+1000\\\",\\\"role\\\":\\\"ok\\\"}\"}") == 200U);
+    const char *protected_token = sa2_make_jwt(&env.arena, kSa2Rs256,
+        sa2_ct_claims(&env, kSa2OwnSigner, "\"protected\"", seconds, 3600,
+                      ",\"claims\":{\"email_verified\":true,\"phone_number\":\"+2000\"}"), &kSa2TestSigner);
+    CHECK(sa2_custom_sign_in(&env, protected_token) == 200U);
+    rt = sa2_member(&env, "refreshToken");
+    for (int renewal = 0; renewal <= 1; renewal++) {
+      const char *payload = renewal ? sa3_refreshed_claims(&env, rt) : sa2_jwt(&env.arena, sa2_member(&env, "idToken")).claims;
+      CHECK(payload && strstr(payload, "\"email_verified\":false") && strstr(payload, "\"email\":\"real@example.com\""));
+      CHECK(strstr(payload, "\"phone_number\":\"+16505550123\"") && strstr(payload, "\"role\":\"ok\""));
+      CHECK(!strstr(payload, "spoof@x") && !strstr(payload, "\"email_verified\":true") && !strstr(payload, "+1000") && !strstr(payload, "+2000"));
     }
     static const char *const forbidden[] = {"acr","amr","at_hash","aud","auth_time","azp","c_hash","cnf","exp","firebase","iat","iss","jti","nbf","nonce","sub"};
     for (size_t i = 0; i < sizeof(forbidden) / sizeof(*forbidden); i++) {

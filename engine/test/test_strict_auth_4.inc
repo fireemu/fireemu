@@ -80,7 +80,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_4_history_write_failure(void) {
     bool done = false;
     for (size_t nth = 1U; nth <= 16U && !done; nth++) {
       femu_auth_tenant_debug_fail_history_write(nth);
-      done = restore ? femu_services_restore(&e.svc, femu_slice_from_cstr("cp")) == FEMU_STORE_OK : femu_services_reset_all(&e.svc);
+      done = restore ? femu_services_restore(&e.svc, femu_slice_from_cstr("cp"), NULL) == FEMU_STORE_OK : femu_services_reset_all(&e.svc);
       femu_auth_tenant_debug_fail_history_write(0U);
       if (done) break;
       failures++;
@@ -115,7 +115,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_4_history_write_failure(void) {
   /* A restore of a checkpoint that is not there fails before anything is staged. */
   sat_open(&e, SAC_EXACT);
   const char *kept = sat_create(&e, kSa4Tenant);
-  CHECK(femu_services_restore(&e.svc, femu_slice_from_cstr("none")) == FEMU_STORE_ERR_SNAPSHOT_NOT_FOUND);
+  CHECK(femu_services_restore(&e.svc, femu_slice_from_cstr("none"), NULL) == FEMU_STORE_ERR_SNAPSHOT_NOT_FOUND);
   CHECK(sac_owner(&e, "GET", sat_path(&e, kSa4TenantsV2, kept, ""), "", "") == 200U);
   sac_close(&e);
 }
@@ -212,7 +212,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_4_session_epoch(void) {
 
     /* A restore: the checkpoint's accounts, so the tokens of before stand. */
     CHECK(femu_services_checkpoint(&e.svc, femu_slice_from_cstr("cp")) == FEMU_STORE_OK);
-    CHECK(femu_services_restore(&e.svc, femu_slice_from_cstr("cp")) == FEMU_STORE_OK);
+    CHECK(femu_services_restore(&e.svc, femu_slice_from_cstr("cp"), NULL) == FEMU_STORE_OK);
     CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok, NULL)) == 200U && sa4_callable(&e, tok));
     CHECK(sac_client(&e, "lookup", sat_token_body(&e, a_tok, NULL)) == 200U && sa4_admitted(&e, a_tok));
     CHECK(sac_client(&e, "lookup", sat_token_body(&e, other_aud, NULL)) == 400U && !sa4_callable(&e, other_aud));
@@ -266,7 +266,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_4_restore_revives_tenant(void) {
     CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sat_token_body(&e, before_tok, NULL)), "TENANT_DELETED"));
     CHECK(sa4_admitted(&e, before_tok));
 
-    CHECK(femu_services_restore(&e.svc, femu_slice_from_cstr("cp")) == FEMU_STORE_OK);
+    CHECK(femu_services_restore(&e.svc, femu_slice_from_cstr("cp"), NULL) == FEMU_STORE_OK);
     /* The tenant is there again with the checkpoint's account and without the later one. */
     CHECK(sac_owner(&e, "GET", sat_path(&e, kSa4TenantsV2, kept, ""), "", "") == 200U);
     CHECK(sac_owner_post(&e, sat_path(&e, kSa3Project, kept, "accounts:lookup"), "{\"localId\":[\"victim\",\"later\"]}") == 200U);
@@ -354,7 +354,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_4_session_epoch_signed(void) {
     /* A restore of this very state: the same accounts, the same key, so the tokens of before stand and the refresh
        tokens the checkpoint held renew under the same kid. */
     CHECK(femu_services_checkpoint(&e.svc, femu_slice_from_cstr("cp")) == FEMU_STORE_OK);
-    CHECK(femu_services_restore(&e.svc, femu_slice_from_cstr("cp")) == FEMU_STORE_OK);
+    CHECK(femu_services_restore(&e.svc, femu_slice_from_cstr("cp"), NULL) == FEMU_STORE_OK);
     CHECK(strcmp(kid_p, e.svc.auth_session_kid) == 0);
     CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok_p, NULL)) == 200U && sa4_callable(&e, tok_p));
     CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok_a, a)) == 200U);

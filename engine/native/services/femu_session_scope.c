@@ -427,7 +427,7 @@ uint16_t femu_session_scope_reset(femu_services_t *svc, femu_session_registry_t 
     return 500U;
   }
   femu_fs_admin_reset(svc->fs_admin, scope_owns_project, &project);
-  femu_fs_timeline_replace(svc, &project, NULL);
+  femu_fs_timeline_replace(svc, &project, NULL, true);
   femu_appcheck_commit_session_refresh(svc->appcheck, appcheck);
   (void)femu_sessions_advance(reg, session, 0U);
   return 200U;
@@ -605,7 +605,7 @@ uint16_t femu_session_scope_restore_with_pubsub(femu_services_t *svc, femu_sessi
   if (prepared != NULL) femu_ps_scope_restore_commit(prepared);
   femu_fault_replace(reg, session, faults);
   femu_fs_admin_commit_restore(svc, project, fs_admin);
-  femu_fs_timeline_replace(svc, &project, clock);
+  femu_fs_timeline_replace(svc, &project, clock, true);
   femu_appcheck_commit_project_restore(svc->appcheck, appcheck);
   /* The prepared table borrows the unaffected entries until this ownership transfer. */
   fs_db_rulesets_destroy(svc, &project);
@@ -656,7 +656,7 @@ uint16_t femu_session_scope_remove(femu_services_t *svc, femu_session_registry_t
     return 500U;
   }
   femu_fs_admin_reset(svc->fs_admin, scope_owns_project, &project);
-  femu_fs_timeline_replace(svc, &project, NULL);
+  femu_fs_timeline_replace(svc, &project, NULL, false);
   femu_appcheck_commit_project_restore(svc->appcheck, appcheck);
   fs_db_rulesets_destroy(svc, &project);
   return femu_sessions_remove(reg, session);
