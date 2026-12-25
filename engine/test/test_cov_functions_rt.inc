@@ -569,6 +569,12 @@ static FEMU_TEST_NOINLINE void test_cov_fn_rt_rules_worker_and_dispatch(void) {
   CHECK(femu_fn_rt_restart_plan(5000U, 1000U, 4U, &ns, &nr) && ns == 1000U && nr == 5U);
   CHECK(!femu_fn_rt_restart_plan(5000U, 1000U, 5U, &ns, &nr) && ns == 1000U && nr == 5U);
 
+  for (size_t used = 0; used <= 8; used++) {
+    for (size_t incoming = 0; incoming <= 8; incoming++) {
+      size_t keep = femu_fn_rt_tail_keep(used, incoming, 8);
+      CHECK(keep + incoming == (used + incoming > 8 ? 8 : used + incoming));
+    }
+  }
   CHECK(femu_fn_rt_stderr_byte('\n', 0U, 10U) == 0U);
   CHECK(femu_fn_rt_stderr_byte('a', 8U, 10U) == 1U);
   CHECK(femu_fn_rt_stderr_byte('a', 9U, 10U) == 2U);

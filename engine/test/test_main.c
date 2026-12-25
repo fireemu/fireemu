@@ -3857,6 +3857,43 @@ static FEMU_TEST_NOINLINE void test_m3_r2_review_regressions(void) {
                "Host: localhost\r\nConnection: close\r\n\r\n");
   (void)loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   CHECK(strstr((const char *)resp, "200 OK") != NULL && srv.store.entry_count == 1U);
+  FILE *wipe_rows = fopen("verification/pict/local-wipe.tsv", "r");
+  char row[128];
+  CHECK(wipe_rows && fgets(row, sizeof row, wipe_rows));
+  unsigned cases = 0;
+  while (fgets(row, sizeof row, wipe_rows)) {
+    char o[16], ref[16], site[16];
+    CHECK(sscanf(row, "%15s%15s%15s", o, ref, site) == 3);
+    const char *oh = !strcmp(o, "absent") ? "" : !strcmp(o, "local") ? "Origin: http://localhost:3000\r\n" :
+                     !strcmp(o, "null") ? "Origin: null\r\n" : "Origin: https://evil.example\r\n";
+    const char *sh = !strcmp(site, "absent") ? "" : !strcmp(site, "same") ? "Sec-Fetch-Site: same-origin\r\n" :
+                     !strcmp(site, "cross") ? "Sec-Fetch-Site: cross-site\r\n" : "Sec-Fetch-Site: null\r\n";
+    const char *rh = !strcmp(ref, "absent") ? "" :
+                     !strcmp(ref, "local") ? "Referer: http://localhost:3000/\r\n" :
+                     !strcmp(ref, "ipv4") ? "Referer: https://127.0.0.1/path\r\n" :
+                     !strcmp(ref, "ipv6") ? "Referer: http://[::1]:65535/a\r\n" :
+                     !strcmp(ref, "spoof") ? "Referer: http://localhost.evil.example/\r\n" :
+                     !strcmp(ref, "userinfo") ? "Referer: http://localhost@evil.example/\r\n" :
+                     !strcmp(ref, "badport") ? "Referer: http://localhost:65536/\r\n" :
+                     !strcmp(ref, "otherip") ? "Referer: http://127.1.2.3/\r\n" :
+                     !strcmp(ref, "duplicate") ? "Referer: http://localhost/\r\nReferer: http://localhost/\r\n" :
+                     !strcmp(ref, "null") ? "Referer: null\r\n" : "Referer: https://evil.example/\r\n";
+    bool allowed = !strcmp(o, "local") || (!*oh && !*sh && (!*rh || !strcmp(ref, "local") ||
+                                                           !strcmp(ref, "ipv4") || !strcmp(ref, "ipv6")));
+    n = snprintf(req, sizeof req, "DELETE /emulator/v1/projects/demo-fireemu/databases/(default)/documents HTTP/1.1\r\n"
+                 "Host: localhost\r\n%s%s%sConnection: close\r\n\r\n", oh, rh, sh);
+    memset(resp, 0, sizeof resp);
+    CHECK(loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)req, (size_t)n, resp, sizeof resp) > 0);
+    CHECK(strstr((const char *)resp, allowed ? "200 OK" : "403 Forbidden") != NULL);
+    if (allowed && !strcmp(o, "local")) {
+      CHECK(strstr((const char *)resp, "Access-Control-Allow-Origin: http://localhost:3000\r\n") != NULL);
+    } else if (allowed && !*oh && *rh) {
+      CHECK(strstr((const char *)resp, "Access-Control-Allow-Origin: *\r\n") != NULL);
+    }
+    cases++;
+  }
+  fclose(wipe_rows);
+  CHECK(cases == 176U);
   femu_slice_t rem_val;
   CHECK(femu_btree_get(&srv.store,
                        femu_slice_from_cstr("projects/other-proj/databases/(default)/documents/users/o1"),
@@ -28431,17 +28468,23 @@ static FEMU_TEST_NOINLINE void test_m8_token_audience_per_project(void) {
     svc.profile.kind = strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR;
     size_t token_len = web ? 48U : 16U;
     uint8_t resume[48] = {0};
-    for (unsigned pass = 0; pass < 5; pass++) {
+    for (unsigned pass = 0; pass < 7; pass++) {
       if (pass == 2) {
+        /* Simulate a fresh boot with the same durable resume key and unchanged data. */
+        if (web) svc.jwt_secret_buf[0] ^= 1U;
+      }
+      if (pass == 3) {
+        if (web) svc.jwt_secret_buf[0] ^= 1U;
         femu_services_bump_incarnation(&svc);
         femu_services_bump_incarnation(&svc);
       }
-      if (pass == 3) resume[0] ^= 1U;
-      if (pass == 4) { resume[0] ^= 1U; resume[token_len - 1U] ^= 1U; }
+      if (pass == 4) resume[0] ^= 1U;
+      if (pass == 5) { resume[0] ^= 1U; resume[token_len - 1U] ^= 1U; }
+      if (pass == 6) resume[token_len - 1U] ^= 1U;
       uint8_t docs[128], target[192], req[300];
       size_t dn = m5_pb_cstr(docs, 2U, "projects/p1/databases/(default)/documents/c/d");
       size_t tn = m5_pb_bytes(target, 3U, docs, dn);
-      if (pass) tn += m5_pb_bytes(target + tn, 4U, resume, token_len);
+      if (pass) tn += m5_pb_bytes(target + tn, 4U, resume, pass == 6 ? token_len - 1U : token_len);
       tn += m5_pb_varint_field(target + tn, 5U, 1U);
       size_t rn = m5_pb_cstr(req, 1U, "projects/p1/databases/(default)");
       rn += m5_pb_bytes(req + rn, 2U, target, tn);
@@ -28465,8 +28508,8 @@ static FEMU_TEST_NOINLINE void test_m8_token_audience_per_project(void) {
         }
       }
       CHECK(pass || issued);
-      bool reject = strict && pass >= 3;
-      CHECK(reset == (pass >= 2 && !reject) && refused == reject && current == !reject);
+      bool reject = strict && pass >= 4;
+      CHECK(reset == ((pass >= 3 || (web && pass == 2)) && !reject) && refused == reject && current == !reject);
       free(frames);
       femu_services_listen_stream_destroy(ls);
     }

@@ -4485,7 +4485,8 @@ static void wc_listen_token_mac(const femu_services_t *svc, const uint8_t *body,
   memcpy(signed_data, "wclisten", 8U);
   _Static_assert(WC_TOKEN_BODY == 32U, "The scoped token has a 32-byte body");
   femu_fs_listen_token_suffix(signed_data + 8U, body, scope);
-  femu_hmac_sha256(svc->jwt_secret, femu_slice_from_bytes(signed_data, sizeof(signed_data)), mac);
+  femu_hmac_sha256(femu_slice_from_bytes(svc->wc_resume_key, sizeof svc->wc_resume_key),
+                   femu_slice_from_bytes(signed_data, sizeof(signed_data)), mac);
 }
 
 static bool wc_listen_token_issue(const femu_services_t *svc, uint64_t version, const uint8_t scope[8],
@@ -4836,6 +4837,10 @@ static femu_svc_err_t listen_snapshot(femu_services_t *svc, femu_grpc_listen_str
   listen_bind_tag(timeline->generation, packed, snapshot);
   *version = femu_tx_unpack_u64_be(snapshot);
   if (ls->webchannel) {
+    /* Only the scope and MAC key survive a restart. Never skip a snapshot across boots. */
+    uint8_t boot_version[32];
+    femu_hmac_sha256(svc->jwt_secret, femu_slice_from_bytes(snapshot, sizeof snapshot), boot_version);
+    *version = femu_tx_unpack_u64_be(boot_version);
     memcpy(ls->wc_database_tag, ls->wc_database_identity, 8U);
   } else {
     listen_bind_tag(*version, ls->wc_database_identity, ls->wc_database_tag);

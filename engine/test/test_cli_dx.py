@@ -184,6 +184,28 @@ class Hints(unittest.TestCase):
         indexes.write_text('{"indexes":[],"fieldOverrides":[]}')
         self.cli("up", "--plan")
 
+    def test_strict_webchannel_restart(self):
+        from differential.firestore_webchannel_document import Subscription, add_target, daemon, resume_finished, target_change
+        from unittest.mock import patch
+
+        with patch.dict(os.environ, HOME=str(self.root)):
+            target = add_target()
+            with daemon(CLI, "strict", False) as ready:
+                channel = Subscription(ready["environment"]["FIRESTORE_EMULATOR_HOST"], target)
+                token = channel.until(resume_finished)[-1]["targetChange"]["resumeToken"]
+            target["addTarget"]["resumeToken"] = token
+            with daemon(CLI, "strict", False) as ready:
+                channel = Subscription(ready["environment"]["FIRESTORE_EMULATOR_HOST"], target)
+                rows = channel.until(resume_finished)
+                self.assertIn(("RESET", [2]), list(map(target_change, rows)))
+                self.assertIn(("CURRENT", [2]), list(map(target_change, rows)))
+
+    def test_exec_invalid_index_scope(self):
+        (self.root / "firebase.json").write_text('{"firestore":{"indexes":"firestore.indexes.json"}}')
+        (self.root / "firestore.indexes.json").write_text('{"indexes":[{"collectionGroup":"g","queryScope":"BAD"}]}')
+        result = self.cli("exec", "--project", "demo-dx", "--only", "firestore", *PORTS, "--", "true", code=1)
+        self.assertIn("firestore.indexes.json: unsupported queryScope BAD", result.stderr)
+
     def test_init_invalid_indexes(self):
         (self.root / "firebase.json").write_text('{"firestore":{"indexes":"broken.json"}}')
         (self.root / "broken.json").write_text('{"indexes":[{}]}')

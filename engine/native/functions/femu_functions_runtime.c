@@ -475,7 +475,8 @@ struct femu_fn_runtime {
 
   /* Worker `stderr_fd` diagnostic line buffer */
   bool cors_note_shown;
-  char stderr_line[4096];
+  char stderr_line[4096], stderr_tail[8192];
+  size_t stderr_tail_len;
   size_t stderr_len;
 
   /* An ordinary handler that timed out may still owe a reply and occupy a worker slot. */
@@ -1032,6 +1033,10 @@ static void rt_stop_worker(femu_fn_runtime_t *rt) {
   }
   if (rt->draining_exit) {
     rt_on_stderr_readable(rt);
+    if (rt->stderr_tail_len) {
+      (void)fwrite(rt->stderr_tail, 1U, rt->stderr_tail_len, stderr);
+      if (rt->stderr_tail[rt->stderr_tail_len - 1U] != '\n') (void)fputc('\n', stderr);
+    }
     if (rt->stderr_fd >= 0) rt_publish_stderr(rt, NULL, 0);
     if (rt->stderr_len > 0U) {
       femu_fn_outbox_append_log(&rt->outbox, rt_now_virtual_ms(rt), "STDERR", "", "", rt->stderr_line, rt->stderr_len);
@@ -1048,6 +1053,7 @@ static void rt_stop_worker(femu_fn_runtime_t *rt) {
     femu_fd_close_safe(&rt->stderr_fd);
   }
   rt->stderr_len = 0U;
+  rt->stderr_tail_len = 0U;
   rt->detached_pgid_count = 0U;
   rt->worker_pid = -1;
   rt->worker_pgid = -1;
@@ -3023,7 +3029,10 @@ static void rt_on_stderr_readable(femu_fn_runtime_t *rt) {
       femu_fd_close_safe(&rt->stderr_fd);
       return;
     }
-    if (rt->draining_exit) (void)fwrite(buf, 1U, (size_t)r, stderr);
+    size_t keep = femu_fn_rt_tail_keep(rt->stderr_tail_len, (size_t)r, sizeof rt->stderr_tail);
+    if (keep < rt->stderr_tail_len) memmove(rt->stderr_tail, rt->stderr_tail + (rt->stderr_tail_len - keep), keep);
+    memcpy(rt->stderr_tail + keep, buf, (size_t)r);
+    rt->stderr_tail_len = keep + (size_t)r;
     rt_publish_stderr(rt, buf, (size_t)r);
     for (ssize_t i = 0; i < r; i++) {
       char c = buf[i];

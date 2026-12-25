@@ -2158,10 +2158,11 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_cli_firebase_json(void) {
   {
     const char *const a[] = SF2_UP("--config", cfg_emulator, "--firebase-json", fb_bad_idx);
     CHECK(ci_run_cli(a, out, sizeof(out), errout, sizeof(errout)) == 1);
-    CHECK(strcmp(errout, "error: index without collectionGroup\n") == 0);
+    char want[300];
+    snprintf(want, sizeof want, "error: %s: index without collectionGroup\n", bad_idx);
+    CHECK(strcmp(errout, want) == 0);
     const char *const b[] = SF2_UP("--config", cfg_strict, "--firebase-json", fb_missing_idx);
     CHECK(ci_run_cli(b, out, sizeof(out), errout, sizeof(errout)) == 2);
-    char want[300];
     snprintf(want, sizeof(want), "error: %s/missing.indexes.json: cannot read the index file; create {\"indexes\":[],\"fieldOverrides\":[]} or pass --write-missing-indexes\n", sub);
     CHECK(strcmp(errout, want) == 0);
   }

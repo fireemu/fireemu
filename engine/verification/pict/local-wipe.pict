@@ -1,0 +1,4 @@
+# pict-order: 3
+Origin: absent, local, external, null
+Referer: absent, local, external, null, ipv4, ipv6, spoof, userinfo, badport, otherip, duplicate
+Site: absent, same, cross, null

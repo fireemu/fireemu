@@ -44,24 +44,28 @@ static inline bool femu_ui_dot_pair(_array const uint8_t *s, size_t n)
   return false;
 }
 
-#define FEMU_UI_DOTTED(s, n) _exists(size_t j, j < (n) && (s)[j] == 46 && _forall(size_t k, j < k && k < (n) ==> (s)[k] != 47))
+#define FEMU_UI_ASSETS(s,n,o) (n - (o) >= 7 && ((s)[o] == 97 || (s)[o] == 65) && (s)[(o)+1] == 115 && (s)[(o)+2] == 115 && (s)[(o)+3] == 101 && (s)[(o)+4] == 116 && (s)[(o)+5] == 115 && (s)[(o)+6] == 47)
+#define FEMU_UI_FILE(s,n,o) (FEMU_UI_ASSETS(s,n,o) || ((s)[o] == 46) || (_forall(size_t k, (o) <= k && k < (n) ==> (s)[k] != 47) && _exists(size_t j, (o) <= j && j < (n) && (s)[j] == 46)))
 
-/* Only a dot in the final component suppresses the single-page app fallback. */
-static inline bool femu_ui_last_dotted(_array const uint8_t *s, size_t n)
-  _requires(n <= s._length)
-  _ensures(return == FEMU_UI_DOTTED(s, n))
+/* Reserve assets, hidden paths and dotted root files. Nested IDs can contain dots. */
+static inline bool femu_ui_file_only(_array const uint8_t *s, size_t n, size_t off)
+  _requires(off < n && n <= s._length)
+  _ensures(return == FEMU_UI_FILE(s,n,off))
 {
-  size_t i = n;
-  while (i > 0U)
-    _invariant(i <= n && n <= s._length)
-    _invariant(_forall(size_t k, i <= k && k < n ==> (s[k] != 47 && s[k] != 46)))
-    _decreases(i)
+  if (FEMU_UI_ASSETS(s,n,off) || s[off] == '.') return true;
+  bool dot = false;
+  size_t i = off;
+  while (i < n)
+    _invariant(off <= i && i <= n && n <= s._length)
+    _invariant(_forall(size_t k, off <= k && k < i ==> s[k] != 47))
+    _invariant(dot == _exists(size_t j, off <= j && j < i && s[j] == 46))
+    _decreases(n - i)
   {
-    i--;
-    if (s[i] == '.') return true;
     if (s[i] == '/') return false;
+    if (s[i] == '.') dot = true;
+    i++;
   }
-  return false;
+  return dot;
 }
 
 #endif

@@ -198,7 +198,7 @@ static femu_ui_asset_kind_t ui1_resolve(const char *path, size_t *index) {
 }
 
 /* Reference `resolve_with`: the root and `index.html` render the page, `..` and the build marker are refused, a known
-   file is served, an unknown name with an extension is not found, anything else is an app route. */
+   file is served, reserved asset paths return 404 and nested dotted IDs remain app routes. */
 static FEMU_TEST_NOINLINE void test_ui_1_asset_resolve(void) {
   size_t idx = 99U;
   CHECK(ui1_resolve("", &idx) == FEMU_UI_ASSET_INDEX);
@@ -214,7 +214,7 @@ static FEMU_TEST_NOINLINE void test_ui_1_asset_resolve(void) {
   CHECK(ui1_resolve("/..", &idx) == FEMU_UI_ASSET_NOT_FOUND);
   CHECK(ui1_resolve("/a..b", &idx) == FEMU_UI_ASSET_NOT_FOUND);
   CHECK(ui1_resolve("/missing.js", &idx) == FEMU_UI_ASSET_NOT_FOUND);
-  CHECK(ui1_resolve("/assets/app-1.js/", &idx) == FEMU_UI_ASSET_INDEX); /* last segment empty: an app route */
+  CHECK(ui1_resolve("/assets/app-1.js/", &idx) == FEMU_UI_ASSET_NOT_FOUND);
   CHECK(ui1_resolve("/firestore/data/users", &idx) == FEMU_UI_ASSET_INDEX);
   CHECK(ui1_resolve("/a.b/route", &idx) == FEMU_UI_ASSET_INDEX);
   CHECK(ui1_resolve("/%2e%2e/secret", &idx) == FEMU_UI_ASSET_INDEX); /* not decoded: a route, never a file */
@@ -563,7 +563,12 @@ static FEMU_TEST_NOINLINE void test_ui_1_static_assets(void) {
   CHECK(ui1_has(g_ui1_resp, 200U, "window.__FIREEMU__"));
   ui1_send_ex(&srv, "GET", "/ui/%2e%2e/%2e%2e/etc/passwd", "localhost", NULL, NULL, 0U, UI1_RESP);
   CHECK(ui1_has(g_ui1_resp, 200U, "window.__FIREEMU__")); /* a route of the app, never a file */
-  static const char *const k_missing[] = {"/ui/missing.js", "/ui/fireemu-ui.json", "/ui/../index.html",
+  const char *routes[] = {"/ui/firestore/users/user@example.com", "/ui/auth/a.b", "/ui/firestore/releases/v1.0.0"};
+  for (size_t i = 0; i < sizeof routes / sizeof routes[0]; i++) {
+    ui1_send_ex(&srv, "GET", routes[i], "localhost", NULL, NULL, 0U, UI1_RESP);
+    CHECK(ui1_has(g_ui1_resp, 200U, "window.__FIREEMU__"));
+  }
+  static const char *const k_missing[] = {"/ui/assets/nonexistent.js", "/ui/missing.js", "/ui/fireemu-ui.json", "/ui/../index.html",
                                           "/ui/assets/../index.html", "/ui/..", "/ui/.vite/manifest.json",
                                           "/ui/assets/missing.css"};
   for (size_t i = 0U; i < sizeof(k_missing) / sizeof(k_missing[0]); i++) {

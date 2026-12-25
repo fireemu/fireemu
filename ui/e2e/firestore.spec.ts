@@ -22,6 +22,9 @@ test.describe("Firestore data browser", () => {
       for (const length of [64, 120]) {
         const id = "W".repeat(length);
         await api(request, "PATCH", `${DOCS}/${collection}/${id}`, { fields: {} });
+        await gotoApp(page, "/firestore");
+        await expect(page.getByRole("link", { name: collection, exact: true })).toBeVisible();
+        expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
         await gotoApp(page, `/firestore/${collection}/${id}`);
         await expect(page.locator("nav").getByText(id, { exact: true })).toBeVisible();
         expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);

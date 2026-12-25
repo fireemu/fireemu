@@ -812,6 +812,7 @@ bool femu_services_init_with_csprng(femu_services_t *svc,
   svc->next_tx_id = 1ULL;
   svc->next_write_stream_seq = 1ULL;
   svc->jwt_secret = femu_slice_from_bytes(svc->jwt_secret_buf, sizeof(svc->jwt_secret_buf));
+  femu_hmac_sha256(svc->jwt_secret, femu_slice_from_cstr("fireemu WebChannel resume v1"), svc->wc_resume_key);
   femu_hmac_sha256(svc->jwt_secret, femu_slice_from_cstr("fireemu password digests"), svc->password_secret_buf);
   svc->password_secret = femu_slice_from_bytes(svc->password_secret_buf, sizeof(svc->password_secret_buf));
   femu_profile_init(&svc->profile);
@@ -1261,6 +1262,7 @@ void femu_services_destroy(femu_services_t *svc) {
   femu_rsa2048_wipe(&svc->auth_session_key);
   svc->auth_session_key_ready = false;
   memset(svc->auth_session_kid, 0, sizeof(svc->auth_session_kid));
+  sc_wipe(svc->wc_resume_key, sizeof(svc->wc_resume_key));
   sc_wipe(svc->jwt_secret_buf, sizeof(svc->jwt_secret_buf));
   sc_wipe(svc->password_secret_buf, sizeof(svc->password_secret_buf));
 }

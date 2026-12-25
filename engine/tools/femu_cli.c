@@ -17,6 +17,7 @@
 #include <sys/socket.h>
 #include <arpa/inet.h>
 #include <sys/resource.h>
+#include <sys/file.h>
 #endif
 #include <inttypes.h>
 #include <limits.h>
@@ -1481,6 +1482,35 @@ static bool apply_up_project(femu_server_config_t *cfg, up_owned_t *o, const cha
   return true;
 }
 
+#ifndef _WIN32
+/* A per-user key authenticates only scoped WebChannel checkpoints. Never persist the JWT secret. */
+static void up_resume_key(femu_services_t *svc, uint16_t port, bool quiet) {
+  if (!port || svc->profile.kind != FEMU_PROFILE_STRICT) return;
+  const char *home = getenv("HOME");
+  int dir = home && home[0] == '/' ? open(home, O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1;
+  int fd = -1;
+  if (dir >= 0) {
+    fd = openat(dir, ".fireemu-wc-resume-v1", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
+    close(dir);
+  }
+  struct stat st;
+  bool ok = false;
+  if (fd >= 0 && !flock(fd, LOCK_EX) && !fstat(fd, &st) &&
+      cli_resume_private(S_ISREG(st.st_mode), st.st_uid == geteuid(), st.st_nlink, st.st_mode & 077U)) {
+    uint8_t key[32];
+    if (st.st_size == 0) {
+      ok = write(fd, svc->wc_resume_key, sizeof key) == (ssize_t)sizeof key;
+    } else if (st.st_size == (off_t)sizeof key && read(fd, key, sizeof key) == (ssize_t)sizeof key) {
+      memcpy(svc->wc_resume_key, key, sizeof key);
+      ok = true;
+    }
+  }
+  if (fd >= 0) close(fd);
+  if (!ok && !quiet)
+    fprintf(stderr, "warning: cannot persist the WebChannel resume key in HOME. Listeners may need to clear cached tokens after restart.\n");
+}
+#endif
+
 /* Declares the databases `firebase.json` names in the services before anything is served. */
 static int up_load_index_file(femu_server_t *srv, up_owned_t *owner, size_t slot, uint8_t digest[32], const char *database, const char *path) {
   char fallback[UP_REASON_CAP];
@@ -1497,6 +1527,11 @@ static int up_load_index_file(femu_server_t *srv, up_owned_t *owner, size_t slot
   int status = up_configure_indexes(&srv->services, owner, slot, database, source, path, err, cap);
   if (status) {
     fputs("error: ", stderr);
+    size_t prefix = strlen(path);
+    if (strncmp(err, path, prefix) || err[prefix] != ':') {
+      femu_diagnostic_text(stderr, path);
+      fputs(": ", stderr);
+    }
     femu_diagnostic_text(stderr, err);
     fputc('\n', stderr);
   } else femu_sha256(source, digest);
@@ -2784,6 +2819,9 @@ static int cmd_up(int argc, char **argv) {
     up_owned_free(owned);
     return 1;
   }
+#ifndef _WIN32
+  up_resume_key(&srv.services, srv.bound_firestore_port, log_quiet);
+#endif
   if (!log_quiet) {
     warn_exposed_listener("firestore", cfg.hosts.firestore, srv.bound_firestore_port);
     if (!cfg.auth_disabled) warn_exposed_listener("auth", cfg.hosts.auth, srv.bound_http_port);

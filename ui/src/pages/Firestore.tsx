@@ -356,7 +356,7 @@ const CollectionList: Component<{
                 <Show
                   when={props.asButtons}
                   fallback={
-                    <A href={href()} class="link">
+                    <A href={href()} class="link min-w-0 break-all">
                       {id}
                     </A>
                   }

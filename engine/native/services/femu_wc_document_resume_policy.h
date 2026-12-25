@@ -15,7 +15,8 @@ static inline uint32_t femu_wc_resume_action(bool valid, bool refuse_invalid,
                                              uint64_t version,
                                              uint64_t current_version)
   _ensures((!valid && refuse_invalid) ==> return == 2)
-  _ensures((valid && version == current_version) ==> return == 1)
+  _ensures((return == 1) == (valid && version == current_version))
+  _ensures((return == 2) == (!valid && refuse_invalid))
   _ensures(((!valid && !refuse_invalid) || (valid && version != current_version)) ==> return == 0)
 {
   if (!valid && refuse_invalid) return FEMU_WC_RESUME_REFUSE;

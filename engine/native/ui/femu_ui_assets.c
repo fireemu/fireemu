@@ -71,7 +71,7 @@ femu_ui_path_class_t femu_ui_path_classify(_array const uint8_t *path, size_t le
   _ensures(0 <= return && return <= 3)
   _ensures((return == 0) == (*rel_off == len || FEMU_UI_INDEX_AT(path, len, *rel_off)))
   _ensures(return != 0 ==> ((return == 1) == (FEMU_UI_MARKER_AT(path, len, *rel_off) || FEMU_UI_DOT_PAIR(path, len))))
-  _ensures(return >= 2 ==> ((return == 3) == FEMU_UI_DOTTED(path, len)))
+  _ensures(return >= 2 ==> ((return == 3) == FEMU_UI_FILE(path, len, *rel_off)))
 {
   size_t off = femu_ui_relative_offset(path, len);
   *rel_off = off;
@@ -79,7 +79,7 @@ femu_ui_path_class_t femu_ui_path_classify(_array const uint8_t *path, size_t le
   if (femu_ui_is_index(path, len, off)) return FEMU_UI_PATH_INDEX;
   if (femu_ui_is_marker(path, len, off)) return FEMU_UI_PATH_REFUSED;
   if (femu_ui_dot_pair(path, len)) return FEMU_UI_PATH_REFUSED;
-  if (femu_ui_last_dotted(path, len)) return FEMU_UI_PATH_FILE_ONLY;
+  if (femu_ui_file_only(path, len, off)) return FEMU_UI_PATH_FILE_ONLY;
   return FEMU_UI_PATH_FILE_OR_ROUTE;
 }
 #undef FEMU_UI_INDEX_AT

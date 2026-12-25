@@ -214,6 +214,7 @@ static inline uint32_t server_rbuf_append_action(size_t roff, size_t rlen, size_
 #include "femu_stream_flow.h"
 #include "femu_h2_rest.h"
 #include "femu_server_decide.h"
+#include "femu_referer.h"
 #include "femu_diagnostic_policy.h"
 
 #define TAG_LISTEN_CONTROL   ((void *)(uintptr_t)1U)
@@ -2604,6 +2605,31 @@ static bool origin_forbidden(const femu_http1_req_t *req, femu_slice_t *origin) 
   return count > 1U || !femu_origin_is_loopback(*origin);
 }
 
+/* The Referer fallback applies only to local emulator wipes, never to control endpoints. */
+static bool local_wipe_source(const femu_http1_req_t *req, femu_slice_t *out_origin) {
+  femu_slice_t origin, ref = {0};
+  if (out_origin) *out_origin = femu_slice_from_bytes(NULL, 0U);
+  if (origin_forbidden(req, &origin)) return false;
+  if (origin.len) {
+    if (out_origin) *out_origin = origin;
+    return true;
+  }
+  size_t refs = 0;
+  bool site = false;
+  for (size_t i = 0; i < req->header_count; i++) {
+    if (hdr_name_ieq(req->headers[i].name, "sec-fetch-site")) {
+      site = true;
+    }
+    if (hdr_name_ieq(req->headers[i].name, "referer")) {
+      ref = req->headers[i].value;
+      refs++;
+    }
+  }
+  if (site || refs != 1U || !ref.len) return false;
+  ref.len = srv_referer_end(ref.ptr, ref.len);
+  return femu_origin_is_loopback(ref) && srv_referer_host(ref.ptr, ref.len);
+}
+
 /* The one loopback `Origin` of a request that passed the gate, or empty when it has none. */
 static femu_slice_t request_origin(const femu_http1_req_t *req) {
   femu_slice_t origin;
@@ -2742,9 +2768,8 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
                 femu_slice_eq(rp.segments[6], femu_slice_from_cstr("documents"))));
   const char *host = c->is_control ? srv->bind_hosts.auth : srv->bind_hosts.firestore;
   bool local_bind = !*host || strcmp(host, "127.0.0.1") == 0 || strcmp(host, "::1") == 0;
-  femu_slice_t origin;
-  bool local_wipe = srv_local_wipe(wipe, local_bind, c->remote_peer,
-                                   wipe && !origin_forbidden(req, &origin) && origin.len != 0U);
+  femu_slice_t origin = femu_slice_from_bytes(NULL, 0U);
+  bool local_wipe = srv_local_wipe(wipe, local_bind, c->remote_peer, wipe && local_wipe_source(req, &origin));
   bool auth_path = pe == FEMU_WIRE_OK && project_management_route(req->path_raw) && rp.custom_method.len == 0U &&
                    (rp.segment_count == 5U || (rp.segment_count == 7U &&
                     femu_slice_eq(rp.segments[4], femu_slice_from_cstr("tenants"))));

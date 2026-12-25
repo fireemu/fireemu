@@ -7,9 +7,8 @@
  * `index.html`, and the SPA fallback.
  *
  * Nothing here reads the file system: a request path is only ever compared with the names in the embedded table, so
- * `..`, percent-encoded dot segments, NUL bytes and symbolic links cannot reach a file outside the app. The path rules
- * still mirror the reference's (`resolve_with`): a path holding `..` and the build marker `fireemu-ui.json` are
- * refused, a known file is served, an unknown name with an extension is refused, anything else is an app route. */
+ * `..`, percent-encoded dot segments, NUL bytes and symbolic links cannot reach a file outside the app. Paths containing `..` and the build marker `fireemu-ui.json` are refused.
+ * Embedded files take precedence over the SPA. Nested app routes may contain dotted IDs. */
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -41,8 +40,8 @@ extern const char femu_ui_bundle_source_commit[];
 typedef enum {
   FEMU_UI_PATH_INDEX = 0,        /* the app root (``, `/`, `index.html`, with any number of leading slashes) */
   FEMU_UI_PATH_REFUSED = 1,      /* holds `..`, or is the build marker `fireemu-ui.json` */
-  FEMU_UI_PATH_FILE_OR_ROUTE = 2, /* a file when the table has it, else an app route (the last segment has no `.`) */
-  FEMU_UI_PATH_FILE_ONLY = 3      /* a file when the table has it, else not found (the last segment has a `.`) */
+  FEMU_UI_PATH_FILE_OR_ROUTE = 2, /* a file when the table has it, else an app route */
+  FEMU_UI_PATH_FILE_ONLY = 3      /* a file when the table has it, else not found */
 } femu_ui_path_class_t;
 
 /* Classifies `path` (the request path after the `/ui` prefix, not decoded). `*rel_off` receives where the name

@@ -493,6 +493,7 @@ typedef struct {
   femu_fs_timeline_t *snap_fs_timelines[FEMU_BTREE_MAX_SNAPSHOTS];
   struct femu_fs_admin *snap_fs_admin[FEMU_BTREE_MAX_SNAPSHOTS]; /* the Admin catalog but for the named sessions' projects */
   uint8_t jwt_secret_buf[32];
+  uint8_t wc_resume_key[32];
   femu_slice_t jwt_secret;           /* Per-session 32-byte CSPRNG HS256 signing secret */
   /* The key of the stored password digests, derived from the first `jwt_secret`. A test world inherits it, so accounts
    * of its parent sign in with their passwords, while its `jwt_secret` is drawn anew: a Firebase CLI account export

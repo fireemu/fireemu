@@ -937,6 +937,14 @@ static inline bool femu_fn_rt_restart_plan(uint64_t now, uint64_t window_start, 
 
 /* A byte of the worker's stderr: 0 a LF ends the line, 1 keep it (the line has room for it and its NUL), 2 drop
  * it (a CR, or the line is full). */
+static inline size_t femu_fn_rt_tail_keep(size_t used, size_t incoming, size_t cap)
+  _requires(used <= cap && incoming <= cap)
+  _ensures(return <= used && return <= cap - incoming)
+  _ensures(return == used || return == cap - incoming)
+{
+  return used < cap - incoming ? used : cap - incoming;
+}
+
 static inline uint32_t femu_fn_rt_stderr_byte(uint8_t c, uint64_t len, uint64_t cap)
   _ensures(return == (c == 10 ? 0 : ((c != 13 && (_specint)len + 1 < (_specint)cap) ? 1 : 2)))
 {

@@ -1069,6 +1069,8 @@ schedule_tlc FunctionsCorsNote "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsCorsNote unguarded Once
 schedule_tlc PythonReloadDiagnostic "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation PythonReloadDiagnostic stale ExactNotice
+schedule_tlc WcRestart "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation WcRestart stale SafeResume
 schedule_tlc AppCheckBanner "$TLC_WORKERS_LIGHT"
 schedule_tlc GrpcDiag "$TLC_WORKERS_LIGHT"
 schedule_tlc FunctionsOutboxSelfTrigger "$TLC_WORKERS_LIGHT"

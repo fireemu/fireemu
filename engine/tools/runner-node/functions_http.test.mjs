@@ -147,9 +147,13 @@ for (const row of rows.trim().split("\n").slice(1)) {
               for (let crash = 0; crash < 6; crash++) {
                 const exits = () => (stderr.match(/Functions runner exited with status/g) ?? []).length;
                 const before = exits();
+                const start = stderr.length;
                 assert.equal(await (await fetch(url + "/crash")).text(), "scheduled");
                 for (let i = 0; i < 100 && exits() === before; ++i) await delay(50);
                 assert.equal(exits(), before + 1, stderr.slice(-1500));
+                const crashLog = stderr.slice(start);
+                assert.match(crashLog, /boom-async/);
+                assert.equal((crashLog.match(/^before-crash-v[45]$/gm) ?? []).length, 1, crashLog);
               }
               await writeFile(join(root, "api", "worker.log"), String(edit));
               await delay(1100);

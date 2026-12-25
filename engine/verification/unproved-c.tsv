@@ -4916,3 +4916,5 @@ native/functions/femu_fn_rt_triggers_control.inc	rt_source_fingerprint	syscall: 
 native/functions/femu_fn_rt_triggers_control.inc	rt_source_tree	syscall: Directory traversal and file metadata depend on the host filesystem. functions_http.test.mjs checks source edits during cooldown.
 native/functions/femu_fn_rt_triggers_control.inc	rt_resume_worker	syscall: Poll source directories and spawn a runner on a reactor tick. functions_http.test.mjs checks both wakeups.
 native/functions/femu_fn_rt_proxy_blocking.inc	rt_http_recovering	syscall: Wait for the replacement process handshake before choosing a response. functions_http.test.mjs covers pending and resumed requests.
+tools/femu_cli.c	up_resume_key	syscall: openat, flock, fstat and descriptor I/O require OS ownership and file locking. Checked by CLI restart tests.
+native/io/femu_server.c	local_wipe_source	pal-bug: PAL reports "unknown type name 'femu_diag_log_t'" for the server translation unit. HTTP header slices alias the parsed request. srv_referer_end and srv_referer_host check the authority with the verified Origin parser. Covered by local-wipe.tsv.

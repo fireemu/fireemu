@@ -6,6 +6,12 @@
 #include <stdint.h>
 #include "pal.h"
 
+static inline bool cli_resume_private(bool regular, bool owned, uint64_t links, uint32_t permissions)
+  _ensures(return == (regular && owned && links == 1 && permissions == 0))
+{
+  return regular && owned && links == 1U && permissions == 0U;
+}
+
 /* The oracle uses binary64 bits for numbers. Only the sign of zero is discarded. */
 static inline uint64_t cli_json_summary_bits(uint64_t bits)
   _ensures((return == 0) == (bits == 0 || bits == 9223372036854775808))
