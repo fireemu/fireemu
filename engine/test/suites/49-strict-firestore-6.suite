@@ -26,3 +26,7 @@ test_fs_query_raw_written
 test_fs_listen_targets_resume
 test_fs_listen_targets_property
 test_fs_read_time_micros
+test_fs_integer_operators
+test_fs_get_alt_parameter
+test_fs_aggregate_name_cursor
+test_fs_read_time_before_start

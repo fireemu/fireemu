@@ -6,3 +6,4 @@ Collection	ArrayOrder	Query	Analyze	Refuse	Some
 Collection	SingleEq	Query	None	Refuse	Empty
 Collection	EqRange	Sum	Analyze	Report	Some
 Group	TwoOrders	Query	None	Emulator	Some
+Collection	NameDesc	Sum	None	Refuse	Some

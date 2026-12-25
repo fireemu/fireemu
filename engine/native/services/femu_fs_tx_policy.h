@@ -96,14 +96,19 @@ static inline bool femu_fs_history_better(bool valid, int32_t against_request, b
   return !selected || against_best > 0;
 }
 
-/* Future and pre-creation timestamps take precedence over the retention error. */
-static inline uint32_t femu_fs_read_window(int32_t against_now, bool created, int32_t against_creation,
+/* Future and pre-creation timestamps take precedence over the retention error. The creation instant refuses every time
+ * before it only when it is the database's own (`exact`: configured, or `productionExact`). Otherwise it is when this
+ * process started, and a time before it that is still retained reads the initial state. */
+static inline uint32_t femu_fs_read_window(int32_t against_now, bool created, bool exact, int32_t against_creation,
                                            bool retained, int32_t against_oldest)
-  _ensures(return == (against_now > 0 ? 1 : created && against_creation < 0 ? 2 : retained && against_oldest < 0 ? 3 : 0))
+  _ensures(return == (against_now > 0 ? 1
+                      : (created && against_creation < 0 && (exact || (retained && against_oldest < 0))) ? 2
+                      : (retained && against_oldest < 0) ? 3 : 0))
 {
   if (against_now > 0) return 1U;
-  if (created && against_creation < 0) return 2U;
-  return retained && against_oldest < 0 ? 3U : 0U;
+  bool expired = retained && against_oldest < 0;
+  if (created && against_creation < 0 && (exact || expired)) return 2U;
+  return expired ? 3U : 0U;
 }
 
 /* A big-endian encoding of the pair writes the project length before the database length. */

@@ -161,6 +161,7 @@ typedef struct {
   const femu_query_filter_t *where;
   const femu_query_order_t *order_by;
   size_t order_count;
+  bool fields_after_key; /* An aggregation's own: its fields follow `__name__` in `order_by` and only select documents */
   femu_query_cursor_t start_at;
   femu_query_cursor_t end_at;
   uint32_t offset;
@@ -458,10 +459,11 @@ typedef struct {
   uint64_t history_versions, history_bytes;
   femu_fs_timeline_t *fs_timelines;
   /* The instant the databases came to exist: the earliest request time this service has seen.
-   * A `read_time` before it is INVALID_ARGUMENT rather than "too old". */
+   * A `read_time` before it reads the initial state while it is retained (`femu_fs_read_window`). */
   bool has_fs_created_ns;
   femu_i128_t fs_created_ns;
   bool has_grpc_fs_created_ns;
+  bool fs_created_configured; /* `grpc_fs_created_ns` is `firestore.databaseCreateTime`, not the start of the process */
   femu_i128_t grpc_fs_created_ns;
   femu_i128_t auth_seed_clock_ns;
   femu_tx_entry_t *txs;

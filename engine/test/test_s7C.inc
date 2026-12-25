@@ -143,6 +143,8 @@ static uint16_t s7c_prov_expected(const s7c_prov_t *r) {
        (r->valid && (strcmp(r->field, "location") == 0 || strcmp(r->field, "softDeletePolicy") == 0)))) {
     return 200U;
   }
+  /* A PATCH may repeat the bucket's own name, as the Java client's always does; no other. */
+  if (r->strict && !post && r->valid && strcmp(r->field, "name") == 0) return 200U;
   return 400U;
 }
 
@@ -155,7 +157,7 @@ static uint16_t s7c_prov_run(const s7c_prov_t *r) {
   if (strcmp(r->field, "softDeletePolicy") == 0) {
     snprintf(value, sizeof(value), "%s", r->valid ? "{\"retentionDurationSeconds\":0}" : "\"invalid\"");
   } else if (strcmp(r->field, "name") == 0) {
-    snprintf(value, sizeof(value), "\"%s\"", S3_BUCKET);
+    snprintf(value, sizeof(value), "\"%s\"", r->valid ? S3_BUCKET : "another-bucket");
   } else {
     snprintf(value, sizeof(value), "%s", r->valid ? "\"US-CENTRAL1\"" : "\"invalid\"");
   }

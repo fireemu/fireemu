@@ -9988,14 +9988,15 @@ static FEMU_TEST_NOINLINE void test_m5_mutation_boundary_edges(void) {
                                       &aents,
                                       &acnt) == FEMU_SVC_ERR_INVALID_ARGUMENT);
 
-  /* `orderBy: [__name__]` + `SUM(a)` -> `400`, whereas `orderBy: [a, __name__]` + `SUM(a)` -> `200`! */
+  /* `orderBy: [__name__]` + `SUM(a)` -> `200` under the emulator profile (strict answers production's refusal,
+   * test_fs_aggregate_name_cursor), and so is `orderBy: [a, __name__]` + `SUM(a)`. */
   hreq.body = femu_slice_from_cstr(
       "{\"structuredAggregationQuery\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"mba\"}],"
       "\"orderBy\":[{\"field\":{\"fieldPath\":\"__name__\"}}]},"
       "\"aggregations\":[{\"alias\":\"sa\",\"sum\":{\"field\":{\"fieldPath\":\"a\"}}}]}}");
   CHECK(femu_services_dispatch_http1(
       &svc, &hreq, femu_slice_from_cstr("p1"), now, &arena, &st, &rsn, &ct, xh, &xhc, &rbody));
-  CHECK(st == 400U);
+  CHECK(st == 200U);
 
   hreq.body = femu_slice_from_cstr(
       "{\"structuredAggregationQuery\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"mba\"}],"
@@ -32143,7 +32144,8 @@ static FEMU_TEST_NOINLINE void test_firestore_batchget_does_not_advance_commit(v
   femu_btree_destroy(&tree);
 }
 
-/* REST readTime uses the server's database creation time, with service-only fallback. */
+/* REST readTime uses the server's database creation time, with service-only fallback. A time before it reads the initial
+ * state, unless the creation time was configured or `productionExact` is on. */
 static FEMU_TEST_NOINLINE void test_firestore_rest_creation_time(void) {
   femu_cow_btree_t tree;
   femu_btree_init(&tree);
@@ -32170,8 +32172,17 @@ static FEMU_TEST_NOINLINE void test_firestore_rest_creation_time(void) {
     req.body = femu_slice_from_bytes((const uint8_t *)json, (size_t)len);
     CHECK(femu_services_dispatch_http1(&svc, &req, femu_slice_from_cstr("p1"), now, &arena,
                                        &status, &reason, &type, headers, &count, &body));
-    CHECK(status == (i == 0U ? 400U : 200U));
+    CHECK(status == 200U);
+    for (int exact = 0; exact <= 1; exact++) {
+      svc.fs_created_configured = exact == 0;
+      femu_profile_set_production_exact(&svc.profile, exact != 0);
+      CHECK(femu_services_dispatch_http1(&svc, &req, femu_slice_from_cstr("p1"), now, &arena,
+                                         &status, &reason, &type, headers, &count, &body));
+      CHECK(status == (i == 0U ? 400U : 200U));
+    }
+    femu_profile_set_production_exact(&svc.profile, false);
   }
+  svc.fs_created_configured = true;
   svc.has_grpc_fs_created_ns = false;
   svc.has_fs_created_ns = true;
   svc.fs_created_ns = femu_i128_from_sec_nanos(1769932800LL, 0U);

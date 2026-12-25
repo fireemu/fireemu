@@ -42,7 +42,10 @@
   X(test_strict_storage5_last_session_slot) \
   X(test_strict_storage5_multipart_gzip) \
   X(test_storage_shared_multipart_gzip) \
-  X(test_strict_storage5_multipart_gzip_property)
+  X(test_strict_storage5_multipart_gzip_property) \
+  X(test_strict_storage5_method_override) \
+  X(test_strict_storage5_json_gzip) \
+  X(test_strict_storage5_bucket_placement)
 
 #ifndef FEMU_NO_ZLIB
 #include <zlib.h>
@@ -1651,6 +1654,121 @@ static FEMU_TEST_NOINLINE void test_strict_storage5_last_session_slot(void) {
   s2_close(&s);
 }
 
+/* The Java client sends `storage.update` as a POST that names PATCH in `X-HTTP-Method-Override`. The request is judged
+ * and answered as one with that method, on the JSON API's bucket and object only. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_method_override(void) {
+#define S5_OBJ "/storage/v1/b/" SS_BUCKET "/o/a.txt"
+#define S5_OVER(m) S5_HDRS({"content-type", "application/json"}, {"X-HTTP-Method-Override", m})
+  static const char *const k_patch[] = {"PATCH", "patch", "Patch"};
+  static const char *const k_other[] = {"", "GET", "POST", "PATCHX", "PATC", "HEAD"};
+  for (int strict = 1; strict >= 0; strict--) {
+    s2_env_t s;
+    s5_open(&s, strict != 0, SS_ALLOW_ALL);
+    (void)s3_upload(&s, "a.txt", "hello");
+    for (size_t i = 0U; i < 3U; i++) {
+      char body[64];
+      snprintf(body, sizeof(body), "{\"contentType\":\"text/x-%zu\"}", i);
+      CHECK(s5_req(&s, "POST", S5_OBJ, S5_OVER(k_patch[i]), body) == 200U);
+      snprintf(body, sizeof(body), "text/x-%zu", i);
+      CHECK(s3_str_is(&s, "contentType", body));
+      CHECK(s5_req(&s, "GET", S5_OBJ, S5_NONE, "") == 200U && s3_str_is(&s, "contentType", body));
+    }
+    /* Any other name leaves the POST as it was, and so does the header on another method. */
+    uint16_t bare = s5_req(&s, "POST", S5_OBJ, S5_HDRS({"content-type", "application/json"}), "{}");
+    CHECK(bare == 501U);
+    for (size_t i = 0U; i < sizeof(k_other) / sizeof(k_other[0]); i++) {
+      CHECK(s5_req(&s, "POST", S5_OBJ, S5_OVER(k_other[i]), "{}") == bare);
+    }
+    CHECK(s5_req(&s, "GET", S5_OBJ, S5_OVER("DELETE"), "") == 200U && s5_stored(&s, "a.txt"));
+    /* A PUT is answered as the PUT itself is. */
+    uint16_t put = s5_req(&s, "PUT", S5_OBJ, S5_HDRS({"content-type", "application/json"}), "{\"contentType\":\"text/x-p\"}");
+    CHECK(s5_req(&s, "POST", S5_OBJ, S5_OVER("PUT"), "{\"contentType\":\"text/x-p\"}") == put);
+    /* A copy is a POST of its own: the header does not turn it into anything else. */
+    CHECK(s5_req(&s, "POST", S5_OBJ "/copyTo/b/" SS_BUCKET "/o/copy.txt", S5_OVER("DELETE"), "") == 200U);
+    CHECK(s5_stored(&s, "copy.txt") && s5_stored(&s, "a.txt"));
+    CHECK(s5_req(&s, "POST", S5_OBJ, S5_OVER("DELETE"), "") == 204U);
+    CHECK(!s5_stored(&s, "a.txt"));
+    /* A bucket: `versioning` in both profiles, and in strict the other fields too. */
+    const char *bucket = "/storage/v1/b/" SS_BUCKET;
+    CHECK(s5_req(&s, "POST", bucket, S5_OVER("PATCH"), "{\"versioning\":{\"enabled\":true}}") == 200U);
+    const femu_json_val_t *enabled = s3_at(s3_body(&s), "versioning.enabled");
+    CHECK(enabled != NULL && enabled->kind == FEMU_JSON_BOOL && enabled->u.bool_val);
+    CHECK(s5_req(&s, "POST", bucket, S5_OVER("PATCH"), "{\"labels\":{\"k\":\"2\"}}") == (strict ? 200U : 400U));
+    if (strict) {
+      CHECK(s3_str_is(&s, "labels.k", "2"));
+      CHECK(s5_req(&s, "POST", "/storage/v1/b", S5_OVER("PATCH"), "{\"name\":\"over-made\"}") == 200U);
+      CHECK(s5_req(&s, "POST", "/storage/v1/b/over-made", S5_OVER("DELETE"), "") == 204U);
+      CHECK(s5_req(&s, "GET", "/storage/v1/b/over-made", S5_NONE, "") == 404U);
+    }
+    s2_close(&s);
+  }
+#undef S5_OVER
+#undef S5_OBJ
+  /* App Check judges it as that method too: without a token nothing changes, with one it runs. */
+  a4_env_t a;
+  a4_open_with(&a, "enforced", "capability", true);
+  (void)a4_seed(&a, "guarded.txt");
+  static const char k_guarded[] = "/storage/v1/b/" A4_BUCKET "/o/guarded.txt";
+  static const char *const k_both[] = {"PATCH", "DELETE"};
+  for (size_t i = 0U; i < 2U; i++) {
+    CHECK(a4_req(&a, "POST", k_guarded, A4_HDRS({"content-type", "application/json"}, {"x-http-method-override", k_both[i]}), NULL,
+                 "{}") == 403U);
+    CHECK(a4_refused(&a, "APP_CHECK_REQUIRED"));
+  }
+  CHECK(a4_req(&a, "POST", k_guarded, A4_HDRS(A4_OWNER, {"content-type", "application/json"}, {"x-http-method-override", "PATCH"}),
+               a4_token(&a), "{\"contentType\":\"text/x-ok\"}") == 200U);
+  a4_close(&a);
+}
+
+/* A creation's `location` and `storageClass` are answered as production spells them, with the location's type; a PATCH
+ * may repeat the bucket's own name, as `storage.update(BucketInfo)` always does, and no other. */
+static FEMU_TEST_NOINLINE void test_strict_storage5_bucket_placement(void) {
+  static const struct {
+    const char *location, *want, *type;
+  } k_places[] = {
+      {"US", "US", "multi-region"},           {"eu", "EU", "multi-region"},     {"Asia", "ASIA", "multi-region"},
+      {"NAM4", "NAM4", "dual-region"},        {"eur4", "EUR4", "dual-region"},  {"ASIA1", "ASIA1", "dual-region"},
+      {"us-central1", "US-CENTRAL1", "region"}, {"EUROPE-WEST12", "EUROPE-WEST12", "region"},
+  };
+  static const char *const k_bad[] = {
+      "\"location\":\"\"",          "\"location\":1",      "\"location\":null",     "\"location\":\"nowhere\"",
+      "\"location\":\"us-central\"", "\"location\":\"us1\"", "\"location\":\"a b-1\"", "\"storageClass\":\"\"",
+      "\"storageClass\":{}",       "\"locationType\":7",  "\"location\":\"us-\\u0000-1\"", "\"somewhere\":\"US\""};
+  s2_env_t s;
+  s5_open(&s, true, SS_ALLOW_ALL);
+  char target[96], body[256];
+  for (size_t i = 0U; i < sizeof(k_places) / sizeof(k_places[0]); i++) {
+    snprintf(body, sizeof(body), "{\"name\":\"place-%zu\",\"location\":\"%s\",\"locationType\":\"region\",\"storageClass\":\"nearline\"}",
+             i, k_places[i].location);
+    CHECK(s3_call(&s, "POST", "/storage/v1/b", body) == 200U);
+    for (size_t again = 0U; again < 3U; again++) {
+      CHECK(s3_str_is(&s, "location", k_places[i].want) && s3_str_is(&s, "locationType", k_places[i].type));
+      CHECK(s3_str_is(&s, "storageClass", "NEARLINE"));
+      /* Read back, and still there after an update. */
+      snprintf(target, sizeof(target), "/storage/v1/b/place-%zu", i);
+      snprintf(body, sizeof(body), "{\"name\":\"place-%zu\",\"labels\":{\"a\":\"b\"}}", i);
+      CHECK(s3_call(&s, again == 0U ? "GET" : "PATCH", target, again == 0U ? "" : body) == 200U);
+    }
+  }
+  CHECK(s3_call(&s, "POST", "/storage/v1/b", "{\"name\":\"place-none\"}") == 200U);
+  CHECK(s3_str_is(&s, "location", "US") && s3_str_is(&s, "locationType", "multi-region") && s3_str_is(&s, "storageClass", "STANDARD"));
+  for (size_t i = 0U; i < sizeof(k_bad) / sizeof(k_bad[0]); i++) {
+    snprintf(body, sizeof(body), "{\"name\":\"place-bad\",%s}", k_bad[i]);
+    uint16_t status = s3_call(&s, "POST", "/storage/v1/b", body);
+    if (status != 400U) fprintf(stderr, "%s: %u\n", body, status);
+    CHECK(status == 400U);
+    CHECK(s3_call(&s, "GET", "/storage/v1/b/place-bad", "") == 404U);
+  }
+  static const char *const k_names[] = {"\"place-1\"", "\"place-\"", "\"\"", "null", "0"};
+  for (size_t i = 0U; i < sizeof(k_names) / sizeof(k_names[0]); i++) {
+    snprintf(body, sizeof(body), "{\"labels\":{\"a\":\"changed\"},\"name\":%s}", k_names[i]);
+    CHECK(s3_call(&s, "PATCH", "/storage/v1/b/place-0", body) == 400U);
+    CHECK(s3_str_is(&s, "error.message", "bucket name must be place-0"));
+    CHECK(s3_call(&s, "GET", "/storage/v1/b/place-0", "") == 200U && s3_str_is(&s, "labels.a", "b"));
+  }
+  s2_close(&s);
+}
+
 /* --- A multipart request under `Content-Encoding: gzip` ---
  *
  * The Java client compresses the whole `multipart/related` request of `bucket.create(name, bytes, type)`. The parts are
@@ -1786,6 +1904,81 @@ static FEMU_TEST_NOINLINE void test_strict_storage5_multipart_gzip(void) {
   free(big);
 }
 
+/* The Java client compresses its metadata documents and `uploadType=media` bodies too. */
+static uint16_t s5_gzip_json(s2_env_t *s, const char *method, const char *target, const char *over, const void *body, size_t len) {
+  const s2_hdr_t headers[] = {{"content-type", "application/json"}, {"Content-Encoding", "gzip"}, {"X-HTTP-Method-Override", over}};
+  return s2_send_body(s, S2_START, method, target, headers, 3U, (const char *)body, len);
+}
+
+static FEMU_TEST_NOINLINE void test_strict_storage5_json_gzip(void) {
+  static uint8_t packed[70000];
+  static char big[1002];
+  static const struct {
+    const char *method, *target, *over, *body, *path, *want;
+    bool strict_only;
+  } k_rows[] = {
+      {"PATCH", "/storage/v1/b/" SS_BUCKET "/o/a.txt", NULL, "{\"metadata\":{\"k\":\"1\"}}", "metadata.k", "1", false},
+      {"POST", "/storage/v1/b/" SS_BUCKET "/o/a.txt", "PATCH", "{\"metadata\":{\"k\":\"2\"}}", "metadata.k", "2", false},
+      {"POST", "/storage/v1/b/" SS_BUCKET "/o/a.txt/copyTo/b/" SS_BUCKET "/o/c.txt", NULL, "{\"metadata\":{\"k\":\"3\"}}",
+       "metadata.k", "3", false},
+      {"POST", "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=media&name=m.txt", NULL, "{\"media\":1}", "size", "11", false},
+      {"POST", "/storage/v1/b", NULL, "{\"name\":\"gz-made\",\"location\":\"EU\"}", "location", "EU", true},
+      {"PATCH", "/storage/v1/b/gz-made", NULL, "{\"name\":\"gz-made\",\"labels\":{\"k\":\"4\"}}", "labels.k", "4", true},
+      {"POST", "/storage/v1/b/gz-made", "PATCH", "{\"labels\":{\"k\":\"5\"}}", "labels.k", "5", true},
+  };
+  for (int strict = 1; strict >= 0; strict--) {
+    s2_env_t s;
+    s5_open(&s, strict != 0, SS_ALLOW_ALL);
+    (void)s3_upload(&s, "a.txt", "hello");
+    s.e.svc.profile.storage_max_object_bytes = 1000U;
+    for (size_t i = 0U; i < sizeof(k_rows) / sizeof(k_rows[0]); i++) {
+      if (k_rows[i].strict_only && !strict) continue;
+      size_t len = strlen(k_rows[i].body);
+      size_t z = s5_gzip(k_rows[i].body, len, packed, sizeof(packed));
+#define S5_ROW(bytes, n) s5_gzip_json(&s, k_rows[i].method, k_rows[i].target, k_rows[i].over, (bytes), (n))
+      /* A cut or damaged body changes nothing: the good one still finds the state it needs. */
+      CHECK(S5_ROW(packed, z - 1U) == 400U);
+      packed[z - 5U] ^= 1U;
+      CHECK(S5_ROW(packed, z) == 400U);
+      packed[z - 5U] ^= 1U;
+      CHECK(S5_ROW(packed, z) == 200U && s3_str_is(&s, k_rows[i].path, k_rows[i].want));
+      if (!strstr(k_rows[i].body, "gz-made\",\"location")) CHECK(S5_ROW(k_rows[i].body, len) == 200U);
+      /* Far beyond the limit and the room for metadata: refused, never expanded in full. */
+      const size_t k_bomb = 32U * 1024U * 1024U;
+      char *zeros = (char *)calloc(1U, k_bomb);
+      CHECK(zeros != NULL);
+      z = s5_gzip(zeros, k_bomb, packed, sizeof(packed));
+      free(zeros);
+      CHECK(S5_ROW(packed, z) == 413U);
+#undef S5_ROW
+    }
+    /* The stored media are the expanded bytes, with no transfer coding left on the object. */
+    CHECK(s2_send(&s, "GET", "/storage/v1/b/" SS_BUCKET "/o/m.txt", S5_NONE) == 200U && !s3_has(&s, "contentEncoding"));
+    CHECK(s2_send(&s, "GET", "/storage/v1/b/" SS_BUCKET "/o/m.txt?alt=media", S5_NONE) == 200U);
+    CHECK(g_s2.body.len == 11U && memcmp(g_s2.body.ptr, "{\"media\":1}", 11U) == 0);
+    /* An object at the limit is stored, one byte more is not. */
+    memset(big, 'a', sizeof(big));
+    for (size_t over = 0U; over < 2U; over++) {
+      size_t z = s5_gzip(big, 1000U + over, packed, sizeof(packed));
+      CHECK(s5_gzip_json(&s, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=media&name=edge.txt", NULL, packed, z) ==
+            (over == 0U ? 200U : 413U));
+    }
+    /* A compressed metadata document starts a resumable session. */
+    size_t z = s5_gzip("{\"contentType\":\"text/x-r\"}", 26U, packed, sizeof(packed));
+    CHECK(s5_gzip_json(&s, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=resumable&name=r.txt", NULL, packed, z) == 200U);
+    CHECK(s5_json_put(&s, s5_session(&s, "location"), "bytes 0-1/2", "ok") == 200U && s3_str_is(&s, "contentType", "text/x-r"));
+    /* A caller who is not admitted is refused before the body is read, damaged or not. */
+    if (strict) {
+      femu_profile_set_production_exact(&s.e.svc.profile, true);
+      const s2_hdr_t nobody[] = {{"authorization", "Bearer nobody"}, {"content-type", "application/json"}, {"content-encoding", "gzip"}};
+      uint16_t plain = s2_send_body(&s, S2_START, "PATCH", "/storage/v1/b/" SS_BUCKET "/o/a.txt", nobody, 2U, "{}", 2U);
+      CHECK(plain == 401U || plain == 403U);
+      CHECK(s2_send_body(&s, S2_START, "PATCH", "/storage/v1/b/" SS_BUCKET "/o/a.txt", nobody, 3U, (const char *)packed, z - 1U) == plain);
+    }
+    s2_close(&s);
+  }
+}
+
 /* The shared port reads the same bodies, on both upload paths, and refuses the same ones. */
 static FEMU_TEST_NOINLINE void test_storage_shared_multipart_gzip(void) {
   static char plain[4096], big[2048];
@@ -1876,6 +2069,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage5_multipart_gzip_property(void
 }
 #else
 static FEMU_TEST_NOINLINE void test_strict_storage5_multipart_gzip(void) {}
+static FEMU_TEST_NOINLINE void test_strict_storage5_json_gzip(void) {}
 static FEMU_TEST_NOINLINE void test_storage_shared_multipart_gzip(void) {}
 static FEMU_TEST_NOINLINE void test_strict_storage5_multipart_gzip_property(void) {}
 #endif

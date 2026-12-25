@@ -5,15 +5,15 @@
 #include <stdint.h>
 #include "pal.h"
 
-/* The decisions of expanding a multipart upload sent under `Content-Encoding: gzip` (femu_storage.c,
- * storage_multipart_body): which body is expanded, how much each step may read and write, and how it ends. */
+/* The decisions of expanding a request body sent under `Content-Encoding: gzip` (femu_storage.c,
+ * storage_request_body): which body is expanded, how much each step may read and write, and how it ends. */
 
 /* What a request may hold around the bytes of its object: the metadata part and the delimiters. It is the room the
  * server leaves an uncompressed request when an object limit is configured. */
 #define FEMU_STORAGE_PART_OVERHEAD 4194304
 
-/* A body is expanded only when the header names gzip and the gzip magic is there. A multipart body starts with `--`, so
- * one that was sent as it is under that header keeps its meaning. */
+/* A body is expanded only when the header names gzip and the gzip magic is there. A multipart body starts with `--` and
+ * no JSON document starts with that magic, so one that was sent as it is under that header keeps its meaning. */
 static inline bool femu_storage_gzip_body(bool named, _array const uint8_t *body, size_t len)
   _requires(len <= body._length)
   _ensures(return == (named && len >= 2 && body[0] == 31 && body[1] == 139))

@@ -29,6 +29,15 @@ static inline uint32_t femu_fs_query_key_position(size_t first, size_t count)
   return count - first > 1U ? 2U : 0U;
 }
 
+/* An aggregation adds its fields to the order. After an explicit `__name__`, which already decides the order, they only
+ * say which fields a document must hold (true); a clause the query itself puts after the key is refused elsewhere. */
+static inline bool femu_fs_fields_after_key(size_t key, size_t count, size_t total)
+  _ensures(return == ((_specint)key + 1 == (_specint)count && count < total))
+{
+  if (count >= total) return false;
+  return count > key && count - key == 1U;
+}
+
 /* A collection at the root (1) or below a document (2) narrows the scan. Descendant and kindless queries use the database prefix (0). */
 static inline uint32_t femu_fs_query_scan_prefix(bool descendants, size_t collection, size_t parent)
   _ensures(return == (descendants || collection == 0 ? 0 : parent == 0 ? 1 : 2))

@@ -2710,7 +2710,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_bucket_lifecycle(void) {
                 "{\"name\":\"created-string\",\"softDeletePolicy\":{\"retentionDurationSeconds\":\"0\"}}") == 200U);
   CHECK(s3_call(&s, "POST", "/storage/v1/b", "{\"name\":\"bad-soft\",\"softDeletePolicy\":{\"retentionDurationSeconds\":1}}") ==
         400U);
-  CHECK(s3_call(&s, "POST", "/storage/v1/b", "{\"name\":\"bad-loc\",\"location\":\"EU\"}") == 400U);
+  CHECK(s3_call(&s, "POST", "/storage/v1/b", "{\"name\":\"bad-loc\",\"location\":\"nowhere\"}") == 400U);
   CHECK(s3_call(&s, "POST", "/storage/v1/b", "{\"labels\":{}}") == 400U && s3_str_is(&s, "error.message", "Required"));
   CHECK(s3_str_is(&s, "error.errors.0.reason", "required"));
   CHECK(s3_call(&s, "POST", "/storage/v1/b", "{\"name\":\"Bad_Name\"}") == 400U);

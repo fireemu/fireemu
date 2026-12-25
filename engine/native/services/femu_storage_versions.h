@@ -27,6 +27,7 @@ typedef struct {
   int versioning;          /* -1: never configured, 0: disabled, 1: enabled */
   int uniform_access;      /* -1: never configured, 0 or 1 */
   uint64_t metageneration; /* 1 until a patch */
+  femu_slice_t location, storage_class; /* As the creation named them, in upper case; empty for the defaults */
   femu_slice_t *label_keys;
   femu_slice_t *label_values;
   size_t label_count; /* Sorted by key, each key once */

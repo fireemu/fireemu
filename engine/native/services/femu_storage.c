@@ -45,6 +45,7 @@
 #include "femu_storage_path_scan.h"
 #include "femu_storage_part_split.h"
 #include "femu_storage_inflate_plan.h"
+#include "femu_storage_bucket_place.h"
 #include "femu_storage_form_scan.h"
 #include "femu_storage_versions_scan.h"
 #include "femu_storage_md5.h"
@@ -1021,11 +1022,11 @@ static uint16_t storage_gunzip(femu_slice_t raw, uint64_t limit, uint8_t *dst, u
 }
 #endif
 
-/* The body of a multipart upload whose parts are to be read: the request's own, or what it expands to under
- * `Content-Encoding: gzip`, as the Java client sends `bucket.create(name, bytes, type)`. The first pass counts, so
+/* The body of an upload or a metadata document: the request's own, or what it expands to under
+ * `Content-Encoding: gzip`, as the Java client sends `storage.create(info, bytes)` and `storage.update(info)`. The first pass counts, so
  * memory is taken only for a body within the limit and never for more than it holds. Returns 200, or the status of the
  * refusal (`*out_why` says why): 400, 413, 415 in a build without zlib, 500 without memory. */
-static uint16_t storage_multipart_body(const femu_http1_req_t *req, uint64_t object_limit, femu_arena_t *arena,
+static uint16_t storage_request_body(const femu_http1_req_t *req, uint64_t object_limit, femu_arena_t *arena,
                                        femu_slice_t *out, const char **out_why) {
   femu_slice_t coding = femu_slice_from_cstr("");
   bool named = femu_http1_get_header(req, "content-encoding", &coding) && ascii_ieq_cstr(coding, "gzip");
@@ -1061,7 +1062,7 @@ static storage_parts_t storage_multipart_parts(const femu_http1_req_t *req, uint
                                                femu_slice_t *media) {
   femu_slice_t whole;
   storage_parts_t parts;
-  parts.status = storage_multipart_body(req, object_limit, arena, &whole, &parts.why);
+  parts.status = storage_request_body(req, object_limit, arena, &whole, &parts.why);
   if (parts.status == 200U && !parse_multipart_two_parts(whole, boundary, meta, media_type, media, NULL)) {
     parts.status = 400U;
     parts.why = "Malformed multipart/related payload";

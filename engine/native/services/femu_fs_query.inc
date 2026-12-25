@@ -2433,7 +2433,7 @@ static femu_svc_err_t fs_prepare_query_order(femu_services_t *svc,
     eff_orders[eff_cnt].field_path = femu_slice_from_cstr("__name__");
     eff_orders[eff_cnt].descending = last_desc;
     eff_cnt++;
-  } else if (key_position == 2U) {
+  } else if (key_position == 2U && !query->fields_after_key) {
     return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "order by clause cannot contain more fields after the key");
   }
 
@@ -3104,6 +3104,15 @@ static femu_svc_err_t prepare_aggregation_query_plan(femu_services_t *svc,
         n_ord++;
       }
     }
+    size_t key = n_ord;
+    for (size_t k = 0U; k < n_ord; k++) {
+      if (!femu_slice_eq(norm_orders[k].field_path, femu_slice_from_cstr("__name__"))) continue;
+      if (femu_fs_query_key_position(k, n_ord) == 2U) {
+        return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "order by clause cannot contain more fields after the key");
+      }
+      key = k;
+    }
+    size_t own_ord = n_ord;
     for (size_t r = 0U; r < req_field_cnt; r++) {
       /* Skip synthetic `distanceResultField` injected by `findNearest` (`store.rs:5975`) */
       if (query->find_nearest.present && query->find_nearest.distance_result_field.len > 0U &&
@@ -3123,12 +3132,7 @@ static femu_svc_err_t prepare_aggregation_query_plan(femu_services_t *svc,
         n_ord++;
       }
     }
-    for (size_t k = 0U; k < n_ord; k++) {
-      if (femu_slice_eq(norm_orders[k].field_path, femu_slice_from_cstr("__name__")) &&
-          femu_fs_query_key_position(k, n_ord) == 2U) {
-        return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "order by clause cannot contain more fields after the key");
-      }
-    }
+    out_norm_q->fields_after_key = femu_fs_fields_after_key(key, own_ord, n_ord);
     out_norm_q->order_by = norm_orders;
     out_norm_q->order_count = n_ord;
   }
@@ -3270,6 +3274,17 @@ static void fs_report_missing(femu_services_t *svc, femu_slice_t project, femu_s
   }
 }
 
+/* Production's refusal of an aggregation whose fields would follow `__name__` in the index: no such index exists. */
+static const char *fs_key_index_message(const femu_structured_query_t *q, femu_arena_t *arena) {
+  const char *fields = "";
+  for (size_t i = q->order_count; i > 0U && !femu_slice_eq(q->order_by[i - 1U].field_path, femu_slice_from_cstr("__name__")); i--) {
+    femu_slice_t path = q->order_by[i - 1U].field_path;
+    fields = fs_fmt(arena, "%.*s%s%s", (int)path.len, (const char *)path.ptr, fields[0] == '\0' ? "" : ", ", fields);
+  }
+  return fs_fmt(arena, "This query requires an index with fields [%s] after __name__ and Firestore does not currently support "
+                       "such an index. Please try the query again with additional ordering on those fields.", fields);
+}
+
 /* The composite-index check of the strict profile (reference `gateway.rs` `validate_canonical_query` and `local.rs`
  * `index_rejection`): a query no index serves is refused with production's text, which names the index an Admin create
  * still builds, or one that was deleted. A query the other checks refuse is left to them (they run first in the
@@ -3306,11 +3321,14 @@ static femu_svc_err_t fs_index_gate(femu_services_t *svc,
                                      query->end_at.present ? query->end_at.value_count : 0U)) {
     shape = FEMU_SVC_ERR_INVALID_ARGUMENT;
   }
+  const char *unindexable = NULL;
   if (shape == FEMU_SVC_OK && aggregation) {
     femu_structured_query_t norm_q;
     femu_slice_t req_fields[5];
     size_t req_cnt = 0U;
     shape = prepare_aggregation_query_plan(svc, query, aggs, agg_count, arena, &norm_q, NULL, req_fields, &req_cnt);
+    if (shape == FEMU_SVC_OK && choice == FEMU_FS_INDEX_POLICY_PRODUCTION && norm_q.fields_after_key)
+      unindexable = fs_key_index_message(&norm_q, arena);
   }
   if (shape == FEMU_SVC_OK) {
     shape = validate_find_nearest_clause(svc, query);
@@ -3319,6 +3337,7 @@ static femu_svc_err_t fs_index_gate(femu_services_t *svc,
   svc->fs_err_detail_code = saved_code;
   svc->observed_limit_warning_count = saved_warn_cnt;
   if (shape != FEMU_SVC_OK) return FEMU_SVC_OK;
+  if (unindexable != NULL) return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, unindexable);
   femu_fs_index_set_t set;
   if (!femu_fs_admin_planning_set(svc, proj, db, now, arena, &set)) return FEMU_SVC_ERR_OOM;
   femu_fs_index_policy_t policy = (femu_fs_index_policy_t)choice;
@@ -4659,10 +4678,9 @@ static bool parse_json_filter(const femu_json_val_t *jf,
     const femu_json_val_t *jval = femu_json_object_get(jff, femu_slice_from_cstr("value"));
     bool text = jop != NULL && jop->kind == FEMU_JSON_STRING;
     const fs_tc_enum_value_t *op = text ? fs_tc_named_value(&kFsFieldOperator, jop->u.str_val, strict) : NULL;
-    if (strict && jop && jop->kind == FEMU_JSON_INT64 &&
-        jop->u.int64_val > 0 && jop->u.int64_val <= FEMU_QOP_NOT_IN) {
-      op = &kFsFieldOperatorValues[jop->u.int64_val];
-    }
+    bool integer = jop != NULL && jop->kind == FEMU_JSON_INT64;
+    uint32_t numbered = femu_fs_enum_operator(integer, integer ? jop->u.int64_val : 0, FEMU_QOP_NOT_IN);
+    if (numbered != 0U) op = &kFsFieldOperatorValues[numbered];
     bool unspecified = op ? op->number == 0 : jop != NULL && fs_json_enum_unspecified(jop->kind,
         text && femu_slice_eq(jop->u.str_val, femu_slice_from_cstr("OPERATOR_UNSPECIFIED")));
     uint32_t problem = femu_fs_filter_problem(jfield != NULL, jfield != NULL && jfield->kind == FEMU_JSON_OBJECT,
@@ -4707,13 +4725,16 @@ static bool parse_json_filter(const femu_json_val_t *jf,
     const femu_json_val_t *jop = femu_json_object_get(jcf, femu_slice_from_cstr("op"));
     const femu_json_val_t *jarr = femu_json_object_get(jcf, femu_slice_from_cstr("filters"));
     bool text = jop != NULL && jop->kind == FEMU_JSON_STRING;
-    bool unspecified = jop != NULL && fs_json_enum_unspecified(jop->kind,
+    /* `CompositeFilter.Operator`: 1 AND, 2 OR. */
+    bool integer = jop != NULL && jop->kind == FEMU_JSON_INT64;
+    uint32_t numbered = femu_fs_enum_operator(integer, integer ? jop->u.int64_val : 0, 2U);
+    bool unspecified = jop != NULL && numbered == 0U && fs_json_enum_unspecified(jop->kind,
         text && femu_slice_eq(jop->u.str_val, femu_slice_from_cstr("OPERATOR_UNSPECIFIED")));
-    uint32_t problem = femu_fs_composite_problem(jop != NULL, unspecified, text, jarr != NULL && jarr->kind == FEMU_JSON_ARRAY);
+    uint32_t problem = femu_fs_composite_problem(jop != NULL, unspecified, text || numbered != 0U, jarr != NULL && jarr->kind == FEMU_JSON_ARRAY);
     if (problem == 1U) return femu_svc_request_refuse(&s_fs_decode_detail, "Unsupported CompositeFilter operator.");
     if (problem != 0U) return false;
-    if (femu_slice_eq(jop->u.str_val, femu_slice_from_cstr("AND"))) out->kind = FEMU_FILTER_AND;
-    else if (femu_slice_eq(jop->u.str_val, femu_slice_from_cstr("OR"))) out->kind = FEMU_FILTER_OR;
+    if (numbered == 1U || (text && femu_slice_eq(jop->u.str_val, femu_slice_from_cstr("AND")))) out->kind = FEMU_FILTER_AND;
+    else if (numbered == 2U || (text && femu_slice_eq(jop->u.str_val, femu_slice_from_cstr("OR")))) out->kind = FEMU_FILTER_OR;
     else return false;
     size_t cnt = jarr->u.array_val.count;
     femu_query_filter_t *subs = (femu_query_filter_t *)femu_arena_alloc(arena, (cnt == 0U ? 1U : cnt) * sizeof(femu_query_filter_t));

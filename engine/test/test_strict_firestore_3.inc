@@ -3397,26 +3397,26 @@ static const sf3_row_t k_sf3_rows[] = {
     {SF3_COLLECTION, SF3_SINGLE_EQ, SF3_QUERY, SF3_X_NONE, SF3_REFUSE, false},
     {SF3_COLLECTION, SF3_EQ_RANGE, SF3_SUM, SF3_X_ANALYZE, SF3_REPORT, true},
     {SF3_GROUP, SF3_TWO_ORDERS_S, SF3_QUERY, SF3_X_NONE, SF3_EMULATOR, true},
+    {SF3_COLLECTION, SF3_NAME_DESC, SF3_SUM, SF3_X_NONE, SF3_REFUSE, true},
+    {SF3_GROUP, SF3_EQ_ORDER, SF3_SUM, SF3_X_PLAN, SF3_REPORT, false},
     {SF3_COLLECTION, SF3_EQ_ORDER, SF3_COUNT, SF3_X_ANALYZE, SF3_EMULATOR, false},
-    {SF3_GROUP, SF3_EQ_RANGE, SF3_SUM, SF3_X_PLAN, SF3_REFUSE, false},
-    {SF3_GROUP, SF3_OR_EQ, SF3_COUNT, SF3_X_NONE, SF3_REPORT, false},
-    {SF3_COLLECTION, SF3_OR_EQ, SF3_SUM, SF3_X_PLAN, SF3_EMULATOR, true},
-    {SF3_GROUP, SF3_ARRAY_ORDER, SF3_SUM, SF3_X_PLAN, SF3_REPORT, false},
-    {SF3_GROUP, SF3_OR_EQ, SF3_QUERY, SF3_X_ANALYZE, SF3_REFUSE, true},
-    {SF3_GROUP, SF3_EQ_RANGE, SF3_COUNT, SF3_X_NONE, SF3_EMULATOR, false},
-    {SF3_GROUP, SF3_NAME_DESC, SF3_COUNT, SF3_X_NONE, SF3_REPORT, true},
-    {SF3_GROUP, SF3_TWO_RANGES, SF3_SUM, SF3_X_NONE, SF3_EMULATOR, false},
-    {SF3_GROUP, SF3_EQ_RANGE, SF3_QUERY, SF3_X_PLAN, SF3_REPORT, false},
-    {SF3_COLLECTION, SF3_NAME_DESC, SF3_QUERY, SF3_X_PLAN, SF3_REFUSE, false},
-    {SF3_COLLECTION, SF3_NAME_DESC, SF3_SUM, SF3_X_ANALYZE, SF3_EMULATOR, true},
-    {SF3_COLLECTION, SF3_TWO_ORDERS_S, SF3_COUNT, SF3_X_PLAN, SF3_REFUSE, false},
-    {SF3_GROUP, SF3_SINGLE_EQ, SF3_COUNT, SF3_X_ANALYZE, SF3_EMULATOR, true},
-    {SF3_COLLECTION, SF3_SINGLE_EQ, SF3_SUM, SF3_X_PLAN, SF3_REPORT, false},
-    {SF3_COLLECTION, SF3_TWO_RANGES, SF3_COUNT, SF3_X_PLAN, SF3_REPORT, true},
-    {SF3_COLLECTION, SF3_ARRAY_ORDER, SF3_COUNT, SF3_X_NONE, SF3_EMULATOR, true},
-    {SF3_COLLECTION, SF3_EQ_ORDER, SF3_SUM, SF3_X_PLAN, SF3_REPORT, true},
-    {SF3_GROUP, SF3_TWO_RANGES, SF3_QUERY, SF3_X_ANALYZE, SF3_REFUSE, true},
-    {SF3_COLLECTION, SF3_TWO_ORDERS_S, SF3_SUM, SF3_X_ANALYZE, SF3_REPORT, false},
+    {SF3_GROUP, SF3_TWO_ORDERS_S, SF3_COUNT, SF3_X_ANALYZE, SF3_REPORT, false},
+    {SF3_COLLECTION, SF3_OR_EQ, SF3_COUNT, SF3_X_NONE, SF3_REPORT, true},
+    {SF3_GROUP, SF3_ARRAY_ORDER, SF3_SUM, SF3_X_NONE, SF3_EMULATOR, false},
+    {SF3_GROUP, SF3_OR_EQ, SF3_SUM, SF3_X_ANALYZE, SF3_EMULATOR, false},
+    {SF3_GROUP, SF3_EQ_RANGE, SF3_QUERY, SF3_X_NONE, SF3_REFUSE, false},
+    {SF3_GROUP, SF3_NAME_DESC, SF3_QUERY, SF3_X_PLAN, SF3_REPORT, false},
+    {SF3_COLLECTION, SF3_ARRAY_ORDER, SF3_COUNT, SF3_X_PLAN, SF3_REPORT, false},
+    {SF3_COLLECTION, SF3_TWO_ORDERS_S, SF3_SUM, SF3_X_PLAN, SF3_REFUSE, false},
+    {SF3_GROUP, SF3_SINGLE_EQ, SF3_COUNT, SF3_X_PLAN, SF3_EMULATOR, true},
+    {SF3_GROUP, SF3_EQ_RANGE, SF3_COUNT, SF3_X_ANALYZE, SF3_EMULATOR, false},
+    {SF3_COLLECTION, SF3_EQ_RANGE, SF3_COUNT, SF3_X_PLAN, SF3_REFUSE, false},
+    {SF3_GROUP, SF3_TWO_RANGES, SF3_SUM, SF3_X_ANALYZE, SF3_REPORT, false},
+    {SF3_GROUP, SF3_SINGLE_EQ, SF3_SUM, SF3_X_ANALYZE, SF3_REPORT, true},
+    {SF3_COLLECTION, SF3_NAME_DESC, SF3_COUNT, SF3_X_ANALYZE, SF3_EMULATOR, false},
+    {SF3_COLLECTION, SF3_TWO_RANGES, SF3_COUNT, SF3_X_NONE, SF3_EMULATOR, false},
+    {SF3_GROUP, SF3_OR_EQ, SF3_QUERY, SF3_X_PLAN, SF3_REFUSE, true},
+    {SF3_GROUP, SF3_TWO_RANGES, SF3_SUM, SF3_X_PLAN, SF3_REPORT, false},
 };
 
 static const char *sf3_shape_where(sf3_shape_t s) {
@@ -3771,7 +3771,8 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_planner_reference(void) {
 }
 
 /* The properties over every row:
- * - P0: a query the other checks refuse is refused alike under every policy (the gate plans valid queries only);
+ * - P0: a sum with an explicit `__name__` order needs an index production does not have: `missingIndexes: refuse`
+ *   answers production's INVALID_ARGUMENT, the other policies serve it;
  * - P1: the answer without explain under the emulator profile is the oracle of data: a served query returns it;
  * - P2: only the strict profile with `missingIndexes: refuse` refuses, and only with FAILED_PRECONDITION and an index
  *   text (a plan-only explain answers "no matching index found.");
@@ -3799,9 +3800,10 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_pict_index_gate(void) {
     if (r->data) sf3_seed_pict(&c);
     uint16_t st = sf3_row_post(&c, r, true, &rb);
     char msg[4096] = {0};
-    if (est != 200U) {
-      /* P0: a query the other checks refuse is theirs: refused alike, never with an index text. */
-      CHECK(st == est && !fsc_has(rb, "FAILED_PRECONDITION"));
+    CHECK(est == 200U);
+    if (r->shape == SF3_NAME_DESC && r->kind == SF3_SUM && r->policy == SF3_REFUSE) {
+      /* P0 */
+      CHECK(st == 400U && fsc_has(rb, "\"status\":\"INVALID_ARGUMENT\"") && fsc_has(rb, " after __name__ and Firestore does not"));
       invalid++;
       sf_close(&c);
       continue;

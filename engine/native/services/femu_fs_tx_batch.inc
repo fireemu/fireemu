@@ -1004,7 +1004,8 @@ static femu_svc_err_t fs_check_read_time(femu_services_t *svc, femu_slice_t proj
                          : 0;
   femu_i128_t oldest;
   bool retained = femu_i128_checked_sub(now, femu_i128_from_sec_nanos(3600, 0U), &oldest);
-  uint32_t error = femu_fs_read_window(current, has_created, creation, retained, retained ? femu_i128_cmp(at, oldest) : 0);
+  bool exact = svc->fs_created_configured || svc->profile.production_exact;
+  uint32_t error = femu_fs_read_window(current, has_created, exact, creation, retained, retained ? femu_i128_cmp(at, oldest) : 0);
   if (error == 1U) {
     return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "The requested 'read_time' cannot be in the future.");
   }
@@ -1238,6 +1239,7 @@ static bool clone_structured_query_to_arena(const femu_structured_query_t *src,
     }
     out->order_by = ords;
     out->order_count = src->order_count;
+    out->fields_after_key = src->fields_after_key;
   }
   if (src->start_at.present) {
     out->start_at.present = true;
@@ -3746,7 +3748,7 @@ static bool fs_reply_list_diagnostic(svc_buf_t *message,
 static const uint8_t kFsListingNames[] =
     "pageSize\0pageToken\0orderBy\0mask.fieldPaths\0showMissing\0transaction\0readTime\0"
     "page_size\0page_token\0order_by\0mask.field_paths\0show_missing\0read_time\0"
-    "requestOptions.requestTags\0request_options.request_tags\0$.xgafv\0access_token\0alt\0callback\0"
+    "requestOptions.requestTags\0request_options.request_tags\0$.xgafv\0$alt\0access_token\0alt\0callback\0"
     "fields\0key\0oauth_token\0prettyPrint\0quotaUser\0uploadType\0upload_protocol";
 
 /* REST `ListDocuments`: the request from the query string, the page as JSON. */

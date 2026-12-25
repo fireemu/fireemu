@@ -891,7 +891,7 @@ static bool se_fb_post(se_ctx_t *c, femu_slice_t bucket, bool path_name, femu_sl
     bool typed = false;
     femu_slice_t whole;
     const char *why;
-    uint16_t expanded = storage_multipart_body(c->req, femu_storage_object_limit(&c->svc->profile), c->arena, &whole, &why);
+    uint16_t expanded = storage_request_body(c->req, femu_storage_object_limit(&c->svc->profile), c->arena, &whole, &why);
     if (expanded == 500U) return se_oom(c);
     if (expanded != 200U) return se_fb_err(c, expanded, femu_slice_from_cstr(why));
     bool split = parse_multipart_two_parts(whole, boundary, &meta_part, &media_ct, &bytes, &typed);
@@ -935,6 +935,32 @@ static bool se_gcs_commit(se_ctx_t *c, se_obj_meta_t *m, femu_slice_t bytes, fem
   c->gcs_upload_event = true;
   if (!se_put(c, m, SE_EV_FINALIZE, NULL)) return true;
   return se_reply_json(c, 200U, reply);
+}
+
+/* Replaces the request with a copy that has `method` and `body`. False: out of memory, and the answer is written. */
+static bool se_replace_request(se_ctx_t *c, femu_slice_t method, femu_slice_t body) {
+  femu_http1_req_t *copy = (femu_http1_req_t *)femu_arena_alloc(c->arena, sizeof(*copy));
+  if (copy == NULL) {
+    (void)se_oom(c);
+    return false;
+  }
+  *copy = *c->req;
+  copy->method = method;
+  copy->body = body;
+  c->req = copy;
+  return true;
+}
+
+/* Expands the body of a JSON API request sent under `Content-Encoding: gzip` (`storage_request_body`): the Java client
+ * compresses its metadata documents and uploads. Called once the caller is admitted. False: the refusal is written. */
+static bool se_gcs_expand(se_ctx_t *c) {
+  const char *why;
+  femu_slice_t whole;
+  uint16_t status = storage_request_body(c->req, femu_storage_object_limit(&c->svc->profile), c->arena, &whole, &why);
+  if (status == 200U) return whole.ptr == c->req->body.ptr || se_replace_request(c, c->req->method, whole);
+  if (status == 500U) (void)se_oom(c);
+  else (void)se_gcs_err(c, status, femu_slice_from_cstr(why), status == 413U ? "uploadTooLarge" : "invalid");
+  return false;
 }
 
 /* The JSON API's answer to a metadata body that is not JSON on the object and bucket routes (reference
@@ -1818,10 +1844,12 @@ static bool se_put_bucket_resource(se_ctx_t *c, femu_sbuf_t *b, femu_slice_t buc
   } else {
     se_put_field(b, "metageneration", femu_slice_from_cstr("1"));
   }
-  se_put_field(b, "location", femu_slice_from_cstr("US"));
-  se_put_field(b, "storageClass", femu_slice_from_cstr("STANDARD"));
+  static const char *const k_types[] = {"region", "multi-region", "dual-region"};
+  femu_slice_t location = conf->location.len > 0U ? conf->location : femu_slice_from_cstr("US");
+  se_put_field(b, "location", location);
+  se_put_field(b, "storageClass", conf->storage_class.len > 0U ? conf->storage_class : femu_slice_from_cstr("STANDARD"));
   se_put_field(b, "etag", femu_slice_from_cstr(detailed ? etag : "===="));
-  se_put_field(b, "locationType", femu_slice_from_cstr("multi-region"));
+  se_put_field(b, "locationType", femu_slice_from_cstr(k_types[femu_storage_location_type(location.ptr, location.len)]));
   if (version > 0U) {
     (void)femu_sbuf_puts(b, version == 2U ? ",\"versioning\":{\"enabled\":true}" : ",\"versioning\":{\"enabled\":false}");
   }
@@ -2009,9 +2037,26 @@ static bool se_zero_soft_delete(const femu_json_val_t *v) {
   return femu_storage_zero_retention((uint32_t)r->kind, r->kind == FEMU_JSON_INT64 ? r->u.int64_val : 1, text.ptr, text.len);
 }
 
+/* A creation's `location` and `storageClass`, kept in upper case as production answers them. `locationType` follows from
+ * the location, so one that is given is accepted and not kept. False for any other field or a value that is no such word. */
+static bool se_bucket_placement(se_ctx_t *c, femu_slice_t key, const femu_json_val_t *value, femu_st_bucket_conf_t *conf) {
+  if (value->kind != FEMU_JSON_STRING || !femu_storage_place_word(value->u.str_val.ptr, value->u.str_val.len)) return false;
+  if (se_is(key, "locationType")) return true;
+  femu_slice_t *slot = se_is(key, "location") ? &conf->location : se_is(key, "storageClass") ? &conf->storage_class : NULL;
+  if (slot == NULL) return false;
+  uint8_t *copy = (uint8_t *)femu_arena_alloc(c->arena, value->u.str_val.len);
+  if (copy == NULL) return false;
+  femu_storage_place_copy(value->u.str_val.ptr, value->u.str_val.len, copy);
+  if (slot == &conf->location && femu_storage_location_type(copy, value->u.str_val.len) == 0U &&
+      !femu_storage_region_form(copy, value->u.str_val.len)) return false;
+  *slot = femu_slice_from_bytes(copy, value->u.str_val.len);
+  return true;
+}
+
 /* `GET`, `PATCH` and `DELETE /storage/v1/b/{bucket}` and `POST /storage/v1/b` (a creation, `create` true; a 409 for a
  * bucket that exists). `PATCH`
- * accepts `versioning.enabled`, `labels` and `iamConfiguration.uniformBucketLevelAccess.enabled`; any other field is
+ * accepts `versioning.enabled`, `labels`, `iamConfiguration.uniformBucketLevelAccess.enabled` and the bucket's own
+ * `name`, a creation also `location`, `locationType` and `storageClass`; any other field is
  * refused rather than ignored, so a caller never believes it configured something this store does not model.
  * `fields` narrows the answer. */
 static bool se_gcs_bucket(se_ctx_t *c, femu_slice_t bucket, bool create) {
@@ -2057,10 +2102,12 @@ static bool se_gcs_bucket(se_ctx_t *c, femu_slice_t bucket, bool create) {
     for (size_t i = 0U; i < doc->u.object_val.count; i++) {
       femu_slice_t key = doc->u.object_val.members[i].key;
       const femu_json_val_t *value = doc->u.object_val.members[i].value;
-      bool location = create && se_is(key, "location") && value->kind == FEMU_JSON_STRING && se_is(value->u.str_val, "US-CENTRAL1");
+      bool placement = create && se_bucket_placement(c, key, value, &conf);
+      if (c->arena->allocation_failed) return se_oom(c);
+      bool same = value->kind == FEMU_JSON_STRING && femu_slice_eq(value->u.str_val, bucket);
       bool zero_retention = create && se_is(key, "softDeletePolicy") && se_zero_soft_delete(value);
       uint32_t field = femu_storage_bucket_field(c->strict, create, se_is(key, "labels"), se_is(key, "iamConfiguration"),
-                                                location, zero_retention, se_is(key, "name"), se_is(key, "versioning"));
+                                                placement, zero_retention, se_is(key, "name"), same, se_is(key, "versioning"));
       if (field == 1U) {
         if (!se_label_changes(c, value, patch, &conf)) {
           return se_gcs_err(c, 400U, femu_slice_from_cstr("labels must be an object of strings"), "invalid");
@@ -2083,6 +2130,9 @@ static bool se_gcs_bucket(se_ctx_t *c, femu_slice_t bucket, bool create) {
         continue;
       }
       if (field == 3U) continue;
+      if (field == 5U) {
+        return se_gcs_err(c, 400U, se_fmt(c, "bucket name must be %.*s", (int)bucket.len, (const char *)bucket.ptr), "invalid");
+      }
       if (field == 0U) {
         return se_gcs_err(c, 400U, se_fmt(c, "unsupported bucket field: %.*s", (int)key.len, (const char *)key.ptr),
                           "invalid");
@@ -2259,16 +2309,6 @@ static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
   return true;
 }
 
-/* The body of a JSON API multipart upload, expanded (`storage_multipart_body`). False: the refusal is written. */
-static bool se_gcs_expand(se_ctx_t *c, femu_slice_t *whole) {
-  const char *why;
-  uint16_t status = storage_multipart_body(c->req, femu_storage_object_limit(&c->svc->profile), c->arena, whole, &why);
-  if (status == 200U) return true;
-  if (status == 500U) (void)se_oom(c);
-  else (void)se_gcs_err(c, status, femu_slice_from_cstr(why), status == 413U ? "uploadTooLarge" : "invalid");
-  return false;
-}
-
 static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
   femu_slice_t method = c->req->method, id = femu_slice_from_cstr("");
   bool supplied_id = femu_svc_get_qparam(c->qp, "upload_id", &id);
@@ -2286,6 +2326,7 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
     return se_session_cancelled(c, u);
   }
   if (route == 2U) return se_gcs_resumable_put(c, bucket, id);
+  if (!se_gcs_expand(c)) return true;
   femu_slice_t upload_type = femu_slice_from_cstr(""), name = femu_slice_from_cstr("");
   (void)femu_svc_get_qparam(c->qp, "uploadType", &upload_type);
   bool has_name = femu_svc_get_qparam(c->qp, "name", &name) && name.len > 0U;
@@ -2303,8 +2344,7 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
     (void)se_fwd(c, "content-type", &content_type);
     bool bounded = extract_multipart_boundary(content_type, &boundary);
     bool typed;
-    femu_slice_t whole;
-    if (!se_gcs_expand(c, &whole)) return true;
+    femu_slice_t whole = c->req->body;
     bool split = bounded && parse_multipart_two_parts(whole, boundary, &meta_part, &media_ct, &bytes, &typed);
     if (split && !typed) return se_fb_err(c, 400U, femu_slice_from_cstr(k_storage_missing_part_type));
     if (!split || meta_part.len == 0U || !se_parse_metadata_json(c, meta_part, false, &doc)) {
@@ -3258,7 +3298,7 @@ static bool se_route_object(se_ctx_t *c, const se_path_t *p, size_t base) {
   if (action == 3U || action == 4U) {
     if (verb == 1U) se_shape(c, FEMU_ST_WIRE_GCS, false, false);
     se_gate(c, SE_SURFACE_JSON, bucket, femu_slice_from_cstr(""), false);
-    if (!se_principal(c, true)) return true;
+    if (!se_principal(c, true) || !se_gcs_expand(c)) return true;
     return se_gcs_acl(c, bucket, name, action == 3U ? NULL : &p->seg[base + 5U]);
   }
   if (object_route || copy_route) se_shape(c, FEMU_ST_WIRE_GCS, false, object_route && verb == 1U);
@@ -3266,6 +3306,7 @@ static bool se_route_object(se_ctx_t *c, const se_path_t *p, size_t base) {
   if (copy_route) se_gate(c, SE_SURFACE_JSON, bucket, p->seg[base + 6U], true);
   if (!se_principal(c, true)) return true;
   if (object_route && (se_is(method, "GET") || se_is(method, "DELETE")) && !se_no_control_name(c, bucket, name)) return true;
+  if ((object_route || copy_route) && !se_gcs_expand(c)) return true;
   if (object_route) return se_gcs_object(c, bucket, name);
   if (copy_route) {
     return se_gcs_copy(c, bucket, name, p->seg[base + 6U], p->seg[base + 8U], se_seg_is(p, base + 4U, "rewriteTo"));
@@ -3348,10 +3389,29 @@ static void se_ac_classify(se_ctx_t *c, const se_path_t *p) {
 #define SE_HEADER_ROOM 48U
 _Static_assert(SE_HEADER_ROOM >= 2U * FEMU_ST_FRAME_MAX_HEADERS, "Storage answer headers");
 
+/* A POST to a JSON API bucket or object that names its real method in `X-HTTP-Method-Override`, as the Java client sends
+ * `storage.update`: from here on, App Check and authorization included, it is a request with that method. */
+static bool se_override_method(se_ctx_t *c, const se_path_t *p) {
+  size_t base;
+  size_t k = femu_storage_resource_base(p->count, se_seg_is(p, 0U, "storage") && se_seg_is(p, 1U, "v1") && se_seg_is(p, 2U, "b"),
+                                        se_seg_is(p, 0U, "b"), &base);
+  uint32_t verb = femu_storage_method_code(c->req->method.ptr, c->req->method.len);
+  femu_slice_t named;
+  if (!femu_storage_override_route(verb, k, k == 4U && se_seg_is(p, base + 2U, "o")) ||
+      !se_hdr(c, "x-http-method-override", &named)) return true;
+  static const char *const k_methods[] = {NULL, NULL, "PATCH", "DELETE", NULL, "PUT"};
+  const char *method = k_methods[femu_storage_override_code(named.ptr, named.len)];
+  if (method == NULL) return true;
+  if (!se_replace_request(c, femu_slice_from_cstr(method), c->req->body)) return false;
+  c->shape.method = c->req->method;
+  return true;
+}
+
 static bool se_route(se_ctx_t *c) {
-  femu_slice_t method = c->req->method;
   se_path_t p;
   if (!se_split_path(c, &p)) return se_plain_status(c, 400U);
+  if (!se_override_method(c, &p)) return true;
+  femu_slice_t method = c->req->method;
   if (!se_hdr_reserve(c, SE_HEADER_ROOM)) return se_oom(c);
   se_ac_classify(c, &p);
   if (p.count > SE_MAX_ROUTE_SEGMENTS) return se_fallthrough(c, &p);
@@ -3421,7 +3481,7 @@ static bool se_route(se_ctx_t *c) {
     }
     if (asked != 0U) {
       se_shape(c, FEMU_ST_WIRE_GCS, false, get);
-      if (!se_principal(c, true)) return true;
+      if (!se_principal(c, true) || !se_gcs_expand(c)) return true;
       return se_gcs_bucket(c, asked == 3U ? femu_slice_from_cstr("") : p.seg[base + 1U], asked == 3U);
     }
     if (n == 3U && get && se_seg_is(&p, base + 2U, "o")) {

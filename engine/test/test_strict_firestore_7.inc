@@ -24,7 +24,11 @@
   X(test_fs_query_raw_written) \
   X(test_fs_listen_targets_resume) \
   X(test_fs_listen_targets_property) \
-  X(test_fs_read_time_micros)
+  X(test_fs_read_time_micros) \
+  X(test_fs_integer_operators) \
+  X(test_fs_get_alt_parameter) \
+  X(test_fs_aggregate_name_cursor) \
+  X(test_fs_read_time_before_start)
 
 static uint16_t sf7_post(sf_ctx_t *c, const char *method, const char *user, const char *body, femu_slice_t *rb) {
   char path[128];
@@ -1286,6 +1290,236 @@ static FEMU_TEST_NOINLINE void test_fs_read_time_micros(void) {
         sf7_listen_add(&l, "p1", 0U, "t/a", false);
         CHECK(l.last_nanos % 1000 == 0 && (round == 1U || l.last_nanos == (int64_t)(k_nanos[n] / 1000U * 1000U)));
         femu_services_listen_stream_destroy(l.ls);
+      }
+      sf_close(&c);
+    }
+  }
+}
+
+/* The ids of the documents in `rb`, in order, one character each. */
+static void sf7_ids(femu_slice_t rb, char *out, size_t cap) {
+  static const char k_mark[] = "/documents/q/";
+  size_t n = 0U;
+  for (size_t i = 0U; i + sizeof(k_mark) <= rb.len && n + 1U < cap; i++) {
+    if (memcmp(rb.ptr + i, k_mark, sizeof(k_mark) - 1U) == 0) out[n++] = (char)rb.ptr[i + sizeof(k_mark) - 1U];
+  }
+  out[n] = '\0';
+}
+
+/* Protobuf JSON reads an enum by its number as well as its name, in both profiles: every operator of `fieldFilter` and
+ * `compositeFilter` answers the same either way, and a number that names none is refused. */
+static FEMU_TEST_NOINLINE void test_fs_integer_operators(void) {
+#define SF7_ONE_OP(op, field, value) \
+  "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"q\"}],\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"" field \
+  "\"},\"op\":" op ",\"value\":" value "}}}}"
+#define SF7_PAIR_OP(op) \
+  "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"q\"}],\"where\":{\"compositeFilter\":{\"op\":" op ",\"filters\":[" \
+  SF7_EQ("n", SF7_I("1")) "," SF7_EQ("m", SF7_I("1")) "]}}}}"
+#define SF7_LIST(v) "{\"arrayValue\":{\"values\":[" v "]}}"
+  static const struct {
+    const char *name, *number, *want;
+  } k_same[] = {
+      {SF7_ONE_OP("\"LESS_THAN\"", "n", SF7_I("2")), SF7_ONE_OP("1", "n", SF7_I("2")), "ab"},
+      {SF7_ONE_OP("\"LESS_THAN_OR_EQUAL\"", "n", SF7_I("2")), SF7_ONE_OP("2", "n", SF7_I("2")), "abc"},
+      {SF7_ONE_OP("\"GREATER_THAN\"", "n", SF7_I("1")), SF7_ONE_OP("3", "n", SF7_I("1")), "cd"},
+      {SF7_ONE_OP("\"GREATER_THAN_OR_EQUAL\"", "n", SF7_I("2")), SF7_ONE_OP("4", "n", SF7_I("2")), "cd"},
+      {SF7_ONE_OP("\"EQUAL\"", "n", SF7_I("1")), SF7_ONE_OP("5", "n", SF7_I("1")), "ab"},
+      {SF7_ONE_OP("\"NOT_EQUAL\"", "n", SF7_I("1")), SF7_ONE_OP("6", "n", SF7_I("1")), "cd"},
+      {SF7_ONE_OP("\"ARRAY_CONTAINS\"", "t", SF7_I("7")), SF7_ONE_OP("7", "t", SF7_I("7")), "ac"},
+      {SF7_ONE_OP("\"IN\"", "n", SF7_LIST(SF7_I("2") "," SF7_I("3"))), SF7_ONE_OP("8", "n", SF7_LIST(SF7_I("2") "," SF7_I("3"))), "cd"},
+      {SF7_ONE_OP("\"ARRAY_CONTAINS_ANY\"", "t", SF7_LIST(SF7_I("8"))), SF7_ONE_OP("9", "t", SF7_LIST(SF7_I("8"))), "b"},
+      {SF7_ONE_OP("\"NOT_IN\"", "n", SF7_LIST(SF7_I("2"))), SF7_ONE_OP("10", "n", SF7_LIST(SF7_I("2"))), "abd"},
+      {SF7_PAIR_OP("\"AND\""), SF7_PAIR_OP("1"), "b"},
+      {SF7_PAIR_OP("\"OR\""), SF7_PAIR_OP("2"), "abc"},
+  };
+  static const char *const k_refused[] = {
+      SF7_ONE_OP("0", "n", SF7_I("1")),  SF7_ONE_OP("-1", "n", SF7_I("1")), SF7_ONE_OP("11", "n", SF7_I("1")),
+      SF7_ONE_OP("4294967301", "n", SF7_I("1")), SF7_PAIR_OP("0"), SF7_PAIR_OP("3"), SF7_PAIR_OP("-1"),
+      SF7_PAIR_OP("4294967297"),         SF7_PAIR_OP("true"),
+  };
+  for (int strict = 0; strict <= 1; strict++) {
+    sf_ctx_t c;
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    sf7_put(&c, "q/a", "\"n\":" SF7_I("1") ",\"m\":" SF7_I("2") ",\"t\":" SF7_LIST(SF7_I("7")));
+    sf7_put(&c, "q/b", "\"n\":" SF7_I("1") ",\"m\":" SF7_I("1") ",\"t\":" SF7_LIST(SF7_I("8")));
+    sf7_put(&c, "q/c", "\"n\":" SF7_I("2") ",\"m\":" SF7_I("1") ",\"t\":" SF7_LIST(SF7_I("7")));
+    sf7_put(&c, "q/d", "\"n\":" SF7_I("3") ",\"m\":" SF7_I("3"));
+    femu_slice_t rb;
+    char got[16];
+    for (size_t i = 0U; i < sizeof(k_same) / sizeof(k_same[0]); i++) {
+      for (int numbered = 0; numbered <= 1; numbered++) {
+        uint16_t st = sf7_post(&c, ":runQuery", "owner", numbered ? k_same[i].number : k_same[i].name, &rb);
+        sf7_ids(rb, got, sizeof(got));
+        if (st != 200U || strcmp(got, k_same[i].want) != 0)
+          fprintf(stderr, "strict %d row %zu numbered %d: %u %s\n", strict, i, numbered, st, got);
+        CHECK(st == 200U && strcmp(got, k_same[i].want) == 0);
+      }
+    }
+    for (size_t i = 0U; i < sizeof(k_refused) / sizeof(k_refused[0]); i++) {
+      uint16_t st = sf7_post(&c, ":runQuery", "owner", k_refused[i], &rb);
+      if (st != 400U) fprintf(stderr, "strict %d refused %zu: %u\n", strict, i, st);
+      CHECK(st == 400U);
+    }
+    sf_close(&c);
+  }
+#undef SF7_LIST
+#undef SF7_PAIR_OP
+#undef SF7_ONE_OP
+}
+
+/* `$alt` is a system parameter, as `alt` is: Google's HTTP clients add `$alt=json` to every request. */
+static FEMU_TEST_NOINLINE void test_fs_get_alt_parameter(void) {
+  static const struct {
+    const char *path, *query;
+    uint16_t strict;
+  } k_rows[] = {
+      {FSC_DOCS "/q", "$alt=json", 200U},
+      {FSC_DOCS "/q", "%24alt=json&pageSize=1", 200U},
+      {FSC_DOCS "/q", "$alt=json;enum-encoding=int", 200U},
+      {FSC_DOCS "/q/a", "$alt=json", 200U},
+      {FSC_DOCS "/q", "$alts=json", 400U},
+      {FSC_DOCS "/q", "$al=json", 400U},
+  };
+  for (int strict = 0; strict <= 1; strict++) {
+    sf_ctx_t c;
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    sf7_put(&c, "q/a", "\"n\":" SF7_I("1"));
+    for (size_t i = 0U; i < sizeof(k_rows) / sizeof(k_rows[0]); i++) {
+      femu_slice_t rb;
+      uint16_t st = fsc_req(&c.svc, &c.arena, c.now, "GET", k_rows[i].path, k_rows[i].query, "owner", "", &rb);
+      if (strict && st != k_rows[i].strict) fprintf(stderr, "%s: %u %.*s\n", k_rows[i].query, st, (int)rb.len, (const char *)rb.ptr);
+      CHECK(!strict || st == k_rows[i].strict);
+      CHECK(st != 200U || fsc_has(rb, "/documents/q/a\""));
+    }
+    sf_close(&c);
+  }
+}
+
+/* `sum` and `avg` with an explicit `__name__` order and a cursor, against a direct model: the documents that hold the
+ * field, in the order of their names, from the cursor and up to the limit. Production has no index for it (recorded
+ * 2026-09-10, spec/compatibility/evidence/aggregation/production.json) and says so; strict answers the same unless it
+ * only reports missing indexes. */
+static FEMU_TEST_NOINLINE void test_fs_aggregate_name_cursor(void) {
+  static const int k_num[] = {1, 0, 4, 8, 0, 32}; /* documents a to f; 0: the field is missing */
+  static const char *const k_modes[] = {"emulator", "strict report", "strict"};
+  for (size_t mode = 0U; mode < 3U; mode++) {
+    sf_ctx_t c;
+    sf_open(&c, mode == 0U ? FEMU_PROFILE_EMULATOR : FEMU_PROFILE_STRICT);
+    if (mode == 1U) c.svc.profile.missing_indexes = FEMU_MISSING_INDEXES_REPORT;
+    for (size_t i = 0U; i < 6U; i++) {
+      char doc[8], fields[64];
+      snprintf(doc, sizeof(doc), "q/%c", (char)('a' + i));
+      if (k_num[i] != 0) snprintf(fields, sizeof(fields), "\"num\":{\"integerValue\":\"%d\"}", k_num[i]);
+      else snprintf(fields, sizeof(fields), "\"other\":" SF7_I("9"));
+      sf7_put(&c, doc, fields);
+    }
+    femu_slice_t rb;
+    for (size_t shape = 0U; shape < 2U * 5U * 3U * 3U; shape++) {
+      bool desc = shape % 2U == 1U;
+      size_t cursor = shape / 2U % 5U, limit = shape / 10U % 3U, kind = shape / 30U;
+      /* 0 none, 1 startAt, 2 startAfter, 3 endAt, 4 endBefore; each at document c. */
+      static const char *const k_cursors[] = {"", "\"startAt\":{\"before\":true,", "\"startAt\":{\"before\":false,",
+                                             "\"endAt\":{\"before\":false,", "\"endAt\":{\"before\":true,"};
+      static const char *const k_aggs[] = {"{\"alias\":\"s\",\"sum\":{\"field\":{\"fieldPath\":\"num\"}}}",
+                                          "{\"alias\":\"s\",\"avg\":{\"field\":{\"fieldPath\":\"num\"}}}",
+                                          "{\"alias\":\"s\",\"count\":{}}"};
+      char body[1024], at[256] = "", cap[32] = "", want[64];
+      if (cursor != 0U)
+        snprintf(at, sizeof(at), ",%s\"values\":[{\"referenceValue\":\"" SF4_NAME "q/c\"}]}", k_cursors[cursor]);
+      if (limit != 0U) snprintf(cap, sizeof(cap), ",\"limit\":%zu", limit);
+      snprintf(body, sizeof(body),
+               "{\"structuredAggregationQuery\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"q\"}],\"orderBy\":[{\"field\":"
+               "{\"fieldPath\":\"__name__\"},\"direction\":\"%s\"}]%s%s},\"aggregations\":[%s]}}",
+               desc ? "DESCENDING" : "ASCENDING", at, cap, k_aggs[kind]);
+      int sum = 0, count = 0;
+      for (int step = 0; step < 6; step++) {
+        int d = desc ? 5 - step : step, side = desc ? 2 - d : d - 2; /* below 0: before document c in the order */
+        bool in = cursor == 0U || (cursor == 1U && side >= 0) || (cursor == 2U && side > 0) ||
+                  (cursor == 3U && side <= 0) || (cursor == 4U && side < 0);
+        if (!in || (kind != 2U && k_num[d] == 0) || (limit != 0U && count == (int)limit)) continue;
+        sum += k_num[d];
+        count++;
+      }
+      if (kind == 0U) snprintf(want, sizeof(want), "\"s\":{\"integerValue\":\"%d\"}", sum);
+      else if (kind == 2U) snprintf(want, sizeof(want), "\"s\":{\"integerValue\":\"%d\"}", count);
+      uint16_t st = sf7_post(&c, ":runAggregationQuery", "owner", body, &rb);
+      if (mode == 2U && kind != 2U) {
+        CHECK(st == 400U && fsc_has(rb, "\"INVALID_ARGUMENT\""));
+        CHECK(fsc_has(rb, "This query requires an index with fields [num] after __name__ and Firestore does not currently support "
+                          "such an index. Please try the query again with additional ordering on those fields."));
+        continue;
+      }
+      if (mode == 2U && st == 400U && fsc_has(rb, "FAILED_PRECONDITION")) continue; /* a descending count's own index */
+      bool ok = st == 200U;
+      if (kind != 1U) ok = ok && fsc_has(rb, want);
+      else if (count == 0) ok = ok && fsc_has(rb, "\"s\":{\"nullValue\":null}");
+      else {
+        const char *found = ok ? (const char *)memmem(rb.ptr, rb.len, "\"doubleValue\":", 14U) : NULL;
+        double mean = found != NULL ? strtod(found + 14, NULL) : -1.0;
+        double delta = mean - (double)sum / count;
+        ok = found != NULL && delta < 1e-9 && delta > -1e-9;
+      }
+      if (!ok) fprintf(stderr, "%s: %s\n%u %.*s (sum %d count %d)\n", k_modes[mode], body, st, (int)rb.len, (const char *)rb.ptr, sum, count);
+      CHECK(ok);
+    }
+    /* A clause of the query's own after the key is still the query's error, with an aggregation or without. */
+#define SF7_AFTER_KEY \
+  "\"structuredQuery\":{\"from\":[{\"collectionId\":\"q\"}],\"orderBy\":[{\"field\":{\"fieldPath\":\"__name__\"}}," \
+  "{\"field\":{\"fieldPath\":\"num\"}}]}"
+    CHECK(sf7_post(&c, ":runQuery", "owner", "{" SF7_AFTER_KEY "}", &rb) == 400U);
+    CHECK(fsc_has(rb, "order by clause cannot contain more fields after the key"));
+    static const char *const k_own[] = {"{\"sum\":{\"field\":{\"fieldPath\":\"num\"}}}", "{\"sum\":{\"field\":{\"fieldPath\":\"other\"}}}",
+                                        "{\"count\":{}}"};
+    for (size_t i = 0U; i < 3U; i++) {
+      char body[512];
+      snprintf(body, sizeof(body), "{\"structuredAggregationQuery\":{" SF7_AFTER_KEY ",\"aggregations\":[%s]}}", k_own[i]);
+      CHECK(sf7_post(&c, ":runAggregationQuery", "owner", body, &rb) == 400U);
+      CHECK(fsc_has(rb, "order by clause cannot contain more fields after the key"));
+    }
+#undef SF7_AFTER_KEY
+    sf_close(&c);
+  }
+}
+
+/* A `readTime` before the engine started reads the state it started with, which is empty, in both profiles. A creation
+ * time that was configured, or `productionExact`, keeps production's refusal; so do the future, a time below a
+ * microsecond and one past the retention window. */
+static FEMU_TEST_NOINLINE void test_fs_read_time_before_start(void) {
+  static const struct {
+    int64_t back;
+    const char *nanos;
+    uint16_t open, exact;
+  } k_times[] = {
+      {0, "", 200U, 200U},        {1, "", 200U, 400U},          {60, ".25", 200U, 400U},  {3000, "", 200U, 400U},
+      {90000, "", 400U, 400U},    {-86400, "", 400U, 400U},     {60, ".0000001", 400U, 400U},
+  };
+  for (int strict = 0; strict <= 1; strict++) {
+    for (int mode = 0; mode < 3; mode++) {
+      sf_ctx_t c;
+      sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+      int64_t start = femu_services_i128_to_ts(c.now).seconds;
+      c.svc.has_fs_created_ns = true;
+      c.svc.fs_created_ns = c.now;
+      c.svc.fs_created_configured = mode == 1;
+      if (mode == 2) femu_profile_set_production_exact(&c.svc.profile, true);
+      c.now = femu_i128_from_sec_nanos(start + 5, 0U);
+      sf7_put(&c, "q/a", "\"n\":" SF7_I("1"));
+      c.now = femu_i128_from_sec_nanos(start + 10, 0U);
+      for (size_t i = 0U; i < sizeof(k_times) / sizeof(k_times[0]); i++) {
+        time_t second = (time_t)(start - k_times[i].back);
+        struct tm tm;
+        char stamp[40], body[512];
+        CHECK(gmtime_r(&second, &tm) != NULL && strftime(stamp, sizeof(stamp), "%Y-%m-%dT%H:%M:%S", &tm) > 0U);
+        femu_slice_t rb;
+        snprintf(body, sizeof(body), "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"q\"}]},\"readTime\":\"%s%sZ\"}", stamp,
+                 k_times[i].nanos);
+        uint16_t want = mode == 0 ? k_times[i].open : k_times[i].exact;
+        uint16_t st = sf7_post(&c, ":runQuery", "owner", body, &rb);
+        if (st != want) fprintf(stderr, "strict %d mode %d %s%s: %u %.*s\n", strict, mode, stamp, k_times[i].nanos, st, (int)rb.len, (const char *)rb.ptr);
+        CHECK(st == want && !fsc_has(rb, "/documents/q/a\""));
+        snprintf(body, sizeof(body), "{\"documents\":[\"" SF4_NAME "q/a\"],\"readTime\":\"%s%sZ\"}", stamp, k_times[i].nanos);
+        CHECK(sf7_post(&c, ":batchGet", "owner", body, &rb) == want);
+        CHECK(want != 200U || fsc_has(rb, "\"missing\":"));
       }
       sf_close(&c);
     }

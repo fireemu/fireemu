@@ -13,6 +13,17 @@ static inline bool fs_json_enum_unspecified(uint32_t kind, bool unspecified)
   return kind == 2U || (kind == 4U && unspecified);
 }
 
+/* The value a filter operator's enum number names, when it is one of 1 to `last`; 0 for any other value or kind, which
+ * the caller reports as an unknown operator. */
+static inline uint32_t femu_fs_enum_operator(bool integer, int64_t number, uint32_t last)
+  _requires(last <= 1024)
+  _ensures((_specint)return == ((integer && number >= 1 && number <= (_specint)last) ? (_specint)number : 0))
+{
+  if (!integer || number < 1) return 0U;
+  if (number > (int64_t)last) return 0U;
+  return (uint32_t)number;
+}
+
 static inline bool femu_fs_filter_depth(bool object, uint32_t depth)
   _ensures(return == (object && depth <= 16))
   _ensures(return ==> depth + 1 <= 17)

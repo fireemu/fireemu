@@ -1097,6 +1097,7 @@ static void fork_scalars(femu_services_t *child, const femu_services_t *parent) 
   child->fs_created_ns = parent->fs_created_ns;
   child->has_grpc_fs_created_ns = parent->has_grpc_fs_created_ns;
   child->grpc_fs_created_ns = parent->grpc_fs_created_ns;
+  child->fs_created_configured = parent->fs_created_configured;
   child->auth_seed_clock_ns = parent->auth_seed_clock_ns;
   child->max_active_tx = parent->max_active_tx;
   child->storage_disabled = parent->storage_disabled;

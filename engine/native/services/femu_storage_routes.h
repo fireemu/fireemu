@@ -37,6 +37,45 @@ static inline uint32_t femu_storage_method_code(_array const uint8_t *s, size_t 
   return s[0] == 68U && s[1] == 69U && s[2] == 76U && s[3] == 69U && s[4] == 84U && s[5] == 69U ? 3U : 0U;
 }
 
+#define FEMU_STORAGE_OVERRIDE_PUT(s, n) \
+  (n == 3 && FEMU_SVC_LOWER(s[0]) == 112 && FEMU_SVC_LOWER(s[1]) == 117 && FEMU_SVC_LOWER(s[2]) == 116)
+#define FEMU_STORAGE_OVERRIDE_PATCH(s, n) \
+  (n == 5 && FEMU_SVC_LOWER(s[0]) == 112 && FEMU_SVC_LOWER(s[1]) == 97 && FEMU_SVC_LOWER(s[2]) == 116 && \
+   FEMU_SVC_LOWER(s[3]) == 99 && FEMU_SVC_LOWER(s[4]) == 104)
+#define FEMU_STORAGE_OVERRIDE_DELETE(s, n) \
+  (n == 6 && FEMU_SVC_LOWER(s[0]) == 100 && FEMU_SVC_LOWER(s[1]) == 101 && FEMU_SVC_LOWER(s[2]) == 108 && \
+   FEMU_SVC_LOWER(s[3]) == 101 && FEMU_SVC_LOWER(s[4]) == 116 && FEMU_SVC_LOWER(s[5]) == 101)
+
+/* The method an `X-HTTP-Method-Override` names, in any case: 2 PATCH, 3 DELETE, 5 PUT (as femu_storage_method_code), 0
+ * for any other value, which leaves the request's own method. */
+static inline uint32_t femu_storage_override_code(_array const uint8_t *s, size_t len)
+  _requires(len <= s._length)
+  _ensures((return == 2) == FEMU_STORAGE_OVERRIDE_PATCH(s, len))
+  _ensures((return == 3) == FEMU_STORAGE_OVERRIDE_DELETE(s, len))
+  _ensures((return == 5) == FEMU_STORAGE_OVERRIDE_PUT(s, len))
+  _ensures(return == 0 || return == 2 || return == 3 || return == 5)
+{
+  if (len == 3U) {
+    return femu_svc_lower(s[0]) == 112U && femu_svc_lower(s[1]) == 117U && femu_svc_lower(s[2]) == 116U ? 5U : 0U;
+  }
+  if (len == 5U) {
+    if (femu_svc_lower(s[0]) != 112U || femu_svc_lower(s[1]) != 97U || femu_svc_lower(s[2]) != 116U) return 0U;
+    return femu_svc_lower(s[3]) == 99U && femu_svc_lower(s[4]) == 104U ? 2U : 0U;
+  }
+  if (len != 6U) return 0U;
+  if (femu_svc_lower(s[0]) != 100U || femu_svc_lower(s[1]) != 101U || femu_svc_lower(s[2]) != 108U) return 0U;
+  return femu_svc_lower(s[3]) == 101U && femu_svc_lower(s[4]) == 116U && femu_svc_lower(s[5]) == 101U ? 3U : 0U;
+}
+
+/* Whether the JSON API reads a method override: on a POST to a bucket (`k` 2 segments from `b` on) or to an object (4,
+ * the third one `o`), where a POST means nothing by itself. */
+static inline bool femu_storage_override_route(uint32_t method, size_t k, bool object)
+  _ensures(return == (method == 4 && (k == 2 || (k == 4 && object))))
+{
+  if (method != 4U) return false;
+  return k == 2U || (k == 4U && object);
+}
+
 /* The App Check route (`se_ac_route_t`) of a path under `/v0` with `n` segments; `bucket` says that it has the form
  * `/v0/b/<bucket>/o`. 0 for none. */
 static inline uint32_t femu_storage_ac_firebase(uint32_t method, size_t n, bool bucket)
