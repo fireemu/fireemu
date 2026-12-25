@@ -8,6 +8,12 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [1.1.7] - 2026-12-25
+
+### Fixed
+
+- **Cloud Tasks (`task.name` format)**: emit canonical `projects/{project}/locations/{location}/queues/{queue}/tasks/{id}` without a leading `/` on the unversioned Admin SDK create-task route so release public-evidence path checks and Cloud Tasks resource parsers agree. (Supersedes unpublished tag `v1.1.6`.)
+
 ## [1.1.6] - 2026-12-25
 
 ### Added
@@ -2374,7 +2380,8 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - The `strict` and `firebase` compatibility profiles, the Capability Manifest, and the Compatibility Contract pinned to firebase-tools 15.28.2.
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
-[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.1.6...HEAD
+[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.1.7...HEAD
+[1.1.7]: https://github.com/fireemu/fireemu/compare/v1.1.6...v1.1.7
 [1.1.6]: https://github.com/fireemu/fireemu/compare/v1.1.5...v1.1.6
 [1.1.5]: https://github.com/fireemu/fireemu/compare/v1.1.4...v1.1.5
 [1.1.4]: https://github.com/fireemu/fireemu/compare/v1.1.3...v1.1.4

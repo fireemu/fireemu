@@ -2914,7 +2914,7 @@ static void rt_task_strict_answer(fn_dynbuf_t *out, const char *name, femu_slice
   if (record) rt_task_attempt_summary(out, record, schedule);
   if (admin_name.ptr) {
     fn_db_puts(out, ",\n  \"task\":{\"name\":");
-    fn_db_put_json_str(out, (const char *)admin_name.ptr, admin_name.len);
+    fn_db_put_json_str(out, name, strlen(name));
     fn_db_puts(out, "}");
   }
   fn_db_printf(out, ",\n  \"view\": \"%s\"", full ? "FULL" : "BASIC");
@@ -3437,7 +3437,8 @@ static uint16_t rt_task_enqueue(femu_fn_runtime_t *rt, const femu_fn_def_t *queu
   }
   fn_db_puts(&metadata, "}");
 
-  /* Firebase Admin uses the unversioned endpoint and strips a leading slash from task.name. */
+  /* Firebase Admin uses the unversioned endpoint and reads task.name. Strict emits canonical `projects/...` (no
+   * leading slash) via `name` in `rt_task_strict_answer`; emulator keeps the leading slash for official parity. */
   femu_slice_t admin_name = {0};
   if (admin_route) {
     uint8_t *path = resource.len < SIZE_MAX ? femu_arena_alloc(arena, resource.len + 1U) : NULL;

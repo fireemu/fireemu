@@ -15350,7 +15350,7 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
             strstr((const char *)resp, "Task.dispatchDeadline must be between [15s, 30m].") != NULL);
     } else {
       CHECK(strstr((const char *)resp, "200 OK") != NULL && strstr((const char *)resp, "\"httpMethod\": \"POST\"") != NULL);
-      CHECK(strstr((const char *)resp, "\"task\":{\"name\":\"/projects/demo-m7/locations/us-central1/queues/taskDelivery/tasks/"));
+      CHECK(strstr((const char *)resp, "\"task\":{\"name\":\"projects/demo-m7/locations/us-central1/queues/taskDelivery/tasks/"));
       CHECK(strstr((const char *)resp, regular_deadline ? "\"dispatchDeadline\": \"15.500s\"" : "\"dispatchDeadline\": \"45s\"") != NULL);
       CHECK(strstr((const char *)resp, someday ? "\"scheduleTime\": \"2023-11-14T22:15:02Z\"" :
                                                 "\"scheduleTime\": \"2023-11-14T22:15:00Z\"") != NULL);
