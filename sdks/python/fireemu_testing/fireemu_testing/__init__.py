@@ -485,7 +485,8 @@ class TestWorld:
         try:
             return ClonedWorld(self, world_id, desc)
         except Exception:
-            self.control("DELETE", "/v1/worlds/" + urllib.parse.quote(world_id, safe=""))
+            with contextlib.suppress(Exception):
+                self.control("DELETE", "/v1/worlds/" + urllib.parse.quote(world_id, safe=""))
             raise
 
     def _capture_baseline(self) -> None:
@@ -715,7 +716,11 @@ class ClonedWorld(TestWorld):
     def dispose(self) -> None:
         with self._close_lock:
             if not self._disposed and not self._parent._disposed:
-                self._parent.control("DELETE", "/v1/worlds/" + urllib.parse.quote(self.id, safe=""))
+                try:
+                    self._parent.control("DELETE", "/v1/worlds/" + urllib.parse.quote(self.id, safe=""))
+                except Exception:
+                    if not self._parent._disposed:
+                        raise
             self._disposed = True
 
     close = dispose

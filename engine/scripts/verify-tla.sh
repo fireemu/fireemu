@@ -1113,6 +1113,9 @@ schedule_tlc UiReplace "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation UiReplace rebase NoSilentReplace
 schedule_tlc UiPagePoll "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation UiPagePoll cancel PageKept
+schedule_tlc CloneLifecycle "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation CloneLifecycle unlocked Exclusive
+schedule_tlc_violation CloneLifecycle exit Released
 # femu-registry-end
 if [ "$TLA_SELECTED" -eq 0 ]; then
   echo "verify-tla: shard $TLA_SHARD/$TLA_SHARDS holds none of the $TLA_ENTRIES registered configurations" >&2

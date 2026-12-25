@@ -108,7 +108,7 @@ typedef struct {
   femu_config_t cfg;
   femu_firebase_json_t *fb;
   char numeric[DATACONNECT][6];
-  bool *init_missing_indexes;
+  femu_init_warnings_t *init;
   bool owner_stdin, plan, json, deny, quiet, no_discovery, ui;
   bool allowed[ROUTES], denied[ROUTES], started[DATACONNECT + 1];
   char appcheck_note[256];
@@ -1526,12 +1526,12 @@ static bool check_plan_files(execution *x, const char *cwd) {
       char detail[1024] = "cannot read the index file";
       char *text = read_regular_config(indexes, NULL, FEMU_CONFIG_MAX_BYTES);
       if (!text && errno == ENOENT) {
-        if (femu_exec_missing_index_refused(db != NULL, x->cfg.profile.kind == FEMU_PROFILE_STRICT, x->write_indexes != NULL, x->init_missing_indexes != NULL)) {
+        if (femu_exec_missing_index_refused(db != NULL, x->cfg.profile.kind == FEMU_PROFILE_STRICT, x->write_indexes != NULL, x->init != NULL)) {
           femu_diagnostic_line("error: %s: cannot read the index file; create {\"indexes\":[],\"fieldOverrides\":[]}%s", indexes, db ? " or pass --write-missing-indexes" : "");
           return false;
         }
-        if (x->init_missing_indexes) {
-          *x->init_missing_indexes = true;
+        if (x->init) {
+          x->init->missing_indexes = true;
           if (!x->firebase_path || x->canonical)
             femu_diagnostic_line("warning: %s: index file missing; restore it or create {\"indexes\":[],\"fieldOverrides\":[]}", indexes);
         } else {
@@ -1970,7 +1970,29 @@ static bool check_functions(const execution *run, function_plan *x) {
     free(name);
     if (written < 0) return false;
   }
-  bool missing = stat(path, &st) || !S_ISREG(st.st_mode);
+  int status = stat(path, &st);
+  bool missing = status || !S_ISREG(st.st_mode);
+  if (missing) {
+    bool directory = !status && S_ISDIR(st.st_mode);
+    const char *extensions[] = {".js", ".cjs", ".mjs"};
+    for (size_t i = 0; i < sizeof extensions / sizeof extensions[0]; ++i) {
+      char *candidate = NULL;
+      if (asprintf(&candidate, "%s%s%s", path, directory ? "/index" : "", extensions[i]) < 0) {
+        free(path);
+        return false;
+      }
+      missing = stat(candidate, &st) || !S_ISREG(st.st_mode);
+      free(candidate);
+      if (!missing) break;
+    }
+  }
+  if (missing && run->init) {
+    run->init->missing_entry = true;
+    if (!run->firebase_path || run->canonical)
+      femu_diagnostic_line("warning: Functions entrypoint not found at %s; run npm run build in %s", path, x->function_source);
+    free(path);
+    return true;
+  }
   if (missing) {
     int written = asprintf(&x->function_error, "the Functions codebase \"%s\": entrypoint not found at %s; run npm run build in %s or skip Functions with --only firestore,auth",
                            x->name, path, x->function_source);
@@ -2070,8 +2092,8 @@ static int execute(execution *x, bool validate_only) {
   return supervise(x);
 }
 
-int femu_cli_exec(int argc, char **argv, bool validate_only, bool *init_missing_indexes) {
-  execution x = {.init_missing_indexes = init_missing_indexes};
+int femu_cli_exec(int argc, char **argv, bool validate_only, femu_init_warnings_t *init) {
+  execution x = {.init = init};
   size_t capacity = femu_cli_reserve_size((size_t)argc, 8U, SIZE_MAX);
   if (!capacity) return 1;
   x.up = calloc(capacity, sizeof(char *));

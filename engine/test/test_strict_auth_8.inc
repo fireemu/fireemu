@@ -629,7 +629,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_8_fixture_profiles(void) {
   /* Compare the typed attributes at sign-in and refresh in both profiles. */
   for (unsigned mode = 0U; mode < 2U; mode++) {
     /* OIDC, SAML with a token, SAMLResponse alone, and inline SAML attributes. */
-    for (unsigned variant = 0U; variant < 4U; variant++) {
+    for (unsigned variant = 0U; variant < 7U; variant++) {
       bool saml = variant != 0U;
       a8_open(&x, mode ? SAC_EMULATOR : SAC_STRICT);
       x.e.svc.profile.auth_idp_assertions_signed = false;
@@ -641,14 +641,29 @@ static FEMU_TEST_NOINLINE void test_strict_auth_8_fixture_profiles(void) {
                         "\"spConfig\":{\"spEntityId\":\"sp\",\"callbackUri\":\"https://app.example.test/return\"},\"enabled\":true}") == 200U);
       }
       const char *attrs = "{\"department\":\"fireemu\",\"groups\":[\"reader\",\"writer\"]}";
-      const char *claims = a8_claims(&x, variant == 3U ? sa5_fmt(&x.e, ",\"attributes\":%s", attrs) : saml ? "" : ",\"department\":\"fireemu\",\"groups\":[\"reader\",\"writer\"]");
+      const char *claims = a8_claims(&x, variant == 5U ? ",\"email\":\"token@example.test\",\"email_verified\":true" : variant == 3U || variant == 6U ? sa5_fmt(&x.e, ",\"attributes\":%s", attrs) : saml ? "" : ",\"department\":\"fireemu\",\"groups\":[\"reader\",\"writer\"]");
       const char *form = variant == 1U || variant == 2U ? "&SAMLResponse={%22assertion%22:{%22subject%22:{%22nameId%22:%22name@example.test%22},"
                                 "%22attributeStatements%22:{%22department%22:%22fireemu%22,%22groups%22:[%22reader%22,%22writer%22]}}}" : "";
+      if (variant == 4U || variant == 5U)
+        form = "&SAMLResponse={%22assertion%22:{%22subject%22:{%22nameId%22:%22persistent-1%22},%22attributeStatements%22:{%22department%22:%22fireemu%22,%22groups%22:[%22reader%22,%22writer%22]}}}";
+      if (variant == 6U) form = "&SAMLResponse=";
       const char *token = a8_jws(&x, NULL, "{\"alg\":\"none\"}", claims);
-      const char *body = variant == 2U
+      const char *body = variant == 2U || variant == 4U
           ? sa5_fmt(&x.e, "{\"requestUri\":\"http://localhost\",\"postBody\":\"providerId=saml.fixture%s\",\"returnSecureToken\":true}", form)
           : a8_body(&x, saml ? "saml.fixture" : A8_PROVIDER, token, form, "");
       CHECK(a8_sign_in(&x, body) == 200U);
+      if (variant == 4U || variant == 5U) {
+        femu_json_val_t answer;
+        CHECK(femu_json_parse(x.e.c.body, &x.e.arena, &answer) == FEMU_JSON_OK);
+        const femu_json_val_t *email = femu_json_object_get(&answer, femu_slice_from_cstr("email"));
+        const femu_json_val_t *verified = femu_json_object_get(&answer, femu_slice_from_cstr("emailVerified"));
+        CHECK(variant == 4U ? !email : email && email->kind == FEMU_JSON_STRING && femu_slice_eq(email->u.str_val, femu_slice_from_cstr("token@example.test")));
+        CHECK(!verified || (verified->kind == FEMU_JSON_BOOL && verified->u.bool_val == (variant == 5U)));
+        femu_slice_t stored;
+        const char *key = sa5_fmt(&x.e, "uid/%s", sa2_member(&x.e, "localId"));
+        CHECK(femu_btree_get(&x.e.svc.auth_store, femu_slice_from_cstr(key), &stored));
+        CHECK(fsc_has(stored, variant == 5U ? "\"emailVerified\":true" : "\"emailVerified\":false"));
+      }
       femu_json_val_t raw, expected_raw, expected;
       CHECK(femu_json_parse(femu_slice_from_cstr(sa2_member(&x.e, "rawUserInfo")), &x.e.arena, &raw) == FEMU_JSON_OK);
       CHECK(femu_json_parse(femu_slice_from_cstr(saml ? attrs : claims), &x.e.arena, &expected_raw) == FEMU_JSON_OK);

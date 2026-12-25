@@ -907,6 +907,41 @@ child.wait()
                 self.assertEqual(json.loads(mark.read_text()), {"data": {"n": 1}})
                 mark.unlink()
 
+    def test_init_unbuilt_functions(self):
+        source = self.root / "functions"
+        source.mkdir()
+        (source / "package.json").write_text('{"main":"lib/index.js"}')
+        (self.root / "firebase.json").write_text('{"functions": {}, "firestore":{"indexes":"firestore.indexes.json"}}')
+        result = self.cli("init", "--yes", "--firebase-json", "firebase.json")
+        self.assertTrue((self.root / "fireemu.toml").is_file())
+        self.assertIn("warning:", result.stderr)
+        self.assertIn("npm run build", result.stderr)
+        self.assertIn("firestore.indexes.json", result.stderr)
+
+    def test_node_main_resolution(self):
+        source = self.root / "functions"
+        (source / "lib").mkdir(parents=True)
+        (self.root / "firebase.json").write_text('{"functions": {}}')
+        with TABLE.with_name("node_main.tsv").open() as cases:
+            for main, ext, runner in list(csv.reader(cases, delimiter="\t"))[1:]:
+                with self.subTest(main=main, ext=ext, runner=runner):
+                    script = "tools/runner-node/index.mjs" if runner == "standalone" else "engine/tools/runner-node/femu_runner.mjs"
+                    self.env["FIREEMU_RUNNER_NODE"] = str(Path(__file__).resolve().parents[2] / script)
+                    (source / "package.json").write_text(json.dumps({"main": main}))
+                    entry = (source if main == "." else source / "lib") / ("index." + ext)
+                    marker = self.root / "loaded"
+                    fs = 'import fs from "node:fs"' if ext == "mjs" else 'const fs = require("node:fs")'
+                    entry.write_text(f'{fs}; fs.writeFileSync({json.dumps(str(marker))}, "ok")')
+                    try:
+                        self.cli("doctor")
+                        self.cli("up", "--plan")
+                        self.assertFalse(marker.exists())
+                        self.exec_only("--only", "functions", "--functions-port", "0", "--http-port", "0")
+                        self.assertEqual(marker.read_text(), "ok")
+                    finally:
+                        entry.unlink()
+                        marker.unlink(missing_ok=True)
+
     def test_functions_entrypoint_preflight(self):
         source = self.root / "functions"
         source.mkdir()

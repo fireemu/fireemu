@@ -478,13 +478,18 @@ async function loadCodebase() {
     }
   }
   main ??= ["index.mjs", "index.js", "lib/index.js"].find(name => existsSync(join(sourceDir, name))) ?? "index.js";
-  const entry = resolve(sourceDir, main);
-  if (!statSync(entry, { throwIfNoEntry: false })?.isFile()) {
+  const base = resolve(sourceDir, main);
+  const extensions = [".js", ".cjs", ".mjs"];
+  const info = statSync(base, { throwIfNoEntry: false });
+  const stem = info?.isDirectory() ? join(base, "index") : base;
+  const entry = info?.isFile() ? base : extensions.map(ext => stem + ext)
+    .find(path => statSync(path, { throwIfNoEntry: false })?.isFile());
+  if (!entry) {
     const hasTsConfig = existsSync(resolve(sourceDir, "tsconfig.json"));
     const hint = hasTsConfig
       ? ` (tsconfig.json found; build the codebase first, e.g. \`npm run build\` or \`tsc --watch\`)`
       : `; run npm run build in ${sourceDir}`;
-    throw new Error(`functions entry point ${entry} does not exist${hint} or skip Functions with --only firestore,auth`);
+    throw new Error(`functions entry point ${base} does not exist${hint} or skip Functions with --only firestore,auth`);
   }
   startupTrace('user module import start');
   const mod = await import(pathToFileURL(entry).href);

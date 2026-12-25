@@ -2688,7 +2688,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       for (size_t l = 0U; l < 3U; l++) {
         femu_slice_t v;
         if (femu_svc_get_qparam(layers[l], "providerId", &v) && v.len > 0U) provider_id = v;
-        if (femu_svc_get_qparam(layers[l], "SAMLResponse", &v)) fixture.saml_response = v;
+        if (femu_svc_get_qparam(layers[l], "SAMLResponse", &v) && v.len > 0U) fixture.saml_response = v;
         if (femu_svc_get_qparam(layers[l], "id_token", &v)) {
           idp_id_tok = v;
           if (v.len > 0U) auth_id_tok = v;

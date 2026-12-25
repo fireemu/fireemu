@@ -85,3 +85,29 @@ func TestCloneParentExitsDuringDelete(t *testing.T) {
 		t.Fatal("parent exit should release clone", err)
 	}
 }
+
+func TestCloneConcurrentBaseline(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("{}"))
+	}))
+	defer server.Close()
+	parent := &World{}
+	child := &ClonedWorld{parent: parent, session: &World{parent: parent, client: server.Client(), controlURL: server.URL, hasBaseline: true}}
+	done := make(chan error, 2)
+	for _, op := range []func(context.Context) error{child.ResetState, child.Rebaseline} {
+		go func(run func(context.Context) error) {
+			for i := 0; i < 20; i++ {
+				if err := run(context.Background()); err != nil {
+					done <- err
+					return
+				}
+			}
+			done <- nil
+		}(op)
+	}
+	for i := 0; i < 2; i++ {
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}
+}

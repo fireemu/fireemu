@@ -1,0 +1,14 @@
+Main	Ext	Runner
+lib	js	bundled
+lib	js	standalone
+.	js	bundled
+lib/index	cjs	standalone
+.	mjs	standalone
+lib/index	js	bundled
+./lib/	cjs	bundled
+lib	cjs	standalone
+.	cjs	standalone
+lib	mjs	bundled
+./lib/	js	standalone
+./lib/	mjs	bundled
+lib/index	mjs	bundled

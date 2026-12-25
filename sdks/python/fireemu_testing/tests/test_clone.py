@@ -51,6 +51,31 @@ class CloneTests(unittest.TestCase):
                     child.close()
                     self.assertEqual(parent.control.call_count, 2)
 
+    def test_parent_exits_during_delete(self):
+        parent = Mock(project_id="demo", _disposed=False, _cwd=None, _request_timeout_s=10)
+        parent.control.return_value = {
+            "id": "w1", "controlToken": "child", "endpoints": {"control": "localhost:1234"},
+        }
+        with patch.object(World, "_capture_baseline"):
+            child = World.clone(parent)
+
+        def exit_during_delete(method, path):
+            parent._disposed = True
+            raise ConnectionError("parent exited")
+
+        parent.control.side_effect = exit_during_delete
+        child.dispose()
+        self.assertTrue(child._disposed)
+        child.dispose()
+        self.assertEqual(parent.control.call_count, 2)
+
+    def test_cleanup_preserves_initialization_error(self):
+        parent = Mock()
+        parent.control.side_effect = [{"id": "w1"}, ConnectionError("cleanup")]
+        with self.assertRaisesRegex(RuntimeError, "descriptor"):
+            World.clone(parent)
+        parent.control.assert_called_with("DELETE", "/v1/worlds/w1")
+
     def test_invalid_descriptor(self):
         parent = Mock()
         parent.control.return_value = {}

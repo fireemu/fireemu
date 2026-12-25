@@ -2935,9 +2935,14 @@ async function loadUserModule(sourceDir) {
   const isModulePkg = pkg.type === "module";
   const entryRel = [pkg.main, pkg.exports].find(value => typeof value === "string" && value.length) ??
     ["index.mjs", "index.js", "lib/index.js"].find(name => existsSync(join(sourceDir, name))) ?? "index.js";
-  const entryAbs = resolve(sourceDir, entryRel);
-  if (!statSync(entryAbs, { throwIfNoEntry: false })?.isFile()) {
-    throw new Error(`Functions entrypoint not found at ${entryAbs}; run npm run build in ${sourceDir} or skip Functions with --only firestore,auth`);
+  const base = resolve(sourceDir, entryRel);
+  const extensions = [".js", ".cjs", ".mjs"];
+  const info = statSync(base, { throwIfNoEntry: false });
+  const stem = info?.isDirectory() ? join(base, "index") : base;
+  const entryAbs = info?.isFile() ? base : extensions.map(ext => stem + ext)
+    .find(path => statSync(path, { throwIfNoEntry: false })?.isFile());
+  if (!entryAbs) {
+    throw new Error(`Functions entrypoint not found at ${base}; run npm run build in ${sourceDir} or skip Functions with --only firestore,auth`);
   }
   if (isModulePkg || entryAbs.endsWith(".mjs")) {
     return await import(pathToFileURL(entryAbs).href);

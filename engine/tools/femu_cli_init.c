@@ -2110,7 +2110,7 @@ static char *join(const char *cwd, const char *name) {
 }
 
 int femu_cli_init(int argc, char **argv) {
-  bool missing_indexes = false;
+  femu_init_warnings_t warnings = {0};
   init_options o = {0};
   int rc = parse(&o, argc, argv);
   if (rc) return rc;
@@ -2142,7 +2142,7 @@ int femu_cli_init(int argc, char **argv) {
       if (strict_ok) {
         free(fb_strict.databases);
         char *plan[] = {argv[0], "up", "--plan", "--firebase-json", source, NULL};
-        if (femu_cli_exec(5, plan, true, &missing_indexes)) goto done;
+        if (femu_cli_exec(5, plan, true, &warnings)) goto done;
       } else {
         char relaxed_err[512] = {0};
         if (femu_firebase_json_load_network(source, true, &fb_relaxed, NULL, NULL, relaxed_err, sizeof(relaxed_err))) {
@@ -2150,7 +2150,7 @@ int femu_cli_init(int argc, char **argv) {
           non_loopback_only = true;
         } else {
           char *plan[] = {argv[0], "up", "--plan", "--firebase-json", source, NULL};
-          if (femu_cli_exec(5, plan, true, &missing_indexes)) goto done;
+          if (femu_cli_exec(5, plan, true, &warnings)) goto done;
         }
       }
       quoted = quoted_path(o.firebase);
@@ -2181,9 +2181,10 @@ int femu_cli_init(int argc, char **argv) {
     printf("created %s\n", ref);
   }
   char *plan[] = {argv[0], "up", "--plan", NULL};
-  if (femu_cli_exec(3, plan, true, &missing_indexes)) goto done;
-  if (missing_indexes) {
-    puts("next: create the missing index files, then run fireemu up --plan");
+  if (femu_cli_exec(3, plan, true, &warnings)) goto done;
+  if (warnings.missing_entry) puts("next: run npm run build in the Functions source directory, then run fireemu up --plan");
+  if (warnings.missing_indexes) puts("next: create the missing index files, then run fireemu up --plan");
+  if (warnings.missing_entry || warnings.missing_indexes) {
     rc = 0;
     goto done;
   }

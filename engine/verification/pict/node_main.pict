@@ -1,0 +1,3 @@
+Main: lib, ./lib/, ., lib/index
+Ext: js, cjs, mjs
+Runner: bundled, standalone

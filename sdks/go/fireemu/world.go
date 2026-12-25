@@ -274,10 +274,10 @@ func New(opts Options) (*World, error) {
 					_ = w.Close()
 					return nil, err
 				}
-				if _, err := w.Control("POST", "/v1/sessions/default/snapshots", map[string]any{"name": baselineSnapshot}); err == nil {
-					w.hasBaseline = true
-				} else {
+				if err := w.Rebaseline(); err != nil {
+					w.mu.Lock()
 					w.baselineError = err
+					w.mu.Unlock()
 				}
 				return w, nil
 			}
@@ -472,9 +472,12 @@ func (w *World) ResetState() error {
 }
 
 func (w *World) resetState(ctx context.Context) error {
-	if !w.hasBaseline {
-		if w.baselineError != nil {
-			return fmt.Errorf("fireemu World cannot ResetState: startup baseline snapshot was not captured: %w", w.baselineError)
+	w.mu.Lock()
+	hasBaseline, baselineError := w.hasBaseline, w.baselineError
+	w.mu.Unlock()
+	if !hasBaseline {
+		if baselineError != nil {
+			return fmt.Errorf("fireemu World cannot ResetState: startup baseline snapshot was not captured: %w", baselineError)
 		}
 		return errors.New("fireemu World cannot ResetState: startup baseline snapshot was not captured")
 	}
@@ -491,8 +494,10 @@ func (w *World) rebaseline(ctx context.Context) error {
 	if _, err := w.request(ctx, "POST", "/v1/sessions/default/snapshots", map[string]any{"name": baselineSnapshot}); err != nil {
 		return err
 	}
+	w.mu.Lock()
 	w.hasBaseline = true
 	w.baselineError = nil
+	w.mu.Unlock()
 	return nil
 }
 

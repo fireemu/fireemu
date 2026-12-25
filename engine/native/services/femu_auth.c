@@ -3098,7 +3098,7 @@ static femu_svc_err_t parse_idp_assertion(femu_slice_t raw_tok, femu_slice_t sam
     const femu_json_val_t *statements = femu_json_object_get(out_claims, femu_slice_from_cstr("attributes"));
     if (!statements) statements = femu_json_object_get(out_claims, femu_slice_from_cstr("attributeStatements"));
     femu_slice_t name = {0};
-    if (saml_response.ptr) {
+    if (saml_response.len != 0U) {
       femu_json_val_t response;
       if (femu_json_parse(saml_response, arena, &response) != FEMU_JSON_OK)
         return FEMU_SVC_ERR_INVALID_ARGUMENT;
@@ -3107,13 +3107,15 @@ static femu_svc_err_t parse_idp_assertion(femu_slice_t raw_tok, femu_slice_t sam
       name = auth_json_str_member(subject, "nameId");
       statements = femu_json_object_get(assertion, femu_slice_from_cstr("attributeStatements"));
     }
-    if (!femu_oidc_fixture_saml_valid(saml_response.ptr != NULL,
+    if (!femu_oidc_fixture_saml_valid(saml_response.len != 0U,
           name.len && !femu_auth_has_control(name.ptr, name.len), statements != NULL, statements && statements->kind == FEMU_JSON_OBJECT))
       return FEMU_SVC_ERR_INVALID_ARGUMENT;
     if (name.len) {
       *out_sub = name;
-      *out_email = name;
-      *out_email_verified = true;
+      if (femu_auth_email_storable(name.ptr, name.len, femu_utf8_validate(name.ptr, name.len))) {
+        *out_email = name;
+        *out_email_verified = true;
+      }
     }
     if (statements) *attributes = *statements;
     if (credential == 2U) *out_claims = *attributes;
