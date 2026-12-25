@@ -93,11 +93,12 @@ static inline bool femu_auth_event_password_provider(bool email, bool password, 
   return email && (password || email_link);
 }
 
-/* Only the original strict custom-token sign-in includes developer claims in the refresh credential. */
-static inline bool femu_auth_refresh_with_claims(bool strict, bool refreshed, bool custom)
-  _ensures(return == (strict && !refreshed && custom))
+/* Custom sign-in carries claims in the strict claims field (1) or emulator provider metadata (2). */
+static inline uint32_t femu_auth_refresh_with_claims(bool strict, bool refreshed, bool custom)
+  _ensures(return == (refreshed || !custom ? 0 : strict ? 1 : 2))
 {
-  return strict && !refreshed && custom;
+  if (refreshed || !custom) return 0U;
+  return strict ? 1U : 2U;
 }
 
 /* An in-progress sign-in supplies the current time. Signed blocking events always include that time. */

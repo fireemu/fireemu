@@ -1086,7 +1086,7 @@ static femu_svc_err_t fs_authorize_disjunct(fs_query_proof_t *p) {
     ereq.method = FEMU_CEL_METHOD_LIST;
     ereq.path_segs = segs;
     ereq.path_seg_count = scnt;
-    ereq.request_time = femu_fs_rules_request_time(p->svc, p->now);
+    ereq.request_time = femu_fs_rules_request_time(p->svc, p->now, false);
     if (p->auth != NULL) ereq.auth = *p->auth;
     ereq.has_existing_resource = true;
     ereq.existing_resource = &abs_res;

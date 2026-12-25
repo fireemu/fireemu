@@ -876,7 +876,7 @@ const SessionsPanel: Component = () => {
   );
 };
 
-const ServiceResourcesView: Component<{ service: ServiceResources }> = (props) => (
+export const ServiceResourcesView: Component<{ service: ServiceResources }> = (props) => (
   <div class="mb-4" data-testid={`resources-${props.service.service}`}>
     <h3 class="mb-1 font-semibold">
       {props.service.service}
@@ -969,8 +969,8 @@ const ServiceResourcesView: Component<{ service: ServiceResources }> = (props) =
                     </Show>
                   </td>
                   <td class="mono break-all">{root.id}</td>
-                  <td class="mono text-right">{root.count}</td>
-                  <td class="mono text-right">{formatQuantity(root.bytes, "bytes")}</td>
+                  <td class="mono text-right">{root.count ?? "—"}</td>
+                  <td class="mono text-right">{root.bytes == null ? "—" : formatQuantity(root.bytes, "bytes")}</td>
                 </tr>
               )}
             </For>

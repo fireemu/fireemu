@@ -6,12 +6,12 @@
 #include <stdint.h>
 #include "pal.h"
 
-static inline uint32_t femu_fs_request_nanos(uint32_t nanos, bool emulator)
+static inline uint32_t femu_fs_request_nanos(uint32_t nanos, bool commit)
   _requires(nanos < 1000000000)
-  _ensures(return == (emulator ? nanos / 1000000 * 1000000 : nanos / 1000 * 1000))
+  _ensures(return == (commit ? nanos / 1000 * 1000 : nanos / 1000000 * 1000000))
   _ensures(return <= nanos)
 {
-  uint32_t unit = emulator ? 1000000U : 1000U;
+  uint32_t unit = commit ? 1000U : 1000000U;
   return nanos / unit * unit;
 }
 

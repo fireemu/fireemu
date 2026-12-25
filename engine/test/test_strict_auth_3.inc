@@ -1341,8 +1341,35 @@ static size_t sa3_dots(const char *text) {
    a custom-token session renews stay `custom` and keep the token's developer claims, which win over the account's
    claims of the same name; the account's current claims are read at each renewal. The claims ride in the refresh
    token: one whose claims were changed, dropped or moved to another token is not this emulator's. A password
-   session of the same account has none of it, and the emulator profile's token is unchanged. */
+   session of the same account has none of it. Both profiles preserve custom-token claims across renewals. */
 static FEMU_TEST_NOINLINE void test_strict_auth_3_refresh_custom_session(void) {
+  for (int strict = 0; strict <= 1; strict++) {
+    sac_env_t env;
+    sat_open(&env, strict ? SAC_EXACT : SAC_EMULATOR);
+    sa2_trust_signers(&env);
+    int64_t seconds = femu_services_i128_to_ts(env.c.now).seconds;
+    const char *allowed = sa2_make_jwt(&env.arena, kSa2Rs256,
+        sa2_ct_claims(&env, kSa2OwnSigner, "\"claims\"", seconds, 3600,
+                      ",\"claims\":{\"email_verified\":true,\"email\":\"a@b.co\",\"identities\":{},\"phone_number\":\"123\",\"sign_in_provider\":\"test\",\"developer\":true}"), &kSa2TestSigner);
+    CHECK(sa2_custom_sign_in(&env, allowed) == 200U);
+    const char *rt = sa2_member(&env, "refreshToken");
+    CHECK(sac_owner_post(&env, kSa3Update, "{\"localId\":\"claims\",\"customAttributes\":\"{\\\"email_verified\\\":true,\\\"email\\\":\\\"a@b.co\\\",\\\"identities\\\":{},\\\"phone_number\\\":\\\"123\\\",\\\"sign_in_provider\\\":\\\"test\\\"}\"}") == 200U);
+    for (int i = 0; i < 3; i++) {
+      const char *payload = sa3_refreshed_claims(&env, rt);
+      CHECK(payload && strstr(payload, "\"developer\":true") && strstr(payload, "\"sign_in_provider\":\"custom\""));
+      rt = sa2_member(&env, "refresh_token");
+    }
+    static const char *const forbidden[] = {"acr","amr","at_hash","aud","auth_time","azp","c_hash","cnf","exp","firebase","iat","iss","jti","nbf","nonce","sub"};
+    for (size_t i = 0; i < sizeof(forbidden) / sizeof(*forbidden); i++) {
+      char extra[160];
+      snprintf(extra, sizeof(extra), ",\"claims\":{\"%s\":true}", forbidden[i]);
+      const char *bad = sa2_make_jwt(&env.arena, kSa2Rs256, sa2_ct_claims(&env, kSa2OwnSigner, "\"claims\"", seconds, 3600, extra), &kSa2TestSigner);
+      CHECK(sa2_custom_sign_in(&env, bad) == 400U);
+      snprintf(extra, sizeof(extra), "{\"localId\":\"claims\",\"customAttributes\":\"{\\\"%s\\\":true}\"}", forbidden[i]);
+      CHECK(sac_owner_post(&env, kSa3Update, extra) == 400U);
+    }
+    sac_close(&env);
+  }
   sac_env_t e;
   sat_open(&e, SAC_EXACT);
   sa2_trust_signers(&e);

@@ -502,7 +502,7 @@ function createVirtualClock() {
   let elapsedFloor = elapsedNanos;
   let lastMillis = -Infinity;
   let wakeup;
-  let draining = false;
+  let draining = null;
 
   // Keep virtual timers in one queue across freeze and resume. Only its wakeup uses real time.
   function scheduleWakeup() {
@@ -717,12 +717,13 @@ function createVirtualClock() {
   }
 
   async function runDue(budget = 1000) {
-    if (draining) throw new Error("timer drain is already running");
-    draining = true;
+    // Serialize wakeups and explicit requests. Each caller gets a fresh budget and due count.
+    while (draining) await draining;
+    draining = Promise.resolve().then(() => executeDue(budget));
     try {
-      return await executeDue(budget);
+      return await draining;
     } finally {
-      draining = false;
+      draining = null;
       scheduleWakeup();
     }
   }

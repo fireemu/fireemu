@@ -298,9 +298,8 @@ static void auth_hash_password_hex(const femu_services_t *svc, femu_slice_t pw, 
 
 /* Claim names reserved by OIDC and Firebase (`claims.rs`, `RESERVED_CLAIM_NAMES`). */
 static const char kAuthReservedClaims[] =
-    "acr\0" "amr\0" "at_hash\0" "aud\0" "auth_time\0" "azp\0" "c_hash\0" "cnf\0" "email\0" "email_verified\0"
-    "exp\0" "firebase\0" "iat\0" "identities\0" "iss\0" "jti\0" "nbf\0" "nonce\0" "phone_number\0"
-    "sign_in_provider\0" "sub\0";
+    "acr\0" "amr\0" "at_hash\0" "aud\0" "auth_time\0" "azp\0" "c_hash\0" "cnf\0"
+    "exp\0" "firebase\0" "iat\0" "iss\0" "jti\0" "nbf\0" "nonce\0" "sub\0";
 
 /* Claim names a blocking function may not set. */
 static const char kAuthBlockingReservedClaims[] =
@@ -1655,7 +1654,8 @@ static bool issue_user_tokens_ex(const femu_services_t *svc,
    * developer claims (`RefreshSession.provider` / `.claims`). The reference keeps a session table; this token is
    * stateless, so the claims travel in it. Their MAC is keyed on the plain token's MAC, which such a token never
    * shows, so the claims can be neither changed nor dropped. */
-  if (femu_auth_refresh_with_claims(strict, refreshed, femu_slice_eq(sign_in_provider, femu_slice_from_cstr("custom")))) {
+  uint32_t claims_format = femu_auth_refresh_with_claims(strict, refreshed, femu_slice_eq(sign_in_provider, femu_slice_from_cstr("custom")));
+  if (claims_format == 1U) {
     femu_slice_t session = femu_slice_from_cstr("{}");
     if (session_claims_opt != NULL && session_claims_opt->kind == FEMU_JSON_OBJECT &&
         femu_json_write(session_claims_opt, arena, &session) != FEMU_JSON_OK) {
@@ -1679,7 +1679,8 @@ static bool issue_user_tokens_ex(const femu_services_t *svc,
     femu_slice_t record, session, encoded;
     femu_sbuf_t payload;
     femu_sbuf_init(&payload, arena, 128U);
-    if (!auth_oidc_refresh_record(arena, sign_in_provider, &empty, NULL, second_factor, &record) ||
+    if (!auth_oidc_refresh_record(arena, sign_in_provider, &empty, claims_format == 2U ? session_claims_opt : NULL,
+                                  second_factor, &record) ||
         !femu_sbuf_put_byte(&payload, 1U) || !femu_sbuf_put(&payload, record.ptr, record.len) ||
         !femu_sbuf_finish_arena(&payload, &session) ||
         !auth_compute_refresh_session_mac(svc, mac, session, arena, mac) ||

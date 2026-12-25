@@ -37,7 +37,7 @@ async function withRunner(source, body, env = {}, modules) {
           const message = JSON.parse(buf.subarray(nl + 1, end));
           buf = buf.subarray(end);
           if (message.type === "hello") resolve(message);
-          if (message.type === "result") results.get(message.invocationId)?.(message);
+          if (message.type === "result" || message.type === "clock:ran") results.get(message.invocationId)?.(message);
         }
       });
     });
@@ -56,7 +56,18 @@ async function withRunner(source, body, env = {}, modules) {
       const frame = JSON.stringify({ type: "invoke", invocationId, function: name, entryPoint: name, trigger, event });
       child.stdin.write(`${Buffer.byteLength(frame)}\n${frame}`);
     });
-    await body(hello.manifest, call, hello.httpPort, () => diagnostics, invoke);
+    const batch = (messages) => {
+      const replies = [];
+      const frames = messages.map((msg) => {
+        const invocationId = 'clock-' + results.size;
+        replies.push(new Promise((resolve) => results.set(invocationId, resolve)));
+        const frame = JSON.stringify({ ...msg, invocationId });
+        return Buffer.byteLength(frame) + "\n" + frame;
+      });
+      child.stdin.write(frames.join(""));
+      return Promise.all(replies);
+    };
+    await body(hello.manifest, call, hello.httpPort, () => diagnostics, invoke, batch);
   } finally {
     child.stdin.end();
     const timer = setTimeout(() => child.kill("SIGKILL"), 5000);
@@ -302,3 +313,20 @@ for (const enabled of [false, true]) {
     }, { FIREEMU_HTTP_PROFILE: "strict", FIREEMU_FN_ALLOW_LOCALHOST_ORIGINS: String(Number(enabled)) }, modules);
   });
 }
+
+test("overlapping drains each check due timers after the prior budget", async () => {
+  await withRunner(`
+    setTimeout(() => {}, 1);
+    setTimeout(() => {}, 2);
+    exports.http = Object.assign((req, res) => res.end("ok"), {
+      __endpoint: { platform: "gcfv2", region: ["us-east1"], httpsTrigger: {} }
+    });
+  `, async (_manifest, _call, _port, _log, _invoke, batch) => {
+    const [, ...runs] = await batch([
+      { type: "clock:set", instantNanos: "10000000", elapsedNanos: "10000000", following: false },
+      ...Array.from({ length: 3 }, () => ({ type: "clock:runDue", budget: 1 })),
+    ]);
+    for (const run of runs) assert.equal(run.error, undefined);
+    assert.deepEqual(runs.map(run => run.timers.executed), [1, 1, 0]);
+  }, { FIREEMU_CLOCK_FOLLOWING: "0", FIREEMU_CLOCK_ELAPSED_NANOS: "0" });
+});

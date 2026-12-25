@@ -20101,8 +20101,6 @@ static FEMU_TEST_NOINLINE void test_m8_sign_in_with_custom_token(void) {
        "INVALID_CUSTOM_TOKEN : claim name \\\"sub\\\" is reserved"},
       {ct_unsigned(&arena, "{\"aud\":\"" CT_AUDIENCE "\",\"uid\":\"forged\",\"claims\":{\"firebase\":{}}}"),
        "INVALID_CUSTOM_TOKEN : claim name \\\"firebase\\\" is reserved"},
-      {ct_unsigned(&arena, "{\"aud\":\"" CT_AUDIENCE "\",\"uid\":\"forged\",\"claims\":{\"email\":\"a@b\"}}"),
-       "INVALID_CUSTOM_TOKEN : claim name \\\"email\\\" is reserved"},
       {ct_unsigned(&arena, "{\"aud\":\"" CT_AUDIENCE "\",\"uid\":\"forged\",\"claims\":{\"\":1}}"),
        "\"INVALID_CUSTOM_TOKEN : claim name is empty\""},
       {ct_unsigned(&arena, long_claims), "INVALID_CUSTOM_TOKEN : AUTH-LIMIT-CUSTOM-CLAIMS-BYTES: 1001 exceeds maximum 1000"},
@@ -22404,10 +22402,14 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_grpc(void) {
         CHECK(memcmp(body.ptr + i, ids[2], 7));
       }
       const char *write = "{\"writes\":[{\"transform\":{\"document\":\"" FSC_NAME "/nums/__id7__\",\"fieldTransforms\":[{\"fieldPath\":\"ts\",\"setToServerValue\":\"REQUEST_TIME\"}]}}]}";
-      CHECK(fsc_req(&svc, &arena, femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 123456789U), "POST", FSC_DOCS ":commit", "", "owner", write, &body) == 200);
-      const char *stamp = !strcmp(profile, "Strict") ? "\"timestampValue\":\"2026-08-29T12:01:00.123456Z\"" : "\"timestampValue\":\"2026-08-29T12:01:00.123Z\"";
-      CHECK(fsc_has(body, stamp));
-      CHECK(fsc_req(&svc, &arena, femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS + 1, 0), "GET", FSC_DOCS "/nums/__id7__", "", "owner", "", &body) == 200 && fsc_has(body, stamp));
+      femu_i128_t fixed = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 123456789U);
+      for (unsigned i = 0; i < 4; i++) {
+        char stamp[96];
+        snprintf(stamp, sizeof(stamp), "\"timestampValue\":\"2026-08-29T12:01:00.%06uZ\"", 123456U + i);
+        CHECK(fsc_req(&svc, &arena, fixed, "POST", FSC_DOCS ":commit", "", "owner", write, &body) == 200);
+        CHECK(fsc_has(body, stamp));
+        CHECK(fsc_req(&svc, &arena, fixed, "GET", FSC_DOCS "/nums/__id7__", "", "owner", "", &body) == 200 && fsc_has(body, stamp));
+      }
     }
     if (strcmp(collection, "Empty") != 0)
       CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/pipe/a", "", "owner", "{\"fields\":{\"v\":{\"integerValue\":\"2\"}}}", &body) == 200U);
