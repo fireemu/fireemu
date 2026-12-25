@@ -1,0 +1,67 @@
+{
+  "observedAt": "2026-12-25T09:08:06Z",
+  "rounds": 2,
+  "roundDiffs": 0,
+  "cases": {
+    "auth_admin_email_password_create_and_lookup": {
+      "endpoint": "identitytoolkit.googleapis.com/v1/projects/<PROJECT_ID>/accounts + accounts:lookup",
+      "createStatus": 200,
+      "hasLocalId": true,
+      "lookup": {
+        "status": 200,
+        "hasPasswordHash": true,
+        "hasSalt": false
+      }
+    },
+    "auth_admin_password_only_without_email_create_and_lookup": {
+      "endpoint": "identitytoolkit.googleapis.com/v1/projects/<PROJECT_ID>/accounts + accounts:lookup",
+      "createStatus": 200,
+      "error": null,
+      "hasLocalId": true,
+      "lookup": {
+        "status": 200,
+        "hasPasswordHash": true,
+        "hasSalt": false,
+        "keys": [
+          "createdAt",
+          "disabled",
+          "localId",
+          "passwordHash",
+          "passwordUpdatedAt",
+          "validSince"
+        ]
+      }
+    },
+    "auth_client_signup_form_urlencoded_body": {
+      "endpoint": "identitytoolkit.googleapis.com/v1/accounts:signUp",
+      "contentType": "application/x-www-form-urlencoded",
+      "bodyFormat": "email=...&password=...&returnSecureToken=true",
+      "status": 200,
+      "hasLocalId": true,
+      "error": null
+    },
+    "auth_client_signup_form_urlencoded_with_json_body": {
+      "endpoint": "identitytoolkit.googleapis.com/v1/accounts:signUp",
+      "contentType": "application/x-www-form-urlencoded",
+      "bodyFormat": "raw JSON payload (curl -d default header)",
+      "status": 200,
+      "hasLocalId": true,
+      "error": null
+    },
+    "firestore_tx_same_request_delete_then_update": {
+      "endpoint": "firestore.googleapis.com/v1/projects/<PROJECT_ID>/databases/(default)/documents:commit",
+      "writes": [
+        "delete(doc)",
+        "update(doc)"
+      ],
+      "seedStatus": 200,
+      "beginStatus": 200,
+      "commitStatus": 400,
+      "commitError": {
+        "code": 400,
+        "message": "Cannot delete then update an entity in the same request.",
+        "status": "INVALID_ARGUMENT"
+      }
+    }
+  }
+}

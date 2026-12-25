@@ -295,6 +295,8 @@ schedule_tlc_violation FunctionsEventLateResult stale LateCannotSettleRetry
 schedule_tlc FunctionsEventOwnerCapacity "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsEventOwnerCapacity ignore LocalCapacity
 schedule_tlc_violation FunctionsEventOwnerCapacity share OtherUsesSpare
+schedule_tlc FirestoreDeleteUpdate "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FirestoreDeleteUpdate unchecked AtomicRefusal
 schedule_tlc FirestoreTxPoll "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FirestoreTxPoll unbounded BoundedPoll
 schedule_tlc_violation FirestoreTxLocks optimistic ReadLocksHonoured

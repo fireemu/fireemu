@@ -690,7 +690,7 @@ public final class ClonedTestWorld: @unchecked Sendable {
 public func withTestWorld<T>(
     options: TestWorldOptions = TestWorldOptions(),
     isolation: isolated (any Actor)? = #isolation,
-    _ body: (TestWorld) async throws -> T
+    _ body: (TestWorld) async throws -> sending T
 ) async throws -> T {
     let world = try await TestWorld(options: options)
     defer { world.dispose() }

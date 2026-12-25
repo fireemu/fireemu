@@ -714,7 +714,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_6_commit_sum(void) {
       for (size_t k = 0U; k < counts[i]; k++) CHECK(sf6_exists(&c, refused[i][k].relative));
     }
   }
-  /* The final contents decide, whatever the order of the writes. */
+  /* The final contents determine the size charge only after write ordering passes validation. */
   char *A = sf6_sum_name(&a, "fa");
   char *B = sf6_sum_name(&a, "fb");
   const sf6_write_t setA = {A, "a", NULL, 4310U}, setB = {B, "a", NULL, 4310U}, delA = {A, NULL, NULL, 0U},
@@ -722,25 +722,25 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_6_commit_sum(void) {
   const struct {
     sf6_write_t w[4];
     size_t n;
-    bool accepted;
+    const char *error;
   } kCases[] = {
-      {{setA, setB}, 2U, false},
-      {{setA, setB, delA}, 3U, true},
-      {{setA, delA, setB}, 3U, true},
-      {{setA, setB, delB}, 3U, true},
-      {{setA, setA}, 2U, true},
-      {{setA, delA, setA, setB}, 4U, false},
-      {{{A, "a", NULL, 7000U}, {A, "a", NULL, 100U}, setB}, 3U, true},
+      {{setA, setB}, 2U, FEMU_FS_TRANSACTION_TOO_BIG_TEXT},
+      {{setA, setB, delA}, 3U, NULL},
+      {{setA, delA, setB}, 3U, NULL},
+      {{setA, setB, delB}, 3U, NULL},
+      {{setA, setA}, 2U, NULL},
+      {{setA, delA, setA, setB}, 4U, "Cannot delete then update an entity in the same request."},
+      {{{A, "a", NULL, 7000U}, {A, "a", NULL, 100U}, setB}, 3U, NULL},
   };
   for (size_t i = 0U; i < sizeof(kCases) / sizeof(kCases[0]); i++) {
     femu_slice_t del_rb;
     (void)sf6_rest_delete(&c, A, &del_rb);
     (void)sf6_rest_delete(&c, B, &del_rb);
     uint16_t st = sf6_commit(&c, ":commit", kCases[i].w, kCases[i].n, &rb);
-    if (kCases[i].accepted) {
+    if (kCases[i].error == NULL) {
       CHECK(st == 200U);
     } else {
-      CHECK(st == 400U && fsc_has(rb, FEMU_FS_TRANSACTION_TOO_BIG_TEXT));
+      CHECK(st == 400U && fsc_has(rb, kCases[i].error));
       CHECK(!sf6_exists(&c, A) && !sf6_exists(&c, B));
     }
   }

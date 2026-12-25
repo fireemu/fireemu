@@ -163,6 +163,44 @@ def resources(profile):
         assert status == 400 and error["error"]["message"] == "Payload isn't valid for request.", reply
 
 
+def delete_update():
+    message = "Cannot delete then update an entity in the same request."
+    key = PARENT + "/items/original"
+    other = PARENT + "/items/other"
+    for grpc in (False, True):
+        for transactional in (False, True):
+            for case in ("same", "gap", "other"):
+                status, saved = request("/v1/" + key, {"fields": {}}, method="PATCH")
+                assert status == 200
+                token = None
+                if transactional:
+                    token = request(ROOT + ":beginTransaction", {})[1]["transaction"]
+                deletes = [key, other] if case == "gap" else [key]
+                target = other if case == "other" else key
+                if grpc:
+                    payload = field(1, DB) + b"".join(field(2, field(2, d)) for d in deletes)
+                    payload += field(2, field(1, field(1, target)))
+                    if token:
+                        payload += field(3, base64.b64decode(token))
+                    code, detail, _ = grpc_call(os.environ["FIRESTORE_EMULATOR_HOST"], "Commit", payload, ".")
+                    assert code == ("0" if case == "other" else "3"), (code, detail)
+                    if case != "other":
+                        assert detail == message, detail
+                else:
+                    body = {"writes": [{"delete": d} for d in deletes] + [{"update": {"name": target}}]}
+                    if token:
+                        body["transaction"] = token
+                    code, reply = request(ROOT + ":commit", body)
+                    assert code == (200 if case == "other" else 400), reply
+                    if case != "other":
+                        assert reply["error"]["status"] == "INVALID_ARGUMENT" and reply["error"]["message"] == message, reply
+                if case != "other":
+                    assert request("/v1/" + key, method="GET")[1]["updateTime"] == saved["updateTime"]
+                    if token:
+                        retry, _ = request(ROOT + ":commit", {"transaction": token, "writes": []})
+                        assert retry == 409, retry
+
+
 def transactions(profile):
     if profile == "strict":
         for _ in range(2):
@@ -266,6 +304,7 @@ if __name__ == "__main__":
             collection_history(mode)
             resources(mode)
             transactions(mode)
+            delete_update()
         listen(mode)
     else:
         run(Path(sys.argv[1]).resolve())

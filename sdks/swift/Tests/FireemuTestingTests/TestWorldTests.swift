@@ -21,7 +21,8 @@ final class TestWorldTests: XCTestCase, @unchecked Sendable {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
         let binary = try writeMockDaemon(in: dir, pid: "os.getpid()", hostingUrl: "")
-        try await withTestWorld(options: options(binary)) { world in
+        final class ResultBox {}
+        let box: ResultBox = try await withTestWorld(options: options(binary)) { world in
             MainActor.assertIsolated()
             let data = try await world.controlData(method: "GET", path: "/health/ready")
             XCTAssertFalse(data.isEmpty)
@@ -37,7 +38,9 @@ final class TestWorldTests: XCTestCase, @unchecked Sendable {
             for response in [status, clock, idle, current, frozen, set, advanced, due, resumed] {
                 XCTAssertEqual(response["ok"] as? Bool, true)
             }
+            return ResultBox()
         }
+        _ = box
     }
     #endif
 

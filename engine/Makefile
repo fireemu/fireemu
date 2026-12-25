@@ -536,6 +536,7 @@ test: test-fs-grpc-wire test-report-script test-re2-tables test-python-runner ch
 	@$(MAKE) --no-print-directory test-cli-hub-clients
 	python3 -B test/test_cli_config_boundaries.py build/femu_cli
 	python3 -B test/test_cli_profile.py build/femu_cli
+	python3 -B test/test_auth_firestore_sdk.py build/femu_cli
 	python3 -B test/test_cli_dx.py build/femu_cli
 	python3 -B test/test_diag_bundle.py build/femu_cli
 	python3 -B test/test_diag_redact_mutants.py

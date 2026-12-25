@@ -63,6 +63,21 @@ static inline uint32_t femu_fs_rules_order(bool bypass, bool judged, bool strict
   return strict ? 2U : 1U;
 }
 
+/* Only Commit updates need to search the prefix for a matching delete. */
+static inline bool femu_fs_check_deleted(bool commit, uint32_t kind, bool saw_delete)
+  _requires(kind >= 1 && kind <= 4)
+  _ensures(return == (commit && kind == 1 && saw_delete))
+{
+  return commit && saw_delete && kind == 1U;
+}
+
+static inline bool femu_fs_deleted_target(uint32_t prior, bool same_name)
+  _requires(prior >= 1 && prior <= 4)
+  _ensures(return == (prior == 2 && same_name))
+{
+  return prior == 2U && same_name;
+}
+
 /* REST defers delete and verify transforms until after checking the precondition. A transform write requires an operand and no mask. */
 static inline uint32_t femu_fs_stage_write_kind(bool target, uint32_t kind, bool mask, bool rest, size_t transforms)
   _ensures(return == (!target ? 0 : kind == 1 ? 1 : mask ? 0 :

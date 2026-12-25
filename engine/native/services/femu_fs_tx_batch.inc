@@ -2301,6 +2301,7 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
   uint32_t rules = femu_fs_rules_order(admin_bypass, judged, svc->profile.kind == FEMU_PROFILE_STRICT);
   femu_svc_err_t held_precond = FEMU_SVC_OK;
   size_t held_precond_index = 0U;
+  bool saw_delete = false;
 
   for (size_t i = 0U; i < wcnt; i++) {
     const fs_write_op_t *op = &ops[i];
@@ -2312,10 +2313,17 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
     if (kind == FEMU_WOP_NONE ||
         (kind == FEMU_WOP_UPDATE && (fs_fields_refused(svc, arena, op->doc_name, &op->update_fields, false) ||
                                      !validate_fields_map_write(&op->update_fields, svc->profile.firestore_enterprise)))) {
-      femu_btree_destroy(out_final_tree);
-      if (tx != NULL) { tx_slot_release_resources(tx); tx->state = FEMU_TX_SLOT_TERMINATED; }
-      return FEMU_SVC_ERR_INVALID_ARGUMENT;
+      goto invalid_write;
     }
+
+    if (femu_fs_check_deleted(route == FEMU_FS_ROUTE_COMMIT, kind, saw_delete)) {
+      for (size_t j = 0U; j < i; j++) {
+        if (!femu_fs_deleted_target(ops[j].kind, femu_slice_eq(ops[j].doc_name, op->doc_name))) continue;
+        (void)fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "Cannot delete then update an entity in the same request.");
+        goto invalid_write;
+      }
+    }
+    saw_delete |= kind == FEMU_WOP_DELETE;
 
     staged[i].doc_name = op->doc_name;
     if (!load_stored_doc(
@@ -2391,9 +2399,7 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
         for (size_t m = 0U; m < op->update_mask.count; m++) {
           femu_slice_t fp = op->update_mask.field_paths[m];
           if (!femu_fs_fp_fits(fp.ptr, fp.len, FEMU_FS_MAX_PATH_BYTES)) {
-            femu_btree_destroy(out_final_tree);
-            if (tx != NULL) { tx_slot_release_resources(tx); tx->state = FEMU_TX_SLOT_TERMINATED; }
-            return FEMU_SVC_ERR_INVALID_ARGUMENT;
+            goto invalid_write;
           }
           femu_slice_t segs[32];
           uint8_t segs_scratch[FS_PATH_SCRATCH];
@@ -2407,9 +2413,7 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
                           ? fs_next_field_segment(fp, &pos, dst, srem, &seg, NULL)
                           : fs_next_field_segment(fp, &pos, tail_scratch, sizeof(tail_scratch), &seg, NULL);
             if (!ok || femu_firestore_validate_field_name(seg, false) != FEMU_PATH_OK) {
-              femu_btree_destroy(out_final_tree);
-              if (tx != NULL) { tx_slot_release_resources(tx); tx->state = FEMU_TX_SLOT_TERMINATED; }
-              return FEMU_SVC_ERR_INVALID_ARGUMENT;
+              goto invalid_write;
             }
             if (scnt < 32U) {
               segs[scnt++] = seg;
@@ -2419,16 +2423,12 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
             }
           }
           if (scnt == 0U) {
-            femu_btree_destroy(out_final_tree);
-            if (tx != NULL) { tx_slot_release_resources(tx); tx->state = FEMU_TX_SLOT_TERMINATED; }
-            return FEMU_SVC_ERR_INVALID_ARGUMENT;
+            goto invalid_write;
           }
           const femu_value_t *nv = lookup_field_path(&op->update_fields, fp);
           if (deep) {
             if (nv != NULL) {
-              femu_btree_destroy(out_final_tree);
-              if (tx != NULL) { tx_slot_release_resources(tx); tx->state = FEMU_TX_SLOT_TERMINATED; }
-              return FEMU_SVC_ERR_INVALID_ARGUMENT;
+              goto invalid_write;
             }
             continue;
           }
@@ -2466,9 +2466,7 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
       }
       if (fs_fields_refused(svc, arena, op->doc_name, &merged, true) || !validate_fields_map_write(&merged, svc->profile.firestore_enterprise) ||
           !femu_fs_document_fits(femu_fs_document_name_size(op->doc_name), fs_value_size(&merged, 0U), svc->profile.firestore_enterprise)) {
-        femu_btree_destroy(out_final_tree);
-        if (tx != NULL) { tx_slot_release_resources(tx); tx->state = FEMU_TX_SLOT_TERMINATED; }
-        return FEMU_SVC_ERR_INVALID_ARGUMENT;
+        goto invalid_write;
       }
       femu_svc_err_t cerr = fs_index_charge(svc, op->doc_name, &merged, now, arena, &staged[i].charge);
       if (cerr != FEMU_SVC_OK) {
@@ -2621,6 +2619,14 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
   *out_has_mutation = actual_mut;
   *out_tx = tx;
   return FEMU_SVC_OK;
+
+invalid_write:
+  femu_btree_destroy(out_final_tree);
+  if (tx != NULL) {
+    tx_slot_release_resources(tx);
+    tx->state = FEMU_TX_SLOT_TERMINATED;
+  }
+  return FEMU_SVC_ERR_INVALID_ARGUMENT;
 }
 
 /* Two-phase atomic batch commit: pre-stages and reserves all matching Cloud Functions trigger
