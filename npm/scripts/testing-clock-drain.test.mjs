@@ -47,7 +47,7 @@ async function startMockClockWorld(t, initialTasksMs, failure, services = ['fire
       }
       if (req.url === '/v1/sessions/default:awaitIdle' || req.url === '/v1/sessions/default/functions:awaitIdle') {
         const pending = tasks.filter(tk => !tk.fired);
-        if (pending.length === 0) return send(200, { idle: true });
+        if (pending.length === 0) return send(200, failure === "idle" ? { idle: true, deadLettered: 4 } : { idle: true });
         if (body.scope === 'runnable') {
           const runnable = pending.filter(tk => tk.dueAtMs <= nowMs);
           for (const task of runnable) task.fired = true;
@@ -238,4 +238,37 @@ test('clock.drain needs no Functions status when only Firestore is selected', as
   const result = await world.clock.drain({ failOnFunctionError: true });
   assert.equal(result.advancedMs, 0);
   assert.equal(result.idle.idle, true);
+});
+
+test('wireBrowser installs only the public browser payload before navigation', async t => {
+  const { world } = await startMockClockWorld(t, []);
+  const target = { async addInitScript(fn, arg) {
+    const window = {};
+    Function('window', 'arg', `(${fn})(arg)`)(window, structuredClone(arg));
+    this.window = window;
+  } };
+  for (const globalName of [undefined, 'myWorld']) {
+    await world.wireBrowser(target, { globalName });
+    assert.deepEqual(target.window, { [globalName ?? '__FIREEMU__']: {
+      endpoints: world.endpoints, sdkConfig: world.sdkConfig, projectId: 'demo-drain', profile: 'strict',
+    } });
+  }
+  await assert.rejects(world.wireBrowser({}), /addInitScript/);
+  for (const globalName of ['', '  ', 42, '__proto__']) {
+    await assert.rejects(world.wireBrowser(target, { globalName }), /globalName/);
+  }
+});
+
+test('awaitIdle checks only new failures when requested', async t => {
+  for (const failure of ['event', 'task', 'idle']) {
+    const { world } = await startMockClockWorld(t, failure === 'idle' ? [] : [0], failure, ['functions']);
+    await assert.rejects(world.awaitIdle({ failOnError: 1 }), /boolean/);
+    await assert.rejects(world.awaitIdle({ scope: 'runnable', failOnError: true }),
+      failure === 'task' ? /awaitIdle: 1 failed task/ : /awaitIdle: 1 dead-lettered/);
+    assert.ok((await world.awaitIdle()).idle);
+    assert.ok((await world.awaitIdle({ failOnError: false })).idle);
+    if (failure !== 'idle') assert.ok((await world.awaitIdle({ failOnError: true })).idle);
+  }
+  const { world } = await startMockClockWorld(t, []);
+  assert.ok((await world.awaitIdle({ failOnError: true })).idle);
 });

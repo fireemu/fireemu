@@ -170,7 +170,7 @@ export interface TestWorldClock {
    */
   readonly advanceAndSettle: (
     duration: ClockDuration,
-    options?: AwaitIdleOptions & ClockMoveOptions & { readonly failOnFunctionError?: boolean },
+    options?: Omit<AwaitIdleOptions, 'failOnError'> & ClockMoveOptions & { readonly failOnFunctionError?: boolean },
   ) => Promise<AdvanceAndSettleResult>;
   /**
    * Repeatedly settles runnable work and advances the clock to the next delayed task or retry
@@ -208,9 +208,11 @@ export interface TestWorldSnapshotStats {
 }
 
 export interface AwaitIdleOptions {
-  /** `runnable` (the default) excludes future task schedules and retry backoff; `all` waits for every outstanding task. */
+  /** Reject new dead letters and task failures during awaitIdle (default false). */
+  readonly failOnError?: boolean;
+  /** `runnable` excludes future schedules and retry backoff. Defaults to `all` for awaitIdle and `runnable` for advanceAndSettle. */
   readonly scope?: 'all' | 'runnable';
-  /** Daemon-side wait budget, 0 through 600 (default 20). */
+  /** Daemon-side wait budget, 0 through 600 (30 for awaitIdle, 20 for advanceAndSettle). */
   readonly timeoutSeconds?: number;
   /** Run due virtual timers after the move. Defaults to true only when Functions runs with `timers: 'virtual'`; the daemon refuses `runDue` otherwise. */
   readonly runTimers?: boolean;
@@ -488,8 +490,23 @@ export interface CloneWorldOptions {
   readonly functions?: 'none' | 'isolate';
 }
 
+export interface WireBrowserOptions {
+  readonly globalName?: string;
+}
+
+export interface BrowserTarget {
+  addInitScript(script: (arg: BrowserInitArgument) => void, arg: BrowserInitArgument): Promise<unknown> | void;
+}
+
+interface BrowserInitArgument {
+  name: string;
+  payload: Pick<TestWorld, 'endpoints' | 'sdkConfig' | 'projectId'> & { profile: string };
+}
+
 /** Frozen world; generation-scoped getters and operations may reject or throw after disposal. */
 export interface TestWorld {
+  /** Install window.__FIREEMU__ in future documents of a Playwright context or page. */
+  readonly wireBrowser: (target: BrowserTarget, options?: WireBrowserOptions) => Promise<void>;
   readonly id: string;
   readonly projectId: string;
   readonly generation: number;
@@ -518,7 +535,7 @@ export interface TestWorld {
    * Wait until background Functions and Tasks work reaches idle.
    * Defaults: `scope: 'all'` and `timeoutSeconds: 30` (matching `POST /v1/sessions/default:awaitIdle`).
    */
-  readonly awaitIdle: (options?: { readonly scope?: 'all' | 'runnable'; readonly timeoutSeconds?: number }) => Promise<{
+  readonly awaitIdle: (options?: Omit<AwaitIdleOptions, 'runTimers'>) => Promise<{
     readonly idle: boolean;
     readonly scope?: 'all' | 'runnable';
     readonly [key: string]: unknown;

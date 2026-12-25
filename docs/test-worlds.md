@@ -313,6 +313,8 @@ The authenticated `--ready-file <path>` daemon option publishes endpoint discove
 
 ## Fixtures for Vitest and Playwright
 
+After advancing the virtual clock, calling `resetState()` or `restore()` can rewind Firestore’s `readTime`. Active Firestore Web SDK `onSnapshot` listeners and persisted IndexedDB state can retain a later timestamp, so updates may stop arriving. Close the old Playwright `BrowserContext`, create a fresh one and call `await fireemu.wireBrowser(context)` before navigation. If you reuse the context, unsubscribe listeners, terminate Firestore, clear its IndexedDB persistence and reload the pages.
+
 Create the world in a fixture, give each test its own named Admin SDK app, and delete that app at teardown. Named apps keep parallel worlds apart in one process; the default app is cached process-wide and cannot be redirected. After `reset()`, the old endpoints are stale (see [What `reset()` invalidates](#what-reset-invalidates)), so delete the app, read `world.endpoints` again and create a new app.
 
 Vitest, one world per test:

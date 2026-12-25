@@ -646,5 +646,32 @@ class AwaitIdleTimeoutTests(unittest.TestCase):
                     os.environ["MOCK_AWAIT_IDLE_HOLD_S"] = old
 
 
+class IdleFailureTests(unittest.TestCase):
+    def test_check_new_failures(self):
+        from fireemu_testing import TestWorld
+
+        with mock.patch.object(TestWorld, "_start"):
+            world = TestWorld(binary_path=sys.executable)
+        self.addCleanup(world.dispose)
+        world.endpoints["functions"] = mock.Mock()
+        baseline = {"deadLettered": 2, "tasks": {"failedTotal": 4}}
+        with mock.patch.object(world, "_control", return_value={"idle": True}) as request:
+            world.await_idle()
+            world.await_idle(fail_on_error=False)
+            self.assertEqual(request.call_count, 2)
+            with self.assertRaises(TypeError):
+                world.await_idle(fail_on_error=1)
+            request.side_effect = [baseline, {"idle": True}, baseline]
+            self.assertTrue(world.await_idle(fail_on_error=True)["idle"])
+            for idle, after, message in [
+                ({}, {"deadLettered": 3}, "1 dead-lettered"),
+                ({"deadLettered": 3}, baseline, "1 dead-lettered"),
+                ({}, {"tasks": {"failedTotal": 5}}, "1 failed task"),
+            ]:
+                request.side_effect = [baseline, idle, after]
+                with self.assertRaisesRegex(RuntimeError, message):
+                    world.await_idle(fail_on_error=True)
+
+
 if __name__ == "__main__":
     unittest.main()

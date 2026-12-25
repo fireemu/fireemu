@@ -171,6 +171,8 @@ await world.control('POST', 'sessions/default:awaitIdle', { scope: 'runnable' })
 
 ## Vitest 和 Playwright 的 fixture
 
+推进虚拟时钟后调用 `resetState()` 或 `restore()` 可能会让 Firestore 的 `readTime` 回退。Firestore Web SDK 中活跃的 `onSnapshot` 监听器和 IndexedDB 中的持久化数据可能仍保留较晚的时间戳，导致监听器收不到更新。在 Playwright 中，请关闭原来的 `BrowserContext`，创建新上下文，并在打开页面前调用 `await fireemu.wireBrowser(context)`。如果要复用上下文，请先取消监听并终止 Firestore 实例，再清除 IndexedDB 中的 Firestore 数据并重新加载页面。
+
 在 fixture 中创建世界，为每个测试提供一个自己的具名 Admin SDK 应用，并在 teardown 时删除该应用。在 `reset()` 之后，删除应用、重新读取 `world.endpoints` 并创建一个新应用。默认的 Admin 应用在进程范围内缓存，无法重定向到某个世界。
 
 ### 清除继承的 Firestore 主机

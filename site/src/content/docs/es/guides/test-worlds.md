@@ -171,6 +171,8 @@ Consulta [alcances de inactividad y relojes de tareas](https://github.com/fireem
 
 ## Fixtures para Vitest y Playwright
 
+Si adelantas el reloj virtual y luego llamas a `resetState()` o `restore()`, el valor de `readTime` de Firestore puede retroceder. Los listeners activos de `onSnapshot` del SDK web de Firestore y los datos persistidos en IndexedDB pueden conservar una marca de tiempo posterior e impedir que lleguen actualizaciones. En Playwright, cierra el `BrowserContext` anterior, crea uno nuevo y llama a `await fireemu.wireBrowser(context)` antes de navegar. Si reutilizas el contexto, cancela las suscripciones, termina la instancia de Firestore, borra sus datos de IndexedDB y vuelve a cargar las páginas.
+
 Crea el mundo en un fixture, da a cada prueba su propia app Admin SDK con nombre y elimina la app al terminar. Después de `reset()`, elimina la app, vuelve a leer `world.endpoints` y crea una app nueva. La app Admin predeterminada se almacena en caché a nivel de proceso y no se puede redirigir a un mundo.
 
 ### Limpiar el host de Firestore heredado

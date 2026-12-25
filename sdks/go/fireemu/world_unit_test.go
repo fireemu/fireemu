@@ -356,3 +356,45 @@ func TestFirestoreClientOptions(t *testing.T) {
 		})
 	}
 }
+
+func TestAwaitIdleFailures(t *testing.T) {
+	var calls int
+	// Consecutive before/after pairs: clean, event, task, idle response only.
+	counts := [][2]int{{2, 5}, {2, 5}, {2, 5}, {3, 5}, {3, 5}, {3, 6}, {3, 6}, {3, 6}}
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if strings.HasSuffix(r.URL.Path, "/functions") {
+			pair := counts[calls]
+			calls++
+			json.NewEncoder(w).Encode(map[string]any{"deadLettered": pair[0], "tasks": map[string]int{"failedTotal": pair[1]}})
+			return
+		}
+		idle := map[string]any{"idle": true}
+		if calls == 7 {
+			idle["deadLettered"] = 4
+		}
+		json.NewEncoder(w).Encode(idle)
+	}))
+	defer srv.Close()
+	world := fireemu.Start(t, fireemu.Options{BinaryPath: buildMockDaemon(t, srv.URL, filepath.Join(t.TempDir(), "args")), NoConfigDiscovery: true})
+	world.Endpoints["functions"] = fireemu.Endpoint{}
+	if _, err := world.AwaitIdle("", 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := world.AwaitIdleWithOptions("", 0, fireemu.AwaitIdleOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	if calls != 0 {
+		t.Error("unexpected status requests")
+	}
+	mu.Unlock()
+	for _, want := range []string{"", "1 dead-lettered", "1 failed task", "1 dead-lettered"} {
+		_, err := world.AwaitIdleWithOptions("", 0, fireemu.AwaitIdleOptions{FailOnError: true})
+		if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
+			t.Fatalf("want %q, got %v", want, err)
+		}
+	}
+}

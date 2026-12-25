@@ -15,7 +15,7 @@ import { formatSnapshotBytes, warnFunctionsCopy } from './testing-copy-warning.m
 import { createFaults } from './testing-faults.mjs';
 
 const endpointVariables = {firestore:'FIRESTORE_EMULATOR_HOST',auth:'FIREBASE_AUTH_EMULATOR_HOST',storage:'FIREBASE_STORAGE_EMULATOR_HOST',functions:'FIREEMU_FUNCTIONS_HOST',hosting:'FIREEMU_HOSTING_HOST',eventarc:'CLOUD_EVENTARC_EMULATOR_HOST',tasks:'CLOUD_TASKS_EMULATOR_HOST',pubsub:'PUBSUB_EMULATOR_HOST',database:'FIREBASE_DATABASE_EMULATOR_HOST',appcheck:'FIREEMU_APP_CHECK_EMULATOR_HOST',hub:'FIREBASE_EMULATOR_HUB',logging:'FIREBASE_LOGGING_EMULATOR_HOST'};
-const emulatorVariables = new Set([...Object.values(endpointVariables),'FIREBASE_CONFIG','NODE_PATH','FIREBASE_FIRESTORE_EMULATOR_ADDRESS','STORAGE_EMULATOR_HOST','FIREEMU_CONTROL_TOKEN','FIREEMU_CONTROL_URL','FIREEMU_APP_CHECK_EMULATOR_HOST','FIREEMU_APP_CHECK_JWKS_URL','FIREEMU_APP_CHECK_DEBUG_TOKEN_URL','FIREBASE_DATABASE_EMULATOR_HOST']);
+const emulatorVariables = new Set([...Object.values(endpointVariables),'FIREBASE_CONFIG','NODE_PATH','FIREBASE_FIRESTORE_EMULATOR_ADDRESS','STORAGE_EMULATOR_HOST','FIREEMU_CONTROL_TOKEN','FIREEMU_CONTROL_URL','FIREEMU_APP_CHECK_EMULATOR_HOST','FIREEMU_AUTH_JWKS_URL','FIREEMU_APP_CHECK_JWKS_URL','FIREEMU_APP_CHECK_DEBUG_TOKEN_URL','FIREBASE_DATABASE_EMULATOR_HOST']);
 const emptyEnvironment=base=>Object.fromEntries(Object.entries(base).filter(([name])=>!emulatorVariables.has(name)));
 const nonInjectableEnv=new Set(['TMPDIR','TEMP','TMP']);
 const globalEnvInjectionStacks=new WeakMap();
@@ -239,10 +239,24 @@ function assembleWorld(core){
     ?queue.waiting(async signal=>{check(core);return requestFor(core.current,method,path,body,anySignal(idleSignal(body),signal));})
     :queue.ordered(async()=>{check(core);return requestFor(core.current,method,path,body);});
   const awaitIdle=async(settings={})=>{
-    const {scope='all',timeoutSeconds=30}=settings;
+    const {scope='all',timeoutSeconds=30,failOnError=false}=settings;
+    if(typeof failOnError!=='boolean')throw TypeError('failOnError must be a boolean');
     if(scope!=='all'&&scope!=='runnable')throw TypeError('scope must be all or runnable');
     if(typeof timeoutSeconds!=='number'||!Number.isFinite(timeoutSeconds)||timeoutSeconds<0||timeoutSeconds>600)throw TypeError('timeoutSeconds must be a number from 0 through 600');
-    return control('POST','/v1/sessions/default:awaitIdle',{scope,timeoutSeconds});
+    const body={scope,timeoutSeconds};
+    const path='/v1/sessions/default:awaitIdle';
+    if(!failOnError||!functionsSelected(core.services))return control('POST',path,body);
+    return queue.waiting(async signal=>{
+      check(core);
+      const active=core.current;
+      const counts=async()=>failureCounts(await requestFor(active,'GET','/v1/sessions/default/functions',undefined,signal));
+      const before=await counts();
+      const idle=await requestFor(active,'POST',path,body,anySignal(idleSignal(body),signal));
+      const after=await counts();
+      after.deadLettered=Math.max(after.deadLettered,Number(idle?.deadLettered??0));
+      checkFailures(before,after,'awaitIdle');
+      return idle;
+    });
   };
   const failureCounts=status=>({
     deadLettered:Number(status?.deadLettered??0),
@@ -531,6 +545,15 @@ function assembleWorld(core){
       const defaultBucket=core.config.storage?.defaultBucket;
       const storageBucket=defaultBucket==='firebasestorage.app'?`${projectId}.firebasestorage.app`:`${projectId}.appspot.com`;
       return Object.freeze({projectId,apiKey,storageBucket});
+    },
+    async wireBrowser(target,settings={}){
+      if(typeof target?.addInitScript!=='function')throw TypeError('target must provide addInitScript');
+      if(!settings||typeof settings!=='object'||Array.isArray(settings))throw TypeError('options must be an object');
+      const {globalName='__FIREEMU__'}=settings;
+      if(typeof globalName!=='string'||!globalName.trim()||globalName==='__proto__')throw TypeError('globalName must be a non-empty string other than __proto__');
+      const {endpoints,sdkConfig,projectId}=world;
+      const profile=core.config.profile??'strict';
+      await target.addInitScript(({name,payload})=>{window[name]=payload;},{name:globalName,payload:{endpoints,sdkConfig,projectId,profile}});
     },
     injectEnv,
     get directory(){return directory;},

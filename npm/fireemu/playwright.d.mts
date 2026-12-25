@@ -1,5 +1,5 @@
 import type { TestWorld, TestWorldOptions } from './testing.mjs';
-export type { TestWorld, TestWorldOptions } from './testing.mjs';
+export type { BrowserTarget, WireBrowserOptions, TestWorld, TestWorldOptions } from './testing.mjs';
 
 export type PlaywrightResetMode = 'state' | 'restart' | 'none';
 

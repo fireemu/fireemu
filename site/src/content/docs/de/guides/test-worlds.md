@@ -171,6 +171,8 @@ Siehe [Idle-Scopes und Task-Uhren](https://github.com/fireemu/fireemu/blob/main/
 
 ## Fixtures für Vitest und Playwright
 
+Wenn du die virtuelle Uhr vorstellst und dann `resetState()` oder `restore()` aufrufst, kann Firestore zu einer früheren `readTime` zurückkehren. Aktive `onSnapshot`-Listener des Firestore Web SDK und in IndexedDB gespeicherte Daten können den späteren Zeitstempel behalten. Dann bleiben Aktualisierungen unter Umständen aus. Schließe in Playwright den alten `BrowserContext`, erstelle einen neuen und rufe vor der Navigation `await fireemu.wireBrowser(context)` auf. Wenn du den Kontext weiterverwendest, melde die Listener ab, beende Firestore, lösche die Firestore-Daten in IndexedDB und lade die Seiten neu.
+
 Erstellen Sie die Welt in einer Fixture, geben Sie jedem Test seine eigene benannte Admin-SDK-App und löschen Sie die App beim Teardown. Löschen Sie die App nach `reset()`, lesen Sie `world.endpoints` erneut und erstellen Sie eine neue App. Die Standard-Admin-App wird prozessweit zwischengespeichert und lässt sich nicht auf eine Welt umleiten.
 
 ### Den geerbten Firestore-Host entfernen

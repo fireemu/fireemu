@@ -171,6 +171,8 @@ await world.control('POST', 'sessions/default:awaitIdle', { scope: 'runnable' })
 
 ## Vitest와 Playwright용 픽스처
 
+가상 시계를 앞당긴 뒤 `resetState()` 또는 `restore()`를 호출하면 Firestore의 `readTime`이 과거로 돌아갈 수 있습니다. Firestore Web SDK의 활성 `onSnapshot` 리스너나 IndexedDB에 더 늦은 시각이 남아 있으면 업데이트가 끊길 수 있습니다. Playwright에서 기존 `BrowserContext`를 닫고 새 컨텍스트를 만든 뒤 페이지로 이동하기 전에 `await fireemu.wireBrowser(context)`를 호출하세요. 컨텍스트를 재사용하려면 리스너를 해제하고 Firestore를 종료한 뒤 IndexedDB에서 Firestore 데이터를 지우고 페이지를 새로고침하세요.
+
 픽스처에서 월드를 만들고, 각 테스트에 이름이 붙은 고유한 Admin SDK 앱을 주고, 정리 단계에서 앱을 삭제하십시오. `reset()` 뒤에는 앱을 삭제하고, `world.endpoints`를 다시 읽고, 새 앱을 만드십시오. 기본 Admin 앱은 프로세스 전체에서 캐시되며 월드로 리다이렉트할 수 없습니다.
 
 ### 상속된 Firestore 호스트 지우기

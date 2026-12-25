@@ -171,6 +171,8 @@ await world.control('POST', 'sessions/default:awaitIdle', { scope: 'runnable' })
 
 ## VitestとPlaywright用のフィクスチャ
 
+仮想時計を進めてから`resetState()`や`restore()`を呼ぶと、Firestoreの`readTime`が過去に戻ることがあります。Firestore Web SDKの既存の`onSnapshot`リスナーやIndexedDBに新しい時刻が残っていると、更新が届かなくなることがあります。Playwrightでは古い`BrowserContext`を閉じ、新しいコンテキストでページを開く前に`await fireemu.wireBrowser(context)`を呼んでください。コンテキストを再利用する場合は、リスナーを解除してFirestoreを終了し、IndexedDBの永続データを消去してからページを再読み込みします。
+
 ワールドをフィクスチャで作成し、テストごとに名前付きの独自のAdmin SDKアプリを与え、後片付けでアプリを削除します。`reset()`の後は、アプリを削除し、`world.endpoints`を再度読み取り、新しいアプリを作成します。デフォルトのAdminアプリはプロセス全体でキャッシュされるため、ワールドに向け直すことはできません。
 
 ### 継承されたFirestoreホストをクリアする

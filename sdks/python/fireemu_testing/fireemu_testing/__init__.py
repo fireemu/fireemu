@@ -214,6 +214,7 @@ _MANAGED_ENV_VARS = frozenset(
         "STORAGE_EMULATOR_HOST",
         "FIREEMU_CONTROL_TOKEN",
         "FIREEMU_CONTROL_URL",
+        "FIREEMU_AUTH_JWKS_URL",
         "FIREEMU_APP_CHECK_JWKS_URL",
         "FIREEMU_APP_CHECK_DEBUG_TOKEN_URL",
     }
@@ -544,17 +545,29 @@ class TestWorld:
             payload = err.read().decode("utf-8", errors="replace")
             raise RuntimeError(f"fireemu control {method} {path} failed ({err.code}): {payload}") from err
 
-    def await_idle(self, *, scope: str = "runnable", timeout_seconds: int = 20) -> dict[str, Any]:
+    def await_idle(self, *, scope: str = "runnable", timeout_seconds: int = 20, fail_on_error: bool = False) -> dict[str, Any]:
         if scope not in ("runnable", "all"):
             raise ValueError(f"scope must be 'runnable' or 'all', got {scope!r}")
         if not isinstance(timeout_seconds, int) or isinstance(timeout_seconds, bool) or not (0 <= timeout_seconds <= 600):
             raise ValueError("timeout_seconds must be an integer between 0 and 600")
-        return self._control(
+        if not isinstance(fail_on_error, bool):
+            raise TypeError("fail_on_error must be a boolean")
+        path = "/v1/sessions/default/functions"
+        before = self.control("GET", path) if fail_on_error and "functions" in self.endpoints else None
+        idle = self._control(
             "POST",
             "/v1/sessions/default:awaitIdle",
             {"scope": scope, "timeoutSeconds": timeout_seconds},
             _await_idle_request_timeout(self._request_timeout_s, timeout_seconds),
         )
+
+        if before is not None:
+            after = self.control("GET", path)
+            events = max(after.get("deadLettered", 0), idle.get("deadLettered", 0)) - before.get("deadLettered", 0)
+            tasks = after.get("tasks", {}).get("failedTotal", 0) - before.get("tasks", {}).get("failedTotal", 0)
+            if events > 0 or tasks > 0:
+                raise RuntimeError(f"background functions failed during await_idle: {max(events, 0)} dead-lettered event(s), {max(tasks, 0)} failed task(s)")
+        return idle
 
     def reset_state(self) -> TestWorld:
         if not self._has_baseline:

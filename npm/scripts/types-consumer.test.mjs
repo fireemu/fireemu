@@ -30,6 +30,10 @@ const readonlyOptions: TestWorldOptions = options;
 // @ts-expect-error service selections are readonly inputs
 readonlyOptions.services?.push('auth');
 const world = await createTestWorld(options);
+await world.wireBrowser({ async addInitScript() {} }, { globalName: 'myWorld' });
+await world.awaitIdle({ failOnError: true });
+// @ts-expect-error failOnError must be boolean
+await world.awaitIdle({ failOnError: 1 });
 await createTestWorld();
 await createTestWorld({ config: '/fireemu.toml', services: ['database'] });
 const id: string = world.id;

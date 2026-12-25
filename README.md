@@ -93,6 +93,18 @@ await withTestWorld(
 
 Use `world.clone()` (or `world.clone({ functions: 'isolate' })` for a dedicated Functions worker per clone) to fork a seeded world with copy-on-write data, isolated Security Rules, and an independent virtual clock; `world.resetState()` to restore the startup state while keeping the daemon endpoints; `world.rebaseline()` to recapture the baseline after `beforeAll` setup (such as `@firebase/rules-unit-testing` rule uploads); or `world.checkpoint()` and `world.restore()` for named restore points. The package also provides suite and worker fixtures via `fireemu/vitest` and `fireemu/playwright`.
 
+With `createFireemuFixtures()` from `fireemu/playwright`, call `wireBrowser` before navigation. Pass a context for all its pages or a single page for just that page.
+
+```ts
+test('opens the app', async ({ fireemu, context, page }) => {
+  await fireemu.wireBrowser(context);
+  await page.goto('/');
+  await fireemu.awaitIdle({ failOnError: true });
+});
+```
+
+The app can read `window.__FIREEMU__` during startup and use its `sdkConfig`, `endpoints`, `projectId`, and `profile` to configure Firebase and connect to the emulators. Pass `{ globalName: 'myWorld' }` as the second argument to use `window.myWorld`. Only wire trusted test pages. Wiring is opt-in and applies to future documents. The optional `failOnError` check rejects the wait if Functions reports new dead-lettered events or failed tasks during the wait.
+
 See [Test worlds](https://fireemu.github.io/guides/test-worlds/), [Time and scheduled functions](https://fireemu.github.io/guides/time/), [docs/test-worlds.md](docs/test-worlds.md), and [Fault injection](docs/fault-injection.md) for testing retries and error handling.
 
 ## Supported services

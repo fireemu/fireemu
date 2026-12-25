@@ -127,6 +127,7 @@ var managedEnvVars = map[string]struct{}{
 	"STORAGE_EMULATOR_HOST":               {},
 	"FIREEMU_CONTROL_TOKEN":               {},
 	"FIREEMU_CONTROL_URL":                 {},
+	"FIREEMU_AUTH_JWKS_URL":               {},
 	"FIREEMU_APP_CHECK_JWKS_URL":          {},
 	"FIREEMU_APP_CHECK_DEBUG_TOKEN_URL":   {},
 }
@@ -447,10 +448,27 @@ func (w *World) request(ctx context.Context, method, path string, body any) (map
 
 // AwaitIdle waits until scheduled/background Functions work settles.
 func (w *World) AwaitIdle(scope string, timeoutSeconds int) (map[string]any, error) {
-	return w.awaitIdle(context.Background(), scope, timeoutSeconds)
+	return w.AwaitIdleWithOptions(scope, timeoutSeconds, AwaitIdleOptions{})
 }
 
-func (w *World) awaitIdle(ctx context.Context, scope string, timeoutSeconds int) (map[string]any, error) {
+// AwaitIdleOptions controls failure reporting during a wait.
+type AwaitIdleOptions struct {
+	FailOnError bool
+}
+
+// AwaitIdleWithOptions optionally reports new dead letters and task failures.
+func (w *World) AwaitIdleWithOptions(scope string, timeoutSeconds int, opts AwaitIdleOptions) (map[string]any, error) {
+	return w.awaitIdle(context.Background(), scope, timeoutSeconds, opts)
+}
+
+func failureCounts(status map[string]any) (float64, float64) {
+	events, _ := status["deadLettered"].(float64)
+	tasks, _ := status["tasks"].(map[string]any)
+	failed, _ := tasks["failedTotal"].(float64)
+	return events, failed
+}
+
+func (w *World) awaitIdle(ctx context.Context, scope string, timeoutSeconds int, opts AwaitIdleOptions) (map[string]any, error) {
 	if scope == "" {
 		scope = "runnable"
 	}
@@ -460,10 +478,35 @@ func (w *World) awaitIdle(ctx context.Context, scope string, timeoutSeconds int)
 	if timeoutSeconds < 0 || timeoutSeconds > 600 {
 		return nil, fmt.Errorf("timeoutSeconds must be between 0 and 600, got %d", timeoutSeconds)
 	}
-	return w.control(ctx, "POST", "/v1/sessions/default:awaitIdle", map[string]any{
+	const path = "/v1/sessions/default/functions"
+	_, functions := w.Endpoints["functions"]
+	check := opts.FailOnError && functions
+	var events, tasks float64
+	if check {
+		before, err := w.request(ctx, "GET", path, nil)
+		if err != nil {
+			return nil, err
+		}
+		events, tasks = failureCounts(before)
+	}
+	idle, err := w.control(ctx, "POST", "/v1/sessions/default:awaitIdle", map[string]any{
 		"scope":          scope,
 		"timeoutSeconds": timeoutSeconds,
 	}, awaitIdleRequestTimeout(w.client.Timeout, timeoutSeconds))
+	if err != nil || !check {
+		return idle, err
+	}
+	after, err := w.request(ctx, "GET", path, nil)
+	if err != nil {
+		return nil, err
+	}
+	endEvents, endTasks := failureCounts(after)
+	idleEvents, _ := failureCounts(idle)
+	newEvents, newTasks := max(endEvents, idleEvents)-events, endTasks-tasks
+	if newEvents > 0 || newTasks > 0 {
+		return nil, fmt.Errorf("background functions failed during AwaitIdle: %.0f dead-lettered event(s), %.0f failed task(s)", max(newEvents, 0), max(newTasks, 0))
+	}
+	return idle, nil
 }
 
 // ResetState rewinds in-memory emulator state and virtual clock to the startup baseline.

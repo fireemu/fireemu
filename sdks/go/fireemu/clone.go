@@ -103,7 +103,12 @@ func (c *ClonedWorld) Control(ctx context.Context, method, path string, body any
 
 // AwaitIdle waits until scheduled/background Functions work settles.
 func (c *ClonedWorld) AwaitIdle(ctx context.Context, scope string, timeoutSeconds int) (map[string]any, error) {
-	return c.session.awaitIdle(ctx, scope, timeoutSeconds)
+	return c.AwaitIdleWithOptions(ctx, scope, timeoutSeconds, AwaitIdleOptions{})
+}
+
+// AwaitIdleWithOptions optionally reports new dead letters and task failures in the clone.
+func (c *ClonedWorld) AwaitIdleWithOptions(ctx context.Context, scope string, timeoutSeconds int, opts AwaitIdleOptions) (map[string]any, error) {
+	return c.session.awaitIdle(ctx, scope, timeoutSeconds, opts)
 }
 
 // ResetState rewinds in-memory emulator state and virtual clock to the startup baseline.

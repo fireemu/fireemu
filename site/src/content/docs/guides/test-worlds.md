@@ -185,6 +185,8 @@ See [idle scopes and task clocks](https://github.com/fireemu/fireemu/blob/main/d
 
 ## Fixtures for Vitest and Playwright
 
+After advancing the virtual clock, calling `resetState()` or `restore()` can rewind Firestore’s `readTime`. Active Firestore Web SDK `onSnapshot` listeners and persisted IndexedDB state can retain a later timestamp, so updates may stop arriving. Close the old Playwright `BrowserContext`, create a fresh one and call `await fireemu.wireBrowser(context)` before navigation. If you reuse the context, unsubscribe listeners, terminate Firestore, clear its IndexedDB persistence and reload the pages.
+
 Starting in Fireemu v0.69.0, the package includes integrations for both runners:
 
 ```ts
