@@ -67,6 +67,8 @@ Cada respuesta con el reloj, y `GET /v1/sessions/default`, lleva `"running": tru
 
 Desde Fireemu v0.69.0, restaurar una instantánea recupera tanto el instante como el modo de funcionamiento guardados.
 
+Después de suspender el sistema operativo o pausar una máquina virtual, un daemon que sigue el tiempo real puede desincronizarse respecto a la hora del sistema. Envía `POST /v1/sessions/default/clock:resume` con `{"syncToRealTime": true}` (y `"allowBackwards": true` si necesita retroceder) para volver a sincronizar el reloj.
+
 ## Mover el reloj una duración determinada o hasta un límite del calendario
 
 En la página Runtime, elige un ajuste predefinido o indica una cantidad y una unidad. También puedes escribir un instante RFC 3339 o usar el selector de fecha y hora UTC. Revisa la vista previa y pulsa **Move clock**. El daemon vuelve a calcular el destino al confirmar. El resultado puede cambiar si el reloj está activo o si otro cliente lo mueve después de la vista previa.

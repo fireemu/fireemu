@@ -37,7 +37,7 @@ description: fireemu/testing 헬퍼를 사용해, 각각 자체 시계, 포트, 
 
 ### 재시작 없이 상태 복원
 
-v0.69.0부터 `world.resetState()`는 엔드포인트를 유지하면서 초기 상태를 복원합니다. `world.checkpoint()`, `world.restore()`, `world.deleteCheckpoint()`를 사용해 복원 지점을 관리합니다.
+v0.69.0부터 `world.resetState()`는 엔드포인트를 유지하면서 초기 상태를 복원합니다. `world.checkpoint()`, `world.restore()`, `world.deleteCheckpoint()`를 사용해 복원 지점을 관리합니다. 체크포인트를 찍기 전에 유휴 상태가 될 때까지 기다리십시오. `allowNonQuiescent: true`로 만든 체크포인트를 복원하면 체크포인트를 찍을 당시 진행 중이거나 대기열에 있던 백그라운드 태스크와 이벤트가 폐기됩니다.
 
 ## 월드 시작
 
@@ -98,7 +98,7 @@ await withTestWorld({ services: ['auth', 'firestore'] }, async (world) => {
 - 부모가 Functions를 실행 중이면 복제본에서 어떻게 처리할지 지정하십시오. `{ functions: 'isolate' }`는 복제본의 엔드포인트와 시계를 사용하는 전용 워커를 시작합니다. `{ functions: 'none' }`은 Functions 없이 데이터만 복제하며 훨씬 빠릅니다. 어느 쪽도 대기 중이거나 실행 중인 작업은 복사하지 않으므로 먼저 부모에서 `awaitIdle()`을 호출하십시오.
 - `clone.dispose()`는 복제본을 닫습니다. `withClonedWorld`는 콜백이 예외를 던질 때도 자동으로 dispose합니다. 부모를 dispose하거나 부모의 `reset()`을 호출하면 복제본도 dispose됩니다.
 - `clone.reset()`과 `clone.resetState()`는 같은 포트에서 복제본을 생성 당시 상태로 되돌립니다.
-- 데몬 하나는 기본적으로 복제본을 최대 32개까지 유지하며(`daemon.maxWorlds` 또는 `FIREEMU_MAX_WORLDS`로 최대 1024까지 조정 가능), 복제본을 다시 복제할 수는 없습니다(HTTP 409).
+- 데몬 하나는 기본적으로 복제본을 최대 32개까지 유지합니다(`daemon.maxWorlds` 또는 `FIREEMU_MAX_WORLDS`로 최대 1024까지 조정 가능). `clone()`은 부모 데몬에서 한 세대로만 제한되며, 복제된 월드에서 `clone()`을 호출하면 HTTP 409 `FAILED_PRECONDITION`이 반환됩니다. 다단계 픽스처가 필요하면 부모 데몬에서 체크포인트(`checkpoint()` / `restore()`)나 재시딩을 사용하십시오.
 - 복제본은 부모 데몬의 단일 이벤트 루프를 공유하므로, 여러 복제본에서 무거운 쿼리를 병렬 실행하면 서로 대기하게 됩니다. 무거운 병렬 테스트는 `createTestWorld()`나 `withTestWorld()`로 데몬을 분리하십시오.
 
 ## Hosting 사이트 테스트
@@ -171,7 +171,7 @@ await world.control('POST', 'sessions/default:awaitIdle', { scope: 'runnable' })
 
 ## Vitest와 Playwright용 픽스처
 
-가상 시계를 앞당긴 뒤 `resetState()` 또는 `restore()`를 호출하면 Firestore의 `readTime`이 과거로 돌아갈 수 있습니다. Firestore Web SDK의 활성 `onSnapshot` 리스너나 IndexedDB에 더 늦은 시각이 남아 있으면 업데이트가 끊길 수 있습니다. Playwright에서 기존 `BrowserContext`를 닫고 새 컨텍스트를 만든 뒤 페이지로 이동하기 전에 `await fireemu.wireBrowser(context)`를 호출하세요. 컨텍스트를 재사용하려면 리스너를 해제하고 Firestore를 종료한 뒤 IndexedDB에서 Firestore 데이터를 지우고 페이지를 새로고침하세요.
+가상 시계를 앞당긴 뒤 `resetState()` 또는 `restore()`를 호출하면 Firestore의 `readTime`이 과거로 돌아갈 수 있습니다. Firestore Web SDK의 활성 `onSnapshot` 리스너나 IndexedDB 영속 데이터뿐 아니라 단발성 Web SDK 읽기(`getDoc`/`getDocs`)도 클라이언트가 미래의 읽기 시각을 캐시하고 있어 멈출 수 있습니다. `terminate()`를 호출하고 Firestore 클라이언트를 다시 생성하십시오(Playwright에서는 기존 `BrowserContext`를 닫고 새 컨텍스트를 만든 뒤 페이지로 이동하기 전에 `await fireemu.wireBrowser(context)`를 호출하세요. 컨텍스트를 재사용하려면 리스너를 해제하고 `terminate()`를 호출한 뒤 IndexedDB 영속 데이터를 지우고 클라이언트를 재생성해 페이지를 새로고침하세요).
 
 픽스처에서 월드를 만들고, 각 테스트에 이름이 붙은 고유한 Admin SDK 앱을 주고, 정리 단계에서 앱을 삭제하십시오. `reset()` 뒤에는 앱을 삭제하고, `world.endpoints`를 다시 읽고, 새 앱을 만드십시오. 기본 Admin 앱은 프로세스 전체에서 캐시되며 월드로 리다이렉트할 수 없습니다.
 

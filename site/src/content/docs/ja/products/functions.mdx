@@ -367,6 +367,7 @@ App Checkがオフの場合、上記のcallableチェックは実行されず、
 - **Remote Config。** ローカルのテンプレート管理でクライアントテンプレートを公開またはロールバックすると、2026-11-21に本番で記録した形のイベントがv1とv2のハンドラーに届きます。検証のみの要求と拒否された要求では何も届きません。サーバーテンプレートの公開ではイベントを配信しません（本番でも3回の記録で5分以内に配信されませんでした）。ローカルのインジェクションアクションは、引き続き呼び出し側が渡したメタデータを届けます。
 - **Storageアーカイブイベント。** バージョニングが有効になったバケット(`PATCH /storage/v1/b/{bucket}`に`{"versioning":{"enabled":true}}`)でのみ発火し、その形は記録されていません。
 - **`beforeEmailSent`。** `strict`でのみ実行されます。
+- **SSRとFetch APIベースのWebフレームワーク（`req.rawBody`リプレイ）。** Cloud Functionsの`functions-framework`と同様に、Node Functionsランナーは`onRequest`を呼ぶ前に受信HTTPボディストリームを読み切って`req.rawBody`と`req.body`を埋めます。`req`ストリームを直接読むフレームワークやFetch `Request`アダプター（Next.js App RouterのServer Actions、Hono、SvelteKit、Astro、React Routerなど）は、`req.rawBody`からリクエストボディを構成してください。Hostingリライト経由での`X-Forwarded-Host`、`X-Forwarded-Proto`（`productionExact`での`http`/`https`の違い）、`__session` Cookieの転送については[モダンSSRとFetch APIベースのWebフレームワーク](../hosting/#modern-ssr-and-fetch-api-web-frameworks)を参照してください。
 
 ### 実行されないエクスポート
 

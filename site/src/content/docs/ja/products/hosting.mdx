@@ -130,6 +130,14 @@ npx fireemu up
 - リクエストはメソッド、パス、クエリ、ヘッダーを保ちます。ただしCookieは、本番と同じく`__session`だけが関数に届きます（両方のプロファイル）。ほかのCookieにセッションを持たせると、デプロイ後と同じくローカルでも届きません。ボディは32 MiBまでです。Fireemuは`x-original-url`と`x-forwarded-host`を追加します。`Cache-Control`のないレスポンスには`private`が付き、`Vary`は`Accept-Encoding, Authorization, Cookie`に設定されます。
 - Functionsコードベースが読み込まれていない場合、リライトは503を返し、到達できないアップストリームには502を返します。デプロイ済みの関数へのフォールバックはありません。
 
+### モダンSSRとFetch APIベースのWebフレームワーク
+
+Hostingリライトの背後にあるCloud Functions上でSvelteKit、Astro、Next.js App Router、Hono、React Routerを動かす場合は、次の3点に注意してください。
+
+- **転送ヘッダーとCSRF検証（`X-Forwarded-Host`、`X-Forwarded-Proto`）。** FireemuはHostingへの元の`Host`ヘッダー（例:`127.0.0.1:5000`）を`X-Forwarded-Host`に設定します。`strict`プロファイルではFunctionsランタイムが受信した`X-Forwarded-Proto`を置き換え、開発用デフォルト（`productionExact: false`）では`http`、`productionExact: true`では本番のHostingやCloud Runに合わせて`https`を設定します。SvelteKit、Astro、Hono、React Routerのように`ORIGIN`やプロキシヘッダー（`PROTOCOL_HEADER=x-forwarded-proto`、`HOST_HEADER=x-forwarded-host`）でオリジンを検証するフレームワークは、`strict`の開発用デフォルトではローカルブラウザの`http://`アクセスと一致します。一方`productionExact: true`では`X-Forwarded-Proto: https`になるため、ローカルブラウザが送る`http://`の`Origin`と食い違い、`POST`やフォーム送信、Server ActionsがCSRF検証で拒否（多くはHTTP 403）されることがあります。`ORIGIN`をローカルのHTTP Hosting URLに固定するか、ローカルTLS経由で検証してください。
+- **`__session` Cookieの転送。** 本番のFirebase Hostingと同じく、リライト先の関数に届くCookieは`__session`だけです（`strict`・`emulator`の両プロファイル）。それ以外のCookieは取り除かれるため、認証・セッション・CSRF用の値は`__session`に収めてください。
+- **ストリームを読むアダプターでの`req.rawBody`リプレイ。** Cloud Functionsの`functions-framework`と同様に、FireemuのNode Functionsランナーは`onRequest`ハンドラーを呼ぶ前にHTTPリクエストボディを読み切り、`req.rawBody`と`req.body`を埋めます。Nodeの`req`ストリームを直接読むフレームワークやFetch `Request`アダプター（Next.js App RouterのServer Actions、Hono・SvelteKit・Astro・React Router向けのFetch `Request`アダプターなど）は、すでに読み終わったストリームを受け取ってハングしたり空ボディになったりすることがあるため、`req.rawBody`から`Request`ボディを構成する（または読み取り可能なストリームとしてリプレイする）ようにしてください。
+
 ## プロファイル
 
 Hostingは2つの互換性プロファイルで応答が異なります。

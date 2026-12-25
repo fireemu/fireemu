@@ -37,7 +37,7 @@ Lesen Sie diese beiden Abschnitte, bevor Sie einen Test schreiben: Sie sagen, wa
 
 ### Zustand ohne Neustart zurücksetzen
 
-Ab v0.69.0 stellt `world.resetState()` den Anfangszustand wieder her und behält die Endpunkte bei. Mit `world.checkpoint()`, `world.restore()` und `world.deleteCheckpoint()` verwalten Sie benannte Wiederherstellungspunkte.
+Ab v0.69.0 stellt `world.resetState()` den Anfangszustand wieder her und behält die Endpunkte bei. Mit `world.checkpoint()`, `world.restore()` und `world.deleteCheckpoint()` verwalten Sie benannte Wiederherstellungspunkte. Warten Sie vor dem Erstellen eines Checkpoints auf Leerlauf; beim Wiederherstellen eines mit `allowNonQuiescent: true` erstellten Checkpoints werden ausstehende oder in der Warteschlange befindliche Hintergrundaufgaben und Events verworfen, die zum Zeitpunkt des Checkpoints aktiv waren.
 
 ## Eine Welt starten
 
@@ -98,7 +98,7 @@ await withTestWorld({ services: ['auth', 'firestore'] }, async (world) => {
 - Wenn die Ausgangswelt Functions ausführt, geben Sie an, was der Klon erhält. `{ functions: 'isolate' }` startet einen eigenen Worker für den Klon, der dessen Endpunkte und Uhr verwendet. `{ functions: 'none' }` klont die Daten ohne Functions und ist deutlich schneller. Noch wartende oder laufende Arbeit wird in keinem Fall kopiert; rufen Sie daher zuerst `awaitIdle()` auf der Ausgangswelt auf.
 - `clone.dispose()` schließt den Klon. `withClonedWorld` übernimmt das für Sie, auch wenn der Callback einen Fehler wirft. Wird die Ausgangswelt freigegeben oder ihr `reset()` aufgerufen, werden auch ihre Klone freigegeben.
 - `clone.reset()` und `clone.resetState()` versetzen den Klon auf denselben Ports in den Zustand bei seiner Erstellung zurück.
-- Ein Daemon hält standardmäßig bis zu 32 Klone (über `daemon.maxWorlds` oder `FIREEMU_MAX_WORLDS` bis 1024 konfigurierbar), und ein Klon lässt sich nicht erneut klonen (HTTP 409).
+- Ein Daemon hält standardmäßig bis zu 32 Klone (über `daemon.maxWorlds` oder `FIREEMU_MAX_WORLDS` bis 1024 konfigurierbar). `clone()` ist auf eine Generation vom Ausgangs-Daemon beschränkt: Der Aufruf von `clone()` auf einer geklonten Welt liefert HTTP 409 `FAILED_PRECONDITION`. Verwenden Sie für mehrstufige Fixtures stattdessen Checkpoints (`checkpoint()` / `restore()`) oder ein erneutes Befüllen auf dem Ausgangs-Daemon.
 - Klone teilen sich die einzelne Event-Loop des Ausgangs-Daemons. Parallele rechenintensive Abfragen über mehrere Klone hinweg blockieren sich gegenseitig; verwenden Sie für schwere parallele Tests stattdessen eigene Daemons über `createTestWorld()` oder `withTestWorld()`.
 
 ## Eine Hosting-Website testen
@@ -171,7 +171,7 @@ Siehe [Idle-Scopes und Task-Uhren](https://github.com/fireemu/fireemu/blob/main/
 
 ## Fixtures für Vitest und Playwright
 
-Wenn du die virtuelle Uhr vorstellst und dann `resetState()` oder `restore()` aufrufst, kann Firestore zu einer früheren `readTime` zurückkehren. Aktive `onSnapshot`-Listener des Firestore Web SDK und in IndexedDB gespeicherte Daten können den späteren Zeitstempel behalten. Dann bleiben Aktualisierungen unter Umständen aus. Schließe in Playwright den alten `BrowserContext`, erstelle einen neuen und rufe vor der Navigation `await fireemu.wireBrowser(context)` auf. Wenn du den Kontext weiterverwendest, melde die Listener ab, beende Firestore, lösche die Firestore-Daten in IndexedDB und lade die Seiten neu.
+Wenn Sie die virtuelle Uhr vorstellen und dann `resetState()` oder `restore()` aufrufen, kann Firestore zu einer früheren `readTime` zurückkehren. Nicht nur aktive `onSnapshot`-Listener des Firestore Web SDK und in IndexedDB gespeicherte Daten, sondern auch einmalige Web-SDK-Lesevorgänge (`getDoc`/`getDocs`) können hängen bleiben, weil der Client eine zukünftige Lesezeit zwischenspeichert. Rufen Sie `terminate()` auf und erstellen Sie den Firestore-Client neu (schließen Sie in Playwright den alten `BrowserContext`, erstellen Sie einen neuen und rufen Sie vor der Navigation `await fireemu.wireBrowser(context)` auf; wenn Sie den Kontext weiterverwenden, melden Sie Listener ab, rufen Sie `terminate()` auf, löschen Sie die IndexedDB-Persistenz, erstellen Sie den Client neu und laden Sie die Seiten neu).
 
 Erstellen Sie die Welt in einer Fixture, geben Sie jedem Test seine eigene benannte Admin-SDK-App und löschen Sie die App beim Teardown. Löschen Sie die App nach `reset()`, lesen Sie `world.endpoints` erneut und erstellen Sie eine neue App. Die Standard-Admin-App wird prozessweit zwischengespeichert und lässt sich nicht auf eine Welt umleiten.
 

@@ -67,6 +67,8 @@ Jede Antwort mit der Uhr und `GET /v1/sessions/default` enthalten `"running": tr
 
 Ab Fireemu v0.69.0 stellt ein Snapshot den gespeicherten Zeitpunkt und den gespeicherten Betriebsmodus der Uhr wieder her.
 
+Nach einem OS-Suspend oder einer VM-Pause kann ein Daemon, der der Echtzeit folgt, von der Systemzeit abweichen. Senden Sie `POST /v1/sessions/default/clock:resume` mit `{"syncToRealTime": true}` (und `"allowBackwards": true`, falls die Uhr zurückgestellt werden muss), um die Uhr wieder zu synchronisieren.
+
 ## Die Uhr um eine Zeitspanne oder auf eine Kalendergrenze stellen
 
 Wähle auf der Runtime-Seite eine Vorgabe oder gib einen Betrag und eine Einheit ein. Dort kannst du auch einen RFC-3339-Zeitpunkt eingeben oder Datum und Uhrzeit in UTC auswählen. Prüfe die Vorschau und wähle dann **Move clock**. Der Daemon berechnet das Ziel beim Bestätigen erneut. Das Ergebnis kann sich ändern, wenn die Uhr läuft oder ein anderer Client sie nach der Vorschau verstellt.

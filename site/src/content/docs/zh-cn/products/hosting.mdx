@@ -127,8 +127,16 @@ npx fireemu up
 
 - 函数 ID 是 `function` 后面的字符串、其 `functionId`，或 `run` 的 `serviceId`。区域是目标的 `region`，否则是规则的，否则是 `us-central1`。
 - `run` 重写会到达与 Cloud Run 服务 ID 相同的本地函数；Fireemu 从不查找 Cloud Run 服务。
-- 请求保留其方法、路径、查询和标头；正文限制为 32 MiB。Fireemu 会添加 `x-original-url` 和 `x-forwarded-host`。没有 `Cache-Control` 的响应会得到 `private`，并且 `Vary` 被设置为 `Accept-Encoding, Authorization, Cookie`。
+- 请求保留其方法、路径、查询和标头，但 cookie 除外：与生产环境一样，在两种 profile 下都只有 `__session` cookie 会到达函数，因此保存在其他 cookie 中的会话在本地会像部署后一样缺失。正文限制为 32 MiB。Fireemu 会添加 `x-original-url` 和 `x-forwarded-host`。没有 `Cache-Control` 的响应会得到 `private`，并且 `Vary` 被设置为 `Accept-Encoding, Authorization, Cookie`。
 - 没有已加载的 Functions 代码库时，重写应答 503，无法访问的上游应答 502。不会回退到已部署的函数。
+
+### 现代 SSR 与 Fetch API Web 框架
+
+在 Hosting 重写背后的 Cloud Functions 中运行 SvelteKit、Astro、Next.js App Router、Hono 或 React Router 时，需要注意以下三项运行时行为：
+
+- **转发标头与 CSRF 检查（`X-Forwarded-Host`、`X-Forwarded-Proto`）。** Fireemu 会将进入 Hosting 的原始 `Host` 标头（例如 `127.0.0.1:5000`）设为 `X-Forwarded-Host`。在 `strict` 下，Functions 运行时会替换传入的 `X-Forwarded-Proto`：在开发默认值（`productionExact: false`）下设为 `http`，在 `productionExact: true` 下设为 `https`（与已部署的 Hosting 和 Cloud Run 一致）。SvelteKit、Astro、Hono、React Router 等通过 `ORIGIN` 或代理标头（`PROTOCOL_HEADER=x-forwarded-proto`、`HOST_HEADER=x-forwarded-host`）校验来源的框架，在 `strict` 开发默认值下与本地浏览器的 `http://` 请求相匹配；但在 `productionExact: true` 下，`X-Forwarded-Proto: https` 会使来源检查期望 `https://`，而本地浏览器发送的是 `http://`，导致 `POST`、表单或 Server Actions 请求在 CSRF 检查中失败（通常为 HTTP 403），除非将 `ORIGIN` 固定为本地 HTTP Hosting URL 或通过本地 TLS 访问。
+- **`__session` cookie 转发。** 与生产环境的 Firebase Hosting 一致，在 `strict` 和 `emulator` 两种 profile 下，只有 `__session` cookie 会转发到重写目标函数，其余 cookie 均会被剥离。请将认证、会话和 CSRF 状态保存在 `__session` 中。
+- **读取请求流时的 `req.rawBody` 回放。** 与 Cloud Functions 的 `functions-framework` 相同，Fireemu 的 Node Functions 运行器会在调用 `onRequest` 之前预先读完 HTTP 请求正文并填充 `req.rawBody` 和 `req.body`。直接读取 Node `req` 流的框架或 Fetch `Request` 适配器（例如 Next.js App Router 的 Server Actions，或 Hono、SvelteKit、Astro、React Router 的 Fetch `Request` 适配器）会遇到已被消费的流，从而挂起或读到空正文；请从 `req.rawBody` 构造 `Request` 正文（或将其回放为可读流）。
 
 ## Profile
 

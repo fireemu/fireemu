@@ -37,7 +37,7 @@ description: 使用 fireemu/testing 辅助工具，在各自拥有独立时钟�
 
 ### 无需重启即可恢复状态
 
-从 v0.69.0 开始，`world.resetState()` 可以在保留端点的同时恢复初始状态。使用 `world.checkpoint()`、`world.restore()` 和 `world.deleteCheckpoint()` 管理命名检查点。
+从 v0.69.0 开始，`world.resetState()` 可以在保留端点的同时恢复初始状态。使用 `world.checkpoint()`、`world.restore()` 和 `world.deleteCheckpoint()` 管理命名检查点。捕获检查点前请等待空闲；恢复使用 `allowNonQuiescent: true` 创建的检查点时，拍摄检查点时仍在执行或排队中的后台任务和事件会被丢弃。
 
 ## 启动世界
 
@@ -98,7 +98,7 @@ await withTestWorld({ services: ['auth', 'firestore'] }, async (world) => {
 - 如果父世界正在运行 Functions，请指定克隆的处理方式。`{ functions: 'isolate' }` 会为该克隆单独启动一个 worker，使用克隆自己的端点和时钟；`{ functions: 'none' }` 只克隆数据，不带 Functions，速度快得多。两者都不会复制仍在排队或运行中的工作，因此请先在父世界上调用 `awaitIdle()`。
 - `clone.dispose()` 关闭克隆。`withClonedWorld` 会替你释放它，回调抛出异常时也是如此。释放父世界或调用其 `reset()` 时，它的克隆也会被释放。
 - `clone.reset()` 和 `clone.resetState()` 会让克隆在相同端口上恢复到创建时的状态。
-- 一个守护进程默认最多可容纳 32 个克隆（可通过 `daemon.maxWorlds` 或 `FIREEMU_MAX_WORLDS` 调整至最多 1024 个），且克隆不能再被克隆（HTTP 409）。
+- 一个守护进程默认最多可容纳 32 个克隆（可通过 `daemon.maxWorlds` 或 `FIREEMU_MAX_WORLDS` 调整至最多 1024 个）。`clone()` 仅限从父守护进程克隆一代：在已克隆的世界中调用 `clone()` 会返回 HTTP 409 `FAILED_PRECONDITION`。如需多阶段测试夹具，请在父守护进程上使用检查点（`checkpoint()` / `restore()`）或重新填充数据。
 - 克隆共享父守护进程的单个事件循环，因此多个克隆同时执行重型查询时会互相等待。对于计算密集的并行测试，请使用 `createTestWorld()` 或 `withTestWorld()` 分配独立守护进程。
 
 ## 测试 Hosting 网站
@@ -171,7 +171,7 @@ await world.control('POST', 'sessions/default:awaitIdle', { scope: 'runnable' })
 
 ## Vitest 和 Playwright 的 fixture
 
-推进虚拟时钟后调用 `resetState()` 或 `restore()` 可能会让 Firestore 的 `readTime` 回退。Firestore Web SDK 中活跃的 `onSnapshot` 监听器和 IndexedDB 中的持久化数据可能仍保留较晚的时间戳，导致监听器收不到更新。在 Playwright 中，请关闭原来的 `BrowserContext`，创建新上下文，并在打开页面前调用 `await fireemu.wireBrowser(context)`。如果要复用上下文，请先取消监听并终止 Firestore 实例，再清除 IndexedDB 中的 Firestore 数据并重新加载页面。
+推进虚拟时钟后调用 `resetState()` 或 `restore()` 可能会让 Firestore 的 `readTime` 回退。不仅 Firestore Web SDK 中活跃的 `onSnapshot` 监听器和 IndexedDB 持久化数据会受影响，单次 Web SDK 读取（`getDoc`/`getDocs`）也可能因为客户端缓存了未来的读取时间而卡住。请调用 `terminate()` 并重新创建 Firestore 客户端（在 Playwright 中，关闭原来的 `BrowserContext`，创建新上下文，并在导航前调用 `await fireemu.wireBrowser(context)`；如果要复用上下文，请先取消监听、调用 `terminate()`、清除 IndexedDB 持久化数据、重建客户端并重新加载页面）。
 
 在 fixture 中创建世界，为每个测试提供一个自己的具名 Admin SDK 应用，并在 teardown 时删除该应用。在 `reset()` 之后，删除应用、重新读取 `world.endpoints` 并创建一个新应用。默认的 Admin 应用在进程范围内缓存，无法重定向到某个世界。
 

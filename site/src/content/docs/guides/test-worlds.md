@@ -50,7 +50,7 @@ try {
 }
 ```
 
-Checkpoints use the session snapshot count and byte budgets. The startup baseline occupies one slot. Wait for idle work before capturing a checkpoint. If your suite loads Security Rules or seeds data after startup (for example, via `@firebase/rules-unit-testing`'s `initializeTestEnvironment()` in `beforeAll`), call `await world.rebaseline()` (or `await fx.rebaseline()` in `fireemu/vitest`) at the end of `beforeAll` so later `resetState()` calls keep those rules and seed state. State restore restarts Functions runners and waits for previously started runners to become ready. If the baseline could not be captured, `resetState()` reports the capture error. Use restart mode for a new generation.
+Checkpoints use the session snapshot count and byte budgets. The startup baseline occupies one slot. Wait for idle work before capturing a checkpoint; restoring a checkpoint created with `allowNonQuiescent: true` discards any pending or queued background tasks and events that were in flight when the checkpoint was taken. If your suite loads Security Rules or seeds data after startup (for example, via `@firebase/rules-unit-testing`'s `initializeTestEnvironment()` in `beforeAll`), call `await world.rebaseline()` (or `await fx.rebaseline()` in `fireemu/vitest`) at the end of `beforeAll` so later `resetState()` calls keep those rules and seed state. State restore restarts Functions runners and waits for previously started runners to become ready. If the baseline could not be captured, `resetState()` reports the capture error. Use restart mode for a new generation.
 
 ## Start a world
 
@@ -111,7 +111,7 @@ await withTestWorld({ services: ['auth', 'firestore'] }, async (world) => {
 - When the parent runs Functions, say what the clone gets. `{ functions: 'isolate' }` starts a worker for the clone alone, on the clone's endpoints and clock; `{ functions: 'none' }` clones the data without Functions and is much faster. Neither copies work that is still queued or running, so call `awaitIdle()` on the parent first.
 - `clone.dispose()` closes the clone, and `withClonedWorld` calls it for you, also when the callback throws. Disposing the parent or calling `reset()` on it disposes its clones too.
 - `clone.reset()` and `clone.resetState()` return the clone to the state it was made with, on the same ports.
-- One daemon holds up to 32 clones by default (configurable up to 1024 via `daemon.maxWorlds` or `FIREEMU_MAX_WORLDS`), and a clone cannot be cloned (HTTP 409).
+- One daemon holds up to 32 clones by default (configurable up to 1024 via `daemon.maxWorlds` or `FIREEMU_MAX_WORLDS`). `clone()` is limited to one generation from the parent daemon: calling `clone()` on a cloned world returns HTTP 409 `FAILED_PRECONDITION`. Use checkpoints (`checkpoint()` / `restore()`) or re-seeding on the parent daemon for multi-stage fixtures.
 - Clones share the parent daemon's single event loop, so heavy queries running concurrently in several clones contend for the same CPU thread. For CPU-heavy parallel tests, give each worker its own daemon with `createTestWorld()` or `withTestWorld()`.
 
 ## Test a Hosting site
@@ -185,7 +185,7 @@ See [idle scopes and task clocks](https://github.com/fireemu/fireemu/blob/main/d
 
 ## Fixtures for Vitest and Playwright
 
-After advancing the virtual clock, calling `resetState()` or `restore()` can rewind Firestore’s `readTime`. Active Firestore Web SDK `onSnapshot` listeners and persisted IndexedDB state can retain a later timestamp, so updates may stop arriving. Close the old Playwright `BrowserContext`, create a fresh one and call `await fireemu.wireBrowser(context)` before navigation. If you reuse the context, unsubscribe listeners, terminate Firestore, clear its IndexedDB persistence and reload the pages.
+After advancing the virtual clock, calling `resetState()` or `restore()` can rewind Firestore’s `readTime`. Not only active Firestore Web SDK `onSnapshot` listeners and persisted IndexedDB state, but also one-shot Web SDK reads (`getDoc`/`getDocs`) may stall because the client caches a future read time. Call `terminate()` and recreate the Firestore client (in Playwright, close the old `BrowserContext`, create a fresh one and call `await fireemu.wireBrowser(context)` before navigation; if you reuse the context, unsubscribe listeners, call `terminate()`, clear IndexedDB persistence, recreate the client and reload the pages).
 
 Starting in Fireemu v0.69.0, the package includes integrations for both runners:
 

@@ -130,6 +130,14 @@ A rewrite with a `function` or `run` target is forwarded to the Functions emulat
 - The request keeps its method, path, query and headers, except cookies: as in production, only the `__session` cookie reaches the function, in both profiles, so a session kept in any other cookie is missing locally as it is once deployed. The body is limited to 32 MiB. Fireemu adds `x-original-url` and `x-forwarded-host`. A response without `Cache-Control` gets `private`, and `Vary` is set to `Accept-Encoding, Authorization, Cookie`.
 - Without a loaded Functions codebase the rewrite answers 503, and an upstream that cannot be reached answers 502. There is no fallback to a deployed function.
 
+### Modern SSR and Fetch-API web frameworks
+
+When running SvelteKit, Astro, Next.js App Router, Hono, or React Router inside a Cloud Function behind a Hosting rewrite, note three runtime behaviors:
+
+- **Forwarding headers and CSRF checks (`X-Forwarded-Host`, `X-Forwarded-Proto`).** Fireemu sets `X-Forwarded-Host` to the incoming Hosting `Host` header (for example `127.0.0.1:5000`). Under `strict`, the Functions runtime replaces incoming `X-Forwarded-Proto` with `http` under development defaults (`productionExact: false`) and with `https` when `productionExact: true` (matching deployed Hosting and Cloud Run). Frameworks that validate request origins with `ORIGIN` or proxy headers (`PROTOCOL_HEADER=x-forwarded-proto`, `HOST_HEADER=x-forwarded-host`)—such as SvelteKit, Astro, Hono, and React Router—match local `http://` browser traffic under `strict` development defaults. Under `productionExact: true`, `X-Forwarded-Proto: https` makes origin checks expect `https://` while the local browser sends `http://`, causing `POST`, form, or Server Action requests to fail CSRF validation (typically HTTP 403) unless you pin `ORIGIN` to the local HTTP Hosting URL or serve through local TLS.
+- **`__session` cookie forwarding.** Matching production Firebase Hosting, only the `__session` cookie is forwarded to rewritten functions (in both `strict` and `emulator` profiles); all other cookies are stripped. Keep auth, session, and CSRF cookies inside `__session`.
+- **`req.rawBody` replay for stream-reading adapters.** Matching Cloud Functions `functions-framework`, Fireemu's Node Functions runner reads the HTTP request body up front to populate `req.rawBody` and `req.body` before invoking `onRequest`. Frameworks and Fetch `Request` adapters that read directly from the Node `req` stream (such as Next.js App Router Server Actions, or Fetch `Request` adapters for Hono, SvelteKit, Astro, and React Router) see an already-consumed stream and can hang or receive an empty body unless they construct the `Request` body (or replay a readable stream) from `req.rawBody`.
+
 ## Profiles
 
 Hosting answers differently under the two compatibility profiles.

@@ -37,7 +37,7 @@ Lee estas dos secciones antes de escribir una prueba: indican qué no alcanza un
 
 ### Restablecer el estado sin reiniciar
 
-Desde v0.69.0, `world.resetState()` recupera el estado inicial y conserva los endpoints. Usa `world.checkpoint()`, `world.restore()` y `world.deleteCheckpoint()` para gestionar puntos de restauración.
+Desde v0.69.0, `world.resetState()` recupera el estado inicial y conserva los endpoints. Usa `world.checkpoint()`, `world.restore()` y `world.deleteCheckpoint()` para gestionar puntos de restauración. Espera a que no haya trabajo pendiente antes de capturar un punto de control; restaurar un punto de control creado con `allowNonQuiescent: true` descarta las tareas en segundo plano y los eventos pendientes o en cola que estaban en curso cuando se tomó el punto de control.
 
 ## Iniciar un mundo
 
@@ -98,7 +98,7 @@ await withTestWorld({ services: ['auth', 'firestore'] }, async (world) => {
 - Si el mundo original ejecuta Functions, indica qué recibe el clon. `{ functions: 'isolate' }` inicia un worker solo para el clon, con sus propios endpoints y su propio reloj; `{ functions: 'none' }` clona los datos sin Functions y es mucho más rápido. Ninguno copia el trabajo que sigue en cola o en ejecución, así que llama antes a `awaitIdle()` en el mundo original.
 - `clone.dispose()` cierra el clon y `withClonedWorld` lo llama por ti, también cuando el callback lanza una excepción. Al liberar el mundo original o llamar a su `reset()` también se liberan sus clones.
 - `clone.reset()` y `clone.resetState()` devuelven el clon al estado con el que se creó, en los mismos puertos.
-- Un daemon admite hasta 32 clones por defecto (configurable hasta 1024 mediante `daemon.maxWorlds` o `FIREEMU_MAX_WORLDS`), y un clon no se puede clonar (HTTP 409).
+- Un daemon admite hasta 32 clones por defecto (configurable hasta 1024 mediante `daemon.maxWorlds` o `FIREEMU_MAX_WORLDS`). `clone()` está limitado a una sola generación desde el daemon original: llamar a `clone()` en un mundo clonado devuelve HTTP 409 `FAILED_PRECONDITION`. Para fixtures en varias etapas, usa puntos de control (`checkpoint()` / `restore()`) o vuelve a cargar datos en el daemon original.
 - Los clones comparten el único bucle de eventos del daemon original, por lo que consultas pesadas en paralelo en varios clones compiten por el mismo hilo. Para pruebas paralelas pesadas, usa daemons separados con `createTestWorld()` o `withTestWorld()`.
 
 ## Probar un sitio de Hosting
@@ -171,7 +171,7 @@ Consulta [alcances de inactividad y relojes de tareas](https://github.com/fireem
 
 ## Fixtures para Vitest y Playwright
 
-Si adelantas el reloj virtual y luego llamas a `resetState()` o `restore()`, el valor de `readTime` de Firestore puede retroceder. Los listeners activos de `onSnapshot` del SDK web de Firestore y los datos persistidos en IndexedDB pueden conservar una marca de tiempo posterior e impedir que lleguen actualizaciones. En Playwright, cierra el `BrowserContext` anterior, crea uno nuevo y llama a `await fireemu.wireBrowser(context)` antes de navegar. Si reutilizas el contexto, cancela las suscripciones, termina la instancia de Firestore, borra sus datos de IndexedDB y vuelve a cargar las páginas.
+Si adelantas el reloj virtual y luego llamas a `resetState()` o `restore()`, el valor de `readTime` de Firestore puede retroceder. No solo los listeners activos de `onSnapshot` del SDK web de Firestore y los datos persistidos en IndexedDB, sino también las lecturas puntuales del SDK web (`getDoc`/`getDocs`) pueden quedar bloqueadas porque el cliente guarda en caché un tiempo de lectura futuro. Llama a `terminate()` y vuelve a crear el cliente de Firestore (en Playwright, cierra el `BrowserContext` anterior, crea uno nuevo y llama a `await fireemu.wireBrowser(context)` antes de navegar; si reutilizas el contexto, cancela las suscripciones, llama a `terminate()`, borra la persistencia de IndexedDB, recrea el cliente y vuelve a cargar las páginas).
 
 Crea el mundo en un fixture, da a cada prueba su propia app Admin SDK con nombre y elimina la app al terminar. Después de `reset()`, elimina la app, vuelve a leer `world.endpoints` y crea una app nueva. La app Admin predeterminada se almacena en caché a nivel de proceso y no se puede redirigir a un mundo.
 

@@ -367,6 +367,7 @@ App Check가 꺼져 있으면 위의 callable 검사는 실행되지 않고 Bloc
 - **Remote Config.** 로컬 템플릿 관리로 클라이언트 템플릿을 게시하거나 롤백하면 2026-11-21에 프로덕션에서 기록한 형태의 이벤트가 v1 및 v2 핸들러에 전달됩니다. 검증 전용 요청과 거부된 요청은 아무것도 전달하지 않습니다. 서버 템플릿 게시는 이벤트를 전달하지 않습니다(프로덕션도 세 번의 기록에서 5분 안에 전달하지 않았습니다). 로컬 주입 액션은 계속 호출자가 제공한 메타데이터를 전달합니다.
 - **Storage 아카이브 이벤트.** 버전 관리를 켠 버킷(`PATCH /storage/v1/b/{bucket}`에 `{"versioning":{"enabled":true}}`)에 대해서만 발생하며, 그 형태는 기록되지 않았습니다.
 - **`beforeEmailSent`.** `strict`에서만 실행됩니다.
+- **SSR 및 Fetch API 웹 프레임워크(`req.rawBody` 재생).** Cloud Functions의 `functions-framework`와 마찬가지로 Node Functions 러너는 `onRequest`를 호출하기 전에 들어오는 HTTP 본문 스트림을 읽어 `req.rawBody`와 `req.body`를 채웁니다. `req` 스트림을 직접 읽는 프레임워크나 Fetch `Request` 어댑터(Next.js App Router / Server Actions, Hono, SvelteKit, Astro, React Router)는 `req.rawBody`로 요청 본문을 구성하십시오. Hosting rewrite 뒤의 `X-Forwarded-Host`, `X-Forwarded-Proto`(`productionExact`에서의 `http`/`https` 차이), `__session` 쿠키 전달은 [최신 SSR 및 Fetch API 웹 프레임워크](../hosting/#modern-ssr-and-fetch-api-web-frameworks)를 참고하십시오.
 
 ### 실행되지 않는 export
 

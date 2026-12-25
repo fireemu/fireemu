@@ -67,6 +67,8 @@ curl -X POST http://127.0.0.1:9099/v1/sessions/default/clock:resume -H 'content-
 
 从 Fireemu v0.69.0 开始，恢复快照会同时恢复保存的时刻和时钟运行模式。
 
+在操作系统休眠或虚拟机暂停后，跟随真实时间的守护进程时钟可能会与系统墙钟时间产生偏差。发送带有 `{"syncToRealTime": true}` 的 `POST /v1/sessions/default/clock:resume`（如果需要向后调整，同时传入 `"allowBackwards": true`）即可重新同步时钟。
+
 ## 按时长移动时钟或将时钟移至日历边界
 
 在 Runtime 页面上选择预设，或输入移动量和单位。也可以直接输入 RFC 3339 时间，或使用 UTC 日期时间选择器。检查预览后，选择 **Move clock**。守护进程会在确认时重新计算目标时间。如果时钟正在运行，或另一个客户端在预览后移动了时钟，结果可能会改变。

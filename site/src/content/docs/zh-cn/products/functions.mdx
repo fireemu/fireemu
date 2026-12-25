@@ -367,6 +367,7 @@ Fireemu 仍会加载并发现你的代码库，因此运行器会启动，代码
 - **Remote Config。** 通过本地模板管理发布或回滚客户端模板时，会向 v1 和 v2 处理程序投递 2026-11-21 在生产环境记录的事件形式；仅验证的请求和被拒绝的请求不投递任何事件。服务器模板的发布不投递事件（生产环境在三次记录中五分钟内也未投递）。本地注入操作仍会投递调用方提供的元数据。
 - **Storage 归档事件。** 它们只对启用了版本控制的存储桶触发（带 `{"versioning":{"enabled":true}}` 的 `PATCH /storage/v1/b/{bucket}`），其形式未经录制。
 - **`beforeEmailSent`。** 仅在 `strict` 下运行。
+- **SSR 与 Fetch API Web 框架（`req.rawBody` 回放）。** 与 Cloud Functions 的 `functions-framework` 相同，Node Functions 运行器会在调用 `onRequest` 之前读完传入的 HTTP 正文流以填充 `req.rawBody` 和 `req.body`。直接读取 `req` 流的框架与 Fetch `Request` 适配器（Next.js App Router / Server Actions、Hono、SvelteKit、Astro、React Router）应从 `req.rawBody` 构造请求正文。关于 Hosting 重写背后的 `X-Forwarded-Host`、`X-Forwarded-Proto`（`productionExact` 下 `http` 与 `https` 的差异）以及 `__session` cookie 转发，请参见[现代 SSR 与 Fetch API Web 框架](../hosting/#modern-ssr-and-fetch-api-web-frameworks)。
 
 ### 永远不会运行的导出
 

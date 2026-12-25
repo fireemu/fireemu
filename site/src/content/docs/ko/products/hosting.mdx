@@ -127,8 +127,16 @@ npx fireemu up
 
 - 함수 ID는 `function` 뒤의 문자열, 그 `functionId`, 또는 `run`의 `serviceId`입니다. 리전은 대상의 `region`, 없으면 규칙의 `region`, 그것도 없으면 `us-central1`입니다.
 - `run` rewrite는 Cloud Run 서비스와 같은 ID를 가진 로컬 함수로 갑니다. Fireemu는 Cloud Run 서비스를 조회하지 않습니다.
-- 요청은 메서드, 경로, 쿼리, 헤더를 유지하며, 본문은 32 MiB로 제한됩니다. Fireemu는 `x-original-url`과 `x-forwarded-host`를 추가합니다. `Cache-Control`이 없는 응답에는 `private`가 설정되고, `Vary`는 `Accept-Encoding, Authorization, Cookie`로 설정됩니다.
+- 요청은 메서드, 경로, 쿼리, 헤더를 유지하지만 쿠키는 예외입니다. 프로덕션과 마찬가지로 두 프로필 모두에서 `__session` 쿠키만 함수에 전달되므로, 다른 쿠키에 저장된 세션은 배포 후와 마찬가지로 로컬에서도 전달되지 않습니다. 본문은 32 MiB로 제한됩니다. Fireemu는 `x-original-url`과 `x-forwarded-host`를 추가합니다. `Cache-Control`이 없는 응답에는 `private`가 설정되고, `Vary`는 `Accept-Encoding, Authorization, Cookie`로 설정됩니다.
 - Functions 코드베이스가 로드되어 있지 않으면 rewrite는 503으로 응답하고, 업스트림에 도달할 수 없으면 502로 응답합니다. 배포된 함수로의 폴백은 없습니다.
+
+### 최신 SSR 및 Fetch API 웹 프레임워크
+
+Hosting rewrite 뒤의 Cloud Functions에서 SvelteKit, Astro, Next.js App Router, Hono, React Router를 실행할 때는 다음 세 가지 런타임 동작에 유의하십시오.
+
+- **전달 헤더와 CSRF 검사(`X-Forwarded-Host`, `X-Forwarded-Proto`).** Fireemu는 Hosting으로 들어온 `Host` 헤더(예: `127.0.0.1:5000`)를 `X-Forwarded-Host`에 설정합니다. `strict`에서는 Functions 런타임이 들어온 `X-Forwarded-Proto`를 대체하여 개발 기본값(`productionExact: false`)에서는 `http`, `productionExact: true`에서는 배포된 Hosting 및 Cloud Run과 동일하게 `https`를 설정합니다. SvelteKit, Astro, Hono, React Router처럼 `ORIGIN`이나 프록시 헤더(`PROTOCOL_HEADER=x-forwarded-proto`, `HOST_HEADER=x-forwarded-host`)로 요청 출처를 검증하는 프레임워크는 `strict` 개발 기본값에서 로컬 브라우저의 `http://` 요청과 일치합니다. 반면 `productionExact: true`에서는 `X-Forwarded-Proto: https`로 인해 서버가 `https://` 출처를 기대하는 동안 로컬 브라우저는 `http://`를 보내므로, `ORIGIN`을 로컬 HTTP Hosting URL로 고정하거나 로컬 TLS를 거치지 않으면 `POST`, 폼 제출, Server Actions 요청이 CSRF 검증에 실패할 수 있습니다(대개 HTTP 403).
+- **`__session` 쿠키 전달.** 프로덕션 Firebase Hosting과 마찬가지로 `strict` 및 `emulator` 프로필 모두에서 `__session` 쿠키만 rewrite된 함수로 전달되며 나머지 쿠키는 모두 제거됩니다. 인증, 세션, CSRF 상태는 `__session` 쿠키 안에 보관하십시오.
+- **스트림을 읽는 어댑터에서의 `req.rawBody` 재생.** Cloud Functions의 `functions-framework`와 마찬가지로 Fireemu의 Node Functions 러너는 `onRequest`를 호출하기 전에 HTTP 요청 본문을 미리 읽어 `req.rawBody`와 `req.body`를 채웁니다. Node의 `req` 스트림에서 직접 읽는 프레임워크나 Fetch `Request` 어댑터(예: Next.js App Router Server Actions, 또는 Hono·SvelteKit·Astro·React Router용 Fetch `Request` 어댑터)는 이미 소비된 스트림을 만나 멈추거나 빈 본문을 받을 수 있으므로, `req.rawBody`로부터 `Request` 본문을 구성(또는 읽기 가능한 스트림으로 재생)하십시오.
 
 ## 프로필
 

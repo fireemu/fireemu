@@ -37,7 +37,7 @@ description: fireemu/testingヘルパーを使い、それぞれが独自のク�
 
 ### 再起動せずに状態を戻す
 
-v0.69.0以降、`world.resetState()`はエンドポイントを保持したまま起動時の状態を復元します。`world.checkpoint()`、`world.restore()`、`world.deleteCheckpoint()`で名前付きの復元点を管理できます。起動後に`@firebase/rules-unit-testing`の`initializeTestEnvironment()`などでRulesの投入や初期シードを行った場合は、`beforeAll`の最後で`await world.rebaseline()`（`fireemu/vitest`では`await fx.rebaseline()`）を呼ぶことで、以降の`resetState()`でRulesやシード済み状態が消えずに維持されます。
+v0.69.0以降、`world.resetState()`はエンドポイントを保持したまま起動時の状態を復元します。`world.checkpoint()`、`world.restore()`、`world.deleteCheckpoint()`で名前付きの復元点を管理できます。チェックポイントを取る前にアイドル状態になるのを待ってください。`allowNonQuiescent: true`で作成したチェックポイントを復元すると、取得時に処理中またはキューに入っていたバックグラウンドタスクやイベントは破棄されます。起動後に`@firebase/rules-unit-testing`の`initializeTestEnvironment()`などでRulesの投入や初期シードを行った場合は、`beforeAll`の最後で`await world.rebaseline()`（`fireemu/vitest`では`await fx.rebaseline()`）を呼ぶことで、以降の`resetState()`でRulesやシード済み状態が消えずに維持されます。
 
 ## ワールドを起動する
 
@@ -98,7 +98,7 @@ await withTestWorld({ services: ['auth', 'firestore'] }, async (world) => {
 - 親がFunctionsを実行している場合は、複製での扱いを指定します。`{ functions: 'isolate' }`は、複製のエンドポイントと時計につながる専用のワーカーを起動します。`{ functions: 'none' }`は、Functionsを除いてデータを複製し、はるかに速く終わります。どちらも、待機中や実行中の処理は複製しません。先に親で`awaitIdle()`を呼んでください。
 - `clone.dispose()`は複製を閉じます。`withClonedWorld`は、コールバックが例外を投げた場合も含め、自動的に破棄します。親を破棄したり、親の`reset()`を呼び出したりすると、その複製も破棄されます。
 - `clone.reset()`と`clone.resetState()`は、ポートを変えずに複製を作成時の状態へ戻します。
-- 1つのデーモンが持てる複製は既定で32個までです(`daemon.maxWorlds`または`FIREEMU_MAX_WORLDS`で最大1024まで変更可能)。複製をさらに複製することはできません(HTTP 409)。
+- 1つのデーモンが持てる複製は既定で32個までです（`daemon.maxWorlds`または`FIREEMU_MAX_WORLDS`で最大1024まで変更可能）。`clone()`は親デーモンからの1世代のみに制限されており、複製したワールドに対して`clone()`を呼ぶとHTTP 409 `FAILED_PRECONDITION`が返ります。多段階のフィクスチャには、親デーモン上でのチェックポイント（`checkpoint()`/`restore()`）または再シードを使ってください。
 - 複製は親デーモンの単一イベントループを共有するため、複数の複製で重いクエリを並列実行すると互いに待たせ合います。重いテストを並列に走らせる場合は、`createTestWorld()`や`withTestWorld()`でデーモンを分けてください。
 
 ## Hostingサイトをテストする
@@ -171,7 +171,7 @@ await world.control('POST', 'sessions/default:awaitIdle', { scope: 'runnable' })
 
 ## VitestとPlaywright用のフィクスチャ
 
-仮想時計を進めてから`resetState()`や`restore()`を呼ぶと、Firestoreの`readTime`が過去に戻ることがあります。Firestore Web SDKの既存の`onSnapshot`リスナーやIndexedDBに新しい時刻が残っていると、更新が届かなくなることがあります。Playwrightでは古い`BrowserContext`を閉じ、新しいコンテキストでページを開く前に`await fireemu.wireBrowser(context)`を呼んでください。コンテキストを再利用する場合は、リスナーを解除してFirestoreを終了し、IndexedDBの永続データを消去してからページを再読み込みします。
+仮想時計を進めてから`resetState()`や`restore()`を呼ぶと、Firestoreの`readTime`が過去に戻ることがあります。Firestore Web SDKの既存の`onSnapshot`リスナーやIndexedDBの永続データだけでなく、`getDoc`/`getDocs`のような単発の読み取りでもクライアントが未来の読み取り時刻をキャッシュしているため停止することがあります。`terminate()`を呼んでFirestoreクライアントを作り直してください（Playwrightでは古い`BrowserContext`を閉じ、新しいコンテキストでページを開く前に`await fireemu.wireBrowser(context)`を呼んでください。コンテキストを再利用する場合は、リスナーを解除して`terminate()`を呼び、IndexedDBの永続データを消去してクライアントを作り直し、ページを再読み込みします）。
 
 ワールドをフィクスチャで作成し、テストごとに名前付きの独自のAdmin SDKアプリを与え、後片付けでアプリを削除します。`reset()`の後は、アプリを削除し、`world.endpoints`を再度読み取り、新しいアプリを作成します。デフォルトのAdminアプリはプロセス全体でキャッシュされるため、ワールドに向け直すことはできません。
 
