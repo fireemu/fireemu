@@ -180,7 +180,7 @@ export const subscribe = (
   onClose: (error?: string) => void,
 ): (() => void) => {
   const controller = new AbortController();
-  (async () => {
+  void (async () => {
     try {
       const response = await fetch(`${base}/${path}`, {
         headers: { ...authHeaders(), accept: "text/event-stream" },

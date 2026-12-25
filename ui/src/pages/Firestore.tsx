@@ -1072,7 +1072,7 @@ const DocumentView: Component<{
               class="btn mt-2"
               data-testid="document-reload-draft"
               disabled={editBusy()}
-              onClick={reloadForReapply}
+              onClick={() => void reloadForReapply()}
             >
               {t("firestore.reloadDraft")}
             </button>

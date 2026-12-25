@@ -334,6 +334,8 @@ jobs:
         run: pnpm -C conformance install --frozen-lockfile
       - name: lint
         run: pnpm -C ui lint
+      - name: type check (pulsec)
+        run: pnpm -C ui check:pulsec
       - name: format
         run: pnpm -C ui fmt:check
       - name: unit tests

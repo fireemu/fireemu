@@ -32,7 +32,7 @@
         let
           # Kept in sync with ui/pnpm-lock.yaml by scripts/flake-contract.rb.
           # Refresh with `scripts/update-flake-pnpm-hash.sh` whenever ui/pnpm-lock.yaml changes.
-          pnpmLockSha256 = "d443ea35768670a3ecd4267089334b004e80e7db779dc503531444b296ab968a";
+          pnpmLockSha256 = "76702af68c531686c2c91c690e0667c70a140a9bef3cff52931cf580216c0535";
 
           uiSrc = pkgs.lib.cleanSourceWith {
             src = ./ui;
@@ -59,7 +59,7 @@
               inherit (finalAttrs) pname version src;
               pnpm = pkgs.pnpm_10;
               fetcherVersion = 5;
-              hash = "sha256-4MractSPUZWrTsLzIb9sAEaS2Ct4toXjv6MluYXOKSE=";
+              hash = "sha256-jHxLXeDDmlGzOKWhH5bMLmroCJdmn56Zzuk1h2ZeSzo=";
             };
 
             nativeBuildInputs = [
