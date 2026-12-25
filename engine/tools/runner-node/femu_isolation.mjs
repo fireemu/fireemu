@@ -613,14 +613,22 @@ export async function supervise({
   if (managed) {
     bases.push(...await sourcePlan());
     if (stopped) return;
-    const replies = await Promise.all(bases.map(discover));
+    const replies = await Promise.all(bases.map(async base => {
+      try {
+        return await discover(base);
+      } catch (error) {
+        throw new Error(`the Functions codebase "${base.name}": ${error.message}`, { cause: error });
+      }
+    }));
     if (stopped) return;
     const functions = [], ignored = [];
     const indices = Object.create(null);
     for (const [index, base] of bases.entries()) {
       for (const fn of base.manifest.functions) {
         // One export has an entry for each of its regions. Only another codebase may not reuse the name.
-        if (owners.has(fn.name) && owners.get(fn.name) !== base) throw new Error("Duplicate function name across codebases: " + fn.name);
+        if (owners.has(fn.name) && owners.get(fn.name) !== base) {
+          throw new Error(`Duplicate function name across codebases: ${fn.name} ("${owners.get(fn.name).name}" and "${base.name}")`);
+        }
         owners.set(fn.name, base);
         indices[fn.name] = index;
         functions.push(fn);

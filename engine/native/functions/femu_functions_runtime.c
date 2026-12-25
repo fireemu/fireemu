@@ -1585,7 +1585,7 @@ static bool rt_validate_blocking_selections(const femu_fn_runtime_t *rt,
 
 static bool rt_load_worker_manifest(femu_fn_runtime_t *rt,
                                     femu_fn_registry_t *next,
-                                    femu_slice_t discovery,
+                                    const femu_json_val_t *frame, femu_slice_t discovery,
                                     char *err,
                                     size_t err_cap) {
   char default_bucket[sizeof(rt->srv->project_id) + sizeof(".firebasestorage.app")];
@@ -1609,7 +1609,20 @@ static bool rt_load_worker_manifest(femu_fn_runtime_t *rt,
                                       err, err_cap) &&
          rt_configured_manifest_agrees(rt, next, &discovered, err, err_cap) &&
          rt_validate_blocking_selections(rt, next, err, err_cap);
+    if (!ok && discovered.failed_name[0]) memcpy(next->failed_name, discovered.failed_name, sizeof next->failed_name);
     femu_fn_registry_destroy(&discovered);
+  }
+  if (!ok && next->failed_name[0]) {
+    const femu_json_val_t *owners = femu_json_object_get(frame, femu_slice_from_cstr("owners"));
+    const femu_json_val_t *id = femu_json_object_get(owners, femu_slice_from_cstr(next->failed_name));
+    bool integer = id && id->kind == FEMU_JSON_INT64;
+    char reason[FEMU_FN_STARTUP_ERROR_CAP];
+    snprintf(reason, sizeof reason, "%s", err);
+    if (femu_fn_rt_owner_index(integer, integer ? id->u.int64_val : 0, rt->source_count))
+      snprintf(err, err_cap, "the Functions codebase \"%s\": function \"%s\": %s",
+               rt->sources[id->u.int64_val].name, next->failed_name, reason);
+    else
+      snprintf(err, err_cap, "function \"%s\": %s", next->failed_name, reason);
   }
   if (ok && rt->srv->events_max_attempts > 0U) {
     for (uint32_t i = 0U; i < next->count; i++) {
@@ -2370,7 +2383,7 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
                                              &inspect, &capture, &accept);
         if ((!rt->is_python || rt_python_capabilities(rt, &root, merr, sizeof merr)) &&
             (!reload || (rt->python_manifest && femu_slice_eq(man_json, femu_slice_from_cstr(rt->python_manifest)))) &&
-            rt_load_worker_manifest(rt, &next_reg, man_json, merr, sizeof(merr)) &&
+            rt_load_worker_manifest(rt, &next_reg, &root, man_json, merr, sizeof(merr)) &&
             (!inspect ||
              rt_check_ignored(&next_reg, rt->srv->services.profile.functions_report_unserved, &arena, merr, sizeof(merr))) &&
             !rt_refuse_callable_app_check(rt, &next_reg, &root, merr, sizeof(merr)) &&

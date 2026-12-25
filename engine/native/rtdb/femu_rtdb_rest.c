@@ -2213,6 +2213,15 @@ static void dispatch(rest_call_t *call) {
     return;
   }
   call->ns = femu_slice_from_bytes(ns, ns_len);
+  const femu_rtdb_rules_store_t *loaded = call->db->loaded;
+  size_t hints = femu_rtdb_namespace_hints(femu_rtdb_rules_store_get(loaded, call->ns, NULL) != NULL,
+                                            femu_rtdb_rules_store_count(loaded));
+  for (size_t i = 0; i < hints; ++i) {
+    femu_slice_t text;
+    femu_slice_t bound = femu_rtdb_rules_store_at(loaded, i, &text);
+    fprintf(stderr, "rtdb: ns=%.*s has no rules loaded; rules apply to ns=%.*s\n",
+            (int)ns_len, (const char *)ns, (int)bound.len, (const char *)bound.ptr);
+  }
   int operation = rest_method(method.ptr, method.len);
   if (operation == 6) {
     reset_answer(call->response);

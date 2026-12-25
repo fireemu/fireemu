@@ -283,4 +283,11 @@ static inline bool femu_rtdb_rest_is_bearer(_array const uint8_t *value, size_t 
          value[5] == 'r' && value[6] == ' ';
 }
 
+
+static inline size_t femu_rtdb_namespace_hints(bool matched, size_t loaded)
+  _ensures(return == (matched ? 0 : loaded))
+{
+  return matched ? 0U : loaded;
+}
+
 #endif

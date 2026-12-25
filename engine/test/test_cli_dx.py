@@ -113,6 +113,113 @@ class Hints(unittest.TestCase):
                     self.assertFalse(services["ui"]["start"])
                     self.assertTrue(services["hub"]["start"])
 
+    def test_index_preflight(self):
+        for filename, config in (("firebase.json", {"firestore": {"indexes": "missing.json"}}),
+                                 ("fireemu.json", {"schemaVersion": 1, "firestore": {"indexFile": "missing.json"}})):
+            path = self.root / filename
+            path.write_text(json.dumps(config))
+            for command in (["up", "--plan"], ["doctor"]):
+                with self.subTest(filename=filename, command=command):
+                    result = self.cli(*command, code=1)
+                    self.assertIn('missing.json: cannot read the index file; create {"indexes":[],"fieldOverrides":[]}', result.stderr)
+                    if filename == "firebase.json":
+                        self.assertIn("--write-missing-indexes", result.stderr)
+            path.unlink()
+
+    def test_rule_namespace(self):
+        name, rules = OPEN_RULES["database"]
+        (self.root / name).write_text(rules)
+        (self.root / "firebase.json").write_text(json.dumps({"database": {"rules": name}}))
+        self.lock_database(True)
+        client = """import os, urllib.request, urllib.error, json
+url = 'http://' + os.environ['FIREBASE_DATABASE_EMULATOR_HOST'] + '/.json?ns=demo-dx'
+assert json.load(urllib.request.urlopen(url + '-default-rtdb')) is None
+try:
+    urllib.request.urlopen(url)
+except urllib.error.HTTPError as error:
+    assert json.load(error) == {'error': 'Permission denied'}
+else:
+    raise AssertionError()
+"""
+        result = self.cli("exec", "--only", "database", "--project", "demo-dx", *PORTS, "--", sys.executable, "-c", client)
+        self.assertRegex(result.stdout, r"http://127\.0\.0\.1:\d+/\.json\?ns=demo-dx-default-rtdb")
+        self.assertRegex(result.stderr, r"rtdb: ns=demo-dx .*demo-dx-default-rtdb")
+        self.assertNotIn("rtdb: ns=demo-dx-default-rtdb ", result.stderr)
+
+    def test_functions_codebase_owner(self):
+        self.functions()
+        settings = self.root / "settings.json"
+        config = json.loads(settings.read_text())
+        del config["functions"]["source"]
+        config["firebaseJson"] = "firebase.json"
+        settings.write_text(json.dumps(config))
+        bases = [{"source": "codebase", "codebase": "healthy"}, {"source": "second", "codebase": "billing"}]
+        (self.root / "firebase.json").write_text(json.dumps({"functions": bases}))
+        second = self.root / "second"
+        second.mkdir()
+        (second / "runner.py").write_text(RUNNER)
+        (second / "package.json").write_text("{}")
+        trigger = {"type": "firestore", "eventType": "google.cloud.firestore.document.v1.created",
+                   "document": "users/{name=**}/posts/{post}"}
+        (second / "discovery.json").write_text(json.dumps({"functions": [
+            {"name": "charge", "generation": 2, "trigger": trigger}]}))
+        args = ["up", "--config", settings, "--only", "functions", *PORTS]
+        self.cli(*args, "--plan")
+        self.assertFalse((second / "observed.json").exists())
+        error = self.cli(*args, "--owner-stdin", code=1).stderr
+        self.assertIn('codebase "billing": function "charge"', error)
+        self.assertIn("last segment", error)
+        (second / ".env.local").write_text("KIT_KEY=hidden")
+        for mode in ("--plan", "--owner-stdin"):
+            error = self.cli(*args, mode, code=1).stderr
+            self.assertIn('codebase "billing"', error)
+            self.assertIn("KIT_KEY", error)
+
+    def test_functions_plan_files(self):
+        self.functions()
+        path = self.root / "settings.json"
+        config = json.loads(path.read_text())
+        config["functions"]["manifest"] = "configured.json"
+        path.write_text(json.dumps(config))
+        data = json.dumps({"functions": [http_function("probe")]})
+        (self.root / "configured.json").write_text(" " * (1024 * 1024) + data)
+        args = ["up", "--config", path, "--only", "functions", *PORTS]
+        self.cli(*args, "--owner-stdin")
+        self.cli(*args, "--plan")
+        if hasattr(os, "mkfifo"):
+            os.mkfifo(self.root / "codebase/.env")
+            result = subprocess.run([CLI, *args, "--plan"], cwd=self.root, env=self.env,
+                                    capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("failed reading .env", result.stderr)
+
+    def test_functions_preflight(self):
+        self.functions()
+        config = self.root / "settings.json"
+        flags = ["--config", config, "--only", "functions", *PORTS]
+        env = self.root / "codebase/.env"
+        for key in ("EXT_TEST", "FIREBASE_TEST"):
+            env.write_text(key + "=private-value")
+            for mode in ("--plan", "--owner-stdin"):
+                with self.subTest(mode=mode, key=key):
+                    error = self.cli("up", *flags, mode, code=1).stderr
+                    self.assertIn('codebase "default"', error)
+                    self.assertIn(key, error)
+                    self.assertNotIn("private-value", error)
+        env.unlink()
+        settings = json.loads(config.read_text())
+        settings["functions"]["manifest"] = "configured.json"
+        config.write_text(json.dumps(settings))
+        trigger = {"type": "firestore", "eventType": "google.cloud.firestore.document.v1.created",
+                   "document": "users/{name=**}/posts/{post}"}
+        (self.root / "configured.json").write_text(json.dumps({"functions": [
+            {"name": "badPath", "generation": 2, "trigger": trigger}]}))
+        for mode in ("--plan", "--owner-stdin"):
+            with self.subTest(mode=mode):
+                error = self.cli("up", *flags, mode, code=1).stderr
+                for text in ('codebase "default"', 'badPath', 'last segment'):
+                    self.assertIn(text, error)
+
     def test_missing_index_file(self):
         (self.root / "firebase.json").write_text('{"firestore":{"indexes":"missing.json"}}')
         for profile, extra in (("emulator", []), ("strict", []), ("strict", ["--write-missing-indexes"])):

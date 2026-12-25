@@ -11,6 +11,7 @@
 #ifndef C2PULSE
 
 #include "femu_functions.h"
+#include "femu_regular_file.h"
 #include "femu_fn_database.h"
 #include "femu_calendar_zone.h"
 #include "femu_functions_task_lookup.h"
@@ -590,9 +591,10 @@ static bool fn_read_optional_file(int dir, const char *name, char **out_buf, siz
   *out_buf = NULL;
   *out_len = 0U;
   *out_exists = false;
-  int fd = openat(dir, name, O_RDONLY | O_CLOEXEC);
+  int fd = openat(dir, name, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY);
   if (fd < 0) return true;
-  FILE *fp = fdopen(fd, "rb");
+  struct stat st;
+  FILE *fp = femu_regular_fd_stream(fd, &st);
   if (!fp) {
     close(fd);
     return false;
@@ -1925,6 +1927,7 @@ bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
     return false;
   }
 
+  const char *current = "";
   femu_json_val_t root;
   femu_slice_t in = {(const uint8_t *)manifest_json, manifest_len};
   if (femu_json_parse(in, &arena, &root) != FEMU_JSON_OK || root.kind != FEMU_JSON_OBJECT) {
@@ -1942,6 +1945,7 @@ bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
   /* A later definition can reallocate the registry before validation finishes. */
   uint32_t refused_index = 0U;
   for (size_t i = 0U; i < fns_arr->u.array_val.count; i++) {
+    current = "";
     if (reg->count >= FEMU_FN_MAX_FUNCTIONS) {
       fn_set_err(err_buf, err_cap, "too many functions in manifest");
       goto fail;
@@ -1970,8 +1974,9 @@ bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
       fn_set_err(err_buf, err_cap, "invalid function name");
       goto fail;
     }
-    if (!fn_manifest_texts_fit(item, name->u.str_val, err_buf, err_cap)) goto fail;
     (void)fn_jcopy_str(item, "name", def->name, sizeof(def->name));
+    current = def->name;
+    if (!fn_manifest_texts_fit(item, name->u.str_val, err_buf, err_cap)) goto fail;
     if (!fn_jcopy_str(item, "entryPoint", def->entry_point, sizeof(def->entry_point))) {
       fn_copy_cstr(def->entry_point, sizeof(def->entry_point), def->name, strlen(def->name));
     }
@@ -2336,6 +2341,7 @@ bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
     reg->count++;
   }
 
+  current = "";
   if (!fn_read_ignored(reg, &root, &arena, err_buf, err_cap)) goto fail;
   for (uint32_t i = 0U; i < reg->count; i++) {
     for (uint32_t j = 0U; j < i; j++) {
@@ -2343,12 +2349,14 @@ bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
       /* One export may be deployed to several regions. Two different functions may not share a name. */
       if (strcmp(a->name, b->name) == 0 &&
           (strcmp(a->region, b->region) == 0 || a->kind != b->kind || strcmp(a->entry_point, b->entry_point) != 0)) {
+        current = b->name;
         fn_set_err(err_buf, err_cap, "function %s declared twice", reg->defs[i].name);
         goto fail;
       }
     }
   }
   if (refusal != NULL) {
+    current = reg->defs[refused_index].name;
     fn_set_err(err_buf, err_cap, "manifest: function \"%s\": Cloud Scheduler refuses this schedule's job (HTTP 400 INVALID_ARGUMENT): %s",
                reg->defs[refused_index].name, refusal);
     goto fail;
@@ -2357,7 +2365,12 @@ bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
   return true;
 
 fail:
-  femu_fn_registry_destroy(reg);
+  {
+    char failed[sizeof reg->failed_name] = {0};
+    snprintf(failed, sizeof failed, "%s", current);
+    femu_fn_registry_destroy(reg);
+    memcpy(reg->failed_name, failed, sizeof failed);
+  }
   femu_arena_destroy(&arena);
   return false;
 }
