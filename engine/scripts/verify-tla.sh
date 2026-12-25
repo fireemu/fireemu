@@ -971,6 +971,8 @@ schedule_tlc_violation FirestoreDatabaseRules keep_on_fail SlotsHoldTheirLoads
 schedule_tlc RtdbMultiPathUpdate "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation RtdbMultiPathUpdate no_fork AllOrNothing
 schedule_tlc_violation RtdbMultiPathUpdate no_sort NoOverlapWritten
+schedule_tlc WatchRetry "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation WatchRetry leak Safe
 schedule_tlc WsTrace "$TLC_WORKERS_LIGHT"
 schedule_tlc RtdbWs "$TLC_WORKERS_LIGHT"
 schedule_tlc RtdbLp "$TLC_WORKERS_LIGHT"

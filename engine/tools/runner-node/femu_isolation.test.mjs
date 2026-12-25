@@ -1048,3 +1048,39 @@ test("Python reload failures identify the managed codebase without publishing it
     await rm(source, { recursive: true, force: true });
   }
 });
+
+test("Node reload failures identify the managed codebase without publishing it", async () => {
+  const source = await mkdtemp(join(tmpdir(), "femu-node-"));
+  const stdin = new PassThrough();
+  const sent = [];
+  const base = { name: "analytics", source, ignore: [], secrets: {},
+    variables: { FIREBASE_CONFIG: '{"projectId":"demo-test"}' } };
+  let initial = true;
+  try {
+    await supervise({
+      managed: true, isolated: false, Reader: TestReader, localSecrets: new Map(), admitted: () => true, stdin,
+      onSigterm: () => {}, exit: () => {},
+      spawnImpl: () => {
+        const child = makeFakeChild();
+        const message = initial ? { type: "hello", httpPort: 0, manifest: { functions: [] } }
+          : { type: "hello", httpPort: 0, manifest: { functions: [] }, appCheck: { changed: true } };
+        initial = false;
+        queueMicrotask(() => {
+          child.sendToParent(message);
+        });
+        return child;
+      },
+      send: message => {
+        sent.push(message);
+        if (message.type === "sources:refresh") queueMicrotask(() => stdin.write(encodeFrame({ type: "sources:plan", sources: [base] })));
+      },
+    });
+    await writeFile(join(source, "index.js"), "if :");
+    for (let i = 0; i < 50 && !sent.some(m => m.failure); i++) await new Promise(r => setTimeout(r, 50));
+    assert.deepEqual(sent.filter(m => m.failure), [{ type: "sources:rejected", index: 0, failure: "trigger manifest changed" }]);
+    assert.ok(!sent.some(m => m.type === "sources:published"));
+  } finally {
+    stdin.write(encodeFrame({ type: "shutdown" }));
+    await rm(source, { recursive: true, force: true });
+  }
+});

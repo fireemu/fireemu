@@ -178,7 +178,39 @@ export const subscribe = (
   path: string,
   onEvent: (event: SseEvent) => void,
   onClose: (error?: string) => void,
+  reconnect = false,
 ): (() => void) => {
+  if (reconnect) {
+    let stopped = false;
+    let timer: number | undefined;
+    let delay = 250;
+    let abort: () => void;
+    const connect = () => {
+      let readyAt = 0;
+      abort = subscribe(
+        path,
+        (event) => {
+          if (event.event === "ready") readyAt = performance.now();
+          onEvent(event);
+        },
+        (error) => {
+          if (stopped) return;
+          onClose(error);
+          if (stopped) return;
+          // Reset backoff only after a watch stream stayed ready for at least 10 s.
+          if (readyAt > 0 && performance.now() - readyAt >= 10000) delay = 250;
+          timer = window.setTimeout(connect, delay);
+          delay = Math.min(delay * 2, 10000);
+        },
+      );
+    };
+    connect();
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+      abort();
+    };
+  }
   const controller = new AbortController();
   void (async () => {
     try {

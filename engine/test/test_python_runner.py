@@ -31,6 +31,103 @@ except ImportError:
     AUTH_EVENTS = False
 
 
+class ClockDeadlines(unittest.TestCase):
+    def test_grpc_deadlines(self):
+        import time
+        from fireemu_runner.clock import RuntimeClock
+
+        real = time.time
+        clock = RuntimeClock({"date": "virtual"})
+        self.addCleanup(clock.uninstall)
+        for lazy in (False, True):
+            if lazy:
+                clock.install()
+            deadlines = []
+            for name in ("grpc._channel", "grpc.aio._utils"):
+                namespace = {"__name__": name}
+                exec("import time\ndef deadline(timeout): return time.time() + timeout", namespace)
+                deadlines.append(namespace["deadline"])
+            try:
+                from grpc._channel import _deadline
+                from grpc.aio._utils import _timeout_to_deadline
+                deadlines.extend((_deadline, _timeout_to_deadline))
+            except ImportError:
+                pass
+            clock.install()
+            for instant in (1577836800, int(real()), 4102444800):
+                clock.update({"revision": 1, "instantNanos": instant * 10**9})
+                self.assertEqual(time.time(), instant)
+                self.assertEqual(eval("time.time()", {"time": time}), instant)
+                self.assertEqual(time.time_ns(), instant * 10**9)
+                for deadline in deadlines:
+                    before = real()
+                    value = deadline(10)
+                    self.assertLessEqual(before + 10, value)
+                    self.assertLessEqual(value, real() + 10)
+            clock.uninstall()
+            self.assertIs(time.time, real)
+
+
+@unittest.skipUnless(AUTH_EVENTS, "requires the Functions SDK")
+class BodyReads(unittest.TestCase):
+    def test_nested_flask(self):
+        import flask
+        import time
+        from firebase_functions import https_fn
+        from fireemu_runner.manifest import build_manifest
+        from fireemu_runner.serve import RunnerRouter
+        from werkzeug.test import EnvironBuilder, run_wsgi_app
+
+        app = flask.Flask(__name__)
+        seen = []
+
+        def read(req):
+            if not seen and req.mimetype == "application/json":
+                self.assertEqual(req.get_json(), {"x": 1})
+            if not seen and req.mimetype == "application/x-www-form-urlencoded":
+                self.assertEqual(req.form["x"], "y")
+                return b"x=y"
+            return req.get_data()
+
+        @https_fn.on_request()
+        def echo(req):
+            if reader in ("inner", "both"):
+                with app.request_context(req.environ):
+                    seen.append(read(flask.request))
+            if reader in ("outer", "both"):
+                seen.append(read(req))
+            self.assertIs(req.environ["wsgi.input_terminated"], True)
+            self.assertEqual(req.environ["wsgi.input"].read(1), b"")
+            return https_fn.Response("ok")
+
+        functions = {"echo": echo}
+        router = RunnerRouter(functions, build_manifest(functions), "demo", "secret")
+        bodies = [("text/plain", b"hello"), ("application/json", b'{"x":1}'),
+                  ("application/x-www-form-urlencoded", b"x=y")]
+        bodies.extend(("application/octet-stream", bytes(size)) for size in (0, 1, 2, 8191, 8192, 8193, 65537))
+        for reader in ("outer", "inner", "both"):
+            for kind, data in bodies:
+                for chunked in (False, True):
+                    with self.subTest(reader=reader, kind=kind, chunked=chunked, size=len(data)):
+                        seen.clear()
+                        env = EnvironBuilder(path="/demo/us-central1/echo", method="POST", content_type=kind,
+                                             headers={"x-fireemu-runner-secret": "secret"}).get_environ()
+                        raw = io.BytesIO(data if chunked else data + b"NEXT")
+                        env["wsgi.input"] = raw
+                        env["CONTENT_LENGTH"] = str(len(data))
+                        if chunked:
+                            env.update(HTTP_TRANSFER_ENCODING="chunked")
+                            env["wsgi.input_terminated"] = True
+                            del env["CONTENT_LENGTH"]
+                        start = time.monotonic()
+                        result, status, _ = run_wsgi_app(router, env, buffered=True)
+                        self.assertLess(time.monotonic() - start, 1)
+                        self.assertEqual(status, "200 OK")
+                        self.assertEqual(b"".join(result), b"ok")
+                        self.assertEqual(seen, [data, b""] if reader == "both" else [data])
+                        self.assertEqual(raw.tell(), len(data))
+
+
 class Ignored(unittest.TestCase):
     """`functions.ignore` as firebase-tools' `createIgnoreMatcher` reads it: minimatch 3 with `matchBase` and `dot`."""
 

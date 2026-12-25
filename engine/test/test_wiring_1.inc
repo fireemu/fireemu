@@ -1035,6 +1035,24 @@ static FEMU_TEST_NOINLINE void test_wiring_1_jwks(void) {
     s3_send(&srv, port, "GET", k_paths[0], "Authorization: Bearer not-a-token\r\n", NULL, 0U, resp, sizeof(resp));
     body = strstr(resp, "\r\n\r\n");
     CHECK(strstr(resp, "HTTP/1.1 200 OK\r\n") == resp && body != NULL && strcmp(body + 4, signing ? first : "{\"keys\":[]}") == 0);
+    static const char *const cert_paths[] = {
+      "/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com",
+      "/identitytoolkit/v3/relyingparty/publicKeys", "/www.googleapis.com/identitytoolkit/v3/relyingparty/publicKeys",
+      "/v1/sessionCookiePublicKeys", "/identitytoolkit.googleapis.com/v1/sessionCookiePublicKeys"
+    };
+    if (signing) {
+      for (size_t i = 0; i < sizeof cert_paths / sizeof cert_paths[0]; ++i) {
+        for (int control = 0; control <= 1; ++control) {
+          s3_send(&srv, control ? srv.bound_http_port : port, "GET", cert_paths[i], NULL, NULL, 0U, resp, sizeof resp);
+          CHECK(strstr(resp, "HTTP/1.1 200 OK") == resp);
+          CHECK(strstr(resp, "Cache-Control: public, max-age=3600") != NULL);
+          body = strstr(resp, "\r\n\r\n");
+          CHECK(body && strstr(body, "BEGIN CERTIFICATE") && strstr(body, srv.services.auth_session_kid));
+          if (i == 0 && !control) snprintf(first, sizeof first, "%s", body);
+          CHECK(strcmp(first, body) == 0);
+        }
+      }
+    }
     /* Read-only. */
     static const char *const k_methods[] = {"POST", "PUT", "DELETE", "PATCH"};
     for (size_t i = 0U; i < sizeof(k_methods) / sizeof(k_methods[0]); i++) {

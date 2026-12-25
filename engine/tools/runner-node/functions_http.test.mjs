@@ -52,7 +52,8 @@ for (const row of rows.trim().split("\n").slice(1)) {
         "--http-port", "0", "--functions-port", "0", "--tasks-port", "0", "--eventarc-port", "0", "--ui-port", "auto", "--hub-port", "auto", "--logging-port", "0",
         ...(command === "exec" ? ["--", process.execPath, "-e", "setTimeout(() => process.exit(1), 30000)"] : [])],
         { cwd: root, env: { PATH: process.env.PATH, HOME: root, TMPDIR: root } });
-      let log = "";
+      let log = "", stderr = "";
+      child.stderr.on("data", data => { stderr += data; });
       for (const stream of [child.stdout, child.stderr]) stream.on("data", data => { log += data; });
       const closed = new Promise(resolve => child.once("close", resolve));
       try {
@@ -100,17 +101,19 @@ for (const row of rows.trim().split("\n").slice(1)) {
               assert.ok(Date.now() - start < 2000, log);
               await delay(50);
             }
-            if (version === 2) {
-              await writeFile(file, "exports.api = (");
-              const logs = new URL("/v1/sessions/default/functions/logs", info.controlUrl);
-              let lines = "";
-              for (let i = 0; i < 40 && !lines.includes("reload refused"); i++) {
+            const logs = new URL("/v1/sessions/default/functions/logs", info.controlUrl);
+            const warnings = () => stderr.match(/^warning: functions\[api\]: Node reload rejected: .* \(previous generation continues serving\)$/gm) ?? [];
+            for (const suffix of version === 2 ? ["", " "] : [""]) {
+              const readLogs = async () => (await fetch(logs, { headers: { Authorization: "Bearer " + info.controlToken } })).text();
+              const refusals = text => (text.match(/reload refused/g) ?? []).length;
+              const before = refusals(await readLogs());
+              await writeFile(file, "exports.api = (" + suffix);
+              for (let i = 0; i < 40 && (refusals(await readLogs()) === before || warnings().length < version - 1); i++) {
                 await delay(50);
-                const response = await fetch(logs, { headers: { Authorization: "Bearer " + info.controlToken } });
-                lines = await response.text();
               }
-              assert.match(lines, /reload refused/);
-              assert.equal(await current(), 2);
+              assert.ok(refusals(await readLogs()) > before);
+              assert.equal(warnings().length, version - 1, stderr);
+              assert.equal(await current(), version);
             }
           }
         }

@@ -254,6 +254,12 @@ describe("Firestore live updates with delayed responses", () => {
     expect(view.getByTestId("document-list").textContent).toContain("restored");
     expect(view.getByTestId("document-list").textContent).not.toContain("current");
     expect(listDocuments).toHaveBeenCalledTimes(2);
+    const watch = vi.mocked(subscribe).mock.calls[0]!;
+    expect(watch[3]).toBe(true);
+    watch[2]();
+    emit({ event: "ready", data: "{}" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(listDocuments).toHaveBeenCalledTimes(3);
   });
 
   it.each([

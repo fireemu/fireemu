@@ -94,6 +94,8 @@ const describeTrigger = (trigger: TriggerInfo): string => {
       });
     case "blockingAuth":
       return t("functions.triggerBlockingAuth", { event: trigger.event });
+    case "remoteConfig":
+      return t("functions.triggerRemoteConfig");
     case "pubsub":
       return t("functions.triggerPubsub", { topic: trigger.topic });
     case "auth":

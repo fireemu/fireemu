@@ -2229,7 +2229,7 @@ static void rt_source_owners(femu_fn_runtime_t *rt, const femu_json_val_t *frame
   }
 }
 
-static void rt_python_rejection(femu_fn_runtime_t *rt, size_t index, femu_slice_t message) {
+static void rt_reload_rejection(femu_fn_runtime_t *rt, size_t index, femu_slice_t message) {
   size_t len = (size_t)femu_fn_rt_clip(message.len, sizeof rt->sources[index].rejection);
   bool same = rt->sources[index].has_rejection && femu_fn_rt_bytes_eq(rt->sources[index].rejection, rt->sources[index].rejection_len, message.ptr, len);
   uint32_t notice = femu_reload_notice(same, rt->hello_received);
@@ -2240,8 +2240,8 @@ static void rt_python_rejection(femu_fn_runtime_t *rt, size_t index, femu_slice_
   fn_dynbuf_t quoted;
   fn_db_init(&quoted, 256U);
   fn_db_put_json_str(&quoted, (const char *)message.ptr, len);
-  fprintf(stderr, "warning: functions[%s]: Python reload rejected: %s (%s)\n", rt->sources[index].name,
-          quoted.oom ? "discovery failed" : quoted.buf,
+  fprintf(stderr, "warning: functions[%s]: %s reload rejected: %s (%s)\n", rt->sources[index].name,
+          rt->is_python || rt->sources[index].python ? "Python" : "Node", quoted.oom ? "discovery failed" : quoted.buf,
           notice == 2U ? "previous generation continues serving" : "no previous generation available");
   fn_db_free(&quoted);
 }
@@ -2251,12 +2251,12 @@ static void rt_python_refresh(femu_fn_runtime_t *rt, const femu_json_val_t *requ
   const femu_json_val_t *failure = femu_json_object_get(request, femu_slice_from_cstr("failure"));
   if (failure && failure->kind == FEMU_JSON_STRING) {
     if (rt->is_python) {
-      rt_python_rejection(rt, 0U, failure->u.str_val);
+      rt_reload_rejection(rt, 0U, failure->u.str_val);
     } else if (rt->supervise_sources) {
       const femu_json_val_t *id = femu_json_object_get(request, femu_slice_from_cstr("index"));
       bool given = id && id->kind == FEMU_JSON_INT64;
-      if (femu_fn_rt_owner_index(given, given ? id->u.int64_val : 0, rt->source_count) && rt->sources[id->u.int64_val].python)
-        rt_python_rejection(rt, (size_t)id->u.int64_val, failure->u.str_val);
+      if (femu_fn_rt_owner_index(given, given ? id->u.int64_val : 0, rt->source_count))
+        rt_reload_rejection(rt, (size_t)id->u.int64_val, failure->u.str_val);
     }
     return;
   }
@@ -2394,7 +2394,8 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
     femu_arena_destroy(&arena);
     return;
   }
-  if (femu_slice_eq(mtype, femu_slice_from_cstr("python:refresh"))) {
+  if (femu_slice_eq(mtype, femu_slice_from_cstr("python:refresh")) ||
+      (rt->supervise_sources && femu_slice_eq(mtype, femu_slice_from_cstr("sources:rejected")))) {
     rt_python_refresh(rt, &root);
     femu_arena_destroy(&arena);
     return;
@@ -2509,7 +2510,7 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
           if (reload) {
             const char reject[] = "{\"type\":\"python:reject\"}";
             (void)rt_send_ipc_json(rt, reject, sizeof reject - 1U);
-            rt_python_rejection(rt, 0U, femu_slice_from_cstr(merr[0] ? merr : "trigger manifest changed"));
+            rt_reload_rejection(rt, 0U, femu_slice_from_cstr(merr[0] ? merr : "trigger manifest changed"));
             femu_arena_destroy(&arena);
             return;
           }

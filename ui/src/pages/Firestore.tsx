@@ -1475,11 +1475,18 @@ const Firestore: Component = () => {
       if (current.subcollections || current.full) setSubcollectionVersion((v) => v + 1);
       if (current.updatedRows.size > 0) setRowUpdates([...current.updatedRows]);
     }, 150);
+    let disconnected = false;
     const stop = subscribe(
       `firestore/watch?project=${encodeURIComponent(project)}&database=${encodeURIComponent(database)}`,
       (event) => {
         if (event.event === "ready") {
           setLive(true);
+          if (disconnected) {
+            disconnected = false;
+            setCollectionVersion((v) => v + 1);
+            setSubcollectionVersion((v) => v + 1);
+            if (isDocumentPath(route)) setDocumentVersion((v) => v + 1);
+          }
         } else {
           const parsed = parseFirestoreWatchEvent(event);
           const affected = affectedFirestoreViews(parsed, root(), route);
@@ -1517,7 +1524,11 @@ const Firestore: Component = () => {
             scheduler.notify();
         }
       },
-      () => setLive(false),
+      () => {
+        disconnected = true;
+        setLive(false);
+      },
+      true,
     );
     onCleanup(() => {
       stop();

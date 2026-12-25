@@ -323,8 +323,7 @@ bool femu_bearer_serve_jwks(femu_services_t *svc,
                             const char **out_reason,
                             const char **out_content_type,
                             femu_slice_t *out_body) {
-  bool cert = femu_slice_eq(req->path_raw, femu_slice_from_cstr(FEMU_AUTH_CERT_PATH)) ||
-              (femu_bearer_session_signs(svc) && femu_slice_eq(req->path_raw, femu_slice_from_cstr(FEMU_AUTH_SESSION_CERT_PATH)));
+  bool cert = femu_auth_cert_route(FEMU_CERT_INPUTS(svc, req->path_raw));
   bool shared = femu_slice_eq(req->path_raw, femu_slice_from_cstr("/v1/jwks"));
   if (!cert && !shared && !femu_bearer_is_jwks_path(req->path_raw)) return false;
   if (!femu_auth_text_is(req->method.ptr, req->method.len, (const uint8_t *)"GET", 3U)) {

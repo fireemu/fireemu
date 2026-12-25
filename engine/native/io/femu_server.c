@@ -1459,8 +1459,7 @@ static bool init_appcheck(femu_server_t *srv, const femu_server_config_t *cfg) {
  * debug-token management routes check the control token themselves on every method. `false` leaves the request to
  * the ordinary routing (not an App Check route, or App Check is not enabled). */
 static bool serve_appcheck_route(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req) {
-  bool cert = srv_bytes_eq(req->path_raw.ptr, req->path_raw.len, (const uint8_t *)FEMU_AUTH_CERT_PATH, sizeof(FEMU_AUTH_CERT_PATH) - 1U) ||
-              (femu_bearer_session_signs(&srv->services) && femu_slice_eq(req->path_raw, femu_slice_from_cstr(FEMU_AUTH_SESSION_CERT_PATH)));
+  bool cert = femu_auth_cert_route(FEMU_CERT_INPUTS(&srv->services, req->path_raw));
   bool shared = femu_bearer_session_signs(&srv->services) && femu_slice_eq(req->path_raw, femu_slice_from_cstr("/v1/jwks"));
   bool appcheck = femu_appcheck_is_served(srv->services.appcheck) && femu_appcheck_is_route(req->path_raw);
   if (!cert && !shared && !appcheck) return false;
@@ -1582,8 +1581,13 @@ static bool jwks_data_route(femu_server_t *srv,
                             femu_server_route_reply_t *reply) {
   (void)control_token_ok;
   (void)now;
-  return femu_bearer_serve_jwks(&srv->services, req, &srv->scratch_arena, &reply->status, &reply->reason,
-                                &reply->content_type, &reply->body);
+  if (!femu_bearer_serve_jwks(&srv->services, req, &srv->scratch_arena, &reply->status, &reply->reason,
+                              &reply->content_type, &reply->body)) return false;
+  if (reply->status == 200U && femu_auth_cert_route(FEMU_CERT_INPUTS(&srv->services, req->path_raw))) {
+    reply->headers[0] = (femu_http_header_t){femu_slice_from_cstr("Cache-Control"), femu_slice_from_cstr("public, max-age=3600")};
+    reply->header_count = 1U;
+  }
+  return true;
 }
 
 static const femu_server_http1_route_fn_t k_data_http1_routes[] = {
@@ -2682,7 +2686,8 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
 
   /* Legacy Identity Toolkit v3 methods share the v1 account handlers. */
   femu_http1_req_t legacy;
-  if (rest_has_prefix(req->path_raw, "/www.googleapis.com/identitytoolkit/v3/relyingparty/")) {
+  if (rest_has_prefix(req->path_raw, "/www.googleapis.com/identitytoolkit/v3/relyingparty/") &&
+      !femu_auth_cert_route(FEMU_CERT_INPUTS(&srv->services, req->path_raw))) {
     static const struct { const char *path; const char *target; } aliases[] = {
         {"/www.googleapis.com/identitytoolkit/v3/relyingparty/signupNewUser", "/identitytoolkit.googleapis.com/v1/accounts:signUp"},
         {"/www.googleapis.com/identitytoolkit/v3/relyingparty/verifyPassword", "/identitytoolkit.googleapis.com/v1/accounts:signInWithPassword"},
@@ -5077,9 +5082,10 @@ static void send_host_refusal_http1(femu_server_t *srv, femu_conn_t *c, const fe
                    femu_slice_from_cstr(body), false);
 }
 
-/* The App Check exchange and JWKS are public even under the control API prefix. */
+/* The App Check exchange and public key endpoints are public even under the control API prefix. */
 static bool remote_control_path(femu_slice_t path) {
   if (femu_appcheck_is_route(path)) return project_management_route(path);
+  if (femu_bearer_is_jwks_path(path)) return false;
   return (path.len >= 4U && memcmp(path.ptr, "/v1/", 4U) == 0) ||
          (path.len >= 8U && memcmp(path.ptr, "/health/", 8U) == 0) ||
          femu_slice_eq(path, femu_slice_from_cstr("/reset"));
