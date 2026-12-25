@@ -987,7 +987,8 @@ static const char *tn_policy_denial(const femu_json_val_t *doc, tn_route_t route
   bool signed_lookup = disabled && strict && lookup && auth_json_has_non_null(femu_json_object_get(body, femu_slice_from_cstr("idToken")));
   uint8_t denial = femu_tn_disabled(disabled, authenticates, strict, lookup, signed_lookup, route == TN_ROUTE_SECURE_TOKEN, out_secure_token);
   if (denial != FEMU_TN_NO_DENIAL) return femu_tn_denial(denial);
-  denial = femu_tn_signin(password_sign_in, password_on, email_link, link_on, strict);
+  static const char kPhoneMethods[] = "sendVerificationCode\0" "signInWithPhoneNumber\0";
+  denial = femu_tn_signin(password_sign_in, password_on, email_link, link_on, strict, v1 && FEMU_AUTH_NAMED(m, kPhoneMethods));
   if (denial != FEMU_TN_NO_DENIAL) return femu_tn_denial(denial);
   if (send_oob || reset) {
     femu_slice_t request = auth_json_str_member(body, "requestType");
@@ -998,8 +999,6 @@ static const char *tn_policy_denial(const femu_json_val_t *doc, tn_route_t route
     bool has_password = auth_json_str_member(body, "password").ptr != NULL;
     bool has_email = auth_json_str_member(body, "email").ptr != NULL;
     denial = femu_tn_signup(links, has_password, has_email, password_on, anonymous_on, strict);
-  } else if (strict && v1 && femu_auth_text_is(m.ptr, m.len, (const uint8_t *)"sendVerificationCode", sizeof("sendVerificationCode") - 1U)) {
-    denial = FEMU_TN_UNSUPPORTED;
   }
   return femu_tn_denial(denial);
 }

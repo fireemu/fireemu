@@ -58,6 +58,14 @@ static inline uint32_t femu_tail_ttl_sweep_step(bool has_admin, bool has_store, 
   return 2U;
 }
 
+/* After a batch: 0 = schedule next interval, 1 = repeat, 2 = yield with the current deadline still due. */
+static inline uint32_t femu_tail_ttl_batch_action(bool ok, size_t deleted, size_t cap, uint32_t batches)
+  _ensures(return == (ok && cap > 0 && deleted == cap ? (batches < 4 ? 1 : 2) : 0))
+{
+  if (!ok || cap == 0U || deleted != cap) return 0U;
+  return batches < 4U ? 1U : 2U;
+}
+
 /* Entry precondition check for `map_set_path`: non-empty segment list and map target. */
 static inline bool femu_tail_map_set_guard(size_t seg_cnt, bool map_nonnull, uint32_t map_kind, uint32_t expected_kind)
   _ensures(return == (seg_cnt > 0 && map_nonnull && map_kind == expected_kind))

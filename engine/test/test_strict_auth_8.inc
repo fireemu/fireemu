@@ -626,6 +626,50 @@ static FEMU_TEST_NOINLINE void test_strict_auth_8_hostile_input(void) {
    the configuration checks production makes first (`strict_fixture_provider_configuration`). */
 static FEMU_TEST_NOINLINE void test_strict_auth_8_fixture_profiles(void) {
   a8_env_t x;
+  /* Compare the typed attributes at sign-in and refresh in both profiles. */
+  for (unsigned mode = 0U; mode < 2U; mode++) {
+    /* OIDC, SAML with a token, SAMLResponse alone, and inline SAML attributes. */
+    for (unsigned variant = 0U; variant < 4U; variant++) {
+      bool saml = variant != 0U;
+      a8_open(&x, mode ? SAC_EMULATOR : SAC_STRICT);
+      x.e.svc.profile.auth_idp_assertions_signed = false;
+      if (saml && !mode) {
+        CHECK(sac_owner(&x.e, "POST", "/identitytoolkit.googleapis.com/v2/projects/p1/inboundSamlConfigs",
+                        "inboundSamlConfigId=saml.fixture",
+                        "{\"idpConfig\":{\"idpEntityId\":\"idp\",\"ssoUrl\":\"https://idp.example.test/login\","
+                        "\"idpCertificates\":[{\"x509Certificate\":\"test-config\"}]},"
+                        "\"spConfig\":{\"spEntityId\":\"sp\",\"callbackUri\":\"https://app.example.test/return\"},\"enabled\":true}") == 200U);
+      }
+      const char *attrs = "{\"department\":\"fireemu\",\"groups\":[\"reader\",\"writer\"]}";
+      const char *claims = a8_claims(&x, variant == 3U ? sa5_fmt(&x.e, ",\"attributes\":%s", attrs) : saml ? "" : ",\"department\":\"fireemu\",\"groups\":[\"reader\",\"writer\"]");
+      const char *form = variant == 1U || variant == 2U ? "&SAMLResponse={%22assertion%22:{%22subject%22:{%22nameId%22:%22name@example.test%22},"
+                                "%22attributeStatements%22:{%22department%22:%22fireemu%22,%22groups%22:[%22reader%22,%22writer%22]}}}" : "";
+      const char *token = a8_jws(&x, NULL, "{\"alg\":\"none\"}", claims);
+      const char *body = variant == 2U
+          ? sa5_fmt(&x.e, "{\"requestUri\":\"http://localhost\",\"postBody\":\"providerId=saml.fixture%s\",\"returnSecureToken\":true}", form)
+          : a8_body(&x, saml ? "saml.fixture" : A8_PROVIDER, token, form, "");
+      CHECK(a8_sign_in(&x, body) == 200U);
+      femu_json_val_t raw, expected_raw, expected;
+      CHECK(femu_json_parse(femu_slice_from_cstr(sa2_member(&x.e, "rawUserInfo")), &x.e.arena, &raw) == FEMU_JSON_OK);
+      CHECK(femu_json_parse(femu_slice_from_cstr(saml ? attrs : claims), &x.e.arena, &expected_raw) == FEMU_JSON_OK);
+      CHECK(femu_json_value_eq(&raw, &expected_raw));
+      CHECK(femu_json_parse(femu_slice_from_cstr(attrs), &x.e.arena, &expected) == FEMU_JSON_OK);
+      for (unsigned renewed = 0U; renewed < 2U; renewed++) {
+        if (renewed) {
+          const char *refresh = sa2_member(&x.e, "refreshToken");
+          CHECK(sac_req(&x.e, "POST", "/securetoken.googleapis.com/v1/token", "key=fake-api-key", NULL,
+                        sa2_refresh_body(&x.e, refresh)) == 200U);
+        }
+        const char *id = sa2_member(&x.e, renewed ? "id_token" : "idToken");
+        femu_json_val_t payload;
+        CHECK(femu_json_parse(femu_slice_from_cstr(sa2_jwt(&x.e.arena, id).claims), &x.e.arena, &payload) == FEMU_JSON_OK);
+        const femu_json_val_t *firebase = femu_json_object_get(&payload, femu_slice_from_cstr("firebase"));
+        const femu_json_val_t *actual = femu_json_object_get(firebase, femu_slice_from_cstr("sign_in_attributes"));
+        CHECK(actual && femu_json_value_eq(actual, &expected));
+      }
+      sac_close(&x.e);
+    }
+  }
   a8_open(&x, SAC_EMULATOR);
   CHECK(a8_signed_in(&x, a8_body(&x, A8_PROVIDER, a8_jws(&x, NULL, "{\"alg\":\"none\"}", a8_claims(&x, "")), "", "")));
   sac_close(&x.e);

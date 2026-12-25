@@ -46,7 +46,9 @@ AUTH-CREDENTIAL scope decision C7 (owner, 2026-09-24) moves these token-claim co
 - The ID token of an IdP sign-in (`accounts:signInWithIdp`) carries `firebase.identities` for the provider, `firebase.sign_in_provider` and, for SAML, `firebase.sign_in_attributes`, as production issues them.
 - A refresh of that session and session cookies made from both the original and refreshed ID tokens must match the production claim lifecycle. Presence, value changes and omission require evidence at each transition; sign-in claims must not be assumed to persist unconditionally.
 
-The current local coverage distinguishes these paths:
+In the C engine, both profiles preserve fixture SAML and OIDC attributes in `firebase.sign_in_attributes` across refresh. The initial sign-in response includes `rawUserInfo` as a JSON string containing the SAML attribute statements or the OIDC claims. See `test_strict_auth_8_fixture_profiles` and the production recording in `conformance/auth-federation-saml-production.json`.
+
+The following table and cookie observations describe the earlier Rust implementation:
 
 | Path | Local claim behavior | Evidence and remaining obligation |
 | --- | --- | --- |

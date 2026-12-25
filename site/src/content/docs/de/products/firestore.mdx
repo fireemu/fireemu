@@ -297,6 +297,12 @@ Unter beiden Profilen enthält eine Datei höchstens 200 zusammengesetzte Indize
 
 Das Profil `emulator` lehnt diese Einträge nicht ab, weil der offizielle Emulator die Datei nie liest. Es liest die Modi der zusammengesetzten Felder eines Eintrags mit dem Vorrang und der Truthiness, die `firebase deploy` verwendet, und ignoriert die Suchkonfiguration eines Field-Overrides, der auch einen Order- oder Array-Modus setzt.
 
+## Lebensdauer (TTL)
+
+Abgelaufene Dokumente bleiben bis zum nächsten Löschlauf lesbar. Standardmäßig prüft Fireemu alle 24 Stunden (86400 Sekunden) nach der Emulatoruhr, welche Dokumente abgelaufen sind. Mit `firestore.ttlSweepIntervalSeconds = 60` in `fireemu.toml` verkürzt du das Intervall auf eine Minute. Zulässig sind ganze Sekunden von 1 bis 259200.
+
+Stelle die Uhr über den TTL-Zeitstempel hinaus und sende `POST /v1/firestore/ttl:sweep` an die Control-API, um den Löschlauf sofort zu starten. `deletedDocumentCount` gibt die Anzahl der gelöschten Dokumente an.
+
 ## Abfragegrenzen
 
 Unter dem Profil `strict` werden die Abfragegrenzen der Standard Edition so durchgesetzt, wie die Produktion sie durchsetzt. Wenn Sie `firestore.enforceLimits` auf `false` setzen, passieren Abfragen, die die Produktion ablehnt, lassen Sie es daher eingeschaltet, sofern Sie keinen besonderen Grund haben.

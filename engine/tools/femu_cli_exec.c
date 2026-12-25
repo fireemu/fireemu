@@ -107,6 +107,7 @@ typedef struct {
   femu_config_t cfg;
   femu_firebase_json_t *fb;
   char numeric[DATACONNECT][6];
+  bool *init_missing_indexes;
   bool owner_stdin, plan, json, deny, quiet, no_discovery, ui;
   bool allowed[ROUTES], denied[ROUTES], started[DATACONNECT + 1];
   const char *port[DATACONNECT], *reason[DATACONNECT], *note[DATACONNECT];
@@ -1517,11 +1518,17 @@ static bool check_plan_files(execution *x, const char *cwd) {
       char detail[1024] = "cannot read the index file";
       char *text = read_regular_config(indexes, NULL, FEMU_CONFIG_MAX_BYTES);
       if (!text && errno == ENOENT) {
-        if (femu_exec_missing_index_refused(db != NULL, x->cfg.profile.kind == FEMU_PROFILE_STRICT, x->write_indexes != NULL)) {
+        if (femu_exec_missing_index_refused(db != NULL, x->cfg.profile.kind == FEMU_PROFILE_STRICT, x->write_indexes != NULL, x->init_missing_indexes != NULL)) {
           femu_diagnostic_line("error: %s: cannot read the index file; create {\"indexes\":[],\"fieldOverrides\":[]}%s", indexes, db ? " or pass --write-missing-indexes" : "");
           return false;
         }
-        femu_diagnostic_line("warning: %s: index file missing; starting with empty indexes", indexes);
+        if (x->init_missing_indexes) {
+          *x->init_missing_indexes = true;
+          if (!x->firebase_path || x->canonical)
+            femu_diagnostic_line("warning: %s: index file missing; restore it or create {\"indexes\":[],\"fieldOverrides\":[]}", indexes);
+        } else {
+          femu_diagnostic_line("warning: %s: index file missing; starting with empty indexes", indexes);
+        }
         continue;
       }
       femu_services_t *svc = calloc(1, sizeof(*svc));
@@ -1827,27 +1834,37 @@ static bool source_has(const char *source, const char *name) {
   return found;
 }
 
-/* Whether package.json in `dir` declares dependencies. */
-static bool declares_packages(const char *dir) {
+/* Resolve the entry without executing user code. Keep the priority in sync with both Node runners. */
+static bool declares_packages(const char *dir, char **entry, bool mjs, bool js, bool lib) {
   char path[PATH_MAX + 16];
   struct stat st;
   snprintf(path, sizeof path, "%s/package.json", dir);
   FILE *fp = femu_open_regular(path, &st);
-  if (!fp) return false;
   bool declared = false;
-  uint8_t *data = malloc(FEMU_FIREBASE_JSON_MAX_BYTES);
+  uint8_t *data = fp ? malloc(FEMU_FIREBASE_JSON_MAX_BYTES) : NULL;
   femu_arena_t arena;
-  if (data && femu_arena_init(&arena, 65536U)) {
+  bool initialized = data && femu_arena_init(&arena, 65536U);
+  femu_slice_t main_file = {0}, exports_file = {0};
+  if (initialized) {
     femu_json_val_t root;
     size_t n = femu_read_regular(data, FEMU_FIREBASE_JSON_MAX_BYTES, fp);
-    const femu_json_val_t *packages = NULL;
-    if (femu_json_parse(femu_slice_from_bytes(data, n), &arena, &root) == FEMU_JSON_OK && root.kind == FEMU_JSON_OBJECT)
-      packages = femu_json_object_get(&root, femu_slice_from_cstr("dependencies"));
-    declared = packages && packages->kind == FEMU_JSON_OBJECT && packages->u.object_val.count != 0U;
-    femu_arena_destroy(&arena);
+    if (femu_json_parse(femu_slice_from_bytes(data, n), &arena, &root) == FEMU_JSON_OK && root.kind == FEMU_JSON_OBJECT) {
+      const femu_json_val_t *packages = femu_json_object_get(&root, femu_slice_from_cstr("dependencies"));
+      declared = packages && packages->kind == FEMU_JSON_OBJECT && packages->u.object_val.count != 0U;
+      const femu_json_val_t *main_value = femu_json_object_get(&root, femu_slice_from_cstr("main"));
+      const femu_json_val_t *exports_value = femu_json_object_get(&root, femu_slice_from_cstr("exports"));
+      if (main_value && main_value->kind == FEMU_JSON_STRING) main_file = main_value->u.str_val;
+      if (exports_value && exports_value->kind == FEMU_JSON_STRING) exports_file = exports_value->u.str_val;
+    }
   }
+  femu_slice_t names[] = {main_file, exports_file, femu_slice_from_cstr("index.mjs"), femu_slice_from_cstr("index.js"),
+                          femu_slice_from_cstr("lib/index.js")};
+  femu_slice_t name = names[femu_exec_node_entry(main_file.len, exports_file.len, mjs, js, lib)];
+  if (!memchr(name.ptr, 0, name.len))
+    *entry = strndup((const char *)name.ptr, name.len);
+  if (initialized) femu_arena_destroy(&arena);
   free(data);
-  fclose(fp);
+  if (fp) fclose(fp);
   return declared;
 }
 
@@ -1855,7 +1872,7 @@ static bool declares_packages(const char *dir) {
  * hoists its packages, has node_modules or a Yarn Plug'n'Play file. */
 static bool packages_missing(const char *source) {
   char dir[PATH_MAX];
-  if (!realpath(source, dir) || !declares_packages(dir)) return false;
+  if (!realpath(source, dir)) return false;
   for (;;) {
     if (source_has(dir, "node_modules") || source_has(dir, ".pnp.cjs")) return false;
     size_t len = strlen(dir), slash = cli_parent_slash(dir, len);
@@ -1914,8 +1931,10 @@ static bool check_functions(const execution *run, function_plan *x) {
       return true;
     return asprintf(&x->function_error, "the Functions codebase \"%s\": functions.runner executable not found or not executable", x->name) >= 0;
   }
+  bool js = source_has(x->function_source, "index.js"), mjs = source_has(x->function_source, "index.mjs");
+  bool lib = source_has(x->function_source, "lib/index.js");
   uint32_t entry = femu_exec_unsupported_source(source_has(x->function_source, "package.json"),
-                                                source_has(x->function_source, "index.js") || source_has(x->function_source, "index.mjs"),
+                                                js || mjs || lib,
                                                 source_has(x->function_source, "requirements.txt"),
                                                 source_has(x->function_source, "main.py"), source_has(x->function_source, "pubspec.yaml"));
   if (entry != FEMU_EXEC_SOURCE_OK) {
@@ -1933,7 +1952,24 @@ static bool check_functions(const execution *run, function_plan *x) {
     x->runner.source = "python";
     return true;
   }
-  x->uninstalled = packages_missing(x->function_source);
+  char *name = NULL, *path = NULL;
+  x->uninstalled = declares_packages(x->function_source, &name, mjs, js, lib) && packages_missing(x->function_source);
+  if (!name)
+    return asprintf(&x->function_error, "the Functions codebase \"%s\": cannot read the Node entrypoint", x->name) >= 0;
+  if (*name == '/') path = name;
+  else {
+    int written = asprintf(&path, "%s/%s", x->function_source, name);
+    free(name);
+    if (written < 0) return false;
+  }
+  bool missing = stat(path, &st) || !S_ISREG(st.st_mode);
+  if (missing) {
+    int written = asprintf(&x->function_error, "the Functions codebase \"%s\": entrypoint not found at %s; run npm run build in %s or skip Functions with --only firestore,auth",
+                           x->name, path, x->function_source);
+    free(path);
+    return written >= 0;
+  }
+  free(path);
   femu_find_runner(&x->runner);
   if (!x->runner.source) return asprintf(&x->function_error, "the Functions codebase \"%s\": femu_runner.mjs not found", x->name) >= 0;
   else if (!femu_find_worker_node(&x->node)) return asprintf(&x->function_error, "the Functions codebase \"%s\": no usable Node.js found", x->name) >= 0;
@@ -1996,7 +2032,7 @@ static int execute(execution *x, bool validate_only) {
     free(cwd);
     for (size_t i = 0; i < x->plan_count; ++i)
       if (x->plans[i].uninstalled)
-        femu_diagnostic_line("warning: the Functions codebase \"%s\" has no node_modules; run npm install in %s", x->plans[i].name, x->plans[i].function_source);
+        femu_diagnostic_line("warning: the Functions codebase \"%s\" has no node_modules; run npm install in %s or skip Functions with --only firestore,auth", x->plans[i].name, x->plans[i].function_source);
     if (x->hosting_error) fprintf(stderr, "error: %s\n", x->hosting_error);
     for (size_t i = 0; i < x->plan_count; ++i)
       if (x->plans[i].function_error) fprintf(stderr, "error: %s\n", x->plans[i].function_error);
@@ -2026,8 +2062,8 @@ static int execute(execution *x, bool validate_only) {
   return supervise(x);
 }
 
-int femu_cli_exec(int argc, char **argv, bool validate_only) {
-  execution x = {0};
+int femu_cli_exec(int argc, char **argv, bool validate_only, bool *init_missing_indexes) {
+  execution x = {.init_missing_indexes = init_missing_indexes};
   size_t capacity = femu_cli_reserve_size((size_t)argc, 8U, SIZE_MAX);
   if (!capacity) return 1;
   x.up = calloc(capacity, sizeof(char *));

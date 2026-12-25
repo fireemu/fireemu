@@ -297,6 +297,12 @@ Fireemu는 `firebase deploy`가 읽는 방식대로 다음 형식을 읽습니�
 
 공식 에뮬레이터는 이 파일을 읽지 않으므로 `emulator` 프로필은 이 항목들을 거부하지 않습니다. 항목의 복합 필드 모드는 `firebase deploy`가 사용하는 우선순위와 참/거짓 판정으로 읽으며, 정렬 또는 배열 모드도 함께 지정한 필드 override의 검색 구성은 무시합니다.
 
+## 유효 기간(TTL)
+
+만료된 문서도 삭제되기 전까지는 읽을 수 있습니다. 기본적으로 에뮬레이터 시계 기준으로 24시간(86400초)마다 만료 여부를 확인합니다. 테스트에서 주기를 1분으로 줄이려면 `fireemu.toml`에 `firestore.ttlSweepIntervalSeconds = 60`을 설정하세요. 1~259200 사이의 정수로 초를 지정할 수 있습니다.
+
+바로 삭제를 확인하려면 시계를 TTL 타임스탬프 이후로 이동하고 제어 API에 `POST /v1/firestore/ttl:sweep` 요청을 보내세요. 응답의 `deletedDocumentCount`는 이번에 삭제된 문서 수입니다.
+
 ## 쿼리 제한
 
 `strict` 프로필에서는 Standard 에디션의 쿼리 제한이 프로덕션과 같이 적용됩니다. `firestore.enforceLimits`를 `false`로 설정하면 프로덕션이 거부하는 쿼리도 통과하므로, 특별한 이유가 없다면 켜 두십시오.

@@ -83,6 +83,13 @@ static inline uint32_t femu_fs_routed_auth(bool bypass, bool verified, bool allo
   return allow_unsigned ? 3U : 2U;
 }
 
+/* Listen probes can fail before a request names its database. */
+static inline bool femu_fs_note_refusal(bool probe, bool noted, bool strict, bool allow_cross)
+  _ensures(return == (!probe && !noted && strict && !allow_cross))
+{
+  return !probe && !noted && strict && !allow_cross;
+}
+
 static inline bool femu_fs_project_route(size_t count, bool version, bool projects, size_t project_size)
   _ensures(return == (count >= 3 && version && projects && project_size > 0))
 {

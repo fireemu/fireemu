@@ -2305,7 +2305,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
   }
   femu_slice_t resource = grpc_request_resource(rpc, pb_req);
   if (!fs_extract_bearer(svc, auth_header, fs_resource_project(resource), now, arena, &auth, &admin_bypass,
-                         &auth_err, NULL)) {
+                         &auth_err, false, NULL)) {
     *out_grpc_status = svc_err_to_grpc_code(svc, auth_err, out_grpc_msg);
     return true;
   }
@@ -4032,7 +4032,7 @@ static bool write_stream_step(bool web, femu_services_t *svc,
   femu_slice_t ws_project = ws->project_id != NULL ? femu_slice_from_bytes((const uint8_t *)ws->project_id, ws->project_id_len)
                                                    : proj;
   femu_svc_err_t auth_err = FEMU_SVC_OK;
-  if (!fs_extract_bearer(svc, auth_header, ws_project, now, arena, &auth, &admin_bypass, &auth_err, NULL)) {
+  if (!fs_extract_bearer(svc, auth_header, ws_project, now, arena, &auth, &admin_bypass, &auth_err, false, NULL)) {
     *out_grpc_status = svc_err_to_grpc_code(svc, auth_err, out_grpc_msg);
     return true;
   }
@@ -4412,7 +4412,7 @@ void femu_services_listen_stream_open(femu_services_t *svc,
     femu_cel_auth_t auth;
     bool admin_bypass = false;
     femu_svc_err_t auth_err = FEMU_SVC_OK;
-    if (fs_extract_bearer(svc, auth_header, default_project, opened_at, arena, &auth, &admin_bypass, &auth_err, NULL)) {
+    if (fs_extract_bearer(svc, auth_header, default_project, opened_at, arena, &auth, &admin_bypass, &auth_err, true, NULL)) {
       ls->is_end_user = femu_listen_is_end_user_grpc(ls->webchannel, auth.present, admin_bypass);
       return;
     }
@@ -4426,7 +4426,7 @@ void femu_services_listen_stream_open(femu_services_t *svc,
         if (jaud != NULL && jaud->kind == FEMU_JSON_STRING && jaud->u.str_val.len > 0U &&
             !femu_slice_eq(jaud->u.str_val, default_project) &&
             fs_extract_bearer(svc, auth_header, jaud->u.str_val, opened_at, arena, &auth, &admin_bypass, &auth_err,
-                              NULL)) {
+                              true, NULL)) {
           ls->is_end_user = femu_listen_is_end_user_grpc(ls->webchannel, auth.present, admin_bypass);
         }
       }
@@ -5023,7 +5023,7 @@ bool femu_services_listen_stream_step_to(femu_services_t *svc,
     ls->is_end_user = false;
   } else {
     femu_svc_err_t auth_err = FEMU_SVC_OK;
-    if (!fs_extract_bearer(svc, auth_header, ls_project, now, arena, &auth, &admin_bypass, &auth_err, NULL)) {
+    if (!fs_extract_bearer(svc, auth_header, ls_project, now, arena, &auth, &admin_bypass, &auth_err, false, NULL)) {
       *out_grpc_status = svc_err_to_grpc_code(svc, auth_err, out_grpc_msg);
       return true;
     }
@@ -5775,7 +5775,7 @@ bool femu_services_listen_stream_sync_to(femu_services_t *svc,
   } else {
     femu_svc_err_t auth_err = FEMU_SVC_OK;
     if (!fs_extract_bearer(svc, auth_sl, femu_slice_from_bytes((const uint8_t *)ls->project_id, ls->project_id_len), now,
-                           arena, &auth, &admin_bypass, &auth_err, NULL)) {
+                           arena, &auth, &admin_bypass, &auth_err, false, NULL)) {
       *out_grpc_status = svc_err_to_grpc_code(svc, auth_err, out_grpc_msg);
       return true;
     }

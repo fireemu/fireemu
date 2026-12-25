@@ -2938,6 +2938,73 @@ static int cmd_test_world_config(int argc, char **argv) {
   return ok ? 0 : 1;
 }
 
+static int launch_emulators(int argc, char **argv, bool up) {
+  /* 両方の起動経路で同じ引数列を使う。分離形式の値と子コマンドは展開しない。 */
+  static char *const options[] = {
+      "--project", "--only", "--config", "--firebase-json", "--import", "--export-on-exit",
+      "--http-port", "--firestore-port", "--auth-port", "--storage-port", "--functions-port",
+      "--database-port", "--pubsub-port", "--hub-port", "--ui-port", "--hosting-port",
+      "--eventarc-port", "--tasks-port", "--logging-port", "--ready-file", "--functions",
+      "--log-verbosity", "--clock-start", "--seed", "--seed-ready-file", "--dump-on-failure",
+      "--allow-inherited-emulator-env",
+      "--control-token", "--app-check-config"};
+  if (argc > INT_MAX / 2) return 2;
+  char **args = calloc((size_t)argc * 2U, sizeof(*args));
+  if (!args) return 1;
+  args[0] = argv[0];
+  args[1] = argv[1];
+  int count = 2;
+  bool ignored = false;
+  for (int i = 2; i < argc; ++i) {
+    char *arg = argv[i];
+    if (!strcmp(arg, "--")) {
+      while (i < argc) args[count++] = argv[i++];
+      break;
+    }
+    /* Never pass firebase-tools credentials to the daemon, plan or diagnostic output. */
+    bool attached = !strncmp(arg, "--token=", 8) || !strncmp(arg, "--account=", 10);
+    uint32_t skip = femu_exec_global_width(
+        !strcmp(arg, "--debug") || !strcmp(arg, "--non-interactive") || attached,
+        !strcmp(arg, "--token") || !strcmp(arg, "--account"),
+        i + 1 < argc && argv[i + 1][0] && argv[i + 1][0] != '-');
+    if (skip == FEMU_GLOBAL_MISSING || (attached && !strchr(arg, '=')[1])) {
+      fputs("error: --token and --account require a non-empty value\n", stderr);
+      free(args);
+      return 2;
+    }
+    if (skip) {
+      ignored = true;
+      if (skip == FEMU_GLOBAL_PAIR) ++i;
+      continue;
+    }
+    if (!strcmp(arg, "-c")) arg = "--config";
+    args[count++] = arg;
+    bool required = !strcmp(arg, "-P") || !strcmp(arg, "--profile");
+    for (size_t j = 0; j < sizeof options / sizeof *options; ++j) {
+      char *name = options[j];
+      size_t n = strlen(name);
+      if (strncmp(arg, name, n)) continue;
+      if (!arg[n]) required = strcmp(name, "--export-on-exit") != 0;
+      if (arg[n] != '=') continue;
+      char *value = arg + n + 1;
+      if (femu_exec_missing_value(strlen(value), false, false, false) != FEMU_EXEC_PRESENT) {
+        fprintf(stderr, "error: %s needs a non-empty value\n", name);
+        free(args);
+        return 2;
+      }
+      if (!strcmp(name, "--export-on-exit")) break;
+      args[count - 1] = name;
+      args[count++] = value;
+      break;
+    }
+    if (required && i + 1 < argc && strcmp(argv[i + 1], "--")) args[count++] = argv[++i];
+  }
+  if (ignored) fputs("note: fireemu ignores firebase-tools --debug, --non-interactive, --token and --account\n", stderr);
+  int result = !up || femu_cli_supervised_up(count, args) ? femu_cli_exec(count, args, false, NULL) : cmd_up(count, args);
+  free(args);
+  return result;
+}
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
   if (!femu_win_init()) return 1;
@@ -2965,56 +3032,35 @@ int main(int argc, char **argv) {
   }
 #endif
   if (argc >= 2 && !strcmp(argv[1], "__test-world-config")) return cmd_test_world_config(argc, argv);
+  /* Move only a launch command past known global flags, never a value or child argument. */
+  int command = 1;
+  while (command < argc) {
+    char *arg = argv[command];
+    uint32_t width = femu_exec_global_width(
+        !strcmp(arg, "--debug") || !strcmp(arg, "--non-interactive") || !strncmp(arg, "--project=", 10) ||
+          !strncmp(arg, "--config=", 9) || !strncmp(arg, "--token=", 8) || !strncmp(arg, "--account=", 10),
+        femu_cli_project_flag(arg) || !strcmp(arg, "-c") || !strcmp(arg, "--config") ||
+          !strcmp(arg, "--token") || !strcmp(arg, "--account"),
+        command + 1 < argc && argv[command + 1][0] && strcmp(argv[command + 1], "--"));
+    if (width == FEMU_GLOBAL_OTHER || width == FEMU_GLOBAL_MISSING) break;
+    command += (int)width;
+  }
+  if (command > 1) {
+    if (command == argc || (strcmp(argv[command], "emulators:start") && strcmp(argv[command], "emulators:exec") &&
+                            strcmp(argv[command], "up") && strcmp(argv[command], "exec"))) {
+      fputs("error: expected emulators:start or emulators:exec after global options\n", stderr);
+      return 2;
+    }
+    char *name = argv[command];
+    memmove(argv + 2, argv + 1, (size_t)(command - 1) * sizeof(*argv));
+    argv[1] = name;
+  }
   int help = femu_cli_help(argc, argv);
   if (help >= 0) return help;
   if (argc >= 2 && !strcmp(argv[1], "__exec-daemon")) return cmd_up(argc, argv);
   bool up = argc >= 2 && (!strcmp(argv[1], "up") || !strcmp(argv[1], "emulators:start"));
   if (up || (argc >= 2 && (!strcmp(argv[1], "exec") || !strcmp(argv[1], "emulators:exec")))) {
-    /* 両方の起動経路で同じ引数列を使う。分離形式の値と子コマンドは展開しない。 */
-    static char *const options[] = {
-        "--project", "--only", "--config", "--firebase-json", "--import", "--export-on-exit",
-        "--http-port", "--firestore-port", "--auth-port", "--storage-port", "--functions-port",
-        "--database-port", "--pubsub-port", "--hub-port", "--ui-port", "--hosting-port",
-        "--eventarc-port", "--tasks-port", "--logging-port", "--ready-file", "--functions",
-        "--log-verbosity", "--clock-start", "--seed", "--seed-ready-file", "--dump-on-failure",
-        "--allow-inherited-emulator-env",
-        "--control-token", "--app-check-config"};
-    if (argc > INT_MAX / 2) return 2;
-    char **args = calloc((size_t)argc * 2U, sizeof(*args));
-    if (!args) return 1;
-    args[0] = argv[0];
-    args[1] = argv[1];
-    int count = 2;
-    for (int i = 2; i < argc; ++i) {
-      char *arg = argv[i];
-      if (!strcmp(arg, "--")) {
-        while (i < argc) args[count++] = argv[i++];
-        break;
-      }
-      args[count++] = arg;
-      bool required = !strcmp(arg, "-P") || !strcmp(arg, "--profile");
-      for (size_t j = 0; j < sizeof options / sizeof *options; ++j) {
-        char *name = options[j];
-        size_t n = strlen(name);
-        if (strncmp(arg, name, n)) continue;
-        if (!arg[n]) required = strcmp(name, "--export-on-exit") != 0;
-        if (arg[n] != '=') continue;
-        char *value = arg + n + 1;
-        if (femu_exec_missing_value(strlen(value), false, false, false) != FEMU_EXEC_PRESENT) {
-          fprintf(stderr, "error: %s needs a non-empty value\n", name);
-          free(args);
-          return 2;
-        }
-        if (!strcmp(name, "--export-on-exit")) break;
-        args[count - 1] = name;
-        args[count++] = value;
-        break;
-      }
-      if (required && i + 1 < argc && strcmp(argv[i + 1], "--")) args[count++] = argv[++i];
-    }
-    int result = !up || femu_cli_supervised_up(count, args) ? femu_cli_exec(count, args, false) : cmd_up(count, args);
-    free(args);
-    return result;
+    return launch_emulators(argc, argv, up);
   }
   if (argc >= 2 && strcmp(argv[1], "doctor") == 0) return femu_cli_doctor(argc, argv);
   if (argc >= 2 && strcmp(argv[1], "init") == 0) return femu_cli_init(argc, argv);

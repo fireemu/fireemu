@@ -10,7 +10,7 @@
 
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
-import { appendFileSync, existsSync, readFileSync, readlinkSync, writeSync } from "node:fs";
+import { appendFileSync, existsSync, statSync, readFileSync, readlinkSync, writeSync } from "node:fs";
 import { resolve, join, dirname } from "node:path";
 import { createServer } from "node:http";
 import timers from "node:timers";
@@ -468,22 +468,23 @@ function restoreLocalSecrets(saved) {
 async function loadCodebase() {
   startupTrace('user entry resolution start');
   const pkgPath = join(sourceDir, "package.json");
-  let main = "index.js";
+  let main;
   if (existsSync(pkgPath)) {
     try {
       const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
-      if (pkg.main) main = pkg.main;
+      main = [pkg.main, pkg.exports].find(value => typeof value === "string" && value.length);
     } catch (e) {
       throw new Error(`cannot read ${pkgPath}: ${e.message}`);
     }
   }
+  main ??= ["index.mjs", "index.js", "lib/index.js"].find(name => existsSync(join(sourceDir, name))) ?? "index.js";
   const entry = resolve(sourceDir, main);
-  if (!existsSync(entry)) {
+  if (!statSync(entry, { throwIfNoEntry: false })?.isFile()) {
     const hasTsConfig = existsSync(resolve(sourceDir, "tsconfig.json"));
     const hint = hasTsConfig
       ? ` (tsconfig.json found; build the codebase first, e.g. \`npm run build\` or \`tsc --watch\`)`
-      : "";
-    throw new Error(`functions entry point ${entry} does not exist${hint}`);
+      : `; run npm run build in ${sourceDir}`;
+    throw new Error(`functions entry point ${entry} does not exist${hint} or skip Functions with --only firestore,auth`);
   }
   startupTrace('user module import start');
   const mod = await import(pathToFileURL(entry).href);

@@ -297,6 +297,12 @@ Con ambos perfiles, un archivo contiene como máximo 200 índices compuestos, 10
 
 El perfil `emulator` no rechaza estas entradas, porque el emulador oficial nunca lee el archivo. Lee los modos de campo compuesto de una entrada con la precedencia y la veracidad que usa `firebase deploy`, e ignora la configuración de búsqueda de una anulación de campo que también define un modo de orden o de array.
 
+## Tiempo de vida (TTL)
+
+Los documentos caducados siguen disponibles hasta que se eliminan. De forma predeterminada, Fireemu comprueba la caducidad cada 24 horas (86400 segundos) según el reloj del emulador. Para reducir el intervalo a un minuto, configura `firestore.ttlSweepIntervalSeconds = 60` en `fireemu.toml`. Se admiten valores enteros de 1 a 259200 segundos.
+
+Para probar la eliminación de inmediato, adelanta el reloj hasta después de la marca de tiempo de TTL y envía `POST /v1/firestore/ttl:sweep` a la API de control. El campo `deletedDocumentCount` indica cuántos documentos se eliminaron.
+
 ## Límites de consulta
 
 Con el perfil `strict`, los límites de consulta de la edición Standard se aplican como los aplica producción. Establecer `firestore.enforceLimits` en `false` deja pasar consultas que producción rechaza, así que déjalo activado salvo que tengas un motivo concreto.

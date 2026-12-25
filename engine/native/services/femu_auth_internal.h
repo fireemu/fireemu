@@ -221,6 +221,7 @@ typedef struct {
   femu_slice_t id_token;
   femu_slice_t access_token;
   femu_slice_t refresh_token;
+  femu_slice_t saml_response;
 } auth_idp_fixture_t;
 
 auth_oidc_outcome_t auth_oidc_fixture_check(femu_services_t *svc, const femu_json_val_t *body, femu_arena_t *arena,

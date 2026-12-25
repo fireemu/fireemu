@@ -93,6 +93,29 @@ class Hints(unittest.TestCase):
             services = json.loads(plan.stdout)["services"]
             self.assertEqual(next(x["start"] for x in services if x["name"] == "database"), not flags)
 
+    def test_firebase_tools_global_flags(self):
+        (self.root / "alternate.json").write_text('{"emulators":{"auth":{"port":9188}}}')
+        options = ["--debug", "--non-interactive", "--token", "secret-value", "--account", "private@example.org"]
+        child = ["true", "-c", "--token", "child", "--debug"]
+        for command in ("emulators:start", "emulators:exec"):
+            tail = ["--", *child] if command == "emulators:exec" else []
+            for before, after in ((options, ["-c", "alternate.json"]), (["-c", "alternate.json"], options)):
+                result = self.cli(*before, "--project", "demo-flags", command, *after, "--only", "auth", "--plan", "--json", *tail)
+                for value in ("secret-value", "private@example.org"):
+                    self.assertNotIn(value, result.stdout + result.stderr)
+                plan = json.loads(result.stdout)
+                self.assertEqual(plan["project"]["id"], "demo-flags")
+                self.assertEqual(Path(plan["configuration"]["firebaseJson"]).resolve(), (self.root / "alternate.json").resolve())
+                if tail:
+                    self.assertEqual(plan["exec"]["argv"], child)
+        result = self.cli("--project=demo-flags", "exec", "--token=secret-value", "--account=private@example.org",
+                          "--only", "auth", "--plan", "--json", "true")
+        self.assertEqual(json.loads(result.stdout)["project"]["id"], "demo-flags")
+        self.assertNotIn("secret-value", result.stdout + result.stderr)
+        self.assertNotIn("private@example.org", result.stdout + result.stderr)
+        for option in ("--token", "--account", "-c"):
+            self.cli("exec", "--plan", option, "--", "true", code=2)
+
     def test_initialize_server_command(self):
         for command, flags in (("up", ["--owner-stdin"]), ("exec", ["--", "true"])):
             result = self.cli(command, "--project", "bad/id", *flags, code=1)
@@ -112,6 +135,32 @@ class Hints(unittest.TestCase):
                     services = {s["name"]: s for s in json.loads(result.stdout)["services"]}
                     self.assertFalse(services["ui"]["start"])
                     self.assertTrue(services["hub"]["start"])
+
+    def test_init_missing_indexes(self):
+        indexes = self.root / "firestore.indexes.json"
+        (self.root / "firebase.json").write_text(json.dumps({"firestore": {"indexes": indexes.name}}))
+        result = self.cli("init", "--firebase-json", "firebase.json")
+        self.assertIn("warning:", result.stderr)
+        self.assertIn(indexes.name, result.stderr)
+        self.assertNotIn("up --plan passed", result.stdout)
+        self.assertTrue((self.root / "fireemu.toml").exists())
+        self.assertFalse(indexes.exists())
+        self.cli("up", "--plan", code=1)
+        indexes.write_text('{"indexes":[],"fieldOverrides":[]}')
+        self.cli("up", "--plan")
+
+    def test_init_invalid_indexes(self):
+        (self.root / "firebase.json").write_text('{"firestore":{"indexes":"broken.json"}}')
+        (self.root / "broken.json").write_text('{"indexes":[{}]}')
+        self.cli("init", "--firebase-json", "firebase.json", code=1)
+        self.assertFalse((self.root / "fireemu.toml").exists())
+
+    def test_ttl_docs(self):
+        root = Path(__file__).resolve().parents[2]
+        pages = [root / "docs/compatibility/firestore-ttl.md", *(root / "site/src/content/docs").rglob("products/firestore.mdx")]
+        for page in pages:
+            for term in ("86400", "24", "firestore.ttlSweepIntervalSeconds", "POST /v1/firestore/ttl:sweep", "deletedDocumentCount"):
+                self.assertIn(term, page.read_text(), str(page))
 
     def test_index_preflight(self):
         for filename, config in (("firebase.json", {"firestore": {"indexes": "missing.json"}}),
@@ -675,7 +724,7 @@ child.wait()
             for code, (texts, status, install) in cases.items():
                 with self.subTest(runner=runner, code=code):
                     (source / "index.js").write_text(code)
-                    stderr = self.exec_only("--only", "functions", code=1).stderr
+                    stderr = self.exec_only("--only", "functions", "--functions-port", "0", "--http-port", "0", code=1).stderr
                     if status == 3 and "femu_runner" in runner:
                         # Its supervisor reports the function's process and ends with a status of its own.
                         status, texts = 1, ["Functions worker exited"]
@@ -685,6 +734,7 @@ child.wait()
                     self.assertEqual("hint: run npm install in " in stderr, install, stderr)
                     if install:
                         self.assertRegex(stderr, r"hint: run npm install in .*functions\n")
+                        self.assertIn("--only firestore,auth", stderr)
 
     def node_named(self, directory, code=None, script=None):
         """An executable `node` in `directory`: a program that ends with `code`, a script, or a link to the real one."""
@@ -822,6 +872,42 @@ child.wait()
                 self.assertEqual(json.loads(mark.read_text()), {"data": {"n": 1}})
                 mark.unlink()
 
+    def test_functions_entrypoint_preflight(self):
+        source = self.root / "functions"
+        source.mkdir()
+        (self.root / "firebase.json").write_text('{"functions": {}}')
+        package = source / "package.json"
+        package.write_text('{"main":"lib/index.js"}')
+        (source / "index.js").write_text("throw Error('do not load during plan')")
+        for command in (("doctor",), ("up", "--plan"), ("up", "--plan", "--json")):
+            result = self.cli(*command, code=1)
+            self.assertNotIn("up --plan passed", result.stdout)
+            for hint in ("lib/index.js", "npm run build", "--only firestore,auth"):
+                self.assertIn(hint, result.stderr)
+                if "--json" in command:
+                    self.assertIn(hint, json.loads(result.stdout)["functions"][0]["error"])
+        self.cli("up", "--plan", "--only", "firestore,auth")
+        for runner in ("tools/runner-node/index.mjs", "engine/tools/runner-node/femu_runner.mjs"):
+            self.env["FIREEMU_RUNNER_NODE"] = str(Path(__file__).resolve().parents[2] / runner)
+            error = self.exec_only("--only", "functions", "--functions-port", "0", "--http-port", "0", code=1).stderr
+            self.assertIn("npm run build", error)
+            self.assertIn("--only firestore,auth", error)
+        (source / "lib").mkdir()
+        entry = source / "lib/index.js"
+        entry.mkdir()
+        self.cli("up", "--plan", code=1)
+        entry.rmdir()
+        entry.write_text("throw Error('do not load during plan')")
+        self.cli("up", "--plan")
+        (source / "index.js").unlink()
+        package.write_text("{}")
+        self.cli("up", "--plan")
+        entry.unlink()
+        self.assertIn("index.js", self.cli("up", "--plan", code=1).stderr)
+        package.write_text('{"exports":"./entry.mjs"}')
+        (source / "entry.mjs").write_text("")
+        self.cli("up", "--plan")
+
     def test_missing_packages(self):
         source = self.root / "work" / "functions"
         source.mkdir(parents=True)
@@ -839,6 +925,7 @@ child.wait()
 
         package.write_text('{"dependencies": {"firebase-functions": "*"}}')
         self.assertEqual(warned(), 1)
+        self.assertIn("--only firestore,auth", self.cli("up", "--plan").stderr)
         for ready in (source / "node_modules", self.root / "work" / "node_modules", self.root / "node_modules"):
             ready.mkdir()
             self.assertEqual(warned(), 0, ready)

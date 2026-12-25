@@ -2285,7 +2285,7 @@ static femu_svc_err_t validate_structured_query_limits(femu_services_t *svc,
                            fs_fmt(arena, "'%s' supports up to 30 comparison values.", kFsQueryOperatorNames[femu_fs_query_operator_slot(overfull->fop)]));
   }
   if (overfull_not_in) {
-    if (enforce) {
+    if (femu_fs_query_limit_refuses(enforce, svc->profile.kind == FEMU_PROFILE_EMULATOR ? 1U : 2U)) {
       return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "'NOT_IN' supports up to 10 comparison values.");
     }
     fs_record_observed_limit_warning(svc, FEMU_FS_LIMIT_WARN_NOT_IN);
@@ -4303,6 +4303,7 @@ static bool fs_extract_bearer_verified(femu_services_t *svc,
                                        femu_cel_auth_t *out_auth,
                                        bool *out_is_admin_bypass,
                                        femu_svc_err_t *out_err,
+                                       bool probe,
                                        femu_bearer_result_t *out_signed_result) {
   memset(out_auth, 0, sizeof(*out_auth));
   *out_is_admin_bypass = false;
@@ -4432,8 +4433,8 @@ accepted:
   return true;
 
 refused:
-  if (claims && !svc->fs_cross_project_noted && svc->profile.kind == FEMU_PROFILE_STRICT &&
-      !svc->profile.auth_allow_cross_project_id_tokens) {
+  if (claims && femu_fs_note_refusal(probe, svc->fs_cross_project_noted, svc->profile.kind == FEMU_PROFILE_STRICT,
+                                     svc->profile.auth_allow_cross_project_id_tokens)) {
     const femu_json_val_t *aud = femu_json_object_get(claims, femu_slice_from_cstr("aud"));
     if (aud && aud->kind == FEMU_JSON_STRING && aud->u.str_val.len && !femu_slice_eq(aud->u.str_val, project)) {
       svc->fs_cross_project_noted = true;
@@ -4461,7 +4462,7 @@ static bool fs_extract_cross_project(femu_services_t *svc,
   }
   femu_svc_err_t ignored;
   bool accepted =
-      fs_extract_bearer_verified(svc, auth_header, audience, now, arena, out_auth, out_is_admin_bypass, &ignored, NULL);
+      fs_extract_bearer_verified(svc, auth_header, audience, now, arena, out_auth, out_is_admin_bypass, &ignored, false, NULL);
   svc->fs_err_detail = NULL;
   return accepted;
 }
@@ -4487,6 +4488,7 @@ static bool fs_extract_bearer(femu_services_t *svc,
                               femu_cel_auth_t *out_auth,
                               bool *out_is_admin_bypass,
                               femu_svc_err_t *out_err,
+                              bool probe,
                               femu_bearer_result_t *out_signed_result) {
   bool bypass = svc != NULL && svc->rules_disabled;
   uint32_t route = femu_fs_routed_auth(bypass, !bypass && svc->profile.token_acceptance == FEMU_TOKEN_ACCEPTANCE_VERIFIED,
@@ -4500,7 +4502,7 @@ static bool fs_extract_bearer(femu_services_t *svc,
   femu_slice_t audience = project.len > 0U ? project : svc->project_id;
   if (route != 3U) {
     bool ok = fs_extract_bearer_verified(svc, auth_header, audience, now, arena, out_auth, out_is_admin_bypass, out_err,
-                                         out_signed_result);
+                                         probe, out_signed_result);
     if (!ok && route == 2U) {
       svc->fs_err_detail = NULL;
       *out_err = FEMU_SVC_ERR_UNAUTHENTICATED;

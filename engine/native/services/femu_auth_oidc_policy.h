@@ -20,6 +20,23 @@ static inline uint32_t femu_oidc_provider_mode(bool strict, bool oidc, bool saml
   return FEMU_OIDC_PROVIDER;
 }
 
+/* Prefer a token. Only a SAML fixture can supply identity in a standalone response. */
+static inline uint32_t femu_oidc_fixture_credential(bool provider, bool token, bool saml, bool response)
+  _ensures(return == (!provider ? 0 : (token ? 1 : (saml && response ? 2 : 0))))
+{
+  if (!provider) return 0U;
+  if (token) return 1U;
+  if (saml && response) return 2U;
+  return 0U;
+}
+
+/* JSON SAML responses require a NameID. Optional attributes must be an object. */
+static inline bool femu_oidc_fixture_saml_valid(bool response, bool name, bool attributes, bool object)
+  _ensures(return == ((!response || name) && (!attributes || object)))
+{
+  return (!response || name) && (!attributes || object);
+}
+
 #define FEMU_OIDC_ALLOWED 0U
 #define FEMU_OIDC_DISABLED 1U
 #define FEMU_OIDC_UNREACHABLE 2U

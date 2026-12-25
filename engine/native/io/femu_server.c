@@ -204,6 +204,7 @@ static inline uint32_t server_rbuf_append_action(size_t roff, size_t rlen, size_
 #include "femu_world_clone.h"
 #include "femu_fault_plan.h"
 #include "femu_firestore_admin.h"
+#include "femu_tail_paths_ttl.h"
 #include "femu_product_port.h"
 #include "femu_hub.h"
 #include "femu_storage_config.h"
@@ -7009,10 +7010,17 @@ bool femu_server_turn_end(femu_server_t *srv, int timeout_ms) {
         srv->ttl_sweep_interval_seconds = 0U;
       }
     } else if (femu_i128_cmp(now_post, srv->next_ttl_sweep_ns) >= 0) {
-      size_t swept = 0U;
-      (void)femu_fs_admin_ttl_sweep(&srv->services, femu_slice_from_cstr(srv->project_id), now_post, &swept);
-      if (swept > 0U) notify_active_h2_listen_streams(srv, NULL);
-      if (!femu_i128_checked_add(now_post, interval_ns, &srv->next_ttl_sweep_ns)) {
+      /* Yield after four full batches. A due deadline resumes work even with a pinned clock. */
+      bool changed = false;
+      uint32_t batches = 0U, action;
+      do {
+        size_t swept = 0U;
+        bool ok = femu_fs_admin_ttl_sweep(&srv->services, femu_slice_from_cstr(srv->project_id), now_post, &swept);
+        changed |= swept > 0U;
+        action = femu_tail_ttl_batch_action(ok, swept, FEMU_FS_MAX_SWEEP_DELETES, ++batches);
+      } while (action == 1U);
+      if (changed) notify_active_h2_listen_streams(srv, NULL);
+      if (action == 0U && !femu_i128_checked_add(now_post, interval_ns, &srv->next_ttl_sweep_ns)) {
         srv->ttl_sweep_interval_seconds = 0U;
       }
     }

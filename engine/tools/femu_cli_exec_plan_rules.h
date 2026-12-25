@@ -177,16 +177,27 @@ static inline uint32_t femu_exec_json_escape(uint8_t byte)
 }
 
 
+/* A non-empty manifest entry wins even when the build has not produced that file yet. */
+enum { FEMU_ENTRY_MAIN, FEMU_ENTRY_EXPORTS, FEMU_ENTRY_MJS, FEMU_ENTRY_JS, FEMU_ENTRY_LIB };
+static inline uint32_t femu_exec_node_entry(size_t main_len, size_t exports_len, bool mjs, bool js, bool lib)
+  _ensures(return == (main_len > 0 ? 0 : exports_len > 0 ? 1 : mjs ? 2 : js || !lib ? 3 : 4))
+{
+  if (main_len > 0U) return FEMU_ENTRY_MAIN;
+  if (exports_len > 0U) return FEMU_ENTRY_EXPORTS;
+  if (mjs) return FEMU_ENTRY_MJS;
+  return js || !lib ? FEMU_ENTRY_JS : FEMU_ENTRY_LIB;
+}
+
 static inline bool femu_exec_check_env(bool python, bool custom, size_t sources)
   _ensures(return == (!python || custom || sources > 1))
 {
   return !python || custom || sources > 1U;
 }
 
-static inline bool femu_exec_missing_index_refused(bool firebase, bool strict, bool write_missing)
-  _ensures(return == (!firebase || (strict && !write_missing)))
+static inline bool femu_exec_missing_index_refused(bool firebase, bool strict, bool write_missing, bool initializing)
+  _ensures(return == (!firebase || (strict && !write_missing && !initializing)))
 {
-  return !firebase || (strict && !write_missing);
+  return !firebase || (strict && !write_missing && !initializing);
 }
 
 #endif

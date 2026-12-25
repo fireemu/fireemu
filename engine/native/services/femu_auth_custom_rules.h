@@ -96,11 +96,11 @@ static inline uint32_t femu_auth_custom_clock(bool valid, bool clock_only)
   return clock_only ? 0U : 2U;
 }
 
-/* A missing tenant during a tenant exchange is a backend error. Invalid and mismatched claims have distinct client errors. */
-static inline uint32_t femu_auth_custom_tenant(bool present, bool string, bool scoped, bool same)
-  _ensures(return == (present ? (!string ? 1 : (!scoped || !same ? 2 : 0)) : (scoped ? 3 : 0)))
+/* Only production reports a backend error for a missing tenant during a tenant exchange. Invalid and mismatched claims have distinct client errors. */
+static inline uint32_t femu_auth_custom_tenant(bool production, bool present, bool string, bool scoped, bool same)
+  _ensures(return == (present ? (!string ? 1 : (!scoped || !same ? 2 : 0)) : (production && scoped ? 3 : 0)))
 {
-  if (!present) return scoped ? 3U : 0U;
+  if (!present) return production && scoped ? 3U : 0U;
   if (!string) return 1U;
   return scoped && same ? 0U : 2U;
 }

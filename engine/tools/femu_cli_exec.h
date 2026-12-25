@@ -86,6 +86,6 @@ void print_config_note(void *ctx, const char *text);
 struct femu_cel_ruleset;
 char *read_regular_config(const char *path, struct stat *info, size_t limit);
 char *read_compiled_rules(const char *path, size_t *out_len, bool production, struct femu_cel_ruleset **keep);
-int femu_cli_exec(int argc, char **argv, bool validate_only);
+int femu_cli_exec(int argc, char **argv, bool validate_only, bool *init_missing_indexes);
 #endif
 #endif
