@@ -7,15 +7,15 @@ Fireemuと公式のFirestoreエミュレータに対し、同じGitHub Actions�
 
 ## 結果
 
-**トップページに掲載中の比較結果**：2026年12月25日に`ubuntu-24.04`ランナー3台で各6組のペア計測（`standard`ティア）を行いました。既定の`strict`プロファイルで動作させたFireemu `1.1.5`（`7e8291154`）と、`firebase-tools` `16.0.1`（`cloud-firestore-emulator-v1.23.0.jar`）を比較しています。[計測データ](https://github.com/fireemu/fireemu/blob/main/site/src/data/benchmarks/latest.json)と[ワークフローの実行結果](https://github.com/fireemu/fireemu/actions/runs/51719094739)を参照してください。
+**トップページに掲載中の比較結果**：2026年12月25日に`ubuntu-24.04`ランナー3台で各6組のペア計測（`standard`ティア）を行いました。既定の`strict`プロファイルで動作させたFireemu `1.1.8`（`f9d3e4e84`）と、`firebase-tools` `16.0.1`（`cloud-firestore-emulator-v1.23.0.jar`）を比較しています。[計測データ](https://github.com/fireemu/fireemu/blob/main/site/src/data/benchmarks/latest.json)と[ワークフローの実行結果](https://github.com/fireemu/fireemu/actions/runs/51757217195)を参照してください。
 
-| 指標 | 公式エミュレータ（`16.0.1`） | Fireemu（`1.1.5`、`strict`） | 比較 |
+| 指標 | 公式エミュレータ（`16.0.1`） | Fireemu（`1.1.8`、`strict`） | 比較 |
 |---|---:|---:|---:|
-| Firestore SDKが利用可能になるまでの起動時間 | 3,309.51 ms | 147.13 ms | 21.95倍高速 |
-| 空データベース時の待機メモリ（PSS） | 389.27 MiB | 7.46 MiB | 約1/52.23 |
-| 試行中のピークメモリ（cgroup） | 891.76 MiB | 52.04 MiB | 約1/16.35 |
-| 20種類のFirestoreワークロードにおけるスループット | — | — | 1.17倍〜14.35倍高い |
-| バイナリサイズ（`linux-x64`静的バイナリ vs Firestore JAR単体・JVM/CLI除く） | 133.42 MiB | 7.16 MiB | 約1/18.64 |
+| Firestore SDKが利用可能になるまでの起動時間 | 2,269.88 ms | 101.85 ms | 22.23倍高速 |
+| 空データベース時の待機メモリ（PSS） | 389.65 MiB | 7.59 MiB | 約1/51.29 |
+| 試行中のピークメモリ（cgroup） | 928.83 MiB | 52.02 MiB | 約1/16.79 |
+| 20種類のFirestoreワークロードにおけるスループット | — | — | 1.17倍〜18.23倍高い |
+| バイナリサイズ（`linux-x64`静的バイナリ vs Firestore JAR単体・JVM/CLI除く） | 133.42 MiB | 7.17 MiB | 約1/18.61 |
 
 **過去の比較結果（`emulator`プロファイル）**：コミット`f3b942c`での`standard`ティア1回分の計測結果です。比較対象は`firebase-tools` 15.28.2に含まれるFirestoreエミュレータ（JDK 21.0.8）で、5組のペア計測から比率を算出しています。絶対値は実行環境によって変動します。
 
