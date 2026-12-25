@@ -1,6 +1,7 @@
 // Local receiver limits, not deployment concurrency or Firebase quotas. The
 // byte count is reserved decoded-body capacity, not heap/RSS or user retention.
 import { timingSafeEqual } from 'node:crypto';
+import { stripRequestHeaders } from './strip-headers.mjs';
 
 export const HTTP_ADMISSION_LIMITS = Object.freeze({
   requests: 1024,
@@ -98,12 +99,7 @@ export function createHttpAdmission({ secret, isStopping = () => false, limits =
       refresh(lease);
       if (lease.released) return;
       // Never expose the proxy capability to parsers or user callbacks.
-      delete request.headers['x-fireemu-runner-secret'];
-      if (Array.isArray(request.rawHeaders)) {
-        for (let i = request.rawHeaders.length - 2; i >= 0; i -= 2) {
-          if (request.rawHeaders[i].toLowerCase() === 'x-fireemu-runner-secret') request.rawHeaders.splice(i, 2);
-        }
-      }
+      stripRequestHeaders(request, 'x-fireemu-runner-secret');
       try {
         if (expectContinue) response.writeContinue();
         next(request, response);

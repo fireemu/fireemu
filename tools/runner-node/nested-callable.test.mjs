@@ -14,6 +14,7 @@ const request = (headers = {}, rawHeaders = undefined) => ({
   method: "POST",
   body: { data: {} },
   headers: { ...headers },
+  headersDistinct: Object.fromEntries(Object.entries(headers).map(([key, value]) => [key, [value]])),
   rawHeaders: rawHeaders ?? Object.entries(headers).flat(),
   header(name) {
     return this.headers[name.toLowerCase()];
@@ -33,6 +34,7 @@ test("the daemon's marker is read and removed from every spelling, whatever the 
     );
     markNonCallableRequest(req, options);
     assert.equal(req.headers[VERIFIED_CREDENTIAL_HEADER], undefined);
+    assert.equal(req.headersDistinct[VERIFIED_CREDENTIAL_HEADER], undefined);
     assert.deepEqual(req.rawHeaders, ["Authorization", "Bearer t"]);
     assert.equal(req.headers.authorization, "Bearer t");
   }
@@ -191,6 +193,7 @@ test("the wrapper sees only App Check tokens admitted by the daemon", () => {
       assert.equal(seen.header("X-Firebase-AppCheck"), marker === "1" ? "header.payload.signature" : undefined);
       assert.equal(req.header("X-Firebase-AppCheck"), "header.payload.signature");
       assert.equal(req.headers[VERIFIED_APP_CHECK_HEADER], undefined);
+      assert.equal(req.headersDistinct[VERIFIED_APP_CHECK_HEADER], undefined);
       assert.deepEqual(req.rawHeaders, ["X-Firebase-AppCheck", "header.payload.signature"]);
       assert.equal(seen.header("authorization"), strict ? UNVERIFIED_CREDENTIAL : "Bearer forged");
     }

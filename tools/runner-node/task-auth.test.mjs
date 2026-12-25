@@ -7,9 +7,10 @@ const target = () => ({ env: { FUNCTIONS_EMULATOR: "true", OTHER: "1" } });
 
 test("takes only the exact marker and removes all raw copies", () => {
   for (const value of ["1", "true", "1, 1", "", undefined]) {
-    const req = { headers: { [TASK_IDENTITY_HEADER]: value }, rawHeaders: ["Other", "x", "X-Fireemu-Task-Identity", "1", TASK_IDENTITY_HEADER, "1"] };
+    const req = { headersDistinct: { [TASK_IDENTITY_HEADER]: [value] }, headers: { [TASK_IDENTITY_HEADER]: value }, rawHeaders: ["Other", "x", "X-Fireemu-Task-Identity", "1", TASK_IDENTITY_HEADER, "1"] };
     assert.equal(takeTaskIdentityMarker(req), value === "1");
     assert.equal(TASK_IDENTITY_HEADER in req.headers, false);
+    assert.deepEqual(req.headersDistinct, {});
     assert.deepEqual(req.rawHeaders, ["Other", "x"]);
   }
   for (const rawHeaders of [undefined, null, "bad"]) {

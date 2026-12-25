@@ -362,3 +362,80 @@ test("bundled cold task hides only the first read under custom stack settings", 
     assert.deepEqual(JSON.parse(result.body), ["Bearer task", "true"]);
   }, { FIREEMU_HTTP_PROFILE: "strict", FUNCTIONS_EMULATOR: "true" });
 });
+
+test("headersDistinct preserves duplicate fields and hides all runner headers", async () => {
+  const source = `
+    exports.inspect = Object.assign((req, res) => {
+      const { headers, rawHeaders, headersDistinct } = req;
+      res.end(JSON.stringify({ headers, rawHeaders, headersDistinct }));
+    }, { __endpoint: { platform: "gcfv2", httpsTrigger: {} } });
+  `;
+  await withRunner(source, async (_, _call, port) => {
+    const { get } = await import("node:http");
+    const internal = ["runner-secret", "task-dispatch", "task-identity", "verified-auth", "verified-appcheck", "invocation-id"];
+    const headers = Object.fromEntries(internal.map(name => ["X-Fireemu-" + name, name === "runner-secret" ? SECRET : "0"]));
+    const response = await new Promise((resolve, reject) => {
+      get(`http://127.0.0.1:${port}/${PROJECT}/us-central1/inspect`, {
+        headers: { "X-Before": "keep", ...headers, "X-Repeat": ["one", "two"] },
+      }, resolve).on("error", reject);
+    });
+    let body = "";
+    for await (const chunk of response) body += chunk;
+    assert.equal(response.statusCode, 200, body);
+    const result = JSON.parse(body);
+    assert.deepEqual(result.headersDistinct["x-before"], ["keep"]);
+    assert.deepEqual(result.headersDistinct["x-repeat"], ["one", "two"]);
+    const raw = {};
+    for (let i = 0; i < result.rawHeaders.length; i += 2) {
+      const name = result.rawHeaders[i].toLowerCase();
+      (raw[name] ??= []).push(result.rawHeaders[i + 1]);
+    }
+    assert.deepEqual(raw, result.headersDistinct);
+    for (const view of [result.headers, raw, result.headersDistinct]) {
+      assert.deepEqual(Object.keys(view).filter(name => /^x-fireemu-/i.test(name)), []);
+    }
+  });
+});
+
+test("prototype-colliding header names do not crash runner with or without reading headersDistinct", async () => {
+  const source = `
+    exports.plain = Object.assign((req, res) => {
+      res.end(JSON.stringify({ ok: true, hasOwn: Object.prototype.hasOwnProperty.call(req, "headersDistinct"), isGetter: typeof Object.getOwnPropertyDescriptor(req, "headersDistinct")?.get === "function" }));
+    }, { __endpoint: { platform: "gcfv2", httpsTrigger: {} } });
+    exports.distinct = Object.assign((req, res) => {
+      const d = req.headersDistinct;
+      res.end(JSON.stringify({ ctor: d["constructor"], proto: d["__proto__"], ok: d["x-ok"], secret: d["x-fireemu-runner-secret"] ?? null }));
+    }, { __endpoint: { platform: "gcfv2", httpsTrigger: {} } });
+    exports.assign = Object.assign((req, res) => {
+      "use strict";
+      req.headersDistinct = { custom: ["v"] };
+      res.end(JSON.stringify(req.headersDistinct));
+    }, { __endpoint: { platform: "gcfv2", httpsTrigger: {} } });
+  `;
+  await withRunner(source, async (_, _call, port) => {
+    const { get } = await import("node:http");
+    const send = (fn, extraHeaders) => new Promise((resolve, reject) => {
+      get(`http://127.0.0.1:${port}/${PROJECT}/us-central1/${fn}`, {
+        headers: { "X-Fireemu-Runner-Secret": SECRET, ...extraHeaders },
+      }, async (res) => {
+        let body = "";
+        for await (const chunk of res) body += chunk;
+        resolve({ status: res.statusCode, body });
+      }).on("error", reject);
+    });
+    const r1 = await send("plain", { constructor: "1", ["__proto__"]: "2", toString: "3" });
+    assert.equal(r1.status, 200, r1.body);
+    assert.deepEqual(JSON.parse(r1.body), { ok: true, hasOwn: true, isGetter: true });
+
+    const r2 = await send("distinct", { constructor: "1", ["__proto__"]: "2", "X-Ok": "yes" });
+    assert.equal(r2.status, 200, r2.body);
+    assert.deepEqual(JSON.parse(r2.body), { ctor: ["1"], proto: ["2"], ok: ["yes"], secret: null });
+
+    const r3 = await send("assign", {});
+    assert.equal(r3.status, 200, r3.body);
+    assert.deepEqual(JSON.parse(r3.body), { custom: ["v"] });
+
+    const r4 = await send("plain", { "X-After": "alive" });
+    assert.equal(r4.status, 200, r4.body);
+  });
+});

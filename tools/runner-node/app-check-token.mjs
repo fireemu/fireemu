@@ -9,6 +9,8 @@
 // shares, using its own discovery of what the export is, whatever trigger type the daemon
 // assigned to the name.
 
+import { stripRequestHeaders } from "./strip-headers.mjs";
+
 const APP_CHECK_HEADER = "x-firebase-appcheck";
 const TRUSTED_DEBUG_FEATURE = "skipTokenVerification";
 
@@ -40,14 +42,5 @@ export function withholdsAppCheckToken(spec, env) {
 /// Removes every `X-Firebase-AppCheck` field from a Node request, from both `headers` and
 /// `rawHeaders`.
 export function removeAppCheckToken(req) {
-  delete req.headers[APP_CHECK_HEADER];
-  if (Array.isArray(req.rawHeaders)) {
-    const kept = [];
-    for (let i = 0; i + 1 < req.rawHeaders.length; i += 2) {
-      if (String(req.rawHeaders[i]).toLowerCase() !== APP_CHECK_HEADER) {
-        kept.push(req.rawHeaders[i], req.rawHeaders[i + 1]);
-      }
-    }
-    req.rawHeaders = kept;
-  }
+  stripRequestHeaders(req, APP_CHECK_HEADER);
 }

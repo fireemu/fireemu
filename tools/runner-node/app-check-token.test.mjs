@@ -50,6 +50,7 @@ test("without App Check a callable that consumes or was not observed has its tok
 test("removing the token drops every spelling from headers and rawHeaders and keeps the rest", () => {
   const req = {
     headers: { "x-firebase-appcheck": "a, b", "content-type": "application/json", "x-custom": "kept" },
+    headersDistinct: { "x-firebase-appcheck": ["a", "b"], "x-custom": ["kept"] },
     rawHeaders: [
       "X-Firebase-AppCheck", "a",
       "Content-Type", "application/json",
@@ -60,6 +61,7 @@ test("removing the token drops every spelling from headers and rawHeaders and ke
   };
   removeAppCheckToken(req);
   assert.deepEqual(req.headers, { "content-type": "application/json", "x-custom": "kept" });
+  assert.deepEqual(req.headersDistinct, { "x-custom": ["kept"] });
   assert.deepEqual(req.rawHeaders, [
     "Content-Type", "application/json",
     "X-Custom", "kept",

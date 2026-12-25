@@ -4,6 +4,7 @@
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { stripRequestHeaders } from "./strip-headers.mjs";
 
 export const TASK_IDENTITY_HEADER = "x-fireemu-task-identity";
 const scope = new AsyncLocalStorage();
@@ -11,16 +12,7 @@ const installed = new WeakSet();
 
 export function takeTaskIdentityMarker(req) {
   const marker = req.headers?.[TASK_IDENTITY_HEADER];
-  if (req.headers) delete req.headers[TASK_IDENTITY_HEADER];
-  if (Array.isArray(req.rawHeaders)) {
-    const kept = [];
-    for (let i = 0; i + 1 < req.rawHeaders.length; i += 2) {
-      if (String(req.rawHeaders[i]).toLowerCase() !== TASK_IDENTITY_HEADER) {
-        kept.push(req.rawHeaders[i], req.rawHeaders[i + 1]);
-      }
-    }
-    req.rawHeaders = kept;
-  }
+  stripRequestHeaders(req, TASK_IDENTITY_HEADER);
   return marker === "1";
 }
 

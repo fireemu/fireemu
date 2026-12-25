@@ -664,56 +664,62 @@ const Storage: Component = () => {
           empty={list.items().length === 0}
           emptyMessage={t("storage.noObjects")}
         >
-          <table class="table" data-testid="object-table">
-            <thead>
-              <tr>
-                <th>{t("storage.name")}</th>
-                <th>{t("storage.size")}</th>
-                <th>{t("storage.contentType")}</th>
-                <th>{t("storage.updated")}</th>
-              </tr>
-            </thead>
-            <tbody>
-              <For each={filteredFolders()}>
-                {(f) => (
-                  <tr>
-                    <td class="mono">
-                      <A href={link(f)} class="link">
-                        {f.slice(prefix().length)}
-                      </A>
-                    </td>
-                    <td class="text-xs text-muted">{t("storage.folder")}</td>
-                    <td />
-                    <td />
-                  </tr>
-                )}
-              </For>
-              <For each={filteredObjects()}>
-                {(o) => (
-                  <tr data-testid={`object-row-${o.name}`}>
-                    <td class="mono">
-                      <button
-                        type="button"
-                        class="link"
-                        onClick={() => {
-                          setSelected(o.name);
-                          setDetailRefresh((v) => v + 1);
-                        }}
-                      >
-                        {o.name.slice(prefix().length)}
-                      </button>
-                    </td>
-                    <td>{formatSize(o.size)}</td>
-                    <td class="mono text-xs">{o.contentType}</td>
-                    <td class="mono text-xs whitespace-nowrap">
-                      {o.updated}
-                      <RelativeTime value={o.updated} />
-                    </td>
-                  </tr>
-                )}
-              </For>
-            </tbody>
-          </table>
+          <div class="table-scroll min-w-0">
+            <table class="table" data-testid="object-table">
+              <thead>
+                <tr>
+                  <th>{t("storage.name")}</th>
+                  <th>{t("storage.size")}</th>
+                  <th>{t("storage.contentType")}</th>
+                  <th>{t("storage.updated")}</th>
+                </tr>
+              </thead>
+              <tbody>
+                <For each={filteredFolders()}>
+                  {(f) => (
+                    <tr>
+                      <td class="mono">
+                        <div class="min-w-48 break-all">
+                          <A href={link(f)} class="link">
+                            {f.slice(prefix().length)}
+                          </A>
+                        </div>
+                      </td>
+                      <td class="text-xs text-muted">{t("storage.folder")}</td>
+                      <td />
+                      <td />
+                    </tr>
+                  )}
+                </For>
+                <For each={filteredObjects()}>
+                  {(o) => (
+                    <tr data-testid={`object-row-${o.name}`}>
+                      <td class="mono">
+                        <div class="min-w-48 break-all">
+                          <button
+                            type="button"
+                            class="link text-left"
+                            onClick={() => {
+                              setSelected(o.name);
+                              setDetailRefresh((v) => v + 1);
+                            }}
+                          >
+                            {o.name.slice(prefix().length)}
+                          </button>
+                        </div>
+                      </td>
+                      <td>{formatSize(o.size)}</td>
+                      <td class="mono text-xs">{o.contentType}</td>
+                      <td class="mono text-xs whitespace-nowrap">
+                        {o.updated}
+                        <RelativeTime value={o.updated} />
+                      </td>
+                    </tr>
+                  )}
+                </For>
+              </tbody>
+            </table>
+          </div>
           <Show when={list.nextToken()}>
             <AsyncButton class="btn mt-2" onClick={list.more}>
               {t("storage.more")}

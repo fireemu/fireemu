@@ -74,7 +74,7 @@ async function callback(req,res){const mode=req.headers['x-mode']||'normal',tag=
  if(mode==='hold')await wait(tag);
  if(mode==='throw')throw Error('fixture');
  if(mode==='return-open'){setTimeout(()=>res.end('later'),120);return;}
- if(!res.destroyed&&!res.writableEnded)res.json({tag,body:req.body,rawBytes:req.rawBody?.length,secret:req.headers['x-fireemu-runner-secret']||null,rawHeaders:req.rawHeaders});record({event:'settled',tag});}
+ if(!res.destroyed&&!res.writableEnded)res.json({tag,body:req.body,rawBytes:req.rawBody?.length,secret:req.headers['x-fireemu-runner-secret']||null,headersDistinct:req.headersDistinct,rawHeaders:req.rawHeaders});record({event:'settled',tag});}
 callback.__endpoint={platform:'gcfv2',httpsTrigger:{},secretEnvironmentVariables:[{key:'LOCAL_ONLY'}]};
 const task=async(req,res)=>callback(req,res);task.__endpoint={platform:'gcfv2',taskQueueTrigger:{},secretEnvironmentVariables:[{key:'LOCAL_ONLY'}]};
 function blocking(){}blocking.__endpoint={platform:'gcfv2',blockingTrigger:{eventType:'beforeSignIn'},secretEnvironmentVariables:[{key:'LOCAL_ONLY'}]};blocking.run=async e=>{record({event:'start',tag:e.data.tag,name:'blocking'});return {displayName:e.data.tag};};
@@ -139,8 +139,18 @@ test('decoded gzip body is preserved and unused reservation is returned',{timeou
  assert.equal((await f.call().result).status,200);await f.release(['gzip']);const r=await first.result;assert.equal(r.status,200);const actual=JSON.parse(r.text);assert.deepEqual(actual.body,value);assert.equal(actual.rawBytes,body.length);second.req.destroy();
 });
 for(const [ctype,body] of [['application/json','{"x":"日本語"}'],['text/plain','こんにちは'],['application/x-www-form-urlencoded','a=hello&b=1'],['application/octet-stream',Buffer.from([0,1,2,255])]]) {
- test(`valid ${ctype} preserves raw body and conceals capability`,{timeout:HARD_BACKSTOP_MS},async t=>{const f=await start(t),r=await f.call({headers:{'content-type':ctype},body}).result;assert.equal(r.status,200);const b=JSON.parse(r.text);assert.equal(b.rawBytes,Buffer.byteLength(body));assert.equal(b.secret,null);assert.ok(!b.rawHeaders.some(x=>String(x).toLowerCase()==='x-fireemu-runner-secret'));});
+ test(`valid ${ctype} preserves raw body and conceals capability`,{timeout:HARD_BACKSTOP_MS},async t=>{const f=await start(t),r=await f.call({headers:{'content-type':ctype},body}).result;assert.equal(r.status,200);const b=JSON.parse(r.text);assert.equal(b.rawBytes,Buffer.byteLength(body));assert.equal(b.secret,null);assert.equal(b.headersDistinct['x-fireemu-runner-secret'],undefined);assert.ok(!b.rawHeaders.some(x=>String(x).toLowerCase()==='x-fireemu-runner-secret'));});
 }
+test('prototype-colliding headers do not crash runner or poison headersDistinct',{timeout:HARD_BACKSTOP_MS},async t=>{
+ const f=await start(t),r=await f.call({headers:{constructor:'1',['__proto__']:'2',toString:'3','x-ok':'yes'},body:'{}'}).result;
+ assert.equal(r.status,200);const b=JSON.parse(r.text);
+ assert.deepEqual(b.headersDistinct['constructor'],['1']);
+ assert.deepEqual(Object.getOwnPropertyDescriptor(b.headersDistinct,'__proto__')?.value,['2']);
+ assert.deepEqual(b.headersDistinct['tostring'],['3']);
+ assert.deepEqual(b.headersDistinct['x-ok'],['yes']);
+ assert.equal(b.headersDistinct['x-fireemu-runner-secret'],undefined);
+ assert.equal((await f.call().result).status,200);assert.equal(f.alive(),true);
+});
 test('parser error and route mismatch do not strand reservations',{timeout:HARD_BACKSTOP_MS},async t=>{
  const f=await start(t);for(let i=0;i<8;i++){assert.equal((await f.call({body:'{'}).result).status,400);assert.equal((await f.call({name:'missing'}).result).status,404);}assert.equal((await f.call().result).status,200);
 });

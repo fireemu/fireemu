@@ -2313,11 +2313,21 @@ async function handleCallableDirect(spec, fn, req, res, verifiedAuth, verifiedAp
   }
 }
 
+function buildHeadersDistinct(rawHeaders) {
+  const distinct = Object.create(null);
+  if (Array.isArray(rawHeaders)) {
+    for (let i = 0; i + 1 < rawHeaders.length; i += 2) {
+      const key = String(rawHeaders[i]).toLowerCase();
+      const val = String(rawHeaders[i + 1]);
+      if (distinct[key] === undefined) distinct[key] = [val];
+      else distinct[key].push(val);
+    }
+  }
+  return distinct;
+}
+
 function stripInternalHeader(req, lowerName) {
   delete req.headers[lowerName];
-  if (Object.prototype.hasOwnProperty.call(req, "headersDistinct") && req.headersDistinct) {
-    delete req.headersDistinct[lowerName];
-  }
   if (Array.isArray(req.rawHeaders)) {
     let writeIdx = 0;
     for (let i = 0; i + 1 < req.rawHeaders.length; i += 2) {
@@ -2328,6 +2338,38 @@ function stripInternalHeader(req, lowerName) {
       }
     }
     req.rawHeaders.length = writeIdx;
+  }
+  // Install a null-prototype lazy getter instead of eagerly reading Node's prototype
+  // headersDistinct getter (which throws on headers like `constructor`/`__proto__` on
+  // Node <= 24.14.0 and reads stale kHeadersCount after rawHeaders is shortened).
+  if (Object.prototype.hasOwnProperty.call(req, "headersDistinct")) {
+    const desc = Object.getOwnPropertyDescriptor(req, "headersDistinct");
+    if (desc && "value" in desc && desc.value && typeof desc.value === "object") {
+      delete desc.value[lowerName];
+    }
+  } else if (Array.isArray(req.rawHeaders)) {
+    Object.defineProperty(req, "headersDistinct", {
+      configurable: true,
+      enumerable: true,
+      get() {
+        const distinct = buildHeadersDistinct(this.rawHeaders);
+        Object.defineProperty(this, "headersDistinct", {
+          value: distinct,
+          configurable: true,
+          enumerable: true,
+          writable: true,
+        });
+        return distinct;
+      },
+      set(value) {
+        Object.defineProperty(this, "headersDistinct", {
+          value,
+          configurable: true,
+          enumerable: true,
+          writable: true,
+        });
+      },
+    });
   }
 }
 

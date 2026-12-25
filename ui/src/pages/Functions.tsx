@@ -1327,7 +1327,7 @@ const Functions: Component = () => {
               }
             >
               <div class="table-scroll min-w-0">
-                <table class="table" data-testid="function-table">
+                <table class="table min-w-max whitespace-nowrap" data-testid="function-table">
                   <thead>
                     <tr>
                       <th>{t("functions.name")}</th>

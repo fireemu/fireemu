@@ -18,6 +18,8 @@
 // sees the request it always saw (the marker field is removed), and a real callable never carries
 // the mark, because the daemon has already refused or verified its credential.
 
+import { stripRequestHeaders } from "./strip-headers.mjs";
+
 /// The field the daemon sets on a request to a non-callable HTTP endpoint in the strict profile.
 export const VERIFIED_CREDENTIAL_HEADER = "x-fireemu-credential-verified";
 export const VERIFIED_APP_CHECK_HEADER = "x-fireemu-appcheck-verified";
@@ -33,20 +35,7 @@ export const UNVERIFIED_CREDENTIAL = "fireemu-unverified-credential";
 export function markNonCallableRequest(req, { strict, nonCallableHttp }) {
   const marker = req.headers?.[VERIFIED_CREDENTIAL_HEADER];
   const appCheckMarker = req.headers?.[VERIFIED_APP_CHECK_HEADER];
-  if (req.headers) {
-    for (const name of Object.keys(req.headers)) {
-      if ([VERIFIED_CREDENTIAL_HEADER, VERIFIED_APP_CHECK_HEADER].includes(name.toLowerCase())) delete req.headers[name];
-    }
-  }
-  if (Array.isArray(req.rawHeaders)) {
-    const kept = [];
-    for (let i = 0; i + 1 < req.rawHeaders.length; i += 2) {
-      if (![VERIFIED_CREDENTIAL_HEADER, VERIFIED_APP_CHECK_HEADER].includes(String(req.rawHeaders[i]).toLowerCase())) {
-        kept.push(req.rawHeaders[i], req.rawHeaders[i + 1]);
-      }
-    }
-    req.rawHeaders = kept;
-  }
+  stripRequestHeaders(req, [VERIFIED_CREDENTIAL_HEADER, VERIFIED_APP_CHECK_HEADER]);
   if (!nonCallableHttp && appCheckMarker === undefined) return false;
   Object.defineProperty(req, CONTEXT, {
     value: Object.freeze({ credentialVerified: !nonCallableHttp || !strict || marker === "1", appCheckVerified: appCheckMarker === "1" }),

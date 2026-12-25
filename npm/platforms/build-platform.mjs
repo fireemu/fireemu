@@ -84,6 +84,7 @@ export const RUNNER_FILES = [
   "diagnostic-output.mjs",
   "http-lifecycle.mjs",
   "http-admission.mjs",
+  "strip-headers.mjs",
   "invocation-error.mjs",
   "schedule-delivery.mjs",
   "task-auth.mjs",
