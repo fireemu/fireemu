@@ -163,6 +163,10 @@ def main():
                         raise AssertionError("Unexpected ready file")
                     if binary == reference:
                         assert actual == expected, (message[:90], result.returncode, result.stderr[:180])
+                    elif message.startswith("unknown config key appCheck.services."):
+                        hint = (b" (supported: auth, firestore, storage; callable Functions enforce per function; "
+                                b"RTDB enforcement and limited-use token replay protection are not implemented)")
+                        assert actual == (1, b"", expected[2][:-1] + hint + b"\n"), (args[0], actual)
                     elif actual != expected:
                         failures.append((args[0], message[:60], len(expected[2]), result.returncode, len(actual[2]), actual[2][:160]))
                 compared += 1

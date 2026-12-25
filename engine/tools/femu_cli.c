@@ -2093,6 +2093,7 @@ static int cmd_up(int argc, char **argv) {
   femu_product_selection_t selection;
   (void)femu_product_selection_parse(NULL, &selection, NULL, 0U);
   const char *import_dir = NULL, *export_dir = NULL;
+  const char *pubsub_export_note = "";
   bool export_to_import = false;
   bool no_config_discovery = false;
   const char *hosting_roots_path = NULL;
@@ -2636,6 +2637,8 @@ static int cmd_up(int argc, char **argv) {
       cfg.product_ports[FEMU_UI_PRODUCT_SLOT].best_effort = !pinned;
     }
     if (cfg.product_ports[FEMU_PRODUCT_PUBSUB].enabled) {
+      pubsub_export_note = "note: archive exports exclude Pub/Sub topics and subscriptions. For a Test World checkpoint, "
+                           "use POST /v1/sessions/default/snapshots in the same running daemon.\n";
       /* `configured_pubsub_handle` (daemon.rs:3040): the profile, the token, the dead-letter grant rule, the project
        * numbers and the push redelivery floor. */
       femu_ps_settings_t *ps = &owned->pubsub;
@@ -2893,6 +2896,7 @@ static int cmd_up(int argc, char **argv) {
         export_dir += cli_export_prefix(export_dir, strlen(export_dir));
         printf("exported to %s/%s\n", cwd, export_dir);
       }
+      fputs(pubsub_export_note, stdout);
     }
   }
   if (destination.parent >= 0) (void)close(destination.parent);

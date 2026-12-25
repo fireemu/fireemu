@@ -546,6 +546,8 @@ Pass `--project` explicitly: the export command does not infer it from `GCLOUD_P
 
 Reset retires the old listener and locator and creates fresh credentials. Import inputs are copied at creation, so subsequent edits or removal of the caller's export directory do not change reset behavior. Dispose removes world-owned files and listeners; exports placed outside `world.directory` remain caller-owned. Export security and I/O failures reject `world.run` with the command’s exit status and error output.
 
+The `--export-on-exit` archive excludes Pub/Sub topics and subscriptions, so `--import` cannot restore them. To capture them in a Test World checkpoint, send `POST /v1/sessions/default/snapshots` with `{"name":"baseline"}` to the control API. Restore the checkpoint in the same running daemon. It expires when the daemon stops.
+
 This export covers Auth users and password credentials, Firestore documents, Storage object bytes and metadata, and Realtime Database data (select `database` in `services`; `world.endpoints.database` and `FIREBASE_DATABASE_EMULATOR_HOST` route to it). It is not a whole-world snapshot: App Check state, virtual clocks, Functions process state and validity of previously issued tokens are not preserved by this workflow.
 
 ## Cloning a seeded world via HTTP (`/v1/worlds`)

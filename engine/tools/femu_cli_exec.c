@@ -17,6 +17,7 @@
 #include "femu_svc_ascii.h"
 #include "femu_cli_hub_clients.h"
 #include "femu_appcheck.h"
+#include "femu_cli_display.h"
 #include "femu_functions.h"
 #include "femu_functions_discovery.h"
 #include "femu_functions_python.h"
@@ -109,6 +110,7 @@ typedef struct {
   char numeric[DATACONNECT][6];
   bool owner_stdin, plan, json, deny, quiet, no_discovery, ui;
   bool allowed[ROUTES], denied[ROUTES], started[DATACONNECT + 1];
+  char appcheck_note[256];
   const char *port[DATACONNECT], *reason[DATACONNECT], *note[DATACONNECT];
   char address[DATACONNECT][64];
   char *values[ROUTES], *display[ROUTES], *warnings[ROUTES];
@@ -605,6 +607,12 @@ static bool resolve(execution *x) {
   }
   femu_appcheck_select(appcheck, mask, cfg->profile.kind == FEMU_PROFILE_STRICT);
   x->started[APPCHECK] = femu_appcheck_is_served(appcheck);
+  snprintf(x->appcheck_note, sizeof(x->appcheck_note),
+           "shares the Auth or control listener; appCheck.services: auth=%s, firestore=%s, storage=%s; "
+           "RTDB enforcement and limited-use token replay protection are not implemented",
+           cli_mode_names[banner_mode(femu_appcheck_selected_mode(appcheck, FEMU_APPCHECK_SVC_AUTH))],
+           cli_mode_names[banner_mode(femu_appcheck_selected_mode(appcheck, FEMU_APPCHECK_SVC_FIRESTORE))],
+           cli_mode_names[banner_mode(femu_appcheck_selected_mode(appcheck, FEMU_APPCHECK_SVC_STORAGE))]);
   femu_appcheck_destroy(appcheck);
   x->reason[APPCHECK] = "App Check is not available for this selection";
   x->started[PUBSUB] = femu_exec_optional_product(x->only != NULL, sel.named[FEMU_PRODUCT_PUBSUB], x->port[PUBSUB] != NULL,
@@ -662,7 +670,7 @@ static bool resolve(execution *x) {
   }
   if (x->started[APPCHECK]) {
     strcpy(x->address[APPCHECK], x->started[AUTH] ? x->address[AUTH] : "127.0.0.1 (the control listener, a free port)");
-    x->note[APPCHECK] = "shares the Auth or control listener";
+    x->note[APPCHECK] = x->appcheck_note;
   }
   return true;
 }

@@ -143,7 +143,11 @@ When a Functions codebase is loaded, Fireemu starts a Cloud Tasks emulator at `1
 
 ### Pub/Sub features not supported
 
-Schemas, BigQuery and Cloud Storage subscription delivery, and some APIs such as `UpdateTopic` are not supported. Under the emulator profile, `UpdateTopic` changes the fields described under [Topic message storage policy](#topic-message-storage-policy) and [Topic key name and tags](#topic-key-name-and-tags).
+The gRPC `SchemaService` methods, including `createSchema` and `validateSchema`, return `UNIMPLEMENTED`. Creating a topic with `schema_settings` (`schemaSettings` in REST) also returns `UNIMPLEMENTED`. Schema validation is outside the emulator's scope.
+
+The `--export-on-exit` archive excludes Pub/Sub topics and subscriptions, so `--import` cannot restore them. To capture them in a Test World checkpoint, send `POST /v1/sessions/default/snapshots` with `{"name":"baseline"}` to the control API. Restore the checkpoint in the same running daemon. It expires when the daemon stops.
+
+BigQuery and Cloud Storage subscription delivery, and some APIs such as `UpdateTopic` are not supported. Under the emulator profile, `UpdateTopic` changes the fields described under [Topic message storage policy](#topic-message-storage-policy) and [Topic key name and tags](#topic-key-name-and-tags).
 
 ### Fields the `strict` profile refuses
 
