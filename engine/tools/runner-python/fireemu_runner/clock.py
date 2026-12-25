@@ -110,7 +110,11 @@ class RuntimeClock:
         def _virtual_time() -> float:
             # gRPC passes absolute deadlines to C-core, which uses the system clock.
             # Check the caller at use time so lazy imports need no global import hook.
-            if sys._getframe(1).f_globals.get("__name__", "").startswith("grpc."):
+            try:
+                caller = sys._getframe(1).f_globals.get("__name__", "")
+            except ValueError:
+                caller = ""
+            if caller == "grpc" or caller.startswith("grpc."):
                 return _REAL_TIME()
             return clock.current_instant_nanos() / _NANOS_PER_SEC
 

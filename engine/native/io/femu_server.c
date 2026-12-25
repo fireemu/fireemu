@@ -5082,9 +5082,10 @@ static void send_host_refusal_http1(femu_server_t *srv, femu_conn_t *c, const fe
                    femu_slice_from_cstr(body), false);
 }
 
-/* The App Check exchange and JWKS are public even under the control API prefix. */
+/* The App Check exchange and public key endpoints are public even under the control API prefix. */
 static bool remote_control_path(femu_slice_t path) {
   if (femu_appcheck_is_route(path)) return project_management_route(path);
+  if (femu_bearer_is_jwks_path(path)) return false;
   return (path.len >= 4U && memcmp(path.ptr, "/v1/", 4U) == 0) ||
          (path.len >= 8U && memcmp(path.ptr, "/health/", 8U) == 0) ||
          femu_slice_eq(path, femu_slice_from_cstr("/reset"));

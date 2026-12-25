@@ -333,7 +333,7 @@ export async function supervise({
     };
     const reader = new Reader(message => {
       if (stopped || worker.failed) return;
-      if (message.type === "sources:refresh" || message.type === "sources:published" || message.type === "python:refresh") return;
+      if (message.type === "sources:refresh" || message.type === "sources:published" || message.type === "sources:rejected" || message.type === "python:refresh") return;
       if (base?.python && message.type === "python:failure") return fail(new Error(message.message));
       if (message.type === "hello") {
         if (spec && !message.manifest.functions.some(f => f.name === spec.name)) {
@@ -890,7 +890,7 @@ export async function supervise({
       } catch (error) {
         if (stopped) return;
         if (!base.python) console.error("[functions] reload refused:", base.name, error.message);
-        emit({ type: base.python ? "python:refresh" : "sources:rejected", index, failure: error.message.slice(0, 1024) });
+        emit({ type: base.python ? "python:refresh" : "sources:rejected", index, failure: String(error?.message ?? error).slice(0, 1024) });
       }
     }
     if (!stopped) watcher = setTimeout(scan, 300);

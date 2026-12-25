@@ -186,16 +186,23 @@ export const subscribe = (
     let delay = 250;
     let abort: () => void;
     const connect = () => {
-      const started = performance.now();
-      abort = subscribe(path, onEvent, (error) => {
-        if (stopped) return;
-        onClose(error);
-        if (stopped) return;
-        // A stream repeatedly closing just after ready must still back off.
-        if (performance.now() - started >= 10000) delay = 250;
-        timer = window.setTimeout(connect, delay);
-        delay = Math.min(delay * 2, 10000);
-      });
+      let readyAt = 0;
+      abort = subscribe(
+        path,
+        (event) => {
+          if (event.event === "ready") readyAt = performance.now();
+          onEvent(event);
+        },
+        (error) => {
+          if (stopped) return;
+          onClose(error);
+          if (stopped) return;
+          // Reset backoff only after a watch stream stayed ready for at least 10 s.
+          if (readyAt > 0 && performance.now() - readyAt >= 10000) delay = 250;
+          timer = window.setTimeout(connect, delay);
+          delay = Math.min(delay * 2, 10000);
+        },
+      );
     };
     connect();
     return () => {
