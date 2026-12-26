@@ -1537,3 +1537,291 @@ static FEMU_TEST_NOINLINE void test_fs_pipeline_sources(void) {
   femu_services_destroy(&svc);
   femu_btree_destroy(&tree);
 }
+
+static bool fsc_pb_get(const uint8_t *, size_t, unsigned, size_t, const uint8_t **, size_t *, uint64_t *);
+#define DML_SOURCE "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/src\"}]},"
+#define DML_TARGET "{\"name\":\"insert\",\"options\":{\"collection\":{\"referenceValue\":\"/dst\"}}}"
+#define DML_END "]}}}"
+static FEMU_TEST_NOINLINE void test_fs_pipeline_dml(void) {
+  /* PICT rows plus the remaining triples. */
+  static const unsigned cases[][3] = {{0,0,0},{0,0,1},{1,1,1},{0,1,0},{1,0,0},{1,0,1},{0,1,1},{1,1,0}};
+  for (size_t i = 0; i < sizeof(cases)/sizeof(*cases); ++i) {
+    bool upsert = cases[i][0], exists = cases[i][1], duplicate = cases[i][2];
+    femu_cow_btree_t tree;
+    femu_btree_init(&tree);
+    femu_services_t svc;
+    CHECK(femu_services_init(&svc, &tree));
+    svc.profile.firestore_enterprise = true;
+    femu_arena_t arena;
+    CHECK(femu_arena_init(&arena, 262144U));
+    femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+    femu_slice_t body;
+#define DML_REQ(method,path,data) fsc_req(&svc, &arena, now, method, FSC_DOCS path, "", "owner", data, &body)
+#define DML_RUN(data) DML_REQ("POST",":executePipeline",data)
+    CHECK(DML_REQ("PATCH","/src/a","{\"fields\":{\"v\":{\"stringValue\":\"a\"}}}") == 200);
+    CHECK(DML_REQ("PATCH","/src/b","{\"fields\":{\"v\":{\"stringValue\":\"b\"}}}") == 200);
+    if (exists) CHECK(DML_REQ("PATCH","/dst/b","{\"fields\":{\"obsolete\":{\"stringValue\":\"old\"}}}") == 200);
+    CHECK(DML_RUN(DML_SOURCE DML_TARGET ",{\"name\":\"limit\",\"args\":[{\"integerValue\":1}]}" DML_END) == 400);
+    char req[1024];
+    snprintf(req,sizeof(req), DML_SOURCE
+      "{\"name\":\"sort\",\"args\":[{\"mapValue\":{\"fields\":{\"direction\":{\"stringValue\":\"ascending\"},\"expression\":{\"fieldReferenceValue\":\"v\"}}}}]},"
+      "{\"name\":\"%s\",\"options\":{\"collection\":{\"referenceValue\":\"/dst\"},\"document_id\":{%s}},\"args\":[%s]}" DML_END,
+      upsert ? "upsert" : "insert", duplicate ? "\"stringValue\":\"b\"" : "\"fieldReferenceValue\":\"v\"",
+      upsert ? "{\"mapValue\":{\"fields\":{\"copy\":{\"fieldReferenceValue\":\"v\"}}}}" : "");
+    r3_fs_stage_log_t log = {0};
+    svc.on_fs_stage_mutated = r3_fs_stage_recorder;
+    svc.trigger_ctx = &log;
+    uint64_t before = svc.mutation_seq;
+    bool fail = !upsert && (exists || duplicate);
+    CHECK(DML_RUN(req) == (fail ? 409 : 200));
+    CHECK(fsc_has(body, fail ? "ALREADY_EXISTS" : "executionTime"));
+    unsigned applied = fail ? (duplicate && exists ? 0U : 1U) : 2U;
+    CHECK(log.calls == applied);
+    CHECK(svc.mutation_seq == before + applied);
+    svc.on_fs_stage_mutated = NULL;
+    svc.trigger_ctx = NULL;
+    CHECK(DML_REQ("GET","/dst/a","") == (duplicate ? 404 : 200));
+    CHECK(DML_REQ("GET","/dst/b","") == 200);
+    if (!fail) CHECK(fsc_has(body,"\"stringValue\":\"b\"") && fsc_has(body,"updateTime") && (!upsert || fsc_has(body,"\"copy\"")));
+    else if (exists) CHECK(fsc_has(body,"old"));
+    if (upsert && exists) CHECK(!fsc_has(body,"obsolete"));
+    if (i == 0) {
+#define DML_MAP "{\"functionValue\":{\"name\":\"map\",\"args\":[{\"fieldReferenceValue\":\"v\"},{\"integerValue\":\"1\"}]}}"
+#define DML_ONE "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/one\"}]},"
+      CHECK(DML_RUN("{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/src\"}]}]}}}") == 200);
+      CHECK(DML_RUN("{\"readTime\":\"2025-01-01T00:00:00Z\",\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/one\"}]}," DML_TARGET DML_END) == 400);
+      static const char *bad_outputs[] = {
+        "{\"options\":{\"collection\":{\"stringValue\":\"/out\"}}}",
+        "{\"options\":{\"collection\":{\"referenceValue\":\"\"}}}",
+        "{\"options\":{\"collection\":{\"referenceValue\":\"out\"}}}",
+        "{\"options\":{\"collection\":{\"referenceValue\":\"/out\\u0000tail\"}}}",
+        "{\"options\":{\"collection\":{\"referenceValue\":\"/____\"}}}",
+        "{\"options\":{\"transformations\":{\"stringValue\":\"x\"}}}",
+        "{\"args\":[{\"mapValue\":{\"fields\":{\"__bad__\":{\"stringValue\":\"x\"}}}}]}",
+        "{\"args\":[{\"mapValue\":{\"fields\":{\"x..y\":{\"stringValue\":\"x\"}}}}]}"
+      };
+      for (size_t bad = 0; bad < sizeof(bad_outputs)/sizeof(*bad_outputs); ++bad) {
+        snprintf(req,sizeof(req),DML_ONE "{\"name\":\"upsert\",%s" DML_END,bad_outputs[bad]+1);
+        CHECK(DML_RUN(req) == 400);
+      }
+      CHECK(DML_RUN(DML_ONE "{\"name\":\"upsert\",\"options\":{\"transformations\":{\"mapValue\":{\"fields\":{}}}}}" DML_END) == 200);
+      for (unsigned rows = 0; rows <= 1; ++rows) {
+        if (rows) CHECK(DML_REQ("PATCH","/one/__id7__","{\"fields\":{\"v\":{\"stringValue\":\"key\"}}}") == 200);
+        CHECK(DML_RUN(DML_ONE "{\"name\":\"upsert\",\"args\":[{\"mapValue\":{\"fields\":{\"x\":" DML_MAP "}}}]}" DML_END) == 400);
+        CHECK(DML_RUN(DML_ONE "{\"name\":\"insert\",\"options\":{\"collection\":{\"referenceValue\":\"/out\"},\"documentId\":" DML_MAP "}}" DML_END) == 400);
+      }
+      svc.profile.kind = FEMU_PROFILE_STRICT;
+      CHECK(DML_RUN(DML_ONE "{\"name\":\"upsert\",\"options\":{\"collection\":{\"referenceValue\":\"/out\"}}}" DML_END) == 200);
+      CHECK(DML_REQ("GET","/out/__id7__","") == 200 && fsc_has(body,"key"));
+      CHECK(DML_RUN(DML_ONE "{\"name\":\"insert\",\"options\":{\"collection\":{\"referenceValue\":\"/out\"},\"documentId\":{\"stringValue\":\"__id07__\"}}}" DML_END) == 400);
+      svc.profile.kind = FEMU_PROFILE_EMULATOR;
+      CHECK(DML_RUN(DML_ONE "{\"name\":\"insert\",\"options\":{\"collection\":{\"referenceValue\":\"/out\"},\"documentId\":{\"stringValue\":\"x/y/z\"}}}" DML_END) == 400);
+      CHECK(DML_REQ("GET","/out/x/y/z","") == 404);
+      CHECK(DML_RUN(DML_ONE "{\"name\":\"insert\",\"options\":{\"collection\":{\"referenceValue\":\"/out\"},\"documentId\":{\"integerValue\":\"1\"}}}" DML_END) == 400);
+#undef DML_ONE
+#undef DML_MAP
+      CHECK(DML_RUN(DML_SOURCE DML_TARGET DML_END) == 200);
+      CHECK(fsc_has(body,"documents_modified") && fsc_has(body,"\"integerValue\":\"2\""));
+      CHECK(DML_RUN(DML_SOURCE "{\"name\":\"insert\"}" DML_END) == 409);
+      CHECK(DML_RUN(DML_SOURCE "{\"name\":\"upsert\",\"options\":{\"collection\":{\"referenceValue\":\"/out\"},\"documentId\":{\"stringValue\":\"x/y\"}}}" DML_END) == 400);
+      CHECK(DML_RUN(DML_SOURCE "{\"name\":\"upsert\",\"options\":{\"collection\":{\"referenceValue\":\"/out\"},\"unknown\":{\"booleanValue\":true}}}" DML_END) == 400);
+      CHECK(DML_RUN(DML_SOURCE "{\"name\":\"upsert\",\"args\":[{\"mapValue\":{\"fields\":{\"processed\":{\"booleanValue\":true}}}}]}" DML_END) == 200);
+      CHECK(DML_REQ("GET","/src/a","") == 200 && fsc_has(body,"processed"));
+#define DML_COPY "{\"name\":\"upsert\",\"options\":{\"collection\":{\"referenceValue\":\"/held\"}}}"
+      /* A dropped response cannot leave an unannounced transaction holding locks. */
+      uint64_t minted = 0;
+      svc.rest_handoff = &minted;
+      snprintf(req,sizeof(req),"{\"newTransaction\":{\"readWrite\":{}},%s",&(DML_SOURCE DML_COPY DML_END)[1]);
+      CHECK(DML_RUN(req) == 200 && fsc_has(body,"transaction"));
+      CHECK(minted && minted == svc.txs[0].tx_id && svc.txs[0].pipeline_count == 2);
+      femu_services_cancel_rest_tx(&svc, minted);
+      CHECK(!svc.txs[0].pipeline_writes && !svc.txs[0].pipeline_count);
+      svc.rest_handoff = NULL;
+      for (unsigned commit = 0; commit < 2; ++commit) {
+        CHECK(DML_REQ("POST",":beginTransaction","{}") == 200);
+        femu_json_val_t begun;
+        CHECK(femu_json_parse(body, &arena, &begun) == FEMU_JSON_OK);
+        const femu_json_val_t *id = femu_json_object_get(&begun, femu_slice_from_cstr("transaction"));
+        CHECK(id && id->kind == FEMU_JSON_STRING);
+        char token[256];
+        snprintf(token,sizeof(token),"\"transaction\":\"%.*s\"", (int)id->u.str_val.len, (const char *)id->u.str_val.ptr);
+        snprintf(req,sizeof(req),"{%s,%s",token, &(DML_SOURCE DML_COPY DML_END)[1]);
+        CHECK(DML_RUN(req) == 200 && fsc_has(body,"documents_modified"));
+        CHECK(DML_REQ("GET","/held/a","") == 404);
+        CHECK(DML_RUN(req) == 400 && fsc_has(body,"FAILED_PRECONDITION"));
+        snprintf(req,sizeof(req),"{%s}",token);
+        if (commit) {
+          snprintf(req,sizeof(req),"{%s,\"writes\":[{\"delete\":\"" FSC_NAME "/extra/old\"},{\"update\":{\"name\":\"" FSC_NAME "/extra/new\"}}]}",token);
+          CHECK(DML_REQ("POST",":commit",req) == 200);
+          femu_json_val_t reply;
+          CHECK(femu_json_parse(body,&arena,&reply) == FEMU_JSON_OK);
+          const femu_json_val_t *results = femu_json_object_get(&reply,femu_slice_from_cstr("writeResults"));
+          const femu_json_val_t *stamp = femu_json_object_get(&reply,femu_slice_from_cstr("commitTime"));
+          CHECK(results && results->kind == FEMU_JSON_ARRAY && results->u.array_val.count == 2);
+          CHECK(!femu_json_object_get(results->u.array_val.items,femu_slice_from_cstr("updateTime")));
+          const femu_json_val_t *updated = femu_json_object_get(results->u.array_val.items+1,femu_slice_from_cstr("updateTime"));
+          CHECK(stamp && updated && stamp->kind == FEMU_JSON_STRING && updated->kind == FEMU_JSON_STRING &&
+                femu_slice_eq(stamp->u.str_val,updated->u.str_val));
+          CHECK(DML_REQ("GET","/held/a","") == 200 && fsc_has(body,"processed"));
+        } else {
+          CHECK(DML_REQ("POST",":rollback",req) == 200);
+          CHECK(DML_REQ("GET","/held/a","") == 404);
+        }
+      }
+      snprintf(req,sizeof(req),"{\"autoCommitTransaction\":true,\"newTransaction\":{\"readWrite\":{}},%s",
+               &(DML_SOURCE DML_COPY DML_END)[1]);
+      CHECK(DML_RUN(req) == 200);
+      snprintf(req,sizeof(req),"{\"newTransaction\":{\"readOnly\":{}},%s",&(DML_SOURCE DML_COPY DML_END)[1]);
+      CHECK(DML_RUN(req) == 400);
+#undef DML_COPY
+      CHECK(DML_RUN(DML_SOURCE "{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"v\":{\"fieldReferenceValue\":\"v\"}}}}]},{\"name\":\"upsert\"}" DML_END) == 400);
+      CHECK(DML_RUN(DML_SOURCE "{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"v\":{\"fieldReferenceValue\":\"v\"}}}}]},{\"name\":\"upsert\",\"options\":{\"collection\":{\"referenceValue\":\"/out\"}}}" DML_END) == 400);
+      CHECK(DML_RUN(DML_SOURCE "{\"name\":\"insert\",\"options\":{\"collection\":{\"referenceValue\":\"/ids\"},\"document_id\":{\"functionValue\":{\"name\":\"concat\",\"args\":[{\"stringValue\":\"item-\"},{\"fieldReferenceValue\":\"v\"}]}}}}" DML_END) == 200);
+      CHECK(DML_REQ("GET","/ids/item-a","") == 200 && fsc_has(body,"processed"));
+      uint8_t val[64], option[96], stage[160], pipeline[256], wrapped[300], pb[400], *framed = NULL;
+      size_t vn = m5_pb_cstr(val, 5U, "/src"), sn = m5_pb_cstr(stage, 1U, "collection");
+      sn += m5_pb_bytes(stage + sn, 2U, val, vn);
+      size_t pn = m5_pb_bytes(pipeline, 1U, stage, sn);
+      sn = m5_pb_cstr(stage, 1U, "upsert");
+      vn = m5_pb_cstr(val, 5U, "/grpc");
+      size_t on = m5_pb_cstr(option, 1U, "collection");
+      on += m5_pb_bytes(option + on, 2U, val, vn);
+      sn += m5_pb_bytes(stage + sn, 3U, option, on);
+      pn += m5_pb_bytes(pipeline + pn, 1U, stage, sn);
+      size_t wn = m5_pb_bytes(wrapped, 1U, pipeline, pn), rn = m5_pb_cstr(pb, 1U, "projects/p1/databases/(default)");
+      rn += m5_pb_bytes(pb + rn, 2U, wrapped, wn);
+      const char *message = NULL;
+      size_t len = 0;
+      bool mutated = false;
+      uint32_t status = 99;
+      CHECK(femu_services_dispatch_grpc_framed(&svc, femu_slice_from_cstr("/google.firestore.v1.Firestore/ExecutePipeline"),
+          femu_slice_from_cstr("Bearer owner"), femu_slice_from_bytes(pb, rn), now, &arena, &status, &message, &framed, &len, &mutated));
+      CHECK(status == 0);
+      CHECK(mutated && len > 5 && fsc_has(femu_slice_from_bytes(framed,len),"documents_modified"));
+      free(framed);
+      CHECK(DML_REQ("GET","/grpc/b","") == 200);
+      /* Pulling a frame precedes the transport's final DATA chunk. */
+      minted = 0;
+      svc.rest_handoff = &minted;
+      femu_grpc_producer_t *producer = NULL;
+      const uint8_t read_write[] = {0x1aU, 0U};
+      rn += m5_pb_bytes(pb + rn, 6U, read_write, sizeof(read_write));
+      CHECK(femu_services_dispatch_grpc_streaming(&svc, femu_slice_from_cstr("/google.firestore.v1.Firestore/ExecutePipeline"),
+          femu_slice_from_cstr("Bearer owner"), femu_slice_from_bytes(pb, rn), now, &arena, &status, &message, &framed, &len, &mutated, &producer));
+      CHECK(status == 0 && producer && minted && !mutated);
+      CHECK(femu_grpc_producer_next(producer, &framed, &len, NULL) && len > 5 && framed[5] == 10);
+      free(framed);
+      femu_services_cancel_rest_tx(&svc, minted);
+      femu_grpc_producer_free(producer);
+      svc.rest_handoff = NULL;
+      /* Commit two explicit writes after the two buffered rows. */
+      CHECK(femu_services_dispatch_grpc_framed(&svc, femu_slice_from_cstr("/google.firestore.v1.Firestore/ExecutePipeline"),
+          femu_slice_from_cstr("Bearer owner"), femu_slice_from_bytes(pb, rn), now, &arena, &status, &message, &framed, &len, &mutated));
+      const uint8_t *token_bytes, *result, *stamp, *updated;
+      size_t tn, result_n, stamp_n, updated_n;
+      CHECK(!status && len > 5 && fsc_pb_get(framed+5,len-5,1,0,&token_bytes,&tn,NULL));
+      rn = m5_pb_cstr(pb,1,"projects/p1/databases/(default)");
+      sn = m5_pb_cstr(stage,2,FSC_NAME "/extra/new");
+      rn += m5_pb_bytes(pb+rn,2,stage,sn);
+      vn = m5_pb_cstr(val,1,FSC_NAME "/extra/grpc");
+      sn = m5_pb_bytes(stage,1,val,vn);
+      rn += m5_pb_bytes(pb+rn,2,stage,sn);
+      rn += m5_pb_bytes(pb+rn,3,token_bytes,tn);
+      free(framed);
+      CHECK(femu_services_dispatch_grpc_unary(&svc,femu_slice_from_cstr("/google.firestore.v1.Firestore/Commit"),
+          femu_slice_from_cstr("Bearer owner"),femu_slice_from_bytes(pb,rn),now,&arena,&status,&message,&body));
+      CHECK(!status && fsc_pb_get(body.ptr,body.len,2,0,&stamp,&stamp_n,NULL) && stamp_n);
+      CHECK(fsc_pb_get(body.ptr,body.len,1,0,&result,&result_n,NULL) && !result_n);
+      CHECK(fsc_pb_get(body.ptr,body.len,1,1,&result,&result_n,NULL) && fsc_pb_get(result,result_n,1,0,&updated,&updated_n,NULL));
+      CHECK(updated_n == stamp_n && !memcmp(updated,stamp,stamp_n) && !fsc_pb_get(body.ptr,body.len,1,2,NULL,NULL,NULL));
+      CHECK(DML_REQ("GET","/extra/grpc","") == 200 && DML_REQ("GET","/extra/new","") == 404);
+      sn = m5_pb_cstr(stage, 1U, "insert");
+      vn = m5_pb_cstr(val, 5U, "/src");
+      size_t input = m5_pb_cstr(option, 1U, "collection");
+      input += m5_pb_bytes(option + input, 2U, val, vn);
+      pn = m5_pb_bytes(pipeline, 1U, option, input);
+      pn += m5_pb_bytes(pipeline + pn, 1U, stage, sn);
+      wn = m5_pb_bytes(wrapped, 1U, pipeline, pn);
+      rn = m5_pb_cstr(pb, 1U, "projects/p1/databases/(default)");
+      rn += m5_pb_bytes(pb + rn, 2U, wrapped, wn);
+      framed = NULL;
+      CHECK(femu_services_dispatch_grpc_framed(&svc, femu_slice_from_cstr("/google.firestore.v1.Firestore/ExecutePipeline"),
+          femu_slice_from_cstr("Bearer owner"), femu_slice_from_bytes(pb, rn), now, &arena, &status, &message, &framed, &len, &mutated));
+      CHECK(status == FEMU_GRPC_ALREADY_EXISTS && !mutated && !framed);
+      CHECK(femu_services_set_rules(&svc,femu_slice_from_cstr(
+          "rules_version = '2'; service cloud.firestore { match /databases/{db}/documents {"
+          " match /src/{id} { allow read: if true; } match /allowed/{id} { allow create: if true; } } }"),NULL,NULL) == FEMU_CEL_OK);
+      const char *client = DML_SOURCE "{\"name\":\"upsert\",\"options\":{\"collection\":{\"referenceValue\":\"/allowed\"}}}" DML_END;
+      CHECK(fsc_req(&svc,&arena,now,"POST",FSC_DOCS ":executePipeline","",NULL,client,&body) == 200);
+      CHECK(fsc_req(&svc,&arena,now,"POST",FSC_DOCS ":executePipeline","",NULL,client,&body) == 403);
+#define DML_CLIENT(data) fsc_req(&svc,&arena,now,"POST",FSC_DOCS ":executePipeline","",NULL,data,&body)
+#define DML_RULES(read,write) CHECK(femu_services_set_rules(&svc,femu_slice_from_cstr( \
+          "rules_version = '2'; service cloud.firestore { match /databases/{db}/documents {" \
+          " match /src/{id} { allow read: if " read "; } match /allowed/{id} { allow " write "; } } }"),NULL,NULL) == FEMU_CEL_OK)
+      CHECK(DML_CLIENT("{\"structuredPipeline\":{\"pipeline\":{\"stages\":[]}}}") == 403);
+      CHECK(DML_CLIENT(DML_SOURCE "{\"name\":\"limit\",\"args\":[]}" DML_END) == 403);
+      /* A malformed selector must not reveal read validation to a non-owner. */
+      pn = m5_pb_bytes(pipeline,1,option,input);
+      wn = m5_pb_bytes(wrapped,1,pipeline,pn);
+      rn = m5_pb_cstr(pb,1,"projects/p1/databases/(default)");
+      rn += m5_pb_bytes(pb+rn,2,wrapped,wn);
+      rn += m5_pb_bytes(pb+rn,5,val,0);
+      CHECK(femu_services_dispatch_grpc_framed(&svc,femu_slice_from_cstr("/google.firestore.v1.Firestore/ExecutePipeline"),
+          femu_slice_from_cstr(""),femu_slice_from_bytes(pb,rn),now,&arena,&status,&message,&framed,&len,&mutated));
+      CHECK(status == FEMU_GRPC_PERMISSION_DENIED && !framed && !mutated);
+      DML_RULES("false","write: if true");
+      CHECK(DML_CLIENT(client) == 403);
+      CHECK(DML_CLIENT("{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"documents\",\"args\":[{\"referenceValue\":\"/src/a\"}]},{\"name\":\"insert\",\"options\":{\"collection\":{\"referenceValue\":\"/allowed\"}}}" DML_END) == 403);
+      DML_RULES("true","update: if true");
+      CHECK(DML_CLIENT(client) == 200);
+      CHECK(DML_REQ("DELETE","/allowed/b","") == 200);
+      CHECK(DML_CLIENT(client) == 403);
+      DML_RULES("true","write: if true");
+      CHECK(DML_CLIENT(client) == 200);
+      size_t source_len = pn;
+      for (unsigned create = 0; create < 2; ++create) {
+        pn = source_len;
+        sn = m5_pb_cstr(stage,1,create ? "insert" : "upsert");
+        vn = m5_pb_cstr(val,5,"/allowed");
+        on = m5_pb_cstr(option,1,"collection");
+        on += m5_pb_bytes(option+on,2,val,vn);
+        sn += m5_pb_bytes(stage+sn,3,option,on);
+        pn += m5_pb_bytes(pipeline+pn,1,stage,sn);
+        wn = m5_pb_bytes(wrapped,1,pipeline,pn);
+        rn = m5_pb_cstr(pb,1,"projects/p1/databases/(default)");
+        rn += m5_pb_bytes(pb+rn,2,wrapped,wn);
+        CHECK(femu_services_dispatch_grpc_framed(&svc,femu_slice_from_cstr("/google.firestore.v1.Firestore/ExecutePipeline"),
+            femu_slice_from_cstr(""),femu_slice_from_bytes(pb,rn),now,&arena,&status,&message,&framed,&len,&mutated));
+        CHECK(!status && framed && len > 5);
+        free(framed);
+      }
+      CHECK(DML_REQ("DELETE","/allowed/a","") == 200 && DML_REQ("DELETE","/allowed/b","") == 200);
+      DML_RULES("true","write: if id == 'a'");
+      const char *ordered = DML_SOURCE
+        "{\"name\":\"sort\",\"args\":[{\"mapValue\":{\"fields\":{\"direction\":{\"stringValue\":\"ascending\"},\"expression\":{\"fieldReferenceValue\":\"v\"}}}}]},"
+        "{\"name\":\"upsert\",\"options\":{\"collection\":{\"referenceValue\":\"/allowed\"}}}" DML_END;
+      for (unsigned automatic = 0; automatic < 2; ++automatic) {
+        snprintf(req,sizeof(req),"{\"newTransaction\":{\"readWrite\":{}},\"autoCommitTransaction\":%s,%s",automatic ? "true" : "false",ordered+1);
+        CHECK(DML_CLIENT(req) == 403);
+        CHECK(DML_REQ("GET","/allowed/a","") == 404 && DML_REQ("GET","/allowed/b","") == 404);
+        for (size_t slot = 0; slot < svc.tx_capacity; ++slot) CHECK(svc.txs[slot].state != FEMU_TX_SLOT_ACTIVE_RW);
+        CHECK(DML_REQ("PATCH","/src/a","{\"fields\":{\"v\":{\"stringValue\":\"a\"}}}") == 200);
+      }
+      CHECK(DML_REQ("PATCH","/src/c","{\"fields\":{\"v\":{\"stringValue\":\"c\"}}}") == 200);
+      DML_RULES("true","write: if id != 'b'");
+      CHECK(DML_CLIENT(ordered) == 403);
+      CHECK(DML_REQ("GET","/allowed/c","") == 404);
+      CHECK(DML_REQ("GET","/allowed/a","") == 200 && DML_REQ("GET","/allowed/b","") == 404);
+#undef DML_RULES
+#undef DML_CLIENT
+    }
+#undef DML_RUN
+#undef DML_REQ
+    femu_arena_destroy(&arena);
+    femu_services_destroy(&svc);
+    femu_btree_destroy(&tree);
+  }
+}
+#undef DML_SOURCE
+#undef DML_TARGET
+#undef DML_END

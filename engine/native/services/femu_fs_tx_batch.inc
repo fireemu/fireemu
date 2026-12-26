@@ -1,4 +1,5 @@
 #include "femu_capacity.h"
+#include "femu_pipeline_dml.h"
 
 /* --- HTTP/1.1 Response Formatting Helpers --- */
 
@@ -1592,6 +1593,8 @@ static femu_svc_err_t tx_touch_for_read(femu_services_t *svc,
     tx->state = FEMU_TX_SLOT_TERMINATED;
     return fs_record_error(svc, FEMU_SVC_ERR_ABORTED, kFsTxGone);
   }
+  if (tx->pipeline_writes)
+    return fs_record_error(svc, FEMU_SVC_ERR_FAILED_PRECONDITION, "Cannot have reads after the first write in a Firestore transaction.");
   if (!tx->snapshot_pinned) {
     /* Pin the B-tree snapshot at the first read without raising the database's commit floor. */
     tx->pinned_read_ns = eff_firestore_now(svc, proj, db, now);
@@ -2079,7 +2082,7 @@ typedef enum {
   FEMU_WOP_VERIFY = 4
 } fs_wop_kind_t;
 
-typedef struct {
+typedef struct fs_write_op {
   fs_wop_kind_t kind;
   femu_slice_t doc_name;
   femu_value_t update_fields;
@@ -2226,6 +2229,52 @@ static femu_svc_err_t fs_precond_refusal(femu_services_t *svc, femu_svc_err_t er
   return msg ? fs_fail(svc, err, msg) : err;
 }
 
+static size_t fs_pipeline_pending(const femu_tx_entry_t *tx) {
+  return tx ? tx->pipeline_count : 0U;
+}
+
+static femu_svc_err_t fs_commit_input(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
+    femu_slice_t tx_tok, femu_i128_t *now, femu_arena_t *arena, femu_tx_entry_t **entry,
+    const fs_write_op_t **input, size_t *count) {
+  const fs_write_op_t *ops = *input;
+  size_t wcnt = *count;
+  uint64_t tx_id = 0ULL;
+  femu_svc_err_t ve = tx_verify_token_header(svc, proj, db, tx_tok, &tx_id, now);
+  if (ve != FEMU_SVC_OK) return ve;
+  femu_tx_entry_t *tx = tx_find_slot(svc, tx_id);
+  uint32_t error = femu_fs_read_tx_error(tx != NULL, tx != NULL ? tx->state : FEMU_TX_SLOT_FREE,
+                                         tx != NULL && tx->commit_refused, tx != NULL && tx->deadlock_victim);
+  if (error == FEMU_SVC_ERR_INVALID_ARGUMENT) return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, kFsTxGone);
+  if (error == FEMU_SVC_ERR_DEADLOCK) return FEMU_SVC_ERR_DEADLOCK;
+  if (error != FEMU_SVC_OK) return fs_record_error(svc, FEMU_SVC_ERR_ABORTED, kFsTxGone);
+  if (tx_entry_is_expired(*now, tx->created_ns, tx->last_used_ns, svc->profile.kind == FEMU_PROFILE_STRICT)) {
+    tx->expired = true;
+    tx_slot_release_resources(tx);
+    tx->state = FEMU_TX_SLOT_TERMINATED;
+    return fs_record_error(svc, FEMU_SVC_ERR_ABORTED, kFsTxGone);
+  }
+  /* Replay the buffered pipeline before explicit Commit writes. Diagnostics can
+   * outlive a terminated transaction, so copy its paths to the request arena. */
+  if (tx->pipeline_count) {
+    size_t n = tx->pipeline_count;
+    if (!femu_dml_fits(n, wcnt, SIZE_MAX / sizeof(*ops))) return FEMU_SVC_ERR_OOM;
+    fs_write_op_t *all = femu_arena_calloc(arena, n + wcnt, sizeof(*all));
+    if (!all) return FEMU_SVC_ERR_OOM;
+    for (size_t i = 0; i < n; ++i) {
+      all[i] = tx->pipeline_writes[i];
+      all[i].doc_name = femu_svc_arena_dup(arena, all[i].doc_name);
+      if (!all[i].doc_name.ptr) return FEMU_SVC_ERR_OOM;
+    }
+    if (wcnt) memcpy(all + n, ops, wcnt * sizeof(*ops));
+    wcnt += n;
+    ops = all;
+  }
+  *entry = tx;
+  *input = ops;
+  *count = wcnt;
+  return FEMU_SVC_OK;
+}
+
 /* `route` is the RPC the writes came through: production prices deletes per route and sums a commit's documents
  * (reference `index_usage.rs` `WriteRoute`). */
 static femu_svc_err_t stage_write_batch(femu_services_t *svc,
@@ -2253,21 +2302,8 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
 
   femu_tx_entry_t *tx = NULL;
   if (has_tx) {
-    uint64_t tx_id = 0ULL;
-    femu_svc_err_t ve = tx_verify_token_header(svc, proj, db, tx_tok, &tx_id, &now);
+    femu_svc_err_t ve = fs_commit_input(svc, proj, db, tx_tok, &now, arena, &tx, &ops, &wcnt);
     if (ve != FEMU_SVC_OK) return ve;
-    tx = tx_find_slot(svc, tx_id);
-    uint32_t error = femu_fs_read_tx_error(tx != NULL, tx != NULL ? tx->state : FEMU_TX_SLOT_FREE,
-                                           tx != NULL && tx->commit_refused, tx != NULL && tx->deadlock_victim);
-    if (error == FEMU_SVC_ERR_INVALID_ARGUMENT) return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, kFsTxGone);
-    if (error == FEMU_SVC_ERR_DEADLOCK) return FEMU_SVC_ERR_DEADLOCK;
-    if (error != FEMU_SVC_OK) return fs_record_error(svc, FEMU_SVC_ERR_ABORTED, kFsTxGone);
-    if (tx_entry_is_expired(now, tx->created_ns, tx->last_used_ns, svc->profile.kind == FEMU_PROFILE_STRICT)) {
-      tx->expired = true;
-      tx_slot_release_resources(tx);
-      tx->state = FEMU_TX_SLOT_TERMINATED;
-      return fs_record_error(svc, FEMU_SVC_ERR_ABORTED, kFsTxGone);
-    }
     uint32_t mode = femu_fs_commit_tx_mode(tx->state, wcnt, svc->profile.kind == FEMU_PROFILE_STRICT, tx->snapshot_pinned);
     if (mode == 2U || mode == 3U) {
       /* Production ends the transaction it refused (reference `store.rs` `validate_transaction_commit`). */
@@ -2695,6 +2731,8 @@ static femu_svc_err_t try_commit_staged_write_batch(femu_services_t *svc, femu_s
                                           bool has_mutation,
                                           femu_i128_t commit_ns,
                                           femu_tx_entry_t *tx) {
+  /* stage_write_batch included this prefix in the same fork and checked the sum. */
+  if (tx) wcnt += tx->pipeline_count;
   if (has_mutation) {
     femu_fs_timeline_t *timeline = fs_timeline_prepare_commit(svc, proj, db);
     if (timeline == NULL) {

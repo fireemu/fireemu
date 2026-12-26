@@ -34,6 +34,8 @@ femu_svc_err_t femu_pipeline_unknown_function(const femu_pipeline_env_t *env, fe
 const char *femu_pipeline_kind_name(femu_val_kind_t kind);
 femu_svc_err_t femu_pipeline_wrong_type(const femu_pipeline_env_t *env, const char *name, const char *expected, femu_val_kind_t kind);
 femu_svc_err_t femu_pipeline_constant_error(const femu_pipeline_env_t *env, const femu_json_val_t *expr);
+femu_svc_err_t femu_pipeline_write_row(const femu_pipeline_env_t *env, const femu_fs_doc_t *row,
+    const femu_json_val_t *id, const femu_json_val_t *fields, femu_slice_t *key, femu_value_t *map);
 int femu_pipeline_name_cmp(femu_slice_t a, femu_slice_t b);
 femu_svc_err_t femu_pipeline_sort_value(const femu_pipeline_env_t *env, const femu_fs_doc_t *row,
                                         const femu_json_val_t *expr, femu_value_t *out);

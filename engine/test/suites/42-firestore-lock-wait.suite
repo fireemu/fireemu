@@ -2,3 +2,4 @@
 # Groups run in filename order, so assign lower numbers to faster groups.
 test_fs_tx_lock_wait_loopback
 test_fs_write_stream_lock_wait_loopback
+test_fs_pipeline_dml_loopback

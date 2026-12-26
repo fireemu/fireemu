@@ -26685,6 +26685,134 @@ static size_t fsw_held_count(const femu_server_t *srv) {
   return n;
 }
 
+/* Run the PICT cases and the remaining fixed-ID gRPC contention case through the reactor.
+ * A held request would replay row one on release, even if an upsert happened to be idempotent. */
+static FEMU_TEST_NOINLINE void test_fs_pipeline_dml_loopback(void) {
+  enum { FIXED, GENERATED, UPSERT, READ_ONLY };
+  enum { LOCK, DUPLICATE, UNKNOWN, UNKNOWN_OWNER };
+  static const struct { bool grpc; int op, failure; } cases[] = {
+      {false, FIXED, LOCK}, {true, FIXED, LOCK}, {false, GENERATED, LOCK}, {true, GENERATED, LOCK},
+      {false, UPSERT, LOCK}, {true, UPSERT, LOCK}, {true, FIXED, DUPLICATE}, {true, READ_ONLY, UNKNOWN},
+      {true, READ_ONLY, UNKNOWN_OWNER}};
+  const char *db = "projects/demo-txw/databases/(default)";
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+    femu_server_config_t cfg = {.project_id = "demo-txw", .pinned_clock = true};
+    cfg.clock_start = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+    femu_server_t srv;
+    CHECK(femu_server_init(&srv, &cfg));
+    srv.services.profile.firestore_enterprise = true;
+    uint16_t port = srv.bound_firestore_port;
+    uint8_t resp[8192], listen_rx[8192];
+    size_t listen_len = 0;
+    int listener = -1;
+    char body[1024], token[128];
+    const int op = cases[i].op, failure = cases[i].failure;
+    const char *verb = op == UPSERT ? "upsert" : "insert";
+    fsw_http(&srv, port, "POST", FSW_DOCS ":commit",
+             "{\"writes\":[{\"update\":{\"name\":\"" FSW_NAME "/src/a\",\"fields\":{\"v\":{\"stringValue\":\"a\"}}}},"
+             "{\"update\":{\"name\":\"" FSW_NAME "/src/b\",\"fields\":{\"v\":{\"stringValue\":\"b\"}}}}]}", resp, sizeof(resp));
+    CHECK(strstr((char *)resp, "200 OK"));
+    if (failure == LOCK) {
+      fsw_http(&srv, port, "POST", FSW_DOCS ":beginTransaction", "{}", resp, sizeof(resp));
+      const char *json = strstr((char *)resp, "\r\n\r\n");
+      CHECK(json && fsc_json_str(femu_slice_from_cstr(json + 4), "transaction", token, sizeof(token)));
+      snprintf(body, sizeof(body), "{\"transaction\":\"%s\",\"documents\":[\"" FSW_NAME "/dst/b\"]}", token);
+      fsw_http(&srv, port, "POST", FSW_DOCS ":batchGet", body, resp, sizeof(resp));
+      CHECK(strstr((char *)resp, "200 OK"));
+      if (op == GENERATED) {
+        /* Generated IDs cannot equal "b". Lock the second row by its resulting field instead. */
+        snprintf(body, sizeof(body), "{\"transaction\":\"%s\",\"structuredQuery\":{\"from\":[{\"collectionId\":\"dst\"}],"
+                 "\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"v\"},\"op\":\"EQUAL\",\"value\":{\"stringValue\":\"b\"}}}}}", token);
+        fsw_http(&srv, port, "POST", FSW_DOCS ":runQuery", body, resp, sizeof(resp));
+        CHECK(strstr((char *)resp, "200 OK"));
+      }
+    } else if (failure == DUPLICATE) {
+      fsw_http(&srv, port, "PATCH", FSW_DOCS "/dst/b", "{}", resp, sizeof(resp));
+      CHECK(strstr((char *)resp, "200 OK"));
+      listener = m5_h2_open(&srv, port);
+      m5_h2_open_grpc_stream(listener, &srv, 1U, "/google.firestore.v1.Firestore/Listen", "Bearer owner");
+      uint8_t docs[96], target[128], request[256];
+      size_t dn = m5_pb_cstr(docs, 2U, FSW_NAME "/dst/a");
+      size_t tn = m5_pb_bytes(target, 3U, docs, dn);
+      tn += m5_pb_varint_field(target + tn, 5U, 7U);
+      size_t rn = m5_pb_cstr(request, 1U, db);
+      rn += m5_pb_bytes(request + rn, 2U, target, tn);
+      m5_h2_send_grpc_msg(listener, &srv, 1U, request, rn, false);
+      m5_h2_stream_collect_t initial;
+      m5_h2_pump_collect(listener, &srv, listen_rx, &listen_len, sizeof(listen_rx), 1U, 3U, false, &initial);
+      CHECK(!initial.got_end_stream && initial.grpc_msg_count >= 3U);
+    } else {
+      CHECK(femu_services_set_rules(&srv.services, femu_slice_from_cstr(
+          "rules_version = '2'; service cloud.firestore { match /databases/{db}/documents {"
+          " match /src/{id} { allow read: if true; } } }"), NULL, NULL) == FEMU_CEL_OK);
+    }
+    uint64_t before = srv.services.mutation_seq;
+    /* documents orders by name. A collection scan would visit b first in CRC32 order. */
+    if (!cases[i].grpc) {
+      snprintf(body, sizeof(body), "{\"structuredPipeline\":{\"pipeline\":{\"stages\":["
+               "{\"name\":\"documents\",\"args\":[{\"referenceValue\":\"/src/a\"},{\"referenceValue\":\"/src/b\"}]},"
+               "{\"name\":\"%s\",\"options\":{\"collection\":{\"referenceValue\":\"/dst\"}%s}}]}}}",
+               verb, op == FIXED ? ",\"document_id\":{\"fieldReferenceValue\":\"v\"}" : "");
+      fsw_http(&srv, port, "POST", FSW_DOCS ":executePipeline", body, resp, sizeof(resp));
+      CHECK(strstr((char *)resp, "409 Conflict") && strstr((char *)resp, "ABORTED"));
+    } else {
+      uint8_t val[64], option[96], stage[160], pipeline[256], wrapped[300], pb[400];
+      size_t vn = m5_pb_cstr(val, 5U, "/src/a"), sn = m5_pb_cstr(stage, 1U, "documents");
+      sn += m5_pb_bytes(stage + sn, 2U, val, vn);
+      vn = m5_pb_cstr(val, 5U, "/src/b");
+      sn += m5_pb_bytes(stage + sn, 2U, val, vn);
+      size_t pn = m5_pb_bytes(pipeline, 1U, stage, sn);
+      if (op != READ_ONLY) {
+        sn = m5_pb_cstr(stage, 1U, verb);
+        vn = m5_pb_cstr(val, 5U, "/dst");
+        size_t on = m5_pb_cstr(option, 1U, "collection");
+        on += m5_pb_bytes(option + on, 2U, val, vn);
+        sn += m5_pb_bytes(stage + sn, 3U, option, on);
+        if (op == FIXED) {
+          vn = m5_pb_cstr(val, 19U, "v");
+          on = m5_pb_cstr(option, 1U, "document_id");
+          on += m5_pb_bytes(option + on, 2U, val, vn);
+          sn += m5_pb_bytes(stage + sn, 3U, option, on);
+        }
+        pn += m5_pb_bytes(pipeline + pn, 1U, stage, sn);
+      }
+      size_t wn = m5_pb_bytes(wrapped, 1U, pipeline, pn);
+      size_t rn = op == READ_ONLY ? m5_pb_varint_field(pb, 99U, 1U) : 0U;
+      rn += m5_pb_cstr(pb + rn, 1U, db);
+      rn += m5_pb_bytes(pb + rn, 2U, wrapped, wn);
+      int fd = m5_h2_open(&srv, port);
+      m5_h2_open_grpc_stream(fd, &srv, 1U, "/google.firestore.v1.Firestore/ExecutePipeline",
+                             failure == UNKNOWN ? NULL : "Bearer owner");
+      m5_h2_send_grpc_msg(fd, &srv, 1U, pb, rn, true);
+      size_t received = 0;
+      m5_h2_stream_collect_t result;
+      m5_h2_pump_collect(fd, &srv, resp, &received, sizeof(resp), 1U, 0U, true, &result);
+      CHECK(result.got_end_stream);
+      CHECK(result.grpc_status == (failure == LOCK ? FEMU_GRPC_ABORTED :
+                                   failure == DUPLICATE ? FEMU_GRPC_ALREADY_EXISTS :
+                                   failure == UNKNOWN ? FEMU_GRPC_PERMISSION_DENIED : FEMU_GRPC_UNIMPLEMENTED));
+      if (listener >= 0) {
+        m5_h2_stream_collect_t change;
+        m5_h2_pump_collect(listener, &srv, listen_rx, &listen_len, sizeof(listen_rx), 1U, 2U, false, &change);
+        CHECK(!change.got_end_stream && change.grpc_msg_count == 2U);
+        CHECK(memmem(change.data_concat, change.data_len, FSW_NAME "/dst/a", sizeof(FSW_NAME "/dst/a") - 1U));
+        close(listener);
+      }
+      close(fd);
+    }
+    CHECK(srv.services.mutation_seq == before + (op == READ_ONLY ? 0U : 1U));
+    CHECK(fsw_held_count(&srv) == 0U);
+    if (failure == LOCK) {
+      snprintf(body, sizeof(body), "{\"transaction\":\"%s\"}", token);
+      fsw_http(&srv, port, "POST", FSW_DOCS ":rollback", body, resp, sizeof(resp));
+      CHECK(strstr((char *)resp, "200 OK"));
+      fsw_http(&srv, port, "GET", FSW_DOCS "/dst", "", resp, sizeof(resp));
+      CHECK(strstr((char *)resp, "\"stringValue\":\"a\"") && !strstr((char *)resp, "\"stringValue\":\"b\""));
+    }
+    femu_server_destroy(&srv);
+  }
+}
+
 /* Only section 4 sends a gRPC request. REST calls release the two locks between these reads. */
 static size_t fsw_grpc_delete_observations(femu_server_t *srv) {
   femu_arena_t arena;
@@ -32951,6 +33079,7 @@ void test_google_json(void);
   X(test_fs_pipeline_documents_reads) \
   X(test_fs_stored_micros) \
   X(test_fs_enterprise_pipeline_transform) \
+  X(test_fs_pipeline_dml) \
   X(test_fs_pipeline_argument_shapes) \
   X(test_fs_pipeline_growth) \
   X(test_fs_enterprise_pipeline_stage_order) \
@@ -32976,6 +33105,7 @@ void test_google_json(void);
   X(test_fs_conformance_rest_routes) \
   X(test_fs_conformance_query_validation) \
   X(test_fs_tx_pessimistic_locks) \
+  X(test_fs_pipeline_dml_loopback) \
   X(test_fs_tx_lock_wait_loopback) \
   X(test_fs_write_stream_lock_wait_loopback) \
   X(test_fs_partition_query) \

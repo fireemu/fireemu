@@ -2,6 +2,7 @@
 #include "femu_fs_language_tag.h"
 #include "femu_fs_aggregation_order.h"
 #include "femu_fs_pipeline.h"
+#include "femu_pipeline_dml.h"
 #include "femu_pipeline_pal.h"
 #include "femu_pipeline_alias_decisions.h"
 #include "femu_pipeline_arguments_decisions.h"
@@ -1885,6 +1886,21 @@ static Error project(const Env *env, const Row *row, const Json *fields, const c
     if (action == 1U) TRY(femu_pipeline_select_missing(map, item->key, env->arena));
     else TRY(env->assign(map, item->key, action == 2U ? NULL : &v, env->arena));
   }
+  return FEMU_SVC_OK;
+}
+
+/* Both the destination and every assignment see the same input row. */
+Error femu_pipeline_write_row(const Env *env, const Row *row, const Json *id, const Json *fields,
+                              femu_slice_t *key, Value *map) {
+  if (id) {
+    Value value = {0};
+    bool missing = false;
+    TRY(eval(env, row, id, 0, &value, &missing));
+    if (!femu_dml_id_type(missing, value.kind == FEMU_VAL_STRING)) return INVALID;
+    *key = value.u.slice_val;
+  }
+  *map = row->fields_map;
+  if (fields && fields->u.object_val.count) return project(env, row, fields, NULL, false, map);
   return FEMU_SVC_OK;
 }
 

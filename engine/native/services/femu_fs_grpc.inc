@@ -2280,7 +2280,9 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
   *out_producer = NULL;
   *out_framed_heap = NULL;
   *out_framed_len = 0U;
-  if (out_mutated != NULL) *out_mutated = false;
+  bool ignored_mutation;
+  if (!out_mutated) out_mutated = &ignored_mutation;
+  *out_mutated = false;
   fs_note_request_time(&svc->has_fs_created_ns, &svc->fs_created_ns, now);
 
   static const char kPfx[] = "/google.firestore.v1.Firestore/";
@@ -2313,7 +2315,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
     return true;
   /* The Standard pipeline refusal precedes opening the requested database. */
   if (femu_slice_eq(rpc, femu_slice_from_cstr("ExecutePipeline"))) {
-    if (fs_owner_only_refuses_resource(svc, resource, admin_bypass)) {
+    if (!svc->profile.firestore_enterprise && fs_owner_only_refuses_resource(svc, resource, admin_bypass)) {
       *out_grpc_status = svc_err_to_grpc_code(svc, FEMU_SVC_ERR_PERMISSION_DENIED, out_grpc_msg);
       return true;
     }
@@ -2326,6 +2328,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
     /* Pipeline validation precedes database admission, even for a missing database. */
     grpc_execute_pipeline(svc, pb_req, &auth, admin_bypass, now, arena, out_grpc_status, out_grpc_msg,
                           out_producer);
+    *out_mutated = svc->mutation_seq != prev_mut;
     return true;
   }
 
@@ -2582,7 +2585,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
       *out_grpc_msg = "Failed to encode Document";
       return true;
     }
-    if (out_mutated != NULL) *out_mutated = (svc->mutation_seq != prev_mut);
+    *out_mutated = (svc->mutation_seq != prev_mut);
     *out_grpc_status = FEMU_GRPC_OK;
     *out_grpc_msg = "";
     return true;
@@ -2677,7 +2680,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
       *out_grpc_msg = "Failed to encode Document";
       return true;
     }
-    if (out_mutated != NULL) *out_mutated = (svc->mutation_seq != prev_mut);
+    *out_mutated = (svc->mutation_seq != prev_mut);
     *out_grpc_status = FEMU_GRPC_OK;
     *out_grpc_msg = "";
     return true;
@@ -2755,7 +2758,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
       *out_grpc_msg = "Out of memory";
       return true;
     }
-    if (out_mutated != NULL) *out_mutated = (svc->mutation_seq != prev_mut);
+    *out_mutated = (svc->mutation_seq != prev_mut);
     *out_grpc_status = FEMU_GRPC_OK;
     *out_grpc_msg = "";
     return true;
@@ -3007,11 +3010,11 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
     svc_buf_t pb_resp;
     sbuf_init(&pb_resp, arena, 128U);
     for (size_t i = 0U; i < wcnt; i++) {
-      if (!encode_pb_write_result_msg(&pb_resp, 1U, &staged[i])) {
+      if (!encode_pb_write_result_msg(&pb_resp, 1U, &staged[fs_pipeline_pending(matched_tx) + i])) {
         pb_resp.oom = true;
       }
     }
-    if ((wcnt != 0U || (svc->profile.kind == FEMU_PROFILE_STRICT && matched_tx && matched_tx->read_performed)) &&
+    if ((wcnt != 0U || (matched_tx && matched_tx->pipeline_count) || (svc->profile.kind == FEMU_PROFILE_STRICT && matched_tx && matched_tx->read_performed)) &&
         !encode_pb_timestamp_msg(&pb_resp, 2U, femu_services_i128_to_ts(commit_ns))) {
       pb_resp.oom = true;
     }
@@ -3037,7 +3040,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
       *out_grpc_status = svc_err_to_grpc_code(svc, publish_error, out_grpc_msg);
       return true;
     }
-    if (out_mutated != NULL) *out_mutated = (svc->mutation_seq != prev_mut);
+    *out_mutated = (svc->mutation_seq != prev_mut);
     *out_grpc_status = FEMU_GRPC_OK;
     *out_grpc_msg = "";
     return true;
@@ -3701,7 +3704,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
   if (femu_slice_eq(rpc, femu_slice_from_cstr("BatchWrite"))) {
     grpc_batch_write(svc, pb_req, &auth, admin_bypass, now, arena, out_grpc_status, out_grpc_msg, out_framed_heap,
                      out_framed_len);
-    if (out_mutated != NULL) *out_mutated = (svc->mutation_seq != prev_mut);
+    *out_mutated = (svc->mutation_seq != prev_mut);
     return true;
   }
 

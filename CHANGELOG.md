@@ -8,6 +8,10 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+### Added
+
+- Firestore Enterprise pipelines now support terminal `insert` and `upsert` over REST and gRPC. Outside a transaction, writes stop at the first error and earlier rows remain committed. Transactional writes commit atomically.
+
 ## [1.1.12] - 2026-12-26
 
 ### Fixed

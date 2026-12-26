@@ -238,6 +238,8 @@ typedef struct {
   size_t query_cap;
   bool has_tx_arena;
   femu_arena_t tx_arena;
+  struct fs_write_op *pipeline_writes;
+  size_t pipeline_count;
   /* Ended to break a lock cycle: its requests answer ABORTED with cross-transaction contention. */
   bool deadlock_victim;
   /* Terminated because its write commit was refused while read-only (strict): reads and commits on it then answer
@@ -452,7 +454,7 @@ typedef struct {
   char ui_change_path[6145];
   const char *ui_change_kind;
   uint64_t next_tx_id;
-  uint64_t *rest_handoff; /* Only set during synchronous REST dispatch. */
+  uint64_t *rest_handoff; /* Only set during synchronous REST or gRPC dispatch. */
   const femu_rest_path_t *pre_parsed_rp;
   femu_wire_err_t pre_parsed_rp_err;
   femu_slice_t pre_parsed_rp_raw;

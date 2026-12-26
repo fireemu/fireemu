@@ -48,7 +48,7 @@ native/services/femu_auth_tenant.c	auth_tenant_enter	60
 native/services/femu_firestore_admin.c	femu_fs_admin_http1_ex	54
 native/services/femu_firestore_admin.c	fsa_export_documents	52
 native/services/femu_firestore_admin.c	fsa_import_documents	83
-native/services/femu_fs_grpc.inc	femu_services_dispatch_grpc_streaming	267
+native/services/femu_fs_grpc.inc	femu_services_dispatch_grpc_streaming	262
 native/services/femu_fs_grpc.inc	femu_services_listen_stream_step_to	144
 native/services/femu_fs_grpc.inc	femu_services_listen_stream_sync_to	56
 native/services/femu_fs_grpc.inc	femu_services_wc_listen_response	69
@@ -72,9 +72,9 @@ native/services/femu_fs_rest.inc	femu_services_dispatch_http1	290
 native/services/femu_fs_tx_batch.inc	apply_field_transforms_ast	62
 native/services/femu_fs_tx_batch.inc	fs_list_documents	80
 native/services/femu_fs_tx_batch.inc	rest_list_documents	41
-native/services/femu_fs_tx_batch.inc	stage_write_batch	101
+native/services/femu_fs_tx_batch.inc	stage_write_batch	96
 native/services/femu_pipeline_exec.inc	fs_decode_operand	48
-native/services/femu_pipeline_exec.inc	fs_pipeline_evaluate	126
+native/services/femu_pipeline_exec.inc	fs_pipeline_evaluate	124
 native/services/femu_pipeline_exec.inc	fs_stage_problem	64
 native/services/femu_pipeline_grpc.inc	grpc_execute_pipeline	43
 native/services/femu_remote_config_http.c	native_payload	52

@@ -288,6 +288,8 @@ static void tx_slot_release_resources(femu_tx_entry_t *tx) {
   tx->queries = NULL;
   tx->query_count = 0U;
   tx->query_cap = 0U;
+  tx->pipeline_writes = NULL;
+  tx->pipeline_count = 0;
   if (tx->has_tx_arena) {
     femu_arena_destroy(&tx->tx_arena);
     tx->has_tx_arena = false;

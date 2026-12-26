@@ -3012,9 +3012,9 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       (void)sbuf_puts(&rb, wcnt == 0U ? "{" : "{\"writeResults\":[");
       for (size_t i = 0U; i < wcnt; i++) {
         if (i > 0U) (void)sbuf_put_byte(&rb, ',');
-        fs_put_write_result_json(&rb, &staged[i]);
+        fs_put_write_result_json(&rb, &staged[fs_pipeline_pending(matched_tx) + i]);
       }
-      if (wcnt > 0U || (matched_tx != NULL && svc->profile.kind == FEMU_PROFILE_STRICT)) {
+      if (wcnt > 0U || (matched_tx && (matched_tx->pipeline_count || svc->profile.kind == FEMU_PROFILE_STRICT))) {
         if (wcnt > 0U) (void)sbuf_puts(&rb, "],");
         (void)sbuf_puts(&rb, "\"commitTime\":\"");
         (void)sbuf_puts(&rb, ctime);
