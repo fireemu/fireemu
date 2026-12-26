@@ -110,7 +110,7 @@ Task dispatch, the Emulator UI and the control API (`POST /v1/sessions/default/f
 `enforceAppCheck` on callable functions works with no configuration: get a token from the debug-token exchange with any UUIDv4 and send it in `X-Firebase-AppCheck`.
 
 - An ordinary call without a token, or with a malformed one, is refused with 401. An exact v2 streaming call receives a 200 SSE error record.
-- Replay consumption is unavailable: a valid token on a Node callable with `consumeAppCheckToken: true` is refused with `APP_CHECK_REPLAY_UNSUPPORTED`.
+- Replay protection is supported for Node callables with `consumeAppCheckToken: true`: limited-use tokens (`limitedUse: true`) are consumed on the first verified call (`request.app.alreadyConsumed === false`) and marked `alreadyConsumed: true` on subsequent calls.
 - Python callables use the [verification and restrictions described for Python](../functions-python/#differences-from-production-and-the-firebase-cli).
 
 See [App Check](../app-check/).

@@ -127,7 +127,7 @@
 	"landing.service.remoteconfig.limit": "로컬 SDK 테스트는 Firebase Installations 응답을 직접 제공해야 합니다.",
 	"landing.service.appcheck.name": "Firebase App Check",
 	"landing.service.appcheck.covers": "디버그 토큰 교환과 Authentication, Firestore, Storage, callable 함수에 대해 설정할 수 있는 적용.",
-	"landing.service.appcheck.limit": "실제 기기 증명과 제한적 사용 토큰의 재생 방지는 지원하지 않습니다.",
+	"landing.service.appcheck.limit": "실제 기기 증명은 지원하지 않습니다(로컬 디버그 토큰과 제한적 사용 토큰의 재생 방지는 지원).",
 	"landing.services.notSupported": "현재 미지원: App Hosting, Data Connect",
 	"landing.services.notPlanned": "계획 없음: Firebase Extensions",
 	"landing.services.records": "호환성 기록 보기",

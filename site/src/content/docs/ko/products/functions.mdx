@@ -108,7 +108,7 @@ Realtime Database 트리거의 프로덕션 관찰 범위는 고정된 관리자
 callable 함수의 `enforceAppCheck`는 별도 설정 없이 동작합니다. 임의의 UUIDv4로 디버그 토큰 교환에서 토큰을 받아 `X-Firebase-AppCheck`에 담아 보내십시오.
 
 - 토큰이 없거나 형식이 잘못된 일반 호출은 401로 거부됩니다. 정확한 v2 스트리밍 호출은 200 SSE 오류 레코드를 받습니다.
-- 재사용(replay) 소비는 사용할 수 없습니다. `consumeAppCheckToken: true`인 Node callable에 유효한 토큰이 오면 `APP_CHECK_REPLAY_UNSUPPORTED`로 거부됩니다.
+- `consumeAppCheckToken: true`인 Node callable에서는 재생 방지(replay protection)를 지원합니다. 제한적 사용 토큰(`limitedUse: true`)은 첫 검증 호출에서 소비되고(`request.app.alreadyConsumed === false`), 이후 호출에서는 `alreadyConsumed: true`로 표시됩니다.
 - Python callable은 [Python에 대해 설명된 검증과 제한](../functions-python/#프로덕션-및-firebase-cli와의-차이)을 따릅니다.
 
 [App Check](../app-check/)를 참고하십시오.

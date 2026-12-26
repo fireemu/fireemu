@@ -141,7 +141,7 @@ These declarations remain visible even when outside the seed scope. Their source
 | APPCHECK-JWKS-1 | implemented |
 | APPCHECK-OBSERVE-1 | implemented |
 | APPCHECK-PROVIDER-ATTESTATION-0 | unsupported |
-| APPCHECK-REPLAY-1 | unsupported |
+| APPCHECK-REPLAY-1 | supported |
 | APPCHECK-SDK-WEB-1 | implemented |
 | AUTH-FEDERATION-ASSERTION-LOCAL | partial |
 | CLI-01 | partial |

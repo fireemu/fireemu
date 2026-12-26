@@ -38,7 +38,7 @@ import CapabilityTable from '../../../../components/CapabilityTable.astro';
 | TOTP 多重身份验证 | 支持 | 不可用 | 支持，通过项目的 MFA 配置 |
 | 指定不存在的租户的请求 | 拒绝 | 创建该租户 | 拒绝 |
 | `beforeEmailSent` 阻塞函数 | 运行 | 不运行 | 运行 |
-| App Check | 支持 | 不可用 | 调试令牌；无证明提供方和重放保护 |
+| App Check | 支持 | 不可用 | 调试令牌和限用令牌重放保护；无证明提供方 |
 | 定时函数 | 按 Cloud Scheduler 的计划运行 | 不按计划运行 | 按您控制的虚拟时钟运行 |
 | 安全规则中未签名的模拟 ID 令牌 | 拒绝 | 接受 | 默认接受；使用 `productionExact` 时拒绝 |
 | 声明的 Storage 上传校验和 | 验证 | 不验证 | 验证 |

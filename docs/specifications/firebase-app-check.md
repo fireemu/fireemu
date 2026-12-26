@@ -86,7 +86,7 @@ The capability manifest shall add the following entries. An entry must remain `u
 | `APPCHECK-FUNCTIONS-1` | planned | boundary-conformance | Callable `enforceAppCheck`, valid callable app context, and invalid-token removal before unsafe runner decoding |
 | `APPCHECK-OBSERVE-1` | planned | exact for local semantics | Structured decisions and counters with token and debug-secret redaction |
 | `APPCHECK-SDK-WEB-1` | planned | boundary-conformance | Real Firebase Web SDK smoke using `CustomProvider` against local exchange |
-| `APPCHECK-REPLAY-1` | unsupported | unsupported | Limited-use issuance, atomic consumption, concurrent replay observation, and callable `alreadyConsumed` propagation |
+| `APPCHECK-REPLAY-1` | supported | supported | Limited-use issuance (`limitedUse: true`), atomic consumption (`:verifyAppCheckToken`), per-app bounded replay tracking (1,024 entries), snapshot persistence, and Node callable `alreadyConsumed` propagation |
 | `APPCHECK-PROVIDER-ATTESTATION-0` | unsupported | not-applicable | Production attestation providers are outside local emulation |
 
 `APPCHECK-CORE-1`, `APPCHECK-ENFORCE-1`, `APPCHECK-FUNCTIONS-1`, and `APPCHECK-SDK-WEB-1` are required before the project may advertise App Check support without qualification.
@@ -248,7 +248,7 @@ The API key query parameter is accepted and ignored. The request succeeds only w
 }
 ```
 
-`limitedUse: true` and `limited_use: true` return `501 UNIMPLEMENTED` with stable code `APP_CHECK_REPLAY_UNSUPPORTED` until `APPCHECK-REPLAY-1` is implemented. They must never silently return a reusable session token.
+`limitedUse: true` and `limited_use: true` issue a signed limited-use App Check token and record its `jti` in the per-app bounded replay table (up to 1,024 active entries per app). Consuming the token via `v1beta`/`v1` `:verifyAppCheckToken` (or a Node callable with `consumeAppCheckToken: true`) atomically marks it consumed and returns `{}` on first consumption (`alreadyConsumed: false` in SDKs) and `{"alreadyConsumed":true}` on subsequent calls.
 
 Malformed input returns `400 INVALID_ARGUMENT`. Unknown apps, projects, and debug secrets return the same `403 PERMISSION_DENIED` public message, `App attestation failed.`, so the response body is not an app or secret enumeration oracle. Detailed reason codes are available only in control-token-authenticated structured observations.
 

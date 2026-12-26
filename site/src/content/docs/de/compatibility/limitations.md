@@ -63,7 +63,7 @@ Siehe [Realtime Database](../../products/realtime-database/#unterschiede-zum-off
 
 ### App Check
 
-- Attestierung über Play Integrity, App Attest, DeviceCheck oder reCAPTCHA sowie Replay-Schutz mit Limited-Use-Tokens. Lokales Testen mit Debug-Tokens wird unterstützt.
+- Attestierung über Play Integrity, App Attest, DeviceCheck oder reCAPTCHA. Lokales Testen mit Debug-Tokens sowie Replay-Schutz mit Limited-Use-Tokens (Node Admin SDK und Node-Callables) werden unterstützt.
 
 ## Einschränkungen der lokalen Steuerung
 

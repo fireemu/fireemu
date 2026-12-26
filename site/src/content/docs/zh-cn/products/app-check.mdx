@@ -299,7 +299,7 @@ storage = "enforced"
 
 Node callable 上的 `enforceAppCheck: true` 会在函数运行之前，以 callable 的 `UNAUTHENTICATED` 错误拒绝没有有效令牌的调用（401 响应，或对于流式调用为 `200` 的 SSE 错误记录）。有效的令牌会填充 `request.app`。
 
-不支持重放保护。对 `consumeAppCheckToken: true` 的 callable 出示有效令牌的调用会以 501 `APP_CHECK_REPLAY_UNSUPPORTED` 被拒绝，因此测试永远不会因一个生产环境本会消耗掉的令牌而通过。
+带 `consumeAppCheckToken: true` 的 Node callable 支持重放保护。通过 `limitedUse: true` 兑换的限用令牌在首次验证通过的调用中会被原子消耗（`request.app.alreadyConsumed === false`），使用同一令牌的后续调用会收到 `request.app.alreadyConsumed === true`。普通（`limitedUse: false`）令牌始终报告 `alreadyConsumed: false`。每个应用最多跟踪 1,024 个活跃限用令牌；会话重置会清除重放状态，命名快照会保留该状态。
 
 令牌使用属于某个守护进程实例的密钥签名。在会话重置或快照恢复之后，Node callable 和其他由守护进程验证的服务会拒绝它们。
 
@@ -333,7 +333,7 @@ export const api = onRequest(async (req, res) => {
 runner 会在你的代码加载之前，修补它从你的代码库中解析到的 `firebase-admin`。SDK 仍然自己解码令牌并检查算法、audience、issuer 和 subject；只有签名步骤被替换为通过 runner 的私有管道向守护进程发起的询问。守护进程使用与 callable 函数相同的验证器，依据当前的项目 epoch 和应用注册表，在虚拟时钟上作答，并且不做任何缓存。因此，在原地会话重置或快照恢复之前签发的令牌会被拒绝，与守护进程不再持有其密钥的令牌完全相同（`app-check/invalid-argument`，"... does not correspond to a known public key ..."）。错误是 SDK 自己的，由其自身的错误映射器产生。
 
 - 支持：从 Functions 代码库解析到的 `firebase-admin` 13 和 14。已用 14.3.0（CI）和 13.10.0 测试；CI 中没有安装 14.5.0，因为其 App Check 代码与 14.3.0 完全相同（文件 `token-verifier.js`、`app-check.js`、`app-check-api-client-internal.js` 和 `utils/jwt.js` 只有版本横幅不同），并且有一个测试固定了这些文件的内容，因此改变它们的依赖升级会使 CI 失败。在该范围之外，或者 SDK 内部发生变化导致启动自检失败时，不会进行任何修补，守护进程会打印一条启动提示，`verifyToken` 会拒绝 Fireemu 令牌（它从不接受无法检查的令牌）。`node_modules` 中其他位置的第二份 `firebase-admin` 副本不是 runner 解析到的那个，保持原样。
-- `verifyToken(token, { consume: true })` 在令牌验证通过后以 `app-check/unimplemented` 被拒绝。未实现限制使用令牌的消耗，并且从不调用生产环境的 App Check API。`getAppCheck().createToken()` 是另一个调用，仍然发往 Google 的兑换端点。
+- `verifyToken(token, { consume: true })` 由守护进程本地的 `:verifyAppCheckToken` 端点处理（从不调用生产环境的 App Check API）：限用令牌在首次消耗时返回 `{ alreadyConsumed: false }`，重放时返回 `{ alreadyConsumed: true }`，普通令牌始终返回 `{ alreadyConsumed: false }`。`getAppCheck().createToken()` 是另一个调用，仍然发往 Google 的兑换端点。
 - 守护进程为 Functions runner 所属的项目进行验证。应用指向另一个项目 ID 的调用会被当作未知密钥来回答。
 - 与生产环境的差异：生产环境在令牌过期之前接受未注册或已禁用应用的令牌。Fireemu 在所有 profile 中都会拒绝它。`iat` 位于未来的令牌可以通过验证，与生产环境相同。
 - 这里没有任何内容会让 `onRequest` 自动验证。你的处理程序仍需决定经过验证的应用可以做什么，并且 App Check 识别的是应用，而不是用户。
@@ -413,8 +413,7 @@ Firestore WebChannel 的 App Check 拒绝在 HTTP 200 传输协商之后，以�
 
 以下内容有意不在范围内：
 
-- 通过 Play Integrity、App Attest、DeviceCheck 或 reCAPTCHA 进行的**真实证明**。本地 App Check 使用调试令牌。
-- **限制使用令牌和重放保护。** `consumeAppCheckToken: true` 的 callable 会以 501 `APP_CHECK_REPLAY_UNSUPPORTED` 被拒绝，`verifyToken(token, { consume: true })` 返回 `app-check/unimplemented`，因此测试不会因一个生产环境本会消耗掉的令牌而通过。
+- 通过 Play Integrity、App Attest、DeviceCheck 或 reCAPTCHA 进行的**真实证明**。本地 App Check 使用调试令牌（支持普通令牌以及带本地重放保护的 `limitedUse: true` 令牌）。
 - **比其守护进程存活更久的令牌。** 它们使用属于某个守护进程实例的密钥签名（见 [Callable 函数](#callable-函数)）。
 - **Python callable** 有更多限制；见 [Cloud Functions (Python)](../functions-python/#differences-from-production-and-the-firebase-cli)。
 

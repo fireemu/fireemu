@@ -38,7 +38,7 @@ Las diferencias que con más frecuencia cambian el resultado de una prueba. La c
 | Autenticación multifactor TOTP | Compatible | No disponible | Compatible, mediante la configuración de MFA del proyecto |
 | Solicitud que nombra un tenant que no existe | Rechazada | Crea el tenant | Rechazada |
 | Función de bloqueo `beforeEmailSent` | Se ejecuta | No se ejecuta | Se ejecuta |
-| App Check | Compatible | No disponible | Debug tokens; sin proveedores de atestación ni protección contra repetición |
+| App Check | Compatible | No disponible | Debug tokens y protección contra repetición de uso limitado (sin proveedores de atestación) |
 | Funciones programadas | Se ejecutan según la programación de Cloud Scheduler | No se ejecutan según una programación | Se ejecutan con un reloj virtual que controlas |
 | ID tokens simulados sin firmar en Security Rules | Rechazados | Aceptados | Aceptados por defecto; rechazados con `productionExact` |
 | Sumas de comprobación declaradas en las subidas a Storage | Verificadas | No verificadas | Verificadas |

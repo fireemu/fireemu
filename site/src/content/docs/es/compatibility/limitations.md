@@ -63,7 +63,7 @@ Consulta [Realtime Database](../../products/realtime-database/#diferencias-con-e
 
 ### App Check
 
-- Atestación mediante Play Integrity, App Attest, DeviceCheck o reCAPTCHA, y protección contra repetición con tokens de uso limitado. Se admiten las pruebas locales con debug tokens.
+- Atestación mediante Play Integrity, App Attest, DeviceCheck o reCAPTCHA. Se admiten las pruebas locales con debug tokens y la protección contra repetición con tokens de uso limitado (Node Admin SDK y callables de Node).
 
 ## Limitaciones del control local
 

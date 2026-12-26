@@ -127,7 +127,7 @@
 	"landing.service.remoteconfig.limit": "Las pruebas locales de SDK proporcionan sus propias respuestas de Firebase Installations.",
 	"landing.service.appcheck.name": "Firebase App Check",
 	"landing.service.appcheck.covers": "Intercambio de tokens de depuración y aplicación configurable para Authentication, Firestore, Storage y funciones invocables.",
-	"landing.service.appcheck.limit": "No se admiten la certificación en dispositivos reales ni la protección contra repetición de tokens de uso limitado.",
+	"landing.service.appcheck.limit": "No se admite la certificación en dispositivos reales (sí se admiten debug tokens locales y protección contra repetición de tokens de uso limitado).",
 	"landing.services.notSupported": "Sin compatibilidad por ahora: App Hosting y Data Connect.",
 	"landing.services.notPlanned": "No previsto: Firebase Extensions.",
 	"landing.services.records": "Ver registros de compatibilidad",

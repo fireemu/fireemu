@@ -108,7 +108,7 @@ Realtime Database 触发器的生产环境观测涵盖固定的管理员和未�
 callable 函数上的 `enforceAppCheck` 无需任何配置即可使用：用任意 UUIDv4 从调试令牌交换中获取令牌，并通过 `X-Firebase-AppCheck` 发送。
 
 - 不带令牌或带格式错误令牌的普通调用会以 401 拒绝。确切的 v2 流式调用会收到 200 SSE 错误记录。
-- 不支持重放消耗：在带 `consumeAppCheckToken: true` 的 Node callable 上，有效令牌会以 `APP_CHECK_REPLAY_UNSUPPORTED` 拒绝。
+- 带 `consumeAppCheckToken: true` 的 Node callable 支持重放保护：限用令牌（`limitedUse: true`）在首次验证通过的调用时被消耗（`request.app.alreadyConsumed === false`），后续调用会标记 `alreadyConsumed: true`。
 - Python callable 使用[针对 Python 所述的验证和限制](../functions-python/#differences-from-production-and-the-firebase-cli)。
 
 参见 [App Check](../app-check/)。

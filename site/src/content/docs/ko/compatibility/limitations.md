@@ -63,7 +63,7 @@ App Hosting과 Data Connect는 현재 지원하지 않습니다. Firebase Extens
 
 ### App Check
 
-- Play Integrity, App Attest, DeviceCheck, reCAPTCHA를 통한 증명(attestation)과 제한 사용 토큰을 통한 재생 방지. 디버그 토큰을 사용한 로컬 테스트는 지원합니다.
+- Play Integrity, App Attest, DeviceCheck, reCAPTCHA를 통한 증명(attestation). 디버그 토큰을 사용한 로컬 테스트와 제한 사용 토큰의 재생 방지(Node Admin SDK 및 Node callable)는 지원합니다.
 
 ## 로컬 제어의 제한 사항
 

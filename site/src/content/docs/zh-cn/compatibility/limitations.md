@@ -63,7 +63,7 @@ npx fireemu capabilities
 
 ### App Check
 
-- 通过 Play Integrity、App Attest、DeviceCheck 或 reCAPTCHA 进行的证明，以及使用限用令牌的重放保护。支持使用调试令牌进行本地测试。
+- 通过 Play Integrity、App Attest、DeviceCheck 或 reCAPTCHA 进行的证明。支持使用调试令牌进行本地测试，以及限用令牌重放保护（Node Admin SDK 和 Node callable）。
 
 ## 本地控制的限制
 

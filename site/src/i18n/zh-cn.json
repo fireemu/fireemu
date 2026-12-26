@@ -127,7 +127,7 @@
 	"landing.service.remoteconfig.limit": "本地 SDK 测试需自行提供 Firebase Installations 响应。",
 	"landing.service.appcheck.name": "Firebase App Check",
 	"landing.service.appcheck.covers": "调试令牌交换，以及针对 Authentication、Firestore、Storage 和 callable 函数的可配置强制执行。",
-	"landing.service.appcheck.limit": "不支持真实设备证明和限用令牌的重放保护。",
+	"landing.service.appcheck.limit": "不支持真实设备证明（支持本地调试令牌和限用令牌重放保护）。",
 	"landing.services.notSupported": "目前不支持：App Hosting、Data Connect",
 	"landing.services.notPlanned": "无计划：Firebase Extensions",
 	"landing.services.records": "查看兼容性记录",

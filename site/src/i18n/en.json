@@ -127,7 +127,7 @@
 	"landing.service.remoteconfig.limit": "Local SDK tests supply their own Firebase Installations responses.",
 	"landing.service.appcheck.name": "Firebase App Check",
 	"landing.service.appcheck.covers": "Debug-token exchange and configurable enforcement for Authentication, Firestore, Storage, and callable functions.",
-	"landing.service.appcheck.limit": "Real-device attestation and limited-use replay protection are not supported.",
+	"landing.service.appcheck.limit": "Real-device attestation is not supported (local debug tokens and limited-use replay protection are supported).",
 	"landing.services.notSupported": "Not currently supported: App Hosting and Data Connect.",
 	"landing.services.notPlanned": "Not planned: Firebase Extensions.",
 	"landing.services.records": "View compatibility records",

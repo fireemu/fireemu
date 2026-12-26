@@ -108,7 +108,7 @@ Realtime Databaseトリガーの本番観測は、固定の管理者シーケン
 callable関数の`enforceAppCheck`は、設定なしで動作します。任意のUUIDv4でデバッグトークン交換からトークンを取得し、`X-Firebase-AppCheck`で送信してください。
 
 - トークンなし、または形式が不正なトークンでの通常の呼び出しは401で拒否されます。厳密なv2ストリーミング呼び出しは、200のSSEエラーレコードを受け取ります。
-- リプレイ消費は利用できません。`consumeAppCheckToken: true`のNode callableに有効なトークンを送ると、`APP_CHECK_REPLAY_UNSUPPORTED`で拒否されます。
+- `consumeAppCheckToken: true`のNode callableではリプレイ保護に対応しています。limited-useトークン（`limitedUse: true`）は初回の検証済み呼び出しで消費され（`request.app.alreadyConsumed === false`）、2回目以降の呼び出しでは`alreadyConsumed: true`になります。
 - Python callableは、[Pythonについて説明している検証と制限](../functions-python/#本番およびfirebase-cliとの違い)に従います。
 
 [App Check](../app-check/)を参照してください。

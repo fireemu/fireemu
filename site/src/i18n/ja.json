@@ -127,7 +127,7 @@
 	"landing.service.remoteconfig.limit": "ローカルのSDKテストでは、Firebase Installationsの応答をテスト側で用意します。",
 	"landing.service.appcheck.name": "Firebase App Check",
 	"landing.service.appcheck.covers": "デバッグトークンの交換と、Authentication、Firestore、Storage、callable functionsに対する設定可能な強制。",
-	"landing.service.appcheck.limit": "実機アテステーションおよび限定使用トークンのリプレイ保護には非対応です。",
+	"landing.service.appcheck.limit": "実機アテステーションには非対応です（ローカルのデバッグトークンと限定使用トークンのリプレイ保護に対応）。",
 	"landing.services.notSupported": "現在未対応：App Hosting、Data Connect",
 	"landing.services.notPlanned": "対応予定なし：Firebase Extensions",
 	"landing.services.records": "互換性の記録を見る",

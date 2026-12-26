@@ -38,7 +38,7 @@ Fireemu는 firebase-tools 15.28.2가 제공하고 Fireemu가 동등하게 제공
 | TOTP 다단계 인증 | 지원 | 사용 불가 | 지원(프로젝트의 MFA 구성을 통해) |
 | 존재하지 않는 테넌트를 지정한 요청 | 거부 | 테넌트를 생성 | 거부 |
 | `beforeEmailSent` 차단 함수 | 실행 | 실행하지 않음 | 실행 |
-| App Check | 지원 | 사용 불가 | 디버그 토큰. 증명(attestation) 제공자와 재생 방지 없음 |
+| App Check | 지원 | 사용 불가 | 디버그 토큰 및 제한 사용 재생 방지(증명 제공자 없음) |
 | 예약 함수 | Cloud Scheduler의 일정대로 실행 | 일정대로 실행하지 않음 | 직접 제어하는 가상 시계로 실행 |
 | Security Rules의 서명되지 않은 모의 ID 토큰 | 거부 | 수락 | 기본적으로 수락. `productionExact`에서는 거부 |
 | 선언된 Storage 업로드 체크섬 | 검증 | 검증하지 않음 | 검증 |

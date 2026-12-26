@@ -108,7 +108,7 @@ El despacho de tareas, la UI del emulador y la API de control (`POST /v1/session
 `enforceAppCheck` en funciones callable funciona sin configuración: obtén un token mediante el intercambio de token de depuración con cualquier UUIDv4 y envíalo en `X-Firebase-AppCheck`.
 
 - Una llamada ordinaria sin token, o con uno mal formado, se rechaza con 401. Una llamada de streaming v2 exacta recibe un registro de error SSE con 200.
-- El consumo para evitar repeticiones no está disponible: un token válido en un callable de Node con `consumeAppCheckToken: true` se rechaza con `APP_CHECK_REPLAY_UNSUPPORTED`.
+- Los callables de Node con `consumeAppCheckToken: true` admiten protección contra repeticiones: un token de uso limitado (`limitedUse: true`) se consume en la primera llamada verificada (`request.app.alreadyConsumed === false`) y las llamadas posteriores reciben `alreadyConsumed: true`.
 - Los callables de Python usan la [verificación y las restricciones descritas para Python](../functions-python/#diferencias-con-producción-y-con-la-cli-de-firebase).
 
 Consulta [App Check](../app-check/).

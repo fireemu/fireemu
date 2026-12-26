@@ -38,7 +38,7 @@ Die Unterschiede, die ein Testergebnis am häufigsten verändern. Die Spalte fü
 | TOTP-Multi-Faktor-Authentifizierung | Unterstützt | Nicht verfügbar | Unterstützt, über die MFA-Konfiguration des Projekts |
 | Anfrage, die einen nicht vorhandenen Mandanten (Tenant) nennt | Abgelehnt | Legt den Mandanten an | Abgelehnt |
 | Blocking-Funktion `beforeEmailSent` | Wird ausgeführt | Wird nicht ausgeführt | Wird ausgeführt |
-| App Check | Unterstützt | Nicht verfügbar | Debug-Tokens; keine Attestierungsanbieter und kein Replay-Schutz |
+| App Check | Unterstützt | Nicht verfügbar | Debug-Tokens und Replay-Schutz für Limited-Use-Tokens (keine Attestierungsanbieter) |
 | Geplante Funktionen (Scheduled Functions) | Laufen nach dem Zeitplan von Cloud Scheduler | Laufen nicht nach Zeitplan | Laufen auf einer virtuellen Uhr, die Sie steuern |
 | Unsignierte Mock-ID-Tokens in Security Rules | Abgelehnt | Akzeptiert | Standardmäßig akzeptiert; mit `productionExact` abgelehnt |
 | Deklarierte Prüfsummen von Storage-Uploads | Geprüft | Nicht geprüft | Geprüft |

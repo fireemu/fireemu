@@ -8,6 +8,37 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [1.1.11] - 2026-12-26
+
+### Added
+
+- **App Check Replay Protection (`APPCHECK-REPLAY-1`, #224)**:
+  - Supported `limitedUse: true` debug-token exchange, local `v1beta`/`v1` `:verifyAppCheckToken` atomic consumption (`{}` on first consumption, `{"alreadyConsumed":true}` on replay, `403` on invalid token), Node Admin SDK `verifyToken(token, { consume: true })`, and Node Callable `consumeAppCheckToken: true` (`request.app.alreadyConsumed`), with up to 1,024 tracked limited-use tokens per app and named-session snapshot persistence.
+- **Storage & RTDB**:
+  - Added dynamic per-bucket CORS configuration (`PATCH`/`POST` bucket metadata) and Realtime Database App Check enforcement.
+- **CLI, Test World & UI DX**:
+  - Added Test World `firebase.json` service inference, Go `World.DatabaseEmulatorHost()` (`localhost:` normalization), `doctor --connect` `FIREEMU_CONTROL_URL` fallback, `up` CLI argument validation before rules compilation, adjacent `firebase.json` hint on `up --config`, value-free `.env` secret diagnostics, and inline SVG favicon / `204` `/favicon.ico` in the Emulator UI.
+  - Forwarded daemon warning/note diagnostics across Python, Go, Dart, Swift, and JVM Test World SDKs.
+
+### Fixed
+
+- **Functions (Node & Python)**:
+  - Fixed Node/Python runner parity (`params`, `blocking-event`, multipart/form, `rawToken`, `TZ=UTC` default, unique event IDs, worker reset drain, `X-Fireemu-*` header hardening), regional `(region, name)` deduplication/routing/secrets, App Engine schedule `from..to`/`synchronized`, `emulator` Task Queue first-retry backoff, Python required Params (`ListParam`) & secrets validation, raw JSON Eventarc passthrough to Python workers, Test Lab v2 `testLab/notPlanned`, and draining worker virtual timer forwarding.
+  - Scoped callable App Check startup checks to callable codebases, preserved `.env` RTDB host values while warning when RTDB is not started, and hardened Windows `commandOwner` EOF teardown.
+- **Firestore & Server**:
+  - Deferred reentrant connection close and active HTTP/2 bidi stream abort during `paused_reentrant` (`RestDeferredClose`), hardened WebChannel eviction ordering by `disconnected_ms`, and fixed M17 scoped clear.
+  - Excluded named sessions from `default` snapshots, fixed `ListDocuments` numeric-ID pagination order, enforced `showMissing=true` transaction read-set/lock verification, added `strict` filtered Listen single-field index validation, aligned Enterprise empty `sum` to `null` and Admin TTL `GET`/`PATCH`, and returned gRPC `UNIMPLEMENTED` for `add_window_fields`.
+- **Auth & Security**:
+  - Hardened browser `Sec-Fetch-Site: cross-site` origin gating while preserving loopback, top-level navigation, and Storage passive media; hardened Auth export fail-closed on unknown keys, `validSince` virtual-clock delta-shift, IdP `allowDuplicateEmails`/`returnIdpCredential`/`oauthExpireIn`, tenant `signInWithIdp` `tenantId`, `strict` OIDC `http://` rejection, and `--dump-on-failure` `worker_secrets` redaction.
+- **Realtime Database**:
+  - Guarded rules reload against active dispatch, retained file-derived `configured` rules across session deletes, enforced strict SSE JWT `exp`/revocation/issuer checks, counted RTDB bytes in named-snapshot budgets, and handled Java Admin SDK WebSocket `gauth` `noauth: true`.
+- **Pub/Sub, Storage, Hosting & Remote Config**:
+  - Hardened Pub/Sub push lease renewal, >10 MiB gRPC pull splitting, detached restored subscriptions on owner session delete, and `emulator` `goog*` attribute acceptance (while keeping `strict` refusal).
+  - Fixed Storage signed XML `PUT` 412 preconditions, generation ACL / UBLA 400 checks, resumable upload 402 rollback, `softDeletePolicy.retentionDurationSeconds=0` persistence, and download token replace/revoke.
+  - Fixed Hosting `Accept-Encoding: gzip;q=0`, `emulator` `cleanUrls` `/dir` 200, and `Vary` header merging with Functions responses; escaped `]]>` in Remote Config XML/PLIST and validated `strict` seeded percent expressions.
+- **SDKs & UI**:
+  - Fixed Dart connect-to-body deadline, Vitest `disposed` guard / `afterAll` timeout, Swift CRLF diagnostics split, and 390px Emulator UI responsive layout.
+
 ## [1.1.10] - 2026-12-26
 
 ### Fixed
@@ -2432,7 +2463,8 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - The `strict` and `firebase` compatibility profiles, the Capability Manifest, and the Compatibility Contract pinned to firebase-tools 15.28.2.
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
-[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.1.10...HEAD
+[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.1.11...HEAD
+[1.1.11]: https://github.com/fireemu/fireemu/compare/v1.1.10...v1.1.11
 [1.1.10]: https://github.com/fireemu/fireemu/compare/v1.1.9...v1.1.10
 [1.1.9]: https://github.com/fireemu/fireemu/compare/v1.1.8...v1.1.9
 [1.1.8]: https://github.com/fireemu/fireemu/compare/v1.1.7...v1.1.8

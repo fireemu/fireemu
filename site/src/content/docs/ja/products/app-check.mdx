@@ -301,7 +301,7 @@ storage = "enforced"
 
 Nodeのcallableに`enforceAppCheck: true`を指定すると、有効なトークンのない呼び出しは、関数が実行される前に、callableの`UNAUTHENTICATED`エラーで拒否されます（401レスポンス、またはストリーミング呼び出しの場合は`200`のSSEエラーレコード）。有効なトークンがあると`request.app`が設定されます。
 
-リプレイ保護は対応していません。`consumeAppCheckToken: true`を指定したcallableに有効なトークンを提示する呼び出しは、501 `APP_CHECK_REPLAY_UNSUPPORTED`で拒否されるため、本番なら消費されるトークンでテストが通ってしまうことはありません。
+`consumeAppCheckToken: true`を指定したNode callableではリプレイ保護に対応しています。`limitedUse: true`で交換したlimited-useトークンは初回の検証済み呼び出しで原子的に消費され（`request.app.alreadyConsumed === false`）、同じトークンによる2回目以降の呼び出しでは`request.app.alreadyConsumed === true`になります。通常（`limitedUse: false`）トークンは常に`alreadyConsumed: false`です。リプレイ状態はアプリごとに最大1,024件まで保持され、セッションリセットで消去、名前付きスナップショットの保存・復元で引き継がれます。
 
 トークンは、1つのデーモンインスタンスに属する鍵で署名されます。Nodeのcallableと、その他のデーモンが検証するサービスは、セッションのリセットやスナップショットのリストアの後、それらを拒否します。
 
@@ -335,7 +335,7 @@ export const api = onRequest(async (req, res) => {
 ランナーは、コードが読み込まれる前に、コードベースから解決される`firebase-admin`にパッチを当てます。SDKは引き続きトークンをデコードし、アルゴリズム、オーディエンス、発行者、サブジェクトを自分で確認します。置き換えられるのは署名のステップだけで、ランナーのプライベートパイプを通じてデーモンに問い合わせます。デーモンは、callable関数に使うのと同じ検証機能で、現在のプロジェクトのエポックとアプリのレジストリに対して、仮想クロックで応答し、何もキャッシュしません。そのため、その場でのセッションのリセットやスナップショットのリストアより前に発行されたトークンは、デーモンがもう鍵を保持していないトークンとまったく同様に拒否されます（`app-check/invalid-argument`、「... does not correspond to a known public key ...」）。エラーはSDK自身のもので、SDK自身のエラーマッパーによって生成されます。
 
 - 対応: Functionsのコードベースから解決される`firebase-admin`の13と14。14.3.0（CI）と13.10.0でテストしています。14.5.0は、App Checkのコードが14.3.0と同一であるため（`token-verifier.js`、`app-check.js`、`app-check-api-client-internal.js`、`utils/jwt.js`のファイルはバージョンバナーのみが異なります）、CIにはインストールされておらず、それらのファイルの内容を固定するテストがあるため、それらを変更する依存関係の更新はCIで失敗します。この範囲外の場合、またはSDKの内部が変わって起動時のセルフテストが失敗する場合は、何もパッチされず、デーモンが起動時にメモを出力し、`verifyToken`はFireemuのトークンを拒否します（確認できないトークンを受け付けることはありません）。`node_modules`の別の場所にある`firebase-admin`の2つ目のコピーは、ランナーが解決するものではなく、そのままです。
-- `verifyToken(token, { consume: true })`は、トークンが検証された後に`app-check/unimplemented`で拒否されます。limited-useの消費は実装されておらず、本番のApp Check APIが呼び出されることもありません。`getAppCheck().createToken()`は別の呼び出しで、引き続きGoogleの交換エンドポイントに送られます。
+- `verifyToken(token, { consume: true })`はデーモン内の`:verifyAppCheckToken`エンドポイントで処理されます（本番のApp Check APIは呼び出されません）。limited-useトークンは初回消費で`{ alreadyConsumed: false }`、再消費で`{ alreadyConsumed: true }`を返し、通常トークンは常に`{ alreadyConsumed: false }`を返します。`getAppCheck().createToken()`は別の呼び出しで、引き続きGoogleの交換エンドポイントに送られます。
 - デーモンは、Functionsランナーが属するプロジェクトについて検証します。別のプロジェクトIDを指定するアプリでの呼び出しは、未知の鍵として応答されます。
 - 本番との相違: 本番は、登録されていない、または無効なアプリのトークンを、トークンの有効期限が切れるまで受け付けます。Fireemuは、すべてのプロファイルでそれを拒否します。`iat`が未来のトークンは、本番と同様に検証を通ります。
 - ここでのどの仕組みも、`onRequest`に自動的な検証をさせるものではありません。検証済みのアプリに何を許可するかは、引き続きハンドラーが決めます。また、App Checkが識別するのはアプリであり、ユーザーではありません。
@@ -415,8 +415,7 @@ Firestore WebChannelでのApp Checkの拒否は、HTTP 200のトランスポー�
 
 次のものは、意図的に対象外としています。
 
-- **Play Integrity、App Attest、DeviceCheck、reCAPTCHAによる実際の構成証明。** ローカルのApp Checkはデバッグトークンを使います。
-- **limited-useトークンとリプレイ保護。** `consumeAppCheckToken: true`を指定したcallableは501 `APP_CHECK_REPLAY_UNSUPPORTED`で拒否され、`verifyToken(token, { consume: true })`は`app-check/unimplemented`で応答するため、本番なら消費されるトークンでテストが通ることはありません。
+- **Play Integrity、App Attest、DeviceCheck、reCAPTCHAによる実際の構成証明。** ローカルのApp Checkはデバッグトークンを使います（通常トークンおよびローカルのリプレイ保護付き`limitedUse: true`トークンに対応）。
 - **デーモンより長く生きるトークン。** トークンは1つのデーモンインスタンスに属する鍵で署名されます（[Callable関数](#callable関数)を参照）。
 - **Pythonのcallable**には、さらに制限があります。[Cloud Functions (Python)](../functions-python/#本番およびfirebase-cliとの違い)を参照してください。
 

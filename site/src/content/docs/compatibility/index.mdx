@@ -38,7 +38,7 @@ These are the behavioral differences most likely to change a test outcome. The F
 | TOTP multi-factor authentication | Supported | Not available | Supported via project MFA configuration |
 | Request naming a non-existent tenant | Refused | Creates the tenant | Refused |
 | `beforeEmailSent` blocking function | Runs | Not run | Runs |
-| App Check | Supported | Not available | Debug tokens (no real attestation or replay protection) |
+| App Check | Supported | Not available | Debug tokens and limited-use replay protection (no real attestation) |
 | Scheduled functions | Triggered on the Cloud Scheduler schedule | Not run on a schedule | Run on a virtual clock you control |
 | Unsigned mock ID tokens in Security Rules | Refused | Accepted | Accepted by default; refused with `productionExact` |
 | Declared Storage upload checksums | Verified | Not verified | Verified |

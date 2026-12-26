@@ -63,7 +63,7 @@ See [Realtime Database](../../products/realtime-database/#differences-from-the-o
 
 ### App Check
 
-- Attestation provider integrations (Play Integrity, App Attest, DeviceCheck, reCAPTCHA) and limited-use token replay protection. Local debug tokens are supported.
+- Attestation provider integrations (Play Integrity, App Attest, DeviceCheck, reCAPTCHA). Local debug tokens and limited-use token replay protection (Node Admin SDK and Node callables) are supported.
 
 ## Local control limitations
 

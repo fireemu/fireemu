@@ -63,7 +63,7 @@ App HostingとData Connectは現在未対応です。Firebase Extensionsは対�
 
 ### App Check
 
-- アテステーションプロバイダー（Play Integrity、App Attest、DeviceCheck、reCAPTCHA）との連携、および限定使用トークンのリプレイ保護。ローカルのデバッグトークンには対応しています。
+- アテステーションプロバイダー（Play Integrity、App Attest、DeviceCheck、reCAPTCHA）との連携。ローカルのデバッグトークンと限定使用トークンのリプレイ保護（Node Admin SDKおよびNode callable）には対応しています。
 
 ## ローカル制御の制限
 

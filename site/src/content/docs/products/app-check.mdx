@@ -301,7 +301,7 @@ storage = "enforced"
 
 `enforceAppCheck: true` on a Node callable refuses a call without a valid token with the callable `UNAUTHENTICATED` error before the function runs (a 401 response, or the `200` SSE error record for a streaming call). A valid token fills `request.app`.
 
-Replay protection is not supported. A call that presents a valid token to a callable with `consumeAppCheckToken: true` is refused with 501 `APP_CHECK_REPLAY_UNSUPPORTED`, so a test can never pass on a token that production would have consumed.
+Replay protection is supported for Node callables with `consumeAppCheckToken: true`. A limited-use token exchanged with `limitedUse: true` is consumed atomically on the first verified call (`request.app.alreadyConsumed === false`), and subsequent calls with the same token see `request.app.alreadyConsumed === true`. Ordinary (`limitedUse: false`) tokens always report `alreadyConsumed: false`. Up to 1,024 active limited-use tokens are tracked per app; session resets clear replay state, and named snapshots preserve it.
 
 Tokens are signed with a key that belongs to one daemon instance. Node callables and other daemon-verified services reject them after a session reset or snapshot restore.
 
@@ -335,7 +335,7 @@ export const api = onRequest(async (req, res) => {
 The runner patches the `firebase-admin` it resolves from your codebase before your code loads. The SDK still decodes the token and checks the algorithm, audience, issuer and subject itself; only the signature step is replaced by a question to the daemon over the runner's private pipe. The daemon answers with the same verifier it uses for callable functions, against the current project epoch and app registry, on the virtual clock, and nothing is cached. A token minted before an in-place session reset or snapshot restore is therefore rejected, exactly like a token the daemon no longer holds the key for (`app-check/invalid-argument`, "... does not correspond to a known public key ..."). Errors are the SDK's own, produced by its own error mapper.
 
 - Supported: `firebase-admin` 13 and 14, resolved from the Functions codebase. Tested with 14.3.0 (CI) and 13.10.0; 14.5.0 is not installed in CI because its App Check code is identical to 14.3.0 (the files `token-verifier.js`, `app-check.js`, `app-check-api-client-internal.js` and `utils/jwt.js` differ only in the version banner), and a test pins the content of those files so a dependency bump that changes them fails CI. Outside that range, or if the SDK's internals changed so that the startup self-test fails, nothing is patched, the daemon prints a startup note, and `verifyToken` rejects Fireemu tokens (it never accepts one it cannot check). A second copy of `firebase-admin` elsewhere in `node_modules` is not the one the runner resolves and stays stock.
-- `verifyToken(token, { consume: true })` is refused with `app-check/unimplemented` after the token verified. Limited-use consumption is not implemented, and the production App Check API is never called. `getAppCheck().createToken()` is a different call and still goes to Google's exchange endpoint.
+- `verifyToken(token, { consume: true })` is answered by the daemon's local `:verifyAppCheckToken` endpoint (never calling the production App Check API): a limited-use token returns `{ alreadyConsumed: false }` on first consumption and `{ alreadyConsumed: true }` on replay, while an ordinary token always returns `{ alreadyConsumed: false }`. `getAppCheck().createToken()` is a different call and still goes to Google's exchange endpoint.
 - The daemon verifies for the project the Functions runner belongs to. A call whose app names another project ID is answered as an unknown key.
 - Divergence from production: production accepts a token for an app that is not registered or is disabled until the token expires. Fireemu rejects it, in every profile. A token whose `iat` is in the future verifies, as in production.
 - Nothing here makes `onRequest` verify automatically. Your handler still decides what a verified app may do, and App Check identifies an app, not a user.
@@ -415,8 +415,7 @@ Firestore WebChannel App Check refusals arrive as a terminal `PERMISSION_DENIED`
 
 These are out of scope on purpose:
 
-- **Real attestation** through Play Integrity, App Attest, DeviceCheck or reCAPTCHA. Local App Check uses debug tokens.
-- **Limited-use tokens and replay protection.** A callable with `consumeAppCheckToken: true` is refused with 501 `APP_CHECK_REPLAY_UNSUPPORTED`, and `verifyToken(token, { consume: true })` answers `app-check/unimplemented`, so a test cannot pass on a token production would have consumed.
+- **Real attestation** through Play Integrity, App Attest, DeviceCheck or reCAPTCHA. Local App Check uses debug tokens (both ordinary and `limitedUse: true` tokens with local replay protection).
 - **Tokens that outlive their daemon.** They are signed with a key that belongs to one daemon instance (see [Callable functions](#callable-functions)).
 - **Python callables** have further limits; see [Cloud Functions (Python)](../functions-python/#differences-from-production-and-the-firebase-cli).
 
