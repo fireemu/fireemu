@@ -117,27 +117,45 @@ class PythonTestWorldUnitTests(unittest.TestCase):
             for content in ("{", "null", '{"emulators":["pubsub"]}'):
                 path.write_text(content)
                 self.assertEqual(_world_services(None, path, None), defaults)
-            for hosting in ({"source": "."}, {}, [{"public": "a"}, {"source": "."}]):
+            for hosting in ({"source": "."}, {}, [], True, {"public": ""}, {"public": True}, [{"public": "a"}, {"source": "."}]):
                 path.write_text(json.dumps({"hosting": hosting, "emulators": {"hosting": {"port": 5000}}}))
                 self.assertEqual(_world_services(None, path, None), defaults)
+            for functions, expected in (({}, ("functions",)), ([], ()), (True, ())):
+                path.write_text(json.dumps({"functions": functions, "emulators": {"functions": {}}}))
+                self.assertEqual(_world_services(None, None, tmp), defaults + expected)
+            path.write_text('{"hosting":{"public":"public"},"emulators":{"hosting":{}}}')
+            self.assertEqual(_world_services(None, None, tmp), defaults + ("hosting",))
             extra = ("functions", "pubsub", "database", "hosting", "appcheck")
-            path.write_text(json.dumps({"hosting": [{"public": "public"}], "emulators": dict.fromkeys((*extra, "ui", "auth"), {})}))
+            path.write_text('{"emulators":{"functions":{},"pubsub":{}}}')
+            self.assertEqual(_world_services(None, path, None), defaults + ("pubsub",))
+            self.assertEqual(_world_services(None, None, tmp), defaults + ("pubsub",))
+            path.write_text(json.dumps({"functions": [{}], "hosting": [{"public": "public"}], "emulators": dict.fromkeys((*extra, "ui", "auth"), {})}))
             self.assertEqual(_world_services(None, path, None), defaults + extra)
             self.assertEqual(_world_services(None, path.name, tmp), defaults + extra)
             self.assertEqual(_world_services([], path, None), ())
             self.assertEqual(_world_services(["auth"], path, None), ("auth",))
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires FIFO")
+    def test_fifo_config(self):
+        from fireemu_testing import _world_services
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "firebase.json")
+            os.mkfifo(path)
+            self.assertEqual(_world_services(None, path, None), ("auth", "firestore", "storage"))
 
     def test_firebase_services(self):
         config = '{"hosting":{"public":"public"},"emulators":{"database":{},"pubsub":{},"hosting":{},"ui":{}}}'
         with tempfile.TemporaryDirectory() as tmp:
             binary = _write_mock_binary(Path(tmp))
             for content, options, expected in (
+                (config, {"firebase_json": None, "no_config_discovery": True}, "auth,firestore,storage"),
+                (config, {"firebase_json": None, "config_path": "custom.json"}, "auth,firestore,storage"),
                 (config, {}, "auth,firestore,storage,pubsub,database,hosting"),
                 (config, {"services": ("auth",)}, "auth"),
                 ("{", {}, "auth,firestore,storage"),
             ):
                 Path(tmp, "firebase.json").write_text(content)
-                with create_test_world(binary_path=binary, cwd=tmp, firebase_json="firebase.json", **options) as world:
+                with create_test_world(binary_path=binary, cwd=tmp, firebase_json=options.pop("firebase_json", "firebase.json"), **options) as world:
                     args = world.control("GET", "/v1/args")["args"]
                     self.assertEqual(args[args.index("--only") + 1], expected)
 

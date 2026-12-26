@@ -111,3 +111,14 @@ test('explicit firebaseJson starts declared services alongside configured Functi
     await world.dispose();
   }
 });
+
+test('Hosting keeps the local SDK version alongside compat scripts',async t=>{
+  const cwd=await project(t,{hosting:{public:'public'}},['public','node_modules/firebase']);
+  const sdk=join(cwd,'node_modules/firebase');
+  await writeFile(join(sdk,'package.json'),'{"version":"11.0.0"}');
+  await writeFile(join(sdk,'firebase-app-compat.js'),'sdk');
+  const work=await mkdtemp(join(tmpdir(),'fireemu-hosting-'));
+  t.after(()=>rm(work,{recursive:true,force:true}));
+  const {baseline}=await snapshotInputs({cwd,env:{},services:['hosting']},work);
+  assert.equal(await readFile(join(baseline,'node_modules/firebase/package.json'),'utf8'),'{"version":"11.0.0"}');
+});

@@ -542,8 +542,9 @@ export async function snapshotInputs(options, root, signal=options.signal, progr
     const isObject=value=>value!==null&&typeof value==='object'&&!Array.isArray(value);
     const hasPublic=site=>isObject(site)&&typeof site.public==='string'&&site.public.length>0;
     const hasHosting=hasPublic(input.hosting)||(Array.isArray(input.hosting)&&input.hosting.length>0&&input.hosting.every(hasPublic));
+    const hasFunctions=isObject(input.functions)||(Array.isArray(input.functions)&&input.functions.length>0)||Boolean(options.functionsSource);
     declaredServices=['functions','pubsub','database','hosting','appcheck'].filter(name=>
-      isObject(input.emulators?.[name])&&(name!=='hosting'||hasHosting));
+      isObject(input.emulators?.[name])&&(name!=='functions'||hasFunctions)&&(name!=='hosting'||hasHosting));
     const selected=options.services??declaredServices;
     withHosting=selected.includes('hosting');
     const withDatabase=selected.includes('database');
@@ -564,7 +565,7 @@ export async function snapshotInputs(options, root, signal=options.signal, progr
       try{entries=await checked(signal,()=>readdir(sdk,{withFileTypes:true}));}
       catch(error){if(error.code!=='ENOENT'&&error.code!=='ENOTDIR')throw error;}
       for(const entry of entries){
-        if(!entry.isFile()||!/^firebase-[a-zA-Z0-9_.-]+-compat\.js$/.test(entry.name)||entry.name.includes('..'))continue;
+        if(!entry.isFile()||entry.name.includes('..')||(entry.name!=='package.json'&&!/^firebase-[a-zA-Z0-9_.-]+-compat\.js$/.test(entry.name)))continue;
         const target=join(baseline,'node_modules','firebase');
         await checked(signal,()=>mkdir(target,{recursive:true,mode:0o700}));
         const text=await readRegularFile(join(sdk,entry.name),signal,(path,flags)=>open(path,flags|(fsConstants.O_NOFOLLOW??0)));

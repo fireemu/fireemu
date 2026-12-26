@@ -110,7 +110,7 @@ def _trusts_owner(owner: int, *, euid: int, sudo_uid: str | None) -> bool:
     return len(digits) <= 10 and int(digits) == owner
 
 
-def _open_regular_file(path: Path) -> os.stat_result | None:
+def _open_regular_file(path: Path, contents: bytearray | None = None) -> os.stat_result | None:
     """`config_discovery::open`: the candidate's metadata read from a handle opened for reading
     (following a symbolic link, never blocking on a FIFO), or `None` when it cannot be opened or
     is not a regular file."""
@@ -121,11 +121,16 @@ def _open_regular_file(path: Path) -> os.stat_result | None:
         return None
     try:
         info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        if contents is not None:
+            with os.fdopen(fd, "rb", closefd=False) as stream:
+                contents.extend(stream.read())
     except OSError:
         return None
     finally:
         os.close(fd)
-    return info if stat.S_ISREG(info.st_mode) else None
+    return info
 
 
 def _discovers_project_config(
@@ -362,28 +367,33 @@ def _drain_stderr(stream: Any, path: Path) -> None:
                 pass
 
 
-def _world_services(services: Sequence[str] | None, firebase_json: str | Path | None, cwd: str | Path | None) -> tuple[str, ...]:
+def _world_services(services: Sequence[str] | None, firebase_json: str | Path | None, cwd: str | Path | None, *, discover: bool = True) -> tuple[str, ...]:
     if services is not None:
         return tuple(services)
     defaults = ("auth", "firestore", "storage")
-    if not firebase_json:
+    if firebase_json is None and not discover:
         return defaults
-    path = Path(firebase_json)
+    path = Path("firebase.json" if firebase_json is None else firebase_json)
     if cwd is not None:
         path = Path(cwd) / path
     try:
-        config = json.loads(path.read_text(encoding="utf-8"))
+        contents = bytearray()
+        if _open_regular_file(path, contents) is None:
+            return defaults
+        config = json.loads(contents.decode("utf-8"))
     except (OSError, ValueError):
         return defaults
     emulators = config.get("emulators") if isinstance(config, dict) else None
     if not isinstance(emulators, dict):
         return defaults
+    functions = config.get("functions")
+    has_functions = isinstance(functions, dict) or (isinstance(functions, list) and bool(functions))
     hosting = config.get("hosting")
     has_public = lambda site: isinstance(site, dict) and isinstance(site.get("public"), str) and bool(site.get("public"))
     has_hosting = has_public(hosting) or (isinstance(hosting, list) and bool(hosting) and all(has_public(site) for site in hosting))
     return defaults + tuple(
         name for name in ("functions", "pubsub", "database", "hosting", "appcheck")
-        if isinstance(emulators.get(name), dict) and (name != "hosting" or has_hosting)
+        if isinstance(emulators.get(name), dict) and (name != "hosting" or has_hosting) and (name != "functions" or has_functions)
     )
 
 
@@ -418,7 +428,8 @@ class TestWorld:
             )
         self._binary = candidate
         self.project_id = project_id
-        self._services = _world_services(services, firebase_json, cwd)
+        discover = config_path is None and not no_config_discovery and not any(_config_options(extra_args))
+        self._services = _world_services(services, firebase_json, cwd, discover=discover)
         self._config_path = str(config_path) if config_path is not None else None
         self._firebase_json = str(firebase_json) if firebase_json is not None else None
         self._no_config_discovery = no_config_discovery

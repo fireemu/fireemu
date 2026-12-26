@@ -240,7 +240,9 @@ static FEMU_TEST_NOINLINE void test_world_clone_routes(void) {
     wc_ctl(&srv, &srv, "DELETE", bad_ids[i], NULL, 404U, NULL);
   }
   wc_ctl(&srv, &srv, "PUT", "/v1/worlds", "{}", 405U, NULL);
+  CHECK(strstr(g_wc_resp, "\r\nAllow: GET, POST\r\n") != NULL);
   wc_ctl(&srv, &srv, "POST", "/v1/worlds/w1", "{}", 405U, NULL);
+  CHECK(strstr(g_wc_resp, "\r\nAllow: GET, DELETE\r\n") != NULL);
   wc_ctl(&srv, &srv, "GET", "/v1/worldsx", NULL, 404U, NULL);
 
   /* Deleting again answers the same; the id never comes back, although its row is used again. */

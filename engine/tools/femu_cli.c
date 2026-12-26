@@ -1484,8 +1484,8 @@ static bool apply_up_project(femu_server_config_t *cfg, up_owned_t *o, const cha
 
 #ifndef _WIN32
 /* A per-user key authenticates only scoped WebChannel checkpoints. Never persist the JWT secret. */
-static void up_resume_key(femu_services_t *svc, uint16_t port, bool quiet) {
-  if (!port || svc->profile.kind != FEMU_PROFILE_STRICT) return;
+static void up_resume_key(femu_services_t *svc, bool persistent, bool quiet) {
+  if (!persistent || svc->profile.kind != FEMU_PROFILE_STRICT) return;
   const char *home = getenv("HOME");
   int dir = home && home[0] == '/' ? open(home, O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1;
   int fd = -1;
@@ -1498,9 +1498,10 @@ static void up_resume_key(femu_services_t *svc, uint16_t port, bool quiet) {
   if (fd >= 0 && !flock(fd, LOCK_EX) && !fstat(fd, &st) &&
       cli_resume_private(S_ISREG(st.st_mode), st.st_uid == geteuid(), st.st_nlink, st.st_mode & 077U)) {
     uint8_t key[32];
-    if (st.st_size == 0) {
-      ok = write(fd, svc->wc_resume_key, sizeof key) == (ssize_t)sizeof key;
-    } else if (st.st_size == (off_t)sizeof key && read(fd, key, sizeof key) == (ssize_t)sizeof key) {
+    if (st.st_size != (off_t)sizeof key) {
+      ok = ftruncate(fd, 0) == 0 && lseek(fd, 0, SEEK_SET) == 0 &&
+           write(fd, svc->wc_resume_key, sizeof key) == (ssize_t)sizeof key;
+    } else if (read(fd, key, sizeof key) == (ssize_t)sizeof key) {
       memcpy(svc->wc_resume_key, key, sizeof key);
       ok = true;
     }
@@ -2820,7 +2821,7 @@ static int cmd_up(int argc, char **argv) {
     return 1;
   }
 #ifndef _WIN32
-  up_resume_key(&srv.services, srv.bound_firestore_port, log_quiet);
+  up_resume_key(&srv.services, !cfg.owner_stdin && cfg.firestore_port != 0 && srv.bound_firestore_port != 0, log_quiet);
 #endif
   if (!log_quiet) {
     warn_exposed_listener("firestore", cfg.hosts.firestore, srv.bound_firestore_port);

@@ -60,7 +60,7 @@ func TestWorldMockDaemonParityAndBoundaries(t *testing.T) {
 	var paths []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
-		paths = append(paths, r.Method+" "+r.URL.Path)
+		paths = append(paths, r.Method+" "+r.URL.EscapedPath())
 		mu.Unlock()
 		if strings.HasPrefix(r.URL.Path, "/status/") {
 			code, _ := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/status/"))
@@ -92,6 +92,10 @@ func TestWorldMockDaemonParityAndBoundaries(t *testing.T) {
 		{`{"hosting":{"source":"."},"emulators":{"hosting":{"port":5000}}}`, nil, "auth,firestore,storage"},
 		{`{"hosting":{},"emulators":{"hosting":{"port":5000}}}`, nil, "auth,firestore,storage"},
 		{`{"hosting":[{"public":"a"},{"source":"."}],"emulators":{"hosting":{"port":5000}}}`, nil, "auth,firestore,storage"},
+		{`{"emulators":{"functions":{}}}`, nil, "auth,firestore,storage"},
+		{`{"functions":[],"emulators":{"functions":{}}}`, nil, "auth,firestore,storage"},
+		{`{"functions":{},"emulators":{"functions":{}}}`, nil, "auth,firestore,storage,functions"},
+		{`{"functions":[{}],"emulators":{"functions":{}}}`, nil, "auth,firestore,storage,functions"},
 		{config, nil, "auth,firestore,storage,pubsub,database,hosting"},
 		{config, []string{"auth"}, "auth"},
 		{config, []string{}, "auth,firestore,storage"},
@@ -105,6 +109,20 @@ func TestWorldMockDaemonParityAndBoundaries(t *testing.T) {
 		fireemu.Start(t, fireemu.Options{BinaryPath: buildMockDaemon(t, srv.URL, log), WorkDir: dir, FirebaseJSON: "firebase.json", Services: tc.services})
 		if args, err := os.ReadFile(log); err != nil || !strings.Contains(string(args), "--only\n"+tc.want+"\n") {
 			t.Fatalf("want %s, got %s (%v)", tc.want, args, err)
+		}
+	}
+
+	for _, opts := range []fireemu.Options{{}, {NoConfigDiscovery: true}, {ConfigPath: "custom.json"}} {
+		opts.WorkDir = t.TempDir()
+		log := filepath.Join(opts.WorkDir, "args")
+		opts.BinaryPath = buildMockDaemon(t, srv.URL, log)
+		if err := os.WriteFile(filepath.Join(opts.WorkDir, "firebase.json"), []byte(config), 0600); err != nil {
+			t.Fatal(err)
+		}
+		fireemu.Start(t, opts)
+		args, err := os.ReadFile(log)
+		if err != nil || strings.Contains(string(args), ",pubsub") != (!opts.NoConfigDiscovery && opts.ConfigPath == "") {
+			t.Fatalf("unexpected discovery: %s (%v)", args, err)
 		}
 	}
 
@@ -125,6 +143,12 @@ func TestWorldMockDaemonParityAndBoundaries(t *testing.T) {
 	}
 	if !strings.Contains(string(rawArgs), "--clock-start\n2026-01-01T00:00:00Z") {
 		t.Fatalf("expected default pinned --clock-start, got:\n%s", string(rawArgs))
+	}
+	if err := wDefault.Restore("a b/:restore"); err != nil {
+		t.Fatal(err)
+	}
+	if err := wDefault.DeleteCheckpoint("a b/:restore"); err != nil {
+		t.Fatal(err)
 	}
 	_ = wDefault.Close()
 
@@ -253,6 +277,11 @@ func TestWorldMockDaemonParityAndBoundaries(t *testing.T) {
 
 	mu.Lock()
 	joined := strings.Join(paths, "\n")
+	for _, want := range []string{"POST /v1/sessions/default/snapshots/a%20b%2F%3Arestore:restore", "DELETE /v1/sessions/default/snapshots/a%20b%2F%3Arestore"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("missing %s in %s", want, joined)
+		}
+	}
 	mu.Unlock()
 	for _, want := range []string{
 		"POST /v1/sessions/default/clock:runDue",

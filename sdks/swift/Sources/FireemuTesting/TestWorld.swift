@@ -91,6 +91,13 @@ private func decodeControl(_ data: Data) -> [String: Any] {
     return ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any]) ?? [:]
 }
 
+private let segmentCharacters = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~-")
+
+func controlPathSegment(_ value: String) -> String {
+    if value == "." || value == ".." { return String(repeating: "%2E", count: value.count) }
+    return value.addingPercentEncoding(withAllowedCharacters: segmentCharacters)!
+}
+
 private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
     func urlSession(
         _ session: URLSession,
@@ -451,7 +458,7 @@ public final class TestWorld: @unchecked Sendable {
         guard baselineOk else {
             throw TestWorldError.baselineUnavailable("startup baseline snapshot was not captured: \(String(describing: err))")
         }
-        let encoded = Self.baselineSnapshot.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? Self.baselineSnapshot
+        let encoded = controlPathSegment(Self.baselineSnapshot)
         _ = try await control(method: "POST", path: "/v1/sessions/default/snapshots/\(encoded):restore", body: ["waitForFunctions": true])
     }
 
@@ -479,7 +486,7 @@ public final class TestWorld: @unchecked Sendable {
 
     public func restore(_ name: String) async throws {
         guard !name.isEmpty else { throw TestWorldError.invalidArgument("checkpoint name must be non-empty") }
-        let encoded = name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? name
+        let encoded = controlPathSegment(name)
         _ = try await control(method: "POST", path: "/v1/sessions/default/snapshots/\(encoded):restore", body: ["waitForFunctions": true])
     }
 
@@ -487,7 +494,7 @@ public final class TestWorld: @unchecked Sendable {
         guard !name.isEmpty, name != Self.baselineSnapshot else {
             throw TestWorldError.invalidArgument("checkpoint name must be non-empty and non-reserved")
         }
-        let encoded = name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? name
+        let encoded = controlPathSegment(name)
         _ = try await control(method: "DELETE", path: "/v1/sessions/default/snapshots/\(encoded)")
     }
 
@@ -751,7 +758,7 @@ public final class ClonedTestWorld: @unchecked Sendable {
             stateLock.withLock { closed = true }
             return
         }
-        let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
+        let encoded = controlPathSegment(id)
         do {
             _ = try await parent.control(method: "DELETE", path: "/v1/worlds/\(encoded)")
         } catch TestWorldError.disposed {

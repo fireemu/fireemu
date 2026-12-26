@@ -246,20 +246,33 @@ class Hints(unittest.TestCase):
         self.cli("up", "--plan")
 
     def test_strict_webchannel_restart(self):
-        from differential.firestore_webchannel_document import Subscription, add_target, daemon, resume_finished, target_change
-        from unittest.mock import patch
-
-        with patch.dict(os.environ, HOME=str(self.root)):
-            target = add_target()
-            with daemon(CLI, "strict", False) as ready:
-                channel = Subscription(ready["environment"]["FIRESTORE_EMULATOR_HOST"], target)
-                token = channel.until(resume_finished)[-1]["targetChange"]["resumeToken"]
-            target["addTarget"]["resumeToken"] = token
-            with daemon(CLI, "strict", False) as ready:
-                channel = Subscription(ready["environment"]["FIRESTORE_EMULATOR_HOST"], target)
-                rows = channel.until(resume_finished)
-                self.assertIn(("RESET", [2]), list(map(target_change, rows)))
-                self.assertIn(("CURRENT", [2]), list(map(target_change, rows)))
+        from differential.firestore_webchannel_document import PROJECT, STAMP, Subscription, add_target, resume_finished, target_change
+        self.env["HOME"] = str(self.root)
+        key = self.root / ".fireemu-wc-resume-v1"
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = str(sock.getsockname()[1])
+        args = ("--only", "firestore", "--project", PROJECT, "--profile", "strict", "--clock-start", STAMP)
+        for owner, number in ((True, port), (False, "0")):
+            with self.up(*args, name=f"private-{number}", owner=owner, port=number):
+                self.assertFalse(key.exists())
+        key.write_bytes(b"short")
+        key.chmod(0o600)
+        with self.up(*args):
+            self.assertEqual(key.read_bytes(), b"short")
+        target = add_target()
+        with self.up(*args, name="first", owner=False, port=port) as ready:
+            repaired = key.read_bytes()
+            self.assertEqual(len(repaired), 32)
+            channel = Subscription(ready["environment"]["FIRESTORE_EMULATOR_HOST"], target)
+            token = channel.until(resume_finished)[-1]["targetChange"]["resumeToken"]
+        target["addTarget"]["resumeToken"] = token
+        with self.up(*args, name="second", owner=False, port=port) as ready:
+            self.assertEqual(key.read_bytes(), repaired)
+            channel = Subscription(ready["environment"]["FIRESTORE_EMULATOR_HOST"], target)
+            rows = channel.until(resume_finished)
+            self.assertIn(("RESET", [2]), list(map(target_change, rows)))
+            self.assertIn(("CURRENT", [2]), list(map(target_change, rows)))
 
     def test_exec_invalid_index_scope(self):
         (self.root / "firebase.json").write_text('{"firestore":{"indexes":"firestore.indexes.json"}}')
@@ -531,12 +544,14 @@ child.wait()
         return result
 
     @contextlib.contextmanager
-    def up(self, *args, name="up"):
+    def up(self, *args, name="up", owner=True, port="0"):
         """Run `fireemu up` until the block ends; the yielded dict holds its ready file and later its stderr."""
         ready = self.root / f"{name}.ready.json"
         log = self.root / f"{name}.log"
+        ports = PORTS.copy()
+        ports[ports.index("--firestore-port") + 1] = port
         with log.open("wb") as sink, subprocess.Popen(
-                [CLI, "up", *args, *PORTS, "--owner-stdin", "--ready-file", ready], cwd=self.root, env=self.env,
+                [CLI, "up", *args, *ports, *(["--owner-stdin"] if owner else []), "--ready-file", ready], cwd=self.root, env=self.env,
                 stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=sink) as proc:
             try:
                 deadline = time.monotonic() + 15
@@ -546,6 +561,8 @@ child.wait()
                 run = json.loads(ready.read_text())
                 yield run
                 proc.stdin.close()
+                if not owner:
+                    proc.terminate()
                 self.assertEqual(proc.wait(15), 0, log.read_text())
                 run["stderr"] = log.read_text()
             finally:

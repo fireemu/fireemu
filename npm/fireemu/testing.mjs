@@ -272,6 +272,7 @@ function assembleWorld(core){
       check(core);
       const active=core.current;
       const idle=await requestFor(active,'POST',path,body,anySignal(idleSignal(body),signal));
+      if(idle?.note==='no functions runtime is configured'||!active.endpoints?.functions)return idle;
       if(!failOnError&&idle?.status==null)return idle;
       const status=idle?.status??await requestFor(active,'GET','/v1/sessions/default/functions',undefined,signal);
       const previous=lastCheckedFailures;

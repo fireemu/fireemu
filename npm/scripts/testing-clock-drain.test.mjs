@@ -65,6 +65,7 @@ async function startMockClockWorld(t, initialTasksMs, failure, services = ['fire
         return send(200, { clock: { clock: new Date(nowMs).toISOString(), frozen: true } });
       }
       if (req.url === '/v1/sessions/default:awaitIdle' || req.url === '/v1/sessions/default/functions:awaitIdle') {
+        if (failure === 'noRuntime') return send(200, {idle:true, note:'no functions runtime is configured'});
         if (failure === 'nullStatus') return send(200, {idle:true, status:null, deadLettered:7});
         const pending = tasks.filter(tk => !tk.fired);
         if (failure?.startsWith('restore')) return send(200, { idle: true, deadLettered:99, status: {
@@ -121,7 +122,7 @@ while [ $# -gt 0 ]; do
   if [ "$1" = "--ready-file" ]; then ready="$2"; shift 2; continue; fi
   shift
 done
-printf '{"schemaVersion":1,"pid":%s,"projectId":"demo-drain","controlUrl":"http://127.0.0.1:%s","controlToken":"tok","environment":{}}' "$$" "${port}" > "$ready"
+printf '{"schemaVersion":1,"pid":%s,"projectId":"demo-drain","controlUrl":"http://127.0.0.1:%s","controlToken":"tok","environment":${failure === 'missingHost' ? '{}' : '{"FIREEMU_FUNCTIONS_HOST":"127.0.0.1:5001"}'}}' "$$" "${port}" > "$ready"
 cat >/dev/null
 `;
   await writeFile(bin, script, 'utf8');
@@ -378,6 +379,7 @@ test('awaitIdle reports a paused runner on every checked call', async t => {
 test('explicit firebaseJson augments only implicit services', async t => {
   const config = '{"hosting":{"public":"public"},"emulators":{"database":{},"pubsub":{},"hosting":{},"ui":{}}}';
   for(const [services,input,expected] of [
+    [null,'{"emulators":{"functions":{"port":5001}}}','auth,firestore,storage'],
     [null,config,'auth,firestore,storage,pubsub,database,hosting'],
     [['auth'],config,'auth'],
     [null,'{"hosting":{"source":"."},"emulators":{"hosting":{"port":5000}}}','auth,firestore,storage'],
@@ -425,4 +427,12 @@ test('awaitIdle distinguishes a cold function from an isolated worker paused aft
   await assert.rejects(checked(), /restartPaused: true/);
   assert.equal((await world.awaitIdle()).idle, true);
   await assert.rejects(checked(), /restartPaused: true/);
+});
+
+test('awaitIdle skips status without a Functions endpoint or runtime', async t => {
+  for (const failure of ['missingHost', 'noRuntime']) {
+    const {world, getStatusCalls} = await startMockClockWorld(t, [], failure, ['functions']);
+    assert.ok((await world.awaitIdle({failOnError:true})).idle);
+    assert.equal(getStatusCalls(), 0);
+  }
 });

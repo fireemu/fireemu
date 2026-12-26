@@ -18,6 +18,13 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class TestWorldTest {
     @Test
+    void snapshotPathSegment() {
+        assertEquals("a%20b%2F..%2F%3Arestore", TestWorld.snapshotSegment("a b/../:restore"));
+        assertEquals("%2E%2E", TestWorld.snapshotSegment(".."));
+        assertEquals("a%2Bb", TestWorld.snapshotSegment("a+b"));
+    }
+
+    @Test
     void lifecycleClockRebaselineAndValidation(@TempDir Path tempDir) throws Exception {
         List<String> calls = new CopyOnWriteArrayList<>();
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
