@@ -51,7 +51,14 @@
       "nonTransactionalCollectionInsert": {
         "status": 400,
         "errorStatus": "INVALID_ARGUMENT",
-        "message": "The non-transactional Insert operation was rejected. Only the literals(...) input stage is allowed in a non-transactional context to guarantee atomicity.\n\nFirestore guarantees that all non-transactional writes are applied atomically by requiring that all stages reference only a single document at a time. For example the following is supported outside of a transaction:\n\n  literals({ name: \"joe\", age: 10 }, { name: \"bob\", age: 30 }, { name: \"alice\", age: 40 })\n    | where(field(\"age\").lessThan(35))\n    | add_fields(add(foo, 1) as foo)\n    | insert(collection=\"newCol\")\n  \nEven though there are multiple different field transformations and filters, they all can be applied to a single document at one time. Insert operations that have preconditions across multiple documents cannot be supported outside of a transaction while ensuring this document-level atomicity.\n\nTo work around this, either refactor the Insert operation to not require these stages, perform the entire Insert operation within a transaction, or use the 'atomic' setting provided by the SDKs."
+        "message": "The non-transactional Insert operation was rejected. Only the literals(...) input stage is allowed in a non-transactional context to guarantee atomicity.\n\nFirestore guarantees that all non-transactional writes are applied atomically by requiring that all stages reference only a single document at a time. For example the following is supported outside of a transaction:\n\n  literals({ name: \"joe\", age: 10 }, { name: \"bob\", age: 30 }, { name: \"alice\", age: 40 })\n    | where(field(\"age\").lessThan(35))\n    | add_fields(add(foo, 1) as foo)\n    | insert(collection=\"newCol\")\n  \nEven though there are multiple different field transformations and filters, they all can be applied to a single document at one time. Insert operations that have preconditions across multiple documents cannot be supported outside of a transaction while ensuring this document-level atomicity.\n\nTo work around this, either refactor the Insert operation to not require these stages, perform the entire Insert operation within a transaction, or use the 'atomic' setting provided by the SDKs.",
+        "details": [
+          {
+            "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+            "reason": "NON_TRANSACTIONAL_INSERT_NOT_LINEARIZABLE",
+            "domain": "firestore.googleapis.com"
+          }
+        ]
       },
       "transactionalInsertConflict": {
         "status": 409,

@@ -23,6 +23,23 @@ static inline uint32_t femu_dml_target(bool insert, bool collection, bool expres
   return named ? 3U : 0U;
 }
 
+/* Strict diagnostics precede the shared shape and transaction checks. */
+static inline uint32_t femu_dml_signature(bool strict, bool insert, size_t nargs, bool map, bool transformations)
+  _ensures(return == (!strict ? 0 : transformations ? 1 : (insert ? nargs != 0 : nargs != 1) ? 2 : (!insert && !map) ? 3 : 0))
+{
+  if (!strict) return 0U;
+  if (transformations) return 1U;
+  if (nargs != (insert ? 0U : 1U)) return 2U;
+  return !insert && !map ? 3U : 0U;
+}
+
+/* No currently supported source is literals(...). A read time is never a transaction. */
+static inline bool femu_dml_needs_transaction(bool strict, bool selector, bool timed)
+  _ensures(return == (strict && (!selector || timed)))
+{
+  return strict && !(selector && !timed);
+}
+
 static inline bool femu_dml_shape(size_t nargs, bool map, bool transformations, bool collection, bool expression, size_t options)
   _ensures(return == (nargs <= 1 && (!nargs || (map && !transformations)) && (!expression || collection) &&
                       options == (collection ? 1 : 0) + (expression ? 1 : 0) + (transformations ? 1 : 0)))

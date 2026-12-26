@@ -8,6 +8,10 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+### Fixed
+
+- Firestore Enterprise Pipeline DML now requires a transaction for all supported inputs in the strict profile. Strict `insert` takes no positional arguments and `upsert` requires one map. Both accept only `collection` and `document_id` options. The emulator profile retains its existing signatures and row-by-row writes.
+
 ## [1.2.0] - 2026-12-26
 
 ### Added
