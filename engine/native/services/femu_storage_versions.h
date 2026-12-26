@@ -26,6 +26,7 @@
 
 typedef struct {
   int versioning;          /* -1: never configured, 0: disabled, 1: enabled */
+  uint64_t retention_seconds;
   int uniform_access;      /* -1: never configured, 0 or 1 */
   uint64_t metageneration; /* 1 until a patch */
   femu_slice_t location, storage_class; /* As the creation named them, in upper case; empty for the defaults */

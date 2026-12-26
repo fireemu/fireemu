@@ -480,6 +480,10 @@ static void hosting_requests(int root) {
   exchange_asset(srv, "/page", "if-modified-since", "Fri, 01 Jan 2100 00:00:00 invalid", 200, NULL, "page.html");
   exchange_asset(srv, "/page", "if-none-match", "*", 304, "ETag: \"", "");
   exchange_asset(srv, "/large.txt", "accept-encoding", "gzip", 200, "Content-Encoding: gzip", NULL);
+  const char *denied[] = {"gzip;q=0", "gzip;q=0.0", "br, GZip;q=0.000, *", "xgzip"};
+  for (size_t i = 0; i < sizeof(denied) / sizeof(denied[0]); i++)
+    exchange_asset(srv, "/large.txt", "accept-encoding", denied[i], 200, "Content-Length: 900\r\n", NULL);
+  exchange_asset(srv, "/large.txt", "accept-encoding", "GZip;q=0.001", 200, "Content-Encoding: gzip", NULL);
   exchange_asset(srv, "/old/id?", NULL, NULL, 302, "Location: /new/id?\r\n", "Redirecting to /new/id?");
   exchange_asset(srv, "/old/id?x=%5c", NULL, NULL, 302, "Location: /new/id?x=%5c\r\n", "Redirecting to /new/id?x=%5c");
   exchange_request(srv, "GET", "/large.txt", "accept-encoding", "br", "Accept-Encoding", "gzip", 200, "Content-Encoding: gzip", NULL);

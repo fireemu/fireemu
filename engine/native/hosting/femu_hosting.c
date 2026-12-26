@@ -11,6 +11,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "femu_hosting.h"
+#include "femu_remote_config.h"
 #include "femu_hosting_config.h"
 #include "femu_sdk_path.h"
 #include "femu_hosting_date.h"
@@ -691,16 +692,6 @@ static bool named_header(femu_slice_t key, const char *name) {
   return hosting_ieq(key.ptr, key.len, (const uint8_t *)name, strlen(name));
 }
 
-static bool accepts_gzip(request *r) {
-  for (size_t i = 0; i < r->req->header_count; i++) {
-    const femu_http_header_t *h = &r->req->headers[i];
-    if (!named_header(h->name, "accept-encoding")) continue;
-    const char *value = copy(r->arena, h->value);
-    if (value && strstr(value, "gzip")) return true;
-  }
-  return false;
-}
-
 static bool gzip_asset(request *r, char **data, size_t *len) {
 #ifdef FEMU_NO_ZLIB
   (void)r;
@@ -891,7 +882,7 @@ static void file_response(request *r, int fd, const char *path, int status, bool
   time_t date = 0;
   bool parsed = hosting_parse_date(since, &date);
   const char *requested = strict(r) && !r->head && status == 200 ? header(r->arena, r->req, "range") : "";
-  bool gzip = hosting_gzip_candidate(strict(r), len) && accepts_gzip(r);
+  bool gzip = hosting_gzip_candidate(strict(r), len) && femu_rc_accepts_gzip(r->req);
   /* Content digests require the entire representation. Stream the digest when the body is not buffered. */
   char *data = NULL;
   if (hosting_buffer_body(gzip, r->head, *requested != 0, len)) {

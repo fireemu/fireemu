@@ -2708,6 +2708,15 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_bucket_lifecycle(void) {
   CHECK(ubla != NULL && ubla->kind == FEMU_JSON_BOOL && ubla->u.bool_val);
   CHECK(s3_call(&s, "POST", "/storage/v1/b",
                 "{\"name\":\"created-string\",\"softDeletePolicy\":{\"retentionDurationSeconds\":\"0\"}}") == 200U);
+  CHECK(s3_str_is(&s, "softDeletePolicy.retentionDurationSeconds", "0"));
+  CHECK(s3_call(&s, "POST", "/storage/v1/b",
+                "{\"name\":\"created-days\",\"softDeletePolicy\":{\"retentionDurationSeconds\":864000}}") == 200U);
+  CHECK(s3_call(&s, "GET", "/storage/v1/b/created-days", "") == 200U);
+  CHECK(s3_str_is(&s, "softDeletePolicy.retentionDurationSeconds", "864000"));
+  CHECK(s3_call(&s, "GET", "/storage/v1/b/created-ubla", "") == 200U);
+  CHECK(s3_str_is(&s, "softDeletePolicy.retentionDurationSeconds", "0"));
+  CHECK(s3_call(&s, "PATCH", "/storage/v1/b/created-ubla", "{\"labels\":{\"k\":\"v\"}}") == 200U);
+  CHECK(s3_str_is(&s, "softDeletePolicy.retentionDurationSeconds", "0"));
   CHECK(s3_call(&s, "POST", "/storage/v1/b", "{\"name\":\"bad-soft\",\"softDeletePolicy\":{\"retentionDurationSeconds\":1}}") ==
         400U);
   CHECK(s3_call(&s, "POST", "/storage/v1/b", "{\"name\":\"bad-loc\",\"location\":\"nowhere\"}") == 400U);

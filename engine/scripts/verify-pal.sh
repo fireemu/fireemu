@@ -950,7 +950,7 @@ verify_kernel "femu_md5_steps" "native/crypto/femu_md5_block.h" femu_md5_rotl fe
 verify_kernel "femu_md5_rounds" "native/crypto/femu_md5_block.h" femu_md5_round1 femu_md5_round2 femu_md5_round3 femu_md5_round4
 verify_kernel "femu_md5_message" "native/crypto/femu_md5_block.h" femu_md5_block femu_md5_blocks femu_md5_bits_byte femu_md5_pad_byte femu_md5_pad femu_md5_last femu_md5_put femu_md5_finish femu_md5_digest
 verify_kernel "femu_svc_same" "native/services/femu_svc_same.h" femu_svc_same femu_svc_text_is femu_svc_u64
-verify_kernel "femu_storage_answers" "native/services/femu_storage_answers.h" femu_storage_status_has_text femu_storage_bucket_cors_applies femu_storage_label_kind_ok femu_storage_zero_retention femu_storage_xml_byte femu_storage_rollback_due femu_storage_token_verdict femu_storage_checksum_fault
+verify_kernel "femu_storage_answers" "native/services/femu_storage_answers.h" femu_storage_status_has_text femu_storage_bucket_cors_applies femu_storage_label_kind_ok femu_storage_zero_retention femu_storage_retention_period femu_storage_xml_byte femu_storage_rollback_due femu_storage_token_verdict femu_storage_checksum_fault
 verify_kernel "femu_storage_places" "native/services/femu_storage_answers.h" femu_storage_draw_generation femu_storage_spills femu_storage_append_place femu_storage_names_any femu_storage_note_step femu_storage_span_held
 verify_kernel "femu_fs_webchannel_session" "native/services/femu_fs_webchannel_session.h" femu_wc_session_reach femu_wc_long_poll_wait femu_wc_request_kind femu_wc_form_field
 # Auth settings, parsing, formatting and tenant administration.
@@ -1426,7 +1426,7 @@ verify_kernel "femu_misc_rc_signal_text" "native/services/femu_rc_signal.h" femu
 verify_kernel "femu_misc_rc_signal_op" "native/services/femu_rc_signal.h" femu_rc_operator femu_rc_compare femu_rc_signal_action
 verify_kernel "femu_misc_rc_reply" "native/services/femu_rc_reply.h" femu_rc_tag_style femu_rc_user_fields femu_rc_parameter_field femu_rc_template_parts
 verify_kernel "femu_misc_rc_fetch" "native/services/femu_rc_reply.h" femu_rc_format femu_rc_emit_value femu_rc_fetch_state femu_rc_fetch_number
-verify_kernel "femu_misc_rc_layout" "native/services/femu_rc_output.h" femu_rc_array_slots femu_rc_cdata
+verify_kernel "femu_misc_rc_layout" "native/services/femu_rc_output.h" femu_rc_array_slots femu_rc_cdata femu_rc_escape_close
 verify_kernel "femu_misc_rc_app" "native/services/femu_rc_output.h" femu_rc_web_tail femu_rc_web_app
 verify_kernel "femu_misc_rc_stamp" "native/services/femu_rc_output.h" femu_rc_native_app femu_rc_trim_stamp
 verify_kernel "femu_misc_rc_tokens" "native/services/femu_rc_lex.h" femu_rc_numeric_end femu_rc_token_kind femu_rc_token_span
@@ -1443,7 +1443,7 @@ verify_kernel "femu_misc_rc_access" "native/services/femu_rc_route.h" femu_rc_ac
 verify_kernel "femu_misc_rc_route" "native/services/femu_rc_route.h" femu_rc_method femu_rc_option femu_rc_integer_alphabet femu_rc_version_request
 verify_kernel "femu_misc_rc_scan" "native/services/femu_rc_scan.h" femu_rc_take_at femu_rc_word_end
 verify_kernel "femu_misc_rc_keys" "native/services/femu_rc_scan.h" femu_rc_key femu_rc_installation_id
-verify_kernel "femu_misc_rc_encoding" "native/services/femu_rc_encoding.h" femu_rc_quality femu_rc_negotiate femu_rc_wire_plan
+verify_kernel "femu_misc_rc_encoding" "native/services/femu_rc_encoding.h" femu_rc_quality femu_rc_negotiate femu_rc_gzip_allowed femu_rc_wire_plan
 verify_kernel "femu_misc_rc_decimal_parse" "native/services/femu_rc_validation.h" femu_rc_decimal_micro femu_rc_parse_percentage
 verify_kernel "femu_misc_rc_lists" "native/services/femu_rc_validation.h" femu_rc_percent_range femu_rc_list_count femu_rc_country femu_rc_term
 verify_kernel "femu_misc_rc_strict" "native/services/femu_rc_validation.h" femu_rc_logic femu_rc_server_problem

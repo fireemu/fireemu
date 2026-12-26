@@ -666,7 +666,10 @@ static upload_append_result_t se_session_append(se_ctx_t *c, femu_storage_upload
     if (previous > 0U) se_session_digest_append(u, 0U, femu_slice_from_bytes(u->buf, previous));
     else st_md5_init(u->run_md5);
     /* A quota rollback keeps the file and the checkpoint needs its streaming digests. */
-    *mark = se_session_mark(u);
+    se_session_mark_t spill_mark = se_session_mark(u);
+    spill_mark.has_declared_total = mark->has_declared_total;
+    spill_mark.declared_total = mark->declared_total;
+    *mark = spill_mark;
     svc->retained_upload_bytes -= u->cap;
     free(u->buf);
     u->buf = NULL;
@@ -1923,7 +1926,7 @@ static bool se_gcs_move(se_ctx_t *c, femu_slice_t bucket, femu_slice_t from, fem
 }
 
 /* The members of a single bucket's resource that only strict answers (`add_recorded_bucket_members`). */
-static void se_put_bucket_members(se_ctx_t *c, femu_sbuf_t *b, bool uniform, const char *now_ms) {
+static void se_put_bucket_members(se_ctx_t *c, femu_sbuf_t *b, bool uniform, uint64_t retention, const char *now_ms) {
   char num[32];
   const char *ubla = uniform ? "true" : "false";
   (void)femu_sbuf_puts(b, ",\"iamConfiguration\":{\"uniformBucketLevelAccess\":{\"enabled\":");
@@ -1934,7 +1937,10 @@ static void se_put_bucket_members(se_ctx_t *c, femu_sbuf_t *b, bool uniform, con
   uint64_t generation = femu_storage_bucket_generation(c->now.hi, c->now.lo);
   (void)snprintf(num, sizeof(num), "%" PRIu64, generation);
   se_put_field(b, "generation", femu_slice_from_cstr(num));
-  (void)femu_sbuf_puts(b, ",\"softDeletePolicy\":{\"retentionDurationSeconds\":\"604800\",\"effectiveTime\":");
+  (void)snprintf(num, sizeof(num), "%" PRIu64, retention);
+  (void)femu_sbuf_puts(b, ",\"softDeletePolicy\":{\"retentionDurationSeconds\":");
+  (void)femu_sbuf_put_json_str(b, femu_slice_from_cstr(num));
+  (void)femu_sbuf_puts(b, ",\"effectiveTime\":");
   (void)femu_sbuf_put_json_str(b, femu_slice_from_cstr(now_ms));
   (void)femu_sbuf_puts(b, "},\"satisfiesPZI\":true");
 }
@@ -1989,7 +1995,7 @@ static bool se_put_bucket_resource(se_ctx_t *c, femu_sbuf_t *b, femu_slice_t buc
   if (version > 0U) {
     (void)femu_sbuf_puts(b, version == 2U ? ",\"versioning\":{\"enabled\":true}" : ",\"versioning\":{\"enabled\":false}");
   }
-  if (detailed) se_put_bucket_members(c, b, uniform, now_ms);
+  if (detailed) se_put_bucket_members(c, b, uniform, conf->retention_seconds, now_ms);
   if (labels == 1U) {
     (void)femu_sbuf_puts(b, ",\"labels\":{");
     for (size_t i = 0U; i < conf->label_count; i++) {
@@ -2149,13 +2155,20 @@ static bool se_label_changes(se_ctx_t *c, const femu_json_val_t *v, bool patch, 
   return true;
 }
 
-/* A `softDeletePolicy` production's provisioning sends: `{"retentionDurationSeconds": 0}` (or `"0"`) exactly. */
-static bool se_zero_soft_delete(const femu_json_val_t *v) {
+/* Zero disables soft deletion. Otherwise keep the requested duration in seconds. */
+static bool se_soft_delete(const femu_json_val_t *v, uint64_t *seconds) {
   if (v->kind != FEMU_JSON_OBJECT || v->u.object_val.count != 1U) return false;
   const femu_json_val_t *r = femu_json_object_get(v, femu_slice_from_cstr("retentionDurationSeconds"));
   if (r == NULL) return false;
   femu_slice_t text = r->kind == FEMU_JSON_STRING ? r->u.str_val : femu_slice_from_cstr("");
-  return femu_storage_zero_retention((uint32_t)r->kind, r->kind == FEMU_JSON_INT64 ? r->u.int64_val : 1, text.ptr, text.len);
+  uint64_t n = 0U;
+  if (!femu_storage_zero_retention((uint32_t)r->kind, r->kind == FEMU_JSON_INT64 ? r->u.int64_val : 1, text.ptr, text.len)) {
+    if (r->kind == FEMU_JSON_INT64 && r->u.int64_val > 0) n = (uint64_t)r->u.int64_val;
+    else if (!femu_svc_parse_u64_strict(text, &n)) return false;
+    if (!femu_storage_retention_period(n)) return false;
+  }
+  *seconds = n;
+  return true;
 }
 
 /* A creation's `location` and `storageClass`, kept in upper case as production answers them. `locationType` follows from
@@ -2237,9 +2250,9 @@ static bool se_gcs_bucket(se_ctx_t *c, femu_slice_t bucket, bool create) {
       bool placement = create && se_bucket_placement(c, key, value, &conf);
       if (c->arena->allocation_failed) return se_oom(c);
       bool same = value->kind == FEMU_JSON_STRING && femu_slice_eq(value->u.str_val, bucket);
-      bool zero_retention = create && se_is(key, "softDeletePolicy") && se_zero_soft_delete(value);
+      bool retention = create && se_is(key, "softDeletePolicy") && se_soft_delete(value, &conf.retention_seconds);
       uint32_t field = femu_storage_bucket_field(c->strict, create, se_is(key, "labels"), se_is(key, "iamConfiguration"),
-                                                placement, zero_retention, se_is(key, "name"), same, se_is(key, "versioning"));
+                                                placement, retention, se_is(key, "name"), same, se_is(key, "versioning"));
       if (field == 1U) {
         if (!se_label_changes(c, value, patch, &conf)) {
           return se_gcs_err(c, 400U, femu_slice_from_cstr("labels must be an object of strings"), "invalid");
@@ -2393,6 +2406,7 @@ static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
     return se_gcs_err(c, 400U, se_fmt(c, "upload offset mismatch, expected %zu", u->received), "invalid");
   }
   femu_slice_t size_mismatch = femu_slice_from_cstr("upload size mismatch");
+  se_session_mark_t mark = se_session_mark(u);
   if (has_total) {
     uint32_t refusal = femu_storage_declared_size(total, femu_storage_object_limit(&c->svc->profile),
                                                    u->has_declared_total, u->declared_total);
@@ -2420,7 +2434,6 @@ static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
     u->received = 0U;
     return se_gcs_err(c, 400U, size_mismatch, "invalid");
   }
-  se_session_mark_t mark = se_session_mark(u);
   upload_append_result_t appended = se_session_append(c, u, chunk, &mark);
   if (appended != UPLOAD_APPENDED) return se_append_refusal(c, u, appended);
   if (!finalize) return se_gcs_incomplete(c, u);
