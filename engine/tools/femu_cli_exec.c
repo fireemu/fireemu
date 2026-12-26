@@ -2013,7 +2013,9 @@ static bool check_functions(const execution *run, function_plan *x) {
     return written >= 0;
   }
   free(path);
-  femu_find_runner(&x->runner);
+  bool declared = femu_exec_function_bases(run->functions != NULL, *run->cfg.functions_source != 0,
+                                           run->fb->has_functions) == FEMU_EXEC_SELECT_BASES;
+  femu_find_runner(&x->runner, declared || run->cfg.profile.functions_isolation_function);
   if (!x->runner.source) return asprintf(&x->function_error, "the Functions codebase \"%s\": femu_runner.mjs not found", x->name) >= 0;
   else if (!femu_find_worker_node(&x->node)) return asprintf(&x->function_error, "the Functions codebase \"%s\": no usable Node.js found", x->name) >= 0;
   return true;

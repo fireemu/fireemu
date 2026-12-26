@@ -1928,6 +1928,7 @@ bool femu_fn_runtime_reset_epoch_and_respawn(femu_fn_runtime_t *rt,
   rt->recovering = rt->restart_paused = false;
   rt->restarts_in_window = 0U;
   rt_stop_worker(rt);
+  memset(rt->worker_paused, 0, sizeof(rt->worker_paused));
   femu_fn_outbox_bump_epoch_and_clear(&rt->outbox, session_reset, now_ms);
   rt_auth_pending_clear(rt);
   rt->auth_deferred_total = 0U;
@@ -2316,10 +2317,13 @@ static void rt_runtime_status_fields(const femu_fn_runtime_t *rt, fn_dynbuf_t *o
   bool supervisor = rt->worker_pid > 0 && rt->hello_received;
   bool isolated = rt->registry.count > 0U &&
       femu_function_workers(rt->srv->services.profile.functions_isolation_function, rt->runner_argv != NULL);
+  bool paused = rt->restart_paused;
   bool runner_alive = supervisor;
   if (isolated) {
-    for (uint32_t i = 0U; i < rt->registry.count; i++)
+    for (uint32_t i = 0U; i < rt->registry.count; i++) {
+      paused |= supervisor && rt->worker_paused[i];
       runner_alive = runner_alive && femu_function_alive(supervisor, rt->started[i], rt->alive[i]);
+    }
   }
   bool catch_up = rt->catch_up_backlog_pending || rt_has_due_unscheduled_runs(rt);
   unsigned running = rt_running_worker_count(box->running_count, rt->active_http_count, rt->active_blocking_count, 0U);
@@ -2331,7 +2335,7 @@ static void rt_runtime_status_fields(const femu_fn_runtime_t *rt, fn_dynbuf_t *o
                    ",\"runnerAlive\":%s,\"restartPaused\":%s,\"epoch\":%" PRIu64,
                activity.pending, running, activity.retry_waiting, box->succeeded_events_total, box->dead_lettered_events_total,
                catch_up ? "true" : "false",
-               activity.tasks_in_flight, rejected, runner_alive ? "true" : "false", rt->restart_paused ? "true" : "false", box->epoch - 1U);
+               activity.tasks_in_flight, rejected, runner_alive ? "true" : "false", paused ? "true" : "false", box->epoch - 1U);
   fn_db_printf(out, ",\"authEventsPending\":%u", rt->auth_pending_count);
   rt_ui_causality(rt, out);
   rt_ui_string(out, "timeZoneDatabase", femu_tzdb_version);
@@ -5619,18 +5623,9 @@ static bool rt_locate_runner_script(const char *override_path, bool supervised, 
     return false;
   }
   femu_runner_location_t runner;
-  femu_find_runner(&runner);
+  femu_find_runner(&runner, supervised);
   if (!runner.source || !femu_fn_rt_printed((int64_t)strlen(runner.path), out_cap))
     return false;
-  /* Only automatic discovery may select a sibling. Keep explicit runner overrides authoritative. */
-  if (supervised && (!strcmp(runner.path, runner.beside[0]) || !strcmp(runner.path, runner.beside[1]))) {
-    char *base = strrchr(runner.path, '/');
-    if (base && !strcmp(base + 1, "index.mjs")) {
-      *base = '\0';
-      int n = snprintf(out_buf, out_cap, "%s/femu_runner.mjs", runner.path);
-      return femu_fn_rt_printed(n, out_cap) && access(out_buf, R_OK) == 0;
-    }
-  }
   strcpy(out_buf, runner.path);
   return true;
 }
@@ -5771,19 +5766,15 @@ femu_fn_runtime_t *femu_fn_runtime_create(femu_server_t *srv,
   rt->is_python = codebase_count <= 1 && !runner && !runner_script_override && femu_functions_python(rt->functions_dir, runtime);
   if (rt->is_python) {
     char detail[FEMU_FN_STARTUP_ERROR_CAP];
-    if (!femu_python_preflight(functions_dir, runtime, &rt->python, detail, sizeof detail)) {
-      if (err_buf && err_cap) snprintf(err_buf, err_cap, "the Functions codebase \"%s\": %s", codebase_count ? codebases->name : "default", detail);
-      free(rt);
-      return NULL;
-    }
-    if (!femu_find_python_runner(rt->runner_script, detail, sizeof detail)) {
+    if (!femu_python_preflight(functions_dir, runtime, &rt->python, detail, sizeof detail) ||
+        !femu_find_python_runner(rt->runner_script, detail, sizeof detail)) {
       if (err_buf && err_cap) snprintf(err_buf, err_cap, "the Functions codebase \"%s\": %s", codebase_count ? codebases->name : "default", detail);
       free(rt);
       return NULL;
     }
   } else if ((runner == NULL || runner_script_override != NULL || codebase_count > 1) &&
       !rt_locate_runner_script(runner_script_override,
-                               femu_fn_rt_supervises(false, codebase_count, runner != NULL, true),
+                               femu_fn_rt_supervises(rt->is_python, codebase_count, srv->services.profile.functions_isolation_function, runner != NULL, true),
                                rt->runner_script, sizeof(rt->runner_script))) {
     if (err_buf && err_cap > 0U) snprintf(err_buf, err_cap, "femu_runner.mjs not found");
     free(rt);
@@ -5791,8 +5782,16 @@ femu_fn_runtime_t *femu_fn_runtime_create(femu_server_t *srv,
   }
 
   const char *script = strrchr(rt->runner_script, '/');
-  rt->supervise_sources = femu_fn_rt_supervises(rt->is_python, codebase_count, runner != NULL,
-                                                script && !strcmp(script + 1, "femu_runner.mjs"));
+  /* Keep the direct HTTP transport for implicit, shared Node sources. Isolated sources
+   * need the supervisor's generation watcher even without a declared codebase. */
+  rt->supervise_sources = femu_fn_rt_supervises(rt->is_python, codebase_count, srv->services.profile.functions_isolation_function,
+                                                runner != NULL, script && !strcmp(script + 1, "femu_runner.mjs"));
+  if (!rt->is_python && !runner && srv->services.profile.functions_isolation_function &&
+      script && !strcmp(script + 1, "index.mjs")) {
+    if (err_buf && err_cap) snprintf(err_buf, err_cap, "functions.isolation=function requires femu_runner.mjs, not index.mjs. productionExact can enable functions.isolation=function. Unset FIREEMU_RUNNER_NODE or remove --runner-script.");
+    free(rt);
+    return NULL;
+  }
   if (femu_fn_rt_codebases_refused(codebase_count, FEMU_FN_CODEBASE_LIMIT, rt->supervise_sources)) {
     if (err_buf && err_cap) snprintf(err_buf, err_cap, "multiple codebases require the bundled supervisor");
     free(rt);

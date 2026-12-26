@@ -756,10 +756,10 @@ static FEMU_TEST_NOINLINE void test_strict_auth_7_control_routes(void) {
     CHECK(s3_is(s3_ctl(&srv, "POST", "/v1/sessions/demo-second/snapshots", auth, k_bad_bodies[i], resp, sizeof(resp)), 400U,
                 "{\"error\":{\"code\":400,\"message\":\"INVALID_ARGUMENT : name ([A-Za-z0-9._-], at most 64 characters) is required\"}}"));
   }
-  CHECK(s3_is(s3_ctl(&srv, "PUT", "/v1/sessions/demo-second/snapshots", auth, NULL, resp, sizeof(resp)), 404U,
-              "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND\"}}"));
-  CHECK(s3_is(s3_ctl(&srv, "POST", "/v1/sessions/demo-second/snapshots/s1", auth, NULL, resp, sizeof(resp)), 404U,
-              "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND\"}}"));
+  CHECK(s3_is(s3_ctl(&srv, "PUT", "/v1/sessions/demo-second/snapshots", auth, NULL, resp, sizeof(resp)), 405U,
+              "{\"error\":{\"code\":405,\"message\":\"METHOD_NOT_ALLOWED\"}}"));
+  CHECK(s3_is(s3_ctl(&srv, "POST", "/v1/sessions/demo-second/snapshots/s1", auth, NULL, resp, sizeof(resp)), 405U,
+              "{\"error\":{\"code\":405,\"message\":\"METHOD_NOT_ALLOWED\"}}"));
   CHECK(s3_is(s3_ctl(&srv, "POST", "/v1/sessions/default/snapshots/s1:restore", auth, NULL, resp, sizeof(resp)), 404U,
               "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND : no snapshot \\\"s1\\\"\"}}"));
   s3_ctl(&srv, "DELETE", "/v1/sessions/demo-second/snapshots/s1", auth, NULL, resp, sizeof(resp));

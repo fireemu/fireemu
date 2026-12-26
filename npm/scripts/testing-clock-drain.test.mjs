@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { chmod, readFile, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -396,4 +396,33 @@ test('malformed firebaseJson rejects implicit and explicit services', async t =>
   for (const services of [null, ['auth']]) {
     await assert.rejects(startMockClockWorld(t, [], undefined, services, '{'), SyntaxError);
   }
+});
+
+test('awaitIdle distinguishes a cold function from an isolated worker paused after six crashes', {
+  skip: !process.env.FIREEMU_TEST_BINARY, timeout: 30000,
+}, async t => {
+  const cwd = await mkdtemp(join(tmpdir(), 'fireemu-isolated-idle-'));
+  t.after(() => rm(cwd, {recursive:true, force:true}));
+  await mkdir(join(cwd, 'functions'));
+  await writeFile(join(cwd, 'functions/package.json'), '{"main":"index.js"}');
+  await writeFile(join(cwd, 'functions/index.js'), `
+    exports.crash = Object.assign(() => process.exit(1), {
+      __endpoint: {platform:'gcfv2', httpsTrigger:{}},
+    });
+  `);
+  const world = await createTestWorld({
+    cwd, binaryPath: process.env.FIREEMU_TEST_BINARY, services: ['functions'],
+    config: {schemaVersion:1, functions:{source:'functions', isolation:'function'}},
+  });
+  t.after(() => world.dispose());
+  const checked = () => world.awaitIdle({failOnError:true});
+  assert.equal((await checked()).idle, true);
+  const url = `http://${world.environment.FIREEMU_FUNCTIONS_HOST}/${world.projectId}/us-central1/crash`;
+  for (let i = 0; i < 6; i++) {
+    const response = await fetch(url);
+    assert.equal(response.status, 502, await response.text());
+  }
+  await assert.rejects(checked(), /restartPaused: true/);
+  assert.equal((await world.awaitIdle()).idle, true);
+  await assert.rejects(checked(), /restartPaused: true/);
 });

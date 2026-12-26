@@ -1,3 +1,6 @@
 Count	Express	Isolation
 1	yes	codebase
 2	yes	codebase
+1	no	function
+1	no	codebase
+2	no	function

@@ -1702,6 +1702,12 @@ void femu_server_clock_command(femu_server_t *srv, const femu_http1_req_t *req, 
     clock_response(srv, reply, 400U, "Bad Request", "{\"error\":{\"code\":400,\"message\":\"INVALID_JSON_PAYLOAD\"}}");
     return;
   }
+  if (refusal == 2U && kind != 0U) {
+    reply->headers[0] = (femu_http_header_t){femu_slice_from_cstr("Allow"), femu_slice_from_cstr("POST")};
+    reply->header_count = 1U;
+    clock_response(srv, reply, 405U, "Method Not Allowed", "{\"error\":{\"code\":405,\"message\":\"METHOD_NOT_ALLOWED\"}}");
+    return;
+  }
   if (refusal == 2U) {
     clock_response(srv, reply, 404U, "Not Found", "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND\"}}");
     return;
@@ -1937,6 +1943,13 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
                     "{\"error\":{\"code\":403,\"message\":\"CONTROL_TOKEN_REQUIRED : Remote Config injection requires the control capability\"}}", ka);
     return;
   }
+  if (!femu_slice_eq(m, femu_slice_from_cstr("GET")) &&
+      (femu_slice_eq(p, femu_slice_from_cstr("/health/live")) || femu_slice_eq(p, femu_slice_from_cstr("/health/ready")))) {
+    femu_http_header_t allow = {femu_slice_from_cstr("Allow"), femu_slice_from_cstr("GET")};
+    send_http1_slice(srv, c, 405U, "Method Not Allowed", "application/json", &allow, 1U,
+                     femu_slice_from_cstr("{\"error\":{\"code\":405,\"message\":\"METHOD_NOT_ALLOWED\"}}"), ka);
+    return;
+  }
   femu_slice_t request_type = {0};
   bool json_rules = !femu_slice_eq(p, femu_slice_from_cstr("/v1/rules")) ||
                     (femu_http1_get_header(req, "content-type", &request_type) && rest_has_prefix(request_type, "application/json"));
@@ -1989,8 +2002,10 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
   {
     femu_server_route_reply_t reply;
     if (run_http1_routes(srv, c, FEMU_SERVER_TABLE_CONTROL_HTTP1, req, request_token_matches(srv, req), &reply)) {
+      if (diagnostic && reply.header_count < FEMU_SERVER_ROUTE_MAX_HEADERS)
+        reply.headers[reply.header_count++] = k_no_store[0];
       send_http1_slice(srv, c, reply.status, reply.reason, reply.content_type,
-                       diagnostic ? k_no_store : reply.headers, diagnostic ? 1U : reply.header_count, reply.body, ka);
+                       reply.headers, reply.header_count, reply.body, ka);
       if (reply.notify_listeners) notify_active_h2_listen_streams(srv, c);
       return;
     }

@@ -987,6 +987,10 @@ static void finish_relay(femu_server_t *srv, ui_fwd_t *f, const ui_answer_t *a) 
     /* Reference `UiResponse::json` (and `no_store` on the diagnostics routes): the body under the JSON type. */
     h[n++] = k_no_store;
   }
+  if (a->status == 405U && (f->kind == UI_FWD_JSON || f->kind == UI_FWD_JSON_NO_STORE)) {
+    for (size_t i = 0; femu_ui_header_room(i, a->header_count, n); ++i)
+      if (ieq(a->headers[i].name, "allow")) h[n++] = a->headers[i];
+  }
   h[n++] = k_nosniff;
   (void)femu_product_reply(srv, f->conn, a->status, a->reason, content_type, h, n, a->body, f->keep_alive);
 }

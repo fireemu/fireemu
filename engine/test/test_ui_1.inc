@@ -14,6 +14,7 @@
 
 #include "femu_product_registry.h"
 #include "femu_ui.h"
+#include "femu_control_decide.h"
 #include "femu_ui_console.h"
 #include "femu_ui_request.h"
 #include "femu_ui_assets.h"
@@ -310,6 +311,11 @@ static FEMU_TEST_NOINLINE void test_ui_1_asset_resolve(void) {
 
 /* Reference `host_and_control_character_checks` and the forwarded-path rule. */
 static FEMU_TEST_NOINLINE void test_ui_1_pure_checks(void) {
+  for (uint8_t v = 0; v <= FEMU_CTL_PATCH; ++v) {
+    CHECK(femu_ctl_allowed(v, FEMU_CTL_GET, FEMU_CTL_POST, 0) == (v == FEMU_CTL_GET || v == FEMU_CTL_POST));
+    CHECK(femu_ctl_allowed(v, FEMU_CTL_GET, FEMU_CTL_PUT, FEMU_CTL_DELETE) ==
+          (v == FEMU_CTL_GET || v == FEMU_CTL_PUT || v == FEMU_CTL_DELETE));
+  }
   for (unsigned c = 0; c <= UINT8_MAX; c++) {
     bool query = c > ' ' && c != '#' && c != 127;
     CHECK(femu_ui_target_byte((uint8_t)c, true) == query);
@@ -1114,6 +1120,25 @@ static FEMU_TEST_NOINLINE void test_ui_1_control_front(void) {
       "GET /v1/sessions/default/snapshots HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
   ui1_exchange(&srv, srv.bound_http_port, (const uint8_t *)k_snap, sizeof(k_snap) - 1U, direct, sizeof(direct));
   CHECK(strcmp(ui1_body(direct), ui1_body(g_ui1_resp)) == 0);
+  const char *paths[] = {"/health/live", "/v1/sessions/default", "/v1/sessions/default/snapshots"};
+  const char *allow[] = {"GET", "GET, DELETE", "GET, POST"};
+  const char *verbs[] = {"GET", "POST", "PUT", "DELETE", "PATCH"};
+  for (size_t i = 0; i < 3; ++i) {
+    for (size_t j = 0; j < 5; ++j) {
+      char request[256], proxy[128];
+      int length = snprintf(request, sizeof request, "%s %s HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", verbs[j], paths[i]);
+      ui1_exchange(&srv, srv.bound_http_port, (const uint8_t *)request, (size_t)length, direct, sizeof direct);
+      bool refused = strstr(allow[i], verbs[j]) == NULL;
+      CHECK((ui1_status(direct) == 405U) == refused);
+      if (!refused) continue;
+      char methods[64];
+      CHECK(ui1_header(direct, "allow", methods, sizeof methods) && !strcmp(methods, allow[i]));
+      snprintf(proxy, sizeof proxy, "/ui/api/control%s", paths[i]);
+      ui1_api(&srv, verbs[j], proxy, NULL, UI1_RESP);
+      CHECK(ui1_header(g_ui1_resp, "allow", methods, sizeof methods) && !strcmp(methods, allow[i]));
+      CHECK(ui1_is(g_ui1_resp, 405U, NULL));
+    }
+  }
   ui1_api(&srv, "POST", "/ui/api/control/v1/sessions/default:awaitIdle", "{}", UI1_RESP);
   CHECK(ui1_has(g_ui1_resp, 200U, "\"idle\":true"));
   ui1_api(&srv, "GET", "/ui/api/control/v1/rules", NULL, UI1_RESP);

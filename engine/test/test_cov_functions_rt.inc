@@ -850,10 +850,14 @@ static FEMU_TEST_NOINLINE void test_cov_fn_rt_rules_console_and_ingress(void) {
   CHECK(femu_fn_rt_runner_arg(3U, true) == 3U);
   CHECK(femu_fn_rt_runner_arg(1U, false) == 2U);
 
-  CHECK(femu_fn_rt_supervises(false, 2U, true, true));
-  CHECK(!femu_fn_rt_supervises(true, 2U, false, true));
-  CHECK(!femu_fn_rt_supervises(false, 0U, false, true));
-  CHECK(!femu_fn_rt_supervises(false, 1U, true, true));
+  CHECK(femu_fn_rt_supervises(false, 2U, false, true, true));
+  CHECK(!femu_fn_rt_supervises(false, 1U, false, true, true));
+  CHECK(!femu_fn_rt_supervises(false, 0U, true, true, true));
+  CHECK(!femu_fn_rt_supervises(false, 1U, false, false, false));
+  CHECK(femu_fn_rt_supervises(false, 1U, false, false, true));
+  CHECK(!femu_fn_rt_supervises(true, 2U, true, false, true));
+  CHECK(femu_fn_rt_supervises(false, 0U, true, false, true));
+  CHECK(!femu_fn_rt_supervises(false, 0U, false, false, true));
   CHECK(femu_fn_rt_codebases_refused(5U, 4U, true));
   CHECK(femu_fn_rt_codebases_refused(2U, 4U, false));
   CHECK(!femu_fn_rt_codebases_refused(2U, 4U, true));

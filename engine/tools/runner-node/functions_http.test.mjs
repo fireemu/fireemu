@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { copyFile, mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -33,32 +33,71 @@ exports.api = ${express ? 'require("firebase-functions/v2/https").onRequest(hand
     'Object.assign(handler, { __endpoint: { platform: "gcfv2", httpsTrigger: {} } })'};`;
 }
 
-for (const row of rows.trim().split("\n").slice(1)) {
+for (const row of [...rows.trim().split("\n").slice(1), "1\tno\tshared", "1\tno\tindex-only", "1\tno\tcheckout"]) {
   const [count, sdk, isolation] = row.split("\t");
+  const shared = isolation === "shared" || isolation === "index-only";
+  const checkout = isolation === "checkout";
   const express = sdk === "yes";
   test(row, { skip: express && !modules && "Set FIREEMU_TEST_NODE_MODULES for Express" }, async () => {
     const root = await mkdtemp(join(tmpdir(), "functions-http-"));
     try {
-      const bin = join(root, "fireemu");
-      await copyFile(new URL("../../build/femu_cli", import.meta.url), bin);
-      await mkdir(join(root, "runner-node"));
-      for (const [name, path] of [["index", "../../../tools/runner-node/index.mjs"], ["femu_runner", "./femu_runner.mjs"]]) {
-        await symlink(new URL(path, import.meta.url), join(root, "runner-node", name + ".mjs"));
+      if (checkout) {
+        for (const dir of ["bin", "engine/tools/runner-node", "spec/config"]) await mkdir(join(root, dir), { recursive: true });
+        for (const file of ["engine/Makefile", "spec/config/fireemu.schema.json"]) await writeFile(join(root, file), "");
       }
+      const bin = join(root, checkout ? "bin/fireemu" : "fireemu");
+      await copyFile(new URL("../../build/femu_cli", import.meta.url), bin);
+      await mkdir(join(root, checkout ? "tools/runner-node" : "runner-node"), { recursive: true });
+      for (const [name, path] of [["index", "../../../tools/runner-node/index.mjs"], ["femu_runner", "./femu_runner.mjs"]]) {
+        if (isolation === "index-only" && name === "femu_runner") continue;
+        const dir = checkout ? (name === "index" ? "tools" : "engine/tools") : ".";
+        const script = join(root, dir, "runner-node", name + ".mjs");
+        if (shared && name === "index") {
+          await writeFile(script, `import { writeFileSync } from "node:fs";
+writeFileSync(new URL("../selected", import.meta.url), "index");
+await import(${JSON.stringify(new URL(path, import.meta.url).href)});`);
+        } else await symlink(new URL(path, import.meta.url), script);
+      }
+      const single = shared || checkout || count === "1" && !express && isolation === "function";
+      const isolatedSource = version => source(version, false) + `
+exports.pid = Object.assign((req, res) => {
+  if (req.path === "/version") return res.end(String(${version}));
+  if (req.path !== "/hold") return res.end(String(process.pid));
+  const fs = require("node:fs");
+  fs.writeFileSync("../holding", "");
+  const poll = setInterval(() => {
+    if (fs.existsSync("../release")) {
+      clearInterval(poll);
+      res.end(String(${version}));
+    }
+  }, 20);
+}, { __endpoint: { platform: "gcfv2", httpsTrigger: {} } });
+exports.exit = Object.assign((req, res) => req.path === "/kill" ? process.exit(1) : res.end(String(process.pid)), { __endpoint: { platform: "gcfv2", httpsTrigger: {} } });`;
       const functions = [];
       for (const name of ["api", "jobs"].slice(0, Number(count))) {
         functions.push({ source: name, ignore: ["*.log"], codebase: name, runtime: "nodejs22" });
         await mkdir(join(root, name));
         await writeFile(join(root, name, "package.json"), '{"main":"index.js"}');
-        if (express) await symlink(resolve(modules), join(root, name, "node_modules"));
-        await writeFile(join(root, name, "index.js"), source(1, express).replace("exports.api", "exports." + name));
+        if (express || (shared && modules)) await symlink(resolve(modules), join(root, name, "node_modules"));
+        await writeFile(join(root, name, "index.js"), single ? isolatedSource(1) : source(1, express).replace("exports.api", "exports." + name));
       }
-      await writeFile(join(root, "firebase.json"), JSON.stringify({ functions }));
-      await writeFile(join(root, "settings.json"), JSON.stringify({ schemaVersion: 1, functions: { isolation } }));
-      const command = isolation === "function" ? "exec" : "up";
+      // Inline functions.source leaves the daemon's declared codebase list empty.
+      if (!single) await writeFile(join(root, "firebase.json"), JSON.stringify({ functions }));
+      await writeFile(join(root, "settings.json"), JSON.stringify({ schemaVersion: 1, functions: single ? { source: "api", isolation: shared ? undefined : "function" } : { isolation } }));
+      if (single && !shared && !checkout) {
+        const legacy = spawnSync(bin, ["up", "--project", "demo-http", "--only", "functions",
+          "--config", "settings.json", "--runner-script", "runner-node/index.mjs",
+          "--http-port", "0", "--functions-port", "0", "--tasks-port", "0", "--eventarc-port", "0",
+          "--ui-port", "auto", "--hub-port", "auto", "--logging-port", "0", "--owner-stdin"],
+          { cwd: root, encoding: "utf8", timeout: 10000, env: { PATH: process.env.PATH, HOME: root, TMPDIR: root } });
+        assert.match(legacy.stderr, /isolation=function requires femu_runner.mjs/);
+        assert.match(legacy.stderr, /productionExact.*FIREEMU_RUNNER_NODE.*--runner-script/);
+        assert.ok(legacy.status > 0);
+      }
+      const command = isolation === "function" && !single ? "exec" : "up";
       const strict = count === "2";
       const child = spawn(bin, [command, "--profile", strict ? "strict" : "emulator", "--project", "demo-http", "--only", "functions", "--owner-stdin",
-        "--config", "settings.json", "--firebase-json", "firebase.json", "--ready-file", "ready.json",
+        "--config", "settings.json", ...(single ? [] : ["--firebase-json", "firebase.json"]), "--ready-file", "ready.json",
         "--http-port", "0", "--functions-port", "0", "--tasks-port", "0", "--eventarc-port", "0", "--ui-port", "auto", "--hub-port", "auto", "--logging-port", "0",
         ...(command === "exec" ? ["--", process.execPath, "-e", "setTimeout(() => process.exit(1), 30000)"] : [])],
         { cwd: root, env: { PATH: process.env.PATH, HOME: root, TMPDIR: root } });
@@ -73,8 +112,68 @@ for (const row of rows.trim().split("\n").slice(1)) {
           ready = await readFile(join(root, "ready.json"), "utf8").catch(() => null);
         }
         assert.ok(ready, log);
+        if (shared) {
+          assert.equal(await readFile(join(root, "selected"), "utf8"), "index");
+          if (!modules) return;
+        }
         const info = JSON.parse(ready);
         const url = "http://" + info.environment.FIREEMU_FUNCTIONS_HOST + "/demo-http/us-central1/api";
+        if (single) {
+          const idle = async () => (await (await fetch(new URL("/v1/sessions/default:awaitIdle", info.controlUrl), {
+            method: "POST", headers: { Authorization: "Bearer " + info.controlToken }, body: "{}",
+          })).json()).status;
+          assert.equal((await idle()).restartPaused, false);
+          const call = name => fetch(url.slice(0, -3) + name);
+          const pid = async name => {
+            const response = await call(name);
+            assert.equal(response.status, 200);
+            const value = Number(await response.text());
+            assert.ok(value > 0);
+            return value;
+          };
+          const stable = await pid("pid");
+          if (shared) {
+            assert.equal(await pid("exit"), stable);
+            return;
+          }
+          assert.notEqual(await pid("exit"), stable);
+          if (checkout) {
+            const held = call("pid/hold").then(r => r.text()).catch(String);
+            for (let i = 0; i < 100 && !await readFile(join(root, "holding")).catch(() => null); ++i) await delay(30);
+            await readFile(join(root, "holding"));
+            await writeFile(join(root, "api/index.js"), isolatedSource(2));
+            for (let i = 0; i < 100 && await pid("pid/version") !== 2; ++i) await delay(50);
+            assert.equal(await pid("pid/version"), 2);
+            const clock = await fetch(new URL("/v1/sessions/default/clock:advance", info.controlUrl), {
+              method: "POST", headers: { Authorization: "Bearer " + info.controlToken }, body: '{"seconds":1}',
+            });
+            assert.equal(clock.status, 200, await clock.text());
+            await writeFile(join(root, "release"), "");
+            assert.equal(await held, "1");
+            assert.equal(await pid("pid/version"), 2);
+          }
+          for (let i = 0; i < 6; ++i) {
+            assert.equal((await call("exit/kill")).status, 502);
+            if (!checkout) assert.equal(await pid("pid"), stable);
+          }
+          assert.equal((await idle()).restartPaused, true);
+          const paused = await call("exit");
+          assert.equal(paused.status, 503);
+          assert.match((await paused.json()).error.message, /restart limit/);
+          if (checkout) {
+            const reset = await fetch(new URL("/v1/sessions/default/reset", info.controlUrl), {
+              method: "POST", headers: { Authorization: "Bearer " + info.controlToken }, body: '{"waitForFunctions":false}',
+            });
+            assert.equal(reset.status, 200, await reset.text());
+            assert.equal((await idle()).restartPaused, false);
+            return;
+          }
+          await writeFile(join(root, "api/index.js"), isolatedSource(2));
+          for (let i = 0; i < 60 && (await idle()).restartPaused; ++i) await delay(50);
+          assert.equal((await idle()).restartPaused, false);
+          await pid("exit");
+          return;
+        }
         const status = await fetch(url + "/status");
         assert.equal(status.status, 204);
         assert.equal(status.headers.get("x-xhr"), "false");

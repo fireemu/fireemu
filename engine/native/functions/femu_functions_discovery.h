@@ -20,7 +20,7 @@ typedef struct {
   unsigned failures;
 } femu_node_location_t;
 
-void femu_find_runner(femu_runner_location_t *runner);
+void femu_find_runner(femu_runner_location_t *runner, bool supervised);
 bool femu_find_node(femu_node_location_t *node);
 bool femu_find_worker_node(femu_node_location_t *node);
 /* The Node a worker is started with: the first that is Node itself, which is not run here, or a shim that tells a

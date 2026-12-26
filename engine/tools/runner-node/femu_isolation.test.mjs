@@ -56,11 +56,35 @@ function makeFakeChild(onWrite) {
 test("worker start delay and cooldown belong to one function", () => {
   const alpha = new RestartBudget();
   const beta = new RestartBudget();
+  for (let i = 0; i < 5; ++i) assert.equal(beta.crash(100 + i), 0);
+  assert.equal(beta.crash(30099.75), 1);
+  assert.equal(beta.paused(30099.99), true);
+  assert.equal(beta.paused(30100), false);
+  beta.reset();
   assert.deepEqual([0, 10, 110, 310, 710].map(ms => alpha.next(ms)), [0, 100, 200, 400, 800]);
   assert.throws(() => alpha.next(29999), /restart limit/);
+  assert.equal(alpha.paused(29999), true);
+  assert.equal(alpha.paused(30000), false);
   assert.equal(beta.next(29999), 0);
   assert.equal(alpha.next(30000), 0);
   assert.equal(alpha.next(30001), 100);
+  alpha.reset();
+  assert.equal(alpha.next(30002), 0);
+});
+
+test("the sixth crash pauses until expiry or a new generation", () => {
+  const budget = new RestartBudget();
+  for (const reset of [false, true]) {
+    assert.equal(budget.restartDelay(0), 0);
+    for (let i = 0; i < 5; i++) {
+      assert.equal(budget.crash(i), 0);
+      assert.equal(budget.restartDelay(i), 100 * 2 ** i);
+    }
+    assert.equal(budget.crash(5), 29995);
+    assert.throws(() => budget.restartDelay(29999), /restart limit/);
+    if (reset) budget.reset();
+    assert.equal(budget.restartDelay(reset ? 6 : 30000), 0);
+  }
 });
 
 test("signature types reflect the trigger and SDK generation", () => {
@@ -1088,4 +1112,122 @@ test("Node reload failures identify the managed codebase without publishing it",
     stdin.write(encodeFrame({ type: "shutdown" }));
     await rm(source, { recursive: true, force: true });
   }
+});
+
+for (const isolated of [false, true]) test(`publishing one source resets only its budget (isolated=${isolated})`, async t => {
+  const stdin = new PassThrough();
+  const sent = [];
+  const sources = await Promise.all(["alpha", "beta"].map(async name => ({
+    name, source: await mkdtemp(join(tmpdir(), "femu-budget-")), ignore: [], secrets: {},
+  })));
+  const spec = name => ({ name, generation: 2, trigger: { type: "http" } });
+  const children = new Map();
+  const deliver = msg => queueMicrotask(() => stdin.write(encodeFrame(msg)));
+  const cooldowns = [];
+  const schedule = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", (fn, ms, ...args) => {
+    if (ms > 25000 && ms <= 30000) {
+      cooldowns.push(fn);
+      return;
+    }
+    return schedule(fn, ms, ...args);
+  });
+  t.after(async () => {
+    stdin.write(encodeFrame({ type: "shutdown" }));
+    for (const { source } of sources) await rm(source, { recursive: true, force: true });
+  });
+  await supervise({
+    managed: true, isolated, Reader: TestReader, stdin, admitted: () => true, exit() {}, onSigterm() {},
+    restartDelay: () => 0,
+    send(msg) {
+      sent.push(msg);
+      if (msg.type === "sources:refresh") deliver({ type: "sources:plan", sources });
+      if (msg.type === "isolation:discovery") deliver({ type: "isolation:plan", names: ["alpha", "beta", "warm", "cold"] });
+    },
+    spawnImpl(_exe, args) {
+      const base = args[args.indexOf("--codebase") + 1];
+      const name = args.includes("--function") && args.at(-1);
+      const names = name ? [name] : base === "alpha" ? ["alpha", "warm", "cold"] : ["beta"];
+      const child = makeFakeChild((msg, c) => {
+        if (msg.type === "invoke") c.sendToParent({ type: "result", invocationId: msg.invocationId, ok: true });
+      });
+      children.set(name || base, child);
+      queueMicrotask(() => child.sendToParent({ type: "hello", httpPort: 1, manifest: { functions: names.map(spec) } }));
+      return child;
+    },
+  });
+  const invoke = async name => {
+    deliver({ type: "invoke", function: name, invocationId: name });
+    await new Promise(resolve => setImmediate(resolve));
+    return sent.at(-1);
+  };
+  const publish = async () => {
+    await writeFile(join(sources[0].source, "index.js"), "// next");
+    for (let i = 0; i < 60 && !sent.some(m => m.type === "sources:published"); i++)
+      await new Promise(resolve => setTimeout(resolve, 25));
+    assert.ok(sent.some(m => m.type === "sources:published"));
+  };
+  if (!isolated) {
+    children.get("alpha").kill();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal((await invoke("alpha")).ok, true);
+    await publish();
+    assert.ok(!sent.some(m => m.type === "worker:state"));
+    return;
+  }
+  assert.equal((await invoke("warm")).ok, true);
+  for (const name of ["alpha", "beta"]) {
+    for (let i = 1; i <= 6; i++) {
+      assert.equal((await invoke(name)).ok, true);
+      children.get(name).kill();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(Boolean(sent.at(-1).restartPaused), i === 6);
+    }
+    const port = sent.find(msg => msg.type === "hello").httpPort;
+    const response = await fetch(`http://127.0.0.1:${port}/demo/us/${name}`);
+    assert.equal(response.status, 503);
+    assert.match((await response.json()).error.message, /restart limit/);
+  }
+  const before = sent.length;
+  await publish();
+  assert.deepEqual(sent.slice(before).filter(m => m.type === "worker:state").map(m => [m.name, m.alive]),
+    [["warm", true], ["alpha", false]]);
+  assert.equal(sent.findLast(m => m.name === "alpha").started, false);
+  assert.equal((await invoke("alpha")).ok, true);
+  assert.match((await invoke("beta")).error, /restart limit/);
+  // A late expiry from alpha's old generation must not clear its replacement's pause.
+  for (let i = 0; i < 6; ++i) {
+    if (i) assert.equal((await invoke("alpha")).ok, true);
+    children.get("alpha").kill();
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.equal(cooldowns.length, 3);
+  cooldowns[0]();
+  cooldowns[1]();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match((await invoke("alpha")).error, /restart limit/);
+  assert.equal((await invoke("beta")).ok, true);
+  // A request can beat the queued expiry callback once the window has elapsed.
+  const afterExpiry = performance.now() + 30001;
+  t.mock.method(performance, "now", () => afterExpiry);
+  assert.equal((await invoke("alpha")).ok, true);
+  children.get("alpha").kill();
+  await new Promise(resolve => setImmediate(resolve));
+  const reports = sent.length;
+  cooldowns[2]();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(sent.length, reports);
+  for (let i = 2; i <= 6; ++i) {
+    assert.equal((await invoke("alpha")).ok, true);
+    children.get("alpha").kill();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(Boolean(sent.at(-1).restartPaused), i === 6);
+  }
+  // Also ignore expiry if the replacement is still serving.
+  t.mock.method(performance, "now", () => afterExpiry + 30001);
+  assert.equal((await invoke("alpha")).ok, true);
+  const liveReports = sent.length;
+  cooldowns[3]();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(sent.length, liveReports);
 });
