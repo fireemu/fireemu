@@ -1319,13 +1319,13 @@ static FEMU_TEST_NOINLINE void test_rtdb_13_rest_settings(void) {
   db = rt13_rest_db(false, true, NULL);
   char *detail = NULL;
   size_t detail_len = 0U;
-  CHECK(femu_rtdb_db_load_rules(db, femu_slice_from_cstr("fake-server"), femu_slice_from_cstr("{\"rules\":{\".read\":true}}"),
+  CHECK(femu_rtdb_db_load_rules(db, 0, femu_slice_from_cstr("fake-server"), femu_slice_from_cstr("{\"rules\":{\".read\":true}}"),
                                 &detail, &detail_len));
   CHECK(detail == NULL && rt5_do(db, "GET", "/a.json", NULL, NULL) == 200U);
-  CHECK(!femu_rtdb_db_load_rules(db, femu_slice_from_cstr("Bad Name"), femu_slice_from_cstr("{\"rules\":{}}"), &detail,
+  CHECK(!femu_rtdb_db_load_rules(db, 0, femu_slice_from_cstr("Bad Name"), femu_slice_from_cstr("{\"rules\":{}}"), &detail,
                                  &detail_len));
   CHECK(detail == NULL);
-  CHECK(!femu_rtdb_db_load_rules(db, femu_slice_from_cstr("x"), femu_slice_from_cstr("{\"rules\":{\".read\":1+}}"), &detail,
+  CHECK(!femu_rtdb_db_load_rules(db, 0, femu_slice_from_cstr("x"), femu_slice_from_cstr("{\"rules\":{\".read\":1+}}"), &detail,
                                  &detail_len));
   CHECK(detail != NULL && detail_len > 0U);
   free(detail);
@@ -1561,7 +1561,7 @@ static FEMU_TEST_NOINLINE void test_rtdb_13_pict_patch_response_cap(void) {
     CHECK(db != NULL);
     char *detail = NULL;
     size_t detail_len = 0U;
-    CHECK(femu_rtdb_db_load_rules(db, femu_slice_from_cstr("fake-server"), femu_slice_from_cstr(k_rules),
+    CHECK(femu_rtdb_db_load_rules(db, 0, femu_slice_from_cstr("fake-server"), femu_slice_from_cstr(k_rules),
                                  &detail, &detail_len));
     free(detail);
     if (seeded) {
@@ -2007,7 +2007,7 @@ static FEMU_TEST_NOINLINE void test_rtdb_13_store_unit(void) {
   static const char k_claims[] = "{\"sub\":\"u1\",\"iat\":1,\"exp\":2,\"aud\":\"p\",\"iss\":\"i\",\"jti\":\"j\",\"nbf\":0,"
                                  "\"auth_time\":1,\"uid\":\"u2\",\"firebase\":{\"sign_in_provider\":\"password\"},"
                                  "\"zeta\":1,\"admin\":true}";
-  CHECK(femu_rtdb_auth_from_claims(femu_slice_from_cstr(k_claims), true, &arena, &auth, &oom) && !oom);
+  CHECK(femu_rtdb_auth_from_claims(femu_slice_from_cstr(k_claims), true, &arena, &auth, &oom, NULL) && !oom);
   CHECK(auth != NULL && auth->kind == FEMU_RTDB_JSON_OBJECT && auth->count == 5U);
   CHECK(rt13_member_is(auth, 0U, "admin") && rt13_member_is(auth, 1U, "provider") && rt13_member_is(auth, 2U, "token") &&
         rt13_member_is(auth, 3U, "uid") && rt13_member_is(auth, 4U, "zeta"));
@@ -2016,19 +2016,19 @@ static FEMU_TEST_NOINLINE void test_rtdb_13_store_unit(void) {
   const femu_rtdb_json_t *provider = femu_rtdb_json_member(auth, "provider");
   CHECK(provider != NULL && provider->text_len == 8U && memcmp(provider->text, "password", 8U) == 0);
   /* No provider claimed: anonymous. */
-  CHECK(femu_rtdb_auth_from_claims(femu_slice_from_cstr("{\"sub\":\"u3\",\"iat\":1}"), true, &arena, &auth, &oom) && !oom);
+  CHECK(femu_rtdb_auth_from_claims(femu_slice_from_cstr("{\"sub\":\"u3\",\"iat\":1}"), true, &arena, &auth, &oom, NULL) && !oom);
   provider = femu_rtdb_json_member(auth, "provider");
   CHECK(auth->count == 3U && provider != NULL && provider->text_len == 9U && memcmp(provider->text, "anonymous", 9U) == 0);
   /* Not claims: no user, and no memory error. */
-  CHECK(!femu_rtdb_auth_from_claims(femu_slice_from_cstr("[1]"), true, &arena, &auth, &oom) && !oom);
-  CHECK(!femu_rtdb_auth_from_claims(femu_slice_from_cstr("{\"sub\":1,\"iat\":1}"), true, &arena, &auth, &oom) && !oom);
-  CHECK(!femu_rtdb_auth_from_claims(femu_slice_from_cstr("{\"sub\":\"u\"}"), true, &arena, &auth, &oom) && !oom);
-  CHECK(!femu_rtdb_auth_from_claims(femu_slice_from_cstr("{\"sub\":\"u\",\"iat\":\"1\"}"), false, &arena, &auth, &oom) &&
+  CHECK(!femu_rtdb_auth_from_claims(femu_slice_from_cstr("[1]"), true, &arena, &auth, &oom, NULL) && !oom);
+  CHECK(!femu_rtdb_auth_from_claims(femu_slice_from_cstr("{\"sub\":1,\"iat\":1}"), true, &arena, &auth, &oom, NULL) && !oom);
+  CHECK(!femu_rtdb_auth_from_claims(femu_slice_from_cstr("{\"sub\":\"u\"}"), true, &arena, &auth, &oom, NULL) && !oom);
+  CHECK(!femu_rtdb_auth_from_claims(femu_slice_from_cstr("{\"sub\":\"u\",\"iat\":\"1\"}"), false, &arena, &auth, &oom, NULL) &&
         !oom);
   femu_arena_destroy(&arena);
   /* Memory running out while the claims are read is told apart. */
   CHECK(femu_arena_init_bounded(&arena, 64U, 64U));
-  CHECK(!femu_rtdb_auth_from_claims(femu_slice_from_cstr(k_claims), true, &arena, &auth, &oom) && oom);
+  CHECK(!femu_rtdb_auth_from_claims(femu_slice_from_cstr(k_claims), true, &arena, &auth, &oom, NULL) && oom);
   femu_arena_destroy(&arena);
 }
 

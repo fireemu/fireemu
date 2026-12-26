@@ -1118,6 +1118,8 @@ schedule_tlc_violation GsonReader stall Progress
 schedule_tlc_violation GsonReader growth Capacity
 schedule_tlc Outbox "$TLC_WORKERS_LIGHT"
 schedule_tlc PipelineSample "$TLC_WORKERS_LIGHT"
+schedule_tlc RtdbRulesReset "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation RtdbRulesReset leak CorrectRules
 schedule_tlc RtdbPendingIndex "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation RtdbPendingIndex low_count HalfFull
 schedule_tlc SharedExportParent "$TLC_WORKERS_LIGHT"

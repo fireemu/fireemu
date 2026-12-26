@@ -10,6 +10,8 @@
 #include <time.h>
 
 #include "femu_bearer.h"
+#include "femu_auth_view.h"
+#include "femu_rtdb_rest_read.h"
 #include "femu_config_decide.h"
 #include "femu_diagnostic.h"
 #include "femu_services_internal.h"
@@ -50,9 +52,11 @@ typedef struct rtdb_subscription {
   femu_rtdb_format_t format;
   femu_rtdb_sse_query_t *filter;
   bool anonymous;
-  int64_t started_ms;
+  bool verified_account, named_account;
+  femu_rtdb_access_t access;
   femu_arena_t identity;
-  femu_slice_t raw_claims;
+  const femu_rtdb_json_t *claims;
+  const femu_rtdb_json_t *expiry;
   const femu_rtdb_json_t *auth;
   size_t ns_len;
   uint8_t ns[FEMU_RTDB_NAMESPACE_MAX_BYTES];
@@ -91,6 +95,8 @@ typedef struct {
 femu_rtdb_db_t *femu_rtdb_server_db(void *ctx) { return ctx != NULL ? ((rtdb_server_t *)ctx)->db : NULL; }
 
 static void rtdb_drain_closed(rtdb_server_t *server);
+static int64_t now_millis(femu_server_t *srv);
+static void rtdb_recheck_streams(void *ctx, femu_slice_t ns);
 static void lp_close_namespace(rtdb_server_t *server, const femu_slice_t *project);
 
 static bool owns_namespace(const void *ctx, const femu_slice_t *project, femu_slice_t ns) {
@@ -137,10 +143,31 @@ bool femu_rtdb_server_load_startup_rules(void *ctx, femu_slice_t ns, femu_slice_
   rtdb_server_t *server = ctx;
   *detail = NULL;
   *detail_len = 0U;
-  if (server == NULL || !femu_rtdb_db_load_rules(server->db, ns, text, detail, detail_len)) return false;
+  if (server == NULL) return false;
   uint8_t buf[FEMU_RTDB_NAMESPACE_MAX_BYTES];
-  bool own = femu_slice_eq(ns, default_namespace(femu_slice_from_cstr(server->srv->project_id), buf));
-  return !own || keep_startup_rules(server, text);
+  femu_slice_t project = femu_slice_from_cstr(server->srv->project_id);
+  bool own = port_delete_suffix(true, project.len, sizeof(buf)) && femu_slice_eq(ns, default_namespace(project, buf));
+  /* Stage the inheritance copy before publishing a change to live clients. */
+  rtdb_server_t staged = {0};
+  if (own && !keep_startup_rules(&staged, text)) return false;
+  bool dispatching = server->dispatching;
+  server->dispatching = true;
+  int64_t now_ms = now_millis(server->srv);
+  bool loaded = femu_rtdb_db_load_rules(server->db, now_ms, ns, text, detail, detail_len);
+  if (loaded) {
+    if (own) {
+      free(server->startup_rules);
+      server->startup_rules = staged.startup_rules;
+      server->startup_rules_len = staged.startup_rules_len;
+    }
+    rtdb_observation_t obs = {.server = server, .now_ms = now_ms};
+    rtdb_recheck_streams(&obs, ns);
+  } else {
+    free(staged.startup_rules);
+  }
+  server->dispatching = dispatching;
+  rtdb_drain_closed(server);
+  return loaded;
 }
 
 bool femu_rtdb_server_inherit_rules(void *ctx, femu_slice_t project) {
@@ -235,7 +262,7 @@ static bool is_sdk_mock_token(femu_slice_t token, femu_arena_t *arena) {
  * (`mock_fallback`). The accounts are those of the project's own store (`store_for`): a named session's are never looked
  * up among the daemon's. */
 static bool verify_id_token_strict(rtdb_server_t *server, femu_slice_t token, femu_slice_t project, femu_i128_t now,
-                                   femu_arena_t *arena) {
+                                   femu_arena_t *arena, femu_rtdb_token_result_t *verification) {
   femu_services_t *svc = &server->srv->services;
   bool signs = femu_bearer_session_signs(svc);
   /* A session signature binds an unregistered instance to its project, so that one may use the daemon's store. */
@@ -245,6 +272,7 @@ static bool verify_id_token_strict(rtdb_server_t *server, femu_slice_t token, fe
     femu_session_store_scope_t store;
     if (!femu_session_store_enter(svc, project, arena, &store)) return false;
     bool verified = femu_auth_verify_callable_token(svc, project, token, now, arena, &uid, &claims);
+    if (verified && verification) *verification = store.active ? FEMU_RTDB_TOKEN_NAMED_ACCOUNT : FEMU_RTDB_TOKEN_ACCOUNT;
     femu_session_store_leave(svc, &store);
     if (verified) return true;
   }
@@ -293,7 +321,7 @@ static femu_rtdb_token_result_t verify_emulator_token(rtdb_server_t *server, fem
                                                       femu_slice_t *claims) {
   const femu_services_t *svc = &server->srv->services;
   if (!svc->profile.auth_allow_unsigned_id_tokens) {
-    bool valid = verify_id_token_strict(server, token, project, now, arena);
+    bool valid = verify_id_token_strict(server, token, project, now, arena, NULL);
     uint32_t result = port_token_result(arena->allocation_failed, valid, false, true);
     if (result != FEMU_RTDB_TOKEN_VALID) return (femu_rtdb_token_result_t)result;
     return femu_rtdb_jwt_claims_text(token, arena, claims);
@@ -321,7 +349,11 @@ static femu_rtdb_token_result_t verify_id_token(void *ctx, femu_slice_t token, f
   bool allow_cross = svc->profile.auth_allow_cross_project_id_tokens;
   bool strict = svc->profile.token_acceptance == FEMU_TOKEN_ACCEPTANCE_VERIFIED;
   if (strict) {
-    if (verify_id_token_strict(server, token, project, now, arena)) return femu_rtdb_jwt_claims_text(token, arena, claims);
+    femu_rtdb_token_result_t verification = FEMU_RTDB_TOKEN_VALID;
+    if (verify_id_token_strict(server, token, project, now, arena, &verification)) {
+      femu_rtdb_token_result_t result = femu_rtdb_jwt_claims_text(token, arena, claims);
+      return result == FEMU_RTDB_TOKEN_VALID ? verification : result;
+    }
     if (arena->allocation_failed) return FEMU_RTDB_TOKEN_RESOURCE_FAILURE;
   } else {
     femu_rtdb_token_result_t local = verify_emulator_token(server, token, ns, project, now, arena, claims);
@@ -356,6 +388,7 @@ static femu_rtdb_token_result_t verify_id_token(void *ctx, femu_slice_t token, f
   }
   femu_session_store_scope_t store;
   if (!femu_session_store_enter(svc, aud->u.str_val, arena, &store)) return FEMU_RTDB_TOKEN_RESOURCE_FAILURE;
+  bool named = store.active;
   decoded.cross_project = true;
   femu_bearer_policy_t policy = {aud->u.str_val, femu_services_i128_to_ts(now).seconds, 0, true};
   bool valid = femu_bearer_check_claims(svc, &policy, arena, &decoded) == FEMU_BEARER_OK &&
@@ -364,7 +397,9 @@ static femu_rtdb_token_result_t verify_id_token(void *ctx, femu_slice_t token, f
   if (arena->allocation_failed) return FEMU_RTDB_TOKEN_RESOURCE_FAILURE;
   if (!valid) return FEMU_RTDB_TOKEN_INVALID;
   if (!allow_cross) return FEMU_RTDB_TOKEN_FOREIGN;
-  return femu_rtdb_jwt_claims_text(token, arena, claims);
+  femu_rtdb_token_result_t result = femu_rtdb_jwt_claims_text(token, arena, claims);
+  if (!strict || result != FEMU_RTDB_TOKEN_VALID) return result;
+  return named ? FEMU_RTDB_TOKEN_NAMED_ACCOUNT : FEMU_RTDB_TOKEN_ACCOUNT;
 }
 
 static void *rtdb_create(femu_server_t *srv) {
@@ -437,12 +472,13 @@ static int64_t now_millis(femu_server_t *srv) {
 #define path_is(path, text) femu_rtdb_bytes_is((path).ptr, (path).len, FEMU_RTDB_LIT(text))
 
 static bool rtdb_prepare_stream(void *ctx, femu_slice_t ns, const femu_rtdb_path_t *path, femu_rtdb_format_t format,
-                                 const femu_rtdb_query_t *query, bool anonymous, femu_slice_t claims) {
+                                 const femu_rtdb_query_t *query, bool anonymous, femu_rtdb_access_t access,
+                                 femu_slice_t claims, femu_rtdb_token_result_t verification) {
   rtdb_observation_t *observation = (rtdb_observation_t *)ctx;
   rtdb_subscription_t *sub = (rtdb_subscription_t *)malloc(sizeof(*sub));
   if (sub == NULL) return false;
   *sub = (rtdb_subscription_t){.conn = observation->conn, .path = *path, .format = format,
-                               .anonymous = anonymous, .started_ms = observation->now_ms, .ns_len = ns.len};
+                               .anonymous = anonymous, .access = access, .ns_len = ns.len};
   if (!port_copy_name(ns.ptr, ns.len, sub->ns, sizeof(sub->ns))) {
     free(sub);
     return false;
@@ -455,20 +491,31 @@ static bool rtdb_prepare_stream(void *ctx, femu_slice_t ns, const femu_rtdb_path
     }
   }
   /* Rebuild the verified identity in stream-owned memory before the request arena expires. */
-  if (claims.len != 0U) {
-    bool oom;
+  if (access == FEMU_RTDB_ACCESS_USER || access == FEMU_RTDB_ACCESS_ADMIN_AS_USER) {
     bool strict = observation->server->srv->services.profile.token_acceptance == FEMU_TOKEN_ACCEPTANCE_VERIFIED;
-    uint8_t *copy = NULL;
-    if (!femu_arena_init_bounded(&sub->identity, 0U, FEMU_RTDB_REST_ARENA_MAX_BYTES) ||
-        (copy = (uint8_t *)femu_arena_alloc(&sub->identity, claims.len)) == NULL ||
-        !femu_rtdb_auth_from_claims(claims, strict, &sub->identity, &sub->auth, &oom)) {
+    bool ok = femu_arena_init_bounded(&sub->identity, 0U, FEMU_RTDB_REST_ARENA_MAX_BYTES);
+    if (ok && access == FEMU_RTDB_ACCESS_USER) {
+      sub->named_account = verification == FEMU_RTDB_TOKEN_NAMED_ACCOUNT;
+      sub->verified_account = sub->named_account || verification == FEMU_RTDB_TOKEN_ACCOUNT;
+      bool oom;
+      ok = femu_rtdb_auth_from_claims(claims, strict, &sub->identity, &sub->auth, &oom, &sub->claims);
+      const femu_rtdb_json_t *exp = ok ? femu_rtdb_json_member(sub->claims, "exp") : NULL;
+      /* Preserve emulator admission of tokens already expired when the stream opened. */
+      if (exp && exp->kind == FEMU_RTDB_JSON_NUMBER &&
+          (exp->number.is_double ? (double)observation->now_ms < exp->number.d * 1000.0
+                                 : !rest_stream_expired(observation->now_ms, exp->number.i))) sub->expiry = exp;
+    } else if (ok) {
+      femu_rtdb_json_read_t read;
+      ok = femu_rtdb_json_read(claims.ptr, claims.len, NULL, &sub->identity, &read) == FEMU_RTDB_JSON_READ_OK &&
+           read.json->kind == FEMU_RTDB_JSON_OBJECT;
+      if (ok) sub->auth = read.json;
+    }
+    if (!ok) {
       femu_arena_destroy(&sub->identity);
       free(sub->filter);
       free(sub);
       return false;
     }
-    memcpy(copy, claims.ptr, claims.len);
-    sub->raw_claims = femu_slice_from_bytes(copy, claims.len);
   }
   observation->prepared = sub;
   return true;
@@ -513,10 +560,40 @@ static void rtdb_recheck_streams(void *ctx, femu_slice_t ns) {
   rtdb_server_t *server = observation->server;
   for (rtdb_subscription_t *sub = server->subscriptions, *next; sub != NULL; sub = next) {
     next = sub->next; /* Closing a stream may release the current subscription. */
-    if ((!sub->anonymous && sub->auth == NULL) || !femu_rtdb_bytes_is(sub->ns, sub->ns_len, ns.ptr, ns.len)) continue;
+    if (sub->access == FEMU_RTDB_ACCESS_OWNER || !femu_rtdb_bytes_is(sub->ns, sub->ns_len, ns.ptr, ns.len)) continue;
+    const femu_rtdb_json_t *exp = sub->expiry;
+    bool expired = exp && (exp->number.is_double ? (double)observation->now_ms >= exp->number.d * 1000.0
+                                                 : rest_stream_expired(observation->now_ms, exp->number.i));
+    femu_services_t *svc = &server->srv->services;
+    bool active = !expired;
+    if (active && sub->verified_account) {
+      femu_slice_t project = project_of_instance(server, ns);
+      const femu_rtdb_json_t *aud = femu_rtdb_json_member(sub->claims, "aud");
+      if (svc->profile.auth_allow_cross_project_id_tokens && aud && aud->kind == FEMU_RTDB_JSON_STRING)
+        project = femu_slice_from_bytes(aud->text, aud->text_len);
+      const femu_rtdb_json_t *uid = femu_rtdb_json_member(sub->claims, "sub");
+      const femu_rtdb_json_t *time = femu_rtdb_json_member(sub->claims, "auth_time");
+      const femu_rtdb_json_t *fb = femu_rtdb_json_member(sub->claims, "firebase");
+      const femu_rtdb_json_t *tenant = fb && fb->kind == FEMU_RTDB_JSON_OBJECT ? femu_rtdb_json_member(fb, "tenant") : NULL;
+      femu_slice_t scope = tenant && tenant->kind == FEMU_RTDB_JSON_STRING
+          ? femu_slice_from_bytes(tenant->text, tenant->text_len) : (femu_slice_t){0};
+      femu_arena_t arena;
+      femu_session_store_scope_t store;
+      active = false;
+      if (femu_arena_init_bounded(&arena, 0U, FEMU_RTDB_REST_ARENA_MAX_BYTES)) {
+        if (time && time->kind == FEMU_RTDB_JSON_NUMBER && !time->number.is_double &&
+            (!sub->named_account || femu_session_is_named(svc, project)) &&
+            femu_session_store_enter(svc, project, &arena, &store)) {
+          active = femu_auth_view_account(svc, scope, femu_slice_from_bytes(uid->text, uid->text_len),
+                                          &time->number.i, &arena) == FEMU_AUTH_VIEW_ACCOUNT_ACTIVE;
+          femu_session_store_leave(svc, &store);
+        }
+        femu_arena_destroy(&arena);
+      }
+    }
     const femu_rtdb_query_t *query = sub->filter != NULL ? &sub->filter->query : NULL;
-    if (!femu_rtdb_rest_can_stream(server->db, ns, &sub->path, query, sub->auth, sub->raw_claims, sub->started_ms,
-                                   observation->now_ms)) {
+    if (!active || !femu_rtdb_rest_can_stream(server->db, ns, &sub->path, query, sub->auth, sub->access,
+                                              observation->now_ms)) {
       rtdb_cancel_stream(server, sub->conn);
     }
   }

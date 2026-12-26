@@ -6,6 +6,15 @@
 #include <stdint.h>
 #include "pal.h"
 
+/* The last reference releases both source and compiled observations. */
+static inline bool femu_rtdb_rules_release(size_t *owners)
+  _requires(*owners > 0)
+  _ensures(*owners == _old(*owners) - 1 && return == (_old(*owners) == 1))
+{
+  *owners = *owners - 1U;
+  return *owners == 0U;
+}
+
 /* Slot limits already account for the element size. Zero signals that the next allocation cannot fit. */
 static inline size_t femu_rtdb_rules_grow(size_t current, size_t initial, size_t limit)
   _requires(initial > 0)

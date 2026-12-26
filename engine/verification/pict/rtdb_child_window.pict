@@ -1,0 +1,3 @@
+window: last, first, start, equal
+effect: enter, leave
+extra: yes, no

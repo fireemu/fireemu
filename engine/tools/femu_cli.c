@@ -1555,7 +1555,7 @@ static bool up_validate_database_rules(up_owned_t *o) {
     char *text = read_regular_config(path, NULL, FEMU_CONFIG_MAX_BYTES);
     char *detail = NULL;
     size_t len = 0U;
-    bool ok = text && femu_rtdb_db_load_rules(tmp, femu_slice_from_cstr(instance), femu_slice_from_cstr(text), &detail, &len);
+    bool ok = text && femu_rtdb_db_load_rules(tmp, 0, femu_slice_from_cstr(instance), femu_slice_from_cstr(text), &detail, &len);
     if (!ok) {
       fputs("error: Failed to load initial Realtime Database rules:\n", stderr);
       size_t trimmed = detail != NULL ? cli_trim_trailing_newlines((const uint8_t *)detail, len) : 0U;

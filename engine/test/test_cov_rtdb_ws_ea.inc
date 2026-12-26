@@ -73,7 +73,7 @@ static void cov_rwe_load_rules(femu_rtdb_db_t *db, const char *ns,
                                const char *rules_json) {
   char *detail = NULL;
   size_t detail_len = 0U;
-  bool ok = femu_rtdb_db_load_rules(db, femu_slice_from_cstr(ns),
+  bool ok = femu_rtdb_db_load_rules(db, 0, femu_slice_from_cstr(ns),
                                     femu_slice_from_cstr(rules_json),
                                     &detail, &detail_len);
   free(detail);

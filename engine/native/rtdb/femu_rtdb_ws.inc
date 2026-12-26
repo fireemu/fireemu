@@ -340,9 +340,8 @@ static void ws_recheck(ws_t *ws, int64_t now) {
   }
 }
 
-static void ws_rules_loaded(femu_rtdb_db_t *db, femu_slice_t ns) {
-  /* Direct loads have no clock argument. Use the last observed database time. */
-  rest_call_t call = {.db = db, .ns = ns, .now_ms = db->last_now_ms};
+static void ws_rules_loaded(femu_rtdb_db_t *db, femu_slice_t ns, int64_t now_ms) {
+  rest_call_t call = {.db = db, .ns = ns, .now_ms = now_ms};
   observe_read_permissions(&call);
 }
 
@@ -728,7 +727,8 @@ single:;
     ws_path_t child;
     if (femu_rtdb_path_child(loc, entries[0].key, entries[0].key_len, &child) != FEMU_RTDB_OK) goto fail;
     bool covers = !patch && femu_rtdb_path_contains(&child, base);
-    if (ws_window_single(patch, covers, covers && ws_old_child(&keys, entries[0].key, entries[0].key_len)))
+    if (ws_window_single(patch, covers, covers && ws_old_child(&keys, entries[0].key, entries[0].key_len),
+                         covers && ws_fresh_child(&keys, entries[0].key, entries[0].key_len)))
       ws_push(ws, sub, base, 'd', ws_value(after, base, arena));
     else ws_push(ws, sub, &child, 'd', entries[0].value);
     return;
@@ -1418,7 +1418,6 @@ ws_t *femu_rtdb_ws_open(femu_rtdb_db_t *db, femu_slice_t ns, femu_slice_t host, 
     free(ws);
     return NULL;
   }
-  db->last_now_ms = now;
   ws->db = db;
   ws->send = send;
   ws->ctx = ctx;
@@ -1450,7 +1449,6 @@ uint64_t femu_rtdb_ws_for_long_polling(ws_t *ws) {
 
 int femu_rtdb_ws_receive(ws_t *ws, femu_slice_t frame, int64_t now, const femu_rtdb_rest_observer_t *observer) {
   if (ws->failed) return -1;
-  ws->db->last_now_ms = now;
   if (frame.len > FEMU_RTDB_WS_LIMIT || !femu_rtdb_ws_fits((uint32_t)ws->joined.len, (uint32_t)frame.len)) return 1009;
   if (ws->remaining) {
     bool appended = !frame.len || femu_rtdb_text_append(&ws->joined, frame.ptr, frame.len);
@@ -1574,7 +1572,6 @@ static void ws_apply_pending(ws_t *ws, rest_call_t *call, size_t cap, size_t byt
 
 void femu_rtdb_ws_disconnect(ws_t *ws, int64_t now, const femu_rtdb_rest_observer_t *observer) {
   if (!ws) return;
-  ws->db->last_now_ms = now;
   ws_t **link = &ws->db->sockets;
   while (*link && *link != ws) link = &(*link)->next;
   if (*link) *link = ws->next;

@@ -68,7 +68,7 @@ static int up_configure_indexes(femu_services_t *svc, up_owned_t *owner, size_t 
 }
 
 /* Poll only on the outer event loop, between requests. Each source retains its own retry history. */
-typedef enum { WATCH_FIRESTORE, WATCH_STORAGE, WATCH_INDEX } watch_kind_t;
+typedef enum { WATCH_FIRESTORE, WATCH_STORAGE, WATCH_RTDB, WATCH_INDEX } watch_kind_t;
 typedef struct {
   const char *path;
   const char *database;
@@ -89,6 +89,17 @@ typedef struct {
 
 static bool up_apply_watch(femu_server_t *srv, up_watch_t *watch, femu_slice_t source, char *reason, size_t cap) {
   femu_services_t *svc = &srv->services;
+  if (watch->kind == WATCH_RTDB) {
+    char *detail = NULL;
+    size_t len = 0U;
+    bool ok = femu_rtdb_server_load_startup_rules(srv->product_ctx[FEMU_PRODUCT_DATABASE],
+                                                   femu_slice_from_cstr(watch->database), source, &detail, &len);
+    if (ok) femu_diagnostic_line("Realtime Database rules reloaded: %s (%s)", watch->path, watch->database);
+    else if (detail) snprintf(reason, cap, "%s: %.*s", watch->path, (int)cli_trim_trailing_newlines((const uint8_t *)detail, len), detail);
+    else snprintf(reason, cap, "%s: cannot load rules", watch->path);
+    free(detail);
+    return ok;
+  }
   uint32_t destination = cli_watch_destination(watch->kind == WATCH_INDEX, source.len, watch->target != NULL,
                                                 watch->kind == WATCH_STORAGE, watch->database && !strcmp(watch->database, "(default)"));
   if (destination == CLI_WATCH_INDEX) {
@@ -184,7 +195,8 @@ static void up_poll_watch(femu_server_t *srv, up_watch_t *watch, uint64_t now) {
   if (failure < 0) femu_sha256(femu_slice_from_cstr(reason), signature);
   bool same = cli_watch_same_error(failure, watch->last_error, !memcmp(signature, watch->last_reason, sizeof signature));
   if (femu_reload_warn(failure != 0, same)) {
-    const char *label = watch->kind == WATCH_STORAGE ? "Storage rules" :
+    const char *label = watch->kind == WATCH_RTDB ? "Realtime Database rules" :
+                        watch->kind == WATCH_STORAGE ? "Storage rules" :
                         watch->kind == WATCH_INDEX ? "Firestore index" : "Firestore rules";
     if (confirming) fprintf(stderr, "warning: %s reload failed; keeping the last-known-good %s: ",
                             label, watch->kind == WATCH_INDEX ? "indexes" : "rules");
@@ -204,13 +216,20 @@ static void up_poll_watch(femu_server_t *srv, up_watch_t *watch, uint64_t now) {
 }
 
 static int up_run_watched(femu_server_t *srv, const femu_server_config_t *cfg, up_owned_t *owned) {
-  up_watch_t *files = calloc(2U * owned->firebase_json.database_count + owned->firebase_json.storage_count + 3U, sizeof(*files));
+  up_watch_t *files = calloc(2U * owned->firebase_json.database_count + owned->firebase_json.storage_count + owned->rtdb.count + 3U, sizeof(*files));
   if (!files) {
     femu_diagnostic_line("femu_cli up: out of memory");
     return 1;
   }
   size_t count = 0;
   const femu_firebase_json_t *fb = &owned->firebase_json;
+  if (cfg->product_ports[FEMU_PRODUCT_DATABASE].enabled) {
+    for (size_t i = 0; i < owned->rtdb.count; ++i) {
+      files[count] = (up_watch_t){.path = owned->rtdb.items[i].path, .database = owned->rtdb.items[i].instance,
+                                  .kind = WATCH_RTDB};
+      femu_sha256(femu_slice_from_cstr(owned->rtdb_rules_text[i]), files[count++].digest);
+    }
+  }
   if (!cfg->firestore_disabled) {
     size_t default_slot = FEMU_FIREBASE_JSON_MAX_DATABASES;
     const uint8_t *index_digest = owned->config_index_digest;

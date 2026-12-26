@@ -33,6 +33,24 @@
 
 typedef struct femu_rtdb_rules_store femu_rtdb_rules_store_t;
 
+typedef struct {
+  /* Snapshots share a compiled version. A changed source always gets a new version. */
+  bool inherited;
+  size_t *owners;
+  uint8_t *ns;
+  size_t ns_len;
+  uint8_t *text;
+  size_t text_len;
+  femu_rtdb_rules_t *rules;
+} femu_rtdb_binding_t;
+
+struct femu_rtdb_rules_store {
+  femu_rtdb_binding_t *items;
+  size_t count;
+  size_t cap;
+  const femu_rtdb_rules_store_t *fallback;
+};
+
 /* An empty store; NULL when memory ran out. */
 femu_rtdb_rules_store_t *femu_rtdb_rules_store_create(void);
 void femu_rtdb_rules_store_destroy(femu_rtdb_rules_store_t *store);
@@ -65,7 +83,7 @@ void femu_rtdb_rules_store_remove(femu_rtdb_rules_store_t *store, femu_slice_t n
  * `iat` the official emulator does not read as a number, under strict an `iat` that is no number) or memory ran out
  * (`*oom`). */
 bool femu_rtdb_auth_from_claims(femu_slice_t claims_json, bool strict, femu_arena_t *arena,
-                                const femu_rtdb_json_t **auth, bool *oom);
+                                const femu_rtdb_json_t **auth, bool *oom, const femu_rtdb_json_t **raw);
 
 /* Whether `name` is a claim that stays in `auth.token` only (`RESERVED_CLAIMS`). */
 bool femu_rtdb_claim_is_reserved(_array const uint8_t *name, size_t len)

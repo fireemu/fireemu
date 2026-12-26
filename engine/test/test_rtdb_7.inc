@@ -129,11 +129,12 @@ static FEMU_TEST_NOINLINE void test_rtdb_7_initial_stream(void) {
 }
 
 static bool rt7_record_stream_preparation(void *ctx, femu_slice_t ns, const femu_rtdb_path_t *path,
-                                          femu_rtdb_format_t format, const femu_rtdb_query_t *query, bool anonymous, femu_slice_t claims) {
+                                          femu_rtdb_format_t format, const femu_rtdb_query_t *query, bool anonymous, femu_rtdb_access_t access,
+                                 femu_slice_t claims, femu_rtdb_token_result_t verification) {
   (void)ns;
   (void)path;
   (void)format;
-  CHECK(query != NULL && anonymous && claims.len == 0U);
+  CHECK(verification == FEMU_RTDB_TOKEN_VALID && query != NULL && anonymous && access == FEMU_RTDB_ACCESS_ANONYMOUS && claims.len == 0U);
   size_t *prepared = (size_t *)ctx;
   (*prepared)++;
   return *prepared == 1U;
@@ -1091,7 +1092,7 @@ static void rt7_patch_response_limit(void) {
   CHECK(db != NULL);
   char *error = NULL;
   size_t error_len = 0U;
-  CHECK(femu_rtdb_db_load_rules(db, femu_slice_from_cstr("gated"), femu_slice_from_cstr(rules), &error, &error_len));
+  CHECK(femu_rtdb_db_load_rules(db, 0, femu_slice_from_cstr("gated"), femu_slice_from_cstr(rules), &error, &error_len));
   free(error);
   size_t observed = 0U;
   const femu_rtdb_rest_observer_t observer = {.ctx = &observed, .committed_patch = rt7_patch_observed};
@@ -1351,7 +1352,7 @@ static void rt7_anonymous_rules_case(const char *profile_kind, const char *trigg
   bool cancelled = true;
   if (strcmp(trigger, "write") == 0) {
     rt7_notify_write(&srv, "PUT", "/watched/v.json?ns=demo-test", "", "2", 200U);
-    if (anonymous || opaque || as_owner || filtered) rt7_expect_update(&srv, fd, "/v", "2");
+    rt7_expect_update(&srv, fd, "/v", "2");
     cancelled = false;
   } else if (strcmp(trigger, "overlap") == 0) {
     rt7_notify_write(&srv, "PATCH", location, "", "{\"gate\":false,\"v\":2}", 200U);
@@ -1380,7 +1381,7 @@ static void rt7_anonymous_rules_case(const char *profile_kind, const char *trigg
     if (empty) rt7_notify_write(&srv, "PATCH", location, owner_empty ? owner : "", "{}", 200U);
     else rt7_notify_write(&srv, "PUT", settings, owner, rules, 200U);
   }
-  if (cancelled && (anonymous || opaque || filtered)) {
+  if (cancelled && !as_owner) {
     /* The next bytes are a cancel, never the data that made this stream lose access. */
     rt7_expect_rules_end(&srv, fd, true, strict);
     rt7_notify_write(&srv, "GET", location, "", NULL, 401U);
@@ -1438,6 +1439,71 @@ static void rt7_anonymous_cancel_queue(void) {
 }
 
 static FEMU_TEST_NOINLINE void test_rtdb_7_stream_anonymous_rules(void) {
+  for (unsigned mode = 0; mode < 2; ++mode) {
+    femu_server_t srv;
+    femu_profile_t profile;
+    rt5_daemon(&srv, &profile, FEMU_PROFILE_STRICT, false, false);
+    femu_vclock_init_frozen(&srv.clock, femu_i128_from_sec_nanos(1700002000LL, 0U), true);
+    const char *owner = RT5_OWNER "\r\n";
+    const char *settings = "/.settings/rules.json?ns=demo-test";
+    char target[1024];
+    /* Keep the SDK header and use the accountless payload with auth_time and exp. */
+    snprintf(target, sizeof(target), "/w.json?ns=demo-test&auth=%.*s%s",
+             (int)strcspn(RT5_MOCK, "."), RT5_MOCK, strchr(mode ? RT5_GHOST : RT5_MOCK, '.'));
+    rt7_notify_write(&srv, "PUT", settings, owner, "{\"rules\":{\".read\":\"auth != null\"}}", 200U);
+    int fd = rt7_open_listener(&srv, target, "", "null");
+    rt7_notify_write(&srv, "PUT", "/w.json?ns=demo-test", owner, "1", 200U);
+    rt7_expect_update(&srv, fd, "/", "1");
+    rt7_notify_write(&srv, "PUT", "/w.json?ns=demo-test", owner, "2", 200U);
+    rt7_expect_update(&srv, fd, "/", "2");
+    rt7_notify_write(&srv, "PUT", settings, owner, "{\"rules\":{\".read\":false}}", 200U);
+    rt7_expect_rules_end(&srv, fd, true, true);
+    rt7_close_reader(&srv, fd);
+    femu_server_destroy(&srv);
+  }
+  for (unsigned mode = 0; mode < 6; ++mode) {
+    femu_server_t srv;
+    femu_profile_t profile;
+    bool strict = mode < 3;
+    rt5_daemon(&srv, &profile, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR, false, false);
+    femu_vclock_init_frozen(&srv.clock, femu_i128_from_sec_nanos(1700000000LL, 0U), true);
+    const char *owner = "Authorization: Bearer owner\r\n";
+    const char *path = "/w.json?ns=demo-test";
+    char target[8192], response[16384], body[512], uid[256], token[4096];
+    if (strict) {
+      s3_send(&srv, srv.bound_firestore_port, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp?key=k",
+              "Content-Type: application/json\r\n", "{\"returnSecureToken\":true}", 26U, response, sizeof(response));
+      char *id = strstr(response, "\"localId\":\""), *jwt = strstr(response, "\"idToken\":\"");
+      CHECK(id && jwt && sscanf(id + 11, "%255[^\"]", uid) == 1 && sscanf(jwt + 11, "%4095[^\"]", token) == 1);
+      snprintf(target, sizeof(target), "%s&auth=%s", path, token);
+    } else {
+      snprintf(target, sizeof(target), "%s%s", path, mode == 3 ? "&auth_variable_override=%7B%22uid%22%3A%22u1%22%7D" :
+               mode == 4 ? "&auth_variable_override=null" : "");
+    }
+    rt7_notify_write(&srv, "PUT", "/.settings/rules.json?ns=demo-test", owner,
+                     mode == 3 ? "{\"rules\":{\".read\":\"auth.uid == 'u1'\"}}" :
+                     mode == 4 ? "{\"rules\":{\".read\":\"auth == null\"}}" : "{\"rules\":{\".read\":true}}", 200U);
+    int fd = rt7_open_listener(&srv, target, strict ? "" : mode == 5 ? "Authorization: Bearer admin\r\n" : owner, "null");
+    if (strict) {
+      snprintf(body, sizeof(body), "{\"localId\":\"%s\"%s}", uid, mode == 0 ? ",\"disableUser\":true" :
+               mode == 1 ? "" : ",\"validSince\":\"1700000001\"");
+      CHECK(rt5_status_of(s3_send(&srv, srv.bound_firestore_port, "POST", mode == 1 ?
+          "/identitytoolkit.googleapis.com/v1/projects/demo-test/accounts:delete" :
+          "/identitytoolkit.googleapis.com/v1/projects/demo-test/accounts:update",
+          RT5_OWNER "\r\nContent-Type: application/json\r\n", body, strlen(body), response, sizeof(response))) == 200U);
+    }
+    rt7_notify_write(&srv, "PUT", path, owner, "{\"v\":1}", 200U);
+    if (!strict) {
+      rt7_expect_update(&srv, fd, "/", "{\"v\":1}");
+      rt7_notify_write(&srv, "PATCH", path, owner, "{\"v\":2}", 200U);
+      rt7_expect_event(&srv, fd, "patch", "/", "{\"v\":2}");
+      if (mode != 5) rt7_notify_write(&srv, "PUT", "/.settings/rules.json?ns=demo-test", owner, "{\"rules\":{\".read\":false}}", 200U);
+    }
+    if (mode != 5) rt7_expect_rules_end(&srv, fd, true, strict);
+    rt7_close_reader(&srv, fd);
+    femu_server_destroy(&srv);
+  }
+
   for (int strict = 0; strict <= 1; strict++) {
     femu_server_t srv;
     femu_profile_t profile;
@@ -1666,6 +1732,31 @@ static FEMU_TEST_NOINLINE void test_rtdb_ws_protocol(void) {
   femu_rtdb_ws_t *ws = femu_rtdb_ws_open(db, ns, host, 42, rt_ws_capture, &log);
   CHECK(ws && strstr(log.text, "\"ts\":42,\"v\":\"5\",\"h\":\"localhost\",\"s\":\""));
   CHECK(femu_rtdb_ws_fits(1U, FEMU_RTDB_WS_LIMIT - 1U) && !femu_rtdb_ws_fits(1U, FEMU_RTDB_WS_LIMIT));
+  femu_rtdb_limits_t limits = femu_rtdb_limits_production();
+  femu_rtdb_path_t scores;
+  CHECK(femu_rtdb_path_parse((const uint8_t *)"scores", 6, &limits, &scores) == FEMU_RTDB_OK);
+  CHECK(femu_rtdb_db_declare_index(db, ns, &scores, femu_slice_from_cstr("ts")));
+  FILE *windows = fopen("verification/pict/rtdb_child_window.tsv", "r");
+  char row[128], kind[16], effect[16], extra[16], body[256];
+  CHECK(windows && fgets(row, sizeof(row), windows));
+  while (fgets(row, sizeof(row), windows)) {
+    CHECK(sscanf(row, "%15s%15s%15s", kind, effect, extra) == 3);
+    bool first = !strcmp(kind, "first"), last = !strcmp(kind, "last"), enter = !strcmp(effect, "enter");
+    const char *bounds = first ? "\"l\":2,\"vf\":\"l\"" : last ? "\"l\":2,\"vf\":\"r\"" :
+                         !strcmp(kind, "start") ? "\"sp\":2" : "\"sp\":3,\"ep\":3";
+    rt_ws_expect(ws, &log, "p", "{\"p\":\"scores\",\"d\":{\"a\":{\"ts\":1},\"b\":{\"ts\":2},\"c\":{\"ts\":3},\"d\":{\"ts\":1.5,\"x\":7}}}", "\"s\":\"ok\"");
+    snprintf(body, sizeof(body), "{\"p\":\"scores\",\"t\":7,\"q\":{\"i\":\"ts\",%s}}", bounds);
+    rt_ws_expect(ws, &log, "q", body, "\"t\":7");
+    const char *child = enter ? (first ? "c" : "d") : (first ? "a" : "c");
+    snprintf(body, sizeof(body), "{\"p\":\"scores/%s\",\"d\":{\"ts\":%d%s}}", child,
+             first ? (enter ? 0 : 9) : (enter ? 3 : 0), !strcmp(extra, "yes") ? ",\"z\":5" : "");
+    rt_ws_expect(ws, &log, "m", body, !enter && (last || first) ? "\"p\":\"scores\",\"d\":{" : "\"a\":\"d\"");
+    CHECK(log.count == 2U && strstr(log.text, "\"t\":7"));
+    if (enter && !first) CHECK(strstr(log.text, "\"x\":7"));
+    if (!enter && (last || first)) CHECK(strstr(log.text, first ? "\"b\":{" : "\"d\":{"));
+    rt_ws_expect(ws, &log, "n", "{\"p\":\"scores\",\"t\":7}", "\"s\":\"ok\"");
+  }
+  fclose(windows);
   rt_ws_send(ws, "0");
   rt_ws_send(ws, "000000");
   rt_ws_send(ws, "2");
@@ -1993,6 +2084,29 @@ static FEMU_TEST_NOINLINE void test_rtdb_session_inherits_rules(void) {
   femu_server_t srv;
   femu_profile_t p;
   rt5_daemon(&srv, &p, FEMU_PROFILE_STRICT, false, false);
+  srv.services.profile.auth_allow_cross_project_id_tokens = true;
+  CHECK(rt7_sessions(&srv, "POST", "{\"project\":\"demo-src\",\"name\":\"src\",\"apiKeys\":[\"key-src\"]}",
+                     resp, sizeof(resp)) == 200U);
+  s3_send(&srv, srv.bound_firestore_port, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp?key=key-src",
+          "Content-Type: application/json\r\n", "{\"returnSecureToken\":true}", 26U, resp, sizeof(resp));
+  char uid[256], token[4096], target[8192], body[512], headers[256];
+  char *id = strstr(resp, "\"localId\":\""), *jwt = strstr(resp, "\"idToken\":\"");
+  CHECK(id && jwt && sscanf(id + 11, "%255[^\"]", uid) == 1 && sscanf(jwt + 11, "%4095[^\"]", token) == 1);
+  snprintf(body, sizeof(body), "{\"users\":[{\"localId\":\"%s\"}]}", uid);
+  CHECK(rt5_status_of(s3_send(&srv, srv.bound_firestore_port, "POST",
+      "/identitytoolkit.googleapis.com/v1/projects/demo-test/accounts:batchCreate",
+      RT5_OWNER "\r\nContent-Type: application/json\r\n", body, strlen(body), resp, sizeof(resp))) == 200U);
+  snprintf(target, sizeof(target), "/cross.json?ns=demo-test&auth=%s", token);
+  int fd = rt7_open_listener(&srv, target, "", "null");
+  rt7_notify_write(&srv, "PUT", "/cross.json?ns=demo-test", RT5_OWNER "\r\n", "1", 200U);
+  rt7_expect_update(&srv, fd, "/", "1");
+  snprintf(headers, sizeof(headers), "Authorization: Bearer %s\r\n", srv.control_token);
+  CHECK(rt5_status_of(s3_ctl(&srv, "DELETE", "/v1/sessions/src", headers, NULL, resp, sizeof(resp))) == 200U);
+  rt7_notify_write(&srv, "PUT", "/cross.json?ns=demo-test", RT5_OWNER "\r\n", "2", 200U);
+  rt7_expect_rules_end(&srv, fd, true, true);
+  rt7_close_reader(&srv, fd);
+  femu_server_destroy(&srv);
+  rt5_daemon(&srv, &p, FEMU_PROFILE_STRICT, false, false);
   void *ctx = srv.product_ctx[FEMU_PRODUCT_DATABASE];
   femu_rtdb_db_t *db = femu_rtdb_server_db(ctx);
   uint16_t port = srv.bound_product_port[FEMU_PRODUCT_DATABASE];
@@ -2021,6 +2135,28 @@ static FEMU_TEST_NOINLINE void test_rtdb_session_inherits_rules(void) {
   CHECK(rt7_sessions(&srv, "GET", NULL, resp, sizeof(resp)) == 200U && strstr(resp, "demo-w1") != NULL);
   CHECK(rt5_status_of(s3_send(&srv, port, "PUT", k_put, NULL, "1", 1U, resp, sizeof(resp))) == 401U);
   CHECK(rt5_status_of(s3_send(&srv, port, "PUT", k_put, RT5_OWNER "\r\n", "1", 1U, resp, sizeof(resp))) == 200U);
+  femu_slice_t world = femu_slice_from_cstr("demo-w1");
+  const char *settings = "/.settings/rules.json?ns=demo-w1-default-rtdb";
+  femu_rtdb_snapshot_t *base = femu_rtdb_server_snapshot_capture(ctx, &world);
+  CHECK(base && rt5_do(db, "PUT", settings, RT5_OWNER, "{\"rules\":{\".write\":true}}") == 200U);
+  femu_rtdb_snapshot_t *open = femu_rtdb_server_snapshot_capture(ctx, &world);
+  CHECK(open && rt5_do(db, "PUT", k_put, NULL, "1") == 200U);
+  CHECK(femu_rtdb_server_snapshot_restore(ctx, base, &world));
+  CHECK(rt5_do(db, "PUT", k_put, NULL, "1") == 401U);
+  for (unsigned i = 0; i < 2; ++i) {
+    CHECK(femu_rtdb_server_snapshot_restore(ctx, open, &world));
+    CHECK(rt5_do(db, "PUT", k_put, NULL, "1") == 200U);
+    femu_rtdb_server_reset_scope(ctx, world, false);
+    CHECK(rt5_do(db, "PUT", k_put, NULL, "1") == 401U);
+  }
+  femu_rtdb_server_reset_scope(ctx, world, true);
+  CHECK(rt5_do(db, "PUT", k_put, NULL, "1") == 200U);
+  CHECK(femu_rtdb_server_inherit_rules(ctx, world));
+  CHECK(femu_rtdb_server_load_startup_rules(ctx, femu_slice_from_cstr("demo-w1-default-rtdb"), deny, &detail, &len));
+  femu_rtdb_server_reset_scope(ctx, world, true);
+  CHECK(rt5_do(db, "PUT", k_put, NULL, "1") == 401U);
+  femu_rtdb_snapshot_destroy(base);
+  femu_rtdb_snapshot_destroy(open);
   femu_server_destroy(&srv);
 }
 
@@ -2095,6 +2231,31 @@ static FEMU_TEST_NOINLINE void test_rtdb_ws_pending(void) {
 }
 
 static FEMU_TEST_NOINLINE void test_rtdb_ws_reload(void) {
+  femu_server_t srv;
+  femu_profile_t profile;
+  rt5_daemon(&srv, &profile, FEMU_PROFILE_EMULATOR, false, false);
+  void *ctx = srv.product_ctx[FEMU_PRODUCT_DATABASE];
+  femu_vclock_init_frozen(&srv.clock, femu_i128_zero(), true);
+  int fd = rt7_open_listener(&srv, "/w.json?ns=demo-test-default-rtdb", "", "null");
+  const char *listen_msg = "{\"t\":\"d\",\"d\":{\"r\":1,\"a\":\"q\",\"b\":{\"p\":\"/w\",\"h\":\"\"}}}";
+  femu_conn_ref_t live, dead;
+  int peer = rt_ws_dial(&srv, listen_msg, &live);
+  int lost = rt_ws_dial(&srv, listen_msg, &dead);
+  si_peer_reset(&srv, dead.index, lost);
+  char *reason = NULL;
+  size_t size = 0;
+  CHECK(femu_vclock_advance(&srv.clock, femu_i128_from_sec_nanos(1LL, 0U), femu_i128_zero()) == FEMU_CLOCK_OK);
+  CHECK(femu_rtdb_server_load_startup_rules(ctx, femu_slice_from_cstr("demo-test-default-rtdb"),
+      femu_slice_from_cstr("{\"rules\":{\".read\":\"now < 1000\"}}"), &reason, &size));
+  CHECK(!srv.conns[dead.index].active);
+  uint8_t reply[4096];
+  size_t got = si_read_until(&srv, peer, reply, sizeof(reply), 0U, "\"a\":\"c\"", NULL);
+  CHECK(memmem(reply, got, "\"a\":\"c\"", 7U));
+  rt7_expect_rules_end(&srv, fd, true, false);
+  close(peer);
+  rt7_close_reader(&srv, fd);
+  femu_server_destroy(&srv);
+
   femu_rtdb_db_t *db = rt5_db(false, false);
   rt_ws_log_t log = {0};
   femu_rtdb_ws_t *ws = rt_ws_open_test(db, &log);
@@ -2103,9 +2264,9 @@ static FEMU_TEST_NOINLINE void test_rtdb_ws_reload(void) {
   char *detail = NULL;
   size_t len = 0;
   femu_slice_t rules = femu_slice_from_cstr("{\"rules\":{\".read\":false}}");
-  CHECK(femu_rtdb_db_load_rules(db, femu_slice_from_cstr("demo-other"), rules, &detail, &len));
+  CHECK(femu_rtdb_db_load_rules(db, 0, femu_slice_from_cstr("demo-other"), rules, &detail, &len));
   CHECK(!log.count);
-  CHECK(femu_rtdb_db_load_rules(db, femu_slice_from_cstr("demo-test"), rules, &detail, &len));
+  CHECK(femu_rtdb_db_load_rules(db, 0, femu_slice_from_cstr("demo-test"), rules, &detail, &len));
   CHECK(log.count == 1 && strstr(log.text, "\"a\":\"c\""));
   femu_rtdb_ws_disconnect(ws, 100, NULL);
   rt5_end(db);
@@ -2291,7 +2452,7 @@ static FEMU_TEST_NOINLINE void test_rtdb_lp_port(void) {
   femu_conn_t conns[2] = {0};
   int peers[2];
   CHECK(femu_event_loop_init(&srv.loop));
-  femu_vclock_init_following(&srv.clock, femu_i128_zero(), femu_i128_zero());
+  femu_vclock_init_frozen(&srv.clock, femu_i128_zero(), true);
   femu_profile_init(&srv.services.profile);
   femu_profile_set(&srv.services.profile, FEMU_PROFILE_EMULATOR);
   size_t port = FEMU_PRODUCT_DATABASE;
@@ -2384,6 +2545,16 @@ static FEMU_TEST_NOINLINE void test_rtdb_lp_port(void) {
   snprintf(pending, sizeof(pending), "%s&seg0=1&ts0=1&d0=eyJ0IjoiZCIsImQiOnsiciI6MiwiYSI6Im8iLCJiIjp7InAiOiJ4IiwiZCI6N319fQ..", query);
   rt_lp_get(&srv, 1, peers[1], pending);
   rt_lp_read(peers[1], "pRTLPCB(4,[");
+  rt_lp_get(&srv, 1, peers[1], query);
+  char *detail = NULL;
+  size_t detail_len = 0;
+  femu_slice_t ns = femu_slice_from_cstr("demo-test");
+  CHECK(femu_vclock_advance(&srv.clock, femu_i128_from_sec_nanos(1LL, 0U), femu_i128_zero()) == FEMU_CLOCK_OK);
+  CHECK(femu_rtdb_server_load_startup_rules(srv.product_ctx[port], ns,
+      femu_slice_from_cstr("{\"rules\":{\".read\":\"now < 1000\",\".write\":true}}"), &detail, &detail_len));
+  rt_lp_read(peers[1], "\"a\":\"c\"");
+  CHECK(femu_rtdb_server_load_startup_rules(srv.product_ctx[port], ns,
+      femu_slice_from_cstr("{\"rules\":{\".read\":true,\".write\":true}}"), &detail, &detail_len));
   rt_lp_get(&srv, 1, peers[1], query);
   femu_server_close_conn(&srv, &conns[1]);
   close(peers[1]);

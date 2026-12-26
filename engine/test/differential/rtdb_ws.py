@@ -6,6 +6,7 @@ import csv
 import hashlib
 import json
 import os
+import random
 from pathlib import Path
 import socket
 import struct
@@ -183,6 +184,67 @@ def exercise(address):
     return records
 
 
+def child_windows(address):
+    """Replay tagged frames like a filtered view, ignoring deep merges into unknown children."""
+    rng = random.Random(20261226)
+    request(address, "PUT", SETTINGS, json.dumps({"rules": {".read": True, ".write": True,
+                                                            "rows": {".indexOn": "ts"}}}), OWNER)
+    last = {"i": "ts", "vf": "r", "l": 2}
+    new = {"ts": 9, "label": "D"}
+    cases = [
+        (last, [("m", "rows/d", new)]),
+        (last, [("m", "rows/a", {"ts": 9})]),
+        (last, [("m", "rows/c", {"ts": 0})]),
+        ({"i": "ts", "sp": 2}, [("m", "rows/a", {"ts": 5})]),
+        ({"i": "ts", "sp": 3, "ep": 3}, [("m", "rows/a", {"ts": 3})]),
+        ({"vf": "r", "l": 2}, [("m", "rows/d", new)]),
+        (last, [("m", "rows", {"a/ts": 9})]),
+        (last, [("m", "rows", {"d": new})]),
+        ({**last, "sp": 2}, [("p", "rows/c/ts", 0)]),
+    ]
+    for bounds in (last, {"i": "ts", "vf": "l", "l": 2}, {"i": "ts", "sp": 2},
+                   {"i": "ts", "sp": 3, "ep": 3}, {**last, "sp": 2}):
+        writes = []
+        for _ in range(36):
+            key, ts = rng.choice("abcd"), rng.randrange(6)
+            writes.append(rng.choice([("m", "rows", {key + "/ts": ts}), ("m", "rows/" + key, {"ts": ts}),
+                                      ("p", "rows/" + key + "/ts", ts)]))
+        cases.append((bounds, writes))
+    with connect(address) as (client, _):
+        for bounds, writes in cases:
+            query = {"p": "rows", "q": bounds}
+            seed = {key: {"ts": i, "label": key} for i, key in enumerate("abc", 1)}
+            client.action("p", {"p": "rows", "d": seed})
+            initial = client.action("q", dict(query, t=7), pushes=1)
+            view = initial[0]["d"]["b"]["d"]
+            for action, path, value in writes:
+                body = {"p": path, "d": value}
+                client.send(json.dumps({"t": "d", "d": {"r": 18, "a": action, "b": body}}))
+                while True:
+                    frame = client.receive()["d"]
+                    if frame.get("r") == 18:
+                        assert frame["b"]["s"] == "ok", frame
+                        break
+                    push = frame["b"]
+                    assert push["t"] == 7, frame
+                    prefix = push["p"].split("/")[1:]
+                    edits = push["d"] if frame["a"] == "m" else {"": push["d"]}
+                    for suffix, value in edits.items():
+                        child, *rest = prefix + (suffix.split("/") if suffix else [])
+                        if not rest:
+                            view[child] = value
+                        elif child in view:
+                            view[child][rest[0]] = value
+                    ordered = sorted(view, key=lambda k: (view[k]["ts"], k)) if "i" in bounds else sorted(view)
+                    visible = [k for k in ordered if bounds.get("sp", 0) <= view[k]["ts"] <= bounds.get("ep", 9)]
+                    if "l" in bounds:
+                        visible = visible[:bounds["l"]] if bounds["vf"] == "l" else visible[-bounds["l"]:]
+                    view = {k: view[k] for k in visible}
+                result = client.action("g", query)[0]["d"]["b"]
+                assert result["s"] == "ok" and view == (result["d"] or {}), (bounds, body, view, result)
+            client.action("n", {"p": "rows", "t": 7})
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path)
@@ -194,6 +256,7 @@ def main():
             expected = exercise(address)
         with running(args.native.resolve(), False, profile, args.portctl) as address:
             actual = exercise(address)
+            child_windows(address)
         assert len(actual) == len(expected)
         for i, record in enumerate(expected):
             assert actual[i] == record, (profile, i, str(actual[i])[:200], str(record)[:200])
