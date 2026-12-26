@@ -9,7 +9,7 @@ static FEMU_TEST_NOINLINE void test_remote_config(void) {
   CHECK(femu_arena_init(&srv->scratch_arena, 4096));
   const char *base = "/v1/projects/p/remoteConfig";
   const char *doc = "{\"conditions\":[{\"name\":\"yes\",\"expression\":\"percent <= 100\"}],"
-                    "\"parameters\":{\"x\":{\"defaultValue\":{\"value\":\"<&\"},\"conditionalValues\":{\"yes\":{\"value\":\"win\"}}}}}";
+                    "\"parameters\":{\"end\":{\"defaultValue\":{\"value\":\"a]]>b\"}},\"x\":{\"defaultValue\":{\"value\":\"<&\"},\"conditionalValues\":{\"yes\":{\"value\":\"win\"}}}}}";
   femu_http1_req_t req = {0};
   femu_rc_reply_t reply;
 #define RC_RUN(method_, path_, query_, data_, status_) do { \
@@ -187,8 +187,10 @@ static FEMU_TEST_NOINLINE void test_remote_config(void) {
   CHECK(count == 2 && rc_eq(wire[1].name,"Access-Control-Expose-Headers") && rc_eq(wire[1].value,"etag"));
   RC_RUN("GET", "/v1/projects/p/remoteConfig:downloadDefaults", "format=XML", "", 200);
   RC_HAS("&lt;&amp;");
+  RC_HAS("a]]&gt;b");
   RC_RUN("GET", "/v1/projects/p/remoteConfig:downloadDefaults", "format=PLIST", "", 200);
   RC_HAS("<![CDATA[<&]]>");
+  RC_HAS("a]]&gt;b");
   RC_RUN("GET", "/v1/projects/p/namespaces/firebase-server/remoteConfig", "", "", 200);
   CHECK(reply.tag.len);
   const char *plane = "/v1/projects/p/namespaces/firebase-server/serverRemoteConfig";

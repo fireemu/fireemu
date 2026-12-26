@@ -1089,6 +1089,8 @@ static bool se_spill_refusal(se_ctx_t *c) {
 /* What a receiving session holds before a chunk is appended (`upload_checkpoint`). */
 typedef struct {
   size_t received;
+  bool has_declared_total;
+  uint64_t declared_total;
   uint32_t run_md5[4];
   uint8_t run_md5_tail[64];
   size_t run_md5_len;
@@ -1097,7 +1099,8 @@ typedef struct {
 } se_session_mark_t;
 
 static se_session_mark_t se_session_mark(const femu_storage_upload_t *u) {
-  se_session_mark_t mark = {.received = u->received, .run_md5_len = u->run_md5_len,
+  se_session_mark_t mark = {.received = u->received, .has_declared_total = u->has_declared_total,
+                            .declared_total = u->declared_total, .run_md5_len = u->run_md5_len,
                             .run_crc32c = u->run_crc32c, .run_crc_len = u->run_crc_len};
   femu_storage_checkpoint_words(mark.run_md5, u->run_md5);
   femu_storage_checkpoint_bytes(mark.run_md5_tail, u->run_md5_tail, sizeof(mark.run_md5_tail));
@@ -1106,8 +1109,9 @@ static se_session_mark_t se_session_mark(const femu_storage_upload_t *u) {
 
 /* A quota refusal rolls back the finalizing chunk and its digests. */
 static void se_session_rollback(se_ctx_t *c, femu_storage_upload_t *u, const se_session_mark_t *mark) {
-  if (!femu_storage_rollback_due(*c->status, u->state == FEMU_ST_UPLOAD_ACTIVE, mark->received, u->received)) return;
-  if (u->spill != NULL) {
+  bool changed = mark->has_declared_total != u->has_declared_total || mark->declared_total != u->declared_total;
+  if (!femu_storage_rollback_due(*c->status, u->state == FEMU_ST_UPLOAD_ACTIVE, mark->received, u->received, changed)) return;
+  if (u->spill != NULL && mark->received != u->received) {
     if (ftruncate(u->spill->fd, (off_t)mark->received) != 0) {
       (void)se_spill_refusal(c);
       return;
@@ -1116,6 +1120,8 @@ static void se_session_rollback(se_ctx_t *c, femu_storage_upload_t *u, const se_
     u->spill->len = mark->received;
     u->spill->attachment.retained_bytes = (uint64_t)mark->received;
   }
+  u->has_declared_total = mark->has_declared_total;
+  u->declared_total = mark->declared_total;
   u->received = mark->received;
   femu_storage_checkpoint_words(u->run_md5, mark->run_md5);
   femu_storage_checkpoint_bytes(u->run_md5_tail, mark->run_md5_tail, sizeof(u->run_md5_tail));

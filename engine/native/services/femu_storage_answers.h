@@ -45,6 +45,12 @@ static inline bool femu_storage_zero_retention(uint32_t kind, int64_t number, _a
   return kind == 4U && len == 1U && s[0] == 48U;
 }
 
+static inline bool femu_storage_retention_period(uint64_t seconds)
+  _ensures(return == (seconds >= 604800 && seconds <= 7776000))
+{
+  return seconds >= 604800ULL && seconds <= 7776000ULL;
+}
+
 /* Writes a byte as it stands in the text of an XML element and returns its length. */
 static inline size_t femu_storage_xml_byte(uint8_t c, _array uint8_t *out)
   _requires(out._length == 5)
@@ -73,11 +79,11 @@ static inline size_t femu_storage_xml_byte(uint8_t c, _array uint8_t *out)
 }
 
 /* A refusal for the project's quota (402) takes back the bytes that an active session took since the mark. */
-static inline bool femu_storage_rollback_due(uint32_t status, bool active, size_t mark, size_t received)
-  _ensures(return == (status == 402 && active && mark != received))
+static inline bool femu_storage_rollback_due(uint32_t status, bool active, size_t mark, size_t received, bool declaration_changed)
+  _ensures(return == (status == 402 && active && (mark != received || declaration_changed)))
 {
   if (status != 402U || !active) return false;
-  return mark != received;
+  return mark != received || declaration_changed;
 }
 
 /* A download token of `len` bytes offered to an object that holds `count` of them: 0 ignored (empty, or longer than 128

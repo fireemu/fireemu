@@ -309,7 +309,8 @@ static void escaped(femu_sbuf_t *b, femu_slice_t s, bool as_json, bool plist) {
     return;
   }
   for (size_t i = 0; i < s.len; i++) {
-    if (s.ptr[i] == '<' || s.ptr[i] == '&') femu_sbuf_puts(b, femu_pretty_replacement(s.ptr[i], as_json));
+    if (femu_rc_escape_close(s.ptr, i, as_json)) femu_sbuf_puts(b, "&gt;");
+    else if (s.ptr[i] == '<' || s.ptr[i] == '&') femu_sbuf_puts(b, femu_pretty_replacement(s.ptr[i], as_json));
     else femu_sbuf_put_byte(b, s.ptr[i]);
   }
 }
@@ -1330,7 +1331,7 @@ bool femu_rc_accepts_gzip(const femu_http1_req_t *req) {
       state = femu_rc_negotiate(state, named, enabled);
     }
   }
-  return state == RC_GZIP_EXPLICIT || state == RC_GZIP_WILDCARD;
+  return femu_rc_gzip_allowed(state);
 }
 
 bool femu_rc_wire(femu_arena_t *arena, const femu_http1_req_t *req, femu_rc_reply_t *reply,

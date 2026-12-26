@@ -40,6 +40,12 @@ static inline uint32_t femu_rc_negotiate(uint32_t state, bool named, bool enable
   return state == 0U && enabled ? 1U : state;
 }
 
+static inline bool femu_rc_gzip_allowed(uint32_t state)
+  _ensures(return == (state == 3 || state == 1))
+{
+  return state == 3U || state == 1U;
+}
+
 /* Admin replies always carry two cache headers. A nonempty gzip request also permits an ETag on a build without zlib. */
 static inline size_t femu_rc_wire_plan(bool client, bool body, bool accepted, bool zlib, bool tag,
                                        _out bool *compress, _out bool *include_tag, _out bool *expose)

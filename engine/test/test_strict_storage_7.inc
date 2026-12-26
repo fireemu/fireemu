@@ -493,6 +493,16 @@ static FEMU_TEST_NOINLINE void test_strict_storage7_quota_json_resumable(void) {
     CHECK(s3_str_is(&s, "size", "4"));
     CHECK(s3_str_is(&s, "md5Hash", "4vxxTEcn7pOV8yTNLn8zHw=="));
     CHECK(s7_total(&s) == 4U);
+    CHECK(s5_json_start(&s, "probe.bin", "{}") == 200U);
+    session = s5_session(&s, "location");
+    CHECK(s5_json_put(&s, session, "bytes 0-4/*", "hello") == 308U);
+    CHECK(s5_json_put(&s, session, "bytes */5", "") == 402U);
+    CHECK(s7_delete(&s, SS_BUCKET, "g.bin") == 204U);
+    CHECK(s5_json_put(&s, session, "bytes */5", "") == 200U);
+    CHECK(s3_str_is(&s, "md5Hash", "XUFAKrxLKna5cZ2REBfFkg=="));
+    CHECK(s3_str_is(&s, "crc32c", "mnG7TA=="));
+    CHECK(s3_call(&s, "GET", "/storage/v1/b/" SS_BUCKET "/o/probe.bin?alt=media", "") == 200U);
+    CHECK(s2_body_is("hello"));
     s2_close(&s);
   }
 }

@@ -22,6 +22,7 @@ void femu_st_bucket_conf_init(femu_st_bucket_conf_t *conf) {
   memset(conf, 0, sizeof(*conf));
   conf->versioning = -1;
   conf->uniform_access = -1;
+  conf->retention_seconds = 604800ULL;
   conf->metageneration = 1ULL;
 }
 
@@ -48,6 +49,9 @@ bool femu_st_bucket_conf_parse(femu_slice_t stored, femu_arena_t *arena, femu_st
   bool has_uniform = uniform != NULL && uniform->kind == FEMU_JSON_BOOL;
   conf->versioning = vs_tri(has_versioning, has_versioning && versioning->u.bool_val);
   conf->uniform_access = vs_tri(has_uniform, has_uniform && uniform->u.bool_val);
+  const femu_json_val_t *retention = femu_json_object_get(&root, femu_slice_from_cstr("retentionDurationSeconds"));
+  if (retention && retention->kind == FEMU_JSON_INT64 && retention->u.int64_val >= 0)
+    conf->retention_seconds = (uint64_t)retention->u.int64_val;
   const femu_json_val_t *meta = femu_json_object_get(&root, femu_slice_from_cstr("metageneration"));
   conf->metageneration = vs_metageneration(meta != NULL && meta->kind == FEMU_JSON_INT64 ? meta->u.int64_val : 0);
   const femu_json_val_t *location = femu_json_object_get(&root, femu_slice_from_cstr("location"));
@@ -73,6 +77,11 @@ bool femu_st_bucket_conf_write(const femu_st_bucket_conf_t *conf, femu_arena_t *
   (void)snprintf(num, sizeof(num), "%" PRIu64, conf->metageneration);
   (void)femu_sbuf_puts(&b, "{\"metageneration\":");
   (void)femu_sbuf_puts(&b, num);
+  if (conf->retention_seconds != 604800ULL) {
+    (void)snprintf(num, sizeof(num), "%" PRIu64, conf->retention_seconds);
+    (void)femu_sbuf_puts(&b, ",\"retentionDurationSeconds\":");
+    (void)femu_sbuf_puts(&b, num);
+  }
   int versioning = vs_tri(conf->versioning >= 0, conf->versioning > 0);
   if (versioning >= 0) {
     (void)femu_sbuf_puts(&b, versioning > 0 ? ",\"versioning\":true" : ",\"versioning\":false");

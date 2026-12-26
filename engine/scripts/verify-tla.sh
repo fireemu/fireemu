@@ -852,6 +852,8 @@ schedule_tlc CorsToml "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation CorsToml replace PreserveOrder
 schedule_tlc StorageOptionalText 2
 schedule_tlc_violation StorageOptionalText collapse ReadsMatch
+schedule_tlc StorageProbeRetry "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation StorageProbeRetry stale RetryCommits
 schedule_tlc StorageStoredBytes "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageStoredBytes split WithinBound
 schedule_tlc_violation StorageStoredBytes counter CountMatches

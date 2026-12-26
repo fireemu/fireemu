@@ -20,6 +20,14 @@ static inline size_t femu_rc_array_slots(size_t rows, size_t groups, size_t capa
 
 /* A CDATA section is useful only for text that would need escaping and cannot contain its own terminator. */
 #define FEMU_RC_CLOSE(s, i) (s[i - 2] == 93 && s[i - 1] == 93 && s[i] == 62)
+static inline bool femu_rc_escape_close(_array const uint8_t *s, size_t i, bool json)
+  _requires(i < s._length)
+  _ensures(return == (!json && i >= 2 && FEMU_RC_CLOSE(s, i)))
+{
+  if (json || i < 2U) return false;
+  return FEMU_RC_CLOSE(s, i);
+}
+
 static inline bool femu_rc_cdata(_array const uint8_t *s, size_t len)
   _requires(len <= s._length)
   _ensures(return == (!_forall(size_t j, j < len ==> (s[j] != 60 && s[j] != 38)) &&
