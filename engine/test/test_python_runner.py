@@ -69,6 +69,51 @@ class ClockDeadlines(unittest.TestCase):
 
 
 @unittest.skipUnless(AUTH_EVENTS, "requires the Functions SDK")
+class DiscoveryRequirements(unittest.TestCase):
+    def test_required(self):
+        from firebase_functions import params
+        from fireemu_runner.main import validate_params
+        from unittest.mock import patch
+
+        with patch.dict(params._params), patch.dict(os.environ):
+            for index, kind in enumerate((params.StringParam, params.IntParam, getattr(params, "FloatParam", None) or params._FloatParam, params.BoolParam, params.ListParam)):
+                kind(f"REQUIRED_{index}")
+            params.SecretParam("LOCAL_KEY")
+            params.BoolParam("DEFAULT_BOOL", default=False)
+            params.IntParam("DEFAULT_INT", default=0)
+            with self.assertRaises(ValueError) as failure:
+                validate_params({})
+            for key in ("REQUIRED_0", "REQUIRED_1", "REQUIRED_2", "REQUIRED_3", "REQUIRED_4", "LOCAL_KEY", ".env", ".secret.local"):
+                self.assertIn(key, str(failure.exception))
+            os.environ.update({f"REQUIRED_{i}": "1" for i in range(5)})
+            validate_params({"LOCAL_KEY": "local"})
+
+    def test_missing_values_abort_discovery(self):
+        runner = Path(__file__).resolve().parents[1] / "tools/runner-python/runner.py"
+        with tempfile.TemporaryDirectory() as source:
+            Path(source, "main.py").write_text(
+                'from firebase_functions import https_fn, params\n'
+                'bucket = params.StringParam("NEEDED_BUCKET")\n'
+                'key = params.SecretParam("NEEDED_KEY")\n'
+                '@https_fn.on_request(secrets=["STRING_KEY"])\n'
+                'def echo(req): return https_fn.Response("ok")\n'
+            )
+            result = subprocess.run([sys.executable, "-B", str(runner), "--source", source],
+                                    env={"GCLOUD_PROJECT": "demo-test", "PYTHONPATH": source, "PATH": os.environ["PATH"]},
+                                    input=b"", capture_output=True, timeout=15)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual(result.stdout, b"")
+            for key in (b"NEEDED_BUCKET", b"NEEDED_KEY", b"STRING_KEY", b".env", b".secret.local"):
+                self.assertIn(key, result.stderr)
+
+    def test_test_lab(self):
+        from fireemu_runner.manifest import Unserved, _event_trigger
+        with self.assertRaises(Unserved) as failure:
+            _event_trigger({"eventType": "google.firebase.testlab.testMatrix.v1.completed"})
+        self.assertEqual((failure.exception.trigger_type, failure.exception.scope), ("testLab", "notPlanned"))
+
+
+@unittest.skipUnless(AUTH_EVENTS, "requires the Functions SDK")
 class BodyReads(unittest.TestCase):
     def test_nested_flask(self):
         import flask
@@ -223,6 +268,17 @@ class Ignored(unittest.TestCase):
 
 
 class Snapshots(unittest.TestCase):
+    def test_reject_conflicting_regional_workers_before_launch(self):
+        first = dict(name="echo", region="us-central1", secrets=["WEST"], entryPoint="echo", signature="http")
+        for field, value in (("secrets", ["EAST"]), ("secrets", None), ("entryPoint", "other"), ("signature", "event")):
+            second = dict(first, region="us-east1")
+            if value is None:
+                del second[field]
+            else:
+                second[field] = value
+            with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, "echo"):
+                next(iter(reload._worker_specs([first, second])))
+
     def test_one_worker_per_name(self):
         first = {"name": "echo", "region": "us"}
         other = {"name": "work"}

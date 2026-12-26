@@ -60,10 +60,36 @@ def sample(binary, root, selection, isolation, edit, custom=False):
         (root / name / ".env").write_text("SOURCE=" + name + "\n")
         (root / name / "index.js").write_text(handler("api" if edit == "duplicate" else name, 1))
         entries.append(dict(source=name, codebase=name, runtime="nodejs20", ignore=["*.tmp"]))
+    if edit == "regional":
+        (root / "api/.env").write_text("SOURCE=api\nFIREBASE_DATABASE_EMULATOR_HOST=127.0.0.1:9000\n")
+        for name, region in zip(names, ("us-central1", "europe-west1")):
+            (root / name / "index.js").write_text(f"""
+exports.dup = (req, res) => res.end(JSON.stringify([process.env.SOURCE, process.env.FIREBASE_DATABASE_EMULATOR_HOST, JSON.parse(process.env.FIREBASE_CONFIG).databaseURL]));
+exports.dup.__endpoint = {{platform:"gcfv2", region:["{region}"], httpsTrigger:{{}}}};
+""")
+    if edit == "mixed":
+        for name in names:
+            (root / name / "node_modules").symlink_to(Path(os.environ["FIREEMU_TEST_NODE_MODULES"]).resolve())
+        (root / "api/index.js").write_text("""
+exports.echo = require("firebase-functions/v2/https").onCall(req => [
+  req.data, JSON.parse(process.env.FIREBASE_CONFIG).databaseURL, process.env.FIREBASE_DATABASE_EMULATOR_HOST
+]);
+exports.watch = require("firebase-functions/v2/database").onValueWritten("/watch", () => {});
+""")
+        (root / "jobs/package.json").write_text('{"type":"module","main":"index.js"}')
+        (root / "jobs/index.js").write_text("""
+import { onDocumentWritten } from "firebase-functions/v2/firestore";
+export const changed = onDocumentWritten("things/{id}", () => {});
+""")
     (root / "firebase.json").write_text(json.dumps({"functions": entries}))
     runner = ROOT / "tools/runner-node/femu_runner.mjs"
     config = {"runner": ["node", str(runner)]} if custom else {"isolation": isolation}
-    (root / "settings.json").write_text(json.dumps({"schemaVersion": 1, "appCheck": {"enabled": False}, "functions": config}))
+    settings = {"schemaVersion": 1, "functions": config}
+    if edit == "mixed":
+        settings["profile"] = "strict"
+    else:
+        settings["appCheck"] = {"enabled": False}
+    (root / "settings.json").write_text(json.dumps(settings))
     only = "functions" if selection == "all" else "functions:" + selection
     ready, log = root / "ready.json", root / "daemon.log"
     args = [binary, "up", "--only", only, "--project", PROJECT, "--config", "settings.json",
@@ -88,6 +114,18 @@ def sample(binary, root, selection, isolation, edit, custom=False):
                 raise AssertionError(log.read_text())
             info = json.loads(ready.read_text())
             host = info["environment"]["FIREEMU_FUNCTIONS_HOST"]
+            if edit == "regional":
+                for region, expected in (("us-central1", "api"), ("europe-west1", "jobs")):
+                    with urlopen(f"http://{host}/{PROJECT}/{region}/dup", timeout=5) as response:
+                        database = "127.0.0.1:9000" if expected == "api" else "127.0.0.1:1"
+                        assert json.load(response) == [expected, database, f"http://{database}/?ns={PROJECT}-default-rtdb"]
+                return
+            if edit == "mixed":
+                assert "database emulator is not running" in log.read_text(), log.read_text()
+                req = Request(f"http://{host}/{PROJECT}/us-central1/echo", b'{"data":7}', {"Content-Type": "application/json"})
+                with urlopen(req, timeout=5) as response:
+                    assert json.load(response)["result"] == [7, f"http://127.0.0.1:1/?ns={PROJECT}-default-rtdb", "127.0.0.1:1"]
+                return
             control = info["controlUrl"].split("/v1", 1)[0].rstrip("/")
 
             def status():
@@ -160,6 +198,10 @@ if __name__ == "__main__":
     rows.extend([("all", "codebase", "duplicate"), ("unknown", "codebase", "compatible")])
     if Path(sys.argv[1]).name != "fireemu":
         rows.append(("all", "codebase", "compatible", True))
+        for isolation in ("codebase", "function"):
+            rows.append(("all", isolation, "regional"))
+            if os.environ.get("FIREEMU_TEST_NODE_MODULES"):
+                rows.append(("all", isolation, "mixed"))
     for row in rows:
         with tempfile.TemporaryDirectory() as directory:
             sample(Path(sys.argv[1]).resolve(), Path(directory), *row)

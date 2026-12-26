@@ -123,6 +123,14 @@ export async function supervise({
 }) {
   const workers = new Map();
   const owners = new Map();
+  // Regions of a single export share a worker unless their configured environments differ.
+  const routes = new Map();
+  const endpoint = (name, region) => (region || "us-central1") + "/" + name;
+  const route = (name, region) => routes.get(endpoint(name, region)) ?? name;
+  function identity(key) {
+    const owner = owners.get(key);
+    return owner ? { name: specs.get(key).name, owner: bases.indexOf(owner) } : { name: specs.get(key)?.name ?? key };
+  }
   const bases = [];
   let refresh, watcher;
   function sourcePlan() {
@@ -160,7 +168,7 @@ export async function supervise({
   }
   function report(name, alive, generation, pid, paused = false) {
     if (published && typeof name === "string" && name) {
-      const msg = { type: "worker:state", name, alive };
+      const msg = { type: "worker:state", ...identity(name), alive };
       if (paused) msg.restartPaused = true;
       if (generation !== undefined) msg.generation = generation;
       if (typeof pid === "number" && pid > 0) msg.pid = pid;
@@ -205,11 +213,18 @@ export async function supervise({
     });
   }
 
-  function start(spec, base = owners.get(spec?.name), key = spec?.name) {
+  function start(spec, base = owners.get(spec?.key), key = spec?.key) {
     if (stopped) throw new Error("Functions runtime is stopping");
     if (base?.error) throw new Error(base.error);
     const env = { ...base?.variables, ...process.env };
     if (base?.variables?.TZ !== undefined) env.TZ = base.variables.TZ;
+    const database = base?.variables?.FIREBASE_DATABASE_EMULATOR_HOST;
+    if (database && process.env.FIREBASE_DATABASE_EMULATOR_HOST === "127.0.0.1:1") {
+      env.FIREBASE_DATABASE_EMULATOR_HOST = database;
+      const config = JSON.parse(env.FIREBASE_CONFIG);
+      config.databaseURL = `http://${database}/?ns=${config.projectId}-default-rtdb`;
+      env.FIREBASE_CONFIG = JSON.stringify(config);
+    }
     const secrets = base ? new Map(Object.entries(base.secrets)) : localSecrets;
     if (base && !spec) env.FIREEMU_LOCAL_SECRETS_JSON = JSON.stringify(base.secrets);
     const clock = sample();
@@ -238,7 +253,7 @@ export async function supervise({
         delete env.FIREEMU_PYTHON_WATCH;
         env.FIREEMU_PYTHON_REPORT_DISCOVERY = "1";
         const config = JSON.parse(env.FIREBASE_CONFIG);
-        config.databaseURL = "https://" + config.projectId + "-default-rtdb.firebaseio.com";
+        if (env.FIREBASE_DATABASE_EMULATOR_HOST !== "127.0.0.1:1") config.databaseURL = "https://" + config.projectId + "-default-rtdb.firebaseio.com";
         Object.assign(env, {
           PATH: join(venv, "bin") + ":" + env.PATH, VIRTUAL_ENV: venv, PYTHONPATH: base.source,
           PYTHONDONTWRITEBYTECODE: "1", PYTHONUNBUFFERED: "1", METADATA_SERVER_DETECTION: "none",
@@ -429,10 +444,10 @@ export async function supervise({
 
   async function launch(spec, { consumeBudget = true } = {}) {
     if (stopped) throw new Error("Functions runtime is stopping");
-    let budget = budgets.get(spec.name);
+    let budget = budgets.get(spec.key);
     if (!budget) {
       budget = new RestartBudget();
-      budgets.set(spec.name, budget);
+      budgets.set(spec.key, budget);
     }
     if (consumeBudget) {
       const rawDelay = isolated ? budget.restartDelay(performance.now()) : budget.next(performance.now());
@@ -440,7 +455,7 @@ export async function supervise({
       if (delay) await sleep(delay);
     }
     if (stopped) throw new Error("Functions runtime is stopping");
-    const base = owners.get(spec.name);
+    const base = owners.get(spec.key);
     const worker = isolated ? start(spec) : start(null, base, base.key);
     const ready = await worker.ready;
     if (base && !compatibleWorker(ready.manifest, base, spec.name)) {
@@ -566,7 +581,7 @@ export async function supervise({
     } else if (type === "shutdown") {
       stop();
     } else if (type === "worker:recycle") {
-      const current = workers.get(keyFor(message.function));
+      const current = workers.get(keyFor(route(message.function, message.region)));
       let target = null;
       if (message.requestId !== undefined) {
         const routed = activeRequests.get(message.requestId) ?? recentRequests.get(message.requestId);
@@ -576,13 +591,13 @@ export async function supervise({
       }
       if (target && !target.failed) {
         target.fail(new Error("Functions worker recycled"));
-        const spec = specs.get(message.function);
+        const spec = specs.get(route(message.function, message.region));
         if (spec && (spec.blockingAuth ?? spec.trigger?.type === "blockingAuth")) {
-          acquire(message.function).catch(() => {});
+          acquire(route(message.function, message.region)).catch(() => {});
         }
       }
     } else if (type === "invoke") {
-      const worker = await acquire(message.function);
+      const worker = await acquire(route(message.function, message.region));
       await worker.clockPromise;
       // Python needs the original integer precision and float notation.
       emit(await invoke(worker, message, raw));
@@ -616,7 +631,7 @@ export async function supervise({
         const worker = workers.get(name);
         const base = owners.get(name) ?? bases.find(entry => entry.key === name);
         const row = { codebase: base?.name ?? hello.manifest.codebase, timers: null };
-        if (typeof name === "string") row.function = name;
+        if (typeof name === "string") row.function = specs.get(name).name;
         rows.set(name, row);
         if (worker && !worker.failed && !seen.has(worker)) {
           seen.add(worker);
@@ -722,19 +737,26 @@ export async function supervise({
     const indices = Object.create(null);
     for (const [index, base] of bases.entries()) {
       for (const fn of base.manifest.functions) {
-        // One export has an entry for each of its regions. Only another codebase may not reuse the name.
-        if (owners.has(fn.name) && owners.get(fn.name) !== base) {
-          throw new Error(`Duplicate function name across codebases: ${fn.name} ("${owners.get(fn.name).name}" and "${base.name}")`);
+        const address = endpoint(fn.name, fn.region);
+        const previous = owners.get(routes.get(address));
+        if (previous && previous !== base) {
+          throw new Error(`Duplicate function name across codebases: ${fn.name} ("${previous.name}" and "${base.name}")`);
         }
-        owners.set(fn.name, base);
-        indices[fn.name] = index;
+        const key = owners.has(fn.name) && owners.get(fn.name) !== base ? index + "/" + fn.name : fn.name;
+        routes.set(address, key);
+        owners.set(key, base);
+        indices[address] = index;
+        indices[fn.name] ??= index;
         functions.push(fn);
       }
       ignored.push(...base.manifest.ignored ?? []);
     }
+    const callableReplies = replies.filter((reply, i) =>
+      !bases[i].python && reply.manifest.functions.some(fn => fn.trigger?.callable));
     hello = { ...replies[0], owners: indices, httpPort: replies.find(reply => reply.httpPort)?.httpPort ?? 0,
-      appCheck: replies.find((reply, i) => !bases[i].python && reply.appCheck?.instrumentation !== "ok")?.appCheck
-        ?? (replies.every((reply, i) => bases[i].python || reply.appCheck) ? { instrumentation: "ok" } : undefined),
+      appCheck: callableReplies.every(reply => reply.appCheck)
+        ? callableReplies.find(reply => reply.appCheck.instrumentation !== "ok")?.appCheck ?? { instrumentation: "ok" }
+        : undefined,
       manifest: { ...replies[0].manifest, functions, ignored } };
   } else {
     discovery = start(null);
@@ -760,21 +782,47 @@ export async function supervise({
       for (const worker of [...workers.values()]) worker.fail(new Error("Discovery complete"));
     }
   }
-  const exported = new Map(hello.manifest.functions.map(spec => [spec.name, spec]));
+  const exported = new Map(hello.manifest.functions.map(spec => [endpoint(spec.name, spec.region), spec]));
   for (const entry of entries) {
-    const base = exported.get(entry.name);
-    if (!base) throw new Error("Configured function missing from worker manifest: " + entry.name);
-    const spec = { ...base };
+    let base = exported.get(endpoint(entry.name, entry.region));
+    if (!base) {
+      const candidates = hello.manifest.functions.filter(fn => fn.name === entry.name);
+      if (candidates.length !== 1) throw new Error("Configured function missing from worker manifest: " + entry.name);
+      base = candidates[0];
+    }
+    const address = endpoint(entry.name, entry.region ?? base.region);
+    const key = route(base.name, base.region);
+    const spec = { ...base, key };
     if (entry.entryPoint !== undefined) spec.entryPoint = entry.entryPoint;
     if (entry.signature !== undefined) spec.signature = entry.signature;
     if (entry.blockingAuth !== undefined) spec.blockingAuth = entry.blockingAuth;
     if (entry.secrets !== undefined) spec.secrets = entry.secrets;
-    specs.set(entry.name, spec);
+    const previous = specs.get(key);
+    if (isolated && previous &&
+        (!isDeepStrictEqual(previous.secrets, spec.secrets) || previous.entryPoint !== spec.entryPoint ||
+         previous.signature !== spec.signature || previous.blockingAuth !== spec.blockingAuth)) {
+      spec.key = address;
+      routes.set(address, address);
+      if (owners.has(key)) owners.set(address, owners.get(key));
+    } else if (!routes.has(address)) {
+      routes.set(address, key);
+    }
+    specs.set(spec.key, spec);
+  }
+  if (isolated) {
+    // The daemon counts shared exports. Check the actual worker count after splitting regional settings.
+    const counts = new Map();
+    for (const key of specs.keys()) {
+      const owner = owners.get(key);
+      const count = (counts.get(owner) ?? 0) + 1;
+      if (count > 64) throw new Error("functions.isolation=function supports at most 64 workers per codebase");
+      counts.set(owner, count);
+    }
   }
   try {
     await Promise.all([...specs.values()]
       .filter(spec => spec.blockingAuth ?? spec.trigger?.type === "blockingAuth")
-      .map(spec => acquire(spec.name, { consumeBudget: false })));
+      .map(spec => acquire(spec.key, { consumeBudget: false })));
   } catch (err) {
     for (const worker of [...workers.values()]) worker.fail(err);
     for (const pid of detachedPids) killWorkerGroup({ pid });
@@ -821,7 +869,8 @@ export async function supervise({
       try {
         let name = "";
         try {
-          name = decodeURIComponent(req.url.split("?")[0].split("/")[3] ?? "");
+          const parts = req.url.split("?")[0].split("/");
+          name = route(decodeURIComponent(parts[3] ?? ""), decodeURIComponent(parts[2] ?? ""));
         } catch {
           if (!aborted && !res.destroyed) res.writeHead(404, { "content-length": "0" }).end();
           return;
@@ -916,7 +965,7 @@ export async function supervise({
           staged.set(name, start(specs.get(name), next, Symbol(name)));
         }
         for (const [name, worker] of staged) {
-          if (!compatibleWorker((await worker.ready).manifest, base, name))
+          if (!compatibleWorker((await worker.ready).manifest, base, specs.get(name).name))
             throw new Error("isolated manifest changed");
         }
         workers.get(next.key)?.fail(new Error("Discovery complete"));
@@ -938,7 +987,7 @@ export async function supervise({
         if (owner !== base) continue;
         if (!budgets.has(name)) continue;
         budgets.set(name, new RestartBudget());
-        if (isolated && !workers.has(name)) emit({ type: "worker:state", name, alive: false, started: false });
+        if (isolated && !workers.has(name)) emit({ type: "worker:state", ...identity(name), alive: false, started: false });
       }
       Object.assign(base, next, { key: base.key });
       emit({ type: "sources:published", index });

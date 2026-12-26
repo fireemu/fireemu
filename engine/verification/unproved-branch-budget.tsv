@@ -21,8 +21,8 @@ native/functions/femu_fn_rt_triggers_control.inc	rt_cb_fs_stage_mutated	48
 native/functions/femu_fn_rt_triggers_control.inc	rt_task_enqueue	87
 native/functions/femu_fn_rt_triggers_control.inc	rt_tasks_request	50
 native/functions/femu_functions.c	femu_fn_registry_load_worker	106
-native/functions/femu_functions.c	femu_fn_schedule_parse	43
-native/functions/femu_functions_runtime.c	rt_handle_worker_frame	86
+native/functions/femu_functions.c	femu_fn_schedule_parse	42
+native/functions/femu_functions_runtime.c	rt_handle_worker_frame	85
 native/functions/femu_functions_runtime.c	rt_spawn_worker	95
 native/hosting/femu_hosting.c	match_pattern	48
 native/io/femu_firebase_json.c	fbj_emulators	40

@@ -1108,7 +1108,7 @@ verify_kernel "femu_fn_zero_core_dispatch" "native/functions/femu_fn_core_dispat
 verify_kernel "femu_fn_zero_core_log_layout" "native/functions/femu_fn_core_dispatch.h" femu_fn_worker_log_layout femu_fn_worker_repair_room
 verify_kernel "femu_fn_zero_core_decimal" "native/functions/femu_fn_core_text.h" femu_fn_decimal_width fn_append_u64_dec fn_format_invocation_id
 verify_kernel "femu_fn_zero_core_tzif" "native/functions/femu_fn_core_schedule.h" femu_fn_tzif_header_at femu_fn_tzif_sections femu_fn_tzif_valid_indices femu_fn_tzif_initial_type femu_fn_tzif_footer_end
-verify_kernel "femu_fn_zero_core_calendar" "native/functions/femu_fn_core_schedule.h" femu_fn_calendar_fold femu_fn_cron_resume
+verify_kernel "femu_fn_zero_core_calendar" "native/functions/femu_fn_core_schedule.h" femu_fn_calendar_fold femu_fn_cron_resume femu_fn_window_match
 verify_kernel "femu_fn_zero_core_clock" "native/functions/femu_fn_clock.h" rt_i128_to_epoch_ms femu_fn_clock_manual femu_fn_clock_due
 verify_kernel "femu_fn_zero_core_text" "native/functions/femu_fn_core_text.h" fn_append_lit fn_copy_cstr
 # Eventarc channel and trigger handling.

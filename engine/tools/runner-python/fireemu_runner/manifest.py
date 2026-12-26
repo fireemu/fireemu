@@ -33,6 +33,7 @@ _UNSERVED_PRODUCTS = (
     ("ailogic", "ai", "notPlanned", "not planned: Firebase AI Logic blocking triggers have no local emulator"),
     ("analytics", "analytics", "notPlanned", "not planned: Google Analytics triggers have no local emulator"),
     ("testing", "testLab", "notPlanned", "not planned: Test Lab triggers have no local emulator"),
+    ("google.firebase.testlab.", "testLab", "notPlanned", "not planned: Test Lab triggers have no local emulator"),
 )
 _SCHEDULE_RETRY_FIELDS = frozenset(("retryCount", "maxRetrySeconds", "minBackoffSeconds", "maxBackoffSeconds", "maxDoublings"))
 _TASK_RETRY_FIELDS = frozenset(("maxAttempts", "maxRetrySeconds", "minBackoffSeconds", "maxBackoffSeconds", "maxDoublings"))

@@ -1225,23 +1225,24 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
   const char *suffix = femu_storage_default_suffix(rt->srv->services.storage_settings);
   char host_buf[64];
   const uint16_t database_port = rt->srv->bound_product_port[FEMU_PRODUCT_DATABASE];
-  if (rt->is_python || database_port == 0U) {
-    snprintf(fixed_vars[n_fixed++], 512U,
-             "FIREBASE_CONFIG={\"projectId\":\"%s\",\"storageBucket\":\"%s.%s\",\"databaseURL\":\"https://%s-default-rtdb.firebaseio.com\"}",
-             project, project, suffix, project);
-  } else {
-    /* The official emulator names its own listener here. The namespace is the default instance everything else uses. */
-    snprintf(fixed_vars[n_fixed++], 512U,
-             "FIREBASE_CONFIG={\"projectId\":\"%s\",\"storageBucket\":\"%s.%s\","
-             "\"databaseURL\":\"http://%s:%u/?ns=%s-default-rtdb\"}",
-             project, project, suffix, femu_server_connect_host(rt->srv->bind_hosts.database, host_buf),
-             (unsigned)database_port, project);
-  }
-  /* Without it, an app initialized with an explicit production URL would leave the emulator. */
+  const char *database_host = femu_fn_env_get(&rt->user_env, "FIREBASE_DATABASE_EMULATOR_HOST");
+  char listener[80];
   if (database_port != 0U) {
-    snprintf(fixed_vars[n_fixed++], 512U, "FIREBASE_DATABASE_EMULATOR_HOST=%s:%u",
-             femu_server_connect_host(rt->srv->bind_hosts.database, host_buf), (unsigned)database_port);
+    snprintf(listener, sizeof listener, "%s:%u", femu_server_connect_host(rt->srv->bind_hosts.database, host_buf),
+             (unsigned)database_port);
+    database_host = listener;
+  } else if (!database_host || !*database_host) {
+    /* Supervisors receive each source's dotenv later, at worker launch. */
+    database_host = "127.0.0.1:1";
   }
+  snprintf(fixed_vars[n_fixed++], 512U, "FIREBASE_DATABASE_EMULATOR_HOST=%s", database_host);
+  /* Python's Admin SDK derives the namespace from a production-style URL when redirected. */
+  char database_urls[2][384];
+  snprintf(database_urls[0], sizeof database_urls[0], "http://%s/?ns=%s-default-rtdb", database_host, project);
+  snprintf(database_urls[1], sizeof database_urls[1], "https://%s-default-rtdb.firebaseio.com", project);
+  snprintf(fixed_vars[n_fixed++], 512U,
+           "FIREBASE_CONFIG={\"projectId\":\"%s\",\"storageBucket\":\"%s.%s\",\"databaseURL\":\"%s\"}",
+           project, project, suffix, database_urls[rt->is_python && database_port != 0U]);
   if (firestore_port != 0U) {
     const char *h = rt->srv->worker_bound_firestore_port ? "127.0.0.1" : femu_server_connect_host(rt->srv->bind_hosts.firestore, host_buf);
     snprintf(fixed_vars[n_fixed++], 512U, "FIRESTORE_EMULATOR_HOST=%s:%u", h, (unsigned)firestore_port);
@@ -1529,7 +1530,7 @@ static bool rt_configured_manifest_agrees(const femu_fn_runtime_t *rt,
   bool appcheck = femu_appcheck_is_served(rt->srv->services.appcheck);
   for (uint32_t i = 0U; i < configured->count; i++) {
     femu_fn_def_t *a = &configured->defs[i];
-    const femu_fn_def_t *b = femu_fn_registry_find(discovered, a->name, NULL);
+    const femu_fn_def_t *b = femu_fn_registry_find(discovered, a->name, a->region);
     bool differ = b != NULL && (a->enforce_app_check != b->enforce_app_check ||
                                 a->consume_app_check_token != b->consume_app_check_token ||
                                 a->app_check_undetermined != b->app_check_undetermined);
@@ -2104,15 +2105,18 @@ static bool rt_sync_worker_clock(femu_fn_runtime_t *rt, femu_i128_t now_inst, fe
 
 static bool rt_plan_put_configured_secrets(fn_dynbuf_t *plan,
                                            const femu_json_val_t *cfg_funcs,
-                                           const char *name) {
+                                           const femu_fn_def_t *def) {
   fn_db_puts(plan, ",\"secrets\":[");
   if (cfg_funcs && cfg_funcs->kind == FEMU_JSON_ARRAY) {
-    femu_slice_t want = femu_slice_from_cstr(name);
+    femu_slice_t want = femu_slice_from_cstr(def->name);
     for (size_t i = 0U; i < cfg_funcs->u.array_val.count; i++) {
       const femu_json_val_t *item = &cfg_funcs->u.array_val.items[i];
       if (item->kind != FEMU_JSON_OBJECT) continue;
       const femu_json_val_t *jn = femu_json_object_get(item, femu_slice_from_cstr("name"));
       if (!jn || jn->kind != FEMU_JSON_STRING || !femu_slice_eq(jn->u.str_val, want)) continue;
+      const femu_json_val_t *region = femu_json_object_get(item, femu_slice_from_cstr("region"));
+      femu_slice_t actual = region && region->kind == FEMU_JSON_STRING ? region->u.str_val : femu_slice_from_cstr("us-central1");
+      if (!femu_slice_eq(actual, femu_slice_from_cstr(def->region))) continue;
       const femu_json_val_t *po = femu_json_object_get(item, femu_slice_from_cstr("platformOptions"));
       const femu_json_val_t *sec = (po && po->kind == FEMU_JSON_OBJECT)
                                        ? femu_json_object_get(po, femu_slice_from_cstr("secrets"))
@@ -2169,6 +2173,8 @@ static bool rt_plan_function_workers(femu_fn_runtime_t *rt, const femu_fn_regist
     if (i != 0U) fn_db_puts(&plan, ",");
     fn_db_puts(&plan, "{\"name\":");
     fn_db_put_json_str(&plan, def->name, strlen(def->name));
+    fn_db_puts(&plan, ",\"region\":");
+    fn_db_put_json_str(&plan, def->region, strlen(def->region));
     fn_db_puts(&plan, ",\"entryPoint\":");
     const char *ep = (has_cfg_manifest && def->entry_point[0]) ? def->entry_point : def->name;
     fn_db_put_json_str(&plan, ep, strlen(ep));
@@ -2176,7 +2182,7 @@ static bool rt_plan_function_workers(femu_fn_runtime_t *rt, const femu_fn_regist
     const char *sig = rt_fn_signature_type(femu_fn_rt_signature((uint32_t)def->kind, def->generation));
     fn_db_put_json_str(&plan, sig, strlen(sig));
     fn_db_puts(&plan, def->kind == FEMU_FN_TRIG_AUTH_BLOCKING ? ",\"blockingAuth\":true" : ",\"blockingAuth\":false");
-    if (has_cfg_manifest && !rt_plan_put_configured_secrets(&plan, cfg_funcs, def->name)) {
+    if (has_cfg_manifest && !rt_plan_put_configured_secrets(&plan, cfg_funcs, def)) {
       secrets_ok = false;
       break;
     }
@@ -2275,26 +2281,42 @@ static void rt_source_plan(femu_fn_runtime_t *rt) {
   fn_db_free(&plan);
 }
 
-static void rt_source_owners(femu_fn_runtime_t *rt, const femu_json_val_t *frame, const femu_fn_registry_t *registry, femu_arena_t *arena) {
+/* Return the largest per-source worker count when preparing the isolation plan. */
+static uint32_t rt_source_owners(femu_fn_runtime_t *rt, const femu_json_val_t *frame,
+                                 const femu_fn_registry_t *registry, bool planning, femu_arena_t *arena) {
+  uint32_t counts[FEMU_FN_CODEBASE_LIMIT] = {0}, largest = 0;
   memset(rt->owner, 0, sizeof rt->owner);
   const femu_json_val_t *owners = femu_json_object_get(frame, femu_slice_from_cstr("owners"));
-  for (uint32_t i = 0; owners && i < registry->count; ++i) {
-    const femu_json_val_t *id = femu_json_object_get(owners, femu_slice_from_cstr(registry->defs[i].name));
+
+  for (uint32_t i = 0; i < registry->count; ++i) {
+    const femu_fn_def_t *def = &registry->defs[i];
+    char key[sizeof def->region + sizeof def->name];
+    snprintf(key, sizeof key, "%s/%s", def->region, def->name);
+    const femu_json_val_t *id = femu_json_object_get(owners, femu_slice_from_cstr(key));
+    if (!id) id = femu_json_object_get(owners, femu_slice_from_cstr(def->name));
     bool is_int = id != NULL && id->kind == FEMU_JSON_INT64;
     if (femu_fn_rt_owner_index(is_int, is_int ? id->u.int64_val : 0, rt->source_count)) {
       rt->owner[i] = (uint8_t)id->u.int64_val;
     }
+    if (!planning) continue;
+    /* All regions of an export in this source share a worker. */
+    bool counted = false;
+    for (uint32_t j = 0; j < i; ++j)
+      if (rt->owner[j] == rt->owner[i] && !strcmp(registry->defs[j].name, def->name)) counted = true;
+    if (counted) continue;
+    uint32_t count = ++counts[rt->owner[i]];
+    if (count > largest) largest = count;
   }
-  if (rt->ever_discovered || rt->planned_current_worker) return;
+  if (rt->ever_discovered || rt->planned_current_worker) return largest;
   const femu_json_val_t *manifest = femu_json_object_get(frame, femu_slice_from_cstr("manifest"));
   femu_json_val_t configured;
   if (rt->configured_manifest.buf) {
     femu_slice_t text = femu_slice_from_bytes((const uint8_t *)rt->configured_manifest.buf, rt->configured_manifest.len);
-    if (femu_json_parse(text, arena, &configured) != FEMU_JSON_OK) return;
+    if (femu_json_parse(text, arena, &configured) != FEMU_JSON_OK) return largest;
     manifest = &configured;
   }
   const femu_json_val_t *functions = femu_json_object_get(manifest, femu_slice_from_cstr("functions"));
-  if (!functions || functions->kind != FEMU_JSON_ARRAY) return;
+  if (!functions || functions->kind != FEMU_JSON_ARRAY) return largest;
   femu_fn_env_t warned = {0};
   for (size_t i = 0; i < functions->u.array_val.count; ++i) {
     const femu_json_val_t *fn = &functions->u.array_val.items[i];
@@ -2324,6 +2346,7 @@ static void rt_source_owners(femu_fn_runtime_t *rt, const femu_json_val_t *frame
     }
   }
   femu_fn_env_destroy(&warned);
+  return largest;
 }
 
 static void rt_reload_rejection(femu_fn_runtime_t *rt, size_t index, femu_slice_t message) {
@@ -2547,20 +2570,15 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
           /* The plan and the worker it starts report the same functions, so only the first of them warns. */
           for (uint32_t i = 0U; inspect && i < next_reg.count; i++) {
             const char *name = next_reg.defs[i].name;
+            if (next_reg.defs[i].kind == FEMU_FN_TRIG_DATABASE && !rt->srv->bound_product_port[FEMU_PRODUCT_DATABASE])
+              fprintf(stderr, "warning: functions[%s]: function ignored because the database emulator is not running\n", name);
             if (next_reg.defs[i].kind != FEMU_FN_TRIG_TASKS || femu_fn_task_queue_id((const uint8_t *)name, strlen(name)) ||
                 femu_fn_registry_find(&next_reg, name, NULL) != &next_reg.defs[i]) continue;
             fprintf(stderr, "warning: functions: task queue function \"%s\" cannot be used as a Cloud Tasks queue ID, so a deploy "
                             "fails. Rename it to use only letters, numbers and hyphens (in Python, use camelCase)\n", name);
           }
-          rt_source_owners(rt, &root, &next_reg, &arena);
+          uint32_t largest = rt_source_owners(rt, &root, &next_reg, planning, &arena);
           if (planning) {
-            uint32_t counts[FEMU_FN_CODEBASE_LIMIT] = {0}, largest = 0;
-            for (uint32_t i = 0; i < next_reg.count; ++i) {
-              /* The regions of one export share its worker. */
-              if (femu_fn_registry_find(&next_reg, next_reg.defs[i].name, NULL) != &next_reg.defs[i]) continue;
-              uint32_t count = ++counts[rt->owner[i]];
-              if (count > largest) largest = count;
-            }
             if (femu_function_limit(true, largest)) {
               rt->srv->refused_function_count = largest;
               rt->startup_failed = true;
@@ -2640,6 +2658,8 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
     if (report != 0U) {
       for (uint32_t i = 0U; i < rt->registry.count; i++) {
         if (!femu_slice_eq(name->u.str_val, femu_slice_from_cstr(rt->registry.defs[i].name))) continue;
+        const femu_json_val_t *owner = femu_json_object_get(&root, femu_slice_from_cstr("owner"));
+        if (owner && owner->kind == FEMU_JSON_INT64 && owner->u.int64_val != rt->owner[i]) continue;
         const femu_json_val_t *paused = femu_json_object_get(&root, femu_slice_from_cstr("restartPaused"));
         rt->worker_paused[i] = paused && paused->kind == FEMU_JSON_BOOL && paused->u.bool_val;
         const femu_json_val_t *started = femu_json_object_get(&root, femu_slice_from_cstr("started"));
