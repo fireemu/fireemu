@@ -1,0 +1,74 @@
+{
+  "schemaVersion": 1,
+  "observedOn": "2026-12-26",
+  "surface": "firestore-enterprise-pipeline-dml-and-geospatial",
+  "target": {
+    "edition": "ENTERPRISE",
+    "type": "FIRESTORE_NATIVE",
+    "firestoreDataAccessMode": "DATA_ACCESS_MODE_ENABLED",
+    "location": "us-central1",
+    "disposableDatabase": true,
+    "deletedAndVerified404": true
+  },
+  "rounds": 2,
+  "roundStatusParity": true,
+  "totalRequests": 96,
+  "findings": {
+    "geospatial": {
+      "noIndexSearch": {
+        "status": 400,
+        "errorStatus": "FAILED_PRECONDITION",
+        "message": "No matching search index found for query. Please create a search index that covers all fields used in the search query."
+      },
+      "readyIndexLteSearch": {
+        "status": 200,
+        "nonGeoPointFieldSkippedWithoutError": true,
+        "returnedDocCountRound1": 2,
+        "returnedDocCountRound2": 3
+      },
+      "readyIndexLtSearch": {
+        "status": 400,
+        "errorStatus": "INVALID_ARGUMENT",
+        "message": "search(...) only supports 'document_matches' or distance based searches like lte(geo_distance(field(STRING), GEO_POINT), NUMBER) but got less_than(geo_distance(loc, (35.6812, 139.7671)), 5000.0D)"
+      },
+      "outsideSearchStage": {
+        "status": 400,
+        "errorStatus": "INVALID_ARGUMENT",
+        "message": "The 'geo_distance' function can only be used in the search(...) stage."
+      },
+      "invalidLatitude91": {
+        "status": 400,
+        "errorStatus": "INVALID_ARGUMENT",
+        "message": "Geo point latitude '91.0' outside permitted range -90.0 to 90.0."
+      },
+      "mixedAndTextAndGeo": {
+        "status": 400,
+        "errorStatus": "INVALID_ARGUMENT",
+        "message": "AND function in search(...) query is not supported yet."
+      }
+    },
+    "pipelineDml": {
+      "nonTransactionalCollectionInsert": {
+        "status": 400,
+        "errorStatus": "INVALID_ARGUMENT",
+        "message": "The non-transactional Insert operation was rejected. Only the literals(...) input stage is allowed in a non-transactional context to guarantee atomicity.\n\nFirestore guarantees that all non-transactional writes are applied atomically by requiring that all stages reference only a single document at a time. For example the following is supported outside of a transaction:\n\n  literals({ name: \"joe\", age: 10 }, { name: \"bob\", age: 30 }, { name: \"alice\", age: 40 })\n    | where(field(\"age\").lessThan(35))\n    | add_fields(add(foo, 1) as foo)\n    | insert(collection=\"newCol\")\n  \nEven though there are multiple different field transformations and filters, they all can be applied to a single document at one time. Insert operations that have preconditions across multiple documents cannot be supported outside of a transaction while ensuring this document-level atomicity.\n\nTo work around this, either refactor the Insert operation to not require these stages, perform the entire Insert operation within a transaction, or use the 'atomic' setting provided by the SDKs."
+      },
+      "transactionalInsertConflict": {
+        "status": 409,
+        "errorStatus": "ALREADY_EXISTS",
+        "message": "Document already exists: projects/<PROJECT_ID>/databases/<DATABASE>/documents/dst_tx_r1/b",
+        "priorDocReadbackStatus": 404
+      },
+      "upsertRequiredSignature": {
+        "status": 400,
+        "errorStatus": "INVALID_ARGUMENT",
+        "message": "Stage 'upsert(transforms: Map[FieldPath, Expr], collection: Collection?, document_id: Expr?)' takes [1..1] argument(s), received 0."
+      },
+      "insertSupportedOptions": {
+        "status": 400,
+        "errorStatus": "INVALID_ARGUMENT",
+        "message": "Stage 'insert(collection: Collection?, document_id: Expr?)' does not support option(s) [transformations]."
+      }
+    }
+  }
+}
