@@ -206,7 +206,7 @@ bool femu_ps_prepare_publish(femu_ps_registry_t *reg, femu_slice_t topic, const 
     return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT, "a publish request carries at most 1000 messages");
   }
   for (size_t i = 0U; i < count; i++) {
-    if (!femu_ps_message_validate(&messages[i], err)) return false;
+    if (!femu_ps_message_validate(&messages[i], femu_ps_registry_broker(reg)->emulator_attributes, err)) return false;
   }
   /* The snapshots of the topic, after those that expired were dropped (state.rs:2157). */
   femu_ps_names_t snapshots;

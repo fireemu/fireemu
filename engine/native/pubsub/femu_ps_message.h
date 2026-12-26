@@ -37,10 +37,10 @@ typedef struct {
 } femu_ps_message_t;
 
 /* `PubsubMessage::validate`: empty message, data size, attribute count, each attribute in key byte order (empty key,
- * key size, value size, `goog` prefix, NUL in key, NUL in value), total size, then the ordering key (size, NUL).
+ * key size, value size, strict-only goog prefix, NUL in key, NUL in value), total size, then the ordering key (size, NUL).
  * Keys, values and the ordering key that are not UTF-8 (a proto string never is) are refused with local diagnostics
  * that do not echo the bytes. */
-bool femu_ps_message_validate(const femu_ps_message_t *msg, femu_ps_error_t *err);
+bool femu_ps_message_validate(const femu_ps_message_t *msg, bool emulator, femu_ps_error_t *err);
 
 /* Finds the attribute `key` (NULL when absent). */
 const femu_ps_attr_t *femu_ps_attr_find(const femu_ps_attr_t *attrs, size_t count, femu_slice_t key);

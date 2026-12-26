@@ -649,6 +649,11 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_explain_aggregation(void)
   CHECK(fsc_has(rb, "\"readOperations\":\"1\",\"debugStats\":{\"index_entries_scanned\":\"1\",\"documents_scanned\":\"0\","
                     "\"billing_details\":{\"index_entries_billable\":\"0\",\"documents_billable\":\"0\",\"min_query_cost\":"
                     "\"1\""));
+  const char *empty_sum = "{\"structuredAggregationQuery\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"empty\"}]},\"aggregations\":[{\"alias\":\"s\",\"sum\":{\"field\":{\"fieldPath\":\"v\"}}}]}}";
+  CHECK(sf3_post(&c, "runAggregationQuery", empty_sum, &rb) == 200U && fsc_has(rb, "\"s\":{\"integerValue\":\"0\"}"));
+  c.svc.profile.firestore_enterprise = true;
+  CHECK(sf3_post(&c, "runAggregationQuery", empty_sum, &rb) == 200U && fsc_has(rb, "\"s\":{\"nullValue\":null}"));
+  c.svc.profile.firestore_enterprise = false;
   /* A plain count of a collection is the modeled name scan. */
   static const char k_plain[] =
       "{\"structuredAggregationQuery\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"qn\"}]},"
@@ -2340,6 +2345,17 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_grpc_admin_requests(void)
 }
 
 static FEMU_TEST_NOINLINE void test_strict_firestore_3_ttl_sweep(void) {
+  {
+    sf_ctx_t c;
+    sf_open(&c, FEMU_PROFILE_STRICT);
+    c.svc.profile.firestore_enterprise = true;
+    femu_slice_t rb;
+    const char *field_path = "/v1/projects/p1/databases/(default)/collectionGroups/logs/fields/end";
+    CHECK(sf2_admin(&c, "PATCH", field_path, "updateMask=ttlConfig", "owner", "{\"ttlConfig\":{}}", &rb) == 200U);
+    CHECK(sf2_admin(&c, "GET", field_path, "", "owner", "", &rb) == 200U && fsc_has(rb, "\"ttlConfig\""));
+    CHECK(sf2_admin(&c, "PATCH", field_path, "updateMask=indexConfig", "owner", "{}", &rb) == 501U);
+    sf_close(&c);
+  }
   FILE *rows = fopen("verification/pict/fs_ttl.tsv", "r");
   char line[128], value[24], offset[24], project[24];
   CHECK(rows && fgets(line, sizeof(line), rows));

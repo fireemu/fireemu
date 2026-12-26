@@ -694,6 +694,26 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_transform(void) {
     CHECK(!mutated && status == 0 && framed && fsc_has(femu_slice_from_bytes(framed, size), "/pipe/a") == (threshold == 1));
     free(framed);
   }
+  {
+    svc.profile.kind = FEMU_PROFILE_STRICT;
+    uint8_t value[32], stage[64], pipeline[128], wrapped[160], request[256];
+    size_t vn = m5_pb_cstr(value, 5, "/pipe"), sn = m5_pb_cstr(stage, 1, "collection");
+    sn += m5_pb_bytes(stage + sn, 2, value, vn);
+    size_t pn = m5_pb_bytes(pipeline, 1, stage, sn);
+    sn = m5_pb_cstr(stage, 1, "add_window_fields");
+    pn += m5_pb_bytes(pipeline + pn, 1, stage, sn);
+    size_t wn = m5_pb_bytes(wrapped, 1, pipeline, pn), rn = m5_pb_cstr(request, 1, "projects/p1/databases/(default)");
+    rn += m5_pb_bytes(request + rn, 2, wrapped, wn);
+    uint32_t status = 99;
+    const char *message = NULL;
+    uint8_t *framed = NULL;
+    size_t size = 0;
+    bool mutated = false;
+    CHECK(femu_services_dispatch_grpc_framed(&svc, femu_slice_from_cstr("/google.firestore.v1.Firestore/ExecutePipeline"),
+          femu_slice_from_cstr("Bearer owner"), femu_slice_from_bytes(request, rn), now, &arena, &status, &message, &framed, &size, &mutated));
+    CHECK(!mutated && status == FEMU_GRPC_UNIMPLEMENTED);
+    free(framed);
+  }
   femu_arena_destroy(&arena);
   femu_services_destroy(&svc);
   femu_btree_destroy(&tree);

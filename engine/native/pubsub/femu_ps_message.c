@@ -52,10 +52,10 @@ static bool fail_nul(femu_ps_error_t *err, const char *before, femu_slice_t key)
 }
 
 /* `validate_attribute` (message.rs:78-109). */
-static bool validate_attribute(femu_slice_t key, femu_slice_t value, femu_ps_error_t *err) {
+static bool validate_attribute(bool emulator, femu_slice_t key, femu_slice_t value, femu_ps_error_t *err) {
   uint32_t refusal = femu_ps_attribute_check((uint64_t)key.len, femu_utf8_validate(key.ptr, key.len), (uint64_t)value.len,
                                              femu_utf8_validate(value.ptr, value.len), femu_ps_goog_prefix(key.ptr, key.len),
-                                             has_nul(key), has_nul(value));
+                                             emulator, has_nul(key), has_nul(value));
   switch (refusal) {
     case 0U: return true;
     case 1U:
@@ -69,7 +69,7 @@ static bool validate_attribute(femu_slice_t key, femu_slice_t value, femu_ps_err
   }
 }
 
-bool femu_ps_message_validate(const femu_ps_message_t *msg, femu_ps_error_t *err) {
+bool femu_ps_message_validate(const femu_ps_message_t *msg, bool emulator, femu_ps_error_t *err) {
   uint32_t shape = femu_ps_message_check((uint64_t)msg->data.len, (uint64_t)msg->attr_count);
   if (shape == 1U) {
     return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT,
@@ -101,7 +101,7 @@ bool femu_ps_message_validate(const femu_ps_message_t *msg, femu_ps_error_t *err
   uint64_t total = (uint64_t)msg->data.len;
   for (size_t i = 0U; i < msg->attr_count; i++) {
     const femu_ps_attr_t *a = &msg->attrs[order[i]];
-    if (!validate_attribute(a->key, a->value, err)) {
+    if (!validate_attribute(emulator, a->key, a->value, err)) {
       return false;
     }
     total += (uint64_t)a->key.len + (uint64_t)a->value.len;

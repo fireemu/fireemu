@@ -24,6 +24,7 @@ bool femu_ps_service_init(femu_ps_service_t *svc, const femu_ps_settings_t *sett
   svc->reg = femu_ps_registry_new();
   if (svc->reg == NULL) return femu_ps_fail(err, FEMU_PS_RESOURCE_EXHAUSTED, "out of memory");
   svc->strict = settings->strict;
+  femu_ps_registry_broker(svc->reg)->emulator_attributes = !settings->strict;
   if (settings->local_bearer_token != NULL) {
     size_t n = strlen(settings->local_bearer_token);
     svc->local_bearer_token = (char *)malloc(n + 1U);
@@ -155,7 +156,7 @@ bool femu_ps_service_publish(femu_ps_service_t *svc, femu_slice_t topic, const f
   if (femu_ps_strict_batch(svc->strict, count) && femu_ps_registry_topic_exists(svc->reg, topic)) {
     /* `publish_locked`: the topic, the count and each message's own error come before the batch rule. */
     for (size_t i = 0U; i < count; i++) {
-      if (!femu_ps_message_validate(&messages[i], err)) return false;
+      if (!femu_ps_message_validate(&messages[i], false, err)) return false;
     }
     for (size_t i = 1U; i < count; i++) {
       if (!femu_slice_eq(messages[i].ordering_key, messages[0].ordering_key)) {

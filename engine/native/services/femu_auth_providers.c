@@ -625,7 +625,7 @@ static bool idp_create_ex(femu_services_t *svc,
 
 /* `patch_oidc` (8527-8558): each path of `updateMask` (comma-separated) replaces its member; an unknown path is
  * refused; the result is judged as a creation's is. */
-static bool idp_patch(const femu_json_val_t *body, femu_slice_t mask, idp_oidc_t *c) {
+static bool idp_patch(const femu_json_val_t *body, femu_slice_t mask, idp_oidc_t *c, bool strict, bool *invalid_issuer) {
   size_t i = 0U;
   const femu_json_val_t *types = femu_json_object_get(body, femu_slice_from_cstr("responseType"));
   while (i < mask.len) {
@@ -640,7 +640,10 @@ static bool idp_patch(const femu_json_val_t *body, femu_slice_t mask, idp_oidc_t
     } else if (femu_auth_text_is(f.ptr, f.len, (const uint8_t *)"clientId", sizeof("clientId") - 1U)) {
       ok = idp_required_string(body, "clientId", &c->client_id);
     } else if (femu_auth_text_is(f.ptr, f.len, (const uint8_t *)"issuer", sizeof("issuer") - 1U)) {
-      ok = idp_required_string(body, "issuer", &c->issuer);
+      const femu_json_val_t *issuer = femu_json_object_get(body, femu_slice_from_cstr("issuer"));
+      *invalid_issuer = strict && issuer && issuer->kind == FEMU_JSON_STRING &&
+                        !femu_auth_valid_url(issuer->u.str_val.ptr, issuer->u.str_val.len, true);
+      ok = !*invalid_issuer && idp_required_string(body, "issuer", &c->issuer);
     } else if (femu_auth_text_is(f.ptr, f.len, (const uint8_t *)"clientSecret", sizeof("clientSecret") - 1U)) {
       ok = idp_optional_string(body, "clientSecret", &c->has_client_secret, &c->client_secret);
     } else if (femu_auth_text_is(f.ptr, f.len, (const uint8_t *)"responseType", sizeof("responseType") - 1U)) {
@@ -733,7 +736,11 @@ bool femu_auth_providers_route(femu_services_t *svc,
   if (femu_json_parse(req->body, arena, &body) != FEMU_JSON_OK || body.kind != FEMU_JSON_OBJECT) return idp_reply_invalid(svc, arena, AUTH_OUT);
   femu_slice_t mask = femu_slice_from_bytes(NULL, 0U);
   (void)femu_svc_get_qparam(qp, "updateMask", &mask);
-  if (!idp_patch(&body, mask, &c)) return idp_reply_invalid(svc, arena, AUTH_OUT);
+  bool invalid_issuer = false;
+  if (!idp_patch(&body, mask, &c, strict, &invalid_issuer)) {
+    if (invalid_issuer) return auth_idp_reply_error(svc, arena, 400U, "INVALID_ISSUER : Issuer in OAuthIdpConfig should be a valid URL.", AUTH_OUT);
+    return idp_reply_invalid(svc, arena, AUTH_OUT);
+  }
   if (!idp_store(svc, &c, seq, false, arena)) return auth_reply_oom(arena, AUTH_OUT);
   return idp_reply_config(svc, project, &c, arena, AUTH_OUT);
 }

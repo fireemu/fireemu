@@ -571,6 +571,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_8_tenant_scope(void) {
   uint16_t st = a8_sign_in(&x, in_t);
   if (st != 200U) fprintf(stderr, "tenant sign-in: %u %.*s\n", (unsigned)st, (int)x.e.c.body.len, (const char *)x.e.c.body.ptr);
   CHECK(st == 200U && sac_has(&x.e, "\"idToken\":"));
+  CHECK(!strcmp(sa2_member(&x.e, "tenantId"), t));
   CHECK(a8_users(&x) == 0L);
   /* The project's own provider still verifies the project's sign-ins. */
   CHECK(a8_signed_in(&x, a8_body(&x, A8_PROVIDER, token, "", "")));

@@ -1151,7 +1151,6 @@ static bool static_route(request *r) {
     size_t keep = n;
     uint8_t answer = hosting_static_answer(n, trailing, hosting_ends_index(text, n), html, index_html, clean, slash, kind,
                                            &keep);
-    if (strict(r) && kind == 1 && clean && slash < 0 && !trailing) answer = 0U;
     if (answer == 0U) {
       file_response(r, fd, file, kind == 0 && !strcmp(path, "/404.html") && !strict(r) ? 404 : 200, false, NULL);
       return true;

@@ -3340,10 +3340,13 @@ static bool auth_dispatch_routes(femu_services_t *svc,
 
     femu_sbuf_t rb;
     femu_sbuf_init(&rb, arena, 512U);
+    femu_slice_t tenant = auth_tenant_current();
+    bool answer_verified;
+    bool scoped = femu_auth_idp_answer(tenant.len, target_u.email.len > 0U && femu_slice_eq(target_u.email, a_email),
+                                       target_u.email_verified, a_ev, &answer_verified);
     if (oidc_verified) {
       /* `strict_oidc_answer` over `idp_response_base`, `isNewUser` only when true, the stored account deciding
        * `emailVerified` when its address is the identity's (`stored_email_verified`). */
-      bool answer_verified = (target_u.email.len > 0U && femu_slice_eq(target_u.email, a_email)) ? target_u.email_verified : a_ev;
       (void)femu_sbuf_put_byte(&rb, '{');
       bool based = auth_oidc_put_answer_base(&oidc, answer_verified, arena, &rb);
       (void)femu_sbuf_puts(&rb, ",\"localId\":");
@@ -3354,7 +3357,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       (void)femu_sbuf_put_json_str(&rb, id_tok);
       (void)femu_sbuf_puts(&rb, ",\"refreshToken\":");
       (void)femu_sbuf_put_json_str(&rb, ref_tok);
-      (void)femu_sbuf_puts(&rb, ",\"expiresIn\":\"3600\"}");
+      (void)femu_sbuf_puts(&rb, ",\"expiresIn\":\"3600\"");
       if (!based) rb.oom = true; /* finishing then fails, and frees the buffer */
     } else {
     (void)femu_sbuf_puts(&rb, "{\"kind\":\"identitytoolkit#VerifyAssertionResponse\",\"federatedId\":");
@@ -3377,8 +3380,13 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     (void)femu_sbuf_puts(&rb, ",\"refreshToken\":");
     (void)femu_sbuf_put_json_str(&rb, ref_tok);
     (void)femu_sbuf_puts(&rb, ",\"expiresIn\":\"3600\",\"isNewUser\":");
-    (void)femu_sbuf_puts(&rb, is_new_user ? "true}" : "false}");
+    (void)femu_sbuf_puts(&rb, is_new_user ? "true" : "false");
     }
+    if (scoped) {
+      (void)femu_sbuf_puts(&rb, ",\"tenantId\":");
+      (void)femu_sbuf_put_json_str(&rb, tenant);
+    }
+    (void)femu_sbuf_put_byte(&rb, '}');
     if (!femu_sbuf_finish_arena(&rb, out_body)) {
       femu_btree_destroy(&staged);
       return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);

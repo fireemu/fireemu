@@ -152,16 +152,16 @@ static inline bool femu_ps_goog_prefix(_array const uint8_t *s, size_t n)
 /* The first refusal of one attribute (`validate_attribute`): 1 empty key, 2 key not UTF-8, 3 key over 256 bytes, 4 value
  * not UTF-8, 5 value over 1024 bytes, 6 a key starting with `goog`, 7 NUL in the key, 8 NUL in the value, 0 none. */
 static inline uint32_t femu_ps_attribute_check(uint64_t key_len, bool key_utf8, uint64_t value_len, bool value_utf8,
-                                               bool goog, bool key_nul, bool value_nul)
+                                               bool goog, bool emulator, bool key_nul, bool value_nul)
   _ensures(return == (key_len == 0 ? 1 : (!key_utf8 ? 2 : (key_len > 256 ? 3 : (!value_utf8 ? 4 : (value_len > 1024 ? 5 :
-                      (goog ? 6 : (key_nul ? 7 : (value_nul ? 8 : 0)))))))))
+                      (goog && !emulator ? 6 : (key_nul ? 7 : (value_nul ? 8 : 0)))))))))
 {
   if (key_len == 0U) return 1U;
   if (!key_utf8) return 2U;
   if (key_len > 256U) return 3U;
   if (!value_utf8) return 4U;
   if (value_len > 1024U) return 5U;
-  if (goog) return 6U;
+  if (goog && !emulator) return 6U;
   if (key_nul) return 7U;
   if (value_nul) return 8U;
   return 0U;

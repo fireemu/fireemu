@@ -420,17 +420,17 @@ static inline uint8_t hosting_static_answer(size_t n, bool trailing, bool index,
            (*keep == (index_html ? n - 11 : n - 5) && return == ((slash == 1 || *keep == 0) ? 2 : 1)))
   _ensures((kind != 0 && n == 1) ==> return == 0)
   _ensures((kind != 0 && n != 1 && trailing && slash == 0) ==> (return == 1 && *keep == n - 1))
-  _ensures((kind != 0 && n != 1 && !trailing && (slash == 1 || (kind == 1 && slash < 0 && !(clean && html)))) ==>
+  _ensures((kind != 0 && n != 1 && !trailing && (slash == 1 || (kind == 1 && slash < 0 && !clean))) ==>
            (return == 2 && *keep == n))
   _ensures((kind != 0 && n != 1 && !(trailing && slash == 0) &&
-            !(!trailing && (slash == 1 || (kind == 1 && slash < 0 && !(clean && html)))) && kind == 2 && index) ==>
+            !(!trailing && (slash == 1 || (kind == 1 && slash < 0 && !clean))) && kind == 2 && index) ==>
            (*keep == n - 6 && return == (n == 6 ? 2 : 1)))
   _ensures((kind != 0 && n != 1 && !(trailing && slash == 0) &&
-            !(!trailing && (slash == 1 || (kind == 1 && slash < 0 && !(clean && html)))) && !(kind == 2 && index)) ==>
+            !(!trailing && (slash == 1 || (kind == 1 && slash < 0 && !clean))) && !(kind == 2 && index)) ==>
            return == 0)
 {
   *keep = n;
-  int action = femu_hosting_redirect(clean && html, slash, trailing, kind);
+  int action = femu_hosting_redirect(clean && (kind == 1 || html), slash, trailing, kind);
   if (kind != 0 && n == 1U) return 0U;
   if (action == 2) {
     size_t cut = n - 5U;

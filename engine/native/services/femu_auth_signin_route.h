@@ -76,6 +76,15 @@ static inline uint32_t femu_auth_signup_route(bool signup, bool custom, bool lin
   return phone ? 4U : 0U;
 }
 
+/* A signed assertion inherits verification from the matching account. Only scoped replies name a tenant. */
+static inline bool femu_auth_idp_answer(size_t tenant_len, bool same_email, bool stored, bool asserted, _out bool *verified)
+  _ensures(return == (tenant_len > 0))
+  _ensures(*verified == (same_email ? stored : asserted))
+{
+  *verified = same_email ? stored : asserted;
+  return tenant_len > 0U;
+}
+
 /* A tenant takes over provider checks. Disabled user signup still applies to all end users. */
 static inline bool femu_auth_guard_scope(bool user, bool tenant, size_t length, bool disabled, _out bool *provider)
   _ensures(*provider == (user && (!tenant || length == 0)))
