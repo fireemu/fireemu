@@ -22,6 +22,13 @@ import { createAdminChannel, instrumentAdminAppCheck } from "./femu_admin_app_ch
 import { instrumentCallables } from "./femu_callable_app_check.mjs";
 import { scheduleTaskDeadline } from "./femu_task_deadline.mjs";
 import { localTaskAuthorization } from "./femu_task_identity.mjs";
+// Platform packages place both runners in the same directory.
+const sharedRunner = existsSync(new URL("./params.mjs", import.meta.url))
+  ? new URL("./", import.meta.url) : new URL("../../../tools/runner-node/", import.meta.url);
+const { validateCodebaseParams, resolveWhenDeclared } = await import(new URL("params.mjs", sharedRunner));
+const { blockingEvent, loadIdentityParsers, portedIdentityParsers } = await import(new URL("blocking-event.mjs", sharedRunner));
+let identityParsers;
+
 
 const {
   setImmediate: nativeImmediate,
@@ -1683,8 +1690,27 @@ function loadExpress(require) {
   return express;
 }
 
-function jsonMiddleware(express) {
-  return express.json({
+function parseFormFields(bytes) {
+  const form = Object.create(null);
+  for (const [name, value] of new URLSearchParams(bytes.toString("utf8"))) {
+    const keys = name.replace(/\[\]$/, "").split(/\[|\]\[?/).filter(Boolean);
+    if (!keys.length || keys.length > 33) continue;
+    let parent = form;
+    for (const key of keys.slice(0, -1)) {
+      if (!parent[key] || typeof parent[key] !== "object" || Array.isArray(parent[key])) parent[key] = Object.create(null);
+      parent = parent[key];
+    }
+    const key = keys.at(-1);
+    const prev = parent[key];
+    if (Array.isArray(prev)) prev.push(value);
+    else parent[key] = prev === undefined ? value : [prev, value];
+  }
+  return form;
+}
+
+function bodyMiddleware(express, form = false) {
+  return (form ? express.urlencoded : express.json)({
+    ...(form && { extended: true }),
     limit: MAX_HTTP_BODY_BYTES,
     verify(req, _res, bytes) {
       req.rawBody = bytes;
@@ -1941,11 +1967,8 @@ function decorateExpressLike(req, res, rawBody) {
   } else if (ct.includes("application/json") || ct.includes("+json")) {
     if (req.body === undefined) req.body = JSON.parse(rawBody.toString("utf8"));
   } else if (ct.includes("application/x-www-form-urlencoded")) {
-    const form = {};
-    for (const [k, v] of new URLSearchParams(rawBody.toString("utf8")).entries()) {
-      form[k] = v;
-    }
-    req.body = form;
+    // SDK-free fixtures have no Express middleware.
+    req.body ??= parseFormFields(rawBody);
   } else if (ct.startsWith("text/")) {
     req.body = rawBody.toString("utf8");
   } else {
@@ -2204,20 +2227,6 @@ class CallableRefusal extends Error {
 }
 
 async function handleCallableDirect(spec, fn, req, res, verifiedAuth, verifiedAppCheck, httpsErrorCtors) {
-  const policy = callableAppCheckOptionsOf(fn)?.cors;
-  if (callableCors && policy !== undefined) {
-    // Let the direct protocol handler below finish the preflight.
-    callableCors({ origin: policy, methods: "POST", preflightContinue: true })(req, res, (err) => {
-      if (err) throw err;
-    });
-  } else {
-    setCallableCors(req, res);
-  }
-  if (req.method === "OPTIONS") {
-    res.statusCode = 204;
-    res.end();
-    return;
-  }
   const v2 = spec.generation !== 1;
   const streamRequested = req.headers.accept === "text/event-stream";
   const { heartbeatSeconds, authPolicy } = callableWrapperOptions(fn);
@@ -2244,12 +2253,32 @@ async function handleCallableDirect(spec, fn, req, res, verifiedAuth, verifiedAp
     abortController.abort();
   });
   try {
+    const policy = callableAppCheckOptionsOf(fn)?.cors;
+    if (callableCors && policy !== undefined) {
+      await new Promise((resolve, reject) => {
+        callableCors({ origin: policy, methods: "POST", preflightContinue: true })(req, res, (err) => {
+          if (err) reject(err);
+          else resolve();
+        });
+      });
+    } else {
+      setCallableCors(req, res);
+    }
+    if (req.method === "OPTIONS") {
+      res.statusCode = 204;
+      res.end();
+      return;
+    }
     if (!isValidCallableRequest(req)) throw new CallableRefusal(400, "INVALID_ARGUMENT", "Bad Request");
     if (streamRequested && !v2) {
       throw new CallableRefusal(400, "INVALID_ARGUMENT", "Unsupported Accept header 'text/event-stream'");
     }
     const context = { rawRequest: req };
-    if (verifiedAuth) context.auth = verifiedAuth;
+    if (verifiedAuth) {
+      const bearer = /^Bearer\s+(.+)$/i.exec(req.headers.authorization || "");
+      context.auth = { ...verifiedAuth, token: { ...verifiedAuth.token, uid: verifiedAuth.uid },
+        ...(bearer && { rawToken: bearer[1].trim() }) };
+    }
     if (verifiedAppCheck) context.app = verifiedAppCheck;
     const instanceIdToken = req.headers["firebase-instance-id-token"];
     if (instanceIdToken) context.instanceIdToken = instanceIdToken;
@@ -2499,6 +2528,8 @@ function startLoopbackHttpServer(functionsMap, manifest, httpsErrorCtors) {
       }
     }
     stripInternalHeader(req, "x-fireemu-invocation-id");
+    stripInternalHeader(req, "x-fireemu-credential-verified");
+    stripInternalHeader(req, "x-fireemu-appcheck-verified");
 
     const origUrl = req.url || "/";
     const qAt = origUrl.indexOf("?");
@@ -2532,9 +2563,12 @@ function startLoopbackHttpServer(functionsMap, manifest, httpsErrorCtors) {
 
     let rawBody;
     try {
-      if (parseJsonBody && /^application\/json(?:\s*;|$)/i.test(req.headers["content-type"] || "")) {
+      const mime = String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
+      const parseBody = mime === "application/json" ? parseJsonBody
+        : mime === "application/x-www-form-urlencoded" ? parseFormBody : null;
+      if (parseBody) {
         await new Promise((resolve, reject) => {
-          parseJsonBody(req, res, (error) => error ? reject(error) : resolve());
+          parseBody(req, res, (error) => error ? reject(error) : resolve());
         });
         rawBody = req.rawBody ?? Buffer.alloc(0);
       } else {
@@ -2572,70 +2606,7 @@ function startLoopbackHttpServer(functionsMap, manifest, httpsErrorCtors) {
           let user = req.body?.data?.user;
           let context = req.body?.data?.context || {};
           if (typeof req.body?.data?.jwt === "string") {
-            const parts = req.body.data.jwt.split(".");
-            if (parts.length >= 2) {
-              const claims = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
-              const ur = claims.user_record;
-              user = ur ? {
-                uid: ur.uid,
-                ...(ur.email !== undefined ? { email: ur.email, emailVerified: !!ur.email_verified } : {}),
-                ...(ur.display_name !== undefined ? { displayName: ur.display_name } : {}),
-                ...(ur.photo_url !== undefined ? { photoURL: ur.photo_url } : {}),
-                ...(ur.phone_number !== undefined ? { phoneNumber: ur.phone_number } : {}),
-                disabled: !!ur.disabled,
-                ...(ur.custom_claims !== undefined ? { customClaims: ur.custom_claims } : {}),
-                ...(ur.tenant_id !== undefined ? { tenantId: ur.tenant_id } : {}),
-                ...(ur.multi_factor && Array.isArray(ur.multi_factor.enrolled_factors) ? {
-                  multiFactor: {
-                    enrolledFactors: ur.multi_factor.enrolled_factors.map((f) => ({
-                      uid: f.uid,
-                      factorId: f.factor_id,
-                      ...(f.display_name !== undefined ? { displayName: f.display_name } : {}),
-                      ...(f.enrollment_time !== undefined ? { enrollmentTime: f.enrollment_time } : {}),
-                      ...(f.phone_number !== undefined ? { phoneNumber: f.phone_number } : {}),
-                    })),
-                  },
-                } : {}),
-                providerData: Array.isArray(ur.provider_data)
-                  ? ur.provider_data.map((p) => ({
-                      providerId: p.provider_id,
-                      uid: p.uid,
-                      ...(p.display_name !== undefined ? { displayName: p.display_name } : {}),
-                      ...(p.email !== undefined ? { email: p.email } : {}),
-                      ...(p.photo_url !== undefined ? { photoURL: p.photo_url } : {}),
-                      ...(p.phone_number !== undefined ? { phoneNumber: p.phone_number } : {}),
-                    }))
-                  : [],
-                ...(ur.metadata ? {
-                  metadata: {
-                    ...(ur.metadata.creation_time !== undefined ? { creationTime: ur.metadata.creation_time } : {}),
-                    ...(ur.metadata.last_sign_in_time !== undefined ? { lastSignInTime: ur.metadata.last_sign_in_time } : {}),
-                  },
-                } : {}),
-              } : undefined;
-              const credential = (claims.oauth_access_token || claims.oauth_id_token || claims.oauth_refresh_token)
-                ? {
-                    ...(claims.oauth_access_token ? { accessToken: claims.oauth_access_token } : {}),
-                    ...(claims.oauth_id_token ? { idToken: claims.oauth_id_token } : {}),
-                    ...(claims.oauth_refresh_token ? { refreshToken: claims.oauth_refresh_token } : {}),
-                  }
-                : undefined;
-              context = {
-                ...(claims.event_id ? { eventId: claims.event_id } : {}),
-                ...(claims.locale ? { locale: claims.locale } : {}),
-                ...(claims.ip_address ? { ipAddress: claims.ip_address } : {}),
-                ...(claims.user_agent ? { userAgent: claims.user_agent } : {}),
-                ...(claims.email ? { email: claims.email } : {}),
-                ...(claims.email_type ? { emailType: claims.email_type } : {}),
-                ...(claims.sign_in_method ? { signInMethod: claims.sign_in_method } : {}),
-                ...(claims.tenant_id ? { tenantId: claims.tenant_id } : {}),
-                ...(credential ? { credential } : {}),
-                ...blockingEventDetails(spec.trigger.eventType, {
-                  signInMethod: claims.sign_in_method, rawUserInfo: claims.raw_user_info, email: claims.email,
-                  phoneNumber: claims.phone_number, recaptchaScore: claims.recaptcha_score,
-                }),
-              };
-            }
+            ({ user, context } = blockingEvent(req.body, identityParsers, process.env.GCLOUD_PROJECT || ""));
           } else {
             context = { ...context, ...blockingEventDetails(spec.trigger.eventType, context) };
           }
@@ -2697,12 +2668,18 @@ function startLoopbackHttpServer(functionsMap, manifest, httpsErrorCtors) {
     });
   };
 
-  const server = createServer((req, res) => {
-    void handleRequest(req, res, false);
-  });
-  server.on("checkContinue", (req, res) => {
-    void handleRequest(req, res, true);
-  });
+  const dispatch = (req, res, checkContinue) => {
+    handleRequest(req, res, checkContinue).catch((err) => {
+      emitLog("ERROR", formatDiagnostic(err), true);
+      if (res.headersSent) res.destroy();
+      else {
+        res.statusCode = 500;
+        res.end("internal error");
+      }
+    });
+  };
+  const server = createServer((req, res) => dispatch(req, res, false));
+  server.on("checkContinue", (req, res) => dispatch(req, res, true));
 
   return new Promise((resolveSrv, rejectSrv) => {
     server.once("error", rejectSrv);
@@ -2844,7 +2821,7 @@ async function deliverSchedule(fn, { jobName, scheduleTime }) {
 
 // --- Background Event Invocation (`invoke` -> `result`) ---
 let firestoreRequire;
-let expressApp, parseJsonBody;
+let expressApp, parseJsonBody, parseFormBody;
 let firestoreCodec;
 
 function eventTimestamp(text) {
@@ -3208,10 +3185,20 @@ async function main() {
     expressApp = express();
     expressApp.set("etag", false);
     expressApp.enable("trust proxy");
-    parseJsonBody = jsonMiddleware(express);
+    parseJsonBody = bodyMiddleware(express);
+    parseFormBody = bodyMiddleware(express, true);
   }
   installTaskAuthEnvironment(args.source);
+  let declared;
+  try {
+    declared = firestoreRequire("firebase-functions/params").declaredParams;
+  } catch (error) {
+    if (!["MODULE_NOT_FOUND", "ERR_PACKAGE_PATH_NOT_EXPORTED"].includes(error.code)) throw error;
+  }
+  resolveWhenDeclared(declared);
   const modNs = await loadUserModule(args.source);
+  const params = validateCodebaseParams(declared, localSecrets, process.env.FIREEMU_RUNNER === "1", !!dedicatedTarget);
+  identityParsers = loadIdentityParsers(firestoreRequire) || portedIdentityParsers;
   const httpsErrorCtors = await resolveHttpsErrorCtors(args.source);
   const collected = collectFunctions(modNs);
   const { broken } = collected;
@@ -3283,6 +3270,7 @@ async function main() {
 
   sendFrame({
     type: "hello",
+    params,
     runner: "node",
     httpPort,
     manifest,

@@ -505,6 +505,7 @@ struct femu_fn_runtime {
   uint64_t pubsub_message_position;
   uint64_t pubsub_message_step;
   uint64_t next_sched_event_seq;
+  uint64_t next_blocking_event_seq;
   uint64_t schedule_suffix;
   bool catch_up_clock_sampled;
   bool catch_up_backlog_pending;
@@ -519,6 +520,7 @@ struct femu_fn_runtime {
   /* Two-phase atomic trigger staging transaction for Firestore / Storage / Auth mutations */
   bool has_staged_tx;
   femu_fn_outbox_tx_t staged_tx;
+  uint64_t event_seed;
   uint64_t staged_fs_seq;
   uint64_t staged_st_seq;
   uint64_t staged_auth_seq;
@@ -998,12 +1000,14 @@ static void rt_stop_worker(femu_fn_runtime_t *rt) {
     pid_t pid = rt->worker_pid;
     pid_t pgid = femu_fn_rt_worker_group(rt->worker_pid, rt->worker_pgid);
     int status = 0;
-    pid_t r = waitpid(pid, &status, WNOHANG);
+    pid_t r;
+    do { r = waitpid(pid, &status, WNOHANG); } while (r < 0 && errno == EINTR);
     if (r == 0) {
       (void)kill(-pgid, SIGTERM);
       uint64_t deadline = rt_mono_ms() + 250ULL;
       while (rt_mono_ms() < deadline) {
         r = waitpid(pid, &status, WNOHANG);
+        if (r < 0 && errno == EINTR) { r = 0; continue; }
         if (r != 0) break;
         struct timespec req = {0, 5000000L}; /* 5ms */
         nanosleep(&req, NULL);
@@ -1152,7 +1156,7 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
 
   static const char *const k_host_allow[] = {
       "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE",
-      "TZ", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+      "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
   };
   if (rt->is_python) {
     const char *path = getenv("PATH");
@@ -1269,14 +1273,13 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
   }
   snprintf(fixed_vars[n_fixed++], 512U, "CLOUDSDK_CONFIG=%s/gcloud", rt->sandbox_dir);
   snprintf(fixed_vars[n_fixed++], 512U, "GOOGLE_APPLICATION_CREDENTIALS=%s/no-credentials.json", rt->sandbox_dir);
+  snprintf(fixed_vars[n_fixed++], 512U, "METADATA_SERVER_DETECTION=none");
+  snprintf(fixed_vars[n_fixed++], 512U, "GOOGLE_CLOUD_QUOTA_PROJECT=%s", rt->srv->project_id);
+  snprintf(fixed_vars[n_fixed++], 512U, "K_REVISION=1");
+  snprintf(fixed_vars[n_fixed++], 512U, "PORT=80");
   if (rt->is_python) {
     if (rt->srv->blocking_kid[0])
       snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_AUTH_BLOCKING_JWKS=%s", rt->srv->blocking_jwks);
-    snprintf(fixed_vars[n_fixed++], 512U, "METADATA_SERVER_DETECTION=none");
-    snprintf(fixed_vars[n_fixed++], 512U, "GOOGLE_CLOUD_QUOTA_PROJECT=%s", rt->srv->project_id);
-    snprintf(fixed_vars[n_fixed++], 512U, "K_REVISION=1");
-    snprintf(fixed_vars[n_fixed++], 512U, "PORT=80");
-    snprintf(fixed_vars[n_fixed++], 512U, "TZ=UTC");
     snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_PYTHON_SANDBOX=%s", rt->sandbox_dir);
     snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_PYTHON_WATCH=1");
     snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_PYTHON_ISOLATE=%d", isolated);
@@ -1325,6 +1328,7 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
   fn_db_init(&sec_json, 128U);
   fn_db_puts(&sec_json, "{");
   bool first_sec = true;
+  bool has_timezone = false;
   /* These routes belong to this daemon, whether or not App Check is served: a value from the user's dotenv files
    * never reaches the runner (reference `functions.rs` `is_app_check_route`). */
   for (size_t i = 0U; !rt->is_python && i < rt->user_env.count; i++) {
@@ -1351,6 +1355,7 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
       char *kv = (char *)malloc(need);
       if (kv) {
         snprintf(kv, need, "%s=%s", e->key, e->value);
+        has_timezone |= !strcmp(e->key, "TZ");
         envp[ecnt++] = kv;
       }
     }
@@ -1371,7 +1376,8 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
     const char *eq = strchr(entry, '=');
     if (!eq || eq == entry) continue;
     size_t len = (size_t)(eq - entry);
-    if (rt_strict(rt)) {
+    bool timezone = len == 2U && !memcmp(entry, "TZ", 2U);
+    if (rt_strict(rt) || timezone) {
       bool allowed = false;
       for (size_t j = 0; j < sizeof(k_host_allow) / sizeof(k_host_allow[0]); ++j)
         if (femu_fn_rt_bytes_eq((const uint8_t *)entry, len, (const uint8_t *)k_host_allow[j], strlen(k_host_allow[j])))
@@ -1384,13 +1390,12 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
         name += width;
         if (*name) ++name;
       }
-      if (!allowed) continue;
       /* Secrets travel separately to the runner. Never fill their names with host values. */
-      for (size_t j = 0; j < rt->user_env.count; ++j) {
+      for (size_t j = 0; allowed && j < rt->user_env.count; ++j) {
         const femu_fn_env_entry_t *item = &rt->user_env.entries[j];
         if (item->is_secret && strlen(item->key) == len && !memcmp(item->key, entry, len)) allowed = false;
       }
-      if (!allowed) continue;
+      if (!femu_fn_worker_allow_host(allowed, rt->is_python, timezone)) continue;
     } else {
       if (!femu_fn_env_validate_user_key(false, entry, len, NULL, 0U) ||
           !femu_utf8_validate((const uint8_t *)(eq + 1), strlen(eq + 1))) continue;
@@ -1404,8 +1409,10 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
     if (present) continue;
     char *copy = strdup(entry);
     if (!copy) goto env_failed;
+    has_timezone |= timezone;
     envp[ecnt++] = copy;
   }
+  if (!has_timezone && !(envp[ecnt++] = strdup("TZ=UTC"))) goto env_failed;
   envp[ecnt] = NULL;
 
 #ifdef _WIN32

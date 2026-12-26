@@ -93,7 +93,7 @@ function parseMetadata(metadata) {
 }
 
 function parseProviderData(providerData) {
-  return providerData.map((provider) => ({
+  return (providerData || []).map((provider) => ({
     uid: provider.uid,
     displayName: provider.display_name,
     email: provider.email,

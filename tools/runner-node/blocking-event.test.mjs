@@ -178,3 +178,8 @@ test("the port builds the event firebase-functions 7.3.2 builds", { skip: !exist
   }
   assert.throws(() => portedIdentityParsers.parseAuthUserRecord({}), /Invalid user response/);
 });
+
+test("explicitly null provider data means no linked providers", () => {
+  const user = portedIdentityParsers.parseAuthUserRecord({ uid: "u1", provider_data: null });
+  assert.deepEqual(user.providerData, []);
+});

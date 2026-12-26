@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { resolveDeclaredParams, resolveWhenDeclared, serializeDefault } from './params.mjs';
+import { validateCodebaseParams, resolveDeclaredParams, resolveWhenDeclared, serializeDefault } from './params.mjs';
 
 // The SDK's classes carry their type as a static member and the declaration as `options`.
 function param(type, name, options = {}) {
@@ -121,4 +121,20 @@ test('a parameter is resolved as it is declared, so a top-level read sees its de
   assert.equal(env.LATE, undefined);
   assert.deepEqual(resolveDeclaredParams(declared, env).missing, [{ name: 'LATE', type: 'int' }]);
   assert.equal(resolveWhenDeclared(undefined, env), false);
+});
+
+test('managed runners refuse unresolved non-secret parameters', () => {
+  const declared = [{ name: 'FEMU_MISSING_TEST_PARAM' }];
+  assert.throws(() => validateCodebaseParams(declared, new Map(), true), /FEMU_MISSING_TEST_PARAM/);
+  assert.deepEqual(validateCodebaseParams(declared, new Map(), false).missing, [{ name: 'FEMU_MISSING_TEST_PARAM', type: 'string' }]);
+});
+
+test('only discovery warns about missing secrets in a managed codebase', t => {
+  const warn = t.mock.method(console, 'warn', () => {});
+  const declared = [param('secret', 'BOUND'), param('secret', 'OTHER'), param('secret', ''), param('string', 'PATH')];
+  validateCodebaseParams(declared, new Map(), true, true);
+  assert.equal(warn.mock.callCount(), 0);
+  validateCodebaseParams(declared, new Map([['BOUND', 'value']]), true);
+  assert.equal(warn.mock.callCount(), 1);
+  assert.match(warn.mock.calls[0].arguments[0], /OTHER has no value/);
 });

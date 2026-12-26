@@ -316,7 +316,7 @@ verify_kernel "femu_storage_spill_bounds" "native/services/femu_services.c" \
   femu_storage_spill_range_ok femu_storage_spill_budget_admits
 
 # 13. femu_functions_pal.h + femu_functions.c
-verify_kernel "femu_functions_storage_endpoint" "native/functions/femu_fn_worker_endpoints.h" femu_fn_worker_storage_port femu_fn_worker_names_pubsub femu_fn_worker_blocking_jwt
+verify_kernel "femu_functions_storage_endpoint" "native/functions/femu_fn_worker_endpoints.h" femu_fn_worker_storage_port femu_fn_worker_names_pubsub femu_fn_worker_blocking_jwt femu_fn_worker_marker femu_fn_worker_allow_host
 verify_kernel "femu_functions_schedule_order" "native/functions/femu_functions_runtime.c" femu_fn_schedule_chunk femu_fn_schedule_before femu_fn_schedule_pick
 verify_kernel "femu_functions_activity" "native/functions/femu_functions_pal.h" femu_fn_outbox_event_count
 verify_kernel "femu_functions_outbox" "native/functions/femu_functions_pal.h" femu_fn_outbox_can_admit

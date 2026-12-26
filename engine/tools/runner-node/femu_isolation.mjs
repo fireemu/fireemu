@@ -210,6 +210,7 @@ export async function supervise({
     if (stopped) throw new Error("Functions runtime is stopping");
     if (base?.error) throw new Error(base.error);
     const env = { ...base?.variables, ...process.env };
+    if (base?.variables?.TZ !== undefined) env.TZ = base.variables.TZ;
     const secrets = base ? new Map(Object.entries(base.secrets)) : localSecrets;
     if (base && !spec) env.FIREEMU_LOCAL_SECRETS_JSON = JSON.stringify(base.secrets);
     const clock = sample();

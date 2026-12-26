@@ -266,6 +266,24 @@ test("email and SMS events carry the address and no user", async () => {
 });
 
 const modules = process.env.FIREEMU_TEST_NODE_MODULES;
+test("callable CORS errors leave the worker available", { skip: !modules }, async () => {
+  await withRunner(`
+    const { onCall } = require("firebase-functions/v2/https");
+    exports.denied = onCall({ cors: (origin, cb) => cb(new Error("CORS denied")) }, () => "unexpected");
+    exports.ready = onCall(() => "ready");
+  `, async (_, call, port) => {
+    for (const method of ["POST", "OPTIONS"]) {
+      const response = await fetch(`http://127.0.0.1:${port}/${PROJECT}/us-central1/denied`, {
+        method, headers: { origin: "https://app.example", "x-fireemu-runner-secret": SECRET, "content-type": "application/json" },
+        body: method === "POST" ? '{"data":{}}' : undefined,
+      });
+      assert.equal(response.status, 500);
+      await response.text();
+      assert.equal((await call("us-central1", "ready")).status, 200);
+    }
+  }, { FIREEMU_HTTP_PROFILE: "strict" }, modules);
+});
+
 for (const enabled of [false, true]) {
   test(`strict SDK CORS with loopback extension ${enabled}`, { skip: !modules && "Set FIREEMU_TEST_NODE_MODULES to the SDK smoke node_modules directory" }, async () => {
     await withRunner(`
@@ -437,5 +455,40 @@ test("prototype-colliding header names do not crash runner with or without readi
 
     const r4 = await send("plain", { "X-After": "alive" });
     assert.equal(r4.status, 200, r4.body);
+  });
+});
+
+test("blocking tokens carry the timestamp and SAML claims", async () => {
+  await withRunner(BLOCKING, async (_, call) => {
+    const { event } = await received(call, "beforeSignIn2", { jwt: jwt({
+      event_type: "beforeSignIn", iat: 1, user_record: { uid: "u" },
+      sign_in_method: "saml.test", sign_in_attributes: { employeeid: "42" },
+    }) });
+    assert.equal(event.timestamp, new Date(1000).toUTCString());
+    assert.equal(event.credential.claims.employeeid, "42");
+    assert.equal(event.credential.providerId, "saml.test");
+  });
+});
+
+test("verified callable identity includes rawToken and token.uid", async () => {
+  await withRunner(`
+    exports.echo = Object.assign(req => req.auth, {__endpoint:{platform:"gcfv2", callableTrigger:{}}});
+  `, async (_, call) => {
+    const { body } = await call("us-central1", "echo", {}, {
+      authorization: "Bearer abc", "x-fireemu-verified-auth": Buffer.from('{"uid":"u","token":{"sub":"u"}}').toString("base64"),
+    });
+    assert.deepEqual(JSON.parse(body).result, { uid: "u", token: { uid: "u", sub: "u" }, rawToken: "abc" });
+  });
+});
+
+test("form fields preserve duplicates and nested names", async () => {
+  await withRunner(`
+    exports.echo = Object.assign((req,res) => res.end(JSON.stringify(req.body)), {__endpoint:{platform:"gcfv2", httpsTrigger:{}}});
+  `, async (_, call, port) => {
+    const response = await fetch(`http://127.0.0.1:${port}/${PROJECT}/us-central1/echo`, {
+      method: "POST", headers: { "x-fireemu-runner-secret": SECRET, "content-type": "application/x-www-form-urlencoded" },
+      body: "a=1&a=2&user[name]=Ann",
+    });
+    assert.deepEqual(await response.json(), { a: ["1", "2"], user: { name: "Ann" } });
   });
 });

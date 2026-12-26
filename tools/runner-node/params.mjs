@@ -80,3 +80,21 @@ export function resolveWhenDeclared(declared, env = process.env) {
   };
   return true;
 }
+
+// Standalone discovery clients consume the missing list in hello. The daemon
+// must fail startup before publishing a manifest with unresolved parameters.
+export function validateCodebaseParams(declared, localSecrets, managed, dedicated = false) {
+  const report = resolveDeclaredParams(declared);
+  if (managed) {
+    for (const param of declared ?? []) {
+      // Discovery checks the whole codebase. A dedicated worker receives only its bound secrets.
+      if (!dedicated && typeOf(param) === SECRET_TYPE && param.name && !localSecrets.has(param.name)) {
+        console.warn(`Functions secret ${param.name} has no value in .secret.local`);
+      }
+    }
+    if (report.missing.length) {
+      throw new Error("Missing required Functions parameters: " + report.missing.map(p => p.name).join(", "));
+    }
+  }
+  return report;
+}

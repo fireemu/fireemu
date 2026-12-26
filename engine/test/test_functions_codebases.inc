@@ -6,10 +6,11 @@ static void test_functions_codebases(void) {
   CHECK(!femu_fn_worker_names_pubsub(0U));
   CHECK(femu_fn_worker_names_pubsub(1U));
   CHECK(femu_fn_worker_names_pubsub(UINT16_MAX));
-  CHECK(!femu_fn_worker_blocking_jwt(false, false, false));
-  CHECK(femu_fn_worker_blocking_jwt(true, false, false));
-  CHECK(femu_fn_worker_blocking_jwt(false, true, false));
-  CHECK(femu_fn_worker_blocking_jwt(false, false, true));
+  CHECK(femu_fn_worker_blocking_jwt(false, false, false, false));
+  CHECK(!femu_fn_worker_blocking_jwt(false, false, false, true));
+  CHECK(femu_fn_worker_blocking_jwt(true, false, false, true));
+  CHECK(femu_fn_worker_blocking_jwt(false, true, false, true));
+  CHECK(femu_fn_worker_blocking_jwt(false, false, true, true));
   /* Sentinels make reads past a shorter logical slice observable. */
   uint8_t bom[] = {239, 187, 191, 47, 47};
   CHECK(femu_fbj_mask(bom, 2) == 0 && bom[0] == 239);

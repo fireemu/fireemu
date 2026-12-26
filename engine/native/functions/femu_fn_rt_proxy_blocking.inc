@@ -1043,11 +1043,13 @@ void femu_fn_runtime_handle_rewrite(femu_fn_runtime_t *rt, femu_conn_t *client_c
   femu_slice_t verified_appcheck_b64 = femu_slice_from_bytes(NULL, 0U);
   femu_slice_t verified_appcheck_hdr = femu_slice_from_bytes(NULL, 0U);
 
-  if (is_callable && !is_preflight) {
-    size_t appcheck_cnt = 0U;
-    femu_slice_t appcheck_val = femu_slice_from_bytes(NULL, 0U);
+  bool appcheck_admitted = false;
+  const bool verify_http = !is_callable && rt_strict(rt) && !is_preflight;
+  if ((is_callable && !is_preflight) || verify_http) {
     size_t auth_cnt = 0U;
     femu_slice_t auth_val = femu_slice_from_bytes(NULL, 0U);
+    size_t appcheck_cnt = 0U;
+    femu_slice_t appcheck_val = femu_slice_from_bytes(NULL, 0U);
     for (size_t i = 0U; i < req->header_count; i++) {
       if (femu_fn_rt_ascii_ieq(req->headers[i].name.ptr, req->headers[i].name.len, RT_LIT("x-firebase-appcheck"))) {
         appcheck_cnt++;
@@ -1061,7 +1063,6 @@ void femu_fn_runtime_handle_rewrite(femu_fn_runtime_t *rt, femu_conn_t *client_c
     /* `X-Firebase-AppCheck` goes through the one App Check verifier every product uses (RS256 with this process's
      * key, project, audience, virtual clock, registered and enabled app, current project epoch). Zero values,
      * several values, a folded or malformed value and any failed check all leave the request without an app. */
-    bool appcheck_admitted = false;
     {
       /* Only the count matters once there are several: two or more values are malformed. */
       femu_slice_t presented[2] = {appcheck_val, appcheck_val};
@@ -1088,7 +1089,6 @@ void femu_fn_runtime_handle_rewrite(femu_fn_runtime_t *rt, femu_conn_t *client_c
       }
     }
 
-    static const char k_unauthenticated[] = "{\"error\":{\"message\":\"Unauthenticated\",\"status\":\"UNAUTHENTICATED\"}}";
     /* `CallableTrust`: one `Bearer` value that is an ID token of an enabled account of this project, verified
      * against the account (`femu_auth_verify_callable_token`); `Bearer owner` and App Check tokens are not one. */
     if (auth_cnt == 1U && auth_val.len > 7U && femu_fn_rt_has_prefix(auth_val.ptr, auth_val.len, RT_LIT("Bearer "))) {
@@ -1119,12 +1119,13 @@ void femu_fn_runtime_handle_rewrite(femu_fn_runtime_t *rt, femu_conn_t *client_c
       }
     }
 
+    static const char k_unauthenticated[] = "{\"error\":{\"message\":\"Unauthenticated\",\"status\":\"UNAUTHENTICATED\"}}";
     /* Strict ingress judges the credential before anything else (reference `http.rs` `respond` and
      * `strict_callable_credential`): no credential, or an empty one, goes on unauthenticated; the one Bearer ID token
      * of a user of this project verified above goes on as that user; any other single credential is the callable
      * wrapper's own `401 UNAUTHENTICATED` envelope (production's wrapper refuses it), and more than one
      * `Authorization` field is the front end's 401 page (the runner's HTTP server would keep only one of them). */
-    uint32_t credential = femu_fn_rt_credential_verdict(rt_strict(rt), auth_cnt, auth_val.len, verified_auth_b64.len > 0U);
+    uint32_t credential = femu_fn_rt_credential_verdict(is_callable && rt_strict(rt), auth_cnt, auth_val.len, verified_auth_b64.len > 0U);
     if (credential == 1U) {
       static const char k_unauthorized_page[] =
           "\n<html><head>\n<meta http-equiv=\"content-type\" content=\"text/html;charset=utf-8\">\n<title>401 "
@@ -1149,8 +1150,8 @@ void femu_fn_runtime_handle_rewrite(femu_fn_runtime_t *rt, femu_conn_t *client_c
         "limited-use token consumption (APPCHECK-REPLAY-1), which this runtime does not implement\",\"status\":"
         "\"UNIMPLEMENTED\"}}";
     const char *refusal = NULL;
-    uint16_t refusal_status = (uint16_t)femu_fn_rt_app_check_refusal(appcheck_admitted, def->enforce_app_check,
-                                                                     def->consume_app_check_token);
+    uint16_t refusal_status = (uint16_t)femu_fn_rt_app_check_refusal(appcheck_admitted, is_callable && def->enforce_app_check,
+                                                                     is_callable && def->consume_app_check_token);
     const char *refusal_reason = NULL;
     if (refusal_status == 401U) {
       refusal = k_unauthenticated;
@@ -1272,12 +1273,8 @@ void femu_fn_runtime_handle_rewrite(femu_fn_runtime_t *rt, femu_conn_t *client_c
         femu_fn_rt_ascii_ieq(hn.ptr, hn.len, RT_LIT("content-length")) ||
         femu_fn_rt_ascii_ieq(hn.ptr, hn.len, RT_LIT("transfer-encoding")) ||
         femu_fn_rt_ascii_ieq(hn.ptr, hn.len, RT_LIT("expect")) ||
-        femu_fn_rt_ascii_ieq(hn.ptr, hn.len, RT_LIT("x-fireemu-runner-secret")) ||
-        femu_fn_rt_ascii_ieq(hn.ptr, hn.len, RT_LIT("x-fireemu-blocking-request-id")) ||
-        femu_fn_rt_ascii_ieq(hn.ptr, hn.len, RT_LIT("x-fireemu-task-dispatch")) ||
-        femu_fn_rt_ascii_ieq(hn.ptr, hn.len, RT_LIT("x-fireemu-verified-auth")) ||
-        femu_fn_rt_ascii_ieq(hn.ptr, hn.len, RT_LIT("x-fireemu-verified-appcheck")) ||
-        femu_fn_rt_ascii_ieq(hn.ptr, hn.len, RT_LIT("x-fireemu-owner-token")) ||
+        (hn.len >= sizeof("x-fireemu-") - 1U &&
+         femu_fn_rt_ascii_ieq(hn.ptr, sizeof("x-fireemu-") - 1U, RT_LIT("x-fireemu-"))) ||
         femu_fn_rt_ascii_ieq(hn.ptr, hn.len, RT_LIT("x-callable-context-auth")) ||
         femu_fn_rt_ascii_ieq(hn.ptr, hn.len, RT_LIT("x-original-auth"))) {
       continue;
@@ -1303,6 +1300,11 @@ void femu_fn_runtime_handle_rewrite(femu_fn_runtime_t *rt, femu_conn_t *client_c
     static const char *const proto[] = {"X-Forwarded-Proto: http\r\n", "X-Forwarded-Proto: https\r\n"};
     fn_db_puts(&ureq, proto[(unsigned)femu_fn_rt_forward_https(rt->srv->services.profile.production_exact)]);
   }
+  static const char *const auth_marker[] = {"", "X-Fireemu-Credential-Verified: 1\r\n"};
+  static const char *const app_marker[] = {"", "X-Fireemu-AppCheck-Verified: 1\r\n"};
+  fn_db_puts(&ureq, auth_marker[femu_fn_worker_marker(verify_http, rt->srv->services.profile.id_token_signing_session_rsa &&
+                                                                  verified_auth_b64.len > 0U)]);
+  fn_db_puts(&ureq, app_marker[femu_fn_worker_marker(verify_http, appcheck_admitted)]);
   if (is_callable && verified_auth_b64.len > 0U) {
     fn_db_puts(&ureq, "Authorization: ");
     fn_db_append(&ureq, (const char *)verified_auth_hdr.ptr, verified_auth_hdr.len);
@@ -1748,9 +1750,9 @@ static bool rt_cb_auth_blocking(void *ctx,
   fn_dynbuf_t body;
   fn_db_init(&body, femu_fn_rt_allocation_hint(user_record_json.len, event_context_json.len, 512U, SIZE_MAX));
   bool prod_token = rt->srv->blocking_kid[0] != 0;
-  /* The Python SDK reads data.jwt in both profiles. A supervisor can host both languages. */
+  /* Both bundled runners consume JWTs. Preserve plain emulator events for custom Node commands. */
   bool python = rt->sources[rt->owner[def - rt->registry.defs]].python;
-  if (femu_fn_worker_blocking_jwt(prod_token, rt_strict(rt), python)) {
+  if (femu_fn_worker_blocking_jwt(prod_token, rt_strict(rt), python, rt->runner_argv != NULL)) {
     fn_dynbuf_t ctx_buf;
     fn_db_init(&ctx_buf, femu_fn_rt_allocation_hint(event_context_json.len, 0U, 64U, SIZE_MAX));
     if (ctx_buf.oom ||
@@ -1766,7 +1768,7 @@ static bool rt_cb_auth_blocking(void *ctx,
     }
     int64_t iat = (int64_t)time(NULL);
     int64_t exp = iat + 300;
-    uint64_t seq = rt->trigger_generation;
+    uint64_t seq = ++rt->next_blocking_event_seq;
     const char *ev_name = blocking_kind == (uint8_t)FEMU_FN_BLOCK_BEFORE_CREATE       ? "beforeCreate"
                           : blocking_kind == (uint8_t)FEMU_FN_BLOCK_BEFORE_SIGN_IN    ? "beforeSignIn"
                           : blocking_kind == (uint8_t)FEMU_FN_BLOCK_BEFORE_SEND_EMAIL ? "beforeSendEmail"
@@ -1778,7 +1780,7 @@ static bool rt_cb_auth_blocking(void *ctx,
     fn_db_init(&claims, femu_fn_rt_allocation_hint(user_record_json.len, ctx_buf.len, 512U, SIZE_MAX));
     fn_db_printf(&aud_buf, "https://%s-%s.cloudfunctions.net/%s", def->region, rt->srv->project_id, def->name);
     fn_db_printf(&iss_buf, "https://securetoken.google.com/%s", rt->srv->project_id);
-    fn_db_printf(&ev_id_buf, "fireemu-blocking-%" PRIu64, seq);
+    fn_db_printf(&ev_id_buf, "fireemu-blocking-%" PRIx64 "-%" PRIu64, rt->event_seed, seq);
 
     fn_db_puts(&claims, "{\"aud\":");
     fn_db_put_json_str(&claims, aud_buf.buf ? aud_buf.buf : "", aud_buf.len);

@@ -1071,6 +1071,9 @@ schedule_tlc H2RestGrpcMux "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation H2RestGrpcMux rest_trailers RestHasNoTrailers
 schedule_tlc_violation H2RestGrpcMux double_resp RespondAtMostOnce
 schedule_tlc BlockingSigner "$TLC_WORKERS_LIGHT"
+schedule_tlc FunctionsWorkerReset "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FunctionsWorkerReset legacy Clean
+schedule_tlc_violation FunctionsWorkerReset partial Clean
 schedule_tlc FunctionsCorsNote "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsCorsNote unguarded Once
 schedule_tlc PythonReloadDiagnostic "$TLC_WORKERS_LIGHT"
