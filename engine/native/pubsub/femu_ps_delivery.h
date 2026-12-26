@@ -180,6 +180,7 @@ typedef struct {
   void *ack_id_ctx;
   femu_ps_pull_admit_fn_t admit; /* NULL admits everything */
   void *admit_ctx;
+  bool grpc, grpc_strict, grpc_properties, grpc_ordered;
 } femu_ps_pull_options_t;
 
 /* One delivered message (`ReceivedMessage`). */
@@ -338,6 +339,7 @@ typedef struct {
   int64_t ack_deadline_nanos;
   femu_ps_pull_admit_fn_t admit; /* NULL admits everything */
   void *admit_ctx;
+  bool grpc, grpc_strict, grpc_properties, grpc_ordered;
 } femu_ps_pull_request_t;
 
 /* `pull_with_dead_letters_admitted` (state.rs:2478): expires lapsed leases, then pulls with ack ids from the

@@ -2169,7 +2169,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_acl_requests(void) {
     CHECK(s3_is_public(&s, k_resources[i].name) == k_resources[i].pub);
   }
   CHECK(s3_multipart(&s, "&name=r-wins.txt&predefinedAcl=publicRead", "{\"acl\":[]}", "hello") == 200U);
-  CHECK(!s3_is_public(&s, "r-wins.txt"));
+  CHECK(s3_is_public(&s, "r-wins.txt"));
   CHECK(s3_multipart(&s, "&name=r-not-array-q.txt&predefinedAcl=publicRead", "{\"acl\":\"x\"}", "hello") == 200U);
   CHECK(s3_is_public(&s, "r-not-array-q.txt"));
   s2_close(&s);

@@ -44,6 +44,7 @@ typedef _plain struct {
   uint64_t generation; /* the subscription generation the batch was pulled from (never its address, which a
                         * subscription created later may get again) */
   femu_ps_pull_result_t batch;
+  bool failed;
   size_t next; /* the message being delivered */
   int fd;      /* -1 between requests */
   bool connected;
@@ -301,18 +302,6 @@ static step_t advance_request(worker_t *w, uint64_t now_ms) {
   return femu_ps_push_is_ack(w->owner->svc->strict, status) ? STEP_ACKED : STEP_FAILED;
 }
 
-/* `nack_push_if_current`: the message that failed and every one behind it go back at once. */
-static void nack_rest(worker_t *w, femu_ps_reading_t at) {
-  for (size_t i = w->next; i < w->batch.received_count; i++) {
-    const femu_ps_received_t *r = &w->batch.received[i];
-    femu_slice_t id = femu_slice_from_bytes((const uint8_t *)r->ack_id, r->ack_id_len);
-    femu_ps_error_t ignored;
-    femu_ps_error_init(&ignored);
-    (void)femu_ps_service_modify_ack_deadline(w->owner->svc, worker_name(w), &id, 1U, 0U, at, &ignored);
-    femu_ps_error_reset(&ignored);
-  }
-}
-
 /* Runs one worker as far as its sockets allow. True when it is finished. */
 static bool worker_run(worker_t *w, femu_ps_reading_t at, uint64_t now_ms) {
   for (;;) {
@@ -320,32 +309,62 @@ static bool worker_run(worker_t *w, femu_ps_reading_t at, uint64_t now_ms) {
       /* `clear_push_backoff`: the whole batch was delivered. */
       femu_ps_subscription_config_t config;
       backoff_t *b = backoff_find(w->owner, worker_name(w));
-      if (b != NULL && still_current(w, &config)) backoff_remove(w->owner, b);
+      if (!w->failed && b != NULL && still_current(w, &config)) backoff_remove(w->owner, b);
       w->owner->rescan = true;
       return true;
     }
     femu_ps_subscription_config_t config;
     /* `wait_until_push_invalidated`: a request in flight for a deleted generation (or a subscription that stopped
      * pushing) is dropped at once. */
+    if (w->fd < 0) {
+      femu_ps_sub_ref_t ref = {0};
+      bool found = femu_ps_registry_sub_ref(w->owner->svc->reg, worker_name(w), &ref);
+      if (!femu_ps_push_current(found, ref.generation, w->generation) || ref.config->push_endpoint.len == 0U) return true;
+      femu_ps_times_t times = femu_ps_service_times(w->owner->svc, at);
+      femu_ps_sub_expire_deadlines(ref.state, ref.config, times);
+      const femu_ps_received_t *head = &w->batch.received[w->next];
+      if (!femu_ps_sub_is_outstanding(ref.state, femu_slice_from_bytes((const uint8_t *)head->ack_id, head->ack_id_len))) {
+        w->failed = true;
+        w->next++;
+        continue;
+      }
+      /* A timeout sweeps all leases before the next send. Keep queued keys one request ahead,
+       * then give each its own full deadline when it reaches the socket. */
+      if (w->batch.received_count > 1U) {
+        uint32_t seconds = ref.config->ack_deadline_seconds;
+        if (seconds == 0U) seconds = 10U;
+        for (size_t i = w->next; i < w->batch.received_count; i++) {
+          const femu_ps_received_t *item = &w->batch.received[i];
+          femu_slice_t pending = femu_slice_from_bytes((const uint8_t *)item->ack_id, item->ack_id_len);
+          femu_ps_sub_modify_ack_deadline(ref.state, ref.config, pending, i == w->next ? seconds : 2U * seconds, times);
+        }
+      }
+    }
     step_t step = w->fd < 0 ? start_request(w, now_ms) : still_current(w, &config) ? STEP_WAIT : STEP_GONE;
     if (step == STEP_WAIT) step = advance_request(w, now_ms);
     if (step == STEP_WAIT) return false;
     close_request(w);
     uint32_t outcome = femu_ps_push_outcome((uint32_t)step, step != STEP_GONE && still_current(w, &config));
     if (outcome == 0U) return true; /* `Invalidated`: nothing is touched */
-    if (outcome == 1U) {
-      nack_rest(w, at);
-      backoff_fail(w->owner, w, at.logical);
-      return true;
-    }
-    /* `acknowledge_pushed`: a lease that lapsed in flight acknowledges nothing, and the batch goes on. */
     const femu_ps_received_t *r = &w->batch.received[w->next];
     femu_slice_t id = femu_slice_from_bytes((const uint8_t *)r->ack_id, r->ack_id_len);
     femu_ps_error_t err;
     femu_ps_error_init(&err);
+    if (outcome == 1U) {
+      (void)femu_ps_service_modify_ack_deadline(w->owner->svc, worker_name(w), &id, 1U, 0U, at, &err);
+      femu_ps_error_reset(&err);
+      if (!w->failed) backoff_fail(w->owner, w, at.logical);
+      w->failed = true;
+      w->next++;
+      continue;
+    }
     bool acked = femu_ps_service_acknowledge(w->owner->svc, worker_name(w), &id, 1U, at, &err);
     femu_ps_error_reset(&err);
-    if (!acked) return true;
+    if (!acked) {
+      w->failed = true;
+      w->next++;
+      continue;
+    }
     w->next++;
   }
 }

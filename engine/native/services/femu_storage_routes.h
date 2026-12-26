@@ -98,8 +98,8 @@ static inline uint32_t femu_storage_ac_resource(uint32_t method, size_t k, bool 
   _ensures(k == 2 ==> return == ((method == 1 || method == 2) ? (canonical ? 6 : 7) : 0))
   _ensures(k == 3 ==> return == ((method == 1 && object) ? 5 : 0))
   _ensures(k == 4 ==> return == ((object && (method == 1 || method == 2 || method == 3 || method == 5)) ? 8 : 0))
-  _ensures(k == 5 ==> return == ((object && method == 4 && tail == 1) ? 9 : 0))
-  _ensures(k == 6 ==> return == ((object && method == 3 && tail == 1) ? 10 : 0))
+  _ensures(k == 5 ==> return == ((object && (method == 1 || method == 4) && tail == 1) ? 9 : 0))
+  _ensures(k == 6 ==> return == ((object && (method == 1 || method == 2 || method == 3 || method == 5) && tail == 1) ? 10 : 0))
   _ensures(k == 9 ==> return == ((object && method == 4 && tail == 2) ? 11 : 0))
   _ensures(k == 7 ==> return == ((object && method == 4 && tail == 3) ? 11 : 0))
   _ensures((k == 0 || k == 8 || k > 9) ==> return == 0)
@@ -112,8 +112,8 @@ static inline uint32_t femu_storage_ac_resource(uint32_t method, size_t k, bool 
   if (!object) return 0U;
   if (k == 3U) return method == 1U ? 5U : 0U;
   if (k == 4U) return (method >= 1U && method <= 3U) || method == 5U ? 8U : 0U;
-  if (k == 5U) return method == 4U && tail == 1U ? 9U : 0U;
-  if (k == 6U) return method == 3U && tail == 1U ? 10U : 0U;
+  if (k == 5U) return (method == 1U || method == 4U) && tail == 1U ? 9U : 0U;
+  if (k == 6U) return ((method >= 1U && method <= 3U) || method == 5U) && tail == 1U ? 10U : 0U;
   if (k == 7U) return method == 4U && tail == 3U ? 11U : 0U;
   return k == 9U && method == 4U && tail == 2U ? 11U : 0U;
 }

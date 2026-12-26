@@ -1182,6 +1182,16 @@ static bool se_put_with_archive(femu_cow_btree_t *store, femu_slice_t key, femu_
 /* Firebase has already loaded the previous generation for authorization. Reuse it for the event batch. */
 static bool se_put_materialized(se_ctx_t *c, const se_obj_meta_t *m, se_event_t kind, const se_obj_meta_t *previous) {
   femu_services_t *svc = c->svc;
+  if ((kind == SE_EV_METADATA || kind == SE_EV_NONE) && m->time_deleted.len > 0U) {
+    femu_slice_t key, stored;
+    if (!femu_st_version_key(m->bucket, m->name, m->generation, c->arena, &key) ||
+        !se_serialize_stored(m, c->arena, &stored) ||
+        se_put_value(&c->svc->storage_store, key, stored, m->blob) != FEMU_STORE_OK) {
+      (void)se_oom(c);
+      return false;
+    }
+    return true;
+  }
   femu_slice_t key, stored;
   if (!build_storage_key(m->bucket, m->name, c->arena, &key) || !se_serialize_stored(m, c->arena, &stored)) {
     (void)se_oom(c);
@@ -2374,7 +2384,7 @@ static bool se_firebase_range_not_satisfiable(se_ctx_t *c, const se_obj_meta_t *
   return se_reply(c, 416U, "application/xml; charset=UTF-8", out);
 }
 
-static bool se_send_media_as(se_ctx_t *c, const se_obj_meta_t *m, se_media_style_t style) {
+static bool se_send_media_as(se_ctx_t *c, const se_obj_meta_t *m, se_media_style_t style, bool exact_disposition) {
   femu_slice_t bytes = {0};
   if (m->blob == NULL && !se_object_bytes(c, m, &bytes)) return se_oom(c);
   const size_t total = m->blob != NULL ? m->blob->len : bytes.len;
@@ -2391,8 +2401,8 @@ static bool se_send_media_as(se_ctx_t *c, const se_obj_meta_t *m, se_media_style
   if (delivery == 5U) {
     return se_firebase_range_not_satisfiable(c, m, range_hdr);
   }
-  femu_slice_t disposition;
-  if (!femu_storage_read_disposition(c->arena, m->content_disposition.len > 0U || m->empty_content_disposition,
+  femu_slice_t disposition = m->content_disposition;
+  if (!exact_disposition && !femu_storage_read_disposition(c->arena, m->content_disposition.len > 0U || m->empty_content_disposition,
                                      m->content_disposition, m->name, &disposition)) return se_oom(c);
 
   se_hdr_out(c, "accept-ranges", femu_slice_from_cstr("bytes"));

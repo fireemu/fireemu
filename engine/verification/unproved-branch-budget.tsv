@@ -6,7 +6,7 @@ native/cel/femu_cel.c	eval_binop_values	92
 native/cel/femu_cel.c	eval_method_call	273
 native/cel/femu_cel.c	parse_postfix	40
 native/cel/femu_cel.c	parse_primary	57
-native/cel/femu_cel.c	run_vm_at	189
+native/cel/femu_cel.c	run_vm_at	187
 native/codec/femu_order_key.c	convert_raw_value	45
 native/codec/femu_order_key.c	emit_value_key	40
 native/codec/femu_order_key.c	pb_merge_raw_value	50

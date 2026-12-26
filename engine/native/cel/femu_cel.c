@@ -266,6 +266,7 @@ typedef struct {
   uint32_t scope_id;
   uint32_t param_count;
   femu_slice_t params[FEMU_CEL_MAX_FN_ARGS];
+  bool database_param;
   uint32_t let_count;
   cel_let_compiled_t lets[FEMU_CEL_MAX_LET_BINDINGS];
   size_t declaration;
@@ -307,6 +308,7 @@ typedef struct {
 } cel_service_compiled_t;
 
 typedef struct {
+  bool captures_database;
   uint32_t parent_scope_id; /* `UINT32_MAX` for root */
   uint32_t cap_bind_count;  /* Lexical outer match captures visible in this scope */
 } cel_scope_info_t;
@@ -325,6 +327,7 @@ struct femu_cel_ruleset {
 
   cel_scope_info_t *scopes;
   uint32_t scope_count, scope_cap;
+  bool local_database, warned_database;
 
   cel_fn_compiled_t *fns;
   uint32_t fn_count, fn_cap;
@@ -1369,6 +1372,7 @@ static uint32_t alloc_scope(femu_cel_ruleset_t *rs, uint32_t parent, uint32_t ca
     rs->scope_cap = cap;
   }
   uint32_t id = rs->scope_count++;
+  rs->scopes[id].captures_database = parent != UINT32_MAX && rs->scopes[parent].captures_database;
   rs->scopes[id].parent_scope_id = parent;
   rs->scopes[id].cap_bind_count = cap_bind_count;
   return id;
@@ -1486,7 +1490,10 @@ static bool parse_function_decl(cel_parser_t *p, uint32_t scope_id) {
   fn->name = fname;
   fn->scope_id = scope_id;
   fn->param_count = pcnt;
-  for (uint32_t i = 0U; i < pcnt; i++) fn->params[i] = params[i];
+  for (uint32_t i = 0U; i < pcnt; i++) {
+    fn->params[i] = params[i];
+    fn->database_param |= femu_slice_eq(params[i], femu_slice_from_cstr("database"));
+  }
   fn->let_count = lcnt;
   for (uint32_t i = 0U; i < lcnt; i++) {
     fn->lets[i].name = let_names[i];
@@ -1602,6 +1609,11 @@ static bool parse_match_block(cel_parser_t *p,
 
   uint32_t my_scope = alloc_scope(p->rs, parent_scope_id, new_caps);
   if (my_scope == UINT32_MAX) return p_fail(&p->err, &p->err_offset, FEMU_CEL_ERR_OOM, m_at);
+
+  for (uint32_t i = 0U; i < scnt; i++) {
+    if ((segs[i].kind == CEL_PSEG_CAPTURE || segs[i].kind == CEL_PSEG_WILDCARD_REC) &&
+        femu_slice_eq(segs[i].text, femu_slice_from_cstr("database"))) p->rs->scopes[my_scope].captures_database = true;
+  }
 
   if (!expect_punct(p, '{')) return false;
 
@@ -1987,6 +1999,11 @@ static bool compile_expr_bc(femu_cel_ruleset_t *rs, uint32_t scope_id, const cel
     if (!positions) return false;
     rs->positions = positions;
     rs->position_cap = cap;
+  }
+  if (e->kind == CEL_AST_IDENT && !rs->warned_database && !rs->local_database &&
+      !rs->scopes[scope_id].captures_database && femu_slice_eq(e->u.str_v, femu_slice_from_cstr("database"))) {
+    fprintf(stderr, "Rules warning at %u:%u: Invalid variable name: database.\n", e->line, e->col);
+    rs->warned_database = true;
   }
   uint32_t id = rs->expression_count++;
   uint32_t entry = rs->code_count;
@@ -2386,6 +2403,7 @@ static femu_cel_err_t compile_source(femu_slice_t source, bool lone_surrogates_p
   /* Compile all functions & `allow` conditions into flat bytecode */
   for (uint32_t i = 0U; i < rs->fn_count; i++) {
     cel_fn_compiled_t *fn = &rs->fns[i];
+    rs->local_database = fn->database_param;
     for (uint32_t l = 0U; l < fn->let_count; l++) {
       fn->lets[l].entry_pc = rs->code_count;
       if (!compile_expr_bc(rs, fn->scope_id, fn->let_asts[l]) ||
@@ -2394,6 +2412,7 @@ static femu_cel_err_t compile_source(femu_slice_t source, bool lone_surrogates_p
         femu_cel_destroy(rs);
         return cerr;
       }
+      rs->local_database |= femu_slice_eq(fn->lets[l].name, femu_slice_from_cstr("database"));
     }
     fn->body_pc = rs->code_count;
     if (!compile_expr_bc(rs, fn->scope_id, fn->body_ast) ||
@@ -2403,6 +2422,7 @@ static femu_cel_err_t compile_source(femu_slice_t source, bool lone_surrogates_p
       return cerr;
     }
   }
+  rs->local_database = false;
   for (uint32_t s = 0U; s < rs->service_count; s++) {
     if (!compile_match_blocks_bc(rs, rs->services[s].blocks, rs->services[s].block_count)) {
       femu_cel_err_t cerr = rs->compile_err != FEMU_CEL_OK ? rs->compile_err : FEMU_CEL_ERR_OOM;
@@ -3150,7 +3170,6 @@ typedef struct {
 
   femu_cel_val_t req_map;
   femu_cel_val_t res_val;
-  femu_slice_t db_seg;
   bool absent_resource_used;
 
   cel_named_binding_t match_binds[FEMU_CEL_MAX_PATH_CAPTURES + 4U];
@@ -4646,9 +4665,6 @@ static femu_cel_val_t run_vm_at(cel_vm_t *vm, uint32_t entry_pc) {
             vm->absent_resource_used = true;
           }
           vm->vstack[vm->vsp++] = vm->res_val;
-        } else if (femu_slice_eq(name, femu_slice_from_cstr("database")) &&
-                   vm->req->service == FEMU_CEL_SERVICE_FIRESTORE) {
-          vm->vstack[vm->vsp++] = make_str_val(vm->db_seg);
         } else if (femu_slice_eq(name, femu_slice_from_cstr("math"))) {
           femu_cel_val_t nv = {.kind = FEMU_CEL_VAL_NAMESPACE};
           nv.u.ns_id = CEL_NS_MATH;
@@ -5017,13 +5033,12 @@ static femu_cel_val_t run_vm_at(cel_vm_t *vm, uint32_t entry_pc) {
         uint16_t argc = in->argc;
         if (vm->vsp < argc) return make_hard_err();
         femu_cel_val_t *args = &vm->vstack[vm->vsp - argc];
-        bool soft = false;
+        /* Soft errors travel with the binding, just as they do for a let. */
         for (uint16_t i = 0U; i < argc; i++) {
           if (args[i].kind == FEMU_CEL_VAL_HARD_ERR) return make_hard_err();
-          if (args[i].kind == FEMU_CEL_VAL_SOFT_ERR) soft = true;
         }
         const cel_fn_compiled_t *fn = &vm->rs->fns[in->a];
-        if (soft || argc != fn->param_count) {
+        if (argc != fn->param_count) {
           vm->vsp -= argc;
           vm->vstack[vm->vsp++] = make_soft_err();
           break;
@@ -5523,13 +5538,6 @@ femu_cel_err_t femu_cel_evaluate(const femu_cel_ruleset_t *rules,
   vm->doc_reads_max = femu_cel_budget_or(req->max_doc_reads, req->service == FEMU_CEL_SERVICE_STORAGE
                                                                  ? FEMU_CEL_DOC_READS_STORAGE
                                                                  : FEMU_CEL_DOC_READS_SINGLE);
-
-  if (req->service == FEMU_CEL_SERVICE_FIRESTORE && req->path_seg_count >= 2U &&
-      femu_slice_eq(req->path_segs[0], femu_slice_from_cstr("databases"))) {
-    vm->db_seg = req->path_segs[1];
-  } else {
-    vm->db_seg = femu_slice_from_cstr("(default)");
-  }
 
   /* Build `resource` (`null` when absent) */
   if (req->has_existing_resource && req->existing_resource != NULL) {
