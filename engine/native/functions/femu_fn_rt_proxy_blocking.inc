@@ -1287,8 +1287,9 @@ void femu_fn_runtime_handle_rewrite(femu_fn_runtime_t *rt, femu_conn_t *client_c
      * `add_strict_forwarding_headers`); the caller's own fields were dropped above. */
     char peer[INET6_ADDRSTRLEN];
     if (rt_peer_address(client_conn, peer, sizeof(peer))) fn_db_printf(&ureq, "X-Forwarded-For: %s\r\n", peer);
+    /* Cloud Run / Firebase Functions production always serves HTTPS, so strict sends X-Forwarded-Proto: https. */
     static const char *const proto[] = {"X-Forwarded-Proto: http\r\n", "X-Forwarded-Proto: https\r\n"};
-    fn_db_puts(&ureq, proto[(unsigned)femu_fn_rt_forward_https(rt->srv->services.profile.production_exact)]);
+    fn_db_puts(&ureq, proto[(unsigned)femu_fn_rt_forward_https(true)]);
   }
   const bool python_target = rt->is_python || rt->sources[rt->owner[def - rt->registry.defs]].python;
   const bool custom_runner = rt->runner_argc != 0U;

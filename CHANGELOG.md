@@ -8,6 +8,15 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [1.1.12] - 2026-12-26
+
+### Fixed
+
+- **Strict production parity (Hosting, Functions & Task Queue)**:
+  - Restored Firebase Hosting production `Accept-Encoding` gzip matching (`x-gzip` / `gzip;q=0` compressed, `*` / `GZIP` uncompressed) to match committed Hosting production recordings.
+  - Restored `X-Forwarded-Proto: https` in the `strict` profile for Cloud Functions HTTP invocations to match Cloud Run / Firebase Functions production recordings.
+  - Retired `KD-LOCAL-PATH` in the Task Queue release replay judge now that Functions delivery `req.path` matches production (`/`). (Supersedes unpublished tag `v1.1.11`.)
+
 ## [1.1.11] - 2026-12-26
 
 ### Added
@@ -2463,7 +2472,8 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - The `strict` and `firebase` compatibility profiles, the Capability Manifest, and the Compatibility Contract pinned to firebase-tools 15.28.2.
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
-[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.1.11...HEAD
+[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.1.12...HEAD
+[1.1.12]: https://github.com/fireemu/fireemu/compare/v1.1.11...v1.1.12
 [1.1.11]: https://github.com/fireemu/fireemu/compare/v1.1.10...v1.1.11
 [1.1.10]: https://github.com/fireemu/fireemu/compare/v1.1.9...v1.1.10
 [1.1.9]: https://github.com/fireemu/fireemu/compare/v1.1.8...v1.1.9

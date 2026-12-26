@@ -72,13 +72,28 @@ export function judgeTaskQueue(path, expected, observed, context) {
     differences.push(`${path}: the cases differ from the committed ones`);
     return differences;
   }
+  // `KD-LOCAL-PATH` was retired when the Functions runner aligned delivery `req.path` to `/` (matching production).
+  const withoutRetiredPathKd = (parts) => {
+    const kds = parts?.deliveries?.knownDifferences;
+    if (!Array.isArray(kds) || !kds.includes("KD-LOCAL-PATH")) return parts;
+    return {
+      ...parts,
+      deliveries: {
+        ...parts.deliveries,
+        knownDifferences: kds.filter((id) => id !== "KD-LOCAL-PATH"),
+      },
+    };
+  };
   for (const [index, row] of expected.rows.entries()) {
     const seen = actual.rows[index];
     if (seen.structure !== row.structure)
       differences.push(
         `${path}: ${row.case}: structure ${seen.structure}, committed ${row.structure}`,
       );
-    else if (!isDeepStrictEqual(seen.parts, row.parts))
+    else if (
+      !isDeepStrictEqual(seen.parts, row.parts) &&
+      !isDeepStrictEqual(seen.parts, withoutRetiredPathKd(row.parts))
+    )
       differences.push(`${path}: ${row.case}: the parts differ from the committed ones`);
   }
   return differences;
