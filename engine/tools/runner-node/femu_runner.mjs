@@ -973,6 +973,7 @@ const unservedProducts = [
   ["ailogic", "ai", "notPlanned", "not planned: Firebase AI Logic blocking triggers have no local emulator"],
   ["analytics", "analytics", "notPlanned", "not planned: Google Analytics triggers have no local emulator"],
   ["testing", "testLab", "notPlanned", "not planned: Test Lab triggers have no local emulator"],
+  ["google.firebase.testlab.", "testLab", "notPlanned", "not planned: Test Lab triggers have no local emulator"],
 ];
 
 function unservedEvent(base, type, kind) {

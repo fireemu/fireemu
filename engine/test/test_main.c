@@ -13749,16 +13749,16 @@ static void check_functions_task_retry(void) {
     CHECK(out->task_previous_response == (task && status != 0U ? status : 409U));
     CHECK(out->task_execution_count == (task && status == 404U ? 3U : 2U));
     if (!terminal) {
-      uint64_t due = task ? (extended ? 4500U : 2000U) : 11000U;
+      uint64_t due = task ? (extended ? 4000U : 1000U) : 11000U;
       CHECK(out->next_due_ms == due);
       CHECK(femu_fn_outbox_promote_due_retries_at(&ob, 10000U, due - 1U) == 0U);
       if (task && extended && status == 0U) {
-        CHECK(femu_fn_outbox_promote_due_retries_at(&ob, 10000U, due + 1U) == 0U);
+        CHECK(femu_fn_outbox_promote_due_retries_at(&ob, 10000U, 4501U) == 0U);
         CHECK(ob.active_count == 0U && ob.retry_waiting_count == 0U);
       } else {
         CHECK(femu_fn_outbox_promote_due_retries_at(&ob, task ? 10000U : due, due) == 1U);
         if (task && extended) {
-          CHECK(femu_fn_outbox_lease_and_start_next_at(&ob, 10001U, femu_i128_zero(), due + 1U) == NULL);
+          CHECK(femu_fn_outbox_lease_and_start_next_at(&ob, 10001U, femu_i128_zero(), 4501U) == NULL);
           CHECK(ob.active_count == 0U && ob.pending_count == 0U);
           CHECK(ob.history[0].state == FEMU_FN_EV_CANCELLED && ob.history[0].attempt == 1U);
         } else if (task) {
@@ -13831,19 +13831,21 @@ static void check_functions_task_manifest(void) {
   CHECK(!femu_fn_registry_load_manifest_json(&registry, unknown_scope, sizeof(unknown_scope) - 1U,
                                             NULL, 0, error, sizeof(error)));
   CHECK(strstr(error, "unknown scope") != NULL);
-  /* A name belongs to one export. Its entries differ only by region. */
+  /* Only the same region and name collide, even with different handlers. */
   const char *repeated[] = {
       "\"trigger\":{\"type\":\"http\"}",
       "\"region\":\"europe-west1\",\"trigger\":{\"type\":\"tasks\"}",
       "\"region\":\"europe-west1\",\"entryPoint\":\"other\",\"trigger\":{\"type\":\"http\"}",
   };
   for (size_t i = 0U; i < sizeof(repeated) / sizeof(repeated[0]); i++) {
-    char invalid[256];
-    int len = snprintf(invalid, sizeof(invalid),
+    char manifest[256];
+    int len = snprintf(manifest, sizeof(manifest),
                        "{\"functions\":[{\"name\":\"dup\",\"trigger\":{\"type\":\"http\"}},{\"name\":\"dup\",%s}]}", repeated[i]);
-    CHECK(len > 0 && (size_t)len < sizeof(invalid));
-    CHECK(!femu_fn_registry_load_manifest_json(&registry, invalid, (size_t)len, NULL, 0, error, sizeof(error)));
-    CHECK(strstr(error, "declared twice") != NULL);
+    CHECK(len > 0 && (size_t)len < sizeof(manifest));
+    bool accepted = femu_fn_registry_load_manifest_json(&registry, manifest, (size_t)len, NULL, 0, error, sizeof(error));
+    CHECK(accepted == (i != 0U));
+    if (!accepted) CHECK(strstr(error, "declared twice") != NULL);
+    else CHECK(femu_fn_registry_find(&registry, "dup", "europe-west1") != NULL);
   }
   const char two_regions[] =
       "{\"functions\":[{\"name\":\"both\",\"region\":\"us-west1\",\"trigger\":{\"type\":\"http\"}},"
@@ -16372,6 +16374,16 @@ static FEMU_TEST_NOINLINE void test_m7_mutation_boundary_edges(void) {
 
     femu_fn_schedule_t sc;
     char err[128] = {0};
+    int64_t run = 0;
+    CHECK(femu_fn_schedule_parse("every 5 minutes from 10:00 to 14:00", "UTC", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_next_after(&sc, 36000000, &run) && run == 36300000);
+    CHECK(femu_fn_schedule_parse("every 2 hours from 10:00 to 14:00", "UTC", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_next_after(&sc, 43200000, &run) && run == 50400000);
+    CHECK(femu_fn_schedule_next_after(&sc, 50400000, &run) && run == 122400000);
+    CHECK(femu_fn_schedule_parse("every 2 hours synchronized", "Asia/Tokyo", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_next_after(&sc, 0, &run) && run == 3600000);
+    CHECK(!femu_fn_schedule_parse("every 5 minutes from 24:00 to 14:00", "UTC", &sc, err, sizeof(err)));
+    CHECK(!femu_fn_schedule_parse("every 5 hours synchronized", "UTC", &sc, err, sizeof(err)));
     /* Digit & length boundaries in `fn_parse_u32_strict` (`len == 9` vs `len == 10`, `'/'`, `':'`, `'0'`, `'9'`) */
     CHECK(!femu_fn_schedule_parse("every 1234567890 hours", "UTC", &sc, err, sizeof(err)));
     CHECK(!femu_fn_schedule_parse("every 0 minutes", "UTC", &sc, err, sizeof(err)));

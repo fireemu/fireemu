@@ -154,6 +154,8 @@ typedef struct {
   bool dow_restricted;
   /* Groc `every N minutes|hours`: */
   uint64_t interval_ms;
+  uint32_t window_start, window_end; /* Inclusive local minutes since midnight. */
+  bool windowed;
   bool synchronized; /* `synchronized` keyword -> top-of-day anchor */
   /* Groc `1,15 of jan,jul HH:MM` & `1st,3rd friday of month|quarter HH:MM`: */
   uint32_t groc_dom_mask;     /* bits 1..31 */

@@ -1006,16 +1006,19 @@ test("the callers of a lone shared worker stay connected until the supervisor ex
   }
 });
 
-test("a codebase may deploy one export to several regions, but two codebases may not share a name", async () => {
+test("codebases can share a name only in disjoint regions", async () => {
   const folder = await mkdtemp(join(tmpdir(), "femu-regions-"));
   const functions = ["us-west1", "us-east1"].map(region => ({ name: "alpha", region, generation: 2, trigger: { type: "http" } }));
-  const start = async names => {
+  const start = async (names, split = false) => {
     const stdin = new PassThrough();
     const sent = [];
     const sources = names.map(name => ({ name, source: folder, ignore: [], secrets: {} }));
-    const spawnImpl = () => {
+    const spawnImpl = (_, args) => {
+      const other = args.includes("other");
+      const entries = split ? [{ ...functions[0], region: other ? "europe-west1" : "us-central1",
+        trigger: other ? { type: "firestore" } : { type: "http", callable: true } }] : functions;
       const child = makeFakeChild();
-      queueMicrotask(() => child.sendToParent({ type: "hello", httpPort: 0, manifest: { codebase: "default", functions } }));
+      queueMicrotask(() => child.sendToParent({ type: "hello", httpPort: 0, appCheck: { instrumentation: other ? "partial" : "ok" }, manifest: { codebase: "default", functions: entries } }));
       return child;
     };
     try {
@@ -1027,13 +1030,16 @@ test("a codebase may deploy one export to several regions, but two codebases may
           if (message.type === "sources:refresh") queueMicrotask(() => stdin.write(encodeFrame({ type: "sources:plan", sources })));
         },
       });
-      return sent.find(message => message.type === "hello").manifest.functions;
+      const hello = sent.find(message => message.type === "hello");
+      if (split) assert.equal(hello.appCheck.instrumentation, "ok");
+      return hello.manifest.functions;
     } finally {
       stdin.write(encodeFrame({ type: "shutdown" }));
     }
   };
   try {
     assert.deepEqual(await start(["default"]), functions);
+    assert.deepEqual((await start(["default", "other"], true)).map(fn => fn.region), ["us-central1", "europe-west1"]);
     await assert.rejects(start(["default", "other"]), /Duplicate function name across codebases: alpha/);
   } finally {
     await rm(folder, { recursive: true, force: true });
@@ -1232,4 +1238,47 @@ for (const isolated of [false, true]) test(`publishing one source resets only it
   cooldowns[3]();
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(sent.length, liveReports);
+});
+
+for (const [scenario, regions, plan, expected] of [
+  ["distinct secrets", ["us-central1", "us-east1"],
+    [{ region: "us-central1", secrets: ["WEST"] }, { region: "us-east1", secrets: ["EAST"] }],
+    [["us-central1", "west", undefined], ["us-east1", undefined, "east"]]],
+  ["omitted secrets", ["us-central1", "us-east1"],
+    [{ region: "us-central1", secrets: ["WEST"] }, { region: "us-east1" }],
+    [["us-central1", "west", undefined], ["us-east1", undefined, undefined]]],
+  ["default region with a single export", ["us-east1"],
+    [{ region: "us-central1", secrets: ["WEST"] }], [["us-east1", "west", undefined]]],
+]) test("configured regions receive only their own secrets: " + scenario, async () => {
+  const stdin = new PassThrough();
+  const observed = [];
+  const functions = regions.map(region => ({
+    name: "alpha", region, generation: 2, trigger: { type: "pubsub" },
+  }));
+  await supervise({
+    Reader: TestReader, stdin, admitted: () => true, exit: () => {}, onSigterm: () => {},
+    localSecrets: new Map([["WEST", "west"], ["EAST", "east"]]),
+    send: message => {
+      if (message.type === "isolation:discovery") stdin.write(encodeFrame({
+        type: "isolation:plan", functions: plan.map(entry => ({ name: "alpha", ...entry })),
+      }));
+    },
+    spawnImpl: (_, args, { env }) => {
+      const child = makeFakeChild((msg, worker) => {
+        if (msg.type !== "invoke") return;
+        observed.push([msg.region, env.WEST, env.EAST]);
+        worker.sendToParent({ type: "result", invocationId: msg.invocationId, ok: true });
+      });
+      queueMicrotask(() => child.sendToParent({ type: "hello", httpPort: 0, manifest: { functions } }));
+      return child;
+    },
+  });
+  try {
+    for (const { region } of functions)
+      stdin.write(encodeFrame({ type: "invoke", invocationId: region, function: "alpha", region }));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(observed.sort(), expected);
+  } finally {
+    stdin.write(encodeFrame({ type: "shutdown" }));
+  }
 });

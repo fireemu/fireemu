@@ -77,6 +77,18 @@ async function withRunner(source, body, env = {}, modules) {
   }
 }
 
+test("Test Lab v2 is a known unserved product", async () => {
+  await withRunner(`
+    exports.matrix = () => {};
+    exports.matrix.__endpoint = { platform: "gcfv2", eventTrigger: {
+      eventType: "google.firebase.testlab.testMatrix.v1.completed", eventFilters: {}
+    }};
+  `, async manifest => {
+    assert.equal(manifest.ignored[0].triggerType, "testLab");
+    assert.equal(manifest.ignored[0].scope, "notPlanned");
+  });
+});
+
 const REGIONS = ["us-west1", "us-east1"];
 
 test("every declared region of an export is registered and served", async () => {

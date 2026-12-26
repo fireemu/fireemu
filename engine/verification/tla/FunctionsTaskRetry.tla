@@ -21,14 +21,18 @@ Tick ==
   /\ now' = now + 1
   /\ UNCHANGED <<wallBeforeSchedule, attempt, phase, due, attemptStart, previous, executions, outcomes>>
 
+Delay(n) == 2 ^ (n - 1)
+Doubled(n) == 2 ^ n
 Fail(status) ==
   /\ phase = "running"
   /\ phase' = "waiting"
-  /\ due' = now + 2 * attempt
+  /\ due' = now + Delay(attempt)
   /\ previous' = IF status # 0 \/ ForgetResponse THEN status ELSE previous
   /\ executions' = IF status > 0 /\ status < 500 THEN executions + 1 ELSE executions
   /\ outcomes' = Append(outcomes, status)
   /\ UNCHANGED <<wallBeforeSchedule, now, attempt, attemptStart>>
+
+FirstBackoff == phase = "running" /\ attempt = 1 => \A status \in {0, 404, 503} : ENABLED (Fail(status) /\ due' = now + 1)
 
 PromoteRetry ==
   /\ phase = "waiting"

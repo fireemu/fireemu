@@ -111,4 +111,13 @@ static inline int64_t femu_fn_cron_resume(int64_t base, bool minutes, bool found
   return base + (found ? (int64_t)bit * 3600LL : 86400LL);
 }
 
+/* Local minute in an inclusive daily window, anchored at its first minute. */
+static inline bool femu_fn_window_match(uint32_t minute, uint32_t first, uint32_t last, uint64_t step)
+  _requires(step > 0)
+  _ensures(step > 0 ==> return == (minute >= first && minute <= last && ((_specint)minute - first) % step == 0))
+{
+  if (minute < first || minute > last) return false;
+  return (uint64_t)(minute - first) % step == 0U;
+}
+
 #endif

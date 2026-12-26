@@ -15,6 +15,32 @@ from .manifest import build_manifest
 from .serve import HTTP_TRIGGERS, start_server
 
 
+def validate_params(local_secrets, functions=()):
+    """Check SDK declarations before publishing the codebase, without exposing secret values."""
+    from firebase_functions import params
+
+    missing = []
+    secrets = set()
+    for function in functions:
+        declarations = function.__firebase_endpoint__.secretEnvironmentVariables
+        if isinstance(declarations, list):
+            secrets.update(item["key"] for item in declarations if item.get("key"))
+    for name, param in params._params.items():
+        if isinstance(param, params.SecretParam):
+            secrets.add(name)
+        elif type(param).__name__ in {"StringParam", "IntParam", "FloatParam", "_FloatParam", "BoolParam", "ListParam"}:
+            if param.default is None and name not in os.environ:
+                missing.append(name)
+    secrets.difference_update(local_secrets, os.environ)
+    errors = []
+    if missing:
+        errors.append("set required parameters in .env: " + ", ".join(sorted(missing)))
+    if secrets:
+        errors.append("set required secrets in .secret.local: " + ", ".join(sorted(secrets)))
+    if errors:
+        raise ValueError("; ".join(errors))
+
+
 def _parse(argv):
     parser = argparse.ArgumentParser(prog="runner.py")
     parser.add_argument("--source", required=True)
@@ -151,7 +177,8 @@ def run(argv) -> int:
     # does not see the channel that carried them, nor the key to this runner's HTTP port.
     os.environ.pop("FIREEMU_RUNNER_SECRET", None)
     try:
-        gate = EnvironmentGate(load_local_secrets(os.environ))
+        local_secrets = load_local_secrets(os.environ)
+        gate = EnvironmentGate(local_secrets)
     except ValueError as error:
         sys.stderr.write(f"[functions] {error}\n")
         return 1
@@ -175,6 +202,8 @@ def run(argv) -> int:
         return 1
     try:
         functions = load_codebase(args.source)
+        if not args.function:
+            validate_params(local_secrets, functions.values())
     except BaseException as error:
         if os.environ.get("FIREEMU_SNAPSHOT_SOURCE") or os.environ.get("FIREEMU_PYTHON_REPORT_DISCOVERY"):
             writer.write({"type": "python:failure", "message": diagnostics.discovery_failure(error, args.source, args.function)})

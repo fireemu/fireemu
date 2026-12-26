@@ -326,11 +326,14 @@ class Generation:
 
 def _worker_specs(functions):
     # Regional entries share one process and its complete manifest.
-    seen = set()
+    workers = {}
     for item in functions:
-        if item["name"] not in seen:
-            seen.add(item["name"])
-            yield item
+        name = item["name"]
+        first = workers.setdefault(name, item)
+        for field in ("secrets", "entryPoint", "signature"):
+            if first.get(field) != item.get(field):
+                raise ValueError(f"Conflicting regional {field} for Python function {name} with isolation=function")
+    return workers.values()
 
 
 def supervise(args):
@@ -594,6 +597,12 @@ def supervise(args):
                     if "variables" not in settings:
                         raise ValueError("invalid Functions dotenv")
                     environment = {**settings["variables"], **os.environ}
+                    database = settings["variables"].get("FIREBASE_DATABASE_EMULATOR_HOST")
+                    if database and environment.get("FIREBASE_DATABASE_EMULATOR_HOST") == "127.0.0.1:1":
+                        environment["FIREBASE_DATABASE_EMULATOR_HOST"] = database
+                        config = json.loads(environment["FIREBASE_CONFIG"])
+                        config["databaseURL"] = f"https://{config['projectId']}-default-rtdb.firebaseio.com"
+                        environment["FIREBASE_CONFIG"] = json.dumps(config)
                     environment["FIREEMU_LOCAL_SECRETS_JSON"] = json.dumps(settings["secrets"])
                     environment.update(FIREEMU_ORIGINAL_SOURCE=str(source), FIREEMU_SNAPSHOT_SOURCE=str(candidate.root),
                                        PYTHONPATH=str(candidate.root))

@@ -558,6 +558,16 @@ bool femu_fn_dotenv_parse(const char *content,
   if (validate_keys) {
     char kerr[256];
     for (size_t i = 0U; i < staged.count; i++) {
+      if (!is_secret && !strcmp(staged.entries[i].key, "FIREBASE_DATABASE_EMULATOR_HOST")) {
+        /* This authority is embedded in the worker's JSON database URL. */
+        const char *host = staged.entries[i].value;
+        if (strlen(host) > 260U || host[strspn(host, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_:[]")]) {
+          fn_set_err(err_buf, err_cap, "Invalid FIREBASE_DATABASE_EMULATOR_HOST");
+          femu_fn_env_destroy(&staged);
+          return false;
+        }
+        continue;
+      }
       if (!femu_fn_env_validate_user_key(
               false, staged.entries[i].key, strlen(staged.entries[i].key), kerr, sizeof(kerr))) {
         fn_set_err(err_buf,
@@ -1191,32 +1201,35 @@ bool femu_fn_schedule_parse(const char *expr,
     out->interval_ms = 60000ULL;
     return true;
   }
-  if (w_count == 3U && fn_ascii_ieq_n(w_ptrs[0], w_lens[0], "every")) {
+  if ((w_count == 3U || w_count == 4U || w_count == 7U) && fn_ascii_ieq_n(w_ptrs[0], w_lens[0], "every")) {
     uint32_t n = 0U;
     if (femu_fn_digits_u32((const uint8_t *)w_ptrs[1], w_lens[1], &n)) {
-      if ((fn_ascii_ieq_n(w_ptrs[2], w_lens[2], "minutes") ||
-           fn_ascii_ieq_n(w_ptrs[2], w_lens[2], "mins") ||
-           fn_ascii_ieq_n(w_ptrs[2], w_lens[2], "minute"))) {
-        uint64_t every = femu_fn_every_ms(n, false);
-        if (every != 0U) {
-          out->kind = FEMU_FN_SCHED_INTERVAL;
-          out->interval_ms = every;
-          return true;
-        }
-        fn_set_err(err_buf, err_cap, "unrecognised schedule \"%.*s\"", (int)len, expr);
-        return false;
+      bool hours = fn_ascii_ieq_n(w_ptrs[2], w_lens[2], "hours") || fn_ascii_ieq_n(w_ptrs[2], w_lens[2], "hour");
+      bool minutes = fn_ascii_ieq_n(w_ptrs[2], w_lens[2], "minutes") || fn_ascii_ieq_n(w_ptrs[2], w_lens[2], "mins") ||
+                     fn_ascii_ieq_n(w_ptrs[2], w_lens[2], "minute");
+      uint64_t every = femu_fn_every_ms(n, hours);
+      bool valid = (hours || minutes) && every != 0U;
+      if (w_count == 4U) {
+        valid = valid && fn_ascii_ieq_n(w_ptrs[3], w_lens[3], "synchronized") && 86400000ULL % every == 0U;
+        out->synchronized = true;
+        out->window_end = 1439U;
+      } else if (w_count == 7U) {
+        uint32_t h1 = 0U, m1 = 0U, h2 = 0U, m2 = 0U;
+        valid = valid && fn_ascii_ieq_n(w_ptrs[3], w_lens[3], "from") && fn_ascii_ieq_n(w_ptrs[5], w_lens[5], "to") &&
+                femu_fn_groc_time((const uint8_t *)w_ptrs[4], w_lens[4], &h1, &m1) &&
+                femu_fn_groc_time((const uint8_t *)w_ptrs[6], w_lens[6], &h2, &m2);
+        out->window_start = h1 * 60U + m1;
+        out->window_end = h2 * 60U + m2;
+        valid = valid && out->window_start <= out->window_end;
       }
-      if (fn_ascii_ieq_n(w_ptrs[2], w_lens[2], "hours") ||
-          fn_ascii_ieq_n(w_ptrs[2], w_lens[2], "hour")) {
-        uint64_t every = femu_fn_every_ms(n, true);
-        if (every != 0U) {
-          out->kind = FEMU_FN_SCHED_INTERVAL;
-          out->interval_ms = every;
-          return true;
-        }
-        fn_set_err(err_buf, err_cap, "unrecognised schedule \"%.*s\"", (int)len, expr);
-        return false;
+      if (valid) {
+        out->kind = FEMU_FN_SCHED_INTERVAL;
+        out->interval_ms = every;
+        out->windowed = w_count != 3U;
+        return true;
       }
+      fn_set_err(err_buf, err_cap, "unrecognised schedule \"%.*s\"", (int)len, expr);
+      return false;
     }
   }
 
@@ -1516,7 +1529,7 @@ bool femu_fn_schedule_next_after(const femu_fn_schedule_t *sched,
   if (!sched || !out_next_ms) return false;
   int64_t after_secs = femu_fn_div_euclid(after_epoch_ms, 1000);
 
-  if (sched->kind == FEMU_FN_SCHED_INTERVAL) {
+  if (sched->kind == FEMU_FN_SCHED_INTERVAL && !sched->windowed) {
     int64_t next_secs = 0;
     if (!femu_fn_interval_next(after_secs, sched->interval_ms, &next_secs)) return false;
     *out_next_ms = next_secs * 1000LL;
@@ -1527,6 +1540,18 @@ bool femu_fn_schedule_next_after(const femu_fn_schedule_t *sched,
   if (!femu_fn_next_minute(fn_tz_local_of(sched, after_secs), &local)) return false;
   int64_t span = 8LL * 366LL * 86400LL;
   int64_t limit = femu_fn_sat_add(local, span);
+
+  if (sched->windowed) {
+    uint64_t step = sched->interval_ms / 60000U;
+    if (step == 0U) return false;
+    for (; local < limit; local += 60LL) {
+      uint32_t minute = (uint32_t)((local - femu_fn_floor_to(local, 86400)) / 60LL);
+      if (!femu_fn_window_match(minute, sched->window_start, sched->window_end, step)) continue;
+      int64_t utc = 0;
+      if (fn_tz_utc_of(sched, local, &utc) && utc > after_secs) return femu_fn_seconds_ms(utc, out_next_ms);
+    }
+    return false;
+  }
 
   while (local < limit) {
     int64_t year = 0;
@@ -2346,9 +2371,8 @@ bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
   for (uint32_t i = 0U; i < reg->count; i++) {
     for (uint32_t j = 0U; j < i; j++) {
       const femu_fn_def_t *a = &reg->defs[j], *b = &reg->defs[i];
-      /* One export may be deployed to several regions. Two different functions may not share a name. */
-      if (strcmp(a->name, b->name) == 0 &&
-          (strcmp(a->region, b->region) == 0 || a->kind != b->kind || strcmp(a->entry_point, b->entry_point) != 0)) {
+      /* A deployed function is identified by its region and name. */
+      if (strcmp(a->name, b->name) == 0 && strcmp(a->region, b->region) == 0) {
         current = b->name;
         fn_set_err(err_buf, err_cap, "function %s declared twice", reg->defs[i].name);
         goto fail;
@@ -3061,7 +3085,7 @@ bool femu_fn_outbox_complete_at(femu_fn_outbox_t *ob, uint64_t seq_id, bool ok, 
     if (FemuFunctionsSpec_fn_event_is_terminal(st)) {
       fn_outbox_retire_active_at(ob, i);
     } else {
-      uint64_t backoff = rec->task_dispatch ? fn_task_backoff_ms(&rec->retry, rec->attempt - (rec->task_strict ? 1U : 0U))
+      uint64_t backoff = rec->task_dispatch ? fn_task_backoff_ms(&rec->retry, rec->attempt - 1U)
                                             : femu_fn_retry_backoff_for_failure(&rec->retry, rec->attempt);
       if (rec->task_dispatch) backoff = femu_fn_task_retry_gap(rec->task_production_gaps, rec->attempt, backoff);
       uint64_t due = femu_fn_saturating_time(femu_fn_event_clock(rec->task_dispatch, task_now_ms, now_ms), backoff);

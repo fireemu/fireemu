@@ -2039,6 +2039,8 @@ static bool rt_cb_auth_blocking(void *ctx,
         fn_db_init(&kill_msg, 128U);
         fn_db_puts(&kill_msg, "{\"type\":\"worker:recycle\",\"function\":");
         fn_db_put_json_str(&kill_msg, def->name, strlen(def->name));
+        fn_db_puts(&kill_msg, ",\"region\":");
+        fn_db_put_json_str(&kill_msg, def->region, strlen(def->region));
         char rbuf[64];
         (void)snprintf(rbuf, sizeof(rbuf), ",\"requestId\":\"%" PRIu64 "\"", blocking_req_id);
         fn_db_puts(&kill_msg, rbuf);
