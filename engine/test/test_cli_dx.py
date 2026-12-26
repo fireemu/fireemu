@@ -86,6 +86,84 @@ class Hints(unittest.TestCase):
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("FIREBASE_", "FIREEMU_", "FIRESTORE_", "GCLOUD_"))}
         self.env["TMPDIR"] = str(self.tmp)
 
+    def test_virtual_task_deadline_hint(self):
+        self.env["FIREEMU_RUNNER_NODE"] = str(Path(__file__).resolve().parents[1] / "tools/runner-node/femu_runner.mjs")
+        (self.root / "package.json").write_text('{"main":"index.js"}')
+        (self.root / "index.js").write_text(
+            "exports.work = (req, res) => setTimeout(() => res.status(500).end(), 1000);"
+            "exports.work.__endpoint = {platform:'gcfv2',taskQueueTrigger:{retryConfig:{maxAttempts:2,minBackoffSeconds:2,maxBackoffSeconds:2}}};")
+        (self.root / "settings.json").write_text(json.dumps({
+            "schemaVersion": 1, "daemon": {"clock": "frozen", "clockStart": "2026-02-01T08:00:00Z"},
+            "functions": {"source": ".", "clock": {"tasks": "virtual"}}}))
+        with self.up("--only", "functions", "--project", "demo-dx", "--config", "settings.json") as run:
+            queue = f"http://{run['environment']['CLOUD_TASKS_EMULATOR_HOST']}/v2/projects/demo-dx/locations/us-central1/queues/work/tasks"
+            for second in ("09", "02.001"):
+                task = {"scheduleTime": "2026-02-01T08:00:" + second + "Z", "httpRequest": {"body": "eyJkYXRhIjoxfQ=="}}
+                status, body = call("POST", queue, json.dumps({"task": task}))
+                self.assertEqual(status, 200, body)
+            url = run["controlUrl"].split("/v1", 1)[0] + "/v1/sessions/default:awaitIdle"
+            status, body = call("POST", url, '{"timeoutSeconds":0,"scope":"all"}', run["controlToken"])
+            self.assertEqual(status, 504, body)
+            message = json.loads(body)["error"]["message"]
+            self.assertIn("2026-02-01T08:00:02.001", message)
+            self.assertIn("advance by 3 seconds", message)
+            status, body = call("POST", queue, '{"task":{"httpRequest":{"body":"eyJkYXRhIjoyfQ=="}}}')
+            self.assertEqual(status, 200, body)
+            task["scheduleTime"] = "2026-02-01T09:00:00Z"
+            status, body = call("POST", queue, json.dumps({"task": task}))
+            self.assertEqual(status, 200, body)
+            status, body = call("POST", url, '{"scope":"runnable","timeoutSeconds":0}', run["controlToken"])
+            self.assertEqual(status, 504, body)
+            self.assertNotIn("advance by", json.loads(body)["error"]["message"])
+            status, body = call("POST", url, '{"scope":"runnable","timeoutSeconds":5}', run["controlToken"])
+            self.assertEqual(status, 200, body)
+            self.assertEqual(json.loads(body)["tasks"]["reasons"]["retryBackoff"], 1)
+            status, body = call("POST", url, '{"timeoutSeconds":0}', run["controlToken"])
+            self.assertEqual(status, 504, body)
+            message = json.loads(body)["error"]["message"]
+            self.assertIn("2026-02-01T08:00:02", message)
+            self.assertIn("advance by 2 seconds", message)
+
+    def test_remote_config_server_hint(self):
+        cases = [("app.version.matches(['^1'])", 0), ("app.customSignal['v'].matches(['x'])", 0),
+                 ("app.customSignal['v'].contains(['version(x).matches(y)'])", 0), ("version(app.customSignal['v']) >= '1'", 1)]
+        with self.up("--only", "auth", "--project", "demo-dx") as run:
+            base = run["controlUrl"].split("/v1", 1)[0] + "/v1/projects/demo-dx/"
+            headers = {"Authorization": "Bearer " + run["controlToken"], "If-Match": "*", "Content-Type": "application/json"}
+            for expression, expected in cases:
+                template = {"conditions": [{"name": "special", "expression": expression}],
+                            "parameters": {"x": {"defaultValue": {"value": "fallback"}, "conditionalValues": {"special": {"value": "hit"}}}}}
+                with urlopen(Request(base + "remoteConfig", json.dumps(template).encode(), headers, method="PUT"), timeout=5):
+                    pass
+                for _ in range(2):
+                    status, body = call("POST", base + "namespaces/firebase:fetch", "{}", run["controlToken"])
+                    self.assertEqual(status, 200, body)
+                    self.assertEqual(json.loads(body)["entries"]["x"], "fallback")
+                    self.assertEqual((self.root / "up.log").read_text().count("Server Template"), expected, expression)
+
+    def test_exec_environment_help(self):
+        page = self.cli("exec", "--help").stdout
+        for key in ("FIRESTORE", "FIREBASE_AUTH", "FIREBASE_STORAGE", "FIREBASE_DATABASE", "PUBSUB"):
+            self.assertIn(key + "_EMULATOR_HOST", page)
+        self.assertIn("fireemu up --plan --json", page)
+
+    def test_virtual_timer_hint(self):
+        config = self.root / "settings.json"
+        config.write_text(json.dumps({"schemaVersion": 1, "functions": {"source": ".", "clock": {"timers": "virtual"}}}))
+        self.assertIn('functions.clock.date = "virtual"', self.cli("up", "--plan", "--config", config, code=1).stderr)
+
+    def test_busy_port_hint(self):
+        with socket.socket() as busy:
+            busy.bind(("127.0.0.1", 0))
+            busy.listen()
+            for service, value in (("firestore", "0"), ("hub", "auto"), ("ui", "auto"), ("logging", "auto")):
+                with self.subTest(service=service):
+                    flags = PORTS.copy() + ["--ui-port", "auto"]
+                    flag = f"--{service}-port"
+                    flags[flags.index(flag) + 1] = str(busy.getsockname()[1])
+                    error = self.cli("up", "--only", "firestore", *flags, code=1).stderr
+                    self.assertIn(f"{flag} {value}", error)
+
     def test_invalid_up_before_rules(self):
         (self.root / "firebase.json").write_text('{"firestore":{"rules":"firestore.rules"}}')
         (self.root / "firestore.rules").write_text(OPEN_RULES["firestore"][1].replace("if true", "if database == 'x'"))
@@ -869,9 +947,16 @@ Thread(target=server.serve_forever, daemon=True).start()
 
     @unittest.skipUnless(os.environ.get("FEMU_TEST_PYTHON_VENV"), "requires firebase-functions in a Python 3.12 venv")
     def test_python_runner_credentials(self):
+        self.python_runner_credentials("venv")
+
+    @unittest.skipUnless(os.environ.get("FEMU_TEST_PYTHON_VENV"), "requires firebase-functions in a Python 3.12 venv")
+    def test_hidden_python_runner_credentials(self):
+        self.python_runner_credentials(".venv")
+
+    def python_runner_credentials(self, directory):
         source = self.root / "codebase"
         source.mkdir()
-        (source / "venv").symlink_to(Path(os.environ["FEMU_TEST_PYTHON_VENV"]).resolve(), target_is_directory=True)
+        (source / directory).symlink_to(Path(os.environ["FEMU_TEST_PYTHON_VENV"]).resolve(), target_is_directory=True)
         (source / "requirements.txt").write_text("firebase-functions\n")
         (source / "main.py").write_text("""
 from firebase_functions import https_fn
@@ -885,6 +970,7 @@ def probe(req):
         (self.root / "settings.json").write_text(json.dumps({"schemaVersion": 1, "functions": {"source": "codebase"}}))
         self.env["FIREEMU_RUNNER_PYTHON"] = str(Path(__file__).resolve().parents[1] / "tools/runner-python/runner.py")
         self.check_runner_credentials()
+        self.assertEqual("firebase deploy" in (self.root / "up.log").read_text(), directory == ".venv")
 
     def check_runner_credentials(self):
         from differential.appcheck_observation_time import APP, DEBUG_TOKENS, EXCHANGE, PROJECT, SECRET

@@ -185,7 +185,7 @@ void test_functions_python(void) {
   femu_python_env_t env;
   char error[4096], bin[PATH_MAX], script[PATH_MAX], link[PATH_MAX];
   assert(!femu_python_preflight(root, "python312", &env, error, sizeof error));
-  assert(strstr(error, "python3.12 -m venv venv"));
+  assert(strstr(error, "python3.12 -m venv venv") && strstr(error, ".venv"));
   assert((size_t)snprintf(bin, sizeof bin, "%s/bin", env.venv) < sizeof bin);
   assert((size_t)snprintf(script, sizeof script, "%s/probe", root) < sizeof script);
   strcpy(link, env.interpreter);
@@ -211,6 +211,18 @@ void test_functions_python(void) {
   fixture_file(script, "#!/bin/sh\n[ \"$1 $2 $3\" = '-I -B -c' ] && [ -d \"$CLOUDSDK_CONFIG\" ] || exit 1\nprintf '3.12\\n1.0\\n2.0\\n'\n");
   assert(femu_python_preflight(root, "python312", &env, error, sizeof error));
   assert(!strcmp(env.sdk, "1.0") && !strcmp(env.admin, "2.0"));
+  char hidden[PATH_MAX];
+  assert((size_t)snprintf(hidden, sizeof hidden, "%s/.venv", root) < sizeof hidden);
+  assert(!rename(env.venv, hidden));
+  assert(femu_python_preflight(root, "python312", &env, error, sizeof error));
+  assert(!strcmp(env.venv, hidden) && strstr(env.interpreter, "/.venv/bin/python"));
+  assert(!femu_python_preflight(root, "python311", &env, error, sizeof error));
+  assert(strstr(error, "python3.11 -m venv .venv"));
+  char visible[PATH_MAX];
+  assert((size_t)snprintf(visible, sizeof visible, "%s/venv", root) < sizeof visible);
+  assert(!rename(hidden, visible) && !symlink("venv", hidden));
+  assert(femu_python_preflight(root, "python312", &env, error, sizeof error));
+  assert(!strcmp(env.venv, visible) && !unlink(hidden));
   char *argv[7];
   femu_python_argv(&env, "runner.py", root, argv);
   assert(!strcmp(argv[0], link) && !strcmp(argv[1], "runner.py") && !strcmp(argv[2], "--source"));

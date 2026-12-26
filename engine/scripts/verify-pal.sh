@@ -182,6 +182,7 @@ schedule_kernels() {
 FEMU_SUMMARY_RE='^pal-summary:'
 # femu-registry-begin: Between here and femu-registry-end is only verification registration. Each entry's cache key includes its own args and inputs, so this block is excluded from the script ID (adding one entry preserves other stamps).
 
+verify_kernel "femu_dx" "native/base/femu_dx.h" femu_dx_hidden_venv femu_dx_earlier femu_dx_seconds femu_dx_rc_step
 verify_kernel "femu_rtdb_namespace_hints" "native/rtdb/femu_rtdb_rest_scan.h" femu_rtdb_namespace_hints
 verify_kernel "femu_exec_node_entry" "tools/femu_cli_exec_plan_rules.h" femu_exec_node_entry
 verify_kernel "femu_exec_check_env" "tools/femu_cli_exec_plan_rules.h" femu_exec_check_env femu_exec_missing_index_refused

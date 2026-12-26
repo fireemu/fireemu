@@ -320,6 +320,17 @@ class Snapshots(unittest.TestCase):
         else:
             self.fail("fixture did not fail discovery")
 
+    def test_hidden_environment_is_linked_and_not_hashed(self):
+        hidden = self.source / ".venv"
+        (hidden / "bin").mkdir(parents=True)
+        (hidden / "bin/python").touch()
+        self.snapshot.mkdir()
+        stamp = reload.capture(self.source, self.snapshot)[0]
+        self.assertTrue((self.snapshot / ".venv").is_symlink())
+        self.assertEqual((self.snapshot / ".venv").resolve(), hidden)
+        (hidden / "dependency.py").touch()
+        self.assertEqual(reload.capture(self.source)[0], stamp)
+
     def test_the_source_and_its_snapshot_have_one_stamp(self):
         self.snapshot.mkdir()
         reload.capture(self.source, self.snapshot)

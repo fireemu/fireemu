@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -1054,10 +1054,16 @@ test("Python reload failures identify the managed codebase without publishing it
     variables: { FIREBASE_CONFIG: '{"projectId":"demo-test"}' } };
   let initial = true;
   try {
+    await symlink("venv", join(source, "venv"));
+    const hidden = join(source, ".venv");
+    await mkdir(join(hidden, "bin"), { recursive: true });
+    await writeFile(join(hidden, "bin/python"), "");
     await supervise({
       managed: true, isolated: false, Reader: TestReader, localSecrets: new Map(), admitted: () => true, stdin,
       onSigterm: () => {}, exit: () => {},
-      spawnImpl: () => {
+      spawnImpl: (executable, args, { env }) => {
+        assert.equal(executable, join(hidden, "bin/python"));
+        assert.equal(env.VIRTUAL_ENV, hidden);
         const child = makeFakeChild();
         const message = initial ? { type: "hello", httpPort: 0, manifest: { functions: [] } }
           : { type: "python:failure", message: "main.py:7: SyntaxError" };

@@ -5914,15 +5914,21 @@ void femu_server_report_bind(femu_server_t *srv, const char *host, uint16_t port
     fprintf(stderr, ": every ephemeral port offered was a configured one\n");
     return;
   }
-  if (service == NULL || error != EADDRINUSE) {
+  /* Preserve the unnamed bind errors used by the reference CLI. */
+  bool automatic = service && (!strcmp(service, "hub") || !strcmp(service, "ui") || !strcmp(service, "logging"));
+  if (!service || automatic || !strcmp(service, "eventarc") ||
+      !strcmp(service, "tasks") || !strcmp(service, "hosting") || error != EADDRINUSE) {
     fprintf(stderr, ": %s (os error %d)\n", strerror(error), error);
-    return;
+    if (error != EADDRINUSE) return;
+  } else {
+    fprintf(stderr, " (%s): %s (os error %d) — ", service, strerror(error), error);
+    long pid = femu_hub_live_suite(srv->project_id);
+    if (pid == 0) fprintf(stderr, "port is already in use by another process\n");
+    else fprintf(stderr, "another fireemu suite for project \"%s\" is already running (pid %ld); stop it, pass a different port, or run `fireemu env` / `fireemu exec --attach`\n",
+                 srv->project_id, pid);
   }
-  fprintf(stderr, " (%s): %s (os error %d) — ", service, strerror(error), error);
-  long pid = femu_hub_live_suite(srv->project_id);
-  if (pid == 0) fprintf(stderr, "port is already in use by another process\n");
-  else fprintf(stderr, "another fireemu suite for project \"%s\" is already running (pid %ld); stop it, pass a different port, or run `fireemu env` / `fireemu exec --attach`\n",
-               srv->project_id, pid);
+  if (port && service)
+    fprintf(stderr, "hint: In CI, use --%s-port %s to select a free service port.\n", service, automatic ? "auto" : "0");
 }
 
 static int listen_service(femu_server_t *srv, const char *service, const char *host, uint16_t port, uint16_t *bound) {
@@ -5964,7 +5970,7 @@ static bool open_hub(femu_server_t *srv, const femu_server_config_t *cfg, uint16
   int fd = femu_choose_control_listener(hub->port == 0U, hub->port, configured, count,
                                         &srv->bound_product_port[FEMU_HUB_SLOT],
                                         v6 ? hub_ipv6_listener : femu_tcp_listen_loopback, femu_fd_close_safe);
-  if (fd < 0) femu_server_report_bind(srv, v6 ? "::1" : "127.0.0.1", hub->port, NULL, errno);
+  if (fd < 0) femu_server_report_bind(srv, v6 ? "::1" : "127.0.0.1", hub->port, "hub", errno);
   srv->product_listen_fd[FEMU_HUB_SLOT] = fd;
   return fd >= 0;
 }
@@ -5991,7 +5997,7 @@ static bool open_logging(femu_server_t *srv, const femu_server_config_t *cfg) {
   const char *bind = *name == '[' ? "::1" : "127.0.0.1";
   srv->logging_listen_fd = femu_tcp_listen_host(bind, cfg->logging_port, &srv->bound_logging_port);
   if (srv->logging_listen_fd >= 0 || !cfg->logging_pinned) return true;
-  femu_server_report_bind(srv, bind, cfg->logging_port, NULL, errno);
+  femu_server_report_bind(srv, bind, cfg->logging_port, "logging", errno);
   return false;
 }
 
@@ -6018,10 +6024,9 @@ static bool open_listeners(femu_server_t *srv, const femu_server_config_t *cfg, 
     if (srv->functions_listen_fd < 0 ||
         !femu_event_loop_add(&srv->loop, srv->functions_listen_fd, FEMU_EV_READ, TAG_LISTEN_FUNCTIONS)) return false;
   }
-  /* A NULL service is one whose busy port the reference reports without a name. */
   const struct { size_t slot; const char *service; } products[] = {
-      {FEMU_PRODUCT_EVENTARC, NULL}, {FEMU_PRODUCT_TASKS, NULL}, {FEMU_PRODUCT_PUBSUB, "pubsub"},
-      {FEMU_PRODUCT_DATABASE, "database"}, {FEMU_UI_PRODUCT_SLOT, NULL}};
+      {FEMU_PRODUCT_EVENTARC, "eventarc"}, {FEMU_PRODUCT_TASKS, "tasks"}, {FEMU_PRODUCT_PUBSUB, "pubsub"},
+      {FEMU_PRODUCT_DATABASE, "database"}, {FEMU_UI_PRODUCT_SLOT, "ui"}};
   for (size_t i = 0U; i < sizeof(products) / sizeof(products[0]); i++) {
     size_t slot = products[i].slot;
     if (slot == FEMU_UI_PRODUCT_SLOT && !open_logging(srv, cfg)) return false;

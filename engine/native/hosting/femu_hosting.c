@@ -241,7 +241,7 @@ bool femu_hosting_start(femu_server_t *srv, const femu_server_config_t *cfg,
         s->listener = femu_tcp_listen_host(host, (uint16_t)port, &s->port);
         if (s->listener >= 0 || errno != EADDRINUSE || !i || port == UINT16_MAX) break;
       }
-      if (s->listener < 0 && port <= UINT16_MAX) femu_server_report_bind(srv, host, (uint16_t)port, NULL, errno);
+      if (s->listener < 0 && port <= UINT16_MAX) femu_server_report_bind(srv, host, (uint16_t)port, "hosting", errno);
     }
     if (s->listener < 0 || !femu_event_loop_add(&srv->loop, s->listener, FEMU_EV_READ,
                                                 (void *)(uintptr_t)(FEMU_HOSTING_TAG + i))) return false;

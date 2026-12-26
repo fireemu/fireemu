@@ -1,4 +1,5 @@
 #include "femu_calendar_zone.h"
+#include "femu_dx.h"
 
 /* --- Cross-Service Trigger Payload Builders (Firestore, Storage, Auth, Pub/Sub, Schedule) --- */
 
@@ -1356,7 +1357,7 @@ static void rt_await_broker_json(fn_dynbuf_t *out, const rt_await_broker_t *brok
 
 static void rt_runtime_status(const femu_fn_runtime_t *rt, fn_dynbuf_t *out);
 static void rt_runtime_status_fields(const femu_fn_runtime_t *rt, fn_dynbuf_t *out);
-static void rt_await_tasks(const femu_fn_runtime_t *rt, fn_dynbuf_t *out, bool all);
+static void rt_await_tasks(const femu_fn_runtime_t *rt, fn_dynbuf_t *out, bool all, char hint[128]);
 
 static void rt_reply_await_idle(femu_server_t *srv, femu_conn_t *conn, bool idle, const rt_await_broker_t *broker) {
   const femu_fn_runtime_t *rt = srv->fn_rt;
@@ -1399,14 +1400,21 @@ static void rt_reply_await_idle(femu_server_t *srv, femu_conn_t *conn, bool idle
         }
       }
     }
+    fn_dynbuf_t task_status;
+    char hint[128] = "";
+    fn_db_init(&task_status, 0U);
+    if (tasks) rt_await_tasks(rt, &task_status, conn->await_idle_scope_all, hint);
     fn_db_puts(&body, "{\"error\":{\"code\":504,\"message\":");
-    char message[sizeof(rt->proxies[0]->function_name) + 80U];
-    snprintf(message, sizeof message, "DEADLINE_EXCEEDED : work is still outstanding%s%s", name ? " for " : "", name ? name : "");
+    char message[sizeof(rt->proxies[0]->function_name) + 80U + sizeof hint];
+    snprintf(message, sizeof message, "DEADLINE_EXCEEDED : work is still outstanding%s%s%s", name ? " for " : "", name ? name : "", hint);
     fn_db_put_json_str(&body, message, strlen(message));
     fn_db_printf(&body, ",\"status\":{\"scope\":\"%s\"", scope);
     if (view == 3U) rt_runtime_status_fields(rt, &body);
+    if (task_status.oom) body.oom = true;
+    else fn_db_append(&body, task_status.buf, task_status.len);
+    fn_db_free(&task_status);
   }
-  if (tasks) rt_await_tasks(rt, &body, conn->await_idle_scope_all);
+  if (idle && tasks) rt_await_tasks(rt, &body, conn->await_idle_scope_all, NULL);
   if (conn->await_idle_include_broker) rt_await_broker_json(&body, broker);
   fn_db_puts(&body, idle ? "}" : "}}}");
   if (body.oom) {
@@ -1561,7 +1569,7 @@ static uint64_t rt_source_tree(char *path, size_t root, size_t used, unsigned de
   while ((entry = readdir(dir)) != NULL) {
     const char *name = entry->d_name;
     if (!strcmp(name, ".") || !strcmp(name, "..") || !strcmp(name, ".git") || !strcmp(name, "node_modules") ||
-        !strcmp(name, "__pycache__") || (python && root == used && !strcmp(name, "venv"))) continue;
+        !strcmp(name, "__pycache__") || (python && root == used && (!strcmp(name, "venv") || !strcmp(name, ".venv")))) continue;
     size_t n = strlen(name), overhead;
     if (!femu_fn_rt_join_room(true, used, n, PATH_MAX, &overhead)) continue;
     path[used] = '/';
@@ -2148,13 +2156,13 @@ static void rt_await_task_insert(rt_await_task_t *rows, size_t count, rt_await_t
 
 /* The task clock determines backoff and throttling. The epoch clock determines schedule eligibility.
  * Retain only the first 32 rows, but compute counts and the next wakeup over every active record. */
-static void rt_await_tasks(const femu_fn_runtime_t *rt, fn_dynbuf_t *out, bool all) {
+static void rt_await_tasks(const femu_fn_runtime_t *rt, fn_dynbuf_t *out, bool all, char hint[128]) {
   static const char *const names[] = {"ready", "activeHttp", "retryBackoff", "scheduleTime", "concurrencyLimit", "rateLimit"};
   uint32_t occupied[FEMU_FN_MAX_FUNCTIONS] = {0};
   size_t reasons[FEMU_FN_AWAIT_RATE + 1U] = {0};
   rt_await_task_t rows[FEMU_FN_AWAIT_LIMIT];
   size_t count = 0U, future = 0U;
-  unsigned __int128 next = 0U;
+  unsigned __int128 next = 0U, deferred = 0U;
   unsigned __int128 now = rt_task_rate_now(rt);
   femu_i128_t epoch = rt_task_schedule_clock(rt, femu_vclock_sample(&rt->srv->clock, rt_mono_ns()));
   for (uint32_t i = 0U; i < rt->outbox.active_count; i++) {
@@ -2194,9 +2202,21 @@ static void rt_await_tasks(const femu_fn_runtime_t *rt, fn_dynbuf_t *out, bool a
     future += femu_fn_rt_task_deferred(reason, deadline > now, all, &excluded);
     reasons[reason]++;
     if (wait != 0U && (next == 0U || wait < next)) next = wait;
+    if (hint && !excluded && rt->srv->functions_tasks_virtual &&
+        femu_dx_earlier(reason, (uint64_t)(wait >> 64), (uint64_t)wait, (uint64_t)(deferred >> 64), (uint64_t)deferred))
+      deferred = wait;
     rt_await_task_insert(rows, count++, (rt_await_task_t){task, reason, excluded, deadline});
   }
 
+  if (deferred != 0U && (deferred >> 64) < 999999999U) {
+    femu_i128_t delta = {.hi = (int64_t)(deferred >> 64), .lo = (uint64_t)deferred}, due;
+    char at[FEMU_RFC3339_MAX_BYTES];
+    if (femu_i128_checked_add(epoch, delta, &due) &&
+        femu_format_rfc3339(due, false, at, NULL) == FEMU_CLOCK_OK) {
+      uint64_t seconds = femu_dx_seconds((uint64_t)delta.hi, delta.lo);
+      snprintf(hint, 128U, ". Next task due at %s (virtual clock: advance by %" PRIu64 " seconds)", at, seconds);
+    }
+  }
   size_t listed = femu_fn_await_listed(count);
   fn_db_printf(out, ",\"tasks\":{\"clock\":\"%s\",\"runnable\":%zu,\"future\":%zu,\"excluded\":%zu,\"omitted\":%zu,"
                     "\"failedTotal\":%" PRIu64 ",\"nextEligibleMillis\":",

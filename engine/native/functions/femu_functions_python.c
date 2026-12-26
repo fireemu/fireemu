@@ -1,6 +1,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include "femu_dx.h"
 #include "femu_fn_core_paths.h"
 #include "femu_fn_core_rules.h"
 #include "femu_process_group.h"
@@ -161,10 +162,18 @@ bool femu_python_preflight(const char *source, const char *runtime, femu_python_
   char bin[32];
   snprintf(bin, sizeof bin, "python3%s%s", declared ? "." : "", declared ? runtime + 7 : "");
   struct stat st;
-  if (snprintf(env->venv, PATH_MAX, "%s/venv", source) >= PATH_MAX ||
-      snprintf(env->interpreter, PATH_MAX, "%s" FEMU_VENV_PYTHON, env->venv) >= PATH_MAX ||
-      stat(env->interpreter, &st) || !S_ISREG(st.st_mode)) {
-    snprintf(error, cap, "Failed to find location of Firebase Functions SDK: Missing virtual environment at venv directory. Did you forget to run '%s -m venv venv'?", bin);
+  const char *suffix = "/venv";
+  bool conventional = snprintf(env->interpreter, PATH_MAX, "%s/venv" FEMU_VENV_PYTHON, source) < PATH_MAX &&
+                      !stat(env->interpreter, &st) && S_ISREG(st.st_mode);
+  char hidden[PATH_MAX];
+  bool fallback = !conventional && snprintf(hidden, PATH_MAX, "%s/.venv" FEMU_VENV_PYTHON, source) < PATH_MAX &&
+                  !stat(hidden, &st) && S_ISREG(st.st_mode);
+  if (femu_dx_hidden_venv(conventional, fallback)) {
+    suffix = "/.venv";
+    strcpy(env->interpreter, hidden);
+  }
+  if (snprintf(env->venv, PATH_MAX, "%s%s", source, suffix) >= PATH_MAX || (!conventional && !fallback)) {
+    snprintf(error, cap, "Failed to find location of Firebase Functions SDK: Missing virtual environment in venv or .venv. Did you forget to run '%s -m venv venv'?", bin);
     return false;
   }
 #ifndef _WIN32
@@ -174,7 +183,7 @@ bool femu_python_preflight(const char *source, const char *runtime, femu_python_
   }
 #endif
   char absolute[PATH_MAX], executable[PATH_MAX];
-  if (!realpath(source, absolute) || snprintf(executable, PATH_MAX, "%s/venv" FEMU_VENV_PYTHON, absolute) >= PATH_MAX) {
+  if (!realpath(source, absolute) || snprintf(executable, PATH_MAX, "%s%s" FEMU_VENV_PYTHON, absolute, suffix) >= PATH_MAX) {
     snprintf(error, cap, "cannot resolve %s", source);
     return false;
   }
@@ -193,8 +202,8 @@ bool femu_python_preflight(const char *source, const char *runtime, femu_python_
     snprintf(fields[i], sizeof env->version, "%.*s", (int)(sizeof env->version - 1U),
              line + trim_line((uint8_t *)line, strlen(line)).start);
   if (declared && *env->version && strcmp(env->version, bin + 6)) {
-    snprintf(error, cap, "the virtual environment %s runs Python %s, but the runtime %s needs Python %s. Recreate it with '%s -m venv venv' and install the requirements again",
-             env->venv, env->version, runtime, bin + 6, bin);
+    snprintf(error, cap, "the virtual environment %s runs Python %s, but the runtime %s needs Python %s. Recreate it with '%s -m venv %s' and install the requirements again",
+             env->venv, env->version, runtime, bin + 6, bin, suffix + 1);
   } else if (!WIFEXITED(status) || WEXITSTATUS(status) || !*env->version || !*env->sdk) {
     rewind(err);
     while (fgets(line, sizeof line, err)) {
@@ -204,11 +213,12 @@ bool femu_python_preflight(const char *source, const char *runtime, femu_python_
     snprintf(error, cap, "Failed to find location of Firebase Functions SDK. Did you forget to run '. \"%s/bin/activate\" && %s -m pip install -r requirements.txt'?%s",
              env->venv, bin, detail);
   } else {
+    if (fallback) fprintf(stderr, "note: Using .venv locally. firebase deploy expects venv.\n");
     strcpy(env->interpreter, executable);
     /* The longer executable path already fit in PATH_MAX. */
     size_t len = strlen(absolute);
     memcpy(env->venv, absolute, len);
-    memcpy(env->venv + len, "/venv", sizeof("/venv"));
+    strcpy(env->venv + len, suffix);
     ok = true;
   }
 done:

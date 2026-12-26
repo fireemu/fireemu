@@ -1662,7 +1662,7 @@ static bool read_functions(cfg_ctx_t *c, const femu_json_val_t *root) {
     if (which == 0U) cfg->functions_date_configured = true;
   }
   if (clock != NULL && cfg->functions_timers_virtual && !cfg->functions_date_virtual) {
-    return cfg_fail(c, "virtual timers require virtual Date");
+    return cfg_fail(c, "virtual timers require virtual Date. Set functions.clock.date = \"virtual\"");
   }
   const femu_json_val_t *deadline = member(f, "taskDispatchDeadlineSeconds");
   if (deadline != NULL) {
