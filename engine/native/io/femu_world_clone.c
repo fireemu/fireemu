@@ -624,7 +624,11 @@ bool femu_worlds_control_route(femu_server_t *srv, const femu_http1_req_t *req, 
       (femu_http_header_t){femu_slice_from_cstr("Cache-Control"), femu_slice_from_cstr("no-store")};
   if (route == FEMU_WORLD_ROUTE_CREATE) return reply_create(srv, req, reply);
   if (route == FEMU_WORLD_ROUTE_LIST) return reply_list(srv, reply);
-  if (route == FEMU_WORLD_ROUTE_METHOD) return world_error(srv, reply, 405U, "Method Not Allowed", "METHOD_NOT_ALLOWED");
+  if (route == FEMU_WORLD_ROUTE_METHOD) {
+    reply->headers[reply->header_count++] =
+        (femu_http_header_t){femu_slice_from_cstr("Allow"), femu_slice_from_cstr(collection ? "GET, POST" : "GET, DELETE")};
+    return world_error(srv, reply, 405U, "Method Not Allowed", "METHOD_NOT_ALLOWED");
+  }
   if (route == FEMU_WORLD_ROUTE_MISSING) return world_error(srv, reply, 404U, "Not Found", "NOT_FOUND");
 
   femu_world_ref_t ref = read_id(femu_slice_from_bytes(path.ptr + n + 1U, path.len - n - 1U));

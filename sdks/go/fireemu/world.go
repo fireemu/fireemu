@@ -169,16 +169,23 @@ func New(opts Options) (*World, error) {
 	services := opts.Services
 	if len(services) == 0 {
 		services = []string{"auth", "firestore", "storage"}
-		if opts.Services == nil && opts.FirebaseJSON != "" {
+		named, off := configOptions(opts.ExtraArgs)
+		discover := opts.ConfigPath == "" && !named && !opts.NoConfigDiscovery && !off
+		if opts.Services == nil && (opts.FirebaseJSON != "" || discover) {
 			path := opts.FirebaseJSON
+			if path == "" {
+				path = "firebase.json"
+			}
 			if !filepath.IsAbs(path) {
 				path = filepath.Join(opts.WorkDir, path)
 			}
 			var config struct {
+				Functions json.RawMessage            `json:"functions"`
 				Hosting   json.RawMessage            `json:"hosting"`
 				Emulators map[string]json.RawMessage `json:"emulators"`
 			}
-			if data, err := os.ReadFile(path); err == nil && json.Unmarshal(data, &config) == nil {
+			var data []byte
+			if _, ok := openRegularFile(path, &data); ok && json.Unmarshal(data, &config) == nil {
 				isObject := func(raw json.RawMessage) bool {
 					return bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{"))
 				}
@@ -188,6 +195,8 @@ func New(opts Options) (*World, error) {
 					}
 					return isObject(raw) && json.Unmarshal(raw, &site) == nil && site.Public != ""
 				}
+				var functions []json.RawMessage
+				hasFunctions := isObject(config.Functions) || (json.Unmarshal(config.Functions, &functions) == nil && len(functions) > 0)
 				var sites []json.RawMessage
 				hasHosting := hasPublic(config.Hosting)
 				if !hasHosting && json.Unmarshal(config.Hosting, &sites) == nil && len(sites) > 0 {
@@ -200,7 +209,7 @@ func New(opts Options) (*World, error) {
 					}
 				}
 				for _, name := range []string{"functions", "pubsub", "database", "hosting", "appcheck"} {
-					if isObject(config.Emulators[name]) && (name != "hosting" || hasHosting) {
+					if isObject(config.Emulators[name]) && (name != "functions" || hasFunctions) && (name != "hosting" || hasHosting) {
 						services = append(services, name)
 					}
 				}
@@ -721,6 +730,13 @@ func (w *World) checkpoint(ctx context.Context, name string) (string, error) {
 	return name, nil
 }
 
+func snapshotSegment(name string) string {
+	if name == "." || name == ".." {
+		return strings.Repeat("%2E", len(name))
+	}
+	return strings.ReplaceAll(url.PathEscape(name), ":", "%3A")
+}
+
 // Restore rewinds emulator state to a previously captured checkpoint.
 func (w *World) Restore(name string) error {
 	return w.restore(context.Background(), name)
@@ -730,7 +746,7 @@ func (w *World) restore(ctx context.Context, name string) error {
 	if name == "" {
 		return errors.New("checkpoint name must be non-empty")
 	}
-	_, err := w.request(ctx, "POST", "/v1/sessions/default/snapshots/"+url.PathEscape(name)+":restore", map[string]any{"waitForFunctions": true})
+	_, err := w.request(ctx, "POST", "/v1/sessions/default/snapshots/"+snapshotSegment(name)+":restore", map[string]any{"waitForFunctions": true})
 	if err == nil {
 		w.mu.Lock()
 		w.failureEpoch++
@@ -750,7 +766,7 @@ func (w *World) deleteCheckpoint(ctx context.Context, name string) error {
 	if name == "" || name == baselineSnapshot {
 		return errors.New("checkpoint name must be non-empty and non-reserved")
 	}
-	_, err := w.request(ctx, "DELETE", "/v1/sessions/default/snapshots/"+url.PathEscape(name), nil)
+	_, err := w.request(ctx, "DELETE", "/v1/sessions/default/snapshots/"+snapshotSegment(name), nil)
 	return err
 }
 

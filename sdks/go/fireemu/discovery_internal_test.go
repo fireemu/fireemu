@@ -470,12 +470,20 @@ func TestAFIFOCandidateNeitherBlocksNorCounts(t *testing.T) {
 	if err := mkfifo(filepath.Join(dir, "fireemu.toml")); err != nil {
 		t.Skip("mkfifo:", err)
 	}
+	firebase := filepath.Join(dir, "firebase.json")
+	if err := mkfifo(firebase); err != nil {
+		t.Fatal(err)
+	}
 	done := make(chan bool, 1)
-	go func() { done <- discoversProjectConfig(Options{WorkDir: dir}) }()
+	go func() {
+		var data []byte
+		_, ok := openRegularFile(firebase, &data)
+		done <- ok || discoversProjectConfig(Options{WorkDir: dir})
+	}()
 	select {
 	case got := <-done:
 		if got {
-			t.Fatal("a FIFO named fireemu.toml is not a configuration file")
+			t.Fatal("a FIFO candidate is not a configuration file")
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("opening a FIFO candidate blocked")

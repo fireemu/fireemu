@@ -3,6 +3,12 @@ import XCTest
 @testable import FireemuTesting
 
 final class TestWorldTests: XCTestCase, @unchecked Sendable {
+    func testControlPathSegment() {
+        XCTAssertEqual(controlPathSegment("a b/../:restore"), "a%20b%2F..%2F%3Arestore")
+        XCTAssertEqual(controlPathSegment(".."), "%2E%2E")
+        XCTAssertEqual(controlPathSegment("a~_%?#"), "a~_%25%3F%23")
+    }
+
     func testInvalidBinaryEnvironment() throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: file) }

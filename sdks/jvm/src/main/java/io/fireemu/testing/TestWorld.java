@@ -26,6 +26,11 @@ import java.util.concurrent.atomic.AtomicInteger;
  * Uses only the Java 11+ standard library.
  */
 public final class TestWorld implements AutoCloseable {
+    static String snapshotSegment(String name) {
+        if (name.equals(".") || name.equals("..")) return name.replace(".", "%2E");
+        return URLEncoder.encode(name, StandardCharsets.UTF_8).replace("+", "%20");
+    }
+
     private static final String BASELINE_SNAPSHOT = "__fireemu_baseline__";
     private static final Map<String, String> ENDPOINT_ENV_MAP = Map.ofEntries(
         Map.entry("firestore", "FIRESTORE_EMULATOR_HOST"),
@@ -395,7 +400,7 @@ public final class TestWorld implements AutoCloseable {
         if (!hasBaseline) {
             throw new IllegalStateException("startup baseline snapshot was not captured", baselineError);
         }
-        String encoded = URLEncoder.encode(BASELINE_SNAPSHOT, StandardCharsets.UTF_8);
+        String encoded = snapshotSegment(BASELINE_SNAPSHOT);
         control("POST", "/v1/sessions/default/snapshots/" + encoded + ":restore", Map.of("waitForFunctions", true));
     }
 
@@ -418,7 +423,7 @@ public final class TestWorld implements AutoCloseable {
 
     public void restore(String name) throws IOException, InterruptedException {
         if (name == null || name.isEmpty()) throw new IllegalArgumentException("checkpoint name must be non-empty");
-        String encoded = URLEncoder.encode(name, StandardCharsets.UTF_8);
+        String encoded = snapshotSegment(name);
         control("POST", "/v1/sessions/default/snapshots/" + encoded + ":restore", Map.of("waitForFunctions", true));
     }
 
@@ -426,7 +431,7 @@ public final class TestWorld implements AutoCloseable {
         if (name == null || name.isEmpty() || BASELINE_SNAPSHOT.equals(name)) {
             throw new IllegalArgumentException("checkpoint name must be non-empty and non-reserved");
         }
-        String encoded = URLEncoder.encode(name, StandardCharsets.UTF_8);
+        String encoded = snapshotSegment(name);
         control("DELETE", "/v1/sessions/default/snapshots/" + encoded, null);
     }
 

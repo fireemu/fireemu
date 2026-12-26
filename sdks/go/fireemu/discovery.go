@@ -1,6 +1,7 @@
 package fireemu
 
 import (
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -38,7 +39,7 @@ func trustsOwner(owner, euid uint32, sudoUID string) bool {
 // openRegularFile is config_discovery::open: the candidate's metadata read from a handle opened
 // for reading (following a symbolic link, never blocking on a FIFO), or false when it cannot be
 // opened or is not a regular file.
-func openRegularFile(path string) (os.FileInfo, bool) {
+func openRegularFile(path string, contents *[]byte) (os.FileInfo, bool) {
 	f, err := os.OpenFile(path, candidateOpenFlags, 0)
 	if err != nil {
 		return nil, false
@@ -47,6 +48,13 @@ func openRegularFile(path string) (os.FileInfo, bool) {
 	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() {
 		return nil, false
+	}
+	if contents != nil {
+		data, err := io.ReadAll(f)
+		if err != nil {
+			return nil, false
+		}
+		*contents = data
 	}
 	return info, true
 }
@@ -131,8 +139,8 @@ func discoversProjectConfig(opts Options) bool {
 	if judgesOwnership && dirInfo.Mode().Perm()&0o002 != 0 {
 		return false // a working directory any user can write is not searched
 	}
-	toml, hasToml := openRegularFile(candidatePath(dir, "fireemu.toml"))
-	jsonFile, hasJSON := openRegularFile(candidatePath(dir, "fireemu.json"))
+	toml, hasToml := openRegularFile(candidatePath(dir, "fireemu.toml"), nil)
+	jsonFile, hasJSON := openRegularFile(candidatePath(dir, "fireemu.json"), nil)
 	if hasToml && hasJSON {
 		return true // both: the daemon refuses to start, so no default is worth adding
 	}
