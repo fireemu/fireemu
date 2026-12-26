@@ -106,6 +106,10 @@ export function useTestWorld(options = {}, hooks) {
   }
   const lifecycle = resolveHooks(hooks);
   let instance;
+  let startup;
+  let disposed = false;
+  let lateDisposal;
+  const teardownTimeoutMs = (startupTimeoutMs ?? 60_000) + (worldOptions.shutdownTimeoutMs ?? 5_000) + 6_000;
   let needsReset = false;
   let restoreEnv;
   let diagDeadLetterOffset = 0;
@@ -121,16 +125,26 @@ export function useTestWorld(options = {}, hooks) {
     diagLogOffset = Array.isArray(logData?.lines) ? logData.lines.length : 0;
   };
 
-  lifecycle.beforeAll(async () => {
-    instance = await createTestWorld({
+  lifecycle.beforeAll(() => {
+    startup = start();
+    return startup;
+  }, startupTimeoutMs ?? 60_000);
+
+  async function start() {
+    const world = await createTestWorld({
       ...worldOptions,
       ...(startupTimeoutMs !== undefined ? { startupTimeoutMs } : {}),
     });
+    if (disposed) {
+      lateDisposal = world.dispose();
+      return;
+    }
+    instance = world;
     if (injectEnv) {
       restoreEnv = instance.injectEnv();
     }
     needsReset = false;
-  }, startupTimeoutMs ?? 60_000);
+  }
 
   if (resetMode !== 'none') {
     lifecycle.beforeEach(async context => {
@@ -175,6 +189,11 @@ export function useTestWorld(options = {}, hooks) {
   }
 
   lifecycle.afterAll(async () => {
+    disposed = true;
+    // A hook timeout does not cancel createTestWorld. beforeAll reports startup errors.
+    await startup?.catch(() => {});
+    startup = undefined;
+    await lateDisposal;
     const active = instance;
     const undoEnv = restoreEnv;
     instance = undefined;
@@ -185,7 +204,7 @@ export function useTestWorld(options = {}, hooks) {
     } finally {
       undoEnv?.();
     }
-  });
+  }, teardownTimeoutMs);
 
   const requireWorld = () => {
     if (!instance) throw Error('fireemu TestWorld is not initialized yet (access it inside a test or hook)');

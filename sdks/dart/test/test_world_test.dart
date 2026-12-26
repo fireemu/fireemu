@@ -117,15 +117,19 @@ Future<void> main() async {
       // Hold the answer as the daemon does while work is outstanding. A zero-second awaitIdle is
       // held past its five-second margin, so only a longer request timeout lets it finish.
       final body = await utf8.decoder.bind(req).join();
+      req.response.headers.contentType = ContentType.json;
+      if (req.uri.path == '/v1/body') {
+        req.response.bufferOutput = false;
+        req.response.write(' ');
+        await req.response.flush();
+        await Future<void>.delayed(const Duration(seconds: 2));
+      }
       if (req.uri.path.endsWith(':awaitIdle') || req.uri.path == '/v1/slow') {
         final zero = body.contains('"timeoutSeconds":0');
         await Future<void>.delayed(Duration(seconds: zero ? 6 : 2));
       }
       try {
-        req.response
-          ..statusCode = 200
-          ..headers.contentType = ContentType.json
-          ..write('{"ok":true,"idle":true}');
+        req.response.write('{"ok":true,"idle":true}');
         await req.response.close();
       } catch (_) {
         // The client gave up first (the slow request below).
@@ -155,6 +159,10 @@ Future<void> main() async {
           // The daemon answers a little after its own timeoutSeconds; the request must outlast both.
           final idle = await world.awaitIdle(scope: 'all', timeoutSeconds: 1);
           expect(idle['idle'], isTrue);
+          await expectLater(
+            world.control('GET', '/v1/body'),
+            throwsA(isA<TimeoutException>()),
+          );
           await expectLater(
             world.control('GET', '/v1/slow'),
             throwsA(isA<TimeoutException>()),

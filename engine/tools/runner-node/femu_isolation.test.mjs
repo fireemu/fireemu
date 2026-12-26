@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { createServer, request } from "node:http";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { RestartBudget, rawHeadersObject, signature, supervise } from "./femu_isolation.mjs";
 
 function encodeFrame(msg) {
@@ -31,7 +31,7 @@ class TestReader {
       if (this.buf.length < nl + 1 + len) return;
       const body = this.buf.subarray(nl + 1, nl + 1 + len).toString("utf8");
       this.buf = this.buf.subarray(nl + 1 + len);
-      this.onMessage(JSON.parse(body));
+      this.onMessage(JSON.parse(body), body);
     }
   }
 }
@@ -1112,6 +1112,92 @@ test("Node reload failures identify the managed codebase without publishing it",
     stdin.write(encodeFrame({ type: "shutdown" }));
     await rm(source, { recursive: true, force: true });
   }
+});
+
+for (const scenario of ["Python event numbers", "draining Node timers", "unresponsive draining Node", "Node retires during runDue"]) test(`mixed codebases: ${scenario}`, async t => {
+  const precision = scenario === "Python event numbers";
+  const racing = scenario === "Node retires during runDue";
+  const silent = scenario === "unresponsive draining Node";
+  const stdin = new PassThrough();
+  const sent = [];
+  const sources = await Promise.all(["node", "analytics"].map(async name => ({
+    name, source: await mkdtemp(join(tmpdir(), "femu-mixed-")), ignore: [], secrets: {},
+    variables: { FIREBASE_CONFIG: '{"projectId":"demo-test"}' },
+    ...(name === "analytics" ? { python: "runner.py" } : {}),
+  })));
+  t.after(async () => {
+    stdin.write(encodeFrame({ type: "shutdown" }));
+    for (const { source } of sources) await rm(source, { recursive: true, force: true });
+  });
+  const deliver = msg => stdin.write(encodeFrame(msg));
+  const clocks = [];
+  let received, original;
+  await supervise({
+    managed: true, isolated: false, Reader: TestReader, stdin, admitted: () => true, exit() {}, onSigterm() {},
+    send(msg) {
+      sent.push(msg);
+      if (msg.type === "sources:refresh") queueMicrotask(() => deliver({ type: "sources:plan", sources }));
+    },
+    spawnImpl(_exe, args) {
+      const python = args.includes("runner.py");
+      const child = makeFakeChild((msg, c) => {
+        if (msg.type.startsWith("clock:")) {
+          if (c === original) {
+            clocks.push(msg.type);
+            if (silent || racing) return;
+          }
+          c.sendToParent({ type: msg.type === "clock:set" ? "result" : "clock:ran", invocationId: msg.invocationId, ok: true, timers: { due: c === original ? 2 : 1 } });
+        }
+      });
+      if (python === precision && !original) {
+        original = child;
+        child.stdin.once("data", chunk => { received = chunk; });
+      }
+      const functions = python === precision ? [{ name: "event", generation: 2, trigger: { type: "eventarc" } }] : [];
+      queueMicrotask(() => child.sendToParent({ type: "hello", httpPort: 1, manifest: { functions } }));
+      return child;
+    },
+  });
+  const raw = '{"type":"invoke","function":"event","invocationId":"hold","data":{"id":9007199254740993,"amount":1.0}}';
+  stdin.write(Buffer.byteLength(raw) + "\n" + raw);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(received);
+  if (precision) {
+    const check = spawnSync("python3", ["-c", `
+import json, sys
+size = int(sys.stdin.buffer.readline())
+data = json.loads(sys.stdin.buffer.read(size))["data"]
+assert data["id"] == 9007199254740993 and type(data["amount"]) is float and data["amount"] == 1
+`], { input: received, timeout: 3000 });
+    assert.equal(check.status, 0, check.stderr.toString());
+    return;
+  }
+  if (racing) {
+    deliver({ type: "clock:runDue", invocationId: "race" });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(clocks, ["clock:runDue"]);
+  }
+  await writeFile(join(sources[0].source, "index.js"), "// next");
+  for (let i = 0; i < 80 && !sent.some(m => m.type === "sources:published"); i++)
+    await new Promise(resolve => setTimeout(resolve, 25));
+  assert.ok(sent.some(m => m.type === "sources:published"));
+  if (racing) {
+    original.sendToParent({ type: "clock:ran", invocationId: "race", timers: { due: 2 } });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(clocks, ["clock:runDue"]);
+    assert.ok(sent.find(m => m.invocationId === "race")?.codebases);
+    return;
+  }
+  deliver({ type: "clock:set", invocationId: "set", instantNanos: "1000000000", elapsedNanos: "1000000000" });
+  for (let i = 0; i < 100 && !sent.some(m => m.invocationId === "set"); i++)
+    await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(sent.find(m => m.invocationId === "set")?.ok, true);
+  deliver({ type: "clock:runDue", invocationId: "due" });
+  for (let i = 0; i < 100 && !sent.some(m => m.invocationId === "due"); i++)
+    await new Promise(resolve => setTimeout(resolve, 10));
+  const rows = sent.find(m => m.invocationId === "due")?.codebases;
+  assert.equal(rows?.find(row => row.codebase === "node")?.timers.due, silent ? 1 : 3);
+  assert.deepEqual(clocks, ["clock:set", "clock:runDue"]);
 });
 
 for (const isolated of [false, true]) test(`publishing one source resets only its budget (isolated=${isolated})`, async t => {

@@ -12,10 +12,11 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-PROOFS = {"number_order": 6, "simd": 5, "crypto": 4, "clock_wire": 4,
-          "re2_cel": 5, "tx_agg": 4, "storage_auth": 5, "functions": 5}
+PROOFS = {name: int(count) for name, count in re.findall(
+    r'^\s*schedule_smt "verification/smt/(\w+)\.smt2" (\d+)$',
+    (ROOT / "scripts/verify-smt.sh").read_text(), re.MULTILINE)}
 TARGET = "verify_functions_equiv"
-SUMMARY = b"smt-summary: 5/5 unsat\n"
+SUMMARY = f"smt-summary: {PROOFS[TARGET]}/{PROOFS[TARGET]} unsat\n".encode()
 CACHE = Path("build/smt-cache")
 
 
@@ -27,7 +28,7 @@ def tree(root):
     proof_dir = root / "verification/smt"
     proof_dir.mkdir(parents=True)
     for name, count in PROOFS.items():
-        proof_dir.joinpath(f"verify_{name}_equiv.smt2").write_text(
+        proof_dir.joinpath(f"{name}.smt2").write_text(
             "(set-logic QF_BV)\n(assert false)\n" + "(check-sat)\n" * count)
     return root
 
@@ -82,7 +83,7 @@ def matrix(root, row, z3, stand_in):
     force = row["Run"] == "Forced"
     result = run(receiver, tool, donor, force)
     assert result.returncode == 0, (row, result.stdout, result.stderr)
-    expected = {"verify_" + name + "_equiv": "OK" if force or row["Key"] == "Tool" else "CACHED"
+    expected = {name: "OK" if force or row["Key"] == "Tool" else "CACHED"
                 for name in PROOFS}
     if row["Receipt"] != "Valid" or row["Key"] == "Proof":
         expected[TARGET] = "OK"
@@ -134,7 +135,7 @@ int main(int argc, char **argv) {
 def replacement(root, z3, stand_in):
     receiver = tree(root / "receiver")
     proof = receiver / "verification/smt" / f"{TARGET}.smt2"
-    proof.write_text("(set-logic QF_BV)\n(assert true)\n" + "(check-sat)\n" * PROOFS["functions"])
+    proof.write_text("(set-logic QF_BV)\n(assert true)\n" + "(check-sat)\n" * PROOFS[TARGET])
     current = root / "chosen-z3"
     incoming = root / "incoming-z3"
     shutil.copy2(z3, current)
@@ -150,7 +151,7 @@ def replacement(root, z3, stand_in):
     result = run(receiver, current, extra_env={"PATH": str(bin_dir) + os.pathsep + os.environ["PATH"]})
     assert not incoming.exists(), "replacement hook did not run"
     assert result.returncode == 1 and states(result)[TARGET] == "FAILED", (result.stdout, result.stderr)
-    assert result.stdout.splitlines().count("sat") == PROOFS["functions"]
+    assert result.stdout.splitlines().count("sat") == PROOFS[TARGET]
     assert not list((receiver / CACHE).glob(f"{TARGET}@*.ok"))
 
 

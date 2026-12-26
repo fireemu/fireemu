@@ -1800,3 +1800,26 @@ test('a world without Functions has none to isolate', native, async () => {
     assert.deepEqual(await liveClones(world), []);
   });
 });
+
+for (const state of ['live', 'exited', 'signaled']) test(`Windows command owner only targets live children (${state})`, async () => {
+  const owner = new URL('../fireemu/testing-process.mjs', import.meta.url);
+  const {stdout} = await runFile(process.execPath, ['--input-type=module', '-e', `
+    import cp from 'node:child_process';
+    import { EventEmitter } from 'node:events';
+    import { syncBuiltinESMExports } from 'node:module';
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    cp.spawn = () => {
+      const child = Object.assign(new EventEmitter(), { pid: 123, exitCode: ${state === 'exited' ? 0 : null}, signalCode: ${state === 'signaled' ? '"SIGTERM"' : null} });
+      queueMicrotask(() => ${state === 'live' ? "process.stdin.emit('end')" : "child.emit('exit', child.exitCode, child.signalCode)"});
+      return child;
+    };
+    cp.spawnSync = (command, args) => {
+      process.stdout.write(JSON.stringify([command, ...args]));
+      return { status: 128 };
+    };
+    syncBuiltinESMExports();
+    await import(${JSON.stringify(owner.href)});
+  `], {timeout:5000});
+  if (state !== 'live') return assert.equal(stdout, '');
+  assert.deepEqual(JSON.parse(stdout), ['taskkill', '/T', '/F', '/PID', '123']);
+});

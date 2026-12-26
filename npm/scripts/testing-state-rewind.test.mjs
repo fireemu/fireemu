@@ -374,3 +374,35 @@ test('the daemon accepts exactly the documented operation and action pairs', { s
     await world.dispose();
   }
 });
+
+test('vitest teardown waits for late startup without injecting the environment', async t => {
+  const { copyFile, mkdtemp, rm, writeFile } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { pathToFileURL } = await import('node:url');
+  const root = await mkdtemp(join(tmpdir(), 'fireemu-late-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await copyFile(new URL('../fireemu/vitest.mjs', import.meta.url), join(root, 'vitest.mjs'));
+  await writeFile(join(root, 'testing.mjs'), `
+    export const calls = [];
+    export async function createTestWorld() {
+      await new Promise(resolve => setImmediate(resolve));
+      return {
+        injectEnv() { process.env.FIREEMU_LATE_TEST = 'injected'; return () => delete process.env.FIREEMU_LATE_TEST; },
+        async dispose() { calls.push(process.env.FIREEMU_LATE_TEST); },
+      };
+    }`);
+  const { useTestWorld } = await import(pathToFileURL(join(root, 'vitest.mjs')));
+  const { calls } = await import(pathToFileURL(join(root, 'testing.mjs')));
+  let start, stop, timeout;
+  const handle = useTestWorld({ injectEnv: true }, {
+    beforeAll(fn) { start = fn; }, beforeEach() {}, afterAll(fn, ms) { stop = fn; timeout = ms; },
+  });
+  const previous = process.env.FIREEMU_LATE_TEST;
+  const pending = start();
+  await stop();
+  await pending;
+  assert.deepEqual(calls, [previous]);
+  assert.equal(process.env.FIREEMU_LATE_TEST, previous);
+  assert.ok(timeout >= 65_000);
+  assert.throws(() => handle.world, /not initialized/);
+});
