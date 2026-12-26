@@ -1464,6 +1464,7 @@ verify_kernel "femu_rtbdata_union" "native/rtdb/femu_rtbdata_union.h" rtbdata_un
 verify_kernel "femu_rtbdata_lookup" "native/rtdb/femu_rtbdata_lookup.h" rtbdata_lookup_source rtbdata_priority_tag
 verify_kernel "femu_rtbdata_walk" "native/rtdb/femu_rtbdata_walk.h" rtbdata_walk_next
 # Verify decisions in rtbrules and exercise outstanding integration boundaries.
+verify_kernel "femu_rtbrules_release" "native/rtdb/femu_rtdb_rules_state_scan.h" femu_rtdb_rules_release
 verify_kernel "femu_rtbrules_state_1" "native/rtdb/femu_rtdb_rules_state_scan.h" femu_rtdb_rules_grow femu_rtdb_rules_terminated femu_rtdb_rules_plus_three femu_rtdb_rules_lossy_cap femu_rtdb_rules_observation_action femu_rtdb_rules_valid_claims
 verify_kernel "femu_rtbrules_output_1" "native/rtdb/femu_rtdb_rules_output_scan.h" femu_rtdb_report_fits femu_rtdb_report_utf8_cap femu_rtdb_report_raw_end femu_rtdb_report_code femu_rtdb_report_hex femu_rtdb_report_escape
 verify_kernel "femu_rtbrules_output_2" "native/rtdb/femu_rtdb_rules_output_scan.h" femu_rtdb_report_span femu_rtdb_report_nested femu_rtdb_report_prefix femu_rtdb_rules_printed

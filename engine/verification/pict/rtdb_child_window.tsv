@@ -1,0 +1,10 @@
+window	effect	extra
+last	enter	no
+last	leave	no
+start	enter	yes
+equal	enter	no
+last	leave	yes
+first	enter	yes
+first	leave	no
+equal	leave	yes
+start	leave	no

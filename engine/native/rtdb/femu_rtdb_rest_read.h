@@ -84,13 +84,13 @@ static inline int rest_stream_view(bool priority, bool tree, bool filtered, bool
   return filtered && children ? 2 : 1;
 }
 
-/* Only a successful response for an observable path may install an owner, anonymous or user listener. */
+/* Only a successful response for an observable path may install a listener for a recognized access mode. */
 static inline bool rest_prepare_stream(bool fits, bool observer, bool priority, uint32_t access, _out bool *anonymous)
-  _ensures(*anonymous == (access == 0))
-  _ensures(return == (fits && observer && !priority && (access == 0 || access == 1 || access == 3)))
+  _ensures(*anonymous == (access == 0 || access == 5))
+  _ensures(return == (fits && observer && !priority && access <= 5))
 {
-  *anonymous = access == 0U;
-  return fits && observer && !priority && (access == 0U || access == 1U || access == 3U);
+  *anonymous = access == 0U || access == 5U;
+  return fits && observer && !priority && access <= 5U;
 }
 
 /* A matching conditional read emits no body. It echoes the tag only when the client explicitly requested it. */

@@ -701,7 +701,7 @@ static bool create_session(femu_server_t *srv, const femu_http1_req_t *req, femu
   const femu_slice_t *buckets = answer + SESSION_ANSWER_BUCKETS;
   /* From here on only `answer` is read: these close connections. */
   femu_ps_port_reset_scope(srv, &created);
-  reset_rtdb_scope(srv, created, false);
+  (void)femu_rtdb_server_snapshot_restore(femu_server_rtdb_ctx(srv), &femu_rtdb_empty_data, &created);
   reply->notify_listeners = true;
   /* A session whose database would lack the rules is not created: without rules every request may be allowed. */
   if (!inherit_rtdb_rules(srv, created)) {

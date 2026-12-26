@@ -242,7 +242,9 @@ typedef enum {
   FEMU_RTDB_TOKEN_INVALID,
   FEMU_RTDB_TOKEN_RESOURCE_FAILURE,
   FEMU_RTDB_TOKEN_FOREIGN,
-  FEMU_RTDB_TOKEN_PROJECT_MISMATCH
+  FEMU_RTDB_TOKEN_PROJECT_MISMATCH,
+  FEMU_RTDB_TOKEN_ACCOUNT, /* Verified against the daemon Auth store. */
+  FEMU_RTDB_TOKEN_NAMED_ACCOUNT /* Verified against a named session Auth store. */
 } femu_rtdb_token_result_t;
 
 /* Valid when `token` names a user of the project of `ns` at `now_ms`. On success, `*claims` is JSON text in `arena`. */
@@ -317,7 +319,7 @@ void femu_rtdb_db_remove_namespace(femu_rtdb_db_t *db, femu_slice_t ns, bool del
 /* `load_rules`: loads `text` (any bytes) as the rules of `ns`, as `PUT /.settings/rules.json` would. False when the
  * name is not one the router answers, the text does not compile (`*detail`, malloc'ed, is the 400 text the request
  * would answer; NULL otherwise) or memory ran out. */
-bool femu_rtdb_db_load_rules(femu_rtdb_db_t *db, femu_slice_t ns, femu_slice_t text, char **detail, size_t *detail_len);
+bool femu_rtdb_db_load_rules(femu_rtdb_db_t *db, int64_t now_ms, femu_slice_t ns, femu_slice_t text, char **detail, size_t *detail_len);
 /* Loads `text` as the rules of `ns` unless it already has rules, which stay. False when `ns` is left without any. */
 bool femu_rtdb_db_inherit_rules(femu_rtdb_db_t *db, femu_slice_t ns, femu_slice_t text);
 
@@ -361,8 +363,10 @@ bool femu_rtdb_server_load_startup_rules(void *server, femu_slice_t ns, femu_sli
 bool femu_rtdb_server_inherit_rules(void *server, femu_slice_t project);
 
 /* Server snapshots select a project or all unclaimed projects. Standalone databases select an exact namespace or all.
- * Restoring a NULL snapshot clears the selected trees without removing rules or indexes. */
+ * Restoring NULL clears selected trees and runtime rules, retaining configured rules and indexes. */
 typedef struct femu_rtdb_snapshot femu_rtdb_snapshot_t;
+/* Clear data on session creation without erasing rules preloaded by the caller. */
+extern const femu_rtdb_snapshot_t femu_rtdb_empty_data;
 femu_rtdb_snapshot_t *femu_rtdb_db_snapshot_capture(const femu_rtdb_db_t *db, const femu_slice_t *ns);
 /* Does everything of a restore that can fail: after `true`, restoring `snap` over the same scope succeeds. `false`: out
  * of memory, and no stored value changed. */
@@ -418,17 +422,18 @@ void femu_rtdb_rest_handle(femu_rtdb_db_t *db, const femu_rtdb_request_t *reques
 
 /* Recheck a non-owner stream with its original query, current namespace and the write's logical time. */
 bool femu_rtdb_rest_can_stream(femu_rtdb_db_t *db, femu_slice_t ns, const femu_rtdb_path_t *path,
-                               const femu_rtdb_query_t *query, const femu_rtdb_json_t *auth, femu_slice_t raw_claims,
-                               int64_t started_ms, int64_t now_ms);
+                               const femu_rtdb_query_t *query, const femu_rtdb_json_t *auth, femu_rtdb_access_t access,
+                               int64_t now_ms);
 
 /* Hooks run in the reactor while the request and its borrowed values are alive. prepare_stream is only called
- * for an authorized owner, anonymous or user stream. The normalized query and verified claims are borrowed.
+ * for authorized streams. The normalized query and verified claims or administrator override are borrowed.
  * A false return refuses the initial response. committed_set observes an ordinary PUT, DELETE or POST before
  * its response body is built. A push counts for unfiltered subscriptions containing that child. */
 typedef struct {
   void *ctx;
   bool (*prepare_stream)(void *ctx, femu_slice_t ns, const femu_rtdb_path_t *path, femu_rtdb_format_t format,
-                         const femu_rtdb_query_t *query, bool anonymous, femu_slice_t claims);
+                         const femu_rtdb_query_t *query, bool anonymous, femu_rtdb_access_t access,
+                                 femu_slice_t claims, femu_rtdb_token_result_t verification);
   /* Successful Rules settings and empty PATCH requests can change the read permission without changing data. */
   void (*read_permissions_changed)(void *ctx, femu_slice_t ns);
   void (*committed_set)(void *ctx, femu_slice_t ns, const femu_rtdb_path_t *path,

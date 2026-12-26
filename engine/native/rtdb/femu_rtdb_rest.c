@@ -125,7 +125,6 @@ struct femu_rtdb_db {
   femu_rtdb_push_id_gen_t sessions;
   uint64_t clients, errors, listen_serial;
   femu_rtdb_ws_t *sockets;
-  int64_t last_now_ms;
   /* Sorted by the bytes of the name. */
   rest_namespace_t **namespaces;
   size_t namespace_count;
@@ -135,6 +134,7 @@ struct femu_rtdb_db {
   size_t index_cap;
   /* The rules loaded for each namespace (`self.rules`). */
   femu_rtdb_rules_store_t *loaded;
+  femu_rtdb_rules_store_t *configured;
   size_t hinted_count;
   char hinted[32][FEMU_RTDB_NAMESPACE_MAX_BYTES + 1U];
   /* Reusable scratch arena for non-reentrant REST calls (avoids per-request malloc/free). */
@@ -172,11 +172,15 @@ femu_rtdb_db_t *femu_rtdb_db_create(const femu_rtdb_rest_options_t *options, uin
   memcpy(db->default_namespace, name.ptr, name.len + 1U);
   db->options.default_namespace = db->default_namespace;
   db->loaded = step_ok() ? femu_rtdb_rules_store_create() : NULL;
-  if (db->loaded == NULL) {
+  db->configured = femu_rtdb_rules_store_create();
+  if (!db->loaded || !db->configured) {
+    femu_rtdb_rules_store_destroy(db->loaded);
+    femu_rtdb_rules_store_destroy(db->configured);
     free(db->default_namespace);
     free(db);
     return NULL;
   }
+  db->loaded->fallback = db->configured;
   rest_limits(db->options.arena_max_bytes, db->options.response_max_bytes, FEMU_RTDB_REST_ARENA_MAX_BYTES,
               FEMU_RTDB_REST_MAX_RESPONSE_BYTES, &db->options.arena_max_bytes, &db->options.response_max_bytes);
   (void)femu_arena_init_bounded(&db->rest_arena, 8192U, db->options.arena_max_bytes);
@@ -198,6 +202,7 @@ void femu_rtdb_db_destroy(femu_rtdb_db_t *db) {
     free(db->indexes[i].spec);
   }
   free(db->indexes);
+  femu_rtdb_rules_store_destroy(db->configured);
   femu_rtdb_rules_store_destroy(db->loaded);
   free(db->default_namespace);
   free(db);
@@ -251,6 +256,13 @@ void femu_rtdb_db_remove_namespace(femu_rtdb_db_t *db, femu_slice_t ns, bool del
     }
     db->index_count = write;
     femu_rtdb_rules_store_remove(db->loaded, ns);
+    for (size_t i = 0; i < db->configured->count; ++i) {
+      const femu_rtdb_binding_t *binding = &db->configured->items[i];
+      if (binding->inherited && femu_rtdb_bytes_is(binding->ns, binding->ns_len, ns.ptr, ns.len)) {
+        femu_rtdb_rules_store_remove(db->configured, ns);
+        break;
+      }
+    }
   }
   if (found) {
     femu_rtdb_tree_destroy(&db->namespaces[slot]->tree);
@@ -271,6 +283,7 @@ typedef struct {
 } rtdb_snap_entry_t;
 
 struct femu_rtdb_snapshot {
+  femu_rtdb_rules_store_t *rules;
   rtdb_snap_entry_t *entries;
   size_t count;
   uint64_t retained_bytes;
@@ -284,6 +297,7 @@ void femu_rtdb_snapshot_destroy(femu_rtdb_snapshot_t *snap) {
     femu_rtdb_tree_destroy(&snap->entries[i].tree);
     free(snap->entries[i].name);
   }
+  femu_rtdb_rules_store_destroy(snap->rules);
   free(snap->entries);
   free(snap);
 }
@@ -292,21 +306,48 @@ uint64_t femu_rtdb_snapshot_bytes(const femu_rtdb_snapshot_t *snap) {
   return snap != NULL ? snap->retained_bytes : 0U;
 }
 
+/* Whether a snapshot of the scope `ns` (NULL: everything) covers the namespace `name`. */
+static bool in_scope(const femu_rtdb_db_t *db, const femu_slice_t *ns, femu_slice_t name) {
+  if (db->options.owns_namespace != NULL) return db->options.owns_namespace(db->options.scope_ctx, ns, name);
+  return ns == NULL || femu_slice_eq(name, *ns);
+}
+
+/* Session creation clears old data but keeps rules explicitly installed before creation. */
+const femu_rtdb_snapshot_t femu_rtdb_empty_data = {0};
+
 femu_rtdb_snapshot_t *femu_rtdb_db_snapshot_capture(const femu_rtdb_db_t *db, const femu_slice_t *ns) {
   femu_rtdb_snapshot_t *snap = (femu_rtdb_snapshot_t *)rest_malloc(sizeof(*snap));
   if (snap == NULL) return NULL;
   memset(snap, 0, sizeof(*snap));
   if (db == NULL) return snap;
   bool found = false;
+  /* A rules-only instance may never have acquired a tree. Save the effective version once. */
+  if (db->loaded->count || db->configured->count) {
+    size_t capacity = rest_selection_slots(db->loaded->count, db->configured->count, SIZE_MAX / sizeof(femu_rtdb_binding_t));
+    if (!capacity) goto fail;
+    snap->rules = femu_rtdb_rules_store_create();
+    if (!snap->rules) goto fail;
+    snap->rules->items = rest_malloc(capacity * sizeof(*snap->rules->items));
+    if (!snap->rules->items) goto fail;
+    snap->rules->cap = capacity;
+    for (const femu_rtdb_rules_store_t *store = db->loaded; store; store = store->fallback) {
+      for (size_t i = 0; i < store->count; ++i) {
+        femu_rtdb_binding_t binding = store->items[i];
+        femu_slice_t name = femu_slice_from_bytes(binding.ns, binding.ns_len);
+        if (!in_scope(db, ns, name)) continue;
+        if (store == db->configured && femu_rtdb_rules_store_get(snap->rules, name, NULL)) continue;
+        ++*binding.owners;
+        snap->rules->items[snap->rules->count++] = binding;
+        snap->retained_bytes += binding.ns_len + binding.text_len;
+      }
+    }
+  }
   bool single = ns != NULL && !db->options.owns_namespace;
   size_t start = single ? namespace_slot(db, *ns, &found) : 0U;
   size_t count = rest_snapshot_count(single, found, db->namespace_count);
   if (count == 0U) return snap;
   snap->entries = step_ok() ? (rtdb_snap_entry_t *)calloc(count, sizeof(*snap->entries)) : NULL;
-  if (snap->entries == NULL) {
-    free(snap);
-    return NULL;
-  }
+  if (!snap->entries) goto fail;
   for (size_t i = 0U; i < count; i++) {
     const rest_namespace_t *src = db->namespaces[start + i];
     if (db->options.owns_namespace && !db->options.owns_namespace(db->options.scope_ctx, ns,
@@ -325,16 +366,23 @@ femu_rtdb_snapshot_t *femu_rtdb_db_snapshot_capture(const femu_rtdb_db_t *db, co
         src->name_len + femu_rtdb_tree_retained_bytes(&src->tree, &(femu_rtdb_path_t){0});
   }
   return snap;
-}
-
-/* Whether a snapshot of the scope `ns` (NULL: everything) covers the namespace `name`. */
-static bool in_scope(const femu_rtdb_db_t *db, const femu_slice_t *ns, femu_slice_t name) {
-  if (db->options.owns_namespace != NULL) return db->options.owns_namespace(db->options.scope_ctx, ns, name);
-  return ns == NULL || femu_slice_eq(name, *ns);
+fail:
+  femu_rtdb_snapshot_destroy(snap);
+  return NULL;
 }
 
 bool femu_rtdb_db_snapshot_reserve(femu_rtdb_db_t *db, const femu_rtdb_snapshot_t *snap, const femu_slice_t *ns) {
   if (db == NULL || snap == NULL) return true;
+  if (snap->rules) {
+    size_t capacity = rest_selection_slots(db->loaded->count, snap->rules->count, SIZE_MAX / sizeof(femu_rtdb_binding_t));
+    if (!capacity) return false;
+    if (capacity > db->loaded->cap) {
+      femu_rtdb_binding_t *items = rest_realloc(db->loaded->items, capacity * sizeof(*items));
+      if (!items) return false;
+      db->loaded->items = items;
+      db->loaded->cap = capacity;
+    }
+  }
   for (size_t j = 0U; j < snap->count; j++) {
     femu_slice_t name = femu_slice_from_bytes(snap->entries[j].name, snap->entries[j].name_len);
     if (in_scope(db, ns, name) && namespace_tree(db, name) == NULL) return false;
@@ -346,6 +394,21 @@ bool femu_rtdb_db_snapshot_restore(femu_rtdb_db_t *db, const femu_rtdb_snapshot_
   if (db == NULL) return true;
   /* Every allocation happens before the first tree changes. */
   if (!femu_rtdb_db_snapshot_reserve(db, snap, ns)) return false;
+  if (snap != &femu_rtdb_empty_data) {
+    for (size_t i = db->loaded->count; i > 0U; --i) {
+      femu_rtdb_binding_t binding = db->loaded->items[i - 1U];
+      femu_slice_t name = femu_slice_from_bytes(binding.ns, binding.ns_len);
+      if (in_scope(db, ns, name)) femu_rtdb_rules_store_remove(db->loaded, name);
+    }
+    if (snap && snap->rules) {
+      for (size_t i = 0; i < snap->rules->count; ++i) {
+        femu_rtdb_binding_t binding = snap->rules->items[i];
+        if (!in_scope(db, ns, femu_slice_from_bytes(binding.ns, binding.ns_len))) continue;
+        ++*binding.owners;
+        db->loaded->items[db->loaded->count++] = binding;
+      }
+    }
+  }
   size_t count = snap ? snap->count : 0U;
   for (size_t i = db->namespace_count; i > 0U; i--) {
     femu_slice_t name = femu_rtdb_db_namespace_at(db, i - 1U);
@@ -401,9 +464,9 @@ static femu_rtdb_tree_t *namespace_tree(femu_rtdb_db_t *db, femu_slice_t ns) {
   return &made->tree;
 }
 
-static void ws_rules_loaded(femu_rtdb_db_t *db, femu_slice_t ns);
+static void ws_rules_loaded(femu_rtdb_db_t *db, femu_slice_t ns, int64_t now_ms);
 
-bool femu_rtdb_db_load_rules(femu_rtdb_db_t *db, femu_slice_t ns, femu_slice_t text, char **detail, size_t *detail_len) {
+bool femu_rtdb_db_load_rules(femu_rtdb_db_t *db, int64_t now_ms, femu_slice_t ns, femu_slice_t text, char **detail, size_t *detail_len) {
   uint8_t checked[FEMU_RTDB_NAMESPACE_MAX_BYTES];
   size_t checked_len = 0U;
   *detail = NULL;
@@ -413,17 +476,22 @@ bool femu_rtdb_db_load_rules(femu_rtdb_db_t *db, femu_slice_t ns, femu_slice_t t
       !femu_rtdb_bytes_is(checked, checked_len, ns.ptr, ns.len)) {
     return false;
   }
-  if (femu_rtdb_rules_store_set(db->loaded, ns, text.ptr, text.len, detail, detail_len) != FEMU_RTDB_RULES_SET_OK) return false;
-  ws_rules_loaded(db, ns);
+  if (femu_rtdb_rules_store_set(db->configured, ns, text.ptr, text.len, detail, detail_len) != FEMU_RTDB_RULES_SET_OK) return false;
+  femu_rtdb_rules_store_remove(db->loaded, ns);
+  ws_rules_loaded(db, ns, now_ms);
   return true;
 }
 
 bool femu_rtdb_db_inherit_rules(femu_rtdb_db_t *db, femu_slice_t ns, femu_slice_t text) {
-  if (femu_rtdb_rules_store_get(db->loaded, ns, NULL) != NULL) return true;
+  if (femu_rtdb_rules_store_get(db->configured, ns, NULL) != NULL) return true;
   char *detail = NULL;
   size_t detail_len = 0U;
-  bool loaded = step_ok() && femu_rtdb_db_load_rules(db, ns, text, &detail, &detail_len);
+  /* A preinstalled runtime override wins until reset, but still needs a baseline. */
+  bool loaded = step_ok() && femu_rtdb_rules_store_set(db->configured, ns, text.ptr, text.len, &detail, &detail_len) ==
+                                 FEMU_RTDB_RULES_SET_OK;
   free(detail);
+  /* The namespace was absent, so a successful set appended its binding. */
+  if (loaded) db->configured->items[db->configured->count - 1U].inherited = true;
   return loaded;
 }
 
@@ -453,16 +521,17 @@ bool femu_rtdb_db_declare_index(femu_rtdb_db_t *db, femu_slice_t ns, const femu_
   return true;
 }
 
-static bool clone_rules(femu_rtdb_db_t *dst, const femu_rtdb_db_t *src) {
-  for (size_t i = 0U; i < femu_rtdb_rules_store_count(src->loaded); i++) {
+static bool clone_rules(femu_rtdb_rules_store_t *dst, const femu_rtdb_rules_store_t *src) {
+  for (size_t i = 0U; i < femu_rtdb_rules_store_count(src); i++) {
     femu_slice_t text;
-    femu_slice_t ns = femu_rtdb_rules_store_at(src->loaded, i, &text);
+    femu_slice_t ns = femu_rtdb_rules_store_at(src, i, &text);
     char *detail = NULL;
     size_t detail_len = 0U;
-    bool loaded = step_ok() && femu_rtdb_rules_store_set(dst->loaded, ns, text.ptr, text.len, &detail, &detail_len) ==
+    bool loaded = step_ok() && femu_rtdb_rules_store_set(dst, ns, text.ptr, text.len, &detail, &detail_len) ==
                                    FEMU_RTDB_RULES_SET_OK;
     free(detail);
     if (!loaded) return false;
+    dst->items[dst->count - 1U].inherited = src->items[i].inherited;
   }
   return true;
 }
@@ -478,7 +547,7 @@ static bool clone_indexes(femu_rtdb_db_t *dst, const femu_rtdb_db_t *src) {
 
 bool femu_rtdb_db_clone_into(femu_rtdb_db_t *dst, const femu_rtdb_db_t *src) {
   /* The rules come first: a namespace whose rules cannot be made again must not be served, let alone filled. */
-  if (!clone_rules(dst, src) || !clone_indexes(dst, src)) return false;
+  if (!clone_rules(dst->configured, src->configured) || !clone_rules(dst->loaded, src->loaded) || !clone_indexes(dst, src)) return false;
   for (size_t i = 0U; i < src->namespace_count; i++) {
     const rest_namespace_t *from = src->namespaces[i];
     femu_rtdb_tree_t *tree = namespace_tree(dst, femu_slice_from_bytes(from->name, from->name_len));
@@ -488,7 +557,6 @@ bool femu_rtdb_db_clone_into(femu_rtdb_db_t *dst, const femu_rtdb_db_t *src) {
     femu_rtdb_tree_restore_scope(tree, &fork);
   }
   dst->push_ids = src->push_ids;
-  dst->last_now_ms = src->last_now_ms;
   return true;
 }
 
@@ -623,6 +691,7 @@ typedef struct {
   /* `auth` as the rules see it (`Access::auth`): a user's, an administrator's override, else NULL (null). */
   const femu_rtdb_json_t *auth;
   femu_slice_t claims;
+  femu_rtdb_token_result_t verification;
   femu_rtdb_err_t patch_error;
   uint16_t admission_error;
   const femu_rtdb_patch_entry_t *patch_entries;
@@ -888,7 +957,7 @@ femu_rtdb_token_result_t femu_rtdb_jwt_claims_text(femu_slice_t token, femu_aren
 bool femu_rtdb_claims_name_user(femu_slice_t claims_json, bool strict, femu_arena_t *arena) {
   const femu_rtdb_json_t *auth;
   bool oom;
-  return femu_rtdb_auth_from_claims(claims_json, strict, arena, &auth, &oom);
+  return femu_rtdb_auth_from_claims(claims_json, strict, arena, &auth, &oom, NULL);
 }
 
 /* `Credentials::user`: whether an `auth=` ID token presented to `ns` names a user, and the `auth` it gives. */
@@ -904,6 +973,8 @@ static bool token_names_user(rest_call_t *call, femu_slice_t token, const femu_r
     call->foreign_token = true;
     return false;
   }
+  call->verification = result;
+  if (result == FEMU_RTDB_TOKEN_ACCOUNT || result == FEMU_RTDB_TOKEN_NAMED_ACCOUNT) result = FEMU_RTDB_TOKEN_VALID;
   int state = rest_token_result(result, call->arena->allocation_failed);
   if (state < 0) {
     *oom = true;
@@ -911,7 +982,7 @@ static bool token_names_user(rest_call_t *call, femu_slice_t token, const femu_r
   }
   if (state == 0) return false;
   call->claims = claims;
-  return femu_rtdb_auth_from_claims(claims, options->credentials_strict, call->arena, auth, oom);
+  return femu_rtdb_auth_from_claims(claims, options->credentials_strict, call->arena, auth, oom, NULL);
 }
 
 /* `Access::from_rest`: resolve credentials and report allocation failure while building the Rules identity. */
@@ -943,7 +1014,10 @@ static bool access_from_rest(rest_call_t *call, const femu_rtdb_params_t *params
     int access = rest_override(err, err == FEMU_RTDB_JSON_READ_OK ? read.json->kind : FEMU_RTDB_JSON_NULL, oom);
     if (access < 0) return false;
     *out = (femu_rtdb_access_t)access;
-    if (*out == FEMU_RTDB_ACCESS_ADMIN_AS_USER) call->auth = read.json;
+    if (*out == FEMU_RTDB_ACCESS_ADMIN_AS_USER) {
+      call->auth = read.json;
+      call->claims = text;
+    }
     return true;
   }
   if (!femu_rtdb_param(params, "auth", &token)) {
@@ -1093,31 +1167,10 @@ static bool may_read(const rest_call_t *call, const femu_rtdb_query_t *query, fe
 }
 
 bool femu_rtdb_rest_can_stream(femu_rtdb_db_t *db, femu_slice_t ns, const femu_rtdb_path_t *path,
-                               const femu_rtdb_query_t *query, const femu_rtdb_json_t *auth, femu_slice_t raw_claims,
-                               int64_t started_ms, int64_t now_ms) {
-  if (raw_claims.len != 0U) {
-    femu_arena_t tmp;
-    if (femu_arena_init_bounded(&tmp, 0U, FEMU_RTDB_REST_ARENA_MAX_BYTES)) {
-      femu_rtdb_json_read_t read;
-      if (femu_rtdb_json_read(raw_claims.ptr, raw_claims.len, NULL, &tmp, &read) == FEMU_RTDB_JSON_READ_OK &&
-          read.json && read.json->kind == FEMU_RTDB_JSON_OBJECT) {
-        const femu_rtdb_json_t *exp = femu_rtdb_json_member(read.json, "exp");
-        if (exp && exp->kind == FEMU_RTDB_JSON_NUMBER) {
-          bool started_expired = exp->number.is_double ? (double)started_ms >= exp->number.d * 1000.0
-                                                       : rest_stream_expired(started_ms, exp->number.i);
-          bool now_expired = exp->number.is_double ? (double)now_ms >= exp->number.d * 1000.0
-                                                   : rest_stream_expired(now_ms, exp->number.i);
-          if (!started_expired && now_expired) {
-            femu_arena_destroy(&tmp);
-            return false;
-          }
-        }
-      }
-      femu_arena_destroy(&tmp);
-    }
-  }
+                               const femu_rtdb_query_t *query, const femu_rtdb_json_t *auth, femu_rtdb_access_t access,
+                               int64_t now_ms) {
   rest_call_t read = {.db = db, .ns = ns, .path = *path, .now_ms = now_ms, .auth = auth,
-                      .access = auth != NULL ? FEMU_RTDB_ACCESS_USER : FEMU_RTDB_ACCESS_ANONYMOUS};
+                      .access = access};
   return read_allowed(&read, query, FEMU_RTDB_READ_STREAM, femu_rtdb_rules_store_get(db->loaded, ns, NULL));
 }
 
@@ -1491,7 +1544,7 @@ static void answer_initial_stream(rest_call_t *call, const femu_rtdb_query_t *qu
   bool observing = call->observer != NULL && call->observer->prepare_stream != NULL;
   if (rest_prepare_stream(response_within_limit(call), observing, priority, call->access, &anonymous)) {
     if (!call->observer->prepare_stream(call->observer->ctx, call->ns, &call->path, format, query, anonymous,
-                                        call->access == FEMU_RTDB_ACCESS_USER ? call->claims : (femu_slice_t){0})) {
+                                        call->access, call->claims, call->verification)) {
       answer_out_of_memory(response);
       return;
     }
@@ -2199,7 +2252,7 @@ static bool check_index(rest_call_t *call, const femu_rtdb_query_t *query, femu_
 }
 
 static void warn_namespace_once(femu_rtdb_db_t *db, femu_slice_t ns) {
-  const femu_rtdb_rules_store_t *loaded = db->loaded;
+  const femu_rtdb_rules_store_t *loaded = db->loaded->count ? db->loaded : db->configured;
   if (loaded == NULL || db->hinted_count >= sizeof(db->hinted) / sizeof(db->hinted[0])) return;
   size_t hints = femu_rtdb_namespace_hints(femu_rtdb_rules_store_get(loaded, ns, NULL) != NULL,
                                            femu_rtdb_rules_store_count(loaded));
@@ -2467,7 +2520,6 @@ void femu_rtdb_rest_handle_observed(femu_rtdb_db_t *db, const femu_rtdb_request_
   call.response = response;
   call.observer = observer;
   call.arena = arena;
-  db->last_now_ms = now_ms;
   call.now_ms = now_ms;
   size_t path_len = rest_path_end(request->target.ptr, request->target.len);
   bool settings = remote && femu_rtdb_names_settings(femu_slice_from_bytes(request->target.ptr, path_len), arena);

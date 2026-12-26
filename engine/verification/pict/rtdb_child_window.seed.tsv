@@ -1,0 +1,5 @@
+window	effect	extra
+last	enter	no
+last	leave	no
+start	enter	yes
+equal	enter	no

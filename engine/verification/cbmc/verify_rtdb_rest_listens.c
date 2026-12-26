@@ -130,11 +130,18 @@ void proof_rtdb_rest_frame(void) {
 
 /* Model the parser contract for the fixed valid claims below. The live SSE tests exercise the parser itself. */
 bool femu_rtdb_auth_from_claims(femu_slice_t claims, bool strict, femu_arena_t *arena,
-                                const femu_rtdb_json_t **auth, bool *oom) {
+                                const femu_rtdb_json_t **auth, bool *oom, const femu_rtdb_json_t **raw) {
   assert(claims.len != 0U && !strict);
   *auth = nondet_bool() ? femu_arena_alloc(arena, sizeof(**auth)) : NULL;
+  if (raw) *raw = *auth;
   *oom = *auth == NULL;
   return !*oom;
+}
+
+const femu_rtdb_json_t *femu_rtdb_json_member(const femu_rtdb_json_t *json, const char *key) {
+  static const femu_rtdb_json_t exp = {.kind = FEMU_RTDB_JSON_NUMBER, .number.i = 2};
+  assert(json && key[0] == 'e' && key[1] == 'x' && key[2] == 'p' && !key[3]);
+  return &exp;
 }
 
 void proof_rtdb_rest_prepare(void) {
@@ -144,19 +151,27 @@ void proof_rtdb_rest_prepare(void) {
   for (size_t i = 0U; i < 4U; ++i) name[i] = nondet_u8();
   bool user = nondet_bool();
   bool anonymous = !user && nondet_bool();
+  bool account = user && nondet_bool();
+  bool named = account && nondet_bool();
+  femu_rtdb_token_result_t verification = named ? FEMU_RTDB_TOKEN_NAMED_ACCOUNT :
+      account ? FEMU_RTDB_TOKEN_ACCOUNT : FEMU_RTDB_TOKEN_VALID;
   static femu_server_t srv;
   rtdb_server_t server = {.srv = &srv};
   static const uint8_t payload[] = "{\"sub\":\"u\",\"iat\":1,\"exp\":2}";
   femu_slice_t claims = user ? femu_slice_from_bytes(payload, sizeof(payload) - 1U) : (femu_slice_t){0};
   rtdb_observation_t obs = {.server = &server, .conn = {.index = 17U, .gen = nondet_u64()}};
   femu_rtdb_path_t path = {0};
-  bool ok = rtdb_prepare_stream(&obs, femu_slice_from_bytes(name, n), &path, FEMU_RTDB_FORMAT_PLAIN, NULL, anonymous, claims);
+  bool ok = rtdb_prepare_stream(&obs, femu_slice_from_bytes(name, n), &path, FEMU_RTDB_FORMAT_PLAIN, NULL, anonymous,
+      user ? FEMU_RTDB_ACCESS_USER : anonymous ? FEMU_RTDB_ACCESS_ANONYMOUS : FEMU_RTDB_ACCESS_OWNER, claims, verification);
   assert(ok == (obs.prepared != NULL));
   if (n > FEMU_RTDB_NAMESPACE_MAX_BYTES) assert(!ok);
   if (!ok) return;
   assert(obs.prepared->ns_len == n && !obs.prepared->filter);
   assert(obs.prepared->conn.index == 17U && obs.prepared->conn.gen == obs.conn.gen);
   assert(obs.prepared->anonymous == anonymous);
+  assert(obs.prepared->verified_account == account);
+  assert(obs.prepared->named_account == named);
+  assert((obs.prepared->expiry != NULL) == user);
   for (size_t i = 0U; i < n; ++i) assert(obs.prepared->ns[i] == name[i]);
   assert((obs.prepared->auth != NULL) == user);
   femu_arena_destroy(&obs.prepared->identity);

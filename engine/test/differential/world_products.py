@@ -212,11 +212,17 @@ def sessions_inherit_database_rules(binary, profile):
         protected(d, world)
         d.session(path="/w1/reset")
         protected(d, world)
-        # The session's own later rules stay its own, and go with it.
+        # Runtime rules are part of the snapshot. Reset returns to the inherited rules.
         assert d.rtdb("PUT", "/.settings/rules.json", world, OPEN, "owner")[0] == 200
         assert d.rtdb("PUT", "/items/a.json", world, 1)[0] == 200
-        d.session(path="/w1/reset")
+        d.session(path="/w1/snapshots", body={"name": "open"})
+        d.session(path="/w1/snapshots/base:restore")
+        protected(d, world)
+        d.session(path="/w1/snapshots/open:restore")
         assert d.rtdb("PUT", "/items/a.json", world, 1)[0] == 200
+        d.session(path="/w1/reset")
+        protected(d, world)
+        assert d.rtdb("PUT", "/items/a.json", main, 1)[0] == 200
         d.session("DELETE", "/w1")
         d.create()
         protected(d, world)
@@ -225,6 +231,9 @@ def sessions_inherit_database_rules(binary, profile):
         assert d.rtdb("PUT", "/.settings/rules.json", world, OPEN, "owner")[0] == 200
         d.create()
         assert d.rtdb("PUT", "/items/a.json", world, 1)[0] == 200
+
+        d.session(path="/w1/reset")
+        protected(d, world)
 
     # An instance that `firebase.json` binds to its own file keeps that file.
     with daemon(binary, profile, {"deny.json": DENY, "open.json": OPEN}, only="database,firestore",
@@ -237,6 +246,32 @@ def sessions_inherit_database_rules(binary, profile):
                 database=[{"instance": "demo-other", "rules": "deny.json"}]) as d:
         d.create()
         assert d.rtdb("PUT", "/items/a.json", world, 1)[0] == 200
+
+
+def database_rules_reload(binary, profile):
+    main = MAIN + "-default-rtdb"
+    other = "demo-other"
+    bindings = [{"instance": main, "rules": "main.json"}, {"instance": other, "rules": "other.json"}]
+    with daemon(binary, profile, {"main.json": OPEN, "other.json": OPEN}, database=bindings, only="database,firestore") as d:
+        d.session(path="/default/snapshots", body={"name": "initial"})
+        for name, ns in (("other.json", other), ("main.json", main)):
+            path = d.log.parent / name
+            assert d.rtdb("GET", "/a.json", ns)[0] == 200
+            for source, marker in ((json.dumps(DENY), "rules reloaded"), ("{", "rules reload failed")):
+                offset = len(d.log.read_text())
+                path.write_text(source)
+                deadline = time.monotonic() + 10
+                while "Realtime Database " + marker not in d.log.read_text()[offset:]:
+                    assert time.monotonic() < deadline, d.log.read_text()
+                    time.sleep(0.05)
+                assert d.rtdb("GET", "/a.json", ns)[0] == 401
+        # A saved file version can be restored without changing the baseline used by reset.
+        d.session(path="/default/snapshots/initial:restore")
+        assert d.rtdb("GET", "/a.json", main)[0] == 200
+        d.session(path="/default/reset")
+        assert d.rtdb("GET", "/a.json", main)[0] == 401
+        d.create()
+        assert d.rtdb("GET", "/a.json", WORLD + "-default-rtdb")[0] == 401
 
 
 def database_accounts_follow_the_session(binary, profile, signing, cross):
@@ -398,6 +433,7 @@ def scenarios():
     for profile in ("strict", "emulator"):
         yield storage_rules_read_the_owner, profile
         yield sessions_inherit_database_rules, profile
+        yield database_rules_reload, profile
         for signing, cross in itertools.product(("unsigned-emulator", "session-rsa"), (False, True)):
             yield database_accounts_follow_the_session, profile, signing, cross
     yield database_connections, None, 320, 0

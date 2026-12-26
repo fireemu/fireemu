@@ -23,9 +23,12 @@ static inline bool ws_window_size(size_t old_count, size_t fresh, size_t paths, 
 /* 0 discards the path, 1 emits a whole child and 2 keeps the relative key. A retained gap needs a separate read. */
 static inline int ws_window_keep(bool shown, bool entered, bool holds, bool deeper, _out bool *load)
   _ensures(*load == (!shown && !entered && holds))
-  _ensures(return == (!shown && !entered && !holds ? 0 : (!shown && !deeper ? 1 : 2)))
+  _ensures(return == ((deeper && shown != entered) || (!shown && !entered && !holds) ? 0 : (!shown && !deeper ? 1 : 2)))
 {
   *load = !shown && !entered && holds;
+  /* A child patch has one common ancestor below the query. On a membership change
+   * discard all its paths so the parent diff supplies whole children and replacements. */
+  if (deeper && shown != entered) return 0;
   if (!shown && !entered && !holds) return 0;
   return !shown && !deeper ? 1 : 2;
 }
@@ -79,10 +82,10 @@ static inline bool ws_window_delete(bool removed, bool shown, bool fits, bool li
 }
 
 /* Keep a direct write at its own path if the changed child was already visible. */
-static inline bool ws_window_single(bool patch, bool covers, bool shown)
-  _ensures(return == (!patch && covers && shown))
+static inline bool ws_window_single(bool patch, bool covers, bool shown, bool remains)
+  _ensures(return == (!patch && covers && shown && remains))
 {
-  return !patch && covers && shown;
+  return !patch && covers && shown && remains;
 }
 
 #endif
