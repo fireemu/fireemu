@@ -273,6 +273,10 @@ bool femu_ps_stream_deliver(femu_ps_stream_t *stream, size_t queued, femu_ps_rea
   request.max = max;
   request.has_ack_deadline = stream->lease_seconds > 0U;
   request.ack_deadline_nanos = femu_ps_lease_nanos(stream->lease_seconds);
+  request.grpc = true;
+  request.grpc_strict = stream->svc->strict;
+  request.grpc_properties = stream->has_properties;
+  request.grpc_ordered = stream->message_ordering_enabled;
   request.admit = admit_within_budget;
   request.admit_ctx = &queued;
   femu_ps_pull_result_t result;

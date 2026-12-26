@@ -84,7 +84,7 @@ static const char *s7c_json_at(s2_env_t *s, const char *path) {
 static FEMU_TEST_NOINLINE void test_s7c_survivors(void) {
   static const char k_ubla[] = "{\"iamConfiguration\":{\"uniformBucketLevelAccess\":{\"enabled\":true}}}";
   s2_env_t s;
-  /* The official emulator's ACL read does not look at the stored uniform-access flag: a missing route is a 404. */
+  /* The official emulator's ACL read does not look at the stored uniform-access flag. */
   s3_open(&s);
   (void)s3_upload(&s, "a.txt", "hello");
   CHECK(s3_call(&s, "PATCH", S3_B, k_ubla) == 200U);
@@ -256,7 +256,7 @@ static void s7c_acl_insert_row(bool strict, bool canonical, const char *body_kin
   }
   CHECK(s3_call(&s, "GET", S3_B "/o/a.txt", "") == 200U && s3_gen_of(s3_body(&s)) == generation);
   CHECK(s3_str_is(&s, "metageneration", accepted ? "2" : "1"));
-  CHECK(s3_call(&s, "GET", acl, "") == (strict && !canonical ? 400U : 404U));
+  CHECK(s3_call(&s, "GET", acl, "") == (strict ? 200U : 404U));
   if (strict && missing) {
     CHECK(s3_call(&s, "POST", acl, "{\"entity\":\"allUsers\"}") == 400U);
     CHECK(s3_call(&s, "POST", acl, "{\"role\":\"READER\"}") == 400U);
@@ -269,6 +269,67 @@ static void s7c_acl_insert_row(bool strict, bool canonical, const char *body_kin
   if (!strict && missing) {
     CHECK(s3_call(&s, "POST", acl, "{\"entity\":true,\"role\":17}") == 200U);
     CHECK(s3_str_is(&s, "id", mf_fmt(S3_BUCKET "/a.txt/%" PRIu64 "/allUsers", generation)));
+  }
+  if (valid && !strict) {
+    CHECK(s3_call(&s, "POST", acl, "{\"entity\":\"allUsers\",\"role\":\"READER\"}") == 200U);
+    femu_profile_set(&s.e.svc.profile, FEMU_PROFILE_STRICT);
+    CHECK(s3_call(&s, "GET", S3_B "/o/a.txt/acl/allUsers", "") == 404U);
+  }
+  if (valid && strict) {
+    const char *entry = S3_B "/o/a.txt/acl/allUsers";
+    CHECK(s3_call(&s, "PUT", entry, "{\"role\":\"READER\"}") == 200U);
+    CHECK(s3_anonymous_get(&s, S3_BUCKET, "a.txt") == 200U);
+    CHECK(s3_call(&s, "GET", entry, "") == 200U && s3_str_is(&s, "role", "READER"));
+    CHECK(s3_call(&s, "GET", acl, "") == 200U && s3_str_is(&s, "items.0.entity", "allUsers"));
+    CHECK(s3_call(&s, "PATCH", entry, "{\"role\":\"READER\"}") == 200U);
+    CHECK(s3_call(&s, "DELETE", entry, "") == 204U);
+    CHECK(s3_call(&s, "GET", entry, "") == 404U);
+    CHECK(s3_anonymous_get(&s, S3_BUCKET, "a.txt") == 403U);
+    CHECK(s3_call(&s, "PATCH", S3_B "/o/a.txt?predefinedAcl=publicRead", "{\"acl\":[]}") == 200U);
+    CHECK(s3_call(&s, "GET", entry, "") == 200U);
+    CHECK(s3_anonymous_get(&s, S3_BUCKET, "a.txt") == 200U);
+    CHECK(s3_call(&s, "GET", "/" S3_BUCKET "/a.txt?response-content-type=text%2Fcsv&response-content-disposition=inline", "") == 200U);
+    CHECK(s2_header_is("content-disposition", "inline"));
+    CHECK(g_s2.ct != NULL && strcmp(g_s2.ct, "text/csv") == 0);
+    s3_set_versioning(&s, true);
+    uint64_t current = s3_upload(&s, "a.txt", "new");
+    char old[192];
+    snprintf(old, sizeof(old), "%s?generation=%llu", entry, (unsigned long long)generation);
+    CHECK(s3_call(&s, "GET", old, "") == 200U);
+    CHECK(s3_call(&s, "DELETE", old, "") == 204U);
+    CHECK(s3_call(&s, "GET", old, "") == 404U);
+    CHECK(s3_call(&s, "PUT", old, "{\"role\":\"READER\"}") == 200U);
+    CHECK(s3_call(&s, "GET", entry, "") == 404U);
+    CHECK(s3_call(&s, "PATCH", S3_B "/o/a.txt/acl/allUsers?generation=999", "{\"role\":\"READER\"}") == 404U);
+    char path[160];
+    snprintf(path, sizeof(path), "/" S3_BUCKET "/a.txt?generation=%llu", (unsigned long long)generation);
+    CHECK(s3_call(&s, "GET", path, "") == 200U && s2_body_is("data"));
+    const s2_hdr_t bad[] = {{"x-goog-if-generation-match", "0"}};
+    CHECK(s2_send_body(&s, S2_START, "GET", path, bad, 1U, "", 0U) == 412U);
+    const s2_hdr_t bad_meta[] = {{"x-goog-if-metageneration-match", "999"}};
+    CHECK(s2_send_body(&s, S2_START, "GET", path, bad_meta, 1U, "", 0U) == 412U);
+    CHECK(s2_send_body(&s, S2_START, "DELETE", path, bad_meta, 1U, "", 0U) == 412U);
+    CHECK(s2_send_body(&s, S2_START, "DELETE", path, bad, 1U, "", 0U) == 412U);
+    CHECK(s3_call(&s, "DELETE", path, "") == 204U);
+    CHECK(s3_call(&s, "GET", path, "") == 404U);
+    CHECK(s3_call(&s, "GET", "/" S3_BUCKET "/a.txt", "") == 200U && s2_body_is("new"));
+    const char *put = "/" S3_BUCKET "/a.txt?Signature=test&GoogleAccessId=x&Expires=2000000000";
+    CHECK(s2_send_body(&s, S2_START, "PUT", put, bad, 1U, "bad", 3U) == 412U);
+    CHECK(s2_send_body(&s, S2_START, "PUT", put, bad_meta, 1U, "bad", 3U) == 412U);
+    CHECK(s3_call(&s, "GET", S3_B "/o/a.txt", "") == 200U && s3_gen_of(s3_body(&s)) == current);
+    CHECK(s3_call(&s, "GET", "/" S3_BUCKET "/a.txt", "") == 200U && s2_body_is("new"));
+    const s2_hdr_t match[] = {{"x-goog-if-generation-match", mf_fmt("%" PRIu64, current)}};
+    CHECK(s2_send_body(&s, S2_START, "PUT", put, match, 1U, "ok", 2U) == 200U);
+    CHECK(s2_send_body(&s, S2_START, "PUT", "/" S3_BUCKET "/fresh?Signature=test&GoogleAccessId=x&Expires=2000000000",
+                       bad, 1U, "ok", 2U) == 200U);
+    CHECK(s3_call(&s, "PATCH", S3_B, "{\"iamConfiguration\":{\"uniformBucketLevelAccess\":{\"enabled\":true}}}") == 200U);
+    CHECK(s3_call(&s, "POST", acl, body) == 400U);
+    CHECK(s3_call(&s, "PUT", entry, "{\"role\":\"READER\"}") == 400U);
+    CHECK(s3_call(&s, "PATCH", entry, "{\"role\":\"READER\"}") == 400U);
+    CHECK(s3_call(&s, "DELETE", entry, "") == 400U);
+    char json[8300];
+    snprintf(json, sizeof(json), "{\"metadata\":{\"k\":\"%08192d\"}}", 0);
+    CHECK(s3_call(&s, "POST", "/upload" S3_B "/o?uploadType=resumable&name=large", json) == 400U);
   }
   s2_close(&s);
 }

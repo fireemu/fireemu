@@ -3,7 +3,7 @@
    scheduler (crates/fireemu-adapter-pubsub/src/lib.rs:1480-2070). A scan starts a worker for a push subscription that
    has none, is not held back by its backoff and finds messages; the worker leases its batch and pushes it one message
    at a time. An acknowledging answer acknowledges that message (a lease that lapsed in flight acknowledges nothing and
-   the batch goes on); any other outcome nacks the failing message and every one behind it and records a backoff for
+   the batch goes on); any other outcome nacks the failing message and continues the batch and records a backoff for
    the generation; a delivered batch clears it. A deleted generation invalidates its worker, which then touches
    nothing. The server is single-threaded, so each step is atomic. Time is the logical clock in backoff units.
    Every creation of a subscription gets the next generation (`inc`), and its delivery state an address (`addr`) that
@@ -12,7 +12,7 @@
    What the model checks:
    - at most one worker per subscription, and at most MaxWorkers in all;
    - no request starts while the subscription's own backoff is in force;
-   - no message stays leased to the dispatcher without a worker that will settle it (a failure gives the rest back);
+   - no message stays leased to the dispatcher without a worker that will settle it (a failure keeps the worker);
    - no worker sends, acknowledges or nacks for a subscription created after the one it pulled its batch from.
    The lease state machine itself (expiry, ack ids, modify) is PubsubLease; here a lease only lapses or settles.
    Each switch constant breaks one mechanism; the *.cfg variants show the invariant it protects fails. *)
@@ -21,7 +21,7 @@ EXTENDS Naturals, FiniteSets
 CONSTANTS Subs, PerSub, MaxWorkers, MaxInc, MaxTime, Addrs,
           TwoWorkers,    \* a scan ignores the worker the subscription already has
           NoCap,         \* a scan ignores the worker limit
-          KeepRest,      \* a failure nacks only the failing message
+          KeepRest,      \* abandon the worker with outstanding leases
           IgnoreBackoff, \* a scan ignores the backoff
           ByAddress      \* a worker tells its subscription by the delivery state's address, not by the generation
 
@@ -42,7 +42,7 @@ TypeOK ==
   /\ addr \in [Subs -> Addrs]
   /\ msg \in [Msgs -> {"none", "available", "leased", "acked", "gone"}]
   /\ msgInc \in [Msgs -> Incs]
-  /\ workers \subseteq [sub : Subs, inc : Incs, addr : Addrs, batch : SUBSET Msgs]
+  /\ workers \subseteq [sub : Subs, inc : Incs, addr : Addrs, failed : BOOLEAN, batch : SUBSET Msgs]
   /\ backoff \in [Subs -> [inc : Incs, failures : 0..2, until : 0..(MaxTime + 2)]]
   /\ bad \in BOOLEAN
   /\ stale \in BOOLEAN
@@ -76,7 +76,7 @@ Scan(s) ==
      /\ IgnoreBackoff \/ ~Held(s)
      /\ avail # {}
      /\ msg' = [m \in Msgs |-> IF m \in avail THEN "leased" ELSE msg[m]]
-     /\ workers' = workers \cup {[sub |-> s, inc |-> inc[s], addr |-> addr[s], batch |-> avail]}
+     /\ workers' = workers \cup {[sub |-> s, inc |-> inc[s], addr |-> addr[s], failed |-> FALSE, batch |-> avail]}
      /\ bad' = (bad \/ Held(s))
      /\ UNCHANGED <<now, exists, inc, addr, msgInc, backoff, stale>>
 
@@ -93,21 +93,23 @@ Ack(w, m) ==
   /\ msg' = [msg EXCEPT ![m] = IF msg[m] = "leased" THEN "acked" ELSE msg[m]]
   /\ IF w.batch = {m}
      THEN /\ workers' = workers \ {w}
-          /\ backoff' = [backoff EXCEPT ![w.sub] = NoBackoff]
+          /\ backoff' = [backoff EXCEPT ![w.sub] = IF w.failed THEN @ ELSE NoBackoff]
      ELSE /\ workers' = (workers \ {w}) \cup {[w EXCEPT !.batch = w.batch \ {m}]}
           /\ UNCHANGED backoff
   /\ stale' = (stale \/ Stale(w))
   /\ UNCHANGED <<now, exists, inc, addr, msgInc, bad>>
 
-(* Any other outcome: the failing message and the rest of the batch go back, and the backoff grows. *)
+(* Only the rejected message returns. Independent messages keep their worker and their leases.
+   PubsubPushAttempts checks eventual delivery and the DLQ threshold for a stable subscription. *)
 Fail(w, m) ==
   /\ w \in workers /\ m \in w.batch /\ Current(w)
-  /\ LET back == IF KeepRest THEN {m} ELSE w.batch
-         f == IF backoff[w.sub].inc = w.inc THEN backoff[w.sub].failures ELSE 0
+  /\ msg' = [msg EXCEPT ![m] = "available"]
+  /\ LET f == IF backoff[w.sub].inc = w.inc THEN backoff[w.sub].failures ELSE 0
          failures == IF f < 2 THEN f + 1 ELSE 2
-     IN /\ msg' = [x \in Msgs |-> IF x \in back /\ msg[x] = "leased" THEN "available" ELSE msg[x]]
-        /\ backoff' = [backoff EXCEPT ![w.sub] = [inc |-> w.inc, failures |-> failures, until |-> now + failures]]
-  /\ workers' = workers \ {w}
+     IN backoff' = IF w.failed THEN backoff ELSE
+          [backoff EXCEPT ![w.sub] = [inc |-> w.inc, failures |-> failures, until |-> now + failures]]
+  /\ workers' = IF KeepRest \/ w.batch = {m} THEN workers \ {w}
+                ELSE (workers \ {w}) \cup {[w EXCEPT !.batch = w.batch \ {m}, !.failed = TRUE]}
   /\ stale' = (stale \/ Stale(w))
   /\ UNCHANGED <<now, exists, inc, addr, msgInc, bad>>
 

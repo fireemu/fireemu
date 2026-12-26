@@ -5658,6 +5658,38 @@ static FEMU_TEST_NOINLINE void test_cel_reference_builtin_parity(void) {
     femu_cel_destroy(rs);
   }
 
+  /* Function parameters and path captures use their lexical scope in both profiles. */
+  static const struct { const char *capture, *condition; femu_cel_decision_t want; } bindings[] = {
+      {"db", "owner(resource.data.ownerId)", CEL_T},
+      {"db", "used(resource.data.ownerId)", CEL_E},
+      {"db", "database == '(default)'", CEL_E},
+      {"database", "database == '(default)'", CEL_T},
+      {"database", "outer()", CEL_E},
+      {"db", "db == '(default)'", CEL_T},
+  };
+  for (size_t i = 0; i < sizeof(bindings) / sizeof(bindings[0]); i++) {
+    char src[512];
+    snprintf(src, sizeof(src), "rules_version = '2'; service cloud.firestore { "
+             "function owner(o) { return true || o == 'u'; } function used(o) { return o == 'u'; } "
+             "%s match /databases/{%s}/documents/probe/{id} { allow get, list, create: if %s; } }",
+             strcmp(bindings[i].condition, "outer()") == 0 ? "function outer() { return database == '(default)'; }" : "",
+             bindings[i].capture, bindings[i].condition);
+    femu_slice_t segs[] = {femu_slice_from_cstr("databases"), femu_slice_from_cstr("(default)"),
+                            femu_slice_from_cstr("documents"), femu_slice_from_cstr("probe"), femu_slice_from_cstr("x")};
+    for (int prod = 0; prod < 2; prod++) {
+      femu_cel_ruleset_t *rs = NULL;
+      CHECK(femu_cel_compile_lone(femu_slice_from_cstr(src), prod != 0, &rs, NULL, NULL) == FEMU_CEL_OK);
+      const femu_cel_method_t methods[] = {FEMU_CEL_METHOD_GET, FEMU_CEL_METHOD_LIST, FEMU_CEL_METHOD_CREATE};
+      for (size_t j = 0; j < 3U; j++) {
+        femu_cel_eval_req_t req = {.service = FEMU_CEL_SERVICE_FIRESTORE, .method = methods[j],
+                                   .path_segs = segs, .path_seg_count = 5U};
+        femu_cel_eval_res_t res;
+        femu_arena_reset_state(&arena);
+        CHECK(femu_cel_evaluate(rs, &req, &arena, &res) == FEMU_CEL_OK && res.decision == bindings[i].want);
+      }
+      femu_cel_destroy(rs);
+    }
+  }
   /* A 600-byte input spans ten MD5 blocks */
   {
     char expr[1536];

@@ -378,7 +378,7 @@ static bool se_fb_get(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
   bool media = found && femu_svc_get_qparam(c->qp, "alt", &alt) && se_is(alt, "media");
   uint32_t reply = femu_storage_fb_read_reply(found, media, c->strict, found ? m.download_tokens.len : 0U);
   if (reply == 0U) return se_prod_err(c, 404U, k_storage_not_found);
-  if (reply == 1U || reply == 2U) return se_send_media_as(c, &m, reply == 2U ? SE_MEDIA_FIREBASE : SE_MEDIA_EMULATOR);
+  if (reply == 1U || reply == 2U) return se_send_media_as(c, &m, reply == 2U ? SE_MEDIA_FIREBASE : SE_MEDIA_EMULATOR, false);
   if (reply == 3U) {
     /* Minting a token on the first metadata read publishes the same update as an explicit change. */
     if (!femu_storage_next_metageneration(m.metageneration, &m.metageneration)) return se_oom(c);
@@ -1053,7 +1053,7 @@ _Static_assert(SE_PRE_OK == 0 && SE_PRE_NOT_MODIFIED == 1 && SE_PRE_FAILED == 2,
  * not-match guard names no generation and is dropped. */
 static bool se_guard(se_ctx_t *c, const char *key, bool not_match, bool *has, uint64_t *value) {
   femu_slice_t raw = {0};
-  bool supplied = femu_svc_get_qparam(c->qp, key, &raw);
+  bool supplied = key[0] == 'x' ? se_fwd(c, key, &raw) : femu_svc_get_qparam(c->qp, key, &raw);
   int64_t number = 0;
   bool parsed = supplied && femu_svc_decimal_i64(raw.ptr, 0U, raw.len, &number);
   uint64_t bound;
@@ -1071,6 +1071,10 @@ static bool se_guard(se_ctx_t *c, const char *key, bool not_match, bool *has, ui
 /* The guards named `{prefix}GenerationMatch` and so on; `false` after writing the refusal. */
 static bool se_read_preconditions(se_ctx_t *c, const char *prefix, se_pre_t *out) {
   memset(out, 0, sizeof(*out));
+  if (prefix == NULL) {
+    return se_guard(c, "x-goog-if-generation-match", false, &out->has_gen_match, &out->gen_match) &&
+           se_guard(c, "x-goog-if-metageneration-match", false, &out->has_meta_match, &out->meta_match);
+  }
   char k1[48], k2[48], k3[48], k4[48];
   (void)snprintf(k1, sizeof(k1), "%sGenerationMatch", prefix);
   (void)snprintf(k2, sizeof(k2), "%sMetagenerationMatch", prefix);
@@ -1162,7 +1166,7 @@ static void se_acl_request(se_ctx_t *c, se_obj_meta_t *m, const char *param, boo
   const femu_json_val_t *acl =
       resource != NULL && resource->kind == FEMU_JSON_OBJECT ? femu_json_object_get(resource, femu_slice_from_cstr("acl"))
                                                              : NULL;
-  bool array = acl != NULL && acl->kind == FEMU_JSON_ARRAY;
+  bool array = acl != NULL && acl->kind == FEMU_JSON_ARRAY && (!supplied || acl->u.array_val.count != 0U);
   if (array) {
     for (size_t i = 0U; i < acl->u.array_val.count; i++) {
       const femu_json_val_t *entry = &acl->u.array_val.items[i];
@@ -1198,8 +1202,10 @@ static bool se_uniform_access(se_ctx_t *c, femu_slice_t bucket) {
 }
 
 /* An ACL insert counts as an object metadata update. The Rust emulator profile echoes the submitted values. */
-static bool se_gcs_acl(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, const femu_slice_t *remove) {
-  if (se_is(c->req->method, "GET")) {
+static bool se_gcs_acl(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, const femu_slice_t *target) {
+  bool get = se_is(c->req->method, "GET");
+  bool del = se_is(c->req->method, "DELETE");
+  if (c->strict && se_uniform_access(c, bucket)) {
     return se_gcs_err(c, 400U,
                       femu_slice_from_cstr("Cannot get legacy ACL for an object when uniform bucket-level access is "
                                            "enabled. Read more at https://cloud.google.com/storage/docs/"
@@ -1209,29 +1215,54 @@ static bool se_gcs_acl(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, cons
   if (!se_names_ok(c, bucket, &name)) return true;
   const femu_json_val_t *doc = NULL;
   static const femu_json_val_t k_empty = {.kind = FEMU_JSON_OBJECT};
-  if (remove == NULL && (!se_parse_body_json(c, c->req->body, &doc) || doc->kind != FEMU_JSON_OBJECT)) doc = &k_empty;
+  if (!get && !del && (!se_parse_body_json(c, c->req->body, &doc) || doc->kind != FEMU_JSON_OBJECT)) doc = &k_empty;
   se_obj_meta_t m;
   bool found = false;
-  if (!se_load(c, false, 0ULL, bucket, name, &m, &found)) return se_oom(c);
+  bool selected = false;
+  uint64_t requested_gen = 0ULL;
+  if (c->strict && !se_generation_param(c, &selected, &requested_gen)) return true;
+  if (!se_load(c, selected, requested_gen, bucket, name, &m, &found)) return se_oom(c);
   if (!found) return se_gcs_no_such_object(c, bucket, name, false);
-  if (remove != NULL) {
-    if (femu_storage_acl_mutation(true, se_is(*remove, "allUsers"), m.public_read, false, &m.public_read) &&
+  if (get) {
+    if (target == NULL) {
+      return se_reply_json(c, 200U, femu_slice_from_cstr(m.public_read
+          ? "{\"kind\":\"storage#objectAccessControls\",\"items\":[{\"entity\":\"allUsers\",\"role\":\"READER\"}]}"
+          : "{\"kind\":\"storage#objectAccessControls\",\"items\":[]}"));
+    }
+    if (!m.public_read || !se_is(*target, "allUsers")) {
+      return se_gcs_err(c, 404U, femu_slice_from_cstr("No such access control"), "notFound");
+    }
+    return se_reply_json(c, 200U, femu_slice_from_cstr(
+        "{\"kind\":\"storage#objectAccessControl\",\"entity\":\"allUsers\",\"role\":\"READER\"}"));
+  }
+  if (del && target != NULL) {
+    if (femu_storage_acl_mutation(true, se_is(*target, "allUsers"), m.public_read, false, &m.public_read) &&
         !se_put(c, &m, SE_EV_NONE, NULL)) return true;
     return se_reply(c, 204U, NULL, femu_slice_from_bytes(NULL, 0U));
   }
   const femu_json_val_t *entity = femu_json_object_get(doc, femu_slice_from_cstr("entity"));
   const femu_json_val_t *role = femu_json_object_get(doc, femu_slice_from_cstr("role"));
+  femu_json_val_t path_entity = {.kind = FEMU_JSON_STRING};
+  if (target != NULL) {
+    if (!se_is(*target, "allUsers") || (entity != NULL &&
+        (entity->kind != FEMU_JSON_STRING || !femu_slice_eq(entity->u.str_val, *target)))) {
+      return se_gcs_err(c, 400U, femu_slice_from_cstr("Invalid argument"), "invalid");
+    }
+    path_entity.u.str_val = *target;
+    entity = &path_entity;
+  }
   bool text_entity = entity != NULL && entity->kind == FEMU_JSON_STRING;
   bool text_role = role != NULL && role->kind == FEMU_JSON_STRING;
   femu_slice_t e = text_entity ? entity->u.str_val : femu_slice_from_cstr("allUsers");
   bool everyone = se_is(e, "allUsers");
-  uint32_t verdict = femu_storage_acl_verdict(c->strict, text_entity, text_role,
-                                              c->strict && text_entity && text_role && se_valid_acl_entity(e),
+  uint32_t verdict = femu_storage_acl_verdict(c->strict || target != NULL, text_entity, text_role,
+                                              text_entity && text_role && se_valid_acl_entity(e),
                                               text_role && se_is(role->u.str_val, "OWNER"),
                                               text_role && se_is(role->u.str_val, "READER"), everyone);
   if (verdict == 1U) return se_gcs_err(c, 400U, femu_slice_from_cstr("Required"), "required");
   if (verdict == 2U) return se_gcs_err(c, 400U, femu_slice_from_cstr("Invalid argument"), "invalid");
-  (void)femu_storage_acl_mutation(false, everyone, m.public_read, verdict == 3U, &m.public_read);
+  bool grant = text_entity && everyone && text_role && se_is(role->u.str_val, "READER");
+  if (c->strict) (void)femu_storage_acl_mutation(false, everyone, m.public_read, grant, &m.public_read);
   static const femu_json_val_t k_null = {.kind = FEMU_JSON_NULL};
   femu_slice_t entity_json, role_json;
   if (femu_json_write(entity != NULL ? entity : &k_null, c->arena, &entity_json) != FEMU_JSON_OK ||
@@ -1511,7 +1542,14 @@ static bool se_session_metadata_ok(se_ctx_t *c, const femu_json_val_t *doc, bool
   femu_slice_t field = se_metadata_control_field(c, doc, fallback, &oom);
   uint32_t fault = femu_storage_metadata_failure(oom, field.len);
   if (fault == 1U) return se_oom(c) && false;
-  if (fault == 0U) return true;
+  if (fault == 0U) {
+    se_obj_meta_t preview;
+    se_new_meta(&preview, femu_slice_from_cstr(""), femu_slice_from_cstr(""));
+    const char *refusal = se_apply_patch(c, &preview, doc, SE_PATCH_UPLOAD);
+    if (refusal == NULL) return true;
+    if (strcmp(refusal, "out of memory") == 0) return se_oom(c) && false;
+    return se_dialect_err(c, gcs, femu_slice_from_cstr(refusal)) && false;
+  }
   femu_slice_t message = se_fmt(c, "%.*s contains a control character", (int)field.len, (const char *)field.ptr);
   if (message.len == 0U) (void)se_oom(c);
   else (void)se_dialect_err(c, gcs, message);
@@ -1592,19 +1630,9 @@ static bool se_save_gcs_metadata(se_ctx_t *c, se_obj_meta_t *m, const femu_json_
   m->metageneration = femu_storage_patch_next(m->metageneration, c->strict, archived, &acl);
   m->updated = se_now_rfc3339(c);
   if (acl) se_acl_request(c, m, "predefinedAcl", false, doc);
-  if (m->time_deleted.len > 0U) {
-    femu_slice_t key, stored;
-    if (!femu_st_version_key(m->bucket, m->name, m->generation, c->arena, &key) ||
-        !se_serialize_stored(m, c->arena, &stored) ||
-        se_put_value(&c->svc->storage_store, key, stored, m->blob) != FEMU_STORE_OK) {
-      (void)se_oom(c);
-      return true;
-    }
-    /* Only the update response omits the archive timestamp. */
-    m->time_deleted = femu_slice_from_cstr("");
-  } else if (!se_put(c, m, SE_EV_METADATA, NULL)) {
-    return true;
-  }
+  if (!se_put(c, m, SE_EV_METADATA, NULL)) return true;
+  /* Only the update response omits the archive timestamp. */
+  m->time_deleted = femu_slice_from_cstr("");
   return se_reply_gcs_object(c, m);
 }
 
@@ -1654,7 +1682,7 @@ static bool se_gcs_object_strict(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
         if (!femu_storage_delimiter_next(end, validators.len, &at)) break;
       }
     }
-    return reply == 5U ? se_send_media_as(c, &m, SE_MEDIA_GCS) : se_reply_gcs_object(c, &m);
+    return reply == 5U ? se_send_media_as(c, &m, SE_MEDIA_GCS, false) : se_reply_gcs_object(c, &m);
   }
   if (!se_preconditions(c, "if", &pre)) return true;
   if (!se_generation_param(c, &has_gen, &gen)) return true;
@@ -1704,7 +1732,7 @@ static bool se_gcs_object(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
     uint32_t reply = femu_storage_object_reply(found, get, media, c->strict);
     if (reply == 1U || reply == 2U) return se_gcs_no_such_object(c, bucket, name, reply == 2U);
     if (reply == 3U) return se_reply_gcs_object(c, &m);
-    if (reply == 4U) return se_send_media_as(c, &m, SE_MEDIA_EMULATOR);
+    if (reply == 4U) return se_send_media_as(c, &m, SE_MEDIA_EMULATOR, false);
     if (!se_remove(c, &m, m.time_deleted.len != 0U, has_gen, true)) return true;
     return se_reply(c, 204U, NULL, femu_slice_from_bytes(NULL, 0U));
   }
@@ -2552,6 +2580,7 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
 static const char *const k_se_forwarded[] = {
     "cache-control", "content-disposition", "content-encoding", "content-language",
     "authorization",       "content-type",           "content-range",
+    "x-goog-if-generation-match", "x-goog-if-metageneration-match",
     "x-goog-content-length-range", "range",          "x-goog-hash",
     "content-md5",         "x-goog-upload-protocol", "x-goog-upload-command",
     "x-goog-upload-offset", "x-http-method-override", "x-goog-upload-header-content-type",
@@ -2876,20 +2905,23 @@ static bool se_content_length_in_range(se_ctx_t *c) {
 }
 
 /* `xml_read_admission` (strict). `false` after writing the refusal. */
-static bool se_xml_read_admitted(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
+static bool se_xml_read_admitted(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name,
+                                 bool selected, uint64_t gen, bool *authenticated) {
   femu_st_query_t q;
   if (!femu_storage_query_occurrences(c->req->query_raw, c->arena, &q)) return se_oom(c) && false;
   if (!se_no_conflicting_signing_parameter(c, &q)) return false;
   const char *details = "";
   femu_slice_t note = {0};
   femu_st_signed_url_t judged = se_judged_signed_url(c, &q, &details, &note);
-  if (judged == FEMU_ST_SIGNED_VALID) return se_signature_verifies(c);
+  *authenticated = judged == FEMU_ST_SIGNED_VALID;
+  if (*authenticated) return se_signature_verifies(c);
   if (!se_signed_url_refusal(c, judged, details, note, femu_slice_from_cstr("Request has expired."))) return false;
   bool bearer = se_has_bearer_credential(c);
   bool client = !bearer && se_has_client_library_marker(c);
+  *authenticated = bearer;
   se_obj_meta_t live;
   bool found = false;
-  bool public_object = !bearer && !client && se_load(c, false, 0ULL, bucket, name, &live, &found) && found && live.public_read;
+  bool public_object = !bearer && !client && se_load(c, selected, gen, bucket, name, &live, &found) && found && live.public_read;
   bool public_bucket = !bearer && !client && !public_object &&
                        femu_storage_settings_lists(c->svc->storage_settings, FEMU_STORAGE_LIST_PUBLIC_BUCKETS, bucket);
   if (femu_storage_xml_access(true, bearer, client, public_object, public_bucket)) return true;
@@ -2913,19 +2945,37 @@ static bool se_xml_style_get(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name
   /* `alt=media` types a missing object's answer as the JSON API's media read does (reference `xml_style_get`). */
   femu_slice_t alt = femu_slice_from_cstr("");
   bool media = femu_svc_get_qparam(c->qp, "alt", &alt) && se_is(alt, "media");
+  bool selected = false, authenticated = false;
+  uint64_t gen = 0U;
   if (c->strict) {
     /* A name Cloud Storage cannot hold is not found before any permission check (reference `xml_style_get`). */
     bool invalid_bucket = femu_storage_bucket_violation(bucket) != NULL;
     if (femu_storage_name_fault(invalid_bucket, true, !invalid_bucket && se_object_name_violation(name) != NULL) != 0U) {
       return se_gcs_no_such_object(c, bucket, name, media);
     }
-    if (!se_xml_read_admitted(c, bucket, name)) return true;
+    if (!se_generation_param(c, &selected, &gen) || !se_xml_read_admitted(c, bucket, name, selected, gen, &authenticated)) return true;
   }
   se_obj_meta_t m;
   bool found = false;
-  if (!se_load(c, false, 0ULL, bucket, name, &m, &found)) return se_oom(c);
+  if (!se_load(c, selected, gen, bucket, name, &m, &found)) return se_oom(c);
   if (!found) return se_gcs_no_such_object(c, bucket, name, media);
-  return se_send_media_as(c, &m, SE_MEDIA_EMULATOR);
+  se_pre_t pre;
+  if (!se_preconditions(c, NULL, &pre)) return true;
+  if (se_pre_check(&pre, &m) != SE_PRE_OK)
+    return se_xml_error_text(c, 412U, "PreconditionFailed", "At least one of the pre-conditions you specified did not hold.", NULL);
+  bool exact_disposition = false;
+  if (authenticated) {
+    femu_slice_t value;
+    if (femu_svc_get_qparam(c->qp, "response-content-type", &value) &&
+        femu_storage_content_type_fits(true, value.len) && femu_storage_header_safe(value.ptr, value.len))
+      m.content_type = value;
+    if (femu_svc_get_qparam(c->qp, "response-content-disposition", &value) &&
+        femu_storage_header_safe(value.ptr, value.len)) {
+      m.content_disposition = value;
+      exact_disposition = true;
+    }
+  }
+  return se_send_media_as(c, &m, SE_MEDIA_EMULATOR, exact_disposition);
 }
 
 #include "femu_storage_mpu.h"
@@ -2979,6 +3029,15 @@ static bool se_xml_upload(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
     m.content_type = content_type;
   }
   m.custom_defined = true;
+  se_pre_t pre;
+  if (!se_preconditions(c, NULL, &pre)) return true;
+  if (pre.has_gen_match || pre.has_meta_match || pre.has_gen_not_match || pre.has_meta_not_match) {
+    se_obj_meta_t live;
+    bool found = false;
+    if (!se_load(c, false, 0ULL, bucket, name, &live, &found)) return se_oom(c);
+    if (se_pre_check(&pre, found ? &live : NULL) != SE_PRE_OK)
+      return se_xml_error_text(c, 412U, "PreconditionFailed", "At least one of the pre-conditions you specified did not hold.", NULL);
+  }
   if (!se_finish_new(c, &m, c->req->body)) return se_oom(c);
   if (!se_put(c, &m, SE_EV_FINALIZE, NULL)) return true;
   /* What production sent with the 200 (recorded 2026-11-03). */
@@ -3013,10 +3072,13 @@ static bool se_xml_style_delete(se_ctx_t *c, femu_slice_t bucket, femu_slice_t n
       return se_xml_error_text(c, 403U, "AccessDenied", "Access denied.", NULL);
     }
   }
+  bool selected = false;
+  uint64_t gen = 0U;
+  if (c->strict && !se_generation_param(c, &selected, &gen)) return true;
   se_obj_meta_t m;
   bool found = false;
   if (femu_storage_bucket_violation(bucket) == NULL && se_object_name_violation(name) == NULL &&
-      !se_load(c, false, 0ULL, bucket, name, &m, &found)) {
+      !se_load(c, selected, gen, bucket, name, &m, &found)) {
     return se_oom(c);
   }
   if (!found) {
@@ -3025,7 +3087,11 @@ static bool se_xml_style_delete(se_ctx_t *c, femu_slice_t bucket, femu_slice_t n
                                (int)name.len, (const char *)name.ptr),
                         true);
   }
-  if (!se_remove(c, &m, false, false, c->strict)) return true;
+  se_pre_t pre;
+  if (!se_preconditions(c, NULL, &pre)) return true;
+  if (se_pre_check(&pre, &m) != SE_PRE_OK)
+    return se_xml_error_text(c, 412U, "PreconditionFailed", "At least one of the pre-conditions you specified did not hold.", NULL);
+  if (!se_remove(c, &m, m.time_deleted.len != 0U, selected, c->strict)) return true;
   se_hdr_out(c, "content-length", femu_slice_from_cstr("0"));
   return se_reply(c, 204U, NULL, femu_slice_from_bytes(NULL, 0U));
 }
@@ -3400,9 +3466,8 @@ static bool se_route_object(se_ctx_t *c, const se_path_t *p, size_t base) {
   bool copying = extra == 5U && se_seg_is(p, base + 5U, "b") && se_seg_is(p, base + 7U, "o") &&
                  (se_seg_is(p, base + 4U, "copyTo") || se_seg_is(p, base + 4U, "rewriteTo"));
   bool moving = extra == 3U && se_seg_is(p, base + 4U, "moveTo") && se_seg_is(p, base + 5U, "o");
-  bool acl = se_seg_is(p, base + 4U, "acl");
-  bool uniform = acl && c->strict && extra == 1U && verb == 1U && se_uniform_access(c, bucket);
-  uint32_t action = femu_storage_object_route(verb, extra, c->strict, copying, moving, acl, uniform);
+  bool acl = (c->strict || verb == 4U) && se_seg_is(p, base + 4U, "acl");
+  uint32_t action = femu_storage_object_route(verb, extra, copying, moving, acl);
   bool object_route = action == 1U, copy_route = action == 2U;
   if (action == 3U || action == 4U) {
     if (verb == 1U) se_shape(c, FEMU_ST_WIRE_GCS, false, false);
@@ -3478,8 +3543,6 @@ static se_ac_route_t se_ac_route_of(se_ctx_t *c, const se_path_t *p) {
   }
   if (r == 0U) r = femu_storage_ac_xml(m, n, (m == 3U || m == 5U) && se_raw_reserved(c->req->path_raw, m == 3U));
   r = femu_storage_ac_profile(c->strict, m, r, long_b || short_b, k);
-  /* Strict judges the ACL read of a uniform-access bucket as an ACL request. */
-  if (c->strict && m == 1U && (long_b || short_b) && k == 5U && acl && se_uniform_access(c, p->seg[base + 1U])) r = SE_AC_ACL;
   return (se_ac_route_t)r;
 }
 

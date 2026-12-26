@@ -63,22 +63,21 @@ static inline size_t femu_storage_surplus_slashes(size_t slashes, bool api)
   return api && slashes > 1U ? slashes - 1U : 0U;
 }
 
-/* Ordinary object (1), copy or rewrite (2), ACL collection (3), deletion of one ACL entry (4), or a move within the
+/* Ordinary object (1), copy or rewrite (2), ACL collection (3), one ACL entry (4), or a move within the
  * bucket (5). */
-static inline uint32_t femu_storage_object_route(uint32_t method, size_t extra, bool strict, bool copying, bool moving, bool acl,
-                                                 bool uniform)
+static inline uint32_t femu_storage_object_route(uint32_t method, size_t extra, bool copying, bool moving, bool acl)
   _ensures(return == (extra == 0 && (method == 1 || method == 2 || method == 3 || method == 5) ? 1 :
                       extra == 5 && method == 4 && copying ? 2 :
                       extra == 3 && method == 4 && moving ? 5 :
-                      extra == 1 && acl && (method == 4 || (strict && method == 1 && uniform)) ? 3 :
-                      extra == 2 && acl && strict && method == 3 ? 4 : 0))
+                      extra == 1 && acl && (method == 4 || method == 1) ? 3 :
+                      extra == 2 && acl && (method == 1 || method == 2 || method == 3 || method == 5) ? 4 : 0))
 {
   if (extra == 0U && ((method >= 1U && method <= 3U) || method == 5U)) return 1U;
   if (extra == 5U && method == 4U && copying) return 2U;
   if (extra == 3U && method == 4U && moving) return 5U;
   if (!acl) return 0U;
-  if (extra == 1U && (method == 4U || (strict && method == 1U && uniform))) return 3U;
-  if (extra == 2U && strict && method == 3U) return 4U;
+  if (extra == 1U && (method == 4U || method == 1U)) return 3U;
+  if (extra == 2U && ((method >= 1U && method <= 3U) || method == 5U)) return 4U;
   return 0U;
 }
 

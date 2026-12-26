@@ -803,7 +803,7 @@ static uint32_t ps7_big_pull(const size_t *sizes, size_t count, size_t *len, cha
 /* The 10 MiB bounds (tonic's codec, decode.rs:188 and encode.rs:189), allowed exactly at the bound and refused one
  * byte past it: a request is decoded at 10485760 bytes (the strict Publisher at 10485761, lib.rs:2127) and refused
  * with OUT_OF_RANGE one byte more; a response (here a Pull's, whose size the test sets by the second message's data)
- * is sent at 10485760 bytes and refused one byte more, the whole call failing. */
+ * is sent at 10485760 bytes and split one byte past it. */
 static FEMU_TEST_NOINLINE void test_ps_7_grpc_bounds(void) {
   enum { MAX = 10485760 };
   char message[256];
@@ -846,10 +846,8 @@ static FEMU_TEST_NOINLINE void test_ps_7_grpc_bounds(void) {
   CHECK(ps7_big_pull(sizes, 2U, &len, message, sizeof(message)) == 0U);
   CHECK(len == (size_t)MAX);
   sizes[1] += 1U;
-  CHECK(ps7_big_pull(sizes, 2U, &len, message, sizeof(message)) == 11U);
-  CHECK(len == 0U);
-  CHECK(strcmp(message, "Error, encoded message length too large: found 10485761 bytes, the limit is: 10485760 bytes") ==
-        0);
+  CHECK(ps7_big_pull(sizes, 2U, &len, message, sizeof(message)) == 0U);
+  CHECK(len > sizes[0] && len < sizes[1]);
   /* One message alone is well inside. */
   CHECK(ps7_big_pull(sizes, 1U, &len, message, sizeof(message)) == 0U);
 }
@@ -2207,7 +2205,7 @@ static FEMU_TEST_NOINLINE void test_ps_7_stream_half_close(void) {
 /* The stream's bounds: the output budget (`OutputBudget::try_reserve`: a batch is refused, leasing nothing, when
  * bytes are queued and it would not fit beside them within 16 MiB), its size bound (convert.rs:129), tonic's 10 MiB
  * decoding bound (the opener's failure is the call's status, a later one ends the stream OK) and encoding bound (the
- * oversized response fails after its leases), and a subscription deleted under an open stream. */
+ * oversized batch is split before leasing), and a subscription deleted under an open stream. */
 static FEMU_TEST_NOINLINE void test_ps_7_stream_bounds(void) {
   /* The size bound. */
   femu_ps_attr_t attr = {femu_slice_from_cstr("ab"), femu_slice_from_cstr("cde")};
@@ -2289,24 +2287,48 @@ static FEMU_TEST_NOINLINE void test_ps_7_stream_bounds(void) {
     femu_ps_service_destroy(&svc);
   }
 
-  /* Encoding: two 6 MB messages fit the budget alone but not tonic's bound; they stay leased. */
-  {
+  unsigned pulls[12][3];
+  FILE *batch = fopen("verification/pict/pubsub-batch.tsv", "r");
+  char header[64];
+  CHECK(batch != NULL && fgets(header, sizeof(header), batch) != NULL);
+  for (size_t i = 0; i < 12U; i++)
+    CHECK(fscanf(batch, "%u%u%u", &pulls[i][0], &pulls[i][1], &pulls[i][2]) == 3);
+  CHECK(fscanf(batch, "%63s", header) == EOF);
+  fclose(batch);
+  for (size_t i = 0; i < 2U * sizeof(pulls) / sizeof(pulls[0]); i++) {
+    bool strict = i >= sizeof(pulls) / sizeof(pulls[0]);
+    size_t row = i % (sizeof(pulls) / sizeof(pulls[0]));
+    unsigned count = pulls[row][0], max = pulls[row][1];
     femu_ps_service_t svc;
-    ps7_service(&svc, false, NULL);
-    ps7_stream_setup(&svc, false, 2U, 6000000U);
-    femu_ps_stream_t *stream = ps7_stream_opened(&svc, 10, 0);
-    uint32_t status = 0U;
-    CHECK(ps7_stream_deliver(stream, 0U, ps7_reading(), NULL, 0U, &status, NULL, NULL) == -1 && status == 11U);
-    femu_ps_stream_free(stream);
-    uint8_t msg[128];
-    size_t n = 0U;
-    ps7_pb_bytes(msg, &n, 0x0aU, PS7_SUB);
-    msg[n++] = 0x18U;
-    msg[n++] = 0x02U;
-    static uint8_t resp[64];
-    size_t rlen = 1U;
-    CHECK(ps7_grpc_call(&svc, "/google.pubsub.v1.Subscriber/Pull", msg, n, resp, sizeof(resp), &rlen) == 0U);
-    CHECK(rlen == 0U);
+    ps7_service(&svc, strict, NULL);
+    ps7_stream_setup(&svc, false, count, count == 1U ? 10000000U : 1024000U);
+    femu_ps_stream_t *stream = pulls[row][2] ? ps7_stream_opened(&svc, 10, max) : NULL;
+    for (unsigned left = count; left > 0;) {
+      uint8_t msg[512];
+      size_t n = 0;
+      ps7_pb_bytes(msg, &n, 0x0aU, PS7_SUB);
+      msg[n++] = 0x18U;
+      ps7_put_varint(msg, &n, max);
+      femu_ps_grpc_reply_t reply;
+      femu_ps_grpc_reply_init(&reply);
+      femu_slice_t none = {0};
+      CHECK(stream ? femu_ps_stream_deliver(stream, 0U, ps7_reading(), &reply)
+                   : femu_ps_grpc_unary(&svc, femu_slice_from_cstr("/google.pubsub.v1.Subscriber/Pull"), &none,
+                                        0U, false, femu_slice_from_bytes(msg, n), ps7_reading(), &reply));
+      CHECK(reply.status == 0U && reply.response.len <= FEMU_PS_GRPC_MAX_MESSAGE_BYTES);
+      char ids[12][256];
+      size_t got = ps7_ack_ids((const uint8_t *)reply.response.ptr, reply.response.len, ids, 12U);
+      unsigned want = (stream && !strict) || left < max ? left : max;
+      CHECK(got == (want > 10U ? 10U : want));
+      femu_ps_grpc_reply_free(&reply);
+      left -= (unsigned)got;
+      for (size_t k = 0; stream && k < got; k++) {
+        bool open = false;
+        n = ps7_stream_frame(msg, ids[k], NULL, false, 0, 0);
+        CHECK(ps7_stream_receive(stream, msg, n, ps7_reading(), &open, NULL, 0U) == 0U && open);
+      }
+    }
+    if (stream) femu_ps_stream_free(stream);
     femu_ps_service_destroy(&svc);
   }
 
@@ -2991,8 +3013,7 @@ static FEMU_TEST_NOINLINE void test_ps_7_push_bounds(void) {
   }
 }
 
-/* The StreamingPull response at tonic's encoding bound: a response of exactly 10 MiB goes out, one byte more fails
- * with OUT_OF_RANGE after the lease (encode.rs:189). */
+/* StreamingPull includes an exact fit and defers the second message one byte past the limit. */
 static int ps7_stream_sized(size_t data_size, uint8_t *resp, size_t *resp_len, uint32_t *status) {
   femu_ps_service_t svc;
   ps7_service(&svc, false, NULL);
@@ -3028,7 +3049,7 @@ static FEMU_TEST_NOINLINE void test_ps_7_stream_encode_bound(void) {
   CHECK(ps7_stream_sized(probe, resp, &len, &status) == 2 && len > 0U && len < FEMU_PS_GRPC_MAX_MESSAGE_BYTES);
   size_t exact = probe + (FEMU_PS_GRPC_MAX_MESSAGE_BYTES - len);
   CHECK(ps7_stream_sized(exact, resp, &len, &status) == 2 && len == FEMU_PS_GRPC_MAX_MESSAGE_BYTES);
-  CHECK(ps7_stream_sized(exact + 1U, resp, &len, &status) == -1 && status == 11U);
+  CHECK(ps7_stream_sized(exact + 1U, resp, &len, &status) == 1 && status == 0U);
   free(resp);
 }
 /* One REST request with a JSON body and, when given, an `Authorization` value; reads the whole answer (its head
@@ -3177,11 +3198,15 @@ static FEMU_TEST_NOINLINE void test_ps_7_push_port(void) {
     CHECK(ps7_push_accept(&srv, lfd, req, sizeof(req), &req_len, 50) < 0); /* acknowledged: not sent again */
 
     /* 203: strict nacks and backs off; the emulator acknowledges. */
-    ps7_rest(&srv, fd, "POST", "/v1/projects/demo-app/topics/orders:publish", auth, publish);
+    ps7_rest(&srv, fd, "POST", "/v1/projects/demo-app/topics/orders:publish", auth,
+             "{\"messages\":[{\"data\":\"eA==\"},{\"data\":\"eQ==\"}]}");
     conn = ps7_push_accept(&srv, lfd, req, sizeof(req), &req_len, 2000);
     CHECK(conn >= 0);
     const char *non_auth = "HTTP/1.1 203 Non-Authoritative Information\r\nContent-Length: 0\r\n\r\n";
     ps7_push_answer(&srv, conn, non_auth, strlen(non_auth), true);
+    conn = ps7_push_accept(&srv, lfd, req, sizeof(req), &req_len, 2000);
+    CHECK(conn >= 0 && strstr(req, "\"data\":\"eQ==\"") != NULL);
+    ps7_push_answer(&srv, conn, ok, strlen(ok), true);
     femu_ps_reading_t now = {0, 0U, true};
     now.logical = PS7_CLOCK_SECONDS * 1000000000LL;
     if (strict != 0) {
@@ -3283,6 +3308,54 @@ static FEMU_TEST_NOINLINE void test_ps_7_push_port(void) {
     CHECK(ps7_push_closed(&srv, conn));
     close(conn);
     CHECK(femu_ps_pusher_active(pusher) == 0U && !femu_ps_pusher_backoff(pusher, sub, &resume, &failures));
+
+    /* Different ordering keys share a batch. Only the refused key exhausts its five attempts. */
+    ps7_rest(&srv, fd, "PUT", "/v1/projects/demo-app/topics/dead", auth, "{}");
+    ps7_rest(&srv, fd, "PUT", PS7_SUBS "dead-sub", auth, "{\"topic\":\"projects/demo-app/topics/dead\"}");
+    char ordered[512];
+    snprintf(ordered, sizeof(ordered),
+             "{\"topic\":\"projects/demo-app/topics/orders\",\"enableMessageOrdering\":true,"
+             "\"deadLetterPolicy\":{\"deadLetterTopic\":\"projects/demo-app/topics/dead\",\"maxDeliveryAttempts\":5},"
+             "\"pushConfig\":{\"pushEndpoint\":\"http://127.0.0.1:%u/hook\"}}", (unsigned)push_port);
+    ps7_rest(&srv, fd, "PUT", PS7_SUBS "ordered-sub", auth, ordered);
+    for (int k = 0; k < 2; k++) {
+      femu_ps_message_t item = {0};
+      item.data = femu_slice_from_cstr(k == 0 ? "x" : "y");
+      item.ordering_key = femu_slice_from_cstr(k == 0 ? "bad" : "good");
+      CHECK(femu_ps_service_publish(femu_ps_port_service(&srv), femu_slice_from_cstr("projects/demo-app/topics/orders"),
+                                    &item, 1U, ps7_reading(), NULL, &err));
+    }
+    const char *fail = "HTTP/1.1 500 Refused\r\nContent-Length: 0\r\n\r\n";
+    for (int attempt = 0; attempt < 5; attempt++) {
+      g_ps7_now += 25U;
+      conn = ps7_push_accept(&srv, lfd, req, sizeof(req), &req_len, 2000);
+      CHECK(conn >= 0 && strstr(req, "\"data\":\"eA==\"") != NULL);
+      if (attempt == 0) {
+        g_ps7_now += 10000U;
+        ps7_advance_logical(&srv, 10000U);
+        CHECK(ps7_push_closed(&srv, conn));
+        close(conn);
+      } else {
+        ps7_push_answer(&srv, conn, fail, strlen(fail), true);
+      }
+      if (attempt == 0) {
+        conn = ps7_push_accept(&srv, lfd, req, sizeof(req), &req_len, 2000);
+        CHECK(conn >= 0 && strstr(req, "\"data\":\"eQ==\"") != NULL);
+        ps7_push_answer(&srv, conn, ok, strlen(ok), true);
+      }
+      ps7_advance_logical(&srv, 2000U);
+    }
+    g_ps7_now += 25U;
+    CHECK(ps7_push_accept(&srv, lfd, req, sizeof(req), &req_len, 50) < 0);
+    femu_ps_pull_result_init(&pulled);
+    femu_ps_reading_t forwarded = ps7_reading();
+    forwarded.logical = (int64_t)femu_vclock_sample(&srv.clock, (femu_i128_t){0}).lo;
+    CHECK(femu_ps_service_pull(femu_ps_port_service(&srv), femu_slice_from_cstr("projects/demo-app/subscriptions/dead-sub"),
+                               10U, false, forwarded, &pulled, &report, &err));
+    CHECK(pulled.received_count == 1U);
+    femu_ps_pull_result_free(&pulled);
+    femu_ps_error_reset(&err);
+    ps7_rest(&srv, fd, "DELETE", PS7_SUBS "ordered-sub", auth, "");
 
     /* A refused connection fails at once. */
     close(lfd);

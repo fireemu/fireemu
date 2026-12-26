@@ -169,6 +169,9 @@ void femu_ps_broker_reset(femu_ps_broker_t *broker) {
 #include <string.h>
 
 #include "femu_ps_dead_letter.h"
+#include "femu_ps_flow_rules.h"
+#include "femu_ps_grpc.h"
+#include "femu_ps_pb_delivery.h"
 #include "femu_ps_snapshot.h"
 #include "femu_key_index.h"
 
@@ -926,6 +929,7 @@ bool femu_ps_sub_pull(femu_ps_sub_state_t *state, const femu_ps_subscription_con
     }
   }
 
+  uint64_t encoded = 0U;
   size_t selected = 0U;
   size_t forwarded = 0U;
   for (size_t i = state->first_unacked; i < state->count && selected < options->max; i++) {
@@ -947,7 +951,33 @@ bool femu_ps_sub_pull(femu_ps_sub_state_t *state, const femu_ps_subscription_con
     if ((action & FEMU_PS_PULL_BLOCK) != 0U) key_set_add(&keys, key, KEY_BLOCKED);
     if ((action & FEMU_PS_PULL_EMIT) != 0U) key_set_add(&keys, key, KEY_EMITTED);
     if ((action & FEMU_PS_PULL_FORWARD) != 0U) picks[live - 1U - forwarded++] = (uint32_t)i;
-    if ((action & FEMU_PS_PULL_SELECT) != 0U) picks[selected++] = (uint32_t)i;
+    if ((action & FEMU_PS_PULL_SELECT) == 0U) continue;
+    if (options->grpc) {
+      /* Repeated fields concatenate. Count subscription properties once and use a fixed-width broker id
+       * without advancing the ack sequence or leasing the first message of the next response. */
+      femu_arena_t scratch;
+      if (!femu_arena_init(&scratch, 4096U)) goto out_of_memory;
+      femu_ps_pb_received_t r = {.ack_id = femu_slice_from_cstr("ack-0000000000000000"),
+                                 .message = &entry->stored->message, .message_id = entry->stored->message_id,
+                                 .publish_time_nanos = entry->stored->publish_nanos,
+                                 .delivery_attempt = femu_ps_attempt_next(entry->attempt)};
+      femu_ps_pb_msg_t *part = femu_ps_pb_streaming_pull_response_new(
+          &scratch, &r, 1U, config->has_dead_letter_policy, options->grpc_strict,
+          selected == 0U && options->grpc_properties, options->grpc_ordered);
+      if (part == NULL) {
+        femu_arena_destroy(&scratch);
+        goto out_of_memory;
+      }
+      femu_ps_pb_normalize(part);
+      uint64_t bytes = femu_ps_pb_encoded_len(part);
+      femu_arena_destroy(&scratch);
+      if (!femu_ps_response_fits(encoded, bytes, FEMU_PS_GRPC_MAX_MESSAGE_BYTES)) {
+        if (selected == 0U) picks[selected++] = (uint32_t)i; /* preserve codec error for an oversized singleton */
+        break;
+      }
+      encoded += bytes;
+    }
+    picks[selected++] = (uint32_t)i;
   }
 
   if (selected > 0U) {

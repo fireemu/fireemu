@@ -5,8 +5,8 @@
  * `deliver_push_messages`, push.rs `deliver`): at most one worker per push subscription and FEMU_PS_PUSH_MAX_WORKERS
  * in all. A worker pulls up to 100 messages and posts them one request at a time to the loopback endpoint, on a
  * non-blocking socket the reactor wakes for. An acknowledging answer acknowledges the message; any other answer, a
- * transport failure or the ack deadline passing nacks it and the rest of the batch and puts the subscription in its
- * backoff (100 ms doubling to 60 s on the logical clock); a batch delivered in full clears it. A subscription deleted,
+ * transport failure or the ack deadline passing nacks only that message. The worker continues its batch and backs off
+ * the next scan once per failed batch (100 ms doubling to 60 s). A successful batch clears it. A subscription deleted,
  * recreated or turned back to pull while its worker runs is left alone: the worker stops and its leases lapse.
  *
  * The request carries no credential: only Host, Content-Type, Content-Length and Connection. */

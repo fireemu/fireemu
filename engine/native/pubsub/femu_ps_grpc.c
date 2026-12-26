@@ -550,7 +550,9 @@ static bool pull(call_t *c, femu_ps_pb_msg_t *request) {
   femu_ps_pull_result_t result;
   femu_ps_pull_result_init(&result);
   bool report = false;
-  if (!femu_ps_service_pull(c->svc, req.subscription, req.max_messages, c->strict, c->at, &result, &report, &err)) {
+  femu_ps_pull_request_t plan = {.max = req.max_messages, .separate_unkeyed = c->strict,
+                                 .grpc = true, .grpc_strict = c->strict};
+  if (!femu_ps_service_pull_admitted(c->svc, req.subscription, &plan, c->at, &result, &report, &err)) {
     femu_ps_pull_result_free(&result);
     return fail_core(c, &err);
   }

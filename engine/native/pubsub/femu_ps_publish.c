@@ -417,6 +417,10 @@ bool femu_ps_pull(femu_ps_registry_t *reg, femu_slice_t subscription, const femu
   options.ack_id_ctx = femu_ps_registry_broker(reg);
   options.admit = request->admit;
   options.admit_ctx = request->admit_ctx;
+  options.grpc = request->grpc;
+  options.grpc_strict = request->grpc_strict;
+  options.grpc_properties = request->grpc_properties;
+  options.grpc_ordered = request->grpc_ordered;
   return femu_ps_sub_pull(ref.state, ref.config, times, &options, result, err);
 }
 
