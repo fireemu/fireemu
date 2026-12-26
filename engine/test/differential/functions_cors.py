@@ -18,7 +18,10 @@ with tempfile.TemporaryDirectory() as tmp:
     (source / "runner.py").write_text(f'import os\nopen("flag", "w").write(os.getenv("{key}", ""))\n' + RUNNER)
     (source / "discovery.json").write_text(json.dumps({"functions": [http_function("visible")]}))
     cases = Path(__file__).resolve().parents[2] / "verification/pict/cors.tsv"
-    for row in csv.DictReader(cases.read_text().splitlines(), delimiter="\t"):
+    rows_to_test = list(csv.DictReader(cases.read_text().splitlines(), delimiter="\t"))
+    if not rows_to_test:
+        raise ValueError(f"No CORS cases in {cases}")
+    for row in rows_to_test:
         os.environ.pop(key, None)
         options = {"source": "codebase", "runner": [sys.executable, "runner.py"]}
         toml = root / "fireemu.toml"

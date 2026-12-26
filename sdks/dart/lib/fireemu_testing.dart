@@ -453,17 +453,38 @@ class TestWorld {
         target.port != _controlOrigin.port) {
       throw ArgumentError('control path resolves outside control origin: $path');
     }
-    final req = await _httpClient
-        .openUrl(method.toUpperCase(), target)
-        .timeout(timeout);
+    final elapsed = Stopwatch()..start();
+    Duration remaining() {
+      final left = timeout - elapsed.elapsed;
+      return left.isNegative ? Duration.zero : left;
+    }
+
+    final opening = _httpClient.openUrl(method.toUpperCase(), target);
+    final req = await opening.timeout(remaining(), onTimeout: () {
+      unawaited(opening.then<void>((lateRequest) => lateRequest.abort(),
+          onError: (Object _) {}));
+      throw TimeoutException('Opening control request', timeout);
+    });
     req.followRedirects = false;
     req.headers.set('Authorization', 'Bearer $_controlToken');
     if (body != null) {
       req.headers.contentType = ContentType.json;
       req.write(jsonEncode(body));
     }
-    final resp = await req.close().timeout(timeout);
-    final raw = await resp.transform(utf8.decoder).join();
+    final resp = await req.close().timeout(remaining(), onTimeout: () {
+      req.abort();
+      throw TimeoutException('Waiting for control headers', timeout);
+    });
+    final chunks = StreamIterator(resp.transform(utf8.decoder));
+    final buffer = StringBuffer();
+    try {
+      while (await chunks.moveNext().timeout(remaining())) {
+        buffer.write(chunks.current);
+      }
+    } finally {
+      unawaited(chunks.cancel());
+    }
+    final raw = buffer.toString();
     if (resp.statusCode < 200 || resp.statusCode >= 300) {
       throw HttpException(
         'fireemu control $method $path failed (${resp.statusCode}): $raw',

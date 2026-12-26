@@ -14,6 +14,11 @@
 set -u
 cd "$(dirname "$0")/.." || exit 1
 
+if [ -n "${FEMU_TLA_SHARD:-}" ]; then
+  echo "verify-all requires all TLA+ models. Unset FEMU_TLA_SHARD." >&2
+  exit 1
+fi
+
 if [ -n "${FEMU_CBMC_ONLY:-}" ]; then
   echo "verify-all requires the entire CBMC registry. Unset FEMU_CBMC_ONLY." >&2
   exit 1

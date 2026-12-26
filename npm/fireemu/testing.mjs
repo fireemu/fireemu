@@ -51,7 +51,7 @@ function supervise(command,args,options){
     child.once('error',error=>{result={error};resolve(result);});
     child.once('close',(code,signal)=>{result??=commandResult?.error?{error:Error(commandResult.error)}:commandResult??{code,signal};resolve(result);});
   });
-  return {child,exited,result:()=>result,output:()=>output,errorOutput:()=>errorOutput};
+  return {child,exited,commandOwner:options.commandOwner,result:()=>result,output:()=>output,errorOutput:()=>errorOutput};
 }
 // macOS answers EPERM to a process-group signal while the group's members are exiting. The wait
 // below still requires the tree to close, so EPERM is treated like ESRCH.
@@ -59,7 +59,8 @@ async function stop(process,timeout=5000){
   if(!process||process.result())return;
   const signal=kind=>{if(process.result())return;try{if(globalThis.process.platform==='win32')process.child.kill(kind);else globalThis.process.kill(-process.child.pid,kind);}catch(error){if(error.code!=='ESRCH'&&error.code!=='EPERM')throw error;}};
   process.child.stdin?.end();
-  signal('SIGTERM');
+  // Windows SIGTERM kills the owner before it can handle EOF and run taskkill.
+  if(globalThis.process.platform!=='win32'||!process.commandOwner)signal('SIGTERM');
   let timer;
   const grace=new Promise(resolve=>{timer=setTimeout(()=>resolve(false),timeout);});
   const retired=await Promise.race([process.exited.then(()=>true),grace]);

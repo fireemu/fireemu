@@ -2997,8 +2997,8 @@ class StdinFrameReader {
     this.offset = 0;
     this.length = 0;
     this.digits = 0;
-    const msg = JSON.parse(this.decoder.decode(buf));
-    this.onMessage(msg);
+    const raw = this.decoder.decode(buf);
+    this.onMessage(JSON.parse(raw), raw);
   }
 }
 

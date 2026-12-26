@@ -82,8 +82,7 @@ export function signature(spec) {
   return spec.generation === 1 ? "event" : "cloudevent";
 }
 
-function frame(message) {
-  const text = JSON.stringify(message);
+function frame(message, text = JSON.stringify(message)) {
   return Buffer.byteLength(text) + "\n" + text;
 }
 
@@ -283,10 +282,11 @@ export async function supervise({
       ready,
       pending,
       proxies: new Set(),
+      onRetire: new Set(),
       clockPromise: Promise.resolve(),
       failed: false,
       fail: null,
-      write: msg => child.stdin.write(frame(msg)),
+      write: (msg, raw) => child.stdin.write(frame(msg, base?.python ? raw : undefined)),
     };
     workers.set(key, worker);
     const deadline = setTimeout(() => {
@@ -494,14 +494,16 @@ export async function supervise({
     }
   }
 
-  function invoke(worker, message) {
-    if (stopped || !worker || worker.failed || worker.port === undefined || workers.get(worker.key) !== worker) {
+  function invoke(worker, message, raw) {
+    const clock = message.type === "clock:set" || message.type === "clock:runDue";
+    if (stopped || !worker || worker.failed || worker.port === undefined ||
+        (workers.get(worker.key) !== worker && !(clock && draining.has(worker)))) {
       return Promise.reject(new Error(stopped ? "Functions runtime is stopping" : "Functions worker exited"));
     }
     return new Promise((resolve, reject) => {
       worker.pending.set(message.invocationId, { resolve, reject });
       try {
-        worker.write(message);
+        worker.write(message, raw);
       } catch (error) {
         worker.pending.delete(message.invocationId);
         reject(error);
@@ -509,7 +511,45 @@ export async function supervise({
     });
   }
 
-  async function dispatch(message) {
+  // Bound the entire wait, including a preceding clock update and retirement mid-request.
+  async function clockReply(worker, message, previous) {
+    let timer, onRetire, expire, expired = false;
+    const deadline = new Promise((_, reject) => {
+      expire = () => {
+        expired = true;
+        worker.pending.delete(message.invocationId);
+        reject(new Error("Functions worker clock sync timed out"));
+      };
+      onRetire = () => {
+        clearTimeout(timer);
+        timer = setTimeout(expire, 250);
+      };
+      if (worker.retired) onRetire();
+      else worker.onRetire.add(onRetire);
+    });
+    try {
+      const request = async () => {
+        await previous;
+        if (expired) return;
+        if (!worker.retired && message.type === "clock:set") {
+          timer = setTimeout(expire, 5000);
+        }
+        const reply = await invoke(worker, message);
+        if (reply.error || reply.ok === false) throw new Error(reply.error || "Functions worker clock sync failed");
+        return reply;
+      };
+      return await Promise.race([request(), deadline]);
+    } catch (error) {
+      if (worker.retired) return;
+      if (message.type === "clock:set") worker.fail(error);
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      worker.onRetire.delete(onRetire);
+    }
+  }
+
+  async function dispatch(message, raw) {
     if (stopped) return;
     const { type, invocationId } = message;
     if (type === "sources:plan") {
@@ -544,34 +584,17 @@ export async function supervise({
     } else if (type === "invoke") {
       const worker = await acquire(message.function);
       await worker.clockPromise;
-      emit(await invoke(worker, message));
+      // Python needs the original integer precision and float notation.
+      emit(await invoke(worker, message, raw));
     } else if (type === "clock:set") {
       clockVersion++;
       latestClock = message;
       sampled = process.hrtime.bigint();
       const acks = [];
       // Retired workers only finish requests admitted before publication.
-      for (const worker of workers.values()) {
+      for (const worker of [...workers.values(), ...draining]) {
         if (!worker.failed && worker.port !== undefined) {
-          const step = worker.clockPromise.catch(() => {}).then(async () => {
-            if (stopped || worker.failed || workers.get(worker.key) !== worker) return;
-            let timer = null;
-            try {
-              const reply = await Promise.race([
-                invoke(worker, { ...message, invocationId: "clk-" + ++serial }),
-                new Promise((_, reject) => {
-                  timer = setTimeout(() => reject(new Error("Functions worker clock sync timed out")), 5000);
-                }),
-              ]);
-              if (reply && reply.ok === false) throw new Error(reply.error || "Functions worker clock sync failed");
-            } catch (error) {
-              if (worker.retired || draining.has(worker)) return;
-              worker.fail(error);
-              throw error;
-            } finally {
-              if (timer) clearTimeout(timer);
-            }
-          });
+          const step = clockReply(worker, { ...message, invocationId: "clk-" + ++serial }, worker.clockPromise.catch(() => {}));
           worker.clockPromise = step;
           acks.push(step);
         }
@@ -585,6 +608,8 @@ export async function supervise({
         return;
       }
       const codebases = [];
+      const rows = new Map();
+      const seen = new Set();
       const targets = isolated && specs.size ? specs.keys() : bases.map(base => base.key);
       for (const name of targets) {
         if (stopped) return;
@@ -592,27 +617,27 @@ export async function supervise({
         const base = owners.get(name) ?? bases.find(entry => entry.key === name);
         const row = { codebase: base?.name ?? hello.manifest.codebase, timers: null };
         if (typeof name === "string") row.function = name;
-        if (worker && !worker.failed) {
-          await worker.ready;
-          await worker.clockPromise;
-          const reply = await invoke(worker, message);
-          if (reply.error) throw new Error(reply.error);
-          row.timers = reply.timers;
+        rows.set(name, row);
+        if (worker && !worker.failed && !seen.has(worker)) {
+          seen.add(worker);
+          const reply = await clockReply(worker, message, worker.ready.then(() => worker.clockPromise));
+          row.timers = reply?.timers ?? null;
         }
         codebases.push(row);
       }
-      for (const worker of [...draining]) {
-        if (stopped) return;
-        if (!worker.failed && worker.port !== undefined) {
-          try {
-            await worker.ready;
-            await worker.clockPromise;
-            await invoke(worker, message);
-          } catch (_) {
-            // Draining worker exited or failed while advancing virtual timers.
-          }
+      await Promise.all([...draining].map(async worker => {
+        if (stopped || worker.failed || worker.port === undefined || seen.has(worker)) return;
+        seen.add(worker);
+        const reply = await clockReply(worker, message, worker.ready.then(() => worker.clockPromise));
+        const row = rows.get(worker.key);
+        if (row && reply?.timers && (reply.timers.due > 0 || reply.timers.executed > 0 || reply.timers.pending > 0)) {
+          row.timers = {
+            executed: (row.timers?.executed ?? 0) + (reply.timers.executed ?? 0),
+            pending: (row.timers?.pending ?? 0) + (reply.timers.pending ?? 0),
+            due: (row.timers?.due ?? 0) + (reply.timers.due ?? 0),
+          };
         }
-      }
+      }));
       emit({ type: "clock:ran", invocationId, codebases });
     }
   }
@@ -648,9 +673,9 @@ export async function supervise({
     setTimeout(() => { exit(exitCode); disconnect(); }, 20).unref?.();
   }
 
-  const reader = new Reader(message => {
+  const reader = new Reader((message, raw) => {
     if (stopped) return;
-    dispatch(message).catch(error => emit({
+    dispatch(message, raw).catch(error => emit({
       type: message.type === "clock:runDue" ? "clock:ran" : "result",
       invocationId: message.invocationId,
       ok: false,
@@ -927,6 +952,7 @@ export async function supervise({
   function retire(worker) {
     worker.retired = true;
     draining.add(worker);
+    for (const notify of worker.onRetire) notify();
     const deadline = Date.now() + 30000;
     const drain = () => {
       if (worker.failed) {

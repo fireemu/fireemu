@@ -10,9 +10,11 @@ function retire() {
   if (stopping) return;
   stopping = true;
   if (windows) {
-    if (child?.pid && child.exitCode === null && child.signalCode === null) {
-      try { child.kill(); } catch {}
+    if (child?.pid && child.exitCode == null && child.signalCode == null) {
       try { spawnSync('taskkill', ['/T', '/F', '/PID', String(child.pid)], { stdio: 'ignore' }); } catch {}
+      if (child.exitCode === null && child.signalCode === null) {
+        try { child.kill(); } catch {}
+      }
     }
     process.exit(0);
   }

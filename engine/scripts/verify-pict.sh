@@ -44,6 +44,10 @@ check_model() {
   else
     "$pict_bin" "$model" "$@" > "$gen"
   fi
+  if ! awk 'NR > 1 && NF { found=1; exit } END { exit !found }' "$gen"; then
+    echo "[pict] $name generated no data rows" >&2
+    exit 1
+  fi
   if [ "$mode" = "--update" ]; then
     cp "$gen" "$out"
   else

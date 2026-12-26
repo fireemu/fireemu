@@ -1161,6 +1161,10 @@ schedule_tlc_violation RunnerResume disabled Resumed
 schedule_tlc IsolatedBudget "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation IsolatedBudget stale Cold
 schedule_tlc_violation IsolatedBudget timer Preserved
+schedule_tlc WorkerAndWorldLifetime "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation WorkerAndWorldLifetime early Released
+schedule_tlc_violation WorkerAndWorldLifetime skipSet TimerDelivered
+schedule_tlc_violation WorkerAndWorldLifetime skipDue TimerDelivered
 # femu-registry-end
 if [ "$TLA_SELECTED" -eq 0 ]; then
   echo "verify-tla: shard $TLA_SHARD/$TLA_SHARDS holds none of the $TLA_ENTRIES registered configurations" >&2
