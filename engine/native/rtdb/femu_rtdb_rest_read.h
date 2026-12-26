@@ -7,6 +7,15 @@
 
 #include "pal.h"
 
+/* NumericDate is in seconds. Compare even dates outside the millisecond clock's range. */
+static inline bool rest_stream_expired(int64_t now_ms, int64_t exp)
+  _ensures(return == ((_specint)now_ms >= (_specint)exp * 1000))
+{
+  if (exp > 9223372036854775LL) return false;
+  if (exp < -9223372036854775LL) return true;
+  return now_ms >= exp * 1000LL;
+}
+
 /* The key, value and member tables keep a spare element, also for empty selections. */
 static inline size_t rest_selection_slots(size_t count, size_t extra, size_t maximum)
   _ensures(return <= maximum)
@@ -75,13 +84,13 @@ static inline int rest_stream_view(bool priority, bool tree, bool filtered, bool
   return filtered && children ? 2 : 1;
 }
 
-/* Only a successful response for an observable path may install an owner or anonymous listener. */
+/* Only a successful response for an observable path may install an owner, anonymous or user listener. */
 static inline bool rest_prepare_stream(bool fits, bool observer, bool priority, uint32_t access, _out bool *anonymous)
   _ensures(*anonymous == (access == 0))
-  _ensures(return == (fits && observer && !priority && (access == 0 || access == 1)))
+  _ensures(return == (fits && observer && !priority && (access == 0 || access == 1 || access == 3)))
 {
   *anonymous = access == 0U;
-  return fits && observer && !priority && (access == 0U || access == 1U);
+  return fits && observer && !priority && (access == 0U || access == 1U || access == 3U);
 }
 
 /* A matching conditional read emits no body. It echoes the tag only when the client explicitly requested it. */

@@ -161,28 +161,31 @@ _include_pulse(FemuWirePct,
   let width (b t: nat) : nat = 1 + 2 * esc b t
   (* Byte j of the encoding of b. *)
   let ch (b t j: nat) : nat = if esc b t = 0 then b else if j = 0 then 37 else if j = 1 then hex (b / 16) else hex (b % 16)
+  (* RFC 9113 forbids a space at either end of the field value. *)
+  let mode (s: S.seq FStar.UInt8.t) (t n i: nat) : nat =
+    if byte s i = 32 && (i = 0 || i + 1 = n) then 1 else t
   (* The length of the first `i` bytes encoded. *)
   [@@"opaque_to_smt"]
-  let rec plen (s: S.seq FStar.UInt8.t) (t: nat) (i: nat) : nat = if i = 0 then 0 else plen s t (i - 1) + width (byte s (i - 1)) t
+  let rec plen (s: S.seq FStar.UInt8.t) (t n: nat) (i: nat) : nat = if i = 0 then 0 else plen s t n (i - 1) + width (byte s (i - 1)) (mode s t n (i - 1))
   (* Byte `k` of the first `i` bytes encoded. *)
   [@@"opaque_to_smt"]
-  let rec out (s: S.seq FStar.UInt8.t) (t: nat) (i: nat) (k: nat) : nat =
+  let rec out (s: S.seq FStar.UInt8.t) (t n: nat) (i: nat) (k: nat) : nat =
     if i = 0 then 0
-    else let p = plen s t (i - 1) in
-         if k < p then out s t (i - 1) k else ch (byte s (i - 1)) t (k - p)
-  let start (s: S.seq FStar.UInt8.t) (t: nat) : Lemma (plen s t 0 = 0) = reveal_opaque (`%plen) (plen s t 0)
-  let next (s: S.seq FStar.UInt8.t) (t: nat) (i: nat)
-    : Lemma (plen s t (i + 1) = plen s t i + width (byte s i) t
-             /\ (forall (k: FStar.SizeT.t). FStar.SizeT.v k < plen s t i ==> out s t (i + 1) (FStar.SizeT.v k) = out s t i (FStar.SizeT.v k))
-             /\ (forall (k: FStar.SizeT.t). FStar.SizeT.v k >= plen s t i ==>
-                  out s t (i + 1) (FStar.SizeT.v k) = ch (byte s i) t (FStar.SizeT.v k - plen s t i))) =
-    reveal_opaque (`%plen) (plen s t (i + 1));
-    let one (k: FStar.SizeT.t) : Lemma (out s t (i + 1) (FStar.SizeT.v k) =
-        (if FStar.SizeT.v k < plen s t i then out s t i (FStar.SizeT.v k) else ch (byte s i) t (FStar.SizeT.v k - plen s t i))) =
-      reveal_opaque (`%out) (out s t (i + 1) (FStar.SizeT.v k)) in
+    else let p = plen s t n (i - 1) in
+         if k < p then out s t n (i - 1) k else ch (byte s (i - 1)) (mode s t n (i - 1)) (k - p)
+  let start (s: S.seq FStar.UInt8.t) (t n: nat) : Lemma (plen s t n 0 = 0) = reveal_opaque (`%plen) (plen s t n 0)
+  let next (s: S.seq FStar.UInt8.t) (t n: nat) (i: nat)
+    : Lemma (plen s t n (i + 1) = plen s t n i + width (byte s i) (mode s t n i)
+             /\ (forall (k: FStar.SizeT.t). FStar.SizeT.v k < plen s t n i ==> out s t n (i + 1) (FStar.SizeT.v k) = out s t n i (FStar.SizeT.v k))
+             /\ (forall (k: FStar.SizeT.t). FStar.SizeT.v k >= plen s t n i ==>
+                  out s t n (i + 1) (FStar.SizeT.v k) = ch (byte s i) (mode s t n i) (FStar.SizeT.v k - plen s t n i))) =
+    reveal_opaque (`%plen) (plen s t n (i + 1));
+    let one (k: FStar.SizeT.t) : Lemma (out s t n (i + 1) (FStar.SizeT.v k) =
+        (if FStar.SizeT.v k < plen s t n i then out s t n i (FStar.SizeT.v k) else ch (byte s i) (mode s t n i) (FStar.SizeT.v k - plen s t n i))) =
+      reveal_opaque (`%out) (out s t n (i + 1) (FStar.SizeT.v k)) in
     FStar.Classical.forall_intro one
-  let rec mono (s: S.seq FStar.UInt8.t) (t: nat) (i j: nat) : Lemma (requires i <= j) (ensures plen s t i <= plen s t j) (decreases j) =
-    if i < j then (mono s t i (j - 1); next s t (j - 1))
+  let rec mono (s: S.seq FStar.UInt8.t) (t n: nat) (i j: nat) : Lemma (requires i <= j) (ensures plen s t n i <= plen s t n j) (decreases j) =
+    if i < j then (mono s t n i (j - 1); next s t n (j - 1))
 ); /* (the `;` ends the block for scripts/check-proved-c.py) */
 
 /* Write the encoding of one byte at `pos` and return its length, 1 or 3. */
@@ -209,19 +212,19 @@ static inline uint32_t wire_pct_put(_array uint8_t *dst, uint32_t pos, uint8_t b
 /* The length of a grpc-message once percent-encoded, as FemuWirePct.plen. */
 static inline uint32_t wire_pct_len(_array const uint8_t *s, uint32_t n, bool tonic)
   _requires(n <= s._length && n <= 1073741824)
-  _ensures((_Bool)_inline_pulse(UInt32.v $(return) = FemuWirePct.plen (reveal val_s) (if $(tonic) then 1 else 0) (UInt32.v $(n))))
+  _ensures((_Bool)_inline_pulse(UInt32.v $(return) = FemuWirePct.plen (reveal val_s) (if $(tonic) then 1 else 0) (UInt32.v $(n)) (UInt32.v $(n))))
   _ensures(n <= return && return <= 3 * n)
 {
   uint32_t len = 0U;
   uint32_t i = 0U;
-  _ghost_stmt(FemuWirePct.start (reveal val_s) (if $(tonic) then 1 else 0));
+  _ghost_stmt(FemuWirePct.start (reveal val_s) (if $(tonic) then 1 else 0) (UInt32.v $(n)));
   while (i < n)
     _invariant(i <= n && n <= s._length && n <= 1073741824 && i <= len && len <= 3 * i)
-    _invariant((_Bool)_inline_pulse(UInt32.v $(len) = FemuWirePct.plen (reveal val_s) (if $(tonic) then 1 else 0) (UInt32.v $(i))))
+    _invariant((_Bool)_inline_pulse(UInt32.v $(len) = FemuWirePct.plen (reveal val_s) (if $(tonic) then 1 else 0) (UInt32.v $(n)) (UInt32.v $(i))))
     _decreases(n - i)
   {
-    _ghost_stmt(FemuWirePct.next (reveal val_s) (if $(tonic) then 1 else 0) (UInt32.v $(i)));
-    len = len + (wire_pct_escaped(s[i], tonic) ? 3U : 1U);
+    _ghost_stmt(FemuWirePct.next (reveal val_s) (if $(tonic) then 1 else 0) (UInt32.v $(n)) (UInt32.v $(i)));
+    len = len + (wire_pct_escaped(s[i], tonic || (s[i] == 32U && (i == 0U || i + 1U == n))) ? 3U : 1U);
     i = i + 1U;
   }
   return len;
@@ -231,27 +234,27 @@ static inline uint32_t wire_pct_len(_array const uint8_t *s, uint32_t n, bool to
  * wire_pct_len gives. */
 static inline uint32_t wire_pct_write(_array uint8_t *dst, uint32_t cap, _array const uint8_t *s, uint32_t n, bool tonic)
   _requires(n <= s._length && n <= 1073741824 && cap <= dst._length)
-  _requires((_Bool)_inline_pulse(UInt32.v $(cap) = FemuWirePct.plen (reveal val_s) (if $(tonic) then 1 else 0) (UInt32.v $(n))))
+  _requires((_Bool)_inline_pulse(UInt32.v $(cap) = FemuWirePct.plen (reveal val_s) (if $(tonic) then 1 else 0) (UInt32.v $(n)) (UInt32.v $(n))))
   _ensures(return == cap)
   _ensures(_forall(size_t k, k < cap ==>
-                   (_Bool)_inline_pulse(UInt8.v $(dst[k]) = FemuWirePct.out (reveal val_s) (if $(tonic) then 1 else 0) (UInt32.v $(n)) (SizeT.v $(k)))))
+                   (_Bool)_inline_pulse(UInt8.v $(dst[k]) = FemuWirePct.out (reveal val_s) (if $(tonic) then 1 else 0) (UInt32.v $(n)) (UInt32.v $(n)) (SizeT.v $(k)))))
   _ensures(_forall(size_t k, (k >= cap && k < dst._length) ==> dst[k] == _old(dst[k])))
 {
   (void)cap; /* only the proof uses it */
   uint32_t pos = 0U;
   uint32_t i = 0U;
-  _ghost_stmt(FemuWirePct.start (reveal val_s) (if $(tonic) then 1 else 0));
+  _ghost_stmt(FemuWirePct.start (reveal val_s) (if $(tonic) then 1 else 0) (UInt32.v $(n)));
   while (i < n)
     _invariant(i <= n && n <= s._length && n <= 1073741824 && pos <= 3 * i && pos <= cap && cap <= dst._length)
-    _invariant((_Bool)_inline_pulse(UInt32.v $(pos) = FemuWirePct.plen (reveal val_s) (if $(tonic) then 1 else 0) (UInt32.v $(i))))
+    _invariant((_Bool)_inline_pulse(UInt32.v $(pos) = FemuWirePct.plen (reveal val_s) (if $(tonic) then 1 else 0) (UInt32.v $(n)) (UInt32.v $(i))))
     _invariant(_forall(size_t k, k < pos ==>
-                   (_Bool)_inline_pulse(UInt8.v $(dst[k]) = FemuWirePct.out (reveal val_s) (if $(tonic) then 1 else 0) (UInt32.v $(i)) (SizeT.v $(k)))))
+                   (_Bool)_inline_pulse(UInt8.v $(dst[k]) = FemuWirePct.out (reveal val_s) (if $(tonic) then 1 else 0) (UInt32.v $(n)) (UInt32.v $(i)) (SizeT.v $(k)))))
     _invariant(_forall(size_t k, (k >= cap && k < dst._length) ==> dst[k] == _old(dst[k])))
     _decreases(n - i)
   {
-    _ghost_stmt(FemuWirePct.next (reveal val_s) (if $(tonic) then 1 else 0) (UInt32.v $(i)));
-    _ghost_stmt(FemuWirePct.mono (reveal val_s) (if $(tonic) then 1 else 0) (UInt32.v $(i) + 1) (UInt32.v $(n)));
-    pos = pos + wire_pct_put(dst, pos, s[i], tonic);
+    _ghost_stmt(FemuWirePct.next (reveal val_s) (if $(tonic) then 1 else 0) (UInt32.v $(n)) (UInt32.v $(i)));
+    _ghost_stmt(FemuWirePct.mono (reveal val_s) (if $(tonic) then 1 else 0) (UInt32.v $(n)) (UInt32.v $(i) + 1) (UInt32.v $(n)));
+    pos = pos + wire_pct_put(dst, pos, s[i], tonic || (s[i] == 32U && (i == 0U || i + 1U == n)));
     i = i + 1U;
   }
   return pos;

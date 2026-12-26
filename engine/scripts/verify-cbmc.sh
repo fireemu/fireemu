@@ -634,6 +634,7 @@ harness verification/cbmc/verify_rtdb_rest.c proof_rtdb_namespace_ns 0 "" "--unw
 harness verification/cbmc/verify_rtdb_rest.c proof_rtdb_namespace_host 0 "" "--unwind 7"
 harness verification/cbmc/verify_rtdb_rest.c proof_rtdb_escapes 0 "" "--unwind 7"
 harness verification/cbmc/verify_rtdb_rest.c proof_rtdb_callback 0 "" "--unwind 7"
+harness verification/cbmc/verify_rtdb_rest_listens.c proof_rtdb_rest_prepare 0 "" "--object-bits 12 --unwind 6 --unwindset femu_arena_init_bounded.0:17"
 # Realtime Database multi-path updates: the keys of an entry below the base, as whole segments within the room.
 harness verification/cbmc/verify_rtdb_sse_filtered_owner.c proof_rtdb_sse_filter_query_copy 0 "-Inative/rtdb" "--unwind 5 --unsigned-overflow-check --slice-formula"
 harness verification/cbmc/verify_rtdb_sse_filtered_owner.c proof_rtdb_sse_filter_query_copy_numerical_end 0 "-Inative/rtdb" "--unwind 5 --unsigned-overflow-check --slice-formula"

@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+#include "../../native/base/femu_arena.c"
 #include "../../native/rtdb/femu_rtdb_rest.c"
 #include "../../native/rtdb/femu_rtdb_server.c"
 
@@ -127,15 +128,29 @@ void proof_rtdb_rest_frame(void) {
   }
 }
 
+/* Model the parser contract for the fixed valid claims below. The live SSE tests exercise the parser itself. */
+bool femu_rtdb_auth_from_claims(femu_slice_t claims, bool strict, femu_arena_t *arena,
+                                const femu_rtdb_json_t **auth, bool *oom) {
+  assert(claims.len != 0U && !strict);
+  *auth = nondet_bool() ? femu_arena_alloc(arena, sizeof(**auth)) : NULL;
+  *oom = *auth == NULL;
+  return !*oom;
+}
+
 void proof_rtdb_rest_prepare(void) {
   uint8_t name[FEMU_RTDB_NAMESPACE_MAX_BYTES + 1U];
   size_t n = nondet_size();
   __CPROVER_assume(n <= 4U || n == sizeof(name));
   for (size_t i = 0U; i < 4U; ++i) name[i] = nondet_u8();
-  bool anonymous = nondet_bool();
-  rtdb_observation_t obs = {.conn = {.index = 17U, .gen = nondet_u64()}};
+  bool user = nondet_bool();
+  bool anonymous = !user && nondet_bool();
+  static femu_server_t srv;
+  rtdb_server_t server = {.srv = &srv};
+  static const uint8_t payload[] = "{\"sub\":\"u\",\"iat\":1,\"exp\":2}";
+  femu_slice_t claims = user ? femu_slice_from_bytes(payload, sizeof(payload) - 1U) : (femu_slice_t){0};
+  rtdb_observation_t obs = {.server = &server, .conn = {.index = 17U, .gen = nondet_u64()}};
   femu_rtdb_path_t path = {0};
-  bool ok = rtdb_prepare_stream(&obs, femu_slice_from_bytes(name, n), &path, FEMU_RTDB_FORMAT_PLAIN, NULL, anonymous);
+  bool ok = rtdb_prepare_stream(&obs, femu_slice_from_bytes(name, n), &path, FEMU_RTDB_FORMAT_PLAIN, NULL, anonymous, claims);
   assert(ok == (obs.prepared != NULL));
   if (n > FEMU_RTDB_NAMESPACE_MAX_BYTES) assert(!ok);
   if (!ok) return;
@@ -143,5 +158,7 @@ void proof_rtdb_rest_prepare(void) {
   assert(obs.prepared->conn.index == 17U && obs.prepared->conn.gen == obs.conn.gen);
   assert(obs.prepared->anonymous == anonymous);
   for (size_t i = 0U; i < n; ++i) assert(obs.prepared->ns[i] == name[i]);
+  assert((obs.prepared->auth != NULL) == user);
+  femu_arena_destroy(&obs.prepared->identity);
   free(obs.prepared);
 }

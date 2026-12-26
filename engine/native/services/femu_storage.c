@@ -748,7 +748,7 @@ static bool list_contains_trimmed_token(femu_slice_t csv, femu_slice_t tok) {
   return false;
 }
 
-static bool merge_download_tokens_csv(femu_slice_t existing,
+static bool merge_download_tokens_csv(femu_slice_t existing, size_t limit,
                                       femu_slice_t incoming,
                                       femu_arena_t *arena,
                                       femu_slice_t *out) {
@@ -765,6 +765,7 @@ static bool merge_download_tokens_csv(femu_slice_t existing,
       femu_slice_t tok = femu_slice_from_bytes(csv.ptr + lo, hi - lo);
       if (p < csv.len) p++;
       if (tok.len == 0U) continue;
+      if (count >= limit) break;
       femu_slice_t cur = femu_slice_from_bytes(b.buf, b.len);
       if (list_contains_trimmed_token(cur, tok)) continue;
       if (count > 0U) (void)femu_sbuf_put_byte(&b, ',');
@@ -841,7 +842,7 @@ static bool parse_incoming_meta_json(const femu_json_val_t *jin,
         if (action == 0U) continue;
         if (action == 1U) return false;
         if (action == 2U) {
-          if (!merge_download_tokens_csv(io_meta->download_tokens, mv->u.str_val, arena, &io_meta->download_tokens)) {
+          if (!merge_download_tokens_csv(io_meta->download_tokens, SIZE_MAX, mv->u.str_val, arena, &io_meta->download_tokens)) {
             return false;
           }
           continue;
@@ -2884,6 +2885,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
     const femu_json_val_t *jm = femu_json_object_get(&jpatch, femu_slice_from_cstr("metadata"));
     if (jm != NULL) {
       if (jm->kind == FEMU_JSON_NULL) {
+        patched.download_tokens.len = femu_storage_inherited_tokens(3U, is_gcs, patched.download_tokens.len);
         patched.has_custom_meta = false;
         patched.custom_members = NULL;
         patched.custom_count = 0U;
@@ -2907,7 +2909,8 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
         for (size_t i = 0U; i < jm->u.object_val.count; i++) {
           femu_slice_t mk = jm->u.object_val.members[i].key;
           const femu_json_val_t *mv = jm->u.object_val.members[i].value;
-          bool token = mv->kind == FEMU_JSON_STRING && femu_slice_eq(mk, femu_slice_from_cstr("firebaseStorageDownloadTokens"));
+          bool token = femu_slice_eq(mk, femu_slice_from_cstr("firebaseStorageDownloadTokens"));
+          patched.download_tokens.len = femu_storage_inherited_tokens(0U, token, patched.download_tokens.len);
           uint32_t action = femu_storage_custom_action(mv->kind, token);
           if (action == 0U) continue;
           if (action == 1U) {
@@ -2917,7 +2920,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
           }
           if (action == 2U) {
             if (!merge_download_tokens_csv(
-                    patched.download_tokens, mv->u.str_val, arena, &patched.download_tokens)) {
+                    patched.download_tokens, 32U, mv->u.str_val, arena, &patched.download_tokens)) {
               return femu_services_reply_svc_err(
                   FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
             }

@@ -414,18 +414,19 @@ const char *femu_rtdb_response_header(const femu_rtdb_response_t *response, cons
 void femu_rtdb_rest_handle(femu_rtdb_db_t *db, const femu_rtdb_request_t *request, int64_t now_ms, bool remote,
                            femu_rtdb_response_t *response);
 
-/* Recheck an anonymous stream with its original query, current namespace and the write's logical time. */
-bool femu_rtdb_rest_anonymous_can_stream(femu_rtdb_db_t *db, femu_slice_t ns, const femu_rtdb_path_t *path,
-                                         const femu_rtdb_query_t *query, int64_t now_ms);
+/* Recheck a non-owner stream with its original query, current namespace and the write's logical time. */
+bool femu_rtdb_rest_can_stream(femu_rtdb_db_t *db, femu_slice_t ns, const femu_rtdb_path_t *path,
+                               const femu_rtdb_query_t *query, const femu_rtdb_json_t *auth, femu_slice_t raw_claims,
+                               int64_t started_ms, int64_t now_ms);
 
 /* Hooks run in the reactor while the request and its borrowed values are alive. prepare_stream is only called
- * for an authorized owner or anonymous stream. The optional query is normalized and borrowed.
+ * for an authorized owner, anonymous or user stream. The normalized query and verified claims are borrowed.
  * A false return refuses the initial response. committed_set observes an ordinary PUT, DELETE or POST before
  * its response body is built. A push counts for unfiltered subscriptions containing that child. */
 typedef struct {
   void *ctx;
   bool (*prepare_stream)(void *ctx, femu_slice_t ns, const femu_rtdb_path_t *path, femu_rtdb_format_t format,
-                         const femu_rtdb_query_t *query, bool anonymous);
+                         const femu_rtdb_query_t *query, bool anonymous, femu_slice_t claims);
   /* Successful Rules settings and empty PATCH requests can change the read permission without changing data. */
   void (*read_permissions_changed)(void *ctx, femu_slice_t ns);
   void (*committed_set)(void *ctx, femu_slice_t ns, const femu_rtdb_path_t *path,

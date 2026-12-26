@@ -70,6 +70,13 @@ static inline uint32_t femu_storage_declared_field(uint32_t kind, bool controls)
   return kind == 4U && !controls ? 1U : 2U;
 }
 
+/* A Firebase or GCS patch specifying the token key starts a fresh list, even for null. */
+static inline size_t femu_storage_inherited_tokens(uint32_t patch, bool present, size_t previous)
+  _ensures(return == (present && (patch == 0 || patch == 3) ? 0 : previous))
+{
+  return present && (patch == 0U || patch == 3U) ? 0U : previous;
+}
+
 /* A legacy custom member is ignored (0), refused (1), merged with download tokens (2), or copied (3). */
 static inline uint32_t femu_storage_custom_action(uint32_t kind, bool token)
   _ensures(return == (kind == 0 ? 0 : kind != 4 ? 1 : token ? 2 : 3))

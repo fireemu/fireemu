@@ -129,14 +129,14 @@ static FEMU_TEST_NOINLINE void test_rtdb_7_initial_stream(void) {
 }
 
 static bool rt7_record_stream_preparation(void *ctx, femu_slice_t ns, const femu_rtdb_path_t *path,
-                                          femu_rtdb_format_t format, const femu_rtdb_query_t *query, bool anonymous) {
+                                          femu_rtdb_format_t format, const femu_rtdb_query_t *query, bool anonymous, femu_slice_t claims) {
   (void)ns;
   (void)path;
   (void)format;
-  CHECK(query != NULL && anonymous);
+  CHECK(query != NULL && anonymous && claims.len == 0U);
   size_t *prepared = (size_t *)ctx;
   (*prepared)++;
-  return true;
+  return *prepared == 1U;
 }
 
 /* The REST limit is inclusive and a failed preparation is an ordinary error, never an open stream. */
@@ -179,6 +179,9 @@ static FEMU_TEST_NOINLINE void test_rtdb_7_initial_stream_memory(void) {
       priority.target = femu_slice_from_cstr("/absent/.priority.json?orderBy=%22%24key%22&limitToFirst=2");
       femu_rtdb_rest_handle_observed(db, &priority, 0, false, &observer, &resp);
       CHECK(resp.status == 200U && resp.stream && prepared == 1U);
+      femu_rtdb_response_free(&resp);
+      femu_rtdb_rest_handle_observed(db, &req, 0, false, &observer, &resp);
+      CHECK(prepared == 2U && resp.status == 500U && !resp.stream);
       femu_rtdb_response_free(&resp);
     }
     /* The first failure is before any response can be prepared. */
@@ -638,7 +641,7 @@ static void rt7_notify_write(femu_server_t *srv, const char *method, const char 
 }
 
 static int rt7_open_listener(femu_server_t *srv, const char *target, const char *headers, const char *initial) {
-  char req[512], end[256];
+  char req[8192], end[256];
   uint8_t buf[768];
   int n = snprintf(req, sizeof(req), "GET %s HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n%s\r\n",
                    target, headers);
@@ -1435,6 +1438,38 @@ static void rt7_anonymous_cancel_queue(void) {
 }
 
 static FEMU_TEST_NOINLINE void test_rtdb_7_stream_anonymous_rules(void) {
+  for (int strict = 0; strict <= 1; strict++) {
+    femu_server_t srv;
+    femu_profile_t profile;
+    rt5_daemon(&srv, &profile, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR, false, false);
+    femu_vclock_init_frozen(&srv.clock, femu_i128_from_sec_nanos(1700000000LL, 0U), true);
+    char token[4096], target[8192];
+    rt5_sign_up(&srv, token, sizeof(token));
+    snprintf(target, sizeof(target), "/private.json?ns=demo-test&auth=%s", token);
+    const char *owner = "Authorization: Bearer owner\r\n";
+    const char *settings = "/.settings/rules.json?ns=demo-test";
+    rt7_notify_write(&srv, "PUT", settings, owner,
+                     "{\"rules\":{\"private\":{\".read\":\"auth != null && auth.uid != null && auth.uid == auth.token.sub\"}}}", 200U);
+    int fd = rt7_open_listener(&srv, target, "", "null");
+    rt7_notify_write(&srv, "PUT", "/.settings/rules.json?ns=demo-foreign", owner, "{\"rules\":{\".read\":false}}", 200U);
+    rt7_notify_write(&srv, "PUT", "/private.json?ns=demo-test", owner, "{\"v\":1}", 200U);
+    rt7_expect_update(&srv, fd, "/", "{\"v\":1}");
+    rt7_notify_write(&srv, "PATCH", "/private.json?ns=demo-test", owner, "{\"v\":2}", 200U);
+    rt7_expect_event(&srv, fd, "patch", "/", "{\"v\":2}");
+    rt7_notify_write(&srv, "PUT", settings, owner, "{\"rules\":{\".read\":\"auth == null\"}}", 200U);
+    rt7_expect_rules_end(&srv, fd, true, strict);
+    rt7_close_reader(&srv, fd);
+    rt7_notify_write(&srv, "PUT", settings, owner, "{\"rules\":{\"private\":{\".read\":\"auth != null\"}}}", 200U);
+    fd = rt7_open_listener(&srv, target, "", "{\"v\":2}");
+    CHECK(femu_vclock_advance(&srv.clock, femu_i128_from_sec_nanos(3599LL, 999000000U), femu_i128_zero()) == FEMU_CLOCK_OK);
+    rt7_notify_write(&srv, "PUT", "/private.json?ns=demo-test", owner, "{\"v\":3}", 200U);
+    rt7_expect_update(&srv, fd, "/", "{\"v\":3}");
+    CHECK(femu_vclock_advance(&srv.clock, femu_i128_from_sec_nanos(0LL, 1000000U), femu_i128_zero()) == FEMU_CLOCK_OK);
+    rt7_notify_write(&srv, "PATCH", "/private.json?ns=demo-test", owner, "{\"v\":4}", 200U);
+    rt7_expect_rules_end(&srv, fd, true, strict);
+    rt7_close_reader(&srv, fd);
+    femu_server_destroy(&srv);
+  }
   FILE *rows = fopen("verification/pict/rtdb-sse-anonymous-rules.tsv", "r");
   CHECK(rows != NULL);
   char line[128];
