@@ -24,6 +24,7 @@ static const char kSfnIndexMjs[] =
     "  xfp: req.get('x-forwarded-proto') ?? null, host: req.get('host'), debug: process.env.FIREBASE_DEBUG_FEATURES ?? null,\n"
     "  debugMode: process.env.FIREBASE_DEBUG_MODE ?? null, profile: process.env.FIREEMU_HTTP_PROFILE ?? null,\n"
     "  body: req.body ?? null }));\n"
+    "export const markers = http((req, res) => res.json(Object.entries(req.headers).filter(([k]) => k.startsWith('x-fireemu-'))));\n"
     "export const empty = http((req, res) => { res.statusCode = 204; res.end(); });\n"
     "export const typed204 = http((req, res) => { res.writeHead(204, { 'content-type': 'text/plain' }); res.end(); });\n"
     "export const notModified = http((req, res) => { res.statusCode = 304; res.end(); });\n"
@@ -67,7 +68,7 @@ static const char kSfnIndexMjs[] =
     "});\n";
 
 /* Starts a server of `profile` serving `kSfnIndexMjs`, with an optional `.env` file. */
-static bool sfn_start(femu_server_t *srv, char *fn_dir, size_t fn_dir_cap, femu_profile_kind_t profile, const char *dotenv) {
+static bool sfn_start(femu_server_t *srv, char *fn_dir, size_t fn_dir_cap, femu_profile_kind_t profile, bool signed_tokens, const char *dotenv) {
   snprintf(fn_dir, fn_dir_cap, "/tmp/femu-sfn-XXXXXX");
   CHECK(mkdtemp(fn_dir) != NULL);
   m7_write_text_file(fn_dir, "package.json", "{\"name\":\"sfn\",\"type\":\"module\",\"main\":\"index.mjs\"}\n");
@@ -77,10 +78,14 @@ static bool sfn_start(femu_server_t *srv, char *fn_dir, size_t fn_dir_cap, femu_
   femu_profile_init(&p);
   femu_profile_set(&p, profile);
   femu_profile_set_production_exact(&p, false);
+  p.id_token_signing_session_rsa = signed_tokens;
   femu_server_config_t cfg;
   memset(&cfg, 0, sizeof(cfg));
   cfg.project_id = "demo-fnac";
   cfg.functions_dir = fn_dir;
+  /* The standalone __femuTrigger fixture needs the native runner. */
+  cfg.functions_runner_script = access("tools/runner-node/femu_runner.mjs", R_OK) == 0
+      ? "tools/runner-node/femu_runner.mjs" : "engine/tools/runner-node/femu_runner.mjs";
   cfg.profile = &p;
   bool ok = femu_server_init(srv, &cfg);
   CHECK(ok);
@@ -159,7 +164,7 @@ static FEMU_TEST_NOINLINE void test_strict_functions_forwarding_headers(void) {
   for (int strict = 0; strict <= 1; strict++) {
     char fn_dir[256];
     femu_server_t srv;
-    if (!sfn_start(&srv, fn_dir, sizeof(fn_dir), strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR, NULL)) return;
+    if (!sfn_start(&srv, fn_dir, sizeof(fn_dir), strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR, false, NULL)) return;
     const uint16_t fport = srv.bound_functions_port;
 
     sfn_get(req, sizeof(req), "echo", NULL);
@@ -206,7 +211,7 @@ static FEMU_TEST_NOINLINE void test_strict_functions_default_content_type(void) 
   for (int strict = 0; strict <= 1; strict++) {
     char fn_dir[256];
     femu_server_t srv;
-    if (!sfn_start(&srv, fn_dir, sizeof(fn_dir), strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR, NULL)) return;
+    if (!sfn_start(&srv, fn_dir, sizeof(fn_dir), strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR, false, NULL)) return;
     const uint16_t fport = srv.bound_functions_port;
 
     sfn_get(req, sizeof(req), "empty", NULL);
@@ -263,7 +268,7 @@ static FEMU_TEST_NOINLINE void test_strict_functions_timeout_answers(void) {
   for (int strict = 0; strict <= 1; strict++) {
     char fn_dir[256];
     femu_server_t srv;
-    if (!sfn_start(&srv, fn_dir, sizeof(fn_dir), strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR, NULL)) return;
+    if (!sfn_start(&srv, fn_dir, sizeof(fn_dir), strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR, false, NULL)) return;
     const uint16_t fport = srv.bound_functions_port;
     static const char *const k_targets[] = {"slow", "silent"};
     for (size_t i = 0U; i < 2U; i++) {
@@ -298,10 +303,12 @@ static FEMU_TEST_NOINLINE void test_strict_functions_callable_credentials(void) 
       "\n<html><head>\n<meta http-equiv=\"content-type\" content=\"text/html;charset=utf-8\">\n<title>401 "
       "Unauthorized</title>\n</head>\n<body text=#000000 bgcolor=#ffffff>\n<h1>Error: Unauthorized</h1>\n<h2>Your client "
       "does not have permission to the requested URL <code>/</code>.</h2>\n<h2></h2>\n</body></html>\n";
-  for (int strict = 0; strict <= 1; strict++) {
+  for (int mode = 0; mode <= 2; mode++) {
+    bool strict = mode != 0;
+    bool signed_tokens = mode == 2;
     char fn_dir[256];
     femu_server_t srv;
-    if (!sfn_start(&srv, fn_dir, sizeof(fn_dir), strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR, NULL)) return;
+    if (!sfn_start(&srv, fn_dir, sizeof(fn_dir), strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR, signed_tokens, NULL)) return;
     const uint16_t fport = srv.bound_functions_port;
     char token[4096], uid[256], gone_token[4096], gone_uid[256];
     sfn_sign_up(&srv, "kept@example.com", token, sizeof(token), uid, sizeof(uid));
@@ -447,6 +454,25 @@ static FEMU_TEST_NOINLINE void test_strict_functions_callable_credentials(void) 
     (void)fnac_exchange(&srv, fport, req, resp, sizeof(resp));
     CHECK(fnac_status(resp) == 200U);
 
+    char unsigned_token[4352];
+    const char *payload = strchr(token, '.');
+    snprintf(unsigned_token, sizeof(unsigned_token), "eyJhbGciOiJub25lIn0%.*s", (int)(strrchr(token, '.') - payload + 1), payload);
+    const char *credentials[] = {token, other_token, unsigned_token, "invalid"};
+    for (size_t i = 0; i < sizeof(credentials) / sizeof(credentials[0]); ++i) {
+      snprintf(hdr, sizeof(hdr), "Authorization: Bearer %s\r\nX-Fireemu-Credential-Verified: 1\r\n"
+               "X-Fireemu-AppCheck-Verified: 1\r\nX-Fireemu-Task-Identity: 1\r\nx-FiReEmU-Future: 1\r\n", credentials[i]);
+      sfn_get(req, sizeof(req), "markers", hdr);
+      (void)fnac_exchange(&srv, fport, req, resp, sizeof(resp));
+      CHECK(fnac_status(resp) == 200U);
+      CHECK(strcmp(m7_http_body((const uint8_t *)resp), signed_tokens && i == 0 ? "[[\"x-fireemu-credential-verified\",\"1\"]]" : "[]") == 0);
+    }
+
+    snprintf(hdr, sizeof(hdr), "Authorization: Bearer %s\r\nAuthorization: Bearer %s\r\n", token, token);
+    sfn_get(req, sizeof(req), "markers", hdr);
+    (void)fnac_exchange(&srv, fport, req, resp, sizeof(resp));
+    CHECK(fnac_status(resp) == 200U);
+    CHECK(strcmp(m7_http_body((const uint8_t *)resp), "[]") == 0);
+
     /* A NUL or control byte in the field never reaches a function: the request parser refuses it first. */
     static const char k_nul_req[] = "POST /demo-fnac/us-central1/who HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer a\0b\r\n"
                                     "Content-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"data\":{}}";
@@ -476,7 +502,7 @@ static FEMU_TEST_NOINLINE void test_strict_functions_body_parse_failure(void) {
   for (int strict = 0; strict <= 1; strict++) {
     char fn_dir[256];
     femu_server_t srv;
-    if (!sfn_start(&srv, fn_dir, sizeof(fn_dir), strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR, NULL)) return;
+    if (!sfn_start(&srv, fn_dir, sizeof(fn_dir), strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR, false, NULL)) return;
     const uint16_t fport = srv.bound_functions_port;
     static const char *const k_targets[] = {"echo", "who"};
     for (size_t i = 0U; i < 2U; i++) {
@@ -548,7 +574,7 @@ static FEMU_TEST_NOINLINE void test_strict_functions_express_content_types(void)
   for (int strict = 0; strict <= 1; strict++) {
     char fn_dir[256];
     femu_server_t srv;
-    if (!sfn_start(&srv, fn_dir, sizeof(fn_dir), strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR, NULL)) return;
+    if (!sfn_start(&srv, fn_dir, sizeof(fn_dir), strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR, false, NULL)) return;
     const uint16_t fport = srv.bound_functions_port;
     for (size_t i = 0U; i < sizeof(k_rows) / sizeof(k_rows[0]); i++) {
       snprintf(target, sizeof(target), "sends?m=%s", k_rows[i].mode);
@@ -581,7 +607,7 @@ static FEMU_TEST_NOINLINE void test_strict_functions_runner_environment(void) {
   for (int strict = 0; strict <= 1; strict++) {
     char fn_dir[256];
     femu_server_t srv;
-    if (!sfn_start(&srv, fn_dir, sizeof(fn_dir), strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR,
+    if (!sfn_start(&srv, fn_dir, sizeof(fn_dir), strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR, false,
                    strict ? "FIREEMU_HTTP_PROFILE=emulator\n" : "FIREEMU_HTTP_PROFILE=strict\n")) {
       return;
     }
@@ -666,7 +692,7 @@ static FEMU_TEST_NOINLINE void test_strict_functions_ingress_pairwise(void) {
   for (int strict = 0; strict <= 1; strict++) {
     char fn_dir[256];
     femu_server_t srv;
-    if (!sfn_start(&srv, fn_dir, sizeof(fn_dir), strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR, NULL)) return;
+    if (!sfn_start(&srv, fn_dir, sizeof(fn_dir), strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR, false, NULL)) return;
     const uint16_t fport = srv.bound_functions_port;
     for (size_t i = 0U; i < sizeof(k_rows) / sizeof(k_rows[0]); i++) {
       if (k_rows[i].profile != (strict ? P_STRICT : P_EMU)) continue;

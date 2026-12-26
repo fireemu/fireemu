@@ -19,10 +19,22 @@ static inline bool femu_fn_worker_names_pubsub(uint16_t port)
   return port != 0U;
 }
 
-static inline bool femu_fn_worker_blocking_jwt(bool production, bool strict, bool python)
-  _ensures(return == (production || strict || python))
+static inline bool femu_fn_worker_blocking_jwt(bool production, bool strict, bool python, bool custom)
+  _ensures(return == (production || strict || python || !custom))
 {
-  return production || strict || python;
+  return production || strict || python || !custom;
+}
+
+static inline uint32_t femu_fn_worker_marker(bool http, bool verified)
+  _ensures(return == ((http && verified) ? 1U : 0U))
+{
+  return http && verified ? 1U : 0U;
+}
+
+static inline bool femu_fn_worker_allow_host(bool allowed, bool python, bool timezone)
+  _ensures(return == (allowed && !(python && timezone)))
+{
+  return allowed && !(python && timezone);
 }
 
 #endif

@@ -196,7 +196,7 @@ static bool rt_cb_fs_stage_mutated(void *ctx,
     if (!femu_fn_pattern_match(&def->fs_pattern, rel_path, rel_len, &caps)) continue;
 
     char seed[64];
-    snprintf(seed, sizeof(seed), "default-fs-%" PRIu64, ++rt->staged_fs_seq);
+    snprintf(seed, sizeof(seed), "fs-%" PRIx64 "-%" PRIu64, rt->event_seed, ++rt->staged_fs_seq);
     char ev_uuid[37];
     femu_fn_event_id_uuid(seed, ev_uuid);
 
@@ -440,7 +440,7 @@ static bool rt_database_event(rt_database_commit_t *c, const femu_fn_def_t *def,
   const char *wanted = strrchr(def->db_type, '.') + 1;
   if (!femu_fn_database_accepts(!femu_rtdb_sse_equal(old, next, true), !strcmp(wanted, "written"), !strcmp(wanted, kind))) return true;
   char seed[64], id[37], time[40];
-  snprintf(seed, sizeof(seed), "default-%" PRIu64, c->rt->outbox.next_seq_id + c->tx.count);
+  snprintf(seed, sizeof(seed), "db-%" PRIx64 "-%" PRIu64, c->rt->event_seed, c->rt->outbox.next_seq_id + c->tx.count);
   if (c->strict) {
     uint8_t bytes[20];
     femu_fn_database_id_bytes(seed, bytes);
@@ -642,7 +642,7 @@ static bool rt_cb_st_stage_event(void *ctx,
     }
 
     char seed[64];
-    snprintf(seed, sizeof(seed), "default-%" PRIu64, ++rt->staged_st_seq);
+    snprintf(seed, sizeof(seed), "storage-%" PRIx64 "-%" PRIu64, rt->event_seed, ++rt->staged_st_seq);
     char ev_id[32];
     femu_fn_storage_event_id(seed, ev_id);
 
@@ -814,7 +814,7 @@ static bool rt_auth_stage_delivery(femu_fn_runtime_t *rt, femu_fn_outbox_tx_t *t
                                    const femu_fn_def_t *def, const rt_auth_change_t *change,
                                    const char *time, uint64_t seq, uint64_t now_ms) {
   char seed[64], uuid[37];
-  snprintf(seed, sizeof(seed), "default-auth-%" PRIu64, seq);
+  snprintf(seed, sizeof(seed), "auth-%" PRIx64 "-%" PRIu64, rt->event_seed, seq);
   femu_fn_event_id_uuid(seed, uuid);
   const char *type = def->auth_v2 ? rt_auth_v2_event_type(change->kind) : rt_auth_event_type(change->kind);
   femu_slice_t rest = def->auth_v2 ? change->v2 : change->user;
@@ -978,7 +978,7 @@ static bool rt_enqueue_schedule_run(femu_fn_runtime_t *rt,
   }
   uint64_t trial_seq = rt->next_sched_event_seq + 1ULL;
   char ev_id[64];
-  snprintf(ev_id, sizeof(ev_id), "sched-%" PRIu64, trial_seq);
+  snprintf(ev_id, sizeof(ev_id), "sched-%" PRIx64 "-%" PRIu64, rt->event_seed, trial_seq);
 
   fn_dynbuf_t ce;
   fn_db_init(&ce, 512U);
@@ -1928,6 +1928,23 @@ bool femu_fn_runtime_reset_epoch_and_respawn(femu_fn_runtime_t *rt,
   rt->recovering = rt->restart_paused = false;
   rt->restarts_in_window = 0U;
   rt_stop_worker(rt);
+  /* Before the hello wait pumps data ports, discard both keep-alive requests and
+   * connections queued by the old generation on its private Firestore listener. */
+  femu_server_t *srv = rt->srv;
+  bool drain_ok = true;
+  if (srv->worker_bound_firestore_port && srv->worker_firestore_listen_fd >= 0) {
+    for (size_t i = 0U; i < srv->max_conns; ++i) {
+      femu_conn_t *conn = &srv->conns[i];
+      if (conn->active && conn->worker_firestore) femu_server_close_conn(srv, conn);
+    }
+    for (;;) {
+      int fd = accept(srv->worker_firestore_listen_fd, NULL, NULL);
+      if (fd >= 0) { close(fd); continue; }
+      if (errno == EINTR || errno == ECONNABORTED) continue;
+      if (errno != EAGAIN && errno != EWOULDBLOCK) drain_ok = false;
+      break;
+    }
+  }
   memset(rt->worker_paused, 0, sizeof(rt->worker_paused));
   femu_fn_outbox_bump_epoch_and_clear(&rt->outbox, session_reset, now_ms);
   rt_auth_pending_clear(rt);
@@ -1958,6 +1975,7 @@ bool femu_fn_runtime_reset_epoch_and_respawn(femu_fn_runtime_t *rt,
     }
   }
 
+  if (!drain_ok) return false;
   rt->startup_failed = false;
   rt->startup_err[0] = '\0';
   rt->restarts_in_window = 0U;
@@ -5746,6 +5764,7 @@ femu_fn_runtime_t *femu_fn_runtime_create(femu_server_t *srv,
     if (err_buf && err_cap > 0U) snprintf(err_buf, err_cap, "cannot initialize Functions message IDs");
     return NULL;
   }
+  rt->event_seed = seed;
   uint64_t state = femu_fn_rt_message_mix(&seed);
   /* Reduce before adding two so the all-ones word cannot overflow. */
   rt->pubsub_message_step = femu_fn_rt_message_step(femu_fn_rt_message_mix(&state), FEMU_PS_MESSAGE_ID_SPAN);

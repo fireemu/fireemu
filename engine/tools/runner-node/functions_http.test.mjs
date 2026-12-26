@@ -10,7 +10,9 @@ const modules = process.env.FIREEMU_TEST_NODE_MODULES;
 const rows = await readFile(new URL("../../verification/pict/functions-http.tsv", import.meta.url), "utf8");
 function source(version, express) {
   return `
+const greeting = ${express ? 'require("firebase-functions/params").defineString("GREETING", {default:"hello"}).value()' : '"hello"'};
 const handler = (req, res) => {
+  if (req.path === "/form") return res.json([greeting, req.originalUrl, req.body, process.env.TZ, new Date().getTimezoneOffset()]);
   if (req.path === "/log") {
     process.stderr.write("ordinary-worker-log\\n");
     return res.sendStatus(204);
@@ -59,7 +61,7 @@ await import(${JSON.stringify(new URL(path, import.meta.url).href)});`);
         } else await symlink(new URL(path, import.meta.url), script);
       }
       const single = shared || checkout || count === "1" && !express && isolation === "function";
-      const isolatedSource = version => source(version, false) + `
+      const isolatedSource = version => source(version, Boolean(shared && modules)) + `
 exports.pid = Object.assign((req, res) => {
   if (req.path === "/version") return res.end(String(${version}));
   if (req.path !== "/hold") return res.end(String(process.pid));
@@ -100,7 +102,7 @@ exports.exit = Object.assign((req, res) => req.path === "/kill" ? process.exit(1
         "--config", "settings.json", ...(single ? [] : ["--firebase-json", "firebase.json"]), "--ready-file", "ready.json",
         "--http-port", "0", "--functions-port", "0", "--tasks-port", "0", "--eventarc-port", "0", "--ui-port", "auto", "--hub-port", "auto", "--logging-port", "0",
         ...(command === "exec" ? ["--", process.execPath, "-e", "setTimeout(() => process.exit(1), 30000)"] : [])],
-        { cwd: root, env: { PATH: process.env.PATH, HOME: root, TMPDIR: root } });
+        { cwd: root, env: { PATH: process.env.PATH, HOME: root, TMPDIR: root, TZ: "Asia/Tokyo" } });
       let log = "", stderr = "";
       child.stderr.on("data", data => { stderr += data; });
       for (const stream of [child.stdout, child.stderr]) stream.on("data", data => { log += data; });
@@ -118,6 +120,12 @@ exports.exit = Object.assign((req, res) => req.path === "/kill" ? process.exit(1
         }
         const info = JSON.parse(ready);
         const url = "http://" + info.environment.FIREEMU_FUNCTIONS_HOST + "/demo-http/us-central1/api";
+        if (express || shared) {
+          const response = await fetch(url + "/form?q=1", {
+            method: "POST", body: new URLSearchParams("a=1&a=2&user[name]=Ann"),
+          });
+          assert.equal(await response.text(), JSON.stringify(["hello", "/form?q=1", { a: ["1", "2"], user: { name: "Ann" } }, "UTC", 0]));
+        }
         if (single) {
           const idle = async () => (await (await fetch(new URL("/v1/sessions/default:awaitIdle", info.controlUrl), {
             method: "POST", headers: { Authorization: "Bearer " + info.controlToken }, body: "{}",
@@ -313,7 +321,7 @@ for (const generation of ["1", "2"]) {
       "--runner-script", new URL("./femu_runner.mjs", import.meta.url).pathname,
       "--hosting-port", "0", "--functions-port", "0", "--http-port", "0", "--ui-port", "auto",
       "--hub-port", "auto", "--logging-port", "0", "--ready-file", "ready.json"],
-      { cwd: root, env: { PATH: process.env.PATH, HOME: root, TMPDIR: root } });
+      { cwd: root, env: { PATH: process.env.PATH, HOME: root, TMPDIR: root, TZ: "Asia/Tokyo" } });
     const closed = new Promise(resolve => child.once("close", resolve));
     let log = "";
     for (const stream of [child.stdout, child.stderr]) stream.on("data", data => { log += data; });

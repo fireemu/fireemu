@@ -1119,6 +1119,7 @@ for (const isolated of [false, true]) test(`publishing one source resets only it
   const sent = [];
   const sources = await Promise.all(["alpha", "beta"].map(async name => ({
     name, source: await mkdtemp(join(tmpdir(), "femu-budget-")), ignore: [], secrets: {},
+    variables: { TZ: name === "alpha" ? "Asia/Tokyo" : "UTC" },
   })));
   const spec = name => ({ name, generation: 2, trigger: { type: "http" } });
   const children = new Map();
@@ -1144,8 +1145,9 @@ for (const isolated of [false, true]) test(`publishing one source resets only it
       if (msg.type === "sources:refresh") deliver({ type: "sources:plan", sources });
       if (msg.type === "isolation:discovery") deliver({ type: "isolation:plan", names: ["alpha", "beta", "warm", "cold"] });
     },
-    spawnImpl(_exe, args) {
+    spawnImpl(_exe, args, { env }) {
       const base = args[args.indexOf("--codebase") + 1];
+      assert.equal(env.TZ, base === "alpha" ? "Asia/Tokyo" : "UTC");
       const name = args.includes("--function") && args.at(-1);
       const names = name ? [name] : base === "alpha" ? ["alpha", "warm", "cold"] : ["beta"];
       const child = makeFakeChild((msg, c) => {

@@ -23,7 +23,7 @@ const define = (Class) => (name, options) => { const p = new Class(name, options
 module.exports = { declaredParams, defineString: define(StringParam), defineInt: define(IntParam), defineSecret: define(SecretParam) };
 `;
 
-async function start(t, source, { env = {}, withParamsModule = true } = {}) {
+async function start(t, source, { env = {}, withParamsModule = true, script = runner } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'fireemu-params-'));
   await writeFile(join(dir, 'package.json'), JSON.stringify({ main: 'index.cjs', type: 'commonjs' }));
   if (withParamsModule) {
@@ -45,7 +45,7 @@ async function start(t, source, { env = {}, withParamsModule = true } = {}) {
     FIREEMU_RUNNER_SECRET: 'fixture-proxy',
     ...env,
   };
-  const child = spawn(process.execPath, [runner, '--source', dir], { env: childEnv, stdio: ['pipe', 'pipe', 'pipe'] });
+  const child = spawn(process.execPath, [script, '--source', dir], { env: childEnv, stdio: ['pipe', 'pipe', 'pipe'] });
   let stderr = '';
   let pending = Buffer.alloc(0);
   const frames = [];
@@ -108,4 +108,13 @@ console.error('SEEN ' + JSON.stringify({ fromDotenv: process.env.FROM_DOTENV, ne
 test('a codebase without firebase-functions/params declares nothing', async (t) => {
   const f = await start(t, '', { withParamsModule: false });
   assert.deepEqual(f.hello.params, { missing: [], defaulted: [] });
+});
+
+test('firebase.json resolves parameters before module-level reads', async (t) => {
+  const script = fileURLToPath(new URL('../../engine/tools/runner-node/femu_runner.mjs', import.meta.url));
+  const f = await start(t, `
+    const { defineString, defineInt } = require('firebase-functions/params');
+    console.error('VALUE', defineString('GREETING', { default: 'hello' }).value(), defineInt('COUNT', { default: 7 }).value());
+  `, { script });
+  assert.match(f.stderr(), /VALUE hello 7/);
 });

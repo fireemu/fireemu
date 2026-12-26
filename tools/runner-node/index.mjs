@@ -33,7 +33,7 @@ import { invocationFailure } from "./invocation-error.mjs";
 import { InvocationBudget, readFrames } from "./protocol.mjs";
 import { deliverSchedule, v1ScheduleContext } from "./schedule-delivery.mjs";
 import { collectFunctions, exportNamespace } from "./discovery.mjs";
-import { resolveDeclaredParams, resolveWhenDeclared } from "./params.mjs";
+import { validateCodebaseParams, resolveWhenDeclared } from "./params.mjs";
 import { FrameWriter } from "./output.mjs";
 import { installDiagnosticOutput } from "./diagnostic-output.mjs";
 import { trackHttpResponse } from "./http-lifecycle.mjs";
@@ -1014,7 +1014,10 @@ function describe(name, fn, instrumentation) {
     if (timeout !== undefined && timeout > 0) base.timeoutSeconds = timeout;
     setRegions(base, declaredRegions(ep));
     if (ep.taskQueueTrigger) return describeTaskQueue(base, ep.taskQueueTrigger);
-    if (ep.httpsTrigger) return { ...base, trigger: { type: "http", callable: false } };
+    if (ep.httpsTrigger) {
+      const invoker = resolvedOption(ep.httpsTrigger.invoker, "invoker");
+      return { ...base, trigger: { type: "http", callable: false, ...(invoker?.length && { invoker: [invoker].flat() }) } };
+    }
     if (ep.callableTrigger) return { ...base, trigger: callable() };
     if (ep.blockingTrigger) {
       const eventType = String(ep.blockingTrigger.eventType || "");
@@ -1047,7 +1050,10 @@ function describe(name, fn, instrumentation) {
     const concurrency = resolvedNonNegativeInteger(ep.concurrency, "concurrency");
     if (concurrency !== undefined) base.concurrency = concurrency;
     if (ep.taskQueueTrigger) return describeTaskQueue(base, ep.taskQueueTrigger);
-    if (ep.httpsTrigger) return { ...base, trigger: { type: "http", callable: false } };
+    if (ep.httpsTrigger) {
+      const invoker = resolvedOption(ep.httpsTrigger.invoker, "invoker");
+      return { ...base, trigger: { type: "http", callable: false, ...(invoker?.length && { invoker: [invoker].flat() }) } };
+    }
     if (ep.callableTrigger) return { ...base, trigger: callable() };
     if (ep.scheduleTrigger) {
       return describeSchedule(base, ep.scheduleTrigger);
@@ -1538,7 +1544,7 @@ async function makeHttpServer(functions, manifest) {
     const pathPart = queryAt >= 0 ? original.slice(0, queryAt) : original;
     const query = queryAt >= 0 ? original.slice(queryAt) : "";
     const rest = pathPart.split("/").slice(4).join("/");
-    req.url = `/${rest}${query}`;
+    req.url = req.originalUrl = `/${rest}${query}`;
     // Capture close/finish while waiting for the per-function environment too.
     // A completed IncomingMessage is not a disconnected response: do not use
     // req.close or req.destroyed to cancel a valid, fully received request.
@@ -1801,13 +1807,6 @@ function declaredParamsOfCodebase() {
   }
 }
 
-function resolveCodebaseParams() {
-  const declared = declaredParamsOfCodebase();
-  return declared
-    ? resolveDeclaredParams(declared, process.env)
-    : { missing: [], defaulted: [] };
-}
-
 async function main() {
   startupTrace('clock preamble start');
   const clockOptions = JSON.parse(process.env.FIREEMU_CLOCK_JSON ?? '{}');
@@ -1925,7 +1924,7 @@ async function main() {
   }
   // Parameters are resolved before any endpoint option that references one is evaluated.
   startupTrace('parameter resolution start');
-  const paramReport = resolveCodebaseParams();
+  const paramReport = validateCodebaseParams(declaredParamsOfCodebase(), localSecrets, daemonManagedRunner);
   startupTrace('parameter resolution complete');
   startupTrace('global options inspection start');
   try {
