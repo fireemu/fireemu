@@ -54,7 +54,7 @@
 
 /* The numbers in femu_appcheck_labels.h. */
 _Static_assert(FEMU_APPCHECK_SVC_AUTH == 0 && FEMU_APPCHECK_SVC_FIRESTORE == 1 && FEMU_APPCHECK_SVC_STORAGE == 2 &&
-                   FEMU_APPCHECK_SVC_FUNCTIONS == 3 && FEMU_APPCHECK_SVC_EXCHANGE == 4, "service labels");
+                   FEMU_APPCHECK_SVC_FUNCTIONS == 3 && FEMU_APPCHECK_SVC_EXCHANGE == 4 && FEMU_APPCHECK_SVC_DATABASE == 5, "service labels");
 _Static_assert(FEMU_APPCHECK_FAIL_NONE == 0 && FEMU_APPCHECK_FAIL_MALFORMED == 1 && FEMU_APPCHECK_FAIL_UNSUPPORTED_ALGORITHM == 2 &&
                    FEMU_APPCHECK_FAIL_UNKNOWN_KEY_ID == 3 && FEMU_APPCHECK_FAIL_BAD_SIGNATURE == 4 &&
                    FEMU_APPCHECK_FAIL_NOT_YET_VALID == 5 && FEMU_APPCHECK_FAIL_EXPIRED == 6 && FEMU_APPCHECK_FAIL_WRONG_ISSUER == 7 &&
@@ -77,7 +77,7 @@ _Static_assert(FEMU_APPCHECK_BYPASS_NONE == 0 && FEMU_APPCHECK_BYPASS_IDENTITY_T
 
 _Static_assert(FEMU_APPCHECK_MAX_APPS == 1024U && FEMU_APPCHECK_MAX_PROJECT_NUMBER_BYTES == 32U &&
                FEMU_APPCHECK_MAX_DEBUG_TOKENS_PER_APP == 128U && AC_DIGEST_BYTES == 32U, "App Check registry bounds");
-_Static_assert(FEMU_APPCHECK_SVC_COUNT == 5 && FEMU_APPCHECK_TARGET_APPCHECK + FEMU_APPCHECK_TARGET_FUNCTIONS == 24U,
+_Static_assert(FEMU_APPCHECK_SVC_COUNT == 6 && FEMU_APPCHECK_TARGET_APPCHECK + FEMU_APPCHECK_TARGET_FUNCTIONS == 24U,
                "App Check service mask");
 _Static_assert(FEMU_JSON_BOOL == 1 && FEMU_JSON_INT64 == 2 && FEMU_JSON_STRING == 4 && FEMU_JSON_ARRAY == 5 && FEMU_JSON_OBJECT == 6,
                "App Check configuration field types");
@@ -114,7 +114,7 @@ typedef struct {
   bool metadata_only; /* Set only on the temporary configuration view. */
   bool has_block;
   int64_t ttl_seconds;
-  femu_appcheck_mode_t modes[3]; /* auth, firestore, storage */
+  femu_appcheck_mode_t modes[4]; /* auth, firestore, storage, database */
   bool open_exchange;            /* `debugTokens: "any"` */
   bool storage_loopback;         /* `storageServerRequests: "loopback"` */
 } ac_registry_t;
@@ -588,7 +588,8 @@ bool femu_appcheck_is_implicit(const femu_appcheck_t *ac) {
 
 void femu_appcheck_select(femu_appcheck_t *ac, unsigned targets, bool profile_implicit) {
   femu_authcfg_ac_modes_t modes = femu_authcfg_ac_modes(ac->reg.enabled, ac->reg.modes[0] != FEMU_APPCHECK_MODE_OFF,
-      ac->reg.modes[1] != FEMU_APPCHECK_MODE_OFF, ac->reg.modes[2] != FEMU_APPCHECK_MODE_OFF);
+      ac->reg.modes[1] != FEMU_APPCHECK_MODE_OFF, ac->reg.modes[2] != FEMU_APPCHECK_MODE_OFF,
+      ac->reg.modes[3] != FEMU_APPCHECK_MODE_OFF);
   femu_authcfg_ac_selection_t selection = femu_authcfg_ac_selection(ac->reg.has_block, ac->reg.open_exchange, profile_implicit,
       ac->reg.enabled_named, ac->reg.enabled, modes.active, targets);
   ac->targets = targets;
@@ -598,7 +599,8 @@ void femu_appcheck_select(femu_appcheck_t *ac, unsigned targets, bool profile_im
 
 femu_appcheck_mode_t femu_appcheck_service_mode(const femu_appcheck_t *ac, femu_appcheck_service_t service) {
   if (ac == NULL) return FEMU_APPCHECK_MODE_OFF;
-  const uint8_t configured = (unsigned)service <= (unsigned)FEMU_APPCHECK_SVC_STORAGE ? (uint8_t)ac->reg.modes[(size_t)service] : 0U;
+  const uint8_t configured = service == FEMU_APPCHECK_SVC_DATABASE ? (uint8_t)ac->reg.modes[3] :
+      (unsigned)service <= (unsigned)FEMU_APPCHECK_SVC_STORAGE ? (uint8_t)ac->reg.modes[(size_t)service] : 0U;
   return (femu_appcheck_mode_t)femu_appcheck_effective_mode((uint8_t)service, ac->reg.enabled, configured);
 }
 
@@ -917,9 +919,17 @@ static const char *ac_configure_section(ac_registry_t *reg, const femu_json_val_
       for (size_t j = 0U; j < v->u.object_val.count; j++) {
         const femu_json_member_t *member = &v->u.object_val.members[j];
         uint8_t slot = femu_authcfg_ac_service_slot(member->key.ptr, member->key.len);
-        if (slot >= 3U) return "services knows auth, firestore and storage";
+        if (slot >= 3U && !femu_slice_eq(member->key, femu_slice_from_cstr("database")))
+          return "services knows auth, firestore, storage and database";
         const femu_json_val_t *mode = member->value;
         uint8_t value = mode->kind == FEMU_JSON_STRING ? femu_authcfg_ac_service_mode(mode->u.str_val.ptr, mode->u.str_val.len) : 3U;
+        if (slot == 3U && mode->kind == FEMU_JSON_STRING) {
+          femu_slice_t text = mode->u.str_val;
+          value = femu_database_mode(femu_slice_eq(text, femu_slice_from_cstr("off")),
+                                            femu_slice_eq(text, femu_slice_from_cstr("metrics")),
+                                            femu_slice_eq(text, femu_slice_from_cstr("enforced")));
+          if (value >= 3U) return "database mode must be off, metrics or enforced";
+        }
         if (value >= 3U) return "a service mode is \"off\", \"unenforced\" or \"enforced\"";
         reg->modes[slot] = (femu_appcheck_mode_t)value;
       }
@@ -931,7 +941,8 @@ static const char *ac_configure_section(ac_registry_t *reg, const femu_json_val_
     }
   }
   femu_authcfg_ac_modes_t modes = femu_authcfg_ac_modes(reg->enabled, reg->modes[0] != FEMU_APPCHECK_MODE_OFF,
-      reg->modes[1] != FEMU_APPCHECK_MODE_OFF, reg->modes[2] != FEMU_APPCHECK_MODE_OFF);
+      reg->modes[1] != FEMU_APPCHECK_MODE_OFF, reg->modes[2] != FEMU_APPCHECK_MODE_OFF,
+      reg->modes[3] != FEMU_APPCHECK_MODE_OFF);
   return modes.valid ? NULL : "a service mode other than \"off\" needs enabled: true";
 }
 
@@ -1113,10 +1124,11 @@ static int ac_counter_cmp(const void *a, const void *b) {
   const ac_counter_t *y = (const ac_counter_t *)b;
   uint8_t first = femu_authcfg_ac_service_rank(x->service);
   uint8_t second = femu_authcfg_ac_service_rank(y->service);
+  size_t at;
   int32_t app = first == second ? femu_authcfg_ac_label_order((const uint8_t *)x->app_id, (const uint8_t *)y->app_id,
-                                                             sizeof(x->app_id)).order : 0;
+                                                             sizeof(x->app_id), &at) : 0;
   int32_t name = first == second && app == 0 && x->has_function == y->has_function
-                     ? femu_authcfg_ac_label_order((const uint8_t *)x->function, (const uint8_t *)y->function, sizeof(x->function)).order
+                     ? femu_authcfg_ac_label_order((const uint8_t *)x->function, (const uint8_t *)y->function, sizeof(x->function), &at)
                      : 0;
   return femu_authcfg_ac_counter_order(first, second, app, x->has_function, y->has_function, name, x->category, y->category,
                                        x->admitted, y->admitted);
@@ -1174,7 +1186,7 @@ bool femu_appcheck_observations_json(femu_appcheck_t *ac,
     (void)femu_sbuf_puts(&b, "\",\"operation\":");
     (void)femu_sbuf_put_json_str(&b, femu_slice_from_cstr(o->operation));
     (void)femu_sbuf_puts(&b, ",\"mode\":\"");
-    (void)femu_sbuf_puts(&b, femu_appcheck_mode_label(o->mode));
+    (void)femu_sbuf_puts(&b, o->service == FEMU_APPCHECK_SVC_DATABASE && o->mode == 1U ? "metrics" : femu_appcheck_mode_label(o->mode));
     (void)femu_sbuf_puts(&b, "\",\"category\":\"");
     (void)femu_sbuf_puts(&b, femu_appcheck_category_label(o->category));
     (void)femu_sbuf_puts(&b, "\",\"reason\":");

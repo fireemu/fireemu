@@ -669,6 +669,8 @@ static FEMU_TEST_NOINLINE void test_strict_storage2_cors_rules(void) {
  * (363), `unlisted_bucket_cors_can_default_to_none` (390), `emulator_ignores_unlisted_bucket_cors_default` (435),
  * `the_emulator_profile_ignores_the_configuration` (464) and
  * `the_firebase_api_metadata_answers_keep_the_firebase_api_own_cors` (478). */
+#include "femu_storage_versions.h"
+static bool s2_body_has(const char *needle);
 static FEMU_TEST_NOINLINE void test_strict_storage2_cors_unlisted(void) {
   s2_env_t s;
   char paths[2][160];
@@ -682,9 +684,61 @@ static FEMU_TEST_NOINLINE void test_strict_storage2_cors_unlisted(void) {
     /* An empty list has no rule to miss, so no `Vary` either (R3 has no Vary after removing all rules). */
     CHECK(s2_header_is("vary", NULL));
   }
+  const char *bucket = "/storage/v1/b/" SS_BUCKET;
+  const char *rules = "{\"cors\":[{\"origin\":[\"http://localhost:3002\"],\"method\":[\"POST\"]},{\"origin\":[\"" S2_ORIGIN "\"],\"method\":[\"GET\"],\"responseHeader\":[\"Content-Type\"],\"maxAgeSeconds\":3600}]}";
+  /* A failed serialization must never publish a truncated configuration. */
+  femu_st_bucket_conf_t conf;
+  CHECK(femu_st_bucket_conf_parse(femu_slice_from_cstr(rules), &s.e.arena, &conf) && conf.cors != NULL);
+  bool failed = false, succeeded = false;
+  for (size_t cap = 128U; cap <= 4096U; cap *= 2U) {
+    femu_arena_t small;
+    CHECK(femu_arena_init_bounded(&small, cap, cap));
+    femu_slice_t stored;
+    if (femu_st_bucket_conf_write(&conf, &small, &stored)) {
+      femu_st_bucket_conf_t read;
+      CHECK(!small.allocation_failed && femu_st_bucket_conf_parse(stored, &s.e.arena, &read));
+      CHECK(read.cors && read.cors->kind == FEMU_JSON_ARRAY && read.cors->u.array_val.count == 2U);
+      succeeded = true;
+    } else {
+      CHECK(small.allocation_failed);
+      failed = true;
+    }
+    femu_arena_destroy(&small);
+  }
+  CHECK(failed && succeeded);
+  const s2_hdr_t requested[] = {pre[0], pre[1], {"Access-Control-Request-Headers", "Content-Type"}};
+  s2_set_cors(&s, SS_BUCKET, kS2Rule);
+  s2_set_cors(&s, S2_NEW_BUCKET, "[]");
+  CHECK(s2_send_body(&s, S2_START, "PUT", bucket, NULL, 0, rules, strlen(rules)) == 501U);
+  for (unsigned use_null = 0; use_null < 2; ++use_null) {
+    CHECK(s2_send_body(&s, S2_START, "PATCH", bucket, NULL, 0, rules, strlen(rules)) == 200U);
+    CHECK(s2_body_has("\"cors\": ["));
+    CHECK(s2_send(&s, "GET", bucket, NULL, 0) == 200U && s2_body_has("\"maxAgeSeconds\": 3600"));
+    const char *invalid[] = {"{\"cors\":{}}", "{\"cors\":[1]}", "{\"cors\":[{\"maxAgeSeconds\":-1}]}", "{\"cors\":[{\"origin\":1}]}"};
+    for (size_t j = 0; j < 4; ++j)
+      CHECK(s2_send_body(&s, S2_START, "PATCH", bucket, NULL, 0, invalid[j], strlen(invalid[j])) == 400U);
+    const s2_hdr_t first[] = {{"Origin", "http://localhost:3002"}, {"Access-Control-Request-Method", "POST"}};
+    CHECK(s2_send(&s, "OPTIONS", paths[0], first, 2) == 200U && s2_header_is("access-control-allow-methods", "POST"));
+    CHECK(s2_send(&s, "OPTIONS", paths[0], requested, 3) == 200U);
+    CHECK(s2_header_is("access-control-allow-origin", S2_ORIGIN));
+    CHECK(s2_header_is("access-control-allow-methods", "GET"));
+    CHECK(s2_header_is("access-control-max-age", "3600"));
+    CHECK(s2_header_is("access-control-allow-headers", "Content-Type"));
+    CHECK(s2_send(&s, "OPTIONS", "/" S2_NEW_BUCKET "/a.txt", pre, 2) == 200U && s2_cors_count() == 0U);
+    if (use_null) CHECK(femu_services_checkpoint(&s.e.svc, femu_slice_from_cstr("cors")) == FEMU_STORE_OK);
+    CHECK(s2_send(&s, "GET", paths[1], origin, 1) == 200U && s2_header_is("access-control-allow-origin", S2_ORIGIN));
+    const char *clear = use_null ? "{\"cors\":null}" : "{\"cors\":[]}";
+    CHECK(s2_send_body(&s, S2_START, "PATCH", bucket, NULL, 0, clear, strlen(clear)) == 200U);
+    CHECK(s2_body_has("\"cors\": []"));
+    CHECK(s2_send(&s, "OPTIONS", paths[0], pre, 2) == 200U && s2_cors_count() == 0U);
+  }
   /* The Firebase metadata read keeps the Firebase API's own CORS. */
   CHECK(s2_send(&s, "GET", "/v0/b/" SS_BUCKET "/o/a.txt", origin, 1U) == 200U);
   CHECK(s2_header("access-control-allow-origin") != NULL);
+  CHECK(femu_services_restore(&s.e.svc, femu_slice_from_cstr("cors"), NULL) == FEMU_STORE_OK);
+  CHECK(s2_send(&s, "OPTIONS", paths[0], pre, 2) == 200U && s2_header_is("access-control-max-age", "3600"));
+  CHECK(femu_services_reset_all(&s.e.svc));
+  CHECK(s2_send(&s, "OPTIONS", paths[0], pre, 2) == 200U && s2_header_is("access-control-max-age", "600"));
   s2_close(&s);
 
   s2_configured(&s, false, "[]");

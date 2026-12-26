@@ -20,6 +20,7 @@
 
 #include "femu_arena.h"
 #include "femu_slice.h"
+#include "femu_json.h"
 
 /* --- Bucket configuration --- */
 
@@ -28,6 +29,7 @@ typedef struct {
   int uniform_access;      /* -1: never configured, 0 or 1 */
   uint64_t metageneration; /* 1 until a patch */
   femu_slice_t location, storage_class; /* As the creation named them, in upper case; empty for the defaults */
+  const femu_json_val_t *cors; /* Absent inherits static rules. An empty array overrides them. */
   femu_slice_t *label_keys;
   femu_slice_t *label_values;
   size_t label_count; /* Sorted by key, each key once */

@@ -610,11 +610,12 @@ static bool resolve(execution *x) {
   femu_appcheck_select(appcheck, mask, cfg->profile.kind == FEMU_PROFILE_STRICT);
   x->started[APPCHECK] = femu_appcheck_is_served(appcheck);
   snprintf(x->appcheck_note, sizeof(x->appcheck_note),
-           "shares the Auth or control listener; appCheck.services: auth=%s, firestore=%s, storage=%s; "
-           "RTDB enforcement and limited-use token replay protection are not implemented",
+           "shares the Auth or control listener; appCheck.services: auth=%s, firestore=%s, storage=%s, database=%s (REST/SSE only); "
+           "limited-use token replay protection is not implemented",
            cli_mode_names[banner_mode(femu_appcheck_selected_mode(appcheck, FEMU_APPCHECK_SVC_AUTH))],
            cli_mode_names[banner_mode(femu_appcheck_selected_mode(appcheck, FEMU_APPCHECK_SVC_FIRESTORE))],
-           cli_mode_names[banner_mode(femu_appcheck_selected_mode(appcheck, FEMU_APPCHECK_SVC_STORAGE))]);
+           cli_mode_names[banner_mode(femu_appcheck_selected_mode(appcheck, FEMU_APPCHECK_SVC_STORAGE))],
+         cli_database_modes[banner_mode(femu_appcheck_selected_mode(appcheck, FEMU_APPCHECK_SVC_DATABASE))]);
   femu_appcheck_destroy(appcheck);
   x->reason[APPCHECK] = "App Check is not available for this selection";
   x->started[PUBSUB] = femu_exec_optional_product(x->only != NULL, sel.named[FEMU_PRODUCT_PUBSUB], x->port[PUBSUB] != NULL,

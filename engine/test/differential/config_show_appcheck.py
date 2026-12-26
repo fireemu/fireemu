@@ -48,6 +48,10 @@ def run(binary, config, only=None):
     rows = json.loads(completed.stdout)
     result = {row["key"]: row for row in rows}
     assert len(result) == len(rows), result.keys()
+    # The reference predates database enforcement. Check the native default before comparing shared rows.
+    if binary == args.native.resolve():
+        assert result.pop("appCheck.services.database")["value"] == "off"
+        assert result["appCheck.enabled"]["effective"].pop("database") == "off"
     return result
 
 

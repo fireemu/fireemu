@@ -86,26 +86,54 @@ class Hints(unittest.TestCase):
 
     def test_appcheck_services(self):
         config = self.root / "fireemu.toml"
-        for key in ("database", "rtdb", "functions"):
+        for key in ("rtdb", "functions"):
             with self.subTest(key=key):
                 config.write_text(f'schemaVersion = 1\n[appCheck]\nenabled = true\n[appCheck.services]\n{key} = "enforced"\n')
                 error = self.cli("up", "--plan", "--config", str(config), code=1).stderr
                 self.assertIn(f"unknown config key appCheck.services.{key}", error)
                 self.assertIn("supported: auth, firestore, storage", error)
-                self.assertIn("RTDB enforcement", error)
+                self.assertIn("storage, database", error)
                 self.assertIn("limited-use token replay protection", error)
 
     def test_appcheck_plan(self):
         config = self.root / "fireemu.toml"
         config.write_text('schemaVersion = 1\n[appCheck]\nenabled = true\n[appCheck.services]\n'
-                          'auth = "unenforced"\nfirestore = "enforced"\nstorage = "enforced"\n')
+                          'auth = "unenforced"\nfirestore = "enforced"\nstorage = "enforced"\ndatabase = "metrics"\n')
         args = ("up", "--plan", "--config", str(config))
         plan = self.cli(*args).stdout
-        self.assertIn("auth=unenforced, firestore=enforced, storage=enforced", plan)
+        self.assertIn("auth=unenforced, firestore=enforced, storage=enforced, database=metrics (REST/SSE only)", plan)
         self.assertIn("limited-use token replay protection", plan)
         services = json.loads(self.cli(*args, "--only", "firestore", "--json").stdout)["services"]
         note = next(item["note"] for item in services if item["name"] == "appcheck")
         self.assertIn("auth=off, firestore=enforced, storage=off", note)
+
+    def test_appcheck_database_only(self):
+        config = self.root / "fireemu.toml"
+        config.write_text('schemaVersion = 1\n[appCheck]\nenabled = true\n[appCheck.services]\ndatabase = "enforced"\n')
+        args = ("--config", str(config), "--project", "demo-dx", "--only", "database")
+        self.assertIn("database=enforced (REST/SSE only)", self.cli("up", "--plan", *args).stdout)
+        with self.up(*args) as run:
+            url = f"http://{run['environment']['FIREBASE_DATABASE_EMULATOR_HOST']}/.json"
+            status, body = call("GET", url)
+            self.assertEqual(status, 401)
+            self.assertIn("App Check", json.loads(body)["error"])
+            self.assertEqual(call("GET", url, bearer="owner")[0], 200)
+            self.assertEqual(call("GET", url + "?access_token=owner")[0], 200)
+        with self.up(*args, "--profile", "emulator", name="emulator") as run:
+            base = f"http://{run['environment']['FIREBASE_DATABASE_EMULATOR_HOST']}"
+            url = base + "/.json"
+            rules = json.dumps({"rules": {".read": "auth != null && auth.uid == 'u1'"}})
+            self.assertEqual(call("PUT", base + "/.settings/rules.json", rules, bearer="owner")[0], 200)
+            override = "auth_variable_override=%7B%22uid%22%3A%22u1%22%7D"
+            for suffix, bearer in [("", "foo"), ("?access_token=foo", None), ("?" + override, "foo")]:
+                status, body = call("GET", url + suffix, bearer=bearer)
+                self.assertEqual(status, 401)
+                self.assertIn("App Check", json.loads(body)["error"])
+            self.assertEqual(call("GET", url + "?" + override, bearer="owner")[0], 200)
+            self.assertEqual(call("GET", url + "?access_token=owner&" + override)[0], 200)
+            status, body = call("GET", url + "?auth_variable_override=null", bearer="owner")
+            self.assertEqual(status, 401)
+            self.assertIn("Permission denied", json.loads(body)["error"])
 
     def test_export_pubsub_note(self):
         for only in ("auth", "auth,pubsub"):

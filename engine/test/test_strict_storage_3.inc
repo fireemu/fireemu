@@ -3902,6 +3902,10 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_xml_delete(void) {
   CHECK(s2_header_is("vary", "Origin") && s2_header_is("cache-control", "private, max-age=0"));
   CHECK(s2_body_is("<?xml version='1.0' encoding='UTF-8'?><Error><Code>NoSuchKey</Code><Message>The specified key does "
                    "not exist.</Message><Details>No such object: " S3_BUCKET "/gl/a.txt</Details></Error>"));
+  CHECK(s3_call(&s, "PUT", "/storage/v1/b/" S3_BUCKET, "{\"cors\":[]}") == 501U);
+  CHECK(s3_call(&s, "POST", "/storage/v1/b", "{\"name\":\"cors-created\",\"cors\":[]}") == 200U);
+  CHECK(s3_call(&s, "GET", "/storage/v1/b/cors-created", "") == 200U);
+  CHECK(s2_body_has("\"cors\": []"));
   /* Routes the XML DELETE must not capture keep their 501, unframed; the object survives all of them. */
   (void)s3_upload(&s, "gl%2Fa.txt", "hello");
   static const struct {
@@ -3912,7 +3916,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_xml_delete(void) {
       {"DELETE", "/storage/v1/b/" S3_BUCKET "/o"},
       {"DELETE", "/upload/storage/v1/b/" S3_BUCKET "/o/x"},
       {"PATCH", "/upload/storage/v1/b/" S3_BUCKET "/o"},
-      {"PUT", "/storage/v1/b/" S3_BUCKET},
+      {"PUT", "/storage/v1/b/" S3_BUCKET "/unsupported"},
   };
   for (size_t i = 0U; i < sizeof(k_routes) / sizeof(k_routes[0]); i++) {
     unsigned st = s3_call(&s, k_routes[i].method, k_routes[i].path, "");

@@ -183,7 +183,7 @@ The schema and Rust loader shall enforce the same rules:
 - `projectNumber` contains decimal ASCII digits and is compared as a string. Leading zeros are rejected.
 - When an app ID has the standard `1:{projectNumber}:{platform}:{opaque}` form, its embedded project number must equal `projectNumber`.
 - `debugTokenSha256` values are lowercase 64-character hexadecimal SHA-256 digests of the lowercase hyphenated canonical UUIDv4 bytes. Raw debug secrets are forbidden in canonical configuration.
-- `services` and each omitted service member default to `off`. Keys accept `off`, `unenforced`, or `enforced`; unknown services and values are errors.
+- `services` and each omitted service member default to `off`. Auth, Firestore and Storage accept `off`, `unenforced`, or `enforced`. Realtime Database REST and SSE use `database` with `off`, `metrics` (observe only), or `enforced`. Unknown services and values are errors.
 - A non-`off` service mode is invalid when `enabled` is false.
 - `firebase.json` has no App Check mapping because production enforcement is console/API configuration, not Local Emulator Suite file configuration.
 - Unknown keys fail closed at every level.

@@ -882,6 +882,18 @@ static FEMU_TEST_NOINLINE void test_cov_config_auth_and_appcheck(void) {
   CHECK(cov_cfg_parse_json("{\"schemaVersion\":1,\"auth\":{\"multiTenant\":{\"allowTenants\":true}}}", &cfg, NULL, err, sizeof(err)));
   femu_config_destroy(&cfg);
 
+  /* The database mode vocabulary differs from the other services. */
+  const char *database_modes[] = {"\"off\"", "\"metrics\"", "\"enforced\"", "\"unenforced\"", "true", "null", "1", "\"\""};
+  for (size_t i = 0U; i < sizeof(database_modes) / sizeof(database_modes[0]); ++i) {
+    char doc[160];
+    snprintf(doc, sizeof(doc), "{\"schemaVersion\":1,\"appCheck\":{\"enabled\":true,\"services\":{\"database\":%s}}}", database_modes[i]);
+    CHECK(cov_cfg_parse_json(doc, &cfg, NULL, err, sizeof(err)) == (i < 3U));
+    if (i < 3U) femu_config_destroy(&cfg);
+    else CHECK(strstr(err, "appCheck.services.database") != NULL);
+  }
+  CHECK(!cov_cfg_parse_json("{\"schemaVersion\":1,\"appCheck\":{\"services\":{\"database\":\"metrics\"}}}", &cfg, NULL, err, sizeof(err)));
+  CHECK(!cov_cfg_parse_json("{\"schemaVersion\":1,\"appCheck\":{\"enabled\":true,\"services\":{\"storage\":\"metrics\"}}}", &cfg, NULL, err, sizeof(err)));
+
   /* appCheck */
   static const char k_dg[] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
   CHECK(!cov_cfg_parse_json("{\"schemaVersion\":1,\"appCheck\":1}", &cfg, NULL, err, sizeof(err)));

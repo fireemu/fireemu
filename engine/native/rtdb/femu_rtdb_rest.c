@@ -8,6 +8,7 @@
  * strict profile refuses a credential that names no one instead of treating it as anonymous. A namespace is chosen by its validated name alone and every read and
  * write goes to that namespace's own tree. */
 
+#include "femu_appcheck.h"
 #include "femu_rtdb_bytes.h"
 #include "femu_rtdb_root.h"
 #include "femu_rtdb_rest.h"
@@ -615,6 +616,7 @@ typedef struct {
   femu_slice_t ns;
   femu_rtdb_path_t path;
   femu_rtdb_output_t output;
+  bool owner_verified; /* Independent of the effective Rules identity after an override. */
   femu_rtdb_access_t access;
   bool foreign_token;
   bool project_mismatch;
@@ -932,6 +934,7 @@ static bool access_from_rest(rest_call_t *call, const femu_rtdb_params_t *params
     bool owner = slice_is(token, OWNER);
     int admin = rest_administrator(owner, strict);
     if (admin < 0) return false;
+    call->owner_verified = owner;
     *out = (femu_rtdb_access_t)admin;
     if (!femu_rtdb_param(params, "auth_variable_override", &text)) return true;
     /* Only an already accepted administrator can supply Rules input; malformed or scalar overrides fail closed. */
@@ -2216,6 +2219,37 @@ static void warn_namespace_once(femu_rtdb_db_t *db, femu_slice_t ns) {
   fputc('\n', stderr);
 }
 
+/* ReadonlyRestClient supplies ac in the query. Preserve duplicate credentials for the verifier. */
+static bool rest_check_app(rest_call_t *call, const femu_rtdb_params_t *params, femu_slice_t method, bool streaming) {
+  const femu_rtdb_rest_options_t *options = &call->db->options;
+  const femu_rtdb_request_t *request = call->request;
+  femu_slice_t value;
+  if (!call->owner_verified && femu_appcheck_service_mode(options->appcheck, FEMU_APPCHECK_SVC_DATABASE) != FEMU_APPCHECK_MODE_OFF) {
+    femu_slice_t tokens[2];
+    size_t count = 0U;
+    for (size_t i = 0; i < request->header_count && count < 2U; ++i) {
+      if (header_is_lit(request->headers[i].name, "x-firebase-appcheck")) tokens[count++] = request->headers[i].value;
+    }
+    if (count < 2U && femu_rtdb_param(params, "ac", &value)) tokens[count++] = value;
+    femu_i128_t now;
+    if (!femu_i128_from_millis_checked(call->now_ms, &now)) {
+      answer_error(call->response, 500U, "Invalid server time");
+      return false;
+    }
+    femu_appcheck_decision_t decision;
+    femu_slice_t project = options->appcheck_project ? options->appcheck_project(options->scope_ctx, call->ns)
+                                                     : femu_rtdb_namespace_project(call->ns);
+    femu_appcheck_admit(options->appcheck, FEMU_APPCHECK_SVC_DATABASE, project, "http",
+                        streaming ? femu_slice_from_cstr("SSE") : method, FEMU_APPCHECK_BYPASS_NONE,
+                        tokens, count, now, call->arena, &decision);
+    if (!decision.allowed) {
+      answer_error(call->response, 401U, "Invalid or missing App Check token");
+      return false;
+    }
+  }
+  return true;
+}
+
 /* `dispatch`: one request's path through the checks, in the official emulator's order. */
 static void dispatch(rest_call_t *call) {
   const femu_rtdb_request_t *request = call->request;
@@ -2269,6 +2303,9 @@ static void dispatch(rest_call_t *call) {
     call->response->status = 200U;
     add_header(call->response, "Allow", ALLOWED_METHODS);
     add_header(call->response, "Access-Control-Allow-Methods", ALLOWED_METHODS);
+    if (femu_appcheck_service_mode(options->appcheck, FEMU_APPCHECK_SVC_DATABASE) != FEMU_APPCHECK_MODE_OFF) {
+      add_header(call->response, "Access-Control-Allow-Headers", "Authorization, Content-Type, X-Firebase-AppCheck, X-HTTP-Method-Override, X-Firebase-ETag, If-Match");
+    }
     add_header(call->response, "Access-Control-Allow-Origin", "*");
     return;
   }
@@ -2300,6 +2337,7 @@ static void dispatch(rest_call_t *call) {
     answer_refusal(call->response, &refusal);
     return;
   }
+  if (!rest_check_app(call, params, method, streaming)) return;
   if (location->kind == FEMU_RTDB_LOCATION_SETTINGS) {
     handle_settings(call, raw_path, method);
     return;

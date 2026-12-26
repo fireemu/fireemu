@@ -115,6 +115,7 @@
 {"appCheck.services.auth", NULL, NULL, NULL, NULL},
 {"appCheck.services.firestore", NULL, NULL, NULL, NULL},
 {"appCheck.services.storage", NULL, NULL, NULL, NULL},
+{"appCheck.services.database", NULL, NULL, NULL, NULL},
 {"daemon.maxConnections", NULL, NULL, NULL, NULL},
 {"daemon.h2MaxConcurrentStreams", NULL, NULL, NULL, NULL},
 {"daemon.maxActiveTransactions", NULL, NULL, NULL, NULL},

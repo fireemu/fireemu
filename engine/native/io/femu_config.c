@@ -140,6 +140,7 @@ static inline uint8_t femu_config_scheduler_refusal(bool catch_up_ok, bool virtu
 #include "femu_tzdb_bundle.h"
 #include "femu_appcheck.h"
 #include "femu_appcheck_fields.h"
+#include "femu_authcfg_ac_fields.h"
 #include "femu_appcheck_text.h"
 #include "femu_appcheck_metadata_pal.h"
 #include "femu_ps_error.h"
@@ -2683,7 +2684,7 @@ static bool appcheck_storage_requests_valid(const femu_json_val_t *value) {
 static bool read_appcheck_services(cfg_ctx_t *c, const femu_json_val_t *services, bool enabled) {
   if (services == NULL) return true;
   if (services->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "appCheck.services must be an object");
-  static const char *const keys[] = {"auth", "firestore", "storage"};
+  static const char *const keys[] = {"auth", "firestore", "storage", "database"};
   const femu_json_member_t *disabled = NULL;
   for (size_t i = 0U; i < services->u.object_val.count; ++i) {
     const femu_json_member_t *entry = &services->u.object_val.members[i];
@@ -2692,11 +2693,20 @@ static bool read_appcheck_services(cfg_ctx_t *c, const femu_json_val_t *services
     femu_appcheck_mode_t mode = FEMU_APPCHECK_MODE_OFF;
     bool valid = entry->value->kind == FEMU_JSON_STRING && entry->value->u.str_val.len != 0U &&
                  femu_appcheck_parse_mode(entry->value->u.str_val.ptr, entry->value->u.str_val.len, &mode);
+    if (femu_slice_eq(key, femu_slice_from_cstr("database"))) {
+      if (!valid && entry->value->kind != FEMU_JSON_STRING) return cfg_fail(c, "appCheck.services.database must be off, metrics or enforced");
+      femu_slice_t text = entry->value->u.str_val;
+      mode = (femu_appcheck_mode_t)femu_database_mode(femu_slice_eq(text, femu_slice_from_cstr("off")),
+                                            femu_slice_eq(text, femu_slice_from_cstr("metrics")),
+                                            femu_slice_eq(text, femu_slice_from_cstr("enforced")));
+      if ((unsigned)mode >= 3U) return cfg_fail(c, "appCheck.services.database must be off, metrics or enforced");
+      valid = true;
+    }
     uint32_t problem = femu_appcheck_service_problem(known, valid, enabled, mode == FEMU_APPCHECK_MODE_OFF, disabled != NULL);
     if (problem == 1U)
       return cfg_fail_text(c, "unknown config key appCheck.services.", key,
-                           " (supported: auth, firestore, storage; callable Functions enforce per function; "
-                           "RTDB enforcement and limited-use token replay protection are not implemented)");
+                           " (supported: auth, firestore, storage, database; callable Functions enforce per function; "
+                           "limited-use token replay protection is not implemented)");
     if (problem == 2U) {
       return cfg_fail(c, "appCheck.services.%.*s must be one of off, unenforced, enforced", (int)key.len, (const char *)key.ptr);
     }

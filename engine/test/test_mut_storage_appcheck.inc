@@ -319,6 +319,12 @@ static FEMU_TEST_NOINLINE void test_mut_appcheck_config_bounds(void) {
     CHECK(femu_appcheck_is_served(ac));
   }
   static const char *const k_refused[] = {
+      "{\"enabled\":true,\"services\":{\"rtdb\":\"off\"}}",
+      "{\"enabled\":true,\"services\":{\"database\":true}}",
+      "{\"enabled\":true,\"services\":{\"database\":\"unenforced\"}}",
+      "{\"enabled\":false,\"services\":{\"database\":\"metrics\"}}",
+      "{\"enabled\":false,\"services\":{\"firestore\":\"enforced\"}}",
+      "{\"enabled\":false,\"services\":{\"storage\":\"enforced\"}}",
       MAC_ONE_APP("\\u0000p", "1", "a"),
       MAC_ONE_APP("p\\u0000", "1", "a"),
       MAC_ONE_APP("p", "1", "\\u0000a"),
@@ -344,6 +350,16 @@ static FEMU_TEST_NOINLINE void test_mut_appcheck_config_bounds(void) {
     }
     CHECK(!femu_appcheck_is_served(ac));
   }
+
+  CHECK(!mac_configure(ac, "{\"enabled\":true,\"services\":{\"database\":\"invalid\"}}", err, sizeof(err)));
+  CHECK(strstr(err, "database mode") != NULL);
+  CHECK(mac_configure(ac, "{\"enabled\":true,\"services\":{\"storage\":\"enforced\",\"firestore\":\"metrics\"}}", err, sizeof(err)) == false);
+  CHECK(mac_configure(ac, "{\"enabled\":true,\"services\":{\"storage\":\"enforced\",\"firestore\":\"unenforced\"}}", err, sizeof(err)));
+  femu_appcheck_select(ac, FEMU_APPCHECK_TARGET_STORAGE, false);
+  CHECK(femu_appcheck_is_served(ac) && femu_appcheck_selected_mode(ac, FEMU_APPCHECK_SVC_STORAGE) == FEMU_APPCHECK_MODE_ENFORCED);
+  femu_appcheck_select(ac, FEMU_APPCHECK_TARGET_FIRESTORE, false);
+  CHECK(femu_appcheck_is_served(ac) && femu_appcheck_selected_mode(ac, FEMU_APPCHECK_SVC_FIRESTORE) == FEMU_APPCHECK_MODE_UNENFORCED);
+  femu_appcheck_select(ac, FEMU_APPCHECK_TARGET_ALL, false);
 
   /* The bare section with a single member. */
   CHECK(mac_configure(ac, "{\"enabled\":true}", err, sizeof(err)) && femu_appcheck_is_served(ac));
@@ -445,6 +461,10 @@ static FEMU_TEST_NOINLINE void test_mut_appcheck_config_bounds(void) {
   femu_arena_destroy(&arena);
 }
 
+#include "femu_rtdb_rest.h"
+#include "femu_appcheck_labels.h"
+#include "femu_authcfg_ac_selection.h"
+#include "femu_storage_routes.h"
 static FEMU_TEST_NOINLINE void test_mut_appcheck_observations(void) {
   femu_arena_t arena;
   CHECK(femu_arena_init(&arena, 1U << 20U));
@@ -454,6 +474,111 @@ static FEMU_TEST_NOINLINE void test_mut_appcheck_observations(void) {
   femu_appcheck_decision_t d;
   femu_slice_t obs;
 
+  const unsigned ordered[] = {FEMU_APPCHECK_SVC_EXCHANGE, FEMU_APPCHECK_SVC_AUTH, FEMU_APPCHECK_SVC_DATABASE,
+                              FEMU_APPCHECK_SVC_FIRESTORE, FEMU_APPCHECK_SVC_FUNCTIONS, FEMU_APPCHECK_SVC_STORAGE, FEMU_APPCHECK_SVC_COUNT};
+  for (unsigned i = 0; i < sizeof(ordered) / sizeof(ordered[0]); ++i) {
+    CHECK(femu_authcfg_ac_service_rank((uint8_t)ordered[i]) == i);
+    CHECK(femu_authcfg_ac_selected_mode(true, FEMU_APPCHECK_TARGET_ALL, ordered[i], 2) == (i == 6 ? 0 : 2));
+  }
+  for (unsigned mask = 0; mask < 64; ++mask) {
+    femu_authcfg_ac_modes_t active = femu_authcfg_ac_modes(true, mask & 1U, mask & 2U, mask & 4U, mask & 32U);
+    CHECK(active.valid && active.active == (mask & 39U));
+    femu_authcfg_ac_modes_t disabled = femu_authcfg_ac_modes(false, mask & 1U, mask & 2U, mask & 4U, mask & 32U);
+    CHECK(disabled.valid == ((mask & 39U) == 0U) && disabled.active == 0U);
+    CHECK(femu_authcfg_ac_selected_mode(true, UINT32_MAX, 6, 2) == 0U);
+    CHECK(femu_authcfg_ac_selected_mode(true, mask, 5, 2) == ((mask & 32U) ? 2 : 0));
+    CHECK(femu_authcfg_ac_selected_mode(false, mask, 5, 2) == 0);
+  }
+  femu_product_selection_t selection;
+  CHECK(femu_product_selection_parse("database", &selection, NULL, 0U));
+  CHECK(selection.appcheck_targets == FEMU_APPCHECK_TARGET_DATABASE);
+  CHECK(femu_product_selection_parse("pubsub", &selection, NULL, 0U));
+  CHECK(selection.appcheck_targets == 0U);
+  for (unsigned profile = 0; profile < 4; ++profile) {
+    for (unsigned method = 0; method <= 6; ++method) {
+      const unsigned resource[] = {0, 2, 2, 2, 0, 0, 0};
+      CHECK(femu_storage_bucket_request(profile & 1U, profile & 2U, method, 2) == (profile ? resource[method] : 0U));
+      CHECK(femu_storage_bucket_request(profile & 1U, profile & 2U, method, 3) == 0U);
+    }
+  }
+  const char *modes[] = {"off", "metrics", "enforced"};
+  for (unsigned m = 0; m < 3; ++m) {
+    femu_appcheck_t *gate = femu_appcheck_create();
+    char cfg[128];
+    snprintf(cfg, sizeof(cfg), "{\"enabled\":true,\"services\":{\"database\":\"%s\"}}", modes[m]);
+    CHECK(gate && mac_configure(gate, cfg, err, sizeof(err)));
+    femu_appcheck_select(gate, FEMU_APPCHECK_TARGET_DATABASE, false);
+    CHECK(femu_appcheck_is_served(gate) == (m != 0));
+    CHECK((unsigned)femu_appcheck_selected_mode(gate, FEMU_APPCHECK_SVC_DATABASE) == m);
+    femu_rtdb_rest_options_t options;
+    femu_rtdb_rest_options_init(&options);
+    options.rules = FEMU_RTDB_RULES_ALLOW_ALL;
+    options.appcheck = gate;
+    options.default_namespace = "demo-ac-default-rtdb";
+    femu_rtdb_db_t *db = femu_rtdb_db_create(&options, 1U);
+    CHECK(db != NULL);
+    femu_rtdb_request_t preflight = {.method = femu_slice_from_cstr("OPTIONS"), .target = femu_slice_from_cstr("/.json")};
+    femu_rtdb_response_t response = {0};
+    femu_rtdb_rest_handle(db, &preflight, AC_NOW_S * 1000LL, false, &response);
+    const char *headers = femu_rtdb_response_header(&response, "Access-Control-Allow-Headers");
+    CHECK(response.status == 200U && (m == 0 ? headers == NULL : headers && strstr(headers, "X-Firebase-AppCheck")));
+    femu_rtdb_response_free(&response);
+    femu_slice_t token;
+    CHECK(femu_appcheck_mint_test_token(gate, femu_slice_from_cstr("demo-ac"), femu_slice_from_cstr("app"), AC_NOW_S,
+                                         AC_NOW_S + 60, &arena, &token));
+    char query[4096];
+    CHECK(token.len < sizeof(query) - 16U);
+    snprintf(query, sizeof(query), "/.json?ac=%.*s", (int)token.len, (const char *)token.ptr);
+    femu_slice_t foreign;
+    CHECK(femu_appcheck_mint_test_token(gate, femu_slice_from_cstr("other"), femu_slice_from_cstr("app"), AC_NOW_S,
+                                         AC_NOW_S + 60, &arena, &foreign));
+    for (unsigned stream = 0; stream < 2; ++stream) {
+      for (unsigned k = 0; k < 8; ++k) {
+        femu_rtdb_header_t h[] = {{femu_slice_from_cstr("Accept"), femu_slice_from_cstr(stream ? "text/event-stream" : "application/json")},
+                                  {femu_slice_from_cstr("X-Firebase-AppCheck"), k == 1 ? femu_slice_from_cstr("bad") : token}};
+        if (k == 7) h[1].value = foreign;
+        if (k == 4) h[1] = (femu_rtdb_header_t){femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
+        femu_rtdb_request_t req = {.method = femu_slice_from_cstr("GET"), .target = femu_slice_from_cstr(k == 6 ? query : k == 3 ? "/.json?access_token=owner" : "/.json"),
+                                   .headers = h, .header_count = k == 0 || k == 3 || k == 6 ? 1U : 2U};
+        femu_rtdb_response_t res = {0};
+        femu_rtdb_rest_handle(db, &req, (AC_NOW_S + (k == 5 ? 120 : 0)) * 1000LL, false, &res);
+        CHECK(res.status == (m == 2 && (k < 2 || k == 5 || k == 7) ? 401U : 200U));
+        femu_rtdb_response_free(&res);
+      }
+    }
+    /* Multiple credentials are ambiguous even when they contain the same valid token. */
+    femu_rtdb_header_t credential = {femu_slice_from_cstr("X-Firebase-AppCheck"), token};
+    const femu_rtdb_header_t duplicates[] = {credential, credential, credential};
+    for (size_t n = 1U; n <= 3U; ++n) {
+      femu_rtdb_request_t duplicate = {.method = femu_slice_from_cstr("GET"),
+                                       .target = femu_slice_from_cstr(n == 2U ? "/.json" : query),
+                                       .headers = duplicates, .header_count = n};
+      femu_rtdb_response_t denied = {0};
+      femu_rtdb_rest_handle(db, &duplicate, AC_NOW_S * 1000LL, false, &denied);
+      CHECK(denied.status == (m == 2 ? 401U : 200U));
+      femu_rtdb_response_free(&denied);
+    }
+    obs = mac_obs(gate, &arena, "demo-ac");
+    CHECK(ac_body_has(obs, "\"service\":\"database\"") == (m != 0));
+    CHECK(mac_count(obs, "\"operation\":\"SSE\"") == (m == 0 ? 0U : 6U));
+    CHECK(ac_body_has(obs, "\"operation\":\"GET\"") == (m != 0));
+    CHECK(ac_body_has(obs, "\"mode\":\"metrics\"") == (m == 1));
+    if (m == 2) {
+      for (unsigned i = 0; i < 2; ++i) {
+        credential.value = i ? token : foreign;
+        femu_rtdb_request_t req = {.method = femu_slice_from_cstr("GET"),
+                                   .target = femu_slice_from_cstr("/.json?ns=other-default-rtdb"),
+                                   .headers = &credential, .header_count = 1U};
+        femu_rtdb_response_t res = {0};
+        femu_rtdb_rest_handle(db, &req, AC_NOW_S * 1000LL, false, &res);
+        CHECK(res.status == (i ? 401U : 200U));
+        femu_rtdb_response_free(&res);
+      }
+      CHECK(mac_count(mac_obs(gate, &arena, "other"), "\"operation\":\"GET\"") == 2U);
+    }
+    femu_rtdb_db_destroy(db);
+    femu_appcheck_destroy(gate);
+  }
   /* Instants: before the epoch, the epoch itself, the first days of year 0, the months around the year's
    * turn, and unformattable dates on either side of the RFC 3339 year range. */
   static const struct {

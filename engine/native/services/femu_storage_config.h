@@ -91,6 +91,10 @@ typedef enum { FEMU_STORAGE_LIST_BUCKETS = 0, FEMU_STORAGE_LIST_PUBLIC_BUCKETS =
 /* Appends `name` to `list` unless it is listed already (each once, in first-seen order). `false` when out of memory. */
 bool femu_storage_settings_add(femu_storage_settings_t *s, femu_storage_list_t list, femu_slice_t name);
 
+/* Parse into the supplied arena so runtime overrides can live for one request. */
+bool femu_storage_parse_cors(femu_arena_t *arena, const femu_json_val_t *rules, femu_storage_bucket_cors_t *out,
+                             char *err, size_t err_cap);
+
 /* Reads one bucket's `cors` list as `BucketCors::from_json` does and stores it under `bucket` (a later list for the
  * same bucket replaces the earlier one). On a refusal `err` holds the reference's text without the
  * `storage.cors[...]` prefix (`must be an array of CORS rules`, `[1]: has an unknown key ...`). */

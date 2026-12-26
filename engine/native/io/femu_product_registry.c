@@ -189,6 +189,7 @@ static bool only_select(femu_slice_t item, femu_product_selection_t *selection, 
   else {
     for (size_t id = 0U; id < FEMU_PRODUCT_COUNT; id++) {
       if (femu_bytes_eq(service.ptr, service.len, (const uint8_t *)k_products[id].name, strlen(k_products[id].name))) {
+        if (id == FEMU_PRODUCT_DATABASE) selection->appcheck_targets |= FEMU_APPCHECK_TARGET_DATABASE;
         selection->named[id] = true;
         return true;
       }

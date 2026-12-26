@@ -211,7 +211,9 @@ storage = "enforced"
 </TabItem>
 </Tabs>
 
-各サービスは、`off`、`unenforced`（トークンは確認されて記録されますが、リクエストは通ります）、`enforced`（有効なトークンのないリクエストは、セキュリティルールが実行される前に拒否されます）を受け付けます。登録されたアプリのないプロジェクトはApp Checkを使えないため、`enforced`のサービスはそのプロジェクトへのすべてのリクエストを拒否します。
+Authentication、Firestore、Storageは、`off`、`unenforced`（トークンは確認されて記録されますが、リクエストは通ります）、`enforced`（有効なトークンのないリクエストは、セキュリティルールが実行される前に拒否されます）を受け付けます。登録されたアプリのないプロジェクトはApp Checkを使えないため、`enforced`のサービスはそのプロジェクトへのすべてのリクエストを拒否します。
+
+Realtime DatabaseのRESTとSSEには、`appCheck.services.database`で`off`（既定）、`metrics`（検証結果を記録して通す）、`enforced`（トークンがないか無効ならHTTP 401）を指定します。`X-Firebase-AppCheck`ヘッダーまたはWeb SDKの`ac`クエリでトークンを渡します。App Checkを免除するのは検証済みの`owner`資格情報だけです。`auth_variable_override`を指定すると、Rulesは指定した主体で評価されます。WebSocketとロングポーリングは対象外です。
 
 `--only`は、設定済みのベースラインが必要とする検証機能を維持します。`appCheck.services.firestore = "enforced"`の場合、`--only firestore`を指定しても、有効なトークンのないリクエストは引き続き拒否され、起動バナーには検証機能が含まれたことが表示されます。
 

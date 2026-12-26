@@ -188,6 +188,8 @@ The production XML API answers a browser's cross-origin request according to the
 
 The `emulator` profile accepts an empty map but rejects a nonempty `storage.cors` map.
 
+Send a `cors` array in a `PATCH` request to `/storage/v1/b/<bucket>` to override that bucket’s static configuration. Under `strict`, the XML API and Firebase media reads use the updated rules immediately. Both `[]` and `null` clear all rules. Restoring a snapshot restores the override, and resetting storage returns to the static configuration. The emulator still requires a loopback browser origin, such as `http://localhost:3000`.
+
 ### XML API
 
 The bucket rules govern the XML API, including signed URLs and the form upload.
