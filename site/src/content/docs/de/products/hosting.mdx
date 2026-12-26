@@ -14,7 +14,7 @@ Fireemu stellt Firebase-Hosting-Sites aus dem Eintrag `hosting` der `firebase.js
   { label: 'Verifikation gegen die Produktion', value: 'Für die aufgezeichneten Fälle verifiziert', href: 'compatibility/#verifikation-gegen-die-produktion' },
 ]} />
 
-Hosting ist **für seine aufgezeichneten Fälle gegen die Produktion verifiziert**. Das Profil `strict`, der Standard, antwortet so, wie Firebase Hosting auf 279 Anfragen antwortete, die zweimal auf Preview-Channels aufgezeichnet wurden (ein Korpus mit 201 Anfragen und ein Folgekorpus mit 78 Anfragen), abgesehen von den [bekannten Unterschieden](#bekannte-unterschiede-und-nicht-aufgezeichnete-antworten). Das Profil `emulator` wird offline mit `firebase-tools` 15.28.2 an einer endlichen Menge von Fällen verglichen und erhebt keinen Anspruch gegenüber der Produktion. Siehe [Profile](#profile) und [Verifikationsstatus](#verifikationsstatus).
+Hosting ist **für seine aufgezeichneten Fälle gegen die Produktion verifiziert**. Das Profil `strict`, der Standard, antwortet so, wie Firebase Hosting auf 279 Anfragen antwortete, die zweimal auf Preview-Channels aufgezeichnet wurden (ein Korpus mit 201 Anfragen und ein Folgekorpus mit 78 Anfragen), abgesehen von den [bekannten Unterschieden](#bekannte-unterschiede-und-nicht-aufgezeichnete-antworten). Das Profil `emulator` wird offline mit `firebase-tools` 16.0.1 an einer endlichen Menge von Fällen verglichen und erhebt keinen Anspruch gegenüber der Produktion. Siehe [Profile](#profile) und [Verifikationsstatus](#verifikationsstatus).
 
 Hosting ist seit v0.45.0 verfügbar. Verhalten, das sich in einem späteren Release geändert hat, ist unter [Änderungen in v0.47.0](#änderungen-in-v0470) und [Änderungen in v0.49.0](#änderungen-in-v0490) aufgeführt.
 
@@ -142,7 +142,7 @@ Wenn Sie SvelteKit, Astro, Next.js App Router, Hono oder React Router in einer C
 
 Hosting antwortet unter den beiden Kompatibilitätsprofilen unterschiedlich.
 
-- Das Profil `emulator` antwortet so, wie der Emulator von `firebase-tools` 15.28.2 antwortet.
+- Das Profil `emulator` antwortet so, wie der Emulator von `firebase-tools` 16.0.1 antwortet.
 - Das Profil `strict`, der Standard, antwortet so, wie Firebase Hosting auf die 279 Anfragen der beiden Produktionskorpora antwortete (jeweils zwei Aufzeichnungen auf Einweg-Preview-Channels, aufgeführt unter [Verifikationsstatus](#verifikationsstatus)), mit Ausnahme von zwei Entwicklungsstandards, die `productionExact` ausschaltet: `hosting.cacheControl` und `hosting.clientCountry` (siehe [Entwicklungsstandards](#entwicklungsstandards)).
 
 Die Tabelle beschreibt `strict` mit `productionExact`; die Zeilen, die die beiden Standardwerte ändern, sagen das.
@@ -214,7 +214,7 @@ Der Bereich `HOSTING` der [Kompatibilitätstabellen](../../compatibility/#verifi
 - **Was aufgezeichnet wurde.** Die Produktion wurde zweimal mit denselben 201 Anfragen beobachtet (statische Dateien, Redirects, Rewrites, Glob-Abgleich, Header und Caching, Clean URLs, abschließende Schrägstriche, Lokalisierung, reservierte Pfade, Content-Types, Komprimierung, App Association) und zweimal mit einem Folgesatz von 78 Anfragen (die Standard-404-Seite und die gehostete Auth-Handler-Seite als Längen und Status, Dot-Segmente und Backslashes, Redirect-Parameternamen mit Ziffern und wiederholte Redirect-Parameternamen, vorkomprimierte Dateien mit einer Regel `Content-Encoding` sowie welche Größen, Content-Types und Formen von `Accept-Encoding` die Produktion mit gzip komprimiert). Die Aufzeichnungen entstanden auf Preview-Channels einer Einweg-Site, nie auf einem Live-Channel, und die Abschlussprüfung vom 2026-11-11 nahm den ersten Satz an Belegen an.
 - **Wie die Antworten verglichen werden.** In jedem Paar stimmen die beiden Aufzeichnungen bei jeder Anfrage miteinander überein, außer bei einem produktionsinternen Redirect-Host, und das Profil `strict` unter `productionExact` stimmt bei jeder Anfrage mit beiden überein, außer bei den [bekannten Unterschieden](#bekannte-unterschiede-und-nicht-aufgezeichnete-antworten). Von den 201 Zeilen jedes Eltern-Vergleichs tragen 18 einen bekannten Unterschied, und von den 78 Zeilen jedes Folgevergleichs 42, getrennt von den Übereinstimmungen gezählt.
 - **Was die Aussage abdeckt.** Sie deckt die aufgezeichneten Anfragen und die daraus gelesenen Regeln ab (die [nicht aufgezeichneten und abgeleiteten Antworten](#bekannte-unterschiede-und-nicht-aufgezeichnete-antworten) sind getrennt aufgeführt). `emulator` erhebt keinen Anspruch gegenüber der Produktion, und Rewrites auf Funktionen und Cloud Run, `ignore` und die lokalen Sicherheitseigenschaften gehören nicht dazu. Brotli bleibt ein bekannter Unterschied.
-- **Die Offline-Suite.** Die Offline-Konformitätssuite vergleicht Fireemu weiterhin mit `firebase-tools` 15.28.2 an einem endlichen Korpus, einschließlich über 3.000 erzeugter Zeilen des echten Dateilistings, das für `ignore` verwendet wird.
+- **Die Offline-Suite.** Die Offline-Konformitätssuite vergleicht Fireemu weiterhin mit `firebase-tools` 16.0.1 an einem endlichen Korpus, einschließlich über 3.000 erzeugter Zeilen des echten Dateilistings, das für `ignore` verwendet wird.
 
 Betrachten Sie einen Hosting-Test, der hier besteht, als Prüfung Ihrer `firebase.json` und Ihres Routings: Antworten von Preview-Channels sind nicht die des Live-Channels.
 

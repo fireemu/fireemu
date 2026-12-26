@@ -132,7 +132,7 @@ Fireemu ships with two compatibility profiles:
 | Profile | Purpose |
 |---|---|
 | `strict` (default) | Follows production Firebase behavior and constraints as closely as possible within the supported scope. Recommended for day-to-day testing and when migrating from the official emulator. |
-| `emulator` | Tracks a pinned version of Google's official Local Emulator Suite (`firebase-tools` 15.28.2). Useful as a secondary target when checking alignment with the official emulator; you do not need it to migrate. |
+| `emulator` | Tracks a pinned version of Google's official Local Emulator Suite (`firebase-tools` 16.0.1). Useful as a secondary target when checking alignment with the official emulator; you do not need it to migrate. |
 
 Some production setup adds friction to local tests, such as signing keys, signed mock tokens, or enabling MFA and multi-tenancy through Admin API calls. Both profiles keep sensible development defaults for these, each with its own config key. In `strict`, `productionExact = true` turns production behavior back on for all of them (the `emulator` profile rejects it), and explicit settings still take precedence. See [Profiles and productionExact](https://fireemu.github.io/guides/profiles/).
 
@@ -146,12 +146,12 @@ Local verification only covers the recorded scope. No local emulator reproduces 
 
 ### Comparison with the official emulator
 
-The official emulator comparison baseline is `firebase-tools 15.28.2`.
+The official emulator comparison baseline is `firebase-tools 16.0.1`.
 
 <details>
 <summary>Formal compatibility statement</summary>
 
-Fireemu is compatible with the listed Local Emulator Suite products as shipped by firebase-tools 15.28.2 -- Cloud Firestore, Firebase Authentication, Cloud Storage for Firebase, Cloud Functions, Cloud Pub/Sub and Eventarc, with Security Rules on the Firestore and Storage surfaces -- under the `emulator` compatibility profile and the evidence recorded in `spec/compatibility/contract.json`; it makes no complete-suite and no unqualified superset claim while the Realtime Database and Firebase Hosting are served without a parity claim against the official emulator (an open gap; both are verified against production for recorded cases), App Hosting and Data Connect are deferred and Firebase Extensions is not planned.
+Fireemu is compatible with the listed Local Emulator Suite products as shipped by firebase-tools 16.0.1 -- Cloud Firestore, Firebase Authentication, Cloud Storage for Firebase, Cloud Functions, Cloud Pub/Sub and Eventarc, with Security Rules on the Firestore and Storage surfaces -- under the `emulator` compatibility profile and the evidence recorded in `spec/compatibility/contract.json`; it makes no complete-suite and no unqualified superset claim while the Realtime Database and Firebase Hosting are served without a parity claim against the official emulator (an open gap; both are verified against production for recorded cases), App Hosting and Data Connect are deferred and Firebase Extensions is not planned.
 
 See [spec/compatibility/contract.json](spec/compatibility/contract.json) for the machine-checked contract.
 

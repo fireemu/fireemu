@@ -66,7 +66,7 @@ export async function requiredBreadthSources({
   const cliPackage = JSON.parse(
     await readFile(join(stageDir, "../../node_modules/firebase-tools/package.json")),
   );
-  if (cliPackage.version !== "15.28.2") throw Error("pinned Firebase CLI 15.28.2 is required");
+  if (cliPackage.version !== "16.0.1") throw Error("pinned Firebase CLI 16.0.1 is required");
 }
 const MASK = "123456789012";
 const SECRET_SHAPES =

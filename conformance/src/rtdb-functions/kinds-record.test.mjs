@@ -44,7 +44,7 @@ async function stage({ drift } = {}) {
   await mkdir(join(dir, "node_modules/firebase-tools"), { recursive: true });
   await writeFile(
     join(dir, "node_modules/firebase-tools/package.json"),
-    JSON.stringify({ version: "15.28.2" }),
+    JSON.stringify({ version: "16.0.1" }),
   );
   return { dir, stageDir };
 }
@@ -274,7 +274,7 @@ test("source admission without a scenario checks the breadth pins and fixture di
     await mkdir(join(dir, "node_modules/firebase-tools"), { recursive: true });
     await writeFile(
       join(dir, "node_modules/firebase-tools/package.json"),
-      JSON.stringify({ version: "15.28.2" }),
+      JSON.stringify({ version: "16.0.1" }),
     );
     await requiredBreadthSources({ stageDir });
     // the kinds pins are not the breadth ones: the breadth stage fails them

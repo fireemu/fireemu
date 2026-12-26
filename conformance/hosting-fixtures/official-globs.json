@@ -297,7 +297,7 @@
   {
     "pattern": "/a/!(x)",
     "path": "/a/",
-    "matches": false
+    "matches": true
   },
   {
     "pattern": "/a/!(x)",
@@ -432,7 +432,7 @@
   {
     "pattern": "/a/?(x)",
     "path": "/a/",
-    "matches": false
+    "matches": true
   },
   {
     "pattern": "/a/?(x)",
@@ -477,7 +477,7 @@
   {
     "pattern": "/a/*(x)",
     "path": "/a/",
-    "matches": false
+    "matches": true
   },
   {
     "pattern": "/a/*(x)",

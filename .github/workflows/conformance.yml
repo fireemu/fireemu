@@ -50,7 +50,7 @@ jobs:
       - uses: actions/setup-java@v6.3.0
         with:
           distribution: temurin
-          java-version: "21"
+          java-version: "25"
 
       - name: install the pinned conformance toolchain
         run: pnpm -C conformance install --frozen-lockfile

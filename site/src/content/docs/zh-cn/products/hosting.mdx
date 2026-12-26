@@ -14,7 +14,7 @@ Fireemu 根据 `firebase.json` 的 `hosting` 条目提供 Firebase Hosting 站�
   { label: '生产环境验证', value: '已针对记录的用例验证', href: 'compatibility/#production-verification' },
 ]} />
 
-Hosting **已针对其记录的用例与生产环境进行验证**。默认的 `strict` profile 的应答与 Firebase Hosting 对在预览渠道上记录两次的 279 个请求（一个 201 个请求的语料库和一个 78 个请求的后续语料库）的应答一致，[已知差异](#已知差异与未记录的答复)除外。`emulator` profile 在有限的用例集上与 `firebase-tools` 15.28.2 进行离线比较，不对生产环境作任何声明。参见 [Profile](#profile) 和[验证状态](#验证状态)。
+Hosting **已针对其记录的用例与生产环境进行验证**。默认的 `strict` profile 的应答与 Firebase Hosting 对在预览渠道上记录两次的 279 个请求（一个 201 个请求的语料库和一个 78 个请求的后续语料库）的应答一致，[已知差异](#已知差异与未记录的答复)除外。`emulator` profile 在有限的用例集上与 `firebase-tools` 16.0.1 进行离线比较，不对生产环境作任何声明。参见 [Profile](#profile) 和[验证状态](#验证状态)。
 
 Hosting 自 v0.45.0 起可用。在之后版本中发生变化的行为列于 [v0.47.0 中的变更](#v0470-中的变更)和 [v0.49.0 中的变更](#v0490-中的变更)。
 
@@ -142,7 +142,7 @@ npx fireemu up
 
 Hosting 在两种兼容性 profile 下的应答不同。
 
-- `emulator` profile 的应答与 `firebase-tools` 15.28.2 模拟器一致。
+- `emulator` profile 的应答与 `firebase-tools` 16.0.1 模拟器一致。
 - 默认的 `strict` profile 的应答与 Firebase Hosting 对两个生产环境语料库中 279 个请求的应答一致（每个都在一次性预览渠道上记录了两次，列于[验证状态](#验证状态)），但 `productionExact` 会关闭的两个开发默认值除外：`hosting.cacheControl` 和 `hosting.clientCountry`（参见[开发默认值](#开发默认值)）。
 
 下表描述带 `productionExact` 的 `strict`；受这两个默认值影响的行会注明。
@@ -214,7 +214,7 @@ Hosting 生产环境的两种行为会让本地开发体验变差，因此默认
 - **记录了什么。** 生产环境以相同的 201 个请求观察了两次（静态文件、重定向、重写、glob 匹配、标头和缓存、简洁网址、尾部斜杠、本地化、保留路径、内容类型、压缩、应用关联），并以一组 78 个请求的后续集合观察了两次（默认 404 页面和托管 auth handler 页面的长度和状态、点段和反斜杠、含数字和重复的重定向参数名、带 `Content-Encoding` 规则的预压缩文件，以及生产环境对哪些大小、内容类型和 `Accept-Encoding` 形式进行 gzip）。记录是在一次性站点的预览渠道上进行的，从未在 live 渠道上进行，2026-11-11 的收尾评审接受了第一组证据。
 - **应答如何比较。** 每一对中，两次记录除生产环境内部的重定向主机外，在每个请求上都彼此一致，并且 `productionExact` 下的 `strict` profile 除[已知差异](#已知差异与未记录的答复)外，在每个请求上都与两者一致。每次父比较的 201 行中有 18 行带有已知差异，每次后续比较的 78 行中有 42 行带有已知差异，与匹配分开计数。
 - **声明涵盖什么。** 它涵盖记录的请求以及从中读出的规则（[未记录和推断的应答](#已知差异与未记录的答复)单独列出）。`emulator` 不对生产环境作任何声明，函数和 Cloud Run 重写、`ignore` 以及本地安全属性不属于其中。Brotli 仍是已知差异。
-- **离线套件。** 离线一致性套件仍在有限的语料库上将 Fireemu 与 `firebase-tools` 15.28.2 进行比较，其中包括 3,000 多行基于 `ignore` 所用真实文件列表生成的行。
+- **离线套件。** 离线一致性套件仍在有限的语料库上将 Fireemu 与 `firebase-tools` 16.0.1 进行比较，其中包括 3,000 多行基于 `ignore` 所用真实文件列表生成的行。
 
 请将在此处通过的 Hosting 测试视为对你的 `firebase.json` 和路由的检查：预览渠道的应答并非 live 渠道的应答。
 

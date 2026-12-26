@@ -15,13 +15,13 @@ import CapabilityTable from '../../../../components/CapabilityTable.astro';
 
 ## 产品
 
-`firebase-tools` 15.28.2（Fireemu 所对照的官方模拟器版本）的 Local Emulator Suite 中的所有产品，以及 Fireemu 额外提供的功能面。
+`firebase-tools` 16.0.1（Fireemu 所对照的官方模拟器版本）的 Local Emulator Suite 中的所有产品，以及 Fireemu 额外提供的功能面。
 
 <ProductTable />
 
 ### 兼容性声明
 
-在 `emulator` 兼容性 profile 下，并以 [`spec/compatibility/contract.json`](https://github.com/fireemu/fireemu/blob/main/spec/compatibility/contract.json) 中记录的证据为依据，Fireemu 与 firebase-tools 15.28.2 附带且 Fireemu 以对等方式提供的 Local Emulator Suite 产品兼容（Cloud Firestore、Firebase Authentication、Cloud Storage for Firebase、Cloud Functions、Cloud Pub/Sub 和 Eventarc，以及 Firestore 和 Storage 功能面上的安全规则）。它不声称覆盖完整套件，也不声称是无条件的超集，原因如下：
+在 `emulator` 兼容性 profile 下，并以 [`spec/compatibility/contract.json`](https://github.com/fireemu/fireemu/blob/main/spec/compatibility/contract.json) 中记录的证据为依据，Fireemu 与 firebase-tools 16.0.1 附带且 Fireemu 以对等方式提供的 Local Emulator Suite 产品兼容（Cloud Firestore、Firebase Authentication、Cloud Storage for Firebase、Cloud Functions、Cloud Pub/Sub 和 Eventarc，以及 Firestore 和 Storage 功能面上的安全规则）。它不声称覆盖完整套件，也不声称是无条件的超集，原因如下：
 
 - Realtime Database 和 Firebase Hosting 已提供，但没有针对官方模拟器的对等声明（一个尚未弥补的差距；两者均已针对记录的用例对照生产环境验证）；
 - App Hosting 和 Data Connect 已推迟；

@@ -432,11 +432,11 @@ static const char *hub_write_suite(int root, void *ctx) {
   }
   femu_ps_buf_t manifest;
   femu_ps_buf_init(&manifest);
-  femu_ps_buf_str(&manifest, "{\"version\":\"15.28.2\"");
-  if (fs) femu_ps_buf_str(&manifest, ",\"firestore\":{\"version\":\"1.22.0\",\"path\":\"firestore_export\","
+  femu_ps_buf_str(&manifest, "{\"version\":\"16.0.1\"");
+  if (fs) femu_ps_buf_str(&manifest, ",\"firestore\":{\"version\":\"1.23.0\",\"path\":\"firestore_export\","
                            "\"metadata_file\":\"firestore_export/firestore_export.overall_export_metadata\"}");
-  if (auth) femu_ps_buf_str(&manifest, ",\"auth\":{\"path\":\"auth_export\",\"version\":\"15.28.2\"}");
-  if (storage) femu_ps_buf_str(&manifest, ",\"storage\":{\"path\":\"storage_export\",\"version\":\"15.28.2\"}");
+  if (auth) femu_ps_buf_str(&manifest, ",\"auth\":{\"path\":\"auth_export\",\"version\":\"16.0.1\"}");
+  if (storage) femu_ps_buf_str(&manifest, ",\"storage\":{\"path\":\"storage_export\",\"version\":\"16.0.1\"}");
   if (db) femu_ps_buf_str(&manifest, ",\"database\":{\"path\":\"database_export\",\"version\":\"4.11.2\"}");
   if (!error && named && named->count) {
     femu_ps_buf_str(&manifest, ",\"fireemu\":{\"version\":\"" FEMU_VERSION "\",\"firestoreDatabases\":");

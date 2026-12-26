@@ -1,14 +1,14 @@
 {
-  "pin": "firebase-tools@15.28.2",
+  "pin": "firebase-tools@16.0.1",
   "stack": "actual superstatic strict + Hosting init/functions/run middleware and init template, synthetic project config",
   "inputs": {
-    "runnerSha256": "60f51e78ed905dadf5fa8f8e2098d9717abdf845ac3d5e5618e72e3a430490a8",
+    "runnerSha256": "5d6fd5379fc0724888eadae95cc6249e7cc2171e6c855a17d677d68ecc325857",
     "corpusSha256": "8a6e27ebd6894a8053385a5121b98d4a7a96f6b7193f9d222952837c940ff4ff",
-    "lockSha256": "f197c15da81d633ed4d96665886ef8a10153cf105213e27fd0e4c6526bb1d821"
+    "lockSha256": "ce0f03e35e6ae7c0ec733bc27a7c302e58b7f54f43a7dfa32b648ebb94b4a28f"
   },
   "noEgress": {
     "destination": "192.0.2.1:443",
-    "result": "ENETUNREACH"
+    "result": "TIMEOUT"
   },
   "rows": [
     {

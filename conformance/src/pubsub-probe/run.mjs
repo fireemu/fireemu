@@ -15,6 +15,7 @@
 
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
+import { createRequire } from "node:module";
 import net from "node:net";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -272,14 +273,13 @@ async function record() {
   const fireemu = await probeFireemu(join(RUN_DIR, "fireemu.json"));
   const notes = await annotations();
   const programs = classify(oracle, fireemu, notes);
-  const provenance = JSON.parse(
-    await readFile(join(CONFORMANCE_DIR, "package.json"), "utf8"),
-  ).dependencies;
+  const require = createRequire(import.meta.url);
+  const { pubsub } = require("firebase-tools/lib/emulator/downloadableEmulatorInfo.json");
   const matrix = {
     version: 1,
     recordedAgainst: {
-      firebaseTools: provenance["firebase-tools"],
-      pubsubEmulator: "0.8.35",
+      firebaseTools: require("firebase-tools/package.json").version,
+      pubsubEmulator: pubsub.version,
       note: "the Cloud Pub/Sub emulator firebase-tools pins; see ORACLE.md",
     },
     project: PROJECT,

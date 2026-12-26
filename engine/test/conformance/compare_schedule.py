@@ -9,13 +9,13 @@ import subprocess
 import sys
 from pathlib import Path
 
-SPEC = "https://raw.githubusercontent.com/firebase/firebase-tools/v15.28.2/src/functions/env.spec.ts"
-SHA = "a654cbf2c1c246922b088644a33504938ca7facd6e76af2bc03d7b503fdf9ff7"
+SPEC = "https://raw.githubusercontent.com/firebase/firebase-tools/v16.0.1/src/functions/env.spec.ts"
+SHA = "3078fa53044b0c8a2742ce4ab0434436cdd449163e118537ffda1b44ecb4f290"
 
 
 def upstream_inputs():
     # npm only ships lib/functions/env.js. Read literals from the matching test source without executing it.
-    path = Path("build/schedule/env.spec.ts")
+    path = Path("build/schedule/env-16.0.1.spec.ts")
     if not path.exists():
         source = subprocess.check_output(["curl", "-fsSL", "--max-time", "30", SPEC])
     else:

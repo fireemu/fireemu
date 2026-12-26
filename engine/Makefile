@@ -1261,7 +1261,7 @@ build/conformance/seeded_driver: $(OBJ_ROOT)/cli/test/conformance/seeded_driver.
 
 conformance-data:
 	python3 -B test/conformance/check_data_sources.py
-	python3 -B scripts/gen-content-types.py --check
+	node ../conformance/src/hosting/generate-content-types.mjs --check
 
 conformance-pretty: build/conformance/pretty_driver
 	$(WITH_ORACLE) python3 -B test/conformance/compare_pretty.py
@@ -1278,7 +1278,7 @@ conformance-schedule: build/femu_cli
 	cp "$(PROVENANCE_REPO)/crates/fireemu-core-functions/src/cron.rs" "$(PROVENANCE_REPO)/crates/fireemu-core-functions/src/env.rs" "$(PROVENANCE_REPO)/crates/fireemu-core-types/src/time.rs" tools/schedule/reference.rs build/schedule/
 	rustc --edition 2024 build/schedule/reference.rs -o build/schedule-oracle
 	cd tools/schedule && go build -mod=readonly -o ../../build/cron-oracle .
-	python3 test/conformance/compare_schedule.py build/femu_cli "$(PROVENANCE_REPO)"
+	python3 test/conformance/compare_schedule.py build/femu_cli "$(abspath ..)"
 QUERY_OBJS := $(filter-out %/femu_fs_pipeline.o %/femu_remote_config_http.o,$(patsubst %.c,$(OBJ_ROOT)/cli/%.o,$(LIB_SRCS)))
 build/conformance/query_driver: test/conformance/query_driver.c native/base/femu_unicode.h native/base/femu_unicode_data.inc native/services/femu_fs_pipeline.c native/services/femu_remote_config_http.c $(QUERY_OBJS)
 	@mkdir -p $(@D)

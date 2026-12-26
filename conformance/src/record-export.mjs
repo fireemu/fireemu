@@ -2,8 +2,8 @@
 // `crates/fireemu/tests/fixtures/export/`.
 //
 // The fixtures are what pins the Local Emulator Suite artifact format: they are real
-// directories written by `firebase emulators:export` with the pinned `firebase-tools`
-// (15.28.2) and the pinned Firestore emulator jar, seeded with a corpus that reaches every
+// directories written by `firebase emulators:export` with the original `firebase-tools`
+// (15.28.2) and Firestore emulator jar (1.22.0), seeded with a corpus that reaches every
 // value shape and every Auth and Storage member fireemu has to preserve.
 //
 // Usage (Java is required, as for the rest of the oracle side):

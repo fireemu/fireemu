@@ -35,7 +35,7 @@ export async function prepareCalendarSession({
   const cli = JSON.parse(
     await readFile(join(root, "conformance/node_modules/firebase-tools/package.json"), "utf8"),
   );
-  if (sdk.version !== "7.3.2" || cli.version !== "15.28.2")
+  if (sdk.version !== "7.3.2" || cli.version !== "16.0.1")
     throw new Error("local calendar SDK or CLI version differs");
   const base = join(root, "conformance/.runs");
   await mkdir(base, { recursive: true, mode: 0o700 });

@@ -14,7 +14,7 @@ Fireemu serves Firebase Hosting sites from the `hosting` entry of `firebase.json
   { label: 'Production verification', value: 'Verified for the recorded cases', href: 'compatibility/#production-verification' },
 ]} />
 
-Hosting is **verified against production for its recorded cases**. The `strict` profile, the default, answers as Firebase Hosting answered 279 requests recorded twice on preview channels (a 201-request corpus and a 78-request follow-up corpus), apart from the [known differences](#known-differences-and-unrecorded-answers). The `emulator` profile is compared offline with `firebase-tools` 15.28.2 on a finite set of cases and makes no production claim. See [Profiles](#profiles) and [Verification status](#verification-status).
+Hosting is **verified against production for its recorded cases**. The `strict` profile, the default, answers as Firebase Hosting answered 279 requests recorded twice on preview channels (a 201-request corpus and a 78-request follow-up corpus), apart from the [known differences](#known-differences-and-unrecorded-answers). The `emulator` profile is compared offline with `firebase-tools` 16.0.1 on a finite set of cases and makes no production claim. See [Profiles](#profiles) and [Verification status](#verification-status).
 
 Hosting is available since v0.45.0. Behaviour that changed in a later release is listed under [Changes in v0.47.0](#changes-in-v0470) and [Changes in v0.49.0](#changes-in-v0490).
 
@@ -142,7 +142,7 @@ When running SvelteKit, Astro, Next.js App Router, Hono, or React Router inside 
 
 Hosting answers differently under the two compatibility profiles.
 
-- The `emulator` profile answers as the `firebase-tools` 15.28.2 emulator does.
+- The `emulator` profile answers as the `firebase-tools` 16.0.1 emulator does.
 - The `strict` profile, the default, answers as Firebase Hosting answered the 279 requests of the two production corpora (two recordings of each on disposable preview channels, listed in [Verification status](#verification-status)), except for two development defaults that `productionExact` turns off: `hosting.cacheControl` and `hosting.clientCountry` (see [Development defaults](#development-defaults)).
 
 The table describes `strict` with `productionExact`; the rows that the two defaults change say so.
@@ -214,7 +214,7 @@ The `HOSTING` area of the [compatibility tables](../../compatibility/#production
 - **What was recorded.** Production was observed twice with the same 201 requests (static files, redirects, rewrites, glob matching, headers and caching, clean URLs, trailing slashes, localization, reserved paths, content types, compression, app association) and twice with a follow-up set of 78 requests (the default 404 page and the hosted auth handler page as lengths and status, dot segments and backslashes, digit-bearing and repeated redirect parameter names, precompressed files with a `Content-Encoding` rule, and which sizes, content types and `Accept-Encoding` forms production gzips). The recordings were made on preview channels of a disposable site, never on a live channel, and the closure review of 2026-11-11 accepted the first set of evidence.
 - **How the answers compare.** In each pair the two recordings agree with each other on every request except a production-internal redirect host, and the `strict` profile under `productionExact` agrees with both on every request except the [known differences](#known-differences-and-unrecorded-answers). Of the 201 rows of each parent comparison 18 carry a known difference, and of the 78 rows of each follow-up comparison 42, counted separately from matches.
 - **What the claim covers.** It covers the recorded requests and the rules read from them (the [unrecorded and inferred answers](#known-differences-and-unrecorded-answers) are listed separately). `emulator` makes no production claim, and function and Cloud Run rewrites, `ignore` and the local safety properties are not part of it. Brotli stays a known difference.
-- **The offline suite.** The offline conformance suite still compares Fireemu with `firebase-tools` 15.28.2 on a finite corpus, including over 3,000 generated rows of the real file listing used for `ignore`.
+- **The offline suite.** The offline conformance suite still compares Fireemu with `firebase-tools` 16.0.1 on a finite corpus, including over 3,000 generated rows of the real file listing used for `ignore`.
 
 Treat a Hosting test that passes here as a check of your `firebase.json` and routing: preview channel answers are not the live channel's.
 

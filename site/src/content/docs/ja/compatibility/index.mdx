@@ -15,13 +15,13 @@ import CapabilityTable from '../../../../components/CapabilityTable.astro';
 
 ## プロダクト
 
-比較対象としている公式Local Emulator Suite（`firebase-tools` 15.28.2）の全プロダクトと、Fireemu独自の追加機能の一覧です。
+比較対象としている公式Local Emulator Suite（`firebase-tools` 16.0.1）の全プロダクトと、Fireemu独自の追加機能の一覧です。
 
 <ProductTable />
 
 ### 互換性の範囲
 
-`emulator`プロファイルおよび[`spec/compatibility/contract.json`](https://github.com/fireemu/fireemu/blob/main/spec/compatibility/contract.json)の記録に基づき、Fireemuは`firebase-tools` 15.28.2のLocal Emulator Suiteのうち同等性を検証しているプロダクト（Cloud Firestore、Firebase Authentication、Cloud Storage for Firebase、Cloud Functions、Cloud Pub/Sub、Eventarc、およびFirestore/StorageのSecurity Rules）との互換性を示しています。以下の理由から、スイート全体との完全互換や無条件の上位互換は主張していません。
+`emulator`プロファイルおよび[`spec/compatibility/contract.json`](https://github.com/fireemu/fireemu/blob/main/spec/compatibility/contract.json)の記録に基づき、Fireemuは`firebase-tools` 16.0.1のLocal Emulator Suiteのうち同等性を検証しているプロダクト（Cloud Firestore、Firebase Authentication、Cloud Storage for Firebase、Cloud Functions、Cloud Pub/Sub、Eventarc、およびFirestore/StorageのSecurity Rules）との互換性を示しています。以下の理由から、スイート全体との完全互換や無条件の上位互換は主張していません。
 
 - Realtime DatabaseとFirebase Hostingは公式エミュレータとの互換性を主張していません（いずれも記録済みケースは本番と照合済みです）。
 - App HostingとData Connectは対応を延期しています。

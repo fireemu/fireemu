@@ -378,14 +378,22 @@ export async function digestFile(path) {
 export function resolveFireemuBinary() {
   const candidates = process.env.FIREEMU_BIN
     ? [resolve(REPO_ROOT, process.env.FIREEMU_BIN)]
-    : [join(REPO_ROOT, "engine/build/femu_cli"), join(REPO_ROOT, "target/release/fireemu"), join(REPO_ROOT, "target/debug/fireemu")];
+    : [
+        join(REPO_ROOT, "engine/build/femu_cli"),
+        join(REPO_ROOT, "target/release/fireemu"),
+        join(REPO_ROOT, "target/debug/fireemu"),
+      ];
   const binary = candidates.find((path) => existsSync(path));
   if (!binary) throw new Error("fireemu is not built: run make -C engine build/femu_cli");
   return binary;
 }
 
 const git = async (args) => {
-  const result = await execFile("git", args, { cwd: REPO_ROOT, encoding: "utf8" });
+  const result = await execFile("git", args, {
+    cwd: REPO_ROOT,
+    encoding: "utf8",
+    maxBuffer: 16 * 1024 * 1024,
+  });
   return result.stdout.trim();
 };
 

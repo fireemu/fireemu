@@ -54,12 +54,12 @@ import net from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 
 export const pins = {
-  cli: "15.28.2",
+  cli: "16.0.1",
   sdk: "12.18.0",
   pglite: "0.3.16",
   node: "24.14.0",
-  toolkit: "3.4.18",
-  toolkitSha256: "bb381de594485653812bee518ddae025c13e1050670d6fa186f6003c3c9b71ec",
+  toolkit: "3.4.32",
+  toolkitSha256: "a532c5e7cb49afa7b3b1ceacb9c3370a8a29761a3b9aadc9b8f6a4fa643020a6",
   postgresBase: "sha256:73bedc9eaa0121b92b9b26bb52e5141b3f6f37479c7ef913c0160455763ca80a",
 };
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -459,7 +459,7 @@ async function host(action, connection, image, toolkit, output) {
       assert.equal(Object.keys(info.HostConfig.PortBindings ?? {}).length, 0);
       writeFileSync(path.join(directory, "launch.json"), JSON.stringify(info, null, 2));
       podman(["cp", here, `${id}:/suite/dataconnect`]);
-      podman(["cp", toolkit, `${id}:/tmp/dataconnect-emulator-3.4.18`]);
+      podman(["cp", toolkit, `${id}:/tmp/dataconnect-emulator-${pins.toolkit}`]);
       // The verified toolkit remains separate from the locally built image.
       podman(["start", id]);
       const wait = podman(["wait", id], { timeout: 250_000 }).trim();
@@ -517,7 +517,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       console.log("corpus module ready");
     } else if (process.argv[2] === "--inside") {
       mkdirSync("/oracle", { recursive: true });
-      cpSync("/tmp/dataconnect-emulator-3.4.18", "/oracle/dataconnect-emulator-3.4.18");
+      cpSync(
+        `/tmp/dataconnect-emulator-${pins.toolkit}`,
+        `/oracle/dataconnect-emulator-${pins.toolkit}`,
+      );
       await inside(process.argv[3]);
     } else {
       await host(...process.argv.slice(2));

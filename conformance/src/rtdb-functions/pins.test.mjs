@@ -31,11 +31,11 @@ test("a changed file, or another Firebase CLI version, is refused", async () => 
     file.endsWith("firebase-tools/package.json")
       ? Buffer.from(JSON.stringify({ version }))
       : real(file);
-  await assert.doesNotReject(() => requiredStage2Sources(cli("15.28.2")));
-  await assert.rejects(() => requiredStage2Sources(cli("15.28.1")), /15\.28\.2/);
+  await assert.doesNotReject(() => requiredStage2Sources(cli("16.0.1")));
+  await assert.rejects(() => requiredStage2Sources(cli("15.28.2")), /16\.0\.1/);
   for (const file of Object.keys(FIXTURE_PINS)) {
     const changed = async (name) =>
-      name === file ? Buffer.concat([await real(name), Buffer.from(" ")]) : cli("15.28.2")(name);
+      name === file ? Buffer.concat([await real(name), Buffer.from(" ")]) : cli("16.0.1")(name);
     await assert.rejects(
       () => requiredStage2Sources(changed),
       new RegExp(`reviewed source changed: ${file.replace(/[./]/gu, "\\$&")}`),

@@ -15,7 +15,7 @@ export const FIXTURE_PINS = Object.freeze({
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const here = (file) => new URL(`./${file}`, import.meta.url);
 
-/** Refuses a fixture file that differs from its pin and any Firebase CLI other than 15.28.2. */
+/** Refuses a fixture file that differs from its pin and any Firebase CLI other than 16.0.1. */
 export async function requiredStage2Sources(
   readSource = (file) =>
     readFile(
@@ -30,7 +30,7 @@ export async function requiredStage2Sources(
   const cliPackage = JSON.parse(
     (await readSource("../node_modules/firebase-tools/package.json")).toString("utf8"),
   );
-  if (cliPackage.version !== "15.28.2") throw new Error("pinned Firebase CLI 15.28.2 is required");
+  if (cliPackage.version !== "16.0.1") throw new Error("pinned Firebase CLI 16.0.1 is required");
 }
 
 const INSTALLED = Object.freeze({

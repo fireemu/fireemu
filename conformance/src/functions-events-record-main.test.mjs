@@ -46,8 +46,8 @@ test("the environment, Node and firebase-tools checks", () => {
     assert.equal(envProblems({ [name]: "x" }).length, 1, name);
   assert.deepEqual(nodeProblems("22.22.1"), []);
   assert.equal(nodeProblems("24.14.0").length, 1);
-  assert.deepEqual(firebaseToolsProblems({ version: "15.28.2" }), []);
-  assert.equal(firebaseToolsProblems({ version: "15.29.0" }).length, 1);
+  assert.deepEqual(firebaseToolsProblems({ version: "16.0.1" }), []);
+  assert.equal(firebaseToolsProblems({ version: "15.28.2" }).length, 1);
   assert.equal(firebaseToolsProblems(undefined).length, 1);
 });
 
@@ -176,7 +176,7 @@ function arrange({ approve = true } = {}) {
     runsDir: join(dir, "runs"),
     nodeVersion: "22.1.0",
     git: (args) => (args[0] === "rev-parse" ? head : ""),
-    readTools: () => ({ version: "15.28.2" }),
+    readTools: () => ({ version: "16.0.1" }),
   };
   const argv = (command) => [
     command,

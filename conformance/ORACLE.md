@@ -20,45 +20,47 @@ integrity.
 | `firebase` | `12.18.0` |
 | `firebase-admin` | `14.3.0` |
 | `firebase-functions` | `7.3.2` |
-| `firebase-tools` | `15.28.2` |
+| `firebase-tools` | `16.0.1` |
+| `json5` | `2.2.3` |
 | `neverthrow` | `8.2.0` |
 
-`firebase-tools` resolved to **15.28.2**.
+`firebase-tools` resolved to **16.0.1**.
 
-- lockfile integrity: `sha512-oC4qfRyY+voiNGR3JHmpfZ68SSNl4QjrLS625bvflxDnvWN1PumDSGWYkfZjs1XIosceSDHM7x5cGzBMxswi5w==`
-- installed manifest digest: `sha256-8947d2a2701a51eee9bbcd69d3bbd147713be8d52508a073d5338729014a054d`
+- lockfile integrity: `sha512-fL4hFXEtCuaLYyn3gMDu3U1Rer9NW30O0DZEoEvJIzynOOjDalSPM2E4zUzIxhcQjunduF0mrS41pWBu2Uz9Fw==`
+- installed manifest digest: `sha256-5be0db5953b2fb9101d99c27348ec0002777234733b8234e206107cad31f736b`
 
 ## Bundled emulator artifacts
 
-These are the downloadable emulators `firebase-tools 15.28.2` fetches
+These are the downloadable emulators `firebase-tools 16.0.1` fetches
 and their upstream checksums, read from the CLI's own `downloadableEmulatorInfo.json`. The suite
 uses `firestore` and `storage`; the rest are listed so an upstream bump is visible as a diff.
 
 | Emulator | Version | SHA-256 |
 | --- | --- | --- |
 | `database` | 4.11.2 | `b70d99344caf17c98b6f910fa8f6edf32a7c016cb1035e8915f70d38901eb97f` |
-| `dataconnect.darwin` | 3.4.18 | `52518fefdd2e52581b0d8d035c6498f304ac493d3757f4fd35851b1f028a9460` |
-| `dataconnect.darwin_arm64` | 3.4.18 | `96cdec1fd6561af5c10f915f6f3bfd59a7405bf5e9b8fabfedb40cd57d6d5d76` |
-| `dataconnect.linux` | 3.4.18 | `bb381de594485653812bee518ddae025c13e1050670d6fa186f6003c3c9b71ec` |
-| `dataconnect.win32` | 3.4.18 | `a92f2d01950af613d28b92c2cd7baa85e7629fa201b8ff8dddce73d5584dccc5` |
-| `firestore` | 1.22.0 | `9b6498b7f62714d67f48f59b3818883cd682dbcd46b9f59511de81c97bb5166c` |
-| `pubsub` | 0.8.35 | `b0f3b73a14b716ecf8925b7b8a0c8c858ffabddcf03df8b2b7fba682f48dc616` |
+| `dataconnect.darwin` | 3.4.32 | `c94fdabb98b572295491e68ade7524a36f247a53c64b33e0d3ede9c0128806e2` |
+| `dataconnect.darwin_arm64` | 3.4.32 | `726d4ef0b840ff43708574cadf2fce4696e47172ffc1ae1f6b361c0a5ef03d8a` |
+| `dataconnect.linux` | 3.4.32 | `a532c5e7cb49afa7b3b1ceacb9c3370a8a29761a3b9aadc9b8f6a4fa643020a6` |
+| `dataconnect.win32` | 3.4.32 | `dd9162e2ff4c2251ebfb7c38a13dab9511644a90b3c9baae76f0eb8852ee4405` |
+| `firestore` | 1.23.0 | `05fc86a1b77fd2c2cb145b54a23755a48fdd990699aff2916b8d560bff55867a` |
+| `pubsub` | 0.8.38 | `1f7e272f9d86431026c4219468a91eea90f0d32fc178da6a96cd1a843517e619` |
 | `storage` | 1.1.3 | `0cd52db6f6271d62078f805220706377c849220b73bd68aa27078d977df9c900` |
-| `ui.main` | 1.15.0 | `97d8c4c574e3f20c4d690a2ce8373eef76ab024da73279a062dba8517f88cf9a` |
+| `ui.main` | 1.15.1 | `535be900ed750d56b35703baf4e3de9fbf58c339849f30678f946491bfb32a1b` |
 | `ui.snapshot` | SNAPSHOT | n/a |
 
 Cached on the machine that recorded the fixtures:
 
-- `cloud-firestore-emulator-v1.22.0.jar` (136707194 bytes)
-- `pubsub-emulator-0.8.35.zip` (53015972 bytes)
+- `firebase-database-emulator-v4.11.2.jar` (34495935 bytes)
+- `cloud-firestore-emulator-v1.23.0.jar` (139904327 bytes)
+- `pubsub-emulator-0.8.38.zip` (53069962 bytes)
 - `cloud-storage-rules-runtime-v1.1.3.jar` (52892936 bytes)
-- `ui-v1.15.0.zip` (3538469 bytes)
+- `ui-v1.15.1.zip` (3641267 bytes)
 
 ## Recording environment
 
 - Node: `v24.14.0`
 - Platform: `darwin-arm64`
-- Java: required by the Firestore emulator; the recorder fails rather than skipping if it is absent.
+- The Firestore emulator requires Java 25 or later.
 
 ## Corpus
 

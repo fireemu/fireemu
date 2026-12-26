@@ -1,6 +1,6 @@
 # Offline Data Connect fixtures
 
-This opt-in development tool records the same synthetic named-operation corpus against firebase-tools 15.28.2 with PGlite and with PostgreSQL 17.11. It does not implement Data Connect in fireemu or establish production parity. The PostgreSQL/podman approach has been selected for future implementation; this directory provides its common fixture foundation.
+The checked-in fixtures retain their original firebase-tools 15.28.2 provenance. This opt-in development tool records the same synthetic named-operation corpus against firebase-tools 16.0.1 with PGlite and with PostgreSQL 17.11. It does not implement Data Connect in fireemu or establish production parity. The PostgreSQL/podman approach has been selected for future implementation; this directory provides its common fixture foundation.
 
 ## Dependencies and preparation
 
@@ -11,13 +11,13 @@ Preparation may access public package registries; recording and checking cannot.
 Build only through the allocated connection and bounded executor:
 
 ```sh
-podman --connection "$CONNECTION" build --platform linux/amd64 --memory 4g --memory-swap 4g --cpu-quota 200000 --cpu-period 100000 --tag localhost/fireemu-dataconnect-oracle:15.28.2 "$CONTEXT"
-podman --connection "$CONNECTION" image inspect --format '{{.Id}}' localhost/fireemu-dataconnect-oracle:15.28.2
+podman --connection "$CONNECTION" build --platform linux/amd64 --memory 4g --memory-swap 4g --cpu-quota 200000 --cpu-period 100000 --tag localhost/fireemu-dataconnect-oracle:16.0.1 "$CONTEXT"
+podman --connection "$CONNECTION" image inspect --format '{{.Id}}' localhost/fireemu-dataconnect-oracle:16.0.1
 ```
 
-The base is the immutable amd64 PostgreSQL 17.11 image digest in `Containerfile`. The worktree's lock installs firebase 12.18.0, firebase-tools 15.28.2 and PGlite 0.3.16. No host or other worktree's `node_modules` is reused. The older version advertised by the PGlite gateway is not the installed package version.
+The base is the immutable amd64 PostgreSQL 17.11 image digest in `Containerfile`. The worktree's lock installs firebase 12.18.0, firebase-tools 16.0.1 and PGlite 0.3.16. No host or other worktree's `node_modules` is reused. The older version advertised by the PGlite gateway is not the installed package version.
 
-Separately obtain the [official Linux amd64 toolkit 3.4.18](https://storage.googleapis.com/firemat-preview-drop/emulator/dataconnect-emulator-linux-amd64-v3.4.18), verify SHA256 `bb381de594485653812bee518ddae025c13e1050670d6fa186f6003c3c9b71ec` against the [pinned CLI manifest](https://github.com/firebase/firebase-tools/blob/v15.28.2/src/emulator/downloadableEmulatorInfo.json), and make it executable. The runner checks the bytes again. Never use a toolkit-version override.
+Separately obtain the [official Linux amd64 toolkit 3.4.32](https://storage.googleapis.com/firemat-preview-drop/emulator/dataconnect-emulator-linux-amd64-v3.4.32), verify SHA256 `a532c5e7cb49afa7b3b1ceacb9c3370a8a29761a3b9aadc9b8f6a4fa643020a6` against the [pinned CLI manifest](https://github.com/firebase/firebase-tools/blob/v16.0.1/src/emulator/downloadableEmulatorInfo.json), and make it executable. The runner checks the bytes again. Never use a toolkit-version override.
 
 The toolkit is an independently acquired development oracle, not part of the fireemu distribution or the image built here. Do not publish an image containing it. The CLI source's MIT license does not determine the binary's redistribution terms. Node, PostgreSQL and the base image retain their own licenses and notices; preparation does not authorize redistributing the Google toolkit.
 

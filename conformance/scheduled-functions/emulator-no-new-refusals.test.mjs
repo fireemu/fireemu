@@ -155,7 +155,7 @@ test("both profiles accept recorded manifests except the documented strict refus
   assert.equal(
     JSON.parse(readFileSync(join(root, "conformance/node_modules/firebase-tools/package.json")))
       .version,
-    "15.28.2",
+    "16.0.1",
   );
   const emulatorFailures = [],
     strictFailures = [];
@@ -283,7 +283,7 @@ test("both profiles accept recorded manifests except the documented strict refus
     }
   }
   t.diagnostic(
-    `firebase-tools 15.28.2 accepts ${officialAccepted} recorded manifests; strict refuses ${strictRefused}; emulator refuses ${emulatorFailures.length}`,
+    `firebase-tools 16.0.1 accepts ${officialAccepted} recorded manifests; strict refuses ${strictRefused}; emulator refuses ${emulatorFailures.length}`,
   );
   assert.deepEqual(strictFailures, [], "strict has exactly the documented startup refusals");
   assert.deepEqual(emulatorFailures, [], "emulator accepts every manifest the pinned CLI accepts");

@@ -8,6 +8,11 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+### Changed
+
+- Updated the Local Emulator Suite compatibility baseline to firebase-tools v16.0.1 and the Firestore export manifest version to 1.23.0.
+- Refreshed the Hosting MIME table from the pinned CLI. JavaScript files with .js and .mjs extensions now use `text/javascript; charset=utf-8`.
+
 ## [1.1.12] - 2026-12-26
 
 ### Fixed

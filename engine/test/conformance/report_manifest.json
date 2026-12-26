@@ -1124,9 +1124,11 @@
       ],
       "oracle_kind": "library",
       "oracle_name": "Reference fixtures, captures and generated tables",
-      "oracle_version": "fireemu 33fe3b84d",
+      "oracle_version": "fireemu 33fe3b84d and firebase-tools 16.0.1 (mime-types 3.0.2)",
       "requires": [
-        "FEMU_REFERENCE_REPO"
+        "FEMU_REFERENCE_REPO",
+        "node",
+        "conformance/node_modules"
       ],
       "parser": "conformance_data"
     },
@@ -1143,7 +1145,7 @@
       ],
       "oracle_kind": "library",
       "oracle_name": "fireemu, robfig/cron and firebase-tools",
-      "oracle_version": "33fe3b84d, 3.0.1 and 15.28.2",
+      "oracle_version": "33fe3b84d, 3.0.1 and 16.0.1",
       "requires": [
         "FEMU_REFERENCE_REPO",
         "go",

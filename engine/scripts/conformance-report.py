@@ -559,9 +559,9 @@ parse_conformance_grpc_diag = _regex_parser(
     r"gRPC: (\d+) unary bodies, (\d+) raw or normalized",
     lambda m: int(m.group(1)), lambda m: int(m.group(2)), lambda m: 0)
 parse_conformance_data = _regex_parser(
-    r"(\d+) data files and (\d+) regeneration checks passed[\s\S]*?Hosting: (\d+) cases, (\d+) differences",
-    lambda m: sum(map(int, m.groups()[:3])), lambda m: int(m.group(4)), lambda m: 0,
-    lambda m: f"{m.group(1)} files, {m.group(2)} regenerated tables, {m.group(3)} MIME rows")
+    r"(\d+) data files and (\d+) regeneration checks passed[\s\S]*?up to date: (\d+) extensions, (\d+) samples",
+    lambda m: sum(map(int, m.groups())), lambda m: 0, lambda m: 0,
+    lambda m: f"{m.group(1)} files, {m.group(2)} regenerated tables, {m.group(3)} MIME rows, {m.group(4)} samples")
 parse_conformance_oracle_sources = _regex_parser(
     r"(\d+) source files and (\d+) oracle excerpts checked, (\d+) changes",
     lambda m: int(m.group(1)) + int(m.group(2)), lambda m: int(m.group(3)), lambda m: 0,

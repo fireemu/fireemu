@@ -10,7 +10,7 @@ const real = require(require.resolve("firebase-tools/lib/deploy/hosting/convertC
 
 const noFunctions = { functions: {} };
 
-test("every corpus version converts exactly as firebase-tools 15.28.2 converts it", async () => {
+test("every corpus version converts exactly as the installed firebase-tools converts it", async () => {
   for (const version of buildCorpus().versions) {
     const hosting = { site: "s", public: "public", ...version.hosting };
     const expected = await real.convertConfig({}, noFunctions, {

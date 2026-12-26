@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createRequire } from "node:module";
 import test from "node:test";
 import { TASK_IDENTITY_HEADER, takeTaskIdentityMarker, installTaskAuthEnvironment, runWithTaskAuth } from "./task-auth.mjs";
 
@@ -19,6 +20,33 @@ test("takes only the exact marker and removes all raw copies", () => {
 });
 
 const sdkRead = (sdk, key = "FUNCTIONS_EMULATOR", suffix = "") => Function("env", `return env[${JSON.stringify(key)}];\n//# sourceURL=/node_modules/firebase-functions/lib/${sdk}/providers/tasks.js${suffix}`);
+test("a cached CommonJS provider keeps the flag visible before the first SDK frame", (t) => {
+  const { cache } = createRequire(import.meta.url);
+  const provider = "/fixture/node_modules/firebase-functions/lib/common/providers/tasks.js";
+  cache[provider] = { exports: {} };
+  t.after(() => { delete cache[provider]; });
+  const fake = target();
+  installTaskAuthEnvironment(fake);
+  runWithTaskAuth(() => {
+    assert.equal(fake.env.FUNCTIONS_EMULATOR, "true");
+    assert.equal(sdkRead("common")(fake.env), undefined);
+  });
+});
+
+test("an ESM SDK frame keeps the provider check pending across an onInit timer", async () => {
+  const fake = target();
+  installTaskAuthEnvironment(fake);
+  const init = Function("user", "return user();\n//# sourceURL=/node_modules/firebase-functions/lib/esm/common/onInit.mjs");
+  const provider = Function("env", "return env.FUNCTIONS_EMULATOR;\n//# sourceURL=/node_modules/firebase-functions/lib/esm/common/providers/tasks.mjs");
+  await runWithTaskAuth(async () => {
+    assert.equal(init(() => fake.env.FUNCTIONS_EMULATOR), "true");
+    const timer = await new Promise(resolve => setTimeout(() => resolve(fake.env.FUNCTIONS_EMULATOR), 1));
+    assert.equal(timer, "true");
+    assert.equal(provider(fake.env), undefined);
+    assert.equal(provider(fake.env), "true");
+  });
+});
+
 test("onInit reads cannot consume the provider check", async () => {
   const fake = target();
   installTaskAuthEnvironment(fake, { hasUnbundledSdk: true });

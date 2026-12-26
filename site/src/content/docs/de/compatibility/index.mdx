@@ -15,13 +15,13 @@ Prüfen Sie die Unterstützung für die konkreten APIs und Bedingungen, die Ihre
 
 ## Produkte
 
-Jedes Produkt der Local Emulator Suite von `firebase-tools` 15.28.2, der Version des offiziellen Emulators, mit der Fireemu verglichen wird, sowie die Oberflächen, die Fireemu zusätzlich bietet.
+Jedes Produkt der Local Emulator Suite von `firebase-tools` 16.0.1, der Version des offiziellen Emulators, mit der Fireemu verglichen wird, sowie die Oberflächen, die Fireemu zusätzlich bietet.
 
 <ProductTable />
 
 ### Kompatibilitätsaussage
 
-Fireemu ist kompatibel mit den Produkten der Local Emulator Suite, die firebase-tools 15.28.2 mitliefert und die Fireemu mit Parität bereitstellt (Cloud Firestore, Firebase Authentication, Cloud Storage for Firebase, Cloud Functions, Cloud Pub/Sub und Eventarc, mit Security Rules auf den Firestore- und Storage-Oberflächen), und zwar unter dem Kompatibilitätsprofil `emulator` und mit den Belegen, die in [`spec/compatibility/contract.json`](https://github.com/fireemu/fireemu/blob/main/spec/compatibility/contract.json) festgehalten sind. Fireemu erhebt weder den Anspruch, die gesamte Suite abzudecken, noch einen uneingeschränkten Superset-Anspruch, denn:
+Fireemu ist kompatibel mit den Produkten der Local Emulator Suite, die firebase-tools 16.0.1 mitliefert und die Fireemu mit Parität bereitstellt (Cloud Firestore, Firebase Authentication, Cloud Storage for Firebase, Cloud Functions, Cloud Pub/Sub und Eventarc, mit Security Rules auf den Firestore- und Storage-Oberflächen), und zwar unter dem Kompatibilitätsprofil `emulator` und mit den Belegen, die in [`spec/compatibility/contract.json`](https://github.com/fireemu/fireemu/blob/main/spec/compatibility/contract.json) festgehalten sind. Fireemu erhebt weder den Anspruch, die gesamte Suite abzudecken, noch einen uneingeschränkten Superset-Anspruch, denn:
 
 - die Realtime Database und Firebase Hosting werden ohne Paritätsanspruch gegenüber dem offiziellen Emulator bereitgestellt (eine offene Lücke; beide sind für aufgezeichnete Fälle gegen die Produktion verifiziert);
 - App Hosting und Data Connect sind zurückgestellt;

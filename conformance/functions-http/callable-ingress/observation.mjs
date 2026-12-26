@@ -177,8 +177,7 @@ export async function readSources(variant, { directory = HERE, conformance = CON
   const firebaseTools = JSON.parse(
     await readFile(join(conformance, "node_modules/firebase-tools/package.json"), "utf8"),
   );
-  if (firebaseTools.version !== "15.28.2")
-    throw new Error("pinned Firebase CLI 15.28.2 is required");
+  if (firebaseTools.version !== "16.0.1") throw new Error("pinned Firebase CLI 16.0.1 is required");
   return {
     corpus: JSON.parse(files["corpus.json"]),
     baseline: {

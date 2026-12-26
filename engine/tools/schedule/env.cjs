@@ -1,8 +1,8 @@
 // Use only synthetic fixtures. Avoid forwarding FirebaseError text to the output.
 const path = require("node:path");
 const root = path.resolve(process.argv[2], "conformance/node_modules/firebase-tools");
-if (require(path.join(root, "package.json")).version !== "15.28.2") {
-  throw Error("Expected firebase-tools 15.28.2");
+if (require(path.join(root, "package.json")).version !== "16.0.1") {
+  throw Error("Expected firebase-tools 16.0.1");
 }
 const {parseStrict} = require(path.join(root, "lib/functions/env.js"));
 const {FirebaseError} = require(path.join(root, "lib/error.js"));
