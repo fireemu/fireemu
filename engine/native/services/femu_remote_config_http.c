@@ -1,4 +1,6 @@
 #include <ctype.h>
+#include <stdatomic.h>
+#include "femu_dx.h"
 #include "femu_remote_config.h"
 #include "femu_format.h"
 #include "femu_text_fit.h"
@@ -538,6 +540,14 @@ static int decode(request_t *r, femu_json_val_t *input) {
   return 200;
 }
 
+typedef struct {
+  femu_slice_t text;
+  char kind;
+  size_t column;
+} token_t;
+
+static size_t tokenize(femu_slice_t s, token_t *tokens);
+
 static bool fetch(request_t *r, rc_json_t *doc, femu_slice_t project) {
   femu_json_val_t input;
   int decoded = decode(r,&input);
@@ -555,7 +565,11 @@ static bool fetch(request_t *r, rc_json_t *doc, femu_slice_t project) {
   if (!matched || !rows) return internal(r);
   for (size_t i = 0; i < rc_count(conditions); i++) {
     rc_json_t *c = &conditions->u.array_val.items[i];
-    if (femu_rc_matches(rc_text(rc_get(c, "expression")), signals, instance, r->arena))
+    femu_slice_t expression = rc_text(rc_get(c, "expression"));
+    static atomic_bool noted = false;
+    if (!atomic_load(&noted) && tokenize(expression, NULL) == 1U && !atomic_exchange(&noted, true))
+      fprintf(stderr, "note: Remote Config client :fetch does not evaluate Server Template conditions such as version(...).\n");
+    if (femu_rc_matches(expression, signals, instance, r->arena))
       matched[nm++] = rc_text(rc_get(c, "name"));
   }
   femu_sbuf_t map = {.arena = r->arena};
@@ -730,13 +744,9 @@ static void normalize(femu_rc_version_t *v) {
   }
 }
 
-typedef struct {
-  femu_slice_t text;
-  char kind;
-  size_t column;
-} token_t;
-
+/* With no output array, report a server-only call without allocating tokens or matching quoted text. */
 static size_t tokenize(femu_slice_t s, token_t *tokens) {
+  uint32_t state = 0U;
   size_t count = 0, column = 1;
   for (size_t i = 0; i < s.len;) {
     uint8_t c = s.ptr[i];
@@ -755,6 +765,11 @@ static size_t tokenize(femu_slice_t s, token_t *tokens) {
     size_t at, length;
     if (!femu_rc_token_span(start, i, kind == 'q', &at, &length)) return SIZE_MAX;
     t.text = femu_slice_from_bytes(s.ptr + at, length);
+    if (!tokens) {
+      state = femu_dx_rc_step(state, kind == 'w' && rc_eq(t.text, "version"), kind == 's' && c == '(');
+      if (state == 2U) return 1U;
+      continue;
+    }
     column += femu_auth_utf8_chars(s.ptr + start, i - start);
     tokens[count++] = t;
   }

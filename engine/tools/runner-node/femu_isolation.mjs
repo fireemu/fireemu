@@ -1,5 +1,6 @@
 // Keep the daemon's single runner interface while giving each SDK function its own process.
 import { spawn as defaultSpawn } from "node:child_process";
+import { statSync } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -12,7 +13,7 @@ async function fingerprint(base) {
   const ignores = base.ignore.map(pattern => pattern.replace(/^(?:\.\/)*(?:\*\*\/)*/, ""));
   async function visit(dir) {
     for (const entry of await readdir(join(base.source, dir), { withFileTypes: true })) {
-      if ((base.python && !dir && entry.name === "venv") || entry.name === ".git" || entry.name === "node_modules" || entry.isSymbolicLink()) continue;
+      if ((base.python && !dir && ["venv", ".venv"].includes(entry.name)) || entry.name === ".git" || entry.name === "node_modules" || entry.isSymbolicLink()) continue;
       const path = join(dir, entry.name);
       if (ignores.some(pattern => pattern.startsWith("*") ? path.endsWith(pattern.slice(1)) : path === pattern)) continue;
       if (entry.isDirectory()) await visit(path);
@@ -247,7 +248,13 @@ export async function supervise({
       if (base.command) {
         [executable, ...args] = base.command;
       } else if (base.python) {
-        const venv = join(base.source, "venv");
+        const conventional = join(base.source, "venv");
+        let venv = join(base.source, ".venv");
+        try {
+          if (statSync(join(conventional, "bin/python"), { throwIfNoEntry: false })?.isFile()) venv = conventional;
+        } catch {
+          // Match native preflight when stat fails, including ELOOP and EACCES.
+        }
         executable = join(venv, "bin/python");
         args = [base.python];
         delete env.FIREEMU_PYTHON_WATCH;

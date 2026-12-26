@@ -250,7 +250,7 @@ def capture(source, destination=None, patterns=(), match_root=None):
         for path in sorted(paths):
             if path.name in {".git", "node_modules", "__pycache__"} or path.suffix in {".pyc", ".pyo"}:
                 continue
-            if root == source and path.name == "venv":
+            if root == source and path.name in {"venv", ".venv"}:
                 continue
             relative = path.relative_to(source)
             target = destination / relative if destination else None
@@ -285,7 +285,13 @@ def capture(source, destination=None, patterns=(), match_root=None):
 
     visit(source, set())
     if destination:
-        (destination / "venv").symlink_to((source / "venv").resolve(strict=True))
+        def has_python(env_name):
+            try:
+                return (source / env_name / "bin/python").is_file()
+            except OSError:
+                return False
+        name = ".venv" if not has_python("venv") and has_python(".venv") else "venv"
+        (destination / name).symlink_to((source / name).resolve(strict=True))
     return digest.digest(), max(0.5, entries / 20000, (256 * 1024 * 1024 - remaining) / (64 * 1024 * 1024))
 
 
