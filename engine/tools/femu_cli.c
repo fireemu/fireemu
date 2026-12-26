@@ -2990,6 +2990,7 @@ static int launch_emulators(int argc, char **argv, bool up) {
       "--log-verbosity", "--clock-start", "--seed", "--seed-ready-file", "--dump-on-failure",
       "--allow-inherited-emulator-env",
       "--control-token", "--app-check-config"};
+  bool manifest = !strcmp(argv[1], "capabilities");
   if (argc > INT_MAX / 2) return 2;
   char **args = calloc((size_t)argc * 2U, sizeof(*args));
   if (!args) return 1;
@@ -3020,6 +3021,16 @@ static int launch_emulators(int argc, char **argv, bool up) {
       continue;
     }
     if (!strcmp(arg, "-c")) arg = "--config";
+    if (manifest && !strcmp(arg, "--require-control-token")) continue;
+    if (manifest && !strncmp(arg, "--inspect-functions=", 20)) {
+      uint16_t port;
+      if (femu_inspect_port(arg + 20, &port)) {
+        free(args);
+        return 2;
+      }
+      continue;
+    }
+    int start = count;
     args[count++] = arg;
     bool required = !strcmp(arg, "-P") || !strcmp(arg, "--profile");
     for (size_t j = 0; j < sizeof options / sizeof *options; ++j) {
@@ -3040,6 +3051,14 @@ static int launch_emulators(int argc, char **argv, bool up) {
       break;
     }
     if (required && i + 1 < argc && strcmp(argv[i + 1], "--")) args[count++] = argv[++i];
+    if (manifest && required && (count == start + 1 || args[start + 1][0] == '-')) {
+      fprintf(stderr, "error: %s needs a value\n", arg);
+      free(args);
+      return 2;
+    }
+    if (manifest && count == start + 2 &&
+        (!strcmp(args[start], "--control-token") || !strcmp(args[start], "--app-check-config")))
+      count = start;
   }
   if (ignored) fputs("note: fireemu ignores firebase-tools --debug, --non-interactive, --token and --account\n", stderr);
   int result = !up || femu_cli_supervised_up(count, args) ? femu_cli_exec(count, args, false, NULL) : cmd_up(count, args);
@@ -3101,7 +3120,7 @@ int main(int argc, char **argv) {
   if (help >= 0) return help;
   if (argc >= 2 && !strcmp(argv[1], "__exec-daemon")) return cmd_up(argc, argv);
   bool up = argc >= 2 && (!strcmp(argv[1], "up") || !strcmp(argv[1], "emulators:start"));
-  if (up || (argc >= 2 && (!strcmp(argv[1], "exec") || !strcmp(argv[1], "emulators:exec")))) {
+  if (up || (argc >= 2 && (!strcmp(argv[1], "capabilities") || !strcmp(argv[1], "exec") || !strcmp(argv[1], "emulators:exec")))) {
     return launch_emulators(argc, argv, up);
   }
   if (argc >= 2 && strcmp(argv[1], "doctor") == 0) return femu_cli_doctor(argc, argv);
@@ -3118,7 +3137,7 @@ int main(int argc, char **argv) {
                     strcmp(argv[1], "ctl") == 0 || strcmp(argv[1], "emulators:export") == 0)) {
     return femu_cli_hub_clients(argc, argv);
   }
-  if (argc >= 2 && (strcmp(argv[1], "config") == 0 || strcmp(argv[1], "capabilities") == 0)) {
+  if (argc >= 2 && !strcmp(argv[1], "config")) {
     return femu_cli_config_show(argc, argv);
   }
   if (argc >= 2 && strcmp(argv[1], "diff-pubsub") == 0) {

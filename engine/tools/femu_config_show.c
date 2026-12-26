@@ -1220,7 +1220,8 @@ static int schema_command(int argc, char **argv) {
 }
 
 typedef struct {
-  const char *config, *firebase, *only, *project;
+  const char *config, *firebase, *only, *project, *profile;
+  femu_profile_kind_t kind;
   bool manifest, discovery, json, deny, deny_skips;
   bool show, explicit_only, changed;
   bool allowed[IGNORED_COUNT];
@@ -1295,6 +1296,14 @@ static bool parse_inspection(int argc, char **argv, inspect_options_t *o) {
   };
   for (int i = o->manifest ? 2 : 3; i < argc; ++i) {
     const char *arg = argv[i];
+    if (o->manifest && (!strcmp(arg, "--profile") || !strncmp(arg, "--profile=", 10))) {
+      o->profile = arg[9] ? arg + 10 : i + 1 < argc ? argv[++i] : NULL;
+      if (!o->profile || !femu_profile_parse(femu_slice_from_cstr(o->profile), &o->kind)) {
+        fprintf(stderr, "error: --profile expects strict or emulator\n");
+        return false;
+      }
+      continue;
+    }
     uint32_t role = CLI_OPT_UNKNOWN;
     for (size_t j = 0U; j < sizeof(options) / sizeof(options[0]); j++) {
       if (!strcmp(arg, options[j].name)) {
@@ -1742,7 +1751,7 @@ static int report_show(const inspect_options_t *o, femu_arena_t *arena, const fe
 
 static int inspect_command(int argc, char **argv, bool manifest) {
   femu_hosting_config_t selected = {0};
-  inspect_options_t o = {.manifest = manifest, .discovery = true, .show = !manifest && !strcmp(argv[2], "show")};
+  inspect_options_t o = {.kind = FEMU_PROFILE_STRICT, .manifest = manifest, .discovery = true, .show = !manifest && !strcmp(argv[2], "show")};
   femu_product_selection_t selection;
   if (!parse_inspection(argc, argv, &o) ||
       !femu_product_selection_cli(o.only, &selection, manifest ? "error: " : "error: --only: ")) return 2;
@@ -1760,7 +1769,7 @@ static int inspect_command(int argc, char **argv, bool manifest) {
   }
   femu_config_t cfg = {0};
   femu_profile_init(&cfg.profile);
-  femu_profile_set(&cfg.profile, FEMU_PROFILE_STRICT);
+  femu_profile_set(&cfg.profile, o.kind);
   femu_profile_set_production_exact(&cfg.profile, false);
   femu_json_val_t doc = {0}, fb_root = {0};
   femu_slice_t fb_text = {0};
@@ -1787,7 +1796,10 @@ static int inspect_command(int argc, char **argv, bool manifest) {
       o.config = NULL;
     } else {
       path = femu_config_display_path(o.config);
-      if (!path || !femu_config_inspect_text(o.config, text, &cfg, &arena, &doc, hint)) goto done;
+      femu_config_cli_profile = o.profile;
+      bool loaded = path && femu_config_inspect_text(o.config, text, &cfg, &arena, &doc, hint);
+      femu_config_cli_profile = NULL;
+      if (!loaded) goto done;
       if (!validate_ignored(&doc, path, hint)) goto done;
       if (!o.firebase && cfg.firebase_json[0]) {
         if (!femu_firebase_json_join(o.config, cfg.firebase_json, reference, sizeof(reference))) {

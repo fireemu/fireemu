@@ -8,6 +8,7 @@
 #include "femu_json_pretty.h"
 #include "femu_services_internal.h"
 #include "femu_functions_runtime.h"
+#include "femu_fn_core_rules.h"
 #include <stdarg.h>
 #include "femu_auth_scan.h"
 #include "femu_cel_lex.h"
@@ -746,12 +747,12 @@ static size_t tokenize(femu_slice_t s, token_t *tokens) {
     if (kind == 'w') i = femu_rc_word_end(s.ptr, s.len, i, false);
     else if (kind == '#') i = femu_rc_numeric_end(s.ptr, i, s.len);
     else if (kind == 'q') {
-      i = femu_svc_find(s.ptr, i, s.len, c);
-      if (i == s.len) return 0;
+      i += femu_fn_quote_end(s.ptr + i, s.len - i, c);
+      if (i == s.len) return SIZE_MAX;
       i++;
     } else if (pair) i++;
     size_t at, length;
-    if (!femu_rc_token_span(start, i, kind == 'q', &at, &length)) return 0;
+    if (!femu_rc_token_span(start, i, kind == 'q', &at, &length)) return SIZE_MAX;
     t.text = femu_slice_from_bytes(s.ptr + at, length);
     column += femu_auth_utf8_chars(s.ptr + start, i - start);
     tokens[count++] = t;
@@ -772,19 +773,23 @@ static bool atom(femu_sbuf_t *b, const token_t *t, size_t n) {
     size_t pos = seeded ? 4 : 1;
     uint64_t low, high;
     if (n < pos+2 || femu_rc_parse_percentage(t[pos+1].text.ptr, t[pos+1].text.len, true, (uint8_t)t[pos+1].kind, &low) != RC_PERCENT_OK) return false;
+    uint32_t range = femu_rc_percent_range(n - pos, seeded, TOK(pos,"<="), TOK(pos,">"), TOK(pos,"between"), TOK(pos+2,"and"));
+    if (range == RC_RANGE_BAD) return false;
+    if (range == RC_RANGE_BETWEEN &&
+        (femu_rc_parse_percentage(t[pos+3].text.ptr, t[pos+3].text.len, true, (uint8_t)t[pos+3].kind, &high) != RC_PERCENT_OK ||
+         low > high)) return false;
+    if (!b) return true;
     femu_sbuf_puts(b,"{\"percent\":{");
     if (seeded) {
       femu_sbuf_puts(b,"\"seed\":");
       femu_sbuf_put_json_str(b,t[2].text);
       femu_sbuf_puts(b,",");
     }
-    uint32_t range = femu_rc_percent_range(n - pos, seeded, TOK(pos,"<="), TOK(pos,">"), TOK(pos,"between"), TOK(pos+2,"and"));
-    if (range == RC_RANGE_UPPER || range == RC_RANGE_LOWER) {
-      print(b,"\"percentOperator\":\"%s\",\"microPercent\":%" PRIu64,range == RC_RANGE_UPPER ? "LESS_OR_EQUAL" : "GREATER_THAN",low);
-    } else if (range == RC_RANGE_BETWEEN &&
-               femu_rc_parse_percentage(t[pos+3].text.ptr, t[pos+3].text.len, true, (uint8_t)t[pos+3].kind, &high) == RC_PERCENT_OK && low <= high) {
+    if (range == RC_RANGE_BETWEEN) {
       print(b,"\"percentOperator\":\"BETWEEN\",\"microPercentRange\":{\"microPercentLowerBound\":%" PRIu64 ",\"microPercentUpperBound\":%" PRIu64 "}",low,high);
-    } else return false;
+    } else {
+      print(b,"\"percentOperator\":\"%s\",\"microPercent\":%" PRIu64,range == RC_RANGE_UPPER ? "LESS_OR_EQUAL" : "GREATER_THAN",low);
+    }
     femu_sbuf_puts(b,"}}");
     return true;
   }
@@ -827,6 +832,17 @@ static bool atom(femu_sbuf_t *b, const token_t *t, size_t n) {
 }
 
 static bool chain_valid(femu_sbuf_t *b, const token_t *t, size_t n) {
+  /* With no output buffer, validate seeded percentages even in otherwise opaque expressions. */
+  if (!b) {
+    for (size_t j = 0; j < n; ++j) {
+      if (!TOK(j,"percent") || !TOK(j+1,"(")) continue;
+      size_t end = j + 2;
+      while (end < n && !TOK(end,"&&") && !TOK(end,"||")) ++end;
+      while (end - j > 4 && TOK(end-1,")")) --end;
+      if (!atom(NULL,t+j,end-j)) return false;
+    }
+    return true;
+  }
   for (size_t start = 0, i = 0; i <= n; i++) {
     if (i < n && !TOK(i,"&&")) continue;
     size_t length, next;
@@ -845,7 +861,7 @@ static void structured(femu_sbuf_t *b, femu_slice_t expression) {
   size_t n = tokenize(expression,t);
   size_t before = b->len;
   femu_sbuf_puts(b,"{\"orCondition\":{\"conditions\":[{\"andCondition\":{\"conditions\":[");
-  if (femu_svc_find(expression.ptr, 0U, expression.len, 34U) < expression.len ||
+  if (n == SIZE_MAX || femu_svc_find(expression.ptr, 0U, expression.len, 34U) < expression.len ||
       femu_svc_find(expression.ptr, 0U, expression.len, 92U) < expression.len || !chain_valid(b,t,n)) {
     b->len = before;
     femu_sbuf_puts(b,"{}");
@@ -903,7 +919,7 @@ static const char *strict_error(request_t *r, rc_json_t *root, char *msg, size_t
     token_t *t = slots ? femu_arena_alloc(r->arena, slots * sizeof(*t)) : NULL;
     if (!t) return "Out of memory";
     size_t n = tokenize(s,t);
-    if (!n) continue;
+    if (n == SIZE_MAX || !chain_valid(NULL,t,n)) ATOM("PERCENT","Invalid seeded percent condition.");
     if (r->server) {
       if (femu_svc_find(s.ptr, 0U, s.len, 34U) < s.len || femu_svc_find(s.ptr, 0U, s.len, 92U) < s.len) continue;
       femu_sbuf_t scratch = {.arena=r->arena};
@@ -941,7 +957,7 @@ static const char *strict_error(request_t *r, rc_json_t *root, char *msg, size_t
       }
       continue;
     }
-    if (chain) continue;
+    if (!n || chain) continue;
     if (TOK(0,"!") && TOK(1,"(") && TOK(n-1,")")) ATOM("NOT","NOT condition is not allowed here");
     if (t[0].kind == 'w' && !TOK(0,"app") && !TOK(0,"device") && !TOK(0,"version") && !TOK(0,"true") &&
         !TOK(0,"false") && !TOK(0,"percent") && !TOK(0,"dateTime"))
