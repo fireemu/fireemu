@@ -8,15 +8,25 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-26
+
 ### Added
 
-- Firestore Enterprise Native now supports local GeoPoint distance search over REST and gRPC. Strict mode requires a ready `geoSpec` index and an inclusive upper distance bound. Distances use a spherical approximation. `productionExact` returns `FS_GEO_UNOBSERVED` for geospatial searches.
-- Firestore Enterprise pipelines now support terminal `insert` and `upsert` over REST and gRPC. Outside a transaction, writes stop at the first error and earlier rows remain committed. Transactional writes commit atomically.
+- **Firestore Enterprise Geospatial Search (#226)**: Added local GeoPoint distance search (`geo_distance`, `searchConfig.geoSpec`) over REST and gRPC. Strict mode requires a ready `geoSpec` index and an inclusive upper distance bound (`<=`); `productionExact` returns `FS_GEO_UNOBSERVED`.
+- **Firestore Enterprise Pipeline DML (#225)**: Added terminal `insert` and `upsert` stages over REST and gRPC. Outside a transaction, writes stop at the first error with earlier rows committed (and listeners notified); transactional writes commit atomically.
+- **Developer Experience & Diagnostics**: Added Storage Rules trace diagnostics (`FIREEMU_TRACE_STORAGE` / `FIREEMU_TRACE_RULES`), CLI & Functions startup/plan diagnostics, and Test World state-rewind TypeScript definitions.
 
 ### Changed
 
-- Updated the Local Emulator Suite compatibility baseline to firebase-tools v16.0.1 and the Firestore export manifest version to 1.23.0.
-- Refreshed the Hosting MIME table from the pinned CLI. JavaScript files with .js and .mjs extensions now use `text/javascript; charset=utf-8`.
+- **`firebase-tools` v16.0.1 Compatibility Baseline (#216)**: Updated the Local Emulator Suite contract baseline, oracle fixtures, and compatibility matrices to `firebase-tools` v16.0.1 (Firestore 1.23.0, Pub/Sub 0.8.38, UI 1.15.1, Data Connect 3.4.32, Java 25+), and updated the Firestore export manifest version to `1.23.0`.
+- **Hosting MIME Table**: Refreshed the embedded Hosting MIME table from `mime-types` 3.0.2 (1,239 extensions); `.js` and `.mjs` now serve `text/javascript; charset=utf-8`.
+
+### Fixed
+
+- **Functions HTTP Custom Headers**: Stripped only the 11 internal `x-fireemu-*` proxy headers rather than the entire prefix so user-defined custom headers pass through as in Cloud Functions production.
+- **Fault Injection Timestamps**: Aligned Firestore `delay` fault `commitTime` / `updateTime` / `REQUEST_TIME` with `fired[].after` across REST and gRPC.
+- **Functions Runner Task Auth**: Preserved task identity during asynchronous ESM `onInit` initialization.
+- *(Supersedes unpublished tags `v1.1.11` and `v1.1.12`, including App Check Replay Protection `#224` and strict Hosting/Functions/Task Queue parity fixes.)*
 
 ## [1.1.12] - 2026-12-26
 
@@ -2482,7 +2492,8 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - The `strict` and `firebase` compatibility profiles, the Capability Manifest, and the Compatibility Contract pinned to firebase-tools 15.28.2.
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
-[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.1.12...HEAD
+[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/fireemu/fireemu/compare/v1.1.12...v1.2.0
 [1.1.12]: https://github.com/fireemu/fireemu/compare/v1.1.11...v1.1.12
 [1.1.11]: https://github.com/fireemu/fireemu/compare/v1.1.10...v1.1.11
 [1.1.10]: https://github.com/fireemu/fireemu/compare/v1.1.9...v1.1.10
