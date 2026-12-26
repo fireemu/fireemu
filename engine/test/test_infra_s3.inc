@@ -1126,13 +1126,13 @@ static FEMU_TEST_NOINLINE void test_infra_s3_session_clock(void) {
               "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND\"}}"));
   CHECK(s3_is(s3_ctl(&srv, "GET", "/v1/sessions/default/clock", auth, NULL, resp, sizeof(resp)), 404U,
               "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND\"}}"));
-  /* Other methods on a session are not found (reference `session_route`). */
-  CHECK(s3_is(s3_ctl(&srv, "PATCH", "/v1/sessions/default", auth, "{}", resp, sizeof(resp)), 404U,
-              "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND\"}}"));
-  CHECK(s3_is(s3_ctl(&srv, "POST", "/v1/sessions/default", auth, "{}", resp, sizeof(resp)), 404U,
-              "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND\"}}"));
-  CHECK(s3_is(s3_ctl(&srv, "PUT", "/v1/sessions/two", auth, "{}", resp, sizeof(resp)), 404U,
-              "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND\"}}"));
+  /* A known session advertises its supported methods. */
+  CHECK(s3_is(s3_ctl(&srv, "PATCH", "/v1/sessions/default", auth, "{}", resp, sizeof(resp)), 405U,
+              "{\"error\":{\"code\":405,\"message\":\"METHOD_NOT_ALLOWED\"}}"));
+  CHECK(s3_is(s3_ctl(&srv, "POST", "/v1/sessions/default", auth, "{}", resp, sizeof(resp)), 405U,
+              "{\"error\":{\"code\":405,\"message\":\"METHOD_NOT_ALLOWED\"}}"));
+  CHECK(s3_is(s3_ctl(&srv, "PUT", "/v1/sessions/two", auth, "{}", resp, sizeof(resp)), 405U,
+              "{\"error\":{\"code\":405,\"message\":\"METHOD_NOT_ALLOWED\"}}"));
   /* A named session has its own reset and can advance the shared clock. */
   s3_ctl(&srv, "POST", "/v1/sessions/two/reset", auth, NULL, resp, sizeof(resp));
   CHECK(strstr(resp, "HTTP/1.1 200 ") == resp && strstr(resp, "\"reset\":true,\"scope\":\"project\",\"session\":\"two\"}") != NULL);
@@ -1168,8 +1168,17 @@ static FEMU_TEST_NOINLINE void test_infra_s3_session_clock(void) {
   get.body = femu_slice_from_cstr("");
   femu_server_route_reply_t rejected = {0};
   CHECK(femu_control_sessions_route(&srv, &get, true, due, &rejected));
-  CHECK(rejected.status == 404U);
-  CHECK(femu_slice_eq(rejected.body, femu_slice_from_cstr("{\"error\":{\"code\":404,\"message\":\"NOT_FOUND\"}}")));
+  CHECK(rejected.status == 405U);
+  CHECK(femu_slice_eq(rejected.body, femu_slice_from_cstr("{\"error\":{\"code\":405,\"message\":\"METHOD_NOT_ALLOWED\"}}")));
+  const char *paths[] = {"/v1/firestore/ttl:sweep", "/v1/firestore/missingIndexes",
+                         "/v1/sessions/two/firestore/ttl:sweep", "/v1/sessions/two/firestore/missingIndexes"};
+  for (size_t i = 0; i < 4; ++i) {
+    s3_ctl(&srv, "PUT", paths[i], auth, "{}", resp, sizeof(resp));
+    CHECK(strstr(resp, "HTTP/1.1 405 ") == resp);
+    CHECK(strstr(resp, i % 2 ? "Allow: GET, DELETE\r\n" : "Allow: POST\r\n") != NULL);
+  }
+  s3_ctl(&srv, "GET", "/v1/sessions/default/snapshots/:restore", auth, NULL, resp, sizeof(resp));
+  CHECK(strstr(resp, "HTTP/1.1 404 ") == resp);
   /* Without Functions the session router owns runDue, even for the default session. */
   femu_http1_req_t due_request = advance;
   due_request.path_raw = femu_slice_from_cstr("/v1/sessions/default/clock:runDue");
@@ -1210,7 +1219,7 @@ static FEMU_TEST_NOINLINE void test_infra_s3_session_clock(void) {
   CHECK(strstr(resp, "HTTP/1.1 200 ") == resp && strstr(resp, "\"idle\":true") != NULL);
   /* The default session's own routes still reach the server (`/v1/sessionsX` is not this route either). */
   s3_ctl(&srv, "GET", "/v1/sessions/default/reset", auth, NULL, resp, sizeof(resp));
-  CHECK(strstr(resp, "HTTP/1.1 404 ") == resp);
+  CHECK(strstr(resp, "HTTP/1.1 405 Method Not Allowed") == resp);
   s3_ctl(&srv, "POST", "/v1/sessions/default/reset", auth, NULL, resp, sizeof(resp));
   CHECK(strstr(resp, "HTTP/1.1 200 ") == resp);
   /* The unversioned alias still reports its local store epoch. */
@@ -1444,8 +1453,8 @@ static FEMU_TEST_NOINLINE void test_infra_s3_sessions_create(void) {
   CHECK(strcmp(femu_sessions_project_of_bucket(srv.sessions, femu_slice_from_cstr("demo-a.appspot.co")), "demo-test") == 0);
   CHECK(strcmp(femu_sessions_project_of_bucket(srv.sessions, femu_slice_from_cstr("")), "demo-test") == 0);
   /* Other methods on the collection. */
-  CHECK(s3_is(s3_ctl(&srv, "PUT", "/v1/sessions", auth, "{}", resp, sizeof(resp)), 404U, S3_ERR(404, "NOT_FOUND")));
-  CHECK(s3_is(s3_ctl(&srv, "DELETE", "/v1/sessions", auth, NULL, resp, sizeof(resp)), 404U, S3_ERR(404, "NOT_FOUND")));
+  CHECK(s3_is(s3_ctl(&srv, "PUT", "/v1/sessions", auth, "{}", resp, sizeof(resp)), 405U, S3_ERR(405, "METHOD_NOT_ALLOWED")));
+  CHECK(s3_is(s3_ctl(&srv, "DELETE", "/v1/sessions", auth, NULL, resp, sizeof(resp)), 405U, S3_ERR(405, "METHOD_NOT_ALLOWED")));
   femu_server_destroy(&srv);
 
   /* `projects.requireDemoPrefix` false: any valid project is taken. */

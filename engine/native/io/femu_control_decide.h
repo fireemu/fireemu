@@ -17,6 +17,13 @@
 #define FEMU_CTL_DELETE 5
 #define FEMU_CTL_PATCH 6
 
+/* A zero slot is unused, even when the request has an unknown method. */
+static inline bool femu_ctl_allowed(uint8_t verb, uint8_t first, uint8_t second, uint8_t third)
+  _ensures(return == (verb != 0 && (verb == first || verb == second || verb == third)))
+{
+  return verb != 0U && (verb == first || verb == second || verb == third);
+}
+
 #define FEMU_CTL_IS3(m, a, b, c) ((m)[0] == (a) && (m)[1] == (b) && (m)[2] == (c))
 #define FEMU_CTL_IS4(m, a, b, c, d) (FEMU_CTL_IS3(m, a, b, c) && (m)[3] == (d))
 

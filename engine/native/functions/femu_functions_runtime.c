@@ -440,6 +440,7 @@ struct femu_fn_runtime {
   bool ever_discovered;
   bool waiting_recovery;
   bool started[FEMU_FN_MAX_FUNCTIONS];
+  bool worker_paused[FEMU_FN_MAX_FUNCTIONS];
   bool alive[FEMU_FN_MAX_FUNCTIONS];
   uint64_t worker_gen[FEMU_FN_MAX_FUNCTIONS];
   pid_t worker_pgids[FEMU_FN_MAX_FUNCTIONS];
@@ -967,6 +968,7 @@ static void rt_on_stderr_readable(femu_fn_runtime_t *rt);
 static void rt_publish_stderr(femu_fn_runtime_t *rt, const char *bytes, size_t n);
 
 static void rt_stop_worker(femu_fn_runtime_t *rt) {
+  memset(rt->worker_paused, 0, sizeof(rt->worker_paused));
   femu_worker_logs_destroy(&rt->starting_worker_logs);
   rt->startup_log[0] = '\0';
   if (rt->stdin_fd >= 0) {
@@ -2529,6 +2531,7 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
           femu_fn_registry_destroy(&rt->registry);
           rt->registry = next_reg;
           femu_eventarc_sync_manifest(rt->srv, &rt->registry);
+          memset(rt->worker_paused, 0, sizeof(rt->worker_paused));
           memset(rt->started, 0, sizeof(rt->started));
           memset(rt->alive, 0, sizeof(rt->alive));
           memset(rt->worker_gen, 0, sizeof(rt->worker_gen));
@@ -2576,7 +2579,10 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
     if (report != 0U) {
       for (uint32_t i = 0U; i < rt->registry.count; i++) {
         if (!femu_slice_eq(name->u.str_val, femu_slice_from_cstr(rt->registry.defs[i].name))) continue;
-        rt->started[i] = true;
+        const femu_json_val_t *paused = femu_json_object_get(&root, femu_slice_from_cstr("restartPaused"));
+        rt->worker_paused[i] = paused && paused->kind == FEMU_JSON_BOOL && paused->u.bool_val;
+        const femu_json_val_t *started = femu_json_object_get(&root, femu_slice_from_cstr("started"));
+        rt->started[i] = !started || started->kind != FEMU_JSON_BOOL || started->u.bool_val;
         rt->alive[i] = alive->u.bool_val;
         if (report == 2U) {
           const femu_json_val_t *port = femu_json_object_get(&root, femu_slice_from_cstr("httpPort"));

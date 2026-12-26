@@ -1634,12 +1634,11 @@ static inline uint64_t femu_fn_rt_runner_arg(uint64_t i, bool inspect)
   return inspect && i > 1U ? i : i + 1U;
 }
 
-/* The bundled supervisor runs the sources: not for a Python codebase, only for declared ones, and with a custom
- * runner only when there are several. */
-static inline bool femu_fn_rt_supervises(bool python, uint64_t codebases, bool custom_runner, bool bundled)
-  _ensures(return == (!python && codebases >= 1 && (!custom_runner || codebases > 1) && bundled))
+/* Declared codebases, isolated implicit Node sources, and multi-codebase custom runners need the bundled supervisor. */
+static inline bool femu_fn_rt_supervises(bool python, uint64_t codebases, bool isolated, bool custom_runner, bool bundled)
+  _ensures(return == (!python && bundled && (custom_runner ? codebases > 1 : (codebases >= 1 || isolated))))
 {
-  return !python && codebases >= 1U && (!custom_runner || codebases > 1U) && bundled;
+  return !python && bundled && (custom_runner ? codebases > 1U : (codebases >= 1U || isolated));
 }
 
 /* The number of codebases cannot be served: more than `limit`, or several without the supervisor. */

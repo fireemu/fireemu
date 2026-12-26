@@ -26,18 +26,53 @@ async function fingerprint(base) {
   return JSON.stringify(entries.sort());
 }
 
-export class RestartBudget {
-  #since;
-  #attempts = 0;
+class RestartLimit extends Error {
+  constructor() { super("functions runner restart limit reached"); }
+}
 
-  next(now) {
-    if (this.#since === undefined || now - this.#since >= 30000) {
-      this.#since = now;
-      this.#attempts = 0;
+export class RestartBudget {
+  #until = -Infinity;
+  #attempts = 0;
+  #window = Symbol();
+
+  get windowToken() {
+    return this.#window;
+  }
+
+  reset() {
+    this.#window = Symbol();
+    this.#until = -Infinity;
+    this.#attempts = 0;
+  }
+
+  paused(now) {
+    return this.#attempts > 5 && now < this.#until;
+  }
+
+  #record(now) {
+    if (now >= this.#until) {
+      this.reset();
+      this.#until = now + 30000;
     }
-    if (this.#attempts >= 5) throw new Error("functions runner restart limit reached");
-    const index = this.#attempts++;
-    return index === 0 ? 0 : 100 * 2 ** (index - 1);
+    return ++this.#attempts;
+  }
+
+  // Isolated workers charge failures, so the initial cold start is free.
+  crash(now) {
+    return this.#record(now) > 5 ? Math.min(30000, Math.ceil(this.#until - now)) : 0;
+  }
+
+  restartDelay(now) {
+    if (this.paused(now)) throw new RestartLimit();
+    if (now >= this.#until) this.reset();
+    return this.#attempts === 0 ? 0 : 100 * 2 ** (this.#attempts - 1);
+  }
+
+  // Shared workers retain their launch-based budget.
+  next(now) {
+    const attempt = this.#record(now);
+    if (attempt > 5) throw new RestartLimit();
+    return attempt === 1 ? 0 : 100 * 2 ** (attempt - 2);
   }
 }
 
@@ -124,9 +159,10 @@ export async function supervise({
     }
     try { child?.kill("SIGKILL"); } catch {}
   }
-  function report(name, alive, generation, pid) {
+  function report(name, alive, generation, pid, paused = false) {
     if (published && typeof name === "string" && name) {
       const msg = { type: "worker:state", name, alive };
+      if (paused) msg.restartPaused = true;
       if (generation !== undefined) msg.generation = generation;
       if (typeof pid === "number" && pid > 0) msg.pid = pid;
       emit(msg);
@@ -272,7 +308,25 @@ export async function supervise({
       } else {
         try { child.kill("SIGKILL"); } catch {}
       }
-      if (workers.get(worker.key) === worker) report(worker.key, false, generation, child.pid);
+      if (workers.get(worker.key) === worker) {
+        // Discovery, staged workers and shared codebases use symbol keys. Only published
+        // isolated workers have a matching function budget.
+        const budget = budgets.get(worker.key);
+        let paused = false;
+        if (budget) {
+          const cooldown = budget.crash(performance.now());
+          if (cooldown) {
+            paused = true;
+            const token = budget.windowToken;
+            sleep(cooldown).then(() => {
+              if (budgets.get(worker.key)?.windowToken !== token) return;
+              budgets.delete(worker.key);
+              report(worker.key, false);
+            }).catch(() => {});
+          }
+        }
+        report(worker.key, false, generation, child.pid, paused);
+      }
       clearTimeout(deadline);
       if (workers.get(worker.key) === worker) workers.delete(worker.key);
       rejectHello(error);
@@ -378,7 +432,7 @@ export async function supervise({
       budgets.set(spec.name, budget);
     }
     if (consumeBudget) {
-      const rawDelay = budget.next(performance.now());
+      const rawDelay = isolated ? budget.restartDelay(performance.now()) : budget.next(performance.now());
       const delay = restartDelay ? restartDelay(rawDelay) : rawDelay;
       if (delay) await sleep(delay);
     }
@@ -493,11 +547,11 @@ export async function supervise({
       latestClock = message;
       sampled = process.hrtime.bigint();
       const acks = [];
-      const targets = new Set([...workers.values(), ...draining]);
-      for (const worker of targets) {
+      // Retired workers only finish requests admitted before publication.
+      for (const worker of workers.values()) {
         if (!worker.failed && worker.port !== undefined) {
           const step = worker.clockPromise.catch(() => {}).then(async () => {
-            if (stopped || worker.failed || (workers.get(worker.key) !== worker && !draining.has(worker))) return;
+            if (stopped || worker.failed || workers.get(worker.key) !== worker) return;
             let timer = null;
             try {
               const reply = await Promise.race([
@@ -508,6 +562,7 @@ export async function supervise({
               ]);
               if (reply && reply.ok === false) throw new Error(reply.error || "Functions worker clock sync failed");
             } catch (error) {
+              if (worker.retired || draining.has(worker)) return;
               worker.fail(error);
               throw error;
             } finally {
@@ -796,8 +851,13 @@ export async function supervise({
         });
         worker.proxies.add(proxy);
         req.pipe(proxy);
-      } catch {
+      } catch (error) {
         if (!stopped && !aborted && !res.destroyed && !res.headersSent) {
+          if (error instanceof RestartLimit) {
+            const body = JSON.stringify({ error: { code: 503, status: "UNAVAILABLE", message: error.message } });
+            res.writeHead(503, { "content-type": "application/json", "content-length": Buffer.byteLength(body) }).end(body);
+            return;
+          }
           res.writeHead(503, { "content-length": "0" }).end();
         }
       }
@@ -846,6 +906,12 @@ export async function supervise({
         report(key, true, worker.generation, worker.child.pid);
         if (old) retire(old);
       }
+      for (const [name, owner] of owners) {
+        if (owner !== base) continue;
+        if (!budgets.has(name)) continue;
+        budgets.set(name, new RestartBudget());
+        if (isolated && !workers.has(name)) emit({ type: "worker:state", name, alive: false, started: false });
+      }
       Object.assign(base, next, { key: base.key });
       emit({ type: "sources:published", index });
     } catch (error) {
@@ -856,6 +922,7 @@ export async function supervise({
   }
 
   function retire(worker) {
+    worker.retired = true;
     draining.add(worker);
     const deadline = Date.now() + 30000;
     const drain = () => {

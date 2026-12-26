@@ -81,7 +81,7 @@ static bool absolute_path(char *out, const char *path) {
   return getcwd(cwd, sizeof cwd) && join(out, PATH_MAX, cwd, strlen(cwd), path, strlen(path));
 }
 
-void femu_find_runner(femu_runner_location_t *r) {
+void femu_find_runner(femu_runner_location_t *r, bool supervised) {
   *r = (femu_runner_location_t){0};
   const char *env = getenv("FIREEMU_RUNNER_NODE");
   const char *source = "FIREEMU_RUNNER_NODE";
@@ -113,7 +113,7 @@ void femu_find_runner(femu_runner_location_t *r) {
   for (int i = 0; i < 2; i++) {
     if (!join(r->beside[i], PATH_MAX, dir, strlen(dir), "runner-node/index.mjs", strlen("runner-node/index.mjs")))
       r->beside[i][0] = 0;
-    if (!env && regular(r->beside[i], false)) {
+    if (!env && !supervised && regular(r->beside[i], false)) {
       strcpy(r->path, r->beside[i]);
       r->source = "bundled beside the binary";
       return;
@@ -130,27 +130,45 @@ void femu_find_runner(femu_runner_location_t *r) {
   }
   if (!realpath(exe, dir))
     return;
+  char native_fallback[PATH_MAX];
+  native_fallback[0] = 0;
   for (int i = 0; i < 8; i++) {
     dir[femu_fn_parent_cut((const uint8_t *)dir, strlen(dir))] = 0;
     /* A runner is trusted only in a Fireemu checkout. A parent directory that merely holds the runner path is not one. */
     char marker[PATH_MAX];
-    if (join(marker, PATH_MAX, dir, strlen(dir), "engine/Makefile", strlen("engine/Makefile")) && regular(marker, false) &&
-        join(marker, PATH_MAX, dir, strlen(dir), "spec/config/fireemu.schema.json", strlen("spec/config/fireemu.schema.json")) && regular(marker, false) &&
+    bool checkout = join(marker, PATH_MAX, dir, strlen(dir), "engine/Makefile", strlen("engine/Makefile")) && regular(marker, false) &&
+        join(marker, PATH_MAX, dir, strlen(dir), "spec/config/fireemu.schema.json", strlen("spec/config/fireemu.schema.json")) && regular(marker, false);
+    if (checkout && !supervised &&
         join(r->path, PATH_MAX, dir, strlen(dir), "tools/runner-node/index.mjs", strlen("tools/runner-node/index.mjs")) && regular(r->path, false)) {
       r->workspace = true;
       if (!env)
         r->source = "workspace source tree";
       return;
     }
-    if (join(r->path, PATH_MAX, dir, strlen(dir), "tools/runner-node/femu_runner.mjs", strlen("tools/runner-node/femu_runner.mjs")) && regular(r->path, false)) {
-      r->workspace = true;
-      if (!env)
-        r->source = "workspace source tree";
-      r->native = true;
-      return;
+    const char *native = checkout ? "engine/tools/runner-node/femu_runner.mjs" : "tools/runner-node/femu_runner.mjs";
+    char cand[PATH_MAX];
+    if (join(cand, PATH_MAX, dir, strlen(dir), native, strlen(native)) && regular(cand, false)) {
+      if (supervised) {
+        strcpy(r->path, cand);
+        r->workspace = true;
+        if (!env)
+          r->source = "workspace source tree";
+        r->native = true;
+        return;
+      }
+      if (!native_fallback[0])
+        strcpy(native_fallback, cand);
     }
     if (!strcmp(dir, "/"))
       break;
+  }
+  if (native_fallback[0]) {
+    strcpy(r->path, native_fallback);
+    r->workspace = true;
+    if (!env)
+      r->source = "workspace source tree";
+    r->native = true;
+    return;
   }
   if (!env && regular("tools/runner-node/femu_runner.mjs", false) &&
       absolute_path(r->path, "tools/runner-node/femu_runner.mjs")) {

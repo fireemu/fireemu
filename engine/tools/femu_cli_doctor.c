@@ -148,7 +148,7 @@ static bool report(void) {
   puts(ui ? "ok ui bundle                   bundled"
           : "-- ui bundle                   not bundled (placeholder page)");
   femu_runner_location_t r = {0};
-  femu_find_runner(&r);
+  femu_find_runner(&r, false);
   bool support = false;
   if (r.source) {
     printf("ok functions runner            %s (%s)\n", r.path, r.source);

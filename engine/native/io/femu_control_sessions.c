@@ -1787,8 +1787,11 @@ static bool missing_indexes_route(femu_server_t *srv, femu_server_route_reply_t 
     snprintf(text, sizeof(text), "{\"cleared\":%zu}", cleared);
     return reply_json(srv, reply, 200U, text);
   }
-  if (verb != FEMU_CTL_GET)
-    return route_error(srv, reply, 400U, "INVALID_ARGUMENT : the missing-index reports are read with GET and cleared with DELETE");
+  if (verb != FEMU_CTL_GET) {
+    reply->headers[0] = (femu_http_header_t){femu_slice_from_cstr("Allow"), femu_slice_from_cstr("GET, DELETE")};
+    reply->header_count = 1U;
+    return route_error(srv, reply, 405U, "METHOD_NOT_ALLOWED");
+  }
   if (srv->services.profile.kind != FEMU_PROFILE_STRICT || srv->bound_firestore_port == 0U)
     return route_error(srv, reply, 409U, "FAILED_PRECONDITION : missing composite indexes (firestore.missingIndexes) are reported only under the strict profile with Firestore selected; the emulator profile assumes every index, and nothing is reported when Firestore is not selected");
   femu_sbuf_t buf;
@@ -1871,8 +1874,11 @@ static bool missing_indexes_route(femu_server_t *srv, femu_server_route_reply_t 
 
 static bool ttl_sweep_route(femu_server_t *srv, femu_server_route_reply_t *reply, femu_slice_t method,
                             const char *project, femu_i128_t now) {
-  if (!slice_is(method, "POST"))
-    return route_error(srv, reply, 400U, "INVALID_ARGUMENT : a time-to-live sweep is started with POST");
+  if (!slice_is(method, "POST")) {
+    reply->headers[0] = (femu_http_header_t){femu_slice_from_cstr("Allow"), femu_slice_from_cstr("POST")};
+    reply->header_count = 1U;
+    return route_error(srv, reply, 405U, "METHOD_NOT_ALLOWED");
+  }
   if (!srv->bound_firestore_port)
     return route_error(srv, reply, 400U, "FAILED_PRECONDITION : this daemon serves no Firestore backend");
   srv->services.profile.auth_sessions = srv->sessions;
@@ -1894,6 +1900,8 @@ bool femu_control_sessions_route(femu_server_t *srv,
   femu_slice_t m = req->method;
   femu_slice_t p = req->path_raw;
 
+  uint8_t method = femu_ctl_method(m.ptr, m.len);
+  const char *allow = NULL;
   if (slice_is(p, "/v1/firestore/ttl:sweep")) return ttl_sweep_route(srv, reply, m, srv->project_id, now);
   if (slice_is(p, "/v1/firestore/missingIndexes")) return missing_indexes_route(srv, reply, m, NULL);
   if (slice_is(p, "/v1/rules")) {
@@ -1918,7 +1926,8 @@ bool femu_control_sessions_route(femu_server_t *srv,
   if (p.len == cn) {
     if (slice_is(m, "GET")) return reply_session_list(srv, reply, reg);
     if (slice_is(m, "POST")) return create_session(srv, req, reply, reg);
-    return route_error(srv, reply, 404U, "NOT_FOUND");
+    allow = "GET, POST";
+    goto method_error;
   }
 
   /* `/v1/sessions/{name}[/{action}]` (reference `session_route`). Routes of the default session and App Check's
@@ -1947,6 +1956,23 @@ bool femu_control_sessions_route(femu_server_t *srv,
         return route_error(srv, reply, 404U, "NOT_FOUND : no functions runtime is configured");
     }
     femu_slice_t action = femu_slice_from_bytes(rest.ptr + name_len, action_len);
+    if (slice_is(action, "/snapshots") && !femu_ctl_allowed(method, FEMU_CTL_GET, FEMU_CTL_POST, 0))
+      allow = "GET, POST";
+    else if ((slice_is(action, "/reset") || slice_is(action, ":awaitIdle") ||
+              slice_is(action, "/resources:assertQuiescent")) &&
+             method != FEMU_CTL_POST)
+      allow = "POST";
+    else if (slice_is(action, "/faultPlan") && !femu_ctl_allowed(method, FEMU_CTL_GET, FEMU_CTL_PUT, FEMU_CTL_DELETE))
+      allow = "GET, PUT, DELETE";
+    else if (femu_bytes_prefix(action.ptr, action.len, (const uint8_t *)"/snapshots/", 11U, 1U) &&
+             !memchr(action.ptr + 11U, '/', action.len - 11U)) {
+      if (action.len > 19U && path_ends_with(action, ":restore")) {
+        if (method != FEMU_CTL_POST) allow = "POST";
+      } else if (!memchr(action.ptr + 11U, ':', action.len - 11U) && method != FEMU_CTL_DELETE) {
+        allow = "DELETE";
+      }
+    }
+    if (allow) goto method_error;
     if (slice_is(action, "/firestore/ttl:sweep")) return ttl_sweep_route(srv, reply, m, project, now);
     if (slice_is(action, "/firestore/missingIndexes")) return missing_indexes_route(srv, reply, m, project);
     if (slice_is(action, "/faultPlan")) return fault_plan_route(srv, req, reply, (session_t *)find_session(reg, session));
@@ -1986,7 +2012,11 @@ bool femu_control_sessions_route(femu_server_t *srv,
     out_puts(&o, body);
     return route_reply(reply, 200U, &o);
   }
-  return route_error(srv, reply, 404U, "NOT_FOUND");
+  allow = "GET, DELETE";
+method_error:
+  reply->headers[0] = (femu_http_header_t){femu_slice_from_cstr("Allow"), femu_slice_from_cstr(allow)};
+  reply->header_count = 1U;
+  return route_error(srv, reply, 405U, "METHOD_NOT_ALLOWED");
 }
 
 #endif /* !C2PULSE */
