@@ -113,7 +113,7 @@ The Storage operations and `functions.invoke` also accept an HTTP error status f
 
 ### Delays
 
-- For Firestore, Storage, and HTTP or callable functions, `delay` advances the daemon's virtual clock by `seconds` and then runs the operation. The caller does not wait in real time. The move has the effects of any other clock move, such as making scheduled functions due.
+- For Firestore, Storage, and HTTP or callable functions, `delay` advances the daemon's virtual clock by `seconds` and then runs the operation. Firestore uses the advanced clock for the delayed write itself, including `commitTime`, `updateTime` and `REQUEST_TIME`. The caller does not wait in real time. The move has the effects of any other clock move, such as making scheduled functions due.
 - For a background, scheduled or task attempt of `functions.invoke`, `delay` holds the attempt and leaves the clock alone. The attempt runs once the virtual clock has moved by `seconds`, so advance it with `world.clock.advance()`. Until then the attempt counts as running, and `awaitIdle` waits for it.
 
 ### Several rules for one occurrence
@@ -131,7 +131,7 @@ Rules are checked in order, and every rule that matches applies: delays add up, 
 | Field | Content |
 | --- | --- |
 | `plan` | `{ seed, rules }`, with omitted match keys as `null`, or `null` without a plan. |
-| `fired` | The faults that fired, oldest first: `operation`, `occurrence`, `function`, `functionOccurrence` and `action` as text, such as `returnError ABORTED` or `delay 30s`. The newest 1,000 are kept. |
+| `fired` | The faults that fired, oldest first: `operation`, `occurrence`, `function`, `functionOccurrence` and `action` as text, such as `returnError ABORTED` or `delay 30s`. Delay records also include virtual clock readings `before` and `after`. When delays add up, each record shows the same interval for the operation. A held background attempt leaves the two readings equal. The newest 1,000 are kept. |
 | `droppedFired` | How many older records are no longer in `fired`. |
 | `counters` | Occurrences by operation, and by `operation\|function` for Functions, whether or not a rule fired. |
 

@@ -1284,6 +1284,16 @@ static void test_server_infra_fault_engine(void) {
   CHECK(strstr(report, "\"fired\":[{\"operation\":\"storage.read\",\"occurrence\":3,"));
   CHECK(strstr(report, "\"droppedFired\":2,\"counters\":{\"storage.read\":1002}"));
   femu_vclock_init_frozen(&srv->clock, (femu_i128_t){0}, true);
+  /* Exercise the interpreter directly: the control route caps each delay at 31622400. */
+  femu_fault_plan_t *large = femu_fault_create("{\"rules\":["
+                   "{\"match\":{\"operation\":\"firestore.commit\"},\"action\":{\"type\":\"delay\",\"seconds\":9223372036854775807}},"
+                   "{\"match\":{\"operation\":\"firestore.commit\"},\"action\":{\"type\":\"delay\",\"seconds\":9223372036854775807}},"
+                   "{\"match\":{\"operation\":\"firestore.commit\"},\"action\":{\"type\":\"delay\",\"seconds\":5}}]}");
+  CHECK(large != NULL);
+  femu_fault_replace(srv->sessions, femu_slice_from_cstr("default"), large);
+  femu_fault_t overflow = femu_fault_decide(svc, project, "firestore.commit", NULL, NULL);
+  CHECK(overflow.delay == UINT64_MAX && !overflow.delayed_commit);
+  CHECK(femu_i128_cmp(femu_vclock_sample(&srv->clock, (femu_i128_t){0}), (femu_i128_t){0}) == 0);
   si_fault_request(srv, "PUT", "{\"rules\":["
                    "{\"match\":{\"operation\":\"firestore.commit\"},\"action\":{\"type\":\"delay\",\"seconds\":3}},"
                    "{\"match\":{\"operation\":\"firestore.commit\"},\"action\":{\"type\":\"transactionConflict\"}},"

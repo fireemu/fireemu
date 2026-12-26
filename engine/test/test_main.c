@@ -32572,6 +32572,46 @@ static FEMU_TEST_NOINLINE void test_firestore_batchget_does_not_advance_commit(v
   CHECK(femu_services_dispatch_http1(&svc, &req, femu_slice_from_cstr("p1"), now, &arena,
                                      &status, &reason, &type, headers, &count, &body));
   CHECK(status == 200U && strstr((const char *)body.ptr, "\"commitTime\":\"2026-02-01T08:00:00Z\"") != NULL);
+
+  femu_server_t *srv = calloc(1, sizeof(*srv));
+  CHECK(srv && femu_arena_init(&srv->scratch_arena, 65536));
+  strcpy(srv->project_id, "p1");
+  srv->services.project_id = femu_slice_from_cstr("p1");
+  svc.fault_server = srv;
+  femu_vclock_init_frozen(&srv->clock, now, true);
+  si_fault_request(srv, "PUT", "{\"rules\":[{\"match\":{\"operation\":\"firestore.commit\"},\"action\":{\"type\":\"delay\",\"seconds\":3}}]}");
+  req.body = femu_slice_from_cstr("{\"writes\":[{\"update\":{\"name\":\"projects/p1/databases/(default)/documents/items/one\"},"
+      "\"updateTransforms\":[{\"fieldPath\":\"ts\",\"setToServerValue\":\"REQUEST_TIME\"}]}]}");
+  CHECK(femu_services_dispatch_http1(&svc, &req, femu_slice_from_cstr("p1"), now, &arena,
+                                     &status, &reason, &type, headers, &count, &body));
+  CHECK(status == 200 && fsc_has(body, "\"commitTime\":\"2026-02-01T08:00:03Z\""));
+  CHECK(fsc_has(body, "\"updateTime\":\"2026-02-01T08:00:03Z\""));
+  CHECK(fsc_has(body, "\"timestampValue\":\"2026-02-01T08:00:03Z\""));
+  CHECK(strstr(si_fault_request(srv, "GET", ""), "\"before\":\"2026-02-01T08:00:00Z\",\"after\":\"2026-02-01T08:00:03Z\""));
+  uint8_t doc[128], write[160], request[256], stamp[16];
+  size_t dn = m5_pb_cstr(doc, 1, "projects/p1/databases/(default)/documents/items/two");
+  size_t wn = m5_pb_bytes(write, 1, doc, dn);
+  const uint8_t transform[] = {10, 2, 't', 's', 16, 1}; /* FieldTransform { ts, REQUEST_TIME } */
+  wn += m5_pb_bytes(write + wn, 7, transform, sizeof(transform));
+  size_t n = m5_pb_cstr(request, 1, "projects/p1/databases/(default)");
+  n += m5_pb_bytes(request + n, 2, write, wn);
+  uint32_t code;
+  CHECK(femu_services_dispatch_grpc_unary(&svc, femu_slice_from_cstr("/google.firestore.v1.Firestore/Commit"),
+        femu_slice_from_cstr("Bearer owner"), femu_slice_from_bytes(request, n),
+        femu_i128_from_sec_nanos(1769932803LL, 0), &arena, &code, &reason, &body));
+  stamp[0] = 8;
+  size_t sn = 1 + append_varint64(stamp + 1, 1769932806LL);
+  uint8_t value[32], result[64], expected[96];
+  size_t vn = m5_pb_bytes(value, 10, stamp, sn);
+  size_t rn = m5_pb_bytes(result, 1, stamp, sn);
+  rn += m5_pb_bytes(result + rn, 2, value, vn);
+  size_t en = m5_pb_bytes(expected, 1, result, rn);
+  en += m5_pb_bytes(expected + en, 2, stamp, sn);
+  CHECK(code == 0 && body.len == en && !memcmp(body.ptr, expected, en));
+  svc.fault_server = NULL;
+  femu_sessions_destroy(srv->sessions);
+  femu_arena_destroy(&srv->scratch_arena);
+  free(srv);
   femu_arena_destroy(&arena);
   femu_services_destroy(&svc);
   femu_btree_destroy(&tree);

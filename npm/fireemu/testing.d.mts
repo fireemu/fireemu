@@ -439,6 +439,9 @@ export interface FaultRecord {
   readonly function: string | null;
   /** The action as text, such as `returnError ABORTED`, `delay 30s` or `duplicate x2`. */
   readonly action: string;
+  /** Virtual clock readings around the combined delay, present on delay records. */
+  readonly before?: string | null;
+  readonly after?: string | null;
 }
 
 export interface FaultReport {

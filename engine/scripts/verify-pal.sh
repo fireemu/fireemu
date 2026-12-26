@@ -607,6 +607,8 @@ verify_kernel "femu_toml_text_lane" "native/io/femu_toml_text.h" femu_toml_quote
 verify_kernel "femu_toml_datetime_lane" "native/io/femu_toml_datetime.h" femu_toml_fraction_step
 verify_kernel "femu_product_stream_policy_lane" "native/io/femu_product_stream_policy.h" femu_product_stream_policy
 verify_kernel "femu_clock_i128_lane" "native/io/femu_clock.h" femu_i128_cmp_limbs femu_i128_zero femu_i128_from_i64 femu_i128_cmp femu_i128_eq
+verify_kernel "femu_fault_timing" "native/io/femu_fault_plan.c" femu_fault_delay_sum femu_fault_clock_seconds femu_fault_commit_time femu_fault_first_match
+verify_kernel "femu_storage_rules_trace" "native/cel/femu_cel.c" femu_cel_storage_trace
 verify_kernel "femu_fault_plan_lane" "native/io/femu_fault_plan.c" femu_fault_increment femu_fault_slot femu_fault_action_kind
 verify_kernel "femu_clock_euclid_lane" "native/io/femu_clock.c" u64_to_i64_bits div_euclid_i64 rem_euclid_i64
 verify_kernel "femu_control_sessions_lane" "native/io/femu_control_sessions.c" session_id_ok session_api_key_ok session_bucket_bad_at

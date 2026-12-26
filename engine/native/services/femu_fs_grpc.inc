@@ -2309,7 +2309,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
     *out_grpc_status = svc_err_to_grpc_code(svc, auth_err, out_grpc_msg);
     return true;
   }
-  if (fs_grpc_fault(svc, fs_resource_project(resource), fs_fault_operation(rpc), false, out_grpc_status, out_grpc_msg))
+  if (fs_grpc_fault(svc, fs_resource_project(resource), fs_fault_operation(rpc), false, &now, out_grpc_status, out_grpc_msg))
     return true;
   /* The Standard pipeline refusal precedes opening the requested database. */
   if (femu_slice_eq(rpc, femu_slice_from_cstr("ExecutePipeline"))) {
@@ -4200,7 +4200,7 @@ static bool write_stream_step(bool web, femu_services_t *svc,
   bool has_mut = false;
   femu_tx_entry_t *unused_tx = NULL;
   if (wcnt > 0U) {
-    if (fs_grpc_fault(svc, proj, "firestore.commit", web, out_grpc_status, out_grpc_msg)) return true;
+    if (fs_grpc_fault(svc, proj, "firestore.commit", web, &now, out_grpc_status, out_grpc_msg)) return true;
     femu_svc_err_t serr = stage_write_batch(svc, FEMU_FS_ROUTE_WRITE_STREAM,
                                             proj,
                                             db,
@@ -5104,7 +5104,7 @@ bool femu_services_listen_stream_step_to(femu_services_t *svc,
     return true;
   }
 
-  if (has_add && fs_grpc_fault(svc, ls_project, "firestore.read", ls->webchannel, out_grpc_status, out_grpc_msg))
+  if (has_add && fs_grpc_fault(svc, ls_project, "firestore.read", ls->webchannel, &now, out_grpc_status, out_grpc_msg))
     return true;
 
   svc_buf_t wire;
@@ -5836,7 +5836,7 @@ bool femu_services_listen_stream_sync_to(femu_services_t *svc,
     memcpy(rtok_buf + 8U, ls->targets[slots[0]].target_tag8, 8U);
   }
   if (count && fs_grpc_fault(svc, femu_slice_from_cstr(ls->project_id), "firestore.read",
-                             ls->webchannel, out_grpc_status, out_grpc_msg)) return true;
+                             ls->webchannel, &now, out_grpc_status, out_grpc_msg)) return true;
   femu_slice_t rtok = femu_slice_from_bytes(rtok_buf, 16U);
 
   svc_buf_t wire;

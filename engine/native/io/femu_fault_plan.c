@@ -3,6 +3,40 @@
 #include <stddef.h>
 #include <stdint.h>
 
+static inline uint64_t femu_fault_delay_sum(uint64_t total, uint64_t seconds)
+  _ensures(return == (seconds > 18446744073709551615ULL - total ? 18446744073709551615ULL : total + seconds))
+{
+  if (seconds > UINT64_MAX - total) return UINT64_MAX;
+  return total + seconds;
+}
+
+/* Held attempts do not move the daemon clock. */
+static inline uint64_t femu_fault_clock_seconds(bool background, uint64_t delay)
+  _requires(delay <= 18446744073709551615ULL)
+  _ensures(return == (background || delay > 9223372036854775807ULL ? 0 : delay))
+  _ensures(return <= 9223372036854775807ULL)
+{
+  if (background || delay > 9223372036854775807ULL) return 0U;
+  return delay;
+}
+
+/* Only a successful virtual clock move can replace the request timestamp. */
+static inline bool femu_fault_commit_time(bool moved, bool commit, uint64_t seconds)
+  _requires(seconds <= 9223372036854775807ULL)
+  _ensures(return == (moved && commit && seconds > 0))
+{
+  return moved && commit && seconds > 0U;
+}
+
+/* Oldest retained match from this operation, even if it filled the ring. */
+static inline size_t femu_fault_first_match(size_t count, size_t matched)
+  _requires(count <= 1000U)
+  _ensures(return == (matched >= count ? 0 : count - matched))
+{
+  if (matched >= count) return 0U;
+  return count - matched;
+}
+
 /* Count one more, saturating at the largest uint64. */
 uint64_t femu_fault_increment(uint64_t value)
   _ensures(value < 18446744073709551615ULL ==> return == value + 1)
@@ -174,6 +208,7 @@ typedef struct {
   const char *operation, *function;
   uint64_t occurrence, local;
   size_t rule_index;
+  femu_i128_t before, after;
 } record_t;
 
 struct femu_fault_plan {
@@ -348,6 +383,11 @@ void femu_fault_report(const femu_fault_plan_t *p, femu_sbuf_t *b) {
     } else if (kind == 2U) {
       snprintf(text, sizeof(text), "delay %" PRIu64 "s", number(field(action, "seconds")));
       quote(b, text);
+      char before[FEMU_RFC3339_MAX_BYTES], after[FEMU_RFC3339_MAX_BYTES];
+      femu_sbuf_puts(b, ",\"before\":");
+      quote(b, femu_format_control_instant(r->before, before) == FEMU_CLOCK_OK ? before : NULL);
+      femu_sbuf_puts(b, ",\"after\":");
+      quote(b, femu_format_control_instant(r->after, after) == FEMU_CLOCK_OK ? after : NULL);
     } else if (kind == 3U) {
       snprintf(text, sizeof(text), "duplicate x%" PRIu64, number(field(action, "count")));
       quote(b, text);
@@ -397,6 +437,8 @@ femu_fault_t femu_fault_decide(femu_services_t *svc, femu_slice_t project, const
   bool storage = !strncmp(op, "storage.", 8);
   bool invoke = !strcmp(op, "functions.invoke");
   bool background = invoke && event != NULL;
+  size_t matched = 0;
+  bool delay_rule = false;
   for (size_t i = 0; i < rules->u.array_val.count; i++) {
     const femu_json_val_t *rule = &rules->u.array_val.items[i], *m = field(rule, "match");
     const femu_json_val_t *f = field(m, "function");
@@ -408,14 +450,19 @@ femu_fault_t femu_fault_decide(femu_services_t *svc, femu_slice_t project, const
     bool any = type == NULL || type->kind == FEMU_JSON_NULL;
     femu_slice_t word = !any && type->kind == FEMU_JSON_STRING ? type->u.str_val : femu_slice_from_bytes(NULL, 0U);
     record_t *r = &p->records[femu_fault_ring_add(&p->start, &p->count, &p->dropped)];
+    matched++;
     r->operation = global->key;
     r->occurrence = global->value;
     r->local = local ? local->value : 0;
     r->function = local ? local->key + strlen(op) + 1 : NULL;
     r->rule_index = i;
-    uint8_t effect = femu_fault_effect(out.http != 0U, invoke, copies, any, femu_fault_action_kind(any, word.ptr, word.len));
+    uint8_t kind = femu_fault_action_kind(any, word.ptr, word.len);
+    delay_rule |= kind == 2U;
+    uint8_t effect = femu_fault_effect(out.http != 0U, invoke, copies, any, kind);
     if (effect == FEMU_FAULT_COPIES) out.copies += (unsigned)copies;
-    if (effect == FEMU_FAULT_DELAYS) out.delay = background ? seconds : out.delay + seconds;
+    if (effect == FEMU_FAULT_DELAYS) {
+      out.delay = background ? seconds : femu_fault_delay_sum(out.delay, seconds);
+    }
     if (effect < FEMU_FAULT_RETURNS) continue;
     bool returns = effect == FEMU_FAULT_RETURNS;
     uint8_t broken = femu_fault_break_kind(word.ptr, word.len);
@@ -447,8 +494,18 @@ femu_fault_t femu_fault_decide(femu_services_t *svc, femu_slice_t project, const
       }
     }
   }
-  if (out.delay && out.delay <= INT64_MAX && !background)
-    femu_server_fault_delay(srv, (int64_t)out.delay);
+  if (delay_rule) {
+    femu_i128_t before;
+    int64_t seconds = (int64_t)femu_fault_clock_seconds(background, out.delay);
+    bool moved = femu_server_fault_delay(srv, seconds, &before, &out.after);
+    out.delayed_commit = femu_fault_commit_time(moved, !strcmp(op, "firestore.commit"), (uint64_t)seconds);
+    /* Additive delays move the clock once. All matches share that operation's interval. */
+    for (size_t i = femu_fault_first_match(p->count, matched); i < p->count; i++) {
+      record_t *record = &p->records[femu_fault_slot(p->start, i)];
+      record->before = before;
+      record->after = out.after;
+    }
+  }
   return out;
 }
 

@@ -4585,9 +4585,10 @@ static const char *fs_fault_operation(femu_slice_t rpc) {
   }
 }
 
-static bool fs_grpc_fault(femu_services_t *svc, femu_slice_t project, const char *operation, bool webchannel,
+static bool fs_grpc_fault(femu_services_t *svc, femu_slice_t project, const char *operation, bool webchannel, femu_i128_t *now,
                           uint32_t *status, const char **message) {
   femu_fault_t fault = femu_fault_decide(svc, project, operation, NULL, NULL);
+  if (fault.delayed_commit) *now = fault.after;
   uint32_t action = femu_fs_fault_action(fault.http != 0U, fault.drop, webchannel);
   if (action == 0U) return false;
   svc->fault_drop = action == 2U;

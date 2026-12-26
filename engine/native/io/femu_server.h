@@ -647,7 +647,7 @@ size_t femu_server_grpc_stream_pending_bytes(const femu_server_t *srv, femu_grpc
 void femu_server_grpc_stream_notify(femu_server_t *srv, const femu_grpc_stream_route_t *route);
 
 /* Advance the shared daemon clock and settle its timers on the event loop. */
-void femu_server_fault_delay(femu_server_t *srv, int64_t seconds);
+bool femu_server_fault_delay(femu_server_t *srv, int64_t seconds, femu_i128_t *before, femu_i128_t *after);
 femu_clock_err_t femu_server_advance_clock(femu_server_t *srv, femu_i128_t delta, char rfc[FEMU_RFC3339_MAX_BYTES]);
 
 /* --- Extra Routes ---

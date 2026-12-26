@@ -2,6 +2,8 @@
 #include "../../native/services/femu_services.c"
 
 bool nondet_bool(void);
+int64_t nondet_int64(void);
+uint64_t nondet_uint64(void);
 uint32_t nondet_uint32(void);
 uint16_t nondet_uint16(void);
 
@@ -27,13 +29,19 @@ void proof_fs_grpc_fault(void) {
   uint32_t status = previous_status;
   const char *message = previous_message;
 
+  femu_i128_t previous_time = (femu_i128_t){nondet_int64(), nondet_uint64()};
+  femu_i128_t now = previous_time;
+  injected.delayed_commit = nondet_bool();
+  injected.after = (femu_i128_t){nondet_int64(), nondet_uint64()};
   injected.http = nondet_uint16();
   injected.grpc = nondet_uint32();
   injected.drop = nondet_bool();
   injected.message = nondet_bool() ? "injected" : NULL;
 
   femu_slice_t project = {0};
-  bool hit = fs_grpc_fault(&svc, project, "firestore.read", webchannel, &status, &message);
+  bool hit = fs_grpc_fault(&svc, project, "firestore.read", webchannel, &now, &status, &message);
+  femu_i128_t expected = injected.delayed_commit ? injected.after : previous_time;
+  assert(now.hi == expected.hi && now.lo == expected.lo);
   assert(hit == (injected.http != 0U));
   assert(svc.fault_drop == (hit ? injected.drop && !webchannel : previous_drop));
   assert(status == (hit ? injected.grpc : previous_status));

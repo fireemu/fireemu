@@ -2202,6 +2202,8 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
     const char *rpc = fs_rest_transcoded_method(req);
     const char *operation = rpc ? fs_fault_operation(femu_slice_from_cstr(rpc)) : NULL;
     femu_fault_t fault = femu_fault_decide(svc, proj, operation, NULL, NULL);
+    const femu_i128_t request_times[] = {now, fault.after};
+    now = request_times[fault.delayed_commit];
     if (fault.http) {
       svc->fault_drop = fault.drop;
       return reply_json_err(arena, fault.http, fault.http == 503 ? "Service Unavailable" :

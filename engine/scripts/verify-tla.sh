@@ -1062,6 +1062,10 @@ schedule_tlc_violation FirestoreCommitDepth scalar DiagnosticReachable
 schedule_tlc_violation FirestoreCommitDepth partial AllOrNothing
 
 schedule_tlc FaultPlan "$TLC_WORKERS_LIGHT"
+schedule_tlc FaultDelay "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FaultDelay stale Adopted
+schedule_tlc_violation FaultDelay repeat Adopted
+schedule_tlc_violation FaultDelay wrap Adopted
 schedule_tlc FirestoreRealtime "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FirestoreRealtime stale Admission
 schedule_tlc TaskBatchRetry "$TLC_WORKERS_LIGHT"
