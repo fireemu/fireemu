@@ -2639,7 +2639,7 @@ static void wcf_hub(const uint8_t *data, size_t size) {
         run = false;
         break;
       case 5:
-        femu_wc_conn_closed(hub, conn);
+        femu_wc_conn_closed(hub, conn, now);
         run = false;
         break;
       default: {

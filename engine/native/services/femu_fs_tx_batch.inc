@@ -3004,13 +3004,19 @@ static int fs_slice_qsort_cmp(const void *a, const void *b) {
 }
 
 /* BatchGetDocuments answers the found documents first, in name order, then the missing names in
- * name order (reference `local.rs`). Reorders `names` in place; duplicates are kept. */
-static bool fs_batch_get_order(const femu_cow_btree_t *tree, femu_slice_t *names, size_t count, femu_arena_t *arena) {
+ * name order (reference `local.rs`). Reorders `names` in place; each name is returned once. */
+static bool fs_batch_get_order(const femu_cow_btree_t *tree, femu_slice_t *names, size_t *name_count, femu_arena_t *arena) {
+  size_t count = *name_count;
   uint32_t storage = femu_fs_clone_count(count >= 2U, count, SIZE_MAX / sizeof(femu_slice_t));
   if (storage != 1U) return storage == 0U;
   femu_slice_t *missing = (femu_slice_t *)femu_arena_alloc(arena, count * sizeof(femu_slice_t));
   if (missing == NULL) return false;
   qsort(names, count, sizeof(femu_slice_t), fs_slice_qsort_cmp);
+  size_t unique = 1U;
+  for (size_t i = 1U; i < count; i++) {
+    if (!femu_slice_eq(names[unique - 1U], names[i])) names[unique++] = names[i];
+  }
+  *name_count = count = unique;
   size_t found_cnt = 0U;
   for (size_t i = 0U; i < count; i++) {
     bool exists = false;

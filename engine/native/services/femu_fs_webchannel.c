@@ -294,6 +294,7 @@ typedef struct {
 
 struct femu_wc_session {
   bool used;
+  bool opening;
   bool terminated;
   femu_wc_kind_t kind;
   char sid[33];
@@ -304,7 +305,7 @@ struct femu_wc_session {
   size_t project_len;
   char *authorization;
   size_t authorization_len;
-  uint64_t last_seen_ms;
+  uint64_t last_seen_ms, disconnected_ms;
   /* The stream: open until it ended (`stream_end`); its state belongs to the stream ops. */
   bool stream_open;
   bool stream_ended;
@@ -331,6 +332,9 @@ struct femu_wc_session {
   uint64_t held_deadline_ms;
 };
 
+/* One unpublished slot keeps callback pointers stable until the handshake commits. */
+#define WC_SESSION_SLOTS (FEMU_WC_MAX_SESSIONS + 1U)
+
 struct femu_wc_hub {
   bool strict;
   femu_wc_send_fn send;
@@ -343,7 +347,7 @@ struct femu_wc_hub {
   void *access_ctx;
   size_t map_byte_limit;
   size_t process_retained;
-  femu_wc_session_t *sessions; /* FEMU_WC_MAX_SESSIONS slots */
+  femu_wc_session_t *sessions;
   size_t count;
 };
 
@@ -351,7 +355,7 @@ femu_wc_hub_t *femu_wc_hub_create(bool strict, femu_wc_send_fn send, void *send_
                                   void *random_ctx, const femu_wc_stream_ops_t *streams) {
   femu_wc_hub_t *hub = (femu_wc_hub_t *)calloc(1U, sizeof(*hub));
   if (hub == NULL) return NULL;
-  hub->sessions = (femu_wc_session_t *)calloc(FEMU_WC_MAX_SESSIONS, sizeof(femu_wc_session_t));
+  hub->sessions = (femu_wc_session_t *)calloc(WC_SESSION_SLOTS, sizeof(femu_wc_session_t));
   if (hub->sessions == NULL) {
     free(hub);
     return NULL;
@@ -375,7 +379,7 @@ void femu_wc_set_access_hook(femu_wc_hub_t *hub, femu_wc_access_fn hook, void *c
 }
 
 void femu_wc_visit_sessions(femu_wc_hub_t *hub, femu_wc_kind_t kind, femu_wc_visit_fn visit, void *ctx) {
-  for (size_t i = 0U; i < FEMU_WC_MAX_SESSIONS; i++) {
+  for (size_t i = 0U; i < WC_SESSION_SLOTS; i++) {
     femu_wc_session_t *s = &hub->sessions[i];
     if (femu_wc_visit_live(s->used, s->terminated, s->kind == kind)) visit(ctx, hub, s);
   }
@@ -420,13 +424,14 @@ static void close_stream(femu_wc_hub_t *hub, femu_wc_session_t *s) {
   s->stream_state = NULL;
 }
 
-static void send_held(femu_wc_hub_t *hub, femu_wc_session_t *s, const femu_wc_reply_t *reply) {
+static void send_held(femu_wc_hub_t *hub, femu_wc_session_t *s, const femu_wc_reply_t *reply, uint64_t now_ms) {
   bool pending, streaming;
   uint32_t action = femu_wc_held_transition(s->held, s->streaming, reply->action == FEMU_WC_REPLY_HOLD, hub->send != NULL, &pending, &streaming);
   if (action == FEMU_WC_HELD_SKIP) return;
   femu_wc_reply_t part = *reply;
   part.streaming = streaming;
   s->held = pending;
+  if (!pending) s->disconnected_ms = now_ms;
   if (action == FEMU_WC_HELD_CALLBACK) {
     hub->send(hub->send_ctx, s->held_conn, s->held_conn_gen,
               femu_slice_from_bytes(s->origin, s->origin_len), s->held_keep_alive, &part);
@@ -450,27 +455,27 @@ static void terminate_session(femu_wc_hub_t *hub, femu_wc_session_t *s) {
   s->terminated = true;
   s->generation++;
   femu_wc_reply_t empty = text_reply(200U, "OK", "");
-  send_held(hub, s, &empty);
+  send_held(hub, s, &empty, s->last_seen_ms);
   close_stream(hub, s);
   clear_outbound(hub, s);
   clear_maps(s);
 }
 
 static void free_session(femu_wc_hub_t *hub, femu_wc_session_t *s) {
-  if (!s->used) return;
+  if (!s->used && !s->opening) return;
   terminate_session(hub, s);
   free(s->out);
   free(s->maps);
   free(s->project);
   free(s->authorization);
+  if (s->used) hub->count--;
   memset(s, 0, sizeof(*s));
-  hub->count--;
 }
 
 void femu_wc_hub_destroy(femu_wc_hub_t *hub) {
   if (hub == NULL) return;
   hub->send = NULL; /* held connections close with the server */
-  for (size_t i = 0U; i < FEMU_WC_MAX_SESSIONS; i++) free_session(hub, &hub->sessions[i]);
+  for (size_t i = 0U; i < WC_SESSION_SLOTS; i++) free_session(hub, &hub->sessions[i]);
   free(hub->sessions);
   free(hub);
 }
@@ -479,7 +484,7 @@ void femu_wc_hub_destroy(femu_wc_hub_t *hub) {
 static femu_wc_session_t *find_session(femu_wc_hub_t *hub, femu_slice_t sid, femu_wc_kind_t kind, femu_slice_t origin,
                                        uint64_t now_ms) {
   if (sid.len == 0U || sid.len > 32U) return NULL;
-  for (size_t i = 0U; i < FEMU_WC_MAX_SESSIONS; i++) {
+  for (size_t i = 0U; i < WC_SESSION_SLOTS; i++) {
     femu_wc_session_t *s = &hub->sessions[i];
     bool live = s->used && !s->terminated && s->sid_len == sid.len;
     bool same_sid = live && femu_ct_slice_eq(femu_slice_from_bytes((const uint8_t *)s->sid, s->sid_len), sid);
@@ -525,8 +530,10 @@ static bool push_array(femu_wc_hub_t *hub, femu_wc_session_t *s, femu_slice_t pa
   size_t digits = femu_wc_decimal_digits(aid);
   size_t len = femu_wc_outbound_size(digits, payload.len, FEMU_WC_MAX_OUTBOUND_ARRAY_BYTES);
   if (len == 0U) return false;
-  if (!femu_wc_array_fits(len, FEMU_WC_MAX_OUTBOUND_ARRAY_BYTES, s->retained_bytes, FEMU_WC_MAX_UNACKNOWLEDGED_BYTES,
-                          s->out_count, FEMU_WC_MAX_QUEUED_ARRAYS, hub->process_retained,
+  if (!femu_wc_array_fits(len, FEMU_WC_MAX_OUTBOUND_ARRAY_BYTES, s->retained_bytes,
+                          s->kind == FEMU_WC_LISTEN ? FEMU_WC_LISTEN_MAX_BYTES : FEMU_WC_MAX_UNACKNOWLEDGED_BYTES,
+                          s->out_count, s->kind == FEMU_WC_LISTEN ? FEMU_WC_LISTEN_MAX_ARRAYS : FEMU_WC_MAX_QUEUED_ARRAYS,
+                          hub->process_retained,
                           FEMU_WC_MAX_PROCESS_UNACKNOWLEDGED_BYTES)) {
     return false;
   }
@@ -635,7 +642,7 @@ static bool acknowledge(femu_wc_hub_t *hub, femu_wc_session_t *s, uint64_t aid, 
 }
 
 /* Commit each batch before sending it. Only the client can acknowledge it. */
-static void serve_held(femu_wc_hub_t *hub, femu_wc_session_t *s) {
+static void serve_held(femu_wc_hub_t *hub, femu_wc_session_t *s, uint64_t now_ms) {
   if (!s->held) return;
   femu_arena_t arena;
   if (!femu_arena_init(&arena, 4096U)) return;
@@ -643,11 +650,12 @@ static void serve_held(femu_wc_hub_t *hub, femu_wc_session_t *s) {
   size_t first = 0U, count = 0U, units = 0U;
   while (s->held && pending_batch(s, s->held_cursor, &first, &count, &units) && batch_reply(s, first, count, &arena, &r)) {
     s->held_cursor = s->out[first + count - 1U].aid;
-    if (femu_wc_continue(s->streaming, s->stream_ended, s->acknowledged_aid, s->terminal_aid)) {
+    if (femu_wc_window_open(s->held_cursor, s->acknowledged_aid, s->retained_bytes) &&
+        femu_wc_continue(s->streaming, s->stream_ended, s->acknowledged_aid, s->terminal_aid)) {
       r.action = FEMU_WC_REPLY_HOLD;
       s->held_deadline_ms = femu_wc_hold_deadline(s->last_seen_ms, false, 0U, FEMU_WC_KEEPALIVE_MS);
     }
-    send_held(hub, s, &r);
+    send_held(hub, s, &r, now_ms);
   }
   femu_arena_destroy(&arena);
 }
@@ -668,7 +676,7 @@ static void end_stream(femu_wc_hub_t *hub, femu_wc_session_t *s, uint64_t now_ms
   femu_arena_t arena;
   femu_wc_reply_t r;
   if (action == FEMU_WC_END_NOOP && femu_arena_init(&arena, 256U)) {
-    if (noop_reply(s->held_cursor, &arena, &r)) send_held(hub, s, &r);
+    if (noop_reply(s->held_cursor, &arena, &r)) send_held(hub, s, &r, now_ms);
     femu_arena_destroy(&arena);
   }
   terminate_session(hub, s);
@@ -681,7 +689,7 @@ bool femu_wc_session_push(femu_wc_hub_t *hub, femu_wc_session_t *s, femu_slice_t
     return false;
   }
   s->last_seen_ms = now_ms;
-  serve_held(hub, s);
+  serve_held(hub, s, now_ms);
   return true;
 }
 
@@ -701,7 +709,7 @@ void femu_wc_session_fail(femu_wc_hub_t *hub, femu_wc_session_t *s, uint32_t grp
     femu_arena_destroy(&arena);
   }
   end_stream(hub, s, now_ms);
-  serve_held(hub, s);
+  serve_held(hub, s, now_ms);
 }
 
 void femu_wc_session_refuse(femu_wc_hub_t *hub, femu_wc_session_t *s, uint32_t code, const char *message,
@@ -949,9 +957,9 @@ static bool draw_sid(femu_wc_hub_t *hub, bool base64, char out[33], size_t *len)
   }
   out[*len] = '\0';
   /* A collision with a live SID (never with 128 random bits) is refused rather than shared. */
-  for (size_t i = 0U; i < FEMU_WC_MAX_SESSIONS; i++) {
+  for (size_t i = 0U; i < WC_SESSION_SLOTS; i++) {
     const femu_wc_session_t *s = &hub->sessions[i];
-    if (s->used && s->sid_len == *len && memcmp(s->sid, out, *len) == 0) return false;
+    if ((s->used || s->opening) && s->sid_len == *len && memcmp(s->sid, out, *len) == 0) return false;
   }
   return true;
 }
@@ -985,15 +993,18 @@ static void handshake(femu_wc_hub_t *hub, const femu_wc_request_t *req, uint64_t
     *reply = text_reply(500U, "Internal Server Error", "a WebChannel session id cannot be drawn");
     return;
   }
-  if (hub->count >= FEMU_WC_MAX_SESSIONS) {
-    *reply = text_reply(503U, "Service Unavailable", "too many channel sessions");
-    return;
+  femu_wc_session_t *s = NULL, *victim = NULL;
+  for (size_t i = 0U; i < WC_SESSION_SLOTS; i++) {
+    femu_wc_session_t *candidate = &hub->sessions[i];
+    if (candidate->opening) continue;
+    if (!candidate->used) {
+      if (!s) s = candidate;
+    } else if (!candidate->held && (!victim || candidate->disconnected_ms < victim->disconnected_ms)) {
+      victim = candidate;
+    }
   }
-  femu_wc_session_t *s = NULL;
-  for (size_t i = 0U; i < FEMU_WC_MAX_SESSIONS && s == NULL; i++) {
-    if (!hub->sessions[i].used) s = &hub->sessions[i];
-  }
-  if (s == NULL) {
+  if (hub->count < FEMU_WC_MAX_SESSIONS) victim = NULL;
+  if (!s || (hub->count >= FEMU_WC_MAX_SESSIONS && !victim)) {
     *reply = text_reply(503U, "Service Unavailable", "too many channel sessions");
     return;
   }
@@ -1007,8 +1018,7 @@ static void handshake(femu_wc_hub_t *hub, const femu_wc_request_t *req, uint64_t
     *reply = text_reply(500U, "Internal Server Error", "out of memory");
     return;
   }
-  s->used = true;
-  hub->count++;
+  s->opening = true;
   s->kind = req->kind;
   memcpy(s->sid, sid, sid_len + 1U);
   s->sid_len = sid_len;
@@ -1016,11 +1026,16 @@ static void handshake(femu_wc_hub_t *hub, const femu_wc_request_t *req, uint64_t
   s->origin_len = req->origin.len;
   s->project_len = project.len;
   s->authorization_len = authorization.len;
-  s->last_seen_ms = now_ms;
+  s->disconnected_ms = s->last_seen_ms = now_ms;
   s->stream_open = true;
   /* The first message rides along with the handshake. */
   wc_status_t err = {FEMU_GRPC_PERMISSION_DENIED, "App Check token is invalid."};
   bool admitted = !hub->access || hub->access(hub->access_ctx, s, req, true, arena, &err.code, &err.message);
+  if (!admitted && victim) {
+    free_session(hub, s);
+    *reply = error_chunk(err, arena);
+    return;
+  }
   if (!admitted) femu_wc_session_fail(hub, s, err.code, err.message, now_ms);
   if (admitted && !deliver_form(hub, s, f, arena, now_ms, &err)) {
     free_session(hub, s);
@@ -1037,6 +1052,10 @@ static void handshake(femu_wc_hub_t *hub, const femu_wc_request_t *req, uint64_t
     *reply = text_reply(500U, "Internal Server Error", "out of memory");
     return;
   }
+  if (victim) free_session(hub, victim);
+  s->opening = false;
+  s->used = true;
+  hub->count++;
   memcpy(sid_copy, sid, sid_len);
   reply->session_id = femu_slice_from_bytes(sid_copy, sid_len);
 }
@@ -1096,7 +1115,8 @@ static void backchannel(femu_wc_hub_t *hub, femu_wc_session_t *s, const femu_wc_
   /* A newer back channel replaces the held one, which ends without committing anything. */
   s->generation++;
   femu_wc_reply_t empty = text_reply(200U, "OK", "");
-  send_held(hub, s, &empty);
+  send_held(hub, s, &empty, now_ms);
+  s->disconnected_ms = now_ms;
   size_t first = 0U, count = 0U, units = 0U;
   *reply = text_reply(200U, "OK", "");
   if (pending_batch(s, acked, &first, &count, &units)) {
@@ -1106,7 +1126,8 @@ static void backchannel(femu_wc_hub_t *hub, femu_wc_session_t *s, const femu_wc_
     }
     acked = s->out[first + count - 1U].aid;
     reply->streaming = !long_poll;
-    if (!femu_wc_continue(!long_poll, s->stream_ended, s->acknowledged_aid, s->terminal_aid)) return;
+    if (!femu_wc_window_open(acked, s->acknowledged_aid, s->retained_bytes) ||
+        !femu_wc_continue(!long_poll, s->stream_ended, s->acknowledged_aid, s->terminal_aid)) return;
   }
   s->streaming = reply->streaming = !long_poll;
   s->held = true;
@@ -1121,7 +1142,7 @@ static void backchannel(femu_wc_hub_t *hub, femu_wc_session_t *s, const femu_wc_
 /* Removes the sessions that ended for good (terminated, idle without a back channel, or past their terminal
  * delivery), as `purge_idle` and the terminal expiry do. */
 static void purge(femu_wc_hub_t *hub, uint64_t now_ms) {
-  for (size_t i = 0U; i < FEMU_WC_MAX_SESSIONS; i++) {
+  for (size_t i = 0U; i < WC_SESSION_SLOTS; i++) {
     femu_wc_session_t *s = &hub->sessions[i];
     if (!s->used) continue;
     if (!femu_wc_session_keeps(s->terminated, s->stream_ended, s->held, now_ms - s->last_seen_ms, FEMU_WC_SESSION_IDLE_TTL_MS,
@@ -1195,7 +1216,7 @@ void femu_wc_oversized(femu_wc_hub_t *hub, femu_wc_kind_t kind, femu_slice_t que
   femu_slice_t sid;
   if (request_sid(&req, arena, &sid)) {
     /* Only the session this kind and origin may reach (the reference removes by SID alone). */
-    for (size_t i = 0U; i < FEMU_WC_MAX_SESSIONS; i++) {
+    for (size_t i = 0U; i < WC_SESSION_SLOTS; i++) {
       femu_wc_session_t *s = &hub->sessions[i];
       if (s->used && s->kind == kind && femu_svc_same(origin.ptr, origin.len, (const uint8_t *)s->origin, s->origin_len) &&
           femu_svc_same((const uint8_t *)s->sid, s->sid_len, sid.ptr, sid.len)) {
@@ -1208,11 +1229,11 @@ void femu_wc_oversized(femu_wc_hub_t *hub, femu_wc_kind_t kind, femu_slice_t que
 }
 
 void femu_wc_tick(femu_wc_hub_t *hub, uint64_t now_ms) {
-  for (size_t i = 0U; i < FEMU_WC_MAX_SESSIONS; i++) {
+  for (size_t i = 0U; i < WC_SESSION_SLOTS; i++) {
     femu_wc_session_t *s = &hub->sessions[i];
     if (!s->used || !s->held) continue;
     // tmt:ignore[comparison-boundary,comparison-margin:s->held_cursor < ((unsigned long long)(s->next_aid) + 1ULL)] At equality pending_batch finds no later array and sends nothing.
-    if (s->streaming && s->held_cursor < s->next_aid) serve_held(hub, s);
+    if (s->streaming && s->held_cursor < s->next_aid) serve_held(hub, s, now_ms);
     if (!femu_wc_silence_due(s->held, now_ms, s->held_deadline_ms)) continue;
     femu_arena_t arena;
     if (!femu_arena_init(&arena, 256U)) continue;
@@ -1223,7 +1244,7 @@ void femu_wc_tick(femu_wc_hub_t *hub, uint64_t now_ms) {
         r.action = FEMU_WC_REPLY_HOLD;
         s->held_deadline_ms = femu_wc_hold_deadline(now_ms, false, 0U, FEMU_WC_KEEPALIVE_MS);
       }
-      send_held(hub, s, &r);
+      send_held(hub, s, &r, now_ms);
     }
     femu_arena_destroy(&arena);
     s->last_seen_ms = now_ms; /* the response released: `BackchannelBody::release` touches the session */
@@ -1231,12 +1252,13 @@ void femu_wc_tick(femu_wc_hub_t *hub, uint64_t now_ms) {
   purge(hub, now_ms);
 }
 
-void femu_wc_conn_closed(femu_wc_hub_t *hub, const void *conn) {
+void femu_wc_conn_closed(femu_wc_hub_t *hub, const void *conn, uint64_t now_ms) {
   if (hub == NULL || conn == NULL) return;
-  for (size_t i = 0U; i < FEMU_WC_MAX_SESSIONS; i++) {
+  for (size_t i = 0U; i < WC_SESSION_SLOTS; i++) {
     femu_wc_session_t *s = &hub->sessions[i];
     if (femu_wc_detach(s->used, s->held, s->held_conn == conn)) {
       s->held = false;
+      s->disconnected_ms = now_ms;
       s->held_conn = NULL;
       s->generation++;
     }

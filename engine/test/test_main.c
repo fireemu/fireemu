@@ -3861,11 +3861,30 @@ static FEMU_TEST_NOINLINE void test_m3_r2_review_regressions(void) {
   (void)loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   CHECK(strstr((const char *)resp, "404 Not Found") != NULL && srv.store.entry_count == 2U);
 
+  const char *scopes[] = {"other-proj/databases/(default)", "demo-fireemu/databases/other", "demo-fireemu/databases/(default)"};
+  char tokens[3][128];
+  for (size_t i = 0; i < 3; i++) {
+    n = snprintf(req, sizeof req, "POST /v1/projects/%s/documents:beginTransaction HTTP/1.1\r\n"
+                 "Host: localhost\r\nAuthorization: Bearer owner\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}", scopes[i]);
+    CHECK(loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)req, (size_t)n, resp, sizeof resp));
+    const char *token_start = strstr((const char *)resp, "\"transaction\":\"");
+    CHECK(token_start && sscanf(token_start, "\"transaction\":\"%127[^\"]", tokens[i]) == 1);
+  }
+
   n = snprintf(req, sizeof(req),
                "DELETE /emulator/v1/projects/demo-fireemu/databases/(default)/documents HTTP/1.1\r\n"
                "Host: localhost\r\nConnection: close\r\n\r\n");
   (void)loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   CHECK(strstr((const char *)resp, "200 OK") != NULL && srv.store.entry_count == 1U);
+  for (size_t i = 0; i < 3; i++) {
+    char commit_body[200];
+    snprintf(commit_body, sizeof commit_body, "{\"transaction\":\"%s\",\"writes\":[]}", tokens[i]);
+    n = snprintf(req, sizeof req, "POST /v1/projects/%s/documents:commit HTTP/1.1\r\n"
+                 "Host: localhost\r\nAuthorization: Bearer owner\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                 scopes[i], strlen(commit_body), commit_body);
+    CHECK(loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)req, (size_t)n, resp, sizeof resp));
+    CHECK(strstr((const char *)resp, i == 2 ? "409 " : "200 OK"));
+  }
   FILE *wipe_rows = fopen("verification/pict/local-wipe.tsv", "r");
   char row[128];
   CHECK(wipe_rows && fgets(row, sizeof row, wipe_rows));
@@ -8573,9 +8592,9 @@ static FEMU_TEST_NOINLINE void run_pict_firestore_tx_agg_vector(void) {
         femu_slice_t tx_b64 = femu_json_object_get(&jtx, femu_slice_from_cstr("transaction"))->u.str_val;
 
         /* 2. Transactional `:batchGet` pins snapshot & records read key `items/d1` */
-        char bg_body[256];
+        char bg_body[512];
         int bgn = snprintf(bg_body, sizeof(bg_body),
-                           "{\"documents\":[\"projects/p1/databases/(default)/documents/items/d1\"],"
+                           "{\"documents\":[\"projects/p1/databases/(default)/documents/items/d1\",\"projects/p1/databases/(default)/documents/items/d1\",\"projects/p1/databases/(default)/documents/items/absent\",\"projects/p1/databases/(default)/documents/items/absent\"],"
                            "\"transaction\":\"%.*s\"}",
                            (int)tx_b64.len, (const char *)tx_b64.ptr);
         hreq.path_raw = femu_slice_from_cstr("/v1/projects/p1/databases/(default)/documents:batchGet");
@@ -8584,6 +8603,8 @@ static FEMU_TEST_NOINLINE void run_pict_firestore_tx_agg_vector(void) {
             &svc, &hreq, femu_slice_from_cstr("p1"), now, &arena, &st, &rsn, &ct, xh, &xhc, &rbody));
         CHECK(st == 200U);
 
+        femu_json_val_t answers;
+        CHECK(femu_json_parse(rbody, &arena, &answers) == FEMU_JSON_OK && answers.u.array_val.count == 2U);
         if (want_conflict) {
           /* External concurrent mutation on `items/d1`! */
           hreq.method = femu_slice_from_cstr("PATCH");
@@ -9084,7 +9105,23 @@ static FEMU_TEST_NOINLINE void test_m5_e2e_tx_agg_vector_grpc_streaming(void) {
     }
   }
   CHECK(got_wtok1);
+  const char *unrelated[] = {"demo-other/databases/(default)", "demo-m5/databases/other"};
+  for (size_t i = 0; i < 2; ++i) {
+    n = snprintf(req, sizeof(req), "DELETE /emulator/v1/projects/%s/documents HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", unrelated[i]);
+    (void)loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+    CHECK(strstr((const char *)resp, "200 OK"));
+  }
 
+  /* Simulate a blocking hook borrowing the Listen connection during a nested commit. */
+  femu_conn_t *borrowed = NULL;
+  for (size_t ci = 0; ci < srv.conn_high_water; ci++) {
+    femu_conn_t *candidate = &srv.conns[ci];
+    for (size_t si = 0; si < candidate->h2_stream_slots; si++) {
+      if (candidate->h2_streams[si].listen_state) borrowed = candidate;
+    }
+  }
+  CHECK(borrowed);
+  borrowed->paused_reentrant = true;
   /* `Write` Frame 2: create `live/d2` (`v = 25`) over `write_fd` — this MUST ALSO push a live `DocumentChange` to `listen_fd`! */
   uint8_t v25_pb[16], doc_d2[128], wr_d2[144], wreq2[200];
   size_t v25n = m5_pb_val_int(v25_pb, 25LL);
@@ -9105,6 +9142,11 @@ static FEMU_TEST_NOINLINE void test_m5_e2e_tx_agg_vector_grpc_streaming(void) {
   uint8_t wtok2[16];
   memcpy(wtok2, wr2_msg.ptr + 2U, 16U);
 
+  CHECK(borrowed->active);
+  bool deferred = false;
+  for (size_t si = 0; si < borrowed->h2_stream_slots; si++) deferred |= borrowed->h2_streams[si].listen_refresh_due;
+  CHECK(deferred);
+  borrowed->paused_reentrant = false;
   /* Check `listen_fd` immediately received 2 pushed gRPC messages (`DocumentChange(live/d2)` + `TargetChange(NO_CHANGE)`)! */
   m5_h2_pump_collect(listen_fd, &srv, l_rx, &l_rx_len, sizeof(l_rx), 1U, 2U, false, &lcol);
   CHECK(!lcol.got_end_stream && lcol.grpc_msg_count == 2U);
@@ -9123,9 +9165,11 @@ static FEMU_TEST_NOINLINE void test_m5_e2e_tx_agg_vector_grpc_streaming(void) {
 
   /* Multiplex Server-Streaming `BatchGetDocuments` on stream 3 of the SAME `write_fd` (`live/d1`, `live/d2`, `live/missing`) -> 3 gRPC frames! */
   m5_h2_open_grpc_stream(write_fd, &srv, 3U, "/google.firestore.v1.Firestore/BatchGetDocuments", NULL);
-  uint8_t bg3_pb[320];
+  uint8_t bg3_pb[512];
   size_t bg3n = m5_pb_cstr(bg3_pb, 1U, "projects/demo-m5/databases/(default)");
   bg3n += m5_pb_cstr(bg3_pb + bg3n, 2U, "projects/demo-m5/databases/(default)/documents/live/d1");
+  bg3n += m5_pb_cstr(bg3_pb + bg3n, 2U, "projects/demo-m5/databases/(default)/documents/live/d2");
+  bg3n += m5_pb_cstr(bg3_pb + bg3n, 2U, "projects/demo-m5/databases/(default)/documents/live/missing");
   bg3n += m5_pb_cstr(bg3_pb + bg3n, 2U, "projects/demo-m5/databases/(default)/documents/live/d2");
   bg3n += m5_pb_cstr(bg3_pb + bg3n, 2U, "projects/demo-m5/databases/(default)/documents/live/missing");
   m5_h2_send_grpc_msg(write_fd, &srv, 3U, bg3_pb, bg3n, true);
@@ -9158,7 +9202,19 @@ static FEMU_TEST_NOINLINE void test_m5_e2e_tx_agg_vector_grpc_streaming(void) {
   size_t dart_len = 0U;
   m5_h2_pump_collect(dart_fd, &srv, w_rx, &dart_len, sizeof(w_rx), 1U, 4U, false, &wcol);
   CHECK(!wcol.got_end_stream && memmem(wcol.data_concat, wcol.data_len, "live/d1", 7U));
+  femu_conn_t *disconnecting = NULL;
+  for (size_t ci = 0; ci < srv.conn_high_water; ci++) {
+    femu_conn_t *candidate = &srv.conns[ci];
+    if (!candidate->active || candidate == borrowed) continue;
+    for (size_t si = 0; si < candidate->h2_stream_slots; si++) {
+      if (candidate->h2_streams[si].listen_state) disconnecting = candidate;
+    }
+  }
+  CHECK(disconnecting);
+  uint64_t generation = disconnecting->gen;
+  disconnecting->paused_reentrant = true;
   close(dart_fd);
+  femu_server_pump_reentrant_once(&srv, 0);
 
   /* Update `live/d2` to `v = 1` (leaving `v >= 10` filter) and delete `live/d1` via HTTP/1.1 -> `listen_fd` receives diffs! */
   static const char kLeaveFilter[] = "{\"fields\":{\"v\":{\"integerValue\":\"1\"}}}";
@@ -9167,6 +9223,39 @@ static FEMU_TEST_NOINLINE void test_m5_e2e_tx_agg_vector_grpc_streaming(void) {
                "Host: localhost\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
                sizeof(kLeaveFilter) - 1U, kLeaveFilter);
   (void)loopback_exchange(&srv, fport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  CHECK(disconnecting->active && disconnecting->gen == generation);
+  femu_h2_stream_t *pending = NULL;
+  for (size_t si = 0; si < disconnecting->h2_stream_slots; ++si) {
+    if (disconnecting->h2_streams[si].listen_state) pending = &disconnecting->h2_streams[si];
+  }
+  CHECK(pending && pending->listen_refresh_due);
+  static const char signup[] = "POST /identitytoolkit.googleapis.com/v1/accounts:signUp?key=k HTTP/1.1\r\n"
+                               "Host: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+  rlen = loopback_exchange(&srv, fport, (const uint8_t *)signup, sizeof(signup) - 1U, resp, sizeof(resp) - 1U);
+  resp[rlen] = '\0';
+  const char *body = strstr((const char *)resp, "\r\n\r\n");
+  femu_json_val_t user;
+  CHECK(body && femu_json_parse(femu_slice_from_cstr(body + 4), &arena, &user) == FEMU_JSON_OK);
+  const femu_json_val_t *token = femu_json_object_get(&user, femu_slice_from_cstr("idToken"));
+  CHECK(token && token->kind == FEMU_JSON_STRING);
+  char bearer[2048];
+  CHECK(token->u.str_val.len < sizeof(bearer) - 7U);
+  snprintf(bearer, sizeof(bearer), "Bearer %.*s", (int)token->u.str_val.len, token->u.str_val.ptr);
+  bool disabled = srv.services.rules_disabled;
+  srv.services.rules_disabled = false;
+  femu_services_listen_stream_open(&srv.services, pending->listen_state, femu_slice_from_cstr(bearer),
+                                   femu_slice_from_cstr("demo-m5"), cfg.clock_start, &arena);
+  CHECK(femu_services_listen_stream_is_end_user(pending->listen_state));
+  n = snprintf(req, sizeof(req), "POST /v1/firestore/listen:expire HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer %s\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}", srv.control_token);
+  (void)loopback_exchange(&srv, cport, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+  srv.services.rules_disabled = disabled;
+  CHECK(pending->listen_expire_due);
+  femu_server_close_conn(&srv, disconnecting);
+  femu_server_pump_reentrant_once(&srv, 0);
+  CHECK(disconnecting->active && disconnecting->close_deferred && pending->listen_state);
+  disconnecting->paused_reentrant = false;
+  for (unsigned i = 0; i < 10 && disconnecting->active; i++) (void)femu_server_step(&srv, 10);
+  CHECK(!disconnecting->active);
   m5_h2_pump_collect(listen_fd, &srv, l_rx, &l_rx_len, sizeof(l_rx), 1U, 2U, false, &lcol);
   CHECK(!lcol.got_end_stream && lcol.grpc_msg_count == 2U && lcol.data_concat[5] == 0x1AU); /* field 3: DocumentChange */
 
@@ -9177,6 +9266,7 @@ static FEMU_TEST_NOINLINE void test_m5_e2e_tx_agg_vector_grpc_streaming(void) {
   m5_h2_pump_collect(listen_fd, &srv, l_rx, &l_rx_len, sizeof(l_rx), 1U, 2U, false, &lcol);
   CHECK(!lcol.got_end_stream && lcol.grpc_msg_count == 2U && lcol.data_concat[5] == 0x22U); /* field 4: DocumentDelete */
 
+  borrowed->paused_reentrant = true;
   /* Trigger Control `snapshots/snap_live:restore`: open `Listen` stream on `listen_fd` MUST immediately abort with `grpc-status: 10` (`ABORTED`)! */
   n = snprintf(req, sizeof(req),
                "POST /v1/sessions/default/snapshots/snap_live:restore HTTP/1.1\r\nHost: localhost\r\n"
@@ -9186,6 +9276,13 @@ static FEMU_TEST_NOINLINE void test_m5_e2e_tx_agg_vector_grpc_streaming(void) {
   CHECK(strstr((const char *)resp, "200 OK") != NULL);
   CHECK(strstr((const char *)resp, "\"name\":\"snap_live\",\"restored\":true") != NULL);
 
+  CHECK(borrowed->active);
+  bool abort_due = false;
+  for (size_t si = 0; si < borrowed->h2_stream_slots; ++si) {
+    if (borrowed->h2_streams[si].listen_state) abort_due = borrowed->h2_streams[si].bidi_abort_due;
+  }
+  CHECK(abort_due);
+  borrowed->paused_reentrant = false;
   m5_h2_pump_collect(listen_fd, &srv, l_rx, &l_rx_len, sizeof(l_rx), 1U, 0U, true, &lcol);
   CHECK(lcol.got_end_stream && lcol.grpc_status == FEMU_GRPC_ABORTED);
 

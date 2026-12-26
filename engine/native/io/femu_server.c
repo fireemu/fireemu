@@ -588,7 +588,12 @@ static void conn_release_socket(femu_server_t *srv, femu_conn_t *c) {
 }
 
 static void conn_close(femu_server_t *srv, femu_conn_t *c) {
-  if (!c->active) return;
+  uint8_t action = srv_close_action(c->active, c->paused_reentrant);
+  if (!action) return;
+  if (action == 1U) {
+    c->close_deferred = true;
+    return;
+  }
   conn_detach_work(srv, c);
   conn_release_socket(srv, c);
   tx_wait_abandon(srv, &c->paused_tx_lock, &c->tx_wait_owner, &c->tx_wait_deadline_ms);
@@ -1285,7 +1290,8 @@ static bool enforce_admission_or_reply(femu_server_t *srv,
                                         NULL, 0U);
 }
 
-static void abort_active_h2_bidi_streams(femu_server_t *srv, const femu_conn_t *exclude_flush);
+static void abort_active_h2_bidi_streams(femu_server_t *srv, const femu_conn_t *exclude_flush,
+                                         const femu_slice_t *project, const femu_slice_t *database);
 static void notify_active_h2_listen_streams(femu_server_t *srv, const femu_conn_t *exclude_flush);
 
 /* The reference serves Identity Toolkit, Secure Token and the Auth emulator routes on the same socket as
@@ -2061,7 +2067,7 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
       if (srv->product_ops[i] == &femu_rtdb_product_ops)
         femu_rtdb_server_reset_scope(srv->product_ctx[i], femu_slice_from_bytes(NULL, 0U), false);
     }
-    abort_active_h2_bidi_streams(srv, c);
+    abort_active_h2_bidi_streams(srv, c, NULL, NULL);
     femu_timer_queue_init(&srv->timers);
     if (srv->fn_rt != NULL &&
         !femu_fn_runtime_reset_epoch_and_respawn(srv->fn_rt, true, wait_for_fn)) {
@@ -2298,7 +2304,7 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
       /* Flushing a Listen stream can rewind the request arena. Keep the validated name in this frame. */
       femu_restore_name_t restored_name = femu_restore_save_name(sname);
       warn_listener_rewind(srv, restore_clock.current, restore_clock.restored);
-      abort_active_h2_bidi_streams(srv, c);
+      abort_active_h2_bidi_streams(srv, c, NULL, NULL);
       srv->clock = next_clock;
       femu_ps_port_clock_changed(srv);
       femu_i128_t now = femu_vclock_sample(&srv->clock, reading);
@@ -2531,7 +2537,7 @@ static bool collect_clear_keys_cb(femu_slice_t key, femu_slice_t val, void *user
   return !srv_clear_batch_full(ctx->count);
 }
 
-static bool clear_scoped_documents(femu_server_t *srv, femu_slice_t proj, femu_slice_t db) {
+static bool clear_scoped_documents(femu_server_t *srv, femu_conn_t *c, femu_slice_t proj, femu_slice_t db) {
   char pfx[256];
   char pfx_end[256];
   int n = snprintf(pfx, sizeof(pfx), "projects/%.*s/databases/%.*s/documents/",
@@ -2572,7 +2578,7 @@ static bool clear_scoped_documents(femu_server_t *srv, femu_slice_t proj, femu_s
   }
   femu_btree_adopt_fork(&srv->store, &wiped);
   femu_fs_timeline_reset_database(&srv->services, project, database, true);
-  femu_services_bump_incarnation(&srv->services);
+  abort_active_h2_bidi_streams(srv, c, &project, &database);
   return true;
 }
 
@@ -2841,12 +2847,11 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
     if (!local_wipe && !enforce_admission_or_reply(srv, c, req, false, true)) {
       return;
     }
-    if (!clear_scoped_documents(srv, rp.segments[3], rp.segments[5])) {
+    if (!clear_scoped_documents(srv, c, rp.segments[3], rp.segments[5])) {
       send_http1_json(srv, c, 500U, "Internal Server Error",
                       "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", ka);
       return;
     }
-    abort_active_h2_bidi_streams(srv, c);
     if (!c->active) return; /* Ending a sibling stream closed the connection and freed the request, `origin` included. */
     femu_http_header_t headers[FEMU_CORS_MAX_HEADERS];
     size_t count = local_wipe ? with_cors_headers(headers, origin) : 0U;
@@ -3225,14 +3230,14 @@ static size_t grpc_appcheck_denial_header(const femu_h2_stream_t *st, uint32_t s
 }
 
 static bool refresh_listen_stream(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_t *st, femu_i128_t now);
+static void close_bidi_stream_with_status(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_t *st,
+                                          uint32_t grpc_status, const char *msg);
 
 /* Emit flow-controlled gRPC response (`HEADERS` + chunked `DATA` + optional `TRAILERS`), splitting
  * `DATA` across `min(peer_conn_window, stream_peer_window, peer_max_frame_size)` so small windows
  * never deadlock, and keeping bidirectional (`Listen` / `Write`) streams open until closed! */
 static void try_flush_h2_stream_response(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_t *st) {
-  if (!c->active || !st->active || !st->resp_waiting_window) {
-    return;
-  }
+  if (srv_h2_flush_action(c->active, st->active, st->resp_waiting_window, st->bidi_abort_due) != 2U) return;
   if (!st->resp_headers_sent) {
     if (st->is_rest) {
       uint8_t *hdr = st->rest_resp_hdr;
@@ -3552,6 +3557,23 @@ static void close_bidi_stream_with_status(femu_server_t *srv,
                                           femu_h2_stream_t *st,
                                           uint32_t grpc_status,
                                           const char *msg) {
+  if (st->bidi_abort_due) {
+    st->bidi_abort_due = false;
+    /* Preserve exact gRPC Length-Prefixed-Message boundary even across `memmove` compactions:
+     * - `resp_frame_rem == 0` means no message is partially emitted on the wire -> release
+     *   `resp_wire` immediately so `ABORTED` trailers flush even when peer window is 0!
+     * - `resp_frame_rem > 0` means `resp_frame_rem` bytes remain of an already-started gRPC
+     *   message -> drop all subsequent unsent messages (`resp_wire_len = pos + resp_frame_rem`)
+     *   so `try_flush_h2_stream_response` completes that frame and then sends `ABORTED`! */
+    if (st->resp_wire != NULL) {
+      if (srv_abort_drops_output(st->resp_frame_rem, st->resp_wire_len, st->resp_wire_pos)) {
+        h2_stream_release_resp_wire(srv, st);
+      } else {
+        st->resp_wire_len = st->resp_wire_pos + st->resp_frame_rem;
+      }
+    }
+    femu_listen_backlog_drop(&st->listen_backlog, &srv->listen_backlog_bytes);
+  }
   /* A stream that ends (a reset of the session included) while a write of it is held drops it. */
   tx_wait_abandon(srv, &st->paused_tx_lock, &st->tx_wait_owner, &st->tx_wait_deadline_ms);
   st->bidi_close_after_data = true;
@@ -3565,8 +3587,9 @@ static void close_bidi_stream_with_status(femu_server_t *srv,
   try_flush_h2_stream_response(srv, c, st);
 }
 
-static void abort_active_h2_bidi_streams(femu_server_t *srv, const femu_conn_t *exclude_flush) {
-  femu_fs_webchannel_abort(srv);
+static void abort_active_h2_bidi_streams(femu_server_t *srv, const femu_conn_t *exclude_flush,
+                                         const femu_slice_t *project, const femu_slice_t *database) {
+  femu_fs_webchannel_abort(srv, project, database);
   for (size_t ci = 0U; ci < srv->max_conns; ci++) {
     femu_conn_t *oc = &srv->conns[ci];
     /* A product's streams are its own: the session reset is Firestore's. */
@@ -3575,20 +3598,9 @@ static void abort_active_h2_bidi_streams(femu_server_t *srv, const femu_conn_t *
     for (size_t si = 0U; si < oc->h2_stream_slots && oc->active; si++) {
       femu_h2_stream_t *ost = &oc->h2_streams[si];
       if (srv_bidi_abortable(ost->active, ost->is_bidi, ost->bidi_close_after_data)) {
-        /* Preserve exact gRPC Length-Prefixed-Message boundary even across `memmove` compactions:
-         * - `resp_frame_rem == 0` means no message is partially emitted on the wire -> release
-         *   `resp_wire` immediately so `ABORTED` trailers flush even when peer window is 0!
-         * - `resp_frame_rem > 0` means `resp_frame_rem` bytes remain of an already-started gRPC
-         *   message -> drop all subsequent unsent messages (`resp_wire_len = pos + resp_frame_rem`)
-         *   so `try_flush_h2_stream_response` completes that frame and then sends `ABORTED`! */
-        if (ost->resp_wire != NULL) {
-          if (srv_abort_drops_output(ost->resp_frame_rem, ost->resp_wire_len, ost->resp_wire_pos)) {
-            h2_stream_release_resp_wire(srv, ost);
-          } else {
-            ost->resp_wire_len = ost->resp_wire_pos + ost->resp_frame_rem;
-          }
-        }
-        femu_listen_backlog_drop(&ost->listen_backlog, &srv->listen_backlog_bytes);
+        if (project && !femu_services_stream_matches_database(ost->listen_state, ost->write_state, *project, *database)) continue;
+        ost->bidi_abort_due = true;
+        if (oc->paused_reentrant) continue;
         close_bidi_stream_with_status(srv, oc, ost, FEMU_GRPC_ABORTED, "the session was reset");
         touched = true;
       }
@@ -3650,7 +3662,12 @@ static size_t expire_h2_listen_streams(femu_server_t *srv, bool force_all, femu_
       }
       bool due = force_all ? femu_services_listen_stream_is_end_user(ost->listen_state)
                            : femu_services_listen_stream_deadline_reached(&srv->services, ost->listen_state, now);
-      if (!due) continue;
+      if (!due || ost->listen_expire_due) continue;
+      if (oc->paused_reentrant) {
+        ost->listen_expire_due = true;
+        expired++;
+        continue;
+      }
       close_bidi_stream_with_status(srv, oc, ost, FEMU_GRPC_INTERNAL, "the stream reached its one-hour lifetime");
       expired++;
       touched = true;
@@ -3675,7 +3692,7 @@ static void notify_active_h2_listen_streams(femu_server_t *srv, const femu_conn_
                                 ost->listen_state != NULL)) {
         continue;
       }
-      if (femu_listen_defer_refresh(ost->resp_wire_pos, ost->resp_wire_len, ost->listen_backlog != NULL)) {
+      if (oc->paused_reentrant || femu_listen_defer_refresh(ost->resp_wire_pos, ost->resp_wire_len, ost->listen_backlog != NULL)) {
         ost->listen_refresh_due = true;
       } else if (refresh_listen_stream(srv, oc, ost, now)) {
         touched = true;
@@ -3783,6 +3800,10 @@ static bool bidi_stream_input_refused(femu_server_t *srv, femu_conn_t *c, femu_h
 static void process_bidi_stream_data(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_t *st, bool buffered_input) {
   st->write_check_after_input = false;
   if (!c->active || !st->active || st->bidi_close_after_data || st->paused_tx_lock) return;
+  if (st->bidi_abort_due) {
+    close_bidi_stream_with_status(srv, c, st, FEMU_GRPC_ABORTED, "Firestore state was cleared.");
+    return;
+  }
   /* A held write being dispatched again is answered before anything that arrived behind it. */
   const bool resuming_held = st->tx_wait_owner != 0ULL;
   if (!resuming_held && bidi_stream_input_refused(srv, c, st)) return;
@@ -5151,7 +5172,7 @@ femu_wire_err_t femu_server_parse_http1(femu_server_t *srv, femu_conn_t *c, size
 }
 
 static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t generation) {
-  while (c->active && !c->close_after_write && !c->pending_rest_tx && !output_holds_input(c) && !c->paused_fn_proxy && !c->paused_await_idle &&
+  while (c->active && !c->close_deferred && !c->close_after_write && !c->pending_rest_tx && !output_holds_input(c) && !c->paused_fn_proxy && !c->paused_await_idle &&
          !c->deferred_control && !c->paused_tx_lock && !webchannel_input_paused(c) && c->rlen > 0U) {
     c->cors_reply = false; /* Each request decides its own; a held reply was sent before the next one is read. */
     bool is_st_head = c->is_storage_port ||
@@ -5441,6 +5462,10 @@ static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c) {
   drain_http1_requests(srv, c, generation);
   if (c->active && c->gen == generation) {
     c->paused_reentrant = false;
+    if (c->close_deferred && srv_close_action(c->active, c->paused_reentrant) == 2U) {
+      conn_close(srv, c);
+      return;
+    }
     if (storage && c->close_after_write) {
       free(c->rbuf);
       c->rbuf = NULL;
@@ -6691,7 +6716,7 @@ void femu_server_close_endpoints(femu_server_t *srv) {
     femu_conn_t *c = &srv->conns[i];
     /* A paused handler still borrows request bytes. End its reply now and release its buffers when it unwinds. */
     if (c->paused_reentrant && c->fd >= 0) (void)shutdown(c->fd, SHUT_WR);
-    else conn_close(srv, c);
+    conn_close(srv, c);
   }
   for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) release_watched_fd(srv, &srv->product_listen_fd[i], true);
   release_companions(srv);
@@ -6954,6 +6979,10 @@ static void resume_deferred_requests(femu_server_t *srv) {
   size_t limit = srv->conn_high_water < srv->max_conns ? srv->conn_high_water : srv->max_conns;
   for (size_t i = 0U; i < limit && !srv->stop_requested; i++) {
     femu_conn_t *c = &srv->conns[i];
+    if (c->close_deferred && srv_close_action(c->active, c->paused_reentrant) == 2U) {
+      conn_close(srv, c);
+      continue;
+    }
     uint8_t action = srv_resume_conn(c->active, c->paused_reentrant, c->deferred_control, srv->nested_pump,
                                      srv->admission_closed_for_startup, c->paused_tx_lock, c->proto == FEMU_CONN_PROTO_H2C);
     if (action == 1U || action == 2U) {
@@ -6966,6 +6995,24 @@ static void resume_deferred_requests(femu_server_t *srv) {
     bool any = false;
     for (size_t s = 0U; s < c->h2_stream_slots && c->active; s++) {
       femu_h2_stream_t *st = &c->h2_streams[s];
+      if (st->bidi_abort_due && srv_bidi_abortable(st->active, st->is_bidi, st->bidi_close_after_data)) {
+        close_bidi_stream_with_status(srv, c, st, FEMU_GRPC_ABORTED, "the session was reset");
+        any = true;
+        continue;
+      }
+      if ((st->listen_expire_due || st->listen_refresh_due) &&
+          srv_listen_expirable(st->active, st->is_bidi, st->bidi_is_listen, st->bidi_close_after_data, st->listen_state != NULL)) {
+        if (st->listen_expire_due) {
+          st->listen_expire_due = st->listen_refresh_due = false;
+          close_bidi_stream_with_status(srv, c, st, FEMU_GRPC_INTERNAL, "the stream reached its one-hour lifetime");
+          any = true;
+          continue;
+        }
+        if (!femu_listen_defer_refresh(st->resp_wire_pos, st->resp_wire_len, st->listen_backlog != NULL)) {
+          any = true;
+          if (!settle_listen_refresh(srv, c, st)) continue;
+        }
+      }
       uint8_t step = srv_resume_stream(st->active, st->paused_tx_lock, st->write_token_deadline_ms != 0U, st->is_bidi,
                                        st->is_rest);
       if (step == 0U) continue;
@@ -7096,7 +7143,7 @@ bool femu_server_turn_end(femu_server_t *srv, int timeout_ms) {
     } else if (srv->fn_rt != NULL &&
                femu_fn_runtime_handle_io_event(srv->fn_rt, ud, evs[i].events)) {
       continue;
-    } else if (is_valid_conn_udata(srv, ud)) {
+    } else if (is_valid_conn_udata(srv, ud) && !((const femu_conn_t *)ud)->paused_reentrant) {
       femu_conn_t *c = (femu_conn_t *)ud;
       if (c->active && (evs[i].events & (FEMU_EV_READ | FEMU_EV_EOF | FEMU_EV_ERROR)) != 0U) {
         on_conn_readable(srv, c);

@@ -3163,7 +3163,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
       return true;
     }
 
-    if (!fs_batch_get_order(rtree, dnames, dcnt, arena)) {
+    if (!fs_batch_get_order(rtree, dnames, &dcnt, arena)) {
       if (femu_fs_grpc_clear_read(minted_tx, rtx != NULL)) tx_slot_clear(rtx);
       *out_grpc_status = FEMU_GRPC_INTERNAL;
       *out_grpc_msg = "Out of memory";
@@ -4370,6 +4370,16 @@ struct femu_grpc_listen_stream {
   uint32_t target_capacity;
   listen_target_t *targets;
 };
+
+bool femu_services_stream_matches_database(const femu_grpc_listen_stream_t *ls, const femu_grpc_write_stream_t *ws,
+                                           femu_slice_t project, femu_slice_t database) {
+  if (!ls && !ws) return false;
+  const char *proj = ls ? ls->project_id : ws->project_id;
+  const char *db = ls ? ls->database_id : ws->database_id;
+  return proj && db &&
+         femu_svc_same(project.ptr, project.len, (const uint8_t *)proj, ls ? ls->project_id_len : ws->project_id_len) &&
+         femu_svc_same(database.ptr, database.len, (const uint8_t *)db, ls ? ls->database_id_len : ws->database_id_len);
+}
 
 void femu_services_grpc_stream_bind_appcheck(femu_grpc_listen_stream_t *listen, femu_grpc_write_stream_t *write,
                                            femu_grpc_appcheck_context_t *context) {

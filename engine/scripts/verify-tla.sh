@@ -512,6 +512,10 @@ schedule_tlc_violation PubsubSnapshotClock noWake Wake
 schedule_tlc ListenBoundary "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation ListenBoundary EarlyAdd Consistent
 schedule_tlc_violation ListenBoundary LateClose LastVersion
+schedule_tlc FsDeliveryWindow "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FsDeliveryWindow window Bound
+schedule_tlc_violation FsDeliveryWindow free Lifetime
+schedule_tlc_violation FsDeliveryWindow clear Isolation
 schedule_tlc ListenCoalescing "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation ListenCoalescing Forget FinalValue
 schedule_tlc_violation ListenCoalescing Mix Snapshot

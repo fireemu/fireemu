@@ -194,6 +194,8 @@ typedef struct {
   bool is_bidi;
   bool bidi_is_listen;
   bool listen_refresh_due;
+  bool bidi_abort_due;
+  bool listen_expire_due;
   bool bidi_close_after_data;
   uint32_t bidi_close_status;
   /* A product route's status messages echo resource names and documentation links (Pub/Sub's run past 200 bytes). */
@@ -245,6 +247,7 @@ typedef struct {
   bool paused_fn_proxy;
   bool paused_await_idle;
   bool paused_reentrant;
+  bool close_deferred;
   bool deferred_control; /* The outer event loop owns the unconsumed control request. */
   /* The HTTP/1.1 request at the head of `rbuf` writes documents another transaction holds locks on:
    * it is not consumed, and is dispatched again after a release or a poll until its wait ends at
@@ -739,7 +742,7 @@ bool femu_fs_webchannel_resume_pending(femu_server_t *srv);
 void femu_fs_webchannel_tick(femu_server_t *srv);
 size_t femu_fs_webchannel_listeners(void *webchannel);
 void femu_fs_webchannel_notify(femu_server_t *srv, femu_i128_t now);
-void femu_fs_webchannel_abort(femu_server_t *srv);
+void femu_fs_webchannel_abort(femu_server_t *srv, const femu_slice_t *project, const femu_slice_t *database);
 void femu_fs_webchannel_conn_closed(femu_server_t *srv, femu_conn_t *c);
 void femu_fs_webchannel_destroy(femu_server_t *srv);
 /* femu_rules_report.c */

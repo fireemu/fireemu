@@ -1141,6 +1141,8 @@ femu_slice_t femu_firestore_grpc_appcheck_project(const char *operation, femu_sl
 bool femu_services_grpc_admit_appcheck(femu_services_t *svc, femu_grpc_appcheck_context_t *context,
                                       femu_slice_t auth_header, femu_slice_t project, femu_i128_t now,
                                       femu_arena_t *arena, uint32_t *status, const char **message);
+bool femu_services_stream_matches_database(const femu_grpc_listen_stream_t *ls, const femu_grpc_write_stream_t *ws,
+                                           femu_slice_t project, femu_slice_t database);
 void femu_services_grpc_stream_bind_appcheck(femu_grpc_listen_stream_t *listen, femu_grpc_write_stream_t *write,
                                            femu_grpc_appcheck_context_t *context);
 
