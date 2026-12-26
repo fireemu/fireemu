@@ -81,7 +81,14 @@ static inline bool femu_fs_listen_rebind(bool active, uint64_t saved, uint64_t g
   return active && saved != generation;
 }
 
-/* 明示的な並べ替えには両方のトランスポートで同じインデックス検査を適用する。 */
+/* A field override applies to filters even without explicit ordering. */
+static inline bool femu_fs_listen_index_gate(bool strict, bool ordered, bool filtered)
+  _ensures(return == (strict && (ordered || filtered)))
+{
+  return strict && (ordered || filtered);
+}
+
+/* Explicit ordering has additional validation before the index gate. */
 static inline bool femu_fs_listen_ordered_query(bool strict, size_t order_count)
   _ensures(return == (strict && order_count != 0))
 {

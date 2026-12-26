@@ -123,7 +123,7 @@ def scenario(desc, case, suffix):
             conn.close()
 
 
-def run(binary, reference, case, suffix):
+def run(binary, reference, case, suffix, check=scenario):
     with tempfile.TemporaryDirectory(prefix="femu-ps-reset-") as tmp:
         root = Path(tmp)
         config, ready, log = (root / name for name in ("config.json", "ready.json", "daemon.log"))
@@ -135,7 +135,7 @@ def run(binary, reference, case, suffix):
         with log.open("wb") as output:
             with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=output, stderr=output, cwd=tmp) as child:
                 try:
-                    return scenario(wait_ready(child, ready, log), case, suffix)
+                    return check(wait_ready(child, ready, log), case, suffix)
                 finally:
                     child.stdin.close()
                     try:

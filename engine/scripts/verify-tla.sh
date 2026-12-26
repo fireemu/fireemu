@@ -1159,6 +1159,14 @@ schedule_tlc_violation RunnerResume disabled Resumed
 schedule_tlc IsolatedBudget "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation IsolatedBudget stale Cold
 schedule_tlc_violation IsolatedBudget timer Preserved
+schedule_tlc DefaultSnapshot "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation DefaultSnapshot filternamed NoRevival
+schedule_tlc_violation DefaultSnapshot countdatabase Budget
+schedule_tlc_violation DefaultSnapshot preparetokens Atomic
+schedule_tlc TopicGeneration "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation TopicGeneration checkgeneration NoStaleDelivery
+schedule_tlc MissingParents "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation MissingParents trackparents Serializable
 # femu-registry-end
 if [ "$TLA_SELECTED" -eq 0 ]; then
   echo "verify-tla: shard $TLA_SHARD/$TLA_SHARDS holds none of the $TLA_ENTRIES registered configurations" >&2

@@ -237,6 +237,7 @@ bool femu_services_mint_uuid_v4(femu_arena_t *arena, femu_slice_t *out_tok) {
 /* --- Services Lifecycle & Unified O(1) CoW Snapshot Hooks --- */
 
 struct femu_tx_query_rec {
+  femu_slice_t missing_collection;
   femu_structured_query_t sq;
   femu_slice_t req_fields[5];
   size_t req_field_count;
@@ -1302,7 +1303,7 @@ femu_store_err_t femu_services_checkpoint(femu_services_t *svc, femu_slice_t nam
   femu_fs_timeline_t *captured = NULL;
   femu_cow_btree_t storage;
   bool has_timeline = femu_fs_timeline_capture(svc, NULL, &captured);
-  bool has_storage = has_timeline && femu_session_scope_stage_default_storage(svc, &storage);
+  bool has_storage = has_timeline && femu_session_scope_stage_default(svc, FEMU_SESSION_TREE_STORAGE, &svc->storage_store, &storage);
   rules_snapshot_t *rules = has_storage ? rules_snapshot_prepare(svc, NULL, NULL) : NULL;
   femu_fs_admin_t *admin = rules ? femu_fs_admin_capture_where(svc->fs_admin, femu_session_default_owns, svc) : NULL;
   bool has_tokens = admin && femu_appcheck_capture_dynamic_tokens(svc->appcheck, (size_t)slot);
@@ -1357,12 +1358,14 @@ femu_store_err_t femu_services_restore(femu_services_t *svc, femu_slice_t name, 
   femu_fs_timeline_t *restored = NULL;
   rules_snapshot_t *rules = has_named ? rules_snapshot_prepare(svc, svc->snap_rules[slot], NULL) : NULL;
   femu_fs_admin_t *admin = NULL;
-  /* The last step that can fail; the named sessions' rows of the Admin catalog stay. */
+  /* Named sessions keep their Admin rows. App Check allocates before swapping and is the last fallible step. */
   bool has_history = rules && femu_fs_timeline_clone_list(svc->snap_fs_timelines[slot], &restored) &&
                      femu_fs_admin_prepare_restore_where(svc, svc->snap_fs_admin[slot], femu_session_default_owns, svc, &admin);
+  bool ready = has_history && femu_appcheck_restore_dynamic_tokens(svc->appcheck, (size_t)slot);
   uint32_t release;
-  femu_store_err_t status = femu_svc_restore_status(has_auth, has_storage, has_named, has_history, &release);
+  femu_store_err_t status = femu_svc_restore_status(has_auth, has_storage, has_named, ready, &release);
   if (status != FEMU_STORE_OK) {
+    femu_fs_admin_destroy(admin);
     femu_fs_timeline_list_destroy(restored);
     rules_snapshot_free(rules);
     if (release) femu_btree_destroy(&auth_next);
@@ -1409,8 +1412,6 @@ femu_store_err_t femu_services_restore(femu_services_t *svc, femu_slice_t name, 
   femu_fs_timeline_replace(svc, NULL, restored, !rewind);
   femu_fs_admin_commit_restore_where(svc, femu_session_default_owns, svc, admin);
   femu_services_bump_incarnation(svc);
-  /* Replaces the dynamic debug tokens; the rotation after it drops the replaced state's observations. */
-  (void)femu_appcheck_restore_dynamic_tokens(svc->appcheck, (size_t)slot);
   femu_appcheck_rotate_epochs(svc->appcheck); /* Tokens issued before a restore stop verifying */
   femu_oidc_used_forget_daemon(svc->oidc_used); /* As for a reset (`restore_into` binds the live generation) */
   svc->oidc_daemon_generation++;

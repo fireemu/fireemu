@@ -458,7 +458,7 @@ uint64_t femu_session_snapshots_bytes(const femu_session_snapshots_t *snaps) {
 uint16_t femu_session_scope_capture_with_pubsub(femu_services_t *svc, femu_session_registry_t *reg, femu_slice_t session,
                                                femu_slice_t name, const char *clock, femu_ps_registry_t *pubsub,
                                                femu_ps_error_t *ps_error, bool *out_replaced, size_t *out_retained,
-                                               uint64_t *out_projected_bytes) {
+                                               uint64_t rtdb_bytes, uint64_t *out_projected_bytes) {
   if (out_projected_bytes != NULL) *out_projected_bytes = 0U;
   femu_slice_t project;
   uint16_t st = scope_project(reg, session, &project);
@@ -539,7 +539,7 @@ uint16_t femu_session_scope_capture_with_pubsub(femu_services_t *svc, femu_sessi
   }
   uint64_t replaced = found ? femu_session_snap_bytes(snaps->items[at]) : 0U;
   uint64_t projected;
-  if (!femu_scope_budget(femu_session_snapshots_bytes(snaps), replaced, snap->bytes, &projected)) {
+  if (!femu_scope_budget(femu_session_snapshots_bytes(snaps), replaced, scope_bytes_add(snap->bytes, rtdb_bytes), &projected)) {
     if (out_projected_bytes != NULL) *out_projected_bytes = projected;
     snap_free(snap);
     return 429U;
@@ -558,7 +558,7 @@ uint16_t femu_session_scope_capture_with_pubsub(femu_services_t *svc, femu_sessi
 
 uint16_t femu_session_scope_capture(femu_services_t *svc, femu_session_registry_t *reg, femu_slice_t session, femu_slice_t name,
                                     const char *clock, bool *out_replaced, size_t *out_retained) {
-  return femu_session_scope_capture_with_pubsub(svc, reg, session, name, clock, NULL, NULL, out_replaced, out_retained, NULL);
+  return femu_session_scope_capture_with_pubsub(svc, reg, session, name, clock, NULL, NULL, out_replaced, out_retained, 0U, NULL);
 }
 
 uint16_t femu_session_scope_restore_with_pubsub(femu_services_t *svc, femu_session_registry_t *reg, femu_slice_t session,
@@ -672,11 +672,11 @@ typedef struct {
   scope_sel_t selection;
   femu_cow_btree_t *view;
   bool failed;
-} storage_capture_t;
+} default_capture_t;
 
-static bool exclude_named_storage(femu_slice_t key, femu_slice_t value, void *ctx) {
+static bool exclude_named_key(femu_slice_t key, femu_slice_t value, void *ctx) {
   (void)value;
-  storage_capture_t *capture = ctx;
+  default_capture_t *capture = ctx;
   if (!sel_match(&capture->selection, key)) return true;
   bool removed = false;
   if (femu_btree_remove(capture->view, key, &removed) != FEMU_STORE_OK || !removed) {
@@ -686,16 +686,15 @@ static bool exclude_named_storage(femu_slice_t key, femu_slice_t value, void *ct
   return true;
 }
 
-bool femu_session_scope_stage_default_storage(const femu_services_t *svc, femu_cow_btree_t *out) {
-  const femu_cow_btree_t *live = &svc->storage_store;
+bool femu_session_scope_stage_default(const femu_services_t *svc, femu_session_tree_t kind, const femu_cow_btree_t *live, femu_cow_btree_t *out) {
   const femu_session_registry_t *reg = scope_registry(svc);
   femu_btree_fork_view(live, out);
-  if (!femu_scope_carry(reg ? femu_sessions_count(reg) : 0U, true, FEMU_SESSION_TREE_STORAGE)) return true;
+  if (!femu_scope_carry(reg ? femu_sessions_count(reg) : 0U, true, kind)) return true;
 
   /* The live root keeps every borrowed key alive while removals copy paths in the private view. */
-  storage_capture_t capture = {{FEMU_SESSION_TREE_STORAGE, reg, femu_slice_from_bytes(NULL, 0U)}, out, false};
+  default_capture_t capture = {{kind, reg, femu_slice_from_bytes(NULL, 0U)}, out, false};
   const femu_range_bound_t all = {FEMU_BOUND_UNBOUNDED, femu_slice_from_bytes(NULL, 0U)};
-  size_t visited = femu_btree_range_scan(live, all, all, false, 0U, 0U, exclude_named_storage, &capture);
+  size_t visited = femu_btree_range_scan(live, all, all, false, 0U, 0U, exclude_named_key, &capture);
   uint64_t version;
   if (!femu_scope_storage_view(capture.failed, visited, live->entry_count, live->commit_version, &version)) {
     femu_btree_destroy(out);

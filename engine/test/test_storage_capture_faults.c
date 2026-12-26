@@ -59,33 +59,36 @@ static bool named_key(const char *distribution, size_t i) {
 /* A valid tree cannot lose an entry during a scan. Check that a broken count or a missing selected key prevents publication. */
 static void check_inconsistent_view(femu_services_t *svc, femu_session_registry_t *reg) {
   femu_cow_btree_t empty;
-  assert(femu_session_scope_stage_default_storage(svc, &empty));
+  assert(femu_session_scope_stage_default(svc, FEMU_SESSION_TREE_STORAGE, &svc->storage_store, &empty));
   assert(empty.root == NULL && scans == 0U);
   femu_btree_destroy(&empty);
   svc->profile.auth_sessions = reg;
   reg->count = 2U;
   svc->storage_store.entry_count = 1U;
-  assert(!femu_session_scope_stage_default_storage(svc, &empty));
+  assert(!femu_session_scope_stage_default(svc, FEMU_SESSION_TREE_STORAGE, &svc->storage_store, &empty));
   assert(empty.root == NULL && empty.entry_count == 0U);
   svc->storage_store.entry_count = 0U;
-  storage_capture_t missing = {{FEMU_SESSION_TREE_STORAGE, reg, {NULL, 0U}}, &empty, false};
-  assert(!exclude_named_storage(femu_slice_from_cstr("bkt/other"), femu_slice_from_cstr("ignored"), &missing));
+  default_capture_t missing = {{FEMU_SESSION_TREE_STORAGE, reg, {NULL, 0U}}, &empty, false};
+  assert(!exclude_named_key(femu_slice_from_cstr("bkt/other"), femu_slice_from_cstr("ignored"), &missing));
   assert(missing.failed);
 }
 
-static size_t check_capture(femu_services_t *svc, bool registered, const char *distribution, size_t count) {
+static size_t check_capture(femu_services_t *svc, femu_session_tree_t kind, bool registered, const char *distribution, size_t count) {
   static const char *const families[] = {"bkt", "obj", "ver"};
   char keys[129][64];
   bool named[129];
   assert(count <= sizeof(named) / sizeof(named[0]));
-  femu_cow_btree_t *tree = &svc->storage_store;
+  femu_cow_btree_t firestore;
+  femu_cow_btree_t *tree = kind == FEMU_SESSION_TREE_FIRESTORE ? &firestore : &svc->storage_store;
   femu_btree_init(tree);
   fail_at = 0U;
   size_t keep = 0U;
   for (size_t i = 0U; i < count; ++i) {
     named[i] = named_key(distribution, i);
     if (!registered || !named[i]) ++keep;
-    int n = snprintf(keys[i], sizeof(keys[i]), "%s/%s/%03zu", families[i % 3U], named[i] ? "other" : "daemon", i);
+    int n = kind == FEMU_SESSION_TREE_FIRESTORE
+        ? snprintf(keys[i], sizeof(keys[i]), "projects/%s/databases/(default)/documents/c/%03zu", named[i] ? "named" : "daemon", i)
+        : snprintf(keys[i], sizeof(keys[i]), "%s/%s/%03zu", families[i % 3U], named[i] ? "other" : "daemon", i);
     assert(n > 0 && (size_t)n < sizeof(keys[i]));
     assert(femu_btree_upsert_attached(tree, femu_slice_from_cstr(keys[i]), femu_slice_from_cstr("test"),
                                      &owner, NULL) == FEMU_STORE_OK);
@@ -99,7 +102,7 @@ static size_t check_capture(femu_services_t *svc, bool registered, const char *d
     attempts = scans = 0U;
     fail_at = fault;
     femu_cow_btree_t staged;
-    bool ok = femu_session_scope_stage_default_storage(svc, &staged);
+    bool ok = femu_session_scope_stage_default(svc, kind, tree, &staged);
     assert(scans == (registered ? 1U : 0U));
     if (fault == 0U) calls = attempts;
     assert(ok == (fault == 0U));
@@ -149,11 +152,12 @@ int main(void) {
     size_t count;
     assert(sscanf(line, "%u %31s %zu", &registered, distribution, &count) == 3 && registered <= 1U);
     registry.count = registered + 1U;
-    failures += check_capture(&services, registered != 0U, distribution, count);
+    failures += check_capture(&services, FEMU_SESSION_TREE_STORAGE, registered != 0U, distribution, count);
+    failures += check_capture(&services, FEMU_SESSION_TREE_FIRESTORE, registered != 0U, distribution, count);
     ++rows;
   }
   assert(feof(table) && !ferror(table) && rows == 72U && failures > 0U);
   assert(fclose(table) == 0);
-  printf("Storage capture: %zu cases, %zu allocation failures checked.\n", rows, failures);
+  printf("Storage and Firestore capture: %zu cases, %zu allocation failures checked.\n", rows * 2U, failures);
   return 0;
 }

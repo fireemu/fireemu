@@ -1308,6 +1308,25 @@ static bool clone_structured_query_to_arena(const femu_structured_query_t *src,
   return true;
 }
 
+typedef struct {
+  femu_arena_t *arena;
+  size_t prefix_len;
+  bool nested_only; /* keep only ids that have something below them */
+  femu_slice_t *ids;
+  size_t count;
+  size_t cap;
+  bool oom;
+} fs_child_scan_t;
+
+static bool fs_scan_children(const femu_cow_btree_t *tree,
+                             femu_slice_t proj,
+                             femu_slice_t db,
+                             femu_slice_t rel,
+                             bool nested_only,
+                             femu_arena_t *arena,
+                             fs_child_scan_t *out,
+                             femu_slice_t *out_prefix);
+
 static femu_svc_err_t compute_query_tree_digest(femu_services_t *svc,
                                                 femu_slice_t proj,
                                                 femu_slice_t db,
@@ -1317,7 +1336,7 @@ static femu_svc_err_t compute_query_tree_digest(femu_services_t *svc,
                                                 const femu_cow_btree_t *tree,
                                                 femu_i128_t now,
                                                 femu_arena_t *scratch_arena,
-                                                uint8_t out_digest[32]) {
+                                                femu_slice_t missing_collection, uint8_t out_digest[32]) {
   femu_fs_doc_t *docs = NULL;
   size_t dcnt = 0U;
   femu_svc_err_t qerr = fs_consume_query(
@@ -1358,6 +1377,32 @@ static femu_svc_err_t compute_query_tree_digest(femu_services_t *svc,
     femu_tx_pack_u64_be(be8, (uint64_t)raw.len);
     (void)sbuf_put(&hb, be8, 8U);
     if (raw.len > 0U) (void)sbuf_put(&hb, raw.ptr, raw.len);
+  }
+  if (missing_collection.len) {
+    fs_child_scan_t parents;
+    femu_slice_t prefix;
+    if (!fs_scan_children(tree, proj, db, missing_collection, true, scratch_arena, &parents, &prefix)) {
+      sbuf_free(&hb);
+      return FEMU_SVC_ERR_OOM;
+    }
+    /* Existing parents already contribute their full document above. */
+    for (size_t i = 0U; i < parents.count; ++i) {
+      svc_buf_t name;
+      sbuf_init(&name, scratch_arena, 128U);
+      (void)sbuf_put(&name, prefix.ptr, prefix.len);
+      (void)sbuf_put(&name, parents.ids[i].ptr, parents.ids[i].len);
+      femu_slice_t full, raw;
+      if (!sbuf_finish_arena(&name, &full)) {
+        free(parents.ids);
+        sbuf_free(&hb);
+        return FEMU_SVC_ERR_OOM;
+      }
+      if (femu_btree_get(tree, full, &raw)) continue;
+      femu_tx_pack_u64_be(be8, (uint64_t)parents.ids[i].len);
+      (void)sbuf_put(&hb, be8, 8U);
+      (void)sbuf_put(&hb, parents.ids[i].ptr, parents.ids[i].len);
+    }
+    free(parents.ids);
   }
   if (hb.oom) {
     sbuf_free(&hb);
@@ -1608,7 +1653,7 @@ static bool tx_record_query_read_ex(femu_services_t *svc,
                                     femu_slice_t db,
                                     const femu_structured_query_t *sq,
                                     const femu_slice_t *req_fields,
-                                    size_t req_field_cnt,
+                                    size_t req_field_cnt, femu_slice_t missing_collection,
                                     femu_i128_t now,
                                     femu_arena_t *scratch_arena) {
   uint32_t mode = femu_fs_tx_record_mode(tx != NULL, tx != NULL ? tx->state : FEMU_TX_SLOT_FREE, req_field_cnt);
@@ -1629,6 +1674,10 @@ static bool tx_record_query_read_ex(femu_services_t *svc,
   femu_tx_query_rec_t *rec = &tx->queries[tx->query_count];
   memset(rec, 0, sizeof(*rec));
   if (!clone_structured_query_to_arena(sq, &tx->tx_arena, &rec->sq)) return false;
+  if (missing_collection.len) {
+    rec->missing_collection = femu_svc_arena_dup(&tx->tx_arena, missing_collection);
+    if (!rec->missing_collection.ptr) return false;
+  }
   rec->req_field_count = req_field_cnt;
   for (size_t r = 0U; r < req_field_cnt; r++) {
     rec->req_fields[r] = femu_svc_arena_dup(&tx->tx_arena, req_fields[r]);
@@ -1643,7 +1692,7 @@ static bool tx_record_query_read_ex(femu_services_t *svc,
                                 &tx->pinned_tree,
                                 now,
                                 scratch_arena,
-                                rec->digest) != FEMU_SVC_OK) {
+                                rec->missing_collection, rec->digest) != FEMU_SVC_OK) {
     return false;
   }
   tx->query_count++;
@@ -1657,7 +1706,7 @@ static bool tx_record_query_read(femu_services_t *svc,
                                  const femu_structured_query_t *sq,
                                  femu_i128_t now,
                                  femu_arena_t *scratch_arena) {
-  return tx_record_query_read_ex(svc, tx, proj, db, sq, NULL, 0U, now, scratch_arena);
+  return tx_record_query_read_ex(svc, tx, proj, db, sq, NULL, 0U, (femu_slice_t){0}, now, scratch_arena);
 }
 
 /* --- Pessimistic read locks (reference `store.rs` check_contention, holder_locks_writes) ---
@@ -1700,6 +1749,9 @@ static bool tx_lock_query_covers(const femu_services_t *svc,
   femu_doc_path_view_t vw;
   bool parsed = femu_firestore_parse_document_path(ch->name, &vw) == FEMU_PATH_OK;
   bool in_scope = parsed && doc_matches_collection_scope(&vw, rec->sq.parent_doc, rec->sq.collection_id, rec->sq.all_descendants);
+  if (parsed && rec->missing_collection.len &&
+      femu_fs_query_has_child(vw.relative_path.ptr, vw.relative_path.len, rec->missing_collection.len) &&
+      !memcmp(vw.relative_path.ptr, rec->missing_collection.ptr, rec->missing_collection.len)) in_scope = true;
   uint32_t scope = femu_fs_lock_scope(parsed, in_scope, rec->sq.where != NULL, ch->has_transform);
   if (scope != 2U) return scope == 1U;
   femu_slice_t before = femu_slice_from_bytes(NULL, 0U);
@@ -2253,7 +2305,7 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
                                                         svc->firestore_store,
                                                         now,
                                                         arena,
-                                                        cur_dig);
+                                                        tx->queries[q].missing_collection, cur_dig);
         bool same = derr == FEMU_SVC_OK && memcmp(cur_dig, tx->queries[q].digest, sizeof(cur_dig)) == 0;
         uint32_t result = femu_fs_snapshot_result(derr, true, true, same);
         if (result == FEMU_SVC_ERR_OOM) return FEMU_SVC_ERR_OOM;
@@ -3182,18 +3234,6 @@ static bool fs_page_token_decode(femu_slice_t token,
   return pb_parse_array_value_msg(cur, arena, out_values) && out_values->u.array_val.count > 0U;
 }
 
-/* `pageSize`: negative is refused, zero or absent is the default. */
-
-typedef struct {
-  femu_arena_t *arena;
-  size_t prefix_len;
-  bool nested_only; /* keep only ids that have something below them */
-  femu_slice_t *ids;
-  size_t count;
-  size_t cap;
-  bool oom;
-} fs_child_scan_t;
-
 /* Collects the distinct first path segments below a key prefix. Keys sharing a segment are
  * contiguous in the tree, so comparing with the last one kept is enough. */
 static bool fs_child_scan_cb(femu_slice_t key, femu_slice_t val, void *user_ctx) {
@@ -3313,11 +3353,12 @@ static bool fs_parse_list_order_by(femu_slice_t text, femu_query_order_t *orders
 
 typedef struct {
   femu_slice_t name;
+  femu_slice_t order_key;
   const femu_fs_doc_t *doc; /* NULL: a missing document that has descendants */
 } fs_listed_doc_t;
 
 static int fs_listed_doc_cmp(const void *a, const void *b) {
-  return femu_slice_cmp(((const fs_listed_doc_t *)a)->name, ((const fs_listed_doc_t *)b)->name);
+  return femu_compare_order_keys(((const fs_listed_doc_t *)a)->order_key, ((const fs_listed_doc_t *)b)->order_key);
 }
 
 #define FS_LIST_FAIL(err) return reply_svc_err(svc, (err), arena, out_status, out_reason, out_content_type, out_body)
@@ -3406,6 +3447,7 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
   (void)sbuf_puts(&cb, "/databases/");
   (void)sbuf_put(&cb, db.ptr, db.len);
   (void)sbuf_puts(&cb, "/documents/");
+  size_t relative_start = cb.len;
   // tmt:ignore[integer-threshold] a parent document path is at least three bytes (a/b)
   if (parent_rel.len > 0U) {
     (void)sbuf_put(&cb, parent_rel.ptr, parent_rel.len);
@@ -3460,7 +3502,7 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
   }
 
   /* As many clauses as the text has commas plus one, with no other bound (`local.rs` list_order_by). */
-  size_t order_cap = order_text.len ? femu_fs_listing_order_slots(order_text.ptr, order_text.len, SIZE_MAX / sizeof(femu_query_order_t)) : 1U;
+  size_t order_cap = femu_fs_listing_order_slots(order_text.ptr, order_text.len, SIZE_MAX / sizeof(femu_query_order_t));
   if (order_cap == 0U) return FEMU_SVC_ERR_OOM;
   femu_query_order_t *orders = (femu_query_order_t *)femu_arena_alloc(arena, order_cap * sizeof(femu_query_order_t));
   if (orders == NULL) return FEMU_SVC_ERR_OOM;
@@ -3552,13 +3594,13 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
    * above and the read a transaction records are of the listing without the cursor. */
   femu_structured_query_t page_query = sq;
   femu_value_t implicit_name = {.kind = FEMU_VAL_REFERENCE, .u.slice_val = after};
-  uint32_t resume = femu_fs_listing_resume(has_after, kindless, order_cnt, given);
+  uint32_t resume = femu_fs_listing_resume(has_after, show_missing, order_cnt, given);
   if (resume == FEMU_FS_LIST_RESUME_IMPLICIT) {
     /* The query orders document references by path segment, including across collection IDs. */
     after_values.u.array_val.items = &implicit_name;
     after_values.u.array_val.count = 1U;
   }
-  if (resume == FEMU_FS_LIST_RESUME_IMPLICIT || resume == FEMU_FS_LIST_RESUME_EXPLICIT) {
+  if (femu_fs_listing_query_cursor(resume)) {
     page_query.start_at.present = true;
     page_query.start_at.before = false;
     page_query.start_at.values = after_values.u.array_val.items;
@@ -3570,7 +3612,7 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
       femu_query_order_t *ords =
           (femu_query_order_t *)femu_arena_alloc(arena, (sq.order_count + 1U) * sizeof(femu_query_order_t));
       if (ords == NULL) return FEMU_SVC_ERR_OOM;
-      for (size_t i = 0U; i < sq.order_count; i++) ords[i] = sq.order_by[i];
+      memcpy(ords, orders, sq.order_count * sizeof(*ords));
       ords[sq.order_count].field_path = femu_slice_from_cstr("__name__");
       ords[sq.order_count].descending = sq.order_count > 0U && sq.order_by[sq.order_count - 1U].descending;
       page_query.order_by = ords;
@@ -3582,27 +3624,20 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
   femu_svc_err_t qerr =
       femu_fs_run_query_ex(svc, proj, db, &page_query, rtree, false, auth, true, now, arena, &docs, &dcnt, NULL);
   if (qerr != FEMU_SVC_OK) return qerr;
-  if (rtx != NULL && !tx_record_query_read(svc, rtx, proj, db, &sq, now, arena)) return FEMU_SVC_ERR_OOM;
+  femu_slice_t rel_sl = {0};
 
   fs_child_scan_t parents;
   memset(&parents, 0, sizeof(parents));
   if (show_missing) {
-    svc_buf_t rel;
-    sbuf_init(&rel, arena, 128U);
-    // tmt:ignore[integer-threshold] a parent document path is at least three bytes (a/b)
-    if (parent_rel.len > 0U) {
-      (void)sbuf_put(&rel, parent_rel.ptr, parent_rel.len);
-      (void)sbuf_put_byte(&rel, '/');
-    }
-    (void)sbuf_put(&rel, col_id.ptr, col_id.len);
-    femu_slice_t rel_sl;
+    /* The collection prefix ends in '/' and includes the complete parent path. */
+    rel_sl = femu_slice_from_bytes(col_prefix.ptr + relative_start, col_prefix.len - relative_start - 1U);
     femu_slice_t scan_prefix;
-    if (!sbuf_finish_arena(&rel, &rel_sl) ||
-        !fs_scan_children(rtree, proj, db, rel_sl, true, arena, &parents, &scan_prefix)) {
+    if (!fs_scan_children(rtree, proj, db, rel_sl, true, arena, &parents, &scan_prefix)) {
       return FEMU_SVC_ERR_OOM;
     }
   }
-  if (!femu_fs_listing_groups_fit(dcnt, parents.count, SIZE_MAX / sizeof(fs_listed_doc_t))) {
+  if (!femu_fs_listing_groups_fit(dcnt, parents.count, SIZE_MAX / sizeof(fs_listed_doc_t)) ||
+      (rtx && !tx_record_query_read_ex(svc, rtx, proj, db, &sq, NULL, 0U, rel_sl, now, arena))) {
     free(parents.ids);
     return FEMU_SVC_ERR_OOM;
   }
@@ -3644,15 +3679,21 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
     listed_cnt++;
   }
   free(parents.ids);
-  // tmt:ignore[comparison-boundary] sorting one entry changes nothing
-  if (show_missing && listed_cnt > 1U) {
-    qsort(listed, listed_cnt, sizeof(fs_listed_doc_t), fs_listed_doc_cmp);
+  if (show_missing) {
+    for (size_t i = 0U; i < listed_cnt; i++) {
+      femu_value_t ref = {.kind = FEMU_VAL_REFERENCE, .u.slice_val = listed[i].name};
+      if (femu_encode_order_key(&ref, arena, &listed[i].order_key) != FEMU_CODEC_OK) return FEMU_SVC_ERR_OOM;
+    }
+    // tmt:ignore[comparison-boundary] sorting one entry changes nothing
+    if (listed_cnt > 1U) qsort(listed, listed_cnt, sizeof(fs_listed_doc_t), fs_listed_doc_cmp);
   }
 
   size_t first = 0U;
-  if (resume == FEMU_FS_LIST_RESUME_NAME || resume == FEMU_FS_LIST_RESUME_POSITION) {
+  if (femu_fs_listing_local_cursor(resume)) {
     if (resume == FEMU_FS_LIST_RESUME_NAME) {
-      while (first < listed_cnt && femu_slice_cmp(listed[first].name, after) <= 0) first++;
+      femu_slice_t key;
+      if (femu_encode_order_key(&implicit_name, arena, &key) != FEMU_CODEC_OK) return FEMU_SVC_ERR_OOM;
+      while (first < listed_cnt && femu_compare_order_keys(listed[first].order_key, key) <= 0) first++;
     } else {
       /* A token whose order values were past the bound: after the named document at its place in
        * the order; one that left the result restarts (`local.rs` cursor_after_document). */

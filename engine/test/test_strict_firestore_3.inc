@@ -1193,6 +1193,29 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_grpc_explain_and_gate(voi
   const char *msg = NULL;
   femu_slice_t out;
   size_t sn = sf3_pb_query(sq, "g", 1U, NULL);
+  sf3_configure(&c, "{\"indexes\":[],\"fieldOverrides\":[{\"collectionGroup\":\"qn\",\"fieldPath\":\"a\",\"indexes\":[]}]}");
+  for (unsigned web = 0; web < 2; ++web) {
+    uint8_t query[256], qt[384], target[512];
+    size_t n = sf3_pb_query(query, "a", 1U, NULL);
+    size_t qn = sf3_pb_run_query(qt, query, n, -1);
+    size_t tn = fsc_pb_bytes(target, 0U, 2U, qt, qn);
+    tn += m5_pb_varint_field(target + tn, 5U, 2U);
+    size_t rn = fsc_pb_str(req, 0U, 1U, "projects/p1/databases/(default)");
+    rn = fsc_pb_bytes(req, rn, 2U, target, tn);
+    femu_grpc_listen_stream_t *ls = web ? femu_services_wc_listen_stream_create(&c.svc) : femu_services_listen_stream_create(&c.svc);
+    uint32_t status = 99U;
+    uint8_t *frames = NULL;
+    size_t length = 0U;
+    CHECK(ls && femu_services_listen_stream_step(&c.svc, ls, femu_slice_from_cstr("Bearer owner"),
+          femu_slice_from_bytes(req, rn), c.now, &c.arena, &status, &msg, &frames, &length));
+    out = femu_slice_from_bytes(frames, length);
+    CHECK(status == FEMU_GRPC_OK && sf3_frames(out) == 1U + web);
+    CHECK(sf3_find(out, "\x08\x09\x12") != SIZE_MAX);
+    CHECK(sf3_find(out, "COLLECTION_ASC index for collection qn and field a.") != SIZE_MAX);
+    free(frames);
+    femu_services_listen_stream_destroy(ls);
+  }
+  sf3_configure(&c, "{\"indexes\":[],\"fieldOverrides\":[]}");
   /* Without explain: the three documents, no metrics. */
   CHECK(sf3_grpc(&c, "RunQuery", req, sf3_pb_run_query(req, sq, sn, -1), &msg, &out) == 0U);
   CHECK(sf3_frames(out) == 3U && sf3_find(out, "/qn/d5") != SIZE_MAX && sf3_find(out, "properties") == SIZE_MAX);
