@@ -2892,6 +2892,15 @@ static FEMU_TEST_NOINLINE void run_pict_http_h2c_grpc_wire(void) {
       femu_slice_t enc;
       CHECK(femu_grpc_percent_encode_message(femu_slice_from_bytes(kRawMsg, sizeof(kRawMsg)), &arena, &enc));
       CHECK(femu_slice_eq(enc, femu_slice_from_cstr("10%25 ok%0A%7F")));
+      const char *raw[] = {" a", "a ", " ", "   ", "a b", " # ", "#?"};
+      const char *encoded[] = {"%20a", "a%20", "%20", "%20 %20", "a b", "%20#%20", "#?"};
+      for (size_t j = 0; j < sizeof(raw) / sizeof(*raw); j++) {
+        femu_slice_t decoded;
+        CHECK(femu_grpc_percent_encode_message(femu_slice_from_cstr(raw[j]), &arena, &enc));
+        CHECK(femu_slice_eq(enc, femu_slice_from_cstr(encoded[j])));
+        CHECK(femu_svc_percent_decode_bytes(enc, false, &arena, &decoded));
+        CHECK(femu_slice_eq(decoded, femu_slice_from_cstr(raw[j])));
+      }
     }
 
     rows++;
@@ -11679,14 +11688,14 @@ static FEMU_TEST_NOINLINE void test_m6_r1_review_and_mutation_regressions(void) 
                         xh, &xhc, &rbody) == 501U);
   CHECK(strstr((const char *)rbody.ptr, "expression is not implemented.") != NULL);
 
-  /* 7. Storage `/v0` resumable declared total length, Rules denial (`FEMU_ST_UPLOAD_DENIED`), & `PATCH` `downloadTokens` merge */
+  /* 7. Storage `/v0` resumable declared total length, Rules denial (`FEMU_ST_UPLOAD_DENIED`), & `PATCH` `downloadTokens` replacement */
   uint32_t rl = 0U, rc = 0U;
   static const char kCreateOnlySmall[] =
       "rules_version = '2';\n"
       "service firebase.storage {\n"
       "  match /b/{bucket}/o {\n"
       "    match /{allPaths=**} {\n"
-      "      allow read: if true;\n"
+      "      allow read: if false;\n"
       "      allow create: if request.resource.size <= 5;\n"
       "      allow update: if true;\n"
       "    }\n"
@@ -11730,20 +11739,33 @@ static FEMU_TEST_NOINLINE void test_m6_r1_review_and_mutation_regressions(void) 
   char tok1[64];
   CHECK(m6_json_extract_string_field((const char *)rbody.ptr, "downloadTokens", tok1, sizeof(tok1)));
 
-  /* `PATCH` `firebaseStorageDownloadTokens` merges `tok2` with `tok1` and ignores `null` without wiping! */
+  /* A replacement revokes the upload token immediately. Null revokes the replacement. */
   CHECK(m6_dispatch_req(&svc, &arena, now, "PATCH", "/v0/b/b1/o/decl.bin", "", NULL, 0U,
                         femu_slice_from_cstr("{\"metadata\":{\"k\":\"v\",\"firebaseStorageDownloadTokens\":\"tok-added\"}}"),
                         xh, &xhc, &rbody) == 200U);
   CHECK(strstr((const char *)rbody.ptr, "firebaseStorageDownloadTokens") == NULL);
-  CHECK(m6_dispatch_req(&svc, &arena, now, "PATCH", "/v0/b/b1/o/decl.bin", "", NULL, 0U,
-                        femu_slice_from_cstr("{\"metadata\":{\"firebaseStorageDownloadTokens\":null}}"),
-                        xh, &xhc, &rbody) == 200U);
   char dlq1[128];
   snprintf(dlq1, sizeof(dlq1), "alt=media&token=%s", tok1);
   CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/v0/b/b1/o/decl.bin", dlq1, NULL, 0U,
-                        femu_slice_from_cstr(""), xh, &xhc, &rbody) == 200U);
+                        femu_slice_from_cstr(""), xh, &xhc, &rbody) == 403U);
   CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/v0/b/b1/o/decl.bin", "alt=media&token=tok-added", NULL, 0U,
                         femu_slice_from_cstr(""), xh, &xhc, &rbody) == 200U);
+
+  CHECK(m6_dispatch_req(&svc, &arena, now, "PATCH", "/v0/b/b1/o/decl.bin", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"metadata\":{\"firebaseStorageDownloadTokens\":null}}"),
+                        xh, &xhc, &rbody) == 200U);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/v0/b/b1/o/decl.bin", "alt=media&token=tok-added", NULL, 0U,
+                        femu_slice_from_cstr(""), xh, &xhc, &rbody) == 403U);
+
+  /* The shared listener also caps an explicit replacement at 32 distinct tokens. */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "PATCH", "/v0/b/b1/o/decl.bin", "", NULL, 0U,
+                        femu_slice_from_cstr("{\"metadata\":{\"firebaseStorageDownloadTokens\":\"1,2,3,4,5,6,7,8,9,10,"
+                                             "11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33\"}}"),
+                        xh, &xhc, &rbody) == 200U);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/v0/b/b1/o/decl.bin", "alt=media&token=32", NULL, 0U,
+                        femu_slice_from_cstr(""), xh, &xhc, &rbody) == 200U);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "GET", "/v0/b/b1/o/decl.bin", "alt=media&token=33", NULL, 0U,
+                        femu_slice_from_cstr(""), xh, &xhc, &rbody) == 403U);
 
   /* Rules-denied `/v0` resumable upload transitions to `FEMU_ST_UPLOAD_DENIED` and replays `403` on empty `finalize` */
   femu_http_header_t st_nodl_h[2] = {

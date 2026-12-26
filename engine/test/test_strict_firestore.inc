@@ -229,6 +229,15 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_implicit_database(void) {
     const char *msg = NULL;
     CHECK(sf_grpc_get(&c, "Bearer owner", "projects/p1/databases/named-db/documents/c/a", &msg) == (strict ? 5U : 0U));
     if (strict) CHECK(msg != NULL && strcmp(msg, kMissing) == 0);
+    if (strict) {
+      femu_slice_t frame, decoded;
+      CHECK(femu_grpc_encode_response_trailers(&c.arena, 1U, 5U, femu_slice_from_cstr(msg), &frame));
+      CHECK(fsc_has(frame, "grpc-message") && fsc_has(frame, "database.%20"));
+      size_t len = strlen(msg) + 2U;
+      CHECK(frame.len >= len && femu_svc_percent_decode_bytes(
+          femu_slice_from_bytes(frame.ptr + frame.len - len, len), false, &c.arena, &decoded));
+      CHECK(femu_slice_eq(decoded, femu_slice_from_cstr(kMissing)));
+    }
     uint8_t pb[256];
     size_t n = fsc_pb_str(pb, 0U, 1U, "projects/p1/databases/named-db");
     CHECK(sf_grpc(&c, "BeginTransaction", "Bearer owner", pb, n, &msg) == (strict ? 5U : 0U));

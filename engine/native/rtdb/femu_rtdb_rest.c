@@ -620,6 +620,7 @@ typedef struct {
   bool project_mismatch;
   /* `auth` as the rules see it (`Access::auth`): a user's, an administrator's override, else NULL (null). */
   const femu_rtdb_json_t *auth;
+  femu_slice_t claims;
   femu_rtdb_err_t patch_error;
   uint16_t admission_error;
   const femu_rtdb_patch_entry_t *patch_entries;
@@ -907,6 +908,7 @@ static bool token_names_user(rest_call_t *call, femu_slice_t token, const femu_r
     return false;
   }
   if (state == 0) return false;
+  call->claims = claims;
   return femu_rtdb_auth_from_claims(claims, options->credentials_strict, call->arena, auth, oom);
 }
 
@@ -1087,9 +1089,32 @@ static bool may_read(const rest_call_t *call, const femu_rtdb_query_t *query, fe
   return allowed;
 }
 
-bool femu_rtdb_rest_anonymous_can_stream(femu_rtdb_db_t *db, femu_slice_t ns, const femu_rtdb_path_t *path,
-                                         const femu_rtdb_query_t *query, int64_t now_ms) {
-  rest_call_t read = {.db = db, .ns = ns, .path = *path, .now_ms = now_ms, .access = FEMU_RTDB_ACCESS_ANONYMOUS};
+bool femu_rtdb_rest_can_stream(femu_rtdb_db_t *db, femu_slice_t ns, const femu_rtdb_path_t *path,
+                               const femu_rtdb_query_t *query, const femu_rtdb_json_t *auth, femu_slice_t raw_claims,
+                               int64_t started_ms, int64_t now_ms) {
+  if (raw_claims.len != 0U) {
+    femu_arena_t tmp;
+    if (femu_arena_init_bounded(&tmp, 0U, FEMU_RTDB_REST_ARENA_MAX_BYTES)) {
+      femu_rtdb_json_read_t read;
+      if (femu_rtdb_json_read(raw_claims.ptr, raw_claims.len, NULL, &tmp, &read) == FEMU_RTDB_JSON_READ_OK &&
+          read.json && read.json->kind == FEMU_RTDB_JSON_OBJECT) {
+        const femu_rtdb_json_t *exp = femu_rtdb_json_member(read.json, "exp");
+        if (exp && exp->kind == FEMU_RTDB_JSON_NUMBER) {
+          bool started_expired = exp->number.is_double ? (double)started_ms >= exp->number.d * 1000.0
+                                                       : rest_stream_expired(started_ms, exp->number.i);
+          bool now_expired = exp->number.is_double ? (double)now_ms >= exp->number.d * 1000.0
+                                                   : rest_stream_expired(now_ms, exp->number.i);
+          if (!started_expired && now_expired) {
+            femu_arena_destroy(&tmp);
+            return false;
+          }
+        }
+      }
+      femu_arena_destroy(&tmp);
+    }
+  }
+  rest_call_t read = {.db = db, .ns = ns, .path = *path, .now_ms = now_ms, .auth = auth,
+                      .access = auth != NULL ? FEMU_RTDB_ACCESS_USER : FEMU_RTDB_ACCESS_ANONYMOUS};
   return read_allowed(&read, query, FEMU_RTDB_READ_STREAM, femu_rtdb_rules_store_get(db->loaded, ns, NULL));
 }
 
@@ -1462,7 +1487,8 @@ static void answer_initial_stream(rest_call_t *call, const femu_rtdb_query_t *qu
   bool anonymous;
   bool observing = call->observer != NULL && call->observer->prepare_stream != NULL;
   if (rest_prepare_stream(response_within_limit(call), observing, priority, call->access, &anonymous)) {
-    if (!call->observer->prepare_stream(call->observer->ctx, call->ns, &call->path, format, query, anonymous)) {
+    if (!call->observer->prepare_stream(call->observer->ctx, call->ns, &call->path, format, query, anonymous,
+                                        call->access == FEMU_RTDB_ACCESS_USER ? call->claims : (femu_slice_t){0})) {
       answer_out_of_memory(response);
       return;
     }

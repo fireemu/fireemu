@@ -342,6 +342,10 @@ schedule_tlc_violation StorageEntryPages early Correct
 schedule_tlc StorageGcsAclMetadata "$TLC_WORKERS_LIGHT"
 schedule_tlc StorageGcsUploadEvents "$TLC_WORKERS_LIGHT"
 schedule_tlc StorageMetadataPut "$TLC_WORKERS_LIGHT"
+schedule_tlc StreamTokenUpdate "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation StreamTokenUpdate drop Subscription
+schedule_tlc_violation StreamTokenUpdate expiry Subscription
+schedule_tlc_violation StreamTokenUpdate append Revocation
 schedule_tlc StorageSharedPut "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageSharedPut upload PreservesObject
 schedule_tlc CalendarDuration "$TLC_WORKERS_LIGHT"

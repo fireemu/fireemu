@@ -1,0 +1,17 @@
+Profile	Update	Size
+strict	replace	small
+emulator	replace	small
+strict	null	large
+strict	omit	large
+emulator	null	small
+strict	null	small
+strict	omit	small
+emulator	null	large
+emulator	empty	small
+strict	empty	large
+emulator	omit	small
+emulator	empty	large
+strict	replace	large
+emulator	replace	large
+strict	empty	small
+emulator	omit	large

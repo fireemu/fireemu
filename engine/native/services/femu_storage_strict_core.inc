@@ -2130,9 +2130,12 @@ static const char *se_apply_patch(se_ctx_t *c,
   if (action == 1U) {
     m->custom_count = 0U;
     if (gcs_patch) m->custom_defined = false;
-    if (replace) m->download_tokens = femu_slice_from_cstr("");
+    if (replace || gcs_patch) m->download_tokens = femu_slice_from_cstr("");
   }
   if (custom != NULL && custom->kind == FEMU_JSON_OBJECT) {
+    /* The reserved key lives outside custom metadata, including when null removes it. */
+    bool tokens = femu_json_object_get(custom, femu_slice_from_cstr(SE_TOKENS_KEY)) != NULL;
+    m->download_tokens.len = femu_storage_inherited_tokens(kind, tokens, m->download_tokens.len);
     m->custom_defined = true;
     size_t pcount = custom->u.object_val.count;
     size_t initial = m->custom_count;

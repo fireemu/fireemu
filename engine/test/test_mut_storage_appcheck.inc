@@ -2157,6 +2157,75 @@ static bool mst_tokens_after(sp_world_t *w, const char *name, const char *tokens
  * 32 of at most 128 bytes, joined by commas), one-byte optional fields in each dialect's document, and the header
  * fields a Firebase patch answers with. */
 static FEMU_TEST_NOINLINE void test_mut_storage_metadata(void) {
+  FILE *rows = fopen("verification/pict/storage-token-update.tsv", "r");
+  char line[128], profile[16], update[16], size[16];
+  CHECK(rows && fgets(line, sizeof(line), rows));
+  size_t cases = 0;
+  while (fgets(line, sizeof(line), rows)) {
+    CHECK(sscanf(line, "%15s %15s %15s", profile, update, size) == 3);
+    femu_arena_t a;
+    femu_cow_btree_t tree;
+    femu_services_t service;
+    sp_world_t world;
+    sp_world_init(&world, &service, &a, &tree);
+    femu_profile_set(&service.profile, !strcmp(profile, "strict") ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    service.project_id = femu_slice_from_cstr(world.project);
+    mst_rules(&world, "false");
+    const char *path = "/v0/b/demo-p1.appspot.com/o/t";
+    ss_wide_t media;
+    char old[128], query[160];
+    CHECK(sp_text(&world, "POST", "/v0/b/demo-p1.appspot.com/o", "name=t", "Bearer owner", "text/plain", "t") == 200U);
+    femu_json_val_t reply;
+    CHECK(femu_json_parse(world.body, &a, &reply) == FEMU_JSON_OK);
+    const femu_json_val_t *initial = femu_json_object_get(&reply, femu_slice_from_cstr("downloadTokens"));
+    CHECK(initial && initial->kind == FEMU_JSON_STRING && initial->u.str_val.len > 0 && initial->u.str_val.len < sizeof(old));
+    snprintf(old, sizeof(old), "%.*s", (int)initial->u.str_val.len, (const char *)initial->u.str_val.ptr);
+    snprintf(query, sizeof(query), "alt=media&token=%s", old);
+    CHECK(ss_wide(&world, &media, path, query, NULL, NULL) == 200U);
+    bool omit = !strcmp(update, "omit"), replace = !strcmp(update, "replace");
+    char body[1024] = "{\"metadata\":{";
+    for (int i = 0; i < (!strcmp(size, "large") ? 17 : 1); i++)
+      snprintf(body + strlen(body), sizeof(body) - strlen(body), "\"k%d\":\"v\",", i);
+    snprintf(body + strlen(body), sizeof(body) - strlen(body), "\"%s\":%s}}",
+             omit ? "other" : "firebaseStorageDownloadTokens",
+             replace ? "\"tok-new-1,,tok-new-1\"" : !strcmp(update, "null") ? "null" : "\"\"");
+    CHECK(sp_text(&world, "PATCH", "/storage/v1/b/demo-p1.appspot.com/o/t", "", "Bearer owner", "application/json", body) == 200U);
+    CHECK(femu_json_parse(world.body, &a, &reply) == FEMU_JSON_OK);
+    const femu_json_val_t *meta = femu_json_object_get(&reply, femu_slice_from_cstr("metadata"));
+    CHECK(meta && mst_gcs_field_is(meta, "firebaseStorageDownloadTokens", replace ? "tok-new-1" : omit ? old : NULL));
+    CHECK(ss_wide(&world, &media, path, query, NULL, NULL) == (omit ? 200U : 403U));
+    CHECK(ss_wide(&world, &media, path, "alt=media&token=tok-new-1", NULL, NULL) == (replace ? 200U : 403U));
+    if (omit) {
+      CHECK(sp_text(&world, "PATCH", "/storage/v1/b/demo-p1.appspot.com/o/t", "", "Bearer owner", "application/json",
+                    "{\"metadata\":null}") == 200U);
+      CHECK(femu_json_parse(world.body, &a, &reply) == FEMU_JSON_OK);
+      meta = femu_json_object_get(&reply, femu_slice_from_cstr("metadata"));
+      CHECK(!meta || mst_gcs_field_is(meta, "firebaseStorageDownloadTokens", NULL));
+      CHECK(ss_wide(&world, &media, path, query, NULL, NULL) == 403U);
+
+      /* The Firestore listener has its own Storage dispatcher and metadata format. */
+      femu_i128_t now = femu_i128_from_sec_nanos(1700002000LL, 0U);
+      const char *shared = "/v0/b/bkt/o/shared";
+      CHECK(m6_dispatch_req(&service, &a, now, "POST", "/v0/b/bkt/o", "name=shared", &kFixtureOwner, 1U,
+                            femu_slice_from_cstr("t"), world.xh, &world.xhc, &world.body) == 200U);
+      CHECK(femu_json_parse(world.body, &a, &reply) == FEMU_JSON_OK);
+      initial = femu_json_object_get(&reply, femu_slice_from_cstr("downloadTokens"));
+      CHECK(initial && initial->kind == FEMU_JSON_STRING && initial->u.str_val.len > 0 && initial->u.str_val.len < sizeof(old));
+      snprintf(query, sizeof(query), "alt=media&token=%.*s", (int)initial->u.str_val.len, (const char *)initial->u.str_val.ptr);
+      CHECK(m6_dispatch_req(&service, &a, now, "GET", shared, query, NULL, 0U, (femu_slice_t){0},
+                            world.xh, &world.xhc, &world.body) == 200U);
+      CHECK(m6_dispatch_req(&service, &a, now, "PATCH", "/storage/v1/b/bkt/o/shared", "", &kFixtureOwner, 1U,
+                            femu_slice_from_cstr("{\"metadata\":null}"), world.xh, &world.xhc, &world.body) == 200U);
+      CHECK(!sp_body_has(&world, "firebaseStorageDownloadTokens"));
+      CHECK(m6_dispatch_req(&service, &a, now, "GET", shared, query, NULL, 0U, (femu_slice_t){0},
+                            world.xh, &world.xhc, &world.body) == 403U);
+    }
+    femu_services_destroy(&service);
+    femu_btree_destroy(&tree);
+    femu_arena_destroy(&a);
+    cases++;
+  }
+  CHECK(fclose(rows) == 0 && cases == 16U);
   femu_arena_t arena;
   femu_cow_btree_t fs_store;
   femu_services_t svc;
