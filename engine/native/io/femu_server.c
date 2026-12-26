@@ -2191,10 +2191,13 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
     femu_ps_error_reset(&err);
     void *db = femu_server_rtdb_ctx(srv);
     femu_rtdb_snapshot_t *database = db ? femu_rtdb_server_snapshot_capture(db, NULL) : NULL;
-    if ((pub && !ps) || (db && !database) ||
+    femu_cow_btree_t fs_view;
+    bool staged = femu_session_scope_stage_default(&srv->services, FEMU_SESSION_TREE_FIRESTORE, &srv->store, &fs_view);
+    if (!staged || (pub && !ps) || (db && !database) ||
         !femu_fault_clone(femu_fault_lookup(srv->sessions, femu_slice_from_cstr(srv->project_id)), &faults) ||
         !femu_rc_save(saved, srv) ||
         femu_services_checkpoint(&srv->services, jname->u.str_val) != FEMU_STORE_OK) {
+      femu_btree_destroy(&fs_view);
       femu_fault_destroy(faults);
       femu_ps_scope_snapshot_free(ps);
       femu_rtdb_snapshot_destroy(database);
@@ -2203,7 +2206,8 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
                       "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", ka);
       return;
     }
-    (void)femu_btree_checkpoint(&srv->store, jname->u.str_val);
+    (void)femu_btree_checkpoint_view(&srv->store, jname->u.str_val, &fs_view);
+    femu_btree_destroy(&fs_view);
     save_snap_clock(srv, faults, saved, jname->u.str_val, cp, ps, database);
     char body[256];
     snprintf(body, sizeof(body), "{\"name\":\"%.*s\",\"clock\":\"%s\"}",

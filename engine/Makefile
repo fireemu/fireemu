@@ -534,6 +534,7 @@ test: test-fs-grpc-wire test-report-script test-re2-tables test-python-runner ch
 	@if command -v node >/dev/null 2>&1; then node --test tools/runner-node/functions_http.test.mjs; fi
 	python3 -B test/differential/denial_backpressure.py build/femu_cli
 	python3 -B test/differential/firestore_webchannel_replace.py build/femu_cli
+	python3 -B test/differential/snapshot_restore.py build/femu_cli
 	python3 -B test/differential/engine_diagnostics.py
 	python3 -B test/auth_withdraw_race.py
 	@$(MAKE) --no-print-directory test-cli-hub-clients
@@ -851,7 +852,7 @@ test-storage-capture: storage-capture-bin storage-capture-asan-bin
 mutation-storage-capture:
 	@mkdir -p build
 	@set -eu; src=native/services/femu_session_scope.c; \
-	first=$$(awk '/^static bool exclude_named_storage\(/ {print NR}' "$$src"); \
+	first=$$(awk '/^static bool exclude_named_key\(/ {print NR}' "$$src"); \
 	last=$$(awk '/^bool femu_session_scope_carry_named\(/ {print NR-1}' "$$src"); \
 	test -n "$$first" && test -n "$$last" && test "$$first" -lt "$$last" || exit 1; \
 	"$${TMTC_EXE:-tmtc}" analyze --no-config --source-only --deterministic --lines "$$src:$$first-$$last" \

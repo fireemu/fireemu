@@ -1904,6 +1904,12 @@ static FEMU_TEST_NOINLINE void test_compat_fnac_dynamic_tokens_follow_snapshots(
     femu_arena_destroy(&arena);
   }
 
+  femu_appcheck_drop_dynamic_tokens_capture(srv.services.appcheck, 0U);
+  srv.services.next_uid_seq++;
+  uint64_t uid = srv.services.next_uid_seq;
+  CHECK(femu_services_restore(&srv.services, femu_slice_from_cstr("fnac-s1"), NULL) == FEMU_STORE_ERR_OOM);
+  CHECK(srv.services.next_uid_seq == uid);
+
   /* A reset keeps the dynamic tokens and drops the snapshot. */
   CHECK(ace_call(&srv, cport, "POST", "/v1/sessions/default/reset", control, NULL, "{}", resp, sizeof(resp)) == 200U);
   CHECK(ace_call(&srv, cport, "GET", k_tokens, control, NULL, NULL, resp, sizeof(resp)) == 200U);

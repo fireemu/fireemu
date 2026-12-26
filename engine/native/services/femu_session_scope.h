@@ -149,8 +149,8 @@ bool femu_session_snap_name_ok(femu_slice_t name);
 
 typedef enum { FEMU_SESSION_TREE_AUTH = 0, FEMU_SESSION_TREE_STORAGE = 1, FEMU_SESSION_TREE_FIRESTORE = 2 } femu_session_tree_t;
 
-/* Stages the daemon's Storage snapshot without keys owned by a named session at capture time. The live tree stays untouched. On success the caller owns the staged tree with the live commit version. On failure the view has been destroyed. */
-bool femu_session_scope_stage_default_storage(const femu_services_t *svc, femu_cow_btree_t *out);
+/* Fork the live Storage or Firestore tree without named sessions. The caller owns the resulting view. */
+bool femu_session_scope_stage_default(const femu_services_t *svc, femu_session_tree_t kind, const femu_cow_btree_t *live, femu_cow_btree_t *out);
 
 /* Removes from `next` what a named session owns, and copies in what it owns in `live`. `false` when out of memory
  * (`next` is then partly written: the caller drops it). Nothing to do without named sessions. */

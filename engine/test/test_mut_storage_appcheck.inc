@@ -76,7 +76,7 @@ static void check_storage_capture_across_leaves(void) {
   const femu_btree_node_t *root = live->root;
   const uint64_t version = live->commit_version;
   femu_cow_btree_t view;
-  CHECK(femu_session_scope_stage_default_storage(&svc, &view));
+  CHECK(femu_session_scope_stage_default(&svc, FEMU_SESSION_TREE_STORAGE, live, &view));
   CHECK(view.entry_count == count / 2U && view.commit_version == version);
   CHECK(live->root == root && live->entry_count == count && live->commit_version == version);
   CHECK(data.references == count);

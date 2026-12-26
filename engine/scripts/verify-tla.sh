@@ -1166,6 +1166,14 @@ schedule_tlc WorkerAndWorldLifetime "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation WorkerAndWorldLifetime early Released
 schedule_tlc_violation WorkerAndWorldLifetime skipSet TimerDelivered
 schedule_tlc_violation WorkerAndWorldLifetime skipDue TimerDelivered
+schedule_tlc DefaultSnapshot "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation DefaultSnapshot filternamed NoRevival
+schedule_tlc_violation DefaultSnapshot countdatabase Budget
+schedule_tlc_violation DefaultSnapshot preparetokens Atomic
+schedule_tlc TopicGeneration "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation TopicGeneration checkgeneration NoStaleDelivery
+schedule_tlc MissingParents "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation MissingParents trackparents Serializable
 # femu-registry-end
 if [ "$TLA_SELECTED" -eq 0 ]; then
   echo "verify-tla: shard $TLA_SHARD/$TLA_SHARDS holds none of the $TLA_ENTRIES registered configurations" >&2

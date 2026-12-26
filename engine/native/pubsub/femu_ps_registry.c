@@ -2420,7 +2420,7 @@ static bool fail_scope_attachment(femu_ps_error_t *err, const sub_entry_t *sub, 
   return femu_ps_fail_buf(err, FEMU_PS_FAILED_PRECONDITION, &message);
 }
 
-static bool scope_validate_attachments(const femu_ps_registry_t *live, const femu_ps_scope_snapshot_t *capture,
+static bool scope_validate_attachments(const femu_ps_registry_t *live, const femu_ps_registry_t *next, const femu_ps_scope_snapshot_t *capture,
                                        scope_selection_t selection, femu_ps_error_t *err) {
   for (size_t i = 0U; i < live->subs.count; i++) {
     const sub_entry_t *sub = live->subs.items[i];
@@ -2444,11 +2444,16 @@ static bool scope_validate_attachments(const femu_ps_registry_t *live, const fem
     femu_ps_name_t name;
     if (!femu_ps_topic_name_parse(topic_name, &name, err)) return false;
     bool topic_in_scope = !name.deleted_sentinel && scope_selects(selection, name.project);
-    const topic_entry_t *topic = topic_in_scope || name.deleted_sentinel ? NULL : find_topic(live, topic_name);
+    const topic_entry_t *topic = name.deleted_sentinel ? NULL : find_topic(next, topic_name);
     if (femu_ps_scope_outgoing(true, true, name.deleted_sentinel, topic_in_scope, topic != NULL,
                                topic != NULL ? topic->view.incarnation : 0U,
                                capture->external_topics[i]) == FEMU_PS_SCOPE_BROKEN) {
-      return fail_scope_attachment(err, sub, false);
+      if (!topic_in_scope) return fail_scope_attachment(err, sub, false);
+      /* The former owner disappeared. Only the private subscription copy may be detached. */
+      sub_entry_t *copy = find_sub(next, sub_key(sub));
+      if (!copy) return fail_scope_attachment(err, sub, false);
+      copy->attached = false;
+      copy->view.config.topic = femu_slice_from_cstr(FEMU_PS_DELETED_TOPIC);
     }
   }
   return true;
@@ -2544,7 +2549,7 @@ femu_ps_scope_restore_t *femu_ps_registry_prepare_scope_restore(femu_ps_registry
       goto failed;
     }
   }
-  if (!scope_validate_attachments(reg, capture, selection, err)) goto failed;
+  if (!scope_validate_attachments(reg, next, capture, selection, err)) goto failed;
   return restore;
 
 failed:

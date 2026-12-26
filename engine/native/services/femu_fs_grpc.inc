@@ -3634,7 +3634,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
     }
     if (rtx != NULL &&
         !tx_record_query_read_ex(
-            svc, rtx, proj, db, &norm_q, agg_req_fields, agg_req_cnt, now, arena)) {
+            svc, rtx, proj, db, &norm_q, agg_req_fields, agg_req_cnt, (femu_slice_t){0}, now, arena)) {
       if (minted_tx) tx_slot_clear(rtx);
       *out_grpc_status = FEMU_GRPC_INTERNAL;
       *out_grpc_msg = "Out of memory";
@@ -4792,7 +4792,9 @@ static femu_svc_err_t eval_listen_target_view(femu_services_t *svc,
     if (femu_fs_listen_ordered_query(svc->profile.kind == FEMU_PROFILE_STRICT, t->sq.order_count)) {
       femu_svc_err_t gate = fs_partition_strict_order(svc, arena, &t->sq);
       if (gate != FEMU_SVC_OK) return gate;
-      gate = fs_index_gate(svc, proj, db, &t->sq, false, NULL, 0U, FS_EXPLAIN_NONE, now, arena, NULL);
+    }
+    if (femu_fs_listen_index_gate(svc->profile.kind == FEMU_PROFILE_STRICT, t->sq.order_count != 0U, t->sq.where != NULL)) {
+      femu_svc_err_t gate = fs_index_gate(svc, proj, db, &t->sq, false, NULL, 0U, FS_EXPLAIN_NONE, now, arena, NULL);
       if (gate != FEMU_SVC_OK) return gate;
     }
     femu_svc_err_t qerr = femu_fs_run_query_ex(

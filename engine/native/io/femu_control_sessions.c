@@ -1349,7 +1349,7 @@ static bool reply_snapshot_capture(femu_server_t *srv, const femu_http1_req_t *r
   femu_ps_error_init(&ps_error);
   uint16_t st = femu_session_scope_capture_with_pubsub(&srv->services, reg, session, name->u.str_val, clock,
                                                        pubsub != NULL ? pubsub->reg : NULL, &ps_error, &replaced,
-                                                       &retained, &projected);
+                                                       &retained, rsnap ? femu_rtdb_snapshot_bytes(rsnap) : 0U, &projected);
   if (ps_error.code != FEMU_PS_OK || ps_error.out_of_memory) {
     femu_rtdb_snapshot_destroy(rsnap);
     bool replied = reply_snapshot_pubsub_error(srv, reply, &ps_error, false);

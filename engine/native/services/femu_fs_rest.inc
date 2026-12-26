@@ -2670,7 +2670,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       }
       if (rtx != NULL &&
           !tx_record_query_read_ex(
-              svc, rtx, proj, db, &norm_q, agg_req_fields, agg_req_cnt, now, arena)) {
+              svc, rtx, proj, db, &norm_q, agg_req_fields, agg_req_cnt, (femu_slice_t){0}, now, arena)) {
         if (new_tx_b64.len > 0U) tx_slot_clear(rtx);
         return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }

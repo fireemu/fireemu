@@ -91,14 +91,27 @@ static inline bool femu_fs_listing_values_fit(size_t clauses, size_t arity, size
 #define FEMU_FS_LIST_RESUME_NAME 3U
 #define FEMU_FS_LIST_RESUME_POSITION 4U
 
-/* The fallback for a cursor too large to encode is different for an explicit order and the natural document order. */
-static inline uint32_t femu_fs_listing_resume(bool after, bool kindless, size_t clauses, size_t values)
-  _ensures(return == (!after ? 0 : (kindless && clauses == 0) ? 2 : values > 0 ? 1 : clauses == 0 ? 3 : 4))
+/* The query resumes implicit reference order unless missing parents must be merged before seeking. */
+static inline uint32_t femu_fs_listing_resume(bool after, bool show_missing, size_t clauses, size_t values)
+  _ensures(return == (!after ? 0 : (!show_missing && clauses == 0) ? 2 : values > 0 ? 1 : clauses == 0 ? 3 : 4))
 {
   if (!after) return 0U;
-  if (kindless && clauses == 0U) return FEMU_FS_LIST_RESUME_IMPLICIT;
+  if (!show_missing && clauses == 0U) return FEMU_FS_LIST_RESUME_IMPLICIT;
   if (values != 0U) return FEMU_FS_LIST_RESUME_EXPLICIT;
   return clauses == 0U ? FEMU_FS_LIST_RESUME_NAME : FEMU_FS_LIST_RESUME_POSITION;
+}
+
+/* The query applies value cursors. Only merged missing parents and oversized tokens resume locally. */
+static inline bool femu_fs_listing_query_cursor(uint32_t resume)
+  _ensures(return == (resume == 1 || resume == 2))
+{
+  return resume == FEMU_FS_LIST_RESUME_IMPLICIT || resume == FEMU_FS_LIST_RESUME_EXPLICIT;
+}
+
+static inline bool femu_fs_listing_local_cursor(uint32_t resume)
+  _ensures(return == (resume == 3 || resume == 4))
+{
+  return resume == FEMU_FS_LIST_RESUME_NAME || resume == FEMU_FS_LIST_RESUME_POSITION;
 }
 
 /* Reserve room for two consecutive groups. Check before adding or multiplying by the caller's element width. */

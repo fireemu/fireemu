@@ -85,7 +85,7 @@ static void check_capture_membership(femu_slice_t named_key) {
   services.storage_store.entry_count = 2U;
 
   femu_cow_btree_t staged;
-  const bool ok = femu_session_scope_stage_default_storage(&services, &staged);
+  const bool ok = femu_session_scope_stage_default(&services, FEMU_SESSION_TREE_STORAGE, &services.storage_store, &staged);
   assert(ok == !capture_oom);
   assert(services.storage_store.root == root && services.storage_store.entry_count == 2U);
   assert(root->is_leaf && root->count == 2U);

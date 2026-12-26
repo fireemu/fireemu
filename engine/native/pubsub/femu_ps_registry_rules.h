@@ -427,14 +427,14 @@ static inline uint32_t femu_ps_scope_incoming(bool attached, bool sub_in_scope, 
 }
 
 /* A captured subscription inside the scope attached to a topic outside it: the live topic must be the incarnation it
- * was captured with. Skipped when detached, outside the scope, or on a sentinel or in-scope topic. */
+ * was captured with. Skipped when detached, outside the scope, or on a sentinel or a topic internal at both capture and restore. */
 static inline uint32_t femu_ps_scope_outgoing(bool attached, bool sub_in_scope, bool sentinel, bool topic_in_scope,
                                               bool live_found, uint64_t live_incarnation,
                                               uint64_t captured_incarnation)
-  _ensures(return == ((!attached || !sub_in_scope || sentinel || topic_in_scope) ? 0 :
+  _ensures(return == ((!attached || !sub_in_scope || sentinel || (topic_in_scope && captured_incarnation == 0)) ? 0 :
                       ((live_found && live_incarnation == captured_incarnation) ? 1 : 2)))
 {
-  if (!attached || !sub_in_scope || sentinel || topic_in_scope) return FEMU_PS_SCOPE_SKIP;
+  if (!attached || !sub_in_scope || sentinel || (topic_in_scope && captured_incarnation == 0)) return FEMU_PS_SCOPE_SKIP;
   return live_found && live_incarnation == captured_incarnation ? FEMU_PS_SCOPE_MATCHES : FEMU_PS_SCOPE_BROKEN;
 }
 
