@@ -88,18 +88,15 @@
         "status": 404
       },
       "testd": {
-        "body": {
-          "error": {
-            "code": 501,
-            "message": "limited-use App Check tokens need replay protection (APPCHECK-REPLAY-1), which this runtime does not implement",
-            "reason": "APP_CHECK_REPLAY_UNSUPPORTED",
-            "status": "UNIMPLEMENTED"
-          }
-        },
-        "status": 501
+        "keys": [
+          "token",
+          "ttl"
+        ],
+        "status": 200,
+        "ttl": "3600s"
       },
       "documents": "capability manifest APPCHECK-REPLAY-1 (crates/fireemu/src/control.rs); docs/specifications/firebase-app-check.md sections 17 and 23",
-      "reason": "No route on the oracle (404). fireemu fails closed with 501 UNIMPLEMENTED / APP_CHECK_REPLAY_UNSUPPORTED rather than issuing a reusable token for a limited-use request."
+      "reason": "The oracle has no exchange route (404). fireemu issues a limited-use token with replay protection for a registered debug secret."
     },
     {
       "id": "jwks",

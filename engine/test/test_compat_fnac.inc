@@ -489,31 +489,22 @@ static FEMU_TEST_NOINLINE void test_compat_fnac_stream_refusals_and_limits(void)
   CHECK(strcmp(m7_http_body((const uint8_t *)resp), "{\"error\":{\"message\":\"Unauthenticated\",\"status\":\"UNAUTHENTICATED\"}}") ==
         0);
 
-  /* `consumeAppCheckToken` with a verified token: the runtime's `501`, its keys in the order `serde_json` writes them
-   * (reference `callable.rs` `replay_unsupported_response`), as one SSE record on a streaming call. */
+  /* Regular tokens reach both unary and streaming consumers. */
   CHECK(ace_call(&srv, srv.bound_http_port, "POST", "/v1/sessions/default/appCheck:mintToken", NULL, NULL,
                  "{\"appId\":\"1:1:web:fnac\"}", resp, sizeof(resp)) == 200U);
   static char app_token[4096];
   CHECK(m6_json_extract_string_field(strstr(resp, "\r\n\r\n"), "token", app_token, sizeof(app_token)));
   static char with_token[4200];
   snprintf(with_token, sizeof(with_token), "X-Firebase-AppCheck: %s\r\n", app_token);
-  static const char kReplay[] =
-      "{\"error\":{\"details\":{\"reason\":\"APP_CHECK_REPLAY_UNSUPPORTED\"},\"message\":\"consumeAppCheckToken needs "
-      "limited-use token consumption (APPCHECK-REPLAY-1), which this runtime does not implement\",\"status\":"
-      "\"UNIMPLEMENTED\"}}";
   fnac_post(req, sizeof(req), "consumer", with_token, "{\"data\":{}}");
   (void)fnac_exchange(&srv, fport, req, resp, sizeof(resp));
-  CHECK(fnac_status(resp) == 501U);
-  CHECK(fnac_has_header(resp, "Content-Type: application/json; charset=utf-8\r\n"));
-  CHECK(strcmp(m7_http_body((const uint8_t *)resp), kReplay) == 0);
+  CHECK(fnac_status(resp) == 200U);
+  CHECK(strstr(m7_http_body((const uint8_t *)resp), "\"ok\":true") != NULL);
   snprintf(body, sizeof(body), "%sAccept: text/event-stream\r\n", with_token);
   fnac_post(req, sizeof(req), "consumer", body, "{\"data\":{}}");
   (void)fnac_exchange(&srv, fport, req, resp, sizeof(resp));
   CHECK(fnac_status(resp) == 200U);
-  CHECK(!fnac_has_header(resp, "Content-Type:"));
-  CHECK(strncmp(m7_http_body((const uint8_t *)resp), "data: ", 6U) == 0);
-  CHECK(strncmp(m7_http_body((const uint8_t *)resp) + 6, kReplay, sizeof(kReplay) - 1U) == 0);
-  CHECK(strcmp(m7_http_body((const uint8_t *)resp) + 6 + sizeof(kReplay) - 1U, "\n\n") == 0);
+  CHECK(strstr(m7_http_body((const uint8_t *)resp), "\"ok\":true") != NULL);
 
   /* A non-identity encoding on a streamed event stream is refused before anything is forwarded. */
   static const char kGzip[] = "GET /demo-fnac/us-central1/events?encoding=gzip HTTP/1.1\r\nHost: localhost\r\n"
@@ -1367,7 +1358,7 @@ static const char *const kFnacAdminFiles[][2] = {
      "class FirebaseAppCheckError extends Error {\n"
      "  constructor(info) { super(info.message); this.code = `app-check/${info.code}`; }\n"
      "}\n"
-     "class AppCheckApiClient { verifyReplayProtection() { return Promise.reject(new Error('stock: would call Google')); } }\n"
+     "class AppCheckApiClient { constructor() { this.app = { options: { projectId: 'demo-fnac' } }; } verifyReplayProtection() { return Promise.reject(new Error('stock: would call Google')); } }\n"
      "exports.FirebaseAppCheckError = FirebaseAppCheckError;\n"
      "exports.AppCheckApiClient = AppCheckApiClient;\n"},
     {"node_modules/firebase-admin/lib/app-check/token-verifier.js",
@@ -1406,7 +1397,13 @@ static const char *const kFnacAdminFiles[][2] = {
      "  (e) => res.status(200).json({ ok: false, code: e.code ?? null, message: String(e.message) }));\n"
      "export const verify = http((req, res) => outcome(new AppCheckTokenVerifier({ options: { projectId: req.query.project ||\n"
      "  'demo-fnac' } }).verifyToken(req.get('x-firebase-appcheck') || ''), res));\n"
-     "export const replay = http((req, res) => outcome(new AppCheckApiClient().verifyReplayProtection('t'), res));\n"
+     "function callable(consumeAppCheckToken) {\n"
+     "  const fn = async req => ({ appId: req.app.appId, alreadyConsumed: req.app.alreadyConsumed });\n"
+     "  fn.__femuTrigger = { generation: 2, trigger: { type: 'http', callable: true, enforceAppCheck: true, consumeAppCheckToken } };\n"
+     "  return fn;\n"
+     "}\n"
+     "export const observe = callable(false), consume = callable(true);\n"
+     "export const replay = http((req, res) => outcome(new AppCheckApiClient().verifyReplayProtection(req.get('x-firebase-appcheck') || 't').then(sub => ({ sub })), res));\n"
      "export const env = http((req, res) => res.status(200).json({ admin: process.env.FIREEMU_APP_CHECK_ADMIN ?? null,\n"
      "  jwks: process.env.FIREEMU_AUTH_BLOCKING_JWKS ?? null, kept: process.env.FNAC_KEPT ?? null }));\n"},
 };
@@ -1457,8 +1454,8 @@ static const char *fnac_admin_get(femu_server_t *srv, const char *target, const 
 }
 
 /* With App Check served, the runner's instrumentation passes its startup self-test against the daemon and every
- * `verifyToken` signature step is the daemon's verdict, against the project's current epoch; the consuming check is
- * refused without reaching Google. Without App Check nothing is patched (the stock SDK, which rejects every token of
+ * `verifyToken` signature step is the daemon's verdict, against the project's current epoch; the consuming check runs
+ * locally without reaching Google. Without App Check nothing is patched (the stock SDK, which rejects every token of
  * this daemon). The daemon's own environment routes never come from the user's dotenv files. */
 static FEMU_TEST_NOINLINE void test_compat_fnac_admin_verify_through_runner(void) {
   char fn_dir[256];
@@ -1488,9 +1485,38 @@ static FEMU_TEST_NOINLINE void test_compat_fnac_admin_verify_through_runner(void
   /* What the SDK decodes itself never reaches the daemon. */
   CHECK(strcmp(fnac_admin_get(&srv, "verify", "not-a-token", resp, sizeof(resp)),
                "{\"ok\":false,\"code\":\"app-check/invalid-argument\",\"message\":\"Decoding App Check token failed.\"}") == 0);
-  CHECK(strstr(fnac_admin_get(&srv, "replay", NULL, resp, sizeof(resp)),
-               "{\"ok\":false,\"code\":\"app-check/unimplemented\",\"message\":\"verifyToken({ consume: true }) is not "
-               "supported by fireemu") != NULL);
+  CHECK(strcmp(fnac_admin_get(&srv, "replay", token, resp, sizeof(resp)), "{\"ok\":true,\"sub\":false}") == 0);
+
+  CHECK(ace_call(&srv, srv.bound_http_port, "POST", "/v1beta/projects/demo-fnac/apps/" FNAC_APP ":exchangeDebugToken",
+                 NULL, NULL, "{\"debugToken\":\"" AC_SECRET "\",\"limitedUse\":true}", resp, sizeof(resp)) == 200U);
+  char limited[4096];
+  CHECK(m6_json_extract_string_field(strstr(resp, "\r\n\r\n"), "token", limited, sizeof(limited)));
+  CHECK(strcmp(fnac_admin_get(&srv, "replay", forged, resp, sizeof(resp)),
+               "{\"ok\":false,\"code\":\"app-check/invalid-argument\",\"message\":\"invalid signature\"}") == 0);
+  char headers[4608];
+  snprintf(headers, sizeof(headers), "X-Firebase-AppCheck: %s\r\nAuthorization: Bearer invalid\r\n", limited);
+  static const char consume[] = "/demo-fnac/us-central1/consume";
+  static const char data[] = "{\"data\":{}}";
+  srv.services.profile.kind = FEMU_PROFILE_STRICT;
+  CHECK(ace_call(&srv, srv.bound_functions_port, "POST", consume, headers, NULL, data, resp, sizeof(resp)) == 401U);
+  srv.services.profile.kind = FEMU_PROFILE_EMULATOR;
+  snprintf(headers, sizeof(headers), "X-Firebase-AppCheck: %s\r\n", limited);
+  CHECK(ace_call(&srv, srv.bound_functions_port, "POST", "/demo-fnac/us-central1/observe", headers, NULL, data, resp, sizeof(resp)) == 200U);
+  CHECK(strstr(resp, FNAC_APP) != NULL);
+  uint32_t limit = srv.functions_max_running;
+  srv.functions_max_running = 0U;
+  CHECK(ace_call(&srv, srv.bound_functions_port, "POST", consume, headers, NULL, data, resp, sizeof(resp)) == 502U);
+  srv.functions_max_running = limit;
+  CHECK(ace_call(&srv, srv.bound_functions_port, "POST", consume, headers, NULL, data, resp, sizeof(resp)) == 200U);
+  CHECK(strstr(resp, "\"alreadyConsumed\":false") != NULL);
+  CHECK(ace_call(&srv, srv.bound_functions_port, "POST", consume, headers, NULL, data, resp, sizeof(resp)) == 200U);
+  CHECK(strstr(resp, "\"alreadyConsumed\":true") != NULL);
+  CHECK(strcmp(fnac_admin_get(&srv, "replay", limited, resp, sizeof(resp)), "{\"ok\":true,\"sub\":true}") == 0);
+  CHECK(ace_call(&srv, srv.bound_http_port, "POST", "/v1beta/projects/demo-fnac/apps/" FNAC_APP ":exchangeDebugToken",
+                 NULL, NULL, "{\"debugToken\":\"" AC_SECRET "\",\"limitedUse\":true}", resp, sizeof(resp)) == 200U);
+  CHECK(m6_json_extract_string_field(strstr(resp, "\r\n\r\n"), "token", limited, sizeof(limited)));
+  CHECK(strcmp(fnac_admin_get(&srv, "replay", limited, resp, sizeof(resp)), "{\"ok\":true,\"sub\":false}") == 0);
+  CHECK(strcmp(fnac_admin_get(&srv, "replay", limited, resp, sizeof(resp)), "{\"ok\":true,\"sub\":true}") == 0);
 
   /* Each verification is observed, without the token. */
   CHECK(ace_call(&srv, srv.bound_http_port, "GET", "/v1/sessions/default/appCheck/observations", control, NULL, NULL, resp,

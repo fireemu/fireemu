@@ -494,11 +494,11 @@
       },
       {
         "term": "limited-use",
-        "status": "unsupported",
+        "status": "implemented",
         "owners": [
           "APPCHECK-REPLAY-1"
         ],
-        "qualifier": "limitedUse: true fails closed with 501 APP_CHECK_REPLAY_UNSUPPORTED"
+        "qualifier": "limitedUse: true issues a registered JWT. verifyAppCheckToken returns alreadyConsumed on repeat consumption."
       },
       {
         "term": "expirationOffset",
@@ -1984,7 +1984,7 @@
         "the official emulators are the oracle for what they do not do: every enforced-denial row that would need a real project is recorded pending in conformance/DEBT.md"
       ],
       "gaps": [
-        "Production attestation providers (Play Integrity, App Attest, DeviceCheck and reCAPTCHA) and limited-use replay protection are unsupported; limited-use token requests fail closed rather than returning reusable tokens"
+        "Production attestation providers (Play Integrity, App Attest, DeviceCheck and reCAPTCHA) are unsupported"
       ],
       "prohibitedClaimTerms": [],
       "claims": [
@@ -2130,11 +2130,11 @@
         },
         {
           "id": "AC-CLAIM-UNSUPPORTED",
-          "statement": "Replay protection and production attestation providers are declared unsupported and fail closed rather than returning a token that proves nothing.",
+          "statement": "Local debug tokens support atomic replay detection. Production attestation providers remain unsupported.",
           "capabilities": [
             {
               "id": "APPCHECK-REPLAY-1",
-              "status": "unsupported"
+              "status": "implemented"
             },
             {
               "id": "APPCHECK-PROVIDER-ATTESTATION-0",
@@ -2150,9 +2150,7 @@
           },
           "officialLimitations": [],
           "fireemuOnly": [],
-          "productionOnly": [
-            "limited-use token issuance and atomic consumption, which need a real App Check backend"
-          ],
+          "productionOnly": [],
           "preview": []
         }
       ]

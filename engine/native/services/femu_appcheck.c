@@ -90,7 +90,22 @@ typedef struct {
   femu_i128_t created_at;
 } ac_dynamic_token_t;
 
+/* Bound live registrations per app. Hash the signed payload, including jti, so alternate
+ * encodings of a signature cannot create another consumption record. */
+#define AC_REPLAY_LIMIT 1024U
 typedef struct {
+  uint8_t digest[AC_DIGEST_BYTES];
+  int64_t expiry;
+  bool occupied;
+  bool used;
+} ac_replay_t;
+
+typedef struct {
+  ac_replay_t slots[AC_REPLAY_LIMIT];
+} ac_replay_table_t;
+
+typedef struct {
+  ac_replay_table_t replay;
   size_t project; /* Index into `projects` */
   char *app_id;
   size_t app_id_len;
@@ -154,6 +169,7 @@ typedef struct {
   char project[FEMU_APPCHECK_MAX_PROJECT_ID_BYTES + 1U];
   char *app_id;
   size_t app_id_len;
+  ac_replay_table_t *replay;
   ac_dynamic_token_t *tokens;
   size_t count;
 } ac_captured_app_t;
@@ -169,6 +185,7 @@ typedef struct {
 } ac_capture_t;
 
 struct femu_appcheck_project_snapshot {
+  char kid[40];
   char project[FEMU_APPCHECK_MAX_PROJECT_ID_BYTES + 1U];
   ac_capture_t data;
 };
@@ -393,6 +410,7 @@ static void ac_observations_clear(femu_appcheck_t *ac) {
 
 static void ac_capture_free(ac_capture_t *capture) {
   for (size_t i = 0U; i < capture->app_count; i++) {
+    free(capture->apps[i].replay);
     free(capture->apps[i].app_id);
     if (capture->apps[i].tokens != NULL) {
       memset(capture->apps[i].tokens, 0, femu_authcfg_ac_extent(capture->apps[i].count, sizeof(ac_dynamic_token_t), SIZE_MAX)); /* Digests */
@@ -404,7 +422,14 @@ static void ac_capture_free(ac_capture_t *capture) {
 }
 
 static bool ac_capture_app(ac_captured_app_t *out, femu_slice_t project, femu_slice_t app_id,
-                           const ac_dynamic_token_t *tokens, size_t count) {
+                           const ac_dynamic_token_t *tokens, size_t count, const ac_replay_table_t *replay) {
+  for (size_t i = 0; replay != NULL && i < AC_REPLAY_LIMIT; i++) {
+    if (!replay->slots[i].occupied) continue;
+    out->replay = malloc(sizeof(*out->replay));
+    if (out->replay == NULL) return false;
+    *out->replay = *replay;
+    break;
+  }
   femu_authcfg_ac_copy_size_t size = femu_authcfg_ac_copy_size(project.len, app_id.len, count, sizeof(*out->tokens), SIZE_MAX);
   if (!size.valid) return false;
   femu_authcfg_ac_copy_id((uint8_t *)out->project, project.ptr, project.len);
@@ -445,7 +470,7 @@ static bool ac_capture_read(const femu_appcheck_t *ac, const femu_slice_t *filte
     out->app_count = step.next; /* A partial copy also belongs to the capture and must be freed on failure. */
     if (!ac_capture_app(&out->apps[index], femu_slice_from_bytes((const uint8_t *)project, project_len),
                         femu_slice_from_bytes((const uint8_t *)app->app_id, app->app_id_len),
-                        app->dynamic, app->dynamic_count)) return false;
+                        app->dynamic, app->dynamic_count, &app->replay)) return false;
   }
   out->valid = true;
   return true;
@@ -470,6 +495,8 @@ bool femu_appcheck_capture_project(femu_appcheck_t *ac, femu_slice_t project, fe
   if (action != FEMU_AUTHCFG_AC_CAPTURE) return action == FEMU_AUTHCFG_AC_NO_CAPTURE;
   femu_appcheck_project_snapshot_t *snapshot = calloc(1U, sizeof(*snapshot));
   if (snapshot == NULL) return false;
+  const char *kid = femu_appcheck_summary(ac).kid;
+  if (kid != NULL) memcpy(snapshot->kid, kid, sizeof(snapshot->kid));
   femu_authcfg_ac_copy_id((uint8_t *)snapshot->project, project.ptr, project.len);
   if (!ac_capture_read(ac, &project, &snapshot->data)) {
     femu_appcheck_project_snapshot_destroy(snapshot);
@@ -484,6 +511,9 @@ uint64_t femu_appcheck_project_snapshot_bytes(const femu_appcheck_project_snapsh
   uint64_t bytes = sizeof(*snapshot);
   for (size_t i = 0U; i < snapshot->data.app_count; i++) {
     const ac_captured_app_t *app = &snapshot->data.apps[i];
+    /* The registration charge includes one terminator byte, absent from this fixed table. */
+    if (app->replay != NULL && bytes != UINT64_MAX)
+      bytes = femu_authcfg_ac_snapshot_charge(bytes - 1U, 0U, 0U, AC_REPLAY_LIMIT, sizeof(ac_replay_t));
     bytes = femu_authcfg_ac_snapshot_charge(bytes, sizeof(*app), app->app_id_len, app->count, sizeof(*app->tokens));
   }
   return bytes;
@@ -502,13 +532,13 @@ bool femu_appcheck_restore_dynamic_tokens(femu_appcheck_t *ac, size_t slot) {
   const ac_capture_t *capture = &ac->captures[slot];
   /* Every allocation first, so a failure leaves the registry as it was. */
   ac_dynamic_token_t **replacement = NULL;
-  size_t *counts = NULL;
+  const ac_captured_app_t **matches = NULL;
   if (ac->reg.app_count > 0U) {
     replacement = (ac_dynamic_token_t **)calloc(ac->reg.app_count, sizeof(ac_dynamic_token_t *));
-    counts = (size_t *)calloc(ac->reg.app_count, sizeof(size_t));
-    if (replacement == NULL || counts == NULL) {
+    matches = calloc(ac->reg.app_count, sizeof(*matches));
+    if (replacement == NULL || matches == NULL) {
       free(replacement);
-      free(counts);
+      free(matches);
       return false;
     }
   }
@@ -530,14 +560,14 @@ bool femu_appcheck_restore_dynamic_tokens(femu_appcheck_t *ac, size_t slot) {
         }
         memcpy(replacement[i], c->tokens, bytes);
       }
-      counts[i] = c->count;
+      matches[i] = c;
       break;
     }
   }
   if (!ok) {
     for (size_t i = 0U; i < ac->reg.app_count; i++) free(replacement[i]);
     free(replacement);
-    free(counts);
+    free(matches);
     return false;
   }
   /* Replace, never merge: a registration made after the capture disappears, one deleted after it returns, and an app
@@ -547,10 +577,12 @@ bool femu_appcheck_restore_dynamic_tokens(femu_appcheck_t *ac, size_t slot) {
     if (app->dynamic != NULL) memset(app->dynamic, 0, femu_authcfg_ac_extent(app->dynamic_count, sizeof(*app->dynamic), SIZE_MAX));
     free(app->dynamic);
     app->dynamic = replacement[i];
-    app->dynamic_count = counts[i];
+    app->dynamic_count = matches[i] != NULL ? matches[i]->count : 0U;
+    if (matches[i] != NULL && matches[i]->replay != NULL) app->replay = *matches[i]->replay;
+    else memset(&app->replay, 0, sizeof(app->replay));
   }
   free(replacement);
-  free(counts);
+  free(matches);
   return true;
 }
 
@@ -683,6 +715,10 @@ void femu_appcheck_commit_scoped_reset(femu_appcheck_t *ac, femu_appcheck_projec
     for (size_t i = 0U; i < ac->reg.project_count; i++) {
       if (epochs[i].included) ac_install_project_epoch(&ac->reg.projects[i], epochs[i].bytes);
     }
+    for (size_t i = 0; i < ac->reg.app_count; i++) {
+      ac_app_t *app = &ac->reg.apps[i];
+      if (epochs[app->project].included) memset(&app->replay, 0, sizeof(app->replay));
+    }
     free(epochs);
   }
   for (size_t i = 0U; i < ac->observed_count;) {
@@ -722,6 +758,10 @@ bool femu_appcheck_prepare_project_restore(femu_appcheck_t *ac, const femu_appch
     free(restore);
     return false;
   }
+  /* A world clone has its own key. Parent registrations cannot be consumed there
+   * and must not occupy the child's limited-token capacity. */
+  const char *kid = femu_appcheck_summary(ac).kid;
+  bool same_key = kid != NULL && strcmp(kid, snapshot->kid) == 0;
   ac_capture_t *copy = &restore->copy.data;
   if (snapshot->data.app_count > 0U) {
     size_t bytes = femu_authcfg_ac_extent(snapshot->data.app_count, sizeof(*copy->apps), SIZE_MAX);
@@ -734,7 +774,7 @@ bool femu_appcheck_prepare_project_restore(femu_appcheck_t *ac, const femu_appch
   for (size_t i = 0U; i < snapshot->data.app_count; i++) {
     const ac_captured_app_t *app = &snapshot->data.apps[i];
     if (!ac_capture_app(&copy->apps[copy->app_count++], project,
-                        femu_slice_from_bytes((const uint8_t *)app->app_id, app->app_id_len), app->tokens, app->count)) {
+                        femu_slice_from_bytes((const uint8_t *)app->app_id, app->app_id_len), app->tokens, app->count, same_key ? app->replay : NULL)) {
       femu_appcheck_project_restore_destroy(restore);
       return false;
     }
@@ -780,7 +820,14 @@ bool femu_appcheck_prepare_session_transition(femu_appcheck_t *ac, femu_slice_t 
 void femu_appcheck_commit_session_refresh(femu_appcheck_t *ac, femu_appcheck_project_restore_t *prepared) {
   if (prepared == NULL) return;
   femu_slice_t project = femu_slice_from_cstr(prepared->copy.project);
-  if (prepared->rotate) ac_install_project_epoch(ac_project_by_id(&ac->reg, project), prepared->epoch);
+  if (prepared->rotate) {
+    ac_project_t *owner = ac_project_by_id(&ac->reg, project);
+    ac_install_project_epoch(owner, prepared->epoch);
+    for (size_t i = 0; i < ac->reg.app_count; i++) {
+      ac_app_t *app = &ac->reg.apps[i];
+      if (&ac->reg.projects[app->project] == owner) memset(&app->replay, 0, sizeof(app->replay));
+    }
+  }
   ac_clear_project_observations(ac, project);
   femu_appcheck_project_restore_destroy(prepared);
 }
@@ -796,10 +843,12 @@ void femu_appcheck_commit_project_restore(femu_appcheck_t *ac, femu_appcheck_pro
     free(app->dynamic);
     app->dynamic = NULL;
     app->dynamic_count = 0U;
+    memset(&app->replay, 0, sizeof(app->replay));
     for (size_t j = 0U; j < restore->copy.data.app_count; j++) {
       ac_captured_app_t *captured = &restore->copy.data.apps[j];
       if (!femu_auth_text_is((const uint8_t *)captured->app_id, captured->app_id_len,
                               (const uint8_t *)app->app_id, app->app_id_len)) continue;
+      if (captured->replay != NULL) app->replay = *captured->replay;
       app->dynamic = captured->tokens;
       app->dynamic_count = captured->count;
       captured->tokens = NULL;
@@ -1309,10 +1358,12 @@ static bool ac_issue(femu_appcheck_t *ac,
                      const ac_app_t *app,
                      int64_t iat,
                      int64_t exp,
+                     ac_replay_t *registration,
                      femu_arena_t *arena,
                      femu_slice_t *out_token) {
   char epoch[2U * AC_EPOCH_BYTES + 1U];
   femu_appcheck_hex(project->epoch, AC_EPOCH_BYTES, (uint8_t *)epoch, sizeof(epoch));
+  if (project->jti_counter == UINT64_MAX) return false;
   uint64_t counter = project->jti_counter + 1U;
   femu_sbuf_t b;
   femu_sbuf_init(&b, arena, 512U);
@@ -1337,6 +1388,7 @@ static bool ac_issue(femu_appcheck_t *ac,
   snprintf(text, sizeof(text), "],\"exp\":%lld,\"fireemu_epoch\":\"%s\",\"iat\":%lld,\"iss\":\"" AC_ISSUER_PREFIX "%s\",",
            (long long)exp, epoch, (long long)iat, project->number);
   (void)femu_sbuf_puts(&b, text);
+  if (registration != NULL) (void)femu_sbuf_puts(&b, "\"limitedUse\":true,");
   snprintf(text, sizeof(text), "\"jti\":\"%s-%llu\",\"sub\":", epoch, (unsigned long long)counter);
   (void)femu_sbuf_puts(&b, text);
   (void)femu_sbuf_put_json_str(&b, femu_slice_from_bytes((const uint8_t *)app->app_id, app->app_id_len));
@@ -1344,6 +1396,11 @@ static bool ac_issue(femu_appcheck_t *ac,
   femu_slice_t payload;
   if (!femu_sbuf_finish_arena(&b, &payload)) return false;
   if (!femu_appcheck_sign_payload(ac, payload, arena, out_token)) return false;
+  if (registration != NULL) {
+    femu_sha256(payload, registration->digest);
+    registration->expiry = exp;
+    registration->occupied = true;
+  }
   project->jti_counter = counter;
   return true;
 }
@@ -1374,7 +1431,7 @@ bool femu_appcheck_mint_test_token(femu_appcheck_t *ac,
     if (ac_register_app(&ac->reg, project_id, number_slice, app_id, true, NULL, 0U, AC_FROM_TEST_MINT, &app) != NULL) return false;
     project = &ac->reg.projects[app->project];
   }
-  return ac_issue(ac, project, app, iat_seconds, exp_seconds, arena, out_token);
+  return ac_issue(ac, project, app, iat_seconds, exp_seconds, NULL, arena, out_token);
 }
 
 /* --- Verification --- */
@@ -1404,7 +1461,7 @@ static femu_appcheck_failure_t ac_verify_token_with(femu_appcheck_t *ac,
                                                     femu_slice_t token,
                                                     femu_slice_t project_id,
                                                     femu_i128_t now,
-                                                    bool allow_future_iat,
+                                                    bool allow_future_iat, bool **consumption,
                                                     femu_arena_t *arena,
                                                     femu_slice_t *out_app_id,
                                                     femu_slice_t *out_claims_json) {
@@ -1466,7 +1523,7 @@ static femu_appcheck_failure_t ac_verify_token_with(femu_appcheck_t *ac,
   const femu_json_val_t *aud = ac_member(&claims, "aud", FEMU_JSON_ARRAY);
   bool aud_ok = aud != NULL && ac_array_has_string(aud, "projects/", project->number) && ac_array_has_string(aud, "projects/", project->id);
   const femu_json_val_t *sub = aud_ok ? ac_member(&claims, "sub", FEMU_JSON_STRING) : NULL;
-  const ac_app_t *app = (sub != NULL && sub->u.str_val.len > 0U) ? ac_find_app(&ac->reg, project, sub->u.str_val) : NULL;
+  ac_app_t *app = (sub != NULL && sub->u.str_val.len > 0U) ? ac_find_app(&ac->reg, project, sub->u.str_val) : NULL;
   bool known_anywhere = (sub != NULL && sub->u.str_val.len > 0U && app == NULL) && ac_app_known_anywhere(&ac->reg, sub->u.str_val);
   bool epoch_ok = false;
   if (app != NULL && app->enabled) {
@@ -1475,11 +1532,28 @@ static femu_appcheck_failure_t ac_verify_token_with(femu_appcheck_t *ac,
     const femu_json_val_t *claimed_epoch = ac_member(&claims, "fireemu_epoch", FEMU_JSON_STRING);
     epoch_ok = claimed_epoch != NULL && femu_ct_slice_eq(claimed_epoch->u.str_val, femu_slice_from_cstr(epoch));
   }
+  bool *used = NULL;
+  const femu_json_val_t *limited = ac_member(&claims, "limitedUse", FEMU_JSON_BOOL);
+  bool single = limited != NULL && limited->u.bool_val;
+  if (single && app != NULL && app->enabled) {
+    uint8_t digest[AC_DIGEST_BYTES];
+    femu_sha256(payload_raw, digest);
+    for (size_t i = 0; i < AC_REPLAY_LIMIT; i++) {
+      ac_replay_t *slot = &app->replay.slots[i];
+      if (slot->occupied && memcmp(slot->digest, digest, sizeof(digest)) == 0) {
+        used = &slot->used;
+        break;
+      }
+    }
+  }
+  /* A restored limited token is bound to its exact captured payload across epoch rotation. */
+  epoch_ok = femu_authcfg_ac_replay_valid(single, used != NULL, epoch_ok);
   const femu_json_val_t *jti = epoch_ok ? ac_member(&claims, "jti", FEMU_JSON_STRING) : NULL;
   uint32_t app_fail = femu_authcfg_ac_jwt_app_check(aud != NULL, aud_ok, sub != NULL, sub != NULL ? sub->u.str_val.len : 0U,
                                                     app != NULL, known_anywhere, app != NULL && app->enabled, epoch_ok,
                                                     jti != NULL, jti != NULL ? jti->u.str_val.len : 0U);
   if (app_fail != 0U) return (femu_appcheck_failure_t)app_fail;
+  if (consumption != NULL) *consumption = used;
   if (out_app_id != NULL) *out_app_id = femu_slice_from_bytes((const uint8_t *)app->app_id, app->app_id_len);
   if (out_claims_json != NULL) *out_claims_json = payload_raw;
   return FEMU_APPCHECK_FAIL_NONE;
@@ -1492,7 +1566,7 @@ femu_appcheck_failure_t femu_appcheck_verify_token(femu_appcheck_t *ac,
                                                    femu_arena_t *arena,
                                                    femu_slice_t *out_app_id,
                                                    femu_slice_t *out_claims_json) {
-  return ac_verify_token_with(ac, token, project_id, now, false, arena, out_app_id, out_claims_json);
+  return ac_verify_token_with(ac, token, project_id, now, false, NULL, arena, out_app_id, out_claims_json);
 }
 
 /* --- Admin SDK verification (reference `fireemu-core-app-check/src/admin.rs` and
@@ -1503,12 +1577,12 @@ const char *femu_appcheck_verify_for_admin(femu_appcheck_t *ac,
                                            femu_slice_t project_id,
                                            femu_slice_t token,
                                            femu_i128_t now,
-                                           femu_arena_t *arena) {
+                                           femu_arena_t *arena, bool **consumption) {
   uint32_t pre = femu_authcfg_ac_admin_verify_precheck(femu_appcheck_is_served(ac), femu_slice_eq(project_id, runner_project));
   if (pre == 1U) return FEMU_APPCHECK_ADMIN_UNAVAILABLE;
   if (pre == 2U) return "no-matching-kid";
   femu_slice_t app_id = femu_slice_from_cstr("");
-  femu_appcheck_failure_t failure = ac_verify_token_with(ac, token, project_id, now, true, arena, &app_id, NULL);
+  femu_appcheck_failure_t failure = ac_verify_token_with(ac, token, project_id, now, true, consumption, arena, &app_id, NULL);
   bool accepted = failure == FEMU_APPCHECK_FAIL_NONE;
   ac_record(ac, project_id, FEMU_APPCHECK_SVC_FUNCTIONS, "http", femu_slice_from_cstr("verifyToken"),
             FEMU_APPCHECK_MODE_UNENFORCED, accepted ? FEMU_APPCHECK_CRED_VALID : FEMU_APPCHECK_CRED_INVALID, failure,
@@ -1535,12 +1609,20 @@ bool femu_appcheck_answer_admin_frame(femu_appcheck_t *ac,
                                                       project != NULL, project != NULL ? project->u.str_val.len : 0U,
                                                       token != NULL, token != NULL ? token->u.str_val.len : 0U);
   if (action == 0U) return false; /* Nothing to answer: the runner's own deadline fails the call */
+  bool *used = NULL;
+  const femu_json_val_t *consume = id != NULL ? ac_member(frame, "consume", FEMU_JSON_BOOL) : NULL;
   const char *reason = action == 1U ? "malformed"
-                                    : femu_appcheck_verify_for_admin(ac, runner_project, project->u.str_val, token->u.str_val, now, arena);
+                                    : femu_appcheck_verify_for_admin(ac, runner_project, project->u.str_val, token->u.str_val, now, arena, &used);
   /* The members in key order, as the JSON writer keeps an object: `ok`, `reason`, `requestId`, `type`. */
   femu_json_val_t values[4];
   femu_json_member_t members[4];
   size_t n = 0U;
+  if (reason == NULL && consume != NULL && consume->u.bool_val) {
+    values[2].kind = FEMU_JSON_BOOL;
+    values[2].u.bool_val = used != NULL && *used;
+    members[n].key = femu_slice_from_cstr("alreadyConsumed");
+    members[n++].value = &values[2];
+  }
   values[0].kind = FEMU_JSON_BOOL;
   values[0].u.bool_val = reason == NULL;
   members[n].key = femu_slice_from_cstr("ok");
@@ -1566,7 +1648,9 @@ bool femu_appcheck_answer_admin_frame(femu_appcheck_t *ac,
   reply.kind = FEMU_JSON_OBJECT;
   reply.u.object_val.members = members;
   reply.u.object_val.count = n;
-  return femu_json_write(&reply, arena, out_reply) == FEMU_JSON_OK;
+  if (femu_json_write(&reply, arena, out_reply) != FEMU_JSON_OK) return false;
+  if (reason == NULL && consume != NULL && consume->u.bool_val && used != NULL) (void)femu_authcfg_ac_consume(used);
+  return true;
 }
 
 /* --- Admission --- */
@@ -1603,7 +1687,7 @@ void femu_appcheck_admit(femu_appcheck_t *ac,
     if (!femu_appcheck_header_value_ok(header_values[0].ptr, header_values[0].len, FEMU_APPCHECK_MAX_TOKEN_BYTES)) {
       check = FEMU_AUTHCFG_AC_MALFORMED;
     } else {
-      d.failure = femu_appcheck_verify_token(ac, header_values[0], project_id, now, arena, &app_id, &claims);
+      d.failure = ac_verify_token_with(ac, header_values[0], project_id, now, false, &d.consumption, arena, &app_id, &claims);
     }
   }
   femu_authcfg_ac_result_t result = femu_authcfg_ac_admission(d.mode == FEMU_APPCHECK_MODE_ENFORCED, check, (uint32_t)d.failure);
@@ -2026,7 +2110,7 @@ bool femu_appcheck_storage_foreign_session(bool json_api,
 
 /* --- HTTP routes --- */
 
-typedef enum { AC_ROUTE_NONE = 0, AC_ROUTE_JWKS, AC_ROUTE_EXCHANGE, AC_ROUTE_DEBUG_TOKENS } ac_route_kind_t;
+typedef enum { AC_ROUTE_NONE = 0, AC_ROUTE_JWKS, AC_ROUTE_EXCHANGE, AC_ROUTE_VERIFY, AC_ROUTE_DEBUG_TOKENS } ac_route_kind_t;
 
 typedef struct {
   ac_route_kind_t kind;
@@ -2057,6 +2141,15 @@ static bool ac_parse_route(femu_slice_t path, ac_route_t *out) {
   femu_authcfg_ac_v1_route_t parsed = femu_authcfg_ac_parse_v1_route(rest.ptr, rest.len);
   if (parsed.kind == 1U) {
     out->kind = AC_ROUTE_JWKS;
+    return true;
+  }
+  if (parsed.kind == 0U && femu_svc_prefix(rest.ptr, rest.len, (const uint8_t *)"projects/", 9U)) {
+    size_t method = femu_authcfg_ac_last_colon(rest.ptr, rest.len);
+    if (method <= 10U || femu_svc_find(rest.ptr, 9U, method, '/') != method ||
+        !femu_auth_text_is(rest.ptr + method, rest.len - method, (const uint8_t *)"verifyAppCheckToken",
+                           sizeof("verifyAppCheckToken") - 1U)) return false;
+    out->kind = AC_ROUTE_VERIFY;
+    out->project = femu_slice_from_bytes(rest.ptr + 9U, method - 10U);
     return true;
   }
   if (parsed.kind != 2U) return false;
@@ -2206,13 +2299,38 @@ static bool ac_handle_exchange(femu_appcheck_t *ac,
                                const char **out_reason,
                                femu_slice_t *out_body) {
   if (!femu_auth_text_is(req->method.ptr, req->method.len, (const uint8_t *)"POST", sizeof("POST") - 1U)) {
-    return ac_reply_error(arena, 405U, "FAILED_PRECONDITION", "exchangeDebugToken accepts POST only", NULL, out_status,
+    return ac_reply_error(arena, 405U, "FAILED_PRECONDITION", route->kind == AC_ROUTE_VERIFY ? "verifyAppCheckToken accepts POST only" : "exchangeDebugToken accepts POST only", NULL, out_status,
                           out_reason, out_body);
   }
-  if (req->body.len > FEMU_APPCHECK_MAX_EXCHANGE_BODY_BYTES) return AC_INVALID("the exchange body is limited to 16 KiB");
+  if (route->kind == AC_ROUTE_EXCHANGE && req->body.len > FEMU_APPCHECK_MAX_EXCHANGE_BODY_BYTES) return AC_INVALID("the exchange body is limited to 16 KiB");
+  if (req->body.len > FEMU_APPCHECK_MAX_TOKEN_BYTES + 128U) return AC_INVALID("request too large");
   femu_json_val_t body;
   if (femu_json_parse(req->body, arena, &body) != FEMU_JSON_OK || body.kind != FEMU_JSON_OBJECT) {
     return AC_INVALID("the request body must be one JSON object");
+  }
+  if (route->kind == AC_ROUTE_VERIFY) {
+    const femu_json_val_t *jwt = ac_frame_string(&body, "appCheckToken");
+    if (jwt == NULL) jwt = ac_frame_string(&body, "app_check_token");
+    femu_slice_t selector;
+    if (body.u.object_val.count != 1U || jwt == NULL || jwt->u.str_val.len > FEMU_APPCHECK_MAX_TOKEN_BYTES ||
+        !ac_percent_decode(route->project, arena, &selector)) return AC_INVALID("expected one appCheckToken");
+    ac_project_t *project = ac_resolve_project(&ac->reg, selector);
+    bool *used = NULL;
+    femu_slice_t project_id = femu_slice_from_cstr(project != NULL ? project->id : AC_UNKNOWN_LABEL);
+    femu_slice_t app_id = femu_slice_from_cstr("");
+    femu_appcheck_failure_t failure = project == NULL ? FEMU_APPCHECK_FAIL_WRONG_PROJECT
+        : ac_verify_token_with(ac, jwt->u.str_val, project_id, now, false, &used, arena, &app_id, NULL);
+    bool accepted = failure == FEMU_APPCHECK_FAIL_NONE;
+    ac_record(ac, project_id, FEMU_APPCHECK_SVC_EXCHANGE, "http", femu_slice_from_cstr("verifyAppCheckToken"),
+              FEMU_APPCHECK_MODE_OFF, accepted ? FEMU_APPCHECK_CRED_VALID : FEMU_APPCHECK_CRED_INVALID,
+              failure, app_id, accepted, now);
+    if (!accepted)
+      return ac_reply_error(arena, 403U, "PERMISSION_DENIED", "invalid App Check token", NULL, out_status, out_reason, out_body);
+    bool replay = used != NULL && femu_authcfg_ac_consume(used);
+    *out_body = femu_slice_from_cstr(replay ? "{\"alreadyConsumed\":true}" : "{}");
+    *out_status = 200U;
+    *out_reason = femu_appcheck_http_reason(200U);
+    return true;
   }
   for (size_t i = 0U; i < body.u.object_val.count; i++) {
     femu_slice_t key = body.u.object_val.members[i].key;
@@ -2248,7 +2366,7 @@ static bool ac_handle_exchange(femu_appcheck_t *ac,
   bool well_formed = femu_appcheck_debug_token(token->u.str_val.ptr, token->u.str_val.len, (uint8_t *)canonical);
   ac_app_t *app = NULL;
   bool attested = false;
-  if (path_ok && !limited_use) {
+  if (path_ok) {
     if (well_formed && ac->reg.open_exchange) {
       app = ac_open_exchange_app(ac, default_project, selector, app_id);
       attested = app != NULL;
@@ -2268,20 +2386,29 @@ static bool ac_handle_exchange(femu_appcheck_t *ac,
   femu_slice_t operation = femu_slice_from_cstr("exchangeDebugToken");
   femu_slice_t issued = femu_slice_from_cstr("");
   bool issue_ok = false;
-  if (!limited_use && attested) {
+  ac_replay_t staged = {0};
+  ac_replay_t *available = NULL;
+  if (attested) {
     const int64_t iat = femu_services_i128_to_ts(now).seconds;
     project = &ac->reg.projects[app->project];
-    issue_ok = ac_issue(ac, project, app, iat, iat + ac->reg.ttl_seconds, arena, &issued);
+    if (limited_use) {
+      for (size_t i = 0; i < AC_REPLAY_LIMIT; i++) {
+        ac_replay_t *slot = &app->replay.slots[i];
+        if (!slot->occupied || slot->expiry <= iat) {
+          available = slot;
+          break;
+        }
+      }
+      if (available == NULL) {
+        ac_record(ac, femu_slice_from_cstr(project->id), FEMU_APPCHECK_SVC_EXCHANGE, "http", operation, FEMU_APPCHECK_MODE_OFF,
+                  FEMU_APPCHECK_CRED_VALID, FEMU_APPCHECK_FAIL_NONE,
+                  femu_slice_from_bytes((const uint8_t *)app->app_id, app->app_id_len), false, now);
+        return ac_reply_error(arena, 429U, "RESOURCE_EXHAUSTED", "too many live limited-use tokens", NULL, out_status, out_reason, out_body);
+      }
+    }
+    issue_ok = ac_issue(ac, project, app, iat, iat + ac->reg.ttl_seconds, limited_use ? &staged : NULL, arena, &issued);
   }
-  uint16_t outcome = femu_authcfg_ac_exchange_outcome(limited_use, attested, issue_ok);
-  if (outcome == 501U) {
-    ac_record(ac, observed_project, FEMU_APPCHECK_SVC_EXCHANGE, "http", operation, FEMU_APPCHECK_MODE_OFF,
-              FEMU_APPCHECK_CRED_INVALID, FEMU_APPCHECK_FAIL_MALFORMED, femu_slice_from_cstr(""), false, now);
-    return ac_reply_error(arena, 501U, "UNIMPLEMENTED",
-                          "limited-use App Check tokens need replay protection (APPCHECK-REPLAY-1), which this runtime "
-                          "does not implement",
-                          "APP_CHECK_REPLAY_UNSUPPORTED", out_status, out_reason, out_body);
-  }
+  uint16_t outcome = femu_authcfg_ac_exchange_outcome(attested, issue_ok);
   if (outcome == 500U) {
     return ac_reply_error(arena, 500U, "INTERNAL", "the App Check signing key is unavailable", NULL, out_status,
                           out_reason, out_body);
@@ -2305,6 +2432,7 @@ static bool ac_handle_exchange(femu_appcheck_t *ac,
   if (!femu_sbuf_finish_arena(&b, out_body)) {
     return ac_reply_error(arena, 500U, "INTERNAL", "out of memory", NULL, out_status, out_reason, out_body);
   }
+  if (available != NULL) *available = staged;
   *out_status = 200U;
   *out_reason = femu_appcheck_http_reason(200U);
   return true;
@@ -2573,6 +2701,7 @@ bool femu_appcheck_handle_http1(femu_appcheck_t *ac,
   if (!femu_appcheck_is_served(ac) || !ac_parse_route(req->path_raw, &route)) return false;
   switch (route.kind) {
     case AC_ROUTE_JWKS: return ac_handle_jwks(ac, req, arena, out_status, out_reason, out_body);
+    case AC_ROUTE_VERIFY:
     case AC_ROUTE_EXCHANGE:
       return ac_handle_exchange(ac, req, &route, default_project_id, now, arena, out_status, out_reason, out_body);
     case AC_ROUTE_DEBUG_TOKENS:

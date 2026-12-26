@@ -191,6 +191,7 @@ static const char *const k_reasons[] = {"Internal Server Error", "OK", "Bad Requ
 #include <unistd.h>
 
 #include "femu_appcheck.h"
+#include "femu_authcfg_ac_endpoints.h"
 #include "femu_config_port_source.h"
 #include "femu_auth_keys.h"
 #include "femu_crypto.h"

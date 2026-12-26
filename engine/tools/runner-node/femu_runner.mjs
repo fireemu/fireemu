@@ -3246,8 +3246,7 @@ async function main() {
       "WARNING",
       `enforceAppCheck / consumeAppCheckToken of callable(s) ${[...new Set(undetermined.map((s) => s.name))].join(", ")} could not ` +
         `be read (${callableInstrumentation.reason ?? "the callable was not declared through onCallHandler"}); ` +
-        "with App Check enabled Functions does not start, otherwise every call is refused (401 UNAUTHENTICATED " +
-        "without a verified App Check token, 501 UNIMPLEMENTED with one)",
+        "with App Check enabled Functions does not start, otherwise every call is refused (401 UNAUTHENTICATED)",
       false,
     );
   }

@@ -1,7 +1,7 @@
 // Version-bounded instrumentation of `firebase-admin`'s App Check `verifyToken` for the
 // Functions runner (HTTP Functions that verify the `X-Firebase-AppCheck` header themselves).
 //
-// Taken unchanged in behavior from the reference runner (`tools/runner-node/admin-app-check.mjs`).
+// Adapted from the reference runner (`tools/runner-node/admin-app-check.mjs`).
 // The daemon side is `femu_appcheck_answer_admin_frame` (native/services/femu_appcheck.c), reached
 // from the runtime's `appCheck:verify` frame handling.
 //
@@ -19,11 +19,7 @@
 // the `JwtError` the analogous production condition raises and thrown through the SDK's own
 // `mapJwtErrorToAppCheckError`, so the code, message and (14.x) `cause` shape are the SDK's.
 //
-// What is refused. `verifyToken(token, { consume: true })` would call Google's
-// `verifyAppCheckToken` with the developer's credentials. Limited-use consumption is
-// unimplemented (`APPCHECK-REPLAY-1`), so `verifyReplayProtection` is replaced by a fixed
-// refusal that never builds a request. It is installed together with the signature check, in
-// one step, because once fireemu tokens verify, the consume request becomes reachable.
+// Replay verification uses the same local daemon and never contacts Google.
 //
 // Failing closed. Outside the supported majors, or when any structural probe or the startup
 // self-test fails, nothing stays patched: the stock SDK then fetches Google's keys, which no
@@ -123,7 +119,7 @@ export function createAdminChannel(send, { timeoutMs = DEFAULT_TIMEOUT_MS } = {}
     setDeadline(ms) {
       deadlineMs = ms;
     },
-    ask(projectId, token) {
+    ask(projectId, token, consume = false) {
       return new Promise((resolve) => {
         asked += 1;
         if (typeof projectId !== "string" || projectId === "" || typeof token !== "string") {
@@ -138,7 +134,7 @@ export function createAdminChannel(send, { timeoutMs = DEFAULT_TIMEOUT_MS } = {}
         const timer = setTimeout(() => settle(id, { ok: false, reason: "timeout" }), deadlineMs);
         pending.set(id, { resolve, timer });
         try {
-          send({ type: "appCheck:verify", requestId: id, projectId, token });
+          send({ type: "appCheck:verify", requestId: id, projectId, token, ...(consume ? { consume } : {}) });
         } catch {
           settle(id, { ok: false, reason: "unavailable" });
         }
@@ -147,10 +143,11 @@ export function createAdminChannel(send, { timeoutMs = DEFAULT_TIMEOUT_MS } = {}
     /// Hands over one `appCheck:verdict` frame. Only the right request id settles anything, once.
     deliver(message) {
       if (message?.type !== "appCheck:verdict" || typeof message.requestId !== "string") return;
-      settle(
-        message.requestId,
-        message.ok === true ? { ok: true } : { ok: false, reason: String(message.reason ?? "unavailable") },
-      );
+      const verdict = message.ok === true
+        ? { ok: true }
+        : { ok: false, reason: String(message.reason ?? "unavailable") };
+      if (verdict.ok && typeof message.alreadyConsumed === "boolean") verdict.alreadyConsumed = message.alreadyConsumed;
+      settle(message.requestId, verdict);
     },
     /// Fails everything in flight: the runner is going away.
     dispose() {
@@ -358,15 +355,17 @@ export async function instrumentAdminAppCheck(sourceDir, channel, options = {}) 
         throw failure(self, verdict ?? { ok: false, reason: "unavailable" });
       });
   }
-  function verifyReplayProtection() {
-    return Promise.reject(
-      makeError(
-        "unimplemented",
-        "verifyToken({ consume: true }) is not supported by fireemu: limited-use App Check " +
-          "token consumption (APPCHECK-REPLAY-1) is unimplemented, and the production App Check " +
-          "API is never called.",
-      ),
-    );
+  async function verifyReplayProtection(token) {
+    const projectId = await utils.findProjectId(this.app);
+    const verdict = await channel.ask(projectId, token, true);
+    if (verdict?.ok !== true) {
+      if (Object.hasOwn(REASONS, verdict?.reason)) throw failure(new Verifier(this.app), verdict);
+      throw makeError("internal-error", `Local App Check consumption failed (${verdict?.reason ?? "unavailable"}).`);
+    }
+    if (typeof verdict.alreadyConsumed !== "boolean") {
+      throw makeError("internal-error", "Missing alreadyConsumed in local App Check response.");
+    }
+    return verdict.alreadyConsumed;
   }
 
   Verifier.prototype.verifySignature = verifySignature;

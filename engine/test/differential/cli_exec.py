@@ -123,7 +123,7 @@ def main(native, rust, plans_only=False):
             # These reference plans have no configured enforcement modes.
             if "--plan" in args and (expected == 0 or "--json" in args):
                 suffix = ("; appCheck.services: auth=off, firestore=off, storage=off, database=off (REST/SSE only); "
-                          "limited-use token replay protection is not implemented")
+                          "limited-use token replay protection is supported")
                 if isinstance(outputs[0], dict):
                     for service in outputs[0]["services"]:
                         if service["name"] == "appcheck" and service["start"]:

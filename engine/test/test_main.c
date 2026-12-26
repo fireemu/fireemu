@@ -32,6 +32,7 @@
 #include "femu_pb_groups.h"
 #include "FemuWireSpec.h"
 #include "femu_appcheck.h"
+#include "femu_session_scope.h"
 #include "femu_appcheck_fields.h"
 #include "femu_arena.h"
 #include "femu_clock.h"
@@ -16835,6 +16836,7 @@ static FEMU_TEST_NOINLINE void test_m7_r1_review_regressions(void) {
       "}), { platform: 'gcfv2', callableTrigger: {} });\n"
       "export const callConsume = attach(async (req) => ({\n"
       "  appId: req.app ? req.app.appId : null,\n"
+      "  alreadyConsumed: req.app?.alreadyConsumed,\n"
       "}), { platform: 'gcfv2', callableTrigger: { enforceAppCheck: false, consumeAppCheckToken: true } });\n"
       "export const beforeCreateHook = attach(async (event) => {\n"
       "  const email = (event.data && event.data.email) || '';\n"
@@ -16970,7 +16972,7 @@ static FEMU_TEST_NOINLINE void test_m7_r1_review_regressions(void) {
         strstr((const char *)resp, "\"rawHasAppCheck\":false") != NULL &&
         strstr((const char *)resp, "\"rawHasVerified\":false") != NULL);
 
-  /* Spoofed `X-Firebase-AppCheck` on `consumeAppCheckToken: true, enforceAppCheck: false` does NOT trigger `501` */
+  /* An invalid token leaves the optional consumer without an app identity. */
   n = snprintf(req, 16384U,
                "POST /demo-r1/us-central1/callConsume HTTP/1.1\r\nHost: localhost\r\n"
                "X-Firebase-AppCheck: spoof-token\r\n"
@@ -17006,7 +17008,7 @@ static FEMU_TEST_NOINLINE void test_m7_r1_review_regressions(void) {
     CHECK(rlen > 0U && strstr((const char *)resp, "401 Unauthorized") != NULL);
   }
 
-  /* Valid minted App Check token succeeds on `callEnforced` & `callOptional`, and triggers `501` on `callConsume`! */
+  /* A regular minted token reaches consuming callables with alreadyConsumed=false. */
   static const char kGoodMint[] = "{\"appId\":\"1:777:web:r1app\",\"ttlSeconds\":600}";
   n = snprintf(req, 16384U,
                "POST /v1/sessions/default/appCheck:mintToken HTTP/1.1\r\nHost: localhost\r\n"
@@ -17035,8 +17037,8 @@ static FEMU_TEST_NOINLINE void test_m7_r1_review_regressions(void) {
                "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
                good_ac, sizeof(kEmptyCall) - 1U, kEmptyCall);
   rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, 65536U);
-  CHECK(rlen > 0U && strstr((const char *)resp, "501 Not Implemented") != NULL &&
-        strstr((const char *)resp, "APP_CHECK_REPLAY_UNSUPPORTED") != NULL);
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL &&
+        strstr((const char *)resp, "\"alreadyConsumed\":false") != NULL);
 
   /* B. Untruncated >1,100-byte `{rest=**}` Firestore trigger capture */
   char long_seg[1160];
@@ -21404,7 +21406,7 @@ static FEMU_TEST_NOINLINE void test_m7_r2_review_regressions(void) {
   /* 3. Live Worker E2E Round 2 Regressions:
    *    - `rawHeaders` & `headers` strip all `x-fireemu-*` internal headers
    *    - Domain-separated App Check token rejected when presented as `Authorization: Bearer` on `onCall`
-   *    - CORS headers echoed on early `401` / `501` / `404` Callable responses
+   *    - CORS headers echoed on `401` / `200` / `404` Callable responses
    *    - Truncated `Content-Length` & `chunked` upstream `onRequest` responses return `502` without poisoning keep-alive
    *    - Truncated `200 OK` Blocking Auth response fails closed with `503` without creating user
    *    - `beforeSignIn` concurrent Admin SDK `accounts:update` preserves live email/index AND rejects concurrent password rotation
@@ -21543,7 +21545,7 @@ static FEMU_TEST_NOINLINE void test_m7_r2_review_regressions(void) {
   size_t rlen;
 
   /* A. Mint App Check token; verify `rawHeaders` never leaks `x-fireemu-*`, App Check token CANNOT impersonate
-   *    `request.auth` when passed as `Authorization: Bearer`, and `401` / `501` / `404` echo CORS `Origin`! */
+   *    `request.auth` when passed as `Authorization: Bearer`, and `401` / `200` / `404` echo CORS `Origin`! */
   static const char kMintBody[] = "{\"appId\":\"1:222:web:r2\"}";
   n = snprintf(req, 65536U,
                "POST /v1/sessions/default/appCheck:mintToken HTTP/1.1\r\nHost: localhost\r\n"
@@ -21584,7 +21586,7 @@ static FEMU_TEST_NOINLINE void test_m7_r2_review_regressions(void) {
                "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
                ac_tok, sizeof(kCallEmpty) - 1U, kCallEmpty);
   rlen = loopback_exchange_eof(&srv, fnport, (const uint8_t *)req, (size_t)n, resp, 65536U);
-  CHECK(rlen > 0U && strstr((const char *)resp, "501 Not Implemented") != NULL &&
+  CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL &&
         strcasestr((const char *)resp, "Access-Control-Allow-Origin: http://localhost:5173") != NULL);
 
   /* B. Keep-alive `onRequest` socket survives truncated `Content-Length` (`502`) & truncated `chunked` (`502`)! */
@@ -29549,13 +29551,47 @@ static FEMU_TEST_NOINLINE void test_appcheck_exchange_and_jwks(void) {
   CHECK(ac_http(ac, &arena, false, "POST", "/v1/projects/demo-ac/apps/1:222:web:other:exchangeDebugToken",
                 "{\"debugToken\":\"" AC_SECRET "\"}", &body) == 403U && ac_body_is(body, k_failed));
 
-  /* A limited-use request fails closed rather than issuing a reusable token. */
-  CHECK(ac_http(ac, &arena, false, "POST", k_exchange, "{\"debugToken\":\"" AC_SECRET "\",\"limitedUse\":true}", &body) ==
-        501U);
-  CHECK(ac_body_is(body,
-                   "{\"error\":{\"code\":501,\"message\":\"limited-use App Check tokens need replay protection "
-                   "(APPCHECK-REPLAY-1), which this runtime does not implement\","
-                   "\"reason\":\"APP_CHECK_REPLAY_UNSUPPORTED\",\"status\":\"UNIMPLEMENTED\"}}"));
+  /* Pairwise coverage of version, proto spelling and token type. */
+  static const bool cases[][3] = {{0, 0, 0}, {1, 0, 1}, {1, 1, 0}, {0, 1, 1}};
+  for (size_t i = 0; i < 4; i++) {
+    bool beta = cases[i][0], snake = cases[i][1], limited = cases[i][2];
+    const char *verify = beta ? "/v1beta/projects/1234567890:verifyAppCheckToken" : "/v1/projects/demo-ac:verifyAppCheckToken";
+    char request[4096];
+    snprintf(request, sizeof(request), "{\"debugToken\":\"" AC_SECRET "\",\"%s\":%s}",
+             snake ? "limited_use" : "limitedUse", limited ? "true" : "false");
+    CHECK(ac_http(ac, &arena, false, "POST", beta ? "/v1beta/projects/demo-ac/apps/" AC_APP ":exchangeDebugToken" : k_exchange, request, &body) == 200U);
+    femu_slice_t jwt = ac_json_str(&arena, body, "token");
+    snprintf(request, sizeof(request), "{\"%s\":\"%.*s\"}", snake ? "app_check_token" : "appCheckToken", (int)jwt.len, jwt.ptr);
+    CHECK(ac_http(ac, &arena, false, "POST", "/v1/projects/222:verifyAppCheckToken", request, &body) == 403U);
+    CHECK(ac_http_at(ac, &arena, false, "POST", verify, request, femu_i128_from_sec_nanos(AC_NOW_S + 3600, 0), &body) == 403U);
+    CHECK(femu_appcheck_capture_dynamic_tokens(ac, 0));
+    CHECK(ac_http(ac, &arena, false, "POST", verify, request, &body) == 200U && ac_body_is(body, "{}"));
+    CHECK(femu_appcheck_capture_dynamic_tokens(ac, 1));
+    CHECK(ac_http(ac, &arena, false, "POST", verify, request, &body) == 200U &&
+          ac_body_is(body, limited ? "{\"alreadyConsumed\":true}" : "{}"));
+    if (limited) {
+      femu_slice_t project = femu_slice_from_cstr("demo-ac");
+      femu_appcheck_project_snapshot_t *snap = NULL;
+      femu_appcheck_project_restore_t *stage = NULL;
+      CHECK(femu_appcheck_capture_project(ac, project, &snap) && snap != NULL);
+      uint64_t bytes = femu_appcheck_project_snapshot_bytes(snap);
+      CHECK(bytes > 0U && bytes < FEMU_SESSION_SNAPSHOT_BYTES_MAX);
+      CHECK(femu_appcheck_prepare_session_transition(ac, project, &stage));
+      femu_appcheck_commit_session_refresh(ac, stage);
+      CHECK(ac_http(ac, &arena, false, "POST", verify, request, &body) == 403U);
+      CHECK(femu_appcheck_prepare_project_restore(ac, snap, &stage));
+      femu_appcheck_commit_project_restore(ac, stage);
+      femu_appcheck_project_snapshot_destroy(snap);
+      CHECK(ac_http(ac, &arena, false, "POST", verify, request, &body) == 200U && ac_body_is(body, "{\"alreadyConsumed\":true}"));
+      CHECK(femu_appcheck_restore_dynamic_tokens(ac, 0));
+      CHECK(ac_http(ac, &arena, false, "POST", verify, request, &body) == 200U && ac_body_is(body, "{}"));
+      CHECK(femu_appcheck_restore_dynamic_tokens(ac, 1));
+      CHECK(ac_http(ac, &arena, false, "POST", verify, request, &body) == 200U && ac_body_is(body, "{\"alreadyConsumed\":true}"));
+    }
+    char *sig = strrchr(request, '.') + 1;
+    *sig = *sig == 'A' ? 'B' : 'A';
+    CHECK(ac_http(ac, &arena, false, "POST", verify, request, &body) == 403U);
+  }
 
   /* Request validation. */
   CHECK(ac_http(ac, &arena, false, "GET", k_exchange, NULL, &body) == 405U);
@@ -29646,6 +29682,23 @@ static FEMU_TEST_NOINLINE void test_appcheck_exchange_and_jwks(void) {
   CHECK(ac_verify(ac, &arena, open_token, "demo-ac", AC_NOW_S) == FEMU_APPCHECK_FAIL_UNKNOWN_KEY_ID);
   CHECK(ac_verify(open, &arena, token, "demo-ac", AC_NOW_S) == FEMU_APPCHECK_FAIL_UNKNOWN_KEY_ID);
   CHECK(strcmp(femu_appcheck_key_id(open), kid) != 0);
+  /* A full registry cannot discard live records, even if already consumed. */
+  static const char limited_path[] = "/v1/projects/demo-ac/apps/1:555:web:fresh:exchangeDebugToken";
+  static const char limited_body[] = "{\"debugToken\":\"11111111-2222-4333-8444-555555555555\",\"limitedUse\":true}";
+  static const char verify_path[] = "/v1/projects/demo-ac:verifyAppCheckToken";
+  CHECK(ac_http(open, &arena, false, "POST", limited_path, limited_body, &body) == 200U);
+  femu_slice_t first = ac_json_str(&arena, body, "token");
+  char check_first[4096];
+  snprintf(check_first, sizeof(check_first), "{\"appCheckToken\":\"%.*s\"}", (int)first.len, first.ptr);
+  CHECK(ac_http(open, &arena, false, "POST", verify_path, check_first, &body) == 200U && ac_body_is(body, "{}"));
+  for (size_t i = 1; i < 1024; i++) {
+    CHECK(ac_http(open, &arena, false, "POST", limited_path, limited_body, &body) == 200U);
+  }
+  CHECK(ac_http(open, &arena, false, "POST", limited_path, limited_body, &body) == 429U);
+  CHECK(ac_http(open, &arena, false, "POST", verify_path, check_first, &body) == 200U && ac_body_is(body, "{\"alreadyConsumed\":true}"));
+  CHECK(ac_http_at(open, &arena, false, "POST", limited_path, limited_body,
+                   femu_i128_from_sec_nanos(AC_NOW_S + 3600, 0), &body) == 200U);
+  CHECK(ac_http(open, &arena, false, "POST", verify_path, check_first, &body) == 403U);
   femu_appcheck_destroy(open);
 
   femu_appcheck_destroy(ac);
@@ -30365,7 +30418,9 @@ static FEMU_TEST_NOINLINE void test_appcheck_server_enforced(void) {
   static const char k_config[] =
       "{\"schemaVersion\":1,\"profile\":\"emulator\",\"appCheck\":{\"enabled\":true,\"tokenSigning\":\"instance-rsa\","
       "\"tokenTtlSeconds\":3600,\"apps\":[{\"projectId\":\"" ACE_PROJECT "\",\"projectNumber\":\"1234567890\","
-      "\"appId\":\"" AC_APP "\",\"enabled\":true,\"debugTokenSha256\":[\"" AC_DIGEST "\"]}],"
+      "\"appId\":\"" AC_APP "\",\"enabled\":true,\"debugTokenSha256\":[\"" AC_DIGEST "\"]},"
+      "{\"projectId\":\"demo-replay\",\"projectNumber\":\"555\",\"appId\":\"1:555:web:replay\","
+      "\"enabled\":true,\"debugTokenSha256\":[\"" AC_DIGEST "\"]}],"
       "\"services\":{\"auth\":\"enforced\",\"firestore\":\"enforced\",\"storage\":\"enforced\"}}}";
   femu_server_config_t cfg;
   memset(&cfg, 0, sizeof(cfg));
@@ -30503,6 +30558,13 @@ static FEMU_TEST_NOINLINE void test_appcheck_server_enforced(void) {
   snprintf(with_token, sizeof(with_token), "X-Firebase-AppCheck: %s\r\n", token);
   CHECK(ace_call(&srv, cport, "POST", ACE_SIGNUP, with_token, NULL, k_signup, resp, sizeof(resp)) == 200U);
 
+  CHECK(ace_call(&srv, cport, "POST", "/v1/sessions", control, NULL, "{\"project\":\"demo-replay\"}", resp, sizeof(resp)) == 200U);
+  CHECK(ace_call(&srv, cport, "POST", "/v1/projects/demo-replay/apps/1:555:web:replay:exchangeDebugToken", NULL, NULL,
+                 "{\"debugToken\":\"" AC_SECRET "\",\"limitedUse\":true}", resp, sizeof(resp)) == 200U);
+  CHECK(ace_call(&srv, cport, "POST", "/v1/sessions/demo-replay/snapshots", control, NULL, "{\"name\":\"live\"}", resp,
+                 sizeof(resp)) == 200U);
+  CHECK(strstr(resp, "\"retained\":1") != NULL);
+
   /* Three observations and their counters leave room for the compact error response, but not the complete observation JSON. */
   srv.scratch_arena.max_total_bytes = 2048U;
   CHECK(ace_call(&srv, cport, "GET", k_obs, control, NULL, NULL, resp, sizeof(resp)) == 500U);
@@ -30609,9 +30671,8 @@ static FEMU_TEST_NOINLINE void test_appcheck_runner_reads_declared_callable_opti
                  resp, sizeof(resp)) == 401U);
   CHECK(ace_call(&srv, fport, "POST", "/demo-ac/us-central1/acGuarded", with_token, NULL, k_call, resp, sizeof(resp)) == 200U);
   CHECK(strstr(resp, "\"appId\":\"1:1:web:runner\"") != NULL);
-  /* `consumeAppCheckToken: true`: a verified token reaches the unimplemented replay protection (501). */
-  CHECK(ace_call(&srv, fport, "POST", "/demo-ac/us-central1/acConsume", with_token, NULL, k_call, resp, sizeof(resp)) == 501U);
-  CHECK(strstr(resp, "APP_CHECK_REPLAY_UNSUPPORTED") != NULL);
+  /* `consumeAppCheckToken: true`: a regular token is reusable. */
+  CHECK(ace_call(&srv, fport, "POST", "/demo-ac/us-central1/acConsume", with_token, NULL, k_call, resp, sizeof(resp)) == 200U);
   CHECK(ace_call(&srv, fport, "POST", "/demo-ac/us-central1/acConsume", NULL, NULL, k_call, resp, sizeof(resp)) == 200U);
   /* No options: admitted without a token, and the verified app still reaches the handler. */
   CHECK(ace_call(&srv, fport, "POST", "/demo-ac/us-central1/acPlain", NULL, NULL, k_call, resp, sizeof(resp)) == 200U);
@@ -30808,7 +30869,7 @@ static FEMU_TEST_NOINLINE void test_appcheck_runner_esm_build_fails_closed(void)
           200U);
     CHECK(strstr(resp, "\"appId\":\"1:1:web:runner\"") != NULL);
     CHECK(ace_call(&srv, fport, "POST", "/demo-ac/us-central1/acConsume", with_token, NULL, k_call, resp, sizeof(resp)) ==
-          501U);
+          200U);
     CHECK(ace_call(&srv, fport, "POST", "/demo-ac/us-central1/acPlain", NULL, NULL, k_call, resp, sizeof(resp)) == 200U);
     CHECK(strstr(resp, "\"appId\":null") != NULL);
     femu_server_destroy(&srv);
@@ -30832,13 +30893,12 @@ static FEMU_TEST_NOINLINE void test_appcheck_runner_esm_build_fails_closed(void)
                    "{\"appId\":\"1:1:web:runner\"}", resp, sizeof(resp)) == 200U);
     CHECK(m6_json_extract_string_field(strstr(resp, "\r\n\r\n"), "token", token, sizeof(token)));
     snprintf(with_token, sizeof(with_token), "X-Firebase-AppCheck: %s\r\n", token);
-    /* Without App Check enabled: never run as "no App Check required". No token is 401 (it may enforce), and a
-     * verified token is 501 (it may consume the token, which is not implemented). */
+    /* Unknown options must refuse even a verified token. */
     CHECK(ace_call(&srv, fport, "POST", "/demo-ac/us-central1/acGuarded", NULL, NULL, k_call, resp, sizeof(resp)) == 401U);
     CHECK(ace_call(&srv, fport, "POST", "/demo-ac/us-central1/acPlain", NULL, NULL, k_call, resp, sizeof(resp)) == 401U);
     CHECK(strstr(resp, "\"status\":\"UNAUTHENTICATED\"") != NULL);
     CHECK(ace_call(&srv, fport, "POST", "/demo-ac/us-central1/acPlain", with_token, NULL, k_call, resp, sizeof(resp)) ==
-          501U);
+          401U);
     femu_server_destroy(&srv);
   }
   /* With App Check enabled: the Functions runtime refuses to start, and so does the server. */

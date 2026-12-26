@@ -2706,7 +2706,7 @@ static bool read_appcheck_services(cfg_ctx_t *c, const femu_json_val_t *services
     if (problem == 1U)
       return cfg_fail_text(c, "unknown config key appCheck.services.", key,
                            " (supported: auth, firestore, storage, database; callable Functions enforce per function; "
-                           "limited-use token replay protection is not implemented)");
+                           "limited-use token replay protection is supported)");
     if (problem == 2U) {
       return cfg_fail(c, "appCheck.services.%.*s must be one of off, unenforced, enforced", (int)key.len, (const char *)key.ptr);
     }

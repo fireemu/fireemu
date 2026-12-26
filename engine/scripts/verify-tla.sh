@@ -1174,6 +1174,8 @@ schedule_tlc TopicGeneration "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation TopicGeneration checkgeneration NoStaleDelivery
 schedule_tlc MissingParents "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation MissingParents trackparents Serializable
+schedule_tlc AppCheckReplay "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation AppCheckReplay skiprecord ReplayReported
 # femu-registry-end
 if [ "$TLA_SELECTED" -eq 0 ]; then
   echo "verify-tla: shard $TLA_SHARD/$TLA_SHARDS holds none of the $TLA_ENTRIES registered configurations" >&2

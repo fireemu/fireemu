@@ -65,13 +65,28 @@ static inline uint32_t femu_authcfg_ac_exchange_field_check(bool has_camel,
   return kind_ok ? 0U : 2U;
 }
 
-/* Exchange endpoint response code: 501=limited_use unsupported, 500=issue failed, 403=not attested, 200=ok. */
-static inline uint16_t femu_authcfg_ac_exchange_outcome(bool limited_use, bool attested, bool issue_ok)
-  _ensures(return == (limited_use ? 501 : (!attested ? 403 : (!issue_ok ? 500 : 200))))
+/* Exchange endpoint response code: 500=issue failed, 403=not attested, 200=ok. */
+static inline uint16_t femu_authcfg_ac_exchange_outcome(bool attested, bool issue_ok)
+  _ensures(return == (!attested ? 403 : (!issue_ok ? 500 : 200)))
 {
-  if (limited_use) return 501U;
   if (!attested) return 403U;
   return issue_ok ? 200U : 500U;
+}
+
+/* One reactor turn returns the previous state and marks the token consumed. */
+static inline bool femu_authcfg_ac_consume(bool *used)
+  _ensures(return == _old(*used))
+  _ensures(*used == true)
+{
+  bool previous = *used;
+  *used = true;
+  return previous;
+}
+
+static inline bool femu_authcfg_ac_replay_valid(bool limited, bool registered, bool current)
+  _ensures(return == (limited ? registered : current))
+{
+  return limited ? registered : current;
 }
 
 /* JWKS endpoint action: 405=not GET, 201=key unavailable (empty keys[]), 500=encode failed, 200=ok. */

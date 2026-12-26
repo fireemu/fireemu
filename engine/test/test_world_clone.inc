@@ -981,8 +981,16 @@ static FEMU_TEST_NOINLINE void test_world_clone_app_check(void) {
   char seeded[64], own[64], body[128], keys[4096];
   wc_text(wc_ctl(&srv, &srv, "POST", k_tokens, "{\"generate\":true}", 200U, "debugToken"), "debugToken", seeded, sizeof(seeded));
   snprintf(keys, sizeof(keys), "%s", wc_send(&srv, srv.bound_http_port, "GET", "/v1/jwks", NULL, NULL, 200U, "keys"));
+  static const char verify[] = "/v1beta/projects/demo-fnac:verifyAppCheckToken";
+  char jwt[4096], request[4200];
+  snprintf(body, sizeof(body), "{\"debugToken\":\"%s\",\"limitedUse\":true}", seeded);
+  wc_text(wc_send(&srv, srv.bound_http_port, "POST", k_exchange, NULL, body, 200U, "token"), "token", jwt, sizeof(jwt));
+  snprintf(request, sizeof(request), "{\"appCheckToken\":\"%s\"}", jwt);
+  wc_send(&srv, srv.bound_http_port, "POST", verify, NULL, request, 200U, "{}");
   wc_world_t a = wc_create(&srv, NULL);
   CHECK(strstr(g_wc_resp, "FIREEMU_APP_CHECK_JWKS_URL") != NULL);
+  wc_send(&srv, a.srv->bound_http_port, "POST", verify, NULL, request, 403U, "PERMISSION_DENIED");
+  wc_send(&srv, srv.bound_http_port, "POST", verify, NULL, request, 200U, "\"alreadyConsumed\":true");
   snprintf(body, sizeof(body), "{\"debugToken\":\"%s\",\"limitedUse\":false}", seeded);
   wc_send(&srv, a.srv->bound_http_port, "POST", k_exchange, NULL, body, 200U, "token");
   CHECK(strcmp(wc_send(&srv, a.srv->bound_http_port, "GET", "/v1/jwks", NULL, NULL, 200U, "keys"), keys) != 0);

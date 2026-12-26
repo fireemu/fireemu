@@ -147,6 +147,7 @@ const exchangeAndJwks = {
           body: JSON.stringify({ debugToken: APP_CHECK.debugSecret, limitedUse: true }),
         }),
       );
+      if (status === 200) return { status, keys: Object.keys(body).toSorted(), ttl: body.ttl ?? null };
       return { status, body };
     });
 
