@@ -2088,7 +2088,6 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
       fs_pipeline_member(opts, "explainOptions", "explain_options") || fs_pipeline_member(opts, "explain", NULL))
     return fs_pipeline_error(svc, arena, femu_slice_from_cstr("explainOptions is not supported on ExecutePipeline"),
                              (femu_slice_t){0}, true, NULL, status, reason, ct, out);
-  size_t stage_count = stages && stages->kind == FEMU_JSON_ARRAY ? stages->u.array_val.count : 0U;
   const char *problem = NULL;
   if (fs_pipeline_wire_error(svc, arena, &root, stages, stage_count, producer != NULL, &problem, status, reason, ct, out)) return true;
   if (producer && producer->input->kind == FS_READ_TIME && producer->input->commit)

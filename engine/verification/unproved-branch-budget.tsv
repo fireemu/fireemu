@@ -74,7 +74,7 @@ native/services/femu_fs_tx_batch.inc	fs_list_documents	80
 native/services/femu_fs_tx_batch.inc	rest_list_documents	41
 native/services/femu_fs_tx_batch.inc	stage_write_batch	96
 native/services/femu_pipeline_exec.inc	fs_decode_operand	48
-native/services/femu_pipeline_exec.inc	fs_pipeline_evaluate	124
+native/services/femu_pipeline_exec.inc	fs_pipeline_evaluate	123
 native/services/femu_pipeline_exec.inc	fs_stage_problem	64
 native/services/femu_pipeline_grpc.inc	grpc_execute_pipeline	43
 native/services/femu_remote_config_http.c	native_payload	52
