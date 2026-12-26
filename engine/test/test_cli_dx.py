@@ -18,9 +18,10 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from differential.config_show_functions import RUNNER, http_function
 
-CLI = Path("build/femu_cli").resolve()
+CLI = Path(__file__).resolve().parents[1] / "build/femu_cli"
 TABLE = Path(__file__).resolve().parents[1] / "verification/pict/cli_unruled.tsv"
 PORTS = [flag for name in ("http", "firestore", "storage", "database", "logging", "functions", "tasks", "eventarc")
          for flag in (f"--{name}-port", "0")] + ["--hub-port", "auto"]
@@ -84,6 +85,73 @@ class Hints(unittest.TestCase):
         self.tmp.mkdir(0o700)
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("FIREBASE_", "FIREEMU_", "FIRESTORE_", "GCLOUD_"))}
         self.env["TMPDIR"] = str(self.tmp)
+
+    def test_invalid_up_before_rules(self):
+        (self.root / "firebase.json").write_text('{"firestore":{"rules":"firestore.rules"}}')
+        (self.root / "firestore.rules").write_text(OPEN_RULES["firestore"][1].replace("if true", "if database == 'x'"))
+        self.assertIn("Rules warning", self.cli("up", "--plan").stderr)
+        for args in (["--unknown-flag"], ["--http-port", "bad"]):
+            self.assertNotIn("Rules warning", self.cli("up", *args, code=2).stderr)
+
+    def test_config_sibling_hint(self):
+        folder = self.root / "nested"
+        folder.mkdir()
+        config = folder / "settings.json"
+        config.write_text('{"schemaVersion":1}')
+        args = ["up", "--plan", "--config", config]
+        hint = "--firebase-json <path>"
+        self.assertNotIn(hint, self.cli(*args).stderr)
+        sibling = folder / "firebase.json"
+        sibling.write_text("{}")
+        self.assertEqual(self.cli(*args).stderr.count(hint), 1)
+        with self.up("--config", config, "--only", "auth") as run:
+            pass
+        self.assertEqual(run["stderr"].count(hint), 1)
+        self.assertNotIn(hint, self.cli(*args, "--firebase-json", sibling).stderr)
+        config.write_text('{"schemaVersion":1,"firebaseJson":"firebase.json"}')
+        self.assertNotIn(hint, self.cli(*args).stderr)
+
+    def test_doctor_connect_env(self):
+        missing = self.cli("doctor", "--connect", code=2)
+        self.assertIn("FIREEMU_CONTROL_URL", missing.stderr)
+        self.assertIn("http://127.0.0.1:9099", missing.stderr)
+        self.env["FIREEMU_CONTROL_URL"] = "http://127.0.0.1:1"
+        self.assertIn(self.env["FIREEMU_CONTROL_URL"], self.cli("doctor", "--connect", code=1).stderr)
+
+    def test_declared_secret_hint(self):
+        self.functions()
+        source = self.root / "codebase"
+        funcs = [dict(http_function(name), secrets=["API_KEY"]) for name in ("one", "two")]
+        (source / "discovery.json").write_text(json.dumps({"functions": funcs}))
+        (source / ".env").write_text("API_KEY=never-print-this-value\n")
+        for moved in (False, True):
+            if moved:
+                (source / ".env").rename(source / ".secret.local")
+            with self.up("--config", "settings.json", "--only", "functions", name=f"secret-{moved}") as run:
+                pass
+            self.assertNotIn("never-print-this-value", run["stderr"])
+            self.assertEqual(run["stderr"].count("API_KEY"), 0 if moved else 1, run["stderr"])
+            if not moved:
+                self.assertIn(".secret.local", run["stderr"])
+
+    def test_node_declared_secret_hint(self):
+        source = self.root / "functions"
+        source.mkdir()
+        (self.root / "firebase.json").write_text('{"functions":{"source":"functions"}}')
+        (source / "package.json").write_text('{"main":"index.js"}')
+        (source / "index.js").write_text("""
+exports.probe = () => {};
+exports.probe.__endpoint = {platform: "gcfv2", httpsTrigger: {}, secretEnvironmentVariables: [{key: "NODE_KEY"}]};
+""")
+        self.env["FIREEMU_RUNNER_NODE"] = str(Path(__file__).resolve().parents[1] / "tools/runner-node/femu_runner.mjs")
+        (source / ".env").write_text("NODE_KEY=never-print-node-value\n")
+        for overlay in (False, True):
+            if overlay:
+                (source / ".secret.local").write_text("NODE_KEY=never-print-secret-value\n")
+            with self.up("--only", "functions", name=f"node-{overlay}") as run:
+                pass
+            self.assertNotIn("never-print-", run["stderr"])
+            self.assertEqual(run["stderr"].count("NODE_KEY"), 0 if overlay else 1, run["stderr"])
 
     def test_capabilities_up_options(self):
         def manifest(*args):

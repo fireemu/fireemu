@@ -1356,12 +1356,6 @@ static bool apply_up_config(femu_server_config_t *cfg, up_owned_t *o) {
   cfg->has_firestore_create_time = c->has_firestore_create_time;
   cfg->firestore_create_time = c->firestore_create_time;
   cfg->rules_disabled = c->rules_disabled;
-  if (c->rules_source[0] != '\0') {
-    size_t n = 0U;
-    o->firestore_rules = read_compiled_rules(c->rules_source, &n, false, NULL);
-    if (o->firestore_rules == NULL) return false;
-    cfg->firestore_rules = femu_slice_from_bytes((const uint8_t *)o->firestore_rules, n);
-  }
   cfg->has_functions_seed = c->has_functions_seed;
   cfg->functions_seed = c->functions_seed;
   cfg->functions_tasks_virtual = c->functions_tasks_virtual;
@@ -1423,14 +1417,6 @@ static bool apply_up_firebase_json(const char *path, femu_server_config_t *cfg, 
     femu_diagnostic_line("error: %s", err);
     return false;
   }
-  const femu_firebase_json_database_t *def = femu_firebase_json_database(&o->firebase_json, "(default)");
-  if (def != NULL && def->rules[0] != '\0') {
-    size_t n = 0U;
-    free(o->firestore_rules);
-    o->firestore_rules = read_compiled_rules(def->rules, &n, false, NULL);
-    if (o->firestore_rules == NULL) return false;
-    cfg->firestore_rules = femu_slice_from_bytes((const uint8_t *)o->firestore_rules, n);
-  }
   cfg->functions_ignore = o->firebase_json.functions_ignore;
   cfg->functions_runtime = o->firebase_json.functions_runtime;
   if (o->firebase_json.functions_source[0] != '\0') cfg->functions_dir = o->firebase_json.functions_source;
@@ -1438,14 +1424,37 @@ static bool apply_up_firebase_json(const char *path, femu_server_config_t *cfg, 
 }
 
 /* Resolve the project before selecting Storage rules, including when Storage is not requested. */
-static bool apply_up_project(femu_server_config_t *cfg, up_owned_t *o, const char *requested_project, bool discovered, bool start_database) {
+static int apply_up_project(femu_server_config_t *cfg, up_owned_t *o, const char *requested_project, bool discovered, bool start_database,
+                             const char *config_path) {
   const femu_firebase_json_t *fb = &o->firebase_json;
+  if (config_path && !o->has_firebase_json) {
+    char sibling[PATH_MAX];
+    struct stat info;
+    bool exists = femu_firebase_json_join(config_path, "firebase.json", sibling, sizeof sibling) &&
+                  !stat(sibling, &info) && S_ISREG(info.st_mode);
+    if (cli_skipped_firebase(!o->config_discovered, o->has_firebase_json, exists)) {
+      femu_diagnostic_line(FEMU_SKIPPED_FIREBASE_NOTE);
+    }
+  }
+  /* Validate both sources in their original order, after parsing all up options. */
+  const femu_firebase_json_database_t *def = femu_firebase_json_database(fb, "(default)");
+  const char *paths[] = {o->config.rules_source, def ? def->rules : ""};
+  for (size_t i = 0; i < sizeof paths / sizeof paths[0]; ++i) {
+    if (!paths[i][0]) continue;
+    size_t n = 0U;
+    char *rules = read_compiled_rules(paths[i], &n, false, NULL);
+    if (!rules) return 1;
+    free(o->firestore_rules);
+    o->firestore_rules = rules;
+    cfg->firestore_rules = femu_slice_from_bytes((const uint8_t *)rules, n);
+  }
+  int failure = discovered ? 1 : 2;
   uint32_t plan = cli_storage_plan(fb->storage_count, fb->storage_count && fb->storage[0].target[0], cfg->storage_disabled);
   if (plan >= CLI_STORAGE_RESOLVE_ONLY) {
     o->storage_targets = calloc(1U, sizeof(*o->storage_targets));
     if (o->storage_targets == NULL) {
       fprintf(stderr, "error: out of memory\n");
-      return false;
+      return failure;
     }
   }
   char err[1400] = {0};
@@ -1455,31 +1464,31 @@ static bool apply_up_project(femu_server_config_t *cfg, up_owned_t *o, const cha
                                          start_database ? &o->rtdb : NULL, err, sizeof(err))) {
     if (o->hosting.target_error) fprintf(stderr, "error: %s\n", err);
     else femu_diagnostic_line("error: %s", err);
-    return false;
+    return o->hosting.target_error ? 1 : failure;
   }
   cfg->project_id = o->project;
   /* Resolve the project mapping even if no Storage rules are compiled. */
-  if (plan == CLI_STORAGE_SKIP || plan == CLI_STORAGE_RESOLVE_ONLY) return true;
+  if (plan == CLI_STORAGE_SKIP || plan == CLI_STORAGE_RESOLVE_ONLY) return 0;
   if (plan != CLI_STORAGE_COMPILE_TARGETS) {
     const char *path = plan == CLI_STORAGE_CANONICAL ? o->config.storage_rules : fb->storage[0].rules;
-    if (path[0] == '\0') return true;
+    if (path[0] == '\0') return 0;
     size_t n = 0U;
     o->storage_rules = read_compiled_rules(path, &n, false, NULL);
-    if (o->storage_rules == NULL) return false;
+    if (o->storage_rules == NULL) return failure;
     cfg->storage_rules = femu_slice_from_bytes((const uint8_t *)o->storage_rules, n);
-    return true;
+    return 0;
   }
 
   for (size_t i = 0U; i < fb->storage_count; i++) {
     size_t n = 0U;
     char *text = read_compiled_rules(fb->storage[i].rules, &n, cfg->profile->lone_surrogates == FEMU_LONE_SURROGATES_PRODUCTION,
                                      &o->storage_targets->rules[i]);
-    if (text == NULL) return false;
+    if (text == NULL) return failure;
     femu_sha256(femu_slice_from_cstr(text), o->storage_digest[i]);
     free(text);
   }
   cfg->storage_targets = o->storage_targets;
-  return true;
+  return 0;
 }
 
 #ifndef _WIN32
@@ -2466,11 +2475,11 @@ static int cmd_up(int argc, char **argv) {
   bool start_database = cli_start_database(selection.given, selection.named[FEMU_PRODUCT_DATABASE],
                                            owned->config.has_database_port, owned->firebase_json.has_database,
                                            product_flag_given[FEMU_PRODUCT_DATABASE]);
-  if (!apply_up_project(&cfg, owned, requested_project, discovered, start_database)) {
+  int project_failure = apply_up_project(&cfg, owned, requested_project, discovered, start_database, config_path);
+  if (project_failure) {
     free(appcheck_config);
-    int status = discovered || owned->hosting.target_error ? 1 : 2;
     up_owned_free(owned);
-    return status;
+    return project_failure;
   }
   cfg.appcheck_targets = &selection.appcheck_targets;
   uint32_t exclusive = cli_exclusive_mode(selection.given, selection.appcheck_targets == FEMU_APPCHECK_TARGET_AUTH,

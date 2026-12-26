@@ -10,10 +10,11 @@
 #define FEMU_UI_PAGE_ASSET 3U
 
 /* Route the guarded request. A non-reading verb at the root falls through to 404. */
-static inline uint32_t femu_ui_page_route(bool get, bool head, bool root, bool config, bool api, bool ui)
+static inline uint32_t femu_ui_page_route(bool get, bool head, bool root, bool config, bool api, bool ui, bool favicon)
   _requires(!(get && head))
-  _ensures(return == (root && (get || head) ? 302 : (config && !get ? 405 : (config ? 1 : (api ? 2 : (ui && (get || head) ? 3 : (ui ? 405 : 404)))))))
+  _ensures(return == (favicon && (get || head) ? 204 : root && (get || head) ? 302 : (config && !get ? 405 : (config ? 1 : (api ? 2 : (ui && (get || head) ? 3 : (ui ? 405 : 404)))))))
 {
+  if (favicon && (get || head)) return 204U;
   if (root && (get || head)) return 302U;
   if (config && !get) return 405U;
   if (config) return FEMU_UI_PAGE_CONFIG;

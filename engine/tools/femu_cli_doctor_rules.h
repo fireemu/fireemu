@@ -8,9 +8,10 @@
 
 enum { FEMU_DOCTOR_OFFLINE, FEMU_DOCTOR_EXPORT, FEMU_DOCTOR_CONNECT, FEMU_DOCTOR_USAGE };
 static inline uint32_t femu_doctor_mode(int32_t argc, bool export_dir, bool connect)
-  _ensures(return == (argc == 2 ? 0 : argc != 4 ? 3 : export_dir ? 1 : connect ? 2 : 3))
+  _ensures(return == (argc == 2 ? 0 : argc == 3 && connect ? 2 : argc != 4 ? 3 : export_dir ? 1 : connect ? 2 : 3))
 {
   if (argc == 2) return FEMU_DOCTOR_OFFLINE;
+  if (argc == 3 && connect) return FEMU_DOCTOR_CONNECT;
   if (argc != 4) return FEMU_DOCTOR_USAGE;
   if (export_dir) return FEMU_DOCTOR_EXPORT;
   return connect ? FEMU_DOCTOR_CONNECT : FEMU_DOCTOR_USAGE;

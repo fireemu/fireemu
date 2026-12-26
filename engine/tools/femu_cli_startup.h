@@ -150,4 +150,10 @@ static inline uint32_t cli_firebase_plan(bool discovered, bool flag, bool canoni
   return canonical && reference ? CLI_FIREBASE_REFERENCE : CLI_FIREBASE_NONE;
 }
 
+static inline bool cli_skipped_firebase(bool explicit_config, bool loaded, bool regular)
+  _ensures(return == (explicit_config && !loaded && regular))
+{
+  return explicit_config && !loaded && regular;
+}
+
 #endif

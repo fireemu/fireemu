@@ -782,7 +782,12 @@ static bool control(const char *url) {
 }
 
 int femu_cli_doctor(int argc, char **argv) {
-  uint32_t mode = femu_doctor_mode(argc, argc == 4 && !strcmp(argv[2], "--export-dir"), argc == 4 && !strcmp(argv[2], "--connect"));
+  uint32_t mode = femu_doctor_mode(argc, argc == 4 && !strcmp(argv[2], "--export-dir"), argc >= 3 && !strcmp(argv[2], "--connect"));
+  const char *url = argc == 4 ? argv[3] : getenv("FIREEMU_CONTROL_URL");
+  if (mode == FEMU_DOCTOR_CONNECT && argc == 3 && (!url || !*url)) {
+    fputs("error: --connect requires a URL. Try fireemu doctor --connect http://127.0.0.1:9099 or set FIREEMU_CONTROL_URL.\n", stderr);
+    return 2;
+  }
   if (mode == FEMU_DOCTOR_EXPORT) {
     export_path = argv[3];
     if (preflight(argv[3])) {
@@ -810,7 +815,7 @@ int femu_cli_doctor(int argc, char **argv) {
 #ifdef SIGPIPE
     signal(SIGPIPE, SIG_IGN);
 #endif
-    if (!control(argv[3])) {
+    if (!control(url)) {
       fputc('\n', stderr);
       return 1;
     }

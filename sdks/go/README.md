@@ -2,6 +2,10 @@
 
 See the [Go module README](fireemu/README.md) for installation and usage.
 
+## Realtime Database with Firebase Admin Go v4.15+
+
+For a world with Database enabled, call `world.SetEnv(t)` and then `t.Setenv("FIREBASE_DATABASE_EMULATOR_HOST", world.DatabaseEmulatorHost())` before creating the client. The helper supplies `localhost:<port>?ns=<project>-default-rtdb` for the Admin SDK's URI parser. Other clients keep the usual `host:port` format with `SetEnv` alone.
+
 ## Binary and compatibility profiles
 
 Set `FIREEMU_BINARY_PATH=/absolute/path/to/fireemu` for your own tests if the executable is outside `PATH`. The SDK's integration test harness uses `FIREEMU_TEST_BINARY` to select the binary under test.

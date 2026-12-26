@@ -45,6 +45,7 @@
 #include "femu_fn_node_start.h"
 #include "femu_fn_runtime_rules.h"
 #include "femu_diagnostic_policy.h"
+#include "femu_diagnostic.h"
 #include "femu_fn_runtime_policy.h"
 #include "femu_fn_runtime_task_policy.h"
 #include "femu_fn_runtime_decimal.h"
@@ -377,6 +378,7 @@ struct femu_fn_runtime {
     uint8_t rejection[1024];
     size_t rejection_len;
     bool has_rejection;
+    femu_fn_env_t dotenv_keys;
     uint64_t revision;
   } sources[FEMU_FN_CODEBASE_LIMIT];
   uint8_t owner[FEMU_FN_MAX_FUNCTIONS];
@@ -2190,7 +2192,9 @@ static bool rt_plan_function_workers(femu_fn_runtime_t *rt, const femu_fn_regist
   return ok;
 }
 
-static void rt_append_environment(femu_fn_runtime_t *rt, fn_dynbuf_t *frame, const femu_fn_env_t *env) {
+static void rt_append_environment(femu_fn_runtime_t *rt, fn_dynbuf_t *frame, const femu_fn_env_t *env, size_t source) {
+  femu_fn_env_t *keys = &rt->sources[source].dotenv_keys;
+  femu_fn_env_destroy(keys);
   for (int secret = 0; secret <= 1; ++secret) {
     fn_db_puts(frame, secret ? ",\"secrets\":{" : ",\"variables\":{");
     bool first = true;
@@ -2200,6 +2204,8 @@ static void rt_append_environment(femu_fn_runtime_t *rt, fn_dynbuf_t *frame, con
       if (e->is_secret != secret || rt_daemon_route(e->key, key_len) ||
           femu_fn_rt_bytes_eq((const uint8_t *)e->key, key_len, RT_LIT("PYTHONPATH")) ||
           femu_fn_rt_bytes_eq((const uint8_t *)e->key, key_len, RT_LIT("VIRTUAL_ENV"))) continue;
+      /* Discovery runs after this environment is released. Retain only ordinary key names. */
+      if (!secret && !rt->ever_discovered) (void)femu_fn_env_set(keys, e->key, key_len, "", 0U, false);
       /* Keep previous values too while a log from an earlier worker may still be present. */
       if (secret && *e->value && !femu_fn_env_get(&rt->worker_secrets, e->value) &&
           !femu_fn_env_set(&rt->worker_secrets, e->value, strlen(e->value), e->value, strlen(e->value), true)) {
@@ -2256,7 +2262,7 @@ static void rt_source_plan(femu_fn_runtime_t *rt) {
     femu_fn_env_t env;
     char error[512] = {0};
     if (femu_fn_dotenv_load_dir(rt->sources[i].path, rt->srv->project_id, &env, error, sizeof error)) {
-      rt_append_environment(rt, &plan, &env);
+      rt_append_environment(rt, &plan, &env, i);
       femu_fn_env_destroy(&env);
     } else {
       fn_db_puts(&plan, ",\"error\":");
@@ -2269,17 +2275,55 @@ static void rt_source_plan(femu_fn_runtime_t *rt) {
   fn_db_free(&plan);
 }
 
-static void rt_source_owners(femu_fn_runtime_t *rt, const femu_json_val_t *frame, const femu_fn_registry_t *registry) {
+static void rt_source_owners(femu_fn_runtime_t *rt, const femu_json_val_t *frame, const femu_fn_registry_t *registry, femu_arena_t *arena) {
   memset(rt->owner, 0, sizeof rt->owner);
   const femu_json_val_t *owners = femu_json_object_get(frame, femu_slice_from_cstr("owners"));
-  if (!owners || owners->kind != FEMU_JSON_OBJECT) return;
-  for (uint32_t i = 0; i < registry->count; ++i) {
+  for (uint32_t i = 0; owners && i < registry->count; ++i) {
     const femu_json_val_t *id = femu_json_object_get(owners, femu_slice_from_cstr(registry->defs[i].name));
     bool is_int = id != NULL && id->kind == FEMU_JSON_INT64;
     if (femu_fn_rt_owner_index(is_int, is_int ? id->u.int64_val : 0, rt->source_count)) {
       rt->owner[i] = (uint8_t)id->u.int64_val;
     }
   }
+  if (rt->ever_discovered || rt->planned_current_worker) return;
+  const femu_json_val_t *manifest = femu_json_object_get(frame, femu_slice_from_cstr("manifest"));
+  femu_json_val_t configured;
+  if (rt->configured_manifest.buf) {
+    femu_slice_t text = femu_slice_from_bytes((const uint8_t *)rt->configured_manifest.buf, rt->configured_manifest.len);
+    if (femu_json_parse(text, arena, &configured) != FEMU_JSON_OK) return;
+    manifest = &configured;
+  }
+  const femu_json_val_t *functions = femu_json_object_get(manifest, femu_slice_from_cstr("functions"));
+  if (!functions || functions->kind != FEMU_JSON_ARRAY) return;
+  femu_fn_env_t warned = {0};
+  for (size_t i = 0; i < functions->u.array_val.count; ++i) {
+    const femu_json_val_t *fn = &functions->u.array_val.items[i];
+    const femu_json_val_t *name = femu_json_object_get(fn, femu_slice_from_cstr("name"));
+    if (!name || name->kind != FEMU_JSON_STRING) continue;
+    const femu_json_val_t *options = femu_json_object_get(fn, femu_slice_from_cstr("platformOptions"));
+    const femu_json_val_t *secrets = femu_json_object_get(options, femu_slice_from_cstr("secrets"));
+    if (!secrets) secrets = femu_json_object_get(fn, femu_slice_from_cstr("secrets"));
+    if (!secrets || secrets->kind != FEMU_JSON_ARRAY) continue;
+    const femu_json_val_t *id = femu_json_object_get(owners, name->u.str_val);
+    size_t source = 0U;
+    if (owners) {
+      if (!id || id->kind != FEMU_JSON_INT64 || !femu_fn_rt_owner_index(true, id->u.int64_val, rt->source_count)) continue;
+      source = (size_t)id->u.int64_val;
+    }
+    const femu_fn_env_t *env = rt->supervise_sources || rt->is_python ? &rt->sources[source].dotenv_keys : &rt->user_env;
+    for (size_t j = 0; j < secrets->u.array_val.count; ++j) {
+      const femu_json_val_t *key = &secrets->u.array_val.items[j];
+      if (key->kind != FEMU_JSON_STRING) continue;
+      for (size_t k = 0; k < env->count; ++k) {
+        const femu_fn_env_entry_t *entry = &env->entries[k];
+        bool matches = femu_slice_eq(key->u.str_val, femu_slice_from_cstr(entry->key));
+        if (!femu_fn_rt_secret_hint(entry->is_secret, matches, matches && femu_fn_env_get(&warned, entry->key))) continue;
+        if (femu_fn_env_set(&warned, entry->key, strlen(entry->key), "", 0U, false))
+          femu_diagnostic_line("warning: functions: declared secret %s is in .env but missing from .secret.local. Move it to .secret.local.", entry->key);
+      }
+    }
+  }
+  femu_fn_env_destroy(&warned);
 }
 
 static void rt_reload_rejection(femu_fn_runtime_t *rt, size_t index, femu_slice_t message) {
@@ -2327,7 +2371,7 @@ static void rt_python_refresh(femu_fn_runtime_t *rt, const femu_json_val_t *requ
   fn_db_init(&frame, 512U);
   fn_db_printf(&frame, "{\"type\":\"python:environment\",\"diagnostics\":true,\"ignore\":%s", rt->python_ignore);
   if (femu_fn_dotenv_load_dir(path, rt->srv->project_id, &env, error, sizeof error)) {
-    rt_append_environment(rt, &frame, &env);
+    rt_append_environment(rt, &frame, &env, 0U);
     femu_fn_env_destroy(&env);
   }
   fn_db_puts(&frame, "}");
@@ -2508,7 +2552,7 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
             fprintf(stderr, "warning: functions: task queue function \"%s\" cannot be used as a Cloud Tasks queue ID, so a deploy "
                             "fails. Rename it to use only letters, numbers and hyphens (in Python, use camelCase)\n", name);
           }
-          rt_source_owners(rt, &root, &next_reg);
+          rt_source_owners(rt, &root, &next_reg, &arena);
           if (planning) {
             uint32_t counts[FEMU_FN_CODEBASE_LIMIT] = {0}, largest = 0;
             for (uint32_t i = 0; i < next_reg.count; ++i) {

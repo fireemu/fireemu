@@ -422,6 +422,8 @@ static FEMU_TEST_NOINLINE void test_ui_1_root_redirect(void) {
     ui1_send_ex(&srv, head ? "HEAD" : "GET", "/", "127.0.0.1:4000", NULL, NULL, 0U, UI1_RESP);
     CHECK(ui1_is(g_ui1_resp, 302U, ""));
     CHECK(ui1_header(g_ui1_resp, "location", v, sizeof(v)) && strcmp(v, "/ui/") == 0);
+    ui1_send_ex(&srv, head ? "HEAD" : "GET", "/favicon.ico", "127.0.0.1:4000", NULL, NULL, 0U, UI1_RESP);
+    CHECK(ui1_is(g_ui1_resp, 204U, ""));
     ui1_send_ex(&srv, head ? "HEAD" : "GET", "/missing", "127.0.0.1:4000", NULL, NULL, 0U, UI1_RESP);
     CHECK(ui1_is(g_ui1_resp, 404U, NULL));
   }
