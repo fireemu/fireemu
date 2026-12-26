@@ -113,7 +113,7 @@ def check(binary, modules, root, node_dir, profile, products, isolation):
                 idle.read()
                 control.close()
             else:
-                assert url == f"https://{PROJECT}-default-rtdb.firebaseio.com", url
+                assert url == f"http://127.0.0.1:1/?ns={namespace}", url
 
             if "auth" in products:
                 auth = int(hosts["FIREBASE_AUTH_EMULATOR_HOST"].split(":")[-1])
