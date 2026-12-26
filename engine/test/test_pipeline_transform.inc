@@ -1,4 +1,5 @@
 #include "femu_fs_pipeline.h"
+#include "femu_config.h"
 
 static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_transform(void) {
   femu_cow_btree_t tree;
@@ -489,6 +490,232 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_transform(void) {
   }
 #undef FSC_VECTOR
 #undef FSC_DISTANCE
+  /* Geospatial search uses the same catalog as lexical search, scoped by field. */
+#define GEO_POINT(y,x) "{\"geoPointValue\":{\"latitude\":" y ",\"longitude\":" x "}}"
+#define GEO_DISTANCE(p) "{\"functionValue\":{\"name\":\"geo_distance\",\"args\":[{\"fieldReferenceValue\":\"loc\"}," p "]}}"
+#define GEO_D GEO_DISTANCE(GEO_POINT("0","180"))
+#define GEO_CMP(op,d,r) "{\"functionValue\":{\"name\":\"" op "\",\"args\":[" d "," r "]}}"
+#define GEO_ZERO "{\"integerValue\":\"0\"}"
+#define GEO_ALL GEO_CMP("lte",GEO_D,"{\"integerValue\":\"21000000\"}")
+#define GEO_TEXT "{\"functionValue\":{\"name\":\"document_matches\",\"args\":[{\"stringValue\":\"tea\"}]}}"
+#define GEO_PLACEMENT "The 'geo_distance' function can only be used in the search(...) stage."
+#define GEO_PIPE(step) "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/places\"}]}," step "]}}}"
+#define GEO_SEARCH(q,opts) GEO_PIPE("{\"name\":\"search\",\"options\":{\"query\":" q opts "}}")
+#define GEO_ORDER "{\"mapValue\":{\"fields\":{\"expression\":" GEO_D ",\"direction\":{\"stringValue\":\"ascending\"}}}}"
+#define GEO_FIELDS "{\"mapValue\":{\"fields\":{\"meters\":" GEO_D "}}}"
+  svc.profile.kind = FEMU_PROFILE_EMULATOR;
+  svc.profile.production_exact = false;
+  for (unsigned populated = 0; populated < 2; ++populated) {
+    if (populated) CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/places/missing", "", "owner", "{\"fields\":{}}", &body) == 200);
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner",
+          GEO_SEARCH(GEO_CMP("lte",GEO_DISTANCE(GEO_POINT("91","0")),GEO_ZERO),""), &body) == 400 && fsc_has(body, "FS_GEO_QUERY: geoPointValue.latitude"));
+    if (populated) CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner",
+          GEO_PIPE("{\"name\":\"add_fields\",\"args\":[{\"mapValue\":{\"fields\":{\"d\":" GEO_DISTANCE(GEO_ZERO) "}}}]}"), &body) == 400);
+    static const char *const exact_queries[] = {
+      GEO_SEARCH(GEO_CMP("lte",GEO_DISTANCE(GEO_POINT("91","0")),GEO_ZERO),""),
+      GEO_SEARCH(GEO_CMP("lte",GEO_DISTANCE(GEO_POINT("0","181")),GEO_ZERO),""),
+      GEO_SEARCH(GEO_CMP("lte",GEO_DISTANCE(GEO_ZERO),GEO_ZERO),""),
+    };
+    svc.profile.kind = FEMU_PROFILE_STRICT;
+    svc.profile.production_exact = true;
+    for (size_t j = 0; j < sizeof(exact_queries)/sizeof(*exact_queries); ++j)
+      CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", exact_queries[j], &body) == 501 &&
+            fsc_has(body, "FS_GEO_UNOBSERVED"));
+    static const struct { const char *stage; unsigned axis; double coordinate; bool exact; } cases[] = {
+      {"search", 1, 90, false}, {"search", 1, 91, false}, {"search", 2, 181, false},
+      {"search", 1, 91, true}, {"search", 2, 181, true}, {"search", 0, 0, true},
+      {"search", 1, NAN, true}, {"search", 2, INFINITY, true}, {"search", 1, -INFINITY, true},
+      {"search", 1, NAN, false}, {"search", 2, INFINITY, false}, {"search", 1, -INFINITY, false},
+      {"add_fields", 1, 91, false}, {"sort", 2, 181, false},
+    };
+    for (size_t sample = 0; sample < sizeof(cases)/sizeof(*cases); ++sample) {
+      bool exact = cases[sample].exact;
+      svc.profile.production_exact = exact;
+      svc.profile.kind = exact ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR;
+      uint8_t point[16], value[128], call[128], entry[160], stage[256], pipeline[512], wrapped[600], request[768];
+      size_t vn = m5_pb_cstr(value, 5, "/places"), sn = m5_pb_cstr(stage, 1, "collection");
+      sn += m5_pb_bytes(stage + sn, 2, value, vn);
+      size_t pn = m5_pb_bytes(pipeline, 1, stage, sn), cn = m5_pb_cstr(call, 1, "geo_distance");
+      vn = m5_pb_cstr(value, 19, "loc");
+      cn += m5_pb_bytes(call + cn, 2, value, vn);
+      vn = !cases[sample].axis ? m5_pb_val_int(value, 0) :
+           m5_pb_bytes(value, 8, point, m5_pb_f64_field(point, cases[sample].axis, cases[sample].coordinate));
+      cn += m5_pb_bytes(call + cn, 2, value, vn);
+      vn = m5_pb_bytes(value, 20, call, cn);
+      sn = m5_pb_cstr(stage, 1, cases[sample].stage);
+      if (!strcmp(cases[sample].stage, "search")) {
+        cn = m5_pb_cstr(call, 1, "lte");
+        cn += m5_pb_bytes(call + cn, 2, value, vn);
+        vn = m5_pb_val_int(value, 0);
+        cn += m5_pb_bytes(call + cn, 2, value, vn);
+        vn = m5_pb_bytes(value, 20, call, cn);
+        size_t en = m5_pb_cstr(entry, 1, "query");
+        en += m5_pb_bytes(entry + en, 2, value, vn);
+        sn += m5_pb_bytes(stage + sn, 3, entry, en);
+      } else {
+        bool sort = !strcmp(cases[sample].stage, "sort");
+        size_t en = m5_pb_cstr(entry, 1, sort ? "expression" : "meters");
+        en += m5_pb_bytes(entry + en, 2, value, vn);
+        size_t mn = m5_pb_bytes(call, 1, entry, en);
+        if (sort) {
+          en = m5_pb_cstr(entry, 1, "direction");
+          vn = m5_pb_cstr(value, 17, "ascending");
+          en += m5_pb_bytes(entry + en, 2, value, vn);
+          mn += m5_pb_bytes(call + mn, 1, entry, en);
+        }
+        vn = m5_pb_bytes(value, 6, call, mn);
+        sn += m5_pb_bytes(stage + sn, 2, value, vn);
+      }
+      pn += m5_pb_bytes(pipeline + pn, 1, stage, sn);
+      size_t wn = m5_pb_bytes(wrapped, 1, pipeline, pn), rn = m5_pb_cstr(request, 1, "projects/p1/databases/(default)");
+      rn += m5_pb_bytes(request + rn, 2, wrapped, wn);
+      uint32_t status;
+      const char *message;
+      uint8_t *framed = NULL;
+      size_t size = 0;
+      bool mutated = false;
+      CHECK(femu_services_dispatch_grpc_framed(&svc, femu_slice_from_cstr("/google.firestore.v1.Firestore/ExecutePipeline"),
+            femu_slice_from_cstr("Bearer owner"), femu_slice_from_bytes(request, rn), now, &arena, &status, &message, &framed, &size, &mutated));
+      CHECK(!mutated && status == (exact ? FEMU_GRPC_UNIMPLEMENTED : sample ? FEMU_GRPC_INVALID_ARGUMENT : FEMU_GRPC_OK));
+      if (exact) CHECK(message && strstr(message, "FS_GEO_UNOBSERVED"));
+      else if (sample) CHECK(message && strstr(message, "FS_GEO_QUERY:"));
+      free(framed);
+    }
+    svc.profile.kind = FEMU_PROFILE_EMULATOR;
+    svc.profile.production_exact = false;
+  }
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/places/a", "", "owner", "{\"fields\":{\"loc\":" GEO_POINT("0","-179") "}}", &body) == 200U);
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/places/b", "", "owner", "{\"fields\":{\"loc\":" GEO_POINT("0","-180") "}}", &body) == 200U);
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/places/c", "", "owner", "{\"fields\":{\"loc\":" GEO_POINT("90","180") "}}", &body) == 200U);
+  femu_json_val_t geo_catalog;
+  char diagnostic[128];
+  CHECK(!femu_config_file_text_indexes(femu_slice_from_cstr("{\"indexes\":[{\"collectionGroup\":\"places\",\"fields\":[{\"fieldPath\":\"loc\",\"searchConfig\":{\"geoSpec\":{\"geoJsonIndexingDisabled\":true}}}]}]}"),
+      femu_slice_from_cstr("p1"), "(default)", true, &arena, &geo_catalog, diagnostic));
+  CHECK(geo_catalog.u.array_val.count == 1);
+  FILE *geo_cases = fopen("verification/pict/enterprise-geo.tsv", "r");
+  char line_geo[128];
+  CHECK(geo_cases && fgets(line_geo, sizeof(line_geo), geo_cases));
+  while (fgets(line_geo, sizeof(line_geo), geo_cases)) {
+    char profile[16], index[16], op[16], request[1024];
+    CHECK(sscanf(line_geo, "%15s%15s%15s", profile, index, op) == 3);
+    svc.profile.production_exact = !strcmp(profile, "exact");
+    svc.profile.kind = !strcmp(profile, "emulator") ? FEMU_PROFILE_EMULATOR : FEMU_PROFILE_STRICT;
+    svc.fs_text_indexes = !strcmp(index, "ready") ? &geo_catalog : NULL;
+    snprintf(request, sizeof(request), GEO_SEARCH(GEO_CMP("%s",GEO_D,GEO_ZERO),""), op);
+    unsigned code = fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &body);
+    if (svc.profile.production_exact) CHECK(code == 501 && fsc_has(body, "FS_GEO_UNOBSERVED"));
+    else if (svc.profile.kind == FEMU_PROFILE_STRICT && strcmp(op, "lte")) CHECK(code == 400 && fsc_has(body, "FS_GEO_QUERY"));
+    else if (!svc.fs_text_indexes && svc.profile.kind == FEMU_PROFILE_STRICT) CHECK(code == 400 && fsc_has(body, "FS_GEO_INDEX"));
+    else {
+      CHECK(code == 200);
+      CHECK(fsc_has(body, "/places/b") == (strlen(op) == 3));
+      CHECK(fsc_has(body, "/places/a") == (op[0] == 'g'));
+    }
+  }
+  fclose(geo_cases);
+  svc.profile.production_exact = false;
+  svc.profile.kind = FEMU_PROFILE_STRICT;
+  svc.fs_text_indexes = &geo_catalog;
+  static const struct { const char *request, *want; unsigned code; } geo_checks[] = {
+    {GEO_SEARCH(GEO_ALL,",\"sort\":{\"arrayValue\":{\"values\":[" GEO_ORDER "]}},\"add_fields\":" GEO_FIELDS ",\"offset\":{\"integerValue\":\"1\"},\"limit\":{\"integerValue\":\"1\"}"), "\"meters\":{\"doubleValue\":111195", 200},
+    {GEO_PIPE("{\"name\":\"where\",\"args\":[{\"functionValue\":{\"name\":\"exists\",\"args\":[{\"fieldReferenceValue\":\"loc\"}]}}]},{\"name\":\"sort\",\"args\":[" GEO_ORDER "]},{\"name\":\"add_fields\",\"args\":[" GEO_FIELDS "]},{\"name\":\"limit\",\"args\":[{\"integerValue\":\"1\"}]}"), "/places/b", 200},
+    {GEO_SEARCH(GEO_CMP("and",GEO_ALL,GEO_CMP("or",GEO_CMP("lt",GEO_D,"{\"doubleValue\":111196}"),GEO_CMP("lte",GEO_D,GEO_ZERO))),""), "/places/a", 200},
+    {GEO_SEARCH(GEO_CMP("less_than_or_equal",GEO_DISTANCE(GEO_POINT("90","-20")),GEO_ZERO),""), "/places/c", 200},
+    {GEO_SEARCH(GEO_CMP("lte",GEO_D,"{\"doubleValue\":-1}"),""), "nonnegative", 400},
+    {GEO_SEARCH(GEO_CMP("lte",GEO_D,"{\"stringValue\":\"1\"}"),""), "number", 400},
+    {GEO_SEARCH(GEO_CMP("lte",GEO_DISTANCE(GEO_ZERO),GEO_ZERO),""), "geoPoint", 400},
+    {GEO_SEARCH(GEO_CMP("lte",GEO_DISTANCE(GEO_POINT("-91","0")),GEO_ZERO),""), "FS_GEO_QUERY: geoPointValue.latitude", 400},
+    {GEO_SEARCH(GEO_CMP("lte",GEO_DISTANCE(GEO_POINT("0","181")),GEO_ZERO),""), "FS_GEO_QUERY: geoPointValue.longitude", 400},
+    {GEO_SEARCH(GEO_CMP("lte",GEO_DISTANCE(GEO_POINT("\"bad\"","0")),GEO_ZERO),""), "FS_GEO_QUERY: geoPointValue.latitude must be a number", 400},
+    {GEO_SEARCH(GEO_ALL,",\"offset\":{\"integerValue\":\"-1\"}"), "FS_GEO_QUERY", 400},
+    {GEO_SEARCH(GEO_ALL,",\"limit\":{\"integerValue\":\"-1\"}"), "FS_GEO_QUERY", 400},
+    {GEO_SEARCH(GEO_ALL,",\"retrieval_depth\":{\"integerValue\":\"-1\"}"), "FS_GEO_QUERY", 400},
+    {GEO_SEARCH(GEO_ALL,",\"select\":" GEO_FIELDS), "FS_GEO_UNSUPPORTED", 501},
+#define RATING_GT GEO_CMP("greater_than","{\"fieldReferenceValue\":\"rating\"}","{\"integerValue\":\"4\"}")
+    {GEO_SEARCH(RATING_GT,""), "FS_TEXT_UNSUPPORTED", 501},
+    {GEO_SEARCH(GEO_CMP("and",GEO_TEXT,RATING_GT),""), "FS_TEXT_UNSUPPORTED", 501},
+#undef RATING_GT
+  };
+  for (size_t i = 0; i < sizeof(geo_checks)/sizeof(*geo_checks); ++i) {
+    svc.profile.kind = i == 1 || i == 2 ? FEMU_PROFILE_EMULATOR : FEMU_PROFILE_STRICT;
+    unsigned code = fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", geo_checks[i].request, &body);
+    if (code != geo_checks[i].code || !fsc_has(body, geo_checks[i].want)) fprintf(stderr, "geo %zu: %u %.*s\n", i, code, (int)body.len, body.ptr);
+    CHECK(code == geo_checks[i].code && fsc_has(body, geo_checks[i].want));
+    if (i < 2) CHECK(!fsc_has(body, "/places/c") && !fsc_has(body, i ? "/places/a" : "/places/b"));
+    if (i == 2) CHECK(!fsc_has(body, "/places/c"));
+  }
+  const char *geo_request = GEO_SEARCH(GEO_ALL,"");
+  svc.profile.firestore_enterprise = false;
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", geo_request, &body) == 400 && fsc_has(body, "PIPELINE_REQUIRES_ENTERPRISE_EDITION"));
+  svc.profile.firestore_enterprise = true;
+  for (unsigned exact = 0; exact < 2; ++exact) {
+    svc.profile.production_exact = exact != 0;
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner",
+          GEO_PIPE("{\"name\":\"where\",\"args\":[" GEO_ALL "]}"), &body) == 400 && fsc_has(body, GEO_PLACEMENT));
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", geo_checks[1].request, &body) == 400 && fsc_has(body, GEO_PLACEMENT));
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner",
+          GEO_PIPE("{\"name\":\"select\",\"args\":[{\"mapValue\":{\"fields\":{\"d\":" GEO_CMP("geo_distance",GEO_POINT("0","0"),GEO_POINT("1","1")) "}}}]}"), &body) == 400 && fsc_has(body, GEO_PLACEMENT));
+  }
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", geo_checks[4].request, &body) == 501 && fsc_has(body, "FS_GEO_UNOBSERVED"));
+  svc.profile.production_exact = false;
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner",
+        GEO_SEARCH(GEO_ALL,",\"sort\":{\"arrayValue\":{\"values\":[{\"mapValue\":{\"fields\":{\"expression\":" GEO_D ",\"direction\":{\"stringValue\":\"descending\"}}}}]}},\"limit\":{\"integerValue\":\"1\"}"), &body) == 200 &&
+        fsc_has(body, "/places/c") && !fsc_has(body, "/places/b") && !fsc_has(body, "/places/a"));
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/places/null", "", "owner", "{\"fields\":{\"loc\":{\"nullValue\":null}}}", &body) == 200);
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/places/string", "", "owner", "{\"fields\":{\"loc\":{\"stringValue\":\"x\"}}}", &body) == 200);
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/places/map", "", "owner", "{\"fields\":{\"loc\":{\"mapValue\":{}}}}", &body) == 200);
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", geo_request, &body) == 200);
+  CHECK(fsc_has(body, "/places/a") && fsc_has(body, "/places/b") && fsc_has(body, "/places/c"));
+  CHECK(!fsc_has(body, "/places/missing") && !fsc_has(body, "/places/null") && !fsc_has(body, "/places/string") && !fsc_has(body, "/places/map"));
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/places/a", "", "owner", "{\"fields\":{\"loc\":" GEO_POINT("0","-179") ",\"rank\":" GEO_POINT("0","0") "}}", &body) == 200);
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/places/b", "", "owner", "{\"fields\":{\"loc\":" GEO_POINT("0","-180") ",\"rank\":{\"stringValue\":\"x\"}}}", &body) == 200);
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner",
+        GEO_SEARCH(GEO_ALL,",\"sort\":{\"arrayValue\":{\"values\":[{\"mapValue\":{\"fields\":{\"expression\":" GEO_CMP("geo_distance","{\"fieldReferenceValue\":\"rank\"}",GEO_POINT("0","0")) ",\"direction\":{\"stringValue\":\"ascending\"}}}}]}}"), &body) == 200);
+  CHECK(fsc_has(body, "/places/a") && !fsc_has(body, "/places/b") && !fsc_has(body, "/places/c"));
+  for (unsigned profile = 0; profile < 2; ++profile) {
+    svc.profile.kind = profile ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR;
+    const char *mixed[] = {GEO_SEARCH(GEO_CMP("and",GEO_TEXT,GEO_ALL),""), GEO_SEARCH(GEO_CMP("and",GEO_ALL,GEO_TEXT),""),
+                           GEO_SEARCH(GEO_CMP("or",GEO_TEXT,GEO_ALL),""), GEO_SEARCH(GEO_CMP("or",GEO_ALL,GEO_TEXT),"")};
+    for (size_t j = 0; j < 4; ++j)
+      CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", mixed[j], &body) == 400 && fsc_has(body, "FS_GEO_QUERY: mixed"));
+    svc.profile.production_exact = true;
+    for (size_t j = 0; j < sizeof(mixed)/sizeof(*mixed); ++j)
+      CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", mixed[j], &body) == 501 && fsc_has(body, "FS_GEO_UNOBSERVED"));
+    svc.profile.production_exact = false;
+  }
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", geo_checks[2].request, &body) == 400 && fsc_has(body, "FS_GEO_QUERY"));
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner",
+        GEO_SEARCH(GEO_CMP("lte",GEO_CMP("geo_distance","{\"fieldReferenceValue\":\"`loc`\"}",GEO_POINT("0","180")),GEO_ZERO),""), &body) == 200 && fsc_has(body, "/places/b"));
+  CHECK(!femu_config_file_text_indexes(femu_slice_from_cstr("{\"indexes\":[{\"collectionGroup\":\"places\",\"fields\":[{\"fieldPath\":\"`loc`\",\"searchConfig\":{\"geoSpec\":{}}}]}]}"),
+      femu_slice_from_cstr("p1"), "(default)", true, &arena, &geo_catalog, diagnostic));
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", geo_request, &body) == 200 && fsc_has(body, "/places/a"));
+  CHECK(!femu_config_file_text_indexes(femu_slice_from_cstr("{\"indexes\":[{\"collectionGroup\":\"places\",\"fields\":[{\"fieldPath\":\"other\",\"searchConfig\":{\"geoSpec\":{}}}]}]}"),
+      femu_slice_from_cstr("p1"), "(default)", true, &arena, &geo_catalog, diagnostic));
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", geo_request, &body) == 400 && fsc_has(body, "FS_GEO_INDEX"));
+  CHECK(femu_config_file_text_indexes(femu_slice_from_cstr("{\"indexes\":[{\"collectionGroup\":\"places\",\"fields\":[{\"fieldPath\":\"loc\",\"searchConfig\":{\"geoSpec\":{\"geoJsonIndexingDisabled\":1}}}]}]}"),
+      femu_slice_from_cstr("p1"), "(default)", true, &arena, &geo_catalog, diagnostic) != NULL);
+  const char *policies[] = {"{}", "{\"buildPolicy\":\"manual\"}", "{\"state\":\"CREATING\"}", "{\"buildPolicy\":\"manual\",\"state\":\"READY\"}"};
+  for (size_t j = 0; j < sizeof(policies)/sizeof(*policies); ++j) {
+    char catalog[512];
+    snprintf(catalog, sizeof(catalog), "{\"schemaVersion\":1,\"indexes\":[{\"xFirebaseTestd\":%s,\"index\":{\"name\":\"projects/p1/databases/(default)/collectionGroups/places/indexes/geo\",\"fields\":[{\"fieldPath\":\"loc\",\"searchConfig\":{\"geoSpec\":{}}}]}}]}", policies[j]);
+    CHECK(!femu_config_text_indexes(femu_slice_from_cstr(catalog), &arena, &svc.fs_text_indexes));
+    unsigned code = fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", geo_request, &body);
+    if (j == 0 || j == 3) CHECK(code == 200);
+    else CHECK(code == 400 && fsc_has(body, "FS_GEO_INDEX"));
+  }
+#undef GEO_TEXT
+#undef GEO_PLACEMENT
+#undef GEO_FIELDS
+#undef GEO_ORDER
+#undef GEO_SEARCH
+#undef GEO_PIPE
+#undef GEO_ALL
+#undef GEO_ZERO
+#undef GEO_CMP
+#undef GEO_D
+#undef GEO_DISTANCE
+#undef GEO_POINT
+  svc.profile.kind = FEMU_PROFILE_EMULATOR;
   const char *catalog = "[{\"index\":{\"name\":\"projects/p1/databases/(default)/collectionGroups/pipe/indexes/words\",\"queryScope\":\"COLLECTION\",\"fields\":[{\"fieldPath\":\"title\",\"searchConfig\":{\"textSpec\":{\"indexSpecs\":[{\"indexType\":\"TOKENIZED\",\"matchType\":\"MATCH_GLOBALLY\"}]}}}]},\"xFirebaseTestd\":{\"state\":\"READY\"}}]";
   femu_json_val_t entries;
   CHECK(femu_json_parse(femu_slice_from_cstr(catalog), &arena, &entries) == FEMU_JSON_OK);

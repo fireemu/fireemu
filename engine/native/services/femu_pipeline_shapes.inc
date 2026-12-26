@@ -129,6 +129,7 @@ static const fs_function_spec_t fs_pipeline_functions[] = {
   {"unix_seconds_to_timestamp", 1, 1, "unix_seconds_to_timestamp(input: int64): timestamp", ""},
   {"vector_length", 1, 1, "vector_length(vector: vector): int64", ""},
   {"xor", 2, UINT32_MAX, "xor(x: boolean*): boolean", ""},
+  {"geo_distance", 2, 2, "geo_distance(x: lat_lng, y: lat_lng): float64", ""},
 };
 enum { FS_SHAPE_MAX_FIELDS = 8 };
 static const char *const fs_direct_infinities[] = {"-Infinity", "Infinity"};

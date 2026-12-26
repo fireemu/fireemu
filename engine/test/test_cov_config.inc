@@ -423,6 +423,10 @@ static FEMU_TEST_NOINLINE void test_cov_config_firestore_limits_rules_hosting_sc
     }
     CHECK(femu_config_text_indexes(femu_slice_from_cstr(k_good_ti), &ta, &out) == NULL && out != NULL);
 
+    /* SearchConfig has two independent optional specs. */
+    const char *mixed_search = "{\"schemaVersion\":1,\"indexes\":[{\"name\":\"projects/demo-p/databases/(default)/collectionGroups/posts/indexes/mixed\",\"fields\":[{\"fieldPath\":\"place\",\"searchConfig\":{\"geoSpec\":{},\"textSpec\":{\"indexSpecs\":[{\"indexType\":\"TOKENIZED\"}]}}}]}]}";
+    CHECK(!femu_config_text_indexes(femu_slice_from_cstr(mixed_search), &ta, &out) && out->u.array_val.count == 1U);
+
     static const char *const k_bad_ti[] = {
       "{\"schemaVersion\":1,\"indexes\":[{\"index\":{},\"extra\":1}]}",
       "{\"schemaVersion\":1,\"indexes\":[{\"extra\":1}]}",

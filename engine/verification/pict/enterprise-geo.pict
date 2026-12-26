@@ -1,0 +1,4 @@
+# pict-order: 3
+Profile: strict, emulator, exact
+Index: ready, absent
+Comparison: lte, lt, gt, gte

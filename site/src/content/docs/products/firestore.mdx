@@ -422,7 +422,9 @@ The `emulator` profile keeps the official emulator's behavior: a database that h
 
 ## Enterprise text search
 
-Supported text definitions in `firestore.indexes.json` (`searchConfig.textSpec`) enter the local text catalog on Enterprise databases and serve `collection(...).search({ query: documentMatches(...) })`. Search indexes remain separate from ordinary query planning. Standard edition still accepts valid search-index configuration without serving search, and geo search is unsupported.
+Supported text definitions in `firestore.indexes.json` (`searchConfig.textSpec`) enter the local text catalog on Enterprise databases and serve `collection(...).search({ query: documentMatches(...) })`. Search indexes remain separate from ordinary query planning. Standard edition still accepts valid search-index configuration without serving search.
+
+For Enterprise geospatial search, declare a field such as `{"fieldPath":"location","searchConfig":{"geoSpec":{}}}` in the index's `fields`. The `strict` profile requires a READY collection index on the searched field. The `emulator` profile can scan without an index. Use `lte(geo_distance(field("location"), point), meters)` in the search query. Distances use the Haversine formula with a mean Earth radius of 6,371,008.8 meters. Search skips missing and non-GeoPoint fields. The `strict` profile accepts only `lte` and its alias `less_than_or_equal`. Only `emulator` also accepts `lt`, `gt`, `gte`, their long names, and `and` or `or` combinations of distance predicates. Both profiles support one distance ordering, distance aliases, offset and limit.
 
 The local `fireemu-lexical-v1` engine uses deterministic Unicode normalization and word segmentation, AND terms, positional phrases, exclusions and indexed-field restrictions.
 
@@ -520,7 +522,7 @@ Strict native gRPC also reproduces the recorded `INTERNAL` errors for finite int
 
 Additional recorded validation-priority cases match, and structured `ErrorInfo` is preserved for the captured ordered REST `collection_id` type error. Other precedence combinations and ambiguous native map order remain gated.
 
-The captured native gRPC `geo_distance` select call with two valid geo points returns its search-only `INVALID_ARGUMENT` diagnostic; geo search remains outside this pipeline compatibility claim.
+Only `emulator` supports standalone `geo_distance` in projections and sorting. Both `strict` and `productionExact` reject calls outside `search` with `INVALID_ARGUMENT`. Within `search`, `productionExact` refuses geospatial queries with `FS_GEO_UNOBSERVED`.
 
 In both profiles, the recorded nested aggregate scalar `sum` call on an integer returns `INVALID_ARGUMENT` with the production `array_sum` diagnostic: expected Array, got LONG. Supply an array to that scalar call; other argument shapes retain their existing gates.
 
@@ -604,7 +606,7 @@ Production has none of these limits. Each is described in its section:
 
 ### Enterprise scope
 
-- Text search uses a local engine without stemming, synonym expansion, typo correction or language autodetection, and geo search is unsupported. See [Enterprise text search](#enterprise-text-search).
+- Text search uses a local engine without stemming, synonym expansion, typo correction or language autodetection. A single query cannot mix text and geospatial predicates. See [Enterprise text search](#enterprise-text-search).
 - Pipelines cover a limited subset of read operations, and only recorded request shapes are claimed as production-compatible. See [Enterprise pipelines](#enterprise-pipelines) and [Limitations](../../compatibility/limitations/).
 
 ### Production verification

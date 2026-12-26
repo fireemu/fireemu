@@ -540,7 +540,7 @@
       "notes": [],
       "gaps": [
         "Enterprise pipelines implement only supported finite read stages and expressions. Both gRPC and REST serve finite documents, collection and collection_group inputs with a read time, an existing or new transaction, and transaction auto-commit in recorded shapes; selectors on database, union or search inputs and read time with auto-commit remain refused. Write stages and proxy/record-only execution are unsupported; other selector and execution shapes remain unverified",
-        "Enterprise text search is a bounded local lexical approximation, not production-equivalent analysis, scoring or errors; geo search and general boolean search trees, transaction/read_time search and full Admin text-index management are unsupported; see FS-TEXT-VAL-1",
+        "Enterprise text search is a bounded local lexical approximation, not production-equivalent analysis, scoring or errors; local geospatial search uses spherical distances and GeoPoint fields. Mixed text and distance expressions, transaction/read_time search and full Admin search-index management are unsupported; see FS-TEXT-VAL-1",
         "Limit enforcement covers the cataloged implemented subset, not quota accounting or every production limit; aggregate field-value size and request-boundary error shapes include documented assumptions rather than production observations; see FS-LIM-1"
       ],
       "prohibitedClaimTerms": [],

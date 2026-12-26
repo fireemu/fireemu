@@ -413,8 +413,16 @@ static const char *text_definition(const femu_json_val_t *entry, femu_arena_t *a
         !femu_services_canonical_field_path(path->u.str_val, arena, &paths[i])) return "invalid fieldPath";
     for (size_t j = 0; j < i; j++) if (femu_config_same(paths[i].ptr, paths[i].len, paths[j].ptr, paths[j].len)) return "duplicate fieldPath";
     const femu_json_val_t *config = member(field, "searchConfig"), *text = member(config, "textSpec");
+    const femu_json_val_t *geo = member(config, "geoSpec");
+    if (!text_keys(config, TEXT_ARGS("textSpec", "geoSpec"))) return "invalid searchConfig";
+    if (geo) {
+      const femu_json_val_t *disabled = member(geo, "geoJsonIndexingDisabled");
+      if (!text_keys(geo, TEXT_ARGS("geoJsonIndexingDisabled")) ||
+          (disabled && disabled->kind != FEMU_JSON_BOOL)) return "invalid geoSpec";
+      if (!text) continue;
+    }
     const femu_json_val_t *specs = member(text, "indexSpecs");
-    if (!text_keys(config, TEXT_ARGS("textSpec")) || !text_keys(text, TEXT_ARGS("indexSpecs")) ||
+    if (!text_keys(text, TEXT_ARGS("indexSpecs")) ||
         !specs || specs->kind != FEMU_JSON_ARRAY || specs->u.array_val.count != 1) return "exactly one indexSpec is supported";
     const femu_json_val_t *spec = specs->u.array_val.items;
     if (!text_keys(spec, TEXT_ARGS("indexType", "matchType")) ||
@@ -489,7 +497,7 @@ const char *femu_config_file_text_indexes(femu_slice_t source, femu_slice_t proj
     size_t used = 0;
     for (size_t j = 0; j < count; ++j) {
       const femu_json_val_t *f = &fields->u.array_val.items[j], *spec = member(member(f, "searchConfig"), "textSpec");
-      if (spec && spec->kind == FEMU_JSON_OBJECT) selected[used++] = *f;
+      if ((spec && spec->kind == FEMU_JSON_OBJECT) || member(member(f, "searchConfig"), "geoSpec")) selected[used++] = *f;
     }
     if (!used) continue;
     const femu_json_val_t *group = member(index, "collectionGroup");

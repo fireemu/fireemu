@@ -18,6 +18,7 @@
 #include "femu_pipeline_math_decisions.h"
 #include "femu_pipeline_policy_decisions.h"
 #include "femu_pipeline_query_decisions.h"
+#include "femu_pipeline_geo_decisions.h"
 #include "femu_pipeline_remove.h"
 #include "femu_pipeline_render_decisions.h"
 #include "femu_pipeline_round_decisions.h"
@@ -1174,7 +1175,50 @@ static Error unary_value(const Env *env, femu_slice_t op, Value a, Value *out, b
   return FEMU_SVC_OK;
 }
 
-static Error binary_value(const Env *env, femu_slice_t op, Value a, bool absent, Value b, Value *out, bool *missing) {
+static Error geo_operand(const Env *env, const Json *expr, const Value *value, bool *missing) {
+  bool point = value->kind == FEMU_VAL_GEOPOINT;
+  bool valid = false;
+  if (point) {
+    const double degrees[] = {fabs(value->u.geopoint_val.latitude), fabs(value->u.geopoint_val.longitude)};
+    uint64_t bits[2];
+    _Static_assert(sizeof(bits) == sizeof(degrees) && DBL_MANT_DIG == 53, "binary64 coordinates");
+    memcpy(bits, degrees, sizeof(bits));
+    valid = femu_geo_point(bits[0], bits[1]);
+  }
+  uint32_t action = femu_geo_operand(*missing, femu_pipeline_get(expr, "fieldReferenceValue") != NULL, valid);
+  if (action == 2U) return invalid(env, point ? "FS_GEO_QUERY: latitude or longitude out of range" :
+                                                "FS_GEO_QUERY: geo_distance requires two geoPoint values");
+  *missing = action == 1U;
+  return FEMU_SVC_OK;
+}
+
+static Error distance_value(const Env *env, femu_slice_t op, const Json *args, Value a, bool absent, Value b, Value *out, bool *missing) {
+  if (is(op, "geo_distance")) {
+    TRY(geo_operand(env, at(args, 0), &a, &absent));
+    TRY(geo_operand(env, at(args, 1), &b, missing));
+    if (absent || *missing) { *missing = true; return FEMU_SVC_OK; }
+    double y = a.u.geopoint_val.latitude, x = a.u.geopoint_val.longitude;
+    double v = b.u.geopoint_val.latitude, u = b.u.geopoint_val.longitude;
+    /* Mean WGS84 radius in meters. At a pole longitude is immaterial. */
+    const double rad = 0.017453292519943295;
+    double dy = sin((y - v) * rad / 2), dx = sin(remainder(x - u, 360.0) * rad / 2);
+    double h = dy * dy;
+    if (fabs(y) != 90 && fabs(v) != 90) h += cos(y * rad) * cos(v * rad) * dx * dx;
+    *out = real(2 * 6371008.8 * asin(sqrt(fmin(1.0, h))));
+    return FEMU_SVC_OK;
+  }
+  if (!a.u.vector_val.count || a.u.vector_val.count != b.u.vector_val.count) return UNSUPPORTED;
+  const double *x = a.u.vector_val.dims, *y = b.u.vector_val.dims;
+  size_t count = a.u.vector_val.count;
+  double result;
+  if (!(is(op, "dot_product") ? femu_vector_dot(x, y, count, &result)
+        : is(op, "euclidean_distance") ? femu_vector_euclidean(x, y, count, &result)
+                                       : femu_vector_pipeline_cosine(x, y, count, &result))) return UNSUPPORTED;
+  *out = real(result);
+  return FEMU_SVC_OK;
+}
+
+static Error binary_value(const Env *env, femu_slice_t op, const Json *args, Value a, bool absent, Value b, Value *out, bool *missing) {
   if (is(op, "is_type") && b.kind == FEMU_VAL_STRING) {
     if (!absent) *out = boolean(is(b.u.slice_val, type_name(a)) || (is(b.u.slice_val, "number") && numeric(a)));
     return FEMU_SVC_OK;
@@ -1245,18 +1289,9 @@ static Error binary_value(const Env *env, femu_slice_t op, Value a, bool absent,
       return refusal(env, is(op, "maximum_n") ? "maximum_n" : "minimum_n", "negative count refusal is unobserved");
     return extrema(env, a, b.u.int64_val, is(op, "maximum_n"), out);
   }
-  if ((is(op, "dot_product") || is(op, "euclidean_distance") || is(op, "cosine_distance")) &&
-      a.kind == FEMU_VAL_VECTOR && b.kind == FEMU_VAL_VECTOR) {
-    if (!a.u.vector_val.count || a.u.vector_val.count != b.u.vector_val.count) return UNSUPPORTED;
-    const double *x = a.u.vector_val.dims, *y = b.u.vector_val.dims;
-    size_t count = a.u.vector_val.count;
-    double result;
-    if (!(is(op, "dot_product") ? femu_vector_dot(x, y, count, &result)
-          : is(op, "euclidean_distance") ? femu_vector_euclidean(x, y, count, &result)
-                                         : femu_vector_pipeline_cosine(x, y, count, &result))) return UNSUPPORTED;
-    *out = real(result);
-    return FEMU_SVC_OK;
-  }
+  if (is(op, "geo_distance") || ((is(op, "dot_product") || is(op, "euclidean_distance") || is(op, "cosine_distance")) &&
+      a.kind == FEMU_VAL_VECTOR && b.kind == FEMU_VAL_VECTOR))
+    return distance_value(env, op, args, a, absent, b, out, missing);
   if (is(op, "equal") || is(op, "not_equal") || is(op, "less_than") || is(op, "less_than_or_equal") ||
       is(op, "greater_than") || is(op, "greater_than_or_equal")) {
     bool unordered = absent != *missing || !comparable(numeric(a), numeric(b), a.kind == FEMU_VAL_DOUBLE && isnan(a.u.double_val),
@@ -1815,7 +1850,7 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
     else TRY(eval(env, row, at(args, 1), depth + 1, &b, missing));
     if (is(op, "round") || (a.kind == FEMU_VAL_ARRAY && (is(op, "maximum_n") || is(op, "minimum_n"))))
       TRY(int_argument(env, sig->name, b));
-    return binary_value(env, op, a, absent, b, out, missing);
+    return binary_value(env, op, args, a, absent, b, out, missing);
   } else return UNSUPPORTED;
   return FEMU_SVC_OK;
 }
@@ -2240,8 +2275,10 @@ static bool index_scope(const Env *env, femu_slice_t name) {
   return name.len && femu_svc_find(name.ptr, 0U, name.len, '/') == name.len;
 }
 
-static const Json *search_fields(const Env *env) {
+static const Json *search_fields(const Env *env, femu_slice_t geo_path) {
   if (!env->collection.len) return NULL; /* a source of no single collection */
+  femu_slice_t canonical;
+  if (geo_path.len && !femu_services_canonical_field_path(geo_path, env->arena, &canonical)) return NULL;
   for (size_t i = 0; i < length(env->indexes); ++i) {
     const Json *entry = at(env->indexes, i), *index = femu_pipeline_get(entry, "index");
     if (!index) index = entry;
@@ -2253,8 +2290,13 @@ static const Json *search_fields(const Env *env) {
     if (!femu_query_index(state.len != 0, is(state, "READY"), manual, query_scope.len != 0, is(query_scope, "COLLECTION")) ||
         !index_scope(env, str(index, "name"))) continue;
     const Json *fields = femu_pipeline_get(index, "fields");
-    for (size_t j = 0; j < length(fields); ++j)
-      if (femu_pipeline_get(femu_pipeline_get(at(fields, j), "searchConfig"), "textSpec")) return fields;
+    for (size_t j = 0; j < length(fields); ++j) {
+      const Json *field = at(fields, j);
+      if (!femu_pipeline_get(femu_pipeline_get(field, "searchConfig"), geo_path.len ? "geoSpec" : "textSpec")) continue;
+      femu_slice_t indexed;
+      if (!geo_path.len || (femu_services_canonical_field_path(str(field, "fieldPath"), env->arena, &indexed) &&
+                            femu_slice_eq(canonical, indexed))) return fields;
+    }
   }
   return NULL;
 }
@@ -2324,6 +2366,7 @@ Error femu_pipeline_sort_value(const Env *env, const Row *row, const Json *expr,
   Env sort = *env;
   sort.sorting = true;
   Error err = eval(&sort, row, expr, 0, out, &missing);
+  if (err == INVALID && env->detail && *env->detail && !strncmp(*env->detail, "FS_GEO_QUERY:", 13)) return err;
   uint32_t action = femu_query_sort(err == INVALID, env->strict, err == FEMU_SVC_OK, missing);
   if (action == 1U)
     return unobserved(env, "sort: a refusal inside this stage's expression; this behavior is not observed locally");
@@ -2427,10 +2470,11 @@ typedef struct {
   bool sort;
 } SearchOptions;
 
-static Error search_count(const Env *env, const Json *options, const char *key, size_t *out) {
+static Error search_count(const Env *env, const Json *options, bool geo, const char *key, size_t *out) {
   const Json *value = femu_pipeline_get(options, key);
   Error rc = value ? amount(env, value, out) : FEMU_SVC_OK;
-  return rc == INVALID ? invalid(env, "FS_TEXT_QUERY: offset, limit and retrieval_depth must be nonnegative integers") : rc;
+  return rc == INVALID ? invalid(env, geo ? "FS_GEO_QUERY: offset, limit and retrieval_depth must be nonnegative integers" :
+                                      "FS_TEXT_QUERY: offset, limit and retrieval_depth must be nonnegative integers") : rc;
 }
 
 static Error search_order(const Env *env, const Json *value) {
@@ -2471,9 +2515,9 @@ static Error search_scores(const Env *env, const Json *value, const Json **out) 
 /* The options after the query, in the order the reference checks them: the first fault is the one reported. */
 static Error search_options(const Env *env, const Json *options, SearchOptions *out) {
   *out = (SearchOptions){.limit = SIZE_MAX, .depth = SIZE_MAX};
-  TRY(search_count(env, options, "offset", &out->offset));
-  TRY(search_count(env, options, "limit", &out->limit));
-  TRY(search_count(env, options, "retrieval_depth", &out->depth));
+  TRY(search_count(env, options, false, "offset", &out->offset));
+  TRY(search_count(env, options, false, "limit", &out->limit));
+  TRY(search_count(env, options, false, "retrieval_depth", &out->depth));
   if (!out->depth) return invalid(env, "search(...): 'retrievalDepth' must be at least 1.");
   const Json *order = femu_pipeline_get(options, "sort"), *scores = femu_pipeline_get(options, "add_fields");
   const Json *language = femu_pipeline_get(options, "language_code"), *enhancement = femu_pipeline_get(options, "query_enhancement");
@@ -2490,14 +2534,15 @@ static Error search_options(const Env *env, const Json *options, SearchOptions *
   return FEMU_SVC_OK;
 }
 
-static Error search_option_names(const Env *env, const Json *options) {
+static Error search_option_names(const Env *env, const Json *options, bool geo) {
   static const char *const known[] = {"query", "offset", "limit", "retrieval_depth", "sort", "add_fields", "language_code", "query_enhancement"};
   for (size_t i = 0; options && i < options->u.object_val.count; ++i) {
     size_t j = 0;
     while (j < sizeof(known) / sizeof(*known) && !is(options->u.object_val.members[i].key, known[j])) ++j;
     uint32_t option = femu_query_option(j < sizeof(known) / sizeof(*known), is(options->u.object_val.members[i].key, "select"));
     if (option)
-      return option == 1U ? unobserved(env, "FS_TEXT_UNSUPPORTED: search option \"select\"") : UNSUPPORTED;
+      return option == 1U ? unobserved(env, geo ? "FS_GEO_UNSUPPORTED: search option \"select\"" :
+                                         "FS_TEXT_UNSUPPORTED: search option \"select\"") : UNSUPPORTED;
   }
   return FEMU_SVC_OK;
 }
@@ -2540,6 +2585,143 @@ static Error search_either(const Env *env, const Json *query) {
   return env->arena->allocation_failed ? OOM : unobserved(env, "FS_TEXT_UNSUPPORTED: query must be document_matches(string) without function options");
 }
 
+/* Compile distance leaves once, even for an empty snapshot. A missing indexed field contributes no match. */
+typedef struct GeoFilter {
+  struct GeoFilter *children;
+  size_t count;
+  bool conjunction, upper, inclusive;
+  const Json *distance;
+  double radius;
+} GeoFilter;
+
+static Error geo_expression(const Env *env, const Json *expr, bool indexed) {
+  const Json *fn = femu_pipeline_get(expr, "functionValue"), *args = femu_pipeline_get(fn, "args");
+  femu_slice_t path = str(at(args, 0), "fieldReferenceValue");
+  if (!femu_geo_shape(is(str(fn, "name"), "geo_distance"), has_options(fn), length(args), path.len != 0,
+                      femu_pipeline_get(at(args, 1), "geoPointValue") != NULL))
+    return invalid(env, "FS_GEO_QUERY: expected geo_distance(field, geoPointValue)");
+  Value point;
+  bool oom = false, missing = false;
+  if (!env->literal(at(args, 1), env->arena, &point, &oom))
+    return oom ? OOM : invalid(env, "FS_GEO_QUERY: invalid geoPointValue latitude or longitude");
+  TRY(geo_operand(env, at(args, 1), &point, &missing));
+  if (indexed && env->strict && !search_fields(env, path)) {
+    if (env->arena->allocation_failed) return OOM;
+    if (env->detail) *env->detail = "FS_GEO_INDEX: a READY collection geoSpec index is required for the searched field";
+    return FEMU_SVC_ERR_FAILED_PRECONDITION;
+  }
+  return FEMU_SVC_OK;
+}
+
+static Error geo_filter(const Env *env, const Json *expr, unsigned depth, GeoFilter *filter) {
+  const Json *fn = femu_pipeline_get(expr, "functionValue"), *args = femu_pipeline_get(fn, "args");
+  femu_slice_t op = str(fn, "name");
+  if (depth > 30 || has_options(fn)) return invalid(env, "FS_GEO_QUERY: invalid depth or function options");
+  if (is(op, "and") || is(op, "or")) {
+    if (length(args) < 2) return invalid(env, "FS_GEO_QUERY: and/or requires at least two predicates");
+    filter->conjunction = is(op, "and");
+    filter->count = length(args);
+    filter->children = femu_arena_calloc(env->arena, filter->count, sizeof(*filter->children));
+    if (!filter->children) return OOM;
+    for (size_t i = 0; i < filter->count; ++i)
+      TRY(geo_filter(env, at(args, i), depth + 1, &filter->children[i]));
+    return FEMU_SVC_OK;
+  }
+  filter->upper = is(op, "lt") || is(op, "lte") || is(op, "less_than") || is(op, "less_than_or_equal");
+  filter->inclusive = is(op, "lte") || is(op, "gte") || is(op, "less_than_or_equal") || is(op, "greater_than_or_equal");
+  if (length(args) != 2 || !(filter->upper || is(op, "gt") || is(op, "gte") || is(op, "greater_than") || is(op, "greater_than_or_equal")))
+    return invalid(env, "FS_GEO_QUERY: expected a distance comparison");
+  Value radius;
+  bool oom = false;
+  bool valid = env->literal(at(args, 1), env->arena, &radius, &oom) && numeric(radius);
+  if (oom) return OOM;
+  filter->radius = valid ? number(radius) : 0;
+  if (!femu_geo_radius(valid, isfinite(filter->radius), filter->radius < 0))
+    return invalid(env, "FS_GEO_QUERY: distance must be a finite nonnegative number in meters");
+  filter->distance = at(args, 0);
+  return geo_expression(env, filter->distance, true);
+}
+
+static Error geo_matches(const Env *env, const Row *row, const GeoFilter *filter, bool *hit) {
+  if (filter->count) {
+    for (size_t i = 0; i < filter->count; ++i) {
+      TRY(geo_matches(env, row, &filter->children[i], hit));
+      if (*hit != filter->conjunction) break;
+    }
+    return FEMU_SVC_OK;
+  }
+  Value distance;
+  bool missing;
+  TRY(eval(env, row, filter->distance, 0, &distance, &missing));
+  if (missing) { *hit = false; return FEMU_SVC_OK; }
+  double meters = distance.u.double_val;
+  *hit = femu_geo_match((meters > filter->radius) - (meters < filter->radius), filter->upper, filter->inclusive);
+  return FEMU_SVC_OK;
+}
+
+static Error geo_search(const Env *env, const Json *options, const Json *query, Row *rows, size_t *n) {
+  GeoFilter filter = {0};
+  TRY(geo_filter(env, query, 0, &filter));
+  size_t offset = 0, limit = SIZE_MAX, depth = SIZE_MAX;
+  TRY(search_count(env, options, true, "offset", &offset));
+  TRY(search_count(env, options, true, "limit", &limit));
+  TRY(search_count(env, options, true, "retrieval_depth", &depth));
+  if (!depth) return invalid(env, "FS_GEO_QUERY: retrieval_depth must be positive");
+  if (femu_pipeline_get(options, "language_code") || femu_pipeline_get(options, "query_enhancement"))
+    return unobserved(env, "FS_GEO_UNSUPPORTED: text analysis options on distance search");
+  const Json *sort = femu_pipeline_get(options, "sort"), *order = NULL;
+  bool descending = false;
+  if (sort) {
+    const Json *orders = femu_pipeline_get(femu_pipeline_get(sort, "arrayValue"), "values");
+    const Json *entry = aliases(at(orders, 0));
+    femu_slice_t direction = str(femu_pipeline_get(entry, "direction"), "stringValue");
+    descending = is(direction, "descending") || is(direction, "DESCENDING");
+    if (length(orders) != 1 || !entry || entry->u.object_val.count != 2 ||
+        !(descending || is(direction, "ascending") || is(direction, "ASCENDING")))
+      return invalid(env, "FS_GEO_QUERY: expected one ascending or descending distance ordering");
+    order = femu_pipeline_get(entry, "expression");
+    TRY(geo_expression(env, order, false));
+  }
+  const Json *add = femu_pipeline_get(options, "add_fields"), *fields = aliases(add);
+  if (add) {
+    if (!fields || !fields->u.object_val.count) return invalid(env, "FS_GEO_QUERY: expected distance aliases");
+    for (size_t i = 0; i < fields->u.object_val.count; ++i) {
+      const femu_json_member_t *m = &fields->u.object_val.members[i];
+      if (femu_query_alias(m->key.ptr, m->key.len)) return invalid(env, "FS_GEO_QUERY: invalid distance alias");
+      TRY(geo_expression(env, m->value, false));
+    }
+  }
+  Ranked *ranked = order && *n ? femu_arena_calloc(env->arena, *n, sizeof(*ranked)) : NULL;
+  if (order && *n && !ranked) return OOM;
+  size_t hits = 0;
+  for (size_t i = 0; i < *n; ++i) {
+    bool hit;
+    TRY(geo_matches(env, &rows[i], &filter, &hit));
+    if (!hit) continue;
+    if (order) {
+      Value d;
+      bool missing;
+      TRY(eval(env, &rows[i], order, 0, &d, &missing));
+      if (missing) continue;
+      ranked[hits] = (Ranked){rows[i], descending ? -d.u.double_val : d.u.double_val, i};
+    } else rows[hits] = rows[i];
+    ++hits;
+  }
+  if (order && hits) qsort(ranked, hits, sizeof(*ranked), rank_cmp);
+  hits = (size_t)femu_pipeline_boundary(0, hits, depth);
+  offset = (size_t)femu_pipeline_boundary(0, hits, offset);
+  *n = (size_t)femu_pipeline_boundary(offset, hits, limit) - offset;
+  for (size_t i = 0; i < *n; ++i) {
+    rows[i] = order ? ranked[offset+i].row : rows[offset+i];
+    if (add) {
+      Value map = rows[i].fields_map;
+      TRY(project(env, &rows[i], fields, NULL, false, &map));
+      rows[i].fields_map = map;
+    }
+  }
+  return FEMU_SVC_OK;
+}
+
 static Error search(const Env *env, const Json *options, femu_slice_t text, Row **rows, size_t *n) {
   Query query;
   SearchOptions wanted;
@@ -2548,7 +2730,7 @@ static Error search(const Env *env, const Json *options, femu_slice_t text, Row 
   size_t offset = wanted.offset, limit = wanted.limit, depth = wanted.depth;
   const Json *scores = wanted.scores;
   bool sort = wanted.sort;
-  const Json *fields = env->production_exact ? NULL : search_fields(env);
+  const Json *fields = env->production_exact ? NULL : search_fields(env, (femu_slice_t){0});
   uint32_t ready = femu_match_ready(env->production_exact, fields != NULL, query.positive, *n);
   if (ready == 1U) {
     *env->detail = "FS_TEXT_UNOBSERVED: lexical search and ranking have no recorded production equivalence; productionExact refuses execution";
@@ -2561,7 +2743,8 @@ static Error search(const Env *env, const Json *options, femu_slice_t text, Row 
     Clause *c = &query.clauses[i];
     if (c->field.len) {
       size_t j = 0;
-      while (j < length(fields) && !femu_slice_eq(str(at(fields, j), "fieldPath"), c->field)) ++j;
+      while (j < length(fields) && (!femu_slice_eq(str(at(fields, j), "fieldPath"), c->field) ||
+             !femu_pipeline_get(femu_pipeline_get(at(fields, j), "searchConfig"), "textSpec"))) ++j;
       if (j == length(fields)) return FEMU_SVC_ERR_FAILED_PRECONDITION;
     }
     for (size_t j = 0; j < c->tokens.count; ++j) {
@@ -2696,6 +2879,63 @@ static bool has_key(const Value *map, femu_slice_t key_name) {
   return false;
 }
 
+/* Classify every Boolean leaf before validating either search language. */
+unsigned femu_pipeline_search_kinds(const Json *fn, unsigned depth) {
+  if (!depth) {
+    if (!is(str(fn, "name"), "search")) return 0;
+    const Json *query = femu_pipeline_get(femu_pipeline_get(fn, "options"), "query");
+    fn = femu_pipeline_get(query, "functionValue");
+  }
+  femu_slice_t op = str(fn, "name");
+  if (depth < 32 && (is(op, "and") || is(op, "or"))) {
+    const Json *args = femu_pipeline_get(fn, "args");
+    unsigned kinds = 0;
+    for (size_t i = 0; i < length(args); ++i)
+      kinds |= femu_pipeline_search_kinds(femu_pipeline_get(at(args, i), "functionValue"), depth + 1);
+    return kinds;
+  }
+  bool distance = is(op, "geo_distance");
+  if (is(op, "lte") || is(op, "lt") || is(op, "gt") || is(op, "gte") ||
+      is(op, "less_than") || is(op, "less_than_or_equal") || is(op, "greater_than") || is(op, "greater_than_or_equal")) {
+    const Json *args = femu_pipeline_get(fn, "args");
+    for (size_t i = 0; i < length(args); ++i)
+      if (is(str(femu_pipeline_get(at(args, i), "functionValue"), "name"), "geo_distance")) distance = true;
+  }
+  return femu_geo_leaf(is(op, "document_matches"), distance);
+}
+
+static Error search_stage(const Env *env, const Json *step, Row **rows, size_t *n) {
+  const Json *options = femu_pipeline_get(step, "options");
+  const Json *query = femu_pipeline_get(options, "query"), *fn = femu_pipeline_get(query, "functionValue");
+  const Json *operands = femu_pipeline_get(fn, "args"), *operand = at(operands, 0);
+  femu_slice_t name = str(fn, "name");
+  unsigned kinds = femu_pipeline_search_kinds(step, 0);
+  if (kinds & SEARCH_GEO) {
+    uint32_t access = femu_geo_access(env->production_exact, env->strict, is(name, "lte") || is(name, "less_than_or_equal"));
+    if (access == 1U) return unobserved(env, "FS_GEO_UNOBSERVED: productionExact refuses unobserved geospatial search");
+    if (kinds & SEARCH_TEXT) return invalid(env, "FS_GEO_QUERY: mixed text and distance predicates are unsupported");
+    TRY(search_option_names(env, options, true));
+    if (access == 2U) return invalid(env, "FS_GEO_QUERY: strict requires lte or less_than_or_equal");
+    return geo_search(env, options, query, *rows, n);
+  }
+  TRY(search_option_names(env, options, false));
+  uint32_t fault = femu_transform_query(query != NULL, fn != NULL, is(name, "or"), is(name, "document_matches"),
+                                        has_options(fn), length(operands), femu_pipeline_get(operand, "stringValue") != NULL);
+  if (fault == 1U) return invalid(env, "FS_TEXT_QUERY: search requires query");
+  if (fault == 2U) return unobserved(env, "FS_TEXT_UNSUPPORTED: query must be document_matches(string)");
+  if (fault == 3U) return search_either(env, query);
+  if (fault == 4U) return unobserved(env, "FS_TEXT_UNSUPPORTED: query must be document_matches(string) without function options");
+  if (fault == 5U) return invalid(env, "FS_TEXT_QUERY: document_matches requires a string");
+  Error rc = search(env, options, str(operand, "stringValue"), rows, n);
+  if (rc == FEMU_SVC_ERR_FAILED_PRECONDITION && env->detail) *env->detail = "FS_TEXT_INDEX: a READY collection text index is required";
+  if (rc != FEMU_SVC_OK) return rc;
+  if (env->lexical_note_pending && *env->lexical_note_pending) {
+    *env->lexical_note_pending = false;
+    fputs("[firestore] text search uses fireemu-lexical-v1: approximate BM25, language-neutral tokenization; no stemming, synonyms, typo correction or language autodetection\n", stderr);
+  }
+  return FEMU_SVC_OK;
+}
+
 static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n, unsigned depth) {
   uint64_t seed = 0;
   bool started = false;
@@ -2705,8 +2945,8 @@ static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n
     femu_slice_t op = str(step, "name");
     const Json *arg = at(args, 0);
     size_t option_count = options && options->kind == FEMU_JSON_OBJECT ? options->u.object_val.count : 0;
-    bool lexical = is(op, "search"), vector = is(op, "find_nearest"), unnest = is(op, "unnest");
-    uint32_t start = femu_transform_start(option_count, unnest, vector, lexical, s, depth, length(args));
+    bool searching = is(op, "search"), vector = is(op, "find_nearest"), unnest = is(op, "unnest");
+    uint32_t start = femu_transform_start(option_count, unnest, vector, searching, s, depth, length(args));
     if (start == 1U) return UNSUPPORTED;
     if (start == 2U) return invalid(env, "FS_TEXT_QUERY: search has no positional arguments");
     if (is(op, "limit") || is(op, "offset")) {
@@ -2729,24 +2969,9 @@ static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n
       TRY(sample(env, args, *rows, n, s - prefix, &seed, &started));
     } else if (vector) {
       TRY(nearest(env, args, options, *rows, n));
-    } else if (lexical) {
-      TRY(search_option_names(env, options));
-      const Json *query = femu_pipeline_get(options, "query"), *fn = femu_pipeline_get(query, "functionValue");
-      const Json *operands = femu_pipeline_get(fn, "args"), *operand = at(operands, 0);
-      femu_slice_t name = str(fn, "name");
-      uint32_t fault = femu_transform_query(query != NULL, fn != NULL, is(name, "or"), is(name, "document_matches"),
-                                            has_options(fn), length(operands), femu_pipeline_get(operand, "stringValue") != NULL);
-      if (fault == 1U) return invalid(env, "FS_TEXT_QUERY: search requires query");
-      if (fault == 2U) return unobserved(env, "FS_TEXT_UNSUPPORTED: query must be document_matches(string)");
-      if (fault == 3U) return search_either(env, query);
-      if (fault == 4U) return unobserved(env, "FS_TEXT_UNSUPPORTED: query must be document_matches(string) without function options");
-      if (fault == 5U) return invalid(env, "FS_TEXT_QUERY: document_matches requires a string");
+    } else if (searching) {
+      TRY(search_stage(env, step, rows, n));
       ++prefix;
-      TRY(search(env, options, str(operand, "stringValue"), rows, n));
-      if (env->lexical_note_pending && *env->lexical_note_pending) {
-        *env->lexical_note_pending = false;
-        fputs("[firestore] text search uses fireemu-lexical-v1: approximate BM25, language-neutral tokenization; no stemming, synonyms, typo correction or language autodetection\n", stderr);
-      }
     } else if (unnest) {
       TRY(expand(env, args, options, rows, n));
     } else if (is(op, "remove_fields")) {

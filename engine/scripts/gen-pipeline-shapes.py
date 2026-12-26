@@ -195,13 +195,14 @@ def generate(reference):
     if not rows or not direct:
         raise ValueError("Missing pipeline evidence")
     registry = dict(functions(reference))
+    registry["geo_distance"] = (2, 2, "geo_distance(x: lat_lng, y: lat_lng): float64", "")
     for message, tokens in rows:
         refusal = re.match(r"The function '(.+)' (?:takes |does not accept )", message)
         if not refusal:
             continue
         name = re.match(r"\w+", refusal[1])[0]
         # Accumulators and production-only functions have their own signatures.
-        context_only = {"bit_not", "bit_left_shift", "bit_right_shift", "document_matches", "matches", "geo_distance"}
+        context_only = {"bit_not", "bit_left_shift", "bit_right_shift", "document_matches", "matches"}
         if name in context_only or ("aggregate" in tokens and name in {"count", "count_distinct", "minimum", "sum"}):
             intervals = re.findall(r"\[(\d+)\.\.(\d+|\+∞)", message)
             if not intervals:

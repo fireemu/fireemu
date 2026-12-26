@@ -447,13 +447,14 @@ static bool fs_check_count(fs_check_t *c, const femu_json_val_t *step, femu_slic
 
 static bool fs_check_operands(fs_check_t *c, const femu_json_val_t *step, femu_slice_t op) {
   femu_slice_t message = {0};
-  fs_operand_check_t check = {.strict = c->strict, .grpc = c->grpc};
+  fs_operand_check_t check = {.strict = c->strict, .grpc = c->grpc, .production_exact = c->svc->profile.production_exact};
   femu_svc_err_t error = fs_prepare_expressions(step, c->arena, c->strict, &c->sorts, &message, &check);
   if (fs_stage_is(op, "aggregate") && error == FEMU_SVC_OK) {
     const char *candidate = fs_shape_match(c->root, NULL, c->grpc);
     if (candidate) return fs_check_refuse(c, femu_slice_from_cstr(candidate), (femu_slice_t){0});
   }
-  if (fs_stage_is(message, "Expressions can be at most 32 levels deep.") ||
+  if (fs_stage_is(message, FEMU_GEO_PLACEMENT) || (message.len >= 13 && !memcmp(message.ptr, "FS_GEO_QUERY:", 13)) ||
+      fs_stage_is(message, "Expressions can be at most 32 levels deep.") ||
       fs_stage_is(message, "Values can be at most 20 levels deep."))
     return fs_pipeline_invalid(c->svc, c->arena, message, (femu_slice_t){0}, false, c->status, c->reason, c->ct, c->out);
   femu_slice_t wrong_type = check.wrong_type;
@@ -576,7 +577,7 @@ static bool fs_check_distance_field(fs_check_t *c, const femu_json_val_t *step) 
   const femu_json_val_t *field = fs_jget(fs_jget(step, "options"), "distance_field");
   if (!field || !fs_value_payload(field, "fieldReferenceValue")) return false;
   femu_slice_t message = {0};
-  fs_operand_check_t check = {.strict = c->strict, .grpc = c->grpc};
+  fs_operand_check_t check = {.strict = c->strict, .grpc = c->grpc, .production_exact = c->svc->profile.production_exact};
   femu_svc_err_t err = fs_decode_operand(field, c->arena, &message, &check, NULL, 0, false);
   uint32_t problem = femu_check_distance_error(err == FEMU_SVC_OK, message.len);
   if (!problem) return false;
