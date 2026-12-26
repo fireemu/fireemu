@@ -748,11 +748,22 @@ void femu_fs_timeline_replace(femu_services_t *svc, const femu_slice_t *project,
 }
 
 void femu_fs_timeline_reset_database(femu_services_t *svc, femu_slice_t project, femu_slice_t database, bool keep_commit) {
+  if (keep_commit) {
+    /* Emulator clear invalidates only the selected database's tokens and locks. */
+    femu_svc_replace_generation(svc->db_incarnation, svc->mutation_seq, &svc->db_incarnation, &svc->mutation_seq);
+    uint64_t db_hash = tx_compute_db_hash64(project, database);
+    for (size_t i = 0U; i < svc->tx_capacity; i++) {
+      femu_tx_entry_t *tx = &svc->txs[i];
+      if ((tx->state == FEMU_TX_SLOT_ACTIVE_RW || tx->state == FEMU_TX_SLOT_ACTIVE_RO) &&
+          tx->db_hash64 == db_hash) tx_slot_clear(tx);
+    }
+  }
   femu_fs_timeline_t **at = &svc->fs_timelines;
   while (*at != NULL) {
     femu_fs_timeline_t *item = *at;
     if (femu_slice_eq(item->project, project) && femu_slice_eq(item->database, database)) {
       if (keep_commit) {
+        item->generation = svc->db_incarnation;
         (void)femu_i128_checked_add(item->high_ns, femu_i128_from_i64(1000LL), &item->floor_ns);
         item->high_ns = item->floor_ns;
         if (!item->has_commit) {

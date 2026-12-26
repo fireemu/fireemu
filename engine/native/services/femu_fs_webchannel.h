@@ -36,6 +36,8 @@
 /* How much of an over-bound body is read and discarded before answering (`MAX_FORM_DRAIN_BYTES`). */
 #define FEMU_WC_MAX_FORM_DRAIN_BYTES (64U * 1024U * 1024U)
 #define FEMU_WC_MAX_SESSIONS 256U
+#define FEMU_WC_LISTEN_MAX_BYTES (32U * 1024U * 1024U)
+#define FEMU_WC_LISTEN_MAX_ARRAYS 32768U
 #define FEMU_WC_MAX_QUEUED_ARRAYS 4096U
 #define FEMU_WC_MAX_OUTBOUND_ARRAY_BYTES (2U * 1024U * 1024U)
 #define FEMU_WC_MAX_UNACKNOWLEDGED_BYTES (16U * 1024U * 1024U)
@@ -170,7 +172,7 @@ void femu_wc_oversized(femu_wc_hub_t *hub, femu_wc_kind_t kind, femu_slice_t que
 void femu_wc_tick(femu_wc_hub_t *hub, uint64_t now_ms);
 
 /* `conn` closed: a back channel held on it is released without an answer. */
-void femu_wc_conn_closed(femu_wc_hub_t *hub, const void *conn);
+void femu_wc_conn_closed(femu_wc_hub_t *hub, const void *conn, uint64_t now_ms);
 
 /* Observation for tests and diagnostics. */
 size_t femu_wc_session_count(const femu_wc_hub_t *hub);

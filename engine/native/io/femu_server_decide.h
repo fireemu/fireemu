@@ -544,6 +544,13 @@ static inline uint8_t srv_set_rules_gate(bool set_rules_path, uint8_t method, bo
   return 2U;
 }
 
+/* Ignore inactive slots, defer borrowed connections, release all others. */
+static inline uint8_t srv_close_action(bool active, bool borrowed)
+  _ensures(return == (!active ? 0 : borrowed ? 1 : 2))
+{
+  return !active ? 0U : borrowed ? 1U : 2U;
+}
+
 /* A live HTTP/2 connection of Firestore's own port (not a product port's). */
 static inline bool srv_firestore_h2(bool active, bool h2, bool product_port)
   _ensures(return == (active && h2 && !product_port))
@@ -1148,6 +1155,15 @@ static inline uint8_t srv_route_table_slot(bool control, bool data)
 {
   if (control) return 0U;
   if (data) return 1U;
+  return 2U;
+}
+
+/* What `try_flush_h2_stream_response` does: 0 nothing, 1 abort due to cleared database, 2 flush queued response. */
+static inline uint8_t srv_h2_flush_action(bool conn_active, bool stream_active, bool waiting_window, bool abort_due)
+  _ensures(return == ((!conn_active || !stream_active || !waiting_window) ? 0 : (abort_due ? 1 : 2)))
+{
+  if (!conn_active || !stream_active || !waiting_window) return 0U;
+  if (abort_due) return 1U;
   return 2U;
 }
 

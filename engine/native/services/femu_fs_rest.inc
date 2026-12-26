@@ -2834,7 +2834,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         return reply_svc_err_stream(svc, cerr, arena, out_status, out_reason, out_content_type, out_body);
       }
 
-      if (!fs_batch_get_order(rtree, bg_names, bg_cnt, arena)) {
+      if (!fs_batch_get_order(rtree, bg_names, &bg_cnt, arena)) {
         if (new_tx_b64.len > 0U && rtx != NULL) tx_slot_clear(rtx);
         return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }

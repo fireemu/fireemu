@@ -20,4 +20,11 @@ static inline bool femu_wc_continue(bool streaming, bool ended, uint64_t acknowl
   return streaming && (!ended || acknowledged < terminal);
 }
 
+/* Close a streaming response periodically so the next GET can acknowledge its cursor. */
+static inline bool femu_wc_window_open(uint64_t cursor, uint64_t acknowledged, uint64_t retained)
+  _ensures(return == (retained < 8388608 && (_specint)cursor < (_specint)acknowledged + 1024))
+{
+  return retained < 8388608U && (cursor <= acknowledged || cursor - acknowledged < 1024U);
+}
+
 #endif

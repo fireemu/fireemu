@@ -211,7 +211,7 @@ verify_kernel "femu_remote_config" "native/services/femu_remote_config.h" femu_r
 verify_kernel "femu_http_drain" "native/io/femu_server.c" \
   femu_http_drain_take femu_defer_control_request femu_http_should_close_drain femu_http_close_drain_continue femu_http_close_drain_want
 
-verify_kernel "femu_wc_listen_policy" "native/services/femu_fs_webchannel.c" femu_wc_backchannel_cursor femu_wc_continue
+verify_kernel "femu_wc_listen_policy" "native/services/femu_fs_webchannel.c" femu_wc_backchannel_cursor femu_wc_continue femu_wc_window_open
 verify_kernel "femu_cel_diagnostic" "native/cel/femu_cel.h" femu_cel_primary_is_semicolon femu_cel_function_start
 verify_kernel "femu_fs_rest_json_syntax" "native/services/femu_fs_rest_json_syntax.h" \
   femu_fs_json_bare_letter femu_fs_json_digit femu_fs_json_frontend_ws femu_fs_json_missing_first_colon femu_fs_json_caret_start femu_fs_json_caret_end femu_fs_json_invalid_utf8_prefix
@@ -264,7 +264,7 @@ verify_kernel "femu_event_loop" "native/io/femu_event_loop.c" \
 verify_kernel "femu_wire" "native/wire/femu_wire.c" \
   femu_wire_has_strict_ctl femu_wire_has_header_ctl femu_wire_is_h2_preface24 femu_h2_write_frame_header femu_grpc_write_frame_header
 
-verify_kernel "femu_storage_http_budget" "native/io/femu_server.c" femu_storage_http_budget_target
+verify_kernel "femu_storage_http_budget" "native/io/femu_storage_http_budget.h" femu_storage_http_budget_target
 verify_kernel "femu_http1_unsupported" "native/wire/femu_wire.c" femu_http1_unsupported_coding femu_http1_host_slot
 verify_kernel "femu_storage_chunk_progress" "native/wire/femu_wire.c" femu_http1_chunked_payload_progress
 
@@ -695,6 +695,7 @@ verify_kernel "femu_bytes_decide_lane" "native/base/femu_bytes_decide.h" femu_by
 verify_kernel "femu_idle_pressure" "native/io/femu_server_decide.h" srv_idle_precedes
 verify_kernel "femu_server_quota_note" "native/io/femu_server_decide.h" srv_quota_note_due
 verify_kernel "femu_referer" "native/io/femu_referer.h" srv_referer_end srv_referer_host
+verify_kernel "femu_server_close" "native/io/femu_server_decide.h" srv_close_action srv_h2_flush_action
 verify_kernel "femu_local_wipe" "native/io/femu_server_decide.h" srv_local_wipe
 verify_kernel "femu_server_decide_lane" "native/io/femu_server_decide.h" srv_method_code srv_clock_op srv_clock_note_due srv_event_route srv_grpc_unary_refusal srv_grpc_frame_refusal srv_clock_refusal srv_clock_resume_refusal srv_send_outcome srv_read_outcome srv_hosting_chunk srv_drained_closes srv_conn_mask srv_poll_action srv_size_add_overflows srv_frames_limit srv_http1_limit srv_queue_compacts srv_output_large srv_or_default srv_accept_admits srv_accept_http1 srv_pool_limits_ok srv_product_port_ok srv_echo_origin_ok srv_port_in_pass srv_error_charset srv_headers_merge srv_grpc_production_scope srv_env_name_ok srv_formatted_fits srv_affixed srv_observations_refusal srv_admission srv_bytes_eq srv_set_rules_gate srv_firestore_h2 srv_bidi_abortable srv_abort_drops_output srv_resume_conn srv_resume_stream srv_listen_expirable srv_live_h2 srv_rc_stream_stale srv_h2_rest_refusal srv_privileged_route srv_appcheck_development srv_appcheck_key_missing srv_capability_published srv_data_request srv_token_len_ok srv_product_h2 srv_stream_notified srv_resume_drains srv_resume_flushes srv_stream_replenishes srv_listen_output srv_rest_json_checked srv_clear_batch_full srv_clamp srv_first_free srv_ipv4_wildcard srv_ipv6_unspecified
 verify_kernel "femu_ctl_allowed" "native/io/femu_control_decide.h" femu_ctl_allowed

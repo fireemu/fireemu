@@ -69,6 +69,7 @@ typedef struct {
   uint16_t status[16];
   char body[16][1024];
   size_t body_len[16]; /* the whole body's length (`body` keeps its first 1023 bytes) */
+  bool completed;
   bool keep_alive[16];
 } fswc_sent_t;
 
@@ -79,6 +80,7 @@ static void fswc_send(void *ctx, void *conn, uint64_t conn_gen, femu_slice_t ori
   fswc_sent_t *s = (fswc_sent_t *)ctx;
   CHECK(s->count < 16U);
   size_t i = s->count++;
+  s->completed = reply->action == FEMU_WC_REPLY_FULL;
   s->conn[i] = conn;
   s->status[i] = reply->status;
   s->keep_alive[i] = keep_alive;
@@ -697,7 +699,7 @@ static FEMU_TEST_NOINLINE void test_fs_webchannel_backchannel(void) {
     snprintf(frame, sizeof(frame), "%zu\n%s", (size_t)femu_wc_utf16_units((const uint8_t *)inner, strlen(inner)), inner);
     CHECK(fswc_body_is(&t, frame));
   }
-  femu_wc_conn_closed(t.hub, &conn_a);
+  femu_wc_conn_closed(t.hub, &conn_a, t.now);
   /* Replay: a back channel that acknowledged only 1 gets 2 again, with the same id. */
   fswc_back(&t, FEMU_WC_WRITE, sid, "&AID=1&CI=1", &conn_a);
   CHECK(t.reply.action == FEMU_WC_REPLY_FULL && fswc_body_has(&t, "\n[[2,"));
@@ -750,7 +752,7 @@ static FEMU_TEST_NOINLINE void test_fs_webchannel_backchannel(void) {
   CHECK(t.sent.count == 5U && strcmp(t.sent.body[4], "14\n[[3,[\"noop\"]]]") == 0);
   fswc_forward(&t, FEMU_WC_WRITE, sid, "3", "count=0", NULL);
   CHECK(fswc_body_is(&t, "7\n[1,3,0]"));
-  femu_wc_conn_closed(t.hub, &conn_a);
+  femu_wc_conn_closed(t.hub, &conn_a, t.now);
   /* A newer back channel supersedes the held one: the old response ends empty and can commit nothing. */
   fswc_back(&t, FEMU_WC_WRITE, sid, "&AID=3&CI=1", &conn_a);
   fswc_back(&t, FEMU_WC_WRITE, sid, "&AID=3&CI=1", &conn_b);
@@ -760,7 +762,7 @@ static FEMU_TEST_NOINLINE void test_fs_webchannel_backchannel(void) {
   CHECK(t.sent.count == 7U && t.sent.conn[6] == &conn_b && strstr(t.sent.body[6], "[[4,") != NULL);
   /* A closed connection releases its hold: the next array waits for the next back channel. */
   fswc_back(&t, FEMU_WC_WRITE, sid, "&AID=4&CI=1", &conn_b);
-  femu_wc_conn_closed(t.hub, &conn_b);
+  femu_wc_conn_closed(t.hub, &conn_b, t.now);
   fswc_forward(&t, FEMU_WC_WRITE, sid, "4", "count=1&ofs=4&req0___data__=%5B4%5D", NULL);
   CHECK(t.sent.count == 7U && fswc_body_is(&t, "7\n[0,5,0]"));
   fswc_back(&t, FEMU_WC_WRITE, sid, "&AID=4&CI=1", &conn_a);
@@ -782,26 +784,49 @@ static FEMU_TEST_NOINLINE void test_fs_webchannel_backchannel(void) {
   CHECK(t.sent.count == 0U);
 }
 
-/* `MAX_SESSIONS`: the 256th session opens, the 257th is refused with 503 and no session is kept for it. */
+/* A new page replaces the oldest detached session, never an open back channel. */
 static FEMU_TEST_NOINLINE void test_fs_webchannel_session_limits(void) {
   fswc_t t;
   fswc_open(&t, true, true);
-  char sid[40];
-  for (size_t i = 0U; i < FEMU_WC_MAX_SESSIONS; i++) {
+  char sid[40], held[40], idle[40];
+  int conn = 0;
+  fswc_handshake(&t, FEMU_WC_LISTEN, "count=0", NULL, held);
+  fswc_back(&t, FEMU_WC_LISTEN, held, "&AID=0", &conn);
+  t.stream.quiet = true;
+  fswc_handshake(&t, FEMU_WC_WRITE, "count=1&ofs=0&req0___data__=%7B%7D", NULL, idle);
+  femu_wc_session_t *oldest = t.stream.last;
+  int detached = 0;
+  fswc_back(&t, FEMU_WC_WRITE, idle, "&AID=0", &detached);
+  CHECK(t.reply.action == FEMU_WC_REPLY_HOLD);
+  femu_wc_conn_closed(t.hub, &detached, ++t.now);
+  for (size_t i = 2U; i < 800U; i++) {
+    t.now++;
+    if (i == FEMU_WC_MAX_SESSIONS) {
+      fswc_req(&t, FEMU_WC_WRITE, "POST", FSWC_DB "&RID=1", "count=1&ofs=0&req0___data__=not-json", NULL, NULL);
+      CHECK(t.reply.status == 400U && femu_wc_session_count(t.hub) == FEMU_WC_MAX_SESSIONS);
+      fswc_forward(&t, FEMU_WC_WRITE, idle, NULL, "count=0", NULL);
+      CHECK(t.reply.status == 200U);
+      CHECK(femu_wc_session_push(t.hub, oldest, femu_slice_from_cstr("[1]"), t.now));
+    }
     fswc_handshake(&t, (femu_wc_kind_t)(i % 2U), "count=0", NULL, sid);
+    if (i == FEMU_WC_MAX_SESSIONS) {
+      fswc_forward(&t, FEMU_WC_WRITE, idle, NULL, "count=0", NULL);
+      CHECK(t.reply.status == 400U);
+    }
   }
   CHECK(femu_wc_session_count(t.hub) == FEMU_WC_MAX_SESSIONS);
-  fswc_req(&t, FEMU_WC_WRITE, "POST", FSWC_DB "&RID=1", "count=1&ofs=0&req0___data__=%7B%7D", NULL, NULL);
-  CHECK(t.reply.status == 503U && fswc_body_is(&t, "too many channel sessions") && t.reply.session_id.len == 0U);
-  CHECK(femu_wc_session_count(t.hub) == FEMU_WC_MAX_SESSIONS && t.stream.count == 0U);
-  /* Ending one frees its place (the last one opened, a Write session: 255 is odd). */
+  fswc_forward(&t, FEMU_WC_WRITE, idle, NULL, "count=0", NULL);
+  CHECK(t.reply.status == 400U);
+  fswc_forward(&t, FEMU_WC_LISTEN, held, NULL, "count=0", NULL);
+  CHECK(t.reply.status == 200U);
+  /* Ending one frees its place (the last one opened, a Write session: 799 is odd). */
   char q[512];
   snprintf(q, sizeof(q), "%s" "&SID=%s&TYPE=terminate", FSWC_DB, sid);
   fswc_req(&t, FEMU_WC_WRITE, "POST", q, "", NULL, NULL);
   CHECK(t.reply.status == 200U && femu_wc_session_count(t.hub) == FEMU_WC_MAX_SESSIONS - 1U);
   fswc_handshake(&t, FEMU_WC_WRITE, "count=0", NULL, sid);
   fswc_close(&t);
-  CHECK(t.stream.closed == FEMU_WC_MAX_SESSIONS + 1U);
+  CHECK(t.stream.closed == 802U);
 }
 
 /* `purge_idle`: a session without requests and without a back channel for 120 s is closed; a held back channel keeps
@@ -831,7 +856,7 @@ static FEMU_TEST_NOINLINE void test_fs_webchannel_idle_purge(void) {
   fswc_forward(&t, FEMU_WC_LISTEN, held, NULL, "count=0", NULL);
   CHECK(t.reply.status == 200U);
   /* Once nothing holds it, it goes too. */
-  femu_wc_conn_closed(t.hub, &conn);
+  femu_wc_conn_closed(t.hub, &conn, t.now);
   t.now += FEMU_WC_SESSION_IDLE_TTL_MS;
   femu_wc_tick(t.hub, t.now);
   CHECK(femu_wc_session_count(t.hub) == 0U && t.stream.closed == 2U);
@@ -1052,6 +1077,44 @@ static FEMU_TEST_NOINLINE void test_fs_webchannel_batch_and_wait(void) {
     }
     fswc_close(&t);
   }
+  FILE *windows = fopen("verification/pict/wc-window.tsv", "r");
+  char row[80];
+  CHECK(windows && fgets(row, sizeof row, windows));
+  unsigned strict, poll, large, rows = 0;
+  while (fscanf(windows, "%u%u%u", &strict, &poll, &large) == 3) {
+    fswc_t t;
+    fswc_open(&t, strict != 0U, true);
+    t.stream.quiet = true;
+    fswc_handshake(&t, FEMU_WC_LISTEN, "count=1&ofs=0&req0___data__=%7B%7D", NULL, sid);
+    femu_wc_session_t *session = t.stream.last;
+    int conn = 0;
+    if (large) {
+      for (unsigned i = 1; i <= 20; i++) CHECK(fswc_push_len(&t, session, i, 1048576U));
+      for (unsigned i = 0; i < 20; i += 3) {
+        snprintf(row, sizeof row, "&AID=%u&CI=%u", i, poll);
+        fswc_back(&t, FEMU_WC_LISTEN, sid, row, &conn);
+        CHECK(t.reply.status == 200U && t.reply.body.len >= (i == 18 ? 2U : 3U) * 1048576U);
+      }
+    } else {
+      bool reconnect = true;
+      for (unsigned i = 0; i < 10000; i++) {
+        if (reconnect) {
+          snprintf(row, sizeof row, "&AID=%u&CI=%u", i, poll);
+          fswc_back(&t, FEMU_WC_LISTEN, sid, row, &conn);
+          CHECK(t.reply.action == FEMU_WC_REPLY_HOLD);
+        }
+        t.sent.count = 0;
+        CHECK(femu_wc_session_push(t.hub, session, femu_slice_from_cstr("[1]"), t.now));
+        snprintf(row, sizeof row, "[[%u,[1]]]", i + 1U);
+        CHECK(t.sent.count == 1 && strstr(t.sent.body[0], row));
+        reconnect = t.sent.completed;
+      }
+    }
+    fswc_close(&t);
+    rows++;
+  }
+  fclose(windows);
+  CHECK(rows == 8U);
   /* A streaming reader must drain the last array on the next tick without a new write. */
   {
     fswc_t t;
