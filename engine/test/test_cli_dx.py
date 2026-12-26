@@ -195,7 +195,7 @@ exports.probe.__endpoint = {platform: "gcfv2", httpsTrigger: {}, secretEnvironme
                 self.assertIn(f"unknown config key appCheck.services.{key}", error)
                 self.assertIn("supported: auth, firestore, storage", error)
                 self.assertIn("storage, database", error)
-                self.assertIn("limited-use token replay protection", error)
+                self.assertIn("limited-use token replay protection is supported", error)
 
     def test_appcheck_plan(self):
         config = self.root / "fireemu.toml"
@@ -204,7 +204,7 @@ exports.probe.__endpoint = {platform: "gcfv2", httpsTrigger: {}, secretEnvironme
         args = ("up", "--plan", "--config", str(config))
         plan = self.cli(*args).stdout
         self.assertIn("auth=unenforced, firestore=enforced, storage=enforced, database=metrics (REST/SSE only)", plan)
-        self.assertIn("limited-use token replay protection", plan)
+        self.assertIn("limited-use token replay protection is supported", plan)
         services = json.loads(self.cli(*args, "--only", "firestore", "--json").stdout)["services"]
         note = next(item["note"] for item in services if item["name"] == "appcheck")
         self.assertIn("auth=off, firestore=enforced, storage=off", note)

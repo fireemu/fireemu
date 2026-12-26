@@ -615,7 +615,7 @@ static bool resolve(execution *x) {
   x->started[APPCHECK] = femu_appcheck_is_served(appcheck);
   snprintf(x->appcheck_note, sizeof(x->appcheck_note),
            "shares the Auth or control listener; appCheck.services: auth=%s, firestore=%s, storage=%s, database=%s (REST/SSE only); "
-           "limited-use token replay protection is not implemented",
+           "limited-use token replay protection is supported",
            cli_mode_names[banner_mode(femu_appcheck_selected_mode(appcheck, FEMU_APPCHECK_SVC_AUTH))],
            cli_mode_names[banner_mode(femu_appcheck_selected_mode(appcheck, FEMU_APPCHECK_SVC_FIRESTORE))],
            cli_mode_names[banner_mode(femu_appcheck_selected_mode(appcheck, FEMU_APPCHECK_SVC_STORAGE))],

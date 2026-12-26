@@ -85,7 +85,7 @@ _No undocumented mismatch is outstanding._
   documented in: capability manifest APPCHECK-DEBUG-EXCHANGE-1 (crates/fireemu/src/control.rs); docs/specifications/firebase-app-check.md section 10.1
 - `appcheck/exchange-and-jwks#exchange-an-unknown-secret` -- No route on the oracle (404) against the specified 403 PERMISSION_DENIED "App attestation failed." that fireemu returns for an unknown project, app, disabled app or secret alike.
   documented in: capability manifest APPCHECK-DEBUG-EXCHANGE-1 (crates/fireemu/src/control.rs); docs/specifications/firebase-app-check.md section 17
-- `appcheck/exchange-and-jwks#exchange-a-limited-use-token` -- No route on the oracle (404). fireemu fails closed with 501 UNIMPLEMENTED / APP_CHECK_REPLAY_UNSUPPORTED rather than issuing a reusable token for a limited-use request.
+- `appcheck/exchange-and-jwks#exchange-a-limited-use-token` -- The oracle has no exchange route (404). fireemu issues a limited-use token with replay protection for a registered debug secret.
   documented in: capability manifest APPCHECK-REPLAY-1 (crates/fireemu/src/control.rs); docs/specifications/firebase-app-check.md sections 17 and 23
 - `appcheck/exchange-and-jwks#jwks` -- The official suite serves no JWKS route (404). fireemu publishes this instance's single public App Check key as an RFC 7517 JWK Set.
   documented in: capability manifest APPCHECK-JWKS-1 (crates/fireemu/src/control.rs); docs/specifications/firebase-app-check.md section 10.2

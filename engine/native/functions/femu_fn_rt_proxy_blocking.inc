@@ -1044,6 +1044,7 @@ void femu_fn_runtime_handle_rewrite(femu_fn_runtime_t *rt, femu_conn_t *client_c
   femu_slice_t verified_appcheck_hdr = femu_slice_from_bytes(NULL, 0U);
 
   bool appcheck_admitted = false;
+  bool *consume_slot = NULL;
   const bool verify_http = !is_callable && rt_strict(rt) && !is_preflight;
   if ((is_callable && !is_preflight) || verify_http) {
     size_t auth_cnt = 0U;
@@ -1071,11 +1072,16 @@ void femu_fn_runtime_handle_rewrite(femu_fn_runtime_t *rt, femu_conn_t *client_c
                           femu_slice_from_cstr(rt->srv->project_id), "http", femu_slice_from_cstr(def->name),
                           FEMU_APPCHECK_BYPASS_NONE, presented, appcheck_cnt > 2U ? 2U : appcheck_cnt, femu_vclock_sample(&rt->srv->clock, rt_mono_ns()),
                           &arena, &acd);
-      if (acd.has_identity) {
+      if (acd.has_identity && !(is_callable && def->app_check_undetermined)) {
         fn_dynbuf_t app_json;
         fn_db_init(&app_json, femu_fn_rt_allocation_hint(acd.claims_json.len, acd.app_id.len, 64U, SIZE_MAX));
         fn_db_puts(&app_json, "{\"appId\":");
         fn_db_put_json_str(&app_json, (const char *)acd.app_id.ptr, acd.app_id.len);
+        if (is_callable && def->consume_app_check_token) {
+          consume_slot = acd.consumption;
+          static const char *const replay[] = {",\"alreadyConsumed\":false", ",\"alreadyConsumed\":true"};
+          fn_db_puts(&app_json, replay[consume_slot != NULL && *consume_slot]);
+        }
         fn_db_puts(&app_json, ",\"token\":");
         fn_db_append(&app_json, (const char *)acd.claims_json.ptr, acd.claims_json.len);
         fn_db_puts(&app_json, "}");
@@ -1143,27 +1149,11 @@ void femu_fn_runtime_handle_rewrite(femu_fn_runtime_t *rt, femu_conn_t *client_c
       return;
     }
 
-    /* Keys in the order `serde_json::json!` writes them (sorted; reference `callable.rs`
-     * `replay_unsupported_response`). */
-    static const char k_replay_unsupported[] =
-        "{\"error\":{\"details\":{\"reason\":\"APP_CHECK_REPLAY_UNSUPPORTED\"},\"message\":\"consumeAppCheckToken needs "
-        "limited-use token consumption (APPCHECK-REPLAY-1), which this runtime does not implement\",\"status\":"
-        "\"UNIMPLEMENTED\"}}";
-    const char *refusal = NULL;
-    uint16_t refusal_status = (uint16_t)femu_fn_rt_app_check_refusal(appcheck_admitted, is_callable && def->enforce_app_check,
-                                                                     is_callable && def->consume_app_check_token);
-    const char *refusal_reason = NULL;
-    if (refusal_status == 401U) {
-      refusal = k_unauthenticated;
-      refusal_reason = "Unauthorized";
-    } else if (refusal_status == 501U) {
-      refusal = k_replay_unsupported;
-      refusal_reason = "Not Implemented";
-    }
-    if (refusal != NULL) {
+    uint16_t refusal_status = (uint16_t)femu_fn_rt_app_check_refusal(appcheck_admitted, is_callable && def->enforce_app_check);
+    if (refusal_status != 0U) {
       femu_arena_destroy(&arena);
       rt_send_callable_refusal(rt, client_conn, cors_origin, stream_policy == RT_STREAM_CALLABLE, refusal_status,
-                               refusal_reason, refusal, false, ka);
+                               "Unauthorized", k_unauthenticated, false, ka);
       return;
     }
   }
@@ -1314,7 +1304,8 @@ void femu_fn_runtime_handle_rewrite(femu_fn_runtime_t *rt, femu_conn_t *client_c
     fn_db_append(&ureq, (const char *)verified_auth_b64.ptr, verified_auth_b64.len);
     fn_db_puts(&ureq, "\r\n");
   }
-  if (is_callable && verified_appcheck_b64.len > 0U && (!rt->is_python || rt->python_local_jwks)) {
+  const bool forward_appcheck = is_callable && verified_appcheck_b64.len > 0U && (!rt->is_python || rt->python_local_jwks);
+  if (forward_appcheck) {
     fn_db_puts(&ureq, "X-Firebase-AppCheck: ");
     fn_db_append(&ureq, (const char *)verified_appcheck_hdr.ptr, verified_appcheck_hdr.len);
     fn_db_puts(&ureq, "\r\nX-Fireemu-Verified-AppCheck: ");
@@ -1387,6 +1378,8 @@ void femu_fn_runtime_handle_rewrite(femu_fn_runtime_t *rt, femu_conn_t *client_c
     return;
   }
 
+  /* The proxy is registered and can now forward the request. */
+  if (forward_appcheck && appcheck_admitted && consume_slot != NULL) (void)femu_authcfg_ac_consume(consume_slot);
   px->history_event = rt_ui_next_event(rt);
   size_t method_length = femu_fn_rt_clip(req->method.len, sizeof(px->history_method) - 1U);
   if (method_length != 0U) memcpy(px->history_method, req->method.ptr, method_length);

@@ -989,10 +989,9 @@ static FEMU_TEST_NOINLINE void test_cov_fn_rt_rules_console_and_ingress(void) {
   CHECK(femu_fn_rt_credential_verdict(true, 2U, 5U, false) == 1U);
   CHECK(femu_fn_rt_credential_verdict(true, 1U, 5U, false) == 2U);
   CHECK(femu_fn_rt_credential_verdict(true, 1U, 0U, false) == 0U);
-  CHECK(femu_fn_rt_app_check_refusal(false, true, false) == 401U);
-  CHECK(femu_fn_rt_app_check_refusal(true, true, true) == 501U);
-  CHECK(femu_fn_rt_app_check_refusal(true, true, false) == 0U);
-  CHECK(femu_fn_rt_app_check_refusal(false, false, false) == 0U);
+  CHECK(femu_fn_rt_app_check_refusal(false, true) == 401U);
+  CHECK(femu_fn_rt_app_check_refusal(true, true) == 0U);
+  CHECK(femu_fn_rt_app_check_refusal(false, false) == 0U);
 
   CHECK(femu_fn_rt_drain_refusal(true, true, false, true, true) == 1U);
   CHECK(femu_fn_rt_drain_refusal(false, false, false, true, true) == 1U);
@@ -1360,7 +1359,7 @@ static FEMU_TEST_NOINLINE void test_cov_fn_rt_loopback_http_and_control(void) {
   char ac_token[4096];
   CHECK(cov_fnrt_extract_json_str(cov_fnrt_body(g_cov_fnrt_resp), "token", ac_token, sizeof(ac_token)));
 
-  /* Admitted App Check token passes guardedCall, hits 501 APP_CHECK_REPLAY_UNSUPPORTED on replayCall. */
+  /* Admitted App Check token passes guardedCall and replayCall. */
   char ac_hdr[4352];
   snprintf(ac_hdr, sizeof(ac_hdr), "Content-Type: application/json\r\nX-Firebase-AppCheck: %s\r\n", ac_token);
   cov_fnrt_http_exchange(&srv, srv.bound_functions_port, "POST", "/demo-fnrt/us-central1/guardedCall",
@@ -1370,8 +1369,7 @@ static FEMU_TEST_NOINLINE void test_cov_fn_rt_loopback_http_and_control(void) {
 
   cov_fnrt_http_exchange(&srv, srv.bound_functions_port, "POST", "/demo-fnrt/us-central1/replayCall",
                          ac_hdr, "{\"data\":{}}", g_cov_fnrt_resp, sizeof(g_cov_fnrt_resp));
-  CHECK(cov_fnrt_status(g_cov_fnrt_resp) == 501U);
-  CHECK(strstr(cov_fnrt_body(g_cov_fnrt_resp), "APP_CHECK_REPLAY_UNSUPPORTED") != NULL);
+  CHECK(cov_fnrt_status(g_cov_fnrt_resp) == 200U);
 
   /* Control plane GET views (status, logs, history, missing). */
   cov_fnrt_http_exchange(&srv, srv.bound_http_port, "GET", "/v1/sessions/default/functions",

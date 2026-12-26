@@ -115,6 +115,7 @@ typedef struct {
   bool has_identity;         /* A verified token on an admitted request */
   femu_slice_t app_id;       /* Verified `sub` */
   femu_slice_t token;        /* The presented token, byte for byte */
+  bool *consumption; /* Borrowed only until the next registry change on this reactor turn. */
   femu_slice_t claims_json;  /* The verified payload as JSON text */
 } femu_appcheck_decision_t;
 
@@ -168,8 +169,8 @@ bool femu_appcheck_inspect_config(const femu_json_val_t *section, unsigned targe
 femu_appcheck_summary_t femu_appcheck_summary(const femu_appcheck_t *ac);
 bool femu_appcheck_app_summary(const femu_appcheck_t *ac, size_t index, femu_appcheck_app_summary_t *out);
 
-/* Restore: every project gets a fresh epoch, so every token issued before the transition fails
- * with `WRONG_EPOCH`, and the observations that described the replaced state are dropped. */
+/* Restore rotates regular tokens and drops observations. Limited tokens require an exact
+ * registration in the restored snapshot and the original signing key. */
 void femu_appcheck_rotate_epochs(femu_appcheck_t *ac);
 
 /* Prepare every replacement epoch before publishing any reset state. The selected registry is stable on
@@ -248,7 +249,7 @@ const char *femu_appcheck_verify_for_admin(femu_appcheck_t *ac,
                                            femu_slice_t project_id,
                                            femu_slice_t token,
                                            femu_i128_t now,
-                                           femu_arena_t *arena);
+                                           femu_arena_t *arena, bool **consumption);
 
 /* Answers one `appCheck:verify` frame: `{"type":"appCheck:verdict","requestId":...,"ok":true}` or with `"ok":false`
  * and a `reason`. A frame with a usable `requestId` (a non-empty string of at most 128 bytes) but an unusable
@@ -425,7 +426,7 @@ bool femu_appcheck_storage_foreign_session(bool json_api,
 
 /* --- HTTP routes on the control listener --- */
 
-/* Whether `path` (without its query) is an exchange, JWKS or debug-token management route. */
+/* Whether `path` (without its query) is a verification, exchange, JWKS or debug-token management route. */
 bool femu_appcheck_is_route(femu_slice_t path);
 
 /* Serves one App Check route. Returns `false` when `path` is not one or App Check is not served, so the

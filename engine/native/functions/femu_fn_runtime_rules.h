@@ -2023,12 +2023,11 @@ static inline uint32_t femu_fn_rt_credential_verdict(bool strict, uint64_t field
   return fields == 1U && len > 0U && !verified ? 2U : 0U;
 }
 
-/* The status App Check refuses a callable with: 401 enforcement without an app, 501 a token to consume, else 0. */
-static inline uint32_t femu_fn_rt_app_check_refusal(bool admitted, bool enforce, bool consume)
-  _ensures(return == ((!admitted && enforce) ? 401 : ((admitted && consume) ? 501 : 0)))
+/* Replay is reported to the callable. Only missing enforced identity is refused. */
+static inline uint32_t femu_fn_rt_app_check_refusal(bool admitted, bool enforce)
+  _ensures(return == ((!admitted && enforce) ? 401 : 0))
 {
-  if (admitted) return consume ? 501U : 0U;
-  return enforce ? 401U : 0U;
+  return !admitted && enforce ? 401U : 0U;
 }
 
 /* --- Control routes --- */
