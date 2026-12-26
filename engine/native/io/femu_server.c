@@ -1207,6 +1207,7 @@ static route_admission_t check_route_admission(femu_server_t *srv,
                                                const femu_http1_req_t *req,
                                                bool require_token_for_process,
                                                bool is_privileged) {
+  femu_slice_t browser_header = femu_slice_from_bytes(NULL, 0U);
   bool from_browser = false;
   size_t origin_count = 0U;
   femu_slice_t single_origin = femu_slice_from_bytes(NULL, 0U);
@@ -1222,6 +1223,7 @@ static route_admission_t check_route_admission(femu_server_t *srv,
     } else if (hdr_name_ieq(hn, "sec-fetch-site") || hdr_name_ieq(hn, "sec-fetch-dest") ||
                hdr_name_ieq(hn, "referer") || hdr_name_ieq(hn, "cookie")) {
       from_browser = true;
+      browser_header = hn;
     }
   }
 
@@ -1233,11 +1235,12 @@ static route_admission_t check_route_admission(femu_server_t *srv,
                                                     from_browser, is_privileged)];
   if (result == ADMIT_BROWSER_TOKEN_REQUIRED_403 && !srv->browser_token_warned) {
     srv->browser_token_warned = true;
-    femu_diagnostic_line("CONTROL_TOKEN_REQUIRED route=%.*s origin=%.*s. Set FIREEMU_CONTROL_TOKEN and send it as "
+    femu_slice_t source = origin_count ? single_origin : browser_header;
+    femu_diagnostic_line("CONTROL_TOKEN_REQUIRED route=%.*s %s=%.*s. Set FIREEMU_CONTROL_TOKEN and send it as "
                          "Authorization: Bearer <token> from a loopback origin.",
                          (int)(req->path_raw.len > 256U ? 256U : req->path_raw.len), (const char *)req->path_raw.ptr,
-                         (int)(single_origin.len > 128U ? 128U : single_origin.len),
-                         single_origin.ptr ? (const char *)single_origin.ptr : "");
+                         origin_count ? "origin" : "browser-header",
+                         (int)(source.len > 128U ? 128U : source.len), (const char *)source.ptr);
   }
   return result;
 }

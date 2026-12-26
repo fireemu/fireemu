@@ -37,7 +37,7 @@ exports.queue = onTaskDispatched({
 """
 
 
-def exercise(info, root, rows):
+def exercise(info, root, rows, *, check_message=False):
     control = info["controlUrl"].split("/v1", 1)[0].rstrip("/")
     token = info["controlToken"]
     tasks = "http://" + info["environment"]["CLOUD_TASKS_EMULATOR_HOST"]
@@ -57,6 +57,9 @@ def exercise(info, root, rows):
             assert body["idle"] and body["scope"] == ("all" if scope == "default" else scope), body
         else:
             assert code == body["error"]["code"] == 504, body
+            if check_message and work != "mixed":
+                self_name = "queue" if work == "task" else "event"
+                assert self_name in body["error"]["message"], body
         return code
 
     def attempts_settled():
@@ -169,7 +172,8 @@ def main():
         with tempfile.TemporaryDirectory(prefix="femu-retry-idle-") as folder:
             root = Path(folder)
             rust = sample(reference, True, sdk, root / "rust", profile, rows)
-            c = sample(native, False, sdk, root / "native", profile, rows)
+            c = sample(native, False, sdk, root / "native", profile, rows,
+                       observe=lambda *args: exercise(*args, check_message=True))
         for index, row in enumerate(rows):
             deferred = row["Phase"] in ("failed", "before") and row["Work"] == "task"
             idle = row["Phase"] == "drained" or (deferred and row["Scope"] == "runnable")

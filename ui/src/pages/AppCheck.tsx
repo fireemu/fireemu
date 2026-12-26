@@ -165,56 +165,60 @@ const AppCheck: Component = () => {
               </Field>
             </div>
             <div class="label mb-1">{t("appCheck.modes")}</div>
-            <table class="table mb-2" data-testid="appcheck-mode-table">
-              <thead>
-                <tr>
-                  <th>{t("appCheck.service")}</th>
-                  <th>{t("appCheck.mode")}</th>
-                </tr>
-              </thead>
-              <tbody>
-                <For each={value()?.modes ?? []}>
-                  {(row) => (
-                    <tr>
-                      <td>{row.service}</td>
-                      <td>
-                        <StatusBadge tone={modeTone(row.mode)}>{row.mode}</StatusBadge>
-                      </td>
-                    </tr>
-                  )}
-                </For>
-              </tbody>
-            </table>
+            <div class="table-scroll">
+              <table class="table mb-2" data-testid="appcheck-mode-table">
+                <thead>
+                  <tr>
+                    <th>{t("appCheck.service")}</th>
+                    <th>{t("appCheck.mode")}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <For each={value()?.modes ?? []}>
+                    {(row) => (
+                      <tr>
+                        <td>{row.service}</td>
+                        <td>
+                          <StatusBadge tone={modeTone(row.mode)}>{row.mode}</StatusBadge>
+                        </td>
+                      </tr>
+                    )}
+                  </For>
+                </tbody>
+              </table>
+            </div>
             <p class="text-xs text-muted">{t("appCheck.functionsNote")}</p>
           </Show>
         </Section>
 
         <Section title={t("appCheck.apps")}>
           <Show when={apps().length > 0} fallback={<p class="text-sm">{t("appCheck.noApps")}</p>}>
-            <table class="table" data-testid="appcheck-app-table">
-              <thead>
-                <tr>
-                  <th>{t("appCheck.appId")}</th>
-                  <th>{t("appCheck.projectNumber")}</th>
-                  <th>{t("appCheck.appEnabled")}</th>
-                  <th>{t("appCheck.staticDigests")}</th>
-                  <th>{t("appCheck.dynamicTokens")}</th>
-                </tr>
-              </thead>
-              <tbody>
-                <For each={apps()}>
-                  {(app) => (
-                    <tr>
-                      <td class="mono">{app.appId}</td>
-                      <td class="mono">{app.projectNumber}</td>
-                      <td>{app.enabled ? t("app.yes") : t("app.no")}</td>
-                      <td>{app.staticDigestCount}</td>
-                      <td>{app.dynamicTokenCount}</td>
-                    </tr>
-                  )}
-                </For>
-              </tbody>
-            </table>
+            <div class="table-scroll">
+              <table class="table" data-testid="appcheck-app-table">
+                <thead>
+                  <tr>
+                    <th>{t("appCheck.appId")}</th>
+                    <th>{t("appCheck.projectNumber")}</th>
+                    <th>{t("appCheck.appEnabled")}</th>
+                    <th>{t("appCheck.staticDigests")}</th>
+                    <th>{t("appCheck.dynamicTokens")}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <For each={apps()}>
+                    {(app) => (
+                      <tr>
+                        <td class="mono">{app.appId}</td>
+                        <td class="mono">{app.projectNumber}</td>
+                        <td>{app.enabled ? t("app.yes") : t("app.no")}</td>
+                        <td>{app.staticDigestCount}</td>
+                        <td>{app.dynamicTokenCount}</td>
+                      </tr>
+                    )}
+                  </For>
+                </tbody>
+              </table>
+            </div>
           </Show>
         </Section>
 
@@ -317,39 +321,41 @@ const AppCheck: Component = () => {
                   when={(tokens()?.unwrapOr(null)?.debugTokens ?? []).length > 0}
                   fallback={<p class="text-sm">{t("appCheck.noDebugTokens")}</p>}
                 >
-                  <table class="table" data-testid="appcheck-token-table">
-                    <thead>
-                      <tr>
-                        <th>{t("appCheck.tokenId")}</th>
-                        <th>{t("appCheck.displayName")}</th>
-                        <th>{t("appCheck.created")}</th>
-                        <th>{t("appCheck.digestPrefix")}</th>
-                        <th />
-                      </tr>
-                    </thead>
-                    <tbody>
-                      <For each={tokens()?.unwrapOr(null)?.debugTokens ?? []}>
-                        {(record) => (
-                          <tr>
-                            <td class="mono">{record.tokenId}</td>
-                            <td>{record.displayName}</td>
-                            <td class="mono">{record.createdAt}</td>
-                            <td class="mono">{record.digestPrefix}</td>
-                            <td>
-                              <ConfirmButton
-                                label={t("appCheck.deleteToken")}
-                                question={t("appCheck.deleteTokenConfirm", {
-                                  name: record.displayName,
-                                })}
-                                onConfirm={() => remove(record.tokenId)}
-                                testId={`appcheck-delete-${record.tokenId}`}
-                              />
-                            </td>
-                          </tr>
-                        )}
-                      </For>
-                    </tbody>
-                  </table>
+                  <div class="table-scroll">
+                    <table class="table" data-testid="appcheck-token-table">
+                      <thead>
+                        <tr>
+                          <th>{t("appCheck.tokenId")}</th>
+                          <th>{t("appCheck.displayName")}</th>
+                          <th>{t("appCheck.created")}</th>
+                          <th>{t("appCheck.digestPrefix")}</th>
+                          <th />
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <For each={tokens()?.unwrapOr(null)?.debugTokens ?? []}>
+                          {(record) => (
+                            <tr>
+                              <td class="mono">{record.tokenId}</td>
+                              <td>{record.displayName}</td>
+                              <td class="mono">{record.createdAt}</td>
+                              <td class="mono">{record.digestPrefix}</td>
+                              <td>
+                                <ConfirmButton
+                                  label={t("appCheck.deleteToken")}
+                                  question={t("appCheck.deleteTokenConfirm", {
+                                    name: record.displayName,
+                                  })}
+                                  onConfirm={() => remove(record.tokenId)}
+                                  testId={`appcheck-delete-${record.tokenId}`}
+                                />
+                              </td>
+                            </tr>
+                          )}
+                        </For>
+                      </tbody>
+                    </table>
+                  </div>
                 </Show>
               </Show>
             </Section>
@@ -385,43 +391,45 @@ const AppCheck: Component = () => {
             when={counters().length > 0}
             fallback={<p class="mb-3 text-sm">{t("appCheck.noCounters")}</p>}
           >
-            <table class="table mb-4" data-testid="appcheck-counter-table">
-              <thead>
-                <tr>
-                  <th>{t("appCheck.service")}</th>
-                  <th>{t("appCheck.appId")}</th>
-                  <th>{t("appCheck.function")}</th>
-                  <th>{t("appCheck.category")}</th>
-                  <th>{t("appCheck.outcome")}</th>
-                  <th>{t("appCheck.count")}</th>
-                </tr>
-              </thead>
-              <tbody>
-                <For each={counters()}>
-                  {(row) => (
-                    <tr>
-                      <td>{row.service}</td>
-                      <td class="mono">{row.appId}</td>
-                      <td class="mono">{row.function ?? ""}</td>
-                      <td>{row.category}</td>
-                      <td>
-                        <StatusBadge tone={outcomeTone(row.outcome === "admitted")}>
-                          {row.outcome}
-                        </StatusBadge>
-                      </td>
-                      <td>{row.count}</td>
-                    </tr>
-                  )}
-                </For>
-              </tbody>
-            </table>
+            <div class="table-scroll">
+              <table class="table mb-4" data-testid="appcheck-counter-table">
+                <thead>
+                  <tr>
+                    <th>{t("appCheck.service")}</th>
+                    <th>{t("appCheck.appId")}</th>
+                    <th>{t("appCheck.function")}</th>
+                    <th>{t("appCheck.category")}</th>
+                    <th>{t("appCheck.outcome")}</th>
+                    <th>{t("appCheck.count")}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <For each={counters()}>
+                    {(row) => (
+                      <tr>
+                        <td>{row.service}</td>
+                        <td class="mono">{row.appId}</td>
+                        <td class="mono">{row.function ?? ""}</td>
+                        <td>{row.category}</td>
+                        <td>
+                          <StatusBadge tone={outcomeTone(row.outcome === "admitted")}>
+                            {row.outcome}
+                          </StatusBadge>
+                        </td>
+                        <td>{row.count}</td>
+                      </tr>
+                    )}
+                  </For>
+                </tbody>
+              </table>
+            </div>
           </Show>
           <div class="label mb-1">{t("appCheck.recent")}</div>
           <Show
             when={observations().length > 0}
             fallback={<p class="text-sm">{t("appCheck.noObservations")}</p>}
           >
-            <div class="max-h-96 overflow-y-auto">
+            <div class="table-scroll max-h-96 overflow-y-auto">
               <table class="table" data-testid="appcheck-observation-table">
                 <thead>
                   <tr>

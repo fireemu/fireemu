@@ -1,4 +1,5 @@
 import { expect, test } from "@playwright/test";
+import { en } from "../src/i18n/en";
 import { api, gotoApp, resetSession } from "./helpers";
 
 const ADMIN = "auth/identitytoolkit.googleapis.com/v1/projects/demo-app";
@@ -278,15 +279,67 @@ test("saving a Firestore rename preserves the original numeric wire value", asyn
   expect(document.fields).toEqual({ after: value });
 });
 
-for (const route of ["/runtime", "/functions"]) {
+for (const route of [
+  "/",
+  "/firestore",
+  "/database",
+  "/auth",
+  "/storage",
+  "/functions",
+  "/hosting",
+  "/pubsub",
+  "/remote-config",
+  "/alerts",
+  "/rules",
+  "/appcheck",
+  "/runtime",
+]) {
   test(`${route} fits a 390px viewport`, async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(`/ui${route}`);
-    await expect(
-      page.getByTestId(route === "/runtime" ? "session-table" : "function-table"),
-    ).toBeVisible();
-    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(
-      390,
-    );
+    await expect(page.getByRole("main").getByRole("heading").first()).toBeVisible();
+    const main = page.getByRole("main");
+    const content = {
+      "/firestore": main
+        .getByTestId("collection-list")
+        .or(main.getByText(en["firestore.noCollections"])),
+      "/database": main
+        .locator("#database-instance")
+        .or(main.getByText(en["database.noInstances"]))
+        .or(main.getByTestId("database-unavailable")),
+      "/auth": main.getByTestId("user-table").or(main.getByText(en["auth.noUsers"])),
+      "/storage": main.getByTestId("object-table").or(main.getByText(en["storage.noObjects"])),
+      "/hosting": main.getByTestId("hosting-public").or(main.getByTestId("hosting-not-served")),
+      "/pubsub": main
+        .getByTestId("pubsub-topics-table")
+        .or(main.getByText(en["pubsub.noTopics"]))
+        .or(main.getByTestId("pubsub-unavailable")),
+      "/remote-config": main
+        .getByTestId("rc-params-table")
+        .or(main.getByText(en["remoteConfig.noParameters"]))
+        .or(main.getByTestId("rc-unavailable")),
+      "/alerts": main.getByTestId("alert-payload"),
+      "/rules": main
+        .getByTestId("rules-requests")
+        .or(main.getByText(en["rules.requestsNone"]))
+        .or(main.getByText(en["rules.notLoaded"])),
+      "/appcheck": main
+        .getByTestId("appcheck-observation-table")
+        .or(main.getByText(en["appCheck.noObservations"])),
+    };
+    if (route === "/") await expect(main.getByTestId("stat-auth-value")).toHaveText(/\d/);
+    if (route in content)
+      await expect(content[route as keyof typeof content].first()).toBeVisible();
+    if (route === "/appcheck") await expect(page.getByTestId("appcheck-app-table")).toBeVisible();
+    if (route === "/runtime") await expect(page.getByTestId("session-table")).toBeVisible();
+    if (route === "/functions") {
+      await expect(page.getByTestId("function-table")).toBeVisible();
+      await expect(page.getByTestId("function-logs")).toBeVisible();
+    }
+    const width = await page.evaluate(async () => {
+      await document.fonts.ready;
+      return document.documentElement.scrollWidth - window.innerWidth;
+    });
+    expect(width).toBeLessThanOrEqual(0);
   });
 }

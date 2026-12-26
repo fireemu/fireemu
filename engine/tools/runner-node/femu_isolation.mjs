@@ -216,6 +216,7 @@ export async function supervise({
           env.FIREEMU_APP_CHECK_JWKS_URL = "http://" + base.appCheckHost + "/v1/jwks";
         }
       } else {
+        if (published) env.FIREEMU_NODE_REPORT_DISCOVERY = "1";
         args = base.inspect ? [base.inspect, process.argv[1]] : [process.argv[1]];
       }
       args.push("--source", base.source, "--codebase", base.name);
@@ -288,9 +289,8 @@ export async function supervise({
     child.once("exit", () => {
       // A lone shared worker uses the daemon's established restart and manifest reconciliation path.
       const restart = published && !isolated && bases.length === 1 && workers.get(bases[0].key) === worker;
-      // Only a starting Python worker can still deliver a buffered python:failure frame before close.
-      const deferPythonDiscovery = Boolean(base?.python) && worker.port === undefined && !restart;
-      if (deferPythonDiscovery) {
+      // A startup failure frame may still be buffered until close.
+      if ((base?.python || env.FIREEMU_NODE_REPORT_DISCOVERY) && worker.port === undefined && !restart) {
         exitDrainTimer = setTimeout(() => fail(new Error("Functions worker exited")), 100);
         exitDrainTimer.unref?.();
       } else {
@@ -334,6 +334,8 @@ export async function supervise({
     const reader = new Reader(message => {
       if (stopped || worker.failed) return;
       if (message.type === "sources:refresh" || message.type === "sources:published" || message.type === "sources:rejected" || message.type === "python:refresh") return;
+      if (worker.port === undefined && env.FIREEMU_NODE_REPORT_DISCOVERY && message.type === "node:failure")
+        return fail(new Error(message.message));
       if (base?.python && message.type === "python:failure") return fail(new Error(message.message));
       if (message.type === "hello") {
         if (spec && !message.manifest.functions.some(f => f.name === spec.name)) {
@@ -787,7 +789,7 @@ export async function supervise({
           if (res.headersSent) {
             res.destroy();
           } else {
-            const body = "malformed response from the functions runner";
+            const body = worker.failed ? "functions runner exited unexpectedly" : "malformed response from the functions runner";
             res.writeHead(502, {
               "content-type": "text/plain; charset=utf-8",
               "content-length": String(Buffer.byteLength(body)),
@@ -890,7 +892,7 @@ export async function supervise({
       } catch (error) {
         if (stopped) return;
         if (!base.python) console.error("[functions] reload refused:", base.name, error.message);
-        emit({ type: base.python ? "python:refresh" : "sources:rejected", index, failure: String(error?.message ?? error).slice(0, 1024) });
+        emit({ type: base.python ? "python:refresh" : "sources:rejected", index, failure: String(error?.message ?? error).slice(0, 1024).toWellFormed() });
       }
     }
     if (!stopped) watcher = setTimeout(scan, 300);

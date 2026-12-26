@@ -1,3 +1,4 @@
+#include "femu_json_comment.h"
 #include "femu_fs_index_id.h"
 #include "femu_fs_scalar.h"
 #include "femu_fs_text_scan.h"
@@ -4409,9 +4410,13 @@ bool femu_fs_admin_configure_indexes_counted(femu_services_t *svc,
   femu_fs_index_def_t *defs = NULL;
   size_t count = 0U;
   size_t offset = 0;
-  if (femu_json_parse_ex(text, &arena, opts, &root, &offset) != FEMU_JSON_OK) {
+  femu_json_err_t rc = femu_json_parse_ex(text, &arena, opts, &root, &offset);
+  if (rc != FEMU_JSON_OK) {
     size_t line = 1U + femu_gson_newlines(text.ptr, 0U, offset < text.len ? offset : text.len);
-    ok = fsa_cfg_fail(err, err_cap, "%s: the file does not parse as JSON at line %zu; check commas, quotes and comments", path, line);
+    ok = fsa_cfg_fail(err, err_cap, "%s: the file does not parse as JSON at line %zu; %s", path, line,
+                      (rc == FEMU_JSON_ERR_SYNTAX || rc == FEMU_JSON_ERR_TRAILING_BYTES) &&
+                              femu_json_comment_at(text.ptr, text.len, offset)
+                          ? "comments are not allowed in JSON" : "check commas, quotes and comments");
   } else if (root.kind != FEMU_JSON_OBJECT) {
     ok = fsa_cfg_fail(err, err_cap, "%s: the file must hold a JSON object", path);
   }

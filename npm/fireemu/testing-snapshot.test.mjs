@@ -71,3 +71,43 @@ test('createTestWorld serves the functions of `"functions": {}`',{timeout:60000,
     await world.dispose();
   }
 });
+
+test('implicit database and hosting copy their inputs into the world',async t=>{
+  const dir=await project(t,{
+    emulators:{database:{},hosting:{}},
+    database:{rules:'rules.json'},hosting:{public:'public'},
+  },['public']);
+  await writeFile(join(dir,'rules.json'),'{}');
+  for(const options of [{firebaseJson:'firebase.json'},{config:'firebase.json'}]){
+    const config=await snapshot(t,dir,{...options,services:undefined});
+    assert.notEqual(config.database.rules,join(dir,'rules.json'));
+    assert.notEqual(config.hosting.public,join(dir,'public'));
+    assert.equal(await readFile(config.database.rules,'utf8'),'{}');
+    assert.match(await readFile(join(config.hosting.public,'index.js'),'utf8'),/"public"/);
+  }
+});
+
+test('explicit services keep snapshot selection and JSON validation',async t=>{
+  const dir=await project(t,{database:{rules:'rules.json'}},[]);
+  await writeFile(join(dir,'rules.json'),'{}');
+  const options={firebaseJson:'firebase.json',services:['database']};
+  const config=await snapshot(t,dir,options);
+  assert.equal(await readFile(config.database.rules,'utf8'),'{}');
+  await writeFile(join(dir,'firebase.json'),'{');
+  await assert.rejects(snapshot(t,dir,options),SyntaxError);
+});
+
+test('explicit firebaseJson starts declared services alongside configured Functions',{timeout:60000,skip:existsSync(binary)?false:`no engine at ${binary}`},async t=>{
+  const {createTestWorld}=await import('./testing.mjs');
+  const dir=await project(t,{
+    functions:{},hosting:{public:'public'},
+    emulators:{pubsub:{},database:{},hosting:{}},
+  },['functions','public']);
+  const world=await createTestWorld({binaryPath:binary,cwd:dir,firebaseJson:'firebase.json',projectId:'demo-snapshot',
+    env:{PATH:process.env.PATH,HOME:process.env.HOME,FIREEMU_RUNNER_NODE:join(root,'engine/tools/runner-node/femu_runner.mjs')}});
+  try{
+    for(const name of ['functions','pubsub','database','hosting'])assert.ok(world.endpoints[name],name);
+  }finally{
+    await world.dispose();
+  }
+});

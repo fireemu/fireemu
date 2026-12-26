@@ -80,6 +80,34 @@ func TestWorldMockDaemonParityAndBoundaries(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	const config = `{"hosting":{"public":"public"},"emulators":{"database":{},"pubsub":{},"hosting":{},"ui":{}}}`
+	for _, tc := range []struct {
+		input    string
+		services []string
+		want     string
+	}{
+		{`{"emulators":{"hosting":{"port":5000},"database":null}}`, nil, "auth,firestore,storage"},
+		{`{"emulators":{"hosting":{"port":5000},"database":false}}`, nil, "auth,firestore,storage"},
+		{`{"emulators":{"hosting":{"port":5000},"database":[]}}`, nil, "auth,firestore,storage"},
+		{`{"hosting":{"source":"."},"emulators":{"hosting":{"port":5000}}}`, nil, "auth,firestore,storage"},
+		{`{"hosting":{},"emulators":{"hosting":{"port":5000}}}`, nil, "auth,firestore,storage"},
+		{`{"hosting":[{"public":"a"},{"source":"."}],"emulators":{"hosting":{"port":5000}}}`, nil, "auth,firestore,storage"},
+		{config, nil, "auth,firestore,storage,pubsub,database,hosting"},
+		{config, []string{"auth"}, "auth"},
+		{config, []string{}, "auth,firestore,storage"},
+		{"{", nil, "auth,firestore,storage"},
+	} {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "firebase.json"), []byte(tc.input), 0600); err != nil {
+			t.Fatal(err)
+		}
+		log := filepath.Join(dir, "args")
+		fireemu.Start(t, fireemu.Options{BinaryPath: buildMockDaemon(t, srv.URL, log), WorkDir: dir, FirebaseJSON: "firebase.json", Services: tc.services})
+		if args, err := os.ReadFile(log); err != nil || !strings.Contains(string(args), "--only\n"+tc.want+"\n") {
+			t.Fatalf("want %s, got %s (%v)", tc.want, args, err)
+		}
+	}
+
 	// 1. Default services (nil) and explicit positive timeouts
 	argsDefault := filepath.Join(t.TempDir(), "args-default.txt")
 	mockBinDefault := buildMockDaemon(t, srv.URL, argsDefault)

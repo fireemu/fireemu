@@ -7,6 +7,7 @@
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import { timingSafeEqual } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import { existsSync, statSync, readFileSync, writeSync } from "node:fs";
 import { STATUS_CODES, createServer, request as localHttpRequest } from "node:http";
 import { createRequire, syncBuiltinESMExports } from "node:module";
@@ -3016,6 +3017,7 @@ async function resolveHttpsErrorCtors(sourceDir) {
   return ctors;
 }
 
+let discoveryEntry;
 async function loadUserModule(sourceDir) {
   const pkgPath = join(sourceDir, "package.json");
   const pkg = existsSync(pkgPath) ? JSON.parse(readFileSync(pkgPath, "utf8")) : {};
@@ -3031,6 +3033,7 @@ async function loadUserModule(sourceDir) {
   if (!entryAbs) {
     throw new Error(`Functions entrypoint not found at ${base}; run npm run build in ${sourceDir} or skip Functions with --only firestore,auth`);
   }
+  discoveryEntry = entryAbs;
   if (isModulePkg || entryAbs.endsWith(".mjs")) {
     return await import(pathToFileURL(entryAbs).href);
   }
@@ -3253,6 +3256,25 @@ main().catch((err) => {
     writeSync(2, `[femu_runner] startup failed: ${formatDiagnostic(err)}\n`);
   } catch {
     // Ignore
+  }
+  if (process.env.FIREEMU_NODE_REPORT_DISCOVERY === "1") {
+    try {
+      const diagnostic = formatDiagnostic(err);
+      const location = /((?:file:\/\/)?\/[^\n()]+?\.[cm]?js:\d+(?::\d+)?)/;
+      let source = diagnostic.match(location)?.[1];
+      // V8 omits the source location from some ESM syntax errors.
+      if (!source && err instanceof SyntaxError && discoveryEntry) {
+        const check = spawnSync(process.execPath, ["--check", discoveryEntry], {
+          encoding: "utf8", timeout: 2000, env: {}, maxBuffer: 65536,
+        });
+        source = check.stderr?.match(location)?.[1];
+      }
+      const message = [source ?? discoveryEntry, String(err)].filter(Boolean).join(": ").replace(/[\r\n]+/g, " ").slice(0, 1024).toWellFormed();
+      const json = JSON.stringify({ type: "node:failure", message });
+      writeSync(1, `${Buffer.byteLength(json)}\n${json}`);
+    } catch {
+      // Keep the original stderr diagnostic even if the supervisor has gone away.
+    }
   }
   process.exit(1);
 });

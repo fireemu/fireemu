@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, readFile, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createTestWorld } from '../fireemu/testing.mjs';
 
-async function startMockClockWorld(t, initialTasksMs, failure, services = ['firestore']) {
+async function startMockClockWorld(t, initialTasksMs, failure, services = ['firestore'], firebase) {
   const tasks = initialTasksMs.map((dueAtMs, i) => ({ id: i, dueAtMs, fired: false }));
   let nowMs = Date.parse('2026-01-01T00:00:00Z');
   let advanceCalls = 0, statusCalls = 0;
@@ -115,6 +115,7 @@ async function startMockClockWorld(t, initialTasksMs, failure, services = ['fire
   const bin = join(dir, 'mock-fireemu');
   const script = `#!/bin/sh
 ${failure === 'warn' ? "printf 'prefix warning: ignore\\nwarning: first\\nnote: second\\n' >&2" : ""}
+printf '%s\\n' "$@" > "$0.args"
 ready=""
 while [ $# -gt 0 ]; do
   if [ "$1" = "--ready-file" ]; then ready="$2"; shift 2; continue; fi
@@ -126,15 +127,17 @@ cat >/dev/null
   await writeFile(bin, script, 'utf8');
   await chmod(bin, 0o755);
 
+  if(firebase) await writeFile(join(dir,'firebase.json'),firebase);
   const world = await createTestWorld({
+    ...(firebase ? {cwd:dir,firebaseJson:'firebase.json'} : {}),
     binaryPath: bin,
     projectId: 'demo-drain',
-    services,
+    services: services ?? undefined,
     clockStart: '2026-01-01T00:00:00Z',
     noConfigDiscovery: true,
   });
   t.after(() => world.dispose());
-  return { world, tasks, getStatusCalls: () => statusCalls, getAdvanceCalls: () => advanceCalls };
+  return { world, args: (await readFile(bin+".args","utf8")).split("\n"), tasks, getStatusCalls: () => statusCalls, getAdvanceCalls: () => advanceCalls };
 }
 
 test('clock.drain executes a 15-minute task in one step under default budget', async t => {
@@ -370,4 +373,27 @@ test('awaitIdle reports a paused runner on every checked call', async t => {
   assert.ok((await world.awaitIdle()).idle);
   for (let i = 0; i < 2; i++) await assert.rejects(world.awaitIdle({failOnError:true}), /runner.*unavailable/);
   await assert.rejects(world.awaitIdle({failOnError:true}), /1 dead-lettered/);
+});
+
+test('explicit firebaseJson augments only implicit services', async t => {
+  const config = '{"hosting":{"public":"public"},"emulators":{"database":{},"pubsub":{},"hosting":{},"ui":{}}}';
+  for(const [services,input,expected] of [
+    [null,config,'auth,firestore,storage,pubsub,database,hosting'],
+    [['auth'],config,'auth'],
+    [null,'{"hosting":{"source":"."},"emulators":{"hosting":{"port":5000}}}','auth,firestore,storage'],
+    [null,'{"hosting":{},"emulators":{"hosting":{"port":5000}}}','auth,firestore,storage'],
+    [null,'{"hosting":[{"public":"a"},{"source":"."}],"emulators":{"hosting":{"port":5000}}}','auth,firestore,storage'],
+    [null,'{"emulators":{"hosting":{"port":5000},"database":null}}','auth,firestore,storage'],
+    [null,'{"emulators":{"hosting":{"port":5000},"database":false}}','auth,firestore,storage'],
+    [null,'{"emulators":{"hosting":{"port":5000},"database":[]}}','auth,firestore,storage'],
+  ]){
+    const {args}=await startMockClockWorld(t,[],undefined,services,input);
+    assert.equal(args[args.indexOf('--only')+1],expected);
+  }
+});
+
+test('malformed firebaseJson rejects implicit and explicit services', async t => {
+  for (const services of [null, ['auth']]) {
+    await assert.rejects(startMockClockWorld(t, [], undefined, services, '{'), SyntaxError);
+  }
 });

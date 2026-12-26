@@ -47,7 +47,7 @@ def isolated(row):
         row["Isolation"] == "implicit" and row["ProductionExact"] == "enabled")
 
 
-def observe(address, prefix, markers, dedicated):
+def observe(address, prefix, markers, dedicated, reference):
     def invoke(name):
         with urlopen(f"http://{address}/{PROJECT}/us-central1/{prefix}{name}", timeout=15) as response:
             assert response.status == 200
@@ -73,7 +73,11 @@ def observe(address, prefix, markers, dedicated):
     except HTTPError as error:
         crash = error.code
         assert error.headers["Content-Type"] == "text/plain; charset=utf-8"
-        assert error.read() == b"malformed response from the functions runner"
+        body = error.read()
+        if reference:
+            assert body == b"malformed response from the functions runner"
+        else:
+            assert b"functions runner exited unexpectedly" in body, body
         error.close()
     trace.extend(invoke(name) for name in ("beta", "alpha", "alpha"))
 
@@ -121,7 +125,7 @@ def sample(binary, reference, sdk, root, row, prefix):
             wait_for(lambda: ready.is_file() or child.poll() is not None, (binary.name, row))
             if not ready.is_file():
                 raise AssertionError((row, log.read_text()))
-            return observe(json.loads(ready.read_text())["environment"]["FIREEMU_FUNCTIONS_HOST"], prefix, root.parent, isolated(row))
+            return observe(json.loads(ready.read_text())["environment"]["FIREEMU_FUNCTIONS_HOST"], prefix, root.parent, isolated(row), reference)
         finally:
             child.stdin.close()
             try:

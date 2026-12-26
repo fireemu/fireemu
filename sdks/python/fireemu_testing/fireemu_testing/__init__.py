@@ -362,6 +362,31 @@ def _drain_stderr(stream: Any, path: Path) -> None:
                 pass
 
 
+def _world_services(services: Sequence[str] | None, firebase_json: str | Path | None, cwd: str | Path | None) -> tuple[str, ...]:
+    if services is not None:
+        return tuple(services)
+    defaults = ("auth", "firestore", "storage")
+    if not firebase_json:
+        return defaults
+    path = Path(firebase_json)
+    if cwd is not None:
+        path = Path(cwd) / path
+    try:
+        config = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return defaults
+    emulators = config.get("emulators") if isinstance(config, dict) else None
+    if not isinstance(emulators, dict):
+        return defaults
+    hosting = config.get("hosting")
+    has_public = lambda site: isinstance(site, dict) and isinstance(site.get("public"), str) and bool(site.get("public"))
+    has_hosting = has_public(hosting) or (isinstance(hosting, list) and bool(hosting) and all(has_public(site) for site in hosting))
+    return defaults + tuple(
+        name for name in ("functions", "pubsub", "database", "hosting", "appcheck")
+        if isinstance(emulators.get(name), dict) and (name != "hosting" or has_hosting)
+    )
+
+
 class TestWorld:
     """Isolated fireemu daemon managed via `--ready-file` and `--owner-stdin`."""
 
@@ -370,7 +395,7 @@ class TestWorld:
         *,
         binary_path: str | Path | None = None,
         project_id: str = "demo-fireemu",
-        services: Sequence[str] = ("auth", "firestore", "storage"),
+        services: Sequence[str] | None = None,
         config_path: str | Path | None = None,
         firebase_json: str | Path | None = None,
         no_config_discovery: bool = False,
@@ -393,7 +418,7 @@ class TestWorld:
             )
         self._binary = candidate
         self.project_id = project_id
-        self._services = tuple(services)
+        self._services = _world_services(services, firebase_json, cwd)
         self._config_path = str(config_path) if config_path is not None else None
         self._firebase_json = str(firebase_json) if firebase_json is not None else None
         self._no_config_discovery = no_config_discovery

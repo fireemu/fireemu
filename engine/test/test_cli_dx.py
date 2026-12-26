@@ -219,6 +219,30 @@ class Hints(unittest.TestCase):
             for term in ("86400", "24", "firestore.ttlSweepIntervalSeconds", "POST /v1/firestore/ttl:sweep", "deletedDocumentCount"):
                 self.assertIn(term, page.read_text(), str(page))
 
+    def test_index_json_comments(self):
+        (self.root / "firebase.json").write_text('{"firestore":{"indexes":"firestore.indexes.json"}}')
+        for marker in ("// note", "/* note */"):
+            (self.root / "firestore.indexes.json").write_text("{\n  " + marker + "\n}")
+            result = self.cli("up", "--plan", code=1)
+            self.assertIn("line 2", result.stderr)
+            self.assertIn("comments are not allowed in JSON", result.stderr)
+
+        for marker in (b"//", b"/*", b"\\n//"):
+            (self.root / "firestore.indexes.json").write_bytes(b'{"key":"' + marker + b'\xff"}')
+            result = self.cli("up", "--plan", code=1)
+            self.assertIn("does not parse as JSON", result.stderr)
+            self.assertNotIn("comments are not allowed in JSON", result.stderr)
+
+    def test_browser_header_diagnostic(self):
+        with self.up("--only", "auth", "--project", "demo-dx") as run:
+            url = run["controlUrl"].split("/v1", 1)[0] + "/v1/sessions/default:awaitIdle"
+            with self.assertRaises(HTTPError) as error:
+                urlopen(Request(url, b"{}", headers={"Referer": "http://localhost/private?secret=hidden"}), timeout=5)
+            self.assertEqual(error.exception.code, 403)
+            self.assertIn(b"CONTROL_TOKEN_REQUIRED", error.exception.read())
+        self.assertIn("browser-header=referer", run["stderr"].lower())
+        self.assertNotIn("secret=hidden", run["stderr"])
+
     def test_index_parse_location(self):
         (self.root / "firebase.json").write_text('{"firestore":{"indexes":"firestore.indexes.json"}}')
         (self.root / "firestore.indexes.json").write_text('{\n"indexes": [}\n')
@@ -546,6 +570,43 @@ child.wait()
         result = self.cli(*options)
         self.assertNotIn("no Security Rules", result.stderr)
         self.assertFalse(any(status in REFUSED for codes in json.loads(result.stdout.splitlines()[-1]).values() for status in codes))
+
+    def test_function_stream_and_reload_diagnostics(self):
+        source = self.root / "functions"
+        source.mkdir()
+        (source / "package.json").write_text('{"main":"index.js"}')
+        (self.root / "firebase.json").write_text('{"functions": {}}')
+        entry = source / "index.js"
+        code = """
+exports.probe = Object.assign((req, res) => {
+  res.write("first");
+  setTimeout(() => res.end("last"), 800);
+}, { __endpoint: { platform: "gcfv2", region: ["us-central1"], httpsTrigger: {} } });
+"""
+        entry.write_text(code)
+        runner = Path(__file__).resolve().parents[1] / "tools/runner-node/femu_runner.mjs"
+        with self.up("--only", "functions", "--project", "demo-dx", "--runner-script", runner) as run:
+            host = run["environment"]["FIREEMU_FUNCTIONS_HOST"]
+            url = f"http://{host}/demo-dx/us-central1/probe"
+            with urlopen(Request(url, headers={"Accept": "text/event-stream"}), timeout=10) as reply:
+                self.assertEqual(reply.read(5), b"first")
+                first = time.monotonic()
+                control = run["controlUrl"].split("/v1", 1)[0] + "/v1/sessions/default:awaitIdle"
+                status, body = call("POST", control, '{"timeoutSeconds":0}', run["controlToken"])
+                self.assertEqual(status, 504, body)
+                self.assertIn("probe", json.loads(body)["error"]["message"])
+                self.assertEqual(reply.read(), b"last")
+                self.assertGreater(time.monotonic() - first, .25)
+            for edit, expected in (("\nconst bad = ;", ("index.js:2", "SyntaxError", "Unexpected token")),
+                                   (code.replace("probe", "changed"), ("trigger manifest changed", "restart fireemu to apply trigger changes"))):
+                entry.write_text(edit)
+                deadline = time.monotonic() + 10
+                while True:
+                    log = (self.root / "up.log").read_text()
+                    if any("reload rejected" in line and all(word in line for word in expected) for line in log.splitlines()):
+                        break
+                    self.assertLess(time.monotonic(), deadline, log)
+                    time.sleep(.05)
 
     def test_functions_clock(self):
         for clock, noted in ((None, True), ("real", True), ("virtual", False)):

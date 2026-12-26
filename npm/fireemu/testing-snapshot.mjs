@@ -318,8 +318,6 @@ export async function snapshotInputs(options, root, signal=options.signal, progr
   // Functions sources and dependencies are copied only when a selected service loads them. The
   // daemon ignores configured Functions when `--only` omits them, so nothing else depends on them.
   const withFunctions=functionsSelected(options.services);
-  const withHosting=options.services?.includes('hosting');
-  const withDatabase=options.services?.includes('database');
   const functionsSnapshotMode=options.functionsSnapshotMode??'copy';
   if(!['copy','symlink-deps','in-place'].includes(functionsSnapshotMode)){
     throw TypeError('functionsSnapshotMode must be "copy", "symlink-deps", or "in-place"');
@@ -350,6 +348,10 @@ export async function snapshotInputs(options, root, signal=options.signal, progr
     }
   };
   const cwd=resolve(options.cwd??process.cwd());
+  const firebasePath=options.firebaseJson&&resolve(cwd,options.firebaseJson);
+  const firebaseInput=firebasePath?JSON.parse(await readRegularFile(firebasePath,signal)):undefined;
+  let declaredServices=[];
+  let withHosting=options.services?.includes('hosting')??false;
   const nodePathExcludes=options.nodePathExcludes===undefined?[]:options.nodePathExcludes;
   const packageName=value=>{
     if(typeof value!=='string'||value.includes('\\')||value.includes('\0'))return false;
@@ -537,6 +539,14 @@ export async function snapshotInputs(options, root, signal=options.signal, progr
   };
   const snapshotFirebase=async(input,base)=>{
     checkSignal(signal);
+    const isObject=value=>value!==null&&typeof value==='object'&&!Array.isArray(value);
+    const hasPublic=site=>isObject(site)&&typeof site.public==='string'&&site.public.length>0;
+    const hasHosting=hasPublic(input.hosting)||(Array.isArray(input.hosting)&&input.hosting.length>0&&input.hosting.every(hasPublic));
+    declaredServices=['functions','pubsub','database','hosting','appcheck'].filter(name=>
+      isObject(input.emulators?.[name])&&(name!=='hosting'||hasHosting));
+    const selected=options.services??declaredServices;
+    withHosting=selected.includes('hosting');
+    const withDatabase=selected.includes('database');
     const value=structuredClone(input);
     for(const service of ['firestore','storage']){
       const sections=Array.isArray(value[service])?value[service]:[value[service]];
@@ -650,7 +660,7 @@ export async function snapshotInputs(options, root, signal=options.signal, progr
     if(withFunctions&&config.functions?.source)config.functions.source=await copySource(config.functions.source,cwd);
   }
   if(!withFunctions&&config.functions)config.functions=config.functions.clock===undefined?undefined:{clock:config.functions.clock};
-  if(options.firebaseJson){const path=resolve(cwd,options.firebaseJson);config.firebaseJson=await snapshotFirebase(JSON.parse(await readRegularFile(path,signal)),dirname(path));}
+  if(firebasePath)config.firebaseJson=await snapshotFirebase(firebaseInput,dirname(firebasePath));
   if(withFunctions&&options.functionsSource){config.functions??={};config.functions.source=await copySource(options.functionsSource,cwd);}
   const functionsConfigured=Boolean(hasFunctionsSource||graph.size||config.functions?.manifest||config.functions?.runner);
   const nodePaths=[];
@@ -675,7 +685,7 @@ export async function snapshotInputs(options, root, signal=options.signal, progr
   let seed;
   if(options.import){seed=join(baseline,'seed');const importRoot=resolve(cwd,options.import);await withTreeProgress('import seed',importRoot,treeStats=>copyInputTree(importRoot,seed,{signal,dereference:true,directoryModes,stats,treeStats}));}
   await restoreDirectoryModes(directoryModes,signal);
-  return {baseline,config,seed,nodePaths,relocationLinks,hostingRootsPath,functionsConfigured,functionsSkipped:!withFunctions,stats:reportStats(stats,started),totals:totalsOf(stats)};
+  return {baseline,config,declaredServices,seed,nodePaths,relocationLinks,hostingRootsPath,functionsConfigured,functionsSkipped:!withFunctions,stats:reportStats(stats,started),totals:totalsOf(stats)};
 }
 
 function runCloneCommand(command,args,signal){

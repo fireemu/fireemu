@@ -103,6 +103,44 @@ def _write_mock_binary(tmp: Path) -> Path:
 
 
 class PythonTestWorldUnitTests(unittest.TestCase):
+    def test_world_service_selection(self):
+        from fireemu_testing import _world_services
+
+        defaults = ("auth", "firestore", "storage")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "firebase.json")
+            self.assertEqual(_world_services(None, None, tmp), defaults)
+            self.assertEqual(_world_services(None, path, None), defaults)
+            for invalid in (None, False, []):
+                path.write_text(json.dumps({"emulators": {"hosting": {"port": 5000}, "database": invalid}}))
+                self.assertEqual(_world_services(None, path, None), defaults)
+            for content in ("{", "null", '{"emulators":["pubsub"]}'):
+                path.write_text(content)
+                self.assertEqual(_world_services(None, path, None), defaults)
+            for hosting in ({"source": "."}, {}, [{"public": "a"}, {"source": "."}]):
+                path.write_text(json.dumps({"hosting": hosting, "emulators": {"hosting": {"port": 5000}}}))
+                self.assertEqual(_world_services(None, path, None), defaults)
+            extra = ("functions", "pubsub", "database", "hosting", "appcheck")
+            path.write_text(json.dumps({"hosting": [{"public": "public"}], "emulators": dict.fromkeys((*extra, "ui", "auth"), {})}))
+            self.assertEqual(_world_services(None, path, None), defaults + extra)
+            self.assertEqual(_world_services(None, path.name, tmp), defaults + extra)
+            self.assertEqual(_world_services([], path, None), ())
+            self.assertEqual(_world_services(["auth"], path, None), ("auth",))
+
+    def test_firebase_services(self):
+        config = '{"hosting":{"public":"public"},"emulators":{"database":{},"pubsub":{},"hosting":{},"ui":{}}}'
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = _write_mock_binary(Path(tmp))
+            for content, options, expected in (
+                (config, {}, "auth,firestore,storage,pubsub,database,hosting"),
+                (config, {"services": ("auth",)}, "auth"),
+                ("{", {}, "auth,firestore,storage"),
+            ):
+                Path(tmp, "firebase.json").write_text(content)
+                with create_test_world(binary_path=binary, cwd=tmp, firebase_json="firebase.json", **options) as world:
+                    args = world.control("GET", "/v1/args")["args"]
+                    self.assertEqual(args[args.index("--only") + 1], expected)
+
     def test_clock_start_rebaseline_idle_run_and_apply_env(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             mock_bin = _write_mock_binary(Path(tmpdir))
