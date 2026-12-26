@@ -136,10 +136,11 @@ static void banner_appcheck(const femu_server_t *s, const femu_server_config_t *
          summary.kid ? summary.kid : "being generated in the background");
   if (banner_appcheck_note(femu_appcheck_is_served(ac), targets & FEMU_APPCHECK_TARGET_APPCHECK, targets & FEMU_APPCHECK_TARGET_FUNCTIONS))
     puts("  note: the verifier is included although --only names neither appcheck nor functions, because appCheck.services configures a selected product; add appcheck to --only to silence this");
-  printf("  app check modes:  auth=%s firestore=%s storage=%s   (Firestore covers unary gRPC, REST, Write/Listen streams and WebChannel; Storage covers resumable uploads too)\n",
+  printf("  app check modes:  auth=%s firestore=%s storage=%s database=%s (REST/SSE only)   (Firestore covers unary gRPC, REST, Write/Listen streams and WebChannel; Storage covers resumable uploads too)\n",
          cli_mode_names[banner_mode(femu_appcheck_selected_mode(ac, FEMU_APPCHECK_SVC_AUTH))],
          cli_mode_names[banner_mode(femu_appcheck_selected_mode(ac, FEMU_APPCHECK_SVC_FIRESTORE))],
-         cli_mode_names[banner_mode(femu_appcheck_selected_mode(ac, FEMU_APPCHECK_SVC_STORAGE))]);
+         cli_mode_names[banner_mode(femu_appcheck_selected_mode(ac, FEMU_APPCHECK_SVC_STORAGE))],
+         cli_database_modes[banner_mode(femu_appcheck_selected_mode(ac, FEMU_APPCHECK_SVC_DATABASE))]);
   if (s->fn_rt && cfg->functions_dir && !femu_functions_python(cfg->functions_dir, cfg->functions_runtime))
     puts("  app check callables: the trusted callable protocol is active; enforceAppCheck is honoured per function");
 }

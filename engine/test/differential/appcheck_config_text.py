@@ -133,11 +133,16 @@ def value_documents():
         yield '{"schemaVersion":1,"appCheck":{' + members + '}}'
 
 
-def outcome(binary, args):
+def outcome(binary, args, *, native=False):
     result = subprocess.run([binary, *args], stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
     if args[0] == "config" and result.returncode == 0:
         rows = [row for row in json.loads(result.stdout) if row["key"].startswith("appCheck.")]
         assert any(row["key"] == "appCheck.apps" for row in rows)
+        if native:
+            by_key = {row["key"]: row for row in rows}
+            assert by_key["appCheck.services.database"]["value"] == "off"
+            assert by_key["appCheck.enabled"]["effective"].pop("database") == "off"
+            rows.remove(by_key["appCheck.services.database"])
         return 0, rows, result.stderr
     return result.returncode, result.stdout, result.stderr
 
@@ -164,8 +169,8 @@ def main():
                     if binary == reference:
                         assert actual == expected, (message[:90], result.returncode, result.stderr[:180])
                     elif message.startswith("unknown config key appCheck.services."):
-                        hint = (b" (supported: auth, firestore, storage; callable Functions enforce per function; "
-                                b"RTDB enforcement and limited-use token replay protection are not implemented)")
+                        hint = (b" (supported: auth, firestore, storage, database; callable Functions enforce per function; "
+                                b"limited-use token replay protection is not implemented)")
                         assert actual == (1, b"", expected[2][:-1] + hint + b"\n"), (args[0], actual)
                     elif actual != expected:
                         failures.append((args[0], message[:60], len(expected[2]), result.returncode, len(actual[2]), actual[2][:160]))
@@ -179,7 +184,7 @@ def main():
                 if outcome(reference, start) != expected or ready.exists():
                     raise AssertionError("Unexpected startup result or leftover ready file")
             for args in ([show, start] if expected[0] else [show]):
-                actual = outcome(native, args)
+                actual = outcome(native, args, native=True)
                 if actual != expected or ready.exists():
                     failures.append((args[0], text[:130], str(expected)[:220], str(actual)[:220]))
                 compared += 1

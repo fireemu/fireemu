@@ -1946,6 +1946,12 @@ static bool se_put_bucket_resource(se_ctx_t *c, femu_sbuf_t *b, femu_slice_t buc
   } else {
     se_put_field(b, "metageneration", femu_slice_from_cstr("1"));
   }
+  if (conf->cors != NULL) {
+    femu_slice_t rules;
+    if (femu_json_write(conf->cors, c->arena, &rules) != FEMU_JSON_OK) return false;
+    (void)femu_sbuf_puts(b, ",\"cors\":");
+    (void)femu_sbuf_put(b, rules.ptr, rules.len);
+  }
   static const char *const k_types[] = {"region", "multi-region", "dual-region"};
   femu_slice_t location = conf->location.len > 0U ? conf->location : femu_slice_from_cstr("US");
   se_put_field(b, "location", location);
@@ -2142,7 +2148,7 @@ static bool se_bucket_placement(se_ctx_t *c, femu_slice_t key, const femu_json_v
 
 /* `GET`, `PATCH` and `DELETE /storage/v1/b/{bucket}` and `POST /storage/v1/b` (a creation, `create` true; a 409 for a
  * bucket that exists). `PATCH`
- * accepts `versioning.enabled`, `labels`, `iamConfiguration.uniformBucketLevelAccess.enabled` and the bucket's own
+ * accepts `cors`, `versioning.enabled`, `labels`, `iamConfiguration.uniformBucketLevelAccess.enabled` and the bucket's own
  * `name`, a creation also `location`, `locationType` and `storageClass`; any other field is
  * refused rather than ignored, so a caller never believes it configured something this store does not model.
  * `fields` narrows the answer. */
@@ -2189,6 +2195,17 @@ static bool se_gcs_bucket(se_ctx_t *c, femu_slice_t bucket, bool create) {
     for (size_t i = 0U; i < doc->u.object_val.count; i++) {
       femu_slice_t key = doc->u.object_val.members[i].key;
       const femu_json_val_t *value = doc->u.object_val.members[i].value;
+      if (se_is(key, "cors")) {
+        static const femu_json_val_t empty = {.kind = FEMU_JSON_ARRAY};
+        conf.cors = value->kind == FEMU_JSON_NULL ? &empty : value;
+        femu_storage_bucket_cors_t parsed = {0};
+        char error[256];
+        if (!femu_storage_parse_cors(c->arena, conf.cors, &parsed, error, sizeof(error))) {
+          if (c->arena->allocation_failed) return se_oom(c);
+          return se_gcs_err(c, 400U, se_fmt(c, "Invalid cors: %s", error), "invalid");
+        }
+        continue;
+      }
       bool placement = create && se_bucket_placement(c, key, value, &conf);
       if (c->arena->allocation_failed) return se_oom(c);
       bool same = value->kind == FEMU_JSON_STRING && femu_slice_eq(value->u.str_val, bucket);
@@ -3874,11 +3891,18 @@ static bool se_query_last_is(se_ctx_t *c, const char *name, const char *want) {
 static const femu_storage_bucket_cors_t k_se_no_cors = {{NULL, 0U}, NULL, 0U};
 
 /* `bucket_cors_for`: the configuration that decides an XML or Firebase media request's CORS under strict. */
-static const femu_storage_bucket_cors_t *se_bucket_cors_for(se_ctx_t *c, const femu_storage_cors_route_t *r) {
+static const femu_storage_bucket_cors_t *se_bucket_cors_for(se_ctx_t *c, const femu_storage_cors_route_t *r,
+                                                              femu_storage_bucket_cors_t *dynamic) {
   bool media = r->firebase && se_query_last_is(c, "alt", "media");
   if (!femu_storage_bucket_cors_applies(c->strict, r->json_api_endpoint, r->json_api_route, r->has_bucket, r->firebase,
                                         media)) {
     return NULL;
+  }
+  femu_st_bucket_conf_t conf;
+  if (!se_bucket_conf(c, r->bucket, &conf)) return &k_se_no_cors;
+  if (conf.cors != NULL) {
+    char error[256];
+    return femu_storage_parse_cors(c->arena, conf.cors, dynamic, error, sizeof(error)) ? dynamic : &k_se_no_cors;
   }
   const femu_storage_bucket_cors_t *cors = femu_storage_settings_cors(c->svc->storage_settings, r->bucket);
   if (cors == NULL && c->svc->profile.storage_cors_unlisted_none) return &k_se_no_cors;
@@ -4183,7 +4207,8 @@ bool femu_storage_serve_http1(femu_services_t *svc,
   femu_storage_cors_route_t cors_route;
   memset(&cors_route, 0, sizeof(cors_route));
   if (c.strict && !femu_storage_cors_route(req->method, req->path_raw, arena, &cors_route)) return se_oom(&c);
-  const femu_storage_bucket_cors_t *bucket_cors = se_bucket_cors_for(&c, &cors_route);
+  femu_storage_bucket_cors_t dynamic = {0};
+  const femu_storage_bucket_cors_t *bucket_cors = se_bucket_cors_for(&c, &cors_route, &dynamic);
   bool json_api_cors = c.strict && cors_route.json_api_endpoint;
   if (se_is(req->method, "OPTIONS")) {
     femu_slice_t requested;

@@ -11,16 +11,17 @@ typedef struct {
 } femu_authcfg_ac_modes_t;
 
 /* Service modes are validated after reading the complete block, regardless of key order. */
-static inline femu_authcfg_ac_modes_t femu_authcfg_ac_modes(bool enabled, bool auth, bool firestore, bool storage)
-  _ensures(return.valid == (enabled || (!auth && !firestore && !storage)))
-  _ensures(return.active == (enabled ? ((auth ? 1 : 0) + (firestore ? 2 : 0) + (storage ? 4 : 0)) : 0))
-  _ensures(return.active <= 7)
+static inline femu_authcfg_ac_modes_t femu_authcfg_ac_modes(bool enabled, bool auth, bool firestore, bool storage, bool database)
+  _ensures(return.valid == (enabled || (!auth && !firestore && !storage && !database)))
+  _ensures(return.active == (enabled ? ((auth ? 1 : 0) + (firestore ? 2 : 0) + (storage ? 4 : 0) + (database ? 32 : 0)) : 0))
+  _ensures(return.active <= 39)
 {
-  femu_authcfg_ac_modes_t modes = {enabled || (!auth && !firestore && !storage), 0U};
+  femu_authcfg_ac_modes_t modes = {enabled || (!auth && !firestore && !storage && !database), 0U};
   if (enabled) {
     if (auth) modes.active += 1U;
     if (firestore) modes.active += 2U;
     if (storage) modes.active += 4U;
+    if (database) modes.active += 32U;
   }
   return modes;
 }
@@ -46,10 +47,10 @@ static inline femu_authcfg_ac_selection_t femu_authcfg_ac_selection(bool block, 
 
 /* Bound the shift even for an out-of-range service code. */
 static inline uint8_t femu_authcfg_ac_selected_mode(bool served, uint32_t targets, uint32_t service, uint8_t mode)
-  _ensures(service >= 5 ==> return == 0)
-  _ensures(service < 5 ==> return == (served && (targets & ((uint32_t)1 << service)) != 0 ? mode : 0))
+  _ensures(service >= 6 ==> return == 0)
+  _ensures(service < 6 ==> return == (served && (targets & ((uint32_t)1 << service)) != 0 ? mode : 0))
 {
-  if (!served || service >= 5U) return 0U;
+  if (!served || service >= 6U) return 0U;
   return (targets & (1U << service)) == 0U ? 0U : mode;
 }
 

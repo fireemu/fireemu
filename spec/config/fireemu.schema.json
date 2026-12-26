@@ -779,7 +779,8 @@
           "properties": {
             "auth": { "$ref": "#/$defs/appCheckMode" },
             "firestore": { "$ref": "#/$defs/appCheckMode" },
-            "storage": { "$ref": "#/$defs/appCheckMode" }
+            "storage": { "$ref": "#/$defs/appCheckMode" },
+            "database": { "enum": ["off", "metrics", "enforced"], "default": "off" }
           }
         }
       }

@@ -10,6 +10,15 @@
 #define FEMU_AUTHCFG_AC_SERVICE_SLOT_1 (len == 9 && s[0] == 102 && s[1] == 105 && s[2] == 114 && s[3] == 101 && s[4] == 115 && s[5] == 116 && s[6] == 111 && s[7] == 114 && s[8] == 101)
 #define FEMU_AUTHCFG_AC_SERVICE_SLOT_2 (len == 7 && s[0] == 115 && s[1] == 116 && s[2] == 111 && s[3] == 114 && s[4] == 97 && s[5] == 103 && s[6] == 101)
 
+/* Database spells observation-only mode "metrics". */
+static inline uint8_t femu_database_mode(bool off, bool metrics, bool enforced)
+  _ensures(return == (off ? 0 : (metrics ? 1 : (enforced ? 2 : 3))))
+{
+  if (off) return 0U;
+  if (metrics) return 1U;
+  return enforced ? 2U : 3U;
+}
+
 /* Only these three configured service slots can index the modes array. */
 static inline uint8_t femu_authcfg_ac_service_slot(_array const uint8_t *s, size_t len)
   _requires(len <= s._length)

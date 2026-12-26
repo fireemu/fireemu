@@ -57,6 +57,7 @@ typedef enum {
   FEMU_APPCHECK_SVC_STORAGE,
   FEMU_APPCHECK_SVC_FUNCTIONS, /* Callables: always classified; the callable's own option decides */
   FEMU_APPCHECK_SVC_EXCHANGE,  /* The debug-token exchange itself (label `app-check`) */
+  FEMU_APPCHECK_SVC_DATABASE,
   FEMU_APPCHECK_SVC_COUNT
 } femu_appcheck_service_t;
 
@@ -66,6 +67,7 @@ typedef enum {
 #define FEMU_APPCHECK_TARGET_STORAGE (1U << FEMU_APPCHECK_SVC_STORAGE)
 #define FEMU_APPCHECK_TARGET_FUNCTIONS (1U << FEMU_APPCHECK_SVC_FUNCTIONS)
 #define FEMU_APPCHECK_TARGET_APPCHECK (1U << FEMU_APPCHECK_SVC_EXCHANGE)
+#define FEMU_APPCHECK_TARGET_DATABASE (1U << FEMU_APPCHECK_SVC_DATABASE)
 #define FEMU_APPCHECK_TARGET_ALL ((1U << FEMU_APPCHECK_SVC_COUNT) - 1U)
 
 /* The privileged credential a route verified before asking for a bypass. Never inferred from a path. */

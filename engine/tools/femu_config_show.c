@@ -169,7 +169,9 @@ static const char *const cli_source_labels[] = {
   [CLI_SOURCE_EXACT] = "productionExact"
 };
 
-static const char *const kServices[] = {"auth", "firestore", "storage"};
+static const char *const kServices[] = {"auth", "firestore", "storage", "database"};
+static const femu_appcheck_service_t kServiceIds[] = {
+    FEMU_APPCHECK_SVC_AUTH, FEMU_APPCHECK_SVC_FIRESTORE, FEMU_APPCHECK_SVC_STORAGE, FEMU_APPCHECK_SVC_DATABASE};
 
 static const femu_json_val_t *show_setting(const femu_json_val_t *document, const char *key) {
   size_t len = strlen(key), start = 0U;
@@ -221,11 +223,11 @@ static void show_effective(femu_sbuf_t *out, const femu_appcheck_t *ac, unsigned
   show_string(out, exchange[mode]);
   (void)femu_sbuf_puts(out, ",\"callables\":");
   show_string(out, callables ? "on: enforceAppCheck is honoured per function" : "off");
-  for (unsigned i = 0U; i < 3U; i++) {
+  for (unsigned i = 0U; i < sizeof(kServices) / sizeof(kServices[0]); i++) {
     (void)femu_sbuf_put_byte(out, ',');
     show_string(out, kServices[i]);
     (void)femu_sbuf_put_byte(out, ':');
-    show_string(out, cli_mode_names[banner_mode(femu_appcheck_selected_mode(ac, (femu_appcheck_service_t)i))]);
+    show_string(out, (i == 3U ? cli_database_modes : cli_mode_names)[banner_mode(femu_appcheck_selected_mode(ac, kServiceIds[i]))]);
   }
   (void)femu_sbuf_puts(out, "},\"note\":");
   show_string(out, kEnabledNote);
@@ -303,12 +305,12 @@ static bool show_appcheck(const femu_appcheck_t *ac, void *context) {
   (void)femu_sbuf_put_byte(out, '}');
 
   const femu_json_val_t *services = show_setting(section, "services");
-  for (unsigned i = 0U; i < 3U; i++) {
+  for (unsigned i = 0U; i < sizeof(kServices) / sizeof(kServices[0]); i++) {
     char key[48];
     (void)snprintf(key, sizeof(key), "appCheck.services.%s", kServices[i]);
     (void)femu_sbuf_put_byte(out, ',');
     show_row(out, path, key, "", show_source(services, kServices[i]));
-    show_string(out, cli_mode_names[banner_mode(femu_appcheck_service_mode(ac, (femu_appcheck_service_t)i))]);
+    show_string(out, (i == 3U ? cli_database_modes : cli_mode_names)[banner_mode(femu_appcheck_service_mode(ac, kServiceIds[i]))]);
     (void)femu_sbuf_put_byte(out, '}');
   }
   return !out->oom;

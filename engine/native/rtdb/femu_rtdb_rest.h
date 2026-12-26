@@ -266,6 +266,8 @@ typedef struct {
   /* NULL: the claims of an `auth=` token are read unverified. */
   femu_rtdb_id_token_fn id_tokens;
   void *id_tokens_ctx;
+  struct femu_appcheck *appcheck;
+  femu_slice_t (*appcheck_project)(const void *scope_ctx, femu_slice_t ns);
   /* Whether `/.inspect/databases.json` answers only the owner credential. */
   bool inspect_needs_owner;
   /* 0: FEMU_RTDB_REST_ARENA_MAX_BYTES. */

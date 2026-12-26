@@ -54,6 +54,7 @@ bool femu_st_bucket_conf_parse(femu_slice_t stored, femu_arena_t *arena, femu_st
   const femu_json_val_t *storage_class = femu_json_object_get(&root, femu_slice_from_cstr("storageClass"));
   if (location != NULL && location->kind == FEMU_JSON_STRING) conf->location = location->u.str_val;
   if (storage_class != NULL && storage_class->kind == FEMU_JSON_STRING) conf->storage_class = storage_class->u.str_val;
+  conf->cors = femu_json_object_get(&root, femu_slice_from_cstr("cors"));
   const femu_json_val_t *labels = femu_json_object_get(&root, femu_slice_from_cstr("labels"));
   if (labels != NULL && labels->kind == FEMU_JSON_OBJECT) {
     for (size_t i = 0U; i < labels->u.object_val.count; i++) {
@@ -87,6 +88,12 @@ bool femu_st_bucket_conf_write(const femu_st_bucket_conf_t *conf, femu_arena_t *
   if (conf->storage_class.len > 0U) {
     (void)femu_sbuf_puts(&b, ",\"storageClass\":");
     (void)femu_sbuf_put_json_str(&b, conf->storage_class);
+  }
+  if (conf->cors != NULL) {
+    femu_slice_t rules;
+    if (femu_json_write(conf->cors, arena, &rules) != FEMU_JSON_OK) return false;
+    (void)femu_sbuf_puts(&b, ",\"cors\":");
+    (void)femu_sbuf_put(&b, rules.ptr, rules.len);
   }
   (void)femu_sbuf_puts(&b, ",\"labels\":{");
   for (size_t i = 0U; i < conf->label_count; i++) {

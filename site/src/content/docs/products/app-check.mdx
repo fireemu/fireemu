@@ -211,7 +211,9 @@ storage = "enforced"
 </TabItem>
 </Tabs>
 
-Each service accepts `off`, `unenforced` (tokens are checked and recorded, requests still pass) or `enforced` (requests without a valid token are refused before Security Rules run). A project without a registered app cannot use App Check, so an enforced service refuses every request to it.
+Authentication, Firestore and Storage accept `off`, `unenforced` (tokens are checked and recorded, requests still pass) or `enforced` (requests without a valid token are refused before Security Rules run). A project without a registered app cannot use App Check, so an enforced service refuses every request to it.
+
+For Realtime Database REST and SSE, set `appCheck.services.database` to `off` (default), `metrics` (verify and record while allowing the request) or `enforced` (HTTP 401 for missing or invalid tokens). Send the token in the `X-Firebase-AppCheck` header or the Web SDK’s `ac` query parameter. Only the verified `owner` credential bypasses App Check. With `auth_variable_override`, Rules still evaluate the supplied identity. This setting does not cover WebSockets or long polling.
 
 `--only` keeps the verifier a configured baseline needs: with `appCheck.services.firestore = "enforced"`, `--only firestore` still refuses a request without a valid token, and the start banner says that the verifier was included.
 

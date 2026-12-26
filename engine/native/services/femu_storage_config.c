@@ -192,11 +192,8 @@ static bool sc_parse_rule(femu_arena_t *arena, const femu_json_val_t *rule, size
   return true;
 }
 
-bool femu_storage_settings_set_cors(femu_storage_settings_t *s,
-                                    femu_slice_t bucket,
-                                    const femu_json_val_t *rules,
-                                    char *err,
-                                    size_t err_cap) {
+bool femu_storage_parse_cors(femu_arena_t *arena, const femu_json_val_t *rules, femu_storage_bucket_cors_t *out,
+                             char *err, size_t err_cap) {
   size_t n = rules->kind == FEMU_JSON_ARRAY ? rules->u.array_val.count : 0U;
   uint32_t status = sc_array_status((uint32_t)rules->kind, n, FEMU_STORAGE_CORS_MAX_RULES);
   if (status == SC_NOT_ARRAY) {
@@ -208,14 +205,28 @@ bool femu_storage_settings_set_cors(femu_storage_settings_t *s,
     return false;
   }
   femu_storage_cors_rule_t *parsed = (femu_storage_cors_rule_t *)femu_arena_alloc_aligned(
-      &s->arena, (n == 0U ? 1U : n) * sizeof(femu_storage_cors_rule_t), _Alignof(femu_storage_cors_rule_t));
+      arena, (n == 0U ? 1U : n) * sizeof(femu_storage_cors_rule_t), _Alignof(femu_storage_cors_rule_t));
   if (parsed == NULL) {
     sc_fail(err, err_cap, "out of memory");
     return false;
   }
   for (size_t i = 0U; i < n; i++) {
-    if (!sc_parse_rule(&s->arena, &rules->u.array_val.items[i], i, &parsed[i], err, err_cap)) return false;
+    if (!sc_parse_rule(arena, &rules->u.array_val.items[i], i, &parsed[i], err, err_cap)) return false;
   }
+  out->rules = parsed;
+  out->rule_count = n;
+  return true;
+}
+
+bool femu_storage_settings_set_cors(femu_storage_settings_t *s,
+                                    femu_slice_t bucket,
+                                    const femu_json_val_t *rules,
+                                    char *err,
+                                    size_t err_cap) {
+  femu_storage_bucket_cors_t result = {0};
+  if (!femu_storage_parse_cors(&s->arena, rules, &result, err, err_cap)) return false;
+  const femu_storage_cors_rule_t *parsed = result.rules;
+  size_t n = result.rule_count;
   for (size_t i = 0U; i < s->cors_count; i++) {
     if (femu_svc_same(s->cors[i].bucket.ptr, s->cors[i].bucket.len, bucket.ptr, bucket.len)) {
       s->cors[i].rules = parsed;

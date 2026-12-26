@@ -204,7 +204,8 @@ void femu_rtdb_visit_resources(const void *ctx, femu_rtdb_root_fn visit, void *c
 
 /* `project_of_instance`: the project of `<project>-default-rtdb`, the named session's project a bare namespace is called
  * after (`@firebase/rules-unit-testing` connects to that one), else the daemon's. */
-static femu_slice_t project_of_instance(const femu_server_t *srv, femu_slice_t ns) {
+static femu_slice_t project_of_instance(const void *ctx, femu_slice_t ns) {
+  const femu_server_t *srv = ((const rtdb_server_t *)ctx)->srv;
   size_t project_len = femu_rtdb_namespace_project_len(ns.ptr, ns.len);
   if (project_len != ns.len || femu_session_is_named(&srv->services, ns)) return femu_slice_from_bytes(ns.ptr, project_len);
   return femu_slice_from_cstr(srv->project_id);
@@ -309,7 +310,7 @@ static femu_rtdb_token_result_t verify_id_token(void *ctx, femu_slice_t token, f
   rtdb_server_t *server = (rtdb_server_t *)ctx;
   femu_i128_t now;
   if (!femu_i128_from_millis_checked(now_ms, &now)) return FEMU_RTDB_TOKEN_INVALID;
-  femu_slice_t project = project_of_instance(server->srv, ns);
+  femu_slice_t project = project_of_instance(server, ns);
   femu_services_t *svc = &server->srv->services;
   bool signs = femu_bearer_session_signs(svc);
   bool allow_cross = svc->profile.auth_allow_cross_project_id_tokens;
@@ -379,6 +380,8 @@ static void *rtdb_create(femu_server_t *srv) {
   options.scope_ctx = server;
   options.id_tokens = verify_id_token;
   options.id_tokens_ctx = server;
+  options.appcheck = srv->services.appcheck;
+  options.appcheck_project = project_of_instance;
   /* The owner credential is required under strict or with locked default access; otherwise the emulator profile
    * answers anyone, as the official emulator. */
   server->srv = srv;

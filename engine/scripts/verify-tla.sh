@@ -416,6 +416,8 @@ schedule_tlc_violation AuthAdminQuery paging Complete
 schedule_tlc_violation AuthAdminQuery expression Rejected
 schedule_tlc AuthRefreshProvider "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AuthRefreshProvider recompute Preserved
+schedule_tlc BucketCors "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation BucketCors stale Consistent
 schedule_tlc AppCheckConfigText "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AppCheckConfigText truncate CompleteMessage
 schedule_tlc AuthEmailLinks "$TLC_WORKERS_LIGHT"

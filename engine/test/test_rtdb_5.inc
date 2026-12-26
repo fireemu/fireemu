@@ -964,6 +964,34 @@ static FEMU_TEST_NOINLINE void test_rtdb_5_server(void) {
   CHECK(rt5_port_get(&srv, "/.inspect/databases.json", NULL, resp, sizeof(resp)) == 200U);
   femu_server_destroy(&srv);
 
+  /* Exercise the server's project resolver, including the fallback for a bare, unnamed instance. */
+  {
+    femu_server_config_t cfg;
+    s3_config(&cfg, true, false);
+    cfg.profile = &p;
+    cfg.appcheck_config_json = "{\"schemaVersion\":1,\"appCheck\":{\"enabled\":true,\"services\":{\"database\":\"enforced\"}}}";
+    CHECK(femu_server_init(&srv, &cfg));
+    femu_arena_t arena;
+    CHECK(femu_arena_init(&arena, 65536U));
+    const char *projects[] = {"demo-test", "demo-other"};
+    const char *paths[] = {"/.json?ns=bare", "/.json?ns=demo-other-default-rtdb"};
+    for (unsigned i = 0; i < 2; ++i) {
+      femu_slice_t jwt;
+      CHECK(femu_appcheck_mint_test_token(srv.services.appcheck, femu_slice_from_cstr(projects[i]),
+                                          femu_slice_from_cstr("app"), 1700003000LL, 1700003060LL, &arena, &jwt));
+      int n = snprintf(target, sizeof(target), "X-Firebase-AppCheck: %.*s\r\n", (int)jwt.len, (const char *)jwt.ptr);
+      CHECK(n > 0 && (size_t)n < sizeof(target));
+      for (unsigned j = 0; j < 2; ++j)
+        CHECK(rt5_port_get(&srv, paths[j], target, resp, sizeof(resp)) == (i == j ? 200U : 401U));
+    }
+    for (unsigned i = 0; i < 2; ++i) {
+      femu_slice_t obs = mac_obs(srv.services.appcheck, &arena, projects[i]);
+      CHECK(mac_count(obs, "\"operation\":\"GET\"") == 2U);
+    }
+    femu_arena_destroy(&arena);
+    femu_server_destroy(&srv);
+  }
+
   /* Strict (open access): only the owner is an administrator, and an `auth=` token is a user only when the daemon's
      Auth verifies it as the reference's `verify_rules_token_for_project` does: the claims, then the account; else
      the SDK's exact mock token while unsigned ID tokens are allowed. */

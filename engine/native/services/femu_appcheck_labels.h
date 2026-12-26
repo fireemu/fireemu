@@ -12,6 +12,19 @@
 #define FEMU_APPCHECK_LITERAL(...) /* written with ::, since a `;` ends a declaration for the lint */ \
   ((const char *)_inline_pulse(Pulse.Lib.C.Palow.Ptr.literal_addr (__VA_ARGS__)))
 
+/* Byte order of the service labels: app-check, auth, database, firestore, functions, storage, unknown. */
+static inline uint8_t femu_authcfg_ac_service_rank(uint8_t service)
+  _ensures(return == (service == 4 ? 0 : (service == 0 ? 1 : (service == 5 ? 2 : (service == 1 ? 3 : (service == 3 ? 4 : (service == 2 ? 5 : 6)))))))
+{
+  if (service == 4U) return 0U;
+  if (service == 0U) return 1U;
+  if (service == 5U) return 2U;
+  if (service == 1U) return 3U;
+  if (service == 3U) return 4U;
+  if (service == 2U) return 5U;
+  return 6U;
+}
+
 /* The metric label of a product (`femu_appcheck_service_t`). */
 static inline const char *femu_appcheck_service_label(uint8_t service)
   /* auth */
@@ -24,8 +37,9 @@ static inline const char *femu_appcheck_service_label(uint8_t service)
   _ensures(service == 3 ==> return == FEMU_APPCHECK_LITERAL(102y :: 117y :: 110y :: 99y :: 116y :: 105y :: 111y :: 110y :: 115y :: 0y :: []))
   /* app-check */
   _ensures(service == 4 ==> return == FEMU_APPCHECK_LITERAL(97y :: 112y :: 112y :: 45y :: 99y :: 104y :: 101y :: 99y :: 107y :: 0y :: []))
+  _ensures(service == 5 ==> return == FEMU_APPCHECK_LITERAL(100y :: 97y :: 116y :: 97y :: 98y :: 97y :: 115y :: 101y :: 0y :: []))
   /* unknown */
-  _ensures((service != 0 && service != 1 && service != 2 && service != 3 && service != 4) ==>
+  _ensures((service != 0 && service != 1 && service != 2 && service != 3 && service != 4 && service != 5) ==>
            return == FEMU_APPCHECK_LITERAL(117y :: 110y :: 107y :: 110y :: 111y :: 119y :: 110y :: 0y :: []))
 {
   if (service == 0U) return "auth";
@@ -33,6 +47,7 @@ static inline const char *femu_appcheck_service_label(uint8_t service)
   if (service == 2U) return "storage";
   if (service == 3U) return "functions";
   if (service == 4U) return "app-check";
+  if (service == 5U) return "database";
   return "unknown";
 }
 
@@ -160,9 +175,9 @@ static inline const char *femu_appcheck_admin_rejection(uint8_t failure)
 /* The mode a product is served under (`femu_appcheck_mode_t`): Auth, Firestore and Storage as configured once App
  * Check is on, callable Functions always classified and never refused here, anything else off. */
 static inline uint8_t femu_appcheck_effective_mode(uint8_t service, bool enabled, uint8_t configured)
-  _ensures(return == (service <= 2 ? (enabled ? configured : 0) : (service == 3 ? 1 : 0)))
+  _ensures(return == ((service <= 2 || service == 5) ? (enabled ? configured : 0) : (service == 3 ? 1 : 0)))
 {
-  if (service <= 2U) return enabled ? configured : 0U;
+  if (service <= 2U || service == 5U) return enabled ? configured : 0U;
   return service == 3U ? 1U : 0U;
 }
 

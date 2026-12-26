@@ -6,31 +6,14 @@
 #include <stddef.h>
 #include "pal.h"
 
-/* Byte order of the service labels: app-check, auth, firestore, functions, storage, unknown. */
-static inline uint8_t femu_authcfg_ac_service_rank(uint8_t service)
-  _ensures(return == (service == 4 ? 0 : (service == 0 ? 1 : (service == 1 ? 2 : (service == 3 ? 3 : (service == 2 ? 4 : 5))))))
-{
-  if (service == 4U) return 0U;
-  if (service == 0U) return 1U;
-  if (service == 1U) return 2U;
-  if (service == 3U) return 3U;
-  if (service == 2U) return 4U;
-  return 5U;
-}
-
-typedef struct {
-  size_t at;
-  int32_t order;
-} femu_authcfg_ac_label_order_t;
-
 /* Compare bounded C strings as unsigned bytes. The first unequal byte or first common terminator decides. */
-static inline femu_authcfg_ac_label_order_t femu_authcfg_ac_label_order(_array const uint8_t *a, _array const uint8_t *b, size_t cap)
+static inline int32_t femu_authcfg_ac_label_order(_array const uint8_t *a, _array const uint8_t *b, size_t cap, _out size_t *at)
   _requires(cap <= a._length && cap <= b._length)
-  _ensures(return.at <= cap)
-  _ensures(_forall(size_t k, k < return.at ==> (a[k] != 0 && a[k] == b[k])))
-  _ensures(return.at == cap ==> return.order == 0)
-  _ensures(return.at < cap ==> (a[return.at] == 0 || a[return.at] != b[return.at]))
-  _ensures(return.at < cap ==> return.order == (a[return.at] < b[return.at] ? -1 : (a[return.at] > b[return.at] ? 1 : 0)))
+  _ensures((*at) <= cap)
+  _ensures(_forall(size_t k, k < (*at) ==> (a[k] != 0 && a[k] == b[k])))
+  _ensures((*at) == cap ==> return == 0)
+  _ensures((*at) < cap ==> (a[(*at)] == 0 || a[(*at)] != b[(*at)]))
+  _ensures((*at) < cap ==> return == (a[(*at)] < b[(*at)] ? -1 : (a[(*at)] > b[(*at)] ? 1 : 0)))
 {
   size_t i = 0U;
   while (i < cap && a[i] != 0U && a[i] == b[i])
@@ -40,12 +23,10 @@ static inline femu_authcfg_ac_label_order_t femu_authcfg_ac_label_order(_array c
   {
     i++;
   }
-  femu_authcfg_ac_label_order_t result = {i, 0};
-  if (i != cap) {
-    if (a[i] < b[i]) result.order = -1;
-    else if (a[i] > b[i]) result.order = 1;
-  }
-  return result;
+  *at = i;
+  if (i == cap) return 0;
+  if (a[i] < b[i]) return -1;
+  return a[i] > b[i] ? 1 : 0;
 }
 
 /* Counters sort by service label, app, optional function, category and outcome, in that priority order. */
