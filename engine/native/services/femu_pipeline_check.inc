@@ -462,7 +462,7 @@ static bool fs_check_operands(fs_check_t *c, const femu_json_val_t *step, femu_s
     return false;
   if (femu_check_detail(error == FEMU_SVC_ERR_INVALID_ARGUMENT, wrong_type.len != 0U, message.ptr != NULL, message.len) &&
       fs_shape_recorded(c->root, (const char *)message.ptr, c->grpc))
-    return fs_pipeline_error_detail(c->svc, c->arena, message, wrong_type, (femu_slice_t){0}, false, NULL, c->status, c->reason, c->ct, c->out);
+    return fs_pipeline_error_detail(c->svc, c->arena, message, wrong_type, (femu_slice_t){0}, false, NULL, false, c->status, c->reason, c->ct, c->out);
   uint32_t status = femu_check_operand_status(error == FEMU_SVC_OK, error == FEMU_SVC_ERR_OOM, error == FEMU_SVC_ERR_UNIMPLEMENTED);
   if (!status) return false;
   if (status == 1U) return fs_check_error(c, error);

@@ -1,4 +1,6 @@
 ----------------------- MODULE PipelineDml -----------------------
+\* Model admitted writes only. Nontransactional rows are emulator-only until literals is supported.
+\* A transactional insert conflict fails during ExecutePipeline, before any staged rows can be committed.
 EXTENDS Naturals
 CONSTANT Atomic, Last, Retry
 VARIABLES transactional, insert, original, targets, pos, staged, live, phase

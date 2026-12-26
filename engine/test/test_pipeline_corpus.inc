@@ -215,16 +215,31 @@ static FEMU_TEST_NOINLINE void test_pipeline_corpus(void) {
     femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, ++rows);
     char *path = corpus_expand(&arena, c[4]), *request = corpus_expand(&arena, c[5]);
     char *expected = corpus_expand(&arena, c[7]);
-    /* The 0.80.2 recording predates DML. These two requests reinsert the source
-     * documents in place. Keep the original recording and check the full conflict. */
+    /* The 0.80.2 recording predates DML. Strict uses the full 2026-12-26 production diagnostic.
+     * The emulator executes the insert and collides with the source document. */
     if (!strcmp(c[1], "pipeline-values") && (!strcmp(c[2], "insert") || !strcmp(c[2], "grpc insert"))) {
-      bool grpc = !strcmp(c[3], "GRPC");
-      const char *conflict = svc.profile.kind == FEMU_PROFILE_STRICT
-          ? "Document already exists: projects/demo-n/databases/(default)/documents/pipe/a" : "Document already exists";
-      c[6] = grpc ? "6" : "409";
-      expected = femu_arena_alloc(&arena, 256);
-      CHECK(expected && snprintf(expected, 256, grpc ? "\"%s\"" :
-          "[{\"error\":{\"code\":409,\"message\":\"%s\",\"status\":\"ALREADY_EXISTS\"}}]", conflict) < 256);
+      bool grpc = !strcmp(c[3], "GRPC"), strict = svc.profile.kind == FEMU_PROFILE_STRICT;
+      static const char rejected[] =
+          "The non-transactional Insert operation was rejected. Only the literals(...) input stage is allowed in a non-transactional context to guarantee atomicity.\\n"
+          "\\n"
+          "Firestore guarantees that all non-transactional writes are applied atomically by requiring that all stages reference only a single document at a time. For example the following is supported outside of a transaction:\\n"
+          "\\n"
+          "  literals({ name: \\\"joe\\\", age: 10 }, { name: \\\"bob\\\", age: 30 }, { name: \\\"alice\\\", age: 40 })\\n"
+          "    | where(field(\\\"age\\\").lessThan(35))\\n"
+          "    | add_fields(add(foo, 1) as foo)\\n"
+          "    | insert(collection=\\\"newCol\\\")\\n"
+          "  \\n"
+          "Even though there are multiple different field transformations and filters, they all can be applied to a single document at one time. Insert operations that have preconditions across multiple documents cannot be supported outside of a transaction while ensuring this document-level atomicity.\\n"
+          "\\n"
+          "To work around this, either refactor the Insert operation to not require these stages, perform the entire Insert operation within a transaction, or use the 'atomic' setting provided by the SDKs.";
+      c[6] = strict ? (grpc ? "3" : "400") : (grpc ? "6" : "409");
+      size_t cap = sizeof(rejected) + 320;
+      expected = femu_arena_alloc(&arena, cap);
+      CHECK(expected && snprintf(expected, cap, grpc ? "\"%s\"" : strict ?
+          "[{\"error\":{\"code\":400,\"message\":\"%s\",\"status\":\"INVALID_ARGUMENT\","
+          "\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\",\"reason\":\"NON_TRANSACTIONAL_INSERT_NOT_LINEARIZABLE\",\"domain\":\"firestore.googleapis.com\"}]}}]" :
+          "[{\"error\":{\"code\":409,\"message\":\"%s\",\"status\":\"ALREADY_EXISTS\"}}]",
+          strict ? rejected : "Document already exists") < (int)cap);
     }
     /* The frozen reference wrapped unrecorded validation errors as unsupported. Keep checking the exact diagnostic. */
     if (!strcmp(path, "/google.firestore.v1.Firestore/ExecutePipeline") && !strcmp(c[6], "12")) {

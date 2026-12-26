@@ -192,7 +192,7 @@ static bool fs_pipeline_width_recorded(const femu_json_val_t *fields, const femu
 }
 
 static bool fs_pipeline_error_detail(femu_services_t *svc, femu_arena_t *arena, femu_slice_t message, femu_slice_t function,
-    femu_slice_t overlap, bool strict_refusal, const char *suffix, uint16_t *status, const char **reason, const char **ct, femu_slice_t *out) {
+    femu_slice_t overlap, bool strict_refusal, const char *suffix, bool nontransactional_insert, uint16_t *status, const char **reason, const char **ct, femu_slice_t *out) {
   svc_buf_t text, b;
   sbuf_init(&text, arena, 256U);
   bool too_long = overlap.len && message.len >= sizeof("The field reference") - 1 &&
@@ -213,6 +213,9 @@ static bool fs_pipeline_error_detail(femu_services_t *svc, femu_arena_t *arena, 
   bool timestamp = !strict_refusal &&
       femu_fs_json_syntax_ends_with(message.ptr, message.len, out_of_range, sizeof(out_of_range) - 1U);
   uint32_t details = femu_envelope_details(strict_refusal, function.len != 0U, timestamp, overlap.len != 0U);
+  if (nontransactional_insert)
+    (void)sbuf_puts(&b, ",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\",\"reason\":"
+                        "\"NON_TRANSACTIONAL_INSERT_NOT_LINEARIZABLE\",\"domain\":\"firestore.googleapis.com\"}]");
   if (details & 1U) {
     (void)sbuf_puts(&b, ",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\",\"domain\":\"firestore.googleapis.com\",\"metadata\":{\"function_name\":");
     (void)sbuf_put_json_str(&b, function);
@@ -237,7 +240,7 @@ static bool fs_pipeline_error_detail(femu_services_t *svc, femu_arena_t *arena, 
 
 static bool fs_pipeline_error(femu_services_t *svc, femu_arena_t *arena, femu_slice_t message,
     femu_slice_t overlap, bool strict_refusal, const char *suffix, uint16_t *status, const char **reason, const char **ct, femu_slice_t *out) {
-  return fs_pipeline_error_detail(svc, arena, message, (femu_slice_t){0}, overlap, strict_refusal, suffix, status, reason, ct, out);
+  return fs_pipeline_error_detail(svc, arena, message, (femu_slice_t){0}, overlap, strict_refusal, suffix, false, status, reason, ct, out);
 }
 
 static bool fs_pipeline_invalid(femu_services_t *svc, femu_arena_t *arena, femu_slice_t message,
@@ -1916,7 +1919,7 @@ typedef struct {
 
 static bool fs_dml_decode(fs_check_t *c, femu_json_val_t *prefix, fs_dml_t *dml, bool timed) {
   if (!dml->writing) return false;
-  if (!dml->terminal || timed)
+  if (!dml->terminal)
     return fs_check_error(c, FEMU_SVC_ERR_INVALID_ARGUMENT);
   const femu_json_val_t *step = dml->terminal;
   prefix->u.array_val.count--;
@@ -1927,15 +1930,51 @@ static bool fs_dml_decode(fs_check_t *c, femu_json_val_t *prefix, fs_dml_t *dml,
   const femu_json_val_t *collection = fs_jget(opts, "collection");
   const femu_json_val_t *path = fs_value_payload(collection, "referenceValue");
   const femu_json_val_t *changes = fs_jget(opts, "transformations");
-  dml->id = fs_pipeline_member(opts, "documentId", "document_id");
+  dml->id = c->strict ? fs_jget(opts, "document_id") : fs_pipeline_member(opts, "documentId", "document_id");
   const femu_json_val_t *map = fs_value_payload(n ? args->u.array_val.items : changes, "mapValue");
   dml->fields = fs_jget(map, "fields");
+  uint32_t signature = femu_dml_signature(c->strict, dml->insert, n, map != NULL, changes != NULL);
+  if (signature) {
+    const char *stage = dml->insert ? "insert(collection: Collection?, document_id: Expr?)" :
+        "upsert(transforms: Map[FieldPath, Expr], collection: Collection?, document_id: Expr?)";
+    const char *error = fs_fail_allocation(16) ? NULL :
+        signature == 1U ? fs_fmt(c->arena, "Stage '%s' does not support option(s) [transformations].", stage) :
+        signature == 2U ? fs_fmt(c->arena, "Stage '%s' takes %s argument(s), received %zu.", stage, dml->insert ? "[0..0]" : "[1..1]", n) :
+        fs_fmt(c->arena, "Stage '%s' requires a map for transforms.", stage);
+    if (!error) return fs_check_error(c, FEMU_SVC_ERR_OOM);
+    return fs_pipeline_invalid(c->svc, c->arena, femu_slice_from_cstr(error), (femu_slice_t){0}, false,
+                               c->status, c->reason, c->ct, c->out);
+  }
   if (!femu_dml_shape(n, map != NULL, changes != NULL, collection != NULL, dml->id != NULL,
                       opts ? opts->u.object_val.count : 0) ||
       (collection && (!path || path->kind != FEMU_JSON_STRING || !path->u.str_val.len)) ||
       (changes && !map) || (map && map->kind != FEMU_JSON_OBJECT) ||
       (dml->fields && dml->fields->kind != FEMU_JSON_OBJECT))
     return fs_check_error(c, FEMU_SVC_ERR_INVALID_ARGUMENT);
+  const femu_json_val_t *first_name = prefix->u.array_val.count ? fs_jget(&prefix->u.array_val.items[0], "name") : NULL;
+  bool known_source = first_name && first_name->kind == FEMU_JSON_STRING &&
+                      fs_is_source(first_name->u.str_val.ptr, first_name->u.str_val.len);
+  if (known_source && femu_dml_needs_transaction(c->strict, c->selector, timed)) {
+    const char *operation = dml->insert ? "Insert" : "Upsert";
+    const char *error = fs_fail_allocation(17) ? NULL : fs_fmt(c->arena,
+        "The non-transactional %s operation was rejected. Only the literals(...) input stage is allowed in a non-transactional context to guarantee atomicity.\n"
+        "\n"
+        "Firestore guarantees that all non-transactional writes are applied atomically by requiring that all stages reference only a single document at a time. For example the following is supported outside of a transaction:\n"
+        "\n"
+        "  literals({ name: \"joe\", age: 10 }, { name: \"bob\", age: 30 }, { name: \"alice\", age: 40 })\n"
+        "    | where(field(\"age\").lessThan(35))\n"
+        "    | add_fields(add(foo, 1) as foo)\n"
+        "    | %s(collection=\"newCol\")\n"
+        "  \n"
+        "Even though there are multiple different field transformations and filters, they all can be applied to a single document at one time. %s operations that have preconditions across multiple documents cannot be supported outside of a transaction while ensuring this document-level atomicity.\n"
+        "\n"
+        "To work around this, either refactor the %s operation to not require these stages, perform the entire %s operation within a transaction, or use the 'atomic' setting provided by the SDKs.",
+        operation, dml->insert ? "insert" : "upsert", operation, operation, operation);
+    if (!error) return fs_check_error(c, FEMU_SVC_ERR_OOM);
+    return fs_pipeline_error_detail(c->svc, c->arena, femu_slice_from_cstr(error), (femu_slice_t){0}, (femu_slice_t){0},
+                                    false, NULL, dml->insert, c->status, c->reason, c->ct, c->out);
+  }
+  if (timed) return fs_check_error(c, FEMU_SVC_ERR_INVALID_ARGUMENT);
   if (path) {
     dml->collection = path->u.str_val;
     if (memchr(dml->collection.ptr, 0, dml->collection.len)) return fs_check_error(c, FEMU_SVC_ERR_INVALID_ARGUMENT);
@@ -2340,7 +2379,7 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
       if (typed == 1U)
         return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr(detail), (femu_slice_t){0}, !producer, status, reason, ct, out);
       if (typed == 2U)
-        return fs_pipeline_error_detail(svc, arena, femu_slice_from_cstr(detail), wrong_type, (femu_slice_t){0}, false, NULL, status, reason, ct, out);
+        return fs_pipeline_error_detail(svc, arena, femu_slice_from_cstr(detail), wrong_type, (femu_slice_t){0}, false, NULL, false, status, reason, ct, out);
       bool unobserved = !strncmp(detail, "FS_TEXT_QUERY: ", 15);
       if (strict_profile && !unobserved && strncmp(detail, "FS_GEO_QUERY:", 13))
         unobserved = !fs_shape_recorded(shape_root, detail, producer != NULL);

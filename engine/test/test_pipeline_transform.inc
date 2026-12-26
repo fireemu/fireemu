@@ -1769,7 +1769,153 @@ static bool fsc_pb_get(const uint8_t *, size_t, unsigned, size_t, const uint8_t 
 #define DML_SOURCE "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/src\"}]},"
 #define DML_TARGET "{\"name\":\"insert\",\"options\":{\"collection\":{\"referenceValue\":\"/dst\"}}}"
 #define DML_END "]}}}"
+static FEMU_TEST_NOINLINE void test_fs_pipeline_dml_profiles(void) {
+  femu_cow_btree_t tree;
+  femu_btree_init(&tree);
+  femu_services_t svc;
+  CHECK(femu_services_init(&svc, &tree));
+  svc.profile.firestore_enterprise = true;
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 262144U));
+  femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  femu_slice_t body;
+#define DML_REQ(method,path,data) fsc_req(&svc, &arena, now, method, FSC_DOCS path, "", "owner", data, &body)
+#define DML_RUN(data) DML_REQ("POST",":executePipeline",data)
+  CHECK(DML_REQ("PATCH","/src/a","{\"fields\":{\"v\":{\"stringValue\":\"a\"}}}") == 200);
+  CHECK(DML_REQ("PATCH","/src/b","{\"fields\":{\"v\":{\"stringValue\":\"b\"}}}") == 200);
+  char req[1024];
+  enum { VALID, OPTION, ARITY, TYPE, MAP_OPTION, CONFLICT, NEW_TX };
+  /* Cover the full PICT product and both transaction selectors on each transport. */
+  for (unsigned scenario = 0; scenario < 8; ++scenario) {
+    bool strict = scenario & 1U, grpc = scenario & 2U, update = scenario & 4U;
+    for (unsigned shape = VALID; shape <= NEW_TX; ++shape) {
+      bool conflict = shape == CONFLICT;
+      if ((conflict && update) || (shape == MAP_OPTION && !update)) continue;
+      bool option_present = shape == OPTION || shape == MAP_OPTION;
+      svc.profile.kind = strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR;
+      const char *verb = update ? "upsert" : "insert";
+      bool map_arg = shape == ARITY ? !update : update && shape != OPTION && shape != TYPE;
+      bool invalid = shape == TYPE || shape == MAP_OPTION || (strict && shape <= ARITY);
+      const char *detail = conflict ? (strict ? "Document already exists: " FSC_NAME "/taken/b" : "Document already exists") :
+          option_present ? (strict ? "does not support option(s) [transformations]." : NULL) :
+          shape == ARITY ? (update ? "takes [1..1] argument(s), received 0." : "takes [0..0] argument(s), received 1.") :
+          shape == VALID ? (update ? "non-transactional Upsert" : "non-transactional Insert") : NULL;
+      const char *signature = update ? "Stage 'upsert(transforms: Map[FieldPath, Expr], collection: Collection?, document_id: Expr?)'" :
+          "Stage 'insert(collection: Collection?, document_id: Expr?)'";
+      if (conflict) CHECK(DML_REQ("PATCH","/taken/b","{}") == 200);
+      uint64_t seq = svc.mutation_seq;
+      if (!grpc) {
+        char selector[300] = "";
+        if (conflict) {
+          CHECK(DML_REQ("POST",":beginTransaction","{}") == 200);
+          femu_json_val_t begun;
+          CHECK(femu_json_parse(body,&arena,&begun) == FEMU_JSON_OK);
+          const femu_json_val_t *token = femu_json_object_get(&begun,femu_slice_from_cstr("transaction"));
+          CHECK(token && token->kind == FEMU_JSON_STRING);
+          snprintf(selector,sizeof(selector),"\"transaction\":\"%.*s\",",(int)token->u.str_val.len,token->u.str_val.ptr);
+        } else if (shape == NEW_TX) {
+          strcpy(selector,"\"newTransaction\":{\"readWrite\":{}},\"autoCommitTransaction\":true,");
+        }
+        snprintf(req,sizeof(req),"{%s\"structuredPipeline\":{\"pipeline\":{\"stages\":[%s,{\"name\":\"%s\",\"args\":[%s],\"options\":{%s}}]}}}",
+            selector, conflict ? "{\"name\":\"documents\",\"args\":[{\"referenceValue\":\"/src/a\"},{\"referenceValue\":\"/src/b\"}]}" :
+            "{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/empty\"}]}", verb,
+            map_arg ? "{\"mapValue\":{}}" : shape == TYPE ? "{\"stringValue\":\"bad\"}" : "",
+            conflict ? "\"collection\":{\"referenceValue\":\"/taken\"},\"document_id\":{\"fieldReferenceValue\":\"v\"}" :
+            option_present ? "\"transformations\":{\"mapValue\":{}}" : "");
+        unsigned code = DML_RUN(req);
+        CHECK(code == (conflict ? 409U : invalid ? 400U : 200U));
+        if (invalid || conflict) {
+          CHECK(fsc_has(body,conflict ? "ALREADY_EXISTS" : "INVALID_ARGUMENT"));
+          CHECK(!detail || fsc_has(body,detail));
+          if (strict && invalid && shape != VALID) CHECK(fsc_has(body,signature));
+        }
+      } else {
+        uint8_t val[64], option[96], stage[160], pipeline[256], wrapped[300], pb[400], *frame = NULL;
+        size_t sn = m5_pb_cstr(stage,1,conflict ? "documents" : "collection");
+        for (unsigned j = 0; j < (conflict ? 2U : 1U); ++j) {
+          size_t vn = m5_pb_cstr(val,5,conflict ? (j ? "/src/b" : "/src/a") : "/empty");
+          sn += m5_pb_bytes(stage+sn,2,val,vn);
+        }
+        size_t pn = m5_pb_bytes(pipeline,1,stage,sn);
+        sn = m5_pb_cstr(stage,1,verb);
+        if (map_arg || shape == TYPE) {
+          size_t vn = map_arg ? m5_pb_cstr(val,6,"") : m5_pb_cstr(val,17,"bad");
+          sn += m5_pb_bytes(stage+sn,2,val,vn);
+        }
+        for (unsigned j = 0; j < (conflict ? 2U : option_present); ++j) {
+          size_t on = m5_pb_cstr(option,1,conflict ? (j ? "document_id" : "collection") : "transformations");
+          size_t vn = conflict ? m5_pb_cstr(val,j ? 19 : 5,j ? "v" : "/taken") : m5_pb_cstr(val,6,"");
+          on += m5_pb_bytes(option+on,2,val,vn);
+          sn += m5_pb_bytes(stage+sn,3,option,on);
+        }
+        pn += m5_pb_bytes(pipeline+pn,1,stage,sn);
+        size_t wn = m5_pb_bytes(wrapped,1,pipeline,pn), rn = m5_pb_cstr(pb,1,"projects/p1/databases/(default)");
+        const char *message = NULL;
+        uint32_t status = 99;
+        size_t len = 0;
+        bool mutated = false;
+        if (conflict) {
+          CHECK(femu_services_dispatch_grpc_unary(&svc,femu_slice_from_cstr("/google.firestore.v1.Firestore/BeginTransaction"),
+              femu_slice_from_cstr("Bearer owner"),femu_slice_from_bytes(pb,rn),now,&arena,&status,&message,&body));
+          const uint8_t *token;
+          size_t tn;
+          CHECK(!status && fsc_pb_get(body.ptr,body.len,1,0,&token,&tn,NULL));
+          rn += m5_pb_bytes(pb+rn,5,token,tn);
+        } else if (shape == NEW_TX) {
+          const uint8_t rw[] = {0x1a,0};
+          rn += m5_pb_bytes(pb+rn,6,rw,sizeof(rw));
+          rn += m5_pb_varint_field(pb+rn,9,1);
+        }
+        rn += m5_pb_bytes(pb+rn,2,wrapped,wn);
+        CHECK(femu_services_dispatch_grpc_framed(&svc,femu_slice_from_cstr("/google.firestore.v1.Firestore/ExecutePipeline"),
+            femu_slice_from_cstr("Bearer owner"),femu_slice_from_bytes(pb,rn),now,&arena,&status,&message,&frame,&len,&mutated));
+        CHECK(status == (conflict ? FEMU_GRPC_ALREADY_EXISTS : invalid ? FEMU_GRPC_INVALID_ARGUMENT : 0U));
+        if (status) CHECK(!frame && !mutated && (!detail || (message && strstr(message,detail))));
+        if (strict && invalid && shape != VALID) CHECK(message && strstr(message,signature));
+        if (strict && shape == VALID) {
+          CHECK(message && strstr(message,"Only the literals(...) input stage is allowed"));
+          CHECK(strstr(message,update ? "upsert(collection=\"newCol\")" : "insert(collection=\"newCol\")"));
+        }
+        free(frame);
+      }
+      if (conflict) {
+        CHECK(svc.mutation_seq == seq && DML_REQ("GET","/taken/a","") == 404);
+        for (size_t k = 0; k < svc.tx_capacity; ++k) CHECK(!svc.txs[k].pipeline_count);
+      }
+    }
+  }
+  svc.profile.kind = FEMU_PROFILE_STRICT;
+  for (unsigned variant = 0; variant < 4; ++variant) {
+    bool update = variant & 1U, timed = variant & 2U;
+    uint64_t seq = svc.mutation_seq;
+    snprintf(req,sizeof(req),"%s%s{\"name\":\"%s\",%s\"options\":{\"collection\":{\"referenceValue\":\"/dst\"},\"document_id\":{\"fieldReferenceValue\":\"v\"}}}" DML_END,
+        timed ? "{\"readTime\":\"2026-08-29T12:01:00Z\"," : "{", &DML_SOURCE[1],
+        update ? "upsert" : "insert", update ? "\"args\":[{\"mapValue\":{}}]," : "");
+    CHECK(DML_RUN(req) == 400);
+    CHECK(fsc_has(body,update ? "non-transactional Upsert" : "non-transactional Insert"));
+    if (update) CHECK(!fsc_has(body,"\"details\""));
+    else CHECK(fsc_has(body,"\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\",\"reason\":\"NON_TRANSACTIONAL_INSERT_NOT_LINEARIZABLE\",\"domain\":\"firestore.googleapis.com\"}]"));
+    CHECK(svc.mutation_seq == seq);
+    CHECK(DML_REQ("GET","/dst/a","") == 404 && DML_REQ("GET","/dst/b","") == 404);
+  }
+  CHECK(DML_RUN("{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"literals\",\"args\":[]},{\"name\":\"insert\",\"options\":{\"collection\":{\"referenceValue\":\"/dst\"}}}]}}}") == 501);
+  CHECK(!fsc_has(body,"non-transactional Insert") && !fsc_has(body,"NON_TRANSACTIONAL_INSERT_NOT_LINEARIZABLE"));
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  extern void femu_test_fail_pipeline_allocation(unsigned site);
+  femu_test_fail_pipeline_allocation(16);
+  CHECK(DML_RUN(DML_SOURCE "{\"name\":\"upsert\"}" DML_END) == 500);
+  femu_test_fail_pipeline_allocation(17);
+  CHECK(DML_RUN(DML_SOURCE DML_TARGET DML_END) == 500);
+#endif
+#undef DML_RUN
+#undef DML_REQ
+  femu_arena_destroy(&arena);
+  femu_services_destroy(&svc);
+  femu_btree_destroy(&tree);
+}
+
 static FEMU_TEST_NOINLINE void test_fs_pipeline_dml(void) {
+  test_fs_pipeline_dml_profiles();
   /* PICT rows plus the remaining triples. */
   static const unsigned cases[][3] = {{0,0,0},{0,0,1},{1,1,1},{0,1,0},{1,0,0},{1,0,1},{0,1,1},{1,1,0}};
   for (size_t i = 0; i < sizeof(cases)/sizeof(*cases); ++i) {
@@ -1816,7 +1962,7 @@ static FEMU_TEST_NOINLINE void test_fs_pipeline_dml(void) {
 #define DML_MAP "{\"functionValue\":{\"name\":\"map\",\"args\":[{\"fieldReferenceValue\":\"v\"},{\"integerValue\":\"1\"}]}}"
 #define DML_ONE "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/one\"}]},"
       CHECK(DML_RUN("{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/src\"}]}]}}}") == 200);
-      CHECK(DML_RUN("{\"readTime\":\"2025-01-01T00:00:00Z\",\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/one\"}]}," DML_TARGET DML_END) == 400);
+      CHECK(DML_RUN("{\"readTime\":\"2026-08-29T12:01:00Z\",\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/one\"}]}," DML_TARGET DML_END) == 400);
       static const char *bad_outputs[] = {
         "{\"options\":{\"collection\":{\"stringValue\":\"/out\"}}}",
         "{\"options\":{\"collection\":{\"referenceValue\":\"\"}}}",
@@ -1838,10 +1984,19 @@ static FEMU_TEST_NOINLINE void test_fs_pipeline_dml(void) {
         CHECK(DML_RUN(DML_ONE "{\"name\":\"insert\",\"options\":{\"collection\":{\"referenceValue\":\"/out\"},\"documentId\":" DML_MAP "}}" DML_END) == 400);
       }
       svc.profile.kind = FEMU_PROFILE_STRICT;
-      CHECK(DML_RUN(DML_ONE "{\"name\":\"upsert\",\"options\":{\"collection\":{\"referenceValue\":\"/out\"}}}" DML_END) == 200);
+#define DML_TX_ONE "{\"newTransaction\":{\"readWrite\":{}},\"autoCommitTransaction\":true,\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/one\"}]},"
+      CHECK(DML_RUN(DML_TX_ONE "{\"name\":\"upsert\",\"args\":[{\"mapValue\":{}}],\"options\":{\"collection\":{\"referenceValue\":\"/out\"}}}" DML_END) == 200);
       CHECK(DML_REQ("GET","/out/__id7__","") == 200 && fsc_has(body,"key"));
-      CHECK(DML_RUN(DML_ONE "{\"name\":\"insert\",\"options\":{\"collection\":{\"referenceValue\":\"/out\"},\"documentId\":{\"stringValue\":\"__id07__\"}}}" DML_END) == 400);
+      CHECK(DML_RUN(DML_TX_ONE "{\"name\":\"insert\",\"options\":{\"collection\":{\"referenceValue\":\"/out\"},\"document_id\":{\"stringValue\":\"__id07__\"}}}" DML_END) == 400);
+      CHECK(DML_RUN(DML_TX_ONE "{\"name\":\"insert\",\"options\":{\"collection\":{\"referenceValue\":\"/out\"},\"document_id\":{\"stringValue\":\"canonical\"}}}" DML_END) == 200);
+      CHECK(DML_REQ("GET","/out/canonical","") == 200);
+#define DML_ALIAS DML_TX_ONE "{\"name\":\"insert\",\"options\":{\"collection\":{\"referenceValue\":\"/out\"},\"documentId\":{\"stringValue\":\"alias\"}}}" DML_END
+      CHECK(DML_RUN(DML_ALIAS) == 400);
       svc.profile.kind = FEMU_PROFILE_EMULATOR;
+      CHECK(DML_RUN(DML_ALIAS) == 200 && !fsc_has(body,"\"details\""));
+      CHECK(DML_REQ("GET","/out/alias","") == 200);
+#undef DML_ALIAS
+#undef DML_TX_ONE
       CHECK(DML_RUN(DML_ONE "{\"name\":\"insert\",\"options\":{\"collection\":{\"referenceValue\":\"/out\"},\"documentId\":{\"stringValue\":\"x/y/z\"}}}" DML_END) == 400);
       CHECK(DML_REQ("GET","/out/x/y/z","") == 404);
       CHECK(DML_RUN(DML_ONE "{\"name\":\"insert\",\"options\":{\"collection\":{\"referenceValue\":\"/out\"},\"documentId\":{\"integerValue\":\"1\"}}}" DML_END) == 400);
@@ -1849,7 +2004,7 @@ static FEMU_TEST_NOINLINE void test_fs_pipeline_dml(void) {
 #undef DML_MAP
       CHECK(DML_RUN(DML_SOURCE DML_TARGET DML_END) == 200);
       CHECK(fsc_has(body,"documents_modified") && fsc_has(body,"\"integerValue\":\"2\""));
-      CHECK(DML_RUN(DML_SOURCE "{\"name\":\"insert\"}" DML_END) == 409);
+      CHECK(DML_RUN(DML_SOURCE "{\"name\":\"insert\"}" DML_END) == 409 && !fsc_has(body,"\"details\""));
       CHECK(DML_RUN(DML_SOURCE "{\"name\":\"upsert\",\"options\":{\"collection\":{\"referenceValue\":\"/out\"},\"documentId\":{\"stringValue\":\"x/y\"}}}" DML_END) == 400);
       CHECK(DML_RUN(DML_SOURCE "{\"name\":\"upsert\",\"options\":{\"collection\":{\"referenceValue\":\"/out\"},\"unknown\":{\"booleanValue\":true}}}" DML_END) == 400);
       CHECK(DML_RUN(DML_SOURCE "{\"name\":\"upsert\",\"args\":[{\"mapValue\":{\"fields\":{\"processed\":{\"booleanValue\":true}}}}]}" DML_END) == 200);
@@ -1860,9 +2015,11 @@ static FEMU_TEST_NOINLINE void test_fs_pipeline_dml(void) {
       svc.rest_handoff = &minted;
       snprintf(req,sizeof(req),"{\"newTransaction\":{\"readWrite\":{}},%s",&(DML_SOURCE DML_COPY DML_END)[1]);
       CHECK(DML_RUN(req) == 200 && fsc_has(body,"transaction"));
-      CHECK(minted && minted == svc.txs[0].tx_id && svc.txs[0].pipeline_count == 2);
+      size_t slot = 0;
+      while (slot < svc.tx_capacity && svc.txs[slot].tx_id != minted) ++slot;
+      CHECK(minted && slot < svc.tx_capacity && svc.txs[slot].pipeline_count == 2);
       femu_services_cancel_rest_tx(&svc, minted);
-      CHECK(!svc.txs[0].pipeline_writes && !svc.txs[0].pipeline_count);
+      CHECK(!svc.txs[slot].pipeline_writes && !svc.txs[slot].pipeline_count);
       svc.rest_handoff = NULL;
       for (unsigned commit = 0; commit < 2; ++commit) {
         CHECK(DML_REQ("POST",":beginTransaction","{}") == 200);
