@@ -648,7 +648,8 @@ test("the capability and generated inventory describe recorded unnest and base64
     assert.ok(source.includes("recorded unnest"));
   }
   const unimplemented = json("spec/capabilities.json")["FS-PIPE-RPC-1"].unimplemented;
-  assert.ok(!unimplemented[0].includes("union, unnest, sample"));
+  const unimplementedText = unimplemented.join("\n");
+  assert.ok(!unimplementedText.includes("union, unnest, sample"));
   for (const name of [
     "array_slice",
     "array_first_n",
@@ -658,7 +659,7 @@ test("the capability and generated inventory describe recorded unnest and base64
     "maximum_n",
     "minimum_n",
   ])
-    assert.ok(unimplemented[1].includes(name));
+    assert.ok(unimplementedText.includes(name));
   assert.ok(!capabilities.includes("paths accept base64 values with line breaks"));
   assert.ok(capabilities.includes("recorded CR/LF and mixed alphabets"));
 });
