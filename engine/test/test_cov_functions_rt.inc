@@ -2264,7 +2264,7 @@ static FEMU_TEST_NOINLINE void test_cov_fn_rt_strict_loopback(void) {
   cov_fnrt_http_exchange(&srv, srv.bound_functions_port, "GET", "/demo-fnrts/us-central1/priv",
                          owner_hdr, NULL, g_cov_fnrt_resp, sizeof(g_cov_fnrt_resp));
   CHECK(cov_fnrt_status(g_cov_fnrt_resp) == 200U);
-  CHECK(strstr(cov_fnrt_body(g_cov_fnrt_resp), "\"xfp\":\"http\"") != NULL);
+  CHECK(strstr(cov_fnrt_body(g_cov_fnrt_resp), "\"xfp\":\"https\"") != NULL);
 
   /* Strict callable credential checks: multiple Authorization headers -> 401 HTML. */
   cov_fnrt_http_exchange(&srv, srv.bound_functions_port, "POST", "/demo-fnrts/us-central1/sc",
