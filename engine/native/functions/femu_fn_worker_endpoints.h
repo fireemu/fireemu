@@ -25,10 +25,10 @@ static inline bool femu_fn_worker_blocking_jwt(bool production, bool strict, boo
   return production || strict || python || !custom;
 }
 
-static inline uint32_t femu_fn_worker_marker(bool http, bool verified)
-  _ensures(return == ((http && verified) ? 1U : 0U))
+static inline uint32_t femu_fn_worker_marker(bool http, bool verified, bool python, bool custom)
+  _ensures(return == ((http && verified && !python && !custom) ? 1U : 0U))
 {
-  return http && verified ? 1U : 0U;
+  return http && verified && !python && !custom ? 1U : 0U;
 }
 
 static inline bool femu_fn_worker_allow_host(bool allowed, bool python, bool timezone)

@@ -544,6 +544,12 @@ static inline uint8_t srv_set_rules_gate(bool set_rules_path, uint8_t method, bo
   return 2U;
 }
 
+static inline bool srv_drop_request(bool fault, bool deferred, bool borrowed)
+  _ensures(return == (fault || (deferred && !borrowed)))
+{
+  return fault || (deferred && !borrowed);
+}
+
 /* Ignore inactive slots, defer borrowed connections, release all others. */
 static inline uint8_t srv_close_action(bool active, bool borrowed)
   _ensures(return == (!active ? 0 : borrowed ? 1 : 2))
