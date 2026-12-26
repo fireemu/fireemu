@@ -8,6 +8,10 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+### Added
+
+- Firestore Enterprise Native now supports local GeoPoint distance search over REST and gRPC. Strict mode requires a ready `geoSpec` index and an inclusive upper distance bound. Distances use a spherical approximation. `productionExact` returns `FS_GEO_UNOBSERVED` for geospatial searches.
+
 ## [1.1.12] - 2026-12-26
 
 ### Fixed

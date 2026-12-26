@@ -415,7 +415,9 @@ PUT /emulator/v1/projects/{project}/databases/{database}:securityRules
 
 ## Enterprise 文本搜索
 
-`firestore.indexes.json` 中受支持的文本定义（`searchConfig.textSpec`）会在 Enterprise 数据库上进入本地文本目录，并为 `collection(...).search({ query: documentMatches(...) })` 提供服务。搜索索引与普通查询规划保持分离。Standard 版仍接受有效的搜索索引配置但不提供搜索服务，并且不支持地理搜索。
+`firestore.indexes.json` 中受支持的文本定义（`searchConfig.textSpec`）会在 Enterprise 数据库上进入本地文本目录，并为 `collection(...).search({ query: documentMatches(...) })` 提供服务。搜索索引与普通查询规划保持分离。Standard 版仍接受有效的搜索索引配置但不提供搜索服务。
+
+要在 Enterprise 中进行地理搜索，请在索引的 `fields` 中声明字段，例如 `{"fieldPath":"location","searchConfig":{"geoSpec":{}}}`。`strict` 要求搜索字段具有 READY 状态的集合索引。`emulator` 可在没有索引时扫描。在搜索查询中使用 `lte(geo_distance(field("location"), point), meters)`。距离按 Haversine 公式计算，地球平均半径取 6,371,008.8 米。搜索会跳过缺失或非 GeoPoint 类型的字段。`strict` 仅接受 `lte` 及其别名 `less_than_or_equal`。只有 `emulator` 还接受 `lt`、`gt`、`gte` 及其完整名称，并允许用 `and` 或 `or` 组合距离条件。两种模式都支持一个距离排序条件、距离别名、偏移量和数量限制。
 
 本地 `fireemu-lexical-v1` 引擎使用确定性的 Unicode 规范化和分词、AND 词项、位置短语、排除项以及已索引字段限制。
 
@@ -513,7 +515,7 @@ strict 原生 gRPC 还会重现 `bit_not`、`bit_left_shift` 和 `bit_right_shif
 
 其他记录的验证优先级用例一致，并且对于捕获的有序 REST `collection_id` 类型错误，结构化的 `ErrorInfo` 会被保留。其他优先级组合和模糊的原生映射顺序仍受限制。
 
-捕获的原生 gRPC `geo_distance` select 调用（带两个有效的地理点）会返回其仅限搜索的 `INVALID_ARGUMENT` 诊断；地理搜索仍不在此管道兼容性声明范围内。
+只有 `emulator` 支持在投影和排序中单独使用 `geo_distance`。`strict` 和 `productionExact` 对 `search` 之外的调用返回 `INVALID_ARGUMENT`。在 `search` 内，`productionExact` 会以 `FS_GEO_UNOBSERVED` 拒绝地理查询。
 
 在两种 profile 中，记录的对整数进行的嵌套聚合标量 `sum` 调用会返回 `INVALID_ARGUMENT`，并附带生产环境的 `array_sum` 诊断：expected Array, got LONG。请向该标量调用提供数组；其他参数形式保留其现有的限制。
 
@@ -597,7 +599,7 @@ strict 原生 gRPC 还会重现 `bit_not`、`bit_left_shift` 和 `bit_right_shif
 
 ### Enterprise 范围
 
-- 文本搜索使用本地引擎，没有词干提取、同义词扩展、拼写纠错或语言自动检测，并且不支持地理搜索。参见 [Enterprise 文本搜索](#enterprise-文本搜索)。
+- 文本搜索使用本地引擎，没有词干提取、同义词扩展、拼写纠错或语言自动检测。同一查询不能混用文本和地理搜索条件。参见 [Enterprise 文本搜索](#enterprise-文本搜索)。
 - 管道涵盖有限的读取操作子集，只有记录的请求形式被声明为与生产环境兼容。参见 [Enterprise 管道](#enterprise-管道)和[限制](../../compatibility/limitations/)。
 
 ### 生产环境验证

@@ -50,7 +50,7 @@ static bool fs_pg_map_entry(femu_slice_t pb, femu_slice_t *key, femu_slice_t *en
 static bool fs_pg_call(svc_buf_t *out, femu_slice_t pb, unsigned depth);
 static bool fs_pg_pipeline(svc_buf_t *out, femu_slice_t pb, unsigned depth);
 
-static bool fs_pg_value_impl(svc_buf_t *out, femu_slice_t pb, unsigned depth, bool sort) {
+static bool fs_pg_value_impl(svc_buf_t *out, femu_slice_t pb, unsigned depth, bool sort, bool distance) {
   if (!femu_pg_message(depth, pb.len)) return false;
   uint32_t pos = 0U; grpc_pb_field_t f, value = {0}; bool found = false;
   while (pos < pb.len) {
@@ -67,7 +67,7 @@ static bool fs_pg_value_impl(svc_buf_t *out, femu_slice_t pb, unsigned depth, bo
         while (offset < f.bytes.len) {
           grpc_pb_field_t item;
           if ((offset && !sbuf_put_byte(out, ',')) || !grpc_pb_next_field(f.bytes, &offset, &item) ||
-              !femu_pg_subfield(item.number, item.wire_type, 1U) || !fs_pg_value_impl(out, item.bytes, depth + 1, false)) return false;
+              !femu_pg_subfield(item.number, item.wire_type, 1U) || !fs_pg_value_impl(out, item.bytes, depth + 1, false, false)) return false;
         }
         return sbuf_puts(out, "]}}");
       }
@@ -77,6 +77,15 @@ static bool fs_pg_value_impl(svc_buf_t *out, femu_slice_t pb, unsigned depth, bo
         return sbuf_puts(out, "{\"pipelineValue\":") && fs_pg_pipeline(out, f.bytes, depth + 1U) && sbuf_put_byte(out, '}');
       }
       femu_value_t literal;
+      /* JSON cannot encode nonfinite doubles. Keep them invalid until profile validation. */
+      if (distance && f.number == 8U) {
+        pb_raw_value_t raw;
+        if (femu_pb_decode_raw_value(pb, out->arena, false, &raw) != FEMU_CODEC_OK || raw.active_fno != 8U) return false;
+        literal.kind = FEMU_VAL_GEOPOINT;
+        literal.u.geopoint_val.latitude = isfinite(raw.u.gp.lat) ? raw.u.gp.lat : 999.0;
+        literal.u.geopoint_val.longitude = isfinite(raw.u.gp.lng) ? raw.u.gp.lng : 999.0;
+        return write_value_json(out, &literal);
+      }
       return femu_pb_decode_firestore_value(pb, out->arena, &literal) == FEMU_CODEC_OK &&
              write_value_json(out, &literal);
     }
@@ -93,13 +102,13 @@ static bool fs_pg_value_impl(svc_buf_t *out, femu_slice_t pb, unsigned depth, bo
     if (!fs_pg_map_entry(f.bytes, &key, &entry) || (count++ && !sbuf_put_byte(out, ',')) || !sbuf_put_json_str(out, key) ||
         !sbuf_put_byte(out, ':')) return false;
     bool direction = sort && femu_slice_eq(key, femu_slice_from_cstr("direction"));
-    if (!fs_pg_value_impl(out, entry, depth + 1U, direction)) return false;
+    if (!fs_pg_value_impl(out, entry, depth + 1U, direction, false)) return false;
   }
   return sbuf_puts(out, "}}}");
 }
 
 static bool fs_pg_value(svc_buf_t *out, femu_slice_t pb, unsigned depth) {
-  return fs_pg_value_impl(out, pb, depth, false);
+  return fs_pg_value_impl(out, pb, depth, false, false);
 }
 
 /* Stage and Function share name, repeated args and the options map on the wire. */
@@ -122,8 +131,9 @@ static bool fs_pg_call(svc_buf_t *out, femu_slice_t pb, unsigned depth) {
     if (!grpc_pb_next_field(pb, &pos, &f)) return false;
     if (f.number != 2U) continue;
     if (count++ && !sbuf_put_byte(out, ',')) return false;
-    if (sort) {
-      if (!fs_pg_value_impl(out, f.bytes, depth, true)) return false;
+    bool distance = femu_slice_eq(name, femu_slice_from_cstr("geo_distance"));
+    if (sort || distance) {
+      if (!fs_pg_value_impl(out, f.bytes, depth, sort, distance)) return false;
     } else if (!fs_pg_value(out, f.bytes, depth)) return false;
   }
   if (!sbuf_put_byte(out, ']')) return false;

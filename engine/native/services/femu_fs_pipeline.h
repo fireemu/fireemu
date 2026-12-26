@@ -3,6 +3,10 @@
 
 #include "femu_services.h"
 
+enum { SEARCH_TEXT = 1, SEARCH_GEO = 2 };
+/* Start at a stage at depth zero. Recursive calls visit function nodes. */
+unsigned femu_pipeline_search_kinds(const femu_json_val_t *node, unsigned depth);
+
 /* Keep acquisition and transaction range tracking in the owning service. */
 typedef struct femu_pipeline_env {
   femu_arena_t *arena;

@@ -463,9 +463,26 @@ static bool fs_pipeline_recorded_member(const femu_json_val_t *root, const femu_
  * A recorded refusal includes the entire BadRequest. Other strict errors carry only the description. */
 static bool fs_shape_recorded(const femu_json_val_t *root, const char *message, bool grpc);
 
+static const char *fs_pipeline_decode_problem(const femu_json_val_t *node, unsigned depth, bool call, bool *geo_error, bool defer_options);
+
 static bool fs_pipeline_wire_error(femu_services_t *svc, femu_arena_t *arena, const femu_json_val_t *root,
-                                   const femu_json_val_t *stages, uint16_t *status, const char **reason,
+                                   const femu_json_val_t *stages, size_t stage_count, bool grpc, const char **problem,
+                                   uint16_t *status, const char **reason,
                                    const char **ct, femu_slice_t *out) {
+  /* Classify invalid distance coordinates before the generic TYPE_DOUBLE refusal. */
+  for (size_t i = 0; !*problem && i < stage_count; ++i) {
+    const femu_json_val_t *step = &stages->u.array_val.items[i];
+    bool defer = svc->profile.production_exact && (femu_pipeline_search_kinds(step, 0) & SEARCH_GEO);
+    bool geo_error = false;
+    *problem = fs_pipeline_decode_problem(step, 0, true, &geo_error, defer);
+    if (geo_error) {
+      char message[128];
+      snprintf(message, sizeof(message), "FS_GEO_QUERY: %s", *problem);
+      return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr(message), femu_slice_from_cstr(""), false, status, reason, ct, out);
+    }
+    /* gRPC already decoded all other literals. */
+    if (grpc) *problem = NULL;
+  }
   bool strict = svc->profile.kind == FEMU_PROFILE_STRICT;
   bool recorded = strict && root->kind == FEMU_JSON_OBJECT && fs_pipeline_recorded_member(root, stages);
   bool unobserved = femu_pipeline_envelope_status(strict, recorded) == 501U;
@@ -648,7 +665,7 @@ static const char *fs_pipeline_type_tag_problem(const femu_json_val_t *fields, b
 
 /* Walk Value containers only. A user map key may itself be a discriminator.
  * Wire types, timestamps and base64 have already passed the transcoder. */
-static const char *fs_pipeline_decode_problem(const femu_json_val_t *node, unsigned depth, bool call) {
+static const char *fs_pipeline_decode_problem(const femu_json_val_t *node, unsigned depth, bool call, bool *geo_error, bool defer_options) {
   if (!node) return NULL;
   if (!call) {
     bool object = node->kind == FEMU_JSON_OBJECT;
@@ -668,11 +685,17 @@ static const char *fs_pipeline_decode_problem(const femu_json_val_t *node, unsig
   const femu_json_val_t *map = fn ? fs_jget(fn, "options") : call ? NULL :
       fs_jget(femu_pipeline_get(node, "mapValue"), "fields");
   for (size_t i = 0; list && list->kind == FEMU_JSON_ARRAY && i < list->u.array_val.count; ++i) {
-    const char *error = fs_pipeline_decode_problem(&list->u.array_val.items[i], depth, nested != NULL);
+    const char *error = fs_pipeline_decode_problem(&list->u.array_val.items[i], depth, nested != NULL, geo_error, false);
+    if (error && geo_error && !call && fn && !strncmp(error, "geoPointValue", 13)) {
+      const femu_json_val_t *name = fs_jget(fn, "name");
+      if (name && name->kind == FEMU_JSON_STRING && fs_stage_is(name->u.str_val, "geo_distance")) *geo_error = true;
+    }
     if (error) return error;
   }
+  /* Exact geospatial options are refused by search_stage before evaluation. */
+  if (defer_options) return NULL;
   for (size_t i = 0; map && map->kind == FEMU_JSON_OBJECT && i < map->u.object_val.count; ++i) {
-    const char *error = fs_pipeline_decode_problem(map->u.object_val.members[i].value, depth, false);
+    const char *error = fs_pipeline_decode_problem(map->u.object_val.members[i].value, depth, false, geo_error, false);
     if (error) return error;
   }
   return NULL;
@@ -680,7 +703,7 @@ static const char *fs_pipeline_decode_problem(const femu_json_val_t *node, unsig
 
 #ifdef FEMU_TEST_ALLOC_COUNTERS
 const char *femu_test_pipeline_depth(const femu_json_val_t *value, unsigned depth) {
-  return fs_pipeline_decode_problem(value, depth, false);
+  return fs_pipeline_decode_problem(value, depth, false, NULL, false);
 }
 #endif
 
@@ -1060,7 +1083,7 @@ static bool fs_stage_problem(femu_services_t *svc, femu_arena_t *arena, const fe
         break;
       }
     }
-    if (signature) return false;
+    if (signature || (search && (femu_pipeline_search_kinds(step, 0) & SEARCH_GEO))) return false;
     if (!*msg && opts && opts->kind == FEMU_JSON_OBJECT) {
       for (size_t j = 0; j < opts->u.object_val.count; ++j) {
         const femu_json_member_t *entry = opts->u.object_val.members + j;
@@ -1252,8 +1275,14 @@ typedef struct fs_alias_scope {
   femu_slice_t name;
 } fs_alias_scope_t;
 
+/* Search options have a separate expression checker. Preserve recorded arity errors. */
+#define FEMU_GEO_PLACEMENT "The 'geo_distance' function can only be used in the search(...) stage."
 static femu_svc_err_t fs_check_function_arity(const fs_function_spec_t *spec, femu_slice_t op,
-    size_t argc, bool strict, femu_arena_t *arena, femu_slice_t *message) {
+    size_t argc, bool strict, bool exact, femu_arena_t *arena, femu_slice_t *message) {
+  if ((strict || exact) && argc == 2 && fs_stage_is(op, "geo_distance")) {
+    *message = femu_slice_from_cstr(FEMU_GEO_PLACEMENT);
+    return FEMU_SVC_ERR_INVALID_ARGUMENT;
+  }
   uint32_t problem = femu_fs_arity_problem(argc, spec->low, spec->high, fs_stage_is(op, "array_reverse"),
                                            fs_stage_is(op, "map"), fs_stage_is(op, "map_set"));
   if (problem == 1U) {
@@ -1291,7 +1320,7 @@ static femu_svc_err_t fs_check_function_arity(const fs_function_spec_t *spec, fe
 
 /* A literal container never introduces another operand, even inside a function. */
 typedef struct {
-  bool strict, grpc, predicate, defer_constant;
+  bool strict, grpc, predicate, defer_constant, production_exact;
   unsigned value_depth;
   femu_slice_t wrong_type;
 } fs_operand_check_t;
@@ -1470,7 +1499,7 @@ static femu_svc_err_t fs_decode_operand(const femu_json_val_t *expr, femu_arena_
     return fs_function_refusal(arena, op, true, message);
   size_t argc = args && args->kind == FEMU_JSON_ARRAY ? args->u.array_val.count : 0;
   const fs_function_spec_t *spec = &fs_pipeline_functions[n-1];
-  femu_svc_err_t arity = fs_check_function_arity(spec, op, argc, strict, arena, message);
+  femu_svc_err_t arity = fs_check_function_arity(spec, op, argc, strict, check->production_exact, arena, message);
   if (arity != FEMU_SVC_OK) return arity;
   bool exists = argc == 1U && fs_stage_is(op, "exists"), absent = argc == 1U && fs_stage_is(op, "is_absent");
   if (femu_operand_reference(argc, exists, absent, (exists || absent) && fs_value_payload(args->u.array_val.items, "fieldReferenceValue")))
@@ -1655,6 +1684,12 @@ static femu_svc_err_t fs_prepare_expressions(const femu_json_val_t *step, femu_a
   femu_slice_t op = name->u.str_val;
   check->predicate = fs_stage_is(op, "where");
   size_t count = args && args->kind == FEMU_JSON_ARRAY ? args->u.array_val.count : 0;
+  /* Short comparison names such as lte are search-only and have no scalar signature. */
+  if (check->predicate && (strict || check->production_exact) && count == 1U &&
+      (femu_pipeline_search_kinds(fs_value_payload(args->u.array_val.items, "functionValue"), 1) & SEARCH_GEO)) {
+    *message = femu_slice_from_cstr(FEMU_GEO_PLACEMENT);
+    return FEMU_SVC_ERR_INVALID_ARGUMENT;
+  }
   bool sort = fs_stage_is(op, "sort");
   if (femu_plan_sort(sort, args != NULL, args && args->kind == FEMU_JSON_NULL, args && args->kind == FEMU_JSON_ARRAY,
                      count, sort && count && fs_pipeline_empty_options(step, 2U))) {
@@ -1892,14 +1927,15 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
       fs_pipeline_member(opts, "explainOptions", "explain_options") || fs_pipeline_member(opts, "explain", NULL))
     return fs_pipeline_error(svc, arena, femu_slice_from_cstr("explainOptions is not supported on ExecutePipeline"),
                              (femu_slice_t){0}, true, NULL, status, reason, ct, out);
-  if (fs_pipeline_wire_error(svc, arena, &root, stages, status, reason, ct, out)) return true;
+  size_t stage_count = stages && stages->kind == FEMU_JSON_ARRAY ? stages->u.array_val.count : 0U;
+  const char *problem = NULL;
+  if (fs_pipeline_wire_error(svc, arena, &root, stages, stage_count, producer != NULL, &problem, status, reason, ct, out)) return true;
   if (producer && producer->input->kind == FS_READ_TIME && producer->input->commit)
     return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr("auto_commit_transaction requires a transaction or new_transaction consistency selector"),
                                femu_slice_from_cstr(""), !producer, status, reason, ct, out);
   if (!producer && fs_pipeline_bytes_problem(&root))
     return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr(kFsPayloadInvalid), femu_slice_from_cstr(""), true,
                                status, reason, ct, out);
-  size_t stage_count = stages && stages->kind == FEMU_JSON_ARRAY ? stages->u.array_val.count : 0U;
   const femu_json_val_t *read_time = NULL, *existing = NULL, *options_tx = NULL;
   const femu_json_val_t *options = fs_pipeline_member(structured, "options", NULL);
   bool option_map = options && options->kind == FEMU_JSON_OBJECT;
@@ -1909,10 +1945,7 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
       object ? pipeline->u.object_val.count : 0U, stages != NULL, stages && (stages->kind == FEMU_JSON_ARRAY || stages->kind == FEMU_JSON_NULL));
   bool oom = false;
   bool strict_profile = svc->profile.kind == FEMU_PROFILE_STRICT;
-  const char *problem = NULL;
-  for (size_t i = 0; !producer && !problem && i < stage_count; ++i)
-    problem = fs_pipeline_decode_problem(&stages->u.array_val.items[i], 0, true);
-  if (!producer && !problem) problem = fs_pipeline_decode_problem(structured, 0, true);
+  if (!producer && !problem) problem = fs_pipeline_decode_problem(structured, 0, true, NULL, false);
   for (size_t i = 0U; i < stage_count && !problem && !oom; ++i) {
     const femu_json_val_t *step = &stages->u.array_val.items[i];
     const femu_json_val_t *op = fs_pipeline_member(step, "name", NULL);
@@ -1922,7 +1955,8 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
     if (femu_result_skip(i, spec && spec->signature, list, list ? args->u.array_val.count : 0U, spec ? spec->count : 0U,
                          spec && fs_stage_is(op->u.str_val, "remove_fields"))) continue;
     problem = fs_pipeline_args_problem(step, true, false, arena, &oom, strict_profile);
-    if (!problem && !oom) problem = fs_pipeline_options_problem(&stages->u.array_val.items[i], arena, &oom, strict_profile);
+    if (!problem && !oom && !(svc->profile.production_exact && (femu_pipeline_search_kinds(step, 0) & SEARCH_GEO)))
+      problem = fs_pipeline_options_problem(step, arena, &oom, strict_profile);
   }
   if (!problem && !oom) problem = fs_pipeline_options_problem(structured, arena, &oom, strict_profile);
   if (oom) return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, status, reason, ct, out);
@@ -2142,13 +2176,13 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
       if (typed == 2U)
         return fs_pipeline_error_detail(svc, arena, femu_slice_from_cstr(detail), wrong_type, (femu_slice_t){0}, false, NULL, status, reason, ct, out);
       bool unobserved = !strncmp(detail, "FS_TEXT_QUERY: ", 15);
-      if (strict_profile && !unobserved)
+      if (strict_profile && !unobserved && strncmp(detail, "FS_GEO_QUERY:", 13))
         unobserved = !fs_shape_recorded(shape_root, detail, producer != NULL);
       return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr(detail), femu_slice_from_cstr(""), !producer && unobserved, status, reason, ct, out);
     }
     if (err == FEMU_SVC_ERR_FAILED_PRECONDITION) {
       svc->fs_err_detail_code = err;
-      svc->fs_err_detail = "FS_TEXT_INDEX: a READY collection text index is required";
+      svc->fs_err_detail = detail;
       if (producer) producer->admission = err;
     }
     if (err != FEMU_SVC_OK) return reply_svc_err_stream(svc, err, arena, status, reason, ct, out);

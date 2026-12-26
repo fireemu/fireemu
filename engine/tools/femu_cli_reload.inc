@@ -12,7 +12,7 @@ static bool up_install_indexes(femu_services_t *svc, femu_slice_t db, femu_slice
   if (note) {
     fputs("note: ", stderr);
     femu_diagnostic_text(stderr, path);
-    fprintf(stderr, ": %zu search %s (searchConfig) loaded outside ordinary query planning: supported Enterprise text definitions are available to local lexical search; geo search remains unsupported\n",
+    fprintf(stderr, ": %zu search %s (searchConfig) loaded outside ordinary query planning: Enterprise supports local text and GeoPoint distance searches\n",
             searches, note == 1 ? "index" : "indexes");
   }
   return true;

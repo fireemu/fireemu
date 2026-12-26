@@ -60,11 +60,11 @@ native/services/femu_fs_grpc.inc	write_stream_step	75
 native/services/femu_fs_managed_export.c	femu_fs_managed_read_overall	42
 native/services/femu_fs_managed_export.c	me_decode_entity_map	66
 native/services/femu_fs_managed_export.c	me_decode_prop	64
-native/services/femu_fs_pipeline.c	binary_value	73
+native/services/femu_fs_pipeline.c	binary_value	69
 native/services/femu_fs_pipeline.c	eval	184
 native/services/femu_fs_pipeline.c	reduce	40
 native/services/femu_fs_pipeline.c	search	40
-native/services/femu_fs_pipeline.c	transform	57
+native/services/femu_fs_pipeline.c	transform	51
 native/services/femu_fs_pipeline.c	unary_value	60
 native/services/femu_fs_query.inc	fs_consume_query	96
 native/services/femu_fs_query.inc	parse_json_structured_query	68
@@ -74,7 +74,7 @@ native/services/femu_fs_tx_batch.inc	fs_list_documents	80
 native/services/femu_fs_tx_batch.inc	rest_list_documents	41
 native/services/femu_fs_tx_batch.inc	stage_write_batch	101
 native/services/femu_pipeline_exec.inc	fs_decode_operand	48
-native/services/femu_pipeline_exec.inc	fs_pipeline_evaluate	126
+native/services/femu_pipeline_exec.inc	fs_pipeline_evaluate	125
 native/services/femu_pipeline_exec.inc	fs_stage_problem	64
 native/services/femu_pipeline_grpc.inc	grpc_execute_pipeline	43
 native/services/femu_remote_config_http.c	native_payload	52

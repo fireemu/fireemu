@@ -415,7 +415,9 @@ Das Profil `emulator` behält das Verhalten des offiziellen Emulators bei: Eine 
 
 ## Enterprise-Textsuche
 
-Unterstützte Textdefinitionen in `firestore.indexes.json` (`searchConfig.textSpec`) gelangen in Enterprise-Datenbanken in den lokalen Textkatalog und bedienen `collection(...).search({ query: documentMatches(...) })`. Suchindizes bleiben von der gewöhnlichen Abfrageplanung getrennt. Die Standard Edition akzeptiert weiterhin eine gültige Suchindex-Konfiguration, ohne die Suche zu bedienen, und die Geo-Suche wird nicht unterstützt.
+Unterstützte Textdefinitionen in `firestore.indexes.json` (`searchConfig.textSpec`) gelangen in Enterprise-Datenbanken in den lokalen Textkatalog und bedienen `collection(...).search({ query: documentMatches(...) })`. Suchindizes bleiben von der gewöhnlichen Abfrageplanung getrennt. Die Standard Edition akzeptiert weiterhin eine gültige Suchindex-Konfiguration, ohne die Suche zu bedienen.
+
+Für die Geo-Suche in Enterprise gibst du unter `fields` im Index ein Feld wie `{"fieldPath":"location","searchConfig":{"geoSpec":{}}}` an. Das Profil `strict` setzt für das durchsuchte Feld einen Sammlungsindex im Zustand READY voraus. Das Profil `emulator` kann die Sammlung ohne Index durchsuchen. Verwende `lte(geo_distance(field("location"), point), meters)` in der Suchabfrage. Die Entfernung wird mit der Haversine-Formel und einem mittleren Erdradius von 6.371.008,8 Metern berechnet. Die Suche überspringt fehlende Felder und Werte, die keine GeoPoints sind. Das Profil `strict` akzeptiert nur `lte` und den Alias `less_than_or_equal`. Nur `emulator` unterstützt zusätzlich `lt`, `gt`, `gte`, deren Langformen und Kombinationen von Entfernungsbedingungen mit `and` oder `or`. Beide Profile unterstützen ein einzelnes Sortierkriterium nach Entfernung, Aliasse für Entfernungen, Offset und Limit.
 
 Die lokale Engine `fireemu-lexical-v1` verwendet deterministische Unicode-Normalisierung und Wortsegmentierung, UND-Terme, positionsabhängige Phrasen, Ausschlüsse und Einschränkungen auf indizierte Felder.
 
@@ -513,7 +515,7 @@ Strict natives gRPC bildet außerdem die aufgezeichneten Fehler `INTERNAL` für 
 
 Weitere aufgezeichnete Fälle der Validierungspriorität stimmen überein, und strukturiertes `ErrorInfo` bleibt für den erfassten geordneten REST-Typfehler bei `collection_id` erhalten. Andere Rangfolge-Kombinationen und mehrdeutige native Map-Reihenfolge bleiben gesperrt.
 
-Der erfasste native gRPC-Select-Aufruf `geo_distance` mit zwei gültigen Geo-Punkten liefert seine Diagnose `INVALID_ARGUMENT`, die nur für die Suche gilt; die Geo-Suche bleibt außerhalb dieser Kompatibilitätsaussage zu Pipelines.
+Nur `emulator` unterstützt `geo_distance` als eigenständigen Ausdruck in Projektionen und Sortierungen. Die Profile `strict` und `productionExact` lehnen Aufrufe außerhalb von `search` mit `INVALID_ARGUMENT` ab. Innerhalb von `search` lehnt `productionExact` Geoabfragen mit `FS_GEO_UNOBSERVED` ab.
 
 In beiden Profilen liefert der aufgezeichnete verschachtelte skalare Aufruf von Aggregat-`sum` auf einer Ganzzahl `INVALID_ARGUMENT` mit der Diagnose `array_sum` der Produktion: expected Array, got LONG. Übergeben Sie diesem skalaren Aufruf ein Array; andere Argumentformen behalten ihre bestehenden Sperren.
 
@@ -597,7 +599,7 @@ Die Produktion hat keine dieser Grenzen. Jede ist in ihrem Abschnitt beschrieben
 
 ### Umfang von Enterprise
 
-- Die Textsuche verwendet eine lokale Engine ohne Stemming, Synonymerweiterung, Tippfehlerkorrektur und automatische Spracherkennung, und die Geo-Suche wird nicht unterstützt. Siehe [Enterprise-Textsuche](#enterprise-textsuche).
+- Die Textsuche verwendet eine lokale Engine ohne Stemming, Synonymerweiterung, Tippfehlerkorrektur und automatische Spracherkennung. Eine Abfrage darf Text- und Geoprädikate nicht kombinieren. Siehe [Enterprise-Textsuche](#enterprise-textsuche).
 - Pipelines decken eine begrenzte Teilmenge von Leseoperationen ab, und nur aufgezeichnete Anfrageformen werden als mit der Produktion kompatibel beansprucht. Siehe [Enterprise-Pipelines](#enterprise-pipelines) und [Einschränkungen](../../compatibility/limitations/).
 
 ### Verifikation gegen die Produktion

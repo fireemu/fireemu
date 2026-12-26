@@ -416,7 +416,9 @@ PUT /emulator/v1/projects/{project}/databases/{database}:securityRules
 
 ## Enterpriseのテキスト検索
 
-`firestore.indexes.json`（`searchConfig.textSpec`）でサポートされているテキスト定義は、Enterpriseデータベースのローカルテキストカタログに登録され、`collection(...).search({ query: documentMatches(...) })`を処理します。検索インデックスは、通常のクエリプランニングとは別のままです。Standardエディションでは、有効な検索インデックス設定を引き続き受け付けますが、検索は処理せず、ジオ検索は未対応です。
+`firestore.indexes.json`（`searchConfig.textSpec`）でサポートされているテキスト定義は、Enterpriseデータベースのローカルテキストカタログに登録され、`collection(...).search({ query: documentMatches(...) })`を処理します。検索インデックスは、通常のクエリプランニングとは別のままです。Standardエディションでは、有効な検索インデックス設定を引き続き受け付けますが、検索は実行しません。
+
+Enterpriseの地理検索では、インデックスの`fields`に`{"fieldPath":"location","searchConfig":{"geoSpec":{}}}`などを指定します。`strict`では検索対象フィールドにREADY状態のコレクションインデックスが必要です。`emulator`ではインデックスなしでも走査できます。検索条件には`lte(geo_distance(field("location"), point), meters)`を使います。距離は地球の平均半径を6,371,008.8メートルとしてハバーサイン公式で計算します。対象フィールドがない場合や値がGeoPoint以外の場合はスキップします。`strict`で使えるのは`lte`と別名の`less_than_or_equal`だけです。`emulator`ではさらに`lt`、`gt`、`gte`とその正式名、距離条件の`and`や`or`による組み合わせが使えます。どちらも距離による並べ替え1件、距離の別名、オフセット、件数制限に対応します。
 
 ローカルの`fireemu-lexical-v1`エンジンは、決定的なUnicode正規化と単語分割、AND条件の語、位置情報付きのフレーズ、除外、インデックス付きフィールドの制限を使用します。
 
@@ -514,7 +516,7 @@ strictのネイティブgRPCは、`bit_not`、`bit_left_shift`、`bit_right_shif
 
 記録された検証の優先順位のケースがさらに一致し、取得された順序付きのRESTの`collection_id`の型エラーについては、構造化された`ErrorInfo`が保持されます。それ以外の優先順位の組み合わせと、曖昧なネイティブのマップ順序は、引き続き制限されています。
 
-取得されたネイティブgRPCの、2つの有効なジオポイントを持つ`geo_distance`のselect呼び出しは、検索専用の`INVALID_ARGUMENT`診断を返します。ジオ検索は、このパイプラインの互換性の主張の範囲外のままです。
+射影や並べ替えで単独の`geo_distance`を使えるのは`emulator`だけです。`strict`と`productionExact`は`search`外の呼び出しに`INVALID_ARGUMENT`を返します。`productionExact`は`search`内の地理検索を`FS_GEO_UNOBSERVED`で拒否します。
 
 どちらのプロファイルでも、記録された、ネストした集計の整数に対するスカラー`sum`の呼び出しは、本番の`array_sum`診断（expected Array, got LONG）とともに`INVALID_ARGUMENT`を返します。そのスカラー呼び出しには配列を渡してください。それ以外の引数の形式は、既存の制限を維持します。
 
@@ -598,7 +600,7 @@ strictのネイティブgRPCは、`bit_not`、`bit_left_shift`、`bit_right_shif
 
 ### Enterpriseの範囲
 
-- テキスト検索は、ステミング、同義語展開、タイプミス訂正、言語の自動判別のないローカルエンジンを使用し、ジオ検索は未対応です。[Enterpriseのテキスト検索](#enterpriseのテキスト検索)を参照してください。
+- テキスト検索は、ステミング、同義語展開、タイプミス訂正、言語の自動判別のないローカルエンジンを使用します。1つのクエリでテキスト検索と地理検索の条件を混在させることはできません。[Enterpriseのテキスト検索](#enterpriseのテキスト検索)を参照してください。
 - パイプラインがカバーするのは読み取り操作の限られたサブセットで、本番との互換性を主張するのは、記録されたリクエストの形式だけです。[Enterpriseパイプライン](#enterpriseパイプライン)と[制限事項](../../compatibility/limitations/)を参照してください。
 
 ### 本番検証
