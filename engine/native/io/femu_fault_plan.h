@@ -10,6 +10,8 @@ typedef struct femu_fault_plan femu_fault_plan_t;
 typedef struct {
   unsigned grpc, copies;
   uint64_t delay;
+  bool delayed_commit;
+  femu_i128_t after;
   uint16_t http;
   const char *status, *message;
   bool drop, dead_letter, crash;

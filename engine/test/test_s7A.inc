@@ -1433,6 +1433,59 @@ static FEMU_TEST_NOINLINE void test_s7a_rules_read_firestore(void) {
       "rules_version = '2';\nservice firebase.storage {\n  match /b/{bucket}/o {\n    match /gated/{file} {\n      allow read: if "
       "firestore.exists(/databases/(default)/documents/flags/open)\n                  && "
       "firestore.get(/databases/(default)/documents/flags/open).data.open == true;\n    }\n  }\n}";
+  w1_env_t traced;
+  s7a_open_gated(&traced, true, "rules_version = '2'; service firebase.storage { match /b/{bucket}/o/gated/{file} { "
+      "allow read: if firestore.get(/databases/(default)/documents/flags/open).data.open == true; } }", "a.txt");
+  FILE *capture = tmpfile();
+  int saved = dup(STDERR_FILENO);
+  const char *env = getenv("FIREEMU_TRACE_RULES");
+  char *prior = env ? strdup(env) : NULL;
+  CHECK(capture && saved >= 0 && dup2(fileno(capture), STDERR_FILENO) >= 0);
+  setenv("FIREEMU_TRACE_RULES", "1", 1);
+  CHECK(w1_storage(&traced, "GET", "/v0/b/p1.appspot.com/o/gated%2Fa.txt", "alt=media", NULL, "") == 403U);
+  s7a_flag(&traced, "open", "false");
+  CHECK(w1_storage(&traced, "GET", "/v0/b/p1.appspot.com/o/gated%2Fa.txt", "alt=media", NULL, "") == 403U);
+  env = getenv("FIREEMU_TRACE_STORAGE");
+  char *storage_prior = env ? strdup(env) : NULL;
+  setenv("FIREEMU_TRACE_RULES", "0", 1);
+  setenv("FIREEMU_TRACE_STORAGE", "0", 1);
+  CHECK(w1_storage(&traced, "GET", "/v0/b/p1.appspot.com/o/gated%2Fa.txt", "alt=media", NULL, "") == 403U);
+  setenv("FIREEMU_TRACE_STORAGE", "1", 1);
+  const char *conditions[] = {
+    "firestore.get(/databases/(default)/documents/flags/$(file)) != null",
+    "firestore.get(/databases/(default)/documents/flags/open) != null && firestore.get(/databases/(default)/documents/flags/$('a/b')) != null",
+    "firestore.get(/databases/(default)/documents/flags/$('')) != null",
+    "request.auth.uid == 'x'",
+    "firestore.get(/databases/(default)/documents/flags/$('x\\u001b\\u007f')) != null",
+    "firestore.get(/databases/(default)/documents/flags/absent) == null"
+  };
+  for (size_t i = 0; i < sizeof(conditions)/sizeof(*conditions); ++i) {
+    char rules[512];
+    snprintf(rules, sizeof(rules), "rules_version = '2'; service firebase.storage { match /b/{bucket}/o/gated/{file} { allow read: if %s; } }", conditions[i]);
+    CHECK(femu_services_set_storage_rules(&traced.e.svc, femu_slice_from_cstr(rules), NULL, NULL) == FEMU_CEL_OK);
+    CHECK(w1_storage(&traced, "GET", "/v0/b/p1.appspot.com/o/gated%2Fa.txt", "alt=media", NULL, "") == (i == 5 ? 200U : 403U));
+  }
+  if (storage_prior) setenv("FIREEMU_TRACE_STORAGE", storage_prior, 1);
+  else unsetenv("FIREEMU_TRACE_STORAGE");
+  free(storage_prior);
+  fflush(stderr);
+  CHECK(dup2(saved, STDERR_FILENO) >= 0);
+  close(saved);
+  if (prior) setenv("FIREEMU_TRACE_RULES", prior, 1);
+  else unsetenv("FIREEMU_TRACE_RULES");
+  free(prior);
+  rewind(capture);
+  char log[512] = {0};
+  CHECK(fread(log, 1, sizeof(log)-1, capture) > 0);
+  fclose(capture);
+  CHECK(!strcmp(log, "[storage rules] firestore.get missing /databases/(default)/documents/flags/open\n"
+                     "[storage rules] condition false /databases/(default)/documents/flags/open\n"
+                     "[storage rules] firestore.get missing /databases/(default)/documents/flags/<dynamic>\n"
+                     "[storage rules] firestore.get invalid path\n"
+                     "[storage rules] firestore.get invalid path\n"
+                     "[storage rules] condition error\n"
+                     "[storage rules] firestore.get missing /databases/(default)/documents/flags/<dynamic>\n"));
+  w1_close(&traced);
   for (int strict = 1; strict >= 0; strict--) {
     g_s7a_strict = strict;
     w1_env_t x;

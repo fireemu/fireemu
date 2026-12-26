@@ -28,9 +28,20 @@ uint8_t femu_cel_step_kleene_binop(bool is_or, uint8_t lhs4, uint8_t rhs4)
   return 2U;
 }
 
+/* A missing get takes precedence over a false comparison against null. */
+static inline uint8_t femu_cel_storage_trace(bool enabled, bool missing, uint8_t result)
+  _requires(result <= 3U)
+  _ensures(return == (!enabled || result == 1 ? 0 : missing ? 1 : result == 0 ? 2 : 3))
+{
+  if (!enabled || result == 1U) return 0U;
+  if (missing) return 1U;
+  return result == 0U ? 2U : 3U;
+}
+
 /* The whole file is visible to PAL: scripts/verify-pal.sh translates only the functions it lists
  * (--only-function), so the rest needs no guard. */
 
+#include "femu_diagnostic.h"
 #include <errno.h>
 #include <math.h>
 #include <stdio.h>
@@ -1987,6 +1998,7 @@ static bool emit_bc(femu_cel_ruleset_t *rs,
   return true;
 }
 
+static femu_slice_t format_path_canonical(const femu_cel_val_t *pv, femu_arena_t *arena);
 static bool compile_body(femu_cel_ruleset_t *rs, uint32_t scope_id, const cel_ast_expr_t *e);
 
 /* Preorder indices describe the tree even for branches that never run. All jumps to the end of an
@@ -2008,6 +2020,23 @@ static bool compile_expr_bc(femu_cel_ruleset_t *rs, uint32_t scope_id, const cel
   uint32_t id = rs->expression_count++;
   uint32_t entry = rs->code_count;
   if (!compile_body(rs, scope_id, e)) return false;
+  /* A get has no regex operand. Use its spare slot for a source-only path label. */
+  cel_bc_inst_t *last = &rs->code[rs->code_count - 1U];
+  if (last->op == BC_CALL_METHOD && e->kind == CEL_AST_CALL && last->argc == 1U &&
+      e->u.call_v.args[0]->kind == CEL_AST_PATH &&
+      femu_slice_eq(e->u.call_v.callee->u.member_v.name, femu_slice_from_cstr("get"))) {
+    const cel_ast_expr_t *path = e->u.call_v.args[0];
+    size_t n = path->u.path_v.count;
+    femu_slice_t *parts = femu_arena_alloc(&rs->arena, n * sizeof(*parts));
+    if (!parts) return false;
+    for (size_t i = 0; i < n; ++i) {
+      const cel_path_seg_t *seg = &path->u.path_v.segs[i];
+      parts[i] = seg->kind == CEL_PSEG_LITERAL ? seg->text : femu_slice_from_cstr("<dynamic>");
+    }
+    femu_cel_val_t display = {.kind = FEMU_CEL_VAL_PATH, .u.path_v = {.segs = parts, .count = n}};
+    femu_slice_t label = format_path_canonical(&display, &rs->arena);
+    if (!label.ptr || !add_str_const(rs, label, &last->b)) return false;
+  }
   rs->code[entry].b = id;
   rs->positions[id] = (femu_cel_position_t){e->line, e->col, e->start, e->end, rs->expression_count};
   return emit_bc(rs, BC_OBSERVE, 0U, 0U, id, 0U, NULL);
@@ -3179,6 +3208,10 @@ typedef struct {
   uint32_t expr_max;
   uint32_t doc_reads_used;
   uint32_t doc_reads_max;
+  /* Keep only the last get path, stopping at the first missing document in this allow. */
+  femu_slice_t trace_get;
+  bool trace_invalid;
+  bool trace_missing;
   /* The hard error being unwound is the document-access budget (`RULES-DOC-ACCESS-*`), which ends only its allow. */
   bool doc_budget_hit;
   /* An allow ran out of the document-access budget: the request is refused unless a later allow grants it. */
@@ -3196,7 +3229,7 @@ typedef struct {
 static femu_cel_val_t eval_doc_access(cel_vm_t *vm,
                                       const femu_cel_val_t *path_arg,
                                       bool after_write,
-                                      bool want_exists_bool) {
+                                      bool want_exists_bool, uint32_t trace_operand) {
   if (path_arg->kind != FEMU_CEL_VAL_PATH) {
     return make_soft_err();
   }
@@ -3204,8 +3237,13 @@ static femu_cel_val_t eval_doc_access(cel_vm_t *vm,
   if (path_arg->u.path_v.count != 0U && path_arg->u.path_v.segs == NULL) return make_soft_err();
   for (size_t i = 0U; i < path_arg->u.path_v.count; i++) {
     femu_slice_t segment = path_arg->u.path_v.segs[i];
-    if (segment.len == 0U || memchr(segment.ptr, '/', segment.len) != NULL)
+    if (segment.len == 0U || memchr(segment.ptr, '/', segment.len) != NULL) {
+      if (!want_exists_bool && vm->req->service == FEMU_CEL_SERVICE_STORAGE && !vm->trace_missing) {
+        vm->trace_get = (femu_slice_t){0};
+        vm->trace_invalid = true;
+      }
       return want_exists_bool ? make_bool_val(false) : (femu_cel_val_t){.kind = FEMU_CEL_VAL_NULL};
+    }
   }
   /* Not a read: a path that is no document is refused before it is charged or cached (`eval.rs` `read_document`). */
   if (vm->req->non_document_access_fails && vm->req->service == FEMU_CEL_SERVICE_FIRESTORE) {
@@ -3219,6 +3257,13 @@ static femu_cel_val_t eval_doc_access(cel_vm_t *vm,
   femu_slice_t cpath = format_path_canonical(path_arg, vm->arena);
   if (cpath.ptr == NULL) return make_hard_err();
 
+  if (vm->req->service == FEMU_CEL_SERVICE_STORAGE && !want_exists_bool && !vm->trace_missing) {
+    vm->trace_get = femu_slice_from_cstr("<dynamic>");
+    if (trace_operand != UINT32_MAX) {
+      const cel_const_t *label = &vm->rs->consts[trace_operand];
+      vm->trace_get = femu_slice_from_bytes(label->u.ptr, label->len);
+    }
+  }
   uint32_t slot = after_write ? 1U : 0U;
   cel_doc_cache_entry_t *found_entry = NULL;
   /* `RULES-DOC-ACCESS` counts distinct document paths: `get(p)` and `getAfter(p)` share 1 access (`eval.rs:4020`)! */
@@ -3276,19 +3321,19 @@ static femu_cel_val_t eval_global_builtin(cel_vm_t *vm,
                                           uint16_t argc) {
   if (femu_slice_eq(name, femu_slice_from_cstr("exists")) && argc == 1U) {
     if (vm->req->service != FEMU_CEL_SERVICE_FIRESTORE) return make_soft_err();
-    return eval_doc_access(vm, &args[0], false, true);
+    return eval_doc_access(vm, &args[0], false, true, UINT32_MAX);
   }
   if (femu_slice_eq(name, femu_slice_from_cstr("get")) && argc == 1U) {
     if (vm->req->service != FEMU_CEL_SERVICE_FIRESTORE) return make_soft_err();
-    return eval_doc_access(vm, &args[0], false, false);
+    return eval_doc_access(vm, &args[0], false, false, UINT32_MAX);
   }
   if (femu_slice_eq(name, femu_slice_from_cstr("existsAfter")) && argc == 1U) {
     if (vm->req->service != FEMU_CEL_SERVICE_FIRESTORE) return make_soft_err();
-    return eval_doc_access(vm, &args[0], true, true);
+    return eval_doc_access(vm, &args[0], true, true, UINT32_MAX);
   }
   if (femu_slice_eq(name, femu_slice_from_cstr("getAfter")) && argc == 1U) {
     if (vm->req->service != FEMU_CEL_SERVICE_FIRESTORE) return make_soft_err();
-    return eval_doc_access(vm, &args[0], true, false);
+    return eval_doc_access(vm, &args[0], true, false, UINT32_MAX);
   }
   /* `debug(x)` is `x` (`eval.rs:5090`); a user function of that name is resolved before */
   if (femu_slice_eq(name, femu_slice_from_cstr("debug"))) {
@@ -3360,7 +3405,7 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
                                        femu_slice_t mname,
                                        const femu_cel_val_t *args,
                                        uint16_t argc,
-                                       uint32_t regex_slot) {
+                                       uint32_t method_operand) {
   /* Namespace calls (`math.*`, `hashing.*`, `duration.*`, `timestamp.*`, `latlng.*`, `firestore.*`) */
   if (recv->kind == FEMU_CEL_VAL_NAMESPACE) {
     switch (recv->u.ns_id) {
@@ -3541,10 +3586,12 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
       case CEL_NS_FIRESTORE: {
         if (vm->req->service != FEMU_CEL_SERVICE_STORAGE) return make_soft_err();
         if (argc == 1U && femu_slice_eq(mname, femu_slice_from_cstr("get"))) {
-          return eval_doc_access(vm, &args[0], false, false);
+          femu_cel_val_t value = eval_doc_access(vm, &args[0], false, false, method_operand);
+          vm->trace_missing |= value.kind == FEMU_CEL_VAL_NULL;
+          return value;
         }
         if (argc == 1U && femu_slice_eq(mname, femu_slice_from_cstr("exists"))) {
-          return eval_doc_access(vm, &args[0], false, true);
+          return eval_doc_access(vm, &args[0], false, true, UINT32_MAX);
         }
         return make_soft_err();
       }
@@ -3617,8 +3664,8 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
       }
       femu_re2_prog_t dyn_prog;
       const femu_re2_prog_t *prog = NULL;
-      if (regex_slot < vm->rs->regex_count) {
-        prog = &vm->rs->regexes[regex_slot];
+      if (method_operand < vm->rs->regex_count) {
+        prog = &vm->rs->regexes[method_operand];
       } else {
         femu_re2_err_t compiled = femu_re2_compile_wtf8(args[0].u.slice_v, &dyn_prog);
         if (compiled != FEMU_RE2_OK) return compiled == FEMU_RE2_ERR_OOM ? make_hard_err() : make_soft_err();
@@ -3658,8 +3705,8 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
       }
       femu_re2_prog_t dyn_prog;
       const femu_re2_prog_t *prog = NULL;
-      if (regex_slot < vm->rs->regex_count) {
-        prog = &vm->rs->regexes[regex_slot];
+      if (method_operand < vm->rs->regex_count) {
+        prog = &vm->rs->regexes[method_operand];
       } else {
         femu_re2_err_t compiled = femu_re2_compile_wtf8(args[0].u.slice_v, &dyn_prog);
         if (compiled != FEMU_RE2_OK) return compiled == FEMU_RE2_ERR_OOM ? make_hard_err() : make_soft_err();
@@ -3937,7 +3984,7 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
          !femu_cel_abstract_kind((uint32_t)args[1].kind))) {
       femu_cel_val_t closed = *recv;
       closed.kind = FEMU_CEL_VAL_MAP;
-      return eval_method_call(vm, &closed, mname, args, argc, regex_slot);
+      return eval_method_call(vm, &closed, mname, args, argc, method_operand);
     }
     return make_soft_err();
   }
@@ -5180,11 +5227,28 @@ static uint8_t match_pattern_step(cel_vm_t *vm,
             if (!coverage->evaluated_line && root < coverage->size)
               coverage->evaluated_line = coverage->positions[root].line;
           }
+          vm->trace_get = (femu_slice_t){0};
+          vm->trace_invalid = false;
+          vm->trace_missing = false;
           femu_cel_val_t r = run_vm_at(vm, mb->allows[a].cond_pc);
           /* An abort returns before the condition's final observation instruction. */
           if (r.kind == FEMU_CEL_VAL_HARD_ERR && vm->req->coverage)
             observe(vm->req->coverage, vm->rs->code[mb->allows[a].cond_pc].b, r);
           uint8_t r4 = val_to_kleene4(&r);
+          if (vm->req->service == FEMU_CEL_SERVICE_STORAGE) {
+            const char *rules = getenv("FIREEMU_TRACE_RULES"), *storage = getenv("FIREEMU_TRACE_STORAGE");
+            bool enabled = (rules && *rules && strcmp(rules, "0")) || (storage && *storage && strcmp(storage, "0"));
+            uint8_t trace = femu_cel_storage_trace(enabled, vm->trace_missing, r4);
+            if (trace) {
+              const char *reason = vm->trace_invalid ? "firestore.get invalid path" :
+                                   trace == 1U ? "firestore.get missing" : trace == 2U ? "condition false" : "condition error";
+              femu_slice_t path = vm->trace_get;
+              if (path.ptr && femu_cel_room(0, path.len, 2147483647U))
+                femu_diagnostic_line("[storage rules] %s %.*s", reason, (int)path.len, (const char *)path.ptr);
+              else
+                femu_diagnostic_line("[storage rules] %s", reason);
+            }
+          }
           uint32_t outcome = femu_cel_allow_outcome(r4, vm->doc_budget_hit);
           if (outcome != 0U) {
             /* Reference `eval.rs` `walk_items` and `stops_request`: running out of the document-access budget is an

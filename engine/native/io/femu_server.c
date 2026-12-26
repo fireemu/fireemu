@@ -336,15 +336,19 @@ static femu_clock_err_t publish_clock_transition(femu_server_t *srv, femu_vclock
 }
 
 /* Dispatch can hold an outbox record or stream slot. Notify observers only after dispatch returns. */
-void femu_server_fault_delay(femu_server_t *srv, int64_t seconds) {
+bool femu_server_fault_delay(femu_server_t *srv, int64_t seconds, femu_i128_t *before, femu_i128_t *after) {
   femu_i128_t reading = os_monotonic_ns();
   femu_vclock_t trial = srv->clock;
   char rfc[FEMU_RFC3339_MAX_BYTES];
-  if (femu_vclock_advance(&trial, femu_i128_from_sec_nanos(seconds, 0), reading) == FEMU_CLOCK_OK &&
+  *before = *after = femu_vclock_sample(&trial, reading);
+  if (seconds > 0 && femu_vclock_advance(&trial, femu_i128_from_sec_nanos(seconds, 0), reading) == FEMU_CLOCK_OK &&
       femu_format_control_instant(femu_vclock_sample(&trial, reading), rfc) == FEMU_CLOCK_OK) {
     srv->clock = trial;
     srv->fault_clock_changed = true;
+    *after = femu_vclock_sample(&trial, reading);
+    return true;
   }
+  return false;
 }
 
 femu_clock_err_t femu_server_advance_clock(femu_server_t *srv, femu_i128_t delta, char rfc[FEMU_RFC3339_MAX_BYTES]) {
@@ -3145,7 +3149,7 @@ static void handle_storage_port_http1(femu_server_t *srv, femu_conn_t *c, const 
   srv->services.current_remote_peer = c->remote_peer;
   /* Log only the path, never the query (which can contain a download token). */
   const char *trace = getenv("FIREEMU_TRACE_STORAGE");
-  if (trace != NULL && trace[0] != '\0') {
+  if (trace != NULL && trace[0] != '\0' && strcmp(trace, "0") != 0) {
     femu_slice_t path = req->path_raw;
     size_t skip = femu_storage_log_offset(path.ptr, path.len);
     femu_diagnostic_line("[storage] %.*s %.*s", (int)req->method.len, (const char *)req->method.ptr,

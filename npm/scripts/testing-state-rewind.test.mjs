@@ -333,7 +333,16 @@ test('a delay fault moves the virtual clock instead of waiting', { skip: !hasBin
   const world = await createTestWorld({ binaryPath, services: ['firestore'], clockStart: '2026-01-01T00:00:00Z' });
   try {
     await world.faults.set([{ match: { operation: 'firestore.commit', nth: 1 }, action: { type: 'delay', seconds: 90 } }]);
-    assert.equal(await commit(world, 'delayed'), 200);
+    const response = await fetch(
+      `${world.endpoints.firestore.url}/v1/projects/${world.projectId}/databases/(default)/documents/items?documentId=delayed`,
+      { method: 'POST', headers: { authorization: 'Bearer owner', 'content-type': 'application/json' }, body: '{"fields":{}}' },
+    );
+    assert.equal(response.status, 200);
+    const { fired } = await world.faults.get();
+    assert.equal(fired.length, 1);
+    assert.equal(fired[0].before, '2026-01-01T00:00:00Z');
+    assert.equal(fired[0].after, '2026-01-01T00:01:30Z');
+    assert.equal((await response.json()).updateTime, fired[0].after);
     assert.equal((await world.clock.now()).toISOString(), '2026-01-01T00:01:30.000Z');
   } finally {
     await world.dispose();
