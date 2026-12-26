@@ -35,7 +35,7 @@ const bom = {
     {
       type: "data",
       name: "mime-types",
-      version: "2.1.35",
+      version: "3.0.2",
       licenses: [{ license: { id: "MIT" } }],
     },
     {

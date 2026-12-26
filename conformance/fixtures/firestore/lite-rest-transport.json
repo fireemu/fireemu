@@ -89,7 +89,7 @@
       "oracle": {
         "thrown": true,
         "code": "permission-denied",
-        "message": "Request failed with error: \nfalse for 'create' @ L20, false for 'update' @ L20"
+        "message": "Request failed with error: \nfalse for 'update' @ L20"
       },
       "testd": {
         "thrown": true,

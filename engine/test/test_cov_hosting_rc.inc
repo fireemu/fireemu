@@ -347,7 +347,8 @@ static FEMU_TEST_NOINLINE void test_cov_hosting_rc_hosting_config_and_helpers(vo
   /* MIME lookups (compressible, non-compressible, mixed case, unknown, no extension). */
   {
     bool comp = true;
-    CHECK(!strcmp(femu_hosting_mime("app.js", &comp), "application/javascript; charset=utf-8") && comp);
+    CHECK(!strcmp(femu_hosting_mime("app.js", &comp), "text/javascript; charset=utf-8") && comp);
+    CHECK(!strcmp(femu_hosting_mime("app.mjs", &comp), "text/javascript; charset=utf-8") && comp);
     CHECK(!strcmp(femu_hosting_mime("data.JSON", &comp), "application/json; charset=utf-8") && comp);
     CHECK(!strcmp(femu_hosting_mime("style.css", &comp), "text/css; charset=utf-8") && comp);
     CHECK(!strcmp(femu_hosting_mime("icon.ico", &comp), "image/vnd.microsoft.icon") && comp);

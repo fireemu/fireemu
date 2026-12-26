@@ -113,7 +113,7 @@ export async function request(port, test) {
 }
 
 async function official() {
-  assert.equal(JSON.parse(await readFile(firebasePackage, "utf8")).version, "15.28.2");
+  assert.equal(JSON.parse(await readFile(firebasePackage, "utf8")).version, "16.0.1");
   const manifest = JSON.parse(await readFile(resolve(fixtureRoot, "manifest.json"), "utf8"));
   for (const path of manifest.files.filter((p) => p.startsWith("public")))
     await utimes(resolve(fixtureRoot, path), 946684800, 946684800);
@@ -262,7 +262,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       resolve(fixtureRoot, "official.json"),
       JSON.stringify(
         {
-          pin: "firebase-tools@15.28.2",
+          pin: "firebase-tools@16.0.1",
           stack:
             "actual superstatic strict + Hosting init/functions/run middleware and init template, synthetic project config",
           inputs: {

@@ -32,7 +32,7 @@ function hasLoadedTaskProvider(sourceDir) {
   }
 }
 
-function shouldHideTaskEmulatorFlag(explicitUnbundled, sourceDir) {
+function shouldHideTaskEmulatorFlag(explicitUnbundled, sourceDir, store) {
   let frames;
   try {
     const { stackTraceLimit, prepareStackTrace } = Error;
@@ -58,10 +58,14 @@ function shouldHideTaskEmulatorFlag(explicitUnbundled, sourceDir) {
   if (TASK_PROVIDER_RE.test(callerFile)) return true;
   if (explicitUnbundled === true) return false;
   if (explicitUnbundled === undefined) {
-    if (hasLoadedTaskProvider(sourceDir)) return false;
+    if (store.sdkObserved || hasLoadedTaskProvider(sourceDir)) return false;
     for (let i = 1; i < frames.length; i++) {
       const f = (frames[i]?.getFileName() ?? frames[i]?.getScriptNameOrSourceURL() ?? "").replaceAll("\\", "/");
-      if (FIREBASE_SDK_LIB_RE.test(f)) return false;
+      if (FIREBASE_SDK_LIB_RE.test(f)) {
+        // ESM providers are absent from require.cache. A timer in onInit loses the SDK stack.
+        store.sdkObserved = true;
+        return false;
+      }
     }
   }
   return true;
@@ -77,7 +81,7 @@ export function installTaskAuthEnvironment(target = process, {
     get: (env, prop) => {
       const store = scope.getStore();
       if (prop === "FUNCTIONS_EMULATOR" && store?.hideNext) {
-        if (!shouldHideTaskEmulatorFlag(hasUnbundledSdk, sourceDir)) return env[prop];
+        if (!shouldHideTaskEmulatorFlag(hasUnbundledSdk, sourceDir, store)) return env[prop];
         store.hideNext = false;
         return undefined;
       }

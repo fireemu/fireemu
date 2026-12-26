@@ -1155,7 +1155,7 @@ export async function productionDeps({ root: givenRoot } = {}) {
       const cli = JSON.parse(
         await readFile(join(CONFORMANCE, "node_modules/firebase-tools/package.json"), "utf8"),
       );
-      if (cli.version !== "15.28.2") throw new Error("pinned firebase-tools 15.28.2 is required");
+      if (cli.version !== "16.0.1") throw new Error("pinned firebase-tools 16.0.1 is required");
       const corpus = profile.build();
       if (corpusManifest(corpus).corpusSha256 !== profile.corpusSha256)
         throw new Error("the corpus is not the pinned one");

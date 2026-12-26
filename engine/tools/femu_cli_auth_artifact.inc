@@ -37,7 +37,7 @@ static const char k_artifact_auth[] = "auth_export";
 static const char k_artifact_accounts[] = "accounts.json";
 static const char k_artifact_config[] = "config.json";
 static const char k_artifact_settings[] = "fireemu-auth-settings.json";
-static const char k_artifact_manifest_json[] = "{\"auth\":{\"path\":\"auth_export\",\"version\":\"15.28.2\"},\"version\":\"15.28.2\"}";
+static const char k_artifact_manifest_json[] = "{\"auth\":{\"path\":\"auth_export\",\"version\":\"16.0.1\"},\"version\":\"16.0.1\"}";
 static bool artifact_write_project_json(const femu_auth_artifact_project_t *project, char *buf, size_t cap) {
   const char *literal[] = {"false", "true"};
   int n = snprintf(buf, cap, "{\"client\":{\"permissions\":{\"disabledUserDeletion\":%s,\"disabledUserSignup\":%s}},"

@@ -397,7 +397,7 @@ export async function requiredSourceDigests(readSource = (file) => readFile(join
   const cliPackage = JSON.parse(
     (await readSource("../node_modules/firebase-tools/package.json")).toString("utf8"),
   );
-  if (cliPackage.version !== "15.28.2") throw new Error("pinned Firebase CLI 15.28.2 is required");
+  if (cliPackage.version !== "16.0.1") throw new Error("pinned Firebase CLI 16.0.1 is required");
   const corpus = JSON.parse((await readSource("corpus.json")).toString("utf8"));
   validateCorpus(corpus);
   return corpus;
@@ -1250,7 +1250,7 @@ export async function cleanupTarget(
         await log("function-deleted", `${functionUrl(target)}; Firebase CLI completed`);
       } else {
         // A spec is deleted by its exact resource: `functions:delete <name>` also deletes a codebase
-        // of that name and every `<name>-*` function (firebase-tools 15.28.2).
+        // of that name and every `<name>-*` function (firebase-tools 16.0.1).
         if (!current.functionAbsent) {
           await deleteFunctionExact(control, target, pause);
           await log("function-deleted", `${functionUrl(target)}; exact delete completed`);
@@ -1784,7 +1784,7 @@ export async function recordProduction() {
         }
         await logChange(
           "service-identity-generation-possible",
-          "Firebase CLI 15.28.2 v2 deploy invokes Pub/Sub and Eventarc generateServiceIdentity; direct creation readback is unavailable",
+          "Firebase CLI 16.0.1 v2 deploy invokes Pub/Sub and Eventarc generateServiceIdentity; direct creation readback is unavailable",
         );
       } catch (error) {
         outcome = "stopped-needs-review";

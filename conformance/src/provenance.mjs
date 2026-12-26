@@ -160,7 +160,7 @@ ${provenance.cached.length === 0 ? "_none (the recorder downloaded them into a c
 
 - Node: \`${provenance.node}\`
 - Platform: \`${provenance.platform}\`
-- Java: required by the Firestore emulator; the recorder fails rather than skipping if it is absent.
+- The Firestore emulator requires Java 25 or later.
 
 ## Corpus
 

@@ -11,7 +11,7 @@
         "checkedOn": "2026-09-07",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/fixtures/auth/identity-toolkit-error-shapes.json#unknown-method",
         "approvalRecord": "conformance/PRODUCTION-GAP-FOLLOWUP-2026-09-07.md"
@@ -24,12 +24,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://firebase.google.com/docs/app-check/custom-resource-backend",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/fixtures/appcheck/exchange-and-jwks.json#exchange-a-registered-debug-secret",
         "approvalRecord": "capability manifest APPCHECK-DEBUG-EXCHANGE-1 (crates/fireemu/src/control.rs); docs/specifications/firebase-app-check.md section 10.1"
@@ -42,12 +42,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://firebase.google.com/docs/app-check/custom-resource-backend",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/fixtures/appcheck/exchange-and-jwks.json#exchange-an-unknown-secret",
         "approvalRecord": "capability manifest APPCHECK-DEBUG-EXCHANGE-1 (crates/fireemu/src/control.rs); docs/specifications/firebase-app-check.md section 17"
@@ -60,12 +60,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://firebase.google.com/docs/app-check/custom-resource-backend",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/fixtures/appcheck/exchange-and-jwks.json#exchange-a-limited-use-token",
         "approvalRecord": "capability manifest APPCHECK-REPLAY-1 (crates/fireemu/src/control.rs); docs/specifications/firebase-app-check.md sections 17 and 23"
@@ -78,12 +78,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://firebase.google.com/docs/app-check/custom-resource-backend",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/fixtures/appcheck/exchange-and-jwks.json#jwks",
         "approvalRecord": "capability manifest APPCHECK-JWKS-1 (crates/fireemu/src/control.rs); docs/specifications/firebase-app-check.md section 10.2"
@@ -96,12 +96,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://firebase.google.com/docs/app-check/custom-resource-backend",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/fixtures/appcheck/unenforced-header-matrix.json#firestore-rest-valid-token",
         "approvalRecord": "conformance/ORACLE.md, \"What the oracle cannot answer\""
@@ -114,12 +114,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://firebase.google.com/docs/app-check/custom-resource-backend",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/fixtures/appcheck/unenforced-header-matrix.json#auth-signup-valid-token",
         "approvalRecord": "conformance/ORACLE.md, \"What the oracle cannot answer\""
@@ -132,12 +132,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://firebase.google.com/docs/app-check/custom-resource-backend",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/fixtures/appcheck/unenforced-header-matrix.json#storage-metadata-valid-token",
         "approvalRecord": "conformance/ORACLE.md, \"What the oracle cannot answer\""
@@ -150,12 +150,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://firebase.google.com/docs/app-check/cloud-functions",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/fixtures/appcheck/unenforced-header-matrix.json#callable-unenforcing-valid-token",
         "approvalRecord": "capability manifest APPCHECK-FUNCTIONS-1 (crates/fireemu/src/control.rs); docs/specifications/firebase-app-check.md section 13.4"
@@ -168,12 +168,12 @@
         "kind": "intentional-local-policy",
         "sourceUrls": [
           "https://firebase.google.com/docs/app-check/cloud-functions",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/fixtures/appcheck/unenforced-header-matrix.json#callable-unenforcing-unverifiable-token",
         "approvalRecord": "capability manifest APPCHECK-FUNCTIONS-1 (crates/fireemu/src/control.rs); docs/specifications/firebase-app-check.md section 13.4"
@@ -186,12 +186,12 @@
         "kind": "intentional-local-policy",
         "sourceUrls": [
           "https://firebase.google.com/docs/app-check/cloud-functions",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/fixtures/appcheck/unenforced-header-matrix.json#callable-unenforcing-duplicate-fields",
         "approvalRecord": "capability manifest APPCHECK-FUNCTIONS-1 (crates/fireemu/src/control.rs); docs/specifications/firebase-app-check.md section 7.3"
@@ -204,12 +204,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://firebase.google.com/docs/app-check/cloud-functions",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/fixtures/appcheck/unenforced-header-matrix.json#callable-enforcing-valid-token",
         "approvalRecord": "capability manifest APPCHECK-FUNCTIONS-1 (crates/fireemu/src/control.rs)"
@@ -222,12 +222,12 @@
         "kind": "intentional-local-policy",
         "sourceUrls": [
           "https://firebase.google.com/docs/app-check/cloud-functions",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/fixtures/appcheck/unenforced-header-matrix.json#callable-enforcing-unverifiable-token",
         "approvalRecord": "capability manifest APPCHECK-FUNCTIONS-1 (crates/fireemu/src/control.rs); docs/specifications/firebase-app-check.md section 13.4"
@@ -240,12 +240,12 @@
         "kind": "intentional-local-policy",
         "sourceUrls": [
           "https://firebase.google.com/docs/app-check/cloud-functions",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/fixtures/appcheck/unenforced-header-matrix.json#callable-enforcing-duplicate-fields",
         "approvalRecord": "capability manifest APPCHECK-FUNCTIONS-1 (crates/fireemu/src/control.rs); docs/specifications/firebase-app-check.md section 7.3"
@@ -258,12 +258,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://firebase.google.com/docs/app-check/custom-resource-backend",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/fixtures/appcheck/unenforced-header-matrix.json#on-request-valid-token",
         "approvalRecord": "conformance/ORACLE.md, \"What the oracle cannot answer\""
@@ -276,12 +276,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://firebase.google.com/docs/app-check/custom-resource-backend",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/fixtures/appcheck/enforced-header-matrix.json#firestore-rest-no-app-check-field",
         "approvalRecord": "capability manifest APPCHECK-ENFORCE-1 (crates/fireemu/src/control.rs); docs/specifications/firebase-app-check.md sections 12.1 and 17"
@@ -294,12 +294,12 @@
         "kind": "intentional-local-policy",
         "sourceUrls": [
           "https://firebase.google.com/docs/app-check/custom-resource-backend",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/fixtures/appcheck/enforced-header-matrix.json#firestore-rest-unverifiable-token",
         "approvalRecord": "capability manifest APPCHECK-ENFORCE-1 (crates/fireemu/src/control.rs); docs/specifications/firebase-app-check.md sections 12.1 and 17"
@@ -312,12 +312,12 @@
         "kind": "intentional-local-policy",
         "sourceUrls": [
           "https://firebase.google.com/docs/app-check/custom-resource-backend",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/fixtures/appcheck/enforced-header-matrix.json#firestore-rest-duplicate-fields",
         "approvalRecord": "capability manifest APPCHECK-ENFORCE-1 (crates/fireemu/src/control.rs); docs/specifications/firebase-app-check.md section 7.3"
@@ -330,12 +330,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://firebase.google.com/docs/app-check/custom-resource-backend",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/fixtures/appcheck/enforced-header-matrix.json#firestore-rest-valid-token",
         "approvalRecord": "conformance/ORACLE.md, \"What the oracle cannot answer\""
@@ -348,12 +348,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://firebase.google.com/docs/app-check/custom-resource-backend",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/fixtures/appcheck/enforced-header-matrix.json#auth-signup-no-app-check-field",
         "approvalRecord": "capability manifest APPCHECK-ENFORCE-1 (crates/fireemu/src/control.rs); docs/specifications/firebase-app-check.md section 13.3"
@@ -366,12 +366,12 @@
         "kind": "intentional-local-policy",
         "sourceUrls": [
           "https://firebase.google.com/docs/app-check/custom-resource-backend",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/fixtures/appcheck/enforced-header-matrix.json#auth-signup-unverifiable-token",
         "approvalRecord": "capability manifest APPCHECK-ENFORCE-1 (crates/fireemu/src/control.rs); docs/specifications/firebase-app-check.md section 13.3"
@@ -384,12 +384,12 @@
         "kind": "intentional-local-policy",
         "sourceUrls": [
           "https://firebase.google.com/docs/app-check/custom-resource-backend",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/fixtures/appcheck/enforced-header-matrix.json#auth-signup-duplicate-fields",
         "approvalRecord": "capability manifest APPCHECK-ENFORCE-1 (crates/fireemu/src/control.rs); docs/specifications/firebase-app-check.md section 7.3"
@@ -402,12 +402,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://firebase.google.com/docs/app-check/custom-resource-backend",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/fixtures/appcheck/enforced-header-matrix.json#auth-signup-valid-token",
         "approvalRecord": "conformance/ORACLE.md, \"What the oracle cannot answer\""
@@ -420,12 +420,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://firebase.google.com/docs/app-check/custom-resource-backend",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/fixtures/appcheck/enforced-header-matrix.json#storage-metadata-no-app-check-field",
         "approvalRecord": "capability manifest APPCHECK-ENFORCE-1 (crates/fireemu/src/control.rs); docs/specifications/firebase-app-check.md section 13.2"
@@ -438,12 +438,12 @@
         "kind": "intentional-local-policy",
         "sourceUrls": [
           "https://firebase.google.com/docs/app-check/custom-resource-backend",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/fixtures/appcheck/enforced-header-matrix.json#storage-metadata-unverifiable-token",
         "approvalRecord": "capability manifest APPCHECK-ENFORCE-1 (crates/fireemu/src/control.rs); docs/specifications/firebase-app-check.md section 13.2"
@@ -456,12 +456,12 @@
         "kind": "intentional-local-policy",
         "sourceUrls": [
           "https://firebase.google.com/docs/app-check/custom-resource-backend",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/fixtures/appcheck/enforced-header-matrix.json#storage-metadata-duplicate-fields",
         "approvalRecord": "capability manifest APPCHECK-ENFORCE-1 (crates/fireemu/src/control.rs); docs/specifications/firebase-app-check.md section 7.3"
@@ -474,12 +474,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://firebase.google.com/docs/app-check/custom-resource-backend",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/fixtures/appcheck/enforced-header-matrix.json#storage-metadata-valid-token",
         "approvalRecord": "conformance/ORACLE.md, \"What the oracle cannot answer\""
@@ -492,12 +492,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://firebase.google.com/docs/app-check/cloud-functions",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/fixtures/appcheck/enforced-header-matrix.json#callable-enforcing-valid-token",
         "approvalRecord": "capability manifest APPCHECK-FUNCTIONS-1 (crates/fireemu/src/control.rs)"
@@ -510,12 +510,12 @@
         "kind": "intentional-local-policy",
         "sourceUrls": [
           "https://firebase.google.com/docs/app-check/cloud-functions",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/fixtures/appcheck/enforced-header-matrix.json#callable-enforcing-unverifiable-token",
         "approvalRecord": "capability manifest APPCHECK-FUNCTIONS-1 (crates/fireemu/src/control.rs); docs/specifications/firebase-app-check.md section 13.4"
@@ -528,12 +528,12 @@
         "kind": "intentional-local-policy",
         "sourceUrls": [
           "https://firebase.google.com/docs/app-check/cloud-functions",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/fixtures/appcheck/enforced-header-matrix.json#callable-enforcing-duplicate-fields",
         "approvalRecord": "capability manifest APPCHECK-FUNCTIONS-1 (crates/fireemu/src/control.rs); docs/specifications/firebase-app-check.md section 7.3"
@@ -546,12 +546,12 @@
         "kind": "intentional-local-policy",
         "sourceUrls": [
           "https://firebase.google.com/docs/functions/callable-reference",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/fixtures/functions/callable-auth-context.json#a-forged-bearer-token-is-not-an-identity",
         "approvalRecord": "capability manifest APPCHECK-FUNCTIONS-1, \"callable Authorization integrity\" (crates/fireemu/src/control.rs); docs/specifications/firebase-app-check.md section 25 decision 3"
@@ -564,12 +564,12 @@
         "kind": "intentional-local-policy",
         "sourceUrls": [
           "https://firebase.google.com/docs/functions/callable-reference",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/fixtures/functions/callable-auth-context.json#bearer-owner-is-not-a-callable-identity",
         "approvalRecord": "capability manifest APPCHECK-FUNCTIONS-1, \"callable Authorization integrity\" (crates/fireemu/src/control.rs); docs/specifications/firebase-app-check.md section 25 decision 3"
@@ -582,12 +582,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/pubsub/docs/replay-overview",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/pubsub-matrix.json#seek-to-time#replayed",
         "approvalRecord": "README.md, \"Pub/Sub\"; capability manifest PUBSUB-WIRE-1 (crates/fireemu/src/capabilities.json)"
@@ -600,12 +600,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/pubsub/docs/replay-overview",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/pubsub-matrix.json#rest-resource-wire#snapshotPut",
         "approvalRecord": "vendored google/pubsub/v1/pubsub.proto Snapshot.labels; capability manifest PUBSUB-WIRE-1 (crates/fireemu/src/capabilities.json)"
@@ -618,12 +618,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/pubsub/docs/replay-overview",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/pubsub-matrix.json#snapshot-future-retention#restored",
         "approvalRecord": "Google Cloud Pub/Sub replay overview, 'Replay and purge messages with seek'; capability manifest PUBSUB-WIRE-1 (crates/fireemu/src/capabilities.json)"
@@ -637,15 +637,134 @@
         "sourceUrls": [
           "https://firebase.google.com/docs/reference/js/storage.listoptions",
           "https://cloud.google.com/storage/docs/json_api/v1/objects/list",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-25",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-list#paged",
         "approvalRecord": "README.md, \"Storage\"; capability manifest ST-OBJ-1 (crates/fireemu/src/capabilities.json); spec/compatibility/contract.json"
+      }
+    },
+    "storage-probe/gcs-unsupported-surface#compose": {
+      "documents": "docs/compatibility-contract.md (Storage JSON API local extensions)",
+      "reason": "Both reject compose with 501. fireemu identifies the unsupported operation in a JSON error instead of returning plain text.",
+      "authority": {
+        "kind": "intentional-local-policy",
+        "sourceUrls": [
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1/src/emulator/storage"
+        ],
+        "checkedOn": "2026-12-26",
+        "officialBaseline": {
+          "package": "firebase-tools",
+          "version": "16.0.1"
+        },
+        "fixture": "conformance/storage-matrix.json#gcs-unsupported-surface#compose",
+        "approvalRecord": "docs/compatibility-contract.md (Storage JSON API local extensions)"
+      }
+    },
+    "storage-probe/gcs-unsupported-surface#acl-insert": {
+      "documents": "docs/compatibility-contract.md (Storage JSON API local extensions)",
+      "reason": "fireemu accepts the object ACL insertion and returns the ACL resource. The official emulator returns 501.",
+      "authority": {
+        "kind": "intentional-local-policy",
+        "sourceUrls": [
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1/src/emulator/storage"
+        ],
+        "checkedOn": "2026-12-26",
+        "officialBaseline": {
+          "package": "firebase-tools",
+          "version": "16.0.1"
+        },
+        "fixture": "conformance/storage-matrix.json#gcs-unsupported-surface#acl-insert",
+        "approvalRecord": "docs/compatibility-contract.md (Storage JSON API local extensions)"
+      }
+    },
+    "storage-probe/gcs-unsupported-surface#bucket-get": {
+      "documents": "docs/compatibility-contract.md (Storage JSON API local extensions)",
+      "reason": "fireemu returns metadata for the existing local bucket on the long JSON API route. The official emulator returns 404.",
+      "authority": {
+        "kind": "intentional-local-policy",
+        "sourceUrls": [
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1/src/emulator/storage"
+        ],
+        "checkedOn": "2026-12-26",
+        "officialBaseline": {
+          "package": "firebase-tools",
+          "version": "16.0.1"
+        },
+        "fixture": "conformance/storage-matrix.json#gcs-unsupported-surface#bucket-get",
+        "approvalRecord": "docs/compatibility-contract.md (Storage JSON API local extensions)"
+      }
+    },
+    "storage-probe/gcs-unsupported-surface#bucket-list": {
+      "documents": "docs/compatibility-contract.md (Storage JSON API local extensions)",
+      "reason": "fireemu lists local buckets on the long JSON API route. The official emulator returns 404.",
+      "authority": {
+        "kind": "intentional-local-policy",
+        "sourceUrls": [
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1/src/emulator/storage"
+        ],
+        "checkedOn": "2026-12-26",
+        "officialBaseline": {
+          "package": "firebase-tools",
+          "version": "16.0.1"
+        },
+        "fixture": "conformance/storage-matrix.json#gcs-unsupported-surface#bucket-list",
+        "approvalRecord": "docs/compatibility-contract.md (Storage JSON API local extensions)"
+      }
+    },
+    "storage-probe/gcs-unsupported-surface#bucket-insert": {
+      "documents": "docs/compatibility-contract.md (Storage JSON API local extensions)",
+      "reason": "fireemu creates the requested local bucket and returns its metadata. The official emulator returns 501.",
+      "authority": {
+        "kind": "intentional-local-policy",
+        "sourceUrls": [
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1/src/emulator/storage"
+        ],
+        "checkedOn": "2026-12-26",
+        "officialBaseline": {
+          "package": "firebase-tools",
+          "version": "16.0.1"
+        },
+        "fixture": "conformance/storage-matrix.json#gcs-unsupported-surface#bucket-insert",
+        "approvalRecord": "docs/compatibility-contract.md (Storage JSON API local extensions)"
+      }
+    },
+    "storage-probe/gcs-unsupported-surface#unknown-object-verb": {
+      "documents": "docs/compatibility-contract.md (Storage JSON API local extensions)",
+      "reason": "Both reject the unknown operation with 501. fireemu includes the method and path in a JSON error instead of returning plain text.",
+      "authority": {
+        "kind": "intentional-local-policy",
+        "sourceUrls": [
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1/src/emulator/storage"
+        ],
+        "checkedOn": "2026-12-26",
+        "officialBaseline": {
+          "package": "firebase-tools",
+          "version": "16.0.1"
+        },
+        "fixture": "conformance/storage-matrix.json#gcs-unsupported-surface#unknown-object-verb",
+        "approvalRecord": "docs/compatibility-contract.md (Storage JSON API local extensions)"
+      }
+    },
+    "storage-probe/gcs-unsupported-surface#signed-url-style-query": {
+      "documents": "docs/compatibility-contract.md (Storage JSON API local extensions)",
+      "reason": "Both reads return the same bytes with 200. The preceding ACL insertion advances x-goog-metageneration to 2 in fireemu, while the official emulator refused the insertion and returns 1.",
+      "authority": {
+        "kind": "intentional-local-policy",
+        "sourceUrls": [
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1/src/emulator/storage"
+        ],
+        "checkedOn": "2026-12-26",
+        "officialBaseline": {
+          "package": "firebase-tools",
+          "version": "16.0.1"
+        },
+        "fixture": "conformance/storage-matrix.json#gcs-unsupported-surface#signed-url-style-query",
+        "approvalRecord": "docs/compatibility-contract.md (Storage JSON API local extensions)"
       }
     },
     "storage-probe/gcs-update-list-delete#list-paged": {
@@ -655,12 +774,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects/list",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-25",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#gcs-update-list-delete#list-paged",
         "approvalRecord": "README.md, \"Storage\"; capability manifest ST-OBJ-1 (crates/fireemu/src/capabilities.json); spec/compatibility/contract.json"
@@ -673,12 +792,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/performing-resumable-uploads",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-resumable-upload#upload-with-wrong-offset",
         "approvalRecord": "README.md, \"Storage\"; capability manifest ST-OBJ-1 (crates/fireemu/src/capabilities.json)"
@@ -691,12 +810,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/performing-resumable-uploads",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-resumable-upload#wrong-offset-object",
         "approvalRecord": "README.md, \"Storage\"; capability manifest ST-OBJ-1 (crates/fireemu/src/capabilities.json)"
@@ -709,12 +828,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/fixtures/storage/admin-upload-download-metadata.json#metadata-shape",
         "approvalRecord": "README.md, \"Storage\"; capability manifest ST-OBJ-1 (crates/fireemu/src/capabilities.json)"
@@ -727,12 +846,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects/patch",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#gcs-update-list-delete#patch-storage-v1-spelling",
         "approvalRecord": "README.md, \"Storage\"; capability manifest ST-OBJ-1 (crates/fireemu/src/capabilities.json)"
@@ -745,12 +864,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects/patch",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-metadata-update#patch-missing",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -763,12 +882,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects/patch",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#gcs-preconditions#patch-if-metageneration-mismatch",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -781,12 +900,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-media-upload#upload",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -799,12 +918,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-media-upload#metadata",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -817,12 +936,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-media-upload#upload-without-content-type",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -835,12 +954,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-media-upload#upload-with-firebase-owner-credential",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -853,12 +972,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-media-upload#upload-to-object-url",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -871,12 +990,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-media-upload#unicode-name-round-trip",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -889,12 +1008,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-multipart-upload#upload",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -907,12 +1026,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-resumable-upload#start",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -925,12 +1044,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-resumable-upload#upload-and-finalize",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -943,12 +1062,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-resumable-upload#cancel-finalized",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -961,12 +1080,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-resumable-upload#committed-object",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -979,12 +1098,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-resumable-upload#start-second",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -997,12 +1116,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-resumable-upload#cancelled-object-absent",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1015,12 +1134,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-resumable-upload#start-third",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1033,12 +1152,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-download-tokens#upload",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1051,12 +1170,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-download-tokens#metadata-with-token-no-credentials",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1069,12 +1188,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-download-tokens#owner-uploads-closed-object",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1087,12 +1206,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-download-tokens#create-token",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1105,12 +1224,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-download-tokens#delete-token",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1123,12 +1242,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-download-tokens#firebase-get-mints-a-token",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1141,12 +1260,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-download-tokens#firebase-get-again-keeps-it",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1159,12 +1278,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-download-tokens#upload-with-client-supplied-token",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1177,12 +1296,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-metadata-update#upload",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1195,12 +1314,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-metadata-update#patch",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1213,12 +1332,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-metadata-update#put-with-method-override",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1231,12 +1350,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-metadata-update#clear-all-custom-metadata",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1249,12 +1368,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-metadata-update#non-string-custom-value",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1267,12 +1386,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-metadata-update#empty-patch-bumps-metageneration",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1285,12 +1404,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-delete#delete-again",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1303,12 +1422,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-delete#get-after-delete",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1321,12 +1440,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-delete#download-after-delete",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1339,12 +1458,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-delete#delete-open-and-missing",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1357,12 +1476,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-errors#get-missing-metadata",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1375,12 +1494,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-errors#get-missing-media",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1393,12 +1512,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-errors#get-missing-anonymous",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1411,12 +1530,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-errors#malformed-bearer",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1429,12 +1548,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-errors#cors-actual-request",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1447,12 +1566,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-overwrite#first",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1465,12 +1584,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-overwrite#second",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1483,12 +1602,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-overwrite#generation-changed",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1501,12 +1620,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-overwrite#old-generation-not-served",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1519,12 +1638,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#rules-request-model#size-under-limit",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1537,12 +1656,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#rules-request-model#size-over-limit-not-published",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1555,12 +1674,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#rules-request-model#type-image",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1573,12 +1692,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#rules-request-model#type-from-metadata-part-wins",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1591,12 +1710,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#rules-request-model#custom-metadata-owner",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1609,12 +1728,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#rules-request-model#update-unlocked",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1627,12 +1746,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#rules-request-model#overwrite-locked-is-an-update",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1645,12 +1764,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#rules-request-model#fields-create",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1663,12 +1782,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#rules-request-model#fields-read",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1681,12 +1800,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#rules-request-model#own-prefix",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1699,12 +1818,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#rules-request-model#bearer-scheme-user-token",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1717,12 +1836,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#rules-request-model#token-claims",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1735,12 +1854,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#rules-request-model#firestore-get-allows",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1753,12 +1872,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#rules-request-model#firestore-exists-allows",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1771,12 +1890,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#gcs-insert-and-get#media-insert",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1789,12 +1908,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#gcs-insert-and-get#get-metadata",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1807,12 +1926,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#gcs-insert-and-get#short-route-metadata",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1825,12 +1944,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#gcs-insert-and-get#multipart-insert",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1843,12 +1962,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#gcs-insert-and-get#multipart-name-with-leading-slash",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1861,12 +1980,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#gcs-insert-and-get#multipart-content-type-from-header",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1879,12 +1998,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#gcs-insert-and-get#insert-without-credentials",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1897,12 +2016,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#gcs-insert-and-get#insert-with-user-token-bypasses-rules",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1915,12 +2034,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#gcs-insert-and-get#get-closed-with-user-token",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1933,12 +2052,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#gcs-insert-and-get#get-with-garbage-bearer",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1951,12 +2070,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#gcs-resumable-upload#put-whole-body",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1969,12 +2088,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#gcs-update-list-delete#patch",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -1987,12 +2106,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#gcs-update-list-delete#patch-remove-custom-key",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -2005,12 +2124,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#gcs-update-list-delete#list-delimited",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -2023,12 +2142,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#gcs-update-list-delete#list-without-credentials",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -2041,12 +2160,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#gcs-copy-rewrite#source",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -2059,12 +2178,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#gcs-copy-rewrite#copy-to",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -2077,12 +2196,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#gcs-copy-rewrite#rewrite-to",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -2095,12 +2214,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#gcs-copy-rewrite#rewrite-with-metadata-override",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -2113,12 +2232,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#gcs-copy-rewrite#copy-into-closed-path",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -2131,12 +2250,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#gcs-copy-rewrite#copy-without-credentials",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -2149,12 +2268,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#gcs-copy-rewrite#copy-onto-itself",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -2167,12 +2286,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#gcs-preconditions#insert-if-generation-match-current",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -2185,12 +2304,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#gcs-checksums#matching-md5",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -2203,12 +2322,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#gcs-resumable-upload#start",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -2221,12 +2340,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#gcs-resumable-upload#start-name-in-query",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -2239,12 +2358,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-30",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#gcs-resumable-upload#start-chunked",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -2257,12 +2376,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://firebase.google.com/docs/storage/web/list-files",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-10-01",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#fb-list#page-token-shape",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -2275,12 +2394,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/json_api/v1/objects/update",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-10-01",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#gcs-update-list-delete#put-update",
         "approvalRecord": "README.md, \"Storage\"; capability manifest ST-OBJ-1 (crates/fireemu/src/capabilities.json)"
@@ -2293,12 +2412,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://firebase.google.com/docs/storage/security/core-syntax",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#rules-request-model#cache-control-visible-to-rules",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -2311,12 +2430,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://firebase.google.com/docs/storage/security/core-syntax",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#rules-request-model#content-language-visible-to-rules",
         "approvalRecord": "README.md, \"Storage\"; capability manifest STORAGE-RULES-1 (crates/fireemu/src/capabilities.json)"
@@ -2329,12 +2448,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/performing-resumable-uploads",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#gcs-resumable-upload#chunk-one",
         "approvalRecord": "README.md, \"Storage\"; capability manifest ST-OBJ-1 (crates/fireemu/src/capabilities.json)"
@@ -2347,12 +2466,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/performing-resumable-uploads",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#gcs-resumable-upload#chunk-two",
         "approvalRecord": "README.md, \"Storage\"; capability manifest ST-OBJ-1 (crates/fireemu/src/capabilities.json)"
@@ -2365,12 +2484,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/performing-resumable-uploads",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#gcs-resumable-upload#chunked-object",
         "approvalRecord": "README.md, \"Storage\"; capability manifest ST-OBJ-1 (crates/fireemu/src/capabilities.json)"
@@ -2383,12 +2502,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/request-preconditions",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#gcs-preconditions#insert-if-generation-match-zero-on-existing",
         "approvalRecord": "README.md, \"Storage\"; capability manifest ST-OBJ-1 (crates/fireemu/src/capabilities.json)"
@@ -2401,12 +2520,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/request-preconditions",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#gcs-preconditions#get-if-generation-not-match-current",
         "approvalRecord": "README.md, \"Storage\"; capability manifest ST-OBJ-1 (crates/fireemu/src/capabilities.json)"
@@ -2419,12 +2538,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/data-validation",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-10-01",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#gcs-checksums#mismatching-md5",
         "approvalRecord": "README.md, \"Storage\"; capability manifest ST-OBJ-1 (crates/fireemu/src/capabilities.json)"
@@ -2437,12 +2556,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/data-validation",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-10-01",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#gcs-checksums#mismatching-md5-not-published",
         "approvalRecord": "README.md, \"Storage\"; capability manifest ST-OBJ-1 (crates/fireemu/src/capabilities.json)"
@@ -2455,12 +2574,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/data-validation",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-10-01",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#gcs-checksums#mismatching-crc32c-in-metadata",
         "approvalRecord": "README.md, \"Storage\"; capability manifest ST-OBJ-1 (crates/fireemu/src/capabilities.json)"
@@ -2473,12 +2592,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://firebase.google.com/docs/functions/storage-events",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#triggers#finalize-on-firebase-media-upload",
         "approvalRecord": "README.md, \"Storage\"; capability manifest FN-EVT-1 (crates/fireemu/src/capabilities.json)"
@@ -2491,12 +2610,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://firebase.google.com/docs/functions/storage-events",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#triggers#metadata-update-on-patch",
         "approvalRecord": "README.md, \"Storage\"; capability manifest FN-EVT-1 (crates/fireemu/src/capabilities.json)"
@@ -2509,12 +2628,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://firebase.google.com/docs/functions/storage-events",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#triggers#finalize-on-overwrite",
         "approvalRecord": "README.md, \"Storage\"; capability manifest FN-EVT-1 (crates/fireemu/src/capabilities.json)"
@@ -2527,12 +2646,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://firebase.google.com/docs/functions/storage-events",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#triggers#finalize-on-json-api-copy",
         "approvalRecord": "README.md, \"Storage\"; capability manifest FN-EVT-1 (crates/fireemu/src/capabilities.json)"
@@ -2545,12 +2664,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://firebase.google.com/docs/functions/storage-events",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#triggers#delete",
         "approvalRecord": "README.md, \"Storage\"; capability manifest FN-EVT-1 (crates/fireemu/src/capabilities.json)"
@@ -2563,12 +2682,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://firebase.google.com/docs/functions/storage-events",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#triggers#metadata-update-on-token-creation",
         "approvalRecord": "README.md, \"Storage\"; capability manifest FN-EVT-1 (crates/fireemu/src/capabilities.json)"
@@ -2581,7 +2700,7 @@
         "kind": "production-spec",
         "sourceUrls": ["https://cloud.google.com/storage/docs/json_api/v1/objects/patch"],
         "checkedOn": "2026-09-25",
-        "officialBaseline": { "package": "firebase-tools", "version": "15.28.2" },
+        "officialBaseline": { "package": "firebase-tools", "version": "16.0.1" },
         "fixture": "conformance/storage-matrix.json#gcs-update-list-delete#patch-storage-v1-spelling",
         "approvalRecord": "spec/compatibility/contract.json ST-CLAIM-OBJECTS; CHANGELOG.md [Unreleased]"
       }
@@ -2593,7 +2712,7 @@
         "kind": "production-spec",
         "sourceUrls": ["https://cloud.google.com/storage/docs/json_api/v1/objects/patch"],
         "checkedOn": "2026-09-25",
-        "officialBaseline": { "package": "firebase-tools", "version": "15.28.2" },
+        "officialBaseline": { "package": "firebase-tools", "version": "16.0.1" },
         "fixture": "conformance/storage-matrix.json#gcs-preconditions#patch-if-metageneration-mismatch",
         "approvalRecord": "spec/compatibility/contract.json ST-CLAIM-OBJECTS; CHANGELOG.md [Unreleased]"
       }
@@ -2607,7 +2726,7 @@
         "checkedOn": "2026-09-25",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#gcs-copy-rewrite#copy-storage-v1-spelling",
         "approvalRecord": "spec/compatibility/contract.json ST-CLAIM-OBJECTS; CHANGELOG.md [Unreleased]"
@@ -2620,12 +2739,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/storage/docs/performing-resumable-uploads",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/storage-matrix.json#triggers#json-api-resumable-finalize",
         "approvalRecord": "README.md, \"Storage\"; capability manifest FN-EVT-1 (crates/fireemu/src/capabilities.json)"
@@ -2638,12 +2757,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://firebase.google.com/docs/firestore/reference/rest/v1/RunQueryResponse",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-08",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/fixtures/firestore/rest-error-shapes.json#runQuery-needing-a-composite-index",
         "approvalRecord": "README.md, \"Gap from the official Firebase Emulator Suite\""
@@ -2656,12 +2775,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://firebase.google.com/docs/firestore/security/get-started",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-10-27",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/fixtures/firestore/rules-decisions.json#anonymous-read-of-a-closed-document",
         "approvalRecord": "spec/compatibility/closure/FS-RULES.json scopeDecisions R6 (owner t-k, 2026-09-24); commit 6705284dd",
@@ -2675,12 +2794,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://firebase.google.com/docs/firestore/security/get-started",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-10-27",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/fixtures/firestore/rules-decisions.json#anonymous-write-to-an-owner-document",
         "approvalRecord": "spec/compatibility/closure/FS-RULES.json scopeDecisions R6 (owner t-k, 2026-09-24); commit 6705284dd",
@@ -2694,12 +2813,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://firebase.google.com/docs/firestore/security/get-started",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-10-27",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/fixtures/firestore/rules-decisions.json#owner-cannot-write-another-document",
         "approvalRecord": "spec/compatibility/closure/FS-RULES.json scopeDecisions R6 (owner t-k, 2026-09-24); commit 6705284dd",
@@ -2713,12 +2832,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://firebase.google.com/docs/firestore/security/get-started",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-10-27",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/fixtures/firestore/rules-decisions.json#after-sign-out-the-document-is-protected-again",
         "approvalRecord": "spec/compatibility/closure/FS-RULES.json scopeDecisions R6 (owner t-k, 2026-09-24); commit 6705284dd",
@@ -2732,12 +2851,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://firebase.google.com/docs/firestore/security/get-started",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-10-27",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/fixtures/firestore/lite-rest-transport.json#write-into-a-rules-closed-collection-is-denied",
         "approvalRecord": "spec/compatibility/closure/FS-RULES.json scopeDecisions R6 (owner t-k, 2026-09-24); commit 6705284dd",
@@ -2751,12 +2870,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://firebase.google.com/docs/firestore/reference/rest/v1/StructuredQuery",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-10-27",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/fixtures/firestore/rest-error-shapes.json#runQuery-with-an-unknown-operator",
         "approvalRecord": "conformance/FIRESTORE-PRODUCTION-MATRIX.md; CHANGELOG.md [Unreleased]",
@@ -2770,12 +2889,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://firebase.google.com/docs/firestore/reference/rest/v1/projects.databases.documents/get",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-10-27",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/fixtures/firestore/rest-error-shapes.json#get-a-missing-document",
         "approvalRecord": "conformance/FIRESTORE-PRODUCTION-MATRIX.md; commit 567565bdd (match observed GetDocument missing diagnostic)",
@@ -2784,6 +2903,25 @@
     }
   },
   "firestoreMatrixDivergences": {
+    "errors/rest-shapes#write-nested-arrays": {
+      "fireemu": {
+        "status": 400,
+        "code": "INVALID_ARGUMENT"
+      },
+      "reason": "Production rejects directly nested arrays. Firestore emulator 1.23.0 accepts this write, while fireemu retains the production error.",
+      "authority": {
+        "kind": "production-spec",
+        "sourceUrls": ["https://firebase.google.com/docs/firestore/reference/rest/v1/Value"],
+        "checkedOn": "2026-12-26",
+        "officialBaseline": {
+          "package": "firebase-tools",
+          "version": "16.0.1"
+        },
+        "fixture": "conformance/firestore-matrix.json#errors/rest-shapes#write-nested-arrays",
+        "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
+        "productionObservation": "conformance/firestore-production-matrix.json#errors/rest-shapes#write-nested-arrays"
+      }
+    },
     "values/type-order#ascending": {
       "fireemu": {
         "status": 200,
@@ -3409,7 +3547,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#values/type-order#ascending",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -4041,7 +4179,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#values/type-order#descending",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -4156,7 +4294,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#values/type-order#ascending-name-only",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -4174,12 +4312,12 @@
         "kind": "intentional-local-policy",
         "sourceUrls": [
           "https://firebase.google.com/docs/firestore/query-data/order-limit-data",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#values/type-order#descending-name-only",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -4307,7 +4445,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#values/type-order#no-order-is-name-order",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -4362,7 +4500,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#values/type-order#select-name-only",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -4515,7 +4653,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#values/numeric-ties#ascending",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -4564,7 +4702,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#values/numeric-ties#equal-int-matches-double",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -4613,7 +4751,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#values/numeric-ties#equal-double-matches-int",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -4675,7 +4813,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#values/numeric-ties#zero-equals-negative-zero",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -4701,7 +4839,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#values/numeric-ties#nan-equals-nothing",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -4737,7 +4875,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#values/numeric-ties#is-nan",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -4877,7 +5015,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#values/numeric-ties#is-not-nan",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -5004,7 +5142,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#values/numeric-ties#greater-than-negative-infinity",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -5030,7 +5168,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#values/numeric-ties#less-than-nan",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -5157,7 +5295,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#values/numeric-ties#not-equal-one",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -5276,7 +5414,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/filters#equal-string",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -5302,7 +5440,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/filters#equal-null",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -5353,7 +5491,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/filters#is-null",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -5543,7 +5681,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/filters#is-not-null",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -5637,7 +5775,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/filters#not-equal-excludes-null-and-missing",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -5663,7 +5801,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/filters#not-equal-null",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -5776,7 +5914,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/filters#range-is-type-restricted",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -5815,7 +5953,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/filters#range-on-string",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -5912,7 +6050,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/filters#array-contains",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -5938,7 +6076,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/filters#array-contains-null",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -5964,7 +6102,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/filters#array-contains-nan",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -5990,7 +6128,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/filters#array-contains-array",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -6121,7 +6259,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/filters#array-contains-any",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -6215,7 +6353,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/filters#in",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -6322,7 +6460,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/filters#in-with-double-for-int",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -6416,7 +6554,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/filters#not-in",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -6442,7 +6580,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/filters#not-in-with-null-candidate",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -6499,7 +6637,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/filters#equal-on-array-value",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -6556,7 +6694,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/filters#equal-on-map-value",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -6610,7 +6748,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/filters#nested-field-path",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -6670,7 +6808,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/filters#nested-field-path-on-map",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -6755,7 +6893,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/filters#or-filter",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -6880,7 +7018,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/filters#and-of-or",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -6971,7 +7109,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/filters#two-equalities",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -7096,7 +7234,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/filters#two-inequalities-on-different-fields",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -7277,7 +7415,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/filters#inequality-and-order-on-another-field",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -7458,7 +7596,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/filters#inequality-then-order-on-it-explicitly-second",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -7580,7 +7718,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/filters#order-by-missing-field-excludes",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -7798,7 +7936,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/filters#order-by-two-fields",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -7885,7 +8023,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/cursors#start-at-inclusive",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -7940,7 +8078,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/cursors#start-after",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -8011,7 +8149,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/cursors#end-before",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -8098,7 +8236,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/cursors#end-at-inclusive",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -8169,7 +8307,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/cursors#start-at-with-name-tiebreak",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -8224,7 +8362,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/cursors#start-at-prefix-of-order",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -8295,7 +8433,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/cursors#descending-start-after",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -8321,7 +8459,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/cursors#cursor-of-another-type",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -8389,7 +8527,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/cursors#cursor-on-name-only",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -8448,7 +8586,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/cursors#offset-and-limit",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -8475,7 +8613,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/cursors#offset-past-the-end",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -8501,7 +8639,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/cursors#limit-zero",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -8556,7 +8694,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/cursors#limit-to-last-shape",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -8659,7 +8797,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/cursors#start-at-with-empty-values",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -8762,7 +8900,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/collection-group#all-descendants",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -8865,7 +9003,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/collection-group#all-descendants-by-field",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -8920,7 +9058,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/collection-group#all-descendants-under-a-parent",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -8975,7 +9113,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/collection-group#subcollection-query",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -9046,7 +9184,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/collection-group#group-start-at-a-full-reference",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -9101,7 +9239,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/collection-group#group-with-name-range",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -9140,7 +9278,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/collection-group#name-equality",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -9195,7 +9333,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/collection-group#name-in",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -9221,7 +9359,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/collection-group#missing-collection",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -9239,12 +9377,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/firestore/docs/reference/rest/v1/projects.databases.documents/partitionQuery",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/collection-group#partition-query",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics"
@@ -9276,7 +9414,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/aggregations#count-all",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -9309,7 +9447,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/aggregations#count-up-to",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -9342,7 +9480,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/aggregations#count-with-filter",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -9375,7 +9513,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/aggregations#count-with-limit",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -9408,7 +9546,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/aggregations#count-with-offset",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -9441,7 +9579,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/aggregations#count-empty",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -9474,7 +9612,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/aggregations#sum-integers",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -9507,7 +9645,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/aggregations#sum-mixed-numbers",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -9540,7 +9678,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/aggregations#sum-doubles-only",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -9573,7 +9711,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/aggregations#sum-empty",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -9606,7 +9744,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/aggregations#sum-missing-field",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -9639,7 +9777,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/aggregations#sum-overflow-saturates-or-promotes",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -9672,7 +9810,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/aggregations#avg-integers",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -9705,7 +9843,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/aggregations#avg-with-nan",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -9738,7 +9876,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/aggregations#avg-empty",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -9780,7 +9918,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/aggregations#several-aggregations",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -9813,7 +9951,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/aggregations#count-collection-group",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -9846,7 +9984,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/aggregations#count-with-cursor",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -9882,7 +10020,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/aggregations#count-beside-a-sum-over-a-missing-field",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -9918,7 +10056,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/aggregations#count-beside-an-avg-over-a-missing-field",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -9976,7 +10114,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/projection-and-listing#select-fields",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -10015,7 +10153,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/projection-and-listing#select-missing-field",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -10054,7 +10192,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/projection-and-listing#select-with-empty-list",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -10090,7 +10228,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/projection-and-listing#list-documents-next-page",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -10115,7 +10253,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/projection-and-listing#list-collection-ids-paged",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -10168,7 +10306,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#queries/projection-and-listing#batch-get-mixed",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -10195,12 +10333,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://firebase.google.com/docs/firestore/manage-data/transactions",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#transactions/lifecycle#get-with-transaction-query-parameter",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics"
@@ -10261,7 +10399,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#transactions/lifecycle#query-in-transaction",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -10300,7 +10438,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#transactions/lifecycle#run-query-with-new-transaction",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -10322,7 +10460,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#transactions/lifecycle#begin-with-read-time-in-the-past",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -10358,7 +10496,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#errors/rest-shapes#run-query-without-from",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -10394,7 +10532,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#errors/rest-shapes#in-with-thirty-values",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -10420,7 +10558,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#errors/rest-shapes#array-contains-with-array-operand-and-any",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -10441,7 +10579,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#errors/rest-shapes#two-array-contains",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -10477,7 +10615,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#errors/rest-shapes#empty-composite",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -10513,7 +10651,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#errors/rest-shapes#order-by-without-direction",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -10549,7 +10687,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#errors/rest-shapes#from-with-empty-collection-id",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -10571,7 +10709,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#errors/rest-shapes#read-time-in-the-distant-past",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -10588,12 +10726,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/firestore/docs/reference/rest",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#errors/rest-shapes#write-to-another-database",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics"
@@ -10611,7 +10749,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#errors/rest-shapes#five-hundred-and-one-transforms",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -10628,12 +10766,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/firestore/docs/reference/rest",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#errors/rest-shapes#list-with-bad-page-token",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics"
@@ -10649,12 +10787,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/firestore/docs/reference/rest",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#emulator/routes#put-rules-without-files",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics"
@@ -10670,12 +10808,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/firestore/docs/reference/rest",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#emulator/routes#write-to-a-named-database",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics"
@@ -10701,12 +10839,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/firestore/docs/reference/rest/v1/projects.databases.documents/get",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#reads/read-time#read-at-the-first-update-time",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics"
@@ -10736,7 +10874,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#reads/read-time#read-at-the-second-update-time",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -10772,7 +10910,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#reads/read-time#query-at-the-first-update-time",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -10803,12 +10941,12 @@
         "kind": "production-spec",
         "sourceUrls": [
           "https://cloud.google.com/firestore/docs/reference/rest/v1/projects.databases.documents/get",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#reads/read-time#list-at-the-first-update-time",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics"
@@ -10840,7 +10978,7 @@
         "checkedOn": "2026-09-06",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/firestore-matrix.json#reads/read-time#count-at-the-first-update-time",
         "approvalRecord": "spec/compatibility/contract.json#firestore.semantics",
@@ -10856,12 +10994,12 @@
         "kind": "intentional-local-policy",
         "sourceUrls": [
           "https://firebase.google.com/docs/rules/rules-language",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/rules-matrix.json#gen-0082",
         "approvalRecord": "conformance/rules-matrix.json"
@@ -10874,12 +11012,12 @@
         "kind": "intentional-local-policy",
         "sourceUrls": [
           "https://firebase.google.com/docs/rules/rules-language",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/rules-matrix.json#gen-0123",
         "approvalRecord": "conformance/rules-matrix.json"
@@ -10892,12 +11030,12 @@
         "kind": "intentional-local-policy",
         "sourceUrls": [
           "https://firebase.google.com/docs/rules/rules-language",
-          "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+          "https://github.com/firebase/firebase-tools/tree/v16.0.1"
         ],
         "checkedOn": "2026-09-05",
         "officialBaseline": {
           "package": "firebase-tools",
-          "version": "15.28.2"
+          "version": "16.0.1"
         },
         "fixture": "conformance/rules-matrix.json#gen-0220",
         "approvalRecord": "conformance/rules-matrix.json"

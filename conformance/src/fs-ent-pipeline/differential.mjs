@@ -7,7 +7,7 @@
 //   FIRESTORE_EMULATOR_HOST=127.0.0.1:<port> node src/fs-ent-pipeline/differential.mjs record [rows.jsonl ...]
 //     re-runs every row of conformance/fs-ent-pipeline-differential.json (and adds the rows of
 //     the given JSON-lines files, {label, stages}, deduplicated by their stages) against the
-//     official emulator (Firestore emulator 1.22.0, Enterprise, project demo-app) and rewrites
+//     official emulator (Firestore emulator 1.23.0, Enterprise, project demo-app) and rewrites
 //     the file. Loopback only; never production.
 
 import { readFile, writeFile } from "node:fs/promises";
@@ -79,7 +79,7 @@ async function record(host, inputs) {
   const text = `${JSON.stringify(
     {
       generator: "conformance/src/fs-ent-pipeline/differential.mjs",
-      oracle: "firebase-tools 15.28.2, Firestore emulator 1.22.0, Enterprise, project demo-app",
+      oracle: "firebase-tools 16.0.1, Firestore emulator 1.23.0, Enterprise, project demo-app",
       seed: { document: "c/d", fields: SEED },
       rows,
     },

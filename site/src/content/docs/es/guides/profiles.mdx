@@ -12,7 +12,7 @@ Un perfil selecciona el comportamiento que sigue Fireemu: el de Firebase en prod
 | Perfil | Comportamiento |
 |---|---|
 | `strict` | Reproduce el comportamiento y las restricciones de Firebase en producción lo más fielmente posible dentro del alcance soportado. Es el predeterminado y el recomendado, también al migrar desde el emulador oficial. |
-| `emulator` | Apunta al comportamiento de una versión fijada del emulador oficial (`firebase-tools` 15.28.2). Úsalo solo para comprobar la alineación con el emulador oficial, por ejemplo como destino de prueba adicional; no hace falta para una migración. |
+| `emulator` | Apunta al comportamiento de una versión fijada del emulador oficial (`firebase-tools` 16.0.1). Úsalo solo para comprobar la alineación con el emulador oficial, por ejemplo como destino de prueba adicional; no hace falta para una migración. |
 
 El perfil `emulator` acepta comportamientos que producción rechaza, por lo que una prueba puede pasar ahí y fallar contra producción. Usa `strict` para tus pruebas.
 

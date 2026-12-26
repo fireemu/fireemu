@@ -117,7 +117,7 @@ test("the local checks name every missing argument, every pin that is wrong and 
       env,
       deps: { ...deps, firebaseToolsVersion: () => "15.0.0" },
     })[0],
-    /not 15\.28\.2/,
+    /not 16\.0\.1/,
   );
   assert.match(
     localChecks({ values: values("/r"), env, deps: { ...deps, gitHead: () => "b".repeat(40) } })[0],

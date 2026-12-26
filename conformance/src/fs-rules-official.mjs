@@ -220,7 +220,7 @@ async function record() {
   }
   const out = {
     recordedAgainst:
-      "firebase-tools 15.28.2 (conformance devDependency), its Firestore emulator, local; not production",
+      "firebase-tools 16.0.1 (conformance dependency), its Firestore emulator, local; not production",
     project: PROJECT,
     compile,
     runtime,

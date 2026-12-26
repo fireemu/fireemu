@@ -1058,7 +1058,7 @@ test("source pins: the corpus, baselines and the stage 3 fixture are the reviewe
   ]);
 });
 
-test("readSources refuses a changed reviewed byte and a Firebase CLI other than 15.28.2", async () => {
+test("readSources refuses a changed reviewed byte and a Firebase CLI other than 16.0.1", async () => {
   const dir = await mkdtemp(join(tmpdir(), "rerecord-sources-"));
   try {
     const copy = join(dir, "callable-ingress");
@@ -1075,15 +1075,15 @@ test("readSources refuses a changed reviewed byte and a Firebase CLI other than 
     const conformance = join(dir, "conformance");
     await mkdir(join(conformance, "node_modules/firebase-tools"), { recursive: true });
     const cliPackage = join(conformance, "node_modules/firebase-tools/package.json");
-    await writeFile(cliPackage, JSON.stringify({ version: "15.28.2" }));
+    await writeFile(cliPackage, JSON.stringify({ version: "16.0.1" }));
     const good = await readSources({ directory: copy, conformance });
     assert.equal(good.digests.corpus, SOURCE_PINS["rerecord.corpus.json"]);
     assert.equal(good.baseline.frontEndPage.bodyBytes, 294);
     assert.equal(good.baseline.control.bodyBytes, 24);
     assert.equal(good.baseline.wrapperEnvelope.bodyBytes, 66);
     await writeFile(cliPackage, JSON.stringify({ version: "15.28.1" }));
-    await assert.rejects(readSources({ directory: copy, conformance }), /15\.28\.2/);
-    await writeFile(cliPackage, JSON.stringify({ version: "15.28.2" }));
+    await assert.rejects(readSources({ directory: copy, conformance }), /16\.0\.1/);
+    await writeFile(cliPackage, JSON.stringify({ version: "16.0.1" }));
     for (const file of [
       "rerecord.corpus.json",
       "rerecord.baseline.json",

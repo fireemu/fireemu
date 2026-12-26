@@ -1,9 +1,9 @@
 {
   "versions": {
-    "firebase-tools": "15.28.2",
-    "superstatic": "10.0.0",
-    "mime-types": "2.1.35",
-    "mime-db (mime-types)": "1.52.0",
+    "firebase-tools": "16.0.1",
+    "superstatic": "12.0.0",
+    "mime-types": "3.0.2",
+    "mime-db (mime-types)": "1.54.0",
     "compression": "1.8.2",
     "compressible": "2.0.18",
     "mime-db (compressible)": "1.54.0"
@@ -24,7 +24,7 @@
     {
       "file": "a.Js",
       "extname": ".Js",
-      "contentType": "application/javascript; charset=utf-8",
+      "contentType": "text/javascript; charset=utf-8",
       "compressible": true
     },
     {
@@ -48,7 +48,7 @@
     {
       "file": "a.min.js",
       "extname": ".js",
-      "contentType": "application/javascript; charset=utf-8",
+      "contentType": "text/javascript; charset=utf-8",
       "compressible": true
     },
     {
@@ -162,7 +162,7 @@
     {
       "file": "a.js/",
       "extname": ".js",
-      "contentType": "application/javascript; charset=utf-8",
+      "contentType": "text/javascript; charset=utf-8",
       "compressible": true
     },
     {
@@ -222,7 +222,7 @@
     {
       "file": "a.b.c.js",
       "extname": ".js",
-      "contentType": "application/javascript; charset=utf-8",
+      "contentType": "text/javascript; charset=utf-8",
       "compressible": true
     },
     {
@@ -280,34 +280,40 @@
       "compressible": false
     },
     {
-      "file": "f.3mf",
-      "extname": ".3mf",
-      "contentType": "model/3mf",
+      "file": "f.3gpp",
+      "extname": ".3gpp",
+      "contentType": "video/3gpp",
       "compressible": false
     },
     {
-      "file": "f.ac",
-      "extname": ".ac",
-      "contentType": "application/pkix-attr-cert",
+      "file": "f.abw",
+      "extname": ".abw",
+      "contentType": "application/x-abiword",
       "compressible": false
     },
     {
-      "file": "f.afm",
-      "extname": ".afm",
-      "contentType": "application/x-font-type1",
+      "file": "f.adts",
+      "extname": ".adts",
+      "contentType": "audio/aac",
       "compressible": false
     },
     {
-      "file": "f.aiff",
-      "extname": ".aiff",
+      "file": "f.aif",
+      "extname": ".aif",
       "contentType": "audio/x-aiff",
       "compressible": false
     },
     {
-      "file": "f.appcache",
-      "extname": ".appcache",
-      "contentType": "text/cache-manifest; charset=utf-8",
-      "compressible": true
+      "file": "f.amlx",
+      "extname": ".amlx",
+      "contentType": "application/automationml-amlx+zip",
+      "compressible": false
+    },
+    {
+      "file": "f.appx",
+      "extname": ".appx",
+      "contentType": "application/appx",
+      "compressible": false
     },
     {
       "file": "f.asm",
@@ -328,63 +334,69 @@
       "compressible": false
     },
     {
-      "file": "f.bcpio",
-      "extname": ".bcpio",
-      "contentType": "application/x-bcpio",
+      "file": "f.bat",
+      "extname": ".bat",
+      "contentType": "application/x-msdownload",
       "compressible": false
     },
     {
-      "file": "f.blb",
-      "extname": ".blb",
-      "contentType": "application/x-blorb",
+      "file": "f.bh2",
+      "extname": ".bh2",
+      "contentType": "application/vnd.fujitsu.oasysprs",
       "compressible": false
     },
     {
-      "file": "f.boz",
-      "extname": ".boz",
-      "contentType": "application/x-bzip2",
-      "compressible": false
-    },
-    {
-      "file": "f.c",
-      "extname": ".c",
-      "contentType": "text/x-c; charset=utf-8",
+      "file": "f.bmp",
+      "extname": ".bmp",
+      "contentType": "image/bmp",
       "compressible": true
     },
     {
-      "file": "f.c4u",
-      "extname": ".c4u",
-      "contentType": "application/vnd.clonk.c4group",
+      "file": "f.bsp",
+      "extname": ".bsp",
+      "contentType": "model/vnd.valve.source.compiled-map",
       "compressible": false
     },
     {
-      "file": "f.cba",
-      "extname": ".cba",
+      "file": "f.c11amc",
+      "extname": ".c11amc",
+      "contentType": "application/vnd.cluetrust.cartomobile-config",
+      "compressible": false
+    },
+    {
+      "file": "f.cab",
+      "extname": ".cab",
+      "contentType": "application/vnd.ms-cab-compressed",
+      "compressible": false
+    },
+    {
+      "file": "f.cbr",
+      "extname": ".cbr",
       "contentType": "application/x-cbr",
       "compressible": false
     },
     {
-      "file": "f.ccxml",
-      "extname": ".ccxml",
-      "contentType": "application/ccxml+xml",
-      "compressible": true
-    },
-    {
-      "file": "f.cdmid",
-      "extname": ".cdmid",
-      "contentType": "application/cdmi-domain",
+      "file": "f.cdbcmsg",
+      "extname": ".cdbcmsg",
+      "contentType": "application/vnd.contact.cmsg",
       "compressible": false
     },
     {
-      "file": "f.cfs",
-      "extname": ".cfs",
-      "contentType": "application/x-cfs-compressed",
+      "file": "f.cdmio",
+      "extname": ".cdmio",
+      "contentType": "application/cdmi-object",
       "compressible": false
     },
     {
-      "file": "f.cil",
-      "extname": ".cil",
-      "contentType": "application/vnd.ms-artgalry",
+      "file": "f.cgm",
+      "extname": ".cgm",
+      "contentType": "image/cgm",
+      "compressible": false
+    },
+    {
+      "file": "f.cjs",
+      "extname": ".cjs",
+      "contentType": "application/node",
       "compressible": false
     },
     {
@@ -418,39 +430,45 @@
       "compressible": false
     },
     {
-      "file": "f.dart",
-      "extname": ".dart",
-      "contentType": "application/vnd.dart",
-      "compressible": true
-    },
-    {
-      "file": "f.dd2",
-      "extname": ".dd2",
-      "contentType": "application/vnd.oma.dd2+xml",
-      "compressible": true
-    },
-    {
-      "file": "f.der",
-      "extname": ".der",
-      "contentType": "application/x-x509-ca-cert",
+      "file": "f.daf",
+      "extname": ".daf",
+      "contentType": "application/vnd.mobius.daf",
       "compressible": false
     },
     {
-      "file": "f.dist",
-      "extname": ".dist",
-      "contentType": "application/octet-stream",
+      "file": "f.dcmp",
+      "extname": ".dcmp",
+      "contentType": "application/vnd.dcmp+xml",
       "compressible": true
     },
     {
-      "file": "f.dms",
-      "extname": ".dms",
-      "contentType": "application/octet-stream",
+      "file": "f.deb",
+      "extname": ".deb",
+      "contentType": "application/x-debian-package",
+      "compressible": false
+    },
+    {
+      "file": "f.dic",
+      "extname": ".dic",
+      "contentType": "text/x-c; charset=utf-8",
       "compressible": true
     },
     {
-      "file": "f.dotx",
-      "extname": ".dotx",
-      "contentType": "application/vnd.openxmlformats-officedocument.wordprocessingml.template",
+      "file": "f.djvu",
+      "extname": ".djvu",
+      "contentType": "image/vnd.djvu",
+      "compressible": false
+    },
+    {
+      "file": "f.doc",
+      "extname": ".doc",
+      "contentType": "application/msword",
+      "compressible": false
+    },
+    {
+      "file": "f.dpg",
+      "extname": ".dpg",
+      "contentType": "application/vnd.dpgraph",
       "compressible": false
     },
     {
@@ -484,22 +502,22 @@
       "compressible": false
     },
     {
-      "file": "f.esf",
-      "extname": ".esf",
-      "contentType": "application/vnd.epson.esf",
+      "file": "f.et3",
+      "extname": ".et3",
+      "contentType": "application/vnd.eszigno3+xml",
+      "compressible": true
+    },
+    {
+      "file": "f.exr",
+      "extname": ".exr",
+      "contentType": "image/aces",
       "compressible": false
     },
     {
-      "file": "f.exp",
-      "extname": ".exp",
-      "contentType": "application/express",
-      "compressible": false
-    },
-    {
-      "file": "f.f4v",
-      "extname": ".f4v",
-      "contentType": "video/x-f4v",
-      "compressible": false
+      "file": "f.f77",
+      "extname": ".f77",
+      "contentType": "text/x-fortran; charset=utf-8",
+      "compressible": true
     },
     {
       "file": "f.fdt",
@@ -538,28 +556,34 @@
       "compressible": false
     },
     {
-      "file": "f.geo",
-      "extname": ".geo",
-      "contentType": "application/vnd.dynageo",
-      "compressible": false
-    },
-    {
-      "file": "f.gim",
-      "extname": ".gim",
-      "contentType": "application/vnd.groove-identity-message",
-      "compressible": false
-    },
-    {
-      "file": "f.gpx",
-      "extname": ".gpx",
-      "contentType": "application/gpx+xml",
+      "file": "f.ged",
+      "extname": ".ged",
+      "contentType": "text/vnd.familysearch.gedcom; charset=utf-8",
       "compressible": true
     },
     {
-      "file": "f.grxml",
-      "extname": ".grxml",
-      "contentType": "application/srgs+xml",
-      "compressible": true
+      "file": "f.ggt",
+      "extname": ".ggt",
+      "contentType": "application/vnd.geogebra.tool",
+      "compressible": false
+    },
+    {
+      "file": "f.gmap",
+      "extname": ".gmap",
+      "contentType": "application/vnd.google-apps.map",
+      "compressible": false
+    },
+    {
+      "file": "f.gqs",
+      "extname": ".gqs",
+      "contentType": "application/vnd.grafeq",
+      "compressible": false
+    },
+    {
+      "file": "f.gsf",
+      "extname": ".gsf",
+      "contentType": "application/x-font-ghostscript",
+      "compressible": false
     },
     {
       "file": "f.gv",
@@ -586,33 +610,33 @@
       "compressible": false
     },
     {
-      "file": "f.htke",
-      "extname": ".htke",
-      "contentType": "application/vnd.kenameaapp",
-      "compressible": false
-    },
-    {
-      "file": "f.icc",
-      "extname": ".icc",
-      "contentType": "application/vnd.iccprofile",
-      "compressible": false
-    },
-    {
-      "file": "f.ifm",
-      "extname": ".ifm",
-      "contentType": "application/vnd.shana.informed.formdata",
-      "compressible": false
-    },
-    {
-      "file": "f.img",
-      "extname": ".img",
-      "contentType": "application/octet-stream",
+      "file": "f.htm",
+      "extname": ".htm",
+      "contentType": "text/html; charset=utf-8",
       "compressible": true
     },
     {
-      "file": "f.install",
-      "extname": ".install",
-      "contentType": "application/x-install-instructions",
+      "file": "f.ice",
+      "extname": ".ice",
+      "contentType": "x-conference/x-cooltalk",
+      "compressible": false
+    },
+    {
+      "file": "f.iges",
+      "extname": ".iges",
+      "contentType": "model/iges",
+      "compressible": false
+    },
+    {
+      "file": "f.imp",
+      "extname": ".imp",
+      "contentType": "application/vnd.accpac.simply.imp",
+      "compressible": false
+    },
+    {
+      "file": "f.iota",
+      "extname": ".iota",
+      "contentType": "application/vnd.astraea-software.iota",
       "compressible": false
     },
     {
@@ -622,429 +646,447 @@
       "compressible": false
     },
     {
-      "file": "f.jar",
-      "extname": ".jar",
-      "contentType": "application/java-archive",
+      "file": "f.jais",
+      "extname": ".jais",
+      "contentType": "image/jais",
       "compressible": false
     },
     {
-      "file": "f.jng",
-      "extname": ".jng",
-      "contentType": "image/x-jng",
+      "file": "f.jisp",
+      "extname": ".jisp",
+      "contentType": "application/vnd.jisp",
       "compressible": false
     },
     {
-      "file": "f.jpg",
-      "extname": ".jpg",
+      "file": "f.jpe",
+      "extname": ".jpe",
       "contentType": "image/jpeg",
       "compressible": false
     },
     {
-      "file": "f.js",
-      "extname": ".js",
-      "contentType": "application/javascript; charset=utf-8",
+      "file": "f.jph",
+      "extname": ".jph",
+      "contentType": "image/jph",
+      "compressible": false
+    },
+    {
+      "file": "f.jsonml",
+      "extname": ".jsonml",
+      "contentType": "application/jsonml+json",
       "compressible": true
     },
     {
-      "file": "f.jxra",
-      "extname": ".jxra",
-      "contentType": "image/jxra",
+      "file": "f.jxs",
+      "extname": ".jxs",
+      "contentType": "image/jxs",
       "compressible": false
     },
     {
-      "file": "f.karbon",
-      "extname": ".karbon",
-      "contentType": "application/vnd.kde.karbon",
+      "file": "f.key",
+      "extname": ".key",
+      "contentType": "application/vnd.apple.keynote",
       "compressible": false
     },
     {
-      "file": "f.kne",
-      "extname": ".kne",
-      "contentType": "application/vnd.kinar",
+      "file": "f.kon",
+      "extname": ".kon",
+      "contentType": "application/vnd.kde.kontour",
       "compressible": false
     },
     {
-      "file": "f.ktr",
-      "extname": ".ktr",
-      "contentType": "application/vnd.kahootz",
+      "file": "f.ktx2",
+      "extname": ".ktx2",
+      "contentType": "image/ktx2",
       "compressible": false
     },
     {
-      "file": "f.latex",
-      "extname": ".latex",
-      "contentType": "application/x-latex",
-      "compressible": false
-    },
-    {
-      "file": "f.link66",
-      "extname": ".link66",
-      "contentType": "application/vnd.route66.link66+xml",
+      "file": "f.lbe",
+      "extname": ".lbe",
+      "contentType": "application/vnd.llamagraphics.life-balance.exchange+xml",
       "compressible": true
     },
     {
-      "file": "f.lostxml",
-      "extname": ".lostxml",
-      "contentType": "application/lost+xml",
-      "compressible": true
-    },
-    {
-      "file": "f.lwp",
-      "extname": ".lwp",
-      "contentType": "application/vnd.lotus-wordpro",
+      "file": "f.list3820",
+      "extname": ".list3820",
+      "contentType": "application/vnd.ibm.modcap",
       "compressible": false
     },
     {
-      "file": "f.m2v",
-      "extname": ".m2v",
-      "contentType": "video/mpeg",
-      "compressible": false
-    },
-    {
-      "file": "f.m4u",
-      "extname": ".m4u",
-      "contentType": "video/vnd.mpegurl",
-      "compressible": false
-    },
-    {
-      "file": "f.man",
-      "extname": ".man",
-      "contentType": "text/troff; charset=utf-8",
-      "compressible": true
-    },
-    {
-      "file": "f.mbk",
-      "extname": ".mbk",
-      "contentType": "application/vnd.mobius.mbk",
-      "compressible": false
-    },
-    {
-      "file": "f.mdi",
-      "extname": ".mdi",
-      "contentType": "image/vnd.ms-modi",
-      "compressible": false
-    },
-    {
-      "file": "f.mfm",
-      "extname": ".mfm",
-      "contentType": "application/vnd.mfmp",
-      "compressible": false
-    },
-    {
-      "file": "f.mif",
-      "extname": ".mif",
-      "contentType": "application/vnd.mif",
-      "compressible": false
-    },
-    {
-      "file": "f.mkd",
-      "extname": ".mkd",
-      "contentType": "text/x-markdown; charset=utf-8",
-      "compressible": true
-    },
-    {
-      "file": "f.mmr",
-      "extname": ".mmr",
-      "contentType": "image/vnd.fujixerox.edmics-mmr",
-      "compressible": false
-    },
-    {
-      "file": "f.mp2",
-      "extname": ".mp2",
-      "contentType": "audio/mpeg",
-      "compressible": false
-    },
-    {
-      "file": "f.mp4v",
-      "extname": ".mp4v",
-      "contentType": "video/mp4",
-      "compressible": false
-    },
-    {
-      "file": "f.mpg4",
-      "extname": ".mpg4",
-      "contentType": "video/mp4",
-      "compressible": false
-    },
-    {
-      "file": "f.mpy",
-      "extname": ".mpy",
-      "contentType": "application/vnd.ibm.minipay",
-      "compressible": false
-    },
-    {
-      "file": "f.mseq",
-      "extname": ".mseq",
-      "contentType": "application/vnd.mseq",
-      "compressible": false
-    },
-    {
-      "file": "f.msp",
-      "extname": ".msp",
+      "file": "f.lrf",
+      "extname": ".lrf",
       "contentType": "application/octet-stream",
       "compressible": true
     },
     {
-      "file": "f.mvb",
-      "extname": ".mvb",
-      "contentType": "application/x-msmediaview",
+      "file": "f.lzh",
+      "extname": ".lzh",
+      "contentType": "application/x-lzh-compressed",
       "compressible": false
     },
     {
-      "file": "f.mxs",
-      "extname": ".mxs",
-      "contentType": "application/vnd.triscape.mxs",
+      "file": "f.m2ts",
+      "extname": ".m2ts",
+      "contentType": "video/mp2t",
       "compressible": false
     },
     {
-      "file": "f.ncx",
-      "extname": ".ncx",
-      "contentType": "application/x-dtbncx+xml",
+      "file": "f.m4p",
+      "extname": ".m4p",
+      "contentType": "application/mp4",
+      "compressible": false
+    },
+    {
+      "file": "f.mag",
+      "extname": ".mag",
+      "contentType": "application/vnd.ecowin.chart",
+      "compressible": false
+    },
+    {
+      "file": "f.mathml",
+      "extname": ".mathml",
+      "contentType": "application/mathml+xml",
       "compressible": true
     },
     {
-      "file": "f.nns",
-      "extname": ".nns",
-      "contentType": "application/vnd.noblenet-sealer",
-      "compressible": false
-    },
-    {
-      "file": "f.ntf",
-      "extname": ".ntf",
-      "contentType": "application/vnd.nitf",
-      "compressible": false
-    },
-    {
-      "file": "f.obgx",
-      "extname": ".obgx",
-      "contentType": "application/vnd.openblox.game+xml",
+      "file": "f.md",
+      "extname": ".md",
+      "contentType": "text/markdown; charset=utf-8",
       "compressible": true
     },
     {
-      "file": "f.odg",
-      "extname": ".odg",
-      "contentType": "application/vnd.oasis.opendocument.graphics",
+      "file": "f.metalink",
+      "extname": ".metalink",
+      "contentType": "application/metalink+xml",
+      "compressible": true
+    },
+    {
+      "file": "f.mhtml",
+      "extname": ".mhtml",
+      "contentType": "message/rfc822",
+      "compressible": true
+    },
+    {
+      "file": "f.mjp2",
+      "extname": ".mjp2",
+      "contentType": "video/mj2",
       "compressible": false
     },
     {
-      "file": "f.ogex",
-      "extname": ".ogex",
-      "contentType": "model/vnd.opengex",
+      "file": "f.mlp",
+      "extname": ".mlp",
+      "contentType": "application/vnd.dolby.mlp",
       "compressible": false
     },
     {
-      "file": "f.onetoc",
-      "extname": ".onetoc",
+      "file": "f.mobi",
+      "extname": ".mobi",
+      "contentType": "application/x-mobipocket-ebook",
+      "compressible": false
+    },
+    {
+      "file": "f.mp3",
+      "extname": ".mp3",
+      "contentType": "audio/mpeg",
+      "compressible": false
+    },
+    {
+      "file": "f.mpe",
+      "extname": ".mpe",
+      "contentType": "video/mpeg",
+      "compressible": false
+    },
+    {
+      "file": "f.mpm",
+      "extname": ".mpm",
+      "contentType": "application/vnd.blueice.multipass",
+      "compressible": false
+    },
+    {
+      "file": "f.mrcx",
+      "extname": ".mrcx",
+      "contentType": "application/marcxml+xml",
+      "compressible": true
+    },
+    {
+      "file": "f.msh",
+      "extname": ".msh",
+      "contentType": "model/mesh",
+      "compressible": false
+    },
+    {
+      "file": "f.msty",
+      "extname": ".msty",
+      "contentType": "application/vnd.muvee.style",
+      "compressible": false
+    },
+    {
+      "file": "f.mvt",
+      "extname": ".mvt",
+      "contentType": "application/vnd.mapbox-vector-tile",
+      "compressible": false
+    },
+    {
+      "file": "f.mxu",
+      "extname": ".mxu",
+      "contentType": "video/vnd.mpegurl",
+      "compressible": false
+    },
+    {
+      "file": "f.nfo",
+      "extname": ".nfo",
+      "contentType": "text/x-nfo; charset=utf-8",
+      "compressible": true
+    },
+    {
+      "file": "f.nnw",
+      "extname": ".nnw",
+      "contentType": "application/vnd.noblenet-web",
+      "compressible": false
+    },
+    {
+      "file": "f.numbers",
+      "extname": ".numbers",
+      "contentType": "application/vnd.apple.numbers",
+      "compressible": false
+    },
+    {
+      "file": "f.obj",
+      "extname": ".obj",
+      "contentType": "model/obj",
+      "compressible": false
+    },
+    {
+      "file": "f.odi",
+      "extname": ".odi",
+      "contentType": "application/vnd.oasis.opendocument.image",
+      "compressible": false
+    },
+    {
+      "file": "f.ogg",
+      "extname": ".ogg",
+      "contentType": "audio/ogg",
+      "compressible": false
+    },
+    {
+      "file": "f.onetmp",
+      "extname": ".onetmp",
       "contentType": "application/onenote",
       "compressible": false
     },
     {
-      "file": "f.osf",
-      "extname": ".osf",
-      "contentType": "application/vnd.yamaha.openscoreformat",
+      "file": "f.org",
+      "extname": ".org",
+      "contentType": "application/vnd.lotus-organizer",
       "compressible": false
     },
     {
-      "file": "f.oti",
-      "extname": ".oti",
-      "contentType": "application/vnd.oasis.opendocument.image-template",
+      "file": "f.oth",
+      "extname": ".oth",
+      "contentType": "application/vnd.oasis.opendocument.text-web",
       "compressible": false
     },
     {
-      "file": "f.oxps",
-      "extname": ".oxps",
-      "contentType": "application/oxps",
+      "file": "f.owl",
+      "extname": ".owl",
+      "contentType": "application/rdf+xml",
+      "compressible": true
+    },
+    {
+      "file": "f.p7b",
+      "extname": ".p7b",
+      "contentType": "application/x-pkcs7-certificates",
       "compressible": false
     },
     {
-      "file": "f.p7m",
-      "extname": ".p7m",
-      "contentType": "application/pkcs7-mime",
+      "file": "f.pages",
+      "extname": ".pages",
+      "contentType": "application/vnd.apple.pages",
       "compressible": false
     },
     {
-      "file": "f.paw",
-      "extname": ".paw",
-      "contentType": "application/vnd.pawaafile",
+      "file": "f.pcl",
+      "extname": ".pcl",
+      "contentType": "application/vnd.hp-pcl",
       "compressible": false
     },
     {
-      "file": "f.pct",
-      "extname": ".pct",
-      "contentType": "image/x-pict",
+      "file": "f.pdf",
+      "extname": ".pdf",
+      "contentType": "application/pdf",
       "compressible": false
     },
     {
-      "file": "f.pfa",
-      "extname": ".pfa",
-      "contentType": "application/x-font-type1",
+      "file": "f.pgm",
+      "extname": ".pgm",
+      "contentType": "image/x-portable-graymap",
       "compressible": false
     },
     {
-      "file": "f.pgp",
-      "extname": ".pgp",
-      "contentType": "application/pgp-encrypted",
+      "file": "f.pkipath",
+      "extname": ".pkipath",
+      "contentType": "application/pkix-pkipath",
       "compressible": false
     },
     {
-      "file": "f.pl",
-      "extname": ".pl",
+      "file": "f.pm",
+      "extname": ".pm",
       "contentType": "application/x-perl",
       "compressible": false
     },
     {
-      "file": "f.png",
-      "extname": ".png",
-      "contentType": "image/png",
+      "file": "f.potx",
+      "extname": ".potx",
+      "contentType": "application/vnd.openxmlformats-officedocument.presentationml.template",
       "compressible": false
     },
     {
-      "file": "f.ppd",
-      "extname": ".ppd",
-      "contentType": "application/vnd.cups-ppd",
+      "file": "f.ppt",
+      "extname": ".ppt",
+      "contentType": "application/vnd.ms-powerpoint",
       "compressible": false
     },
     {
-      "file": "f.pptx",
-      "extname": ".pptx",
-      "contentType": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+      "file": "f.provx",
+      "extname": ".provx",
+      "contentType": "application/provenance+xml",
+      "compressible": true
+    },
+    {
+      "file": "f.ptid",
+      "extname": ".ptid",
+      "contentType": "application/vnd.pvi.ptid1",
       "compressible": false
     },
     {
-      "file": "f.psb",
-      "extname": ".psb",
-      "contentType": "application/vnd.3gpp.pic-bw-small",
+      "file": "f.pyv",
+      "extname": ".pyv",
+      "contentType": "video/vnd.ms-playready.media.pyv",
       "compressible": false
     },
     {
-      "file": "f.pvb",
-      "extname": ".pvb",
-      "contentType": "application/vnd.3gpp.pic-bw-var",
-      "compressible": false
-    },
-    {
-      "file": "f.qps",
-      "extname": ".qps",
-      "contentType": "application/vnd.publishare-delta-tree",
-      "compressible": false
-    },
-    {
-      "file": "f.qxt",
-      "extname": ".qxt",
+      "file": "f.qwt",
+      "extname": ".qwt",
       "contentType": "application/vnd.quark.quarkxpress",
       "compressible": false
     },
     {
-      "file": "f.rcprofile",
-      "extname": ".rcprofile",
-      "contentType": "application/vnd.ipunplugged.rcprofile",
-      "compressible": false
-    },
-    {
-      "file": "f.rif",
-      "extname": ".rif",
-      "contentType": "application/reginfo+xml",
+      "file": "f.raml",
+      "extname": ".raml",
+      "contentType": "application/raml+yaml",
       "compressible": true
     },
     {
-      "file": "f.rmi",
-      "extname": ".rmi",
-      "contentType": "audio/midi",
-      "compressible": false
-    },
-    {
-      "file": "f.roff",
-      "extname": ".roff",
-      "contentType": "text/troff; charset=utf-8",
+      "file": "f.relo",
+      "extname": ".relo",
+      "contentType": "application/p2p-overlay+xml",
       "compressible": true
     },
     {
-      "file": "f.rsat",
-      "extname": ".rsat",
-      "contentType": "application/atsc-rsat+xml",
+      "file": "f.rl",
+      "extname": ".rl",
+      "contentType": "application/resource-lists+xml",
       "compressible": true
     },
     {
-      "file": "f.rusd",
-      "extname": ".rusd",
-      "contentType": "application/route-usd+xml",
+      "file": "f.rmvb",
+      "extname": ".rmvb",
+      "contentType": "application/vnd.rn-realmedia-vbr",
+      "compressible": false
+    },
+    {
+      "file": "f.rpss",
+      "extname": ".rpss",
+      "contentType": "application/vnd.nokia.radio-presets",
+      "compressible": false
+    },
+    {
+      "file": "f.rss",
+      "extname": ".rss",
+      "contentType": "application/rss+xml",
       "compressible": true
     },
     {
-      "file": "f.scd",
-      "extname": ".scd",
-      "contentType": "application/x-msschedule",
+      "file": "f.saf",
+      "extname": ".saf",
+      "contentType": "application/vnd.yamaha.smaf-audio",
       "compressible": false
     },
     {
-      "file": "f.sdc",
-      "extname": ".sdc",
-      "contentType": "application/vnd.stardivision.calc",
+      "file": "f.scs",
+      "extname": ".scs",
+      "contentType": "application/scvp-cv-response",
       "compressible": false
     },
     {
-      "file": "f.see",
-      "extname": ".see",
-      "contentType": "application/vnd.seemail",
-      "compressible": false
-    },
-    {
-      "file": "f.ser",
-      "extname": ".ser",
-      "contentType": "application/java-serialized-object",
-      "compressible": false
-    },
-    {
-      "file": "f.sgl",
-      "extname": ".sgl",
-      "contentType": "application/vnd.stardivision.writer-global",
-      "compressible": false
-    },
-    {
-      "file": "f.shtml",
-      "extname": ".shtml",
-      "contentType": "text/html; charset=utf-8",
+      "file": "f.sdkm",
+      "extname": ".sdkm",
+      "contentType": "application/vnd.solent.sdkm+xml",
       "compressible": true
     },
     {
-      "file": "f.sisx",
-      "extname": ".sisx",
-      "contentType": "application/vnd.symbian.install",
+      "file": "f.semd",
+      "extname": ".semd",
+      "contentType": "application/vnd.semd",
       "compressible": false
     },
     {
-      "file": "f.skt",
-      "extname": ".skt",
-      "contentType": "application/vnd.koan",
+      "file": "f.sfd-hdstx",
+      "extname": ".sfd-hdstx",
+      "contentType": "application/vnd.hydrostatix.sof-data",
       "compressible": false
     },
     {
-      "file": "f.sm",
-      "extname": ".sm",
-      "contentType": "application/vnd.stepmania.stepchart",
-      "compressible": false
-    },
-    {
-      "file": "f.snf",
-      "extname": ".snf",
-      "contentType": "application/x-font-snf",
-      "compressible": false
-    },
-    {
-      "file": "f.spp",
-      "extname": ".spp",
-      "contentType": "application/scvp-vp-response",
-      "compressible": false
-    },
-    {
-      "file": "f.srx",
-      "extname": ".srx",
-      "contentType": "application/sparql-results+xml",
+      "file": "f.sh",
+      "extname": ".sh",
+      "contentType": "application/x-sh",
       "compressible": true
     },
     {
-      "file": "f.std",
-      "extname": ".std",
-      "contentType": "application/vnd.sun.xml.draw.template",
+      "file": "f.sig",
+      "extname": ".sig",
+      "contentType": "application/pgp-signature",
+      "compressible": false
+    },
+    {
+      "file": "f.siv",
+      "extname": ".siv",
+      "contentType": "application/sieve",
+      "compressible": false
+    },
+    {
+      "file": "f.slim",
+      "extname": ".slim",
+      "contentType": "text/slim; charset=utf-8",
+      "compressible": true
+    },
+    {
+      "file": "f.smil",
+      "extname": ".smil",
+      "contentType": "application/smil+xml",
+      "compressible": true
+    },
+    {
+      "file": "f.spdx",
+      "extname": ".spdx",
+      "contentType": "text/spdx; charset=utf-8",
+      "compressible": true
+    },
+    {
+      "file": "f.sql",
+      "extname": ".sql",
+      "contentType": "application/sql",
+      "compressible": false
+    },
+    {
+      "file": "f.ssf",
+      "extname": ".ssf",
+      "contentType": "application/vnd.epson.ssf",
+      "compressible": false
+    },
+    {
+      "file": "f.sti",
+      "extname": ".sti",
+      "contentType": "application/vnd.sun.xml.impress.template",
       "compressible": false
     },
     {
@@ -1114,82 +1156,88 @@
       "compressible": false
     },
     {
-      "file": "f.ufd",
-      "extname": ".ufd",
-      "contentType": "application/vnd.ufdl",
+      "file": "f.udeb",
+      "extname": ".udeb",
+      "contentType": "application/x-debian-package",
       "compressible": false
     },
     {
-      "file": "f.uris",
-      "extname": ".uris",
-      "contentType": "text/uri-list; charset=utf-8",
+      "file": "f.uoml",
+      "extname": ".uoml",
+      "contentType": "application/vnd.uoml+xml",
       "compressible": true
     },
     {
-      "file": "f.uvd",
-      "extname": ".uvd",
-      "contentType": "application/vnd.dece.data",
+      "file": "f.utz",
+      "extname": ".utz",
+      "contentType": "application/vnd.uiq.theme",
       "compressible": false
     },
     {
-      "file": "f.uvs",
-      "extname": ".uvs",
-      "contentType": "video/vnd.dece.sd",
-      "compressible": false
-    },
-    {
-      "file": "f.uvvg",
-      "extname": ".uvvg",
+      "file": "f.uvi",
+      "extname": ".uvi",
       "contentType": "image/vnd.dece.graphic",
       "compressible": false
     },
     {
-      "file": "f.uvvu",
-      "extname": ".uvvu",
-      "contentType": "video/vnd.uvvu.mp4",
+      "file": "f.uvva",
+      "extname": ".uvva",
+      "contentType": "audio/vnd.dece.audio",
       "compressible": false
     },
     {
-      "file": "f.vbox-extpack",
-      "extname": ".vbox-extpack",
-      "contentType": "application/x-virtualbox-vbox-extpack",
+      "file": "f.uvvp",
+      "extname": ".uvvp",
+      "contentType": "video/vnd.dece.pd",
       "compressible": false
     },
     {
-      "file": "f.vdi",
-      "extname": ".vdi",
-      "contentType": "application/x-virtualbox-vdi",
-      "compressible": true
-    },
-    {
-      "file": "f.vor",
-      "extname": ".vor",
-      "contentType": "application/vnd.stardivision.writer",
+      "file": "f.uvx",
+      "extname": ".uvx",
+      "contentType": "application/vnd.dece.unspecified",
       "compressible": false
     },
     {
-      "file": "f.vsw",
-      "extname": ".vsw",
+      "file": "f.vcg",
+      "extname": ".vcg",
+      "contentType": "application/vnd.groove-vcard",
+      "compressible": false
+    },
+    {
+      "file": "f.vis",
+      "extname": ".vis",
+      "contentType": "application/vnd.visionary",
+      "compressible": false
+    },
+    {
+      "file": "f.vsd",
+      "extname": ".vsd",
       "contentType": "application/vnd.visio",
       "compressible": false
     },
     {
-      "file": "f.wadl",
-      "extname": ".wadl",
-      "contentType": "application/vnd.sun.wadl+xml",
+      "file": "f.vtt",
+      "extname": ".vtt",
+      "contentType": "text/vtt; charset=utf-8",
       "compressible": true
     },
     {
-      "file": "f.wbxml",
-      "extname": ".wbxml",
-      "contentType": "application/vnd.wap.wbxml; charset=utf-8",
+      "file": "f.war",
+      "extname": ".war",
+      "contentType": "application/java-archive",
       "compressible": false
     },
     {
-      "file": "f.webmanifest",
-      "extname": ".webmanifest",
-      "contentType": "application/manifest+json; charset=utf-8",
-      "compressible": true
+      "file": "f.wcm",
+      "extname": ".wcm",
+      "contentType": "application/vnd.ms-works",
+      "compressible": false
+    },
+    {
+      "file": "f.webp",
+      "extname": ".webp",
+      "contentType": "image/webp",
+      "compressible": false
     },
     {
       "file": "f.wma",
@@ -1228,63 +1276,63 @@
       "compressible": true
     },
     {
-      "file": "f.xdm",
-      "extname": ".xdm",
-      "contentType": "application/vnd.syncml.dm+xml; charset=utf-8",
+      "file": "f.xdf",
+      "extname": ".xdf",
+      "contentType": "application/xcap-diff+xml",
       "compressible": true
     },
     {
-      "file": "f.xfdf",
-      "extname": ".xfdf",
-      "contentType": "application/vnd.adobe.xfdf",
-      "compressible": false
-    },
-    {
-      "file": "f.xlam",
-      "extname": ".xlam",
-      "contentType": "application/vnd.ms-excel.addin.macroenabled.12",
-      "compressible": false
-    },
-    {
-      "file": "f.xlsx",
-      "extname": ".xlsx",
-      "contentType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-      "compressible": false
-    },
-    {
-      "file": "f.xns",
-      "extname": ".xns",
-      "contentType": "application/xcap-ns+xml",
+      "file": "f.xer",
+      "extname": ".xer",
+      "contentType": "application/patch-ops-error+xml",
       "compressible": true
     },
     {
-      "file": "f.xps",
-      "extname": ".xps",
-      "contentType": "application/vnd.ms-xpsdocument",
+      "file": "f.xif",
+      "extname": ".xif",
+      "contentType": "image/vnd.xiff",
       "compressible": false
     },
     {
-      "file": "f.xspf",
-      "extname": ".xspf",
-      "contentType": "application/xspf+xml",
+      "file": "f.xlsb",
+      "extname": ".xlsb",
+      "contentType": "application/vnd.ms-excel.sheet.binary.macroenabled.12",
+      "compressible": false
+    },
+    {
+      "file": "f.xm",
+      "extname": ".xm",
+      "contentType": "audio/xm",
+      "compressible": false
+    },
+    {
+      "file": "f.xpm",
+      "extname": ".xpm",
+      "contentType": "image/x-xpixmap",
+      "compressible": false
+    },
+    {
+      "file": "f.xsl",
+      "extname": ".xsl",
+      "contentType": "application/xml",
       "compressible": true
     },
     {
-      "file": "f.yaml",
-      "extname": ".yaml",
-      "contentType": "text/yaml; charset=utf-8",
+      "file": "f.xwd",
+      "extname": ".xwd",
+      "contentType": "image/x-xwindowdump",
+      "compressible": false
+    },
+    {
+      "file": "f.ymp",
+      "extname": ".ymp",
+      "contentType": "text/x-suse-ymp; charset=utf-8",
       "compressible": true
     },
     {
-      "file": "f.z3",
-      "extname": ".z3",
+      "file": "f.z7",
+      "extname": ".z7",
       "contentType": "application/x-zmachine",
-      "compressible": false
-    },
-    {
-      "file": "f.zip",
-      "extname": ".zip",
-      "contentType": "application/zip",
       "compressible": false
     },
     {
@@ -1294,34 +1342,40 @@
       "compressible": false
     },
     {
-      "file": "dir/F.3MF",
-      "extname": ".3MF",
-      "contentType": "model/3mf",
+      "file": "dir/F.3GPP",
+      "extname": ".3GPP",
+      "contentType": "video/3gpp",
       "compressible": false
     },
     {
-      "file": "dir/F.AC",
-      "extname": ".AC",
-      "contentType": "application/pkix-attr-cert",
+      "file": "dir/F.ABW",
+      "extname": ".ABW",
+      "contentType": "application/x-abiword",
       "compressible": false
     },
     {
-      "file": "dir/F.AFM",
-      "extname": ".AFM",
-      "contentType": "application/x-font-type1",
+      "file": "dir/F.ADTS",
+      "extname": ".ADTS",
+      "contentType": "audio/aac",
       "compressible": false
     },
     {
-      "file": "dir/F.AIFF",
-      "extname": ".AIFF",
+      "file": "dir/F.AIF",
+      "extname": ".AIF",
       "contentType": "audio/x-aiff",
       "compressible": false
     },
     {
-      "file": "dir/F.APPCACHE",
-      "extname": ".APPCACHE",
-      "contentType": "text/cache-manifest; charset=utf-8",
-      "compressible": true
+      "file": "dir/F.AMLX",
+      "extname": ".AMLX",
+      "contentType": "application/automationml-amlx+zip",
+      "compressible": false
+    },
+    {
+      "file": "dir/F.APPX",
+      "extname": ".APPX",
+      "contentType": "application/appx",
+      "compressible": false
     },
     {
       "file": "dir/F.ASM",
@@ -1342,63 +1396,69 @@
       "compressible": false
     },
     {
-      "file": "dir/F.BCPIO",
-      "extname": ".BCPIO",
-      "contentType": "application/x-bcpio",
+      "file": "dir/F.BAT",
+      "extname": ".BAT",
+      "contentType": "application/x-msdownload",
       "compressible": false
     },
     {
-      "file": "dir/F.BLB",
-      "extname": ".BLB",
-      "contentType": "application/x-blorb",
+      "file": "dir/F.BH2",
+      "extname": ".BH2",
+      "contentType": "application/vnd.fujitsu.oasysprs",
       "compressible": false
     },
     {
-      "file": "dir/F.BOZ",
-      "extname": ".BOZ",
-      "contentType": "application/x-bzip2",
-      "compressible": false
-    },
-    {
-      "file": "dir/F.C",
-      "extname": ".C",
-      "contentType": "text/x-c; charset=utf-8",
+      "file": "dir/F.BMP",
+      "extname": ".BMP",
+      "contentType": "image/bmp",
       "compressible": true
     },
     {
-      "file": "dir/F.C4U",
-      "extname": ".C4U",
-      "contentType": "application/vnd.clonk.c4group",
+      "file": "dir/F.BSP",
+      "extname": ".BSP",
+      "contentType": "model/vnd.valve.source.compiled-map",
       "compressible": false
     },
     {
-      "file": "dir/F.CBA",
-      "extname": ".CBA",
+      "file": "dir/F.C11AMC",
+      "extname": ".C11AMC",
+      "contentType": "application/vnd.cluetrust.cartomobile-config",
+      "compressible": false
+    },
+    {
+      "file": "dir/F.CAB",
+      "extname": ".CAB",
+      "contentType": "application/vnd.ms-cab-compressed",
+      "compressible": false
+    },
+    {
+      "file": "dir/F.CBR",
+      "extname": ".CBR",
       "contentType": "application/x-cbr",
       "compressible": false
     },
     {
-      "file": "dir/F.CCXML",
-      "extname": ".CCXML",
-      "contentType": "application/ccxml+xml",
-      "compressible": true
-    },
-    {
-      "file": "dir/F.CDMID",
-      "extname": ".CDMID",
-      "contentType": "application/cdmi-domain",
+      "file": "dir/F.CDBCMSG",
+      "extname": ".CDBCMSG",
+      "contentType": "application/vnd.contact.cmsg",
       "compressible": false
     },
     {
-      "file": "dir/F.CFS",
-      "extname": ".CFS",
-      "contentType": "application/x-cfs-compressed",
+      "file": "dir/F.CDMIO",
+      "extname": ".CDMIO",
+      "contentType": "application/cdmi-object",
       "compressible": false
     },
     {
-      "file": "dir/F.CIL",
-      "extname": ".CIL",
-      "contentType": "application/vnd.ms-artgalry",
+      "file": "dir/F.CGM",
+      "extname": ".CGM",
+      "contentType": "image/cgm",
+      "compressible": false
+    },
+    {
+      "file": "dir/F.CJS",
+      "extname": ".CJS",
+      "contentType": "application/node",
       "compressible": false
     },
     {
@@ -1432,39 +1492,45 @@
       "compressible": false
     },
     {
-      "file": "dir/F.DART",
-      "extname": ".DART",
-      "contentType": "application/vnd.dart",
-      "compressible": true
-    },
-    {
-      "file": "dir/F.DD2",
-      "extname": ".DD2",
-      "contentType": "application/vnd.oma.dd2+xml",
-      "compressible": true
-    },
-    {
-      "file": "dir/F.DER",
-      "extname": ".DER",
-      "contentType": "application/x-x509-ca-cert",
+      "file": "dir/F.DAF",
+      "extname": ".DAF",
+      "contentType": "application/vnd.mobius.daf",
       "compressible": false
     },
     {
-      "file": "dir/F.DIST",
-      "extname": ".DIST",
-      "contentType": "application/octet-stream",
+      "file": "dir/F.DCMP",
+      "extname": ".DCMP",
+      "contentType": "application/vnd.dcmp+xml",
       "compressible": true
     },
     {
-      "file": "dir/F.DMS",
-      "extname": ".DMS",
-      "contentType": "application/octet-stream",
+      "file": "dir/F.DEB",
+      "extname": ".DEB",
+      "contentType": "application/x-debian-package",
+      "compressible": false
+    },
+    {
+      "file": "dir/F.DIC",
+      "extname": ".DIC",
+      "contentType": "text/x-c; charset=utf-8",
       "compressible": true
     },
     {
-      "file": "dir/F.DOTX",
-      "extname": ".DOTX",
-      "contentType": "application/vnd.openxmlformats-officedocument.wordprocessingml.template",
+      "file": "dir/F.DJVU",
+      "extname": ".DJVU",
+      "contentType": "image/vnd.djvu",
+      "compressible": false
+    },
+    {
+      "file": "dir/F.DOC",
+      "extname": ".DOC",
+      "contentType": "application/msword",
+      "compressible": false
+    },
+    {
+      "file": "dir/F.DPG",
+      "extname": ".DPG",
+      "contentType": "application/vnd.dpgraph",
       "compressible": false
     },
     {
@@ -1498,22 +1564,22 @@
       "compressible": false
     },
     {
-      "file": "dir/F.ESF",
-      "extname": ".ESF",
-      "contentType": "application/vnd.epson.esf",
+      "file": "dir/F.ET3",
+      "extname": ".ET3",
+      "contentType": "application/vnd.eszigno3+xml",
+      "compressible": true
+    },
+    {
+      "file": "dir/F.EXR",
+      "extname": ".EXR",
+      "contentType": "image/aces",
       "compressible": false
     },
     {
-      "file": "dir/F.EXP",
-      "extname": ".EXP",
-      "contentType": "application/express",
-      "compressible": false
-    },
-    {
-      "file": "dir/F.F4V",
-      "extname": ".F4V",
-      "contentType": "video/x-f4v",
-      "compressible": false
+      "file": "dir/F.F77",
+      "extname": ".F77",
+      "contentType": "text/x-fortran; charset=utf-8",
+      "compressible": true
     },
     {
       "file": "dir/F.FDT",
@@ -1552,28 +1618,34 @@
       "compressible": false
     },
     {
-      "file": "dir/F.GEO",
-      "extname": ".GEO",
-      "contentType": "application/vnd.dynageo",
-      "compressible": false
-    },
-    {
-      "file": "dir/F.GIM",
-      "extname": ".GIM",
-      "contentType": "application/vnd.groove-identity-message",
-      "compressible": false
-    },
-    {
-      "file": "dir/F.GPX",
-      "extname": ".GPX",
-      "contentType": "application/gpx+xml",
+      "file": "dir/F.GED",
+      "extname": ".GED",
+      "contentType": "text/vnd.familysearch.gedcom; charset=utf-8",
       "compressible": true
     },
     {
-      "file": "dir/F.GRXML",
-      "extname": ".GRXML",
-      "contentType": "application/srgs+xml",
-      "compressible": true
+      "file": "dir/F.GGT",
+      "extname": ".GGT",
+      "contentType": "application/vnd.geogebra.tool",
+      "compressible": false
+    },
+    {
+      "file": "dir/F.GMAP",
+      "extname": ".GMAP",
+      "contentType": "application/vnd.google-apps.map",
+      "compressible": false
+    },
+    {
+      "file": "dir/F.GQS",
+      "extname": ".GQS",
+      "contentType": "application/vnd.grafeq",
+      "compressible": false
+    },
+    {
+      "file": "dir/F.GSF",
+      "extname": ".GSF",
+      "contentType": "application/x-font-ghostscript",
+      "compressible": false
     },
     {
       "file": "dir/F.GV",
@@ -1600,33 +1672,33 @@
       "compressible": false
     },
     {
-      "file": "dir/F.HTKE",
-      "extname": ".HTKE",
-      "contentType": "application/vnd.kenameaapp",
-      "compressible": false
-    },
-    {
-      "file": "dir/F.ICC",
-      "extname": ".ICC",
-      "contentType": "application/vnd.iccprofile",
-      "compressible": false
-    },
-    {
-      "file": "dir/F.IFM",
-      "extname": ".IFM",
-      "contentType": "application/vnd.shana.informed.formdata",
-      "compressible": false
-    },
-    {
-      "file": "dir/F.IMG",
-      "extname": ".IMG",
-      "contentType": "application/octet-stream",
+      "file": "dir/F.HTM",
+      "extname": ".HTM",
+      "contentType": "text/html; charset=utf-8",
       "compressible": true
     },
     {
-      "file": "dir/F.INSTALL",
-      "extname": ".INSTALL",
-      "contentType": "application/x-install-instructions",
+      "file": "dir/F.ICE",
+      "extname": ".ICE",
+      "contentType": "x-conference/x-cooltalk",
+      "compressible": false
+    },
+    {
+      "file": "dir/F.IGES",
+      "extname": ".IGES",
+      "contentType": "model/iges",
+      "compressible": false
+    },
+    {
+      "file": "dir/F.IMP",
+      "extname": ".IMP",
+      "contentType": "application/vnd.accpac.simply.imp",
+      "compressible": false
+    },
+    {
+      "file": "dir/F.IOTA",
+      "extname": ".IOTA",
+      "contentType": "application/vnd.astraea-software.iota",
       "compressible": false
     },
     {
@@ -1636,429 +1708,447 @@
       "compressible": false
     },
     {
-      "file": "dir/F.JAR",
-      "extname": ".JAR",
-      "contentType": "application/java-archive",
+      "file": "dir/F.JAIS",
+      "extname": ".JAIS",
+      "contentType": "image/jais",
       "compressible": false
     },
     {
-      "file": "dir/F.JNG",
-      "extname": ".JNG",
-      "contentType": "image/x-jng",
+      "file": "dir/F.JISP",
+      "extname": ".JISP",
+      "contentType": "application/vnd.jisp",
       "compressible": false
     },
     {
-      "file": "dir/F.JPG",
-      "extname": ".JPG",
+      "file": "dir/F.JPE",
+      "extname": ".JPE",
       "contentType": "image/jpeg",
       "compressible": false
     },
     {
-      "file": "dir/F.JS",
-      "extname": ".JS",
-      "contentType": "application/javascript; charset=utf-8",
+      "file": "dir/F.JPH",
+      "extname": ".JPH",
+      "contentType": "image/jph",
+      "compressible": false
+    },
+    {
+      "file": "dir/F.JSONML",
+      "extname": ".JSONML",
+      "contentType": "application/jsonml+json",
       "compressible": true
     },
     {
-      "file": "dir/F.JXRA",
-      "extname": ".JXRA",
-      "contentType": "image/jxra",
+      "file": "dir/F.JXS",
+      "extname": ".JXS",
+      "contentType": "image/jxs",
       "compressible": false
     },
     {
-      "file": "dir/F.KARBON",
-      "extname": ".KARBON",
-      "contentType": "application/vnd.kde.karbon",
+      "file": "dir/F.KEY",
+      "extname": ".KEY",
+      "contentType": "application/vnd.apple.keynote",
       "compressible": false
     },
     {
-      "file": "dir/F.KNE",
-      "extname": ".KNE",
-      "contentType": "application/vnd.kinar",
+      "file": "dir/F.KON",
+      "extname": ".KON",
+      "contentType": "application/vnd.kde.kontour",
       "compressible": false
     },
     {
-      "file": "dir/F.KTR",
-      "extname": ".KTR",
-      "contentType": "application/vnd.kahootz",
+      "file": "dir/F.KTX2",
+      "extname": ".KTX2",
+      "contentType": "image/ktx2",
       "compressible": false
     },
     {
-      "file": "dir/F.LATEX",
-      "extname": ".LATEX",
-      "contentType": "application/x-latex",
-      "compressible": false
-    },
-    {
-      "file": "dir/F.LINK66",
-      "extname": ".LINK66",
-      "contentType": "application/vnd.route66.link66+xml",
+      "file": "dir/F.LBE",
+      "extname": ".LBE",
+      "contentType": "application/vnd.llamagraphics.life-balance.exchange+xml",
       "compressible": true
     },
     {
-      "file": "dir/F.LOSTXML",
-      "extname": ".LOSTXML",
-      "contentType": "application/lost+xml",
-      "compressible": true
-    },
-    {
-      "file": "dir/F.LWP",
-      "extname": ".LWP",
-      "contentType": "application/vnd.lotus-wordpro",
+      "file": "dir/F.LIST3820",
+      "extname": ".LIST3820",
+      "contentType": "application/vnd.ibm.modcap",
       "compressible": false
     },
     {
-      "file": "dir/F.M2V",
-      "extname": ".M2V",
-      "contentType": "video/mpeg",
-      "compressible": false
-    },
-    {
-      "file": "dir/F.M4U",
-      "extname": ".M4U",
-      "contentType": "video/vnd.mpegurl",
-      "compressible": false
-    },
-    {
-      "file": "dir/F.MAN",
-      "extname": ".MAN",
-      "contentType": "text/troff; charset=utf-8",
-      "compressible": true
-    },
-    {
-      "file": "dir/F.MBK",
-      "extname": ".MBK",
-      "contentType": "application/vnd.mobius.mbk",
-      "compressible": false
-    },
-    {
-      "file": "dir/F.MDI",
-      "extname": ".MDI",
-      "contentType": "image/vnd.ms-modi",
-      "compressible": false
-    },
-    {
-      "file": "dir/F.MFM",
-      "extname": ".MFM",
-      "contentType": "application/vnd.mfmp",
-      "compressible": false
-    },
-    {
-      "file": "dir/F.MIF",
-      "extname": ".MIF",
-      "contentType": "application/vnd.mif",
-      "compressible": false
-    },
-    {
-      "file": "dir/F.MKD",
-      "extname": ".MKD",
-      "contentType": "text/x-markdown; charset=utf-8",
-      "compressible": true
-    },
-    {
-      "file": "dir/F.MMR",
-      "extname": ".MMR",
-      "contentType": "image/vnd.fujixerox.edmics-mmr",
-      "compressible": false
-    },
-    {
-      "file": "dir/F.MP2",
-      "extname": ".MP2",
-      "contentType": "audio/mpeg",
-      "compressible": false
-    },
-    {
-      "file": "dir/F.MP4V",
-      "extname": ".MP4V",
-      "contentType": "video/mp4",
-      "compressible": false
-    },
-    {
-      "file": "dir/F.MPG4",
-      "extname": ".MPG4",
-      "contentType": "video/mp4",
-      "compressible": false
-    },
-    {
-      "file": "dir/F.MPY",
-      "extname": ".MPY",
-      "contentType": "application/vnd.ibm.minipay",
-      "compressible": false
-    },
-    {
-      "file": "dir/F.MSEQ",
-      "extname": ".MSEQ",
-      "contentType": "application/vnd.mseq",
-      "compressible": false
-    },
-    {
-      "file": "dir/F.MSP",
-      "extname": ".MSP",
+      "file": "dir/F.LRF",
+      "extname": ".LRF",
       "contentType": "application/octet-stream",
       "compressible": true
     },
     {
-      "file": "dir/F.MVB",
-      "extname": ".MVB",
-      "contentType": "application/x-msmediaview",
+      "file": "dir/F.LZH",
+      "extname": ".LZH",
+      "contentType": "application/x-lzh-compressed",
       "compressible": false
     },
     {
-      "file": "dir/F.MXS",
-      "extname": ".MXS",
-      "contentType": "application/vnd.triscape.mxs",
+      "file": "dir/F.M2TS",
+      "extname": ".M2TS",
+      "contentType": "video/mp2t",
       "compressible": false
     },
     {
-      "file": "dir/F.NCX",
-      "extname": ".NCX",
-      "contentType": "application/x-dtbncx+xml",
+      "file": "dir/F.M4P",
+      "extname": ".M4P",
+      "contentType": "application/mp4",
+      "compressible": false
+    },
+    {
+      "file": "dir/F.MAG",
+      "extname": ".MAG",
+      "contentType": "application/vnd.ecowin.chart",
+      "compressible": false
+    },
+    {
+      "file": "dir/F.MATHML",
+      "extname": ".MATHML",
+      "contentType": "application/mathml+xml",
       "compressible": true
     },
     {
-      "file": "dir/F.NNS",
-      "extname": ".NNS",
-      "contentType": "application/vnd.noblenet-sealer",
-      "compressible": false
-    },
-    {
-      "file": "dir/F.NTF",
-      "extname": ".NTF",
-      "contentType": "application/vnd.nitf",
-      "compressible": false
-    },
-    {
-      "file": "dir/F.OBGX",
-      "extname": ".OBGX",
-      "contentType": "application/vnd.openblox.game+xml",
+      "file": "dir/F.MD",
+      "extname": ".MD",
+      "contentType": "text/markdown; charset=utf-8",
       "compressible": true
     },
     {
-      "file": "dir/F.ODG",
-      "extname": ".ODG",
-      "contentType": "application/vnd.oasis.opendocument.graphics",
+      "file": "dir/F.METALINK",
+      "extname": ".METALINK",
+      "contentType": "application/metalink+xml",
+      "compressible": true
+    },
+    {
+      "file": "dir/F.MHTML",
+      "extname": ".MHTML",
+      "contentType": "message/rfc822",
+      "compressible": true
+    },
+    {
+      "file": "dir/F.MJP2",
+      "extname": ".MJP2",
+      "contentType": "video/mj2",
       "compressible": false
     },
     {
-      "file": "dir/F.OGEX",
-      "extname": ".OGEX",
-      "contentType": "model/vnd.opengex",
+      "file": "dir/F.MLP",
+      "extname": ".MLP",
+      "contentType": "application/vnd.dolby.mlp",
       "compressible": false
     },
     {
-      "file": "dir/F.ONETOC",
-      "extname": ".ONETOC",
+      "file": "dir/F.MOBI",
+      "extname": ".MOBI",
+      "contentType": "application/x-mobipocket-ebook",
+      "compressible": false
+    },
+    {
+      "file": "dir/F.MP3",
+      "extname": ".MP3",
+      "contentType": "audio/mpeg",
+      "compressible": false
+    },
+    {
+      "file": "dir/F.MPE",
+      "extname": ".MPE",
+      "contentType": "video/mpeg",
+      "compressible": false
+    },
+    {
+      "file": "dir/F.MPM",
+      "extname": ".MPM",
+      "contentType": "application/vnd.blueice.multipass",
+      "compressible": false
+    },
+    {
+      "file": "dir/F.MRCX",
+      "extname": ".MRCX",
+      "contentType": "application/marcxml+xml",
+      "compressible": true
+    },
+    {
+      "file": "dir/F.MSH",
+      "extname": ".MSH",
+      "contentType": "model/mesh",
+      "compressible": false
+    },
+    {
+      "file": "dir/F.MSTY",
+      "extname": ".MSTY",
+      "contentType": "application/vnd.muvee.style",
+      "compressible": false
+    },
+    {
+      "file": "dir/F.MVT",
+      "extname": ".MVT",
+      "contentType": "application/vnd.mapbox-vector-tile",
+      "compressible": false
+    },
+    {
+      "file": "dir/F.MXU",
+      "extname": ".MXU",
+      "contentType": "video/vnd.mpegurl",
+      "compressible": false
+    },
+    {
+      "file": "dir/F.NFO",
+      "extname": ".NFO",
+      "contentType": "text/x-nfo; charset=utf-8",
+      "compressible": true
+    },
+    {
+      "file": "dir/F.NNW",
+      "extname": ".NNW",
+      "contentType": "application/vnd.noblenet-web",
+      "compressible": false
+    },
+    {
+      "file": "dir/F.NUMBERS",
+      "extname": ".NUMBERS",
+      "contentType": "application/vnd.apple.numbers",
+      "compressible": false
+    },
+    {
+      "file": "dir/F.OBJ",
+      "extname": ".OBJ",
+      "contentType": "model/obj",
+      "compressible": false
+    },
+    {
+      "file": "dir/F.ODI",
+      "extname": ".ODI",
+      "contentType": "application/vnd.oasis.opendocument.image",
+      "compressible": false
+    },
+    {
+      "file": "dir/F.OGG",
+      "extname": ".OGG",
+      "contentType": "audio/ogg",
+      "compressible": false
+    },
+    {
+      "file": "dir/F.ONETMP",
+      "extname": ".ONETMP",
       "contentType": "application/onenote",
       "compressible": false
     },
     {
-      "file": "dir/F.OSF",
-      "extname": ".OSF",
-      "contentType": "application/vnd.yamaha.openscoreformat",
+      "file": "dir/F.ORG",
+      "extname": ".ORG",
+      "contentType": "application/vnd.lotus-organizer",
       "compressible": false
     },
     {
-      "file": "dir/F.OTI",
-      "extname": ".OTI",
-      "contentType": "application/vnd.oasis.opendocument.image-template",
+      "file": "dir/F.OTH",
+      "extname": ".OTH",
+      "contentType": "application/vnd.oasis.opendocument.text-web",
       "compressible": false
     },
     {
-      "file": "dir/F.OXPS",
-      "extname": ".OXPS",
-      "contentType": "application/oxps",
+      "file": "dir/F.OWL",
+      "extname": ".OWL",
+      "contentType": "application/rdf+xml",
+      "compressible": true
+    },
+    {
+      "file": "dir/F.P7B",
+      "extname": ".P7B",
+      "contentType": "application/x-pkcs7-certificates",
       "compressible": false
     },
     {
-      "file": "dir/F.P7M",
-      "extname": ".P7M",
-      "contentType": "application/pkcs7-mime",
+      "file": "dir/F.PAGES",
+      "extname": ".PAGES",
+      "contentType": "application/vnd.apple.pages",
       "compressible": false
     },
     {
-      "file": "dir/F.PAW",
-      "extname": ".PAW",
-      "contentType": "application/vnd.pawaafile",
+      "file": "dir/F.PCL",
+      "extname": ".PCL",
+      "contentType": "application/vnd.hp-pcl",
       "compressible": false
     },
     {
-      "file": "dir/F.PCT",
-      "extname": ".PCT",
-      "contentType": "image/x-pict",
+      "file": "dir/F.PDF",
+      "extname": ".PDF",
+      "contentType": "application/pdf",
       "compressible": false
     },
     {
-      "file": "dir/F.PFA",
-      "extname": ".PFA",
-      "contentType": "application/x-font-type1",
+      "file": "dir/F.PGM",
+      "extname": ".PGM",
+      "contentType": "image/x-portable-graymap",
       "compressible": false
     },
     {
-      "file": "dir/F.PGP",
-      "extname": ".PGP",
-      "contentType": "application/pgp-encrypted",
+      "file": "dir/F.PKIPATH",
+      "extname": ".PKIPATH",
+      "contentType": "application/pkix-pkipath",
       "compressible": false
     },
     {
-      "file": "dir/F.PL",
-      "extname": ".PL",
+      "file": "dir/F.PM",
+      "extname": ".PM",
       "contentType": "application/x-perl",
       "compressible": false
     },
     {
-      "file": "dir/F.PNG",
-      "extname": ".PNG",
-      "contentType": "image/png",
+      "file": "dir/F.POTX",
+      "extname": ".POTX",
+      "contentType": "application/vnd.openxmlformats-officedocument.presentationml.template",
       "compressible": false
     },
     {
-      "file": "dir/F.PPD",
-      "extname": ".PPD",
-      "contentType": "application/vnd.cups-ppd",
+      "file": "dir/F.PPT",
+      "extname": ".PPT",
+      "contentType": "application/vnd.ms-powerpoint",
       "compressible": false
     },
     {
-      "file": "dir/F.PPTX",
-      "extname": ".PPTX",
-      "contentType": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+      "file": "dir/F.PROVX",
+      "extname": ".PROVX",
+      "contentType": "application/provenance+xml",
+      "compressible": true
+    },
+    {
+      "file": "dir/F.PTID",
+      "extname": ".PTID",
+      "contentType": "application/vnd.pvi.ptid1",
       "compressible": false
     },
     {
-      "file": "dir/F.PSB",
-      "extname": ".PSB",
-      "contentType": "application/vnd.3gpp.pic-bw-small",
+      "file": "dir/F.PYV",
+      "extname": ".PYV",
+      "contentType": "video/vnd.ms-playready.media.pyv",
       "compressible": false
     },
     {
-      "file": "dir/F.PVB",
-      "extname": ".PVB",
-      "contentType": "application/vnd.3gpp.pic-bw-var",
-      "compressible": false
-    },
-    {
-      "file": "dir/F.QPS",
-      "extname": ".QPS",
-      "contentType": "application/vnd.publishare-delta-tree",
-      "compressible": false
-    },
-    {
-      "file": "dir/F.QXT",
-      "extname": ".QXT",
+      "file": "dir/F.QWT",
+      "extname": ".QWT",
       "contentType": "application/vnd.quark.quarkxpress",
       "compressible": false
     },
     {
-      "file": "dir/F.RCPROFILE",
-      "extname": ".RCPROFILE",
-      "contentType": "application/vnd.ipunplugged.rcprofile",
-      "compressible": false
-    },
-    {
-      "file": "dir/F.RIF",
-      "extname": ".RIF",
-      "contentType": "application/reginfo+xml",
+      "file": "dir/F.RAML",
+      "extname": ".RAML",
+      "contentType": "application/raml+yaml",
       "compressible": true
     },
     {
-      "file": "dir/F.RMI",
-      "extname": ".RMI",
-      "contentType": "audio/midi",
-      "compressible": false
-    },
-    {
-      "file": "dir/F.ROFF",
-      "extname": ".ROFF",
-      "contentType": "text/troff; charset=utf-8",
+      "file": "dir/F.RELO",
+      "extname": ".RELO",
+      "contentType": "application/p2p-overlay+xml",
       "compressible": true
     },
     {
-      "file": "dir/F.RSAT",
-      "extname": ".RSAT",
-      "contentType": "application/atsc-rsat+xml",
+      "file": "dir/F.RL",
+      "extname": ".RL",
+      "contentType": "application/resource-lists+xml",
       "compressible": true
     },
     {
-      "file": "dir/F.RUSD",
-      "extname": ".RUSD",
-      "contentType": "application/route-usd+xml",
+      "file": "dir/F.RMVB",
+      "extname": ".RMVB",
+      "contentType": "application/vnd.rn-realmedia-vbr",
+      "compressible": false
+    },
+    {
+      "file": "dir/F.RPSS",
+      "extname": ".RPSS",
+      "contentType": "application/vnd.nokia.radio-presets",
+      "compressible": false
+    },
+    {
+      "file": "dir/F.RSS",
+      "extname": ".RSS",
+      "contentType": "application/rss+xml",
       "compressible": true
     },
     {
-      "file": "dir/F.SCD",
-      "extname": ".SCD",
-      "contentType": "application/x-msschedule",
+      "file": "dir/F.SAF",
+      "extname": ".SAF",
+      "contentType": "application/vnd.yamaha.smaf-audio",
       "compressible": false
     },
     {
-      "file": "dir/F.SDC",
-      "extname": ".SDC",
-      "contentType": "application/vnd.stardivision.calc",
+      "file": "dir/F.SCS",
+      "extname": ".SCS",
+      "contentType": "application/scvp-cv-response",
       "compressible": false
     },
     {
-      "file": "dir/F.SEE",
-      "extname": ".SEE",
-      "contentType": "application/vnd.seemail",
-      "compressible": false
-    },
-    {
-      "file": "dir/F.SER",
-      "extname": ".SER",
-      "contentType": "application/java-serialized-object",
-      "compressible": false
-    },
-    {
-      "file": "dir/F.SGL",
-      "extname": ".SGL",
-      "contentType": "application/vnd.stardivision.writer-global",
-      "compressible": false
-    },
-    {
-      "file": "dir/F.SHTML",
-      "extname": ".SHTML",
-      "contentType": "text/html; charset=utf-8",
+      "file": "dir/F.SDKM",
+      "extname": ".SDKM",
+      "contentType": "application/vnd.solent.sdkm+xml",
       "compressible": true
     },
     {
-      "file": "dir/F.SISX",
-      "extname": ".SISX",
-      "contentType": "application/vnd.symbian.install",
+      "file": "dir/F.SEMD",
+      "extname": ".SEMD",
+      "contentType": "application/vnd.semd",
       "compressible": false
     },
     {
-      "file": "dir/F.SKT",
-      "extname": ".SKT",
-      "contentType": "application/vnd.koan",
+      "file": "dir/F.SFD-HDSTX",
+      "extname": ".SFD-HDSTX",
+      "contentType": "application/vnd.hydrostatix.sof-data",
       "compressible": false
     },
     {
-      "file": "dir/F.SM",
-      "extname": ".SM",
-      "contentType": "application/vnd.stepmania.stepchart",
-      "compressible": false
-    },
-    {
-      "file": "dir/F.SNF",
-      "extname": ".SNF",
-      "contentType": "application/x-font-snf",
-      "compressible": false
-    },
-    {
-      "file": "dir/F.SPP",
-      "extname": ".SPP",
-      "contentType": "application/scvp-vp-response",
-      "compressible": false
-    },
-    {
-      "file": "dir/F.SRX",
-      "extname": ".SRX",
-      "contentType": "application/sparql-results+xml",
+      "file": "dir/F.SH",
+      "extname": ".SH",
+      "contentType": "application/x-sh",
       "compressible": true
     },
     {
-      "file": "dir/F.STD",
-      "extname": ".STD",
-      "contentType": "application/vnd.sun.xml.draw.template",
+      "file": "dir/F.SIG",
+      "extname": ".SIG",
+      "contentType": "application/pgp-signature",
+      "compressible": false
+    },
+    {
+      "file": "dir/F.SIV",
+      "extname": ".SIV",
+      "contentType": "application/sieve",
+      "compressible": false
+    },
+    {
+      "file": "dir/F.SLIM",
+      "extname": ".SLIM",
+      "contentType": "text/slim; charset=utf-8",
+      "compressible": true
+    },
+    {
+      "file": "dir/F.SMIL",
+      "extname": ".SMIL",
+      "contentType": "application/smil+xml",
+      "compressible": true
+    },
+    {
+      "file": "dir/F.SPDX",
+      "extname": ".SPDX",
+      "contentType": "text/spdx; charset=utf-8",
+      "compressible": true
+    },
+    {
+      "file": "dir/F.SQL",
+      "extname": ".SQL",
+      "contentType": "application/sql",
+      "compressible": false
+    },
+    {
+      "file": "dir/F.SSF",
+      "extname": ".SSF",
+      "contentType": "application/vnd.epson.ssf",
+      "compressible": false
+    },
+    {
+      "file": "dir/F.STI",
+      "extname": ".STI",
+      "contentType": "application/vnd.sun.xml.impress.template",
       "compressible": false
     },
     {
@@ -2128,82 +2218,88 @@
       "compressible": false
     },
     {
-      "file": "dir/F.UFD",
-      "extname": ".UFD",
-      "contentType": "application/vnd.ufdl",
+      "file": "dir/F.UDEB",
+      "extname": ".UDEB",
+      "contentType": "application/x-debian-package",
       "compressible": false
     },
     {
-      "file": "dir/F.URIS",
-      "extname": ".URIS",
-      "contentType": "text/uri-list; charset=utf-8",
+      "file": "dir/F.UOML",
+      "extname": ".UOML",
+      "contentType": "application/vnd.uoml+xml",
       "compressible": true
     },
     {
-      "file": "dir/F.UVD",
-      "extname": ".UVD",
-      "contentType": "application/vnd.dece.data",
+      "file": "dir/F.UTZ",
+      "extname": ".UTZ",
+      "contentType": "application/vnd.uiq.theme",
       "compressible": false
     },
     {
-      "file": "dir/F.UVS",
-      "extname": ".UVS",
-      "contentType": "video/vnd.dece.sd",
-      "compressible": false
-    },
-    {
-      "file": "dir/F.UVVG",
-      "extname": ".UVVG",
+      "file": "dir/F.UVI",
+      "extname": ".UVI",
       "contentType": "image/vnd.dece.graphic",
       "compressible": false
     },
     {
-      "file": "dir/F.UVVU",
-      "extname": ".UVVU",
-      "contentType": "video/vnd.uvvu.mp4",
+      "file": "dir/F.UVVA",
+      "extname": ".UVVA",
+      "contentType": "audio/vnd.dece.audio",
       "compressible": false
     },
     {
-      "file": "dir/F.VBOX-EXTPACK",
-      "extname": ".VBOX-EXTPACK",
-      "contentType": "application/x-virtualbox-vbox-extpack",
+      "file": "dir/F.UVVP",
+      "extname": ".UVVP",
+      "contentType": "video/vnd.dece.pd",
       "compressible": false
     },
     {
-      "file": "dir/F.VDI",
-      "extname": ".VDI",
-      "contentType": "application/x-virtualbox-vdi",
-      "compressible": true
-    },
-    {
-      "file": "dir/F.VOR",
-      "extname": ".VOR",
-      "contentType": "application/vnd.stardivision.writer",
+      "file": "dir/F.UVX",
+      "extname": ".UVX",
+      "contentType": "application/vnd.dece.unspecified",
       "compressible": false
     },
     {
-      "file": "dir/F.VSW",
-      "extname": ".VSW",
+      "file": "dir/F.VCG",
+      "extname": ".VCG",
+      "contentType": "application/vnd.groove-vcard",
+      "compressible": false
+    },
+    {
+      "file": "dir/F.VIS",
+      "extname": ".VIS",
+      "contentType": "application/vnd.visionary",
+      "compressible": false
+    },
+    {
+      "file": "dir/F.VSD",
+      "extname": ".VSD",
       "contentType": "application/vnd.visio",
       "compressible": false
     },
     {
-      "file": "dir/F.WADL",
-      "extname": ".WADL",
-      "contentType": "application/vnd.sun.wadl+xml",
+      "file": "dir/F.VTT",
+      "extname": ".VTT",
+      "contentType": "text/vtt; charset=utf-8",
       "compressible": true
     },
     {
-      "file": "dir/F.WBXML",
-      "extname": ".WBXML",
-      "contentType": "application/vnd.wap.wbxml; charset=utf-8",
+      "file": "dir/F.WAR",
+      "extname": ".WAR",
+      "contentType": "application/java-archive",
       "compressible": false
     },
     {
-      "file": "dir/F.WEBMANIFEST",
-      "extname": ".WEBMANIFEST",
-      "contentType": "application/manifest+json; charset=utf-8",
-      "compressible": true
+      "file": "dir/F.WCM",
+      "extname": ".WCM",
+      "contentType": "application/vnd.ms-works",
+      "compressible": false
+    },
+    {
+      "file": "dir/F.WEBP",
+      "extname": ".WEBP",
+      "contentType": "image/webp",
+      "compressible": false
     },
     {
       "file": "dir/F.WMA",
@@ -2242,63 +2338,63 @@
       "compressible": true
     },
     {
-      "file": "dir/F.XDM",
-      "extname": ".XDM",
-      "contentType": "application/vnd.syncml.dm+xml; charset=utf-8",
+      "file": "dir/F.XDF",
+      "extname": ".XDF",
+      "contentType": "application/xcap-diff+xml",
       "compressible": true
     },
     {
-      "file": "dir/F.XFDF",
-      "extname": ".XFDF",
-      "contentType": "application/vnd.adobe.xfdf",
-      "compressible": false
-    },
-    {
-      "file": "dir/F.XLAM",
-      "extname": ".XLAM",
-      "contentType": "application/vnd.ms-excel.addin.macroenabled.12",
-      "compressible": false
-    },
-    {
-      "file": "dir/F.XLSX",
-      "extname": ".XLSX",
-      "contentType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-      "compressible": false
-    },
-    {
-      "file": "dir/F.XNS",
-      "extname": ".XNS",
-      "contentType": "application/xcap-ns+xml",
+      "file": "dir/F.XER",
+      "extname": ".XER",
+      "contentType": "application/patch-ops-error+xml",
       "compressible": true
     },
     {
-      "file": "dir/F.XPS",
-      "extname": ".XPS",
-      "contentType": "application/vnd.ms-xpsdocument",
+      "file": "dir/F.XIF",
+      "extname": ".XIF",
+      "contentType": "image/vnd.xiff",
       "compressible": false
     },
     {
-      "file": "dir/F.XSPF",
-      "extname": ".XSPF",
-      "contentType": "application/xspf+xml",
+      "file": "dir/F.XLSB",
+      "extname": ".XLSB",
+      "contentType": "application/vnd.ms-excel.sheet.binary.macroenabled.12",
+      "compressible": false
+    },
+    {
+      "file": "dir/F.XM",
+      "extname": ".XM",
+      "contentType": "audio/xm",
+      "compressible": false
+    },
+    {
+      "file": "dir/F.XPM",
+      "extname": ".XPM",
+      "contentType": "image/x-xpixmap",
+      "compressible": false
+    },
+    {
+      "file": "dir/F.XSL",
+      "extname": ".XSL",
+      "contentType": "application/xml",
       "compressible": true
     },
     {
-      "file": "dir/F.YAML",
-      "extname": ".YAML",
-      "contentType": "text/yaml; charset=utf-8",
+      "file": "dir/F.XWD",
+      "extname": ".XWD",
+      "contentType": "image/x-xwindowdump",
+      "compressible": false
+    },
+    {
+      "file": "dir/F.YMP",
+      "extname": ".YMP",
+      "contentType": "text/x-suse-ymp; charset=utf-8",
       "compressible": true
     },
     {
-      "file": "dir/F.Z3",
-      "extname": ".Z3",
+      "file": "dir/F.Z7",
+      "extname": ".Z7",
       "contentType": "application/x-zmachine",
-      "compressible": false
-    },
-    {
-      "file": "dir/F.ZIP",
-      "extname": ".ZIP",
-      "contentType": "application/zip",
       "compressible": false
     }
   ]

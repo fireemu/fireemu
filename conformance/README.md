@@ -4,23 +4,22 @@ An opt-in, black-box differential suite. One scenario corpus runs twice -- again
 Local Emulator Suite (the **oracle**) and against `fireemu` -- and every step is recorded
 as `parity`, `documented-divergence`, `debt` or `pending`.
 
-Nothing here runs in the default CI gate. Recording needs Java, a 136 MB Firestore emulator jar
-and several minutes; checking needs a built `fireemu` and about two minutes.
+Nothing here runs in the default CI gate. Recording requires Java 25 or later and the Firestore emulator JAR. Checking requires a built `fireemu` and takes about two minutes.
 
 ```sh
 pnpm -C conformance install
 pnpm -C conformance run corpus     # what the suite covers, starts nothing
 pnpm -C conformance run selftest   # the gate's own tests, no emulator
-pnpm -C conformance run oracle     # records fixtures/, ORACLE.md and DEBT.md (needs Java)
+pnpm -C conformance run oracle     # records fixtures/, ORACLE.md and DEBT.md (needs Java 25+)
 pnpm -C conformance run check      # replays fireemu and diffs; fails the process on drift
-pnpm -C conformance run storage-probe        # records storage-matrix.json (needs Java)
+pnpm -C conformance run storage-probe        # records storage-matrix.json (needs Java 25+)
 pnpm -C conformance run storage-probe:check  # replays fireemu against the recorded matrix
-pnpm -C conformance run pubsub-probe         # records pubsub-matrix.json (needs Java)
+pnpm -C conformance run pubsub-probe         # records pubsub-matrix.json (needs Java 25+)
 pnpm -C conformance run pubsub-probe:check   # replays fireemu against the recorded matrix
 ```
 
 The **storage probe** (`src/storage-probe/`) is the Cloud Storage sibling of the rules
-probe: 18 raw-HTTP programs (218 steps) run identically against both Storage emulators —
+probe: 18 raw-HTTP programs (219 steps) run identically against both Storage emulators —
 both dialects' uploads, downloads, listings, error bodies and route tables, the resumable
 command grammar, download tokens, the Rules request model with Firestore access, and the
 Functions trigger payloads a `storage-probe-functions/` codebase reports back to the
@@ -29,15 +28,13 @@ parity / documented-divergence / debt classification as the fixtures (annotation
 from `divergences.json`, keyed `storage-probe/<program>#<step>`), and `check` replays
 fireemu alone against the recorded matrix.
 
-The **Pub/Sub probe** (`src/pubsub-probe/`) is the Cloud Pub/Sub sibling: 9 programs run
+The **Pub/Sub probe** (`src/pubsub-probe/`) is the Cloud Pub/Sub sibling: 11 programs run
 identically through the real `@google-cloud/pubsub` client against the official Pub/Sub
-emulator (the `pubsub-emulator-0.8.35` firebase-tools downloads) and against fireemu — topic
+emulator (the `pubsub-emulator-0.8.38` firebase-tools downloads) and against fireemu — topic
 and subscription lifecycle and validation, publish / pull / ack with attributes, a
 subscription filter, ordering keys, nack redelivery, seek-to-time and the publish error
 codes. Observations are normalized so they never depend on server-assigned message ids or
-wall-clock timing. `record` folds the two runs into `pubsub-matrix.json` (22 parity, 1
-documented divergence: seek replays acknowledged messages that the official emulator drops
-unless `retainAckedMessages` is set), and `check` replays fireemu alone against it.
+wall-clock timing. `record` folds the two runs into `pubsub-matrix.json` (28 parity steps and 3 documented divergences covering snapshot creation, retention and seek-to-time). `check` replays all 31 steps against fireemu.
 
 `check` needs `cargo build -p fireemu` first (or `FIREEMU_BIN=/path/to/fireemu`).
 `CONFORMANCE_VERBOSE=1` streams both supervisors' output.

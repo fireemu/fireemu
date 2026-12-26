@@ -1,8 +1,8 @@
 {
   "version": 1,
   "recordedAgainst": {
-    "firebaseTools": "15.28.2",
-    "pubsubEmulator": "0.8.35",
+    "firebaseTools": "16.0.1",
+    "pubsubEmulator": "0.8.38",
     "note": "the Cloud Pub/Sub emulator firebase-tools pins; see ORACLE.md"
   },
   "project": "demo-pubsub-probe",

@@ -1573,9 +1573,9 @@ test("the signUp answer is bounded in bytes while it is read (R2-S1)", async () 
   }
 });
 
-test("the recorder refuses any Firebase CLI but the pinned 15.28.2", async () => {
+test("the recorder refuses any Firebase CLI but the pinned 16.0.1", async () => {
   const real = (file) => readFile(new URL(file, import.meta.url));
-  for (const version of ["15.28.1", "15.28.3", "15.29.0", "16.0.0"]) {
+  for (const version of ["15.28.2", "16.0.0", "16.0.2", "16.1.0"]) {
     await assert.rejects(
       () =>
         production.requiredSourceDigests(async (name) =>
@@ -1583,7 +1583,7 @@ test("the recorder refuses any Firebase CLI but the pinned 15.28.2", async () =>
             ? Buffer.from(JSON.stringify({ version }))
             : real(name),
         ),
-      /pinned Firebase CLI 15\.28\.2 is required/,
+      /pinned Firebase CLI 16\.0\.1 is required/,
       version,
     );
   }

@@ -5,7 +5,7 @@ export const PROJECT = "fireemu-oracle-events";
 export const REGION = "us-central1";
 export const CODEBASE = "task-queue";
 export const NODE_VERSION = "22.22.1";
-export const FIREBASE_TOOLS_VERSION = "15.28.2";
+export const FIREBASE_TOOLS_VERSION = "16.0.1";
 export const FIREBASE_FUNCTIONS_VERSION = "7.3.2";
 export const FUNCTIONS_FRAMEWORK_VERSION = "5.0.5";
 

@@ -15,13 +15,13 @@ import CapabilityTable from '../../../../components/CapabilityTable.astro';
 
 ## 제품
 
-Fireemu가 비교 대상으로 삼는 공식 에뮬레이터 릴리스인 `firebase-tools` 15.28.2의 Local Emulator Suite에 포함된 모든 제품과, Fireemu가 추가하는 표면입니다.
+Fireemu가 비교 대상으로 삼는 공식 에뮬레이터 릴리스인 `firebase-tools` 16.0.1의 Local Emulator Suite에 포함된 모든 제품과, Fireemu가 추가하는 표면입니다.
 
 <ProductTable />
 
 ### 호환성 주장
 
-Fireemu는 firebase-tools 15.28.2가 제공하고 Fireemu가 동등하게 제공하는 Local Emulator Suite 제품(Cloud Firestore, Firebase Authentication, Cloud Storage for Firebase, Cloud Functions, Cloud Pub/Sub와 Eventarc, 그리고 Firestore와 Storage 표면의 Security Rules)과 호환됩니다. 이는 `emulator` 호환성 프로필과 [`spec/compatibility/contract.json`](https://github.com/fireemu/fireemu/blob/main/spec/compatibility/contract.json)에 기록된 근거를 전제로 합니다. 다음 이유로 전체 스위트 호환이나 조건 없는 상위 집합이라는 주장은 하지 않습니다.
+Fireemu는 firebase-tools 16.0.1이 제공하고 Fireemu가 동등하게 제공하는 Local Emulator Suite 제품(Cloud Firestore, Firebase Authentication, Cloud Storage for Firebase, Cloud Functions, Cloud Pub/Sub와 Eventarc, 그리고 Firestore와 Storage 표면의 Security Rules)과 호환됩니다. 이는 `emulator` 호환성 프로필과 [`spec/compatibility/contract.json`](https://github.com/fireemu/fireemu/blob/main/spec/compatibility/contract.json)에 기록된 근거를 전제로 합니다. 다음 이유로 전체 스위트 호환이나 조건 없는 상위 집합이라는 주장은 하지 않습니다.
 
 - Realtime Database와 Firebase Hosting은 공식 에뮬레이터에 대한 동등성 주장 없이 제공됩니다(해결되지 않은 차이이며, 둘 다 기록된 사례에 대해서는 프로덕션과 대조해 검증했습니다).
 - App Hosting과 Data Connect는 보류 중입니다.

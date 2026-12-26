@@ -456,7 +456,7 @@ export async function recordObservation(env, deps, spec) {
           );
         await log(
           "service-identity-generation-possible",
-          "Firebase CLI 15.28.2 v2 deploy invokes Pub/Sub and Eventarc generateServiceIdentity; direct creation readback is unavailable",
+          "Firebase CLI 16.0.1 v2 deploy invokes Pub/Sub and Eventarc generateServiceIdentity; direct creation readback is unavailable",
         );
       } catch (error) {
         residual = true;
@@ -518,7 +518,7 @@ async function readSources() {
   const cli = JSON.parse(
     await readFile(join(CONFORMANCE, "node_modules/firebase-tools/package.json"), "utf8"),
   );
-  if (cli.version !== "15.28.2") throw new Error("pinned Firebase CLI 15.28.2 is required");
+  if (cli.version !== "16.0.1") throw new Error("pinned Firebase CLI 16.0.1 is required");
   return {
     corpus: JSON.parse(files["bearer-observation.corpus.json"]),
     baseline: JSON.parse(files["bearer-observation.baseline.json"]),

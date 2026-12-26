@@ -318,7 +318,7 @@ export async function deployWorld({
     base.gcs.put(UPLOAD_OBJECT);
     deployed.versionExists = buildsImage;
     deployed.present = /process\.exit\(0\)/.test(deployScript);
-    // firebase-tools 15.28.2 deploys an onRequest function with the public invoker (fabricator.js,
+    // The pinned Firebase CLI deploys an onRequest function with the public invoker (fabricator.js,
     // gcp/run.js setInvokerCreate): the service policy gets allUsers on roles/run.invoker.
     if (deployed.present)
       deployed.bindings = [{ role: "roles/run.invoker", members: ["allUsers"] }];

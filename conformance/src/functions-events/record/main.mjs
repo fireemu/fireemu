@@ -24,7 +24,7 @@ import * as sandbox from "./sandbox.mjs";
 import { createTokenSource } from "./token.mjs";
 
 const sha256 = (data) => createHash("sha256").update(data).digest("hex");
-export const FIREBASE_TOOLS_VERSION = "15.28.2";
+export const FIREBASE_TOOLS_VERSION = "16.0.1";
 export const NODE_MAJOR = 22;
 const FORBIDDEN_ENV =
   /^(GOOGLE_APPLICATION_CREDENTIALS|FIREBASE_TOKEN|CLOUDSDK_.*|GCLOUD_PROJECT|GOOGLE_CLOUD_PROJECT|.*_EMULATOR_HOST)$/;

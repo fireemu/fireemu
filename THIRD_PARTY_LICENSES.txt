@@ -358,7 +358,7 @@ Copyright notice:
   Jean-loup Gailly        Mark Adler
   jloup@gzip.org          madler@alumni.caltech.edu
 
-mime-types 2.1.35
+mime-types 3.0.2
 https://github.com/jshttp/mime-types
 
 (The MIT License)

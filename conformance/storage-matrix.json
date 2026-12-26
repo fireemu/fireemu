@@ -1,13 +1,13 @@
 {
   "version": 1,
   "recordedAgainst": {
-    "firebaseTools": "15.28.2",
+    "firebaseTools": "16.0.1",
     "note": "the Cloud Storage emulator that firebase-tools pins; see ORACLE.md"
   },
   "project": "demo-storage-probe",
   "summary": {
-    "parity": 110,
-    "documented-divergence": 109,
+    "parity": 103,
+    "documented-divergence": 116,
     "debt": 0
   },
   "programs": [
@@ -7011,14 +7011,35 @@
       "steps": [
         {
           "id": "compose",
-          "status": "parity",
-          "value": {
+          "status": "documented-divergence",
+          "oracle": {
             "body": "Not Implemented",
             "headers": {
               "content-type": "text/plain; charset=utf-8"
             },
             "status": 501
-          }
+          },
+          "fireemu": {
+            "body": {
+              "error": {
+                "code": 501,
+                "errors": [
+                  {
+                    "domain": "global",
+                    "message": "Storage compose is not implemented in fireemu",
+                    "reason": "notImplemented"
+                  }
+                ],
+                "message": "Storage compose is not implemented in fireemu"
+              }
+            },
+            "headers": {
+              "content-type": "application/json; charset=utf-8"
+            },
+            "status": 501
+          },
+          "documents": "docs/compatibility-contract.md (Storage JSON API local extensions)",
+          "reason": "Both reject compose with 501. fireemu identifies the unsupported operation in a JSON error instead of returning plain text."
         },
         {
           "id": "acl-list",
@@ -7045,19 +7066,38 @@
         },
         {
           "id": "acl-insert",
-          "status": "parity",
-          "value": {
+          "status": "documented-divergence",
+          "oracle": {
             "body": "Not Implemented",
             "headers": {
               "content-type": "text/plain; charset=utf-8"
             },
             "status": 501
-          }
+          },
+          "fireemu": {
+            "body": {
+              "bucket": "demo-storage-probe.appspot.com",
+              "entity": "allUsers",
+              "etag": "<etag>",
+              "generation": "<generation>",
+              "id": "demo-storage-probe.appspot.com/open/unsupported/o.txt/67/allUsers",
+              "kind": "storage#objectAccessControl",
+              "object": "open/unsupported/o.txt",
+              "role": "READER",
+              "selfLink": "http://<host>/storage/v1/b/demo-storage-probe.appspot.com/o/open%2Funsupported%2Fo.txt/acl/allUsers"
+            },
+            "headers": {
+              "content-type": "application/json; charset=utf-8"
+            },
+            "status": 200
+          },
+          "documents": "docs/compatibility-contract.md (Storage JSON API local extensions)",
+          "reason": "fireemu accepts the object ACL insertion and returns the ACL resource. The official emulator returns 501."
         },
         {
           "id": "bucket-get",
-          "status": "parity",
-          "value": {
+          "status": "documented-divergence",
+          "oracle": {
             "body": {
               "error": {
                 "code": 404,
@@ -7075,12 +7115,34 @@
               "content-type": "application/json; charset=utf-8"
             },
             "status": 404
-          }
+          },
+          "fireemu": {
+            "body": {
+              "etag": "<etag>",
+              "id": "demo-storage-probe.appspot.com",
+              "kind": "storage#bucket",
+              "location": "US",
+              "locationType": "multi-region",
+              "metageneration": "1",
+              "name": "demo-storage-probe.appspot.com",
+              "projectNumber": "000000000000",
+              "selfLink": "http://<host>/v1/b/demo-storage-probe.appspot.com",
+              "storageClass": "STANDARD",
+              "timeCreated": "<timestamp>",
+              "updated": "<timestamp>"
+            },
+            "headers": {
+              "content-type": "application/json; charset=utf-8"
+            },
+            "status": 200
+          },
+          "documents": "docs/compatibility-contract.md (Storage JSON API local extensions)",
+          "reason": "fireemu returns metadata for the existing local bucket on the long JSON API route. The official emulator returns 404."
         },
         {
           "id": "bucket-list",
-          "status": "parity",
-          "value": {
+          "status": "documented-divergence",
+          "oracle": {
             "body": {
               "error": {
                 "code": 404,
@@ -7098,7 +7160,31 @@
             "kind": null,
             "names": [],
             "status": 404
-          }
+          },
+          "fireemu": {
+            "body": null,
+            "keys": [
+              "etag",
+              "id",
+              "kind",
+              "location",
+              "locationType",
+              "metageneration",
+              "name",
+              "projectNumber",
+              "selfLink",
+              "storageClass",
+              "timeCreated",
+              "updated"
+            ],
+            "kind": "storage#buckets",
+            "names": [
+              "demo-storage-probe.appspot.com"
+            ],
+            "status": 200
+          },
+          "documents": "docs/compatibility-contract.md (Storage JSON API local extensions)",
+          "reason": "fireemu lists local buckets on the long JSON API route. The official emulator returns 404."
         },
         {
           "id": "bucket-list-short-route",
@@ -7113,14 +7199,36 @@
         },
         {
           "id": "bucket-insert",
-          "status": "parity",
-          "value": {
+          "status": "documented-divergence",
+          "oracle": {
             "body": "Not Implemented",
             "headers": {
               "content-type": "text/plain; charset=utf-8"
             },
             "status": 501
-          }
+          },
+          "fireemu": {
+            "body": {
+              "etag": "<etag>",
+              "id": "another-bucket",
+              "kind": "storage#bucket",
+              "location": "US",
+              "locationType": "multi-region",
+              "metageneration": "1",
+              "name": "another-bucket",
+              "projectNumber": "000000000000",
+              "selfLink": "http://<host>/v1/b/another-bucket",
+              "storageClass": "STANDARD",
+              "timeCreated": "<timestamp>",
+              "updated": "<timestamp>"
+            },
+            "headers": {
+              "content-type": "application/json; charset=utf-8"
+            },
+            "status": 200
+          },
+          "documents": "docs/compatibility-contract.md (Storage JSON API local extensions)",
+          "reason": "fireemu creates the requested local bucket and returns its metadata. The official emulator returns 501."
         },
         {
           "id": "bucket-iam",
@@ -7170,19 +7278,40 @@
         },
         {
           "id": "unknown-object-verb",
-          "status": "parity",
-          "value": {
+          "status": "documented-divergence",
+          "oracle": {
             "body": "Not Implemented",
             "headers": {
               "content-type": "text/plain; charset=utf-8"
             },
             "status": 501
-          }
+          },
+          "fireemu": {
+            "body": {
+              "error": {
+                "code": 501,
+                "errors": [
+                  {
+                    "domain": "global",
+                    "message": "Unsupported Storage operation: POST /storage/v1/b/demo-storage-probe.appspot.com/o/open%2Funsupported%2Fo.txt/frobnicate",
+                    "reason": "notImplemented"
+                  }
+                ],
+                "message": "Unsupported Storage operation: POST /storage/v1/b/demo-storage-probe.appspot.com/o/open%2Funsupported%2Fo.txt/frobnicate"
+              }
+            },
+            "headers": {
+              "content-type": "application/json; charset=utf-8"
+            },
+            "status": 501
+          },
+          "documents": "docs/compatibility-contract.md (Storage JSON API local extensions)",
+          "reason": "Both reject the unknown operation with 501. fireemu includes the method and path in a JSON error instead of returning plain text."
         },
         {
           "id": "signed-url-style-query",
-          "status": "parity",
-          "value": {
+          "status": "documented-divergence",
+          "oracle": {
             "body": "o",
             "headers": {
               "accept-ranges": "bytes",
@@ -7197,7 +7326,25 @@
               "x-goog-storage-class": "STANDARD"
             },
             "status": 200
-          }
+          },
+          "fireemu": {
+            "body": "o",
+            "headers": {
+              "accept-ranges": "bytes",
+              "cache-control": "",
+              "content-disposition": "attachment; filename*=o.txt",
+              "content-encoding": "",
+              "content-type": "text/plain",
+              "etag": "<etag>",
+              "x-goog-generation": "<generation>",
+              "x-goog-hash": "crc32c=baj8Fw==,md5=2VZ5dSE0otnrYdvXuRxLzA==",
+              "x-goog-metadatageneration": "2",
+              "x-goog-storage-class": "STANDARD"
+            },
+            "status": 200
+          },
+          "documents": "docs/compatibility-contract.md (Storage JSON API local extensions)",
+          "reason": "Both reads return the same bytes with 200. The preceding ACL insertion advances x-goog-metageneration to 2 in fireemu, while the official emulator refused the insertion and returns 1."
         }
       ]
     },
@@ -7287,6 +7434,7 @@
                 "api": "v1",
                 "data": {
                   "bucket": "demo-storage-probe.appspot.com",
+                  "contentDisposition": "inline; filename*=utf-8''doc.txt",
                   "contentType": "text/plain",
                   "crc32c": "rYuNvw==",
                   "etag": "<etag>",
@@ -7322,6 +7470,7 @@
                 "bucket": "demo-storage-probe.appspot.com",
                 "data": {
                   "bucket": "demo-storage-probe.appspot.com",
+                  "contentDisposition": "inline; filename*=utf-8''doc.txt",
                   "contentType": "text/plain",
                   "crc32c": "rYuNvw==",
                   "etag": "<etag>",
@@ -7599,6 +7748,44 @@
                 "api": "v1",
                 "data": {
                   "bucket": "demo-storage-probe.appspot.com",
+                  "cacheControl": "max-age=7",
+                  "contentDisposition": "inline; filename*=utf-8''doc.txt",
+                  "contentType": "text/plain",
+                  "crc32c": "rYuNvw==",
+                  "etag": "<etag>",
+                  "generation": "<generation>",
+                  "id": "demo-storage-probe.appspot.com/open/trig/doc.txt/<generation>",
+                  "kind": "storage#object",
+                  "md5Hash": "rZbHX5wrtteYv+MK8/T14A==",
+                  "mediaLink": "https://storage.googleapis.com/download/storage/v1/b/demo-storage-probe.appspot.com/o/open%2Ftrig%2Fdoc.txt?generation=<generation>&alt=media",
+                  "metadata": {
+                    "firebaseStorageDownloadTokens": "<uuid>",
+                    "touched": "yes"
+                  },
+                  "metageneration": "2",
+                  "name": "open/trig/doc.txt",
+                  "selfLink": "https://www.googleapis.com/storage/v1/b/demo-storage-probe.appspot.com/o/open%2Ftrig%2Fdoc.txt",
+                  "size": "10",
+                  "storageClass": "STANDARD",
+                  "timeCreated": "<timestamp>",
+                  "timeStorageClassUpdated": "<timestamp>",
+                  "updated": "<timestamp>"
+                },
+                "eventType": "google.storage.object.delete",
+                "hasEventId": true,
+                "hasTimestamp": true,
+                "params": {},
+                "resource": {
+                  "name": "projects/_/buckets/demo-storage-probe.appspot.com/objects/open/trig/doc.txt",
+                  "service": "storage.googleapis.com",
+                  "type": "storage#object"
+                }
+              },
+              {
+                "api": "v1",
+                "data": {
+                  "bucket": "demo-storage-probe.appspot.com",
+                  "contentDisposition": "inline; filename*=utf-8''doc.txt",
                   "contentType": "text/plain",
                   "crc32c": "gARP2w==",
                   "etag": "<etag>",
@@ -7634,6 +7821,43 @@
                 "bucket": "demo-storage-probe.appspot.com",
                 "data": {
                   "bucket": "demo-storage-probe.appspot.com",
+                  "cacheControl": "max-age=7",
+                  "contentDisposition": "inline; filename*=utf-8''doc.txt",
+                  "contentType": "text/plain",
+                  "crc32c": "rYuNvw==",
+                  "etag": "<etag>",
+                  "generation": "<generation>",
+                  "id": "demo-storage-probe.appspot.com/open/trig/doc.txt/<generation>",
+                  "kind": "storage#object",
+                  "md5Hash": "rZbHX5wrtteYv+MK8/T14A==",
+                  "mediaLink": "https://storage.googleapis.com/download/storage/v1/b/demo-storage-probe.appspot.com/o/open%2Ftrig%2Fdoc.txt?generation=<generation>&alt=media",
+                  "metadata": {
+                    "firebaseStorageDownloadTokens": "<uuid>",
+                    "touched": "yes"
+                  },
+                  "metageneration": "2",
+                  "name": "open/trig/doc.txt",
+                  "selfLink": "https://www.googleapis.com/storage/v1/b/demo-storage-probe.appspot.com/o/open%2Ftrig%2Fdoc.txt",
+                  "size": "10",
+                  "storageClass": "STANDARD",
+                  "timeCreated": "<timestamp>",
+                  "timeStorageClassUpdated": "<timestamp>",
+                  "updated": "<timestamp>"
+                },
+                "datacontenttype": null,
+                "hasId": true,
+                "hasTime": true,
+                "source": "//storage.googleapis.com/projects/_/buckets/demo-storage-probe.appspot.com",
+                "specversion": "1.0",
+                "subject": "objects/open/trig/doc.txt",
+                "type": "google.cloud.storage.object.v1.deleted"
+              },
+              {
+                "api": "v2",
+                "bucket": "demo-storage-probe.appspot.com",
+                "data": {
+                  "bucket": "demo-storage-probe.appspot.com",
+                  "contentDisposition": "inline; filename*=utf-8''doc.txt",
                   "contentType": "text/plain",
                   "crc32c": "gARP2w==",
                   "etag": "<etag>",

@@ -5,6 +5,7 @@ export const PROJECT = "fireemu-oracle-sbx";
 export const REGION = "us-central1";
 export const CODEBASE = "scheduled-delivery";
 export const NODE_VERSION = "22.22.1";
+// Frozen production recording pin for the explicit --firebase-js binary, independent of conformance/node_modules.
 export const FIREBASE_TOOLS_VERSION = "15.28.2";
 export const FIREBASE_FUNCTIONS_VERSION = "7.3.2";
 

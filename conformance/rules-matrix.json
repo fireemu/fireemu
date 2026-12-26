@@ -1,7 +1,7 @@
 {
   "version": 1,
   "recordedAgainst": {
-    "firebaseTools": "15.28.2",
+    "firebaseTools": "16.0.1",
     "note": "the Firestore emulator jar and its Rules runtime that firebase-tools pins; see ORACLE.md"
   },
   "seed": 20260831,

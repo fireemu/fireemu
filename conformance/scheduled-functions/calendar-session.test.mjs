@@ -181,7 +181,7 @@ test("calendar session preparation pins binary/runner and exact virtual anchor i
   t.after(() => rm(root, { recursive: true }));
   for (const [name, version] of [
     ["firebase-functions", "7.3.2"],
-    ["firebase-tools", "15.28.2"],
+    ["firebase-tools", "16.0.1"],
   ]) {
     const path = join(root, "conformance/node_modules", name);
     await mkdir(path, { recursive: true });

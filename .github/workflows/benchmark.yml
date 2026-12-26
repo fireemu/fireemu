@@ -152,7 +152,7 @@ jobs:
       - uses: actions/setup-java@v6.3.0
         with:
           distribution: temurin
-          java-version: '21.0.8+9.0.LTS' # Measurement baseline, not a claim this is the latest JDK.
+          java-version: "25"
       - name: Dependencies and emulator download (never timed)
         env:
           MIXED_SERVICES: ${{ inputs.mixed_services || 'false' }}

@@ -22,9 +22,9 @@ test("the committed content type table and samples are what the generator writes
   });
 });
 
-test("the table was generated from the 15.28.2 oracle stack", () => {
+test("the table was generated from the 16.0.1 oracle stack", () => {
   const { versions } = JSON.parse(readFileSync(join(hosting, "content-type-samples.json"), "utf8"));
-  assert.equal(versions["firebase-tools"], "15.28.2");
+  assert.equal(versions["firebase-tools"], "16.0.1");
   assert.equal(versions.superstatic, officialRequire("superstatic/package.json").version);
 });
 
@@ -74,11 +74,7 @@ test("sampled files get the committed content type from the real superstatic ser
         );
         if (reply.statusCode !== 200) continue; // a name the file system or the router refuses
         compared++;
-        assert.equal(
-          reply.headers["content-type"],
-          row.contentType === null ? "false" : row.contentType,
-          row.file,
-        );
+        assert.equal(reply.headers["content-type"], row.contentType ?? undefined, row.file);
         assert.equal(
           reply.headers.vary === "Accept-Encoding",
           row.compressible,

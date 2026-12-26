@@ -1,16 +1,16 @@
 {
   "schemaVersion": 1,
   "source": "docs/compatibility-contract.md",
-  "auditDate": "2026-08-30",
+  "auditDate": "2026-12-26",
   "baseline": {
     "package": "firebase-tools",
-    "version": "15.28.2",
-    "commit": "be0000e18311c2e843032c26782738fa893cc6c3",
-    "lockfileIntegrity": "sha512-oC4qfRyY+voiNGR3JHmpfZ68SSNl4QjrLS625bvflxDnvWN1PumDSGWYkfZjs1XIosceSDHM7x5cGzBMxswi5w==",
-    "installedManifestDigest": "sha256-8947d2a2701a51eee9bbcd69d3bbd147713be8d52508a073d5338729014a054d",
+    "version": "16.0.1",
+    "commit": "d6c5cc868ce754ef4dbf7ffc391696410bfcce1b",
+    "lockfileIntegrity": "sha512-fL4hFXEtCuaLYyn3gMDu3U1Rer9NW30O0DZEoEvJIzynOOjDalSPM2E4zUzIxhcQjunduF0mrS41pWBu2Uz9Fw==",
+    "installedManifestDigest": "sha256-5be0db5953b2fb9101d99c27348ec0002777234733b8234e206107cad31f736b",
     "provenance": "conformance/ORACLE.md",
     "pinnedBy": "conformance/package.json",
-    "inventorySource": "https://github.com/firebase/firebase-tools/blob/v15.28.2/src/emulator/types.ts",
+    "inventorySource": "https://github.com/firebase/firebase-tools/blob/v16.0.1/src/emulator/types.ts",
     "officialEmulators": [
       "hub",
       "ui",
@@ -70,33 +70,33 @@
       },
       {
         "emulator": "dataconnect.darwin",
-        "version": "3.4.18",
-        "sha256": "52518fefdd2e52581b0d8d035c6498f304ac493d3757f4fd35851b1f028a9460"
+        "version": "3.4.32",
+        "sha256": "c94fdabb98b572295491e68ade7524a36f247a53c64b33e0d3ede9c0128806e2"
       },
       {
         "emulator": "dataconnect.darwin_arm64",
-        "version": "3.4.18",
-        "sha256": "96cdec1fd6561af5c10f915f6f3bfd59a7405bf5e9b8fabfedb40cd57d6d5d76"
+        "version": "3.4.32",
+        "sha256": "726d4ef0b840ff43708574cadf2fce4696e47172ffc1ae1f6b361c0a5ef03d8a"
       },
       {
         "emulator": "dataconnect.linux",
-        "version": "3.4.18",
-        "sha256": "bb381de594485653812bee518ddae025c13e1050670d6fa186f6003c3c9b71ec"
+        "version": "3.4.32",
+        "sha256": "a532c5e7cb49afa7b3b1ceacb9c3370a8a29761a3b9aadc9b8f6a4fa643020a6"
       },
       {
         "emulator": "dataconnect.win32",
-        "version": "3.4.18",
-        "sha256": "a92f2d01950af613d28b92c2cd7baa85e7629fa201b8ff8dddce73d5584dccc5"
+        "version": "3.4.32",
+        "sha256": "dd9162e2ff4c2251ebfb7c38a13dab9511644a90b3c9baae76f0eb8852ee4405"
       },
       {
         "emulator": "firestore",
-        "version": "1.22.0",
-        "sha256": "9b6498b7f62714d67f48f59b3818883cd682dbcd46b9f59511de81c97bb5166c"
+        "version": "1.23.0",
+        "sha256": "05fc86a1b77fd2c2cb145b54a23755a48fdd990699aff2916b8d560bff55867a"
       },
       {
         "emulator": "pubsub",
-        "version": "0.8.35",
-        "sha256": "b0f3b73a14b716ecf8925b7b8a0c8c858ffabddcf03df8b2b7fba682f48dc616"
+        "version": "0.8.38",
+        "sha256": "1f7e272f9d86431026c4219468a91eea90f0d32fc178da6a96cd1a843517e619"
       },
       {
         "emulator": "storage",
@@ -105,8 +105,8 @@
       },
       {
         "emulator": "ui.main",
-        "version": "1.15.0",
-        "sha256": "97d8c4c574e3f20c4d690a2ce8373eef76ab024da73279a062dba8517f88cf9a"
+        "version": "1.15.1",
+        "sha256": "535be900ed750d56b35703baf4e3de9fbf58c339849f30678f946491bfb32a1b"
       }
     ],
     "documentation": [
@@ -119,8 +119,8 @@
         "url": "https://firebase.google.com/docs/emulator-suite/install_and_configure"
       },
       {
-        "title": "firebase-tools v15.28.2 emulator inventory",
-        "url": "https://github.com/firebase/firebase-tools/blob/v15.28.2/src/emulator/types.ts"
+        "title": "firebase-tools v16.0.1 emulator inventory",
+        "url": "https://github.com/firebase/firebase-tools/blob/v16.0.1/src/emulator/types.ts"
       },
       {
         "title": "firebase-tools releases",
@@ -134,7 +134,7 @@
     "upgradePolicy": "Bumping the pin in conformance/package.json and re-recording turns every newly detected difference into a debt row in conformance/DEBT.md, because a row can only become a documented divergence once a human writes it into conformance/divergences.json. Any surface the new baseline adds is absent from this contract, so compat-check fails until it is enumerated with a scope; until then the claim sentence names the old version and is therefore false, which is the intended fail-closed behaviour."
   },
   "claim": {
-    "sentence": "Fireemu is compatible with the listed Local Emulator Suite products as shipped by firebase-tools 15.28.2 -- Cloud Firestore, Firebase Authentication, Cloud Storage for Firebase, Cloud Functions, Cloud Pub/Sub and Eventarc, with Security Rules on the Firestore and Storage surfaces -- under the `emulator` compatibility profile and the evidence recorded in `spec/compatibility/contract.json`; it makes no complete-suite and no unqualified superset claim while the Realtime Database and Firebase Hosting are served without a parity claim against the official emulator (an open gap; both are verified against production for recorded cases), App Hosting and Data Connect are deferred and Firebase Extensions is not planned.",
+    "sentence": "Fireemu is compatible with the listed Local Emulator Suite products as shipped by firebase-tools 16.0.1 -- Cloud Firestore, Firebase Authentication, Cloud Storage for Firebase, Cloud Functions, Cloud Pub/Sub and Eventarc, with Security Rules on the Firestore and Storage surfaces -- under the `emulator` compatibility profile and the evidence recorded in `spec/compatibility/contract.json`; it makes no complete-suite and no unqualified superset claim while the Realtime Database and Firebase Hosting are served without a parity claim against the official emulator (an open gap; both are verified against production for recorded cases), App Hosting and Data Connect are deferred and Firebase Extensions is not planned.",
     "documents": [
       "README.md"
     ],
@@ -215,12 +215,12 @@
             "kind": "intentional-local-policy",
             "sourceUrls": [
               "https://firebase.google.com/docs/firestore/query-data/indexing",
-              "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+              "https://github.com/firebase/firebase-tools/tree/v16.0.1"
             ],
             "checkedOn": "2026-09-28",
             "officialBaseline": {
               "package": "firebase-tools",
-              "version": "15.28.2"
+              "version": "16.0.1"
             },
             "approvalRecord": "README.md, \"Gap from the official Firebase Emulator Suite\""
           },
@@ -234,12 +234,12 @@
             "kind": "intentional-local-policy",
             "sourceUrls": [
               "https://firebase.google.com/docs/rules/rules-and-auth",
-              "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+              "https://github.com/firebase/firebase-tools/tree/v16.0.1"
             ],
             "checkedOn": "2026-09-05",
             "officialBaseline": {
               "package": "firebase-tools",
-              "version": "15.28.2"
+              "version": "16.0.1"
             },
             "approvalRecord": "docs.local/instructions/owner-decisions.md (2026-10-01, \"Rules emulator-profile signed-token verification\"); README.md#comparison-with-the-official-emulator"
           },
@@ -253,12 +253,12 @@
             "kind": "intentional-local-policy",
             "sourceUrls": [
               "https://cloud.google.com/identity-platform/docs/multi-factor-authentication",
-              "https://github.com/firebase/firebase-tools/tree/v15.28.2"
+              "https://github.com/firebase/firebase-tools/tree/v16.0.1"
             ],
             "checkedOn": "2026-09-05",
             "officialBaseline": {
               "package": "firebase-tools",
-              "version": "15.28.2"
+              "version": "16.0.1"
             },
             "approvalRecord": "docs/compatibility/authentication.md (AUTH-USERS: transient credentials are bounded)"
           },
@@ -2230,7 +2230,7 @@
       ],
       "notes": [
         "the fireemu UI is an independent Solid application, so workflow parity is measured by reachable state and operation results rather than pixel identity",
-        "the official UI is a downloadable artifact (ui.main 1.15.0); its Logs page is verified through the Hub and fireemu's Logging WebSocket, while fireemu's own UI uses its bounded SSE log view"
+        "the official UI is a downloadable artifact (ui.main 1.15.1); its Logs page is verified through the Hub and fireemu's Logging WebSocket, while fireemu's own UI uses its bounded SSE log view"
       ],
       "gaps": [
         "Android, Apple and Unity SDK/browser matrices",
@@ -2277,10 +2277,10 @@
       "officialDefaultPort": null,
       "officialTraits": [],
       "state": "claimed",
-      "decision": "Active supported surface: the orchestration behaviour of firebase-tools 15.28.2 (configuration schema, service selection, environment export, command names, exit codes, the exec-only --ui opt-in, and the import / export artifacts) is reproduced for the served products; remaining gaps are listed explicitly.",
+      "decision": "Active supported surface: the orchestration behaviour of firebase-tools 16.0.1 (configuration schema, service selection, environment export, command names, exit codes, the exec-only --ui opt-in, and the import / export artifacts) is reproduced for the served products; remaining gaps are listed explicitly.",
       "docs": [
         "https://firebase.google.com/docs/emulator-suite/install_and_configure",
-        "https://github.com/firebase/firebase-tools/blob/v15.28.2/schema/firebase-config.json"
+        "https://github.com/firebase/firebase-tools/blob/v16.0.1/schema/firebase-config.json"
       ],
       "issues": [
         "docs.local/issues/closed/match-firebase-cli-config-and-emulator-hub.md",
@@ -2295,7 +2295,7 @@
       "claims": [
         {
           "id": "CLI-CLAIM-LIFECYCLE",
-          "statement": "A firebase.json the official CLI accepts for the served products starts the same services on the same ports, --only decides which listeners exist and which canonical variables the command receives, unsupported official services are refused with their scope status, and the command names, flags and exit codes match firebase-tools 15.28.2.",
+          "statement": "A firebase.json the official CLI accepts for the served products starts the same services on the same ports, --only decides which listeners exist and which canonical variables the command receives, unsupported official services are refused with their scope status, and the command names, flags and exit codes match firebase-tools 16.0.1.",
           "capabilities": [
             {
               "id": "CLI-01",
@@ -2339,7 +2339,7 @@
         },
         {
           "id": "CLI-CLAIM-IMPORT-EXPORT",
-          "statement": "An export directory firebase emulators:export wrote with firebase-tools 15.28.2 imports into fireemu with its Firestore documents, Auth accounts and Storage objects intact, and an export fireemu writes imports back into the official suite the same way: the firebase-export-metadata.json manifest, every Firestore managed-export output partition referenced by overall_export_metadata, the Identity Toolkit accounts and config documents and the Storage bucket, blob and metadata files are the pinned formats. --import, --export-on-exit and emulators:export behave as the official commands do except for the fireemuOnly rows below (an empty or first-run --import directory, a failed --export-on-exit, a mount-point target), an import across products is all or nothing, and corrupt metadata, duplicate or aliased partition outputs, a partition-count overflow, and a section of a deferred product are refused before any imported state is published rather than silently dropped.",
+          "statement": "An export directory firebase emulators:export wrote with firebase-tools 16.0.1 imports into fireemu with its Firestore documents, Auth accounts and Storage objects intact, and an export fireemu writes imports back into the official suite the same way: the firebase-export-metadata.json manifest, every Firestore managed-export output partition referenced by overall_export_metadata, the Identity Toolkit accounts and config documents and the Storage bucket, blob and metadata files are the pinned formats. --import, --export-on-exit and emulators:export behave as the official commands do except for the fireemuOnly rows below (an empty or first-run --import directory, a failed --export-on-exit, a mount-point target), an import across products is all or nothing, and corrupt metadata, duplicate or aliased partition outputs, a partition-count overflow, and a section of a deferred product are refused before any imported state is published rather than silently dropped.",
           "capabilities": [
             {
               "id": "DATA-1",
@@ -2439,7 +2439,7 @@
         "https://firebase.google.com/docs/emulator-suite/install_and_configure",
         "https://firebase.google.com/docs/functions/writing-and-viewing-logs",
         "https://cloud.google.com/logging/quotas",
-        "https://github.com/firebase/firebase-tools/blob/v15.28.2/src/emulator/types.ts"
+        "https://github.com/firebase/firebase-tools/blob/v16.0.1/src/emulator/types.ts"
       ],
       "issues": [
         "docs.local/issues/closed/match-firebase-cli-config-and-emulator-hub.md"
@@ -2450,7 +2450,7 @@
       "claims": [
         {
           "id": "HUB-CLAIM-DISCOVERY",
-          "statement": "Official tooling discovers the running suite through the Emulator Hub on the official port without being told a host or port, and the hub's background-trigger switch drops events exactly like firebase-tools 15.28.2. POST /_admin/export writes the live state through the export runner; it requires the per-run control token and refuses browser Origin headers.",
+          "statement": "Official tooling discovers the running suite through the Emulator Hub on the official port without being told a host or port, and the hub's background-trigger switch drops events exactly like firebase-tools 16.0.1. POST /_admin/export writes the live state through the export runner; it requires the per-run control token and refuses browser Origin headers.",
           "capabilities": [
             {
               "id": "CLI-03",
@@ -2504,7 +2504,7 @@
       "docs": [
         "https://firebase.google.com/docs/emulator-suite/install_and_configure",
         "https://firebase.google.com/docs/functions/writing-and-viewing-logs",
-        "https://github.com/firebase/firebase-tools/blob/v15.28.2/src/emulator/types.ts"
+        "https://github.com/firebase/firebase-tools/blob/v16.0.1/src/emulator/types.ts"
       ],
       "issues": [
         "docs.local/issues/closed/match-firebase-cli-config-and-emulator-hub.md",
@@ -2516,7 +2516,7 @@
       "claims": [
         {
           "id": "LOGGING-CLAIM-STREAM",
-          "statement": "The Logging emulator serves the EmulatorLog wire format of firebase-tools 15.28.2 over a WebSocket on the official logging port, preserves production Firebase Functions structured logger fields and severities, exports FIREBASE_LOGGING_EMULATOR_HOST and is discoverable through the Emulator Hub.",
+          "statement": "The Logging emulator serves the EmulatorLog wire format of firebase-tools 16.0.1 over a WebSocket on the official logging port, preserves production Firebase Functions structured logger fields and severities, exports FIREBASE_LOGGING_EMULATOR_HOST and is discoverable through the Emulator Hub.",
           "capabilities": [
             {
               "id": "LOG-01",
@@ -2595,7 +2595,7 @@
       "docs": [
         "https://firebase.google.com/docs/emulator-suite",
         "https://cloud.google.com/pubsub/docs/emulator",
-        "https://github.com/firebase/firebase-tools/blob/v15.28.2/src/emulator/types.ts"
+        "https://github.com/firebase/firebase-tools/blob/v16.0.1/src/emulator/types.ts"
       ],
       "issues": [
         "docs.local/issues/open/implement-event-infrastructure-emulator-compatibility.md"
@@ -2884,7 +2884,7 @@
         "service"
       ],
       "state": "gap",
-      "decision": "Served. Two separate statuses apply. Against the official emulator (firebase-tools 15.28.2, the parity this contract tracks) the surface is an open gap: the finite offline corpus is compared with it, but no official-emulator parity claim is registered yet. Against production, the HOSTING parent is COMPAT_VERIFIED for the finite recorded cases only, which spec/compatibility/closure/HOSTING.json enumerates: a single firebase.json Hosting site, with static files, redirects, rewrites, glob matching, headers and caching, clean URLs, trailing slashes, localization, reserved paths, content types, compression and app association recorded twice on preview channels, replayed by the strict profile (the default) with the declared known differences. Function and Cloud Run rewrites, `ignore` and the local safety properties are not part of the production claim.",
+      "decision": "Served. Two separate statuses apply. Against the official emulator (firebase-tools 16.0.1, the parity this contract tracks) the surface is an open gap: the finite offline corpus is compared with it, but no official-emulator parity claim is registered yet. Against production, the HOSTING parent is COMPAT_VERIFIED for the finite recorded cases only, which spec/compatibility/closure/HOSTING.json enumerates: a single firebase.json Hosting site, with static files, redirects, rewrites, glob matching, headers and caching, clean URLs, trailing slashes, localization, reserved paths, content types, compression and app association recorded twice on preview channels, replayed by the strict profile (the default) with the declared known differences. Function and Cloud Run rewrites, `ignore` and the local safety properties are not part of the production claim.",
       "docs": [
         "https://firebase.google.com/docs/emulator-suite/connect_hosting"
       ],

@@ -44,7 +44,7 @@
       "oracle": {
         "thrown": true,
         "code": "permission-denied",
-        "message": "7 PERMISSION_DENIED: \nfalse for 'create' @ L17, false for 'update' @ L17"
+        "message": "7 PERMISSION_DENIED: \nfalse for 'update' @ L17"
       },
       "testd": {
         "thrown": true,
@@ -74,7 +74,7 @@
       "oracle": {
         "thrown": true,
         "code": "permission-denied",
-        "message": "7 PERMISSION_DENIED: \nfalse for 'create' @ L17, false for 'update' @ L17"
+        "message": "7 PERMISSION_DENIED: \nfalse for 'update' @ L17"
       },
       "testd": {
         "thrown": true,
