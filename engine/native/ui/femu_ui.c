@@ -2571,7 +2571,12 @@ static femu_product_verdict_t ui_on_request(femu_server_t *srv, void *vctx, femu
   femu_slice_t path = req->path_raw;
   uint32_t page = femu_ui_page_route(method_is(req, "GET"), method_is(req, "HEAD"), femu_slice_eq(path, femu_slice_from_cstr("/")),
                                      femu_slice_eq(path, femu_slice_from_cstr("/ui/api/config")), starts_with(path, "/ui/api/"),
-                                     femu_slice_eq(path, femu_slice_from_cstr("/ui")) || starts_with(path, "/ui/"));
+                                     femu_slice_eq(path, femu_slice_from_cstr("/ui")) || starts_with(path, "/ui/"),
+                                     femu_slice_eq(path, femu_slice_from_cstr("/favicon.ico")));
+  if (page == 204U) {
+    (void)femu_product_reply(srv, conn, 204U, "No Content", NULL, NULL, 0U, femu_slice_from_bytes(NULL, 0U), req->keep_alive);
+    return FEMU_PRODUCT_REPLIED;
+  }
   if (page == 302U) {
     static const femu_http_header_t k_location[1] = {UI_HDR("location", "/ui/")};
     (void)femu_product_reply(srv, conn, 302U, "Found", NULL, k_location, 1U, femu_slice_from_bytes(NULL, 0U),

@@ -2325,4 +2325,10 @@ static inline size_t femu_fn_rt_startup_err_copy_len(size_t used, size_t cap, si
   return line_len < avail ? line_len : avail;
 }
 
+static inline bool femu_fn_rt_secret_hint(bool is_secret, bool matches, bool warned)
+  _ensures(return == (!is_secret && matches && !warned))
+{
+  return !is_secret && matches && !warned;
+}
+
 #endif

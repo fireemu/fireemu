@@ -97,7 +97,7 @@ server.serve_forever()
         dup2(saved, STDERR_FILENO)
         try handle.close()
         let data = try Data(contentsOf: capture)
-        let lines = String(decoding: data, as: UTF8.self).components(separatedBy: "\n")
+        let lines = data.split(separator: 10, omittingEmptySubsequences: false).map { String(decoding: $0, as: UTF8.self) }
         let expected = ["warning: early", "warning: start", "warning: " + String(repeating: "a", count: 131072 - 9), "note: late\r", "warning: tail"]
         XCTAssertEqual(lines.sorted(), (expected + expected + [""]).sorted())
         do {

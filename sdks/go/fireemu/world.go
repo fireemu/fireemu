@@ -532,6 +532,21 @@ func scrubbedAmbientEnv(overrides map[string]string) []string {
 	return env
 }
 
+// DatabaseEmulatorHost returns the Admin Go v4 RTDB host including the namespace,
+// or an empty string when Database is disabled. Its URI parser needs a named host.
+func (w *World) DatabaseEmulatorHost() string {
+	host := w.Environment["FIREBASE_DATABASE_EMULATOR_HOST"]
+	if host == "" {
+		return ""
+	}
+	if port, ok := strings.CutPrefix(host, "127.0.0.1:"); ok {
+		host = "localhost:" + port
+	} else if port, ok := strings.CutPrefix(host, "[::1]:"); ok {
+		host = "localhost:" + port
+	}
+	return host + "?ns=" + url.QueryEscape(w.ProjectID+"-default-rtdb")
+}
+
 // SetEnv applies this world's emulator environment variables to tb using tb.Setenv (preserving
 // Go's parallel test guard and automatic restoration), clearing managed routing variables for
 // unselected services.

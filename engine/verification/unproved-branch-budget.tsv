@@ -88,7 +88,7 @@ native/services/femu_storage_strict_core.inc	se_apply_patch	43
 native/services/femu_storage_strict_ops.inc	se_form_upload	41
 native/ui/femu_ui.c	ui_action	71
 native/wire/femu_wire.c	http1_parse_request_impl	66
-tools/femu_cli.c	cmd_up	198
+tools/femu_cli.c	cmd_up	197
 tools/femu_cli.c	main	226
 tools/femu_cli_banner.inc	up_banner	47
 tools/femu_cli_exec.c	parse	81

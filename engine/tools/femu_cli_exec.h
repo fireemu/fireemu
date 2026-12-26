@@ -5,6 +5,8 @@
 #include <stdint.h>
 #include "pal.h"
 
+#define FEMU_SKIPPED_FIREBASE_NOTE "note: --config does not automatically load firebase.json. Add --firebase-json <path> to use both."
+
 static inline bool femu_exec_group_failed(bool denied, bool already_grouped)
   _ensures(return == (denied && !already_grouped))
 {

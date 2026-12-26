@@ -4,6 +4,7 @@
 #include "femu_process_group.h"
 #include "femu_hosting_config.h"
 #include "femu_cli_exec.h"
+#include "femu_cli_startup.h"
 #include "femu_cli_config_scan.h"
 #include "femu_cli_boundary_rules.h"
 #include "femu_cli_discovery.h"
@@ -499,9 +500,12 @@ static int load_configuration(execution *x) {
   const char *found = " (found in the working directory)";
   const char *how = origin == FEMU_EXEC_FB_FLAG ? " (--firebase-json)" : origin == FEMU_EXEC_FB_LINKED ? " (its firebaseJson entry)" : found;
   const char *extra = "";
-  if (config && !firebase && femu_firebase_json_join(config, "firebase.json", joined, sizeof(joined)) &&
-      !access(joined, F_OK))
-    extra = "; firebase.json beside it is not loaded (the canonical configuration has no firebaseJson entry)";
+  struct stat sibling;
+  bool beside = config && !firebase && femu_firebase_json_join(config, "firebase.json", joined, sizeof(joined)) &&
+                !stat(joined, &sibling) && S_ISREG(sibling.st_mode);
+  if (beside) extra = "; firebase.json beside it is not loaded (the canonical configuration has no firebaseJson entry)";
+  if (x->plan && !x->quiet && cli_skipped_firebase(x->config != NULL, firebase != NULL, beside))
+    femu_diagnostic_line(FEMU_SKIPPED_FIREBASE_NOTE);
   if (config && !firebase && *cfg->firebase_json) extra = "; its firebaseJson entry was skipped (see the warning)";
   snprintf(x->description, sizeof(x->description), "%s%s%s%s%s", config ? config : "",
            config ? (implicit ? found : " (--config)") : "", config && firebase ? "; " : "",

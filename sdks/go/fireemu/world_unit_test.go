@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -565,5 +566,22 @@ func TestAwaitIdleSessionResetAndLateResponse(t *testing.T) {
 	}
 	if err := check(); err == nil || !strings.Contains(err.Error(), "1 dead-lettered") {
 		t.Fatalf("restored event: %v", err)
+	}
+}
+
+func TestDatabaseEmulatorHost(t *testing.T) {
+	const key = "FIREBASE_DATABASE_EMULATOR_HOST"
+	w := &fireemu.World{ProjectID: "demo-db", Environment: map[string]string{key: "127.0.0.1:9000"}}
+	host := w.DatabaseEmulatorHost()
+	u, err := url.ParseRequestURI(host)
+	if err != nil || host != "localhost:9000?ns=demo-db-default-rtdb" || u.Query().Get("ns") != w.ProjectID+"-default-rtdb" {
+		t.Fatalf("invalid Admin SDK host %q: %v", host, err)
+	}
+	w.SetEnv(t)
+	if os.Getenv(key) != "127.0.0.1:9000" {
+		t.Fatal("SetEnv changed the shared host format")
+	}
+	if (&fireemu.World{}).DatabaseEmulatorHost() != "" {
+		t.Fatal("unexpected database host for an unselected service")
 	}
 }
