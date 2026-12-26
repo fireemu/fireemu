@@ -1176,7 +1176,11 @@ static bool proxy_head(femu_server_t *srv, femu_conn_t *c, const char *path, boo
   const char *match = strict(&r) ? decode(&arena, path, "proxy", &oom) : path;
   if (oom) { femu_arena_destroy(&arena); return false; }
   if (match && !custom(&r, &f, match, status)) { femu_arena_destroy(&arena); return false; }
-  char *out = malloc(head.len + 65536U);
+  if (head.len > (SIZE_MAX - 65536U) / 2U) { femu_arena_destroy(&arena); return false; }
+  size_t capacity = 2U * head.len + 65536U;
+  char *out = malloc(capacity);
+  char *vary = NULL;
+  size_t vary_len = 0;
   bool ok = false, cached = false;
   size_t used = 0, at = 0, colon = 0;
   if (!out) goto done;
@@ -1186,6 +1190,39 @@ static bool proxy_head(femu_server_t *srv, femu_conn_t *c, const char *path, boo
     if (hosting_head_end(head.ptr, at, end)) break;
     bool replace = false;
     if (at > 0U && colon < end) {
+      if (hosting_ieq(head.ptr + at, colon - at, (const uint8_t *)"vary", 4U)) {
+        /* set() keeps Vary in slot zero even when a configured header replaces its value. */
+        if (!vary) {
+          vary_len = strlen(f.value[0]);
+          if (vary_len >= 65536U || !(vary = femu_arena_alloc(&arena, capacity))) goto done;
+          memcpy(vary, f.value[0], vary_len + 1U);
+          f.value[0] = vary;
+        }
+        size_t limit = head.ptr[end - 1U] == '\r' ? end - 1U : end;
+        for (size_t pos = colon + 1U; pos < limit;) {
+          size_t start, stop;
+          pos = hosting_vary_token(head.ptr, pos, limit, &start, &stop) + 1U;
+          size_t len = stop - start;
+          if (!len) continue;
+          const uint8_t *list = (const uint8_t *)vary;
+          bool found = false;
+          for (size_t i = 0; i < vary_len;) {
+            size_t first, last;
+            i = hosting_vary_token(list, i, vary_len, &first, &last) + 1U;
+            if (hosting_ieq(list + first, last - first, head.ptr + start, len)) {
+              found = true;
+              break;
+            }
+          }
+          if (found) continue;
+          size_t sep = vary_len ? 2U : 0U;
+          if (len + sep >= capacity - vary_len) goto done;
+          if (sep) memcpy(vary + vary_len, ", ", sep);
+          memcpy(vary + vary_len + sep, head.ptr + start, len);
+          vary_len += sep + len;
+          vary[vary_len] = 0;
+        }
+      }
       if (hosting_ieq(head.ptr + at, colon - at, (const uint8_t *)"cache-control", 13U)) cached = true;
       for (size_t i = 0; i < f.count; i++)
         if (hosting_ieq(head.ptr + at, colon - at, (const uint8_t *)f.key[i], strlen(f.key[i]))) replace = true;
@@ -1200,7 +1237,7 @@ static bool proxy_head(femu_server_t *srv, femu_conn_t *c, const char *path, boo
     if (hosting_ieq((const uint8_t *)f.key[i], strlen(f.key[i]), (const uint8_t *)"cache-control", 13U)) cached = true;
   if (!cached) set(&f, "Cache-Control", "private");
   for (size_t i = 0; i < f.count; i++) {
-    size_t left = head.len + 65536U - used;
+    size_t left = capacity - used;
     int n = snprintf(out + used, left, "%s: %s\r\n", f.key[i], f.value[i]);
     if (!hosting_fits(n, 2U, left)) goto done;
     used += (size_t)n;
@@ -1212,6 +1249,10 @@ done:
   femu_arena_destroy(&arena);
   return ok;
 }
+
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+femu_fn_send_head_t const femu_test_hosting_proxy_head = proxy_head;
+#endif
 
 static void forward(request *r, const json *rule) {
   femu_server_t *srv = r->srv;

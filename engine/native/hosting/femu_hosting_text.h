@@ -134,6 +134,24 @@ static inline size_t hosting_session_value(_array const uint8_t *s, size_t lo, s
   return end;
 }
 
+/* Locate one comma-separated Vary field name, excluding surrounding HTTP whitespace. */
+static inline size_t hosting_vary_token(_array const uint8_t *s, size_t at, size_t limit,
+                                        _out size_t *first, _out size_t *last)
+  _requires(at <= limit && limit <= s._length)
+  _ensures(at <= *first && *first <= *last && *last <= return && return <= limit)
+  _ensures(return < limit ==> s[return] == 44)
+  _ensures(_forall(size_t k, (at <= k && k < return) ==> s[k] != 44))
+  _ensures(_forall(size_t k, (at <= k && k < *first) ==> FEMU_HD_BLANK(s[k])))
+  _ensures(_forall(size_t k, (*last <= k && k < return) ==> FEMU_HD_BLANK(s[k])))
+  _ensures(*first < *last ==> (!FEMU_HD_BLANK(s[*first]) && !FEMU_HD_BLANK(s[*last - 1])))
+{
+  size_t comma = hosting_find_byte(s, at, limit, 44U);
+  size_t start = hosting_skip_blank(s, at, comma);
+  *first = start;
+  *last = hosting_trim_blank(s, start, comma);
+  return comma;
+}
+
 /* The end of the line of a response head at `at`: its '\n', or `len` when there is none. `colon`: the first ':' of the
  * line, or the same end. */
 static inline size_t hosting_head_line(_array const uint8_t *s, size_t len, size_t at, _out size_t *colon)

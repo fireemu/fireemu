@@ -188,7 +188,11 @@ static void exchange_request(femu_server_t *srv, const char *method, const char 
     req.headers[0].value = femu_slice_from_cstr(value);
   }
   femu_arena_reset_state(&srv->scratch_arena);
-  if (!strcmp(path, "/missing-function"))
+  if (!strcmp(path, "/proxy-vary")) {
+    extern femu_fn_send_head_t const femu_test_hosting_proxy_head;
+    CHECK(femu_test_hosting_proxy_head(srv, conn, path, false, 200, femu_slice_from_cstr(
+        "HTTP/1.1 200 OK\r\nVary: X-Mine, Accept-Language\r\nvArY: cookie,\tx-mine \r\n\r\n")));
+  } else if (!strcmp(path, "/missing-function"))
     femu_fn_route_missing(srv, conn, &req, path, forward_head, "text/plain", "Not Found", 9);
   else femu_hosting_handle(srv, conn, &req);
   char response[8192];
@@ -457,6 +461,8 @@ static void hosting_requests(int root) {
   exchange_asset(srv, "/old/id", NULL, NULL, 302, "Location: /new/id", "Redirecting to /new/id");
   exchange_asset(srv, "/private.txt", NULL, NULL, 404, "X-Test: present", "404.html");
   exchange_asset(srv, "/spa/home", NULL, NULL, 200, "ETag: ", "page.html");
+  exchange_asset(srv, "/proxy-vary", NULL, NULL, 200,
+                 "Vary: Accept-Encoding, Authorization, Cookie, X-Mine, Accept-Language\r\n", "");
   exchange_asset(srv, "/api", NULL, NULL, 503, NULL, "Hosting rewrite requires a registered local Functions runtime");
   exchange_asset(srv, "/__/firebase/init.json", NULL, NULL, 200, "application/json",
                  "{\"apiKey\":\"fireemu-local-only\",\"projectId\":\"demo-test\"}");

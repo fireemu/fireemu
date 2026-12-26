@@ -661,7 +661,7 @@ verify_kernel "femu_hosting_path_r9_3_lane" "native/hosting/femu_hosting_path.h"
 verify_kernel "femu_hosting_glob_r9_1_lane" "native/hosting/femu_hosting_glob.h" hosting_glob_kind hosting_name_end hosting_byte_or_zero hosting_glob_token_end hosting_glob_fits hosting_glob_fragment_width
 verify_kernel "femu_hosting_glob_r9_2_lane" "native/hosting/femu_hosting_glob.h" hosting_glob_prefix hosting_glob_text_from hosting_same_at hosting_digit_group
 verify_kernel "femu_hosting_glob_r9_3_lane" "native/hosting/femu_hosting_glob.h" hosting_copy_fits hosting_lang_entry hosting_reference_width
-verify_kernel "femu_hosting_text_r9_1_lane" "native/hosting/femu_hosting_text.h" hosting_html_run hosting_session_value hosting_head_line
+verify_kernel "femu_hosting_text_r9_1_lane" "native/hosting/femu_hosting_text.h" hosting_html_run hosting_session_value hosting_vary_token hosting_head_line
 verify_kernel "femu_stream_flow_r9_1_lane" "native/io/femu_stream_flow.h" flow_be32 flow_next_data flow_message_size flow_message_left
 verify_kernel "femu_stream_flow_r9_2_lane" "native/io/femu_stream_flow.h" flow_next_input flow_kept_capacity flow_released flow_earlier_deadline flow_input_end
 verify_kernel "femu_stream_flow_r9_3_lane" "native/io/femu_stream_flow.h" flow_output_place flow_may_grow flow_room

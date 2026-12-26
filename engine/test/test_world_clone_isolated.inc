@@ -568,6 +568,10 @@ static FEMU_TEST_NOINLINE void test_world_isolated_functions_services(void) {
           {"FIREEMU_FUNCTIONS_HOST", srv.bound_functions_port, w.srv->bound_functions_port, true},
       };
       for (size_t i = 0U; i < sizeof(k_vars) / sizeof(k_vars[0]); i++) {
+        if (!k_vars[i].on && !strcmp(k_vars[i].key, "FIREBASE_DATABASE_EMULATOR_HOST")) {
+          CHECK(strstr(look, "\"FIREBASE_DATABASE_EMULATOR_HOST\":\"127.0.0.1:1\"") != NULL);
+          continue;
+        }
         char want[96];
         snprintf(want, sizeof(want), "\"%s\":\"%s127.0.0.1:%u\"", k_vars[i].key, i == 6U ? "http://" : "", (unsigned)k_vars[i].world);
         if (!k_vars[i].on) snprintf(want, sizeof(want), "\"%s\":", k_vars[i].key);

@@ -1930,6 +1930,15 @@ static FEMU_TEST_NOINLINE void test_rtdb_ws_edges(void) {
   CHECK(ws);
   rt_ws_expect(ws, &log, "gauth", "{\"cred\":\"unknown\"}", "permission_denied");
   rt_ws_expect(ws, &log, "gauth", "{\"cred\":\"owner\"}", "\"s\":\"ok\"");
+  rt_ws_expect(ws, &log, "p", "{\"p\":\"/private\",\"d\":1}", "\"s\":\"ok\"");
+  rt_ws_expect(ws, &log, "gauth", "{\"cred\":\"owner\",\"noauth\":true}", "\"s\":\"ok\"");
+  rt_ws_expect(ws, &log, "p", "{\"p\":\"/private\",\"d\":2}", "permission_denied");
+  rt_ws_expect(ws, &log, "gauth", "{\"cred\":\"owner\",\"noauth\":\"true\"}", "Error on incoming message");
+  rt_ws_expect(ws, &log, "gauth", "{\"cred\":\"owner\",\"noauth\":true,\"authvar\":{}}", "Error on incoming message");
+  rt_ws_expect(ws, &log, "gauth", "{\"cred\":\"owner\",\"noauth\":false,\"authvar\":null}", "\"s\":\"ok\"");
+  rt_ws_expect(ws, &log, "p", "{\"p\":\"/private\",\"d\":3}", "permission_denied");
+  rt_ws_expect(ws, &log, "gauth", "{\"cred\":\"owner\",\"noauth\":false}", "\"s\":\"ok\"");
+  rt_ws_expect(ws, &log, "p", "{\"p\":\"/private\",\"d\":4}", "\"s\":\"ok\"");
   rt_ws_expect(ws, &log, "m", "{\"p\":\"w\",\"d\":{\"x/.priority\":1}}", "could not set priority on non-existent node");
   rt_ws_expect(ws, &log, "m", "{\"p\":\"w\",\"d\":{\"a/b\":2,\"a\":1}}", "Path 'a' is ancestor of 'a/b'");
   rt_ws_expect(ws, &log, "p", "{\"p\":\"w\",\"d\":{\"b\":2,\"d\":4}}", "\"s\":\"ok\"");
