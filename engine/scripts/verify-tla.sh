@@ -368,6 +368,8 @@ schedule_tlc FunctionsTaskRunNow "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsTaskRunNow bypass Admission
 schedule_tlc_violation FunctionsTaskRunNow repeat ReleaseOnce
 schedule_tlc ReentrantControl "$TLC_WORKERS_LIGHT"
+schedule_tlc RestDeferredClose "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation RestDeferredClose late NoDispatchAfterClose
 schedule_tlc_violation ReentrantControl early Isolation
 schedule_tlc_violation ReentrantControl hold Callback
 schedule_tlc FirebaseProjectAlias "$TLC_WORKERS_LIGHT"

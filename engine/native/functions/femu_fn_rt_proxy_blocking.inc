@@ -1300,11 +1300,13 @@ void femu_fn_runtime_handle_rewrite(femu_fn_runtime_t *rt, femu_conn_t *client_c
     static const char *const proto[] = {"X-Forwarded-Proto: http\r\n", "X-Forwarded-Proto: https\r\n"};
     fn_db_puts(&ureq, proto[(unsigned)femu_fn_rt_forward_https(rt->srv->services.profile.production_exact)]);
   }
+  const bool python_target = rt->is_python || rt->sources[rt->owner[def - rt->registry.defs]].python;
+  const bool custom_runner = rt->runner_argc != 0U;
   static const char *const auth_marker[] = {"", "X-Fireemu-Credential-Verified: 1\r\n"};
   static const char *const app_marker[] = {"", "X-Fireemu-AppCheck-Verified: 1\r\n"};
   fn_db_puts(&ureq, auth_marker[femu_fn_worker_marker(verify_http, rt->srv->services.profile.id_token_signing_session_rsa &&
-                                                                  verified_auth_b64.len > 0U)]);
-  fn_db_puts(&ureq, app_marker[femu_fn_worker_marker(verify_http, appcheck_admitted)]);
+                                                                  verified_auth_b64.len > 0U, python_target, custom_runner)]);
+  fn_db_puts(&ureq, app_marker[femu_fn_worker_marker(verify_http, appcheck_admitted, python_target, custom_runner)]);
   if (is_callable && verified_auth_b64.len > 0U) {
     fn_db_puts(&ureq, "Authorization: ");
     fn_db_append(&ureq, (const char *)verified_auth_hdr.ptr, verified_auth_hdr.len);

@@ -18,6 +18,7 @@
 #include "femu_listen_backlog.h"
 #include "femu_grpc_appcheck_context.h"
 #include "femu_storage_http_budget.h"
+#include "femu_storage_requests.h"
 #include "femu_gfe_page.h"
 
 static inline size_t request_method_end(_array const uint8_t *s, size_t n, size_t start)
@@ -617,7 +618,7 @@ static void conn_close(femu_server_t *srv, femu_conn_t *c) {
 }
 
 static bool close_dropped_request(femu_server_t *srv, femu_conn_t *c) {
-  if (!srv->services.fault_drop) return false;
+  if (!srv_drop_request(srv->services.fault_drop, c->close_deferred, c->paused_reentrant)) return c->close_deferred;
   srv->services.fault_drop = false;
   conn_close(srv, c);
   return true;
@@ -2618,7 +2619,7 @@ static bool is_privileged_data_route(const femu_http1_req_t *req,
 /* The request's `Origin` as the reference classifies it (`loopback.rs`, `parse_origin_headers`): forbidden when there is
  * more than one, or one that is not a loopback origin (`null` and an empty value included). Otherwise `*origin` is the
  * one loopback origin, or empty when there is none. */
-static bool origin_forbidden(const femu_http1_req_t *req, femu_slice_t *origin, bool product) {
+static bool origin_forbidden(const femu_http1_req_t *req, femu_slice_t *origin, bool product, bool storage_port) {
   size_t count = 0U;
   *origin = femu_slice_from_bytes(NULL, 0U);
   for (size_t i = 0U; i < req->header_count; i++) {
@@ -2630,16 +2631,23 @@ static bool origin_forbidden(const femu_http1_req_t *req, femu_slice_t *origin, 
     femu_slice_t path = req->path_raw;
     bool document = femu_slice_eq(path, femu_slice_from_cstr("/emulator/action")) ||
                     femu_slice_eq(path, femu_slice_from_cstr("/emulator/auth/handler"));
-    if (rest_has_prefix(path, "/v0/b/") || rest_has_prefix(path, "/b/") ||
-        rest_has_prefix(path, "/storage/v1/b/") || rest_has_prefix(path, "/download/storage/v1/b/")) {
-      for (size_t i = 0U; i + 3U < path.len; ++i) {
-        if (!memcmp(path.ptr + i, "/o/", 3U)) {
-          document = true;
-          break;
-        }
+    bool object = false;
+    static const char *const prefixes[] = {"/v0/b/", "/b/", "/storage/v1/b/", "/download/storage/v1/b/"};
+    size_t prefix = 0U;
+    for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); ++i) {
+      if (rest_has_prefix(path, prefixes[i])) {
+        prefix = strlen(prefixes[i]);
+        break;
       }
     }
-    return femu_product_origin_forbidden(req, document);
+    if (prefix) {
+      size_t end;
+      object = femu_storage_bucket_path(path.ptr, prefix, path.len, &end) == 2U && path.len - end > 3U;
+    } else if (storage_port && path.len > 1U && path.ptr[0] == '/') {
+      size_t end = femu_svc_find(path.ptr, 1U, path.len, '/');
+      object = end > 1U && path.len - end > 1U;
+    }
+    return femu_product_origin_forbidden(req, document, object);
   }
   return femu_pp_origin_refused(count, count == 1U && femu_origin_is_loopback(*origin));
 }
@@ -2648,7 +2656,7 @@ static bool origin_forbidden(const femu_http1_req_t *req, femu_slice_t *origin, 
 static bool local_wipe_source(const femu_http1_req_t *req, femu_slice_t *out_origin) {
   femu_slice_t origin, ref = {0};
   if (out_origin) *out_origin = femu_slice_from_bytes(NULL, 0U);
-  if (origin_forbidden(req, &origin, false)) return false;
+  if (origin_forbidden(req, &origin, false, false)) return false;
   if (origin.len) {
     if (out_origin) *out_origin = origin;
     return true;
@@ -2672,7 +2680,7 @@ static bool local_wipe_source(const femu_http1_req_t *req, femu_slice_t *out_ori
 /* The one loopback `Origin` of a request that passed the gate, or empty when it has none. */
 static femu_slice_t request_origin(const femu_http1_req_t *req) {
   femu_slice_t origin;
-  (void)origin_forbidden(req, &origin, false);
+  (void)origin_forbidden(req, &origin, false, false);
   return origin;
 }
 
@@ -2813,7 +2821,7 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
                    (rp.segment_count == 5U || (rp.segment_count == 7U &&
                     femu_slice_eq(rp.segments[4], femu_slice_from_cstr("tenants"))));
   bool local_auth = auth_path && c->is_control && !srv->auth_disabled && !c->remote_peer &&
-                    !origin_forbidden(req, &origin, false) && origin.len != 0U;
+                    !origin_forbidden(req, &origin, false, false) && origin.len != 0U;
   bool auth_read = local_auth &&
       (femu_slice_eq(rp.segments[rp.segment_count - 1U], femu_slice_from_cstr("oobCodes")) ||
        femu_slice_eq(rp.segments[rp.segment_count - 1U], femu_slice_from_cstr("verificationCodes")) ||
@@ -3033,6 +3041,13 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
     srv->services.current_remote_peer = saved_remote_peer;
     memcpy(srv->services.auth_peer_ip, saved_peer_ip, sizeof(saved_peer_ip));
     c->paused_reentrant = prev_paused;
+    if (close_dropped_request(srv, c)) {
+      srv->services.fault_retry = tx_saved.retry;
+      srv->services.tx_wait_owner = tx_saved.owner;
+      srv->services.tx_wait_contended = tx_saved.contended;
+      femu_services_cancel_rest_tx(&srv->services, minted);
+      return;
+    }
     if (tx_wait_settle(srv, tx_saved, tw_owner, tw_deadline, *tw_vstart)) {
       /* Held: the request stays unconsumed in `rbuf` (or `st`) and is dispatched again (`resume_deferred_requests`). */
       femu_services_cancel_rest_tx(&srv->services, minted);
@@ -3044,7 +3059,6 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
       else if (h2_st) h2_st->pending_rest_tx = minted;
       else c->pending_rest_tx = minted;
     }
-    if (close_dropped_request(srv, c)) return;
     if (handled_http1) {
       /* Reference `cors_headers` on an answered request. */
       if ((!is_priv_route || (auth_read && femu_slice_eq(req->method, femu_slice_from_cstr("GET")))) &&
@@ -4613,7 +4627,7 @@ static void process_h2c_buffer(femu_server_t *srv, femu_conn_t *c) {
     if (!c->active) return;
   }
 
-  while (c->active && !c->h2_closing && c->rlen - off >= 9U) {
+  while (c->active && !c->close_deferred && !c->h2_closing && c->rlen - off >= 9U) {
     femu_h2_frame_hdr_t fh;
     if (femu_h2_parse_frame_header(femu_slice_from_bytes(c->rbuf + c->roff + off, c->rlen - off), &fh) !=
         FEMU_WIRE_OK) {
@@ -5229,7 +5243,7 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
       consume_http1_request(c, req.consumed_bytes, is_st_head);
       continue;
     }
-    if (req.headers_complete && !c->is_functions_port && origin_forbidden(&req, &gate_origin, !c->hosting_slot)) {
+    if (req.headers_complete && !c->is_functions_port && origin_forbidden(&req, &gate_origin, !c->hosting_slot, c->is_storage_port)) {
       bool whole = we == FEMU_WIRE_OK;
       bool management = project_management_route(req.path_raw) && !request_token_matches(srv, &req) &&
                         (femu_slice_eq(req.method, femu_slice_from_cstr("DELETE")) ||

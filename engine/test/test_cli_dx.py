@@ -15,7 +15,7 @@ import tempfile
 import time
 import unittest
 from urllib.error import HTTPError
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 from differential.config_show_functions import RUNNER, http_function
@@ -346,7 +346,7 @@ class Hints(unittest.TestCase):
             for route in ("/.json?callback=result&access_token=owner", "/.lp?start=t", "/.lp?id=missing"):
                 for headers in ({"Sec-Fetch-Site": "cross-site"}, *(
                         {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Dest": dest, "Sec-Fetch-Mode": mode, **ref}
-                        for dest, mode in (("script", "no-cors"), ("document", "navigate"))
+                        for dest, mode in (("script", "no-cors"), ("image", "no-cors"), ("document", "navigate"))
                         for ref in ({}, {"Referer": "https://app.example:8444/"})),
                                 {"Referer": "https://app.example.evil/", "Sec-Fetch-Site": "cross-site"}):
                     with self.assertRaises(HTTPError) as error:
@@ -359,6 +359,35 @@ class Hints(unittest.TestCase):
             headers = {"Referer": "https://app.example:8443/page", "Sec-Fetch-Site": "cross-site"}
             with urlopen(Request(base + "/.json?ns=demo-dx-default-rtdb&access_token=owner", headers=headers), timeout=5) as response:
                 self.assertIsNone(json.load(response))
+
+    def test_cross_site_storage_objects(self):
+        (self.root / "storage.rules").write_text(OPEN_RULES["storage"][1])
+        (self.root / "firebase.json").write_text('{"storage":{"rules":"storage.rules"}}')
+        with self.up("--only", "storage", "--project", "demo-dx") as run:
+            base = "http://" + run["environment"]["FIREBASE_STORAGE_EMULATOR_HOST"]
+            objects = "/v0/b/demo-bucket/o"
+            paths = {"xml": "/demo-bucket/file.txt", "firebase": objects + "/file.txt?alt=media", "list": objects}
+            self.assertEqual(call("POST", base + objects + "?name=file.txt", "content", "owner")[0], 200)
+            with TABLE.with_name("storage-browser.tsv").open() as rows:
+                cases = csv.reader(rows, delimiter="\t")
+                self.assertEqual(next(cases), ["Route", "Mode", "Dest"])
+                for route, mode, dest in cases:
+                    headers = {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": mode, "Sec-Fetch-Dest": dest}
+                    # The XML API requires credentials independently of browser admission.
+                    if route == "xml":
+                        headers["Authorization"] = "Bearer owner"
+                    allowed = route != "list" and ((mode == "navigate" and dest == "document") or
+                                                   (mode == "no-cors" and dest in ("image", "video", "audio")))
+                    with self.subTest(route=route, mode=mode, dest=dest):
+                        request = Request(base + paths[route], headers=headers)
+                        if allowed:
+                            with urlopen(request, timeout=5) as response:
+                                self.assertEqual(response.read(), b"content")
+                        else:
+                            with self.assertRaises(HTTPError) as error:
+                                urlopen(request, timeout=5)
+                            self.assertEqual(error.exception.code, 403)
+                            self.assertIn(b"forbidden origin", error.exception.read())
 
     def test_cross_site_auth_navigation(self):
         with self.up("--only", "auth", "--project", "demo-dx") as run:
@@ -750,6 +779,65 @@ child.wait()
         if clock:
             settings["functions"]["clock"] = {"date": clock}
         (self.root / "settings.json").write_text(json.dumps(settings))
+
+    def test_custom_runner_credentials(self):
+        self.functions()
+        server = """
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(json.dumps([self.headers.get(k) for k in (
+            "Authorization", "X-Firebase-AppCheck", "X-Fireemu-Credential-Verified", "X-Fireemu-AppCheck-Verified")]).encode())
+
+server = HTTPServer(("127.0.0.1", 0), Handler)
+Thread(target=server.serve_forever, daemon=True).start()
+"""
+        (self.root / "codebase/runner.py").write_text(server + RUNNER.replace('"httpPort": 0', '"httpPort": server.server_port'))
+        self.check_runner_credentials()
+
+    @unittest.skipUnless(os.environ.get("FEMU_TEST_PYTHON_VENV"), "requires firebase-functions in a Python 3.12 venv")
+    def test_python_runner_credentials(self):
+        source = self.root / "codebase"
+        source.mkdir()
+        (source / "venv").symlink_to(Path(os.environ["FEMU_TEST_PYTHON_VENV"]).resolve(), target_is_directory=True)
+        (source / "requirements.txt").write_text("firebase-functions\n")
+        (source / "main.py").write_text("""
+from firebase_functions import https_fn
+import json
+
+@https_fn.on_request()
+def probe(req):
+    return https_fn.Response(json.dumps([req.headers.get(k) for k in (
+        "Authorization", "X-Firebase-AppCheck", "X-Fireemu-Credential-Verified", "X-Fireemu-AppCheck-Verified")]))
+""")
+        (self.root / "settings.json").write_text(json.dumps({"schemaVersion": 1, "functions": {"source": "codebase"}}))
+        self.env["FIREEMU_RUNNER_PYTHON"] = str(Path(__file__).resolve().parents[1] / "tools/runner-python/runner.py")
+        self.check_runner_credentials()
+
+    def check_runner_credentials(self):
+        from differential.appcheck_observation_time import APP, DEBUG_TOKENS, EXCHANGE, PROJECT, SECRET
+        config = self.root / "settings.json"
+        settings = json.loads(config.read_text())
+        settings.update(profile="strict", auth={"idTokenSigning": "session-rsa"},
+                        appCheck={"enabled": True, "apps": [{"projectId": PROJECT, "projectNumber": "123",
+                                                             "appId": APP, "enabled": True}]})
+        config.write_text(json.dumps(settings))
+        with self.up("--only", "auth,appcheck,functions", "--project", PROJECT, "--config", "settings.json") as run:
+            auth = "http://" + run["environment"]["FIREBASE_AUTH_EMULATOR_HOST"]
+            control = "http://" + urlsplit(run["controlUrl"]).netloc
+            body = json.dumps({"debugToken": SECRET})
+            self.assertEqual(call("POST", control + DEBUG_TOKENS, body, run["controlToken"])[0], 200)
+            app = json.loads(call("POST", control + EXCHANGE, body)[1])["token"]
+            token = json.loads(call("POST", auth + "/identitytoolkit.googleapis.com/v1/accounts:signUp?key=fake",
+                                    '{"returnSecureToken":true}')[1])["idToken"]
+            headers = {"Authorization": "Bearer " + token, "X-Firebase-AppCheck": app}
+            url = run["functionsUrl"].rstrip("/") + f"/{PROJECT}/us-central1/probe"
+            with urlopen(Request(url, headers=headers), timeout=5) as response:
+                self.assertEqual(json.load(response), ["Bearer " + token, app, None, None])
 
     def lock_database(self, locked):
         """Without rules the Realtime Database is open unless this setting locks it, in either profile."""

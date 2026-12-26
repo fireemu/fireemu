@@ -1,0 +1,16 @@
+Route	Mode	Dest
+xml	navigate	document
+xml	no-cors	image
+xml	no-cors	script
+firebase	navigate	document
+firebase	no-cors	image
+firebase	no-cors	script
+firebase	navigate	video
+list	navigate	script
+list	navigate	image
+list	no-cors	audio
+list	no-cors	document
+xml	no-cors	video
+firebase	navigate	audio
+xml	no-cors	audio
+list	navigate	video

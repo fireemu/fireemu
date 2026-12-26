@@ -464,7 +464,7 @@ static FEMU_TEST_NOINLINE void test_strict_functions_callable_credentials(void) 
       sfn_get(req, sizeof(req), "markers", hdr);
       (void)fnac_exchange(&srv, fport, req, resp, sizeof(resp));
       CHECK(fnac_status(resp) == 200U);
-      CHECK(strcmp(m7_http_body((const uint8_t *)resp), signed_tokens && i == 0 ? "[[\"x-fireemu-credential-verified\",\"1\"]]" : "[]") == 0);
+      CHECK(strcmp(m7_http_body((const uint8_t *)resp), "[]") == 0);
     }
 
     snprintf(hdr, sizeof(hdr), "Authorization: Bearer %s\r\nAuthorization: Bearer %s\r\n", token, token);

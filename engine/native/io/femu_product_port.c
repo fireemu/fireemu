@@ -637,9 +637,10 @@ static void ws_drain(femu_server_t *srv, femu_conn_t *c) {
 
 /* --- HTTP/1 requests --- */
 
-bool femu_product_origin_forbidden(const femu_http1_req_t *req, bool document_route) {
+bool femu_product_origin_forbidden(const femu_http1_req_t *req, bool document_route, bool object_route) {
   size_t count = 0U;
   bool cross_site = false, trusted = false, navigate = false, document = false;
+  bool no_cors = false, media = false;
   size_t refs = 0U, modes = 0U, destinations = 0U;
   femu_slice_t origin = femu_slice_from_bytes(NULL, 0U);
   for (size_t i = 0U; i < req->header_count; i++) {
@@ -649,9 +650,12 @@ bool femu_product_origin_forbidden(const femu_http1_req_t *req, bool document_ro
       cross_site |= femu_pp_ascii_ieq(v.ptr, v.len, (const uint8_t *)"cross-site", 10U);
     } else if (femu_pp_ascii_ieq(n.ptr, n.len, (const uint8_t *)"sec-fetch-mode", 14U)) {
       modes++;
+      no_cors = femu_slice_eq(v, femu_slice_from_cstr("no-cors"));
       navigate = femu_slice_eq(v, femu_slice_from_cstr("navigate"));
     } else if (femu_pp_ascii_ieq(n.ptr, n.len, (const uint8_t *)"sec-fetch-dest", 14U)) {
       destinations++;
+      media = femu_slice_eq(v, femu_slice_from_cstr("image")) || femu_slice_eq(v, femu_slice_from_cstr("video")) ||
+              femu_slice_eq(v, femu_slice_from_cstr("audio"));
       document = femu_slice_eq(v, femu_slice_from_cstr("document"));
     } else if (femu_pp_ascii_ieq(n.ptr, n.len, (const uint8_t *)"referer", 7U)) {
       refs++;
@@ -665,10 +669,10 @@ bool femu_product_origin_forbidden(const femu_http1_req_t *req, bool document_ro
     count++;
     origin = req->headers[i].value;
   }
-  bool navigation = document_route && modes == 1U && navigate && destinations == 1U && document &&
-                    femu_slice_eq(req->method, femu_slice_from_cstr("GET"));
   return femu_pp_origin_refused(count, count == 1U && femu_origin_is_loopback(origin)) ||
-         femu_pp_browser_refused(count != 0U, cross_site, refs == 1U && trusted, navigation);
+         femu_pp_browser_refused(count != 0U, cross_site, refs == 1U && trusted,
+                                 femu_slice_eq(req->method, femu_slice_from_cstr("GET")), modes == 1U && destinations == 1U,
+                                 document_route || object_route, navigate, document, object_route, no_cors, media);
 }
 
 /* An answer this layer gives on its own (a refusal); the request is not the product's. */
@@ -720,7 +724,7 @@ static void http1_drain(femu_server_t *srv, femu_conn_t *c) {
      * long polling included. */
     bool hub = ops == &femu_hub_ops;
     bool ui = ops == &femu_ui_ops;
-    if ((req.headers_complete || (hub && we == FEMU_WIRE_ERR_HOST_FORBIDDEN)) && femu_product_origin_forbidden(&req, ui)) {
+    if ((req.headers_complete || (hub && we == FEMU_WIRE_ERR_HOST_FORBIDDEN)) && femu_product_origin_forbidden(&req, ui, false)) {
       bool whole = we == FEMU_WIRE_OK;
       refuse(srv, c, 403U, "Forbidden", hub || ui ? "application/json" : NULL,
              ui ? "{\"error\":{\"code\":403,\"message\":\"FORBIDDEN_ORIGIN\"}}" :
