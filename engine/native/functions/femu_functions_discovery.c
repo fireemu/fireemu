@@ -148,7 +148,7 @@ void femu_find_runner(femu_runner_location_t *r, bool supervised) {
     const char *native = checkout ? "engine/tools/runner-node/femu_runner.mjs" : "tools/runner-node/femu_runner.mjs";
     char cand[PATH_MAX];
     if (join(cand, PATH_MAX, dir, strlen(dir), native, strlen(native)) && regular(cand, false)) {
-      if (supervised) {
+      if (supervised || !checkout) {
         strcpy(r->path, cand);
         r->workspace = true;
         if (!env)
