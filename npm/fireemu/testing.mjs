@@ -803,7 +803,7 @@ export async function createTestWorld(options={}){
     snapshotLog.initial=Object.freeze({...snapshot.stats,functions:snapshot.functionsSkipped?'skipped':'included'});
     logSnapshotStats('initial',snapshotLog.initial);
     warnFunctionsCopy(progress.functionsSnapshotMode,initialSnapshotTrees);
-    services??=['auth','firestore','storage',...(snapshot.functionsConfigured?['functions']:[])];
+    services??=[...new Set(['auth','firestore','storage',...(snapshot.functionsConfigured?['functions']:[]),...snapshot.declaredServices])];
     core.services=services;
     core.config=snapshot.config;
     progress.initial={...snapshot.stats,trees:initialSnapshotTrees};

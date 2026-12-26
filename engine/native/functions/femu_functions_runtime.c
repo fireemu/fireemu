@@ -922,7 +922,7 @@ static void rt_send_http_text(femu_fn_runtime_t *rt,
                               bool keep_alive);
 
 static void rt_bad_runner_response(femu_fn_runtime_t *rt, femu_conn_t *c, bool keep_alive) {
-  static const char message[] = "malformed response from the functions runner";
+  static const char message[] = "malformed response from the functions runner (functions runner exited unexpectedly or closed the connection)";
   rt_send_http_text(rt, c, 502U, "Bad Gateway", "text/plain; charset=utf-8", message, sizeof(message) - 1U, keep_alive);
 }
 
@@ -2267,6 +2267,7 @@ static void rt_source_owners(femu_fn_runtime_t *rt, const femu_json_val_t *frame
 
 static void rt_reload_rejection(femu_fn_runtime_t *rt, size_t index, femu_slice_t message) {
   size_t len = (size_t)femu_fn_rt_clip(message.len, sizeof rt->sources[index].rejection);
+  while (len > 0U && len < message.len && (message.ptr[len] & 0xC0U) == 0x80U) --len;
   bool same = rt->sources[index].has_rejection && femu_fn_rt_bytes_eq(rt->sources[index].rejection, rt->sources[index].rejection_len, message.ptr, len);
   uint32_t notice = femu_reload_notice(same, rt->hello_received);
   if (!notice) return;
@@ -2276,8 +2277,9 @@ static void rt_reload_rejection(femu_fn_runtime_t *rt, size_t index, femu_slice_
   fn_dynbuf_t quoted;
   fn_db_init(&quoted, 256U);
   fn_db_put_json_str(&quoted, (const char *)message.ptr, len);
-  fprintf(stderr, "warning: functions[%s]: %s reload rejected: %s (%s)\n", rt->sources[index].name,
+  fprintf(stderr, "warning: functions[%s]: %s reload rejected: %s%s (%s)\n", rt->sources[index].name,
           rt->is_python || rt->sources[index].python ? "Python" : "Node", quoted.oom ? "discovery failed" : quoted.buf,
+          femu_slice_eq(message, femu_slice_from_cstr("trigger manifest changed")) ? "; restart fireemu to apply trigger changes" : "",
           notice == 2U ? "previous generation continues serving" : "no previous generation available");
   fn_db_free(&quoted);
 }

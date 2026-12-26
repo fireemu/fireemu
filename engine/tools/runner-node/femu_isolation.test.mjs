@@ -913,9 +913,14 @@ async function crashingWorkers(options, source) {
   await ready;
   return {
     gone, exit: () => reportExit(), killed: () => killed,
-    get: query => new Promise(resolve => {
+    get: (query, withBody = false) => new Promise(resolve => {
       const req = request({ host: "127.0.0.1", port: httpPort, path: "/p/us-central1/alpha" + query, agent: false },
-        res => { res.resume(); res.on("end", () => resolve(res.statusCode)); res.on("error", () => resolve("cut")); });
+        res => {
+          let body = "";
+          res.setEncoding("utf8").on("data", chunk => { body += chunk; });
+          res.on("end", () => resolve(withBody ? [res.statusCode, body] : res.statusCode));
+          res.on("error", () => resolve("cut"));
+        });
       req.on("error", () => resolve("closed"));
       req.end();
     }),
@@ -941,17 +946,17 @@ test("a caller is told of a crash only when the dead worker can no longer be cho
     }
     // One that closes its port but never ends is killed, and only its exit releases the caller.
     let released = false;
-    const stuck = fixture.get("?crash").then(status => { released = true; return status; });
+    const stuck = fixture.get("?crash", true).then(status => { released = true; return status; });
     await new Promise(r => setTimeout(r, 100)); // the request has reached the worker
     await fixture.killed();
     await new Promise(r => setTimeout(r, 100));
     assert.equal(released, false);
     fixture.exit();
-    assert.equal(await stuck, 502);
+    assert.deepEqual(await stuck, [502, "functions runner exited unexpectedly"]);
     assert.equal(await fixture.get(""), 200);
     // A worker that only drops the connection stays alive, and its caller is answered without an exit.
     const started = Date.now();
-    assert.equal(await fixture.get("?drop"), 502);
+    assert.deepEqual(await fixture.get("?drop", true), [502, "malformed response from the functions runner"]);
     assert.ok(Date.now() - started < 3000);
     assert.equal(await fixture.get(""), 200);
   } finally {

@@ -1374,8 +1374,36 @@ static void rt_reply_await_idle(femu_server_t *srv, femu_conn_t *conn, bool idle
       rt_runtime_status(rt, &body);
     }
   } else {
-    fn_db_printf(&body, "{\"error\":{\"code\":504,\"message\":\"DEADLINE_EXCEEDED : work is still outstanding\","
-                        "\"status\":{\"scope\":\"%s\"", scope);
+    const char *name = NULL;
+    if (tasks) {
+      for (size_t i = 0; !name && i < rt->proxy_count; i++)
+        if (rt->proxies[i]->active) name = rt->proxies[i]->function_name;
+      for (uint32_t i = 0; !name && i < rt->outbox.active_count; i++) {
+        const femu_fn_event_record_t *rec = &rt->outbox.active[i];
+        if (femu_fn_rt_counts_busy(true, rec->state)) name = rec->function_name;
+      }
+      for (uint32_t i = 0; !name && i < rt->outbox.active_count; i++) {
+        const femu_fn_event_record_t *rec = &rt->outbox.active[i];
+        if (rec->state != FEMU_FN_EV_RETRY_WAITING) continue;
+        bool excluded;
+        bool future = femu_fn_task_retry_deferred(rec->task_dispatch, rt_task_now_ms(rt), rec->next_due_ms);
+        (void)femu_fn_rt_task_deferred(FEMU_FN_AWAIT_RETRY, future, conn->await_idle_scope_all, &excluded);
+        if (!excluded) name = rec->function_name;
+      }
+      if (!name) {
+        femu_i128_t epoch = rt_task_schedule_clock(rt, femu_vclock_sample(&rt->srv->clock, rt_mono_ns()));
+        for (uint32_t i = 0; !name && i < rt->outbox.active_count; i++) {
+          const femu_fn_event_record_t *rec = &rt->outbox.active[i];
+          if ((rec->state == FEMU_FN_EV_PENDING || rec->state == FEMU_FN_EV_LEASED) &&
+              (conn->await_idle_scope_all || !femu_fn_event_waiting_for_schedule(rec, epoch))) name = rec->function_name;
+        }
+      }
+    }
+    fn_db_puts(&body, "{\"error\":{\"code\":504,\"message\":");
+    char message[sizeof(rt->proxies[0]->function_name) + 80U];
+    snprintf(message, sizeof message, "DEADLINE_EXCEEDED : work is still outstanding%s%s", name ? " for " : "", name ? name : "");
+    fn_db_put_json_str(&body, message, strlen(message));
+    fn_db_printf(&body, ",\"status\":{\"scope\":\"%s\"", scope);
     if (view == 3U) rt_runtime_status_fields(rt, &body);
   }
   if (tasks) rt_await_tasks(rt, &body, conn->await_idle_scope_all);

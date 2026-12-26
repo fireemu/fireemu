@@ -169,6 +169,43 @@ func New(opts Options) (*World, error) {
 	services := opts.Services
 	if len(services) == 0 {
 		services = []string{"auth", "firestore", "storage"}
+		if opts.Services == nil && opts.FirebaseJSON != "" {
+			path := opts.FirebaseJSON
+			if !filepath.IsAbs(path) {
+				path = filepath.Join(opts.WorkDir, path)
+			}
+			var config struct {
+				Hosting   json.RawMessage            `json:"hosting"`
+				Emulators map[string]json.RawMessage `json:"emulators"`
+			}
+			if data, err := os.ReadFile(path); err == nil && json.Unmarshal(data, &config) == nil {
+				isObject := func(raw json.RawMessage) bool {
+					return bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{"))
+				}
+				hasPublic := func(raw json.RawMessage) bool {
+					var site struct {
+						Public string `json:"public"`
+					}
+					return isObject(raw) && json.Unmarshal(raw, &site) == nil && site.Public != ""
+				}
+				var sites []json.RawMessage
+				hasHosting := hasPublic(config.Hosting)
+				if !hasHosting && json.Unmarshal(config.Hosting, &sites) == nil && len(sites) > 0 {
+					hasHosting = true
+					for _, site := range sites {
+						if !hasPublic(site) {
+							hasHosting = false
+							break
+						}
+					}
+				}
+				for _, name := range []string{"functions", "pubsub", "database", "hosting", "appcheck"} {
+					if isObject(config.Emulators[name]) && (name != "hosting" || hasHosting) {
+						services = append(services, name)
+					}
+				}
+			}
+		}
 	}
 	startupTimeout := timeoutOrDefault(opts.StartupTimeout, 30*time.Second)
 	reqTimeout := timeoutOrDefault(opts.RequestTimeout, 80*time.Second)
