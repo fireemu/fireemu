@@ -194,7 +194,7 @@ static bool handle(FILE *out, char **f, size_t nf) {
     if (understood) {
       store[nstore++] = ord;
       femu_ps_message_t msg = {sl(data), attrs, count, sl(ord), 0U};
-      if (femu_ps_message_validate(&msg, &err)) fputs("OK\n", out); else answer_err(out, &err);
+      if (femu_ps_message_validate(&msg, false, &err)) fputs("OK\n", out); else answer_err(out, &err);
     }
   } else if (femu_ps_diff_route(femu_ps_text_equals(FEMU_PS_DIFF_WORD(cmd, "LABEL")), nf, 3U)) {
     bytes_t k;

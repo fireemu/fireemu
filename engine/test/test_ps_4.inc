@@ -401,7 +401,7 @@ static FEMU_TEST_NOINLINE void test_ps_4_publish_lean_corpus(void) {
     m.data = femu_slice_from_bytes(data, data_len);
     femu_ps_error_t err;
     femu_ps_error_init(&err);
-    bool ok = femu_ps_message_validate(&m, &err);
+    bool ok = femu_ps_message_validate(&m, false, &err);
     static const struct {
       const char *issue;
       const char *fragment;

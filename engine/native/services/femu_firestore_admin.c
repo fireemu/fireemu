@@ -3736,7 +3736,7 @@ fail:
   return false;
 }
 
-static bool fsa_patch_field(fsa_ctx_t *c, const fsa_fields_t *f, const char *path) {
+static bool fsa_patch_field(fsa_ctx_t *c, const fsa_fields_t *f, const char *path, bool enterprise) {
   bool index = false, ttl = false;
   femu_slice_t mask;
   if (femu_svc_get_qparam(&c->qp, "updateMask", &mask)) {
@@ -3762,6 +3762,8 @@ static bool fsa_patch_field(fsa_ctx_t *c, const fsa_fields_t *f, const char *pat
     return fsa_error(&c->r, "INVALID_ARGUMENT", "updateMask must name ttlConfig or indexConfig");
   /* Rust gives indexConfig precedence when both paths are present. */
   index = target == 4U;
+  if (!femu_fs_field_supported(false, enterprise, true, index))
+    return fsa_error(&c->r, "UNIMPLEMENTED", "single-field index configuration is supported only for Standard Native databases");
   const femu_json_val_t *cfg = fsa_member(c, index ? "indexConfig" : "ttlConfig");
   uint32_t value = femu_fs_field_value(cfg != NULL, cfg && cfg->kind == FEMU_JSON_NULL, cfg && cfg->kind == FEMU_JSON_OBJECT, index);
   bool enable = value == 1U;
@@ -3887,11 +3889,10 @@ fail:
 
 static bool fsa_fields(fsa_ctx_t *c, femu_slice_t method, femu_slice_t project, femu_slice_t database,
                        femu_slice_t group, femu_slice_t path) {
-  if (c->svc->profile.firestore_enterprise)
-    return fsa_error(&c->r, "UNIMPLEMENTED", "field configuration is supported only for Standard Native databases");
   const fsa_db_t *db = fsa_get(c->svc, c->a, project, database);
   if (!db) return fsa_missing_database(c, project, database);
-  if (db->edition == FSA_ENTERPRISE || db->type == FSA_DATASTORE)
+  bool enterprise = c->svc->profile.firestore_enterprise || db->edition == FSA_ENTERPRISE;
+  if (!femu_fs_field_supported(db->type == FSA_DATASTORE, enterprise, path.len != 0U, false))
     return fsa_error(&c->r, "UNIMPLEMENTED", "field configuration is supported only for Standard Native databases");
   bool patch = fsa_eq("PATCH", method);
   uint32_t route = femu_fs_field_method(patch, fsa_eq("GET", method), path.len);
@@ -3926,7 +3927,7 @@ static bool fsa_fields(fsa_ctx_t *c, femu_slice_t method, femu_slice_t project, 
   if (!text) return fsa_error(&c->r, "INTERNAL", "Out of memory");
   memcpy(text, field.ptr, field.len);
   text[field.len] = 0;
-  if (route == 3U) return fsa_patch_field(c, &f, text);
+  if (route == 3U) return fsa_patch_field(c, &f, text, enterprise);
   femu_sbuf_t b;
   femu_sbuf_init(&b, c->arena, 512);
   fsa_field_json(c, &b, &f, text);

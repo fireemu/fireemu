@@ -233,6 +233,19 @@ static FEMU_TEST_NOINLINE void test_ps_7_rest_unsigned(void) {
   const femu_slice_t publish = femu_slice_from_cstr("/v1/projects/demo-app/topics/orders:publish");
   const femu_slice_t pull = femu_slice_from_cstr("/v1/projects/demo-app/subscriptions/receiver:pull");
   femu_ps_service_t svc;
+  for (unsigned strict = 0; strict < 2; ++strict) {
+    ps7_service(&svc, strict != 0, NULL);
+    femu_ps_rest_reply_t result;
+    femu_ps_rest_reply_init(&result);
+    ps7_call(&svc, "PUT", topic, NULL, 0U, femu_slice_from_cstr("{}"), &result);
+    CHECK(result.status == 200U);
+    const char *payload = strict ? "{\"messages\":[{\"attributes\":{\"googclient_probe\":\"x\"}}]}"
+                                 : "{\"messages\":[{\"attributes\":{\"googclient_traceparent\":\"x\"}}]}";
+    ps7_call(&svc, "POST", publish, NULL, 0U, femu_slice_from_cstr(payload), &result);
+    CHECK(result.status == (strict ? 400U : 200U));
+    femu_ps_rest_reply_free(&result);
+    femu_ps_service_destroy(&svc);
+  }
   ps7_service(&svc, false, NULL);
   femu_ps_rest_reply_t reply;
   femu_ps_rest_reply_init(&reply);
@@ -392,9 +405,29 @@ static FEMU_TEST_NOINLINE void test_ps_7_grpc_oracle(void) {
       uint8_t *request = ps7_unhex(ps7_field(c, "sent"), &request_len);
       femu_ps_grpc_reply_t reply;
       femu_ps_grpc_reply_init(&reply);
+      /* The old emulator refused this publish. Keep its subsequent pull and seek recordings intact. */
+      femu_ps_registry_t *original = NULL;
+      if (!svc.strict && femu_slice_eq(ps7_field(c, "name"), femu_slice_from_cstr("publishGoogAttr"))) {
+        femu_ps_error_t err;
+        femu_ps_error_init(&err);
+        original = svc.reg;
+        svc.reg = femu_ps_registry_clone(original, true, &err);
+        CHECK(svc.reg != NULL);
+        femu_ps_error_reset(&err);
+      }
       bool handled = femu_ps_grpc_unary(&svc, ps7_field(c, "path"), authorization, auth->u.array_val.count, false,
                                         femu_slice_from_bytes(request, request_len), ps7_reading(), &reply);
       free(request);
+      if (original) {
+        static const char sixth[] = "\x0a\x11" "22257082039324994";
+        CHECK(handled && reply.status == 0U && reply.response.len == sizeof(sixth) - 1U &&
+              !memcmp(reply.response.ptr, sixth, sizeof(sixth) - 1U));
+        femu_ps_registry_free(svc.reg);
+        svc.reg = original;
+        femu_ps_grpc_reply_free(&reply);
+        total++;
+        continue;
+      }
       const femu_json_val_t *code = femu_json_object_get(c, femu_slice_from_cstr("code"));
       CHECK(code != NULL && code->kind == FEMU_JSON_INT64);
       const femu_json_val_t *response = femu_json_object_get(c, femu_slice_from_cstr("response"));

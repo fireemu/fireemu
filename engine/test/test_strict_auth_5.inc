@@ -2560,17 +2560,20 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_oidc_edges(void) {
                                                  &e.c.xhc, &e.c.body);
     CHECK(!answered || st != 200U);
   }
-  /* The issuer: https and a host of visible characters at creation; http also on a patch. */
-  static const char *const kBadIssuers[] = {"https://", "https://a b", "https://a ", "https://a\\u001f", "ftp://a", "https:/a"};
+  /* Both creation and update require HTTPS and a host of visible characters. */
+  static const char *const kBadIssuers[] = {"http://h", "http://", "http:/h", "https://", "https://a b", "https://a ", "https://a\\u001f", "ftp://a", "https:/a"};
   for (size_t i = 0U; i < sizeof(kBadIssuers) / sizeof(kBadIssuers[0]); i++) {
     uint16_t st = sa5_oidc_create(&e, "oidc.iss", sa5_fmt(&e, "{\"clientId\":\"c\",\"issuer\":\"%s\"}", kBadIssuers[i]));
     CHECK(st == 400U && sac_has(&e, "INVALID_ISSUER"));
   }
   CHECK(sa5_oidc_create(&e, "oidc.iss", "{\"clientId\":\"c\",\"issuer\":\"https://a!b\"}") == 200U);
-  CHECK(sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.iss"), "updateMask=issuer", "{\"issuer\":\"http://h\"}") == 200U &&
-        sac_has(&e, "\"issuer\":\"http://h\""));
-  CHECK(sa5_oidc_invalid(&e, sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.iss"), "updateMask=issuer", "{\"issuer\":\"http://\"}")));
-  CHECK(sa5_oidc_invalid(&e, sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.iss"), "updateMask=issuer", "{\"issuer\":\"http:/h\"}")));
+  for (size_t i = 0U; i < sizeof(kBadIssuers) / sizeof(kBadIssuers[0]); i++) {
+    CHECK(sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.iss"), "updateMask=issuer",
+                    sa5_fmt(&e, "{\"issuer\":\"%s\"}", kBadIssuers[i])) == 400U && sac_has(&e, "INVALID_ISSUER"));
+  }
+  CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, NULL, "oidc.iss"), "", "") == 200U && sac_has(&e, "https://a!b"));
+  CHECK(sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.iss"), "updateMask=issuer", "{\"issuer\":\"https://h\"}") == 200U &&
+        sac_has(&e, "\"issuer\":\"https://h\""));
   /* Members: 4096 bytes taken, 4097 not; a control character at the end refused; a space taken. */
   char *text = (char *)femu_arena_alloc(&e.arena, 4098U);
   CHECK(text != NULL);

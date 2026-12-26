@@ -542,6 +542,8 @@ static FEMU_TEST_NOINLINE void test_cov_hosting_rc_hosting_routes_and_headers(vo
     CHECK(cov_hr_hosting_status(resp) == 301 && strstr(resp, "Location: /about/\r\n"));
 
     cov_hr_set_hosting_config(srv, "{\"cleanUrls\":true}", &cfg_arena, &cfg_val, &site);
+    cov_hr_hosting_exchange_ex(srv, "GET", "/dir", NULL, 0U, true, resp, sizeof(resp));
+    CHECK(cov_hr_hosting_status(resp) == 200 && !strcmp(cov_hr_hosting_body(resp), "dir-index"));
     cov_hr_hosting_exchange_ex(srv, "GET", "/dir/", NULL, 0U, true, resp, sizeof(resp));
     CHECK(cov_hr_hosting_status(resp) == 200 && !strcmp(cov_hr_hosting_body(resp), "dir-index"));
     cov_hr_hosting_exchange_ex(srv, "GET", "/404.html", NULL, 0U, true, resp, sizeof(resp));

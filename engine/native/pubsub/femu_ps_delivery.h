@@ -260,6 +260,7 @@ typedef _plain struct femu_ps_broker {
   uint64_t ack_rng;           /* SplitMix64 state */
   int64_t push_minimum_nanos; /* inherited by new subscriptions */
   /* Dead-letter authority (femu_ps_dead_letter.h). Neither a reset nor a new seed changes them (state.rs:679). */
+  bool emulator_attributes; /* Accept goog-prefixed attributes on emulator publishes, including forwarding. */
   bool dead_letter_iam;
   bool dead_letter_grants_required;
   struct femu_ps_project_numbers *project_numbers; /* NULL: none configured */
@@ -275,6 +276,7 @@ void femu_ps_broker_free(femu_ps_broker_t *broker);
 void femu_ps_broker_init(femu_ps_broker_t *broker, uint64_t seed)
   _ensures(broker->seed == seed && broker->message_counter == 0
            && broker->ack_rng == (seed ^ FEMU_PS_ACK_STREAM_TAG) && broker->push_minimum_nanos == 0)
+  _ensures(broker->emulator_attributes == _old(broker->emulator_attributes))
   _ensures(broker->dead_letter_iam == _old(broker->dead_letter_iam)
            && broker->dead_letter_grants_required == _old(broker->dead_letter_grants_required)
            && broker->project_numbers == _old(broker->project_numbers));
@@ -283,6 +285,7 @@ void femu_ps_broker_reset(femu_ps_broker_t *broker)
   _ensures(broker->seed == _old(broker->seed) && broker->message_counter == 0
            && broker->ack_rng == (_old(broker->seed) ^ FEMU_PS_ACK_STREAM_TAG)
            && broker->push_minimum_nanos == _old(broker->push_minimum_nanos))
+  _ensures(broker->emulator_attributes == _old(broker->emulator_attributes))
   _ensures(broker->dead_letter_iam == _old(broker->dead_letter_iam)
            && broker->dead_letter_grants_required == _old(broker->dead_letter_grants_required)
            && broker->project_numbers == _old(broker->project_numbers));

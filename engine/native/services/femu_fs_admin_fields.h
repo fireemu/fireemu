@@ -7,6 +7,13 @@
 
 /* PAL group: femu_fs_admin_fields */
 
+/* Enterprise supports individual TTL reads and updates. Datastore does not use this API. */
+static inline bool femu_fs_field_supported(bool datastore, bool enterprise, bool individual, bool index)
+  _ensures(return == (!datastore && (!enterprise || (individual && !index))))
+{
+  return !datastore && (!enterprise || (individual && !index));
+}
+
 /* A PATCH requires an individual path. GET is valid on both kinds of resource. */
 static inline uint32_t femu_fs_field_method(bool patch, bool get, size_t len)
   _ensures(return == (patch ? (len > 0 ? 3 : 0) : get ? (len > 0 ? 2 : 1) : 0))

@@ -54,6 +54,13 @@ static inline bool femu_check_registry_input(bool object, bool present, bool nul
   return object && (!present || null_name || string);
 }
 
+/* A known SDK stage missing locally is not an invalid gRPC argument. */
+static inline bool femu_check_window_unsupported(bool strict, bool grpc, bool add_window_fields)
+  _ensures(return == (strict && grpc && add_window_fields))
+{
+  return strict && grpc && add_window_fields;
+}
+
 /* Source placement is checked before write refusal and unknown official stage diagnostics. */
 static inline uint32_t femu_check_registry_error(bool official, bool write, bool source)
   _ensures(return == (source ? 3 : write ? 2 : official ? 1 : 0))

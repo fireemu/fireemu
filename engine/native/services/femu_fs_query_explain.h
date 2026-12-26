@@ -75,11 +75,13 @@ static inline uint32_t femu_fs_query_sum_step(uint32_t kind, bool promoted)
   return 0U;
 }
 
-/* COUNT is integral. SUM uses an integer only while the exact result fits. An empty AVG is null. */
-static inline uint32_t femu_fs_query_aggregate_result(uint32_t op, bool promoted, bool fits, uint64_t numeric)
-  _ensures(return == (op == 1 ? 2 : op == 2 ? (!promoted && fits ? 2 : 3) : numeric == 0 ? 0 : 3))
+/* COUNT is integral. An empty Enterprise SUM is null. Otherwise SUM uses an integer only while the exact result fits. An empty AVG is null. */
+static inline uint32_t femu_fs_query_aggregate_result(uint32_t op, bool promoted, bool fits, uint64_t numeric,
+                                                        bool enterprise, uint64_t matched)
+  _ensures(return == (op == 1 ? 2 : op == 2 ? (enterprise && matched == 0 ? 0 : !promoted && fits ? 2 : 3) : numeric == 0 ? 0 : 3))
 {
   if (op == 1U) return 2U;
+  if (op == 2U && enterprise && matched == 0U) return 0U;
   if (op == 2U) return !promoted && fits ? 2U : 3U;
   return numeric == 0U ? 0U : 3U;
 }

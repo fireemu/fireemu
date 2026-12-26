@@ -4102,7 +4102,8 @@ femu_svc_err_t femu_fs_run_aggregation_query(femu_services_t *svc,
   for (size_t i = 0U; i < agg_count; i++) {
     memset(&vals[i], 0, sizeof(vals[i]));
     bool fits = aggs[i].op == FEMU_AGG_SUM && !sum_is_double[i] && femu_fs_sum_fits_i64(sum_int[i].hi, sum_int[i].lo);
-    vals[i].kind = (femu_val_kind_t)femu_fs_query_aggregate_result(aggs[i].op, sum_is_double[i], fits, avg_cnt[i]);
+    vals[i].kind = (femu_val_kind_t)femu_fs_query_aggregate_result(aggs[i].op, sum_is_double[i], fits, avg_cnt[i],
+                                                                       svc->profile.firestore_enterprise, matched_rows);
     if (aggs[i].op == FEMU_AGG_COUNT) {
       vals[i].u.int64_val = femu_agg_clamp_up_to(matched_rows, aggs[i].has_up_to, aggs[i].up_to);
     } else if (vals[i].kind == FEMU_VAL_INT64) {

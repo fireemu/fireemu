@@ -408,7 +408,7 @@ static FEMU_TEST_NOINLINE void test_ps_1_names_edges(void) {
 static bool ps1_msg_ok(const femu_ps_message_t *m) {
   femu_ps_error_t err;
   femu_ps_error_init(&err);
-  bool ok = femu_ps_message_validate(m, &err);
+  bool ok = femu_ps_message_validate(m, false, &err);
   CHECK(ok == (err.code == FEMU_PS_OK));
   femu_ps_error_reset(&err);
   return ok;
@@ -463,7 +463,7 @@ static FEMU_TEST_NOINLINE void test_ps_1_message_limits(void) {
   m.data.len++;
   femu_ps_error_t err;
   femu_ps_error_init(&err);
-  CHECK(!femu_ps_message_validate(&m, &err));
+  CHECK(!femu_ps_message_validate(&m, false, &err));
   CHECK(ps1_msg_is(&err, "message total size exceeds 10000000 bytes"));
   femu_ps_error_reset(&err);
 }
@@ -472,43 +472,43 @@ static FEMU_TEST_NOINLINE void test_ps_1_message_diagnostics(void) {
   femu_ps_error_t err;
   femu_ps_error_init(&err);
   femu_ps_message_t m = {ps1_s(""), NULL, 0U, ps1_s(""), 0U};
-  CHECK(!femu_ps_message_validate(&m, &err));
+  CHECK(!femu_ps_message_validate(&m, false, &err));
   CHECK(ps1_msg_is(&err, "One or more messages in the publish request is empty. Each message must contain either "
                          "non-empty data, or at least one attribute."));
   static uint8_t big[10000001];
   memset(big, 'a', sizeof(big));
   m.data = ps1_b(big, sizeof(big));
-  CHECK(!femu_ps_message_validate(&m, &err));
+  CHECK(!femu_ps_message_validate(&m, false, &err));
   CHECK(ps1_msg_is(&err, "message data exceeds 10000000 bytes"));
   static femu_ps_attr_t many[101];
   for (size_t i = 0U; i < 101U; i++) many[i] = (femu_ps_attr_t){ps1_s("k"), ps1_s("")};
   m.data = ps1_s("x");
   m.attrs = many;
   m.attr_count = 101U;
-  CHECK(!femu_ps_message_validate(&m, &err));
+  CHECK(!femu_ps_message_validate(&m, false, &err));
   CHECK(ps1_msg_is(&err, "There are too many attributes in the request. The request contains 101 attributes, but the "
                          "maximum allowed is 100. Refer to https://cloud.google.com/pubsub/quotas for more information."));
   femu_ps_attr_t a = {ps1_s(""), ps1_s("v")};
   m.attrs = &a;
   m.attr_count = 1U;
-  CHECK(!femu_ps_message_validate(&m, &err));
+  CHECK(!femu_ps_message_validate(&m, false, &err));
   CHECK(ps1_msg_is(&err, "The request contains an attribute key that is not valid (key=). Attribute keys must be "
                          "non-empty and must not begin with 'goog' (case-insensitive)."));
   a.key = ps1_s("goog_probe");
-  CHECK(!femu_ps_message_validate(&m, &err));
+  CHECK(!femu_ps_message_validate(&m, false, &err));
   CHECK(ps1_msg_is(&err, "The request contains an attribute key that is not valid (key=goog_probe). Attribute keys "
                          "must be non-empty and must not begin with 'goog' (case-insensitive)."));
   a.key = ps1_s("Goog");
-  CHECK(femu_ps_message_validate(&m, &err)); /* the reference's check is case-sensitive despite the wording */
+  CHECK(femu_ps_message_validate(&m, false, &err)); /* the reference's check is case-sensitive despite the wording */
   a.key = ps1_s("goo");
-  CHECK(femu_ps_message_validate(&m, &err));
+  CHECK(femu_ps_message_validate(&m, false, &err));
   /* The oversized key is shown with Rust's `{:?}`. */
   char key[300];
   memset(key, 'k', sizeof(key));
   key[0] = '"';
   key[1] = '\n';
   a.key = ps1_b(key, 257U);
-  CHECK(!femu_ps_message_validate(&m, &err));
+  CHECK(!femu_ps_message_validate(&m, false, &err));
   char want[1024];
   snprintf(want, sizeof(want),
            "The attribute \"\\\"\\n%.*s\" in the request has a key that is too large. The size is 257 bytes, but the "
@@ -517,57 +517,57 @@ static FEMU_TEST_NOINLINE void test_ps_1_message_diagnostics(void) {
   CHECK(ps1_msg_is(&err, want));
   a.key = ps1_s("k\t\xe2\x80\x8b");
   a.value = ps1_b(big, 1025U);
-  CHECK(!femu_ps_message_validate(&m, &err));
+  CHECK(!femu_ps_message_validate(&m, false, &err));
   CHECK(ps1_msg_is(&err, "The attribute \"k\\t\\u{200b}\" in the request has a value that is too large. The size is "
                          "1025 bytes, but the maximum allowed is 1024. Refer to https://cloud.google.com/pubsub/quotas "
                          "for more information."));
   /* NUL in a key or a value (the local hardening). */
   a.key = ps1_b("a\0b", 3U);
   a.value = ps1_s("v");
-  CHECK(!femu_ps_message_validate(&m, &err));
+  CHECK(!femu_ps_message_validate(&m, false, &err));
   CHECK(ps1_msg_is(&err, "attribute key \"a\\0b\" contains a NUL byte"));
   a.key = ps1_s("k");
   a.value = ps1_b("\0", 1U);
-  CHECK(!femu_ps_message_validate(&m, &err));
+  CHECK(!femu_ps_message_validate(&m, false, &err));
   CHECK(ps1_msg_is(&err, "attribute value for \"k\" contains a NUL byte"));
   /* Other control characters are kept (the reference refuses only NUL). */
   a.value = ps1_s("\x01\x1b[31m\x7f");
-  CHECK(femu_ps_message_validate(&m, &err));
+  CHECK(femu_ps_message_validate(&m, false, &err));
   /* Ordering key. */
   a.value = ps1_s("v");
   m.ordering_key = ps1_b(big, 1025U);
-  CHECK(!femu_ps_message_validate(&m, &err));
+  CHECK(!femu_ps_message_validate(&m, false, &err));
   CHECK(ps1_msg_is(&err, "An ordering key in the request is too long. The length is 1025 characters, but the maximum "
                          "allowed is 1024. Refer to https://cloud.google.com/pubsub/quotas for more information."));
   m.ordering_key = ps1_b("o\0", 2U);
-  CHECK(!femu_ps_message_validate(&m, &err));
+  CHECK(!femu_ps_message_validate(&m, false, &err));
   CHECK(ps1_msg_is(&err, "ordering key contains a NUL byte"));
   m.ordering_key = ps1_s("o\xc3");
-  CHECK(!femu_ps_message_validate(&m, &err));
+  CHECK(!femu_ps_message_validate(&m, false, &err));
   CHECK(ps1_msg_is(&err, "ordering key is not valid UTF-8"));
   m.ordering_key = ps1_s("");
   /* Bytes that are not UTF-8 in keys and values. */
   a.key = ps1_s("k\xff");
-  CHECK(!femu_ps_message_validate(&m, &err));
+  CHECK(!femu_ps_message_validate(&m, false, &err));
   CHECK(ps1_msg_is(&err, "attribute key is not valid UTF-8"));
   a.key = ps1_s("k");
   a.value = ps1_s("\xc0\x80");
-  CHECK(!femu_ps_message_validate(&m, &err));
+  CHECK(!femu_ps_message_validate(&m, false, &err));
   CHECK(ps1_msg_is(&err, "attribute value is not valid UTF-8"));
   /* The first refusal in key byte order wins, whatever the order the attributes came in. */
   femu_ps_attr_t three[3] = {{ps1_s("zz"), ps1_b("\0", 1U)}, {ps1_s("googA"), ps1_s("v")}, {ps1_s("b"), ps1_s("ok")}};
   m.attrs = three;
   m.attr_count = 3U;
-  CHECK(!femu_ps_message_validate(&m, &err));
+  CHECK(!femu_ps_message_validate(&m, false, &err));
   CHECK(strstr(femu_ps_error_message(&err), "(key=googA)") != NULL);
   femu_ps_attr_t pre[3] = {{ps1_s("ab"), ps1_b("\0", 1U)}, {ps1_s("a"), ps1_b("\0", 1U)}, {ps1_s("b"), ps1_s("ok")}};
   m.attrs = pre;
-  CHECK(!femu_ps_message_validate(&m, &err));
+  CHECK(!femu_ps_message_validate(&m, false, &err));
   CHECK(ps1_msg_is(&err, "attribute value for \"a\" contains a NUL byte"));
   femu_ps_attr_t hi[2] = {{ps1_s("\xc3\xa9"), ps1_b("\0", 1U)}, {ps1_s("z"), ps1_b("\0", 1U)}};
   m.attrs = hi;
   m.attr_count = 2U;
-  CHECK(!femu_ps_message_validate(&m, &err));
+  CHECK(!femu_ps_message_validate(&m, false, &err));
   CHECK(ps1_msg_is(&err, "attribute value for \"z\" contains a NUL byte"));
   /* Attribute lookup. */
   CHECK(femu_ps_attr_find(three, 3U, ps1_s("b")) == &three[2]);
@@ -1195,14 +1195,14 @@ static FEMU_TEST_NOINLINE void test_ps_1_boundaries(void) {
   /* Attributes are reported in key byte order, a key that is a prefix of another first. */
   femu_ps_attr_t two[2] = {{ps1_s("googx"), ps1_s("")}, {ps1_s("goog"), ps1_s("")}};
   femu_ps_message_t m = {ps1_s("x"), two, 2U, ps1_s(""), 0U};
-  CHECK(!femu_ps_message_validate(&m, &err));
+  CHECK(!femu_ps_message_validate(&m, false, &err));
   CHECK(ps1_msg_is(&err, "The request contains an attribute key that is not valid (key=goog). Attribute keys must "
                          "be non-empty and must not begin with 'goog' (case-insensitive)."));
   static char big_value[1026];
   memset(big_value, 'v', 1025U);
   femu_ps_attr_t single[2] = {{ps1_s("b"), ps1_s(big_value)}, {ps1_s("a"), ps1_s(big_value)}};
   m.attrs = single;
-  CHECK(!femu_ps_message_validate(&m, &err));
+  CHECK(!femu_ps_message_validate(&m, false, &err));
   CHECK(ps1_msg_is(&err, "The attribute \"a\" in the request has a value that is too large. The size is 1025 bytes, "
                          "but the maximum allowed is 1024. Refer to https://cloud.google.com/pubsub/quotas for more "
                          "information."));
@@ -1211,7 +1211,7 @@ static FEMU_TEST_NOINLINE void test_ps_1_boundaries(void) {
   femu_ps_attr_t one = {ps1_b(goo_key, 3U), ps1_s("v")};
   m.attrs = &one;
   m.attr_count = 1U;
-  CHECK(goo_key != NULL && femu_ps_message_validate(&m, &err));
+  CHECK(goo_key != NULL && femu_ps_message_validate(&m, false, &err));
   free(goo_key);
 
   /* Labels: a one-character key is valid. */

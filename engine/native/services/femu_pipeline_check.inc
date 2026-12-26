@@ -561,6 +561,8 @@ static bool fs_check_registry(fs_check_t *c, const femu_json_val_t *step) {
   }
   if (!fs_stage_is(name, "sort") && !fs_stage_lookup(name)) {
     const char *text = femu_pipeline_suffix(c->arena, "Unsupported stage: ", name);
+    if (text && femu_check_window_unsupported(c->strict, c->grpc, fs_stage_is(name, "add_window_fields")))
+      return fs_check_unsupported(c, text);
     return text ? fs_check_refuse(c, femu_slice_from_cstr(text), (femu_slice_t){0}) : fs_check_error(c, FEMU_SVC_ERR_OOM);
   }
   if (fs_stage_problem(c->svc, c->arena, step, false, 0, c->root, c->grpc, c->status, c->reason, c->ct, c->out)) return true;

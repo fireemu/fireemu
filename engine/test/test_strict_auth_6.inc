@@ -482,6 +482,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_6_shared_email_idp(void) {
   CHECK(a6_idp(&e, NULL, "sub-p", "tenant-only@example.com", NULL) == 200U && sac_has(&e, "\"isNewUser\":true"));
   CHECK(strcmp(a6_owners(&e, ta, "tenant-only@example.com"), "t-a,") == 0);
   CHECK(a6_idp(&e, ta, "sub-t", "gone@example.com", NULL) == 200U && sac_has(&e, "\"isNewUser\":true"));
+  CHECK(sac_has(&e, "\"tenantId\":") && !strcmp(sa2_member(&e, "tenantId"), ta));
   const char *in_tenant = sa2_member(&e, "localId");
   CHECK(strcmp(a6_owners(&e, NULL, "gone@example.com"), "g-a,") == 0);
   CHECK(strcmp(a6_owners(&e, ta, "gone@example.com"), sa5_fmt(&e, "%s,", in_tenant)) == 0);
