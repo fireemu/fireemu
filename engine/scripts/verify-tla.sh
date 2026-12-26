@@ -1136,6 +1136,10 @@ schedule_tlc GsonReader "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation GsonReader stall Progress
 schedule_tlc_violation GsonReader growth Capacity
 schedule_tlc Outbox "$TLC_WORKERS_LIGHT"
+schedule_tlc PipelineDml "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation PipelineDml partial Isolation
+schedule_tlc_violation PipelineDml first Outcome
+schedule_tlc_violation PipelineDml retry NoReplay
 schedule_tlc PipelineSample "$TLC_WORKERS_LIGHT"
 schedule_tlc RtdbRulesReset "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation RtdbRulesReset leak CorrectRules

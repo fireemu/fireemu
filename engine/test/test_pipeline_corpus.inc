@@ -215,6 +215,17 @@ static FEMU_TEST_NOINLINE void test_pipeline_corpus(void) {
     femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, ++rows);
     char *path = corpus_expand(&arena, c[4]), *request = corpus_expand(&arena, c[5]);
     char *expected = corpus_expand(&arena, c[7]);
+    /* The 0.80.2 recording predates DML. These two requests reinsert the source
+     * documents in place. Keep the original recording and check the full conflict. */
+    if (!strcmp(c[1], "pipeline-values") && (!strcmp(c[2], "insert") || !strcmp(c[2], "grpc insert"))) {
+      bool grpc = !strcmp(c[3], "GRPC");
+      const char *conflict = svc.profile.kind == FEMU_PROFILE_STRICT
+          ? "Document already exists: projects/demo-n/databases/(default)/documents/pipe/a" : "Document already exists";
+      c[6] = grpc ? "6" : "409";
+      expected = femu_arena_alloc(&arena, 256);
+      CHECK(expected && snprintf(expected, 256, grpc ? "\"%s\"" :
+          "[{\"error\":{\"code\":409,\"message\":\"%s\",\"status\":\"ALREADY_EXISTS\"}}]", conflict) < 256);
+    }
     /* The frozen reference wrapped unrecorded validation errors as unsupported. Keep checking the exact diagnostic. */
     if (!strcmp(path, "/google.firestore.v1.Firestore/ExecutePipeline") && !strcmp(c[6], "12")) {
       const char *suffixes[] = {"; production has not refused a request of this shape with this text, so this refusal is not observed locally", "; this text is not observed locally"};

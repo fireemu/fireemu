@@ -3382,9 +3382,11 @@ static void try_flush_h2_stream_response(femu_server_t *srv, femu_conn_t *c, fem
    * `Listen`/`Write` streams retain zero response buffer capacity! */
   h2_stream_release_resp_wire(srv, st);
 
+  /* A pipeline's first gRPC message also carries a transaction token. Until all
+   * its DATA chunks have been queued, stream teardown must still cancel it. */
+  st->pending_rest_tx = 0U;
   if (st->is_rest) {
     /* Final DATA frame already carried END_STREAM; no gRPC trailers for REST responses. */
-    st->pending_rest_tx = 0U;
     h2_stream_free(srv, st);
     return;
   }
@@ -4129,10 +4131,11 @@ static void answer_grpc_unary(femu_server_t *srv, femu_conn_t *c, femu_h2_stream
   if (status != FEMU_GRPC_OK) {
     free(framed);
     send_trailers_only_and_close_stream(srv, c, st, status, message);
-    return;
+  } else {
+    queue_framed_grpc_or_wait_window(srv, c, st, framed, framed_len);
   }
-  queue_framed_grpc_or_wait_window(srv, c, st, framed, framed_len);
-  if (mutated && c->active) notify_active_h2_listen_streams(srv, c);
+  /* DML can publish rows before a later error. The response may have freed st or closed c. */
+  if (mutated) notify_active_h2_listen_streams(srv, c->active ? c : NULL);
 }
 
 static void dispatch_grpc_unary(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_t *st) {
@@ -4228,6 +4231,8 @@ static void dispatch_grpc_unary(femu_server_t *srv, femu_conn_t *c, femu_h2_stre
   srv->services.observed_limit_warning_count = 0U;
   bool previous_worker = srv->services.worker_firestore;
   srv->services.worker_firestore = c->worker_firestore;
+  uint64_t *previous_handoff = srv->services.rest_handoff;
+  srv->services.rest_handoff = &st->pending_rest_tx;
   bool handled = femu_services_dispatch_grpc_streaming(&srv->services,
                                                     path,
                                                     auth_hdr,
@@ -4240,6 +4245,7 @@ static void dispatch_grpc_unary(femu_server_t *srv, femu_conn_t *c, femu_h2_stre
                                                     &framed_len,
                                                     &mutated,
                                                     &st->response_producer);
+  srv->services.rest_handoff = previous_handoff;
   srv->services.worker_firestore = previous_worker;
   if (tx_wait_settle(srv, tx_saved, &st->tx_wait_owner, &st->tx_wait_deadline_ms, st->tx_wait_virtual_start)) {
     /* Held: the stream keeps its request and is dispatched again (`retry_tx_lock_waiters`). */
@@ -4247,7 +4253,11 @@ static void dispatch_grpc_unary(femu_server_t *srv, femu_conn_t *c, femu_h2_stre
     st->paused_tx_lock = true;
     return;
   }
-  if (close_dropped_request(srv, c)) return;
+  if (close_dropped_request(srv, c)) {
+    free(framed);
+    if (mutated) notify_active_h2_listen_streams(srv, NULL);
+    return;
+  }
   if (!handled) {
     send_trailers_only_and_close_stream(srv, c, st, FEMU_GRPC_UNIMPLEMENTED, "");
     return;

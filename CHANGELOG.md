@@ -11,6 +11,7 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 ### Added
 
 - Firestore Enterprise Native now supports local GeoPoint distance search over REST and gRPC. Strict mode requires a ready `geoSpec` index and an inclusive upper distance bound. Distances use a spherical approximation. `productionExact` returns `FS_GEO_UNOBSERVED` for geospatial searches.
+- Firestore Enterprise pipelines now support terminal `insert` and `upsert` over REST and gRPC. Outside a transaction, writes stop at the first error and earlier rows remain committed. Transactional writes commit atomically.
 
 ## [1.1.12] - 2026-12-26
 

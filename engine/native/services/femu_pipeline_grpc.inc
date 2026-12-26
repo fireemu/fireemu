@@ -161,6 +161,32 @@ static bool fs_pg_pipeline(svc_buf_t *out, femu_slice_t pb, unsigned depth) {
   return sbuf_puts(out, "]}");
 }
 
+/* Inspect only StructuredPipeline.pipeline, Pipeline.stages and Stage.name.
+ * Do not decode operands or options before the owner-only read gate. */
+static bool fs_pg_has_dml(femu_slice_t structured) {
+  uint32_t pos = 0;
+  grpc_pb_field_t field;
+  femu_slice_t pipeline = {0};
+  while (pos < structured.len) {
+    if (!grpc_pb_next_field(structured, &pos, &field)) return false;
+    if (femu_pg_subfield(field.number, field.wire_type, 1U)) pipeline = field.bytes;
+  }
+  pos = 0;
+  while (pos < pipeline.len) {
+    if (!grpc_pb_next_field(pipeline, &pos, &field)) return false;
+    if (!femu_pg_subfield(field.number, field.wire_type, 1U)) continue;
+    uint32_t at = 0;
+    grpc_pb_field_t member;
+    femu_slice_t name = {0};
+    while (at < field.bytes.len) {
+      if (!grpc_pb_next_field(field.bytes, &at, &member)) return false;
+      if (femu_pg_subfield(member.number, member.wire_type, 1U)) name = member.bytes;
+    }
+    if (name.ptr && (fs_stage_is(name, "insert") || fs_stage_is(name, "upsert"))) return true;
+  }
+  return false;
+}
+
 static bool fs_pg_stages(svc_buf_t *out, femu_slice_t pb) {
   return sbuf_puts(out, "{\"structuredPipeline\":{\"pipeline\":") && fs_pg_pipeline(out, pb, 0U) && sbuf_puts(out, "}}");
 }
@@ -245,13 +271,15 @@ static void grpc_execute_pipeline(femu_services_t *svc, femu_slice_t pb, const f
   fs_pg_input_t input = {0};
   femu_slice_t selector = {0};
   femu_slice_t database = femu_slice_from_bytes(NULL, 0U), structured = database, pipeline = database;
+  bool unknown_field = false;
   uint32_t pos = 0U; grpc_pb_field_t f;
   if (pb.len > UINT32_MAX) goto invalid;
   while (pos < pb.len) {
     if (!grpc_pb_next_field(pb, &pos, &f)) goto invalid;
     uint32_t tag = femu_pg_request_field(f.number, f.wire_type);
-    if (!tag) goto unsupported;
-    if (tag == 1U) database = f.bytes;
+    /* Collect the database and stages regardless of the unknown field's wire order. */
+    if (!tag) unknown_field = true;
+    else if (tag == 1U) database = f.bytes;
     else if (tag == 2U) structured = f.bytes;
     else if (tag == 9U) input.commit = f.varint != 0U;
     else {
@@ -259,7 +287,11 @@ static void grpc_execute_pipeline(femu_services_t *svc, femu_slice_t pb, const f
       selector = f.bytes;
     }
   }
-  if (!database.ptr || !structured.ptr) goto invalid;
+  if (!fs_pg_has_dml(structured) && fs_owner_only_refuses_resource(svc, database, admin)) {
+    *status = svc_err_to_grpc_code(svc, FEMU_SVC_ERR_PERMISSION_DENIED, message);
+    return;
+  }
+  if (unknown_field) goto unsupported;
   pos = 0U;
   while (pos < structured.len) {
     if (!grpc_pb_next_field(structured, &pos, &f)) goto invalid;
@@ -281,9 +313,8 @@ static void grpc_execute_pipeline(femu_services_t *svc, femu_slice_t pb, const f
       goto unsupported;
     } else goto unsupported;
   }
-  if (!pipeline.ptr) goto invalid;
   femu_slice_t proj, db;
-  if (!fs_resource_database(database, &proj, &db)) goto invalid;
+  if (!pipeline.ptr || !fs_resource_database(database, &proj, &db)) goto invalid;
   if (input.kind == FS_READ_TRANSACTION) {
     if (selector.len == 0U) {
       *status = FEMU_GRPC_INVALID_ARGUMENT;
