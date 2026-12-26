@@ -921,7 +921,10 @@ static void ws_auth(ws_t *ws, rest_call_t *call, int64_t r, const ws_json_t *bod
   bool project_mismatch = false;
   bool valid = logout, strict = ws->db->options.credentials_strict;
   if (admin) {
-    int role = ws_admin_role(ws_is(cred, "owner"), strict, override ? (uint32_t)override->kind : WS_ABSENT);
+    const ws_json_t *noauth = ws_get(body, "noauth");
+    int role = ws_admin_role(ws_is(cred, "owner"), strict, override ? (uint32_t)override->kind : WS_ABSENT,
+                             noauth ? (uint32_t)noauth->kind : WS_ABSENT,
+                             noauth && noauth->kind == FEMU_RTDB_JSON_BOOL && noauth->boolean);
     if (role == -2) {
       femu_arena_destroy(&identity);
       ws_malformed(ws);

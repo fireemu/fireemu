@@ -8,11 +8,15 @@
 #include "pal.h"
 
 /* Check the profile before interpreting an optional override. An unsupported override is a malformed message. */
-static inline int ws_admin_role(bool owner, bool strict, uint32_t kind)
-  _ensures(return == (!owner && strict ? -1 : (kind == 6 ? (owner ? 1 : 2) :
-                     (kind == 0 ? 5 : (kind == 5 ? 4 : -2)))))
+static inline int ws_admin_role(bool owner, bool strict, uint32_t kind, uint32_t flag, bool noauth)
+  _ensures(return == (!owner && strict ? -1 :
+                     (flag != 6 && flag != 1 ? -2 :
+                     (flag == 1 && noauth ? (kind == 6 || kind == 0 ? 5 : -2) :
+                     (kind == 6 ? (owner ? 1 : 2) : (kind == 0 ? 5 : (kind == 5 ? 4 : -2)))))))
 {
   if (!owner && strict) return -1;
+  if (flag != 6U && flag != 1U) return -2;
+  if (flag == 1U && noauth) return kind == 6U || kind == 0U ? 5 : -2;
   if (kind == 6U) return owner ? 1 : 2;
   if (kind == 0U) return 5;
   return kind == 5U ? 4 : -2;
