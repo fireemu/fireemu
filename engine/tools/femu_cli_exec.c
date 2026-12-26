@@ -202,11 +202,11 @@ static int own_option(execution *x, char **argv, int i, int end) {
   return 0;
 }
 
-static int parse(execution *x, int argc, char **argv) {
+static int parse(execution *x, int argc, char **argv, bool manifest) {
   bool export_import = false;
   int end = 2;
   while (end < argc && strcmp(argv[end], "--")) ++end;
-  x->up_mode = !strcmp(argv[1], "up") || !strcmp(argv[1], "emulators:start");
+  x->up_mode = manifest || !strcmp(argv[1], "up") || !strcmp(argv[1], "emulators:start");
   x->ui = x->up_mode;
   for (int i = 2; !x->up_mode && i < end; i++) if (!strcmp(argv[i], "--attach")) x->attach = true;
   uint32_t separator = femu_exec_separator(x->up_mode, x->attach, end < argc, argc - end > 1);
@@ -357,6 +357,7 @@ static int parse(execution *x, int argc, char **argv) {
       x->up[x->count++] = value;
     }
   }
+  if (manifest) return 0;
   if (x->config && !x->firebase && femu_config_is_firebase(x->config)) {
     for (int i = 0; i + 1 < x->count; i++)
       if (!strcmp(x->up[i], "--config") && x->up[i + 1] == x->config) x->up[i] = "--firebase-json";
@@ -373,9 +374,8 @@ static int parse(execution *x, int argc, char **argv) {
   if (options == FEMU_EXEC_ATTACH_CONFLICT) return usage("exec --attach cannot combine a shell script with `-- <command...>`");
   if (options == FEMU_EXEC_MISSING) return usage("exec needs a positional shell script or `-- <command...>`");
   if (options == FEMU_EXEC_CONFLICT) return usage("exec cannot combine a positional shell script with `-- <command...>`");
-  if (x->attach) return 0;
   /* With --ui, let the daemon resolve the configured port and its default. */
-  if (x->ui) return 0;
+  if (x->attach || x->ui) return 0;
   if (!x->up_mode && !x->port[UI]) {
     x->up[x->count++] = "--ui-port";
     x->up[x->count++] = "0";
@@ -2109,15 +2109,31 @@ static int execute(execution *x, bool validate_only) {
 }
 
 int femu_cli_exec(int argc, char **argv, bool validate_only, femu_init_warnings_t *init) {
+  bool manifest = !strcmp(argv[1], "capabilities");
   execution x = {.init = init};
   size_t capacity = femu_cli_reserve_size((size_t)argc, 8U, SIZE_MAX);
   if (!capacity) return 1;
   x.up = calloc(capacity, sizeof(char *));
   if (!x.up) return 1;
   x.allow_list = calloc((size_t)argc, sizeof(char *));
-  int rc = x.allow_list ? parse(&x, argc, argv) : 1;
+  int rc = x.allow_list ? parse(&x, argc, argv, manifest) : 1;
   femu_config_cli_profile = x.profile;
-  if (!rc) rc = execute(&x, validate_only);
+  /* The manifest needs only the resolved inspection options. No startup or plan is requested. */
+  if (!rc && manifest) {
+    x.up[1] = argv[1];
+    x.count = 2;
+    if (x.no_discovery) x.up[x.count++] = "--no-config-discovery";
+    const struct { char *flag; const char *value; } inspection[] = {
+      {"--config", x.config}, {"--firebase-json", x.firebase}, {"--profile", x.profile},
+      {"--project", x.project}, {"--only", x.only}
+    };
+    for (size_t j = 0; j < sizeof inspection / sizeof *inspection; ++j) {
+      if (!inspection[j].value) continue;
+      x.up[x.count++] = inspection[j].flag;
+      x.up[x.count++] = (char *)inspection[j].value;
+    }
+    rc = femu_cli_config_show(x.count, x.up);
+  } else if (!rc) rc = execute(&x, validate_only);
   femu_config_cli_profile = NULL;
   for (size_t i = 0; i < ROUTES; ++i) {
     free(x.values[i]);

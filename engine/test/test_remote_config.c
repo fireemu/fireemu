@@ -120,6 +120,27 @@ static FEMU_TEST_NOINLINE void test_remote_config(void) {
   srv->services.profile.kind = FEMU_PROFILE_STRICT;
   RC_RUN("PUT", base, "", "{\"conditions\":[{\"name\":\"bad\",\"expression\":\"percent <= 101\"}]}", 400);
   RC_HAS("out of range");
+  const char *invalid[] = {"percent('s') <= 150", "percent('s') > 150", "percent('s') between 10 and 150",
+                           "percent('s') between 50 and 10", "percent('s') >= 10", "percent('s') <= 50 && percent('s') > 101",
+                           "percent('s') <= 100.000001", "percent('s') <= 0.0000001", "percent('s') between 10 and '20'",
+                           "percent('s') <= 101 || true", "percent('s')", "percent('s) <= 10"};
+  for (size_t i = 0; i < sizeof invalid / sizeof *invalid; ++i) {
+    char body[256];
+    snprintf(body, sizeof body, "{\"conditions\":[{\"name\":\"bad\",\"expression\":\"%s\"}]}", invalid[i]);
+    RC_RUN("PUT", base, "validateOnly=true", body, 400);
+    RC_HAS("VALIDATION_ERROR");
+    RC_RUN("PUT", base, "", body, 400);
+    RC_HAS("VALIDATION_ERROR");
+  }
+  RC_RUN("PUT", base, "validateOnly=true", "{\"conditions\":[{\"name\":\"ok\",\"expression\":\"percent('s') > 100\"}]}", 200);
+  RC_RUN("PUT", base, "validateOnly=true", "{\"conditions\":[{\"name\":\"ok\",\"expression\":\"percent('s') > 100 && true\"}]}", 200);
+  RC_RUN("PUT", base, "validateOnly=true", "{\"conditions\":[{\"name\":\"ok\",\"expression\":\"app.customSignal['k'].contains(['it\\\\'s percent(fake) \\\\'ok'])\"}]}", 200);
+  RC_RUN("PUT", base, "validateOnly=true", "{\"conditions\":[{\"name\":\"ok\",\"expression\":\"percent('s') <= 50\"}]}", 200);
+  RC_RUN("PUT", base, "validateOnly=true", "{\"conditions\":[{\"name\":\"ok\",\"expression\":\"percent('s') > 10 && percent('s') <= 50\"}]}", 200);
+  RC_RUN("PUT", base, "validateOnly=true", "{\"conditions\":[{\"name\":\"ok\",\"expression\":\"percent('s') between 10 and 100\"}]}", 200);
+  RC_RUN("PUT", base, "validateOnly=true", "{\"conditions\":[{\"name\":\"ok\",\"expression\":\"(percent('s') > 99.999999)\"}]}", 200);
+  RC_RUN("PUT", base, "validateOnly=true", "{\"conditions\":[{\"name\":\"ok\",\"expression\":\"percent('s') <= 100\"}]}", 200);
+  RC_RUN("PUT", base, "validateOnly=true", doc, 200);
   RC_RUN("PUT", base, "validateOnly=true", "{\"conditions\":[{\"name\":\"ok\",\"expression\":\"(percent <= 101)\"}]}", 200);
   RC_RUN("PUT", base, "", "{\"conditions\":[{\"name\":\"bad\",\"expression\":\"device.country in ['invalid']\"}]}", 400);
   RC_HAS("Invalid country code");

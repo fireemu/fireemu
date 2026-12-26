@@ -84,6 +84,39 @@ class Hints(unittest.TestCase):
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("FIREBASE_", "FIREEMU_", "FIRESTORE_", "GCLOUD_"))}
         self.env["TMPDIR"] = str(self.tmp)
 
+    def test_capabilities_up_options(self):
+        def manifest(*args):
+            result = subprocess.run([CLI, "capabilities", *args, "--json"], cwd=self.root, env=self.env,
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)
+
+        self.assertEqual(manifest("--profile", "emulator")["profile"], "emulator")
+        self.assertEqual(manifest("--profile", "strict", "--plan", "--clock-start", "2026-01-01T00:00:00Z",
+                                  "--firestore-port", "18080"), manifest())
+        self.assertEqual(manifest(*PORTS, "--owner-stdin", "--require-control-token", "--deny-inherited-emulator-env",
+                                  "--inspect-functions", "9229", "--export-on-exit", "dump", "--write-missing-indexes",
+                                  "--write-missing-indexes=custom.json", "--export-on-exit=out", "--inspect-functions",
+                                  "--export-on-exit", "--seed", "false"), manifest())
+        (self.root / "custom.toml").write_text('schemaVersion = 1\nprofile = "emulator"\n')
+        self.assertEqual(manifest("--config=custom.toml")["profile"], "emulator")
+        self.assertEqual(manifest("-c", "custom.toml", "--profile=strict", "--only", "auth",
+                                  "--project", "demo-test", "--auth-port=0")["profile"], "strict")
+        self.assertEqual(manifest("--hub-port=auto", "--ui-port", "auto", "--logging-port=auto",
+                                  "--allow-inherited-emulator-env", "FIRESTORE_EMULATOR_HOST"), manifest())
+        for args in [("--firestore-port", "invalid"), ("--clock-start", "garbage"), ("--export-on-exit=",),
+                     ("--log-verbosity=invalid",), ("--inspect-functions", "invalid"), ("--write-missing-indexes=",),
+                     ("--allow-inherited-emulator-env", "INVALID"), ("--auth-port=auto",)]:
+            result = subprocess.run([CLI, "capabilities", *args], cwd=self.root, env=self.env, capture_output=True)
+            self.assertEqual(result.returncode, 2, args)
+        for args in [("--profile", "other"), ("--profile=other",), ("--clock-start", "--json"),
+                     ("--only", "invalid"), ("--firebase-json", "missing.json"), ("--export-on-exit", "--unknown")]:
+            result = subprocess.run([CLI, "capabilities", *args], cwd=self.root, env=self.env, capture_output=True)
+            self.assertNotEqual(result.returncode, 0, args)
+        for flag in ("--definitely-unknown-flag", "--unknown-port", "--profile", "--clock-start"):
+            result = subprocess.run([CLI, "capabilities", flag], cwd=self.root, env=self.env, capture_output=True)
+            self.assertEqual(result.returncode, 2, flag)
+
     def test_appcheck_services(self):
         config = self.root / "fireemu.toml"
         for key in ("rtdb", "functions"):

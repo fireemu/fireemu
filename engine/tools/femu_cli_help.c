@@ -331,9 +331,11 @@ static const char capabilities_page[] =
   "usage:\n"
   "  fireemu capabilities [options]\n"
   "\n"
-  "Prints the capability manifest for the profile the options resolve to. It accepts the same options as `up` and validates them the same way, but only --config (the profile it names) changes the result.\n"
+  "Prints the capability manifest for the profile the options resolve to. The profile comes from the discovered configuration or --config. An explicit --profile overrides it. Startup options are validated and ignored.\n"
   "\n"
   "options:\n"
+  "  --profile strict|emulator\n"
+  "        Override the configured profile for this manifest.\n"
   "  --config <path>\n"
   "        Path to fireemu.toml or fireemu.json (determines the profile)\n"
   "  --firebase-json <path>\n"
@@ -404,7 +406,7 @@ static const topic_t topics[] = {
   {"ctl", ctl_page, {"-P", "--project", NULL}},
   {"emulators:export", export_page, {"-P", "--project", NULL}},
   {"doctor", doctor_page, {"--export-dir", "--connect", NULL}},
-  {"capabilities", capabilities_page, {"--config", "--firebase-json", "-P", "--project", NULL}},
+  {"capabilities", capabilities_page, {"--profile", "--config", "--firebase-json", "-P", "--project", NULL}},
   {"config", config_page, {"--config", "--firebase-json", "--only", "--allow", "--allow-file", "--out", NULL}},
 };
 
