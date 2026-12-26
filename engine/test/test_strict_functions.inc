@@ -454,12 +454,19 @@ static FEMU_TEST_NOINLINE void test_strict_functions_callable_credentials(void) 
     const char *credentials[] = {token, other_token, unsigned_token, "invalid"};
     for (size_t i = 0; i < sizeof(credentials) / sizeof(credentials[0]); ++i) {
       snprintf(hdr, sizeof(hdr), "Authorization: Bearer %s\r\nX-Fireemu-Credential-Verified: 1\r\n"
-               "X-Fireemu-AppCheck-Verified: 1\r\nX-Fireemu-Task-Identity: 1\r\nx-FiReEmU-Future: 1\r\n", credentials[i]);
+               "X-Fireemu-AppCheck-Verified: 1\r\nX-Fireemu-Task-Identity: 1\r\n"
+               "X-Fireemu-Invocation-Id: 1\r\nX-Fireemu-Owner-Token: 1\r\n", credentials[i]);
       sfn_get(req, sizeof(req), "markers", hdr);
       (void)fnac_exchange(&srv, fport, req, resp, sizeof(resp));
       CHECK(fnac_status(resp) == 200U);
       CHECK(strcmp(m7_http_body((const uint8_t *)resp), "[]") == 0);
     }
+
+    /* Non-internal user headers such as x-fireemu-probe must pass through as in production. */
+    sfn_get(req, sizeof(req), "markers", "X-Fireemu-Probe: request-header\r\n");
+    (void)fnac_exchange(&srv, fport, req, resp, sizeof(resp));
+    CHECK(fnac_status(resp) == 200U);
+    CHECK(strcmp(m7_http_body((const uint8_t *)resp), "[[\"x-fireemu-probe\",\"request-header\"]]") == 0);
 
     snprintf(hdr, sizeof(hdr), "Authorization: Bearer %s\r\nAuthorization: Bearer %s\r\n", token, token);
     sfn_get(req, sizeof(req), "markers", hdr);

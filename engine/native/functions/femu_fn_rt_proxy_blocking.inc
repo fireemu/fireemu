@@ -1263,8 +1263,17 @@ void femu_fn_runtime_handle_rewrite(femu_fn_runtime_t *rt, femu_conn_t *client_c
         femu_fn_rt_ascii_ieq(hn.ptr, hn.len, RT_LIT("content-length")) ||
         femu_fn_rt_ascii_ieq(hn.ptr, hn.len, RT_LIT("transfer-encoding")) ||
         femu_fn_rt_ascii_ieq(hn.ptr, hn.len, RT_LIT("expect")) ||
-        (hn.len >= sizeof("x-fireemu-") - 1U &&
-         femu_fn_rt_ascii_ieq(hn.ptr, sizeof("x-fireemu-") - 1U, RT_LIT("x-fireemu-"))) ||
+        femu_fn_rt_ascii_ieq(hn.ptr, hn.len, RT_LIT("x-fireemu-runner-secret")) ||
+        femu_fn_rt_ascii_ieq(hn.ptr, hn.len, RT_LIT("x-fireemu-blocking-request-id")) ||
+        femu_fn_rt_ascii_ieq(hn.ptr, hn.len, RT_LIT("x-fireemu-task-dispatch")) ||
+        femu_fn_rt_ascii_ieq(hn.ptr, hn.len, RT_LIT("x-fireemu-task-identity")) ||
+        femu_fn_rt_ascii_ieq(hn.ptr, hn.len, RT_LIT("x-fireemu-invocation-id")) ||
+        femu_fn_rt_ascii_ieq(hn.ptr, hn.len, RT_LIT("x-fireemu-credential-verified")) ||
+        femu_fn_rt_ascii_ieq(hn.ptr, hn.len, RT_LIT("x-fireemu-appcheck-verified")) ||
+        femu_fn_rt_ascii_ieq(hn.ptr, hn.len, RT_LIT("x-fireemu-verified-auth")) ||
+        femu_fn_rt_ascii_ieq(hn.ptr, hn.len, RT_LIT("x-fireemu-verified-appcheck")) ||
+        femu_fn_rt_ascii_ieq(hn.ptr, hn.len, RT_LIT("x-fireemu-owner-token")) ||
+        femu_fn_rt_ascii_ieq(hn.ptr, hn.len, RT_LIT("x-fireemu-ui-storage-patch")) ||
         femu_fn_rt_ascii_ieq(hn.ptr, hn.len, RT_LIT("x-callable-context-auth")) ||
         femu_fn_rt_ascii_ieq(hn.ptr, hn.len, RT_LIT("x-original-auth"))) {
       continue;
