@@ -1346,7 +1346,11 @@ static bool read_daemon(cfg_ctx_t *c, const femu_json_val_t *root) {
                       .wrong = "must be an RFC 3339 time string", .out = &start, .given = &cfg->has_clock_start})) {
     return false;
   }
-  if (times != CFG_ABSENT) cfg->task_clock_only_caller_times = times == 0U;
+  if (times != CFG_ABSENT) {
+    cfg->task_clock_only_caller_times = times == 0U;
+    cfg->profile.caller_times_clock = times == 0U;
+    cfg->profile.explicit_keys |= 1U << FEMU_DEVDEF_DAEMON_CALLER_TIMES;
+  }
   size_t at = 0U;
   if (start != NULL && femu_parse_rfc3339(start->u.str_val, &cfg->clock_start, &at) != FEMU_CLOCK_OK) {
     return cfg_fail(c, "daemon.clockStart: invalid RFC 3339 timestamp at byte %zu", at);

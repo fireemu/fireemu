@@ -620,8 +620,14 @@ static FEMU_TEST_NOINLINE void test_cov_config_daemon_storage_functions_events_p
                            "\"eventarcPort\":9299,\"loggingPort\":4500,\"hubPort\":4400,\"uiPort\":4000,\"seed\":42}}",
                            &cfg, NULL, err, sizeof(err)));
   CHECK(cfg.has_clock_start && cfg.clock_realtime && !cfg.clock_frozen && cfg.task_clock_only_caller_times);
+  CHECK(cfg.profile.caller_times_clock && (cfg.profile.explicit_keys & (1U << FEMU_DEVDEF_DAEMON_CALLER_TIMES)) != 0U);
   CHECK(cfg.has_functions_seed && cfg.functions_seed == 42U && cfg.database_port == 9000U && cfg.ui_port == 4000U);
   CHECK(cfg.profile.auth_project_number_count == 1U && cfg.profile.auth_project_numbers[0].number == 123456ULL);
+  femu_config_destroy(&cfg);
+  CHECK(cov_cfg_parse_json("{\"schemaVersion\":1,\"profile\":\"strict\",\"productionExact\":true,\"daemon\":{\"callerTimes\":\"clockOrWall\"}}",
+                           &cfg, NULL, err, sizeof(err)));
+  CHECK(!cfg.task_clock_only_caller_times && !cfg.profile.caller_times_clock &&
+        (cfg.profile.explicit_keys & (1U << FEMU_DEVDEF_DAEMON_CALLER_TIMES)) != 0U);
   femu_config_destroy(&cfg);
 
   /* Storage */
