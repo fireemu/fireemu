@@ -208,7 +208,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_4_session_epoch(void) {
     const char *crossed = sa4_retoken(&e, a_tok, tenant_claim, b_claim);
     CHECK(sac_client(&e, "lookup", sat_token_body(&e, crossed, NULL)) == 400U && !sac_has(&e, "localId"));
     CHECK(sac_client(&e, "lookup", sat_token_body(&e, a_tok, b)) == 400U && !sac_has(&e, "localId"));
-    CHECK(!sa4_callable(&e, a_tok));
+    CHECK(sa4_callable(&e, a_tok) && !sa4_callable(&e, ghost) && !sa4_callable(&e, crossed));
 
     /* A restore: the checkpoint's accounts, so the tokens of before stand. */
     CHECK(femu_services_checkpoint(&e.svc, femu_slice_from_cstr("cp")) == FEMU_STORE_OK);
@@ -329,9 +329,9 @@ static FEMU_TEST_NOINLINE void test_strict_auth_4_session_epoch_signed(void) {
     sa4_kid(&e, tok_b, kid_b);
     CHECK(strcmp(kid_p, kid_a) == 0 && strcmp(kid_p, kid_b) == 0 && strcmp(kid_p, e.svc.auth_session_kid) == 0);
     CHECK(strspn(kid_p, "0123456789abcdef") == 16U);
-    /* Each is taken in its own scope; the callable verifier takes the project's (never a tenant's). */
+    /* Each is taken in its own scope; the callable verifier checks the account in that scope. */
     CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok_p, NULL)) == 200U && sa4_callable(&e, tok_p));
-    CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok_a, a)) == 200U && !sa4_callable(&e, tok_a));
+    CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok_a, a)) == 200U && sa4_callable(&e, tok_a));
     CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok_b, b)) == 200U);
     CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok_a, b)) == 400U && !sac_has(&e, "localId"));
     /* A changed header no longer verifies (the signature covers it), nor do changed claims, an epoch added among

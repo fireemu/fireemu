@@ -220,6 +220,7 @@ typedef struct {
   femu_slice_t credential;
   femu_slice_t id_token;
   femu_slice_t access_token;
+  femu_slice_t expires_in;
   femu_slice_t refresh_token;
   femu_slice_t saml_response;
 } auth_idp_fixture_t;

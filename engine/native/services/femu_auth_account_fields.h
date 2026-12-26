@@ -136,4 +136,19 @@ static inline bool femu_auth_report_since(bool present, bool password, bool cust
   return present && (password || custom || admin || revoked || federated);
 }
 
+/* Admin SDKs send wall time for a revocation requested now. */
+static inline int64_t femu_auth_revoke_now(int64_t requested, int64_t wall, int64_t now, bool realtime)
+  _ensures(return == ((realtime || wall < 6 || wall > 9223372036854775802 || now < 0) ? requested :
+                      ((requested < wall - 5 || requested > wall + 5) ? requested :
+                      (requested - wall < 0 - now ? 0 :
+                       (requested - wall > 9223372036854775807 - now ? 9223372036854775807 : now + (requested - wall))))))
+{
+  if (realtime || wall < 6 || wall > 9223372036854775802 || now < 0) return requested;
+  if (requested < wall - 5 || requested > wall + 5) return requested;
+  int64_t offset = requested - wall;
+  if (offset < 0 - now) return 0;
+  if (offset > 9223372036854775807 - now) return 9223372036854775807;
+  return now + offset;
+}
+
 #endif

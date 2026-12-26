@@ -4,6 +4,7 @@
 #include "femu_auth_activity.h"
 #include "femu_auth_account_bytes.h"
 #include "femu_auth_account_view.h"
+#include "femu_auth_view.h"
 #include "femu_auth_refresh_rules.h"
 #include "femu_auth_oidc_policy.h"
 #include "femu_auth_js_rules.h"
@@ -2826,7 +2827,7 @@ static bool auth_verify_account_token(const femu_services_t *svc,
 /* The callable verifier (reference `callable.rs`, `CallableTrust::is_verified_user`, through a `RulesEnforcer` with
  * the default `TokenAcceptance::Verified` and `TokenSemantics::IdToken`; `jwt.rs`, `validate_token_claims` and
  * `verify_id_token_account` under `FutureClaims::Refuse`, no leeway, no mock fallback):
- *   - an unsigned token of this project's issuer and audience, naming no tenant;
+ *   - this project's issuer and audience, with account checks in the claimed tenant;
  *   - whole-number `exp` not reached, whole-number `iat` and `auth_time` not in the future, a string `sub`;
  *   - an existing, enabled account, and `auth_time` not before the account's `validSince` (`tokens_valid_after`). */
 bool femu_auth_verify_callable_token(const femu_services_t *svc,
@@ -2853,7 +2854,11 @@ bool femu_auth_verify_callable_token(const femu_services_t *svc,
   const femu_json_val_t *jfb = femu_json_object_get(&claims, femu_slice_from_cstr("firebase"));
   const femu_json_val_t *jtenant =
       (jfb != NULL && jfb->kind == FEMU_JSON_OBJECT) ? femu_json_object_get(jfb, femu_slice_from_cstr("tenant")) : NULL;
-  if (jtenant != NULL && jtenant->kind == FEMU_JSON_STRING) return false;
+  femu_slice_t tenant = {0};
+  if (jtenant != NULL && jtenant->kind != FEMU_JSON_NULL) {
+    if (jtenant->kind != FEMU_JSON_STRING || !jtenant->u.str_val.len) return false;
+    tenant = jtenant->u.str_val;
+  }
   if (!femu_session_epoch_admits(svc, project, &claims)) return false;
   int64_t now_secs = femu_services_i128_to_ts(now).seconds;
   int64_t exp_at, issued_at, auth_time;
@@ -2862,14 +2867,8 @@ bool femu_auth_verify_callable_token(const femu_services_t *svc,
   const femu_json_val_t *jsub = femu_json_object_get(&claims, femu_slice_from_cstr("sub"));
   if (jsub == NULL || jsub->kind != FEMU_JSON_STRING) return false;
   if (!auth_json_int_member(&claims, "auth_time", &auth_time) || auth_time > now_secs) return false;
-  bool found = false;
-  auth_user_rec_t u;
-  femu_slice_t uid = femu_svc_arena_dup(arena, jsub->u.str_val);
-  if ((uid.ptr == NULL && jsub->u.str_val.len > 0U) ||
-      !load_user_by_uid(&svc->auth_store, uid, arena, &found, &u, NULL) || !found || u.disabled) {
-    return false;
-  }
-  if (u.has_valid_since && auth_time < u.valid_since_sec) return false;
+  femu_slice_t uid = jsub->u.str_val;
+  if (femu_auth_view_account(svc, tenant, uid, &auth_time, arena) != FEMU_AUTH_VIEW_ACCOUNT_ACTIVE) return false;
   *out_uid = uid;
   *out_claims = claims;
   return true;
@@ -3041,7 +3040,8 @@ static femu_svc_err_t parse_idp_assertion(femu_slice_t raw_tok, femu_slice_t sam
                                 bool *out_email_verified,
                                 femu_slice_t *out_dname,
                                 femu_slice_t *out_photo, femu_json_val_t *out_claims,
-                                femu_json_val_t *attributes, femu_slice_t *raw_field) {
+                                femu_json_val_t *attributes, femu_slice_t *raw_field, bool *has_attributes,
+                                femu_slice_t id_token, femu_slice_t access_token, femu_slice_t expires_in) {
   femu_slice_t raw_info = {0};
   *out_sub = femu_slice_from_cstr("");
   *out_email = femu_slice_from_cstr("");
@@ -3125,12 +3125,29 @@ static femu_svc_err_t parse_idp_assertion(femu_slice_t raw_tok, femu_slice_t sam
     if (!auth_oidc_sign_in_attributes(&source, arena, attributes) ||
         femu_json_write(out_claims, arena, &raw_info) != FEMU_JSON_OK) return FEMU_SVC_ERR_OOM;
   }
-  /* Both the pending MFA response and the completed sign-in use this JSON field. */
+  *has_attributes = raw_info.ptr != NULL;
+  if (!*has_attributes && femu_json_write(out_claims, arena, &raw_info) != FEMU_JSON_OK) return FEMU_SVC_ERR_OOM;
+  /* Both the pending MFA response and the completed sign-in use these fields. */
   if (raw_info.ptr) {
     femu_sbuf_t field;
     femu_sbuf_init(&field, arena, 128U);
     (void)femu_sbuf_puts(&field, ",\"rawUserInfo\":");
     (void)femu_sbuf_put_json_str(&field, raw_info);
+    if (mode != FEMU_OIDC_SAML && id_token.len) {
+      (void)femu_sbuf_puts(&field, ",\"oauthIdToken\":");
+      (void)femu_sbuf_put_json_str(&field, id_token);
+    }
+    if (mode != FEMU_OIDC_SAML && access_token.len) {
+      uint64_t seconds;
+      if (!expires_in.len || !femu_svc_decimal_bounded(expires_in.ptr, 0U, expires_in.len, INT32_MAX, &seconds))
+        seconds = 3600U;
+      char decimal[21];
+      (void)snprintf(decimal, sizeof(decimal), "%" PRIu64, seconds);
+      (void)femu_sbuf_puts(&field, ",\"oauthExpireIn\":");
+      (void)femu_sbuf_puts(&field, decimal);
+      (void)femu_sbuf_puts(&field, ",\"oauthAccessToken\":");
+      (void)femu_sbuf_put_json_str(&field, access_token);
+    }
     if (!femu_sbuf_finish_arena(&field, raw_field)) return FEMU_SVC_ERR_OOM;
   }
   return FEMU_SVC_OK;

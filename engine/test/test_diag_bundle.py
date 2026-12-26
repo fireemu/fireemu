@@ -15,7 +15,7 @@ import unittest
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-CLI = Path("build/femu_cli").resolve()
+CLI = Path(__file__).resolve().parents[1] / "build/femu_cli"
 COMBINATIONS = Path(__file__).resolve().parent.parent / "verification/pict/diag-dump.tsv"
 PORTS = [flag for name in ("http", "firestore", "storage", "database", "logging", "functions", "tasks", "eventarc", "pubsub")
          for flag in (f"--{name}-port", "0")] + ["--hub-port", "auto"]
@@ -37,6 +37,7 @@ FILES = {
     "database.rules.json": '{"rules": {"open": {".read": true}}}',
     "fireemu.json": json.dumps({"schemaVersion": 1, "firebaseJson": "firebase.json",
                                 "functions": {"source": "codebase", "runner": [sys.executable, "runner.py"]}}),
+    "codebase/.secret.local": "MULTI='line-one-7Y\n\nline-two-8X'\nEMPTY_VAR=\nSHORT=Q7Z\nPAY=Fake-Pay-3cr3t!42\nOTHER='pay\"東京'\n",
     "codebase/package.json": '{"name": "fixture"}',
 }
 # Speaks the worker protocol far enough to log, then writes to standard error as a crashing library would.
@@ -56,6 +57,11 @@ frame({"type": "hello", "runner": "fixture", "httpPort": 0,
                     "debugMode": False, "authHeaders": ["x-callable-context-auth", "x-original-auth"]},
        "manifest": {"functions": [{"name": "charge", "generation": 2, "trigger": {"type": "http", "callable": False}}]}})
 log("info", "an ordinary line")
+log("error", "provider refused Fake-Pay-3cr3t!42")
+log("warn", "EMPTY_VAR Q7Z")
+log("warn", "second line-two-8X")
+log("warn", "cut line-one-")
+log("warn", 'warning ' + json.dumps('pay"東京', ensure_ascii=False))
 log("error", "TypeError: card is undefined at charge (index.js:12:3)")
 log("ERROR", "request failed with Authorization: Bearer secret-jwt-123")
 log("error", json.dumps({"refreshToken": "refresh-canary", "client_secret": "client-canary"}))
@@ -186,7 +192,7 @@ class Bundle(unittest.TestCase):
 
         errors = [(e["source"], e["message"]) for e in bundle["functionErrors"]]
         self.assertEqual([m for s, m in errors if s == "log"], [
-            "TypeError: card is undefined at charge (index.js:12:3)", "request failed with [REDACTED]", '{"[REDACTED]',
+            "provider refused [REDACTED]", "TypeError: card is undefined at charge (index.js:12:3)", "request failed with [REDACTED]", '{"[REDACTED]',
             "Set-[REDACTED]", "connect failed: postgres[REDACTED]", "sent [REDACTED]", "cannot load https://example.test/@scope/pkg"])
         self.assertEqual([m for s, m in errors if s == "stderr"], [
             "ReferenceError: stripe is not defined", "[REDACTED]", "[REDACTED]", "after the value"] + ["[REDACTED]"] * 8
@@ -195,7 +201,95 @@ class Bundle(unittest.TestCase):
         notes = [w["message"] for w in bundle["warnings"]]
         self.assertIn("retrying https://example.test/?[REDACTED]", notes)
         self.assertIn("deprecated option", notes)
+        self.assertIn("EMPTY_VAR [REDACTED]", notes)
+        self.assertIn("second [REDACTED]", notes)
+        self.assertIn("cut [REDACTED]", notes)
+        self.assertIn('warning "[REDACTED]', notes)
         return bundle
+
+    def test_supervised_node_secrets(self):
+        self.env["FIREEMU_RUNNER_NODE"] = str(Path(__file__).resolve().parents[1] / "tools/runner-node/femu_runner.mjs")
+        (self.root / "codebase/index.js").write_text("""
+const fs = require('node:fs');
+for (const line of fs.readFileSync('messages', 'utf8').trim().split('\\n')) console.error(line);
+exports.charge = () => {};
+exports.charge.__endpoint = {platform: 'gcfv2', httpsTrigger: {}};
+""")
+        self.check_reloaded_secrets({"source": "codebase", "isolation": "function"})
+
+    def test_supervised_python_secrets(self):
+        source = self.root / "codebase"
+        (source / "package.json").unlink()
+        (source / "requirements.txt").touch()
+        python = source / "venv/bin/python"
+        python.parent.mkdir(parents=True)
+        python.write_text(f"""#!/bin/sh
+if [ "$1" = "-I" ]; then
+    printf '3.12\\n1.0\\n2.0\\n'
+    exit 0
+fi
+exec "{sys.executable}" -B "$@"
+""")
+        python.chmod(0o700)
+        driver = self.root / "worker.py"
+        driver.write_text(f"""
+import os, sys
+from pathlib import Path
+sys.path.insert(0, {str(Path(__file__).resolve().parents[1] / "tools/runner-python")!r})
+from fireemu_runner.reload import supervise
+from fireemu_runner.framing import FrameWriter, read_frame
+if os.environ.pop("FIREEMU_PYTHON_WATCH", None):
+    sys.exit(supervise(sys.argv[1:]))
+source = Path(sys.argv[sys.argv.index("--source") + 1])
+sys.stderr.write((source / "messages").read_text())
+FrameWriter(sys.stdout.buffer).write({{"type": "hello", "runner": "python", "version": "3.12", "codebase": "default",
+    "clock": {{"version": 1, "date": True, "timers": False}}, "httpPort": 5001,
+    "manifest": {{"functions": [{{"name": "charge", "entryPoint": "charge", "region": "us-central1", "generation": 2,
+                                "trigger": {{"type": "http", "callable": False}}}}], "ignored": []}}}})
+while (msg := read_frame(sys.stdin.buffer)):
+    if msg["type"] == "clock:set":
+        FrameWriter(sys.stdout.buffer).write({{"type": "result", "invocationId": msg["invocationId"], "ok": True}})
+""")
+        self.env["FIREEMU_RUNNER_PYTHON"] = str(driver)
+        self.check_reloaded_secrets({"source": "codebase"})
+
+    def check_reloaded_secrets(self, functions):
+        (self.root / "fireemu.json").write_text(json.dumps({"schemaVersion": 1, "functions": functions}))
+        ready, log = self.root / "ready.json", self.root / "up.log"
+        source = self.root / "codebase"
+        messages = source / "messages"
+        messages.write_text("old Fake-Pay-3cr3t!42\nfirst line-one-7Y\nsecond line-two-8X\nshort Q7Z\nempty intact\n")
+        with log.open("wb") as sink, subprocess.Popen(
+                [CLI, "up", "--project", "demo-diag", "--only", "functions", *PORTS, "--owner-stdin", "--ready-file", ready],
+                cwd=self.root, env=self.env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=sink) as daemon:
+            try:
+                deadline = time.monotonic() + 20
+                while not ready.exists():
+                    self.assertTrue(daemon.poll() is None and time.monotonic() < deadline, log.read_text())
+                    time.sleep(.05)
+                run = json.loads(ready.read_text())
+                (source / ".secret.local").write_text("PAY=Updated-Pay-9X\n")
+                messages.write_text("new Updated-Pay-9X\n")
+                while True:
+                    status, text, _ = ask(run["controlUrl"].rstrip("/") + BUNDLE, headers={"Authorization": "Bearer " + run["controlToken"]})
+                    self.assertEqual(status, 200)
+                    errors = [e["message"] for e in json.loads(text)["functionErrors"]]
+                    if any("new " in line for line in errors):
+                        break
+                    self.assertTrue(daemon.poll() is None and time.monotonic() < deadline, (errors, log.read_text()))
+                    time.sleep(.1)
+                for value in ("Fake-Pay-3cr3t!42", "line-one-7Y", "line-two-8X", "Q7Z", "Updated-Pay-9X"):
+                    self.assertNotIn(value, text)
+                for label in ("old", "first", "second", "short", "new"):
+                    self.assertIn(label + " [REDACTED]", errors)
+                self.assertIn("empty intact", errors)
+            finally:
+                daemon.stdin.close()
+                try:
+                    daemon.wait(15)
+                except subprocess.TimeoutExpired:
+                    daemon.kill()
+                    raise
 
     def test_dump_on_failure(self):
         dump = self.root / "bundle.json"

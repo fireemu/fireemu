@@ -423,6 +423,7 @@ typedef struct {
   bool functions_console_active; /* Forward function console output when the CLI is verbose. */
   bool auth_log_action_codes_active; /* True when `auth.logActionCodes` is enabled and `--log-verbosity` is not quiet. */
   bool rules_denial_log_active;      /* True when `rules.denialLog` is `"summary"` and `--log-verbosity` is not quiet. */
+  bool auth_clock_realtime;          /* Following wall time without a configured start or clock edits. */
   bool auth_clock_frozen;            /* True when daemon clock is frozen (totpCodes.clockRunning = false). */
   char auth_peer_ip[64];             /* Peer IP for the currently dispatched HTTP request (SignupQuota key). */
   bool worker_firestore;

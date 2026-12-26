@@ -34,6 +34,10 @@ static const char *hub_auth(hub_stage_t *stage, int root, const femu_services_t 
   char config[256];
   const char *error = femu_auth_artifact_export_project(svc, &stage->arena, &project);
   if (error) return error;
+  if (project.omit_mfa || project.omit_domains || project.omit_policy)
+    fprintf(stderr, "warning: omitted Auth settings from export:%s%s%s\n",
+            project.omit_mfa ? " multiFactorConfig" : "", project.omit_domains ? " authorizedDomains" : "",
+            project.omit_policy ? " passwordPolicyConfig" : "");
   uint32_t sidecar = hub_auth_sidecar(project.sidecar.len, AUTH_ARTIFACT_MAX_FILE);
   if (sidecar == HUB_SIDECAR_TOO_LARGE) return "Auth project settings exceed the supported file size";
   femu_auth_artifact_omissions_t omitted;

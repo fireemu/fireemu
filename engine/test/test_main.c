@@ -35,6 +35,7 @@
 #include "femu_appcheck_fields.h"
 #include "femu_arena.h"
 #include "femu_clock.h"
+#include "femu_auth_account_fields.h"
 #include "femu_auth_session_retention.h"
 #include "femu_auth_lookup_set.h"
 #include "femu_auth_field_scan.h"
@@ -11567,6 +11568,14 @@ static FEMU_TEST_NOINLINE void test_m6_r1_review_and_mutation_regressions(void) 
            "{\"idToken\":\"%s\",\"requestUri\":\"http://localhost/cb\","
            "\"postBody\":\"providerId=google.com&id_token=%%7B%%22sub%%22%%3A%%22g-new%%22%%2C%%22email%%22%%3A%%22g4%%40example.com%%22%%7D\"}",
            u4_tok);
+  /* A session must unlink the previous subject before linking a different one at the same provider. */
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithIdp", "", NULL, 0U,
+                        femu_slice_from_cstr(relink_req), xh, &xhc, &rbody) == 400U);
+  CHECK(strstr((const char *)rbody.ptr, "PROVIDER_ALREADY_LINKED") != NULL);
+  char unlink_req[1200];
+  snprintf(unlink_req, sizeof(unlink_req), "{\"idToken\":\"%s\",\"deleteProvider\":[\"google.com\"]}", u4_tok);
+  CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:update", "", NULL, 0U,
+                        femu_slice_from_cstr(unlink_req), xh, &xhc, &rbody) == 200U);
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/accounts:signInWithIdp", "", NULL, 0U,
                         femu_slice_from_cstr(relink_req), xh, &xhc, &rbody) == 200U);
   /* Signing in with `g-old` (and a different email) must NOT resolve generated uid #4 now! */
@@ -32261,6 +32270,16 @@ static FEMU_TEST_NOINLINE void test_http1_origin_live(void) {
       }
       close(fd);
       CHECK(used >= 12 && !memcmp(resp, "HTTP/1.1 400", 12));
+    }
+    const char *refs[] = {"", "Referer: https://foreign.example/path\r\n", "Referer: http://localhost:5173/app\r\n", "Referer: http://127.0.0.1/\r\n"};
+    for (size_t ri = 0; ri < 4; ++ri) {
+      for (int cross = 0; cross < 2; ++cross) {
+        int n = snprintf(req, sizeof(req), "GET /.lp?start=t HTTP/1.1\r\nHost: localhost\r\n%s%sConnection: close\r\n\r\n",
+                     refs[ri], cross ? "Sec-Fetch-Site: cross-site\r\n" : "");
+        size_t rlen = loopback_exchange(&srv, ports[i], (const uint8_t *)req, (size_t)n, (uint8_t *)resp, sizeof(resp));
+        resp[rlen] = 0;
+        CHECK((strstr((const char *)resp, "forbidden origin") != NULL) == (cross && ri <= 1));
+      }
     }
     if (ports[i] == srv.bound_product_port[FEMU_PRODUCT_DATABASE]) {
       s3_send(&srv, ports[i], "GET", "/cut.json?ns=demo-test", NULL, NULL, 0U, resp, sizeof(resp));

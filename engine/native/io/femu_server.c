@@ -207,6 +207,7 @@ static inline uint32_t server_rbuf_append_action(size_t roff, size_t rlen, size_
 #include "femu_firestore_admin.h"
 #include "femu_tail_paths_ttl.h"
 #include "femu_product_port.h"
+#include "femu_product_port_decide.h"
 #include "femu_hub.h"
 #include "femu_storage_config.h"
 #include "femu_ps_port.h"
@@ -2611,7 +2612,7 @@ static bool is_privileged_data_route(const femu_http1_req_t *req,
 /* The request's `Origin` as the reference classifies it (`loopback.rs`, `parse_origin_headers`): forbidden when there is
  * more than one, or one that is not a loopback origin (`null` and an empty value included). Otherwise `*origin` is the
  * one loopback origin, or empty when there is none. */
-static bool origin_forbidden(const femu_http1_req_t *req, femu_slice_t *origin) {
+static bool origin_forbidden(const femu_http1_req_t *req, femu_slice_t *origin, bool product) {
   size_t count = 0U;
   *origin = femu_slice_from_bytes(NULL, 0U);
   for (size_t i = 0U; i < req->header_count; i++) {
@@ -2619,15 +2620,29 @@ static bool origin_forbidden(const femu_http1_req_t *req, femu_slice_t *origin) 
     count += 1U;
     *origin = req->headers[i].value;
   }
-  if (count == 0U) return false;
-  return count > 1U || !femu_origin_is_loopback(*origin);
+  if (count == 0U && product) {
+    femu_slice_t path = req->path_raw;
+    bool document = femu_slice_eq(path, femu_slice_from_cstr("/emulator/action")) ||
+                    femu_slice_eq(path, femu_slice_from_cstr("/emulator/auth/handler"));
+    if (rest_has_prefix(path, "/v0/b/") || rest_has_prefix(path, "/b/") ||
+        rest_has_prefix(path, "/storage/v1/b/") || rest_has_prefix(path, "/download/storage/v1/b/")) {
+      for (size_t i = 0U; i + 3U < path.len; ++i) {
+        if (!memcmp(path.ptr + i, "/o/", 3U)) {
+          document = true;
+          break;
+        }
+      }
+    }
+    return femu_product_origin_forbidden(req, document);
+  }
+  return femu_pp_origin_refused(count, count == 1U && femu_origin_is_loopback(*origin));
 }
 
 /* The Referer fallback applies only to local emulator wipes, never to control endpoints. */
 static bool local_wipe_source(const femu_http1_req_t *req, femu_slice_t *out_origin) {
   femu_slice_t origin, ref = {0};
   if (out_origin) *out_origin = femu_slice_from_bytes(NULL, 0U);
-  if (origin_forbidden(req, &origin)) return false;
+  if (origin_forbidden(req, &origin, false)) return false;
   if (origin.len) {
     if (out_origin) *out_origin = origin;
     return true;
@@ -2651,7 +2666,7 @@ static bool local_wipe_source(const femu_http1_req_t *req, femu_slice_t *out_ori
 /* The one loopback `Origin` of a request that passed the gate, or empty when it has none. */
 static femu_slice_t request_origin(const femu_http1_req_t *req) {
   femu_slice_t origin;
-  (void)origin_forbidden(req, &origin);
+  (void)origin_forbidden(req, &origin, false);
   return origin;
 }
 
@@ -2792,7 +2807,7 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
                    (rp.segment_count == 5U || (rp.segment_count == 7U &&
                     femu_slice_eq(rp.segments[4], femu_slice_from_cstr("tenants"))));
   bool local_auth = auth_path && c->is_control && !srv->auth_disabled && !c->remote_peer &&
-                    !origin_forbidden(req, &origin) && origin.len != 0U;
+                    !origin_forbidden(req, &origin, false) && origin.len != 0U;
   bool auth_read = local_auth &&
       (femu_slice_eq(rp.segments[rp.segment_count - 1U], femu_slice_from_cstr("oobCodes")) ||
        femu_slice_eq(rp.segments[rp.segment_count - 1U], femu_slice_from_cstr("verificationCodes")) ||
@@ -2960,6 +2975,7 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
     bool *tw_paused = h2_st != NULL ? &h2_st->paused_tx_lock : &c->paused_tx_lock;
     tx_wait_saved_t tx_saved = tx_wait_prepare(srv, tw_owner, tw_deadline, tw_vstart);
     srv->services.auth_clock_frozen = !srv->clock.following;
+    srv->services.auth_clock_realtime = srv->clock.following && !srv->clock_start_pinned && srv->clock.revision == 0U;
     srv->services.auth_now_fn = server_auth_now;
     srv->services.auth_now_ctx = srv;
     char saved_peer_ip[sizeof(srv->services.auth_peer_ip)];
@@ -5192,7 +5208,7 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
       consume_http1_request(c, req.consumed_bytes, is_st_head);
       continue;
     }
-    if (req.headers_complete && !c->is_functions_port && origin_forbidden(&req, &gate_origin)) {
+    if (req.headers_complete && !c->is_functions_port && origin_forbidden(&req, &gate_origin, !c->hosting_slot)) {
       bool whole = we == FEMU_WIRE_OK;
       bool management = project_management_route(req.path_raw) && !request_token_matches(srv, &req) &&
                         (femu_slice_eq(req.method, femu_slice_from_cstr("DELETE")) ||
