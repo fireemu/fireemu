@@ -1256,6 +1256,7 @@ typedef struct {
   auth_artifact_item_t *items;
   size_t count;
   size_t capacity;
+  bool unknown;
   femu_auth_artifact_omissions_t omitted;
 } auth_artifact_export_t;
 
@@ -1280,7 +1281,7 @@ static bool auth_artifact_export_one(femu_slice_t key, femu_slice_t value, void 
       femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"tpast/", 6U) ||
       femu_slice_eq(key, femu_slice_from_cstr(kAuthLegacyIssuedKey)) ||
       femu_slice_eq(key, femu_slice_from_cstr(kOidcRefreshBudgetKey)) ||
-      femu_svc_prefix(key.ptr, key.len, (const uint8_t *)kOidcRefreshPrefix, sizeof(kOidcRefreshPrefix) - 1U) ||
+      femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"or/", 3U) ||
       femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"vcode/", 6U) ||
       femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"oob/", 4U) ||
       femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"phone/", sizeof("phone/") - 1U) || femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"phoneown/", sizeof("phoneown/") - 1U) ||
@@ -1294,9 +1295,13 @@ static bool auth_artifact_export_one(femu_slice_t key, femu_slice_t value, void 
   bool settings = !ignored && !account && femu_svc_prefix(key.ptr, key.len, (const uint8_t *)"cfg/", sizeof("cfg/") - 1U);
   uint32_t kind = femu_auth_artifact_storage(ignored, account, settings);
   if (kind == 1U) return true;
-  if (kind != 2U) {
-    export->error = kind == 3U ? "unsupported Auth project settings edited during the run" : "unsupported additional Auth state";
+  if (kind == 0U) {
+    export->error = "unrecognized Auth storage key";
     return false;
+  }
+  if (kind == 3U) {
+    export->unknown = true;
+    return true;
   }
   femu_json_val_t parsed;
   if (femu_auth_parse_stored_user(value, export->arena, &parsed) != FEMU_JSON_OK || parsed.kind != FEMU_JSON_OBJECT) {
@@ -1333,6 +1338,7 @@ const char *femu_auth_artifact_export_accounts(const femu_services_t *svc, femu_
   auth_artifact_export_t export = {.arena = arena};
   femu_range_bound_t bound = {FEMU_BOUND_UNBOUNDED, femu_slice_from_cstr("")};
   (void)femu_btree_range_scan(&svc->auth_store, bound, bound, false, 0U, 0U, auth_artifact_export_one, &export);
+  if (export.unknown) fprintf(stderr, "warning: omitted unsupported Auth configuration rows from export\n");
   if (omitted) *omitted = export.omitted;
   if (export.error != NULL) {
     femu_sbuf_free(&output);

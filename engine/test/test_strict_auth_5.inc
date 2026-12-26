@@ -2813,6 +2813,8 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_mfa_display_pict(void) {
     session = sa5_field(&e, "sessionInfo");
     CHECK(sa5_ok(&e, sa5_v2(&e, kSa5MfaEnrollFinalize, sa5_fmt(&e, "{\"idToken\":\"%s\",\"displayName\":\"Authenticator\",\"totpVerificationInfo\":{\"sessionInfo\":\"%s\",\"verificationCode\":\"%s\"}}", token, session, mf_totp_code(secret, at)))));
     token = sa2_member(&e, "idToken");
+    femu_slice_t exported;
+    CHECK(femu_auth_artifact_export_accounts(&e.svc, &e.arena, &exported, NULL) == NULL && exported.len > 0U);
     if (pending) CHECK(sa5_ok(&e, sa5_sign_in(&e, "display@example.test", NULL)));
     else if (list) CHECK(sa5_ok(&e, sa5_batch_get(&e, "maxResults=100")));
     else CHECK(sa5_ok(&e, sac_client(&e, "lookup", sa5_fmt(&e, "{\"idToken\":\"%s\"}", token))));
@@ -3344,7 +3346,7 @@ static void sa5_cli_attribute_files(void) {
   femu_slice_t saved, again;
   CHECK(femu_auth_artifact_export_accounts(&e.svc, &e.arena, &saved, NULL) == NULL);
   CHECK(fsc_has(saved, "\"emailLinkSignin\":true") && fsc_has(saved, "\"initialEmail\":\"first@example.com\""));
-  const char *keys[] = {"oob/x", "vcode/x", "legacy/issued", "or1.x", "or#budget", "tenant/x", "tn/x", "tseq", "tgone/x", "tpast/x"};
+  const char *keys[] = {"oob/x", "vcode/x", "legacy/issued", "or/x", "cfg/future", "or#budget", "tenant/x", "tn/x", "tseq", "tgone/x", "tpast/x"};
   for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); ++i)
     CHECK(femu_btree_upsert(&e.svc.auth_store, femu_slice_from_cstr(keys[i]), femu_slice_from_cstr("x"), NULL) == FEMU_STORE_OK);
   for (size_t i = 0; i < 3U; ++i) {
@@ -3405,6 +3407,10 @@ static void sa5_cli_provider_file_boundaries(void) {
   CHECK(femu_auth_artifact_export_accounts(&e.svc, &e.arena, &saved, NULL) == NULL);
   CHECK(fsc_has(saved, "\"localId\":\"first\"") && fsc_has(saved, "\"localId\":\"last\""));
   CHECK(fsc_has(saved, "\"femuHmacSha256:") && fsc_has(saved, "\"customAuth\":true"));
+
+  CHECK(femu_btree_upsert(&e.svc.auth_store, femu_slice_from_cstr("unknown/x"), femu_slice_from_cstr("x"), NULL) == FEMU_STORE_OK);
+  femu_slice_t rejected = {0};
+  CHECK(femu_auth_artifact_export_accounts(&e.svc, &e.arena, &rejected, NULL) != NULL && rejected.ptr == NULL);
 
   sac_env_t fresh;
   sac_open(&fresh, SAC_EMULATOR);

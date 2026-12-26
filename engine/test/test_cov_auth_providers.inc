@@ -845,10 +845,10 @@ static FEMU_TEST_NOINLINE void test_cov_auth_config_client_seeds_and_artifacts(v
     CHECK(msg != NULL && strstr(msg, "at most 12 characters") != NULL);
     CHECK(auth_config_password_policy_refusal(&svc, femu_slice_from_cstr("Ab1!good"), true, NULL, &arena) == NULL);
 
-    /* Exporting a seeded passwordPolicyConfig is reported as unsupported. */
+    /* An unrepresentable policy does not block export. */
     femu_auth_artifact_project_t exported;
     memset(&exported, 0, sizeof(exported));
-    CHECK(femu_auth_artifact_export_project(&svc, &arena, &exported) != NULL);
+    CHECK(femu_auth_artifact_export_project(&svc, &arena, &exported) == NULL);
 
     /* A clean project exports an empty sidecar until members/quota are written. */
     svc.profile.auth_password_policy_present = false;
@@ -857,8 +857,7 @@ static FEMU_TEST_NOINLINE void test_cov_auth_config_client_seeds_and_artifacts(v
     memset(&exported, 0, sizeof(exported));
     CHECK(femu_auth_artifact_export_project(&svc, &arena, &exported) == NULL);
 
-    /* Clear authorizedDomains seed before writing the stored doc, because stored authorizedDomains
-       is intentionally rejected by femu_auth_artifact_export_project. */
+    /* Exercise the remaining settings without a domain seed. */
     svc.profile.auth_authorized_domains_present = false;
     svc.profile.auth_authorized_domain_count = 0U;
     /* Write members + quota into the store and export again. */

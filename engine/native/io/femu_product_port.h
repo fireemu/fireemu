@@ -149,6 +149,9 @@ bool femu_product_stream_chunk(femu_server_t *srv, femu_conn_ref_t conn, femu_sl
 bool femu_product_sse_event(femu_server_t *srv, femu_conn_ref_t conn, const char *event, femu_slice_t data);
 bool femu_product_stream_end(femu_server_t *srv, femu_conn_ref_t conn);
 
+/* Check browser metadata before routing requests on shared and dedicated ports. */
+bool femu_product_origin_forbidden(const femu_http1_req_t *req, bool document_route);
+
 /* --- WebSocket --- */
 
 /* `GET` with `Upgrade: websocket` (reference `is_websocket_upgrade`, less the path, which is the product's). */

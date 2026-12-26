@@ -25,6 +25,8 @@
 typedef struct {
   femu_sbuf_t buf;
   bool comma;
+  femu_slice_t *secrets;
+  size_t secret_count;
 } bundle_t;
 
 static void raw(bundle_t *b, const char *text) { (void)femu_sbuf_puts(&b->buf, text); }
@@ -37,9 +39,23 @@ static void separate(bundle_t *b) {
 /* `text` as a JSON string, redacted: this is the only way a text enters the bundle. */
 static void put_text(bundle_t *b, femu_slice_t text) {
   char out[TEXT_SHOWN + 16U];
+  size_t limit = text.len;
+  for (size_t i = 0; i < b->secret_count; ++i) {
+    femu_slice_t secret = b->secrets[i];
+    if (secret.len < 3U && secret.len != text.len) continue;
+    for (size_t j = 0; j < limit && j < TEXT_SHOWN; ++j) {
+      size_t match = text.len - j < secret.len ? text.len - j : secret.len;
+      if (match < secret.len && match < 3U) continue;
+      if (text.ptr[j] == secret.ptr[0] && !memcmp(text.ptr + j, secret.ptr, match)) {
+        limit = j;
+        break;
+      }
+    }
+  }
   bool cut = text.len > TEXT_READ;
   if (cut) text.len = TEXT_READ;
   size_t n = femu_diag_shown(text, false);
+  if (limit < n) n = limit;
   const char *tail = n < text.len ? "[REDACTED]" : cut ? "..." : "";
   if (n > TEXT_SHOWN) {
     n = femu_utf8_cut(text.ptr, TEXT_SHOWN);
@@ -310,8 +326,8 @@ static void function_errors(bundle_t *b, const femu_fn_runtime_t *rt) {
       text(b, "message", startup);
       end(b, "}");
     }
-    failed_deliveries(b, femu_fn_runtime_outbox(rt));
-    function_logs(b, femu_fn_runtime_outbox(rt), 1U);
+    failed_deliveries(b, femu_fn_runtime_outbox(rt, NULL));
+    function_logs(b, femu_fn_runtime_outbox(rt, NULL), 1U);
   }
   end(b, "]");
 }
@@ -327,13 +343,57 @@ static void warnings(bundle_t *b, const femu_server_t *srv, uint64_t denials_lef
   warn_count(b, "bundle", denials_left, "older Security Rules denial(s) are not listed");
   warn_count(b, "bundle", indexes_left, "missing index(es) are not listed");
   if (srv->browser_token_warned) warn(b, "control", "a browser request to the control API was refused without its capability");
-  if (srv->fn_rt != NULL) function_logs(b, femu_fn_runtime_outbox(srv->fn_rt), 2U);
+  if (srv->fn_rt != NULL) function_logs(b, femu_fn_runtime_outbox(srv->fn_rt, NULL), 2U);
   if (!room(b)) warn(b, "bundle", "the bundle reached its size limit, so later entries are missing");
   end(b, "]");
 }
 
 static bool bundle_json(const femu_server_t *srv, femu_arena_t *arena, femu_slice_t *out) {
   bundle_t b = {0};
+  const femu_fn_env_t *env = NULL;
+  if (srv->fn_rt) (void)femu_fn_runtime_outbox(srv->fn_rt, &env);
+  if (env && env->count) {
+    size_t capacity = 0U;
+    for (size_t i = 0; i < env->count; ++i) {
+      const femu_fn_env_entry_t *entry = &env->entries[i];
+      if (!entry->is_secret || !*entry->value) continue;
+      if (capacity > SIZE_MAX / sizeof(femu_slice_t) - 4U) return false;
+      capacity += 4U; /* Raw and escaped forms of the whole value and first line. */
+      for (const char *part = entry->value; *part; ++part) {
+        if (*part != '\n') continue;
+        if (capacity > SIZE_MAX / sizeof(femu_slice_t) - 2U) return false;
+        capacity += 2U;
+      }
+    }
+    if (capacity) {
+      b.secrets = femu_arena_alloc(arena, capacity * sizeof(femu_slice_t));
+      if (!b.secrets) return false;
+    }
+    for (size_t i = 0; i < env->count; ++i) {
+      const femu_fn_env_entry_t *entry = &env->entries[i];
+      if (!entry->is_secret || !*entry->value) continue;
+      femu_slice_t value = femu_slice_from_cstr(entry->value);
+      const char *line = strchr(entry->value, '\n') ? entry->value : NULL;
+      for (;;) {
+        if (value.len) {
+          b.secrets[b.secret_count++] = value;
+          femu_sbuf_t encoded;
+          femu_sbuf_init(&encoded, arena, 64U);
+          (void)femu_sbuf_put_json_str(&encoded, value);
+          femu_slice_t quoted;
+          if (!femu_sbuf_finish_arena(&encoded, &quoted) || quoted.len < 2U) return false;
+          femu_slice_t escaped = femu_slice_from_bytes(quoted.ptr + 1U, quoted.len - 2U);
+          if (!femu_slice_eq(value, escaped)) b.secrets[b.secret_count++] = escaped;
+        }
+        if (!line) break;
+        const char *end = strchr(line, '\n');
+        size_t len = end ? (size_t)(end - line) : strlen(line);
+        if (len && line[len - 1U] == '\r') --len;
+        value = femu_slice_from_bytes((const uint8_t *)line, len);
+        line = end ? end + 1 : NULL;
+      }
+    }
+  }
   femu_sbuf_init(&b.buf, arena, 4096U);
   const femu_profile_t *profile = &srv->services.profile;
   begin(&b, NULL, "{");

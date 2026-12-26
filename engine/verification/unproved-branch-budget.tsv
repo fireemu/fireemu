@@ -42,7 +42,7 @@ native/services/femu_auth.c	auth_run_blocking_hook_classified	53
 native/services/femu_auth.c	serialize_stored_user	42
 native/services/femu_auth_config.c	cfg_admin_patch	50
 native/services/femu_auth_config.c	cfg_check	46
-native/services/femu_auth_dispatch.inc	auth_dispatch_routes	956
+native/services/femu_auth_dispatch.inc	auth_dispatch_routes	955
 native/services/femu_auth_oidc.c	auth_oidc_create_auth_uri	40
 native/services/femu_auth_tenant.c	auth_tenant_enter	60
 native/services/femu_firestore_admin.c	femu_fs_admin_http1_ex	54

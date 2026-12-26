@@ -706,7 +706,8 @@ static bool cfg_save_project_flags(femu_cow_btree_t *store, auth_project_config_
 }
 
 bool auth_artifact_is_project_config_key(femu_slice_t key) {
-  return femu_auth_text_is(key.ptr, key.len, (const uint8_t *)kAuthConfigKey, sizeof(kAuthConfigKey) - 1U) ||
+  return femu_slice_eq(key, CFG_S(kAuthMfaConfigKey)) ||
+         femu_auth_text_is(key.ptr, key.len, (const uint8_t *)kAuthConfigKey, sizeof(kAuthConfigKey) - 1U) ||
          femu_auth_text_is(key.ptr, key.len, (const uint8_t *)kAuthDocKey, sizeof(kAuthDocKey) - 1U);
 }
 
@@ -759,12 +760,17 @@ const char *femu_auth_artifact_export_project(const femu_services_t *svc, femu_a
         femu_slice_eq(member->key, CFG_S("quotaSimulation")), femu_slice_eq(member->key, CFG_S("temporaryQuota")),
         femu_slice_eq(member->key, CFG_S("signIn")), femu_slice_eq(member->key, CFG_S("_quotaGeneration")),
         femu_slice_eq(member->key, CFG_S("authorizedDomains")));
-    if (action == FEMU_AUTHCFG_UNSUPPORTED) return unsupported;
+    if (action == FEMU_AUTHCFG_UNSUPPORTED) {
+      if (femu_slice_eq(member->key, CFG_S("authorizedDomains"))) out->omit_domains = true;
+      else if (femu_slice_eq(member->key, CFG_S("passwordPolicyConfig"))) out->omit_policy = true;
+      else return unsupported;
+    }
     if (action == FEMU_AUTHCFG_PERMISSIONS && !cfg_artifact_permissions(member->value, out)) return unsupported;
     if (action == FEMU_AUTHCFG_MEMBERS) export_members = member->value;
     if (action == FEMU_AUTHCFG_SIMULATION) export_sim = member->value;
     if (action == FEMU_AUTHCFG_TEMPORARY) export_temp_quota = member->value;
   }
+  out->omit_mfa = femu_btree_get(&svc->auth_store, CFG_S(kAuthMfaConfigKey), &stored);
   if ((export_members != NULL || export_sim != NULL || export_temp_quota != NULL) &&
       !cfg_artifact_write_settings(svc->project_id, export_members, export_sim, export_temp_quota,
                                    arena, &out->sidecar)) {
@@ -3238,6 +3244,10 @@ static bool cfg_artifact_write_settings(femu_slice_t project, const femu_json_va
   if (members != NULL && !cj_is_obj(members)) return false;
   const femu_json_val_t *raw = NULL;
   if (members != NULL && members->u.object_val.count > 0U) {
+    if (cj_get(members, kPolicyUpdateTime)) members = cj_setc(arena, members, kPolicyUpdateTime, NULL);
+    if (members == NULL || arena->allocation_failed) return false;
+    if (cj_get(members, kPolicyWrittenOptions)) members = cj_setc(arena, members, kPolicyWrittenOptions, NULL);
+    if (members == NULL || arena->allocation_failed) return false;
     raw = cj_setc(arena, members, kAllowTenants, NULL);
     if (raw == NULL || arena->allocation_failed) return false;
     const femu_json_val_t *sq_m = cj_get(raw, kSignUpQuota);

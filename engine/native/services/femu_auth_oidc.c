@@ -775,6 +775,7 @@ auth_oidc_outcome_t auth_oidc_fixture_check(femu_services_t *svc, const femu_jso
   out->provider = provider_id;
   (void)oidc_param(&params, "id_token", &out->id_token);
   (void)oidc_param(&params, "access_token", &out->access_token);
+  (void)oidc_param(&params, "expires_in", &out->expires_in);
   (void)oidc_param(&params, "refresh_token", &out->refresh_token);
   (void)oidc_param(&params, "SAMLResponse", &out->saml_response);
   out->credential = out->id_token.len > 0U ? out->id_token : out->access_token;

@@ -240,7 +240,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_6_refusals_kept(void) {
       const char *moved = signing ? a6_resign(&x, a_tok, claim_a, claim_b) : sa4_retoken(&x.e, a_tok, claim_a, claim_b);
       CHECK(sac_client(&x.e, "lookup", sat_token_body(&x.e, moved, NULL)) == 400U && !sac_has(&x.e, "u1@example.com"));
       if (strict || signing) CHECK(s6_read(&x, "Firebase", moved) == 401U);
-      CHECK(!sa4_callable(&x.e, a_tok) && !sa4_callable(&x.e, moved));
+      CHECK(sa4_callable(&x.e, a_tok) && !sa4_callable(&x.e, moved));
     }
     /* The project's account disabled, then deleted: refused by lookup, Storage and callables, in every configuration
        but the emulator profile's unsigned Storage (a mock token). Firestore does not read the account. */
@@ -430,7 +430,7 @@ static uint16_t a6_idp(sac_env_t *e, const char *tenant, const char *sub, const 
      8), so this unsigned assertion is sent as under `"idpAssertions":"fixture"`. */
   e->svc.profile.auth_idp_assertions_signed = false;
   return sac_client(e, "signInWithIdp",
-                    sa5_fmt(e, "{%s%s%s%s%s\"postBody\":\"providerId=google.com&id_token=%s\",\"requestUri\":\"http://localhost\","
+                    sa5_fmt(e, "{%s%s%s%s%s\"postBody\":\"providerId=google.com&id_token=%s&access_token=fixture-access\",\"requestUri\":\"http://localhost\","
                                "\"returnSecureToken\":true}",
                             id_token != NULL ? "\"idToken\":\"" : "", id_token != NULL ? id_token : "", id_token != NULL ? "\"," : "",
                             tenant != NULL ? "\"tenantId\":\"" : "", tenant != NULL ? sa5_fmt(e, "%s\",", tenant) : "", encoded));
@@ -491,15 +491,16 @@ static FEMU_TEST_NOINLINE void test_strict_auth_6_shared_email_idp(void) {
   CHECK(a6_password_sign_in(&e, NULL, "own@example.com", "password123", &uid) == 200U && strcmp(uid, "own") == 0);
   const char *own_tok = sa2_member(&e, "idToken");
   CHECK(a6_idp(&e, NULL, "sub-own", "own@example.com", own_tok) == 200U && strcmp(sa2_member(&e, "localId"), "own") == 0);
+  CHECK(sac_has(&e, "rawUserInfo") && sac_has(&e, "oauthIdToken") && sac_has(&e, "oauthExpireIn"));
+  CHECK(strcmp(sa2_member(&e, "oauthAccessToken"), "fixture-access") == 0);
   CHECK(strcmp(a6_owners(&e, NULL, "own@example.com"), "own,") == 0);
-  /* A link onto an address another account holds: the session's account without an address takes the identity, not
-     the address, so it does not become a holder. */
+  /* A refused link leaves both accounts unchanged. */
   CHECK(sac_client(&e, "signUp", "{\"returnSecureToken\":true}") == 200U);
   const char *anon = sa2_member(&e, "localId");
   const char *anon_tok = sa2_member(&e, "idToken");
-  CHECK(a6_idp(&e, NULL, "sub-link", "gone@example.com", anon_tok) == 200U && strcmp(sa2_member(&e, "localId"), anon) == 0);
+  CHECK(a6_idp(&e, NULL, "sub-link", "gone@example.com", anon_tok) == 400U && sac_has(&e, "EMAIL_EXISTS"));
   CHECK(strcmp(a6_owners(&e, NULL, "gone@example.com"), "g-a,") == 0);
-  /* The identity keeps its own address in its provider information; the account has none. */
+  /* The anonymous account still has no email. */
   CHECK(sac_owner_post(&e, kSa3Lookup, sa5_fmt(&e, "{\"localId\":[\"%s\"]}", anon)) == 200U &&
         sac_has(&e, sa5_fmt(&e, "\"localId\":\"%s\"", anon)) && !sac_has(&e, sa5_fmt(&e, "\"localId\":\"%s\",\"email\"", anon)));
   sac_close(&e);

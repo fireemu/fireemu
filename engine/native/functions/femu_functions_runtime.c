@@ -407,6 +407,7 @@ struct femu_fn_runtime {
   char runner_secret[65];
 
   femu_fn_env_t user_env;
+  femu_fn_env_t worker_secrets;
   femu_fn_registry_t registry;
   femu_fn_outbox_t outbox;
   femu_fn_def_t *task_definitions;
@@ -544,7 +545,8 @@ const femu_fn_registry_t *femu_fn_runtime_registry(const femu_fn_runtime_t *rt) 
   return &rt->registry;
 }
 
-const femu_fn_outbox_t *femu_fn_runtime_outbox(const femu_fn_runtime_t *rt) {
+const femu_fn_outbox_t *femu_fn_runtime_outbox(const femu_fn_runtime_t *rt, const femu_fn_env_t **redactions) {
+  if (redactions) *redactions = rt->is_python || rt->supervise_sources ? &rt->worker_secrets : &rt->user_env;
   return &rt->outbox;
 }
 
@@ -2188,7 +2190,7 @@ static bool rt_plan_function_workers(femu_fn_runtime_t *rt, const femu_fn_regist
   return ok;
 }
 
-static void rt_append_environment(fn_dynbuf_t *frame, const femu_fn_env_t *env) {
+static void rt_append_environment(femu_fn_runtime_t *rt, fn_dynbuf_t *frame, const femu_fn_env_t *env) {
   for (int secret = 0; secret <= 1; ++secret) {
     fn_db_puts(frame, secret ? ",\"secrets\":{" : ",\"variables\":{");
     bool first = true;
@@ -2198,6 +2200,12 @@ static void rt_append_environment(fn_dynbuf_t *frame, const femu_fn_env_t *env) 
       if (e->is_secret != secret || rt_daemon_route(e->key, key_len) ||
           femu_fn_rt_bytes_eq((const uint8_t *)e->key, key_len, RT_LIT("PYTHONPATH")) ||
           femu_fn_rt_bytes_eq((const uint8_t *)e->key, key_len, RT_LIT("VIRTUAL_ENV"))) continue;
+      /* Keep previous values too while a log from an earlier worker may still be present. */
+      if (secret && *e->value && !femu_fn_env_get(&rt->worker_secrets, e->value) &&
+          !femu_fn_env_set(&rt->worker_secrets, e->value, strlen(e->value), e->value, strlen(e->value), true)) {
+        frame->oom = true;
+        return;
+      }
       if (!first) fn_db_puts(frame, ",");
       first = false;
       fn_db_put_json_str(frame, e->key, strlen(e->key));
@@ -2248,7 +2256,7 @@ static void rt_source_plan(femu_fn_runtime_t *rt) {
     femu_fn_env_t env;
     char error[512] = {0};
     if (femu_fn_dotenv_load_dir(rt->sources[i].path, rt->srv->project_id, &env, error, sizeof error)) {
-      rt_append_environment(&plan, &env);
+      rt_append_environment(rt, &plan, &env);
       femu_fn_env_destroy(&env);
     } else {
       fn_db_puts(&plan, ",\"error\":");
@@ -2319,7 +2327,7 @@ static void rt_python_refresh(femu_fn_runtime_t *rt, const femu_json_val_t *requ
   fn_db_init(&frame, 512U);
   fn_db_printf(&frame, "{\"type\":\"python:environment\",\"diagnostics\":true,\"ignore\":%s", rt->python_ignore);
   if (femu_fn_dotenv_load_dir(path, rt->srv->project_id, &env, error, sizeof error)) {
-    rt_append_environment(&frame, &env);
+    rt_append_environment(rt, &frame, &env);
     femu_fn_env_destroy(&env);
   }
   fn_db_puts(&frame, "}");

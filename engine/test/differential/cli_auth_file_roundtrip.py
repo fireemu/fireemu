@@ -326,7 +326,7 @@ def publication_failures(root, native, portctl):
             assert str(previous) in log and os.strerror(errno.EACCES) in log
         finally:
             blocked.chmod(0o700)
-    with running(native, False, config, ["--import", str(previous), "--export-on-exit"], portctl, exit_codes=(1,)) as address:
+    with running(native, False, config, ["--import", str(previous), "--export-on-exit"], portctl) as address:
         connection = http.client.HTTPConnection(address, timeout=5)
         try:
             route = f"/identitytoolkit.googleapis.com/admin/v2/projects/{PROJECT}/config?updateMask=authorizedDomains"
@@ -337,7 +337,7 @@ def publication_failures(root, native, portctl):
             connection.close()
     assert artifact(previous) == original
     log = (root / "daemon.log").read_text()
-    assert str(previous) in log and "unsupported Auth project settings edited during the run" in log
+    assert "omitted Auth settings from export: authorizedDomains" in log
 
 
 

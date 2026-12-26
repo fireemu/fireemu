@@ -15,6 +15,7 @@ import tempfile
 import time
 import unittest
 from urllib.error import HTTPError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from differential.config_show_functions import RUNNER, http_function
@@ -337,6 +338,176 @@ class Hints(unittest.TestCase):
                     if filename == "firebase.json":
                         self.assertIn("--write-missing-indexes", result.stderr)
             path.unlink()
+
+    def test_cross_site_database_requests(self):
+        self.env["FIREEMU_TRUSTED_REFERER_ORIGIN"] = "https://app.example:8443"
+        with self.up("--only", "database", "--project", "demo-dx") as run:
+            base = "http://" + run["environment"]["FIREBASE_DATABASE_EMULATOR_HOST"]
+            for route in ("/.json?callback=result&access_token=owner", "/.lp?start=t", "/.lp?id=missing"):
+                for headers in ({"Sec-Fetch-Site": "cross-site"}, *(
+                        {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Dest": dest, "Sec-Fetch-Mode": mode, **ref}
+                        for dest, mode in (("script", "no-cors"), ("document", "navigate"))
+                        for ref in ({}, {"Referer": "https://app.example:8444/"})),
+                                {"Referer": "https://app.example.evil/", "Sec-Fetch-Site": "cross-site"}):
+                    with self.assertRaises(HTTPError) as error:
+                        urlopen(Request(base + route, headers=headers), timeout=5)
+                    self.assertEqual(error.exception.code, 403)
+                    self.assertIn(b"forbidden origin", error.exception.read())
+            with urlopen(Request(base + "/.json?ns=demo-dx-default-rtdb&access_token=owner",
+                                 headers={"Referer": "https://external.example/"}), timeout=5) as response:
+                self.assertIsNone(json.load(response))
+            headers = {"Referer": "https://app.example:8443/page", "Sec-Fetch-Site": "cross-site"}
+            with urlopen(Request(base + "/.json?ns=demo-dx-default-rtdb&access_token=owner", headers=headers), timeout=5) as response:
+                self.assertIsNone(json.load(response))
+
+    def test_cross_site_auth_navigation(self):
+        with self.up("--only", "auth", "--project", "demo-dx") as run:
+            base = "http://" + run["environment"]["FIREBASE_AUTH_EMULATOR_HOST"]
+            api = base + "/identitytoolkit.googleapis.com/v1/accounts:"
+            headers = {"Content-Type": "application/json"}
+            account = {"email": "nav@example.test", "password": "example123"}
+            with urlopen(Request(api + "signUp?key=fake", json.dumps(account).encode(), headers), timeout=5) as response:
+                self.assertEqual(response.status, 200)
+            payload = {"requestType": "PASSWORD_RESET", "email": account["email"], "returnOobLink": True}
+            headers["Authorization"] = "Bearer owner"
+            with urlopen(Request(api + "sendOobCode?key=fake", json.dumps(payload).encode(), headers), timeout=5) as response:
+                link = json.load(response)["oobLink"]
+            navigation = {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"}
+            paths = ("/emulator/action?" + link.split("?", 1)[1] + "&newPassword=example456",
+                     "/emulator/auth/handler?apiKey=fake&providerId=google.com")
+            script = {"Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "no-cors", "Sec-Fetch-Dest": "script"}
+            for url in (base + paths[0], base + paths[1], api + "signUp?key=fake"):
+                with self.assertRaises(HTTPError) as error:
+                    urlopen(Request(url, headers=script), timeout=5)
+                self.assertEqual(error.exception.code, 403)
+
+            for path in paths:
+                with urlopen(Request(base + path, headers=navigation), timeout=5) as response:
+                    self.assertEqual(response.status, 200)
+
+    def test_idp_fixture_credentials(self):
+        for mode in ("strict", "emulator"):
+            with self.up("--only", "auth", "--project", "demo-dx", "--profile", mode, name=mode) as run:
+                base = "http://" + run["environment"]["FIREBASE_AUTH_EMULATOR_HOST"]
+                route = base + "/identitytoolkit.googleapis.com/v1/accounts:signInWithIdp?key=fake"
+                for provider in ("google.com", "github.com", "facebook.com"):
+                    claims = {"sub": "user-" + provider, "email": "user@" + provider, "email_verified": True}
+                    assertion = json.dumps(claims)
+                    params = {"providerId": provider, "id_token": assertion, "access_token": "fixture-token", "expires_in": "08"}
+                    body = {"postBody": urlencode(params), "requestUri": "http://localhost", "returnSecureToken": True}
+                    for _ in range(2):
+                        with urlopen(Request(route, json.dumps(body).encode(), {"Content-Type": "application/json"}), timeout=5) as response:
+                            result = json.load(response)
+                        self.assertEqual(result["oauthIdToken"], assertion)
+                        self.assertEqual(result["oauthAccessToken"], "fixture-token")
+                        self.assertEqual(result["oauthExpireIn"], 8)
+                        self.assertEqual(json.loads(result["rawUserInfo"]), claims)
+                        body["idToken"] = result["idToken"]
+
+                claims = {"sub": "pending", "email": "user@google.com", "email_verified": False}
+                params = {"providerId": "github.com", "id_token": json.dumps(claims), "access_token": "pending-access"}
+                body = {"postBody": urlencode(params), "requestUri": "http://localhost", "returnIdpCredential": True}
+                with urlopen(Request(route, json.dumps(body).encode(), {"Content-Type": "application/json"}), timeout=5) as response:
+                    pending = json.load(response)
+                self.assertTrue(pending["needConfirmation"])
+                self.assertEqual(pending["oauthAccessToken"], "pending-access")
+                self.assertEqual(json.loads(pending["rawUserInfo"]), claims)
+                self.assertNotIn("idToken", pending)
+                claims.update(sub="another", email_verified=True)
+                params.update(providerId="google.com", id_token=json.dumps(claims))
+                body.update(postBody=urlencode(params), idToken=result["idToken"])
+                with urlopen(Request(route, json.dumps(body).encode(), {"Content-Type": "application/json"}), timeout=5) as response:
+                    self.assertEqual(json.load(response)["errorMessage"], "EMAIL_EXISTS")
+                body["returnIdpCredential"] = False
+                with self.assertRaises(HTTPError) as error:
+                    urlopen(Request(route, json.dumps(body).encode(), {"Content-Type": "application/json"}), timeout=5)
+                self.assertEqual(json.load(error.exception)["error"]["message"], "EMAIL_EXISTS")
+
+                config = base + "/identitytoolkit.googleapis.com/admin/v2/projects/demo-dx/config?updateMask=signIn.allowDuplicateEmails"
+                with urlopen(Request(config, b'{"signIn":{"allowDuplicateEmails":true}}',
+                                     {"Content-Type": "application/json", "Authorization": "Bearer owner"}, method="PATCH"), timeout=5) as response:
+                    self.assertTrue(json.load(response)["signIn"]["allowDuplicateEmails"])
+                with urlopen(Request(route, json.dumps(body).encode(), {"Content-Type": "application/json"}), timeout=5) as response:
+                    self.assertEqual(json.load(response)["localId"], result["localId"])
+
+                for duplicate in (True, False):
+                    patch = {"signIn": {"allowDuplicateEmails": duplicate}}
+                    headers = {"Content-Type": "application/json"}
+                    with urlopen(Request(config, json.dumps(patch).encode(), dict(headers, Authorization="Bearer owner"),
+                                         method="PATCH"), timeout=5) as response:
+                        self.assertEqual(json.load(response)["signIn"].get("allowDuplicateEmails", False), duplicate)
+                    email = f"first-{duplicate}@example.test"
+                    signup = route.replace("signInWithIdp", "signUp")
+                    account = {"email": email, "password": "example123"}
+                    with urlopen(Request(signup, json.dumps(account).encode(), headers), timeout=5) as response:
+                        owner = json.load(response)["localId"]
+                    claims = {"sub": email, "email": email, "email_verified": True}
+                    params = {"providerId": "google.com", "id_token": json.dumps(claims)}
+                    body = {"postBody": urlencode(params), "requestUri": "http://localhost", "returnSecureToken": True}
+                    with urlopen(Request(route, json.dumps(body).encode(), headers), timeout=5) as response:
+                        uid = json.load(response)["localId"]
+                    self.assertEqual(uid != owner, duplicate, (mode, duplicate))
+                    if duplicate:
+                        password = route.replace("signInWithIdp", "signInWithPassword")
+                        with urlopen(Request(password, json.dumps(account).encode(), headers), timeout=5) as response:
+                            self.assertEqual(json.load(response)["localId"], owner)
+
+    def test_admin_revocation_uses_virtual_time(self):
+        for mode in ("strict", "emulator"):
+            for year in (None, 2001, 2037):
+                start = f"{year}-01-01T00:00:00Z"
+                with self.up("--only", "auth", "--project", "demo-dx", "--profile", mode,
+                             *(() if year is None else ("--clock-start", start)), name=mode + str(year)) as run:
+                    base = "http://" + run["environment"]["FIREBASE_AUTH_EMULATOR_HOST"] + "/identitytoolkit.googleapis.com/v1/"
+                    def post(path, body, admin=False):
+                        headers = {"Content-Type": "application/json"}
+                        if admin:
+                            headers["Authorization"] = "Bearer owner"
+                        with urlopen(Request(base + path, json.dumps(body).encode(), headers), timeout=5) as response:
+                            return json.load(response)
+                    credentials = {"email": "clock@example.test", "password": "example123", "returnSecureToken": True}
+                    uid = post("accounts:signUp?key=fake", credentials)["localId"]
+                    if year is None:
+                        for offset in (-3, 3):
+                            since = str(int(time.time()) + offset)
+                            post("projects/demo-dx/accounts:update", {"localId": uid, "validSince": since}, True)
+                            user = post("projects/demo-dx/accounts:lookup", {"localId": [uid]}, True)["users"][0]
+                            self.assertEqual(user["validSince"], since)
+                        continue
+                    wall = int(time.time())
+                    post("projects/demo-dx/accounts:update", {"localId": uid, "validSince": str(wall)}, True)
+                    elapsed = int(time.time()) - wall
+                    token = post("accounts:signInWithPassword?key=fake", credentials)["idToken"]
+                    self.assertEqual(post("accounts:lookup?key=fake", {"idToken": token})["users"][0]["localId"], uid)
+                    user = post("projects/demo-dx/accounts:lookup", {"localId": [uid]}, True)["users"][0]
+                    self.assertIn({2001: 978307200, 2037: 2114380800}[year] - int(user["validSince"]), range(elapsed + 1))
+
+    def test_auth_export_omits_unrepresentable_settings(self):
+        for mode in ("strict", "emulator"):
+            output = self.root / mode
+            products = ("--only", "auth,firestore", "--project", "demo-dx", "--profile", mode)
+            document = "/v1/projects/demo-dx/databases/(default)/documents/items/kept"
+            with self.up(*products, "--export-on-exit", output, name=mode) as run:
+                base = "http://" + run["environment"]["FIREBASE_AUTH_EMULATOR_HOST"]
+                route = base + "/identitytoolkit.googleapis.com/admin/v2/projects/demo-dx/config?updateMask="
+                headers = {"Authorization": "Bearer owner", "Content-Type": "application/json"}
+                target = "http://" + run["environment"]["FIRESTORE_EMULATOR_HOST"] + document
+                data = {"fields": {"name": {"stringValue": "saved"}}}
+                with urlopen(Request(target, json.dumps(data).encode(), headers, method="PATCH"), timeout=5) as response:
+                    self.assertEqual(response.status, 200)
+                fields = {"authorizedDomains": ["example.test"], "mfa": {"state": "ENABLED", "enabledProviders": ["PHONE_SMS"]},
+                          "passwordPolicyConfig": {"passwordPolicyEnforcementState": "ENFORCE",
+                                                   "passwordPolicyVersions": [{"customStrengthOptions": {"minPasswordLength": 8}}]}}
+                for field, value in fields.items():
+                    with urlopen(Request(route + field, json.dumps({field: value}).encode(), headers, method="PATCH"), timeout=5) as response:
+                        self.assertEqual(response.status, 200)
+            self.assertTrue((output / "auth_export/accounts.json").is_file())
+            self.assertEqual(run["stderr"].count("omitted Auth settings from export:"), 1)
+            self.assertIn("multiFactorConfig authorizedDomains passwordPolicyConfig", run["stderr"])
+            with self.up(*products, "--import", output, name=mode + "-restored") as restored:
+                target = "http://" + restored["environment"]["FIRESTORE_EMULATOR_HOST"] + document
+                with urlopen(Request(target, headers=headers), timeout=5) as response:
+                    self.assertEqual(json.load(response)["fields"], data["fields"])
 
     def test_rule_namespace(self):
         name, rules = OPEN_RULES["database"]
@@ -1269,6 +1440,7 @@ exports.probe = Object.assign((req, res) => {
 CLIENT = '''
 import json, os, sys
 from urllib.error import HTTPError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 def status(method, url, body=None):

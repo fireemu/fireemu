@@ -134,12 +134,11 @@ def refusals(root, initial, native, portctl):
             if ready.exists() or snapshot(source) != before:
                 raise AssertionError(bad)
     (source / SIDECAR).write_text(json.dumps(valid))
-    before = snapshot(source)
-    with running(native, False, cfg, ["--import", str(source), "--export-on-exit"], portctl, exit_codes=(1,)) as address:
+    with running(native, False, cfg, ["--import", str(source), "--export-on-exit"], portctl) as address:
         request(address, ADMIN + "?updateMask=" + TENANT, {"multiTenant": {"allowTenants": False}})
         request(address, ADMIN + "?updateMask=authorizedDomains", {"authorizedDomains": ["example.test"]})
-    assert snapshot(source) == before
-    assert "unsupported Auth project settings edited during the run" in (folder / "daemon.log").read_text()
+    assert json.loads((source / SIDECAR).read_text()) == envelope({"multiTenant": {"allowTenants": False}})
+    assert "omitted Auth settings from export: authorizedDomains" in (folder / "daemon.log").read_text()
 
 
 def publication_limits(root, initial, native, portctl):

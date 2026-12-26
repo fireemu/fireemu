@@ -996,6 +996,9 @@ static FEMU_TEST_NOINLINE void test_strict_auth_2_api_keys(void) {
  * `user_json`), and so does `validSince` once an administrator set it. Strict also reports them for direct
  * administrator creation. */
 static FEMU_TEST_NOINLINE void test_strict_auth_2_account_fields(void) {
+  /* The wall clock crossed a second boundary after the request timestamp was sampled. */
+  CHECK(femu_auth_revoke_now(101, 101, 100, true) == 101);
+  CHECK(femu_auth_revoke_now(101, 101, 100, false) == 100);
   for (int p = SAC_EMULATOR; p <= SAC_EXACT; p++) {
     sac_env_t e;
     sac_open(&e, (sac_profile_t)p);
@@ -1027,6 +1030,12 @@ static FEMU_TEST_NOINLINE void test_strict_auth_2_account_fields(void) {
     snprintf(req, sizeof(req), "{\"localId\":[\"%s\"]}", uid);
     CHECK(sac_owner_post(&e, kLookup, req) == 200U);
     CHECK(!sac_has(&e, "\"disabled\":") && !sac_has(&e, "\"validSince\":"));
+    snprintf(req, sizeof(req), "{\"localId\":\"%s\",\"validSince\":\"%" PRId64 "\"}", uid, (int64_t)time(NULL));
+    CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update", req) == 200U);
+    snprintf(req, sizeof(req), "{\"localId\":[\"%s\"]}", uid);
+    CHECK(sac_owner_post(&e, kLookup, req) == 200U);
+    snprintf(req, sizeof(req), "\"validSince\":\"%" PRId64 "\"", femu_services_i128_to_ts(e.c.now).seconds);
+    CHECK(sac_has(&e, req));
     snprintf(req, sizeof(req), "{\"localId\":\"%s\",\"validSince\":\"100\"}", uid);
     CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:update", req) == 200U);
     snprintf(req, sizeof(req), "{\"localId\":[\"%s\"]}", uid);

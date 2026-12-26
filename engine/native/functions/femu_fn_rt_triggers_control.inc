@@ -6003,6 +6003,7 @@ void femu_fn_runtime_destroy(femu_fn_runtime_t *rt) {
   femu_fn_outbox_destroy(&rt->outbox);
   free(rt->pending_manifest);
   free(rt->python_manifest);
+  femu_fn_env_destroy(&rt->worker_secrets);
   femu_fn_env_destroy(&rt->user_env);
   if (rt->sandbox_dir[0] != '\0') {
     char gc_dir[320];
