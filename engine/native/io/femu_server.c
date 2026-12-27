@@ -1571,6 +1571,7 @@ static bool serve_appcheck_observations(femu_server_t *srv, femu_conn_t *c, cons
           "{\"error\":{\"code\":404,\"message\":\"NOT_FOUND : App Check is not enabled in this runtime (appCheck.enabled)\"}}");
     } else if (!femu_appcheck_observations_json(srv->services.appcheck, session, femu_slice_from_cstr(project),
                                                 &srv->scratch_arena, &body)) {
+      femu_arena_reset_state(&srv->scratch_arena);
       status = 500U;
       reason = "Internal Server Error";
       body = femu_slice_from_cstr("{\"error\":{\"code\":500,\"message\":\"INTERNAL\"}}");

@@ -30695,7 +30695,7 @@ static FEMU_TEST_NOINLINE void test_appcheck_server_enforced(void) {
   CHECK(strstr(resp, "\"retained\":1") != NULL);
 
   /* Three observations and their counters leave room for the compact error response, but not the complete observation JSON. */
-  srv.scratch_arena.max_total_bytes = 2048U;
+  srv.scratch_arena.max_total_bytes = 1024U;
   CHECK(ace_call(&srv, cport, "GET", k_obs, control, NULL, NULL, resp, sizeof(resp)) == 500U);
   CHECK(strcmp(strstr(resp, "\r\n\r\n") + 4, "{\"error\":{\"code\":500,\"message\":\"INTERNAL\"}}") == 0);
 
