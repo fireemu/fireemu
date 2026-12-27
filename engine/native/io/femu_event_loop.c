@@ -28,14 +28,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-/* FEMU_EVENT_LOOP_POLL builds the backend Windows uses on any system (test-event-loop-poll). */
-#if defined(FEMU_EVENT_LOOP_POLL)
-#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
-#define FEMU_USE_KQUEUE 1
+#if defined(FEMU_USE_KQUEUE)
 #include <sys/event.h>
 #include <sys/time.h>
-#elif defined(__linux__)
-#define FEMU_USE_EPOLL 1
+#elif defined(FEMU_USE_EPOLL)
 #include <sys/epoll.h>
 #endif
 

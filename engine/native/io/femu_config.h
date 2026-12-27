@@ -46,6 +46,8 @@ typedef struct {
   bool max_active_transactions_env;
   uint64_t max_worlds;
   bool max_worlds_env;
+  uint32_t world_threads;
+  bool has_world_threads, world_threads_auto, world_threads_env;
   femu_profile_t profile; /* Includes resolved Eventarc authentication. Credential scopes are validated but not retained. */
 
   femu_slice_t auth_project; /* Owned by auth_arena. The selected ID is validated after alias resolution. */

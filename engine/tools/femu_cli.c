@@ -1962,6 +1962,19 @@ _Static_assert(FEMU_APPCHECK_TARGET_AUTH != FEMU_APPCHECK_TARGET_APPCHECK,
                "The exclusive Auth and App Check selections must be distinct.");
 
 bool femu_cli_apply_limits(femu_config_t *cfg) {
+  const char *threads = getenv("FIREEMU_WORLD_THREADS");
+  if (!cfg->has_world_threads) cfg->world_threads_auto = true;
+  if (threads) {
+    cfg->world_threads_env = true;
+    cfg->world_threads_auto = strcmp(threads, "auto") == 0;
+    uint64_t count = 0;
+    if (!cfg->world_threads_auto &&
+        !femu_svc_decimal_bounded((const uint8_t *)threads, 0U, strlen(threads), 256U, &count)) {
+      fprintf(stderr, "error: FIREEMU_WORLD_THREADS must be auto or an integer from 0 to 256\n");
+      return false;
+    }
+    cfg->world_threads = (uint32_t)count;
+  }
   const char *cors = getenv("FIREEMU_FN_ALLOW_LOCALHOST_ORIGINS");
   if (cors && *cors) {
     cfg->functions_allow_localhost_origins_override = true;
@@ -2236,6 +2249,8 @@ static int cmd_up(int argc, char **argv) {
   cfg.functions_max_outbox_records = (uint32_t)owned->config.functions_max_outbox_records;
   cfg.max_active_tx = (size_t)owned->config.max_active_transactions;
   cfg.max_worlds = (uint32_t)owned->config.max_worlds;
+  cfg.world_threads = owned->config.world_threads;
+  cfg.world_threads_auto = owned->config.world_threads_auto;
   bool has_hub_port_flag = false, hub_auto = false;
   uint16_t hub_port = 4400U;
   bool has_ui_port_flag = false, ui_auto = false;

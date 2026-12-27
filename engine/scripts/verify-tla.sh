@@ -1184,6 +1184,12 @@ schedule_tlc MissingParents "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation MissingParents trackparents Serializable
 schedule_tlc AppCheckReplay "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AppCheckReplay skiprecord ReplayReported
+schedule_tlc WorldShardQueue "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation WorldShardQueue no_recheck NoLostWakeup
+schedule_tlc_violation WorldShardQueue arm_after_check NoLostWakeup
+schedule_tlc_violation WorldShardQueue small_capacity NeverFull
+schedule_tlc_violation WorldShardQueue join_before_drain JoinedAfterDrain
+
 schedule_tlc WorldCowOwnership "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation WorldCowOwnership check_leaf_only WriterIsExclusive
 schedule_tlc_violation WorldCowOwnership decrement_then_read FreedOnce

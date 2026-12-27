@@ -7,3 +7,4 @@ test_world_isolated_functions_teardown
 test_world_isolated_functions_refused
 test_world_isolated_functions_services
 test_world_isolated_functions_waiting
+test_world_shard_functions

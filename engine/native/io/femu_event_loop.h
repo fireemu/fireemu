@@ -8,6 +8,15 @@
 #include "femu_slice.h"
 #include "pal.h"
 
+/* Keep the wakeup and reactor backends in sync, including forced poll builds. */
+#if !defined(FEMU_EVENT_LOOP_POLL)
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+#define FEMU_USE_KQUEUE 1
+#elif defined(__linux__)
+#define FEMU_USE_EPOLL 1
+#endif
+#endif
+
 #define FEMU_EV_READ  1U
 #define FEMU_EV_WRITE 2U
 #define FEMU_EV_EOF   4U

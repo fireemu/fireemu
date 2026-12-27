@@ -13,7 +13,8 @@
   X(test_world_isolated_functions_teardown) \
   X(test_world_isolated_functions_refused) \
   X(test_world_isolated_functions_services) \
-  X(test_world_isolated_functions_waiting)
+  X(test_world_isolated_functions_waiting) \
+  X(test_world_shard_functions)
 
 #define WI_JSON "Content-Type: application/json\r\n"
 #define WI_OWNER WC_OWNER WI_JSON
@@ -865,4 +866,25 @@ static FEMU_TEST_NOINLINE void test_world_isolated_functions_waiting(void) {
 #ifdef FEMU_TEST_ALLOC_COUNTERS
   wi_check_worker_waits(&srv);
 #endif
+}
+
+static FEMU_TEST_NOINLINE void test_world_shard_functions(void) {
+  static femu_server_t root;
+  char dir[64], endpoint[64], pid[24];
+  wi_start(&root, dir, sizeof(dir), false);
+  root.world_config.world_threads = 1;
+  const char *json = wc_ctl(&root, &root, "POST", "/v1/worlds", WI_ISOLATE, 201, "live");
+  wc_world_t w = {0};
+  wc_text(json, "id", w.id, sizeof(w.id));
+  w.ref.generation = strtoull(w.id + 1, NULL, 10);
+  wc_text(json, "functions", endpoint, sizeof(endpoint));
+  uint16_t port = (uint16_t)atoi(strchr(endpoint, ':') + 1);
+  CHECK(femu_worlds_shards(&root) == 1);
+  json = wc_send(&root, port, "GET", "/demo-test/us-central1/look", NULL, NULL, 200, "\"pid\"");
+  wc_text(json, "pid", pid, sizeof(pid));
+  pid_t child = (pid_t)atoi(pid);
+  CHECK(child > 0 && wi_running(child));
+  wc_delete(&root, &w);
+  CHECK(!g_femu_mt_shared && wi_gone(child) && root.missed_wakeups == 0);
+  wi_stop(&root, dir);
 }

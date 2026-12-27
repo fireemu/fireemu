@@ -6200,6 +6200,7 @@ static bool server_blocking_key(femu_server_t *srv, uint64_t seed) {
 /* An all-zero server names no descriptor: 0 is standard input. */
 static void server_clear(femu_server_t *srv) {
   memset(srv, 0, sizeof(*srv));
+  atomic_init(&srv->stop_requested, false);
   srv->tx_contention_wait_ms = FEMU_SERVER_TX_CONTENTION_WAIT_MS;
   srv->loop.backend_fd = -1;
   srv->control_listen_fd = -1;
@@ -6233,6 +6234,8 @@ static bool server_keep_world_config(femu_server_t *srv, const femu_server_confi
   keep->storage_port_enabled = cfg->storage_port_enabled;
   keep->storage_settings = cfg->storage_settings;
   keep->max_worlds = cfg->max_worlds;
+  keep->world_threads = cfg->world_threads;
+  keep->world_threads_auto = cfg->world_threads_auto;
   static const char loopback[] = "127.0.0.1";
   memcpy(keep->hosts.firestore, loopback, sizeof(loopback));
   memcpy(keep->hosts.auth, loopback, sizeof(loopback));
@@ -6939,7 +6942,7 @@ static void resume_deferred_requests(femu_server_t *srv);
 
 void femu_server_pump_reentrant_once(femu_server_t *srv, int timeout_ms) {
   if (srv == NULL) return;
-  if (g_femu_sig_stop != 0) {
+  if (!srv->world_shard && g_femu_sig_stop != 0) {
     srv->stop_requested = true;
   }
   if (srv->stop_requested) return;
@@ -6955,8 +6958,8 @@ void femu_server_pump_reentrant_once(femu_server_t *srv, int timeout_ms) {
   int wait_ms = femu_worlds_turn_begin(srv, resumed_webchannel ? 0 : timeout_ms);
   femu_io_event_t evs[FEMU_EVENT_LOOP_MAX_EVENTS];
   int n = srv->stop_requested ? 0
-          : femu_event_loop_wait(&srv->loop, evs, FEMU_EVENT_LOOP_MAX_EVENTS, wait_ms);
-  if (g_femu_sig_stop != 0) {
+          : femu_worlds_wait(srv, evs, FEMU_EVENT_LOOP_MAX_EVENTS, wait_ms);
+  if (!srv->world_shard && g_femu_sig_stop != 0) {
     srv->stop_requested = true;
   }
   if (n < 0) {
@@ -7150,7 +7153,7 @@ bool femu_server_turn_begin(femu_server_t *srv, int *timeout) {
 
 bool femu_server_turn_end(femu_server_t *srv, int timeout_ms) {
   femu_io_event_t evs[FEMU_EVENT_LOOP_MAX_EVENTS];
-  int n = femu_event_loop_wait(&srv->loop, evs, FEMU_EVENT_LOOP_MAX_EVENTS, timeout_ms);
+  int n = femu_worlds_wait(srv, evs, FEMU_EVENT_LOOP_MAX_EVENTS, timeout_ms);
   if (stop_signalled(srv)) {
     srv->stop_requested = true;
     return false;
