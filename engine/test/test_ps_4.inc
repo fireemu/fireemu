@@ -1514,7 +1514,7 @@ static FEMU_TEST_NOINLINE void test_ps_4_retention_bounds(void) {
   m.attrs = attrs;
   m.attr_count = 2U;
   femu_ps_stored_t *stored = femu_ps_stored_new(&m, ps2_s("m1"), ps4_s(100));
-  CHECK(stored != NULL && stored->bytes == 15U && stored->refs == 1U);
+  CHECK(stored != NULL && stored->bytes == 15U && femu_ps_stored_refs(stored) == 1U);
   CHECK(ps2_slice_is(stored->message_id, "m1") && stored->publish_nanos == ps4_s(100));
   CHECK(ps2_slice_is(stored->message.data, "abc") && ps2_slice_is(stored->message.ordering_key, "key"));
   CHECK(stored->message.attr_count == 2U);
@@ -1525,7 +1525,7 @@ static FEMU_TEST_NOINLINE void test_ps_4_retention_bounds(void) {
   ps4_sub_t sub;
   ps4_sub_init(&sub);
   PS3_OK(femu_ps_sub_enqueue(sub.state, &sub.config, stored, ps4_at(100), &err));
-  CHECK(stored->refs == 2U);
+  CHECK(femu_ps_stored_refs(stored) == 2U);
   CHECK(femu_ps_sub_retained_bytes(sub.state) == 15U && femu_ps_sub_entry_count(sub.state) == 1U);
   size_t unacked = 0U;
   uint64_t unacked_bytes = 0U;
@@ -1541,7 +1541,7 @@ static FEMU_TEST_NOINLINE void test_ps_4_retention_bounds(void) {
   /* An acknowledged message stays retained (and counted) until a bound needs the room. */
   CHECK(femu_ps_sub_retained_bytes(sub.state) == 15U && femu_ps_sub_entry_count(sub.state) == 1U);
   ps4_sub_free(&sub);
-  CHECK(stored->refs == 1U);
+  CHECK(femu_ps_stored_refs(stored) == 1U);
   /* Attributes arrive in any order and are stored in key byte order. */
   femu_ps_attr_t unsorted[3] = {{ps2_s("b"), ps2_s("2")}, {ps2_s("a"), ps2_s("1")}, {ps2_s("B"), ps2_s("3")}};
   m.attrs = unsorted;
@@ -1550,9 +1550,9 @@ static FEMU_TEST_NOINLINE void test_ps_4_retention_bounds(void) {
   CHECK(sorted != NULL && sorted->message.attr_count == 3U);
   CHECK(ps2_slice_is(sorted->message.attrs[0].key, "B") && ps2_slice_is(sorted->message.attrs[0].value, "3"));
   CHECK(ps2_slice_is(sorted->message.attrs[1].key, "a") && ps2_slice_is(sorted->message.attrs[2].key, "b"));
-  CHECK(femu_ps_stored_retain(sorted) == sorted && sorted->refs == 2U);
+  CHECK(femu_ps_stored_retain(sorted) == sorted && femu_ps_stored_refs(sorted) == 2U);
   femu_ps_stored_release(sorted);
-  CHECK(sorted->refs == 1U);
+  CHECK(femu_ps_stored_refs(sorted) == 1U);
   femu_ps_stored_release(sorted);
   femu_ps_stored_release(NULL);
   /* An empty message (the validator refuses it; the store does not care). */
@@ -1690,7 +1690,7 @@ static FEMU_TEST_NOINLINE void test_ps_4_retention_bounds(void) {
   femu_ps_sub_expire_deadlines(sub.state, &sub.config, ps4_at(110));
   CHECK(femu_ps_sub_outstanding_count(sub.state) == 0U && ps4_unacked(&sub) == FEMU_PS_MAX_RETAINED_PER_SUB - 3U);
   ps4_sub_free(&sub);
-  CHECK(byte->refs == 1U);
+  CHECK(femu_ps_stored_refs(byte) == 1U);
   femu_ps_stored_release(byte);
   femu_ps_stored_release(stored);
 
@@ -1994,7 +1994,7 @@ static FEMU_TEST_NOINLINE void test_ps_4_publish_fanout(void) {
   CHECK(ps4_entries(reg, PS3_S) == 3U && ps4_entries(reg, PS4_S1) == 1U);
   CHECK(ps4_entries(reg, PS4_S2) == 0U && ps4_entries(reg, PS4_S3) == 0U);
   /* One record, shared: the caller's reference, s-0's and s-1's. */
-  CHECK(published.messages[0]->refs == 2U && published.messages[1]->refs == 3U);
+  CHECK(femu_ps_stored_refs(published.messages[0]) == 2U && femu_ps_stored_refs(published.messages[1]) == 3U);
   /* Available at the publish time. */
   int64_t at = -1;
   ref = ps4_ref(reg, PS3_S);
@@ -2004,7 +2004,7 @@ static FEMU_TEST_NOINLINE void test_ps_4_publish_fanout(void) {
   femu_ps_pull_result_t some = ps4_pull(reg, PS4_S1, 10U, ps4_at(100));
   CHECK(ps4_ids_are(&some, "22252360679774998"));
   CHECK(some.received[0].message == all.received[1].message && some.received[0].message == published.messages[1]);
-  CHECK(published.messages[1]->refs == 5U);
+  CHECK(femu_ps_stored_refs(published.messages[1]) == 5U);
   CHECK(some.received[0].delivery_attempt == 1U && all.received[2].delivery_attempt == 1U);
   /* Ack ids come from one stream, in delivery order. */
   CHECK(strcmp(all.received[0].ack_id, "ack-ea6d593d24af26e6") == 0);
@@ -2013,7 +2013,7 @@ static FEMU_TEST_NOINLINE void test_ps_4_publish_fanout(void) {
   CHECK(strncmp(some.received[0].ack_id, "ack-", 4U) == 0 && strcmp(some.received[0].ack_id, all.received[0].ack_id) != 0);
   femu_ps_pull_result_free(&all);
   femu_ps_pull_result_free(&some);
-  CHECK(published.messages[1]->refs == 3U);
+  CHECK(femu_ps_stored_refs(published.messages[1]) == 3U);
   femu_ps_published_free(&published);
   CHECK(published.messages == NULL && published.count == 0U);
   femu_ps_published_free(&published);
@@ -2032,7 +2032,7 @@ static FEMU_TEST_NOINLINE void test_ps_4_publish_fanout(void) {
   /* A topic with no subscription: the message gets its id and is gone. */
   PS3_OK(ps3_create_topic(reg, "projects/p/topics/lonely", &err));
   PS3_OK(femu_ps_publish(reg, ps2_s("projects/p/topics/lonely"), &m, 1U, ps4_s(101), &published, &err));
-  CHECK(published.count == 1U && published.messages[0]->refs == 1U && femu_ps_debug_message_counter(reg) == 5U);
+  CHECK(published.count == 1U && femu_ps_stored_refs(published.messages[0]) == 1U && femu_ps_debug_message_counter(reg) == 5U);
   femu_ps_published_free(&published);
 
   /* The caller's ids: stored as given, and the counter stays. */
@@ -3108,10 +3108,10 @@ static FEMU_TEST_NOINLINE void test_ps_4_deletion_races(void) {
   PS3_OK(femu_ps_publish(reg, ps2_s(PS3_T), &m, 1U, ps4_s(300), &published, &err));
   femu_ps_registry_free(reg);
   CHECK(kept.received_count == 1U && ps2_slice_is(kept.received[0].message->message.data, "kept"));
-  CHECK(kept.received[0].message->refs == 1U);
+  CHECK(femu_ps_stored_refs(kept.received[0].message) == 1U);
   CHECK(published.count == 1U && ps2_slice_is(published.messages[0]->message.data, "late"));
-  CHECK(published.messages[0]->refs == 1U);
-  CHECK(ps2_slice_is(held.received[0].message->message.data, "one") && held.received[0].message->refs == 1U);
+  CHECK(femu_ps_stored_refs(published.messages[0]) == 1U);
+  CHECK(ps2_slice_is(held.received[0].message->message.data, "one") && femu_ps_stored_refs(held.received[0].message) == 1U);
   femu_ps_pull_result_free(&kept);
   femu_ps_pull_result_free(&held);
   femu_ps_published_free(&published);
@@ -3387,7 +3387,7 @@ static FEMU_TEST_NOINLINE void test_ps_4_alloc_failure(void) {
     femu_ps_error_reset(&err);
   }
   femu_ps_registry_debug_fail_at(0U);
-  CHECK(femu_ps_sub_entry_count(sub.state) == 0U && stored->refs == 1U && femu_ps_sub_retained_bytes(sub.state) == 0U);
+  CHECK(femu_ps_sub_entry_count(sub.state) == 0U && femu_ps_stored_refs(stored) == 1U && femu_ps_sub_retained_bytes(sub.state) == 0U);
   /* After a reservation the enqueues it covers do not allocate. */
   PS3_OK(femu_ps_sub_reserve(sub.state, 3U, &err));
   femu_ps_registry_debug_fail_at(1U);

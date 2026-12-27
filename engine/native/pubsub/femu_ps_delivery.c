@@ -264,6 +264,12 @@ void femu_ps_stored_release(femu_ps_stored_t *stored) {
   if (femu_ref_release(&box->refs)) free(box);
 }
 
+size_t femu_ps_stored_refs(const femu_ps_stored_t *stored) {
+  if (stored == NULL) return 0U;
+  const ps_stored_box_t *box = (const ps_stored_box_t *)((const uint8_t *)stored - offsetof(ps_stored_box_t, stored));
+  return femu_ref_load_relaxed(&box->refs);
+}
+
 void femu_ps_message_id(uint64_t counter, char out[FEMU_PS_MESSAGE_ID_LEN + 1U]) {
   snprintf(out, FEMU_PS_MESSAGE_ID_LEN + 1U, "%llu", (unsigned long long)(22250000000000000ULL + femu_ps_message_id_mix(counter)));
 }

@@ -380,7 +380,7 @@ static FEMU_TEST_NOINLINE void test_ps_scope_registry_capture_oom(void) {
   const femu_ps_snap_capture_t *seek;
   CHECK(femu_ps_registry_snapshot_capture(source, ps_scope_registry_slice(PS_SCOPE_SNAPSHOT), 101, &view, &seek, NULL));
   femu_ps_stored_t *initial = seek->messages[0];
-  size_t refs = initial->refs;
+  size_t refs = femu_ps_stored_refs(initial);
   uint64_t charged = femu_ps_snapshot_retained_bytes(source);
   femu_ps_error_t error;
   femu_ps_error_init(&error);
@@ -390,7 +390,7 @@ static FEMU_TEST_NOINLINE void test_ps_scope_registry_capture_oom(void) {
     CHECK(error.code == FEMU_PS_RESOURCE_EXHAUSTED && error.out_of_memory);
     femu_ps_error_reset(&error);
     femu_ps_registry_debug_fail_at(0U);
-    CHECK(initial->refs == refs);
+    CHECK(femu_ps_stored_refs(initial) == refs);
     CHECK(femu_ps_snapshot_retained_bytes(source) == charged);
     CHECK(femu_ps_registry_topic_count(source) == 2U && femu_ps_registry_subscription_count(source) == 2U);
     CHECK(ps_scope_registry_replay_token(source, token));

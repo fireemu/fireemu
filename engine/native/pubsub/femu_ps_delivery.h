@@ -88,6 +88,7 @@ typedef _plain struct femu_ps_stored {
 femu_ps_stored_t *femu_ps_stored_new(const femu_ps_message_t *message, femu_slice_t message_id, int64_t publish_nanos);
 femu_ps_stored_t *femu_ps_stored_retain(femu_ps_stored_t *stored);
 void femu_ps_stored_release(femu_ps_stored_t *stored);
+size_t femu_ps_stored_refs(const femu_ps_stored_t *stored);
 
 /* `pubsub_message_id` (pubsub_message_id.rs:40): the id of the `counter`th message, seventeen digits and a
  * terminator. Distinct for the counters 1..=10^13. */

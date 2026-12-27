@@ -1433,7 +1433,7 @@ static int apply_up_project(femu_server_config_t *cfg, up_owned_t *o, const char
     bool exists = femu_firebase_json_join(config_path, "firebase.json", sibling, sizeof sibling) &&
                   !stat(sibling, &info) && S_ISREG(info.st_mode);
     if (cli_skipped_firebase(!o->config_discovered, o->has_firebase_json, exists)) {
-      femu_diagnostic_line(FEMU_SKIPPED_FIREBASE_NOTE);
+      femu_diagnostic_line("%s", FEMU_SKIPPED_FIREBASE_NOTE);
     }
   }
   /* Validate both sources in their original order, after parsing all up options. */

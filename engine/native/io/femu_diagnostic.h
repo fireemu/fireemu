@@ -25,6 +25,7 @@ static inline void femu_diagnostic_bytes(FILE *out, const char *text, size_t len
 
 static inline void femu_diagnostic_text(FILE *out, const char *text) { femu_diagnostic_bytes(out, text, strlen(text)); }
 
+#ifndef C2PULSE
 /* Format before escaping so precision limits apply to the original input, NULs included. */
 #if defined(__GNUC__)
 #if defined(__MINGW32__) && defined(__MINGW_PRINTF_FORMAT)
@@ -45,5 +46,6 @@ static inline void femu_diagnostic_line(const char *format, ...) {
   fputc('\n', stderr);
   if (ready) femu_arena_destroy(&arena);
 }
+#endif
 
 #endif
