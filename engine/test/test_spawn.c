@@ -106,6 +106,8 @@ int main(int argc, char **argv) {
       fprintf(stderr, "spawn: skipping %d descriptors (RLIMIT_NOFILE)\n", count);
       continue;
     }
+    assert(!femu_spawn_pipe(capture));
+    assert((fcntl(capture[0], F_GETFD) & FD_CLOEXEC) && (fcntl(capture[1], F_GETFD) & FD_CLOEXEC));
     for (int i = 0; i < count; i++) {
       fds[i] = open("/dev/null", O_RDONLY);
       assert(fds[i] >= 3);
@@ -113,14 +115,12 @@ int main(int argc, char **argv) {
     int sock = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in address = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     assert(sock >= count && !bind(sock, (struct sockaddr *)&address, sizeof address) && !listen(sock, 1));
-    assert(!femu_spawn_pipe(capture));
-    assert((fcntl(capture[0], F_GETFD) & FD_CLOEXEC) && (fcntl(capture[1], F_GETFD) & FD_CLOEXEC));
     sigset_t mask;
     sigemptyset(&mask);
     if (block) { sigaddset(&mask, SIGTERM); sigaddset(&mask, SIGHUP); }
     assert(!pthread_sigmask(SIG_SETMASK, &mask, NULL));
     char upper[32];
-    snprintf(upper, sizeof upper, "%d", capture[1] + 16);
+    snprintf(upper, sizeof upper, "%d", sock + 16);
     char *args[] = {program, change ? "/" : here, upper, NULL}, *env[] = {NULL};
     /* dup2() onto stdin must not clobber a source FD needed for stdout. */
     int saved = dup(STDIN_FILENO);
