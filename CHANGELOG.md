@@ -8,6 +8,18 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-27
+
+### Performance
+
+- **Multi-Threaded Linux Scaling (`mimalloc` + Arena-Backed Buffers)**:
+  - Statically linked `mimalloc` v3.7.3 (MIT) into Linux musl release binaries (`linux-x64`, `linux-arm64`), eliminating musl `mallocng` global lock contention across cloned Test World shard threads (improving 12-clone throughput up to 10x on Firestore queries, 11x on RTDB writes, and 4.5x on Auth sign-ups).
+  - Backed per-request service/JSON scratch buffers (`svc_buf_t`, `femu_sbuf_t`, `esf_buf_t`) and Firestore query candidate arrays with the request arena via a PAL-verified `femu_arena_realloc` fast path with zero-copy completion, improving both single-world and multi-world query throughput across all platforms.
+
+### Fixed
+
+- **Firestore gRPC Streaming OOM Propagation**: Propagated transaction-header and `Listen` status-encoding OOM errors to the parent gRPC frame buffer so partial frames cannot be emitted under tight arena budgets.
+
 ## [1.3.0] - 2026-12-27
 
 ### Added
@@ -2505,7 +2517,8 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - The `strict` and `firebase` compatibility profiles, the Capability Manifest, and the Compatibility Contract pinned to firebase-tools 15.28.2.
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
-[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.3.0...HEAD
+[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.3.1...HEAD
+[1.3.1]: https://github.com/fireemu/fireemu/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/fireemu/fireemu/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/fireemu/fireemu/compare/v1.1.12...v1.2.0
 [1.1.12]: https://github.com/fireemu/fireemu/compare/v1.1.11...v1.1.12
