@@ -14,17 +14,18 @@
 #include <unistd.h>
 #ifndef _WIN32
 #include <spawn.h>
-#if defined(__GLIBC__)
+#if defined(__GLIBC__) && !defined(FEMU_SPAWN_TEST_FALLBACK)
 #if __GLIBC_PREREQ(2, 34)
 #define FEMU_SPAWN_CLOSEFROM 1
 #endif
 #endif
 #if defined(__linux__) && !defined(FEMU_SPAWN_CLOSEFROM)
-#include <dirent.h>
-#include <limits.h>
+#include <string.h>
 #include <pthread.h>
-#include <sys/resource.h>
 #include <sys/syscall.h>
+#ifdef FEMU_SPAWN_TEST_FALLBACK
+#undef SYS_close_range
+#endif
 #include <sys/wait.h>
 #endif
 #endif
@@ -102,9 +103,60 @@ static int spawn_posix(pid_t *pid, const char *program, char *const argv[], char
   return err;
 }
 #elif defined(__linux__)
+/* Enumerate the child's actual descriptors, including those above a lowered soft limit.
+ * A partial scan is never enough to authorize exec. */
+static int spawn_close_proc(int report) {
+#ifdef SYS_getdents64
+  struct linux_dirent64 {
+    uint64_t ino;
+    int64_t off;
+    uint16_t reclen;
+    uint8_t type;
+    uint8_t name[];
+  };
+  const size_t header = offsetof(struct linux_dirent64, name);
+  _Static_assert(offsetof(struct linux_dirent64, name) == 19, "linux_dirent64 layout");
+  int dir = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (dir < 0) return errno;
+  int error = 0;
+  uint8_t buf[4096];
+  while (!error) {
+    long n = syscall(SYS_getdents64, dir, buf, sizeof buf);
+    if (n <= 0) {
+      if (n < 0) error = errno;
+      break;
+    }
+    for (size_t pos = 0; pos < (size_t)n;) {
+      size_t left = (size_t)n - pos;
+      if (left < header) { error = EIO; break; }
+      uint16_t len;
+      memcpy(&len, buf + pos + offsetof(struct linux_dirent64, reclen), sizeof len);
+      if (!femu_spawn_record_ok(left, len)) { error = EIO; break; }
+      const uint8_t *name = buf + pos + header;
+      pos += len;
+      size_t end = femu_spawn_name_end(name, len - header);
+      if (!end || end == len - header) { error = EIO; break; }
+      if (name[0] == '.' && (end == 1 || (end == 2 && name[1] == '.'))) continue;
+      uint32_t fd = 0;
+      for (size_t i = 0; i < end; ++i) fd = femu_spawn_fd_digit(fd, name[i]);
+      if (fd == FEMU_SPAWN_BAD_FD) { error = EIO; break; }
+      if (femu_spawn_should_close(fd, (uint32_t)dir, (uint32_t)report) && close((int)fd)) {
+        error = errno;
+        break;
+      }
+    }
+  }
+  if (close(dir) && !error) error = errno;
+  return error;
+#else
+  (void)report;
+  return ENOSYS;
+#endif
+}
+
 /* musl and older glibc lack addclosefrom_np. Keep only the exec-error report pipe and avoid
  * touching the heap or stdio after fork even when close_range is unavailable. */
-static int spawn_linux_child(const int src[3], int report, const char *cwd, unsigned max_fd) {
+static int spawn_linux_child(const int src[3], int report, const char *cwd) {
   if (setpgid(0, 0)) return errno;
   for (int i = 0; i < 3; ++i) {
     if (dup2(src[i], i) < 0) return errno;
@@ -114,8 +166,8 @@ static int spawn_linux_child(const int src[3], int report, const char *cwd, unsi
       syscall(SYS_close_range, (unsigned)report + 1U, femu_spawn_close_last(), 0)) {
     if (errno != ENOSYS && errno != EPERM && errno != EINVAL) return errno;
 #endif
-    for (unsigned fd = 3; fd <= max_fd; ++fd)
-      if (fd != (unsigned)report) close((int)fd);
+    int error = spawn_close_proc(report);
+    if (error) return error;
 #ifdef SYS_close_range
   }
 #endif
@@ -140,27 +192,13 @@ static int spawn_posix(pid_t *pid, const char *program, char *const argv[], char
     if (report < 0) err = errno;
     close(status[1]);
   }
-  /* Cover FDs opened before the soft limit was lowered; the current limit covers FDs opened after scanning. */
-  struct rlimit limit;
-  uint64_t soft = getrlimit(RLIMIT_NOFILE, &limit) == 0 ? limit.rlim_cur : 0;
-  unsigned highest = 0;
-  DIR *dir = opendir("/proc/self/fd");
-  if (dir) {
-    const struct dirent *entry;
-    while ((entry = readdir(dir))) {
-      unsigned long fd = strtoul(entry->d_name, NULL, 10);
-      if (fd <= INT_MAX && fd > highest) highest = (unsigned)fd;
-    }
-    closedir(dir);
-  }
-  unsigned max_fd = femu_spawn_fd_bound(soft, highest);
   sigset_t all, saved;
   sigfillset(&all);
   if (!err) err = pthread_sigmask(SIG_SETMASK, &all, &saved);
   if (!err) {
     *pid = fork();
     if (*pid == 0) {
-      int code = spawn_linux_child(src, report, cwd, max_fd);
+      int code = spawn_linux_child(src, report, cwd);
       if (!code) { execve(program, argv, env); code = errno; }
       ssize_t sent;
       do { sent = write(report, &code, sizeof code); } while (sent < 0 && errno == EINTR);

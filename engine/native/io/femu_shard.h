@@ -1,6 +1,19 @@
 #ifndef FEMU_SHARD_H
 #define FEMU_SHARD_H
 
+#include <stdint.h>
+#include "pal.h"
+
+#define FEMU_SHARD_MAX_REENTRY 8U
+
+/* A full shard stack may still dispatch I/O, but cannot start another sibling turn. */
+static inline uint32_t femu_shard_next_depth(uint32_t depth)
+  _ensures(return <= 8U && return == (depth < 8U ? depth + 1U : 8U))
+{
+  return depth < FEMU_SHARD_MAX_REENTRY ? depth + 1U : FEMU_SHARD_MAX_REENTRY;
+}
+
+#ifndef C2PULSE
 #include "femu_server.h"
 #include "femu_spsc.h"
 
@@ -24,4 +37,5 @@ void femu_shard_retire(femu_shard_t *s);
 void femu_shards_shutdown(femu_shard_pool_t *pool);
 bool femu_shards_finished(const femu_shard_pool_t *pool);
 void femu_shards_join(femu_shard_pool_t *pool, femu_server_t *root);
+#endif
 #endif

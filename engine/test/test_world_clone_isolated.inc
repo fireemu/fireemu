@@ -884,6 +884,8 @@ static FEMU_TEST_NOINLINE void test_world_shard_functions(void) {
   w.ref.generation = strtoull(w.id + 1, NULL, 10);
   wc_text(json, "auth", endpoint, sizeof(endpoint));
   uint16_t auth = (uint16_t)atoi(strchr(endpoint, ':') + 1);
+  wc_text(json, "firestore", endpoint, sizeof(endpoint));
+  uint16_t firestore = (uint16_t)atoi(strchr(endpoint, ':') + 1);
   wc_text(json, "functions", endpoint, sizeof(endpoint));
   uint16_t port = (uint16_t)atoi(strchr(endpoint, ':') + 1);
   CHECK(femu_worlds_shards(&root) == 1);
@@ -908,6 +910,23 @@ static FEMU_TEST_NOINLINE void test_world_shard_functions(void) {
   wc_delete(&root, &b);
   struct pollfd pending = {.fd = slow, .events = POLLIN};
   CHECK(femu_worlds_held(&root) == 1 && poll(&pending, 1, 0) == 0);
+  /* Enter a second blocking hook on the same shard. A's Firestore must still make progress. */
+  wi_flag(dir, "waiting", false);
+  json = wc_ctl(&root, &root, "POST", "/v1/worlds", WI_ISOLATE, 201, "live");
+  wc_text(json, "id", b.id, sizeof(b.id));
+  b.ref.generation = strtoull(b.id + 1, NULL, 10);
+  wc_text(json, "auth", endpoint, sizeof(endpoint));
+  int nested = wc_shard_request((uint16_t)atoi(strchr(endpoint, ':') + 1), true, 0);
+  for (int i = 0; i < 500 && access(waiting, F_OK); ++i) usleep(10000);
+  CHECK(!access(waiting, F_OK) && femu_worlds_shards(&root) == 1);
+  int rpc = wc_shard_request(firestore, false, 23);
+  struct pollfd replies[] = {pending, {.fd = nested, .events = POLLIN}, {.fd = rpc, .events = POLLIN}};
+  bool progressed = poll(replies, 3, 1500) == 1 && (replies[2].revents & POLLIN);
+  if (progressed) wc_shard_response(rpc, "world-23");
+  else close(rpc);
+  bool both_waiting = poll(replies, 2, 0) == 0;
+  wc_delete(&root, &b);
+  close(nested);
   /* Stopping world A completes once its reentrant wait unwinds. */
   wc_delete(&root, &w);
   CHECK(poll(&pending, 1, 1000) == 1);
@@ -915,4 +934,5 @@ static FEMU_TEST_NOINLINE void test_world_shard_functions(void) {
   wi_flag(dir, "hold", false);
   CHECK(!g_femu_mt_shared && wi_gone(child) && root.missed_wakeups == 0);
   wi_stop(&root, dir);
+  CHECK(progressed && both_waiting);
 }

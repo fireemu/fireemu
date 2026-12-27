@@ -21,6 +21,12 @@
 #include <unistd.h>
 
 int main(int argc, char **argv) {
+#ifdef FEMU_SPAWN_TEST_FALLBACK
+  if (argc == 2) {
+    assert(fcntl(atoi(argv[1]), F_GETFD) == -1 && errno == EBADF);
+    return 0;
+  }
+#endif
   if (argc == 3) {
     sigset_t mask;
     struct sigaction action;
@@ -37,14 +43,16 @@ int main(int argc, char **argv) {
     assert(write(1, "O", 1) == 1 && write(2, "E", 1) == 1);
     return 0;
   }
-  assert(femu_spawn_fd_bound(32, 9) == 1024);
-  assert(femu_spawn_fd_bound(1023, 0) == 1024);
-  assert(femu_spawn_fd_bound(0, 1025) == 1025);
-  assert(femu_spawn_fd_bound(1024, 1025) == 1025);
-  assert(femu_spawn_fd_bound(1024, 2048) == 2048);
-  assert(femu_spawn_fd_bound(2147483648ULL, 0) == INT32_MAX);
-  assert(femu_spawn_fd_bound(4096, 4095) == 4096);
-  assert(femu_spawn_fd_bound(UINT64_MAX, 0) == INT32_MAX);
+  assert(!femu_spawn_record_ok(21, 20) && femu_spawn_record_ok(21, 21) && !femu_spawn_record_ok(21, 22));
+  const uint8_t name[] = "123";
+  assert(femu_spawn_name_end(name, 4) == 3 && femu_spawn_name_end(name, 2) == 2);
+  assert(femu_spawn_fd_digit(0, '0') == 0 && femu_spawn_fd_digit(42, '9') == 429);
+  assert(femu_spawn_fd_digit(214748364, '7') == INT_MAX);
+  assert(femu_spawn_fd_digit(214748364, '8') == FEMU_SPAWN_BAD_FD);
+  assert(femu_spawn_fd_digit(214748365, '0') == FEMU_SPAWN_BAD_FD);
+  assert(femu_spawn_fd_digit(0, '.') == FEMU_SPAWN_BAD_FD && femu_spawn_fd_digit(0, ':') == FEMU_SPAWN_BAD_FD);
+  for (uint32_t fd = 0; fd < 7; ++fd) assert(femu_spawn_should_close(fd, 4, 5) == (fd == 3 || fd == 6));
+  assert(femu_spawn_should_close(INT_MAX, 3, 4) && !femu_spawn_should_close(FEMU_SPAWN_BAD_FD, 3, 4));
   struct rlimit limits;
   assert(!getrlimit(RLIMIT_NOFILE, &limits));
   if (limits.rlim_cur < 1200 && limits.rlim_max >= 1200) {
@@ -53,6 +61,40 @@ int main(int argc, char **argv) {
   }
   char program[PATH_MAX], here[PATH_MAX], header[80];
   assert(realpath(argv[0], program) && getcwd(here, sizeof here));
+#ifdef FEMU_SPAWN_TEST_FALLBACK
+  /* Raise the soft limit to the hard maximum, then lower it below a live non-CLOEXEC fd. */
+  struct rlimit test = limits;
+  test.rlim_cur = limits.rlim_max;
+  assert(!setrlimit(RLIMIT_NOFILE, &test));
+  int source = open("/dev/null", O_RDWR);
+  assert(source >= 3);
+  int high = fcntl(source, F_DUPFD, test.rlim_cur > 65535 ? 65535 : (int)test.rlim_cur - 1);
+  assert(high >= 32);
+  char number[32];
+  snprintf(number, sizeof number, "%d", high);
+  char *probe[] = {program, number, NULL}, *empty[] = {NULL};
+  for (int i = 0; i < 2; ++i) {
+    alarm(5);
+    pid_t pid = femu_spawn(program, probe, empty, NULL, source, source, source);
+    int status;
+    assert(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
+    alarm(0);
+    test.rlim_cur = 32;
+    assert(!setrlimit(RLIMIT_NOFILE, &test));
+  }
+  /* Leave exactly two holes for the report pipe. The child cannot open /proc/self/fd. */
+  int filled[32], used = 0;
+  while ((filled[used] = dup(source)) >= 0) ++used;
+  assert(errno == EMFILE && used >= 2);
+  close(filled[--used]);
+  close(filled[--used]);
+  assert(femu_spawn(program, probe, empty, NULL, source, source, source) == -1 && errno == EMFILE);
+  assert(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
+  while (used) close(filled[--used]);
+  close(high);
+  close(source);
+  assert(!setrlimit(RLIMIT_NOFILE, &limits));
+#endif
   assert(signal(SIGPIPE, SIG_IGN) != SIG_ERR);
   FILE *table = fopen("verification/pict/spawn.tsv", "r");
   assert(table && fgets(header, sizeof header, table));

@@ -91,7 +91,10 @@ static bool run_probe(const char *source, const char *python, const char *displa
 #else
   const char *shell = "/bin/sh";
 #endif
-  static char limit[] = "ulimit -f 128 && exec \"$@\"";
+  /* dash treats "--" as the program name. Only pass it an absolute interpreter path. */
+  static char limit[] = "if [ -n \"${BASH_VERSION-}${KSH_VERSION-}${ZSH_VERSION-}\" ]; then "
+                        "ulimit -f 128 && exec -- \"$@\""
+                        "; else case $1 in /*) ulimit -f 128 && exec \"$@\";; *) exit 126;; esac; fi";
   char *args[] = {"sh", "-c", limit, "sh", (char *)python, "-I", "-B", "-c", (char *)probe, NULL};
   struct timespec start, now;
   clock_gettime(CLOCK_MONOTONIC, &start);

@@ -11,7 +11,7 @@
 
 typedef struct {
   femu_shard_msg_t msg;
-  bool on_stack;
+  bool on_stack, draining_ready;
 } shard_slot_t;
 
 struct femu_shard {
@@ -29,6 +29,7 @@ struct femu_shard {
   bool shutdown;
   size_t capacity, next;
   uint64_t current;
+  uint32_t reentry_depth;
 };
 
 struct femu_shard_pool {
@@ -114,7 +115,7 @@ static bool shard_pending(void *ctx) {
 
 /* Compute deadlines after the previous I/O batch. A request can introduce a
  * new timer or drain deadline even when the loop was idle before the batch. */
-static int shard_turn(femu_shard_t *s, bool begin) {
+static int shard_turn(femu_shard_t *s, bool begin, bool siblings) {
   int wait_ms = -1;
   size_t start = s->next;
   for (size_t k = 0; k < s->capacity && !s->shutdown && !s->broken; k++) {
@@ -122,7 +123,24 @@ static int shard_turn(femu_shard_t *s, bool begin) {
     shard_slot_t *entry = &s->worlds[i];
     femu_shard_msg_t *slot = &entry->msg;
     femu_server_t *world = slot->world;
-    if (!world || entry->on_stack) continue;
+    if (!world) continue;
+    if (entry->on_stack) {
+      /* The current caller drains its own queue on return. Service suspended ancestors here. */
+      if (slot->generation != s->current && !entry->draining_ready && s->hub.members[i].ready_head != FEMU_EV_NONE) {
+        if (begin) {
+          wait_ms = 0;
+        } else {
+          uint64_t previous = s->current;
+          s->current = slot->generation;
+          entry->draining_ready = true;
+          femu_server_drain_ready(world);
+          entry->draining_ready = false;
+          s->current = previous;
+        }
+      }
+      continue;
+    }
+    if (!siblings) continue;
     entry->on_stack = true;
     uint64_t previous = s->current;
     s->current = slot->generation;
@@ -148,24 +166,28 @@ int femu_shard_poll(femu_shard_t *s, int timeout) {
   femu_auth_tenant_context_t tenant;
   femu_ps_service_t *forward = NULL;
   uint64_t current = s->current;
+  uint32_t depth = s->reentry_depth;
+  s->reentry_depth = femu_shard_next_depth(depth);
+  bool siblings = s->reentry_depth > depth;
   if (current) {
     femu_auth_tenant_suspend(&tenant);
     forward = femu_ps_forward_swap(NULL);
   }
   int n = 0;
   if (shard_commands(s) && !s->broken) {
-    timeout = femu_world_timeout(timeout, shard_turn(s, true));
+    timeout = femu_world_timeout(timeout, shard_turn(s, true, siblings));
     if (!s->shutdown && !s->broken) {
       n = femu_wake_wait(&s->wake, &s->hub.backend, events, FEMU_EVENT_LOOP_MAX_EVENTS, timeout, shard_pending, s);
       if (n < 0) s->broken = true;
       if (n > 0) femu_event_hub_dispatch(&s->hub, events, (size_t)n);
-      if (n >= 0 && shard_commands(s)) (void)shard_turn(s, false);
+      if (n >= 0 && shard_commands(s)) (void)shard_turn(s, false, siblings);
     }
   }
   if (current) {
     (void)femu_ps_forward_swap(forward);
     femu_auth_tenant_resume(&tenant);
   }
+  s->reentry_depth = depth;
   return s->broken ? -1 : n;
 }
 

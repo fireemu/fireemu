@@ -601,6 +601,7 @@ void femu_server_send_conn_json_cors(femu_server_t *srv,
 void femu_server_notify_rc_streams(femu_server_t *srv);
 void femu_server_sync_conn_events(femu_server_t *srv, femu_conn_t *c);
 void femu_server_resume_conn(femu_server_t *srv, femu_conn_t *c);
+void femu_server_drain_ready(femu_server_t *srv);
 void femu_server_pump_reentrant_once(femu_server_t *srv, int timeout_ms);
 
 /* Helpers for the product ports (`femu_product_port.c`): queue bytes without flushing (false once the connection

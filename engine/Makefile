@@ -993,8 +993,19 @@ build/test_win32_poll: test/test_win32_poll.c native/os/femu_win32_poll_policy.h
 	$(CC) $(CFLAGS) -Inative/runtime -Inative/os test/test_win32_poll.c -o $@
 
 .PHONY: test-spawn
+ifeq ($(shell uname -s),Linux)
+test-spawn: build/test_spawn_fallback
+
+build/test_spawn_fallback: test/test_spawn.c native/os/femu_spawn.c native/os/femu_spawn.h native/os/femu_spawn_rules.h native/runtime/pal.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(CPPFLAGS) -DFEMU_SPAWN_TEST_FALLBACK test/test_spawn.c native/os/femu_spawn.c $(LDFLAGS) -o $@
+endif
+
 test-spawn: build/test_spawn
 	./build/test_spawn
+ifeq ($(shell uname -s),Linux)
+	./build/test_spawn_fallback
+endif
 
 build/test_spawn: test/test_spawn.c native/os/femu_spawn.c native/os/femu_spawn.h native/os/femu_spawn_rules.h native/runtime/pal.h
 	@mkdir -p build
@@ -1008,7 +1019,7 @@ test-event-loop-poll: build/test_event_loop_poll
 POLL_TEST_SRCS := test/test_event_loop_poll.c native/io/femu_event_loop.c native/io/femu_event_hub.c native/io/femu_wake.c native/os/femu_spawn.c
 build/test_event_loop_poll: $(POLL_TEST_SRCS) native/os/femu_spawn.h native/os/femu_spawn_rules.h $(wildcard native/io/*.h) native/runtime/pal.h
 	@mkdir -p build
-	$(CC) $(CFLAGS) $(CPPFLAGS) -DFEMU_EVENT_LOOP_POLL $(POLL_TEST_SRCS) -o $@
+	$(CC) $(CFLAGS) $(CPPFLAGS) -DFEMU_EVENT_LOOP_POLL $(POLL_TEST_SRCS) $(LDFLAGS) $(LDLIBS) -o $@
 
 # Google JSON refusal rendering is linked into tests only.
 GOOGLE_JSON_TEST := native/json/femu_google_json.c test/test_google_json.c

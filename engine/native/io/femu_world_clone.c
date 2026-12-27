@@ -155,7 +155,6 @@ static void world_close(femu_server_t *root, size_t i) {
     femu_shard_close(set->rows[i].shard, (uint32_t)i, set->rows[i].generation);
     while (set->states[i] == FEMU_WORLD_DRAINING) {
       if (femu_server_stop_signalled(root)) root->stop_requested = true;
-      if (root->stop_requested) break;
       femu_shards_wait_completion(set->pool, 100);
       worlds_drain(root);
     }
@@ -397,7 +396,8 @@ static bool world_attach(femu_server_t *root, size_t i, uint64_t generation) {
   row->generation = generation;
   set->assigned++;
   while (set->states[i] == FEMU_WORLD_BUILDING) {
-    femu_shards_wait_completion(set->pool, -1);
+    if (femu_server_stop_signalled(root)) root->stop_requested = true;
+    femu_shards_wait_completion(set->pool, 100);
     worlds_collect(set);
   }
   return femu_world_handle_live(set->states[i], row->generation, generation);

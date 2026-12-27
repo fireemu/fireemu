@@ -57,6 +57,11 @@ bool femu_appcheck_pool_acquire(femu_rsa2048_key_t *out, bool (*cancel)(const vo
     return false;
   }
   pthread_mutex_lock(&lock);
+  if (cancel && cancel(ctx)) {
+    pthread_mutex_unlock(&lock);
+    pthread_mutex_unlock(&lifecycle);
+    return false;
+  }
   uint32_t slot = femu_ac_pool_slot(count);
   if (slot < FEMU_APPCHECK_POOL_CAP) {
     count = slot;

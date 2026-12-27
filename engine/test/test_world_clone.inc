@@ -1004,7 +1004,12 @@ static FEMU_TEST_NOINLINE void test_world_clone_pubsub_registry(void) {
   femu_server_destroy(&srv);
 }
 
-static bool wc_cancel_key(const void *ctx) { return ctx != NULL; }
+static bool wc_cancel_key(const void *ctx) {
+  unsigned *remaining = (unsigned *)ctx;
+  if (!*remaining) return true;
+  --*remaining;
+  return false;
+}
 
 static FEMU_TEST_NOINLINE void test_world_clone_key_pool(void) {
   femu_appcheck_t *ac[6];
@@ -1018,9 +1023,13 @@ static FEMU_TEST_NOINLINE void test_world_clone_key_pool(void) {
   CHECK(femu_appcheck_pool_debug_ready());
   unsigned hits = femu_appcheck_pool_debug_hits();
   femu_rsa2048_key_t unused;
-  CHECK(!femu_appcheck_pool_acquire(&unused, wc_cancel_key, ac));
-  femu_appcheck_pool_release();
-  CHECK(femu_appcheck_pool_debug_hits() == hits && femu_appcheck_pool_debug_ready());
+  /* Cancel immediately or on the first check after waiting for the pool lock. */
+  for (unsigned delay = 0; delay <= 1; ++delay) {
+    unsigned remaining = delay;
+    CHECK(!femu_appcheck_pool_acquire(&unused, wc_cancel_key, &remaining));
+    femu_appcheck_pool_release();
+    CHECK(femu_appcheck_pool_debug_hits() == hits && femu_appcheck_pool_debug_ready());
+  }
   for (size_t i = 2; i < 6; ++i) CHECK(femu_appcheck_prewarm(ac[i]));
   for (size_t i = 0; i < 6; ++i) {
     const char *kid = femu_appcheck_key_id(ac[i]);
@@ -1352,6 +1361,7 @@ static FEMU_TEST_NOINLINE void test_world_shard_ring(void) {
 }
 
 static FEMU_TEST_NOINLINE void test_world_shard_config(void) {
+  CHECK(femu_shard_next_depth(7) == 8 && femu_shard_next_depth(8) == 8 && femu_shard_next_depth(UINT32_MAX) == 8);
   static const char *const values[] = {"0", "256", "\"auto\"", "-1", "257", "\"1\"", "false", "1.5"};
   for (unsigned i = 0; i < 8; i++) {
     for (unsigned toml = 0; toml < 2; toml++) {
@@ -1474,6 +1484,15 @@ static FEMU_TEST_NOINLINE void test_world_shard_roots(void) {
   femu_server_destroy(&b);
   CHECK(g_femu_mt_shared);
   wc_shard_response(wc_shard_request((uint16_t)atoi(strchr(endpoint, ':') + 1), false, 42), "world-42");
+#ifndef _WIN32
+  /* Windows uses console control events instead of a SIGTERM handler. */
+  CHECK(raise(SIGTERM) == 0 && femu_server_stop_signalled(&a));
+  CHECK(femu_server_init(&b, &cfg));
+  CHECK(femu_server_stop_signalled(&a));
+  femu_server_destroy(&b);
+  CHECK(femu_worlds_delete(&a, (femu_world_ref_t){.generation = 1}));
+  CHECK(a.stop_requested && !femu_worlds_held(&a));
+#endif
   femu_server_destroy(&a);
   CHECK(!g_femu_mt_shared);
 }
