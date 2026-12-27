@@ -109,7 +109,9 @@ if [[ $platform == linux-* ]]; then
   headers=$(readelf -l "$binary")
   dynamic=$(readelf -d "$binary")
   [[ $headers != *INTERP* && $dynamic != *NEEDED* ]] || fail "dynamic linkage detected"
-  readelf -sW "$binary" | grep -q ' mi_malloc$' || fail "mimalloc override missing from static binary"
+  mi_addr=$(readelf -sW "$binary" | awk '$8 == "mi_malloc" { print $2; exit }')
+  ma_addr=$(readelf -sW "$binary" | awk '$8 == "malloc" { print $2; exit }')
+  [[ -n $mi_addr && $mi_addr == "$ma_addr" ]] || fail "mimalloc override missing from static binary"
 fi
 mkdir -p "$(dirname "$out")"
 if [[ ! $binary -ef $out ]]; then cp "$binary" "$out"; fi
