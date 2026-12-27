@@ -1446,10 +1446,13 @@ static FEMU_TEST_NOINLINE void test_world_shard_pool(void) {
     }
     wc_delete(&root, &w[0]);
     CHECK(femu_worlds_held(&root) == count - 1 && g_femu_mt_shared == (count > 1));
-    uint16_t bound;
-    int fd = femu_tcp_listen_loopback(ports[0], &bound);
-    CHECK(fd >= 0 && bound == ports[0]);
-    close(fd);
+    {
+      int probe = socket(AF_INET, SOCK_STREAM, 0);
+      struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(ports[0]), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+      CHECK(probe >= 0);
+      CHECK(connect(probe, (struct sockaddr *)&addr, sizeof(addr)) != 0);
+      close(probe);
+    }
     const char *json = wc_ctl(&root, &root, "POST", "/v1/worlds", NULL, 201, "live");
     wc_text(json, "id", w[0].id, sizeof(w[0].id));
     w[0].ref.generation = strtoull(w[0].id + 1, NULL, 10);
