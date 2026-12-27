@@ -8,7 +8,7 @@
 #define _DARWIN_C_SOURCE 1
 #endif
 
-#include "femu_process_group.h"
+#include "femu_spawn.h"
 #include "femu_functions_pal.h"
 #include "femu_auth_blocking.h"
 #include "femu_functions.h"
@@ -1132,7 +1132,7 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
   int p_in[2] = {-1, -1};
   int p_out[2] = {-1, -1};
   int p_err[2] = {-1, -1};
-  if (pipe(p_in) != 0 || pipe(p_out) != 0 || pipe(p_err) != 0) {
+  if (femu_spawn_pipe(p_in) != 0 || femu_spawn_pipe(p_out) != 0 || femu_spawn_pipe(p_err) != 0) {
     if (p_in[0] >= 0) { close(p_in[0]); close(p_in[1]); }
     if (p_out[0] >= 0) { close(p_out[0]); close(p_out[1]); }
     if (p_err[0] >= 0) { close(p_err[0]); close(p_err[1]); }
@@ -1152,12 +1152,14 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
   size_t max_envs = 80U + rt->user_env.count + parent_count;
   char **envp = (char **)calloc(max_envs + 1U, sizeof(char *));
   if (!envp) {
+    if (err_buf && err_cap > 0U) snprintf(err_buf, err_cap, "worker environment allocation failed");
     close(p_in[0]); close(p_in[1]);
     close(p_out[0]); close(p_out[1]);
     close(p_err[0]); close(p_err[1]);
     return false;
   }
   size_t ecnt = 0U;
+  int spawn_error = 0;
 
   static const char *const k_host_allow[] = {
       "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE",
@@ -1421,50 +1423,24 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
   if (!has_timezone && !(envp[ecnt++] = strdup("TZ=UTC"))) goto env_failed;
   envp[ecnt] = NULL;
 
-#ifdef _WIN32
-  pid_t pid = femu_win_spawn(executable, argv_exec, envp, rt->functions_dir, p_in[0], p_out[1], p_err[1]);
-#else
-  /* Key preparation may be running on another thread; resolve the limit before the child calls execve. */
-  long file_limit = sysconf(_SC_OPEN_MAX);
-  int max_fd = femu_fn_rt_fd_limit(file_limit);
-  pid_t pid = fork();
-#endif
+  pid_t pid = femu_spawn(executable, argv_exec, envp, rt->functions_dir, p_in[0], p_out[1], p_err[1]);
   if (pid < 0) {
+    spawn_error = errno;
   env_failed:
+    if (err_buf && err_cap > 0U) {
+      if (spawn_error) snprintf(err_buf, err_cap, "worker spawn failed (os error %d)", spawn_error);
+      else snprintf(err_buf, err_cap, "worker environment or spawn failed");
+    }
     for (size_t i = 0U; i < ecnt; i++) free(envp[i]);
     free(envp);
     close(p_in[0]); close(p_in[1]);
     close(p_out[0]); close(p_out[1]);
     close(p_err[0]); close(p_err[1]);
-    if (err_buf && err_cap > 0U) snprintf(err_buf, err_cap, "worker environment or spawn failed");
     return false;
   }
 
-#ifndef _WIN32
-  if (pid == 0) {
-    /* Dedicated worker process group so supervisor teardown kills all worker descendants cleanly. */
-    if (femu_process_group_lead(0)) _exit(126); /* Outside its group, the worker would outlive the kill of `-pgid`. */
-    (void)dup2(p_in[0], STDIN_FILENO);
-    (void)dup2(p_out[1], STDOUT_FILENO);
-    (void)dup2(p_err[1], STDERR_FILENO);
-
-    for (int fd = 3; fd < max_fd; fd++) {
-      (void)close(fd);
-    }
-    if (chdir(rt->functions_dir) != 0) _exit(126);
-
-    execve(executable, argv_exec, envp);
-    _exit(127);
-  }
-#endif
-
   for (size_t i = 0U; i < ecnt; i++) free(envp[i]);
   free(envp);
-
-  /* Also set the group in the parent to eliminate child startup race before signaling `-pgid`. */
-#ifndef _WIN32
-  (void)femu_process_group_lead(pid);
-#endif
 
   close(p_in[0]);
   close(p_out[1]);
@@ -1473,11 +1449,12 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
   if (!femu_set_nonblocking_cloexec(p_in[1]) ||
       !femu_set_nonblocking_cloexec(p_out[0]) ||
       !femu_set_nonblocking_cloexec(p_err[0])) {
+    if (err_buf && err_cap > 0U) snprintf(err_buf, err_cap, "worker pipe configuration failed (os error %d)", errno);
     close(p_in[1]);
     close(p_out[0]);
     close(p_err[0]);
     (void)kill(-pid, SIGKILL);
-    (void)waitpid(pid, NULL, 0);
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
     return false;
   }
 

@@ -4,7 +4,7 @@
 #include "femu_dx.h"
 #include "femu_fn_core_paths.h"
 #include "femu_fn_core_rules.h"
-#include "femu_process_group.h"
+#include "femu_spawn.h"
 #include "femu_functions_python.h"
 #include <ctype.h>
 #include <errno.h>
@@ -15,7 +15,6 @@
 #include <string.h>
 #include <sys/stat.h>
 #ifndef _WIN32
-#include <sys/resource.h>
 #include <sys/wait.h>
 #endif
 #include <time.h>
@@ -65,9 +64,7 @@ static bool run_probe(const char *source, const char *python, const char *displa
   char *env[sizeof keys / sizeof *keys + 4] = {cloud, credentials, "PYTHONDONTWRITEBYTECODE=1"};
   size_t count = 3;
   bool ok = false;
-  int failure[2] = {-1, -1};
-  int input = open("/dev/null", O_RDONLY);
-  if (input < 0 || mkdir(directory, 0700) || pipe(failure) || fcntl(failure[1], F_SETFD, FD_CLOEXEC) < 0) goto done;
+  if (mkdir(directory, 0700)) goto done;
   for (size_t i = 0; i < sizeof keys / sizeof *keys; ++i) {
     const char *value = getenv(keys[i]);
     if (!value) continue;
@@ -77,7 +74,7 @@ static bool run_probe(const char *source, const char *python, const char *displa
   int output = fileno(out), diagnostic = fileno(err);
 #ifdef _WIN32
   char *args[] = {(char *)python, "-I", "-B", "-c", (char *)probe, NULL};
-  pid_t child = femu_win_spawn(python, args, env, source, input, output, diagnostic);
+  pid_t child = femu_spawn(python, args, env, source, -1, output, diagnostic);
   if (child < 0) goto done;
   ULONGLONG start = GetTickCount64();
   while (femu_fn_probe_within(GetTickCount64() - start, _filelengthi64(output), _filelengthi64(diagnostic))) {
@@ -88,27 +85,18 @@ static bool run_probe(const char *source, const char *python, const char *displa
   waitpid(child, status, 0);
   snprintf(error, cap, "interpreter probe exceeded time or output limit");
 #else
-  long max_fd = sysconf(_SC_OPEN_MAX);
+  /* 引数はシェルの構文に埋め込まない。上限は64KiB。macOSのshは1KiB単位。 */
+#ifdef __APPLE__
+  /* macOSのshはshebangの参照先が存在しないと1を返す。env経由でENOENTを127に保つ。 */
+  static char limit[] = "ulimit -f 64 && exec /usr/bin/env \"$@\"";
+#else
+  static char limit[] = "ulimit -f 128 && exec \"$@\"";
+#endif
+  char *args[] = {"sh", "-c", limit, "sh", (char *)python, "-I", "-B", "-c", (char *)probe, NULL};
   struct timespec start, now;
   clock_gettime(CLOCK_MONOTONIC, &start);
-  pid_t child = fork();
+  pid_t child = femu_spawn("/bin/sh", args, env, source, -1, output, diagnostic);
   if (child < 0) goto done;
-  if (!child) {
-    const struct rlimit limit = {65536, 65536};
-    if (femu_process_group_lead(0) || setrlimit(RLIMIT_FSIZE, &limit)) _exit(126);
-    if (dup2(input, 0) < 0 || dup2(output, 1) < 0 || dup2(diagnostic, 2) < 0 || chdir(source)) _exit(126);
-    for (int fd = 3; fd < max_fd; ++fd)
-      if (fd != failure[1]) close(fd);
-    char *args[] = {(char *)python, "-I", "-B", "-c", (char *)probe, NULL};
-    execve(python, args, env);
-    int code = errno;
-    ssize_t written = write(failure[1], &code, sizeof code);
-    (void)written;
-    _exit(127);
-  }
-  close(failure[1]);
-  failure[1] = -1;
-  (void)femu_process_group_lead(child);
   for (;;) {
     siginfo_t info = {0};
     int rc = waitid(P_PID, child, &info, WEXITED | WNOHANG | WNOWAIT);
@@ -120,10 +108,10 @@ static bool run_probe(const char *source, const char *python, const char *displa
         reaped = waitpid(child, status, 0);
       } while (reaped < 0 && errno == EINTR);
       if (reaped != child) break;
-      int code;
-      if (read(failure[0], &code, sizeof code) == sizeof code)
+      if (WIFEXITED(*status) && (WEXITSTATUS(*status) == 126 || WEXITSTATUS(*status) == 127)) {
+        int code = WEXITSTATUS(*status) == 127 ? ENOENT : EACCES;
         snprintf(error, cap, "cannot run %s: %s (os error %d)", display, strerror(code), code);
-      else ok = true;
+      } else ok = true;
       break;
     }
     if (rc < 0 && errno != EINTR) break;
@@ -139,9 +127,6 @@ static bool run_probe(const char *source, const char *python, const char *displa
 #endif
 done:
   if (!ok && !*error) snprintf(error, cap, "cannot run %s: %s (os error %d)", display, strerror(errno), errno);
-  if (input >= 0) close(input);
-  if (failure[0] >= 0) close(failure[0]);
-  if (failure[1] >= 0) close(failure[1]);
   for (size_t i = 3; i < count; ++i) free(env[i]);
   rmdir(directory);
   rmdir(sandbox);

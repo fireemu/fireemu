@@ -2093,13 +2093,6 @@ static inline uint32_t femu_fn_rt_worker_mode(bool supervised, bool isolated)
   return isolated ? 1U : 0U;
 }
 
-/* The first descriptor the child does not close, from the open file limit (negative: unknown). */
-static inline int32_t femu_fn_rt_fd_limit(int64_t limit)
-  _ensures(return == ((limit < 0 || limit > 4096) ? 1024 : limit))
-{
-  return limit < 0 || limit > 4096 ? 1024 : (int32_t)limit;
-}
-
 /* A clock reading in milliseconds. */
 static inline uint64_t femu_fn_rt_clock_ms(uint64_t sec, uint64_t nanos)
   _requires(sec <= 18446744073709550ULL && nanos < 1000000000)

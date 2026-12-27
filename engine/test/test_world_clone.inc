@@ -5,6 +5,7 @@
 #include <sys/resource.h>
 
 #include "femu_auth_internal.h"
+#include "femu_appcheck_pool.h"
 #include "femu_ps_port.h"
 #include "femu_ps_service.h"
 #include "femu_world_clone.h"
@@ -34,6 +35,7 @@ extern bool femu_saml_remember(struct femu_saml_requests **table, const uint8_t 
   X(test_world_clone_saml_requests) \
   X(test_world_clone_admin) \
   X(test_world_clone_pubsub_registry) \
+  X(test_world_clone_key_pool) \
   X(test_world_clone_app_check) \
   X(test_world_clone_declarations) \
   X(test_world_clone_services) \
@@ -968,6 +970,27 @@ static FEMU_TEST_NOINLINE void test_world_clone_pubsub_registry(void) {
   femu_server_destroy(&srv);
 }
 
+static FEMU_TEST_NOINLINE void test_world_clone_key_pool(void) {
+  femu_appcheck_t *ac[6];
+  for (size_t i = 0; i < 6; ++i) {
+    ac[i] = femu_appcheck_create();
+    CHECK(ac[i] && !femu_appcheck_summary(ac[i]).kid);
+  }
+  CHECK(femu_appcheck_key_id(ac[0]) && femu_appcheck_key_id(ac[1]));
+  for (int i = 0; i < 6000 && !femu_appcheck_pool_debug_ready(); ++i)
+    nanosleep(&(struct timespec){0, 10000000}, NULL);
+  CHECK(femu_appcheck_pool_debug_ready());
+  for (size_t i = 2; i < 6; ++i) CHECK(femu_appcheck_prewarm(ac[i]));
+  for (size_t i = 0; i < 6; ++i) {
+    const char *kid = femu_appcheck_key_id(ac[i]);
+    CHECK(kid != NULL);
+    for (size_t j = 0; j < i; ++j) CHECK(strcmp(kid, femu_appcheck_key_id(ac[j])));
+  }
+  CHECK(femu_appcheck_pool_debug_hits() > 0);
+  for (size_t i = 0; i < 6; ++i) femu_appcheck_destroy(ac[i]);
+  CHECK(!femu_appcheck_pool_debug_ready() && !femu_appcheck_pool_debug_hits());
+}
+
 /* The debug tokens a test registered come along; the keys do not, so no token of one server passes on another. */
 static FEMU_TEST_NOINLINE void test_world_clone_app_check(void) {
   static const char k_tokens[] = "/emulator/v1/projects/demo-fnac/apps/" FNAC_APP "/debugTokens";
@@ -994,6 +1017,25 @@ static FEMU_TEST_NOINLINE void test_world_clone_app_check(void) {
   snprintf(body, sizeof(body), "{\"debugToken\":\"%s\",\"limitedUse\":false}", seeded);
   wc_send(&srv, a.srv->bound_http_port, "POST", k_exchange, NULL, body, 200U, "token");
   CHECK(strcmp(wc_send(&srv, a.srv->bound_http_port, "GET", "/v1/jwks", NULL, NULL, 200U, "keys"), keys) != 0);
+  wc_world_t b = wc_create(&srv, NULL);
+  femu_server_t *servers[] = {&srv, a.srv, b.srv};
+  char kids[3][64], moduli[3][512];
+  for (size_t i = 0; i < 3; ++i) {
+    CHECK(femu_appcheck_summary(servers[i]->services.appcheck).kid != NULL);
+    const char *jwks = wc_send(&srv, servers[i]->bound_http_port, "GET", "/v1/jwks", NULL, NULL, 200U, "keys");
+    wc_text(jwks, "kid", kids[i], sizeof kids[i]);
+    wc_text(jwks, "n", moduli[i], sizeof moduli[i]);
+    for (size_t j = 0; j < i; ++j)
+      CHECK(strcmp(kids[i], kids[j]) && strcmp(moduli[i], moduli[j]));
+    for (int limited = 0; limited <= 1; ++limited) {
+      snprintf(body, sizeof body, "{\"debugToken\":\"%s\",\"limitedUse\":%s}", seeded, limited ? "true" : "false");
+      wc_text(wc_send(&srv, servers[i]->bound_http_port, "POST", k_exchange, NULL, body, 200U, "token"), "token", jwt, sizeof jwt);
+      snprintf(request, sizeof request, "{\"appCheckToken\":\"%s\"}", jwt);
+      for (size_t j = 0; j < 3; ++j)
+        if (j != i) wc_send(&srv, servers[j]->bound_http_port, "POST", verify, NULL, request, 403U, "PERMISSION_DENIED");
+      wc_send(&srv, servers[i]->bound_http_port, "POST", verify, NULL, request, 200U, "{}");
+    }
+  }
   wc_text(wc_ctl(&srv, a.srv, "POST", k_tokens, "{\"generate\":true}", 200U, "debugToken"), "debugToken", own, sizeof(own));
   snprintf(body, sizeof(body), "{\"debugToken\":\"%s\",\"limitedUse\":false}", own);
   wc_send(&srv, a.srv->bound_http_port, "POST", k_exchange, NULL, body, 200U, "token");
