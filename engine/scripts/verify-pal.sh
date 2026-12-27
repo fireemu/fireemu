@@ -2000,6 +2000,7 @@ verify_kernel "femu_ps_registry_promote" "native/pubsub/femu_ps_registry.c" femu
 verify_kernel "femu_ps_registry_extra" "native/pubsub/femu_ps_registry.c" femu_ps_scope_snapshot_retained_bytes sub_ref
 verify_kernel "femu_ps_push_promote" "native/pubsub/femu_ps_push.c" push_informational push_chunk_data
 verify_kernel "femu_ref_rules" "native/base/femu_ref_rules.h" femu_ref_is_last femu_weight_encode femu_weight_decode
+verify_kernel "femu_thread_rules" "native/os/femu_thread_rules.h" femu_thread_args_ok femu_effective_cpus femu_world_shard_count
 verify_kernel "femu_world_clone_rules" "native/io/femu_world_clone_rules.h" femu_worlds_effective_max femu_world_functions_mode femu_world_runs_functions femu_world_admit femu_world_admit_status femu_world_descriptors femu_world_publish femu_world_may_yield femu_world_drain femu_world_may_free femu_world_may_run femu_world_next_generation femu_world_handle_live femu_world_handle_spent femu_world_free_row femu_world_turn_row femu_world_timeout femu_world_unwatched_timeout femu_world_part femu_world_route femu_world_name_ok femu_world_link_host
 # femu-registry-end
 # femu-registry-begin (option check only; kept out of the cache key, as it cannot change a result)

@@ -90,6 +90,12 @@ static int tcp_listen(const char *host, uint16_t requested_port, bool v6only, ui
     addr.v4.sin_port = htons(requested_port);
     if (inet_pton(AF_INET, host, &addr.v4.sin_addr) != 1) return -1;
   }
+#if defined(__linux__) && defined(SOCK_CLOEXEC) && defined(SOCK_NONBLOCK)
+  int fd = socket(v6 ? AF_INET6 : AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  if (fd < 0) {
+    return -1;
+  }
+#else
   int fd = socket(v6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0);
   if (fd < 0) {
     return -1;
@@ -98,6 +104,7 @@ static int tcp_listen(const char *host, uint16_t requested_port, bool v6only, ui
     close(fd);
     return -1;
   }
+#endif
   int only = 1;
   if (v6only && setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&only, (socklen_t)sizeof(only)) != 0) {
     close(fd);
@@ -136,6 +143,12 @@ int femu_tcp_listen_ipv6_loopback(uint16_t port) {
 int femu_tcp_accept_nonblocking(int listen_fd, bool *remote) {
   union { struct sockaddr sa; struct sockaddr_in v4; struct sockaddr_in6 v6; } peer = {0};
   socklen_t plen = (socklen_t)sizeof(peer);
+#if defined(__linux__) && defined(SOCK_CLOEXEC) && defined(SOCK_NONBLOCK)
+  int cfd = accept4(listen_fd, (struct sockaddr *)&peer, &plen, SOCK_NONBLOCK | SOCK_CLOEXEC);
+  if (cfd < 0) {
+    return -1;
+  }
+#else
   int cfd = accept(listen_fd, (struct sockaddr *)&peer, &plen);
   if (cfd < 0) {
     return -1;
@@ -144,6 +157,7 @@ int femu_tcp_accept_nonblocking(int listen_fd, bool *remote) {
     close(cfd);
     return -1;
   }
+#endif
   bool v4 = peer.sa.sa_family == AF_INET;
   bool v6 = peer.sa.sa_family == AF_INET6;
   const struct in6_addr *ip = &peer.v6.sin6_addr;

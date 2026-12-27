@@ -5776,8 +5776,9 @@ static void accept_all(femu_server_t *srv, int listen_fd, bool is_control, bool 
     bool remote;
     int cfd;
 #ifdef __APPLE__
-    /* Darwin can dequeue the client before reporting EMFILE. Check capacity first. */
-    int probe = dup(listen_fd);
+    /* Darwin can dequeue the client before reporting EMFILE. Check capacity with CLOEXEC so
+     * concurrent worker spawns on other shards cannot inherit the probe descriptor. */
+    int probe = fcntl(listen_fd, F_DUPFD_CLOEXEC, 0);
     if (probe < 0) cfd = -1;
     else {
       close(probe);

@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "femu_appcheck.h"
+#include "femu_thread.h"
 #include "femu_auth_token_scan.h"
 #include "femu_auth_text_scan.h"
 #include "femu_appcheck_scan.h"
@@ -1288,20 +1289,8 @@ static void *ac_prewarm_key(void *ctx) {
 bool femu_appcheck_prewarm(femu_appcheck_t *ac) {
   uint32_t action = femu_authcfg_ac_prewarm_action((uint8_t)ac_key_state(ac));
   if (action != 0U) return action == 1U;
-#ifndef _WIN32
-  /* Inherit a mask that leaves daemon shutdown signals on the reactor. */
-  sigset_t shutdown_signals, previous_mask;
-  (void)sigemptyset(&shutdown_signals);
-  (void)sigaddset(&shutdown_signals, SIGINT);
-  (void)sigaddset(&shutdown_signals, SIGTERM);
-  if (pthread_sigmask(SIG_BLOCK, &shutdown_signals, &previous_mask) != 0) return false;
-#endif
   atomic_store_explicit(&ac->key_state, AC_KEY_PREPARING, memory_order_relaxed);
-  int started = pthread_create(&ac->key_worker, NULL, ac_prewarm_key, ac);
-#ifndef _WIN32
-  if (pthread_sigmask(SIG_SETMASK, &previous_mask, NULL) != 0) abort();
-#endif
-  if (started != 0) {
+  if (!femu_thread_spawn(&ac->key_worker, ac_prewarm_key, ac)) {
     atomic_store_explicit(&ac->key_state, AC_KEY_FAILED, memory_order_release);
     return false;
   }

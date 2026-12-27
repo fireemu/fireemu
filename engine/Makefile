@@ -28,7 +28,7 @@ JOBS ?= $(shell sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)
 PICT_CHECK := node $(CURDIR)/scripts/pict-check.mjs
 # No fused multiply-add: clang forms it on arm64 and not on x86-64, and the sums of products then differ in the last bit.
 CFLAGS ?= -std=c11 -O3 -ffp-contract=off -Wall -Wextra -Werror
-CPPFLAGS ?= -Inative/runtime -Inative/base -Inative/codec -Inative/codec/generated \
+CPPFLAGS ?= -Inative/runtime -Inative/base -Inative/os -Inative/codec -Inative/codec/generated \
             -Inative/store -Inative/json -Inative/json/generated \
             -Inative/crypto -Inative/crypto/generated \
             -Inative/io -Inative/wire -Inative/wire/generated \
@@ -41,7 +41,7 @@ LDLIBS += -lz
 
 BASE_SRCS := native/base/femu_arena.c native/base/femu_format.c native/base/femu_utf8.c native/base/femu_dec2flt.c
 # The Unicode property table, shared by the Firestore pipeline and Remote Config.
-BASE_SRCS += native/base/femu_unicode_props.c native/base/femu_ref.c
+BASE_SRCS += native/base/femu_unicode_props.c native/base/femu_ref.c native/os/femu_thread.c
 CODEC_SRCS := native/codec/generated/FemuPbWire.c native/codec/femu_order_key.c
 CODEC_SRCS += native/codec/femu_pb_diag.c
 STORE_SRCS := native/store/femu_cow_btree.c
