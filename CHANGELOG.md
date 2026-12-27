@@ -8,9 +8,18 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-27
+
+### Added
+
+- **Multi-Threaded Test Worlds (`daemon.worldThreads` / `FIREEMU_WORLD_THREADS`)**: Cloned Test Worlds (`/v1/worlds`) now run across an on-demand pool of shard reactor threads (`"auto"` by default, scaling up to `min(maxWorlds, clamp(cpus - 1, 1, 32))`, or `0`..`256`; `0` runs clones inline on the parent event loop for deterministic debugging). Zero-clone runs spawn no shard threads and preserve single-instance performance.
+- **Physical Event Hub & Shared Immutable Rules**: Each shard thread multiplexes its assigned clones over a single physical event-loop backend (`femu_event_hub`), compiled Security Rules CEL programs are shared immutably across clones with per-world coverage isolation, and App Check pre-generates single-use RSA-2048 keys per world.
+- **Unified `posix_spawn` Process Spawning**: Functions workers, discovery, and Python interpreter probes now use thread-safe `posix_spawn` with atomic `CLOEXEC` and signal hygiene (with an async-signal-safe `/proc/self/fd` `getdents64` fallback on Linux when `close_range` is unavailable).
+
 ### Fixed
 
-- Firestore Enterprise Pipeline DML now requires a transaction for all supported inputs in the strict profile. Strict `insert` takes no positional arguments and `upsert` requires one map. Both accept only `collection` and `document_id` options. The emulator profile retains its existing signatures and row-by-row writes.
+- **Firestore Enterprise Pipeline DML**: Strict profile now requires a transaction for all supported inputs. Strict `insert` takes no positional arguments and `upsert` requires one map; both accept only `collection` and `document_id` options. The emulator profile retains its existing signatures and row-by-row writes.
+- **Thread-Safe CoW Storage & Catalog Snapshots**: Made CoW B+Tree, Storage blobs, Pub/Sub stored messages, Remote Config, and Enterprise text-search catalog snapshots safely shareable across cloned Test World threads (including fixing an index-reload lifetime bug in the Enterprise text catalog).
 
 ## [1.2.0] - 2026-12-26
 
@@ -2496,7 +2505,8 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - The `strict` and `firebase` compatibility profiles, the Capability Manifest, and the Compatibility Contract pinned to firebase-tools 15.28.2.
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
-[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/fireemu/fireemu/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/fireemu/fireemu/compare/v1.1.12...v1.2.0
 [1.1.12]: https://github.com/fireemu/fireemu/compare/v1.1.11...v1.1.12
 [1.1.11]: https://github.com/fireemu/fireemu/compare/v1.1.10...v1.1.11
