@@ -13,7 +13,8 @@
   X(test_world_isolated_functions_teardown) \
   X(test_world_isolated_functions_refused) \
   X(test_world_isolated_functions_services) \
-  X(test_world_isolated_functions_waiting)
+  X(test_world_isolated_functions_waiting) \
+  X(test_world_shard_functions)
 
 #define WI_JSON "Content-Type: application/json\r\n"
 #define WI_OWNER WC_OWNER WI_JSON
@@ -159,7 +160,7 @@ static FEMU_TEST_NOINLINE void test_world_isolated_rules(void) {
 /* Each event handler leaves a document `echo/<what>` behind, through the endpoints its own environment names. */
 static const char kWiIndex[] =
     "import http from 'node:http';\n"
-    "import { existsSync } from 'node:fs';\n"
+    "import { existsSync, writeFileSync } from 'node:fs';\n"
     "if (existsSync(new URL('broken', import.meta.url))) throw new Error('no \"start\" today');\n"
     "if (existsSync(new URL('slow', import.meta.url))) await new Promise((done) => setTimeout(done, 400));\n"
     "const project = process.env.GCLOUD_PROJECT;\n"
@@ -193,6 +194,11 @@ static const char kWiIndex[] =
     "    Object.entries(process.env).filter(([key]) => /HOST$/.test(key))) });\n"
     "});\n"
     "export const guard = on({ type: 'blockingAuth', eventType: 'beforeCreate' }, async () => {\n"
+    "  const hold = new URL('hold', import.meta.url);\n"
+    "  if (existsSync(hold)) {\n"
+    "    writeFileSync(new URL('waiting', import.meta.url), '');\n"
+    "    for (let i = 0; i < 300 && existsSync(hold); ++i) await new Promise(done => setTimeout(done, 10));\n"
+    "  }\n"
     "  if (existsSync(new URL('wait', import.meta.url))) await new Promise((done) => setTimeout(done, 400));\n"
     "  return {};\n"
     "});\n";
@@ -231,7 +237,7 @@ static void wi_flag(const char *dir, const char *name, bool set) {
 }
 
 static void wi_stop(femu_server_t *srv, const char *dir) {
-  static const char *const k_files[] = {"package.json", "index.mjs", ".env", "broken", "slow", "wait"};
+  static const char *const k_files[] = {"package.json", "index.mjs", ".env", "broken", "slow", "wait", "hold", "waiting"};
   if (srv != NULL) femu_server_destroy(srv);
   for (size_t i = 0U; i < sizeof(k_files) / sizeof(k_files[0]); i++) wi_flag(dir, k_files[i], false);
   CHECK(rmdir(dir) == 0);
@@ -865,4 +871,68 @@ static FEMU_TEST_NOINLINE void test_world_isolated_functions_waiting(void) {
 #ifdef FEMU_TEST_ALLOC_COUNTERS
   wi_check_worker_waits(&srv);
 #endif
+}
+
+static FEMU_TEST_NOINLINE void test_world_shard_functions(void) {
+  static femu_server_t root;
+  char dir[64], endpoint[64], pid[24];
+  wi_start(&root, dir, sizeof(dir), false);
+  root.world_config.world_threads = 1;
+  const char *json = wc_ctl(&root, &root, "POST", "/v1/worlds", WI_ISOLATE, 201, "live");
+  wc_world_t w = {0};
+  wc_text(json, "id", w.id, sizeof(w.id));
+  w.ref.generation = strtoull(w.id + 1, NULL, 10);
+  wc_text(json, "auth", endpoint, sizeof(endpoint));
+  uint16_t auth = (uint16_t)atoi(strchr(endpoint, ':') + 1);
+  wc_text(json, "firestore", endpoint, sizeof(endpoint));
+  uint16_t firestore = (uint16_t)atoi(strchr(endpoint, ':') + 1);
+  wc_text(json, "functions", endpoint, sizeof(endpoint));
+  uint16_t port = (uint16_t)atoi(strchr(endpoint, ':') + 1);
+  CHECK(femu_worlds_shards(&root) == 1);
+  json = wc_send(&root, port, "GET", "/demo-test/us-central1/look", NULL, NULL, 200, "\"pid\"");
+  wc_text(json, "pid", pid, sizeof(pid));
+  pid_t child = (pid_t)atoi(pid);
+  CHECK(child > 0 && wi_running(child));
+
+  /* Wait until world A enters its hook, then create, update, and delete world B on the same shard. */
+  wi_flag(dir, "hold", true);
+  int slow = wc_shard_request(auth, true, 0);
+  char waiting[128];
+  snprintf(waiting, sizeof(waiting), "%s/waiting", dir);
+  for (int i = 0; i < 500 && access(waiting, F_OK); ++i) usleep(10000);
+  CHECK(!access(waiting, F_OK));
+  json = wc_ctl(&root, &root, "POST", "/v1/worlds", "{\"functions\":\"none\"}", 201, "live");
+  wc_world_t b = {0};
+  wc_text(json, "id", b.id, sizeof(b.id));
+  b.ref.generation = strtoull(b.id + 1, NULL, 10);
+  wc_text(json, "firestore", endpoint, sizeof(endpoint));
+  wc_shard_response(wc_shard_request((uint16_t)atoi(strchr(endpoint, ':') + 1), false, 17), "world-17");
+  wc_delete(&root, &b);
+  struct pollfd pending = {.fd = slow, .events = POLLIN};
+  CHECK(femu_worlds_held(&root) == 1 && poll(&pending, 1, 0) == 0);
+  /* Enter a second blocking hook on the same shard. A's Firestore must still make progress. */
+  wi_flag(dir, "waiting", false);
+  json = wc_ctl(&root, &root, "POST", "/v1/worlds", WI_ISOLATE, 201, "live");
+  wc_text(json, "id", b.id, sizeof(b.id));
+  b.ref.generation = strtoull(b.id + 1, NULL, 10);
+  wc_text(json, "auth", endpoint, sizeof(endpoint));
+  int nested = wc_shard_request((uint16_t)atoi(strchr(endpoint, ':') + 1), true, 0);
+  for (int i = 0; i < 500 && access(waiting, F_OK); ++i) usleep(10000);
+  CHECK(!access(waiting, F_OK) && femu_worlds_shards(&root) == 1);
+  int rpc = wc_shard_request(firestore, false, 23);
+  struct pollfd replies[] = {pending, {.fd = nested, .events = POLLIN}, {.fd = rpc, .events = POLLIN}};
+  bool progressed = poll(replies, 3, 1500) == 1 && (replies[2].revents & POLLIN);
+  if (progressed) wc_shard_response(rpc, "world-23");
+  else close(rpc);
+  bool both_waiting = poll(replies, 2, 0) == 0;
+  wc_delete(&root, &b);
+  close(nested);
+  /* Stopping world A completes once its reentrant wait unwinds. */
+  wc_delete(&root, &w);
+  CHECK(poll(&pending, 1, 1000) == 1);
+  close(slow);
+  wi_flag(dir, "hold", false);
+  CHECK(!g_femu_mt_shared && wi_gone(child) && root.missed_wakeups == 0);
+  wi_stop(&root, dir);
+  CHECK(progressed && both_waiting);
 }

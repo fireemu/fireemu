@@ -940,7 +940,25 @@ struct femu_fn_tzif_zone {
 };
 
 #ifndef CBMC_LINK_FUNCTIONS_C
-static femu_fn_tzif_zone_t *g_tzif_cache_head = NULL;
+#include <stdatomic.h>
+#define FEMU_TZIF_CACHE_SLOTS 1024U
+static _Atomic(femu_fn_tzif_zone_t *) g_tzif_cache[FEMU_TZIF_CACHE_SLOTS];
+
+static bool fn_tzdb_find_index(const char *tz, size_t *out_idx) {
+  size_t lo = 0U;
+  size_t hi = femu_tzdb_zone_count();
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2U;
+    int cmp = strcmp(tz, femu_tzdb_zone_name(mid));
+    if (cmp == 0) {
+      *out_idx = mid;
+      return true;
+    }
+    if (cmp < 0) hi = mid;
+    else lo = mid + 1U;
+  }
+  return false;
+}
 
 #define fn_read_be32_u(p) femu_fn_be32((p), 0U)
 #define fn_read_be32_s(p) femu_fn_be32s((p), 0U)
@@ -1004,21 +1022,33 @@ static bool fn_parse_posix_tz_footer(const uint8_t *s, size_t len, femu_fn_tzif_
  * schedule evaluates the same on every host. `Factory` names no place and is refused. */
 static femu_fn_tzif_zone_t *fn_tzif_zone_from_bytes(const char *tz, const uint8_t *buf, size_t total);
 
+static void fn_tzif_zone_free(femu_fn_tzif_zone_t *z) {
+  if (z == NULL) return;
+  free(z->type_utoff);
+  free(z->trans_times);
+  free(z->trans_types);
+  free(z);
+}
+
 static const femu_fn_tzif_zone_t *fn_load_iana_tzif_zone(const char *tz) {
   if (!tz || tz[0] == '\0' || femu_fn_same_text((const uint8_t *)tz, strlen(tz), (const uint8_t *)"Factory", 7U)) return NULL;
-  size_t tz_len = strlen(tz);
-  for (const femu_fn_tzif_zone_t *it = g_tzif_cache_head; it != NULL; it = it->next) {
-    if (femu_fn_same_text((const uint8_t *)it->name, strlen(it->name), (const uint8_t *)tz, tz_len)) return it;
-  }
+  size_t idx = 0U;
+  if (!fn_tzdb_find_index(tz, &idx) || idx >= FEMU_TZIF_CACHE_SLOTS) return NULL;
+  femu_fn_tzif_zone_t *cached = atomic_load_explicit(&g_tzif_cache[idx], memory_order_acquire);
+  if (cached != NULL) return cached;
 
   const uint8_t *buf = NULL;
   size_t total = 0U;
   if (!femu_tzdb_lookup(tz, &buf, &total)) return NULL;
   femu_fn_tzif_zone_t *z = fn_tzif_zone_from_bytes(tz, buf, total);
   if (z == NULL) return NULL;
-  z->next = g_tzif_cache_head;
-  g_tzif_cache_head = z;
-  return z;
+  femu_fn_tzif_zone_t *expected = NULL;
+  if (atomic_compare_exchange_strong_explicit(&g_tzif_cache[idx], &expected, z,
+                                              memory_order_acq_rel, memory_order_acquire)) {
+    return z;
+  }
+  fn_tzif_zone_free(z);
+  return expected;
 }
 
 /* Parses and discards: the zones the scheduler uses come only from the bundled database. */

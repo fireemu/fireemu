@@ -67,7 +67,7 @@ static void ps_scope_clone_row(bool ready, bool leased, bool push, bool source_f
     CHECK(femu_ps_sub_pull(source, &config, now, &options, &pulled, &error));
     CHECK(pulled.received_count == 2U);
     CHECK(pulled.received[0].ack_id[0] == 'a' && pulled.received[1].ack_id[0] == 'b');
-    CHECK(pulled.received[0].message->refs == 2U && pulled.received[1].message->refs == 2U);
+    CHECK(femu_ps_stored_refs(pulled.received[0].message) == 2U && femu_ps_stored_refs(pulled.received[1].message) == 2U);
   }
   if (fail_at != 0U) {
     femu_ps_registry_debug_fail_at(fail_at);
@@ -84,7 +84,7 @@ static void ps_scope_clone_row(bool ready, bool leased, bool push, bool source_f
       int64_t observed = 0;
       CHECK(femu_ps_sub_is_outstanding(source, first_id) && femu_ps_sub_is_outstanding(source, second_id));
       CHECK(femu_ps_sub_next_pull_deadline(source, &config, now, &observed) && observed == lease_at);
-      CHECK(pulled.received[0].message->refs == 2U && pulled.received[1].message->refs == 2U);
+      CHECK(femu_ps_stored_refs(pulled.received[0].message) == 2U && femu_ps_stored_refs(pulled.received[1].message) == 2U);
     }
   }
   femu_ps_registry_debug_fail_at(0U);
@@ -99,7 +99,7 @@ static void ps_scope_clone_row(bool ready, bool leased, bool push, bool source_f
   CHECK(femu_ps_sub_push_minimum(clone) == 3 * PS_SCOPE_SECOND);
   if (leased) {
     int64_t observed = 0;
-    CHECK(pulled.received[0].message->refs == 3U && pulled.received[1].message->refs == 3U);
+    CHECK(femu_ps_stored_refs(pulled.received[0].message) == 3U && femu_ps_stored_refs(pulled.received[1].message) == 3U);
     CHECK(femu_ps_sub_is_outstanding(clone, first_id) && femu_ps_sub_is_outstanding(clone, second_id));
     CHECK(femu_ps_sub_next_pull_deadline(clone, &config, now, &observed) && observed == lease_at);
     CHECK(femu_ps_sub_acknowledge(clone, &first_id, 1U) == 1U);
@@ -117,7 +117,7 @@ static void ps_scope_clone_row(bool ready, bool leased, bool push, bool source_f
   ps_scope_check_counts(clone, entries, leased ? 1U : 0U);
   femu_ps_sub_state_t *survivor = source_first ? clone : source;
   femu_ps_sub_state_free(source_first ? source : clone);
-  for (size_t i = 0U; i < pulled.received_count; i++) CHECK(pulled.received[i].message->refs == 2U);
+  for (size_t i = 0U; i < pulled.received_count; i++) CHECK(femu_ps_stored_refs(pulled.received[i].message) == 2U);
   femu_ps_pull_result_free(&pulled);
 
   femu_ps_times_t later = femu_ps_times(14 * PS_SCOPE_SECOND, 43 * PS_SCOPE_SECOND);
@@ -149,7 +149,7 @@ static void ps_scope_clone_row(bool ready, bool leased, bool push, bool source_f
   ps_scope_enqueue(survivor, &config, "survivor", later);
   CHECK(femu_ps_sub_entry_count(survivor) == entries + (source_first ? 1U : 2U));
   femu_ps_sub_state_free(survivor);
-  for (size_t i = 0U; i < pulled.received_count; i++) CHECK(pulled.received[i].message->refs == 1U);
+  for (size_t i = 0U; i < pulled.received_count; i++) CHECK(femu_ps_stored_refs(pulled.received[i].message) == 1U);
   femu_ps_pull_result_free(&pulled);
   femu_ps_error_reset(&error);
 }
@@ -218,7 +218,7 @@ static FEMU_TEST_NOINLINE void test_ps_scope_clone_mixed(void) {
   femu_ps_sub_state_free(clone);
   CHECK(femu_ps_sub_forwarding_attempt(source, forward, &attempt) && attempt == 1U);
   femu_ps_sub_state_free(source);
-  CHECK(forward->refs == 1U);
+  CHECK(femu_ps_stored_refs(forward) == 1U);
   ps_scope_check_payload(forward, "forward", now.logical);
   femu_ps_pull_result_free(&result);
 }

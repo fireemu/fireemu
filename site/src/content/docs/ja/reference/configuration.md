@@ -31,7 +31,7 @@ Fireemuは起動時にファイルを検証します。スキーマでは表現�
 | `scheduler` | スケジュール関数のタイムゾーン、キャッチアップ、重複実行 | [時刻とスケジュール関数](../../guides/time/) |
 | `pubsub`, `eventarc` | 認証と配信の設定。`pubsub.restNegativeCache`(デフォルトは`"off"`。`"production"`はstrictでの明示的なオプトインで、本番が接続で示した、実際の`404`の後に約10秒間キャッシュされる`404`を再現します。`productionExact`はこれを選択しません) | [Pub/SubとEventarc](../../products/pubsub-eventarc/) |
 | `appCheck` | アプリ、デバッグトークン、強制 | [App Check](../../products/app-check/) |
-| `daemon` | ポート、プロジェクト、開始時刻、クロックの進め方(`clock`) | [時刻とスケジュール関数](../../guides/time/) |
+| `daemon` | ポート、プロジェクト、開始時刻、クロックの進め方(`clock`)、複製Test Worldの上限(`maxWorlds`)とシャードリアクタースレッド数(`worldThreads`: `"auto"`または`0`〜`256`) | [時刻とスケジュール関数](../../guides/time/)、[テストワールド](../../guides/test-worlds/) |
 | `network` | ループバック以外でのリッスン(`allowNonLoopbackHosts`)と、エミュレータが応答する追加の`Host`名(`allowedHosts`。DNSリバインディング対策) | [CIとコンテナ](../../guides/ci-and-containers/#エミュレーターが応答するホスト名) |
 | `bind` | 受け付けられますが、現時点では効果がありません。デーモンはループバックアドレスにバインドし、`firebase.json`の`emulators.<name>.host`でサービスごとにホストを設定します | [CIとコンテナ](../../guides/ci-and-containers/) |
 | `projects` | `demo-`で始まるプロジェクトIDだけを受け付けるかどうか(`requireDemoPrefix`)と、別のプロジェクトを指定するリクエストを処理するか拒否するか(`unknownProjects`) | [プロファイルとproductionExact](../../guides/profiles/) |

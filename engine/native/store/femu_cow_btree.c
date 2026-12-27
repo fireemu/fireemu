@@ -1,4 +1,5 @@
 #include "femu_cow_btree.h"
+#include "femu_ref.h"
 #ifndef C2PULSE
 #include "femu_btree_prefix.h"
 #include "femu_btree_search.h"
@@ -188,7 +189,7 @@ _Static_assert(FEMU_BTREE_MAX_SNAP_NAME_LEN >= 1U && FEMU_BTREE_MAX_SNAP_NAME_LE
                "FEMU_BTREE_MAX_SNAP_NAME_LEN must be in [1..64]");
 
 struct femu_btree_kv {
-  uint32_t refcount;
+  femu_ref_t refs;
   uint32_t key_len;
   uint32_t val_len;
   uint64_t key_prefix_be;
@@ -197,7 +198,7 @@ struct femu_btree_kv {
 };
 
 struct femu_btree_node {
-  uint32_t refcount;
+  femu_ref_t refs;
   uint16_t count;
   uint8_t is_leaf;
   uint8_t height;
@@ -209,10 +210,9 @@ struct femu_btree_node {
   uint64_t prefixes[FEMU_BTREE_MAX_KEYS];
   femu_btree_kv_t *keys[FEMU_BTREE_MAX_KEYS];
   femu_btree_node_t *children[FEMU_BTREE_MAX_KEYS + 1U];
-  /* femu_btree_weight_sum's cache: the sum of `weight_fn` over this subtree, invalid when both fields are zero. A node
-   * is not changed once shared; the in-place writes of an unshared path clear it along that path. */
-  femu_btree_weight_fn weight_fn;
-  uint64_t weight;
+  /* Cached subtree weights: slot 0 = default byte sum (weight == NULL), slot 1 = Storage quota.
+   * Encoded via femu_weight_encode (0 = uncached; UINT64_MAX is never cached). Immutable once shared. */
+  femu_atomic_weight_t weight_cache[2];
 };
 
 static inline femu_slice_t kv_key_slice(const femu_btree_kv_t *kv) {
@@ -225,10 +225,10 @@ static inline femu_slice_t kv_val_slice(const femu_btree_kv_t *kv) {
 }
 
 #if defined(FEMU_TEST_ALLOC_COUNTERS) && !defined(C2PULSE)
-static size_t g_femu_btree_live_nodes = 0U;
-static size_t g_femu_btree_live_kvs = 0U;
-size_t femu_btree_debug_live_nodes(void) { return g_femu_btree_live_nodes; }
-size_t femu_btree_debug_live_kvs(void) { return g_femu_btree_live_kvs; }
+static _Atomic size_t g_femu_btree_live_nodes = 0U;
+static _Atomic size_t g_femu_btree_live_kvs = 0U;
+size_t femu_btree_debug_live_nodes(void) { return atomic_load_explicit(&g_femu_btree_live_nodes, memory_order_relaxed); }
+size_t femu_btree_debug_live_kvs(void) { return atomic_load_explicit(&g_femu_btree_live_kvs, memory_order_relaxed); }
 #endif
 
 static femu_btree_kv_t *kv_alloc(femu_slice_t key, femu_slice_t val, femu_btree_attachment_t *attachment) {
@@ -257,7 +257,7 @@ static femu_btree_kv_t *kv_alloc(femu_slice_t key, femu_slice_t val, femu_btree_
       memcpy(buf + key.len, val.ptr, val.len);
     }
   }
-  kv->refcount = 1U;
+  femu_ref_init(&kv->refs, 1U);
   kv->key_len = (uint32_t)key.len;
   kv->val_len = (uint32_t)val.len;
   kv->key_prefix_be =
@@ -266,16 +266,20 @@ static femu_btree_kv_t *kv_alloc(femu_slice_t key, femu_slice_t val, femu_btree_
   kv->attachment = attachment;
   if (attachment != NULL) attachment->retain(attachment);
 #if defined(FEMU_TEST_ALLOC_COUNTERS) && !defined(C2PULSE)
-  g_femu_btree_live_kvs += 1U;
+  atomic_fetch_add_explicit(&g_femu_btree_live_kvs, 1U, memory_order_relaxed);
 #endif
   return kv;
 }
 
-static inline femu_btree_kv_t *kv_retain(femu_btree_kv_t *kv) {
+static inline femu_btree_kv_t *kv_retain_mode(femu_btree_kv_t *kv, bool shared) {
   if (kv != NULL) {
-    kv->refcount += 1U;
+    femu_ref_retain_mode(&kv->refs, shared);
   }
   return kv;
+}
+
+static inline femu_btree_kv_t *kv_retain(femu_btree_kv_t *kv) {
+  return kv_retain_mode(kv, g_femu_mt_shared);
 }
 
 /* A routing separator may outlive the leaf value whose key it copied. Keep only the
@@ -285,20 +289,23 @@ static femu_btree_kv_t *kv_separator(femu_btree_kv_t *kv) {
   return kv_alloc(kv_key_slice(kv), (femu_slice_t){0}, NULL);
 }
 
-static void kv_release(femu_btree_kv_t *kv) {
+static inline void kv_release_mode(femu_btree_kv_t *kv, bool shared) {
   if (kv == NULL) {
     return;
   }
-  if (kv->refcount > 1U) {
-    kv->refcount -= 1U;
+  if (!femu_ref_release_mode(&kv->refs, shared)) {
     return;
   }
   if (kv->attachment != NULL) kv->attachment->release(kv->attachment);
   free(kv->bytes);
   free(kv);
 #if defined(FEMU_TEST_ALLOC_COUNTERS) && !defined(C2PULSE)
-  g_femu_btree_live_kvs -= 1U;
+  atomic_fetch_sub_explicit(&g_femu_btree_live_kvs, 1U, memory_order_relaxed);
 #endif
+}
+
+static void kv_release(femu_btree_kv_t *kv) {
+  kv_release_mode(kv, g_femu_mt_shared);
 }
 
 static femu_btree_node_t *node_alloc(bool is_leaf, uint8_t height) {
@@ -307,21 +314,25 @@ static femu_btree_node_t *node_alloc(bool is_leaf, uint8_t height) {
     return NULL;
   }
   memset(n, 0, sizeof(*n));
-  n->refcount = 1U;
+  femu_ref_init(&n->refs, 1U);
   n->count = 0U;
   n->is_leaf = is_leaf ? 1U : 0U;
   n->height = height;
 #if defined(FEMU_TEST_ALLOC_COUNTERS) && !defined(C2PULSE)
-  g_femu_btree_live_nodes += 1U;
+  atomic_fetch_add_explicit(&g_femu_btree_live_nodes, 1U, memory_order_relaxed);
 #endif
   return n;
 }
 
-static inline femu_btree_node_t *node_retain(femu_btree_node_t *n) {
+static inline femu_btree_node_t *node_retain_mode(femu_btree_node_t *n, bool shared) {
   if (n != NULL) {
-    n->refcount += 1U;
+    femu_ref_retain_mode(&n->refs, shared);
   }
   return n;
+}
+
+static inline femu_btree_node_t *node_retain(femu_btree_node_t *n) {
+  return node_retain_mode(n, g_femu_mt_shared);
 }
 
 typedef struct {
@@ -333,8 +344,8 @@ static void node_release(femu_btree_node_t *root_n) {
   if (root_n == NULL) {
     return;
   }
-  if (root_n->refcount > 1U) {
-    root_n->refcount -= 1U;
+  bool shared = g_femu_mt_shared;
+  if (!femu_ref_release_mode(&root_n->refs, shared)) {
     return;
   }
   /* O(FEMU_BTREE_MAX_HEIGHT) post-order cursor stack (<= 512 B even if MAX_KEYS == 4096) */
@@ -352,9 +363,7 @@ static void node_release(femu_btree_node_t *root_n) {
       femu_btree_node_t *ch = n->children[top->next_child];
       top->next_child += 1U;
       if (ch != NULL) {
-        if (ch->refcount > 1U) {
-          ch->refcount -= 1U;
-        } else {
+        if (femu_ref_release_mode(&ch->refs, shared)) {
           stack[sp].node = ch;
           stack[sp].next_child = 0U;
           sp += 1U;
@@ -363,11 +372,11 @@ static void node_release(femu_btree_node_t *root_n) {
       continue;
     }
     for (uint32_t i = 0U; i < c; i++) {
-      kv_release(n->keys[i]);
+      kv_release_mode(n->keys[i], shared);
     }
     free(n);
 #if defined(FEMU_TEST_ALLOC_COUNTERS) && !defined(C2PULSE)
-    g_femu_btree_live_nodes -= 1U;
+    atomic_fetch_sub_explicit(&g_femu_btree_live_nodes, 1U, memory_order_relaxed);
 #endif
     sp -= 1U;
   }
@@ -395,7 +404,7 @@ static void node_measure_prefix(femu_btree_node_t *n) {
   }
 }
 
-static femu_btree_node_t *node_clone_shallow(const femu_btree_node_t *src) {
+static inline femu_btree_node_t *node_clone_shallow_impl(const femu_btree_node_t *src, bool shared) {
   femu_btree_node_t *dst = node_alloc(src->is_leaf != 0U, src->height);
   if (dst == NULL) {
     return NULL;
@@ -406,13 +415,20 @@ static femu_btree_node_t *node_clone_shallow(const femu_btree_node_t *src) {
   dst->prefix_tail = src->prefix_tail;
   femu_btree_prefixes_copy(dst->prefixes, src->prefixes, c);
   for (uint32_t i = 0U; i < c; i++) {
-    dst->keys[i] = kv_retain(src->keys[i]);
+    dst->keys[i] = kv_retain_mode(src->keys[i], shared);
   }
   uint32_t slots = btree_child_slots(src->is_leaf != 0U, c);
   for (uint32_t i = 0U; i < slots; i++) {
-    dst->children[i] = node_retain(src->children[i]);
+    dst->children[i] = node_retain_mode(src->children[i], shared);
   }
   return dst;
+}
+
+static femu_btree_node_t *node_clone_shallow(const femu_btree_node_t *src) {
+  if (g_femu_mt_shared) {
+    return node_clone_shallow_impl(src, true);
+  }
+  return node_clone_shallow_impl(src, false);
 }
 
 typedef struct {
@@ -464,8 +480,9 @@ static node_hit_t node_search(const femu_btree_node_t *n, femu_slice_t target, u
   return hit;
 }
 
-static uint64_t node_weight(femu_btree_node_t *n, uint64_t (*weight)(femu_slice_t key, femu_slice_t val)) {
-  if (n->weight_fn == weight && (weight != NULL || n->weight != 0U)) return n->weight;
+static uint64_t node_weight(femu_btree_node_t *n, uint64_t (*weight)(femu_slice_t key, femu_slice_t val), uint8_t slot) {
+  uint64_t cached = 0U;
+  if (slot < 2U && femu_weight_cache_load(&n->weight_cache[slot], &cached)) return cached;
   uint64_t sum = 0U;
   uint32_t c = (uint32_t)n->count;
   if (n->is_leaf) {
@@ -476,16 +493,22 @@ static uint64_t node_weight(femu_btree_node_t *n, uint64_t (*weight)(femu_slice_
       sum = femu_btree_sat_add(sum, bytes);
     }
   } else {
-    for (uint32_t i = 0U; i <= c; i++) sum = femu_btree_sat_add(sum, node_weight(n->children[i], weight));
+    for (uint32_t i = 0U; i <= c; i++) sum = femu_btree_sat_add(sum, node_weight(n->children[i], weight, slot));
   }
-  n->weight = sum;
-  n->weight_fn = weight;
+  if (slot < 2U) femu_weight_cache_store(&n->weight_cache[slot], sum);
   return sum;
 }
 
+uint64_t femu_btree_weight_sum_slot(const femu_cow_btree_t *tree,
+                                    uint64_t (*weight)(femu_slice_t key, femu_slice_t val),
+                                    uint8_t slot) {
+  /* The cache lives in the nodes as single-word idempotent atomics (UINT64_MAX left uncached). */
+  return tree->root == NULL ? 0U : node_weight(tree->root, weight, slot);
+}
+
 uint64_t femu_btree_weight_sum(const femu_cow_btree_t *tree, uint64_t (*weight)(femu_slice_t key, femu_slice_t val)) {
-  /* The cache lives in the nodes, which the tree shares but does not let a reader change otherwise. */
-  return tree->root == NULL ? 0U : node_weight(tree->root, weight);
+  uint8_t slot = weight == NULL ? 0U : 2U;
+  return femu_btree_weight_sum_slot(tree, weight, slot);
 }
 
 void femu_btree_init(femu_cow_btree_t *tree) {
@@ -776,18 +799,16 @@ femu_store_err_t femu_btree_upsert_attached(femu_cow_btree_t *tree, femu_slice_t
     return FEMU_STORE_OK;
   }
 
-  /* Fast check: descend to target leaf tracking whether every ancestor has `refcount == 1`.
-     1. Detects no-op writes (`existing_val == val`) in O(log N) with zero allocations.
-     2. Performs zero-node-allocation in-place mutation when `all_unique` holds and no split occurs! */
+  /* Fast check: descend top-down confirming exclusive ownership (`refs == 1` with acquire ordering
+     when shared) on each parent before checking its child. Short-circuits on the first shared node. */
+  bool shared = g_femu_mt_shared;
   bool all_unique = true;
   femu_btree_node_t *cur = tree->root;
   femu_btree_node_t *path[FEMU_BTREE_MAX_HEIGHT + 1U];
   uint32_t path_len = 0U;
   uint32_t known = 0U;
   while (!cur->is_leaf) {
-    if (cur->refcount != 1U) {
-      all_unique = false;
-    }
+    all_unique = all_unique && femu_ref_unique_mode(&cur->refs, shared);
     if (path_len < FEMU_BTREE_MAX_HEIGHT) {
       path[path_len++] = cur;
     } else {
@@ -796,9 +817,7 @@ femu_store_err_t femu_btree_upsert_attached(femu_cow_btree_t *tree, femu_slice_t
     cur = cur->children[node_search(cur, key, &known).child];
   }
   path[path_len++] = cur;
-  if (cur->refcount != 1U) {
-    all_unique = false;
-  }
+  all_unique = all_unique && femu_ref_unique_mode(&cur->refs, shared);
 
   node_hit_t hit = node_search(cur, key, &known);
   uint32_t leaf_idx = hit.slot;
@@ -815,8 +834,8 @@ femu_store_err_t femu_btree_upsert_attached(femu_cow_btree_t *tree, femu_slice_t
 
   if (all_unique && (exact || cur->count < FEMU_BTREE_MAX_KEYS)) {
     for (uint32_t i = 0U; i < path_len; i++) {
-      path[i]->weight_fn = NULL;
-      path[i]->weight = 0U;
+      femu_weight_cache_clear(&path[i]->weight_cache[0]);
+      femu_weight_cache_clear(&path[i]->weight_cache[1]);
     }
   }
 
@@ -1394,7 +1413,7 @@ static bool check_node_invariants_rec(const femu_btree_node_t *n,
                                       bool has_hi,
                                       femu_slice_t hi_exc,
                                       size_t *io_entries) {
-  if (n == NULL || n->refcount == 0U || n->count > FEMU_BTREE_MAX_KEYS) {
+  if (n == NULL || femu_ref_load_relaxed(&n->refs) == 0U || n->count > FEMU_BTREE_MAX_KEYS) {
     return false;
   }
   if (!is_root && n->count < FEMU_BTREE_MIN_KEYS) {
@@ -1405,7 +1424,7 @@ static bool check_node_invariants_rec(const femu_btree_node_t *n,
   }
   uint32_t c = (uint32_t)n->count;
   for (uint32_t i = 0U; i < c; i++) {
-    if (n->keys[i] == NULL || n->keys[i]->refcount == 0U) {
+    if (n->keys[i] == NULL || femu_ref_load_relaxed(&n->keys[i]->refs) == 0U) {
       return false;
     }
     femu_slice_t k = kv_key_slice(n->keys[i]);

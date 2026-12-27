@@ -1,5 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "femu_appcheck.h"
+#include "femu_thread.h"
+#include "femu_appcheck_pool.h"
 #include "femu_auth_token_scan.h"
 #include "femu_auth_text_scan.h"
 #include "femu_appcheck_scan.h"
@@ -207,8 +209,9 @@ struct femu_appcheck {
   femu_rsa2048_key_t key;
   atomic_int key_state;
   atomic_bool cancel_key;
+  bool pool_acquired; /* Read on teardown after joining the key generation thread. */
   pthread_t key_worker;
-  bool key_worker_joinable; /* Reactor-owned. The worker only touches key material and the atomics. */
+  bool key_worker_joinable; /* Joined only by the owning reactor. */
   uint8_t modulus[FEMU_RSA2048_BYTES];
   char kid[40];
   ac_observed_project_t *observed;
@@ -602,6 +605,7 @@ void femu_appcheck_destroy(femu_appcheck_t *ac) {
   if (ac == NULL) return;
   atomic_store_explicit(&ac->cancel_key, true, memory_order_relaxed);
   ac_join_key_worker(ac);
+  if (ac->pool_acquired) femu_appcheck_pool_release();
   for (size_t i = 0U; i < FEMU_APPCHECK_MAX_CAPTURES; i++) ac_capture_free(&ac->captures[i]);
   ac_registry_free(&ac->reg);
   ac_observations_clear(ac);
@@ -1267,7 +1271,8 @@ static bool ac_key_cancelled(const void *ctx) {
 }
 
 static bool ac_generate_key(femu_appcheck_t *ac) {
-  if (!femu_rsa2048_generate_cancellable(&ac->key, ac_key_cancelled, ac)) {
+  ac->pool_acquired = true;
+  if (!femu_appcheck_pool_acquire(&ac->key, ac_key_cancelled, ac)) {
     atomic_store_explicit(&ac->key_state, AC_KEY_FAILED, memory_order_release);
     return false;
   }
@@ -1288,20 +1293,8 @@ static void *ac_prewarm_key(void *ctx) {
 bool femu_appcheck_prewarm(femu_appcheck_t *ac) {
   uint32_t action = femu_authcfg_ac_prewarm_action((uint8_t)ac_key_state(ac));
   if (action != 0U) return action == 1U;
-#ifndef _WIN32
-  /* Inherit a mask that leaves daemon shutdown signals on the reactor. */
-  sigset_t shutdown_signals, previous_mask;
-  (void)sigemptyset(&shutdown_signals);
-  (void)sigaddset(&shutdown_signals, SIGINT);
-  (void)sigaddset(&shutdown_signals, SIGTERM);
-  if (pthread_sigmask(SIG_BLOCK, &shutdown_signals, &previous_mask) != 0) return false;
-#endif
   atomic_store_explicit(&ac->key_state, AC_KEY_PREPARING, memory_order_relaxed);
-  int started = pthread_create(&ac->key_worker, NULL, ac_prewarm_key, ac);
-#ifndef _WIN32
-  if (pthread_sigmask(SIG_SETMASK, &previous_mask, NULL) != 0) abort();
-#endif
-  if (started != 0) {
+  if (!femu_thread_spawn(&ac->key_worker, ac_prewarm_key, ac)) {
     atomic_store_explicit(&ac->key_state, AC_KEY_FAILED, memory_order_release);
     return false;
   }

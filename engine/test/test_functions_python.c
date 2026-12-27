@@ -37,7 +37,7 @@ static void probe_until_launched(const char *root, const char *runtime, const ch
 void test_functions_python(void) {
   char tmp[PATH_MAX], root[PATH_MAX], package[PATH_MAX], requirements[PATH_MAX];
   const char *base = getenv("TMPDIR");
-  assert(snprintf(tmp, sizeof tmp, "%s/femu-python-XXXXXX", base && *base ? base : "/tmp") < PATH_MAX);
+  assert(snprintf(tmp, sizeof tmp, "%s/femu-python=XXXXXX", base && *base ? base : "/tmp") < PATH_MAX);
   assert(mkdtemp(tmp) && realpath(tmp, root));
   {
     static const char *const keys[] = {"PATH", "VOLTA_HOME", "FIREEMU_NODE", "FIREEMU_RUNNER_PYTHON"};

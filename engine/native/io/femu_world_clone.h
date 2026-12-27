@@ -14,7 +14,7 @@
  * A world is a `femu_server_t` of its own inside the same process: its own listeners on free ports of 127.0.0.1, its own
  * clock, secrets, sessions and compiled Security Rules. The documents, accounts, objects and Realtime Database trees
  * are shared copy-on-write, so making a world copies no B-tree node whatever the size of the data. The nodes' reference
- * counts are not atomic. That is safe because every world runs on the reactor thread of its root and nowhere else.
+ * counts use atomic updates while reactor shards are running.
  *
  * Functions: `"isolate"` starts a worker of the world's own from the same source, with the world's ports and clock in its
  * environment, a Functions port, and Cloud Tasks and Eventarc where the parent has them. Its queues begin empty: an
@@ -25,9 +25,8 @@
  * keeps its endpoint, so the parent and each world push their own copy of a message there.
  *
  * Lifetime (femu_world_clone_rules.h, verification/tla/WorldCloneLifecycle.tla): a world is published only when its
- * rules are compiled, its listeners bound and its worker ready, and is freed only between two outermost turns of the
- * root's reactor. A world that waits, for its worker's start or a blocking function, gives the root and the other worlds
- * their turns meanwhile (femu_worlds_yield). */
+ * rules are compiled, its listeners bound and its worker ready. Inline worlds are freed between root turns.
+ * A shard exclusively owns its worlds until destruction and reports completion to the root. */
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -55,11 +54,13 @@ typedef struct {
 uint32_t femu_worlds_create(femu_server_t *root, femu_slice_t name, uint32_t functions, femu_world_ref_t *out);
 /* Why the Functions of the last world did not start; empty when they did. Valid until the next creation. */
 const char *femu_worlds_start_error(const femu_server_t *root);
-/* The live world of `ref`, or NULL. Valid until the root's next turn. */
+/* Inline only. A shard-owned world can be destroyed concurrently and is never exposed here. */
 femu_server_t *femu_worlds_get(const femu_server_t *root, femu_world_ref_t ref);
-/* Closes the listeners and connections of a live world; the root's reactor frees it later. `false`: none is live. */
+/* Sharded deletion waits for destruction. Inline deletion defers reclamation until the root unwinds. */
 bool femu_worlds_delete(femu_server_t *root, femu_world_ref_t ref);
 /* The live worlds, and those that still hold memory because the outermost turn has not ended yet. */
+size_t femu_worlds_shards(const femu_server_t *root);
+int femu_worlds_wait(femu_server_t *root, femu_io_event_t *events, size_t cap, int timeout);
 size_t femu_worlds_live(const femu_server_t *root);
 size_t femu_worlds_held(const femu_server_t *root);
 

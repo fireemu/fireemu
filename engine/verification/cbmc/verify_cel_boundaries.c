@@ -59,11 +59,12 @@ void proof_cel_arena_lists(void) {
 /* Even a failed initialization may be destroyed. Reinitialization must preserve an existing table and its counters. */
 void proof_cel_coverage_lifecycle(void) {
   femu_cel_position_t positions[1] = {0};
-  femu_cel_ruleset_t rs = {.positions = positions, .expression_count = nondet_bool() ? 0U : 1U};
+  femu_cel_program_t prog = {.positions = positions, .expression_count = nondet_bool() ? 0U : 1U};
+  femu_cel_ruleset_t rs = {.program = &prog};
   femu_cel_coverage_t *c = calloc(1, sizeof *c);
   if (c != NULL) {
     bool ok = femu_cel_coverage_init(c, &rs);
-    assert(c->positions == positions && c->size == rs.expression_count);
+    assert(c->positions == positions && c->size == prog.expression_count);
     assert(ok == (c->size == 0U || c->counts != NULL));
     if (ok && c->size != 0U) {
       femu_cel_counts_t *first = c->counts;

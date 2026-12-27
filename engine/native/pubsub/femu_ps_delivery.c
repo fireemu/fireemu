@@ -1,4 +1,5 @@
 #include "femu_ps_delivery.h"
+#include "femu_ref.h"
 #include "femu_ps_delivery_rules.h"
 #include "femu_snapshot_bytes.h"
 #include "femu_ps_numbers.h"
@@ -206,6 +207,16 @@ static femu_slice_t blob_put(uint8_t **cursor, femu_slice_t s) {
   return femu_slice_from_bytes(at, s.len);
 }
 
+/* Outer reference-counted box keeping `femu_ps_stored_t` as a PAL `_plain` struct. */
+typedef struct {
+  femu_ref_t refs;
+  femu_ps_stored_t stored;
+} ps_stored_box_t;
+
+static inline ps_stored_box_t *ps_stored_box(femu_ps_stored_t *stored) {
+  return (ps_stored_box_t *)((uint8_t *)stored - offsetof(ps_stored_box_t, stored));
+}
+
 femu_ps_stored_t *femu_ps_stored_new(const femu_ps_message_t *message, femu_slice_t message_id,
                                      int64_t publish_nanos) {
   /* A validated message is at most 10 MB with at most 100 attributes; the sums saturate all the same. */
@@ -215,14 +226,16 @@ femu_ps_stored_t *femu_ps_stored_new(const femu_ps_message_t *message, femu_slic
   }
   size_t attrs_size = message->attr_count * sizeof(femu_ps_attr_t);
   /* Saturated sizes make the allocation fail instead of wrapping to a short block. */
-  uint64_t total = scope_bytes_add(scope_bytes_add(sizeof(femu_ps_stored_t), femu_ps_sat_mul(message->attr_count,
+  uint64_t total = scope_bytes_add(scope_bytes_add(sizeof(ps_stored_box_t), femu_ps_sat_mul(message->attr_count,
                                                                                             sizeof(femu_ps_attr_t))),
                                    scope_bytes_add(scope_bytes_add(message_id.len, bytes), 1U));
   if (total > (uint64_t)SIZE_MAX) return NULL;
-  femu_ps_stored_t *stored = femu_ps_alloc((size_t)total);
-  if (stored == NULL) return NULL;
-  femu_ps_attr_t *attrs = (femu_ps_attr_t *)(void *)(stored + 1);
-  uint8_t *cursor = (uint8_t *)(stored + 1) + attrs_size;
+  ps_stored_box_t *box = femu_ps_alloc((size_t)total);
+  if (box == NULL) return NULL;
+  femu_ref_init(&box->refs, 1U);
+  femu_ps_stored_t *stored = &box->stored;
+  femu_ps_attr_t *attrs = (femu_ps_attr_t *)(void *)(box + 1);
+  uint8_t *cursor = (uint8_t *)(box + 1) + attrs_size;
   stored->refs = 1U;
   stored->publish_nanos = publish_nanos;
   stored->bytes = (size_t)bytes;
@@ -241,14 +254,20 @@ femu_ps_stored_t *femu_ps_stored_new(const femu_ps_message_t *message, femu_slic
 }
 
 femu_ps_stored_t *femu_ps_stored_retain(femu_ps_stored_t *stored) {
-  stored->refs++;
+  femu_ref_retain(&ps_stored_box(stored)->refs);
   return stored;
 }
 
 void femu_ps_stored_release(femu_ps_stored_t *stored) {
   if (stored == NULL) return;
-  stored->refs--;
-  if (stored->refs == 0U) free(stored);
+  ps_stored_box_t *box = ps_stored_box(stored);
+  if (femu_ref_release(&box->refs)) free(box);
+}
+
+size_t femu_ps_stored_refs(const femu_ps_stored_t *stored) {
+  if (stored == NULL) return 0U;
+  const ps_stored_box_t *box = (const ps_stored_box_t *)((const uint8_t *)stored - offsetof(ps_stored_box_t, stored));
+  return femu_ref_load_relaxed(&box->refs);
 }
 
 void femu_ps_message_id(uint64_t counter, char out[FEMU_PS_MESSAGE_ID_LEN + 1U]) {

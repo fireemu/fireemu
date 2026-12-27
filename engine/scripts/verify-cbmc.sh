@@ -198,7 +198,7 @@ if [ "${FEMU_CBMC_SEED_FROM:-}" ] && [ "$FEMU_NO_CACHE" = 0 ]; then
     echo "[cbmc] seed unavailable; continuing with the local cache" >&2
 fi
 COMMON_FLAGS="--bounds-check --pointer-check --signed-overflow-check --div-by-zero-check --unwinding-assertions --malloc-may-fail --malloc-fail-null"
-INC_FLAGS="-Inative/rtdb -Inative/runtime -Inative/base -Inative/codec -Inative/codec/generated -Inative/store -Inative/json -Inative/json/generated -Inative/crypto -Inative/crypto/generated -Inative/io -Inative/wire -Inative/wire/generated -Inative/re2 -Inative/re2/generated -Inative/cel -Inative/cel/generated -Inative/services -Inative/services/generated -Inative/functions -Inative/functions/generated"
+INC_FLAGS="-Inative/rtdb -Inative/runtime -Inative/base -Inative/os -Inative/codec -Inative/codec/generated -Inative/store -Inative/json -Inative/json/generated -Inative/crypto -Inative/crypto/generated -Inative/io -Inative/wire -Inative/wire/generated -Inative/re2 -Inative/re2/generated -Inative/cel -Inative/cel/generated -Inative/services -Inative/services/generated -Inative/functions -Inative/functions/generated"
 
 # Use the independent engine only when it can honor every requested check and loop bound.
 prepare_tmc_args() {

@@ -622,6 +622,7 @@ typedef struct child {
   HANDLE process, job;
 } child;
 static child *children;
+static SRWLOCK children_lock = SRWLOCK_INIT;
 
 static bool append_arg(char **cursor, char *end, const char *arg) {
   char *p = *cursor;
@@ -743,8 +744,10 @@ pid_t femu_win_spawn(const char *program, char *const *args, char *const *env, c
   }
   c->process = pi.hProcess;
   result = c->pid = pi.dwProcessId;
+  AcquireSRWLockExclusive(&children_lock);
   c->next = children;
   children = c;
+  ReleaseSRWLockExclusive(&children_lock);
 done:
   if (pi.hThread)
     CloseHandle(pi.hThread);
@@ -765,27 +768,44 @@ done:
 }
 
 pid_t waitpid(pid_t pid, int *status, int flags) {
-  child **slot = &children;
-  while (*slot && (*slot)->pid != pid)
-    slot = &(*slot)->next;
-  if (!*slot) {
+  HANDLE proc = NULL;
+  AcquireSRWLockShared(&children_lock);
+  for (child *it = children; it; it = it->next) {
+    if (it->pid == pid) {
+      DuplicateHandle(GetCurrentProcess(), it->process, GetCurrentProcess(), &proc, 0, FALSE, DUPLICATE_SAME_ACCESS);
+      break;
+    }
+  }
+  ReleaseSRWLockShared(&children_lock);
+  if (!proc) {
     errno = ECHILD;
     return -1;
   }
-  child *c = *slot;
-  DWORD rc = WaitForSingleObject(c->process, flags & WNOHANG ? 0 : INFINITE), code;
-  if (rc == WAIT_TIMEOUT)
+  DWORD rc = WaitForSingleObject(proc, flags & WNOHANG ? 0 : INFINITE), code;
+  if (rc == WAIT_TIMEOUT) {
+    CloseHandle(proc);
     return 0;
-  if (rc != WAIT_OBJECT_0 || !GetExitCodeProcess(c->process, &code)) {
+  }
+  BOOL got_code = rc == WAIT_OBJECT_0 && GetExitCodeProcess(proc, &code);
+  CloseHandle(proc);
+  if (!got_code) {
     errno = EIO;
     return -1;
   }
   if (status)
     *status = femu_win_exit_status(code);
-  *slot = c->next;
-  CloseHandle(c->process);
-  CloseHandle(c->job);
-  free(c);
+  AcquireSRWLockExclusive(&children_lock);
+  child **slot = &children;
+  while (*slot && (*slot)->pid != pid)
+    slot = &(*slot)->next;
+  child *c = *slot;
+  if (c) *slot = c->next;
+  ReleaseSRWLockExclusive(&children_lock);
+  if (c) {
+    CloseHandle(c->process);
+    CloseHandle(c->job);
+    free(c);
+  }
   return pid;
 }
 
@@ -802,14 +822,19 @@ int kill(pid_t pid, int sig) {
       return -1;
     }
   }
+  AcquireSRWLockShared(&children_lock);
   for (child *c = children; c; c = c->next) {
     if (!femu_win_child_matches(pid, c->pid))
       continue;
-    if (!sig)
-      return 0;
-    BOOL ok = pid < 0 ? TerminateJobObject(c->job, 128 + sig) : TerminateProcess(c->process, 128 + sig);
-    return ok ? 0 : file_error();
+    int result = 0;
+    if (sig) {
+      BOOL ok = pid < 0 ? TerminateJobObject(c->job, 128 + sig) : TerminateProcess(c->process, 128 + sig);
+      if (!ok) result = file_error();
+    }
+    ReleaseSRWLockShared(&children_lock);
+    return result;
   }
+  ReleaseSRWLockShared(&children_lock);
   errno = ESRCH;
   return -1;
 }

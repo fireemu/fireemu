@@ -87,6 +87,7 @@ _Static_assert(FEMU_MAX_STORAGE_OBJ_BYTES == FEMU_STORAGE_CONFIG_DEFAULT_OBJECT_
 #endif
 #include <errno.h>
 #include <fcntl.h>
+#include "femu_ref.h"
 #include <unistd.h>
 #include <stdarg.h>
 
@@ -98,7 +99,7 @@ _Static_assert(FEMU_ST_UPLOAD_FREE == 0 && FEMU_ST_UPLOAD_ACTIVE == 1 && FEMU_ST
 
 struct femu_storage_blob {
   femu_btree_attachment_t attachment;
-  size_t references;
+  femu_ref_t references;
   int fd;
   size_t len;
   char path[];

@@ -17,7 +17,7 @@ static uint64_t quota_weight(femu_slice_t key, femu_slice_t val) {
 }
 
 uint64_t femu_storage_quota_stored_bytes(const femu_cow_btree_t *store) {
-  /* Live records sort in `[obj/, obj0)`, noncurrent ones in `[ver/, ver0)`; the tree keeps the sums of its nodes, so
-   * a write costs the nodes on its path rather than a scan of the whole store. */
-  return femu_btree_weight_sum(store, quota_weight);
+  /* Live records sort in `[obj/, obj0)`, noncurrent ones in `[ver/, ver0)`; the tree keeps the sums of its nodes in
+   * cache slot 1, so a write costs the nodes on its path rather than a scan of the whole store. */
+  return femu_btree_weight_sum_slot(store, quota_weight, 1U);
 }

@@ -18,17 +18,28 @@
 #include "femu_ps_service.h"
 #include "femu_services_internal.h"
 #include "femu_storage_config.h"
+#include "femu_shard.h"
+#include "femu_thread.h"
+#include "femu_thread_rules.h"
 
 /* Room for the connections a world's clients open, on top of its own descriptors. */
 #define WORLD_CONNECTION_RESERVE 16U
 /* The descriptors looked at when the open ones are counted: far more than a daemon near a usual limit has open. */
 #define WORLD_DESCRIPTOR_SCAN 16384U
-/* How long the root may wait while a world's loop cannot wake it (the poll backend, Windows). */
-#define WORLD_UNWATCHED_WAIT_MS 5
+/* The root must be able to render a reply even if the shard has already destroyed the server. */
+typedef struct {
+  uint16_t bound_http_port, bound_firestore_port, bound_storage_port, bound_functions_port;
+  uint16_t bound_product_port[FEMU_SERVER_MAX_PRODUCT_PORTS];
+  bool auth_disabled, storage_disabled, storage_capability_published, session_rsa, appcheck;
+  char control_token[65], project_id[64], storage_capability[33];
+  const char *storage_suffix;
+} world_view_t;
 
 typedef struct {
   uint64_t generation;
-  femu_server_t *server; /* NULL in a dead row */
+  femu_server_t *server; /* Only during construction and inline execution */
+  femu_shard_t *shard;
+  world_view_t view;
   bool on_stack;         /* One of its turns is running */
   char name[FEMU_WORLD_NAME_MAX + 1U];
 } world_row_t;
@@ -45,6 +56,8 @@ struct femu_world_set {
   uint32_t *states;  /* FEMU_WORLD_* of each row (length `cap`) */
   world_row_t *rows; /* Length `cap` */
   uint64_t last_generation;
+  size_t shard_limit, assigned;
+  femu_shard_pool_t *pool;
   size_t next_turn; /* The row the next round begins with */
   const world_context_t *running; /* The root's own state while a world runs; NULL while none does */
   char start_error[FEMU_FN_STARTUP_ERROR_CAP];
@@ -69,6 +82,10 @@ static void world_leave(struct femu_world_set *set, world_row_t *row, const worl
 }
 
 void femu_worlds_yield(femu_server_t *world) {
+  if (world->world_shard) {
+    femu_shard_yield(world);
+    return;
+  }
   femu_server_t *root = world->world_parent;
   struct femu_world_set *set = root != NULL ? root->worlds : NULL;
   if (!femu_world_may_yield(root != NULL, set != NULL && set->running != NULL)) return;
@@ -84,11 +101,65 @@ void femu_worlds_yield(femu_server_t *world) {
   if (root->stop_requested) world->stop_requested = true;
 }
 
-/* Closes the world to the outside at once. Its memory stays: a turn further out may still look at the row. */
+size_t femu_worlds_shards(const femu_server_t *root) {
+  return root->worlds ? femu_shards_started(root->worlds->pool) : 0;
+}
+
+int femu_worlds_wait(femu_server_t *root, femu_io_event_t *events, size_t cap, int timeout) {
+  if (root->worlds && root->worlds->pool)
+    return femu_shards_wait(root->worlds->pool, &root->loop, events, cap, timeout);
+  return femu_event_loop_wait(&root->loop, events, cap, timeout);
+}
+
+static void worlds_collect(struct femu_world_set *set) {
+  femu_shard_msg_t msg;
+  while (femu_shards_pop(set->pool, &msg)) {
+    if (msg.kind == SHARD_EVT_EXITED) continue;
+    world_row_t *row = &set->rows[msg.row];
+    /* A close racing fatal still has a STOPPED in flight. Keep its slot reserved until then. */
+    if (msg.kind == SHARD_EVT_FATAL && !femu_world_may_run(set->states[msg.row], false)) continue;
+    if (row->generation != msg.generation) continue;
+    if (msg.kind == SHARD_EVT_ATTACHED) {
+      set->states[msg.row] = FEMU_WORLD_LIVE;
+      continue;
+    }
+    femu_shard_retire(row->shard);
+    set->assigned--;
+    memset(row, 0, sizeof(*row));
+    set->states[msg.row] = FEMU_WORLD_DEAD;
+  }
+}
+
+static void worlds_shutdown(femu_server_t *root) {
+  struct femu_world_set *set = root->worlds;
+  femu_shards_shutdown(set->pool);
+  while (!femu_shards_finished(set->pool)) {
+    femu_shards_wait_completion(set->pool, -1);
+    worlds_collect(set);
+  }
+  femu_shards_join(set->pool, root);
+  set->pool = NULL;
+}
+
+static void worlds_drain(femu_server_t *root) {
+  worlds_collect(root->worlds);
+  if (!root->worlds->assigned) worlds_shutdown(root);
+}
+
+/* A shard acknowledges destruction. An inline turn may still hold the row until it unwinds. */
 static void world_close(femu_server_t *root, size_t i) {
   struct femu_world_set *set = root->worlds;
   if (set->states[i] == FEMU_WORLD_DRAINING) return; /* A paused turn just unwound after DELETE. */
   set->states[i] = femu_world_drain(set->states[i]);
+  if (set->rows[i].shard) {
+    femu_shard_close(set->rows[i].shard, (uint32_t)i, set->rows[i].generation);
+    while (set->states[i] == FEMU_WORLD_DRAINING) {
+      if (femu_server_stop_signalled(root)) root->stop_requested = true;
+      femu_shards_wait_completion(set->pool, 100);
+      worlds_drain(root);
+    }
+    return;
+  }
   femu_event_loop_del(&root->loop, set->rows[i].server->loop.backend_fd);
   set->rows[i].server->stop_requested = true;
   femu_server_close_endpoints(set->rows[i].server);
@@ -97,6 +168,10 @@ static void world_close(femu_server_t *root, size_t i) {
 int femu_worlds_turn_begin(femu_server_t *root, int timeout_ms) {
   struct femu_world_set *set = root->worlds;
   if (set == NULL) return timeout_ms;
+  if (set->shard_limit) {
+    if (set->pool) worlds_drain(root);
+    return timeout_ms;
+  }
   int32_t wait = timeout_ms;
   for (size_t i = 0U; i < set->cap; i++) {
     world_row_t *row = &set->rows[i];
@@ -119,6 +194,10 @@ int femu_worlds_turn_begin(femu_server_t *root, int timeout_ms) {
 void femu_worlds_turn_end(femu_server_t *root) {
   struct femu_world_set *set = root->worlds;
   if (set == NULL) return;
+  if (set->shard_limit) {
+    if (set->pool) worlds_drain(root);
+    return;
+  }
   size_t start = set->next_turn;
   set->next_turn = set->cap > 1U ? femu_world_turn_row(start, 1U, set->cap) : 0U;
   for (size_t k = 0U; k < set->cap; k++) {
@@ -135,6 +214,7 @@ void femu_worlds_turn_end(femu_server_t *root) {
 
 static void world_free(struct femu_world_set *set, size_t i) {
   world_row_t *row = &set->rows[i];
+  if (!row->server) return;
   femu_server_destroy(row->server);
   free(row->server);
   memset(row, 0, sizeof(*row));
@@ -144,6 +224,10 @@ static void world_free(struct femu_world_set *set, size_t i) {
 void femu_worlds_reap(femu_server_t *root) {
   struct femu_world_set *set = root->worlds;
   if (set == NULL) return;
+  if (set->shard_limit) {
+    if (set->pool) worlds_drain(root);
+    return;
+  }
   for (size_t i = 0U; i < set->cap; i++) {
     if (femu_world_may_free(set->states[i], root->nested_pump, root->turn_depth, set->rows[i].on_stack)) world_free(set, i);
   }
@@ -152,9 +236,8 @@ void femu_worlds_reap(femu_server_t *root) {
 void femu_worlds_destroy(femu_server_t *root) {
   struct femu_world_set *set = root->worlds;
   if (set == NULL) return;
-  for (size_t i = 0U; i < set->cap; i++) {
-    if (set->rows[i].server != NULL) world_free(set, i);
-  }
+  if (set->pool) worlds_shutdown(root);
+  for (size_t i = 0U; i < set->cap; i++) world_free(set, i);
   free(set->rows);
   free(set->states);
   free(set);
@@ -265,6 +348,9 @@ static bool worlds_ensure_set(femu_server_t *root) {
     return false;
   }
   set->cap = cap;
+  const femu_server_config_t *cfg = &root->world_config;
+  set->shard_limit = femu_world_shard_count(cfg->world_threads_auto, cfg->world_threads,
+                                             cfg->world_threads_auto ? femu_online_cpus() : 1U, (uint32_t)cap);
   root->worlds = set;
   return true;
 }
@@ -282,10 +368,46 @@ static bool start_functions(struct femu_world_set *set, world_row_t *row) {
   return started;
 }
 
+static void world_snapshot(world_view_t *v, const femu_server_t *world) {
+  v->bound_http_port = world->bound_http_port;
+  v->bound_firestore_port = world->bound_firestore_port;
+  v->bound_functions_port = world->bound_functions_port;
+  v->bound_storage_port = world->bound_storage_port;
+  memcpy(v->bound_product_port, world->bound_product_port, sizeof(v->bound_product_port));
+  v->auth_disabled = world->auth_disabled;
+  v->storage_disabled = world->services.storage_disabled;
+  v->session_rsa = world->services.profile.id_token_signing_session_rsa;
+  v->appcheck = femu_appcheck_is_served(world->services.appcheck);
+  v->storage_suffix = femu_storage_default_suffix(world->services.storage_settings);
+  v->storage_capability_published = world->storage_capability_published;
+  memcpy(v->control_token, world->control_token, sizeof(v->control_token));
+  memcpy(v->project_id, world->project_id, sizeof(v->project_id));
+  memcpy(v->storage_capability, world->storage_capability, sizeof(v->storage_capability));
+}
+
+static bool world_attach(femu_server_t *root, size_t i, uint64_t generation) {
+  struct femu_world_set *set = root->worlds;
+  if (!set->pool) set->pool = femu_shards_create(root, set->shard_limit, set->cap);
+  if (!set->pool) return false;
+  world_row_t *row = &set->rows[i];
+  row->shard = femu_shards_attach(set->pool, (uint32_t)i, generation, row->server);
+  if (!row->shard) return false;
+  row->server = NULL;
+  row->generation = generation;
+  set->assigned++;
+  while (set->states[i] == FEMU_WORLD_BUILDING) {
+    if (femu_server_stop_signalled(root)) root->stop_requested = true;
+    femu_shards_wait_completion(set->pool, 100);
+    worlds_collect(set);
+  }
+  return femu_world_handle_live(set->states[i], row->generation, generation);
+}
+
 uint32_t femu_worlds_create(femu_server_t *root, femu_slice_t name, uint32_t functions, femu_world_ref_t *out) {
   out->generation = 0U;
   /* A paused request may have swapped in a tenant store. A worker start also owns the generation and error buffer. */
   if (root->nested_pump && root->world_parent == NULL) return FEMU_WORLD_BUSY;
+  if (root->worlds && root->worlds->pool) worlds_drain(root);
   uint32_t admit = admit_world(root, functions);
   if (admit != FEMU_WORLD_ADMIT_OK) return admit;
   if (!worlds_ensure_set(root)) return FEMU_WORLD_CREATE_FAILED;
@@ -302,18 +424,26 @@ uint32_t femu_worlds_create(femu_server_t *root, femu_slice_t name, uint32_t fun
   bool rules_ready, wanted = femu_world_runs_functions(root->fn_rt != NULL, functions);
   bool made = femu_server_init_world(row->server, root, wanted, &rules_ready);
   bool watched = made && inherit_debug_tokens(row->server, root) &&
-                 (row->server->loop.backend_fd < 0 ||
+                 (set->shard_limit || row->server->loop.backend_fd < 0 ||
                   femu_event_loop_add(&root->loop, row->server->loop.backend_fd, FEMU_EV_READ, FEMU_WORLD_LOOP_TAG));
   /* Start only once all other resources are ready. The caller still has to deliver the creation reply. */
   bool started = watched && wanted && start_functions(set, row);
-  set->states[i] = femu_world_publish(set->states[i], rules_ready, watched, wanted, started);
-  if (set->states[i] != FEMU_WORLD_LIVE) {
-    if (watched) femu_event_loop_del(&root->loop, row->server->loop.backend_fd);
+  uint32_t publish = femu_world_publish(set->states[i], rules_ready, watched, wanted, started);
+  if (publish != FEMU_WORLD_LIVE) {
+    set->states[i] = publish;
+    if (watched && !set->shard_limit) femu_event_loop_del(&root->loop, row->server->loop.backend_fd);
     if (made) femu_server_destroy(row->server); /* Otherwise its start has cleaned up behind itself. */
     free(row->server);
     memset(row, 0, sizeof(*row));
     return watched && wanted ? FEMU_WORLD_START_FAILED : FEMU_WORLD_CREATE_FAILED;
   }
+  world_snapshot(&row->view, row->server);
+  if (set->shard_limit && !world_attach(root, i, generation)) {
+    if (set->pool && !set->assigned) worlds_shutdown(root);
+    world_free(set, i);
+    return FEMU_WORLD_CREATE_FAILED;
+  }
+  set->states[i] = publish;
   set->last_generation = row->generation = generation;
   if (name.len > 0U && name.len < sizeof(row->name)) memcpy(row->name, name.ptr, name.len);
   else (void)snprintf(row->name, sizeof(row->name), "w%llu", (unsigned long long)generation);
@@ -369,16 +499,16 @@ static void put_endpoint(femu_sbuf_t *b, const char *key, uint16_t port) {
   (void)femu_sbuf_puts(b, text);
 }
 
-static uint16_t storage_port(const femu_server_t *world) {
-  if (world->services.storage_disabled) return 0U;
+static uint16_t storage_port(const world_view_t *world) {
+  if (world->storage_disabled) return 0U;
   return world->bound_storage_port != 0U ? world->bound_storage_port : world->bound_firestore_port;
 }
 
-static uint16_t auth_port(const femu_server_t *world) { return world->auth_disabled ? 0U : world->bound_http_port; }
+static uint16_t auth_port(const world_view_t *world) { return world->auth_disabled ? 0U : world->bound_http_port; }
 
 /* The members every answer has: the id, the label, the state and where the services listen. Never a secret. */
 static void put_world(femu_sbuf_t *b, const world_row_t *row, const char *state) {
-  const femu_server_t *world = row->server;
+  const world_view_t *world = &row->view;
   char id[32];
   (void)snprintf(id, sizeof(id), "\"id\":\"w%llu\"", (unsigned long long)row->generation);
   (void)femu_sbuf_puts(b, id);
@@ -415,7 +545,7 @@ static void put_host(femu_sbuf_t *b, const char *name, uint16_t port) {
 }
 
 /* `STORAGE_EMULATOR_HOST`, a URL that carries the world's own capability when the daemon publishes one. */
-static void put_storage_url(femu_sbuf_t *b, const femu_server_t *world) {
+static void put_storage_url(femu_sbuf_t *b, const world_view_t *world) {
   char userinfo[64] = "", text[160];
   if (storage_port(world) == 0U) return;
   if (world->storage_capability_published) (void)snprintf(userinfo, sizeof(userinfo), "fireemu:%s@", world->storage_capability);
@@ -424,7 +554,7 @@ static void put_storage_url(femu_sbuf_t *b, const femu_server_t *world) {
 }
 
 /* The variables the ready file gives for a daemon, with this world's ports and secrets. */
-static void put_environment(femu_sbuf_t *b, const femu_server_t *world) {
+static void put_environment(femu_sbuf_t *b, const world_view_t *world) {
   const char *project = world->project_id;
   char text[512];
   (void)snprintf(text, sizeof(text), "\"environment\":{\"GCLOUD_PROJECT\":\"%s\",\"GOOGLE_CLOUD_PROJECT\":\"%s\"", project, project);
@@ -443,12 +573,12 @@ static void put_environment(femu_sbuf_t *b, const femu_server_t *world) {
                    (unsigned)world->bound_product_port[FEMU_PRODUCT_EVENTARC]);
     (void)femu_sbuf_puts(b, text);
   }
-  uint16_t jwks_port = femu_selected_port(!world->services.profile.id_token_signing_session_rsa, world->bound_http_port);
+  uint16_t jwks_port = femu_selected_port(!world->session_rsa, world->bound_http_port);
   if (jwks_port) {
     (void)snprintf(text, sizeof(text), ",\"FIREEMU_AUTH_JWKS_URL\":\"http://127.0.0.1:%u/v1/jwks\"", (unsigned)jwks_port);
     (void)femu_sbuf_puts(b, text);
   }
-  if (femu_appcheck_is_served(world->services.appcheck)) {
+  if (world->appcheck) {
     put_host(b, "FIREEMU_APP_CHECK_EMULATOR_HOST", world->bound_http_port);
     (void)snprintf(text, sizeof(text), ",\"FIREEMU_APP_CHECK_JWKS_URL\":\"http://127.0.0.1:%u/v1/jwks\"", (unsigned)world->bound_http_port);
     (void)femu_sbuf_puts(b, text);
@@ -460,7 +590,7 @@ static void put_environment(femu_sbuf_t *b, const femu_server_t *world) {
     (void)snprintf(text, sizeof(text),
                    ",\"FIREBASE_CONFIG\":\"{\\\"databaseURL\\\":\\\"https://%s-default-rtdb.firebaseio.com\\\","
                    "\\\"projectId\\\":\\\"%s\\\",\\\"storageBucket\\\":\\\"%s.%s\\\"}\"",
-                   project, project, project, femu_storage_default_suffix(world->services.storage_settings));
+                   project, project, project, world->storage_suffix);
     (void)femu_sbuf_puts(b, text);
   }
   (void)femu_sbuf_put_byte(b, '}');
@@ -561,17 +691,17 @@ static bool reply_create(femu_server_t *srv, const femu_http1_req_t *req, femu_s
   (void)femu_sbuf_put_byte(&b, '{');
   put_world(&b, row, "live");
   (void)femu_sbuf_puts(&b, ",\"controlToken\":\"");
-  (void)femu_sbuf_puts(&b, row->server->control_token);
+  (void)femu_sbuf_puts(&b, row->view.control_token);
   (void)femu_sbuf_puts(&b, "\",");
-  put_environment(&b, row->server);
+  put_environment(&b, &row->view);
   (void)femu_sbuf_put_byte(&b, '}');
   (void)world_reply(srv, reply, status, "Created", &b);
   /* The pump skips this paused connection. During a cold start, re-check EOF as abandonment. */
   bool gone = functions == FEMU_WORLD_FUNCTIONS_ISOLATE && world_client_gone(client);
   if (gone || reply->status != status) {
-    /* No turn has run since publication, so no other frame can hold this row. */
+    /* The shard may already be serving this world. Wait for its acknowledgement. */
     world_close(srv, i);
-    world_free(srv->worlds, i);
+    if (row->server) world_free(srv->worlds, i);
     if (gone) return world_error(srv, reply, 503U, "Service Unavailable", "UNAVAILABLE : client disconnected");
   } else if (client != NULL) {
     client->pending_world = ref.generation;

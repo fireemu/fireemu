@@ -45,6 +45,8 @@ Functions 코드베이스는 실행 중인 서비스에 대한 동일한 에뮬�
 | `FIREEMU_BINARY_PATH` | `fireemu` 런처가 플랫폼 패키지의 바이너리 대신 이 바이너리를 실행합니다. 게시된 바이너리가 없는 플랫폼이거나 직접 빌드한 바이너리를 위한 것입니다. |
 | `FIREEMU_NODE` | Functions 코드베이스를 실행하는 Node.js 실행 파일의 절대 경로. 실행 파일의 절대 경로가 아니면 거부됩니다. 지정하지 않으면 Fireemu는 `PATH` 디렉터리(와 Volta의 디렉터리, `VOLTA_HOME` 참조)에서 `node`를 찾습니다. |
 | `FIREEMU_RUNNER_NODE`, `FIREEMU_RUNNER_PYTHON` | 번들된 것 대신 사용할 Functions 러너 스크립트(`index.mjs`, `runner.py`)의 경로. 파일이 없으면 오류입니다. |
+| `FIREEMU_MAX_WORLDS` | 데몬당 동시에 유지할 수 있는 복제 테스트 월드 최대 수(`1`~`1024`, 기본값 `32`). `daemon.maxWorlds`를 덮어씁니다. |
+| `FIREEMU_WORLD_THREADS` | 복제 테스트 월드용 온디맨드 샤드 리액터 스레드 수(`"auto"` 또는 `0`~`256`, `0`은 부모 이벤트 루프에서 인라인 실행). `daemon.worldThreads`를 덮어씁니다. |
 | `FIREEMU_WORKER_THREADS` | 비동기 워커 스레드 수, 1에서 64. 기본값: 사용 가능한 코어 수, 최대 4. |
 | `FIREEMU_MAX_BLOCKING_THREADS` | 블로킹 스레드의 상한, 1에서 512. 기본값: 64. |
 | `FIREEMU_CONTROL_TOKEN` | `fireemu doctor --connect`가 이를 제어 API의 bearer 토큰으로 보냅니다. `fireemu exec` 안에서는 이미 설정되어 있습니다. |

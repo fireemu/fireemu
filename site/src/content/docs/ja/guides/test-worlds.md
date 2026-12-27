@@ -99,7 +99,7 @@ await withTestWorld({ services: ['auth', 'firestore'] }, async (world) => {
 - `clone.dispose()`は複製を閉じます。`withClonedWorld`は、コールバックが例外を投げた場合も含め、自動的に破棄します。親を破棄したり、親の`reset()`を呼び出したりすると、その複製も破棄されます。
 - `clone.reset()`と`clone.resetState()`は、ポートを変えずに複製を作成時の状態へ戻します。
 - 1つのデーモンが持てる複製は既定で32個までです（`daemon.maxWorlds`または`FIREEMU_MAX_WORLDS`で最大1024まで変更可能）。`clone()`は親デーモンからの1世代のみに制限されており、複製したワールドに対して`clone()`を呼ぶとHTTP 409 `FAILED_PRECONDITION`が返ります。多段階のフィクスチャには、親デーモン上でのチェックポイント（`checkpoint()`/`restore()`）または再シードを使ってください。
-- 複製は親デーモンの単一イベントループを共有するため、複数の複製で重いクエリを並列実行すると互いに待たせ合います。重いテストを並列に走らせる場合は、`createTestWorld()`や`withTestWorld()`でデーモンを分けてください。
+- 複製はオンデマンドのシャードリアクタースレッドプール上で並列実行されます（`daemon.worldThreads`または`FIREEMU_WORLD_THREADS`、既定`"auto"`で最大`min(maxWorlds, clamp(cpus - 1, 1, 32))`スレッド）。複製がない通常実行時はスレッドを起動しないため単一インスタンス性能に影響はありません。決定論的なデバッグのために親デーモンの単一イベントループ上でインライン実行したい場合は、`daemon.worldThreads = 0`（または`FIREEMU_WORLD_THREADS=0`）を指定してください。
 
 ## Hostingサイトをテストする
 

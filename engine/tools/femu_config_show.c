@@ -78,6 +78,7 @@ static const struct { const char *key; const char *description; } kPriorityMetad
     {"daemon.maxConnections", "Maximum shared connections."},
     {"daemon.h2MaxConcurrentStreams", "Maximum concurrent HTTP/2 streams per connection."},
     {"daemon.maxActiveTransactions", "Maximum active Firestore transactions."},
+    {"daemon.worldThreads", "Test world reactor threads. auto follows the CPU count, 0 runs inline."},
     {"daemon.maxWorlds", "Maximum concurrent cloned test worlds (POST /v1/worlds)."},
     {"daemon.clock",
      "How the virtual clock moves. realtime runs it with real time from its start; clock:advance, clock:advanceTo and clock:set add an offset on top. frozen keeps it still until it is moved. Unset, the clock follows real time from the start time of the daemon, and a pinned daemon.clockStart (a reproducible run, which a virtual functions.clock also needs) keeps it still. This is the mode the daemon starts in: clock:freeze and clock:resume switch it while the daemon runs."},
@@ -525,6 +526,9 @@ static void show_priority(show_document_t view, const femu_config_t *cfg) {
   show_priority_number(view, "daemon.h2MaxConcurrentStreams", cfg->h2_max_concurrent_streams_env ? "explicit (FIREEMU_H2_MAX_CONCURRENT_STREAMS)" : NULL, cfg->h2_max_concurrent_streams);
   show_priority_number(view, "daemon.maxActiveTransactions", cfg->max_active_transactions_env ? "explicit (FIREEMU_MAX_ACTIVE_TRANSACTIONS)" : NULL, cfg->max_active_transactions);
   show_priority_number(view, "daemon.maxWorlds", cfg->max_worlds_env ? "explicit (FIREEMU_MAX_WORLDS)" : NULL, cfg->max_worlds);
+  const char *source = cfg->world_threads_env ? "explicit (FIREEMU_WORLD_THREADS)" : NULL;
+  if (cfg->world_threads_auto) show_priority_text(view, "daemon.worldThreads", source, "auto");
+  else show_priority_number(view, "daemon.worldThreads", source, cfg->world_threads);
   show_priority_number(view, "daemon.seed", NULL, cli_default_number(cfg->has_functions_seed, cfg->functions_seed, false, 42U));
   show_priority_time(view, "daemon.clockStart", cfg->has_clock_start, cfg->clock_start);
   show_priority_text(view, "daemon.clock", NULL, cfg->clock_frozen ? "frozen" : "realtime");

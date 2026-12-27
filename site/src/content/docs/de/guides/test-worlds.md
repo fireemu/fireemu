@@ -99,7 +99,7 @@ await withTestWorld({ services: ['auth', 'firestore'] }, async (world) => {
 - `clone.dispose()` schließt den Klon. `withClonedWorld` übernimmt das für Sie, auch wenn der Callback einen Fehler wirft. Wird die Ausgangswelt freigegeben oder ihr `reset()` aufgerufen, werden auch ihre Klone freigegeben.
 - `clone.reset()` und `clone.resetState()` versetzen den Klon auf denselben Ports in den Zustand bei seiner Erstellung zurück.
 - Ein Daemon hält standardmäßig bis zu 32 Klone (über `daemon.maxWorlds` oder `FIREEMU_MAX_WORLDS` bis 1024 konfigurierbar). `clone()` ist auf eine Generation vom Ausgangs-Daemon beschränkt: Der Aufruf von `clone()` auf einer geklonten Welt liefert HTTP 409 `FAILED_PRECONDITION`. Verwenden Sie für mehrstufige Fixtures stattdessen Checkpoints (`checkpoint()` / `restore()`) oder ein erneutes Befüllen auf dem Ausgangs-Daemon.
-- Klone teilen sich die einzelne Event-Loop des Ausgangs-Daemons. Parallele rechenintensive Abfragen über mehrere Klone hinweg blockieren sich gegenseitig; verwenden Sie für schwere parallele Tests stattdessen eigene Daemons über `createTestWorld()` oder `withTestWorld()`.
+- Klone laufen auf einem bedarfsgesteuerten Pool von Shard-Reaktor-Threads (`daemon.worldThreads` oder `FIREEMU_WORLD_THREADS`, Standard `"auto"`, bis zu `min(maxWorlds, clamp(cpus - 1, 1, 32))` Threads), sodass parallele Klone mehrere CPU-Kerne nutzen, während Läufe ohne Klone keinen Multithreading-Overhead haben. Setzen Sie `daemon.worldThreads = 0` (oder `FIREEMU_WORLD_THREADS=0`), um Klone für deterministisches Debugging inline auf der einzelnen Event-Loop des Ausgangs-Daemons auszuführen.
 
 ## Eine Hosting-Website testen
 

@@ -284,7 +284,7 @@ static const char *const k_top_level[] = {
 static const char *const k_daemon_keys[] = {
     "firestorePort", "storagePort", "httpPort", "functionsPort", "hostingPort", "eventarcPort", "tasksPort",
     "pubsubPort", "databasePort", "hubPort", "uiPort", "loggingPort", "clockStart", "clock", "callerTimes", "seed",
-    "maxConnections", "h2MaxConcurrentStreams", "maxActiveTransactions", "maxWorlds", "authProject", "authProjectNumbers"};
+    "maxConnections", "h2MaxConcurrentStreams", "maxActiveTransactions", "maxWorlds", "worldThreads", "authProject", "authProjectNumbers"};
 static const char *const k_functions_keys[] = {
     "manifest", "source", "runner", "maxGlobalConcurrency", "maxOutboxRecords", "unservedTriggers", "isolation", "authBlockingToken",
     "allowLocalhostOrigins", "passthroughEnv", "taskNameReuse", "taskDispatchDeadlineSeconds", "taskRetryDefaults", "taskRetryBackoff", "clock"};
@@ -1274,6 +1274,16 @@ static bool read_schema_numbers(cfg_ctx_t *c, const femu_json_val_t *root) {
        !read_port(c, d, "loggingPort", &cfg->has_logging_port, &cfg->logging_port) ||
        !read_port(c, d, "hubPort", &cfg->has_hub_port, &cfg->hub_port) ||
        !read_port(c, d, "uiPort", &cfg->has_ui_port, &cfg->ui_port))) return false;
+  const femu_json_val_t *threads = d ? member(d, "worldThreads") : NULL;
+  cfg->has_world_threads = threads != NULL;
+  if (threads) {
+    cfg->world_threads_auto = threads->kind == FEMU_JSON_STRING &&
+                              femu_config_same(threads->u.str_val.ptr, threads->u.str_val.len, FEMU_WORD("auto"));
+    uint64_t value = 0;
+    if (!cfg->world_threads_auto && !read_schema_number(c, threads, "daemon", "worldThreads", 0, 256, &value))
+      return false;
+    cfg->world_threads = (uint32_t)value;
+  }
   cfg->has_functions_seed = d != NULL && member(d, "seed") != NULL;
   const femu_json_val_t *records = member(member(root, "functions"), "maxOutboxRecords");
   if (records && !read_schema_number(c, records, "functions", "maxOutboxRecords", 1U, 262144U,
@@ -1382,7 +1392,7 @@ static bool read_daemon(cfg_ctx_t *c, const femu_json_val_t *root) {
   cfg->clock_frozen = state == 1U;
   static const char *const k_read[] = {"storagePort", "firestorePort", "httpPort", "functionsPort", "hostingPort", "pubsubPort",
                                        "databasePort", "hubPort", "loggingPort", "uiPort", "clockStart", "clock", "callerTimes", "authProject",
-                                       "maxConnections", "h2MaxConcurrentStreams", "maxActiveTransactions", "maxWorlds", "authProjectNumbers", "tasksPort", "eventarcPort", "seed"};
+                                       "maxConnections", "h2MaxConcurrentStreams", "maxActiveTransactions", "maxWorlds", "worldThreads", "authProjectNumbers", "tasksPort", "eventarcPort", "seed"};
   note_unimplemented(c, "daemon", d, k_read, COUNT_OF(k_read));
   return true;
 }
@@ -3278,6 +3288,7 @@ static bool config_parse_document(femu_slice_t text, bool is_toml, const char *l
     femu_profile_init(&out->profile);
     femu_profile_set(&out->profile, FEMU_PROFILE_STRICT);
     femu_profile_set_production_exact(&out->profile, false);
+    out->world_threads_auto = true;
     out->ttl_sweep_seconds = 86400;
     out->history_bytes = 1073741824;
     out->require_demo_prefix = true;

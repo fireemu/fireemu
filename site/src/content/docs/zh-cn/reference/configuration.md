@@ -31,7 +31,7 @@ Fireemu 在启动时验证该文件（包括架构无法表达的规则），遇
 | `scheduler` | 定时函数的时区、补跑和重叠 | [时间和定时函数](../../guides/time/) |
 | `pubsub`, `eventarc` | 身份验证和投递设置；`pubsub.restNegativeCache`（默认 `"off"`；`"production"` 是 strict 下的显式选择加入，重现生产环境在某个连接上表现出的、真实 `404` 之后约 10 秒的缓存 `404`；`productionExact` 不会选择它） | [Pub/Sub 和 Eventarc](../../products/pubsub-eventarc/) |
 | `appCheck` | 应用、调试令牌和强制执行 | [App Check](../../products/app-check/) |
-| `daemon` | 端口、项目、开始时间、时钟如何推进（`clock`） | [时间和定时函数](../../guides/time/) |
+| `daemon` | 端口、项目、开始时间、时钟如何推进（`clock`）、克隆测试世界数量上限（`maxWorlds`）及分片反应器线程池（`worldThreads`：`"auto"` 或 `0`..`256`） | [时间和定时函数](../../guides/time/)、[测试世界](../../guides/test-worlds/) |
 | `network` | 在环回地址以外监听（`allowNonLoopbackHosts`），以及模拟器额外应答的 `Host` 名称（`allowedHosts`，DNS 重绑定防御） | [CI 与容器](../../guides/ci-and-containers/#host-names-the-emulators-answer) |
 | `bind` | 接受，目前不起作用：守护进程绑定环回地址，`firebase.json` 中的 `emulators.<name>.host` 为每个服务设置主机 | [CI 与容器](../../guides/ci-and-containers/) |
 | `projects` | 是否只接受 `demo-` 项目 ID（`requireDemoPrefix`），以及指定其他项目的请求是被提供还是被拒绝（`unknownProjects`） | [Profile 与 productionExact](../../guides/profiles/) |

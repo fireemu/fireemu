@@ -1,0 +1,11 @@
+# Test World multi-threading and lifecycle behavior space
+WorldThreads: 0, 1, 4, auto
+Functions: none, isolate
+AppCheck: off, implicit, explicit
+Profile: strict, emulator, enterprise
+StoreState: empty, firestore, auth_tenant, storage_blob, remote_config, pubsub, rtdb_rules
+Lifecycle: normal, disconnect_building, disconnect_201_partial, delete_during_build, delete_at_cap_with_post, world_fatal, daemon_sigterm
+Backend: kqueue, epoll, poll
+
+# Enterprise index reload applies to Firestore-backed worlds
+IF [Profile] = "enterprise" THEN [StoreState] IN {"empty", "firestore"};

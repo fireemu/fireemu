@@ -505,7 +505,7 @@ static int load_configuration(execution *x) {
                 !stat(joined, &sibling) && S_ISREG(sibling.st_mode);
   if (beside) extra = "; firebase.json beside it is not loaded (the canonical configuration has no firebaseJson entry)";
   if (x->plan && !x->quiet && cli_skipped_firebase(x->config != NULL, firebase != NULL, beside))
-    femu_diagnostic_line(FEMU_SKIPPED_FIREBASE_NOTE);
+    femu_diagnostic_line("%s", FEMU_SKIPPED_FIREBASE_NOTE);
   if (config && !firebase && *cfg->firebase_json) extra = "; its firebaseJson entry was skipped (see the warning)";
   snprintf(x->description, sizeof(x->description), "%s%s%s%s%s", config ? config : "",
            config ? (implicit ? found : " (--config)") : "", config && firebase ? "; " : "",

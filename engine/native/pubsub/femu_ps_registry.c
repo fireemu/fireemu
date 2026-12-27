@@ -214,8 +214,8 @@ static size_t femu_ps_fraction_digits(uint32_t fraction, _array uint8_t *digits)
 /* --- Allocation (the test hook fails a chosen one) --- */
 
 #if defined(FEMU_TEST_ALLOC_COUNTERS)
-static size_t g_fail_at = 0U;
-static size_t g_allocs = 0U;
+static _Thread_local size_t g_fail_at = 0U;
+static _Thread_local size_t g_allocs = 0U;
 
 void femu_ps_registry_debug_fail_at(size_t n) {
   g_fail_at = n;

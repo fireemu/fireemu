@@ -28,7 +28,7 @@ JOBS ?= $(shell sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)
 PICT_CHECK := node $(CURDIR)/scripts/pict-check.mjs
 # No fused multiply-add: clang forms it on arm64 and not on x86-64, and the sums of products then differ in the last bit.
 CFLAGS ?= -std=c11 -O3 -ffp-contract=off -Wall -Wextra -Werror
-CPPFLAGS ?= -Inative/runtime -Inative/base -Inative/codec -Inative/codec/generated \
+CPPFLAGS ?= -Inative/runtime -Inative/base -Inative/os -Inative/codec -Inative/codec/generated \
             -Inative/store -Inative/json -Inative/json/generated \
             -Inative/crypto -Inative/crypto/generated \
             -Inative/io -Inative/wire -Inative/wire/generated \
@@ -41,7 +41,7 @@ LDLIBS += -lz
 
 BASE_SRCS := native/base/femu_arena.c native/base/femu_format.c native/base/femu_utf8.c native/base/femu_dec2flt.c
 # The Unicode property table, shared by the Firestore pipeline and Remote Config.
-BASE_SRCS += native/base/femu_unicode_props.c
+BASE_SRCS += native/base/femu_unicode_props.c native/base/femu_ref.c native/os/femu_thread.c native/os/femu_spawn.c
 CODEC_SRCS := native/codec/generated/FemuPbWire.c native/codec/femu_order_key.c
 CODEC_SRCS += native/codec/femu_pb_diag.c
 STORE_SRCS := native/store/femu_cow_btree.c
@@ -51,11 +51,12 @@ JSON_SRCS += native/json/femu_google_json.c
 CRYPTO_SRCS := native/crypto/generated/FemuCrypto.c native/crypto/femu_crypto.c
 # Imported password hashes (accounts:batchCreate with a hashAlgorithm).
 CRYPTO_SRCS += native/crypto/femu_pwhash.c
-IO_SRCS := native/io/femu_clock.c native/io/femu_event_loop.c native/io/femu_server.c native/io/femu_hub.c
+IO_SRCS := native/io/femu_clock.c native/io/femu_event_loop.c native/io/femu_event_hub.c native/io/femu_server.c native/io/femu_hub.c
 WIRE_SRCS := native/wire/generated/FemuWireSpec.c native/wire/femu_wire.c
 RE2_SRCS := native/re2/generated/FemuRe2Spec.c native/re2/femu_re2.c
 CEL_SRCS := native/cel/generated/FemuCelSpec.c native/cel/femu_cel.c
 SERVICES_SRCS := native/services/generated/FemuTxAggSpec.c native/services/generated/FemuStorageAuthSpec.c native/services/femu_services.c native/services/femu_storage.c native/services/femu_auth.c native/services/femu_appcheck.c
+SERVICES_SRCS += native/services/femu_appcheck_pool.c
 SERVICES_SRCS += native/services/femu_fs_pipeline.c
 SERVICES_SRCS += native/services/femu_fs_json_syntax.c
 # The compatibility profile, the configuration file, and one file per later product unit (one per line so
@@ -68,7 +69,7 @@ IO_SRCS += native/io/femu_product_port.c
 IO_SRCS += native/io/femu_product_registry.c
 IO_SRCS += native/io/femu_control_sessions.c native/io/femu_fault_plan.c
 IO_SRCS += native/io/femu_firebase_json.c
-IO_SRCS += native/io/femu_world_clone.c
+IO_SRCS += native/io/femu_world_clone.c native/io/femu_wake.c native/io/femu_shard.c
 IO_SRCS += native/io/femu_diag_bundle.c
 SERVICES_SRCS += native/services/femu_profile.c native/services/femu_logging_emulator.c
 SERVICES_SRCS += native/services/femu_auth_public.c
@@ -170,10 +171,11 @@ LIB_SRCS += $(UI_SRCS)
 CPPFLAGS += -Inative/ui -Inative/hosting
 LIB_SRCS += native/hosting/femu_hosting.c native/hosting/femu_hosting_config.c
 
-.PHONY: all build fuzz-replay-bins test test-serial test-asan test-leaks fuzz-replay fuzz diff-test diff-test-firestore-pipeline diff-test-public-rest bench verify-fstar verify-pal verify-cbmc verify-smt verify-tla verify-pict verify-mutation verify-all verify-all-serial clean
+.PHONY: all build fuzz-replay-bins test test-serial test-asan test-tsan test-leaks fuzz-replay fuzz diff-test diff-test-firestore-pipeline diff-test-public-rest bench verify-fstar verify-pal verify-cbmc verify-smt verify-tla verify-pict verify-mutation verify-all verify-all-serial clean
 
 # ASan+UBSan build of the full test suite (any report aborts the run).
 SAN_CFLAGS ?= -std=c11 -O1 -g -ffp-contract=off -fno-omit-frame-pointer -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all
+TSAN_CFLAGS ?= -std=c11 -O1 -g -ffp-contract=off -fno-omit-frame-pointer -Wall -Wextra -Werror -fsanitize=thread
 # Sanitizer runtimes ship with the system clang on macOS; elsewhere use $(CC).
 SAN_CC ?= $(shell if [ -x /usr/bin/clang ]; then echo /usr/bin/clang; else echo $(CC); fi)
 # clang's UBSan checks 128-bit multiplications through __muloti4, which is in compiler-rt but not in the libgcc
@@ -195,7 +197,8 @@ build:
 # recompiles only the mutated file. Header dependencies come from -MMD.
 OBJ_ROOT := build/obj/$(notdir $(firstword $(CC)))
 TEST_OBJS := $(patsubst %.c,$(OBJ_ROOT)/test/%.o,$(LIB_SRCS) test/test_main.c test/test_tu_pubsub.c test/test_tu_rtdb.c test/test_tu_cov.c test/test_hosting.c test/test_functions_python.c test/test_eventarc.c)
-CLI_OBJS := $(patsubst %.c,$(OBJ_ROOT)/cli/%.o,$(LIB_SRCS) tools/femu_cli.c tools/femu_cli_exec.c tools/femu_cli_hub_clients.c tools/femu_config_show.c tools/femu_cli_help.c tools/femu_cli_init.c tools/femu_cli_doctor.c)
+CLI_SRCS := $(LIB_SRCS) tools/femu_cli.c tools/femu_cli_exec.c tools/femu_cli_hub_clients.c tools/femu_config_show.c tools/femu_cli_help.c tools/femu_cli_init.c tools/femu_cli_doctor.c
+CLI_OBJS := $(patsubst %.c,$(OBJ_ROOT)/cli/%.o,$(CLI_SRCS))
 
 # Files that run at start-up, on administrative and configuration requests or while reporting an error are compiled for
 # size (-Oz with Clang, -Os with GCC), about 1 MiB less code. The Firestore query and commit paths, the B-tree, wire,
@@ -526,7 +529,7 @@ test-re2-tables:
 test-python-runner:
 	python3 -B test/test_python_runner.py
 
-test: test-fs-grpc-wire test-report-script test-re2-tables test-python-runner check-proved-c check-cbmc-sources test-random-sources test-ps-fast-paths test-win32-poll test-event-loop-poll test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
+test: test-fs-grpc-wire test-report-script test-re2-tables test-python-runner check-proved-c check-cbmc-sources test-random-sources test-ps-fast-paths test-win32-poll test-event-loop-poll test-spawn test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
 	sh test/port-lock.sh
 	python3 -B test/run_suites_hang.py
 	@if command -v node >/dev/null 2>&1; then node --test tools/runner-node/femu_isolation.test.mjs tools/runner-node/femu_runner.test.mjs tools/runner-node/femu_task_deadline.test.mjs tools/runner-node/femu_task_identity.test.mjs tools/conformance/storage-probe-audit.test.mjs; fi
@@ -547,7 +550,7 @@ test: test-fs-grpc-wire test-report-script test-re2-tables test-python-runner ch
 	python3 -B test/test_cli_import_limits.py build/femu_cli
 	sh scripts/run-suites.sh ./build/test_main
 
-test-serial: test-fs-grpc-wire test-win32-poll test-event-loop-poll test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
+test-serial: test-fs-grpc-wire test-win32-poll test-event-loop-poll test-spawn test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
 	@if command -v node >/dev/null 2>&1; then node --test tools/runner-node/femu_isolation.test.mjs tools/runner-node/femu_runner.test.mjs tools/runner-node/femu_task_deadline.test.mjs tools/runner-node/femu_task_identity.test.mjs tools/conformance/storage-probe-audit.test.mjs; fi
 	@$(MAKE) --no-print-directory -j$(JOBS) build/test_main build/femu_cli
 	./build/test_main
@@ -571,6 +574,32 @@ build/test_main_asan: $(SAN_OBJS)
 test-asan: test-python-runner
 	@$(MAKE) --no-print-directory -j$(JOBS) build/test_main_asan build/femu_cli
 	ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 sh scripts/run-suites.sh ./build/test_main_asan
+
+TSAN_OBJ_ROOT := build/obj/tsan-$(notdir $(firstword $(SAN_CC)))
+TSAN_OBJS := $(patsubst %.c,$(TSAN_OBJ_ROOT)/%.o,$(LIB_SRCS) test/test_main.c test/test_tu_pubsub.c test/test_tu_rtdb.c test/test_tu_cov.c test/test_hosting.c test/test_functions_python.c test/test_eventarc.c)
+TSAN_CLI_OBJS := $(patsubst %.c,$(TSAN_OBJ_ROOT)/cli/%.o,$(CLI_SRCS))
+
+$(TSAN_OBJ_ROOT)/cli/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(SAN_CC) $(TSAN_CFLAGS) $(CPPFLAGS) -MMD -MP -c $< -o $@
+
+$(TSAN_OBJ_ROOT)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(SAN_CC) $(TSAN_CFLAGS) -DFEMU_TEST_ALLOC_COUNTERS=1 $(CPPFLAGS) -MMD -MP -c $< -o $@
+
+-include $(wildcard $(TSAN_OBJS:.o=.d) $(TSAN_CLI_OBJS:.o=.d))
+
+build/test_main_tsan: $(TSAN_OBJS)
+	@mkdir -p build
+	$(SAN_CC) $(TSAN_CFLAGS) $(TSAN_OBJS) $(LDFLAGS) $(LDLIBS) $(SAN_LDLIBS) -o build/test_main_tsan
+
+build/femu_cli_tsan: $(TSAN_CLI_OBJS)
+	@mkdir -p build
+	$(SAN_CC) $(TSAN_CFLAGS) $(TSAN_CLI_OBJS) $(LDFLAGS) $(LDLIBS) $(SAN_LDLIBS) -o build/femu_cli_tsan
+
+test-tsan:
+	@$(MAKE) --no-print-directory -j$(JOBS) build/test_main_tsan build/femu_cli_tsan
+	TSAN_OPTIONS=halt_on_error=1 sh scripts/run-suites.sh ./build/test_main_tsan
 
 # Runs the whole suite and fails if anything allocated is never freed (macOS: leaks --atExit; elsewhere LSan).
 test-leaks:
@@ -963,27 +992,51 @@ build/test_win32_poll: test/test_win32_poll.c native/os/femu_win32_poll_policy.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -Inative/runtime -Inative/os test/test_win32_poll.c -o $@
 
+.PHONY: test-spawn
+ifeq ($(shell uname -s),Linux)
+test-spawn: build/test_spawn_fallback
+
+build/test_spawn_fallback: test/test_spawn.c native/os/femu_spawn.c native/os/femu_spawn.h native/os/femu_spawn_rules.h native/runtime/pal.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(CPPFLAGS) -DFEMU_SPAWN_TEST_FALLBACK test/test_spawn.c native/os/femu_spawn.c $(LDFLAGS) -o $@
+endif
+
+test-spawn: build/test_spawn
+	./build/test_spawn
+ifeq ($(shell uname -s),Linux)
+	./build/test_spawn_fallback
+endif
+
+build/test_spawn: test/test_spawn.c native/os/femu_spawn.c native/os/femu_spawn.h native/os/femu_spawn_rules.h native/runtime/pal.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(CPPFLAGS) test/test_spawn.c native/os/femu_spawn.c $(LDFLAGS) -o $@
+
 # The backend Windows waits with, built and driven on this system.
 .PHONY: test-event-loop-poll
 test-event-loop-poll: build/test_event_loop_poll
 	./build/test_event_loop_poll
 
-build/test_event_loop_poll: test/test_event_loop_poll.c native/io/femu_event_loop.c $(wildcard native/io/*.h) native/runtime/pal.h
+POLL_TEST_SRCS := test/test_event_loop_poll.c native/io/femu_event_loop.c native/io/femu_event_hub.c native/io/femu_wake.c native/os/femu_spawn.c
+build/test_event_loop_poll: $(POLL_TEST_SRCS) native/os/femu_spawn.h native/os/femu_spawn_rules.h $(wildcard native/io/*.h) native/runtime/pal.h
 	@mkdir -p build
-	$(CC) $(CFLAGS) $(CPPFLAGS) -DFEMU_EVENT_LOOP_POLL test/test_event_loop_poll.c native/io/femu_event_loop.c -o $@
+	$(CC) $(CFLAGS) $(CPPFLAGS) -DFEMU_EVENT_LOOP_POLL $(POLL_TEST_SRCS) $(LDFLAGS) $(LDLIBS) -o $@
 
 # Google JSON refusal rendering is linked into tests only.
 GOOGLE_JSON_TEST := native/json/femu_google_json.c test/test_google_json.c
 GOOGLE_JSON_OBJS := $(patsubst %.c,$(OBJ_ROOT)/test/%.o,$(GOOGLE_JSON_TEST))
 GOOGLE_JSON_SAN := $(patsubst %.c,$(SAN_OBJ_ROOT)/%.o,$(GOOGLE_JSON_TEST))
+GOOGLE_JSON_TSAN := $(patsubst %.c,$(TSAN_OBJ_ROOT)/%.o,$(GOOGLE_JSON_TEST))
 # The renderer now also belongs to the production JSON sources.
 GOOGLE_JSON_OBJS := $(filter-out $(TEST_OBJS),$(GOOGLE_JSON_OBJS))
 GOOGLE_JSON_SAN := $(filter-out $(SAN_OBJS),$(GOOGLE_JSON_SAN))
+GOOGLE_JSON_TSAN := $(filter-out $(TSAN_OBJS),$(GOOGLE_JSON_TSAN))
 TEST_OBJS += $(GOOGLE_JSON_OBJS)
 SAN_OBJS += $(GOOGLE_JSON_SAN)
--include $(wildcard $(GOOGLE_JSON_OBJS:.o=.d) $(GOOGLE_JSON_SAN:.o=.d))
+TSAN_OBJS += $(GOOGLE_JSON_TSAN)
+-include $(wildcard $(GOOGLE_JSON_OBJS:.o=.d) $(GOOGLE_JSON_SAN:.o=.d) $(GOOGLE_JSON_TSAN:.o=.d))
 build/test_main build/test_main_iter: $(GOOGLE_JSON_OBJS)
 build/test_main_asan: $(GOOGLE_JSON_SAN)
+build/test_main_tsan: $(GOOGLE_JSON_TSAN)
 
 build/google_unit: $(GOOGLE_JSON_TEST) native/json/femu_google_json.h
 	@mkdir -p build
@@ -1029,13 +1082,19 @@ TOML_SRCS := native/toml/femu_toml.c
 LIB_SRCS += $(TOML_SRCS)
 TOML_TEST_OBJ := $(OBJ_ROOT)/test/native/toml/femu_toml.o
 TOML_SAN_OBJ := $(SAN_OBJ_ROOT)/native/toml/femu_toml.o
+TOML_TSAN_OBJ := $(TSAN_OBJ_ROOT)/native/toml/femu_toml.o
+TOML_TSAN_CLI_OBJ := $(TSAN_OBJ_ROOT)/cli/native/toml/femu_toml.o
 TOML_FUZZ_OBJ := $(FUZZ_OBJ_ROOT)/native/toml/femu_toml.o
 TEST_OBJS += $(TOML_TEST_OBJ)
 SAN_OBJS += $(TOML_SAN_OBJ)
--include $(TOML_CLI_OBJ:.o=.d) $(TOML_TEST_OBJ:.o=.d) $(TOML_SAN_OBJ:.o=.d) $(TOML_FUZZ_OBJ:.o=.d)
+TSAN_OBJS += $(TOML_TSAN_OBJ)
+TSAN_CLI_OBJS += $(TOML_TSAN_CLI_OBJ)
+-include $(TOML_CLI_OBJ:.o=.d) $(TOML_TEST_OBJ:.o=.d) $(TOML_SAN_OBJ:.o=.d) $(TOML_TSAN_OBJ:.o=.d) $(TOML_TSAN_CLI_OBJ:.o=.d) $(TOML_FUZZ_OBJ:.o=.d)
 build/femu_cli build/conformance/toml_raw_dump: $(TOML_CLI_OBJ)
+build/femu_cli_tsan: $(TOML_TSAN_CLI_OBJ)
 build/test_main build/test_main_iter: $(TOML_TEST_OBJ)
 build/test_main_asan: $(TOML_SAN_OBJ)
+build/test_main_tsan: $(TOML_TSAN_OBJ)
 $(addprefix build/fuzz/replay_,$(FUZZ_TARGETS)): $(TOML_FUZZ_OBJ)
 $(patsubst test/conformance/%.c,build/conformance/%,$(filter-out test/conformance/json_esf_driver.c test/conformance/toml_library_driver.c,$(wildcard test/conformance/*_driver.c))): $(TOML_CLI_OBJ)
 

@@ -11,6 +11,7 @@
 #include "femu_svc_limits.h"
 #include "femu_svc_status.h"
 #include "femu_clock.h"
+#include "femu_ref.h"
 #include "femu_cow_btree.h"
 #include "femu_crypto.h"
 #include "femu_diag_log.h"
@@ -550,6 +551,7 @@ typedef struct {
   uint64_t fs_sample_seed;
   bool fs_sample_seed_set;
   const femu_json_val_t *fs_text_indexes;
+  struct femu_fs_text_catalog *fs_text_catalog;
   /* Only the single-threaded server event loop may check and consume this one-time notice. */
   bool fs_lexical_note_pending;
   bool fs_edition_note_pending; /* The next pipeline refused by the Standard edition explains firestore.edition. */
@@ -612,6 +614,15 @@ typedef struct {
    * clone names the parent's port. Empty on an ordinary server, whose links are answered as they were made. */
   char auth_link_host[64];
 } femu_services_t;
+
+typedef struct femu_fs_text_catalog {
+  femu_ref_t refs;
+  femu_arena_t arena;
+  femu_json_val_t catalog;
+} femu_fs_text_catalog_t;
+
+femu_fs_text_catalog_t *femu_fs_text_catalog_retain(femu_fs_text_catalog_t *cat);
+void femu_fs_text_catalog_release(femu_fs_text_catalog_t *cat);
 
 /* Makes `child`, freshly initialized over the empty tree `store`, a copy of `parent` for a test world
  * (`femu_world_clone.h`). Every tree is shared copy-on-write and no node is copied; rulesets are compiled again, so

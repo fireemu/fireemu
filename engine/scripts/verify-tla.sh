@@ -1184,6 +1184,31 @@ schedule_tlc MissingParents "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation MissingParents trackparents Serializable
 schedule_tlc AppCheckReplay "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AppCheckReplay skiprecord ReplayReported
+schedule_tlc WorldEventRegistration "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation WorldEventRegistration raw_fd_token EventNamesLiveRegistration
+schedule_tlc_violation WorldEventRegistration keep_ready_on_del ReadyListIsLive
+schedule_tlc WorldShardReentry "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation WorldShardReentry EarlyPublish PublishedAfterAttach
+schedule_tlc_violation WorldShardReentry SkipSibling SiblingCanRun
+schedule_tlc_violation WorldShardReentry EarlyFree NoFreeOnStack
+schedule_tlc_violation WorldShardReentry ResetShared SharedUntilLastJoin
+schedule_tlc_violation WorldShardReentry SkipDrain AncestorCanDrain
+schedule_tlc_violation WorldShardReentry IgnoreCap BoundedDepth
+schedule_tlc WorldShardQueue "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation WorldShardQueue no_recheck NoLostWakeup
+schedule_tlc_violation WorldShardQueue arm_after_check NoLostWakeup
+schedule_tlc_violation WorldShardQueue small_capacity NeverFull
+schedule_tlc_violation WorldShardQueue join_before_drain JoinedAfterDrain
+
+schedule_tlc WorldCowOwnership "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation WorldCowOwnership check_leaf_only WriterIsExclusive
+schedule_tlc_violation WorldCowOwnership decrement_then_read FreedOnce
+schedule_tlc_violation WorldCowOwnership keep_weight WeightMatchesContents
+schedule_tlc CelShared "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation CelShared missing_retain Lifetime
+schedule_tlc_violation CelShared shared_counts Isolated
+schedule_tlc WorldKeyPool "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation WorldKeyPool reuse_key KeyUsedOnce
 # femu-registry-end
 if [ "$TLA_SELECTED" -eq 0 ]; then
   echo "verify-tla: shard $TLA_SHARD/$TLA_SHARDS holds none of the $TLA_ENTRIES registered configurations" >&2

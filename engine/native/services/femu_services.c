@@ -869,8 +869,10 @@ const femu_cel_ruleset_t *femu_services_firestore_ruleset(const femu_services_t 
   return policy == 2U ? svc->active_rules : NULL;
 }
 
-/* Compiles `rules_source` (empty: no ruleset) under the profile's meaning of lone surrogates, with a copy of it. */
+/* A fork may reuse the parent's program. Keep mutable service source buffers independent.
+ * Bucket targets only need the source view owned by the program. */
 static femu_cel_err_t fs_compile_ruleset(const femu_services_t *svc,
+                                         const femu_cel_ruleset_t *parent,
                                          femu_slice_t rules_source,
                                          femu_cel_ruleset_t **out_rules,
                                          char **out_source,
@@ -878,12 +880,18 @@ static femu_cel_err_t fs_compile_ruleset(const femu_services_t *svc,
                                          uint32_t *out_col,
                                          femu_cel_report_t *report) {
   *out_rules = NULL;
-  *out_source = NULL;
+  if (out_source) *out_source = NULL;
   if (rules_source.len == 0U) return FEMU_CEL_OK;
   bool strict = svc->profile.lone_surrogates == FEMU_LONE_SURROGATES_PRODUCTION;
-  femu_cel_err_t err = report ? femu_cel_compile_report(rules_source, strict, out_rules, report)
-                              : femu_cel_compile_lone(rules_source, strict, out_rules, out_line, out_col);
-  if (err != FEMU_CEL_OK) return err;
+  if (femu_cel_program_matches(parent, rules_source, strict)) {
+    *out_rules = femu_cel_ruleset_clone_shared(parent);
+    if (!*out_rules) return FEMU_CEL_ERR_OOM;
+  } else {
+    femu_cel_err_t err = report ? femu_cel_compile_report(rules_source, strict, out_rules, report)
+                                : femu_cel_compile_lone(rules_source, strict, out_rules, out_line, out_col);
+    if (err != FEMU_CEL_OK) return err;
+  }
+  if (!out_source) return FEMU_CEL_OK;
   size_t bytes = (size_t)femu_svc_finish_size(false, rules_source.len, SIZE_MAX);
   char *copy = bytes ? (char *)malloc(bytes) : NULL;
   if (copy == NULL) {
@@ -954,7 +962,7 @@ static femu_cel_err_t fs_load_database_rules(femu_services_t *svc, femu_slice_t 
     return FEMU_CEL_ERR_SYNTAX;
   femu_cel_ruleset_t *rules = NULL;
   char *source = NULL;
-  femu_cel_err_t err = fs_compile_ruleset(svc, rules_source, &rules, &source, out_line, out_col, report);
+  femu_cel_err_t err = fs_compile_ruleset(svc, NULL, rules_source, &rules, &source, out_line, out_col, report);
   if (err != FEMU_CEL_OK) return err;
   if (!fs_db_ruleset_store(svc, project, database, declare, rules, source, rules_source.len)) {
     femu_cel_destroy(rules);
@@ -1037,9 +1045,9 @@ rules_snapshot_t *rules_snapshot_prepare(const femu_services_t *svc, const rules
     next->storage_len = saved ? saved->storage_len : svc->storage_rules_source_len;
     const char *fs = saved ? saved->fs_source : svc->active_rules_source;
     const char *storage = saved ? saved->storage_source : svc->storage_rules_source;
-    if (fs_compile_ruleset(svc, femu_slice_from_bytes((const uint8_t *)fs, next->fs_len),
+    if (fs_compile_ruleset(svc, NULL, femu_slice_from_bytes((const uint8_t *)fs, next->fs_len),
                            &next->firestore, &next->fs_source, NULL, NULL, NULL) != FEMU_CEL_OK ||
-        fs_compile_ruleset(svc, femu_slice_from_bytes((const uint8_t *)storage, next->storage_len),
+        fs_compile_ruleset(svc, NULL, femu_slice_from_bytes((const uint8_t *)storage, next->storage_len),
                            &next->storage, &next->storage_source, NULL, NULL, NULL) != FEMU_CEL_OK) goto fail;
   }
   for (unsigned pass = 0U; pass < (saved ? 2U : 1U); pass++) {
@@ -1065,7 +1073,7 @@ rules_snapshot_t *rules_snapshot_prepare(const femu_services_t *svc, const rules
         next->count++;
         continue;
       }
-      if (fs_compile_ruleset(svc, femu_slice_from_bytes((const uint8_t *)src->source, src->source_len),
+      if (fs_compile_ruleset(svc, NULL, femu_slice_from_bytes((const uint8_t *)src->source, src->source_len),
                              &dst->rules, &dst->source, NULL, NULL, NULL) != FEMU_CEL_OK) goto fail;
       next->count++;
       next->owned++;
@@ -1087,7 +1095,7 @@ static void storage_targets_free(femu_storage_targets_t *targets) {
   free(targets);
 }
 
-/* The CLI owns the compiled target rulesets, so a world compiles its own from the source each of them keeps. */
+/* The CLI owns the parent handles. The world owns its handles and their program references. */
 static bool fork_storage_targets(femu_services_t *child, const femu_storage_targets_t *from) {
   if (from == NULL) return true;
   femu_storage_targets_t *to = calloc(1U, sizeof(*to));
@@ -1095,24 +1103,27 @@ static bool fork_storage_targets(femu_services_t *child, const femu_storage_targ
   child->storage_targets_owned = to;
   to->count = from->count;
   memcpy(to->bindings, from->bindings, sizeof(to->bindings));
-  bool strict = child->profile.lone_surrogates == FEMU_LONE_SURROGATES_PRODUCTION;
   for (size_t i = 0U; i < FEMU_STORAGE_RULE_TARGETS; i++) {
     if (from->rules[i] == NULL) continue;
     const femu_cel_coverage_t *coverage = femu_cel_coverage(from->rules[i], FEMU_CEL_SERVICE_STORAGE);
     femu_slice_t source = coverage != NULL ? coverage->storage_source : femu_slice_from_bytes(NULL, 0U);
-    if (source.ptr == NULL || femu_cel_compile_lone(source, strict, &to->rules[i], NULL, NULL) != FEMU_CEL_OK) return false;
+    if (!source.ptr || !source.len ||
+        fs_compile_ruleset(child, from->rules[i], source, &to->rules[i], NULL, NULL, NULL, NULL) != FEMU_CEL_OK)
+      return false;
   }
   child->storage_targets = to;
   return true;
 }
 
-/* Every ruleset is compiled again: the counters and traces of a compiled one belong to the world it judges for. */
+/* Every world starts with empty counters and traces, even when its program is shared. */
 static bool fork_rules(femu_services_t *child, const femu_services_t *parent) {
   const femu_slice_t firestore = femu_slice_from_bytes((const uint8_t *)parent->active_rules_source, parent->active_rules_source_len);
   const femu_slice_t storage = femu_slice_from_bytes((const uint8_t *)parent->storage_rules_source, parent->storage_rules_source_len);
-  if (fs_compile_ruleset(child, firestore, &child->active_rules, &child->active_rules_source, NULL, NULL, NULL) != FEMU_CEL_OK) return false;
+  if (fs_compile_ruleset(child, parent->active_rules, firestore, &child->active_rules, &child->active_rules_source,
+                          NULL, NULL, NULL) != FEMU_CEL_OK) return false;
   child->active_rules_source_len = firestore.len;
-  if (fs_compile_ruleset(child, storage, &child->storage_rules, &child->storage_rules_source, NULL, NULL, NULL) != FEMU_CEL_OK) return false;
+  if (fs_compile_ruleset(child, parent->storage_rules, storage, &child->storage_rules, &child->storage_rules_source,
+                          NULL, NULL, NULL) != FEMU_CEL_OK) return false;
   child->storage_rules_source_len = storage.len;
   /* A loaded ruleset without a kept source could only be left out, which would serve the world without it. */
   if (femu_world_part(parent->active_rules != NULL, child->active_rules != NULL) == FEMU_WORLD_PART_MISSING ||
@@ -1121,8 +1132,8 @@ static bool fork_rules(femu_services_t *child, const femu_services_t *parent) {
     const femu_fs_database_ruleset_t *from = &parent->fs_db_rulesets[i];
     femu_cel_ruleset_t *rules = NULL;
     char *source = NULL;
-    if (fs_compile_ruleset(child, femu_slice_from_bytes((const uint8_t *)from->source, from->source_len), &rules, &source,
-                           NULL, NULL, NULL) != FEMU_CEL_OK) return false;
+    if (fs_compile_ruleset(child, from->rules, femu_slice_from_bytes((const uint8_t *)from->source, from->source_len),
+                           &rules, &source, NULL, NULL, NULL) != FEMU_CEL_OK) return false;
     if (femu_world_part(from->rules != NULL, rules != NULL) == FEMU_WORLD_PART_MISSING ||
         !fs_db_ruleset_store(child, femu_slice_from_bytes((const uint8_t *)from->project, from->project_len),
                              femu_slice_from_bytes((const uint8_t *)from->database, from->database_len), from->declared,
@@ -1177,13 +1188,26 @@ static void fork_scalars(femu_services_t *child, const femu_services_t *parent) 
   memcpy(child->storage_noted, parent->storage_noted, sizeof(child->storage_noted));
 }
 
+femu_fs_text_catalog_t *femu_fs_text_catalog_retain(femu_fs_text_catalog_t *cat) {
+  if (cat != NULL) femu_ref_retain(&cat->refs);
+  return cat;
+}
+
+void femu_fs_text_catalog_release(femu_fs_text_catalog_t *cat) {
+  if (cat == NULL) return;
+  if (!femu_ref_release(&cat->refs)) return;
+  femu_arena_destroy(&cat->arena);
+  free(cat);
+}
+
 bool femu_services_fork(femu_services_t *child, const femu_services_t *parent, femu_slice_t project_id) {
   fork_scalars(child, parent);
   child->project_id = project_id;
   child->profile = parent->profile; /* Its slices are startup definitions that outlive every world. */
   child->profile.auth_sessions = NULL;
   child->storage_settings = parent->storage_settings;
-  child->fs_text_indexes = parent->fs_text_indexes;
+  child->fs_text_catalog = femu_fs_text_catalog_retain(parent->fs_text_catalog);
+  child->fs_text_indexes = child->fs_text_catalog != NULL ? &child->fs_text_catalog->catalog : parent->fs_text_indexes;
   memcpy(child->password_secret_buf, parent->password_secret_buf, sizeof(child->password_secret_buf));
 
   if (!fork_rules(child, parent)) return false;
@@ -1227,6 +1251,9 @@ size_t femu_services_clear_missing(femu_services_t *svc, const char *project) {
 void femu_services_destroy(femu_services_t *svc) {
   if (svc == NULL) return;
   (void)femu_services_clear_missing(svc, NULL);
+  femu_fs_text_catalog_release(svc->fs_text_catalog);
+  svc->fs_text_catalog = NULL;
+  svc->fs_text_indexes = NULL;
   femu_diag_log_destroy(&svc->denials);
   detach_listeners(svc);
   femu_storage_clear_uploads(svc);
@@ -1570,7 +1597,7 @@ static femu_cel_err_t fs_set_default_rules(femu_services_t *svc, femu_slice_t ru
   if (svc == NULL) return FEMU_CEL_ERR_SYNTAX;
   femu_cel_ruleset_t *compiled = NULL;
   char *scopy = NULL;
-  femu_cel_err_t err = fs_compile_ruleset(svc, rules_source, &compiled, &scopy, out_line, out_col, report);
+  femu_cel_err_t err = fs_compile_ruleset(svc, NULL, rules_source, &compiled, &scopy, out_line, out_col, report);
   if (err != FEMU_CEL_OK) return err;
 
   if (svc->active_rules != NULL) {
@@ -1600,7 +1627,7 @@ femu_cel_err_t femu_services_set_storage_rules(femu_services_t *svc,
   if (svc == NULL) return FEMU_CEL_ERR_SYNTAX;
   femu_cel_ruleset_t *compiled = NULL;
   char *scopy = NULL;
-  femu_cel_err_t err = fs_compile_ruleset(svc, rules_source, &compiled, &scopy, out_line, out_col, NULL);
+  femu_cel_err_t err = fs_compile_ruleset(svc, NULL, rules_source, &compiled, &scopy, out_line, out_col, NULL);
   if (err != FEMU_CEL_OK) return err;
   femu_cel_destroy(svc->storage_rules);
   free(svc->storage_rules_source);

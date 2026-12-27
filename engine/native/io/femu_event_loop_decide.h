@@ -7,6 +7,13 @@
 #include <stdint.h>
 #include "pal.h"
 
+/* Loopback wake listener accepts only the peer address and port of its own connector. */
+static inline bool femu_wake_peer_matches(uint32_t addr, uint16_t port, uint32_t local_addr, uint16_t local_port)
+  _ensures(return == (addr == local_addr && port == local_port))
+{
+  return addr == local_addr && port == local_port;
+}
+
 /* The event mask (FEMU_EV_READ 1, WRITE 2, EOF 4, ERROR 8) of what a backend reported. */
 static inline uint32_t femu_evl_mask(bool readable, bool writable, bool eof, bool error)
   _ensures(return <= 15)

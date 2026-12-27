@@ -138,6 +138,8 @@ typedef struct {
   size_t max_active_tx;
   /* Maximum concurrent cloned test worlds (`0` = FEMU_WORLDS_DEFAULT_MAX = 32, max FEMU_WORLDS_HARD_MAX = 1024). */
   uint32_t max_worlds;
+  uint32_t world_threads;
+  bool world_threads_auto;
   /* Concurrent HTTP/2 streams per connection of the shared ports (`0` = FEMU_H2_MAX_CONCURRENT_STREAMS). */
   uint32_t h2_max_concurrent_streams;
   femu_server_product_port_t product_ports[FEMU_SERVER_MAX_PRODUCT_PORTS];
@@ -370,6 +372,8 @@ typedef struct femu_server {
    * owns only `world_appcheck_json`. `turn_depth` counts this server's own reactor turns on the stack. */
   struct femu_world_set *worlds;
   struct femu_server *world_parent;
+  struct femu_shard *world_shard;
+  uint64_t missed_wakeups; /* Aggregated after joining each pool. */
   femu_server_config_t world_config;
   char *world_appcheck_json;
   unsigned world_appcheck_targets;
@@ -402,7 +406,11 @@ typedef struct femu_server {
   bool require_control_auth;
   bool non_loopback_control_auth;
   femu_host_policy_t host_policy;
+#ifdef C2PULSE
   bool stop_requested;
+#else
+  _Atomic bool stop_requested;
+#endif
   int stop_signal;
   /* Set while the Functions worker is loading: the data and Functions listeners accept nothing, so no Auth
    * or Firestore request is served before Blocking Auth hooks and triggers are registered. Connections wait
@@ -558,6 +566,7 @@ bool femu_server_init_world(femu_server_t *child, femu_server_t *parent, bool fu
 bool femu_server_start_world_functions(femu_server_t *world, char *err, size_t err_cap);
 /* The two halves of a reactor turn: what is due before waiting, with the wait it allows, and the wait with everything it
  * brings. `false`: the server stops. */
+bool femu_server_stop_signalled(const femu_server_t *srv);
 bool femu_server_turn_begin(femu_server_t *srv, int *timeout_ms);
 bool femu_server_turn_end(femu_server_t *srv, int timeout_ms);
 /* Closes the server's listeners and connections and keeps its state. */
@@ -592,6 +601,7 @@ void femu_server_send_conn_json_cors(femu_server_t *srv,
 void femu_server_notify_rc_streams(femu_server_t *srv);
 void femu_server_sync_conn_events(femu_server_t *srv, femu_conn_t *c);
 void femu_server_resume_conn(femu_server_t *srv, femu_conn_t *c);
+void femu_server_drain_ready(femu_server_t *srv);
 void femu_server_pump_reentrant_once(femu_server_t *srv, int timeout_ms);
 
 /* Helpers for the product ports (`femu_product_port.c`): queue bytes without flushing (false once the connection

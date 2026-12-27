@@ -56,14 +56,43 @@ static int up_configure_indexes(femu_services_t *svc, up_owned_t *owner, size_t 
     memcpy(items + offset, parts[i]->u.array_val.items, parts[i]->u.array_val.count * sizeof(*items));
     offset += parts[i]->u.array_val.count;
   }
+  /* Publish an immutable, self-contained reference-counted catalog snapshot so live Test Worlds
+   * retain their own generation without UAF when the parent reloads an index file. */
+  femu_json_val_t tmp_catalog = {.kind = FEMU_JSON_ARRAY, .u.array_val = {items, count}};
+  femu_fs_text_catalog_t *cat = calloc(1U, sizeof(*cat));
+  bool cat_ok = false;
+  if (cat != NULL && femu_arena_init(&cat->arena, 65536U)) {
+    femu_ref_init(&cat->refs, 1U);
+    if (count == 0U) {
+      cat->catalog = (femu_json_val_t){.kind = FEMU_JSON_ARRAY, .u.array_val = {NULL, 0U}};
+      cat_ok = true;
+    } else {
+      femu_slice_t serialized = {0};
+      cat_ok = femu_json_write(&tmp_catalog, &cat->arena, &serialized) == FEMU_JSON_OK &&
+               femu_json_parse(serialized, &cat->arena, &cat->catalog) == FEMU_JSON_OK;
+    }
+  }
+  if (!cat_ok) {
+    if (cat != NULL) {
+      femu_arena_destroy(&cat->arena);
+      free(cat);
+    }
+    snprintf(reason, cap, "%s: out of memory", path);
+    femu_arena_destroy(&next.arena);
+    return 2;
+  }
   if (!up_install_indexes(svc, db, source, path, reason, cap)) {
+    femu_fs_text_catalog_release(cat);
     femu_arena_destroy(&next.arena);
     return 1;
   }
   femu_arena_destroy(&owner->text_files[slot].arena);
   owner->text_files[slot] = next;
-  owner->catalog = (femu_json_val_t){.kind = FEMU_JSON_ARRAY, .u.array_val = {items, count}};
-  svc->fs_text_indexes = &owner->catalog;
+  owner->catalog = cat->catalog;
+  femu_fs_text_catalog_t *prev_cat = svc->fs_text_catalog;
+  svc->fs_text_catalog = cat;
+  svc->fs_text_indexes = &cat->catalog;
+  femu_fs_text_catalog_release(prev_cat);
   return 0;
 }
 

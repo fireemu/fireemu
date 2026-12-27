@@ -45,6 +45,8 @@ Functions 代码库运行时带有正在运行的服务的相同模拟器主机�
 | `FIREEMU_BINARY_PATH` | `fireemu` 启动器运行此二进制文件，而不是平台包中的二进制文件。用于没有发布二进制文件的平台，或您自己构建的二进制文件。 |
 | `FIREEMU_NODE` | 运行 Functions 代码库的 Node.js 可执行文件的绝对路径。如果不是指向可执行文件的绝对路径，则会被拒绝。未设置时，Fireemu 会在 `PATH` 目录（以及 Volta 的目录，参见 `VOLTA_HOME`）中查找 `node`。 |
 | `FIREEMU_RUNNER_NODE`, `FIREEMU_RUNNER_PYTHON` | 用于替代内置脚本的 Functions 运行器脚本（`index.mjs`、`runner.py`）的路径。文件不存在时报错。 |
+| `FIREEMU_MAX_WORLDS` | 单个守护进程可同时保持的克隆测试世界上限（`1` 至 `1024`，默认 `32`）。覆盖 `daemon.maxWorlds`。 |
+| `FIREEMU_WORLD_THREADS` | 克隆测试世界的按需分片反应器线程数（`"auto"` 或 `0` 至 `256`；`0` 表示在父事件循环中内联运行）。覆盖 `daemon.worldThreads`。 |
 | `FIREEMU_WORKER_THREADS` | 异步工作线程数，1 至 64。默认：可用核心数，最多 4。 |
 | `FIREEMU_MAX_BLOCKING_THREADS` | 阻塞线程数的上限，1 至 512。默认：64。 |
 | `FIREEMU_CONTROL_TOKEN` | `fireemu doctor --connect` 将其作为 Bearer 令牌发送给控制 API。在 `fireemu exec` 内部它已被设置。 |

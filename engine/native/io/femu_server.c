@@ -181,6 +181,7 @@ static inline uint32_t server_rbuf_append_action(size_t roff, size_t rlen, size_
 #include <netinet/in.h>
 #endif
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -204,6 +205,9 @@ static inline uint32_t server_rbuf_append_action(size_t roff, size_t rlen, size_
 #include "femu_control_sessions.h"
 #include "femu_diag_bundle.h"
 #include "femu_world_clone.h"
+#include "femu_shard.h"
+#include "femu_ref.h"
+#include "femu_event_hub.h"
 #include "femu_fault_plan.h"
 #include "femu_firestore_admin.h"
 #include "femu_tail_paths_ttl.h"
@@ -240,10 +244,15 @@ _Static_assert(FEMU_HOSTING_TAG + 65536U <= FEMU_COMPANION_TAGS, "a Hosting site
 #define H2_DEFAULT_WINDOW_SIZE 65535LL
 #define H2_MAX_WINDOW_SIZE     2147483647LL
 
-static volatile sig_atomic_t g_femu_sig_stop = 0;
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "signal stop must be lock-free");
+static _Atomic int g_femu_sig_stop = 0;
+
+static bool femu_mt_shared_active(void) {
+  return atomic_load_explicit(&g_femu_mt_shared, memory_order_relaxed);
+}
 
 static void femu_on_term_signal(int sig) {
-  g_femu_sig_stop = sig;
+  atomic_store_explicit(&g_femu_sig_stop, sig, memory_order_relaxed);
 }
 
 static femu_i128_t os_monotonic_ns(void) {
@@ -2814,7 +2823,7 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
   }
   bool is_priv_route = is_privileged_data_route(req, pe, &rp);
 
-  /* 通常表記の消去経路だけを対象とし、ルールや認証コードの管理には適用しない。 */
+  /* Match canonical wipe paths only, excluding rules and verification code management. */
   bool wipe = pe == FEMU_WIRE_OK && project_management_route(req->path_raw) && rp.custom_method.len == 0U &&
               (femu_slice_eq(req->method, femu_slice_from_cstr("DELETE")) ||
                femu_slice_eq(req->method, femu_slice_from_cstr("OPTIONS"))) &&
@@ -2950,7 +2959,7 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
       refuse_remote_firestore_change(srv, c, req)) return;
   femu_http1_req_t dispatched_buf;
   const femu_http1_req_t *dispatched_req = NULL;
-  /* ローカル消去でも検証済みの制御トークンをAuth用のownerに変換する。 */
+  /* Translate a verified control token to the Auth owner for local wipes too. */
   bool translate_token = local_wipe && request_token_matches(srv, req);
   if (!prepare_data_request(srv, c, req, is_priv_route || translate_token, &dispatched_buf, &dispatched_req)) return;
   bool auth_json = rest_has_prefix(req->path_raw, "/identitytoolkit.googleapis.com/") ||
@@ -4140,7 +4149,7 @@ static void answer_grpc_unary(femu_server_t *srv, femu_conn_t *c, femu_h2_stream
 
 static void dispatch_grpc_unary(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_t *st) {
   femu_arena_reset_state(&srv->scratch_arena);
-  /* RFC 9113 §8.1.1: if `content-length` header was sent, DATA payload sum MUST match exactly */
+  /* RFC 9113 section 8.1.1: if `content-length` header was sent, DATA payload sum MUST match exactly */
   uint8_t method = srv_method_code((const uint8_t *)st->method, st->method_len);
   uint8_t refusal = srv_grpc_unary_refusal(st->data_oom, st->data_overflow, st->has_content_length, st->total_data_seen,
                                            st->expected_content_length, method,
@@ -4355,7 +4364,7 @@ static bool complete_h2_stream_headers(femu_server_t *srv, femu_conn_t *c, femu_
     return c->active;
   }
   if (he != FEMU_WIRE_OK) {
-    /* Semantic HTTP/2 header error (`RFC 9113 §8.1.1`): `c->h2_hpack` already processed the full
+    /* Semantic HTTP/2 header error (`RFC 9113 section 8.1.1`): `c->h2_hpack` already processed the full
      * block, so reset ONLY this stream and preserve concurrent RPCs on the connection! */
     uint32_t sid = st->sid;
     h2_stream_free(srv, st);
@@ -4661,7 +4670,7 @@ static void process_h2c_buffer(femu_server_t *srv, femu_conn_t *c) {
     const uint8_t *payload = c->rbuf + c->roff + off + 9U;
     off += 9U + (size_t)fh.length;
 
-    /* RFC 9113 §3.4: client's first frame after the 24-byte preface MUST be non-ACK `SETTINGS` */
+    /* RFC 9113 section 3.4: client's first frame after the 24-byte preface MUST be non-ACK `SETTINGS` */
     if (!c->h2_client_settings_seen) {
       if (fh.type != FEMU_H2_FRAME_SETTINGS || (fh.flags & FEMU_H2_FLAG_ACK) != 0U ||
           fh.stream_id != 0U) {
@@ -4842,7 +4851,7 @@ static void process_h2c_buffer(femu_server_t *srv, femu_conn_t *c) {
           continue;
         }
         if ((fh.flags & FEMU_H2_FLAG_END_STREAM) == 0U || self_dependent) {
-          /* Trailers missing `END_STREAM` (`RFC 9113 §8.1`) or depending on their own stream: synchronize HPACK and
+          /* Trailers missing `END_STREAM` (`RFC 9113 section 8.1`) or depending on their own stream: synchronize HPACK and
            * reset the stream */
           h2_stream_free(srv, existing);
           if (!h2_discard_field_block(srv, c, fh.stream_id, fh.flags, payload + p_off, p_len,
@@ -4871,7 +4880,7 @@ static void process_h2c_buffer(femu_server_t *srv, femu_conn_t *c) {
       femu_h2_stream_t *st = self_dependent ? NULL : h2_alloc_stream(c, fh.stream_id);
       if (st == NULL) {
         /* A request depending on its own stream, or one past the concurrency limit: the block still goes through
-         * HPACK (even split across `CONTINUATION`), so active sibling RPCs are never killed (`RFC 9113 §4.3`) */
+         * HPACK (even split across `CONTINUATION`), so active sibling RPCs are never killed (`RFC 9113 section 4.3`) */
         if (!h2_discard_field_block(srv, c, fh.stream_id, fh.flags, payload + p_off, p_len,
                                     self_dependent ? FEMU_H2_PROTOCOL_ERROR : FEMU_H2_REFUSED_STREAM)) {
           return;
@@ -4930,7 +4939,7 @@ static void process_h2c_buffer(femu_server_t *srv, femu_conn_t *c) {
         send_h2_goaway(srv, c, FEMU_H2_PROTOCOL_ERROR);
         return;
       }
-      /* Enforce connection receive window BEFORE stream lookup (`RFC 9113 §6.9`) */
+      /* Enforce connection receive window BEFORE stream lookup (`RFC 9113 section 6.9`) */
       if ((int64_t)fh.length > c->h2_local_conn_window) {
         send_h2_goaway(srv, c, FEMU_H2_FLOW_CONTROL_ERROR);
         return;
@@ -5776,8 +5785,9 @@ static void accept_all(femu_server_t *srv, int listen_fd, bool is_control, bool 
     bool remote;
     int cfd;
 #ifdef __APPLE__
-    /* Darwin can dequeue the client before reporting EMFILE. Check capacity first. */
-    int probe = dup(listen_fd);
+    /* Darwin can dequeue the client before reporting EMFILE. Check capacity with CLOEXEC so
+     * concurrent worker spawns on other shards cannot inherit the probe descriptor. */
+    int probe = fcntl(listen_fd, F_DUPFD_CLOEXEC, 0);
     if (probe < 0) cfd = -1;
     else {
       close(probe);
@@ -6197,8 +6207,11 @@ static bool server_blocking_key(femu_server_t *srv, uint64_t seed) {
 /* --- The parts of a start that the daemon and a test world share --- */
 
 /* An all-zero server names no descriptor: 0 is standard input. */
-static void server_clear(femu_server_t *srv) {
+static void server_clear(femu_server_t *srv, bool root) {
+  /* Another root with running shards may still be unwinding from this signal. */
+  if (root && !femu_mt_shared_active()) atomic_store_explicit(&g_femu_sig_stop, 0, memory_order_relaxed);
   memset(srv, 0, sizeof(*srv));
+  atomic_init(&srv->stop_requested, false);
   srv->tx_contention_wait_ms = FEMU_SERVER_TX_CONTENTION_WAIT_MS;
   srv->loop.backend_fd = -1;
   srv->control_listen_fd = -1;
@@ -6232,6 +6245,8 @@ static bool server_keep_world_config(femu_server_t *srv, const femu_server_confi
   keep->storage_port_enabled = cfg->storage_port_enabled;
   keep->storage_settings = cfg->storage_settings;
   keep->max_worlds = cfg->max_worlds;
+  keep->world_threads = cfg->world_threads;
+  keep->world_threads_auto = cfg->world_threads_auto;
   static const char loopback[] = "127.0.0.1";
   memcpy(keep->hosts.firestore, loopback, sizeof(loopback));
   memcpy(keep->hosts.auth, loopback, sizeof(loopback));
@@ -6294,12 +6309,11 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
                                        femu_slice_t auth_accounts, const femu_auth_artifact_project_t *auth_settings,
                                        bool (*restore)(femu_server_t *, void *), void *context) {
   if (srv == NULL || cfg == NULL) return false;
-  server_clear(srv);
+  server_clear(srv, true);
   srv->started_ms = femu_diag_uptime_clock_ms();
 #ifdef SIGPIPE
   (void)signal(SIGPIPE, SIG_IGN);
 #endif
-  g_femu_sig_stop = 0;
 #ifdef _WIN32
   if (!femu_win_console(femu_on_term_signal)) return false;
 #else
@@ -6464,7 +6478,7 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
   }
   femu_arena_reset_state(&srv->scratch_arena);
 
-  if (!femu_event_loop_init(&srv->loop)) {
+  if (!femu_event_loop_init_direct(&srv->loop)) {
     femu_server_destroy(srv);
     return false;
   }
@@ -6872,7 +6886,7 @@ bool femu_server_start_world_functions(femu_server_t *world, char *err, size_t e
 
 bool femu_server_init_world(femu_server_t *child, femu_server_t *parent, bool functions, bool *rules_ready) {
   *rules_ready = false;
-  server_clear(child);
+  server_clear(child, false);
   child->world_parent = parent;
   child->world_config = femu_server_world_config(parent, functions);
   const femu_server_config_t *cfg = &child->world_config;
@@ -6911,7 +6925,10 @@ bool femu_server_init_world(femu_server_t *child, femu_server_t *parent, bool fu
   ok = ok && femu_rc_copy(child->remote_config, parent->remote_config) &&
        femu_host_policy_clone(&child->host_policy, &parent->host_policy) && init_appcheck(child, cfg);
   uint16_t configured[6U + FEMU_SERVER_MAX_PRODUCT_PORTS] = {0};
-  ok = ok && femu_event_loop_init(&child->loop) &&
+  /* Standalone callers may hand the child to a shard explicitly. Inline
+   * worlds in an existing set never migrate and need no registration copy. */
+  bool migratable = !parent->worlds || parent->world_config.world_threads_auto || parent->world_config.world_threads;
+  ok = ok && (migratable ? femu_event_loop_init(&child->loop) : femu_event_loop_init_direct(&child->loop)) &&
        open_listeners(child, cfg, configured, sizeof(configured) / sizeof(configured[0])) &&
        init_product_ports(child, cfg, false);
   /* The listeners queue connections in the kernel by now, and nothing accepts one before the world is published. */
@@ -6936,9 +6953,9 @@ static bool is_valid_conn_udata(const femu_server_t *srv, const void *ud) {
 
 static void resume_deferred_requests(femu_server_t *srv);
 
-void femu_server_pump_reentrant_once(femu_server_t *srv, int timeout_ms) {
+static void server_pump_reentrant(femu_server_t *srv, int timeout_ms, bool ready_only) {
   if (srv == NULL) return;
-  if (g_femu_sig_stop != 0) {
+  if (!srv->world_shard && atomic_load_explicit(&g_femu_sig_stop, memory_order_relaxed) != 0) {
     srv->stop_requested = true;
   }
   if (srv->stop_requested) return;
@@ -6949,13 +6966,22 @@ void femu_server_pump_reentrant_once(femu_server_t *srv, int timeout_ms) {
   }
   bool nested = srv->nested_pump;
   srv->nested_pump = true;
-  bool resumed_webchannel = femu_fs_webchannel_resume_pending(srv);
-  /* A request of this server that waits must not hold up the worlds beside it. */
-  int wait_ms = femu_worlds_turn_begin(srv, resumed_webchannel ? 0 : timeout_ms);
   femu_io_event_t evs[FEMU_EVENT_LOOP_MAX_EVENTS];
-  int n = srv->stop_requested ? 0
-          : femu_event_loop_wait(&srv->loop, evs, FEMU_EVENT_LOOP_MAX_EVENTS, wait_ms);
-  if (g_femu_sig_stop != 0) {
+  int n = (int)FEMU_EVENT_LOOP_MAX_EVENTS;
+  if (!ready_only) {
+    bool resumed_webchannel = femu_fs_webchannel_resume_pending(srv);
+    int wait_ms = femu_worlds_turn_begin(srv, resumed_webchannel ? 0 : timeout_ms);
+    if (srv->stop_requested) {
+      n = 0;
+    } else if (srv->loop.hub) {
+      femu_ev_member_t *member = &srv->loop.hub->members[srv->loop.hub_member];
+      if (member->ready_head != FEMU_EV_NONE) wait_ms = 0;
+      n = femu_shard_poll(srv->world_shard, wait_ms) < 0 ? -1 : (int)FEMU_EVENT_LOOP_MAX_EVENTS;
+    } else {
+      n = femu_worlds_wait(srv, evs, FEMU_EVENT_LOOP_MAX_EVENTS, wait_ms);
+    }
+  }
+  if (!srv->world_shard && atomic_load_explicit(&g_femu_sig_stop, memory_order_relaxed) != 0) {
     srv->stop_requested = true;
   }
   if (n < 0) {
@@ -6963,6 +6989,7 @@ void femu_server_pump_reentrant_once(femu_server_t *srv, int timeout_ms) {
     srv->stop_requested = true;
   }
   for (int i = 0; !srv->stop_requested && i < n; i++) {
+    if (srv->loop.hub && femu_event_loop_wait(&srv->loop, &evs[i], 1, 0) <= 0) break;
     uint64_t tag;
     bool ipv6 = femu_companion_tag((uint64_t)(uintptr_t)evs[i].user_data, TAG_COMPANION_BASE, &tag);
     void *ud = (void *)(uintptr_t)tag;
@@ -7012,17 +7039,28 @@ void femu_server_pump_reentrant_once(femu_server_t *srv, int timeout_ms) {
       }
     }
   }
-  /* Retry lock waiters and expire write tokens while the outer dispatch is still paused. */
-  srv->next_write_token_deadline_ms = 0U;
-  resume_deferred_requests(srv);
-  /* The port layer expires held REST Pulls. Pub/Sub's own tick delivers newly available messages. */
-  femu_product_port_tick(srv);
-  femu_worlds_turn_end(srv);
+  if (!ready_only) {
+    /* Retry lock waiters and expire write tokens while the outer dispatch is still paused. */
+    srv->next_write_token_deadline_ms = 0U;
+    resume_deferred_requests(srv);
+    /* The port layer expires held REST Pulls. Pub/Sub's own tick delivers newly available messages. */
+    femu_product_port_tick(srv);
+    femu_worlds_turn_end(srv);
+  }
   srv->nested_pump = nested;
   femu_arena_destroy(&srv->scratch_arena);
   srv->scratch_arena = saved_arena;
   /* Nor may a world that waits hold up the root, whose only thread it runs on. */
-  femu_worlds_yield(srv);
+  if (!ready_only) femu_worlds_yield(srv);
+}
+
+void femu_server_pump_reentrant_once(femu_server_t *srv, int timeout_ms) {
+  server_pump_reentrant(srv, timeout_ms, false);
+}
+
+/* A hub member's wait only pops its ready queue. Never poll or yield back to the shard here. */
+void femu_server_drain_ready(femu_server_t *srv) {
+  if (srv->loop.hub) server_pump_reentrant(srv, 0, true);
 }
 
 /* Resume deferred control operations and retry lock waiters. A lock waiter either succeeds, waits or is
@@ -7086,11 +7124,13 @@ static void resume_deferred_requests(femu_server_t *srv) {
 }
 
 /* A signal stops the daemon, which then destroys its worlds: a world does not read it. */
-static bool stop_signalled(const femu_server_t *srv) { return srv->world_parent == NULL && g_femu_sig_stop != 0; }
+bool femu_server_stop_signalled(const femu_server_t *srv) {
+  return srv->world_parent == NULL && atomic_load_explicit(&g_femu_sig_stop, memory_order_relaxed) != 0;
+}
 
 bool femu_server_turn_begin(femu_server_t *srv, int *timeout) {
   int timeout_ms = *timeout;
-  if (stop_signalled(srv)) {
+  if (femu_server_stop_signalled(srv)) {
     srv->stop_requested = true;
   }
   if (srv->stop_requested) {
@@ -7149,8 +7189,10 @@ bool femu_server_turn_begin(femu_server_t *srv, int *timeout) {
 
 bool femu_server_turn_end(femu_server_t *srv, int timeout_ms) {
   femu_io_event_t evs[FEMU_EVENT_LOOP_MAX_EVENTS];
-  int n = femu_event_loop_wait(&srv->loop, evs, FEMU_EVENT_LOOP_MAX_EVENTS, timeout_ms);
-  if (stop_signalled(srv)) {
+  /* Leave unhandled hub events linked so callbacks can cancel later entries in this batch. */
+  int n = srv->loop.hub ? (int)FEMU_EVENT_LOOP_MAX_EVENTS
+                        : femu_worlds_wait(srv, evs, FEMU_EVENT_LOOP_MAX_EVENTS, timeout_ms);
+  if (femu_server_stop_signalled(srv)) {
     srv->stop_requested = true;
     return false;
   }
@@ -7161,6 +7203,7 @@ bool femu_server_turn_end(femu_server_t *srv, int timeout_ms) {
   }
   for (int i = 0; i < n; i++) {
     if (srv->world_parent && srv->stop_requested) return false;
+    if (srv->loop.hub && femu_event_loop_wait(&srv->loop, &evs[i], 1, 0) <= 0) break;
     uint64_t tag;
     bool ipv6 = femu_companion_tag((uint64_t)(uintptr_t)evs[i].user_data, TAG_COMPANION_BASE, &tag);
     void *ud = (void *)(uintptr_t)tag;
@@ -7274,7 +7317,7 @@ int femu_server_run(femu_server_t *srv) {
       break;
     }
   }
-  srv->stop_signal = g_femu_sig_stop;
+  srv->stop_signal = atomic_load_explicit(&g_femu_sig_stop, memory_order_relaxed);
   return (int)srv->fatal_error;
 }
 

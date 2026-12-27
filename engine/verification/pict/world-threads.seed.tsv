@@ -1,0 +1,9 @@
+WorldThreads	Functions	AppCheck	Profile	StoreState	Lifecycle	Backend
+0	none	off	strict	empty	normal	kqueue
+auto	none	off	strict	firestore	normal	kqueue
+auto	isolate	explicit	strict	auth_tenant	normal	kqueue
+4	none	implicit	strict	storage_blob	disconnect_201_partial	epoll
+4	isolate	explicit	strict	pubsub	disconnect_building	epoll
+1	isolate	off	strict	rtdb_rules	delete_at_cap_with_post	poll
+auto	none	off	enterprise	firestore	normal	kqueue
+4	none	off	strict	remote_config	daemon_sigterm	epoll

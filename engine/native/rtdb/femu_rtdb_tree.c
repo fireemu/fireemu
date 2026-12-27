@@ -648,8 +648,8 @@ static size_t rtbdata_deepest_child(size_t deepest, size_t below)
 /* --- Allocation steps (the test hook fails a chosen one) --- */
 
 #if defined(FEMU_TEST_ALLOC_COUNTERS)
-static size_t g_fail_at = 0U;
-static size_t g_steps = 0U;
+static _Thread_local size_t g_fail_at = 0U;
+static _Thread_local size_t g_steps = 0U;
 
 void femu_rtdb_tree_debug_fail_at(size_t n) {
   g_fail_at = n;

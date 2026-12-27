@@ -4,7 +4,7 @@
 /* One record of the history. A test build can make the n-th write from now, and every one after it, fail as
  * allocations fail once memory is out (`femu_auth_tenant_debug_fail_history_write`; 0 switches it off). */
 #if defined(FEMU_TEST_ALLOC_COUNTERS) || defined(C2PULSE)
-static size_t g_tn_history_fail_in;
+static _Thread_local size_t g_tn_history_fail_in;
 void femu_auth_tenant_debug_fail_history_write(size_t nth)
   _ensures(g_tn_history_fail_in == nth)
 {
@@ -70,8 +70,8 @@ typedef struct {
   uint64_t incarnation;
 } tn_current_t;
 
-static tn_current_t g_tenant;
-static auth_tenant_scope_t *g_active_tenant_scope;
+static _Thread_local tn_current_t g_tenant;
+static _Thread_local auth_tenant_scope_t *g_active_tenant_scope;
 
 /* The running tenant is file state, so a turn of another world must neither see the one a paused request runs in nor
  * leave its own behind. */
