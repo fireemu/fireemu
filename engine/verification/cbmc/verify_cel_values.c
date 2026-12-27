@@ -49,10 +49,11 @@ void proof_cel_values(void) {
 }
 
 void proof_cel_accessors(void) {
-  femu_cel_ruleset_t rules = {0};
+  femu_cel_program_t prog = {0};
+  femu_cel_ruleset_t rules = {.program = &prog};
   femu_cel_coverage_t first, second;
   uint8_t version = nondet_u8();
-  rules.rules_version = version;
+  prog.rules_version = version;
   rules.coverage[0] = nondet_bool() ? &first : NULL;
   rules.coverage[1] = nondet_bool() ? &second : NULL;
   femu_cel_service_t service = (femu_cel_service_t)nondet_u32();
@@ -105,7 +106,7 @@ void proof_cel_scope(void) {
   };
   cel_scope_info_t scopes[] = {{UINT32_MAX}, {0U}};
   cel_index_slot_t slots[4] = {0};
-  femu_cel_ruleset_t rs = {
+  femu_cel_program_t rs = {
       .scopes = scopes, .scope_count = 2U, .fns = fns, .fn_count = 2U,
       .fn_index = {.slots = slots, .cap = 4U, .count = 2U, .off = nondet_bool()},
   };
@@ -144,7 +145,7 @@ void proof_cel_constant_intern(void) {
   cel_const_t items[3] = {0};
   cel_index_slot_t slots[4] = {0};
   bool off = nondet_bool();
-  femu_cel_ruleset_t rs = {.consts = items, .const_cap = 3U, .str_index = {.slots = slots, .cap = 4U, .off = off}};
+  femu_cel_program_t rs = {.consts = items, .const_cap = 3U, .str_index = {.slots = slots, .cap = 4U, .off = off}};
   uint32_t number = 9U, text = 9U, again = 9U;
   assert(add_const(&rs, (cel_const_t){.u.i64 = 0, .len = SIZE_MAX}, &number));
   assert(rs.str_index.count == 0U);

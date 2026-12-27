@@ -224,6 +224,7 @@ typedef struct {
   bool absent_resource_used;
 } femu_cel_eval_res_t;
 
+typedef struct femu_cel_program femu_cel_program_t;
 typedef struct femu_cel_ruleset femu_cel_ruleset_t;
 
 #define FEMU_CEL_TRACE_CAPACITY 100U
@@ -259,7 +260,7 @@ typedef struct femu_cel_coverage {
   femu_cel_counts_t *counts;
   uint64_t observations, distinct, expressions, bytes, serial, sequence;
   bool tracing;
-  femu_slice_t storage_source;
+  femu_slice_t storage_source; /* Borrowed from the program for Storage rules only. */
   uint32_t evaluated_line;
   const femu_cel_position_t *cause;
   femu_slice_t member; /* Borrowed from this ruleset's constant pool. */
@@ -272,6 +273,8 @@ femu_cel_coverage_t *femu_cel_coverage(_nullable const femu_cel_ruleset_t *rs, f
   _ensures(rs == NULL || service >= 2 ==> return == NULL)
   _ensures(rs != NULL && service < 2 ==> (_Bool)_inline_pulse($(return) == Seq.index (reveal val_rs).fld_coverage (UInt32.v $(service))));
 bool femu_cel_coverage_init(femu_cel_coverage_t *coverage, const femu_cel_ruleset_t *rules);
+/* Clear local observations and traces, retaining program views and trace settings. */
+void femu_cel_coverage_reset(femu_cel_coverage_t *coverage);
 void femu_cel_coverage_destroy(femu_cel_coverage_t *coverage);
 
 /* --- C-with-PAL verified budget, overflow-guard, & static limit kernels --- */
@@ -389,6 +392,12 @@ femu_cel_err_t femu_cel_compile_report(femu_slice_t source, bool strict, femu_ce
                                        femu_cel_report_t *report);
 bool femu_cel_render_report(const femu_cel_report_t *report, bool official, char *out, size_t capacity);
 
+/* Compare the current source and profile against the immutable compiler inputs. */
+bool femu_cel_program_matches(const femu_cel_ruleset_t *rules, femu_slice_t source, bool strict);
+
+/* Returns an independently owned ruleset with empty coverage, or NULL on failure.
+ * Keep the parent alive during cloning. Each evaluating thread needs its own coverage and arena. */
+femu_cel_ruleset_t *femu_cel_ruleset_clone_shared(const femu_cel_ruleset_t *parent);
 void femu_cel_destroy(femu_cel_ruleset_t *rules);
 
 uint8_t femu_cel_get_rules_version(_nullable const femu_cel_ruleset_t *rs)
