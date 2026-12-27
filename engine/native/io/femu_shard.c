@@ -126,7 +126,8 @@ static int shard_turn(femu_shard_t *s, bool begin, bool siblings) {
     if (!world) continue;
     if (entry->on_stack) {
       /* The current caller drains its own queue on return. Service suspended ancestors here. */
-      if (slot->generation != s->current && !entry->draining_ready && s->hub.members[i].ready_head != FEMU_EV_NONE) {
+      if (!world->stop_requested && slot->generation != s->current && !entry->draining_ready &&
+          s->hub.members[i].ready_head != FEMU_EV_NONE) {
         if (begin) {
           wait_ms = 0;
         } else {

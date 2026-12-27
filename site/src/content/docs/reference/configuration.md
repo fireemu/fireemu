@@ -31,7 +31,7 @@ Fireemu validates the file at startup, including rules the schema cannot express
 | `scheduler` | Time zone, catch-up and overlap of scheduled functions | [Time and scheduled functions](../../guides/time/) |
 | `pubsub`, `eventarc` | Authentication and delivery settings; `pubsub.restNegativeCache` (`"off"` by default; `"production"` is an explicit opt-in under strict that reproduces the roughly 10 s cached `404` after a real `404` that production showed on a connection; `productionExact` does not select it) | [Pub/Sub and Eventarc](../../products/pubsub-eventarc/) |
 | `appCheck` | Apps, debug tokens and enforcement | [App Check](../../products/app-check/) |
-| `daemon` | Ports, project, start time, how the clock moves (`clock`) | [Time and scheduled functions](../../guides/time/) |
+| `daemon` | Ports, project, start time, how the clock moves (`clock`), cloned Test World limits (`maxWorlds`) and shard reactor thread pool (`worldThreads`: `"auto"` or `0`..`256`) | [Time and scheduled functions](../../guides/time/), [Test worlds](../../guides/test-worlds/) |
 | `network` | Listening off loopback (`allowNonLoopbackHosts`), and the extra `Host` names the emulators answer (`allowedHosts`, the DNS-rebinding defence) | [CI and containers](../../guides/ci-and-containers/#host-names-the-emulators-answer) |
 | `bind` | Accepted, currently no effect: the daemon binds the loopback address, and `emulators.<name>.host` in `firebase.json` sets a host per service | [CI and containers](../../guides/ci-and-containers/) |
 | `projects` | Whether only `demo-` project IDs are accepted (`requireDemoPrefix`), and whether a request naming another project is served or refused (`unknownProjects`) | [Profiles and productionExact](../../guides/profiles/) |

@@ -31,7 +31,7 @@ Fireemu는 시작할 때 스키마로 표현할 수 없는 규칙을 포함해 �
 | `scheduler` | 예약 함수의 시간대, 따라잡기, 중첩 | [시간과 예약 함수](../../guides/time/) |
 | `pubsub`, `eventarc` | 인증 및 전달 설정. `pubsub.restNegativeCache`(기본값 `"off"`. `"production"`은 strict에서 명시적으로 선택하는 옵션으로, 프로덕션이 연결에서 보인, 실제 `404` 이후 약 10초간 캐시된 `404`를 재현합니다. `productionExact`는 이를 선택하지 않습니다) | [Pub/Sub와 Eventarc](../../products/pubsub-eventarc/) |
 | `appCheck` | 앱, 디버그 토큰, 강제 적용 | [App Check](../../products/app-check/) |
-| `daemon` | 포트, 프로젝트, 시작 시각, 시계가 이동하는 방식(`clock`) | [시간과 예약 함수](../../guides/time/) |
+| `daemon` | 포트, 프로젝트, 시작 시각, 시계가 이동하는 방식(`clock`), 복제 테스트 월드 상한(`maxWorlds`) 및 샤드 리액터 스레드 풀(`worldThreads`: `"auto"` 또는 `0`..`256`) | [시간과 예약 함수](../../guides/time/), [테스트 월드](../../guides/test-worlds/) |
 | `network` | 루프백 외의 수신 대기(`allowNonLoopbackHosts`)와, 에뮬레이터가 응답하는 추가 `Host` 이름(`allowedHosts`, DNS 리바인딩 방어) | [CI와 컨테이너](../../guides/ci-and-containers/#에뮬레이터가-응답하는-호스트-이름) |
 | `bind` | 수락되지만 현재 효과 없음: 데몬은 루프백 주소에 바인딩하며, `firebase.json`의 `emulators.<name>.host`가 서비스별 호스트를 설정합니다 | [CI와 컨테이너](../../guides/ci-and-containers/) |
 | `projects` | `demo-` 프로젝트 ID만 수락할지 여부(`requireDemoPrefix`), 그리고 다른 프로젝트를 지정한 요청을 처리할지 거부할지 여부(`unknownProjects`) | [프로필과 productionExact](../../guides/profiles/) |

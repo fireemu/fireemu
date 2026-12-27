@@ -45,6 +45,8 @@ Solo se hereda del daemon una lista corta de variables. Las credenciales se reti
 | `FIREEMU_BINARY_PATH` | El launcher `fireemu` ejecuta este binario en lugar del del paquete de la plataforma. Para una plataforma sin binario publicado, o un binario que compilaste tú. |
 | `FIREEMU_NODE` | Ruta absoluta del ejecutable de Node.js que ejecuta los codebases de Functions. Se rechaza cuando no es una ruta absoluta a un archivo ejecutable. Sin ella, Fireemu busca `node` en los directorios de `PATH` (y en los de Volta, consulta `VOLTA_HOME`). |
 | `FIREEMU_RUNNER_NODE`, `FIREEMU_RUNNER_PYTHON` | Ruta de un script ejecutor de Functions (`index.mjs`, `runner.py`) que se usa en lugar del incluido. Es un error si el archivo no existe. |
+| `FIREEMU_MAX_WORLDS` | Número máximo de mundos de prueba clonados activos por daemon (`1` a `1024`, por defecto `32`). Anula `daemon.maxWorlds`. |
+| `FIREEMU_WORLD_THREADS` | Número de hilos reactores por shard bajo demanda para mundos clonados (`"auto"` o `0` a `256`; `0` ejecuta los clones en línea en el bucle de eventos del daemon original). Anula `daemon.worldThreads`. |
 | `FIREEMU_WORKER_THREADS` | Número de hilos de trabajo asíncronos, de 1 a 64. Valor predeterminado: el número de núcleos disponibles, con un máximo de 4. |
 | `FIREEMU_MAX_BLOCKING_THREADS` | Límite superior de hilos bloqueantes, de 1 a 512. Valor predeterminado: 64. |
 | `FIREEMU_CONTROL_TOKEN` | `fireemu doctor --connect` la envía como token bearer a la API de control. Dentro de `fireemu exec` ya está definida. |

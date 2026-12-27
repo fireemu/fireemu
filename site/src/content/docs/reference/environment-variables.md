@@ -45,6 +45,8 @@ Only a short list of variables is inherited from the daemon. Credentials are wit
 | `FIREEMU_BINARY_PATH` | The `fireemu` launcher runs this binary instead of the platform package's. For a platform without a published binary, or a binary you built. |
 | `FIREEMU_NODE` | Absolute path of the Node.js executable that runs Functions codebases. Refused when it is not an absolute path to an executable file. Without it, Fireemu looks for `node` in the `PATH` directories (and Volta's, see `VOLTA_HOME`). |
 | `FIREEMU_RUNNER_NODE`, `FIREEMU_RUNNER_PYTHON` | Path of a Functions runner script (`index.mjs`, `runner.py`) to use instead of the bundled one. An error when the file does not exist. |
+| `FIREEMU_MAX_WORLDS` | Maximum number of active cloned Test Worlds per daemon (`1` to `1024`, default `32`). Overrides `daemon.maxWorlds`. |
+| `FIREEMU_WORLD_THREADS` | Number of on-demand shard reactor threads for cloned Test Worlds (`"auto"`, or `0` to `256`; `0` runs clones inline on the parent event loop). Overrides `daemon.worldThreads`. |
 | `FIREEMU_WORKER_THREADS` | Number of async worker threads, 1 to 64. Default: the number of available cores, at most 4. |
 | `FIREEMU_MAX_BLOCKING_THREADS` | Upper bound of blocking threads, 1 to 512. Default: 64. |
 | `FIREEMU_CONTROL_TOKEN` | `fireemu doctor --connect` sends it as the bearer token to the control API. Inside `fireemu exec` it is already set. |

@@ -99,7 +99,7 @@ await withTestWorld({ services: ['auth', 'firestore'] }, async (world) => {
 - `clone.dispose()` cierra el clon y `withClonedWorld` lo llama por ti, también cuando el callback lanza una excepción. Al liberar el mundo original o llamar a su `reset()` también se liberan sus clones.
 - `clone.reset()` y `clone.resetState()` devuelven el clon al estado con el que se creó, en los mismos puertos.
 - Un daemon admite hasta 32 clones por defecto (configurable hasta 1024 mediante `daemon.maxWorlds` o `FIREEMU_MAX_WORLDS`). `clone()` está limitado a una sola generación desde el daemon original: llamar a `clone()` en un mundo clonado devuelve HTTP 409 `FAILED_PRECONDITION`. Para fixtures en varias etapas, usa puntos de control (`checkpoint()` / `restore()`) o vuelve a cargar datos en el daemon original.
-- Los clones comparten el único bucle de eventos del daemon original, por lo que consultas pesadas en paralelo en varios clones compiten por el mismo hilo. Para pruebas paralelas pesadas, usa daemons separados con `createTestWorld()` o `withTestWorld()`.
+- Los clones se ejecutan en un grupo bajo demanda de hilos reactores por shard (`daemon.worldThreads` o `FIREEMU_WORLD_THREADS`, por defecto `"auto"`, escalando hasta `min(maxWorlds, clamp(cpus - 1, 1, 32))`), de modo que los clones en paralelo aprovechan varios núcleos sin añadir sobrecarga cuando no hay clones activos. Establece `daemon.worldThreads = 0` (o `FIREEMU_WORLD_THREADS=0`) para ejecutar los clones en línea en el único bucle de eventos del daemon original para depuración determinista.
 
 ## Probar un sitio de Hosting
 

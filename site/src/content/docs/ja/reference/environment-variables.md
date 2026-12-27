@@ -45,6 +45,8 @@ Functionsのコードベースは、実行中のサービスについて同じ�
 | `FIREEMU_BINARY_PATH` | `fireemu`ランチャーは、プラットフォームパッケージのバイナリの代わりに、このバイナリを実行します。公開されたバイナリのないプラットフォームや、自分でビルドしたバイナリのためのものです。 |
 | `FIREEMU_NODE` | Functionsのコードベースを実行するNode.js実行ファイルの絶対パス。実行ファイルへの絶対パスでない場合は拒否されます。指定がない場合、Fireemuは`PATH`のディレクトリ(とVoltaのディレクトリ。`VOLTA_HOME`を参照)から`node`を探します。 |
 | `FIREEMU_RUNNER_NODE`, `FIREEMU_RUNNER_PYTHON` | 同梱のものの代わりに使う、Functionsランナースクリプト(`index.mjs`、`runner.py`)のパス。ファイルが存在しない場合はエラーです。 |
+| `FIREEMU_MAX_WORLDS` | 1つのデーモンで同時に保持できる複製テストワールドの上限（`1`〜`1024`、既定`32`）。`daemon.maxWorlds`を上書き。 |
+| `FIREEMU_WORLD_THREADS` | 複製テストワールド用のオンデマンド・シャードリアクタースレッド数（`"auto"`または`0`〜`256`、`0`は親イベントループ上でインライン実行）。`daemon.worldThreads`を上書き。 |
 | `FIREEMU_WORKER_THREADS` | 非同期ワーカースレッドの数。1から64。デフォルト: 利用可能なコア数。ただし最大4。 |
 | `FIREEMU_MAX_BLOCKING_THREADS` | ブロッキングスレッドの上限。1から512。デフォルト: 64。 |
 | `FIREEMU_CONTROL_TOKEN` | `fireemu doctor --connect`は、これをコントロールAPIへのBearerトークンとして送ります。`fireemu exec`の中では、すでに設定されています。 |
