@@ -213,6 +213,7 @@ verify_kernel "femu_http_drain" "native/io/femu_server.c" \
   femu_http_drain_take femu_defer_control_request femu_http_should_close_drain femu_http_close_drain_continue femu_http_close_drain_want
 
 verify_kernel "femu_wc_listen_policy" "native/services/femu_fs_webchannel.c" femu_wc_backchannel_cursor femu_wc_continue femu_wc_window_open
+verify_kernel "femu_cel_program" "native/cel/femu_cel_program.h" femu_cel_program_can_share
 verify_kernel "femu_cel_diagnostic" "native/cel/femu_cel.h" femu_cel_primary_is_semicolon femu_cel_function_start
 verify_kernel "femu_fs_rest_json_syntax" "native/services/femu_fs_rest_json_syntax.h" \
   femu_fs_json_bare_letter femu_fs_json_digit femu_fs_json_frontend_ws femu_fs_json_missing_first_colon femu_fs_json_caret_start femu_fs_json_caret_end femu_fs_json_invalid_utf8_prefix
@@ -1661,7 +1662,7 @@ verify_kernel "femu_ps_pubcore_worker_view" "native/pubsub/femu_ps_pusher.c" wor
 verify_kernel "femu_ps_pubcore_broker_view" "native/pubsub/femu_ps_registry.c" femu_ps_registry_broker
 # Verify decisions in cel and exercise outstanding integration boundaries.
 verify_kernel "femu_cel_values" "native/cel/femu_cel.c" make_soft_err make_hard_err make_bool_val make_int_val make_float_val make_str_val make_fragment_val val_to_kleene4 kleene4_to_val
-verify_kernel "femu_cel_accessors" "native/cel/femu_cel.c" femu_cel_get_rules_version femu_cel_coverage
+verify_kernel "femu_cel_accessors" "native/cel/femu_cel_accessors_impl.h" femu_cel_get_rules_version femu_cel_coverage
 verify_kernel "femu_cel_u32_cmp" "native/cel/femu_cel.c" cel_u32_cmp
 verify_kernel "femu_cel_arithmetic" "native/cel/femu_cel_arithmetic.h" femu_cel_product femu_cel_integer_calc femu_cel_duration_scale femu_cel_duration_time
 verify_kernel "femu_cel_graph" "native/cel/femu_cel_graph.h" femu_cel_close_component

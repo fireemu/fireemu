@@ -1,4 +1,5 @@
-#include "femu_cel.h"
+#include "femu_cel_accessors_impl.h"
+#include "femu_ref.h"
 
 uint8_t femu_cel_step_kleene_binop(bool is_or, uint8_t lhs4, uint8_t rhs4)
   _requires(lhs4 <= 3U && rhs4 <= 3U)
@@ -332,7 +333,11 @@ typedef struct {
   bool off;
 } cel_index_t;
 
-struct femu_cel_ruleset {
+/* Built by one compiler. After publication only refs changes. */
+struct femu_cel_program {
+  femu_ref_t refs;
+  femu_slice_t source;
+  bool has_storage;
   femu_arena_t arena;
   uint8_t rules_version; /* `1` or `2` */
 
@@ -350,7 +355,6 @@ struct femu_cel_ruleset {
 
   femu_cel_position_t *positions;
   uint32_t expression_count, position_cap;
-  femu_cel_coverage_t *coverage[2];
   cel_bc_inst_t *code;
   uint32_t code_count;
   uint32_t code_cap;
@@ -401,7 +405,7 @@ typedef struct {
   size_t err_offset;
   femu_cel_report_t *report;
   femu_cel_diagnostic_t diagnostic;
-  femu_cel_ruleset_t *rs;
+  femu_cel_program_t *rs;
   /* The last position asked for, with its line and column counted from zero. */
   size_t seen_pos;
   uint32_t seen_line, seen_col;
@@ -777,7 +781,7 @@ static bool cel_normalize_wtf8(femu_slice_t s, femu_arena_t *arena, femu_slice_t
   return true;
 }
 
-static int32_t register_precompiled_regex(femu_cel_ruleset_t *rs, femu_slice_t pat) {
+static int32_t register_precompiled_regex(femu_cel_program_t *rs, femu_slice_t pat) {
   if (rs->regex_count >= rs->regex_cap) {
     uint32_t ncap = femu_cel_doubled_cap(rs->regex_cap, 8U);
     if (ncap == 0U) return -2;
@@ -1354,7 +1358,7 @@ static void cel_index_free(cel_index_t *ix) {
 
 /* The function named `name` declared directly in scope `scope_id`, or -1. Names are unique within a scope (a second
  * declaration is refused), so this is the first such function in declaration order. */
-static int32_t fn_in_scope(const femu_cel_ruleset_t *rs, uint32_t scope_id, femu_slice_t name) {
+static int32_t fn_in_scope(const femu_cel_program_t *rs, uint32_t scope_id, femu_slice_t name) {
   const cel_index_t *ix = &rs->fn_index;
   if (ix->off) {
     for (uint32_t i = 0U; i < rs->fn_count; i++) {
@@ -1373,7 +1377,7 @@ static int32_t fn_in_scope(const femu_cel_ruleset_t *rs, uint32_t scope_id, femu
   return -1;
 }
 
-static uint32_t alloc_scope(femu_cel_ruleset_t *rs, uint32_t parent, uint32_t cap_bind_count) {
+static uint32_t alloc_scope(femu_cel_program_t *rs, uint32_t parent, uint32_t cap_bind_count) {
   if (rs->scope_count == rs->scope_cap) {
     uint32_t cap = femu_cel_grown_cap(rs->scope_cap);
     if (cap <= rs->scope_cap) return UINT32_MAX;
@@ -1389,7 +1393,7 @@ static uint32_t alloc_scope(femu_cel_ruleset_t *rs, uint32_t parent, uint32_t ca
   return id;
 }
 
-static int32_t resolve_fn_in_scope(const femu_cel_ruleset_t *rs,
+static int32_t resolve_fn_in_scope(const femu_cel_program_t *rs,
                                    uint32_t scope_id,
                                    femu_slice_t name) {
   uint32_t cur = scope_id;
@@ -1699,7 +1703,7 @@ static void edge_sink_add(cel_edge_sink_t *sink, uint32_t target) {
   sink->list[sink->count++] = target;
 }
 
-static void collect_fn_edges(const femu_cel_ruleset_t *rs,
+static void collect_fn_edges(const femu_cel_program_t *rs,
                              uint32_t scope_id,
                              const cel_ast_expr_t *e,
                              cel_edge_sink_t *sink,
@@ -1817,7 +1821,7 @@ static int cel_u32_cmp(const void *lhs, const void *rhs)
 
 /* Marks in `roots` every function an `allow` condition of `blocks` (or of a nested block)
  * calls directly. */
-static void collect_condition_roots(const femu_cel_ruleset_t *rs,
+static void collect_condition_roots(const femu_cel_program_t *rs,
                                     const cel_match_block_t *blocks,
                                     uint32_t count,
                                     cel_edge_sink_t *roots) {
@@ -1833,7 +1837,7 @@ static void collect_condition_roots(const femu_cel_ruleset_t *rs,
   }
 }
 
-static femu_cel_err_t verify_call_graph(const femu_cel_ruleset_t *rs, femu_cel_report_t *report) {
+static femu_cel_err_t verify_call_graph(const femu_cel_program_t *rs, femu_cel_report_t *report) {
   uint32_t n = rs->fn_count;
   if (n == 0U) return FEMU_CEL_OK;
   uint32_t *first = (uint32_t *)calloc((size_t)n + 1U, sizeof(uint32_t));
@@ -1943,7 +1947,7 @@ static femu_cel_err_t verify_call_graph(const femu_cel_ruleset_t *rs, femu_cel_r
 
 /* --- Bytecode Compiler --- */
 
-static bool add_const(femu_cel_ruleset_t *rs, cel_const_t c, uint32_t *out_idx) {
+static bool add_const(femu_cel_program_t *rs, cel_const_t c, uint32_t *out_idx) {
   if (rs->const_count >= rs->const_cap) {
     uint32_t ncap = femu_cel_doubled_cap(rs->const_cap, 64U);
     if (ncap == 0U) return false;
@@ -1958,7 +1962,7 @@ static bool add_const(femu_cel_ruleset_t *rs, cel_const_t c, uint32_t *out_idx) 
   return true;
 }
 
-static bool add_str_const(femu_cel_ruleset_t *rs, femu_slice_t s, uint32_t *out_idx) {
+static bool add_str_const(femu_cel_program_t *rs, femu_slice_t s, uint32_t *out_idx) {
   if (s.len == SIZE_MAX) return false;
   const cel_index_t *ix = &rs->str_index;
   uint64_t hash = str_key_hash((uint64_t)(uintptr_t)s.ptr, (uint64_t)s.len);
@@ -1973,7 +1977,7 @@ static bool add_str_const(femu_cel_ruleset_t *rs, femu_slice_t s, uint32_t *out_
   return true;
 }
 
-static bool emit_bc(femu_cel_ruleset_t *rs,
+static bool emit_bc(femu_cel_program_t *rs,
                     uint8_t op,
                     uint8_t subop,
                     uint16_t argc,
@@ -1999,11 +2003,11 @@ static bool emit_bc(femu_cel_ruleset_t *rs,
 }
 
 static femu_slice_t format_path_canonical(const femu_cel_val_t *pv, femu_arena_t *arena);
-static bool compile_body(femu_cel_ruleset_t *rs, uint32_t scope_id, const cel_ast_expr_t *e);
+static bool compile_body(femu_cel_program_t *rs, uint32_t scope_id, const cel_ast_expr_t *e);
 
 /* Preorder indices describe the tree even for branches that never run. All jumps to the end of an
  * expression land on its observation, including short-circuit and conditional jumps. */
-static bool compile_expr_bc(femu_cel_ruleset_t *rs, uint32_t scope_id, const cel_ast_expr_t *e) {
+static bool compile_expr_bc(femu_cel_program_t *rs, uint32_t scope_id, const cel_ast_expr_t *e) {
   if (rs->expression_count == rs->position_cap) {
     uint32_t cap = femu_cel_doubled_cap(rs->position_cap, 64U);
     if (cap == 0U) return false;
@@ -2042,7 +2046,7 @@ static bool compile_expr_bc(femu_cel_ruleset_t *rs, uint32_t scope_id, const cel
   return emit_bc(rs, BC_OBSERVE, 0U, 0U, id, 0U, NULL);
 }
 
-static bool compile_body(femu_cel_ruleset_t *rs, uint32_t scope_id, const cel_ast_expr_t *e) {
+static bool compile_body(femu_cel_program_t *rs, uint32_t scope_id, const cel_ast_expr_t *e) {
   if (!emit_bc(rs, BC_CHARGE, 0U, 0U, femu_cel_node_charge(e->parens), 0U, NULL)) return false;
 
   switch (e->kind) {
@@ -2202,7 +2206,7 @@ static bool compile_body(femu_cel_ruleset_t *rs, uint32_t scope_id, const cel_as
   return false;
 }
 
-static bool compile_match_blocks_bc(femu_cel_ruleset_t *rs, cel_match_block_t *blocks, uint32_t count) {
+static bool compile_match_blocks_bc(femu_cel_program_t *rs, cel_match_block_t *blocks, uint32_t count) {
   for (uint32_t i = 0U; i < count; i++) {
     cel_match_block_t *mb = &blocks[i];
     for (uint32_t a = 0U; a < mb->allow_count; a++) {
@@ -2231,6 +2235,57 @@ femu_cel_err_t femu_cel_compile_lone(femu_slice_t source,
                                      uint32_t *out_err_col) {
   return femu_cel_compile_lone_with_diagnostic(source, lone_surrogates_production, out_rules, out_err_line,
                                                out_err_col, NULL);
+}
+
+static void cel_program_release(femu_cel_program_t *rs) {
+  if (!femu_ref_release(&rs->refs)) return;
+  for (uint32_t i = 0U; i < rs->regex_count; i++) {
+    femu_re2_destroy(&rs->regexes[i]);
+  }
+  free(rs->regexes);
+  free(rs->consts);
+  free(rs->positions);
+  free(rs->code);
+  free(rs->fns);
+  free(rs->scopes);
+  cel_index_free(&rs->fn_index);
+  cel_index_free(&rs->str_index);
+  femu_arena_destroy(&rs->arena);
+  free(rs);
+}
+
+/* The two local records share one allocation with their owner. Counts stay lazy:
+ * cloning never allocates or walks an array proportional to the program size. */
+typedef struct {
+  femu_cel_ruleset_t rules;
+  femu_cel_coverage_t local[2];
+} cel_ruleset_storage_t;
+
+static femu_cel_ruleset_t *cel_ruleset_new(femu_cel_program_t *program) {
+  cel_ruleset_storage_t *storage = calloc(1U, sizeof(*storage));
+  if (!storage) return NULL;
+  storage->rules.program = program;
+  storage->rules.rules_version = program->rules_version;
+  for (unsigned i = 0; i < 2; i++) {
+    storage->rules.coverage[i] = &storage->local[i];
+    storage->local[i].positions = program->positions;
+    storage->local[i].size = program->expression_count;
+  }
+  if (program->has_storage) storage->local[FEMU_CEL_SERVICE_STORAGE].storage_source = program->source;
+  return &storage->rules;
+}
+
+bool femu_cel_program_matches(const femu_cel_ruleset_t *rules, femu_slice_t source, bool strict) {
+  const femu_cel_program_t *program = rules ? rules->program : NULL;
+  return femu_cel_program_can_share(program != NULL, program && program->lone_surrogates_production == strict,
+                                    program && source.ptr && femu_slice_eq(program->source, source));
+}
+
+femu_cel_ruleset_t *femu_cel_ruleset_clone_shared(const femu_cel_ruleset_t *parent) {
+  if (!parent || !parent->program) return NULL;
+  femu_cel_ruleset_t *copy = cel_ruleset_new(parent->program);
+  if (copy) femu_ref_retain(&parent->program->refs);
+  return copy;
 }
 
 static femu_cel_err_t compile_source(femu_slice_t source, bool lone_surrogates_production,
@@ -2263,22 +2318,33 @@ static femu_cel_err_t compile_source(femu_slice_t source, bool lone_surrogates_p
     return FEMU_CEL_ERR_SYNTAX;
   }
 
-  femu_cel_ruleset_t *rs = (femu_cel_ruleset_t *)calloc(1U, sizeof(femu_cel_ruleset_t));
+  femu_cel_program_t *rs = calloc(1U, sizeof(*rs));
   if (rs == NULL) return FEMU_CEL_ERR_OOM;
-  femu_arena_init(&rs->arena, 8192U);
+  femu_ref_init(&rs->refs, 1U);
+  if (!femu_arena_init(&rs->arena, 8192U)) {
+    cel_program_release(rs);
+    return FEMU_CEL_ERR_OOM;
+  }
+  if (source.len != 0U) {
+    rs->source = arena_dup_slice(&rs->arena, source.ptr, source.len);
+    if (!rs->source.ptr) {
+      cel_program_release(rs);
+      return FEMU_CEL_ERR_OOM;
+    }
+  }
   rs->rules_version = 1U;
   rs->lone_surrogates_production = lone_surrogates_production;
 
   uint32_t top_scope = alloc_scope(rs, UINT32_MAX, 0U);
   if (top_scope == UINT32_MAX) {
-    femu_cel_destroy(rs);
+    cel_program_release(rs);
     return FEMU_CEL_ERR_OOM;
   }
 
   cel_parser_t p;
   memset(&p, 0, sizeof(p));
   p.report = report;
-  p.src = source.ptr;
+  p.src = rs->source.ptr;
   p.len = source.len;
   p.rs = rs;
 
@@ -2401,6 +2467,7 @@ static femu_cel_err_t compile_source(femu_slice_t source, bool lone_surrogates_p
       }
     }
 
+    if (skind == FEMU_CEL_SERVICE_STORAGE) rs->has_storage = true;
     tmp_services[scnt].kind = skind;
     tmp_services[scnt].root_scope_id = svc_scope;
     tmp_services[scnt].block_count = bcnt;
@@ -2425,7 +2492,7 @@ static femu_cel_err_t compile_source(femu_slice_t source, bool lone_surrogates_p
   /* Verify non-recursive call graph & call depth <= 20 */
   femu_cel_err_t cg_err = verify_call_graph(rs, report);
   if (cg_err != FEMU_CEL_OK) {
-    femu_cel_destroy(rs);
+    cel_program_release(rs);
     return cg_err;
   }
 
@@ -2438,7 +2505,7 @@ static femu_cel_err_t compile_source(femu_slice_t source, bool lone_surrogates_p
       if (!compile_expr_bc(rs, fn->scope_id, fn->let_asts[l]) ||
           !emit_bc(rs, BC_RET, 1U, 0U, 0U, 0U, NULL)) {
         femu_cel_err_t cerr = rs->compile_err != FEMU_CEL_OK ? rs->compile_err : FEMU_CEL_ERR_OOM;
-        femu_cel_destroy(rs);
+        cel_program_release(rs);
         return cerr;
       }
       rs->local_database |= femu_slice_eq(fn->lets[l].name, femu_slice_from_cstr("database"));
@@ -2447,7 +2514,7 @@ static femu_cel_err_t compile_source(femu_slice_t source, bool lone_surrogates_p
     if (!compile_expr_bc(rs, fn->scope_id, fn->body_ast) ||
         !emit_bc(rs, BC_RET, 0U, 0U, 0U, 0U, NULL)) {
       femu_cel_err_t cerr = rs->compile_err != FEMU_CEL_OK ? rs->compile_err : FEMU_CEL_ERR_OOM;
-      femu_cel_destroy(rs);
+      cel_program_release(rs);
       return cerr;
     }
   }
@@ -2455,32 +2522,16 @@ static femu_cel_err_t compile_source(femu_slice_t source, bool lone_surrogates_p
   for (uint32_t s = 0U; s < rs->service_count; s++) {
     if (!compile_match_blocks_bc(rs, rs->services[s].blocks, rs->services[s].block_count)) {
       femu_cel_err_t cerr = rs->compile_err != FEMU_CEL_OK ? rs->compile_err : FEMU_CEL_ERR_OOM;
-      femu_cel_destroy(rs);
+      cel_program_release(rs);
       return cerr;
     }
   }
 
-  for (unsigned i = 0; i < 2; i++) {
-    rs->coverage[i] = calloc(1, sizeof(femu_cel_coverage_t));
-    if (!rs->coverage[i]) {
-      femu_cel_destroy(rs);
-      return FEMU_CEL_ERR_OOM;
-    }
-    rs->coverage[i]->positions = rs->positions;
-    rs->coverage[i]->size = rs->expression_count;
+  *out_rules = cel_ruleset_new(rs);
+  if (!*out_rules) {
+    cel_program_release(rs);
+    return FEMU_CEL_ERR_OOM;
   }
-  /* The CLI discards the source buffer after compiling each bucket target. */
-  for (uint32_t i = 0; i < rs->service_count; i++) {
-    if (rs->services[i].kind != FEMU_CEL_SERVICE_STORAGE) continue;
-    femu_slice_t copy = arena_dup_slice(&rs->arena, source.ptr, source.len);
-    if (!copy.ptr) {
-      femu_cel_destroy(rs);
-      return FEMU_CEL_ERR_OOM;
-    }
-    rs->coverage[FEMU_CEL_SERVICE_STORAGE]->storage_source = copy;
-    break;
-  }
-  *out_rules = rs;
   return FEMU_CEL_OK;
 
 fail:
@@ -2490,7 +2541,7 @@ fail:
   if (report) report->offset = p.err_offset;
   if (out_diagnostic != NULL) *out_diagnostic = p.diagnostic;
   femu_cel_err_t ret = p.err != FEMU_CEL_OK ? p.err : FEMU_CEL_ERR_SYNTAX;
-  femu_cel_destroy(rs);
+  cel_program_release(rs);
   return ret;
 }
 
@@ -2514,33 +2565,12 @@ femu_cel_err_t femu_cel_compile_report(femu_slice_t source, bool strict, femu_ce
   return err;
 }
 
-/* Frees a ruleset's coverage record (NULL is allowed). */
-static void cel_coverage_release(femu_cel_coverage_t *coverage) {
-  if (coverage) femu_cel_coverage_destroy(coverage);
-  free(coverage);
-}
-
 void femu_cel_destroy(femu_cel_ruleset_t *rs) {
   if (rs == NULL) return;
-  for (uint32_t i = 0U; i < rs->regex_count; i++) {
-    femu_re2_destroy(&rs->regexes[i]);
-  }
-  free(rs->regexes);
-  free(rs->consts);
-  cel_coverage_release(rs->coverage[0]);
-  cel_coverage_release(rs->coverage[1]);
-  free(rs->positions);
-  free(rs->code);
-  free(rs->fns);
-  free(rs->scopes);
-  cel_index_free(&rs->fn_index);
-  cel_index_free(&rs->str_index);
-  femu_arena_destroy(&rs->arena);
+  femu_cel_coverage_destroy(rs->coverage[0]);
+  femu_cel_coverage_destroy(rs->coverage[1]);
+  cel_program_release(rs->program);
   free(rs);
-}
-
-uint8_t femu_cel_get_rules_version(_nullable const femu_cel_ruleset_t *rs) {
-  return rs != NULL ? rs->rules_version : 2U;
 }
 
 /* --- Runtime Value Helpers & Exact Numeric / Collection Operations --- */
@@ -3193,7 +3223,7 @@ typedef struct {
 } cel_doc_cache_entry_t;
 
 typedef struct {
-  const femu_cel_ruleset_t *rs;
+  const femu_cel_program_t *rs;
   const femu_cel_eval_req_t *req;
   femu_arena_t *arena;
 
@@ -4492,8 +4522,8 @@ static femu_cel_val_t eval_binop_values(cel_vm_t *vm,
 }
 
 bool femu_cel_coverage_init(femu_cel_coverage_t *c, const femu_cel_ruleset_t *rs) {
-  c->positions = rs->positions;
-  c->size = rs->expression_count;
+  c->positions = rs->program->positions;
+  c->size = rs->program->expression_count;
   if (!c->size || c->counts) return true;
   if (!femu_arena_init_bounded(&c->arena, 4096U, 16U * 1024U * 1024U)) return false;
   c->counts = femu_arena_calloc(&c->arena, c->size, sizeof(*c->counts));
@@ -4501,16 +4531,24 @@ bool femu_cel_coverage_init(femu_cel_coverage_t *c, const femu_cel_ruleset_t *rs
   return c->counts != NULL;
 }
 
+void femu_cel_coverage_reset(femu_cel_coverage_t *c) {
+  const femu_cel_position_t *positions = c->positions;
+  uint32_t size = c->size;
+  femu_slice_t source = c->storage_source;
+  bool tracing = c->tracing;
+  uint64_t sequence = c->sequence;
+  femu_cel_coverage_destroy(c);
+  c->positions = positions;
+  c->size = size;
+  c->storage_source = source;
+  c->tracing = tracing;
+  c->sequence = sequence;
+}
+
 void femu_cel_coverage_destroy(femu_cel_coverage_t *c) {
   for (unsigned i = 0; i < FEMU_CEL_TRACE_CAPACITY; i++) free(c->traces[i].json);
   if (c->counts) femu_arena_destroy(&c->arena);
   memset(c, 0, sizeof(*c));
-}
-
-femu_cel_coverage_t *femu_cel_coverage(_nullable const femu_cel_ruleset_t *rs, femu_cel_service_t service) {
-  if (rs == NULL) return NULL;
-  if ((unsigned)service >= 2U) return NULL;
-  return rs->coverage[service];
 }
 
 static bool same_observation(femu_cel_val_t a, femu_cel_val_t b) {
@@ -5595,7 +5633,8 @@ femu_cel_err_t femu_cel_evaluate(const femu_cel_ruleset_t *rules,
   cel_vm_t *vm = (cel_vm_t *)calloc(1U, sizeof(cel_vm_t));
   if (vm == NULL) return FEMU_CEL_ERR_OOM;
 
-  vm->rs = rules;
+  const femu_cel_program_t *program = rules->program;
+  vm->rs = program;
   vm->req = req;
   vm->arena = arena;
   vm->expr_max = femu_cel_budget_or(req->expr_budget, FEMU_CEL_DEFAULT_EXPR_BUDGET);
@@ -5764,10 +5803,10 @@ femu_cel_err_t femu_cel_evaluate(const femu_cel_ruleset_t *rules,
   size_t cel_cap = arena->total_used <= SIZE_MAX - cel_budget ? arena->total_used + cel_budget : SIZE_MAX;
   if (cel_cap < arena->max_total_bytes) arena->max_total_bytes = cel_cap;
   uint8_t agg = 0U;
-  for (uint32_t s = 0U; s < rules->service_count; s++) {
-    if (rules->services[s].kind != req->service) continue;
-    for (uint32_t b = 0U; b < rules->services[s].block_count; b++) {
-      uint8_t sub = eval_match_tree(vm, &rules->services[s].blocks[b], 0U, rules->rules_version);
+  for (uint32_t s = 0U; s < program->service_count; s++) {
+    if (program->services[s].kind != req->service) continue;
+    for (uint32_t b = 0U; b < program->services[s].block_count; b++) {
+      uint8_t sub = eval_match_tree(vm, &program->services[s].blocks[b], 0U, program->rules_version);
       if (sub == 3U) {
         agg = 3U;
         break;

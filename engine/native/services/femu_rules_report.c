@@ -597,17 +597,7 @@ bool femu_rules_report_control_route(femu_server_t *srv, const femu_http1_req_t 
     uint64_t next;
     if (!femu_report_clear(svc->rules_generation, svc->rules_interval, gen, interval, &next))
       return error_reply(&b, reply, 409, "FAILED_PRECONDITION : stale rules generation or interval");
-    if (c) {
-      bool tracing = c->tracing;
-      uint64_t sequence = c->sequence;
-      const femu_cel_position_t *positions = c->positions;
-      uint32_t size = c->size;
-      femu_cel_coverage_destroy(c);
-      c->positions = positions;
-      c->size = size;
-      c->tracing = tracing;
-      c->sequence = sequence;
-    }
+    if (c) femu_cel_coverage_reset(c);
     svc->rules_interval = next;
   }
   unsigned traces = 0;

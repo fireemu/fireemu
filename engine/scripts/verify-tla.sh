@@ -1197,6 +1197,9 @@ schedule_tlc WorldCowOwnership "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation WorldCowOwnership check_leaf_only WriterIsExclusive
 schedule_tlc_violation WorldCowOwnership decrement_then_read FreedOnce
 schedule_tlc_violation WorldCowOwnership keep_weight WeightMatchesContents
+schedule_tlc CelShared "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation CelShared missing_retain Lifetime
+schedule_tlc_violation CelShared shared_counts Isolated
 # femu-registry-end
 if [ "$TLA_SELECTED" -eq 0 ]; then
   echo "verify-tla: shard $TLA_SHARD/$TLA_SHARDS holds none of the $TLA_ENTRIES registered configurations" >&2

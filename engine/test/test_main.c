@@ -4714,6 +4714,8 @@ static bool test_cel_doc_lookup_cb(void *user_ctx,
       femu_slice_from_cstr("(default)"), canonical_path, &fmap, arena, out_doc_map);
 }
 
+#include "test_cel_shared.inc"
+
 static FEMU_TEST_NOINLINE void run_pict_cel_security_rules(void) {
   FILE *fp = fopen("verification/pict/cel-security-rules.tsv", "r");
   CHECK(fp != NULL);
@@ -33020,6 +33022,7 @@ void test_google_json(void);
   X(run_pict_virtual_clock_rfc3339) \
   X(run_pict_http_h2c_grpc_wire) \
   X(run_pict_re2_nfa_regex) \
+  X(test_cel_shared_program) \
   X(run_pict_cel_security_rules) \
   X(test_re2_large_miss) \
   X(test_regex_oom) \

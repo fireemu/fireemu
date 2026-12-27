@@ -482,6 +482,10 @@ static FEMU_TEST_NOINLINE void test_world_clone_security_rules(void) {
   femu_server_t srv;
   wc_start_ruled(&srv);
   wc_world_t a = wc_create(&srv, NULL), b = wc_create(&srv, NULL);
+  CHECK(a.srv->services.active_rules->program == srv.services.active_rules->program);
+  CHECK(a.srv->services.storage_rules->program == srv.services.storage_rules->program);
+  CHECK(a.srv->services.active_rules_source != srv.services.active_rules_source);
+  CHECK(a.srv->services.storage_rules_source != srv.services.storage_rules_source);
   wc_expect_rules(&srv, a.srv);
   /* Opening one world opens no other. */
   wc_ctl(&srv, a.srv, "PUT", "/v1/rules",
@@ -490,12 +494,27 @@ static FEMU_TEST_NOINLINE void test_world_clone_security_rules(void) {
   wc_send(&srv, wc_db(a.srv), "PUT", "/.settings/rules.json" WC_RTDB, WC_OWNER, "{\"rules\":{\".read\":true,\".write\":true}}", 200U, NULL);
   wc_send(&srv, a.srv->bound_firestore_port, "PATCH", WC_DOCS "/shut/x", NULL, "{\"fields\":{}}", 200U, NULL);
   wc_send(&srv, wc_db(a.srv), "PUT", "/shut.json" WC_RTDB, NULL, "1", 200U, NULL);
+  CHECK(a.srv->services.active_rules->program != srv.services.active_rules->program);
+  CHECK(b.srv->services.active_rules->program == srv.services.active_rules->program);
   wc_expect_rules(&srv, b.srv);
   wc_expect_rules(&srv, &srv);
+  /* A changed but valid source and a changed profile must each recompile. */
+  char *word = strstr(srv.services.active_rules_source, "false");
+  CHECK(word != NULL);
+  memcpy(word, "true ", 5U);
+  wc_world_t edited = wc_create(&srv, NULL);
+  CHECK(edited.srv->services.active_rules->program != srv.services.active_rules->program);
+  wc_send(&srv, edited.srv->bound_firestore_port, "PATCH", WC_DOCS "/shut/x", NULL, "{\"fields\":{}}", 200U, NULL);
+  memcpy(word, "false", 5U);
+  srv.services.profile.lone_surrogates = srv.services.profile.lone_surrogates == FEMU_LONE_SURROGATES_PRODUCTION
+      ? FEMU_LONE_SURROGATES_OFFICIAL : FEMU_LONE_SURROGATES_PRODUCTION;
+  wc_world_t changed = wc_create(&srv, NULL);
+  CHECK(changed.srv->services.active_rules->program != srv.services.active_rules->program);
+  CHECK(changed.srv->services.storage_rules->program != srv.services.storage_rules->program);
   femu_server_destroy(&srv);
 }
 
-/* The report of each server counts its own requests, although every server compiled the same source. */
+/* The report of each server counts its own requests against shared code. */
 static FEMU_TEST_NOINLINE void test_world_clone_rule_coverage(void) {
   static char before[sizeof(g_wc_resp)];
   static const char k_report[] = "/emulator/v1/projects/demo-test:ruleCoverage";
@@ -504,6 +523,10 @@ static FEMU_TEST_NOINLINE void test_world_clone_rule_coverage(void) {
   wc_send(&srv, srv.bound_firestore_port, "GET", WC_DOCS "/shut/x", NULL, NULL, 403U, NULL);
   strcpy(before, wc_send(&srv, srv.bound_firestore_port, "GET", k_report, WC_OWNER, NULL, 200U, "report"));
   wc_world_t a = wc_create(&srv, NULL);
+  femu_cel_coverage_t *root = femu_cel_coverage(srv.services.active_rules, FEMU_CEL_SERVICE_FIRESTORE);
+  femu_cel_coverage_t *copy = femu_cel_coverage(a.srv->services.active_rules, FEMU_CEL_SERVICE_FIRESTORE);
+  CHECK(root != copy && root->positions != NULL && root->positions == copy->positions);
+  CHECK(root->observations > 0U && copy->counts == NULL && copy->observations == 0U);
   strcpy(before, wc_send(&srv, srv.bound_firestore_port, "GET", k_report, WC_OWNER, NULL, 200U, before));
   for (int i = 0; i < 3; i++) wc_send(&srv, a.srv->bound_firestore_port, "GET", WC_DOCS "/open/x", NULL, NULL, 404U, NULL);
   CHECK(strcmp(wc_send(&srv, a.srv->bound_firestore_port, "GET", k_report, WC_OWNER, NULL, 200U, "report"), before) != 0);
@@ -1040,6 +1063,11 @@ static FEMU_TEST_NOINLINE void test_world_clone_declarations(void) {
     wc_send(&srv, port, "POST", "/v0/b/bound-shut/o?name=x", "Content-Type: text/plain\r\n", "x", 403U, NULL);
   }
   CHECK(w.srv->services.storage_targets != &targets && w.srv->services.storage_targets->rules[0] != targets.rules[0]);
+  CHECK(w.srv->services.storage_targets->rules[0]->program == targets.rules[0]->program);
+  const femu_slice_t named = femu_slice_from_cstr("named"), project = {0};
+  const femu_cel_ruleset_t *original = femu_services_firestore_ruleset(&srv.services, project, named);
+  const femu_cel_ruleset_t *copied = femu_services_firestore_ruleset(&w.srv->services, project, named);
+  CHECK(original && copied && original != copied && original->program == copied->program);
   CHECK(w.srv->services.fs_declared_db_count == srv.services.fs_declared_db_count && srv.services.fs_declared_db_count > 0U);
   for (size_t i = 0U; i < srv.services.fs_declared_db_count; i++) {
     CHECK(w.srv->services.fs_declared_db_len[i] == srv.services.fs_declared_db_len[i] &&
