@@ -187,7 +187,7 @@ femu_cel_err_t femu_rules_evaluate(femu_services_t *svc, const femu_cel_ruleset_
   femu_arena_t scratch;
   if (!femu_arena_init_bounded(&scratch, 4096U, 1024U * 1024U)) return err;
   femu_sbuf_t b, path;
-  femu_sbuf_init(&b, &scratch, 0);
+  femu_sbuf_init_heap(&b, &scratch, 0);
   femu_sbuf_init(&path, &scratch, 0);
   bool fs = req->service == FEMU_CEL_SERVICE_FIRESTORE;
   bool show_database;

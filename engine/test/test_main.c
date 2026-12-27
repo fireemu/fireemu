@@ -22987,9 +22987,8 @@ static FEMU_TEST_NOINLINE void test_fs_batch_write_admission(void) {
     CHECK(femu_services_reply_json_err(&scratch, 400U, "Bad Request", "INVALID_ARGUMENT", capped_cases[i].detail,
                                       &status, &reason, &content_type, &body));
     CHECK(status == 400U);
-    /* The ordinary refusal allocates its response and copies any diagnostic from the scratch arena. */
-    const size_t detail_bytes = capped_cases[i].conversion_error
-                                  ? (size_t)femu_align_up_u64(strlen(capped_cases[i].detail) + 1U, 8U) : 0U;
+    /* The byte-aligned response follows the copied diagnostic without padding. */
+    const size_t detail_bytes = capped_cases[i].conversion_error ? strlen(capped_cases[i].detail) + 1U : 0U;
     CHECK(request_bytes > scratch.total_used + detail_bytes);
     const size_t conversion_bytes = request_bytes - scratch.total_used - detail_bytes;
     femu_arena_destroy(&scratch);

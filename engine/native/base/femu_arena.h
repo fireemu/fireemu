@@ -21,7 +21,7 @@
 
 /* ASan builds back every allocation with its own heap block (see `femu_arena.c`), so ASan's redzones catch a read or
    write just outside an allocation, which inside one shared chunk it cannot see, and a rewind frees what it discards.
-   The offsets, chunks, budget and checkpoints stay exactly as in other builds. Normal, CBMC and PAL (`C2PULSE`) builds
+   Reallocation always takes a fresh block in this mode and charges its full size. Normal, CBMC and PAL (`C2PULSE`) builds
    compile none of it; define FEMU_ARENA_NO_ASAN_BLOCKS to turn it off in an ASan build. */
 #if !defined(C2PULSE) && !defined(FEMU_ARENA_NO_ASAN_BLOCKS) && !defined(FEMU_ARENA_ASAN)
 #if defined(__SANITIZE_ADDRESS__)
@@ -115,6 +115,18 @@ static inline uint64_t femu_arena_next_chunk_cap(uint64_t prev_cap, uint64_t min
   return cap;
 }
 
+/* Growing the last allocation consumes only the difference, including in a noninitial chunk. */
+static inline bool femu_arena_can_extend_in_place(uint64_t base, uint64_t used, uint64_t cap,
+                                                 uint64_t old_cap, uint64_t new_cap, uint64_t eff_max)
+  _ensures(return == (old_cap <= used && old_cap <= new_cap &&
+                      (_specint)used - old_cap + new_cap <= cap &&
+                      (_specint)base + used - old_cap + new_cap <= eff_max))
+{
+  if (old_cap > used || new_cap < old_cap || used > cap) return false;
+  uint64_t extra = new_cap - old_cap;
+  return extra <= cap - used && base <= eff_max && used <= eff_max - base && extra <= eff_max - base - used;
+}
+
 static inline bool femu_ckpt_keep_on_rollback(bool was_valid, uint64_t ckpt_off, uint64_t target_off)
   _ensures(return == (was_valid && ckpt_off <= target_off))
 {
@@ -150,6 +162,9 @@ bool femu_arena_init_bounded(femu_arena_t *arena, size_t initial_chunk_cap, size
 void femu_arena_destroy(femu_arena_t *arena);
 
 void *femu_arena_alloc_aligned(femu_arena_t *arena, size_t size, size_t align);
+/* ptr is NULL or a live allocation of old_cap bytes. A moved block remains arena-owned.
+ * Rewinding past the resize invalidates the new capacity even if the address did not change. */
+void *femu_arena_realloc(femu_arena_t *arena, void *ptr, size_t old_cap, size_t new_cap, size_t align);
 void *femu_arena_calloc(femu_arena_t *arena, size_t count, size_t elem_size);
 
 static inline void *femu_arena_alloc(femu_arena_t *arena, size_t size) {

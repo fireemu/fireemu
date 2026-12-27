@@ -275,7 +275,7 @@ static bool build_composite_order_key(const femu_query_order_t *orders,
   uint8_t sfast[256];
   size_t sfast_len = 0U;
   svc_buf_t b;
-  bool use_heap = false;
+  bool use_buffer = false;
   size_t n = doc != NULL ? order_cnt : cursor_cnt;
   for (size_t i = 0U; i < n; i++) {
     femu_value_t ntmp;
@@ -283,7 +283,7 @@ static bool build_composite_order_key(const femu_query_order_t *orders,
     if (doc != NULL) {
       v = resolve_doc_field_or_name(doc, orders[i].field_path, &ntmp);
       if (v == NULL) {
-        if (use_heap) sbuf_free(&b);
+        if (use_buffer) sbuf_free(&b);
         return false; /* Firestore `orderBy` excludes documents missing any ordered field! */
       }
     } else {
@@ -293,11 +293,11 @@ static bool build_composite_order_key(const femu_query_order_t *orders,
     femu_codec_err_t cerr = femu_encode_order_key(v, arena, &fk);
     if (cerr != FEMU_CODEC_OK) {
       if (cerr == FEMU_CODEC_ERR_OOM && out_oom != NULL) *out_oom = true;
-      if (use_heap) sbuf_free(&b);
+      if (use_buffer) sbuf_free(&b);
       return false;
     }
     _Static_assert(sizeof(sfast) == 256U, "Query stack buffer size matches the append proof");
-    if (femu_fs_query_key_room(use_heap, sfast_len, fk.len)) {
+    if (femu_fs_query_key_room(use_buffer, sfast_len, fk.len)) {
       if (!orders[i].descending) {
         memcpy(sfast + sfast_len, fk.ptr, fk.len);
         sfast_len += fk.len;
@@ -309,7 +309,7 @@ static bool build_composite_order_key(const femu_query_order_t *orders,
         sfast[sfast_len++] = 0xFFU;
       }
     } else {
-      if (!use_heap) {
+      if (!use_buffer) {
         size_t reserve = femu_fs_query_key_reserve(sfast_len, fk.len, SIZE_MAX);
         if (reserve == 0U) {
           if (out_oom != NULL) *out_oom = true;
@@ -317,7 +317,7 @@ static bool build_composite_order_key(const femu_query_order_t *orders,
         }
         sbuf_init(&b, arena, reserve);
         (void)sbuf_put(&b, sfast, sfast_len);
-        use_heap = true;
+        use_buffer = true;
       }
       if (!orders[i].descending) {
         if (!sbuf_put(&b, fk.ptr, fk.len) || !sbuf_put_byte(&b, 0x00U)) {
@@ -341,7 +341,7 @@ static bool build_composite_order_key(const femu_query_order_t *orders,
       }
     }
   }
-  if (!use_heap) {
+  if (!use_buffer) {
     *out_key = femu_svc_arena_dup(arena, femu_slice_from_bytes(sfast, sfast_len));
     if (sfast_len > 0U && out_key->ptr == NULL) {
       if (out_oom != NULL) *out_oom = true;
@@ -491,7 +491,8 @@ static bool query_scan_visit(query_scan_ctx_t *ctx, femu_slice_t key, femu_slice
       ctx->oom = true;
       return false;
     }
-    query_cand_t *nc = (query_cand_t *)realloc(ctx->cands, ncap * sizeof(query_cand_t));
+    query_cand_t *nc = femu_arena_realloc(ctx->arena, ctx->cands, ctx->cap * sizeof(*nc),
+                                          ncap * sizeof(*nc), _Alignof(query_cand_t));
     if (nc == NULL) {
       ctx->oom = true;
       return false;
@@ -2755,7 +2756,6 @@ static femu_svc_err_t fs_consume_query(femu_services_t *svc,
   }
   (void)femu_btree_range_scan(scan_tree, lo, hi, sctx.natural && eff_orders[0].descending, 0U, 0U, query_scan_visit_cb, &sctx);
   if (sctx.oom) {
-    free(sctx.cands);
     return FEMU_SVC_ERR_OOM;
   }
 
@@ -2770,12 +2770,10 @@ static femu_svc_err_t fs_consume_query(femu_services_t *svc,
   femu_fs_doc_t *stage_arr = NULL;
   if (sctx.count > 0U) {
     if (!femu_fs_query_array_fits(sctx.count, 0U, SIZE_MAX / sizeof(*stage_arr))) {
-      free(sctx.cands);
       return FEMU_SVC_ERR_OOM;
     }
     stage_arr = (femu_fs_doc_t *)femu_arena_alloc(arena, sctx.count * sizeof(femu_fs_doc_t));
     if (stage_arr == NULL) {
-      free(sctx.cands);
       return FEMU_SVC_ERR_OOM;
     }
   }
@@ -2816,16 +2814,13 @@ static femu_svc_err_t fs_consume_query(femu_services_t *svc,
       if ((!raw_rows || !fs_raw_row(entries, mask, query->select_mask.count, arena, &cand->doc.fields_map)) &&
           !decode_pb_doc_entries(entries, 1U, false, arena, NULL,
                                  &cand->doc.fields_map, NULL, mask, query->select_mask.count, true)) {
-        free(sctx.cands);
         return FEMU_SVC_ERR_OOM;
       }
     } else if (cand->raw.len && !decode_stored_doc_bytes_ex(cand->doc.name, cand->raw, arena, &cand->doc, NULL)) {
-      free(sctx.cands);
       return FEMU_SVC_ERR_OOM;
     }
     stage_arr[staged_cnt++] = cand->doc;
   }
-  free(sctx.cands);
   if (out_skipped != NULL) *out_skipped = skipped;
 
   /* Optional `findNearest` vector search stage (`store.rs:5998-6120`):
@@ -2843,7 +2838,7 @@ static femu_svc_err_t fs_consume_query(femu_services_t *svc,
     size_t ncnt = 0U;
     if (staged_cnt > 0U) {
       if (!femu_fs_query_array_fits(staged_cnt, 0U, SIZE_MAX / sizeof(*ncands))) return FEMU_SVC_ERR_OOM;
-      ncands = (nearest_cand_t *)malloc(staged_cnt * sizeof(nearest_cand_t));
+      ncands = femu_arena_alloc_aligned(arena, staged_cnt * sizeof(*ncands), _Alignof(nearest_cand_t));
       if (ncands == NULL) return FEMU_SVC_ERR_OOM;
     }
     for (size_t i = 0U; i < staged_cnt; i++) {
@@ -2859,7 +2854,6 @@ static femu_svc_err_t fs_consume_query(femu_services_t *svc,
       uint32_t action = femu_fs_query_vector_action(fn->measure, zero, svc->profile.kind == FEMU_PROFILE_STRICT);
       if (action == 0U) continue;
       if (action == 4U) {
-        free(ncands);
         return fs_record_error(svc, FEMU_SVC_ERR_FAILED_PRECONDITION, kCosineZero);
       }
       if (action == 2U) {
@@ -2876,7 +2870,6 @@ static femu_svc_err_t fs_consume_query(femu_services_t *svc,
       femu_value_t nref = {.kind = FEMU_VAL_REFERENCE, .u.slice_val = stage_arr[i].name};
       femu_slice_t nkey;
       if (femu_encode_order_key(&nref, arena, &nkey) != FEMU_CODEC_OK) {
-        free(ncands);
         return FEMU_SVC_ERR_OOM;
       }
       ncands[ncnt].doc = stage_arr[i];
@@ -2934,7 +2927,6 @@ static femu_svc_err_t fs_consume_query(femu_services_t *svc,
       if (projection != 0U) {
         femu_value_t pmap;
         if (!apply_query_projection(query, projection, &nd.fields_map, arena, &pmap)) {
-          free(ncands);
           return FEMU_SVC_ERR_OOM;
         }
         nd.fields_map = pmap;
@@ -2942,14 +2934,12 @@ static femu_svc_err_t fs_consume_query(femu_services_t *svc,
       if (inject_dist) {
         femu_value_t dv = {.kind = FEMU_VAL_DOUBLE, .u.double_val = ncands[i].distance};
         if (!map_set_path(&nd.fields_map, dr_segs, dr_scnt, &dv, arena)) {
-          free(ncands);
           return FEMU_SVC_ERR_OOM;
         }
       }
       stage_arr[i] = nd;
     }
     staged_cnt = ncnt;
-    free(ncands);
   } else if (projection != 0U) {
     for (size_t i = 0U; i < staged_cnt; i++) {
       femu_value_t pmap;
@@ -3268,7 +3258,15 @@ static void fs_report_missing(femu_services_t *svc, femu_slice_t project, femu_s
       free(r);
       return;
     }
-    r->fragment = (char *)buf.buf;
+    /* The report survives the request arena. Only a new report needs an owned copy. */
+    r->fragment = malloc(buf.len);
+    if (r->fragment == NULL) {
+      femu_sbuf_free(&buf);
+      free(r);
+      return;
+    }
+    memcpy(r->fragment, buf.buf, buf.len);
+    femu_sbuf_free(&buf);
     r->message = r->fragment + offset;
     *tail = r;
   }

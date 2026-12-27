@@ -304,6 +304,26 @@ failed:
   return NULL;
 }
 
+void *femu_arena_realloc(femu_arena_t *arena, void *ptr, size_t old_cap, size_t new_cap, size_t align) {
+#if !FEMU_ARENA_ASAN
+  if (arena != NULL && arena->curr != NULL && ptr != NULL && is_valid_align(align)) {
+    femu_arena_chunk_t *curr = arena->curr;
+    uint64_t limit = femu_u64_min(arena->max_total_bytes, arena_effective_max_bytes());
+    if (femu_arena_can_extend_in_place(curr->base_total, curr->used, curr->cap, old_cap, new_cap, limit) &&
+        ptr == curr->data + (curr->used - old_cap) && (uintptr_t)ptr % align == 0U) {
+      curr->used += new_cap - old_cap;
+      arena->total_used = curr->base_total + curr->used;
+      return ptr;
+    }
+  }
+#endif
+  void *next = femu_arena_alloc_aligned(arena, new_cap, align);
+  if (next != NULL && ptr != NULL && old_cap && new_cap) {
+    memcpy(next, ptr, old_cap < new_cap ? old_cap : new_cap);
+  }
+  return next;
+}
+
 void *femu_arena_calloc(femu_arena_t *arena, size_t count, size_t elem_size) {
   if (!arena_product_fits((uint64_t)count, (uint64_t)elem_size, (uint64_t)SIZE_MAX)) {
     if (arena != NULL) arena->allocation_failed = true;

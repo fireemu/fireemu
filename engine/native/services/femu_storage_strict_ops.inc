@@ -3802,7 +3802,7 @@ static bool se_batch(se_ctx_t *c) {
   memcpy(delim + 2U, boundary.ptr, boundary.len); /* At most 70 bytes (femu_storage_boundary_value) */
   size_t dlen = 2U + boundary.len, at = 0U;
   femu_sbuf_t b;
-  femu_sbuf_init(&b, c->arena, 4096U);
+  femu_sbuf_init_heap(&b, c->arena, 4096U);
   (void)se_find_delimiter(body, 0U, delim, dlen, &at);
   while (!femu_storage_closing_delimiter(body.ptr, at + dlen, body.len)) {
     size_t start = femu_svc_find(body.ptr, at + dlen, body.len, '\n'), next = 0U;

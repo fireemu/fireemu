@@ -17,7 +17,11 @@ static femu_ps_jv_t *jv_new(femu_arena_t *arena, femu_ps_jv_kind_t kind) {
   return v;
 }
 
-femu_ps_jv_t *femu_ps_jv_obj(femu_arena_t *arena) { return jv_new(arena, FEMU_PS_JV_OBJ); }
+femu_ps_jv_t *femu_ps_jv_obj(femu_arena_t *arena) {
+  femu_ps_jv_t *obj = jv_new(arena, FEMU_PS_JV_OBJ);
+  if (obj != NULL) obj->arena = arena;
+  return obj;
+}
 
 femu_ps_jv_t *femu_ps_jv_arr(femu_arena_t *arena) { return jv_new(arena, FEMU_PS_JV_ARR); }
 
@@ -315,10 +319,13 @@ static bool write_value(const femu_ps_jv_t *v, bool pretty, femu_ps_schema_t sch
       return true;
     }
     case FEMU_PS_JV_OBJ: {
+      femu_arena_t *arena = v->arena;
       const femu_ps_jv_t *stack_order[32];
       const femu_ps_jv_t **order = stack_order;
       if (femu_ps_members_on_heap(v->count)) {
-        order = (const femu_ps_jv_t **)malloc(v->count * sizeof(*order));
+        if (v->count > SIZE_MAX / sizeof(*order)) return false;
+        size_t bytes = v->count * sizeof(*order);
+        order = arena ? femu_arena_alloc_aligned(arena, bytes, _Alignof(const femu_ps_jv_t *)) : malloc(bytes);
         if (order == NULL) return false;
       }
       size_t n = member_order(v, schema, pretty, order);
@@ -339,7 +346,7 @@ static bool write_value(const femu_ps_jv_t *v, bool pretty, femu_ps_schema_t sch
         write_indent(out, depth);
       }
       femu_ps_buf_bytes(out, "}", 1U);
-      if (order != stack_order) free((void *)order);
+      if (!arena && order != stack_order) free(order);
       return ok;
     }
   }

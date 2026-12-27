@@ -74,14 +74,14 @@ static inline void esf_buf_init(esf_buf_t *b, femu_arena_t *arena, size_t init_c
   memset(b, 0, sizeof(*b));
   b->arena = arena;
   if (init_cap > 0U) {
-    b->buf = (uint8_t *)malloc(init_cap);
+    b->buf = arena ? femu_arena_alloc_aligned(arena, init_cap, 1U) : malloc(init_cap);
     if (b->buf == NULL) b->oom = true;
     else b->cap = init_cap;
   }
 }
 
 static inline void esf_buf_free(esf_buf_t *b) {
-  free(b->buf);
+  if (!b->arena) free(b->buf);
   b->buf = NULL;
   b->len = 0U;
   b->cap = 0U;
@@ -96,7 +96,7 @@ static inline bool esf_buf_put(esf_buf_t *b, const void *src, size_t n) {
     return false;
   }
   if (b->len + n > b->cap) {
-    uint8_t *nb = (uint8_t *)realloc(b->buf, ncap);
+    uint8_t *nb = b->arena ? femu_arena_realloc(b->arena, b->buf, b->cap, ncap, 1U) : realloc(b->buf, ncap);
     if (nb == NULL) {
       b->oom = true;
       return false;
@@ -118,16 +118,15 @@ static inline bool esf_buf_put_byte(esf_buf_t *b, uint8_t c) {
 }
 
 static inline bool esf_buf_finish_arena(esf_buf_t *b, femu_slice_t *out) {
-  if (b->oom || b->len == SIZE_MAX) {
+  if (!b->arena || b->oom || b->len == SIZE_MAX) {
     esf_buf_free(b);
     return false;
   }
-  uint8_t *dst = (uint8_t *)femu_arena_alloc(b->arena, b->len + 1U);
+  uint8_t *dst = b->len < b->cap ? b->buf : femu_arena_realloc(b->arena, b->buf, b->cap, b->len + 1U, 1U);
   if (dst == NULL) {
     esf_buf_free(b);
     return false;
   }
-  if (b->len > 0U) memcpy(dst, b->buf, b->len);
   dst[b->len] = '\0';
   *out = femu_slice_from_bytes(dst, b->len);
   esf_buf_free(b);
