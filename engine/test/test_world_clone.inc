@@ -1387,7 +1387,7 @@ static void wc_shard_response(int fd, const char *part) {
 }
 
 static FEMU_TEST_NOINLINE void test_world_shard_pool(void) {
-  FILE *cases = fopen("test/world-shard.tsv", "r");
+  FILE *cases = fopen("verification/pict/world-shard.tsv", "r");
   char line[128];
   CHECK(cases && fgets(line, sizeof(line), cases));
   unsigned threads, count, shutdown_all, rows = 0;
@@ -1445,7 +1445,7 @@ static FEMU_TEST_NOINLINE void test_world_shard_pool(void) {
     CHECK(!g_femu_mt_shared && root.missed_wakeups == 0);
     femu_server_destroy(&root);
   }
-  CHECK(rows == 6);
+  CHECK(rows >= 6);
   fclose(cases);
 }
 

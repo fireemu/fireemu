@@ -37,7 +37,7 @@ static void *cel_shared_worker(void *arg) {
 }
 
 static FEMU_TEST_NOINLINE void test_cel_shared_program(void) {
-  FILE *fp = fopen("test/cel_shared/share.tsv", "r");
+  FILE *fp = fopen("verification/pict/cel-shared.tsv", "r");
   char line[128];
   CHECK(fp && fgets(line, sizeof(line), fp));
   unsigned seen = 0;

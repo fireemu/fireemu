@@ -45,7 +45,7 @@ int main(int argc, char **argv) {
   char program[PATH_MAX], here[PATH_MAX], header[80];
   assert(realpath(argv[0], program) && getcwd(here, sizeof here));
   assert(signal(SIGPIPE, SIG_IGN) != SIG_ERR);
-  FILE *table = fopen("test/spawn.tsv", "r");
+  FILE *table = fopen("verification/pict/spawn.tsv", "r");
   assert(table && fgets(header, sizeof header, table));
   int count, change, block, rows = 0;
   while (fscanf(table, "%d%d%d", &count, &change, &block) == 3) {
