@@ -28,6 +28,7 @@ static inline bool femu_rc_hex_append(uint64_t value, uint8_t digit, _out uint64
 }
 
 #if !defined(C2PULSE)
+#include <stdatomic.h>
 #include "femu_server.h"
 #include "femu_svc_same.h"
 
@@ -48,7 +49,7 @@ typedef struct {
   femu_i128_t time;
   char timestamp[FEMU_RFC3339_MAX_BYTES];
   bool forced;
-  unsigned extra_owners;
+  _Atomic uint32_t extra_owners;
 } femu_rc_version_t;
 
 typedef struct femu_rc_store {

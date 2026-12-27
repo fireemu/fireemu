@@ -355,12 +355,12 @@ static bool se_upload_name_ok(se_ctx_t *c, femu_slice_t bucket, femu_slice_t nam
 }
 
 static void se_blob_retain(femu_btree_attachment_t *a) {
-  ((se_blob_t *)a)->references++;
+  femu_ref_retain(&((se_blob_t *)a)->references);
 }
 
 static void se_blob_release(femu_btree_attachment_t *a) {
   se_blob_t *blob = (se_blob_t *)a;
-  if (--blob->references != 0U) return;
+  if (!femu_ref_release(&blob->references)) return;
   (void)close(blob->fd);
   (void)unlink(blob->path);
   free(blob);
@@ -389,7 +389,7 @@ static se_blob_t *se_blob_open(void) {
     free(blob);
     return NULL;
   }
-  blob->references = 1U;
+  femu_ref_init(&blob->references, 1U);
   blob->len = 0U;
   blob->attachment = (femu_btree_attachment_t){se_blob_retain, se_blob_release, 0U};
   if (fcntl(blob->fd, F_SETFD, FD_CLOEXEC) == 0) return blob;

@@ -23,14 +23,22 @@ _Static_assert(FEMU_JSON_NULL == 0 && FEMU_JSON_BOOL == 1 && FEMU_JSON_INT64 == 
 _Static_assert(FEMU_JSON_STRING == 4 && FEMU_JSON_ARRAY == 5 && FEMU_JSON_OBJECT == 6 && FEMU_JSON_UINT64 == 7, "JSON value kinds.");
 
 void femu_rc_release(femu_rc_version_t *v) {
-  if (v) {
-    uint32_t owners;
-    if (femu_rc_ownership(v->extra_owners, false, &owners) == RC_STILL_OWNED) {
-      v->extra_owners = owners;
+  if (!v) return;
+  uint32_t cur = atomic_load_explicit(&v->extra_owners, memory_order_relaxed);
+  for (;;) {
+    uint32_t next = 0U;
+    uint32_t res = femu_rc_ownership(cur, false, &next);
+    if (res == RC_LAST_OWNER) {
+      /* Last owner: acquire synchronize with prior release decrements before freeing arena. */
+      (void)atomic_load_explicit(&v->extra_owners, memory_order_acquire);
+      femu_arena_destroy(&v->arena);
+      free(v);
       return;
     }
-    femu_arena_destroy(&v->arena);
-    free(v);
+    if (atomic_compare_exchange_weak_explicit(&v->extra_owners, &cur, next,
+                                              memory_order_release, memory_order_relaxed)) {
+      return;
+    }
   }
 }
 
@@ -81,14 +89,20 @@ bool femu_rc_copy(femu_rc_store_t *dst[2], femu_rc_store_t *const src[2]) {
     for (unsigned i = 0; i < FEMU_RC_LIMIT; i++) {
       femu_rc_version_t *v = next[ns]->versions[i];
       if (!v) continue;
-      uint32_t owners;
-      if (femu_rc_ownership(v->extra_owners, true, &owners) == RC_TOO_MANY_OWNERS) {
-        /* The suffix was copied but has not yet acquired any references. */
-        for (unsigned j = i; j < FEMU_RC_LIMIT; j++) next[ns]->versions[j] = NULL;
-        femu_rc_clear(next);
-        return false;
+      uint32_t cur = atomic_load_explicit(&v->extra_owners, memory_order_relaxed);
+      for (;;) {
+        uint32_t owners = 0U;
+        if (femu_rc_ownership(cur, true, &owners) == RC_TOO_MANY_OWNERS) {
+          /* The suffix was copied but has not yet acquired any references. */
+          for (unsigned j = i; j < FEMU_RC_LIMIT; j++) next[ns]->versions[j] = NULL;
+          femu_rc_clear(next);
+          return false;
+        }
+        if (atomic_compare_exchange_weak_explicit(&v->extra_owners, &cur, owners,
+                                                  memory_order_relaxed, memory_order_relaxed)) {
+          break;
+        }
       }
-      v->extra_owners = owners;
     }
   }
   femu_rc_clear(dst);

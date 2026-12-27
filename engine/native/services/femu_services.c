@@ -1177,13 +1177,26 @@ static void fork_scalars(femu_services_t *child, const femu_services_t *parent) 
   memcpy(child->storage_noted, parent->storage_noted, sizeof(child->storage_noted));
 }
 
+femu_fs_text_catalog_t *femu_fs_text_catalog_retain(femu_fs_text_catalog_t *cat) {
+  if (cat != NULL) femu_ref_retain(&cat->refs);
+  return cat;
+}
+
+void femu_fs_text_catalog_release(femu_fs_text_catalog_t *cat) {
+  if (cat == NULL) return;
+  if (!femu_ref_release(&cat->refs)) return;
+  femu_arena_destroy(&cat->arena);
+  free(cat);
+}
+
 bool femu_services_fork(femu_services_t *child, const femu_services_t *parent, femu_slice_t project_id) {
   fork_scalars(child, parent);
   child->project_id = project_id;
   child->profile = parent->profile; /* Its slices are startup definitions that outlive every world. */
   child->profile.auth_sessions = NULL;
   child->storage_settings = parent->storage_settings;
-  child->fs_text_indexes = parent->fs_text_indexes;
+  child->fs_text_catalog = femu_fs_text_catalog_retain(parent->fs_text_catalog);
+  child->fs_text_indexes = child->fs_text_catalog != NULL ? &child->fs_text_catalog->catalog : parent->fs_text_indexes;
   memcpy(child->password_secret_buf, parent->password_secret_buf, sizeof(child->password_secret_buf));
 
   if (!fork_rules(child, parent)) return false;
@@ -1227,6 +1240,9 @@ size_t femu_services_clear_missing(femu_services_t *svc, const char *project) {
 void femu_services_destroy(femu_services_t *svc) {
   if (svc == NULL) return;
   (void)femu_services_clear_missing(svc, NULL);
+  femu_fs_text_catalog_release(svc->fs_text_catalog);
+  svc->fs_text_catalog = NULL;
+  svc->fs_text_indexes = NULL;
   femu_diag_log_destroy(&svc->denials);
   detach_listeners(svc);
   femu_storage_clear_uploads(svc);

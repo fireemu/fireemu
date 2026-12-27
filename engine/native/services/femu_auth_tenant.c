@@ -70,8 +70,8 @@ typedef struct {
   uint64_t incarnation;
 } tn_current_t;
 
-static tn_current_t g_tenant;
-static auth_tenant_scope_t *g_active_tenant_scope;
+static _Thread_local tn_current_t g_tenant;
+static _Thread_local auth_tenant_scope_t *g_active_tenant_scope;
 
 /* The running tenant is file state, so a turn of another world must neither see the one a paused request runs in nor
  * leave its own behind. */

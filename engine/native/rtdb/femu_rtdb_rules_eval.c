@@ -359,8 +359,8 @@ static inline val_t ordering_of(femu_rtdb_order_t order) {
 /* --- Test hooks --- */
 
 static _Thread_local uint64_t g_high_water;
-static size_t g_fail_at;
-static size_t g_allocs;
+static _Thread_local size_t g_fail_at;
+static _Thread_local size_t g_allocs;
 
 uint64_t femu_rtdb_rules_debug_work_high_water(void) { return g_high_water; }
 void femu_rtdb_rules_debug_reset_work_high_water(void) { g_high_water = 0U; }

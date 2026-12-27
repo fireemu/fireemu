@@ -81,8 +81,9 @@ struct grpc_pull {
 
 #ifdef FEMU_TEST_ALLOC_COUNTERS
 /* The runs of waiting Pulls, the first one of a gRPC Pull included. */
-static size_t s_pull_runs;
-size_t femu_ps_port_debug_pull_runs(void) { return s_pull_runs; }
+#include <stdatomic.h>
+static _Atomic size_t s_pull_runs;
+size_t femu_ps_port_debug_pull_runs(void) { return atomic_load_explicit(&s_pull_runs, memory_order_relaxed); }
 #endif
 
 static uint64_t monotonic_ns(void) {
@@ -447,7 +448,7 @@ static void grpc_pull_unlist(grpc_pull_t *pull) {
  * false), in which case it stays listed. */
 static void grpc_pull_run(femu_server_t *srv, grpc_pull_t *pull, femu_ps_reading_t at, bool final) {
 #ifdef FEMU_TEST_ALLOC_COUNTERS
-  s_pull_runs++;
+  atomic_fetch_add_explicit(&s_pull_runs, 1U, memory_order_relaxed);
 #endif
   femu_slice_t auth = femu_slice_from_bytes((const uint8_t *)pull->authorization, pull->authorization_len);
   femu_ps_grpc_reply_t reply;
@@ -730,7 +731,7 @@ static void held_pulls_run(femu_server_t *srv, ps_port_t *port, femu_ps_reading_
     femu_ps_rest_reply_t reply;
     femu_ps_rest_reply_init(&reply);
 #ifdef FEMU_TEST_ALLOC_COUNTERS
-    s_pull_runs++;
+    atomic_fetch_add_explicit(&s_pull_runs, 1U, memory_order_relaxed);
 #endif
     femu_ps_rest_handle(&port->svc, &request, at, &reply);
     if (reply.may_wait) {

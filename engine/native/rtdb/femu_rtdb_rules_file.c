@@ -25,20 +25,27 @@
 
 /* --- Allocation, with the test hook --- */
 
-static size_t g_fail_at;
-static size_t g_allocs;
+#include <stdatomic.h>
+static _Atomic size_t g_fail_at;
+static _Atomic size_t g_allocs;
 
 void femu_rtdb_rules_debug_fail_at(size_t n) {
-  g_fail_at = n;
-  g_allocs = 0U;
+  atomic_store_explicit(&g_fail_at, n, memory_order_relaxed);
+  atomic_store_explicit(&g_allocs, 0U, memory_order_relaxed);
 }
 
-size_t femu_rtdb_rules_debug_allocs(void) { return g_allocs; }
+size_t femu_rtdb_rules_debug_allocs(void) { return atomic_load_explicit(&g_allocs, memory_order_relaxed); }
 
-void *femu_rtdb_rules_alloc(size_t size) { return alloc_allowed(&g_allocs, g_fail_at) ? malloc(size > 0U ? size : 1U) : NULL; }
+static bool rules_alloc_allowed(void) {
+  size_t fail_at = atomic_load_explicit(&g_fail_at, memory_order_relaxed);
+  size_t n = atomic_fetch_add_explicit(&g_allocs, 1U, memory_order_relaxed) + 1U;
+  return fail_at == 0U || n != fail_at;
+}
+
+void *femu_rtdb_rules_alloc(size_t size) { return rules_alloc_allowed() ? malloc(size > 0U ? size : 1U) : NULL; }
 
 void *femu_rtdb_rules_realloc(void *ptr, size_t size) {
-  return alloc_allowed(&g_allocs, g_fail_at) ? realloc(ptr, size > 0U ? size : 1U) : NULL;
+  return rules_alloc_allowed() ? realloc(ptr, size > 0U ? size : 1U) : NULL;
 }
 
 /* Everything a loaded file keeps, freed together. */
