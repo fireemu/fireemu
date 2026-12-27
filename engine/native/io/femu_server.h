@@ -566,6 +566,7 @@ bool femu_server_init_world(femu_server_t *child, femu_server_t *parent, bool fu
 bool femu_server_start_world_functions(femu_server_t *world, char *err, size_t err_cap);
 /* The two halves of a reactor turn: what is due before waiting, with the wait it allows, and the wait with everything it
  * brings. `false`: the server stops. */
+bool femu_server_stop_signalled(const femu_server_t *srv);
 bool femu_server_turn_begin(femu_server_t *srv, int *timeout_ms);
 bool femu_server_turn_end(femu_server_t *srv, int timeout_ms);
 /* Closes the server's listeners and connections and keeps its state. */

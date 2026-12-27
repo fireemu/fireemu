@@ -6,8 +6,8 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 
-/* lifecycleは利用者数とスレッドの寿命を直列化する。補充側はlockだけを取り、
- * 最後の利用者がjoinしている間も生成の中断と一時鍵の消去を完了できる。 */
+/* lifecycle serializes user count and worker lifetime. The filler only takes lock so it can
+ * interrupt generation and wipe temporary keys while the last user is joining. */
 static pthread_mutex_t lifecycle = PTHREAD_MUTEX_INITIALIZER;
 static size_t users;
 static pthread_t worker;
@@ -41,7 +41,7 @@ static void *pool_fill(void *ctx) {
     pthread_mutex_lock(&lock);
     if (ok && femu_ac_pool_refill(count, pool_cancelled(NULL))) keys[count++] = fresh;
     femu_rsa2048_wipe(&fresh);
-    /* 乱数源の障害時には次の要求まで再試行を控える。 */
+    /* On RNG failure, pause refilling until the next acquire request. */
     if (!ok && !pool_cancelled(NULL)) pthread_cond_wait(&demand, &lock);
   }
   pthread_mutex_unlock(&lock);
@@ -51,6 +51,11 @@ static void *pool_fill(void *ctx) {
 bool femu_appcheck_pool_acquire(femu_rsa2048_key_t *out, bool (*cancel)(const void *), const void *ctx) {
   pthread_mutex_lock(&lifecycle);
   ++users;
+  /* Caller will still call release even when cancelled; only track the consumer count. */
+  if (cancel && cancel(ctx)) {
+    pthread_mutex_unlock(&lifecycle);
+    return false;
+  }
   pthread_mutex_lock(&lock);
   uint32_t slot = femu_ac_pool_slot(count);
   if (slot < FEMU_APPCHECK_POOL_CAP) {

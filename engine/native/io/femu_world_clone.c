@@ -119,6 +119,10 @@ static void worlds_collect(struct femu_world_set *set) {
     /* A close racing fatal still has a STOPPED in flight. Keep its slot reserved until then. */
     if (msg.kind == SHARD_EVT_FATAL && !femu_world_may_run(set->states[msg.row], false)) continue;
     if (row->generation != msg.generation) continue;
+    if (msg.kind == SHARD_EVT_ATTACHED) {
+      set->states[msg.row] = FEMU_WORLD_LIVE;
+      continue;
+    }
     femu_shard_retire(row->shard);
     set->assigned--;
     memset(row, 0, sizeof(*row));
@@ -130,7 +134,7 @@ static void worlds_shutdown(femu_server_t *root) {
   struct femu_world_set *set = root->worlds;
   femu_shards_shutdown(set->pool);
   while (!femu_shards_finished(set->pool)) {
-    femu_shards_wait_completion(set->pool);
+    femu_shards_wait_completion(set->pool, -1);
     worlds_collect(set);
   }
   femu_shards_join(set->pool, root);
@@ -150,7 +154,9 @@ static void world_close(femu_server_t *root, size_t i) {
   if (set->rows[i].shard) {
     femu_shard_close(set->rows[i].shard, (uint32_t)i, set->rows[i].generation);
     while (set->states[i] == FEMU_WORLD_DRAINING) {
-      femu_shards_wait_completion(set->pool);
+      if (femu_server_stop_signalled(root)) root->stop_requested = true;
+      if (root->stop_requested) break;
+      femu_shards_wait_completion(set->pool, 100);
       worlds_drain(root);
     }
     return;
@@ -388,8 +394,13 @@ static bool world_attach(femu_server_t *root, size_t i, uint64_t generation) {
   row->shard = femu_shards_attach(set->pool, (uint32_t)i, generation, row->server);
   if (!row->shard) return false;
   row->server = NULL;
+  row->generation = generation;
   set->assigned++;
-  return true;
+  while (set->states[i] == FEMU_WORLD_BUILDING) {
+    femu_shards_wait_completion(set->pool, -1);
+    worlds_collect(set);
+  }
+  return femu_world_handle_live(set->states[i], row->generation, generation);
 }
 
 uint32_t femu_worlds_create(femu_server_t *root, femu_slice_t name, uint32_t functions, femu_world_ref_t *out) {
@@ -417,8 +428,9 @@ uint32_t femu_worlds_create(femu_server_t *root, femu_slice_t name, uint32_t fun
                   femu_event_loop_add(&root->loop, row->server->loop.backend_fd, FEMU_EV_READ, FEMU_WORLD_LOOP_TAG));
   /* Start only once all other resources are ready. The caller still has to deliver the creation reply. */
   bool started = watched && wanted && start_functions(set, row);
-  set->states[i] = femu_world_publish(set->states[i], rules_ready, watched, wanted, started);
-  if (set->states[i] != FEMU_WORLD_LIVE) {
+  uint32_t publish = femu_world_publish(set->states[i], rules_ready, watched, wanted, started);
+  if (publish != FEMU_WORLD_LIVE) {
+    set->states[i] = publish;
     if (watched && !set->shard_limit) femu_event_loop_del(&root->loop, row->server->loop.backend_fd);
     if (made) femu_server_destroy(row->server); /* Otherwise its start has cleaned up behind itself. */
     free(row->server);
@@ -431,6 +443,7 @@ uint32_t femu_worlds_create(femu_server_t *root, femu_slice_t name, uint32_t fun
     world_free(set, i);
     return FEMU_WORLD_CREATE_FAILED;
   }
+  set->states[i] = publish;
   set->last_generation = row->generation = generation;
   if (name.len > 0U && name.len < sizeof(row->name)) memcpy(row->name, name.ptr, name.len);
   else (void)snprintf(row->name, sizeof(row->name), "w%llu", (unsigned long long)generation);

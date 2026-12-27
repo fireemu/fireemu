@@ -48,6 +48,8 @@ extern bool femu_saml_remember(struct femu_saml_requests **table, const uint8_t 
   X(test_world_shard_ring) \
   X(test_world_shard_config) \
   X(test_world_shard_pool) \
+  X(test_world_shard_roots) \
+  X(test_world_shard_attach_failure) \
   X(test_world_shard_fatal)
 
 #define WC_OWNER "Authorization: Bearer owner\r\n"
@@ -1002,6 +1004,8 @@ static FEMU_TEST_NOINLINE void test_world_clone_pubsub_registry(void) {
   femu_server_destroy(&srv);
 }
 
+static bool wc_cancel_key(const void *ctx) { return ctx != NULL; }
+
 static FEMU_TEST_NOINLINE void test_world_clone_key_pool(void) {
   femu_appcheck_t *ac[6];
   for (size_t i = 0; i < 6; ++i) {
@@ -1012,6 +1016,11 @@ static FEMU_TEST_NOINLINE void test_world_clone_key_pool(void) {
   for (int i = 0; i < 6000 && !femu_appcheck_pool_debug_ready(); ++i)
     nanosleep(&(struct timespec){0, 10000000}, NULL);
   CHECK(femu_appcheck_pool_debug_ready());
+  unsigned hits = femu_appcheck_pool_debug_hits();
+  femu_rsa2048_key_t unused;
+  CHECK(!femu_appcheck_pool_acquire(&unused, wc_cancel_key, ac));
+  femu_appcheck_pool_release();
+  CHECK(femu_appcheck_pool_debug_hits() == hits && femu_appcheck_pool_debug_ready());
   for (size_t i = 2; i < 6; ++i) CHECK(femu_appcheck_prewarm(ac[i]));
   for (size_t i = 0; i < 6; ++i) {
     const char *kid = femu_appcheck_key_id(ac[i]);
@@ -1262,6 +1271,9 @@ static FEMU_TEST_NOINLINE void test_world_event_hub(void) {
   int p[2], q[2];
   CHECK(pipe(p) == 0 && pipe(q) == 0);
   CHECK(femu_event_hub_init(&hub, 2) && femu_event_loop_init(&a) && femu_event_loop_init(&b));
+  femu_event_hub_detach(NULL, 0);
+  femu_event_hub_detach(&hub, hub.member_cap);
+  CHECK(!femu_event_hub_mod(&hub, 0, -1, FEMU_EV_READ, NULL));
   CHECK(femu_event_loop_add(&a, p[0], FEMU_EV_READ, NULL));
   CHECK(!femu_event_loop_add(&a, p[0], FEMU_EV_READ, NULL));
   CHECK(femu_event_loop_mod(&a, p[0], FEMU_EV_READ, &a));
@@ -1449,6 +1461,42 @@ static FEMU_TEST_NOINLINE void test_world_shard_pool(void) {
   fclose(cases);
 }
 
+static FEMU_TEST_NOINLINE void test_world_shard_roots(void) {
+  static femu_server_t a, b;
+  femu_server_config_t cfg;
+  s3_config(&cfg, false, false);
+  cfg.world_threads = 1;
+  CHECK(femu_server_init(&a, &cfg) && femu_server_init(&b, &cfg));
+  char endpoint[64];
+  wc_text(wc_ctl(&a, &a, "POST", "/v1/worlds", NULL, 201, "live"), "firestore", endpoint, sizeof(endpoint));
+  wc_ctl(&b, &b, "POST", "/v1/worlds", NULL, 201, "live");
+  CHECK(femu_worlds_shards(&a) == 1 && femu_worlds_shards(&b) == 1);
+  femu_server_destroy(&b);
+  CHECK(g_femu_mt_shared);
+  wc_shard_response(wc_shard_request((uint16_t)atoi(strchr(endpoint, ':') + 1), false, 42), "world-42");
+  femu_server_destroy(&a);
+  CHECK(!g_femu_mt_shared);
+}
+
+static FEMU_TEST_NOINLINE void test_world_shard_attach_failure(void) {
+  static femu_server_t root;
+  femu_server_config_t cfg;
+  s3_config(&cfg, false, false);
+  cfg.world_threads = 1;
+  cfg.max_worlds = 2;
+  CHECK(femu_server_init(&root, &cfg));
+  wc_ctl(&root, &root, "POST", "/v1/worlds", NULL, 201, "live");
+  /* Build a direct loop that cannot be migrated while keeping the pool active to force attach failure. */
+  root.world_config.world_threads = 0;
+  wc_ctl(&root, &root, "POST", "/v1/worlds", NULL, 500, "could not be created");
+  CHECK(femu_worlds_held(&root) == 1 && femu_worlds_live(&root) == 1);
+  root.world_config.world_threads = 1;
+  wc_ctl(&root, &root, "POST", "/v1/worlds", NULL, 201, "live");
+  CHECK(femu_worlds_live(&root) == 2);
+  femu_server_destroy(&root);
+  CHECK(!g_femu_mt_shared);
+}
+
 /* Destruction before CLOSE must still leave an acknowledgement for the same generation. */
 static FEMU_TEST_NOINLINE void test_world_shard_fatal(void) {
   femu_server_t root;
@@ -1464,13 +1512,15 @@ static FEMU_TEST_NOINLINE void test_world_shard_fatal(void) {
   femu_io_event_t event;
   femu_shard_msg_t msg;
   CHECK(femu_shards_wait(pool, &root.loop, &event, 1, 3000) >= 0);
+  CHECK(femu_shards_pop(pool, &msg) && msg.kind == SHARD_EVT_ATTACHED && msg.generation == 7 && !msg.world);
+  femu_shards_wait_completion(pool, 3000);
   CHECK(femu_shards_pop(pool, &msg) && msg.kind == SHARD_EVT_FATAL && msg.generation == 7 && !msg.world);
   femu_shard_close(shard, 0, 7);
-  femu_shards_wait_completion(pool);
+  femu_shards_wait_completion(pool, 3000);
   CHECK(femu_shards_pop(pool, &msg) && msg.kind == SHARD_EVT_STOPPED && msg.generation == 7);
   femu_shard_retire(shard);
   femu_shards_shutdown(pool);
-  femu_shards_wait_completion(pool);
+  femu_shards_wait_completion(pool, 3000);
   CHECK(femu_shards_pop(pool, &msg) && msg.kind == SHARD_EVT_EXITED && femu_shards_finished(pool));
   femu_shards_join(pool, &root);
   CHECK(!g_femu_mt_shared && root.missed_wakeups == 0);

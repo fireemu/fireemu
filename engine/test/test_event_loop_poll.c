@@ -4,7 +4,10 @@
 #include <sys/resource.h>
 #include <unistd.h>
 
+#include <fcntl.h>
 #include "femu_event_loop.h"
+#include "femu_event_loop_decide.h"
+#include "femu_wake.h"
 
 #ifndef FEMU_EVENT_LOOP_POLL
 #error "build this test with -DFEMU_EVENT_LOOP_POLL"
@@ -43,7 +46,16 @@ static size_t ready_pipes(femu_event_loop_t *loop, uint32_t expected) {
   }
 }
 
+/* Notifier claimed armed first, with only the OS write still delayed. */
+static bool claim_wake(void *ctx) {
+  femu_wake_t *wake = ctx;
+  return !atomic_exchange(&wake->armed, false);
+}
+
 int main(void) {
+  CHECK(femu_wake_peer_matches(1, 2, 1, 2));
+  CHECK(!femu_wake_peer_matches(1, 2, 3, 2));
+  CHECK(!femu_wake_peer_matches(1, 2, 1, 3));
   struct rlimit limit;
   CHECK(getrlimit(RLIMIT_NOFILE, &limit) == 0);
   if (limit.rlim_cur < 2U * PIPES + 64U) {
@@ -99,6 +111,13 @@ int main(void) {
     (void)close(pipes[i][0]);
     (void)close(pipes[i][1]);
   }
+  femu_wake_t wake;
+  CHECK(femu_event_loop_init_direct(&loop) && femu_wake_init(&wake, &loop));
+  CHECK((fcntl(wake.reader, F_GETFD) & FD_CLOEXEC) && (fcntl(wake.writer, F_GETFD) & FD_CLOEXEC));
+  CHECK(femu_wake_wait(&wake, &loop, &event, 1, 1, claim_wake, &wake) == 0);
+  CHECK(wake.missed_wakeups == 0);
+  femu_wake_destroy(&wake);
+  femu_event_loop_destroy(&loop);
   puts("event loop poll backend: ok");
   return 0;
 }

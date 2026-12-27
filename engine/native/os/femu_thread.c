@@ -43,7 +43,11 @@ bool femu_thread_spawn(pthread_t *out, void *(*fn)(void *), void *arg) {
     free(ctx);
     return false;
   }
-  (void)pthread_attr_setstacksize(&attr, FEMU_THREAD_STACK_BYTES);
+  if (pthread_attr_setstacksize(&attr, FEMU_THREAD_STACK_BYTES) != 0) {
+    (void)pthread_attr_destroy(&attr);
+    free(ctx);
+    return false;
+  }
 
 #ifndef _WIN32
   sigset_t blocked, prev;
@@ -86,7 +90,7 @@ uint32_t femu_online_cpus(void) {
   long n = sysconf(_SC_NPROCESSORS_ONLN);
   if (n > 0) cpus = (uint32_t)n;
 #if defined(__linux__)
-  FILE *f = fopen("/sys/fs/cgroup/cpu.max", "r");
+  FILE *f = fopen("/sys/fs/cgroup/cpu.max", "re");
   if (f != NULL) {
     char quota_str[64] = {0};
     unsigned long long p = 0ULL;

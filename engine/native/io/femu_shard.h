@@ -19,7 +19,7 @@ int femu_shard_poll(femu_shard_t *s, int timeout);
 void femu_shard_yield(femu_server_t *world);
 bool femu_shards_pop(femu_shard_pool_t *pool, femu_shard_msg_t *msg);
 int femu_shards_wait(femu_shard_pool_t *pool, femu_event_loop_t *loop, femu_io_event_t *events, size_t cap, int timeout);
-void femu_shards_wait_completion(femu_shard_pool_t *pool);
+void femu_shards_wait_completion(femu_shard_pool_t *pool, int timeout);
 void femu_shard_retire(femu_shard_t *s);
 void femu_shards_shutdown(femu_shard_pool_t *pool);
 bool femu_shards_finished(const femu_shard_pool_t *pool);

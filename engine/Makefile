@@ -197,7 +197,8 @@ build:
 # recompiles only the mutated file. Header dependencies come from -MMD.
 OBJ_ROOT := build/obj/$(notdir $(firstword $(CC)))
 TEST_OBJS := $(patsubst %.c,$(OBJ_ROOT)/test/%.o,$(LIB_SRCS) test/test_main.c test/test_tu_pubsub.c test/test_tu_rtdb.c test/test_tu_cov.c test/test_hosting.c test/test_functions_python.c test/test_eventarc.c)
-CLI_OBJS := $(patsubst %.c,$(OBJ_ROOT)/cli/%.o,$(LIB_SRCS) tools/femu_cli.c tools/femu_cli_exec.c tools/femu_cli_hub_clients.c tools/femu_config_show.c tools/femu_cli_help.c tools/femu_cli_init.c tools/femu_cli_doctor.c)
+CLI_SRCS := $(LIB_SRCS) tools/femu_cli.c tools/femu_cli_exec.c tools/femu_cli_hub_clients.c tools/femu_config_show.c tools/femu_cli_help.c tools/femu_cli_init.c tools/femu_cli_doctor.c
+CLI_OBJS := $(patsubst %.c,$(OBJ_ROOT)/cli/%.o,$(CLI_SRCS))
 
 # Files that run at start-up, on administrative and configuration requests or while reporting an error are compiled for
 # size (-Oz with Clang, -Os with GCC), about 1 MiB less code. The Firestore query and commit paths, the B-tree, wire,
@@ -1004,9 +1005,10 @@ build/test_spawn: test/test_spawn.c native/os/femu_spawn.c native/os/femu_spawn.
 test-event-loop-poll: build/test_event_loop_poll
 	./build/test_event_loop_poll
 
-build/test_event_loop_poll: test/test_event_loop_poll.c native/io/femu_event_loop.c native/io/femu_event_hub.c $(wildcard native/io/*.h) native/runtime/pal.h
+POLL_TEST_SRCS := test/test_event_loop_poll.c native/io/femu_event_loop.c native/io/femu_event_hub.c native/io/femu_wake.c native/os/femu_spawn.c
+build/test_event_loop_poll: $(POLL_TEST_SRCS) native/os/femu_spawn.h native/os/femu_spawn_rules.h $(wildcard native/io/*.h) native/runtime/pal.h
 	@mkdir -p build
-	$(CC) $(CFLAGS) $(CPPFLAGS) -DFEMU_EVENT_LOOP_POLL test/test_event_loop_poll.c native/io/femu_event_loop.c native/io/femu_event_hub.c -o $@
+	$(CC) $(CFLAGS) $(CPPFLAGS) -DFEMU_EVENT_LOOP_POLL $(POLL_TEST_SRCS) -o $@
 
 # Google JSON refusal rendering is linked into tests only.
 GOOGLE_JSON_TEST := native/json/femu_google_json.c test/test_google_json.c

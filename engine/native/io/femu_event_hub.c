@@ -75,7 +75,7 @@ static bool ev_reserve_slot(femu_event_hub_t *hub) {
 }
 
 static uint32_t ev_owned_slot(const femu_event_hub_t *hub, uint32_t member, int fd) {
-  if ((uint32_t)fd >= hub->fd_cap) return FEMU_EV_NONE;
+  if (fd < 0 || (uint32_t)fd >= hub->fd_cap) return FEMU_EV_NONE;
   uint32_t slot = hub->slot_of_fd[fd];
   return slot != FEMU_EV_NONE && hub->regs[slot].member == member ? slot : FEMU_EV_NONE;
 }
@@ -138,6 +138,7 @@ void femu_event_hub_del(femu_event_hub_t *hub, uint32_t member, int fd) {
 }
 
 void femu_event_hub_detach(femu_event_hub_t *hub, uint32_t member) {
+  if (!hub || member >= hub->member_cap) return;
   for (uint32_t i = 0; i < hub->reg_cap; i++) {
     femu_ev_reg_t *r = &hub->regs[i];
     if (r->fd >= 0 && r->member == member) femu_event_hub_del(hub, member, r->fd);

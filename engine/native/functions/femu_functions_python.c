@@ -85,17 +85,17 @@ static bool run_probe(const char *source, const char *python, const char *displa
   waitpid(child, status, 0);
   snprintf(error, cap, "interpreter probe exceeded time or output limit");
 #else
-  /* 引数はシェルの構文に埋め込まない。上限は64KiB。macOSのshは1KiB単位。 */
+  /* macOS /bin/sh uses 1 KiB blocks; dash uses 512-byte blocks to enforce a 64 KiB cap. */
 #ifdef __APPLE__
-  /* macOSのshはshebangの参照先が存在しないと1を返す。env経由でENOENTを127に保つ。 */
-  static char limit[] = "ulimit -f 64 && exec /usr/bin/env \"$@\"";
+  const char *shell = "/bin/dash";
 #else
-  static char limit[] = "ulimit -f 128 && exec \"$@\"";
+  const char *shell = "/bin/sh";
 #endif
+  static char limit[] = "ulimit -f 128 && exec \"$@\"";
   char *args[] = {"sh", "-c", limit, "sh", (char *)python, "-I", "-B", "-c", (char *)probe, NULL};
   struct timespec start, now;
   clock_gettime(CLOCK_MONOTONIC, &start);
-  pid_t child = femu_spawn("/bin/sh", args, env, source, -1, output, diagnostic);
+  pid_t child = femu_spawn(shell, args, env, source, -1, output, diagnostic);
   if (child < 0) goto done;
   for (;;) {
     siginfo_t info = {0};

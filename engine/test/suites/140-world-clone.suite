@@ -30,3 +30,5 @@ test_world_shard_ring
 test_world_shard_config
 test_world_shard_pool
 test_world_shard_fatal
+test_world_shard_roots
+test_world_shard_attach_failure

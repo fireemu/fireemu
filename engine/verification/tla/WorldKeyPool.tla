@@ -4,7 +4,7 @@ CONSTANTS Capacity, Worlds, Reuse
 VARIABLES live, issued, pool, nextKey, pending, phase
 vars == <<live, issued, pool, nextKey, pending, phase>>
 
-\* issuedは破棄後も消さない払い出し履歴。0は未割当。生成器は毎回新しい鍵を返す。
+\* issued is a monotonic issuance log kept even after teardown (0 = unassigned). The generator always yields a fresh key.
 Init == /\ live = {} /\ issued = [w \in Worlds |-> 0]
         /\ pool = {} /\ nextKey = 1 /\ pending = 0 /\ phase = "idle"
 
@@ -36,7 +36,7 @@ Release(w) ==
   /\ phase' = IF live' = {} THEN "stopping" ELSE phase
   /\ UNCHANGED <<issued, pool, nextKey, pending>>
 
-\* lifecycleを保持したまま補充を中断し、join後に残存鍵を消去する。
+\* While holding lifecycle, stop refilling and wipe remaining keys after joining.
 Join ==
   /\ phase = "stopping" /\ phase' = "joined" /\ pending' = 0
   /\ UNCHANGED <<live, issued, pool, nextKey>>

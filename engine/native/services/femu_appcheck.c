@@ -209,9 +209,9 @@ struct femu_appcheck {
   femu_rsa2048_key_t key;
   atomic_int key_state;
   atomic_bool cancel_key;
-  bool pool_acquired; /* 鍵生成スレッドのjoin後に破棄側が読む。 */
+  bool pool_acquired; /* Read on teardown after joining the key generation thread. */
   pthread_t key_worker;
-  bool key_worker_joinable; /* joinするのは所有元のリアクターのみ。 */
+  bool key_worker_joinable; /* Joined only by the owning reactor. */
   uint8_t modulus[FEMU_RSA2048_BYTES];
   char kid[40];
   ac_observed_project_t *observed;

@@ -347,8 +347,8 @@ static void ws_rules_loaded(femu_rtdb_db_t *db, femu_slice_t ns, int64_t now_ms)
 
 #ifdef FEMU_TEST_ALLOC_COUNTERS
 /* Listens that hashed their place, and whether every listen has to, as the comparison of the frames wants. */
-static size_t ws_test_hashes;
-static bool ws_test_reference;
+static _Thread_local size_t ws_test_hashes;
+static _Thread_local bool ws_test_reference;
 size_t femu_rtdb_ws_debug_hashes(void) { return ws_test_hashes; }
 void femu_rtdb_ws_debug_reference(bool on) { ws_test_reference = on; }
 #endif

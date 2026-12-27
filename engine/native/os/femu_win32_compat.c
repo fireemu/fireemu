@@ -822,14 +822,19 @@ int kill(pid_t pid, int sig) {
       return -1;
     }
   }
+  AcquireSRWLockShared(&children_lock);
   for (child *c = children; c; c = c->next) {
     if (!femu_win_child_matches(pid, c->pid))
       continue;
-    if (!sig)
-      return 0;
-    BOOL ok = pid < 0 ? TerminateJobObject(c->job, 128 + sig) : TerminateProcess(c->process, 128 + sig);
-    return ok ? 0 : file_error();
+    int result = 0;
+    if (sig) {
+      BOOL ok = pid < 0 ? TerminateJobObject(c->job, 128 + sig) : TerminateProcess(c->process, 128 + sig);
+      if (!ok) result = file_error();
+    }
+    ReleaseSRWLockShared(&children_lock);
+    return result;
   }
+  ReleaseSRWLockShared(&children_lock);
   errno = ESRCH;
   return -1;
 }

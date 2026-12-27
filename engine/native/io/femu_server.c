@@ -7104,11 +7104,11 @@ static void resume_deferred_requests(femu_server_t *srv) {
 }
 
 /* A signal stops the daemon, which then destroys its worlds: a world does not read it. */
-static bool stop_signalled(const femu_server_t *srv) { return srv->world_parent == NULL && g_femu_sig_stop != 0; }
+bool femu_server_stop_signalled(const femu_server_t *srv) { return srv->world_parent == NULL && g_femu_sig_stop != 0; }
 
 bool femu_server_turn_begin(femu_server_t *srv, int *timeout) {
   int timeout_ms = *timeout;
-  if (stop_signalled(srv)) {
+  if (femu_server_stop_signalled(srv)) {
     srv->stop_requested = true;
   }
   if (srv->stop_requested) {
@@ -7170,7 +7170,7 @@ bool femu_server_turn_end(femu_server_t *srv, int timeout_ms) {
   /* Leave unhandled hub events linked so callbacks can cancel later entries in this batch. */
   int n = srv->loop.hub ? (int)FEMU_EVENT_LOOP_MAX_EVENTS
                         : femu_worlds_wait(srv, evs, FEMU_EVENT_LOOP_MAX_EVENTS, timeout_ms);
-  if (stop_signalled(srv)) {
+  if (femu_server_stop_signalled(srv)) {
     srv->stop_requested = true;
     return false;
   }

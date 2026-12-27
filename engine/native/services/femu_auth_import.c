@@ -144,7 +144,7 @@ _Static_assert(AUTH_IMPORTED_NO_MATCH == FEMU_AUTH_IMPORTED_STEP_NO_MATCH && AUT
 /* A test build counts the derivations: the service is single-threaded, so each one holds every other request for
  * its duration, and the tests pin how many a request can cause (`test_strict_auth_4_one_derivation`). */
 #ifdef FEMU_TEST_ALLOC_COUNTERS
-static size_t g_imp_derivations;
+static _Thread_local size_t g_imp_derivations;
 size_t femu_auth_import_debug_derivations(void) {
   return g_imp_derivations;
 }

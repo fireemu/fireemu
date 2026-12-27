@@ -5,11 +5,25 @@
 #include <stdint.h>
 #include "pal.h"
 
-/* close_rangeの終端は包含。起動時のsoft limitより大きい既存FDも対象にする。 */
+/* close_range end is inclusive; cover existing FDs above the current soft limit as well. */
 static inline uint32_t femu_spawn_close_last(void)
   _ensures(return == 4294967295U)
 {
   return 4294967295U;
+}
+
+/* Include high FDs already open while keeping the close() argument within signed int range. */
+static inline uint32_t femu_spawn_fd_bound(uint64_t limit, uint32_t highest)
+  _requires(highest <= 2147483647U)
+  _ensures(return >= 1024U && return <= 2147483647U && return >= highest)
+  _ensures(limit > 2147483647ULL ==> return == 2147483647U)
+  _ensures(limit <= 2147483647ULL ==> (uint64_t)return >= limit)
+  _ensures(return == 1024U || return == highest || (uint64_t)return == limit || limit > 2147483647ULL)
+{
+  if (limit > 2147483647ULL) return 2147483647U;
+  uint32_t bound = (uint32_t)limit;
+  if (highest > bound) bound = highest;
+  return bound < 1024U ? 1024U : bound;
 }
 
 static inline uint32_t femu_spawn_flags(uint32_t group, uint32_t mask, uint32_t defaults, uint32_t cloexec)
@@ -18,7 +32,7 @@ static inline uint32_t femu_spawn_flags(uint32_t group, uint32_t mask, uint32_t 
   return group | mask | defaults | cloexec;
 }
 
-/* 標準FDに入力元があると、先行するdup2で上書きされ得る。 */
+/* Source FDs occupying stdio slots can be clobbered by an earlier dup2(). */
 static inline bool femu_spawn_move_source(int32_t fd)
   _ensures(return == (fd >= 0 && fd < 3))
 {

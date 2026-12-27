@@ -37,7 +37,9 @@ typedef struct {
   _Atomic uint64_t encoded;
 } femu_atomic_weight_t;
 
-extern bool g_femu_mt_shared;
+extern _Atomic bool g_femu_mt_shared;
+void femu_mt_shared_acquire(void);
+void femu_mt_shared_release(void);
 
 static inline void femu_ref_init(femu_ref_t *r, size_t n) {
   atomic_init(&r->count, n);
@@ -57,7 +59,7 @@ static inline void femu_ref_retain_mode(femu_ref_t *r, bool shared) {
 }
 
 static inline void femu_ref_retain(femu_ref_t *r) {
-  femu_ref_retain_mode(r, g_femu_mt_shared);
+  femu_ref_retain_mode(r, atomic_load_explicit(&g_femu_mt_shared, memory_order_relaxed));
 }
 
 /* Returns true iff this call released the final reference and the caller must destroy the object. */
@@ -74,7 +76,7 @@ static inline bool femu_ref_release_mode(femu_ref_t *r, bool shared) {
 }
 
 static inline bool femu_ref_release(femu_ref_t *r) {
-  return femu_ref_release_mode(r, g_femu_mt_shared);
+  return femu_ref_release_mode(r, atomic_load_explicit(&g_femu_mt_shared, memory_order_relaxed));
 }
 
 /* Top-down exclusivity check: uses acquire ordering when shared so prior reads by threads that
@@ -87,7 +89,7 @@ static inline bool femu_ref_unique_mode(const femu_ref_t *r, bool shared) {
 }
 
 static inline bool femu_ref_unique(const femu_ref_t *r) {
-  return femu_ref_unique_mode(r, g_femu_mt_shared);
+  return femu_ref_unique_mode(r, atomic_load_explicit(&g_femu_mt_shared, memory_order_relaxed));
 }
 
 static inline void femu_weight_cache_clear(femu_atomic_weight_t *w) {

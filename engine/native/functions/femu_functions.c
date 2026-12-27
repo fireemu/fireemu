@@ -1044,7 +1044,7 @@ static const femu_fn_tzif_zone_t *fn_load_iana_tzif_zone(const char *tz) {
   if (z == NULL) return NULL;
   femu_fn_tzif_zone_t *expected = NULL;
   if (atomic_compare_exchange_strong_explicit(&g_tzif_cache[idx], &expected, z,
-                                              memory_order_release, memory_order_acquire)) {
+                                              memory_order_acq_rel, memory_order_acquire)) {
     return z;
   }
   fn_tzif_zone_free(z);

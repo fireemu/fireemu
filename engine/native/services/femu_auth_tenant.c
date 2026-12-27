@@ -4,7 +4,7 @@
 /* One record of the history. A test build can make the n-th write from now, and every one after it, fail as
  * allocations fail once memory is out (`femu_auth_tenant_debug_fail_history_write`; 0 switches it off). */
 #if defined(FEMU_TEST_ALLOC_COUNTERS) || defined(C2PULSE)
-static size_t g_tn_history_fail_in;
+static _Thread_local size_t g_tn_history_fail_in;
 void femu_auth_tenant_debug_fail_history_write(size_t nth)
   _ensures(g_tn_history_fail_in == nth)
 {

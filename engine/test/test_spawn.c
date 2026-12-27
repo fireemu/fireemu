@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 #include "femu_spawn.h"
+#include "femu_spawn_rules.h"
 
 #include <arpa/inet.h>
 #undef NDEBUG
@@ -36,6 +37,14 @@ int main(int argc, char **argv) {
     assert(write(1, "O", 1) == 1 && write(2, "E", 1) == 1);
     return 0;
   }
+  assert(femu_spawn_fd_bound(32, 9) == 1024);
+  assert(femu_spawn_fd_bound(1023, 0) == 1024);
+  assert(femu_spawn_fd_bound(0, 1025) == 1025);
+  assert(femu_spawn_fd_bound(1024, 1025) == 1025);
+  assert(femu_spawn_fd_bound(1024, 2048) == 2048);
+  assert(femu_spawn_fd_bound(2147483648ULL, 0) == INT32_MAX);
+  assert(femu_spawn_fd_bound(4096, 4095) == 4096);
+  assert(femu_spawn_fd_bound(UINT64_MAX, 0) == INT32_MAX);
   struct rlimit limits;
   assert(!getrlimit(RLIMIT_NOFILE, &limits));
   if (limits.rlim_cur < 1200 && limits.rlim_max >= 1200) {
@@ -71,11 +80,22 @@ int main(int argc, char **argv) {
     char upper[32];
     snprintf(upper, sizeof upper, "%d", capture[1] + 16);
     char *args[] = {program, change ? "/" : here, upper, NULL}, *env[] = {NULL};
-    /* stdinへのdup2が、後続のstdoutの入力元を破壊してはならない。 */
+    /* dup2() onto stdin must not clobber a source FD needed for stdout. */
     int saved = dup(STDIN_FILENO);
     assert(saved >= 0);
     if (change) assert(dup2(capture[1], STDIN_FILENO) == STDIN_FILENO);
+    /* Even if the soft limit is lowered while FDs are open, do not leak FDs above the limit to the child. */
+    struct rlimit lowered = limits;
+    if (count > 1024) {
+      lowered.rlim_cur = 1024;
+      for (int i = 0; i < 16; ++i) {
+        close(fds[i]);
+        fds[i] = -1;
+      }
+      assert(!setrlimit(RLIMIT_NOFILE, &lowered));
+    }
     pid_t pid = femu_spawn(program, args, env, change ? "/" : NULL, -1, change ? STDIN_FILENO : capture[1], capture[1]);
+    if (count > 1024) assert(!setrlimit(RLIMIT_NOFILE, &limits));
     assert(pid > 0);
     assert(dup2(saved, STDIN_FILENO) == STDIN_FILENO);
     close(saved);
@@ -88,7 +108,7 @@ int main(int argc, char **argv) {
     assert(!pthread_sigmask(SIG_SETMASK, NULL, &mask) && sigismember(&mask, SIGTERM) == block);
     assert(fcntl(sock, F_GETFD) >= 0);
     close(sock);
-    for (int i = 0; i < count; i++) close(fds[i]);
+    for (int i = 0; i < count; i++) if (fds[i] >= 0) close(fds[i]);
     assert(femu_spawn(program, args, env, "/dev/null/no-dir", -1, -1, -1) == -1);
     rows++;
   }

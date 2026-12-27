@@ -1,4 +1,6 @@
 #include "femu_wake.h"
+#include "femu_spawn.h"
+#include "femu_event_loop_decide.h"
 #include "femu_spsc_rules.h"
 
 #include <errno.h>
@@ -20,8 +22,32 @@ static bool wake_socket_pair(femu_wake_t *w) {
   addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
   addr.sin_port = htons(port);
   w->writer = socket(AF_INET, SOCK_STREAM, 0);
-  if (w->writer >= 0 && connect(w->writer, (struct sockaddr *)&addr, sizeof(addr)) == 0)
-    w->reader = accept(listener, NULL, NULL);
+  struct sockaddr_in local;
+  int len = sizeof(local), one = 1;
+  if (w->writer >= 0 && connect(w->writer, (struct sockaddr *)&addr, sizeof(addr)) == 0 &&
+      getsockname(w->writer, (struct sockaddr *)&local, &len) == 0 &&
+      setsockopt(w->writer, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) == 0) {
+    ULONGLONG start = GetTickCount64(), elapsed;
+    while ((elapsed = GetTickCount64() - start) < 1000) {
+      struct pollfd ready = {.fd = listener, .events = POLLIN};
+      int n = poll(&ready, 1, 1000 - (int)elapsed);
+      if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+      if (n <= 0 || !(ready.revents & POLLIN)) break;
+      struct sockaddr_in peer;
+      len = sizeof(peer);
+      int fd = accept(listener, (struct sockaddr *)&peer, &len);
+      if (fd < 0) {
+        if (errno == EINTR || errno == EAGAIN) continue;
+        break;
+      }
+      if (peer.sin_family == AF_INET &&
+          femu_wake_peer_matches(peer.sin_addr.s_addr, peer.sin_port, local.sin_addr.s_addr, local.sin_port)) {
+        w->reader = fd;
+        break;
+      }
+      femu_fd_close_safe(&fd);
+    }
+  }
   femu_fd_close_safe(&listener);
   return w->reader >= 0;
 }
@@ -58,7 +84,7 @@ bool femu_wake_init(femu_wake_t *w, femu_event_loop_t *loop) {
   if (!wake_socket_pair(w)) goto fail;
 #else
   int fds[2];
-  if (pipe(fds) != 0) return false;
+  if (femu_spawn_pipe(fds) != 0) return false;
   w->reader = fds[0];
   w->writer = fds[1];
 #endif
@@ -95,8 +121,8 @@ int femu_wake_wait(femu_wake_t *w, femu_event_loop_t *loop, femu_io_event_t *eve
   if (pending(ctx)) timeout_ms = 0;
   int n = femu_event_loop_wait(loop, events, cap, timeout_ms);
   /* A store here would break the synchronization chain between consecutive producers. */
-  (void)atomic_exchange_explicit(&w->armed, false, memory_order_acq_rel);
-  if (timeout_ms > 0 && n == 0 && femu_wake_missed(timeout_ms, n, pending(ctx)))
+  bool armed = atomic_exchange_explicit(&w->armed, false, memory_order_acq_rel);
+  if (armed && timeout_ms > 0 && n == 0 && femu_wake_missed(timeout_ms, n, pending(ctx)))
     atomic_fetch_add_explicit(&w->missed_wakeups, 1, memory_order_relaxed);
 #if defined(FEMU_USE_KQUEUE)
   /* The root monitors the completion kqueue. Only a direct wait clears its user event. */

@@ -3,8 +3,8 @@
 
 #include "femu_crypto.h"
 
-/* 鍵を必要とするインスタンスごとに一度だけ呼ぶ。空なら呼び出し側で生成する。
- * 失敗・キャンセル時も、インスタンス破棄時にreleaseを一度呼ぶ。鍵は返却しない。 */
+/* Call once per instance that needs a key; if the pool is empty the caller generates its own.
+ * Always call release once on teardown even on failure or cancellation. Keys are never returned. */
 bool femu_appcheck_pool_acquire(femu_rsa2048_key_t *out, bool (*cancel)(const void *), const void *ctx);
 void femu_appcheck_pool_release(void);
 

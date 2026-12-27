@@ -7,7 +7,7 @@
 
 #define FEMU_APPCHECK_POOL_CAP 4U
 
-/* 最初の利用者だけならバックグラウンド生成は不要。 */
+/* No background refill is needed when only the first consumer is active. */
 static inline bool femu_ac_pool_start(bool running, uint64_t users)
   _ensures(return == (!running && users >= 2))
 {
@@ -20,7 +20,7 @@ static inline bool femu_ac_pool_refill(uint32_t count, bool stopping)
   return !stopping && count < FEMU_APPCHECK_POOL_CAP;
 }
 
-/* 空なら添字の代わりに番兵を返す。 */
+/* Return the sentinel instead of an index when the pool is empty. */
 static inline uint32_t femu_ac_pool_slot(uint32_t count)
   _ensures(return == ((count == 0 || count > FEMU_APPCHECK_POOL_CAP) ? FEMU_APPCHECK_POOL_CAP : count - 1))
 {
