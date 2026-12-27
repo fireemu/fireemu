@@ -8,6 +8,8 @@
 #include "femu_capacity.h"
 
 #ifndef C2PULSE
+#include "femu_event_hub.h"
+#include "femu_event_hub_rules.h"
 
 #ifndef _WIN32
 #include <arpa/inet.h>
@@ -165,7 +167,13 @@ int femu_tcp_accept_nonblocking(int listen_fd, bool *remote) {
 
 /* --- Reactor Implementation --- */
 
-#if !defined(FEMU_USE_KQUEUE) && !defined(FEMU_USE_EPOLL)
+static femu_poll_slot_t *poll_lookup(femu_event_loop_t *loop, int fd) {
+  for (size_t i = 0; i < loop->poll_count; i++) {
+    if (loop->poll_slots[i].fd == fd) return &loop->poll_slots[i];
+  }
+  return NULL;
+}
+
 /* Room for one more descriptor. A failure leaves every registered one in place. */
 static bool poll_reserve(femu_event_loop_t *loop) {
   if (loop->poll_count < loop->poll_capacity) return true;
@@ -174,15 +182,22 @@ static bool poll_reserve(femu_event_loop_t *loop) {
   femu_poll_slot_t *slots = realloc(loop->poll_slots, next * sizeof(*slots));
   if (slots == NULL) return false;
   loop->poll_slots = slots;
+#if !defined(FEMU_USE_KQUEUE) && !defined(FEMU_USE_EPOLL)
   struct pollfd *set = realloc(loop->poll_set, next * sizeof(*set));
   if (set == NULL) return false;
   loop->poll_set = set;
+#endif
   loop->poll_capacity = next;
   return true;
 }
-#endif
 
 bool femu_event_loop_init(femu_event_loop_t *loop) {
+  if (!femu_event_loop_init_direct(loop)) return false;
+  loop->migratable = true;
+  return true;
+}
+
+bool femu_event_loop_init_direct(femu_event_loop_t *loop) {
   if (loop == NULL) return false;
   memset(loop, 0, sizeof(*loop));
   loop->backend_fd = -1;
@@ -214,6 +229,12 @@ bool femu_event_loop_init(femu_event_loop_t *loop) {
 
 void femu_event_loop_destroy(femu_event_loop_t *loop) {
   if (loop == NULL || !loop->initialized) return;
+  if (loop->hub) {
+    femu_event_hub_detach(loop->hub, loop->hub_member);
+    loop->hub = NULL;
+    loop->initialized = false;
+    return;
+  }
   femu_fd_close_safe(&loop->backend_fd);
   free(loop->poll_slots);
   free(loop->poll_set);
@@ -227,6 +248,14 @@ bool femu_event_loop_add(femu_event_loop_t *loop, int fd, uint32_t mask, void *u
   if (loop == NULL || fd < 0 || !femu_ev_mask_is_valid(mask)) {
     return false;
   }
+  if (loop->hub) return femu_event_hub_add(loop->hub, loop->hub_member, fd, mask, user_data);
+  /* Repeated ADD followed by MOD (worker backpressure) must leave one entry. */
+  if (loop->migratable && poll_lookup(loop, fd)) return false;
+#if defined(FEMU_USE_KQUEUE) || defined(FEMU_USE_EPOLL)
+  if (loop->migratable && !poll_reserve(loop)) return false;
+#else
+  if (!poll_reserve(loop)) return false;
+#endif
 #if defined(FEMU_USE_KQUEUE)
   struct kevent chg[2];
   int n = 0;
@@ -236,25 +265,26 @@ bool femu_event_loop_add(femu_event_loop_t *loop, int fd, uint32_t mask, void *u
   if ((mask & FEMU_EV_WRITE) != 0U) {
     EV_SET(&chg[n++], (uintptr_t)fd, EVFILT_WRITE, EV_ADD | EV_ENABLE, 0, 0, user_data);
   }
-  return kevent(loop->backend_fd, chg, n, NULL, 0, NULL) == 0;
+  if (kevent(loop->backend_fd, chg, n, NULL, 0, NULL) != 0) return false;
 #elif defined(FEMU_USE_EPOLL)
   struct epoll_event ev;
   memset(&ev, 0, sizeof(ev));
   ev.data.ptr = user_data;
   if ((mask & FEMU_EV_READ) != 0U) ev.events |= EPOLLIN | EPOLLRDHUP;
   if ((mask & FEMU_EV_WRITE) != 0U) ev.events |= EPOLLOUT;
-  return epoll_ctl(loop->backend_fd, EPOLL_CTL_ADD, fd, &ev) == 0;
-#else
-  if (!poll_reserve(loop)) return false;
-  loop->poll_slots[loop->poll_count++] = (femu_poll_slot_t){fd, mask, user_data};
-  return true;
+  if (epoll_ctl(loop->backend_fd, EPOLL_CTL_ADD, fd, &ev) != 0) return false;
 #endif
+  if (loop->poll_slots) loop->poll_slots[loop->poll_count++] = (femu_poll_slot_t){fd, mask, user_data};
+  return true;
 }
 
 bool femu_event_loop_mod(femu_event_loop_t *loop, int fd, uint32_t mask, void *user_data) {
   if (loop == NULL || fd < 0 || !femu_ev_mask_is_valid(mask)) {
     return false;
   }
+  if (loop->hub) return femu_event_hub_mod(loop->hub, loop->hub_member, fd, mask, user_data);
+  femu_poll_slot_t *slot = poll_lookup(loop, fd);
+  if (loop->migratable && !slot) return false;
 #if defined(FEMU_USE_KQUEUE)
   struct kevent chg[2];
   struct kevent ev[2];
@@ -268,45 +298,44 @@ bool femu_event_loop_mod(femu_event_loop_t *loop, int fd, uint32_t mask, void *u
   } else {
     EV_SET(&chg[1], (uintptr_t)fd, EVFILT_WRITE, EV_DELETE | EV_RECEIPT, 0, 0, NULL);
   }
-  (void)kevent(loop->backend_fd, chg, 2, ev, 2, NULL);
-  return true;
+  if (kevent(loop->backend_fd, chg, 2, ev, 2, NULL) != 2) return false;
+  for (int i = 0; i < 2; i++) {
+    if (ev[i].data && (!(chg[i].flags & EV_DELETE) || ev[i].data != ENOENT)) return false;
+  }
 #elif defined(FEMU_USE_EPOLL)
   struct epoll_event ev;
   memset(&ev, 0, sizeof(ev));
   ev.data.ptr = user_data;
   if ((mask & FEMU_EV_READ) != 0U) ev.events |= EPOLLIN | EPOLLRDHUP;
   if ((mask & FEMU_EV_WRITE) != 0U) ev.events |= EPOLLOUT;
-  return epoll_ctl(loop->backend_fd, EPOLL_CTL_MOD, fd, &ev) == 0;
+  if (epoll_ctl(loop->backend_fd, EPOLL_CTL_MOD, fd, &ev) != 0) return false;
 #else
-  for (size_t i = 0U; i < loop->poll_count; i++) {
-    if (loop->poll_slots[i].fd == fd) {
-      loop->poll_slots[i].mask = mask;
-      loop->poll_slots[i].user_data = user_data;
-      return true;
-    }
-  }
-  return false;
+  if (!slot) return false;
 #endif
+  if (slot) *slot = (femu_poll_slot_t){fd, mask, user_data};
+  return true;
 }
 
 void femu_event_loop_del(femu_event_loop_t *loop, int fd) {
   if (loop == NULL || fd < 0) return;
+  if (loop->hub) {
+    femu_event_hub_del(loop->hub, loop->hub_member, fd);
+    return;
+  }
 #if defined(FEMU_USE_KQUEUE)
-  struct kevent chg[2];
-  EV_SET(&chg[0], (uintptr_t)fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
-  EV_SET(&chg[1], (uintptr_t)fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
-  (void)kevent(loop->backend_fd, chg, 2, NULL, 0, NULL);
+  /* A missing read filter must not abort deletion of a write-only registration. */
+  struct kevent chg[2], receipts[2];
+  EV_SET(&chg[0], (uintptr_t)fd, EVFILT_READ, EV_DELETE | EV_RECEIPT, 0, 0, NULL);
+  EV_SET(&chg[1], (uintptr_t)fd, EVFILT_WRITE, EV_DELETE | EV_RECEIPT, 0, 0, NULL);
+  (void)kevent(loop->backend_fd, chg, 2, receipts, 2, NULL);
 #elif defined(FEMU_USE_EPOLL)
   (void)epoll_ctl(loop->backend_fd, EPOLL_CTL_DEL, fd, NULL);
-#else
-  for (size_t i = 0U; i < loop->poll_count; i++) {
-    if (loop->poll_slots[i].fd == fd) {
-      loop->poll_slots[i] = loop->poll_slots[loop->poll_count - 1U];
-      loop->poll_count -= 1U;
-      return;
-    }
-  }
 #endif
+  femu_poll_slot_t *slot = poll_lookup(loop, fd);
+  if (slot) {
+    *slot = loop->poll_slots[--loop->poll_count];
+    loop->poll_start = femu_ev_poll_resume(loop->poll_start, loop->poll_count);
+  }
 }
 
 int femu_event_loop_wait(femu_event_loop_t *loop,
@@ -316,6 +345,7 @@ int femu_event_loop_wait(femu_event_loop_t *loop,
   if (loop == NULL || out_events == NULL || max_events == 0U) {
     return -1;
   }
+  if (loop->hub) return femu_event_hub_pop_member(loop->hub, loop->hub_member, out_events, max_events);
   size_t cap = femu_evl_cap(max_events, FEMU_EVENT_LOOP_MAX_EVENTS);
 #if defined(FEMU_USE_KQUEUE)
   struct kevent kev[FEMU_EVENT_LOOP_MAX_EVENTS];
@@ -372,7 +402,10 @@ int femu_event_loop_wait(femu_event_loop_t *loop,
     return errno == EINTR ? 0 : -1;
   }
   size_t out_n = 0U;
-  for (size_t i = 0U; i < loop->poll_count && out_n < cap; i++) {
+  size_t start = loop->poll_start;
+  loop->poll_start = femu_ev_poll_resume(start + 1U, loop->poll_count);
+  for (size_t k = 0U; k < loop->poll_count && out_n < cap; k++) {
+    size_t i = femu_ev_poll_index(start, k, loop->poll_count);
     if (pfds[i].revents == 0) continue;
     uint32_t m = femu_evl_mask((pfds[i].revents & POLLIN) != 0, (pfds[i].revents & POLLOUT) != 0,
                                (pfds[i].revents & POLLHUP) != 0, (pfds[i].revents & (POLLERR | POLLNVAL)) != 0);
@@ -380,6 +413,7 @@ int femu_event_loop_wait(femu_event_loop_t *loop,
     out_events[out_n].events = m;
     out_events[out_n].user_data = loop->poll_slots[i].user_data;
     out_n++;
+    if (out_n == cap) loop->poll_start = femu_ev_poll_resume(i + 1U, loop->poll_count);
   }
   return (int)out_n;
 #endif

@@ -10,6 +10,8 @@
 #include "femu_world_clone.h"
 #include "femu_ref.h"
 #include "femu_shard.h"
+#include "femu_event_hub.h"
+#include "femu_event_hub_rules.h"
 
 extern bool femu_saml_remember(struct femu_saml_requests **table, const uint8_t scope[32], uint64_t generation,
                                femu_slice_t session, femu_slice_t request, int64_t now);
@@ -40,6 +42,7 @@ extern bool femu_saml_remember(struct femu_saml_requests **table, const uint8_t 
   X(test_world_clone_declarations) \
   X(test_world_clone_services) \
   X(test_world_clone_max_worlds) \
+  X(test_world_event_hub) \
   X(test_world_shard_ring) \
   X(test_world_shard_config) \
   X(test_world_shard_pool) \
@@ -1176,6 +1179,79 @@ static FEMU_TEST_NOINLINE void test_world_clone_max_worlds(void) {
   }
 }
 
+static FEMU_TEST_NOINLINE void test_world_event_hub(void) {
+  CHECK(femu_ev_token_pack(UINT32_MAX, UINT32_MAX) == UINT64_MAX);
+  CHECK(femu_ev_token_gen(femu_ev_token_pack(UINT32_MAX, 42)) == UINT32_MAX);
+  CHECK(femu_ev_token_slot(femu_ev_token_pack(3, UINT32_MAX)) == UINT32_MAX);
+  CHECK(femu_ev_next_gen(UINT32_MAX) == 1 && femu_ev_next_gen(0) == 1 && femu_ev_next_gen(1) == 2);
+  CHECK(!femu_ev_reg_matches(0, 0, 0, 1) && !femu_ev_reg_matches(1, 1, 1, 1));
+  CHECK(femu_ev_poll_index(SIZE_MAX - 1, 1, SIZE_MAX) == 0);
+
+  femu_event_hub_t hub;
+  femu_event_loop_t a, b;
+  int p[2], q[2];
+  CHECK(pipe(p) == 0 && pipe(q) == 0);
+  CHECK(femu_event_hub_init(&hub, 2) && femu_event_loop_init(&a) && femu_event_loop_init(&b));
+  CHECK(femu_event_loop_add(&a, p[0], FEMU_EV_READ, NULL));
+  CHECK(!femu_event_loop_add(&a, p[0], FEMU_EV_READ, NULL));
+  CHECK(femu_event_loop_mod(&a, p[0], FEMU_EV_READ, &a));
+  int old_backend = a.backend_fd;
+  CHECK(femu_event_loop_attach_hub(&a, &hub, 0) && a.backend_fd == -1);
+  CHECK(old_backend < 0 || fcntl(old_backend, F_GETFD) == -1);
+  CHECK(!femu_event_loop_attach_hub(&b, &hub, 0));
+  CHECK(femu_event_loop_add(&b, q[0], FEMU_EV_READ, &b));
+  CHECK(femu_event_loop_add(&b, p[0], FEMU_EV_READ, &b));
+  CHECK(!femu_event_loop_attach_hub(&b, &hub, 1) && !b.hub);
+  femu_event_loop_del(&b, p[0]);
+  CHECK(write(q[1], "q", 1) == 1);
+  femu_io_event_t raw[4], out[4];
+  CHECK(femu_event_loop_wait(&b, out, 4, 1000) == 1 && out[0].user_data == &b);
+  CHECK(femu_event_loop_attach_hub(&b, &hub, 1));
+  CHECK(!femu_event_loop_mod(&b, p[0], FEMU_EV_READ, &b));
+  femu_event_loop_del(&b, p[0]);
+  CHECK(write(p[1], "p", 1) == 1);
+  CHECK(femu_event_loop_wait(&a, out, 4, -1) == 0);
+  CHECK(femu_event_loop_wait(&hub.backend, raw, 4, 1000) == 2);
+  femu_io_event_t invalid[] = {{-1, FEMU_EV_ERROR, NULL}, {-1, FEMU_EV_ERROR, (void *)UINTPTR_MAX}};
+  femu_event_hub_dispatch(&hub, invalid, 2);
+  CHECK(femu_event_loop_wait(&a, out, 4, 0) == 0 && femu_event_loop_wait(&b, out, 4, 0) == 0);
+  femu_event_hub_dispatch(&hub, raw, 2);
+  femu_io_event_t extra[] = {raw[0], raw[1]};
+  extra[0].events = extra[1].events = FEMU_EV_EOF;
+  femu_event_hub_dispatch(&hub, extra, 2);
+  CHECK(femu_event_loop_wait(&a, out, 4, 0) == 1 && out[0].fd == p[0] && out[0].user_data == &a);
+  CHECK(out[0].events == (FEMU_EV_READ | FEMU_EV_EOF));
+  /* Remove the second ready registration, then reuse its descriptor and slot in another world. */
+  uint32_t slot = hub.slot_of_fd[q[0]], gen = hub.regs[slot].gen;
+  femu_event_loop_del(&b, q[0]);
+  CHECK(femu_event_loop_wait(&b, out, 4, 0) == 0);
+  CHECK(dup2(p[0], q[0]) == q[0]);
+  CHECK(femu_event_loop_add(&a, q[0], FEMU_EV_READ, &b));
+  CHECK(hub.slot_of_fd[q[0]] == slot && hub.regs[slot].gen != gen);
+  femu_event_hub_dispatch(&hub, raw, 2);
+  CHECK(femu_event_loop_wait(&a, out, 4, 0) == 1 && out[0].fd == p[0]);
+  CHECK(femu_event_loop_wait(&hub.backend, raw, 4, 1000) == 2);
+  femu_event_hub_dispatch(&hub, raw, 2);
+  femu_event_loop_del(&a, p[0]);
+  CHECK(femu_event_loop_mod(&a, q[0], FEMU_EV_READ, &hub));
+  CHECK(femu_event_loop_wait(&a, out, 1, 0) == 1 && out[0].fd == q[0] && out[0].user_data == &hub);
+  femu_event_hub_dispatch(&hub, raw, 2);
+  femu_event_loop_destroy(&a);
+  CHECK(!hub.members[0].active && hub.backend.initialized);
+  CHECK(femu_event_loop_add(&b, q[0], FEMU_EV_READ, &b));
+  femu_event_hub_dispatch(&hub, raw, 2);
+  CHECK(femu_event_loop_wait(&b, out, 1, 0) == 0);
+  CHECK(femu_event_loop_wait(&hub.backend, raw, 4, 1000) == 1);
+  femu_event_hub_dispatch(&hub, raw, 1);
+  CHECK(femu_event_loop_wait(&b, out, 1, 0) == 1 && out[0].user_data == &b);
+  femu_event_loop_destroy(&b);
+  femu_event_hub_destroy(&hub);
+  close(p[0]);
+  close(p[1]);
+  close(q[0]);
+  close(q[1]);
+}
+
 static FEMU_TEST_NOINLINE void test_world_shard_ring(void) {
   for (size_t n = 0; n <= 2730; n++) {
     size_t cap = femu_spsc_capacity(n);
@@ -1285,6 +1361,12 @@ static FEMU_TEST_NOINLINE void test_world_shard_pool(void) {
     const char *json = wc_ctl(&root, &root, "POST", "/v1/worlds", NULL, 201, "live");
     wc_text(json, "id", w[0].id, sizeof(w[0].id));
     w[0].ref.generation = strtoull(w[0].id + 1, NULL, 10);
+    char replacement[64];
+    wc_text(json, "firestore", replacement, sizeof(replacement));
+    docs[0] = wc_shard_request((uint16_t)atoi(strchr(replacement, ':') + 1), false, 99);
+    if (count > 1) docs[1] = wc_shard_request(ports[1], false, 77);
+    wc_shard_response(docs[0], "world-99");
+    if (count > 1) wc_shard_response(docs[1], "world-77");
     if (!shutdown_all) {
       for (unsigned i = 0; i < count; i++) wc_delete(&root, &w[i]);
       CHECK(!g_femu_mt_shared && !femu_worlds_shards(&root));

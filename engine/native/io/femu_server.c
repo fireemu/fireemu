@@ -204,6 +204,8 @@ static inline uint32_t server_rbuf_append_action(size_t roff, size_t rlen, size_
 #include "femu_control_sessions.h"
 #include "femu_diag_bundle.h"
 #include "femu_world_clone.h"
+#include "femu_shard.h"
+#include "femu_event_hub.h"
 #include "femu_fault_plan.h"
 #include "femu_firestore_admin.h"
 #include "femu_tail_paths_ttl.h"
@@ -6468,7 +6470,7 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
   }
   femu_arena_reset_state(&srv->scratch_arena);
 
-  if (!femu_event_loop_init(&srv->loop)) {
+  if (!femu_event_loop_init_direct(&srv->loop)) {
     femu_server_destroy(srv);
     return false;
   }
@@ -6915,7 +6917,10 @@ bool femu_server_init_world(femu_server_t *child, femu_server_t *parent, bool fu
   ok = ok && femu_rc_copy(child->remote_config, parent->remote_config) &&
        femu_host_policy_clone(&child->host_policy, &parent->host_policy) && init_appcheck(child, cfg);
   uint16_t configured[6U + FEMU_SERVER_MAX_PRODUCT_PORTS] = {0};
-  ok = ok && femu_event_loop_init(&child->loop) &&
+  /* Standalone callers may hand the child to a shard explicitly. Inline
+   * worlds in an existing set never migrate and need no registration copy. */
+  bool migratable = !parent->worlds || parent->world_config.world_threads_auto || parent->world_config.world_threads;
+  ok = ok && (migratable ? femu_event_loop_init(&child->loop) : femu_event_loop_init_direct(&child->loop)) &&
        open_listeners(child, cfg, configured, sizeof(configured) / sizeof(configured[0])) &&
        init_product_ports(child, cfg, false);
   /* The listeners queue connections in the kernel by now, and nothing accepts one before the world is published. */
@@ -6957,8 +6962,16 @@ void femu_server_pump_reentrant_once(femu_server_t *srv, int timeout_ms) {
   /* A request of this server that waits must not hold up the worlds beside it. */
   int wait_ms = femu_worlds_turn_begin(srv, resumed_webchannel ? 0 : timeout_ms);
   femu_io_event_t evs[FEMU_EVENT_LOOP_MAX_EVENTS];
-  int n = srv->stop_requested ? 0
-          : femu_worlds_wait(srv, evs, FEMU_EVENT_LOOP_MAX_EVENTS, wait_ms);
+  int n = 0;
+  if (!srv->stop_requested) {
+    if (srv->loop.hub) {
+      femu_ev_member_t *member = &srv->loop.hub->members[srv->loop.hub_member];
+      if (member->ready_head != FEMU_EV_NONE) wait_ms = 0;
+      n = femu_shard_poll(srv->world_shard, wait_ms) < 0 ? -1 : (int)FEMU_EVENT_LOOP_MAX_EVENTS;
+    } else {
+      n = femu_worlds_wait(srv, evs, FEMU_EVENT_LOOP_MAX_EVENTS, wait_ms);
+    }
+  }
   if (!srv->world_shard && g_femu_sig_stop != 0) {
     srv->stop_requested = true;
   }
@@ -6967,6 +6980,7 @@ void femu_server_pump_reentrant_once(femu_server_t *srv, int timeout_ms) {
     srv->stop_requested = true;
   }
   for (int i = 0; !srv->stop_requested && i < n; i++) {
+    if (srv->loop.hub && femu_event_loop_wait(&srv->loop, &evs[i], 1, 0) <= 0) break;
     uint64_t tag;
     bool ipv6 = femu_companion_tag((uint64_t)(uintptr_t)evs[i].user_data, TAG_COMPANION_BASE, &tag);
     void *ud = (void *)(uintptr_t)tag;
@@ -7153,7 +7167,9 @@ bool femu_server_turn_begin(femu_server_t *srv, int *timeout) {
 
 bool femu_server_turn_end(femu_server_t *srv, int timeout_ms) {
   femu_io_event_t evs[FEMU_EVENT_LOOP_MAX_EVENTS];
-  int n = femu_worlds_wait(srv, evs, FEMU_EVENT_LOOP_MAX_EVENTS, timeout_ms);
+  /* Leave unhandled hub events linked so callbacks can cancel later entries in this batch. */
+  int n = srv->loop.hub ? (int)FEMU_EVENT_LOOP_MAX_EVENTS
+                        : femu_worlds_wait(srv, evs, FEMU_EVENT_LOOP_MAX_EVENTS, timeout_ms);
   if (stop_signalled(srv)) {
     srv->stop_requested = true;
     return false;
@@ -7165,6 +7181,7 @@ bool femu_server_turn_end(femu_server_t *srv, int timeout_ms) {
   }
   for (int i = 0; i < n; i++) {
     if (srv->world_parent && srv->stop_requested) return false;
+    if (srv->loop.hub && femu_event_loop_wait(&srv->loop, &evs[i], 1, 0) <= 0) break;
     uint64_t tag;
     bool ipv6 = femu_companion_tag((uint64_t)(uintptr_t)evs[i].user_data, TAG_COMPANION_BASE, &tag);
     void *ud = (void *)(uintptr_t)tag;

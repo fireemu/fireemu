@@ -59,9 +59,18 @@ int main(void) {
   }
   CHECK(loop.poll_count == PIPES);
   CHECK(ready_pipes(&loop, FEMU_EV_READ) == 0U);
+  CHECK(loop.poll_start == 1U);
 
   /* Every one is watched, the last ones registered included. */
   for (size_t i = 0U; i < PIPES; i++) CHECK(write(pipes[i][1], "a", 1U) == 1);
+  /* Leave every pipe readable. Even a one-event budget must reach the last slot. */
+  for (size_t i = 0; i < PIPES; i++) {
+    femu_io_event_t one;
+    CHECK(femu_event_loop_wait(&loop, &one, 1, 0) == 1);
+    size_t at = (size_t)((int (*)[2])one.user_data - pipes);
+    CHECK(at < PIPES && !seen[at]);
+    seen[at] = true;
+  }
   CHECK(ready_pipes(&loop, FEMU_EV_READ) == PIPES);
 
   /* A removed one is silent, and the rest keep their own data after the table is compacted. */

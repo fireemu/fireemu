@@ -51,7 +51,7 @@ JSON_SRCS += native/json/femu_google_json.c
 CRYPTO_SRCS := native/crypto/generated/FemuCrypto.c native/crypto/femu_crypto.c
 # Imported password hashes (accounts:batchCreate with a hashAlgorithm).
 CRYPTO_SRCS += native/crypto/femu_pwhash.c
-IO_SRCS := native/io/femu_clock.c native/io/femu_event_loop.c native/io/femu_server.c native/io/femu_hub.c
+IO_SRCS := native/io/femu_clock.c native/io/femu_event_loop.c native/io/femu_event_hub.c native/io/femu_server.c native/io/femu_hub.c
 WIRE_SRCS := native/wire/generated/FemuWireSpec.c native/wire/femu_wire.c
 RE2_SRCS := native/re2/generated/FemuRe2Spec.c native/re2/femu_re2.c
 CEL_SRCS := native/cel/generated/FemuCelSpec.c native/cel/femu_cel.c
@@ -995,9 +995,9 @@ build/test_win32_poll: test/test_win32_poll.c native/os/femu_win32_poll_policy.h
 test-event-loop-poll: build/test_event_loop_poll
 	./build/test_event_loop_poll
 
-build/test_event_loop_poll: test/test_event_loop_poll.c native/io/femu_event_loop.c $(wildcard native/io/*.h) native/runtime/pal.h
+build/test_event_loop_poll: test/test_event_loop_poll.c native/io/femu_event_loop.c native/io/femu_event_hub.c $(wildcard native/io/*.h) native/runtime/pal.h
 	@mkdir -p build
-	$(CC) $(CFLAGS) $(CPPFLAGS) -DFEMU_EVENT_LOOP_POLL test/test_event_loop_poll.c native/io/femu_event_loop.c -o $@
+	$(CC) $(CFLAGS) $(CPPFLAGS) -DFEMU_EVENT_LOOP_POLL test/test_event_loop_poll.c native/io/femu_event_loop.c native/io/femu_event_hub.c -o $@
 
 # Google JSON refusal rendering is linked into tests only.
 GOOGLE_JSON_TEST := native/json/femu_google_json.c test/test_google_json.c

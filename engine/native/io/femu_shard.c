@@ -1,4 +1,5 @@
 #include "femu_shard.h"
+#include "femu_event_hub.h"
 #include "femu_ref.h"
 #include "femu_thread.h"
 #include "femu_wake.h"
@@ -7,7 +8,7 @@
 struct femu_shard {
   pthread_t thread;
   size_t active_worlds; /* Root only */
-  femu_event_loop_t loop;
+  femu_event_hub_t hub;
   femu_wake_t wake;
   femu_wake_t *root_wake;
   femu_spsc_t to_shard, to_root;
@@ -38,7 +39,6 @@ static void shard_send(femu_spsc_t *q, femu_wake_t *wake, femu_shard_msg_t msg) 
 
 static void shard_finish(femu_shard_t *s, femu_shard_msg_t *slot, femu_shard_kind_t kind) {
   femu_server_t *world = slot->world;
-  femu_event_loop_del(&s->loop, world->loop.backend_fd);
   world->stop_requested = true;
   femu_server_close_endpoints(world);
   femu_server_destroy(world);
@@ -64,8 +64,7 @@ static bool shard_commands(femu_shard_t *s) {
     femu_shard_msg_t *slot = &s->worlds[msg.row];
     if (msg.kind == SHARD_CMD_ATTACH) {
       *slot = msg;
-      int fd = msg.world->loop.backend_fd;
-      if (fd >= 0 && !femu_event_loop_add(&s->loop, fd, FEMU_EV_READ, FEMU_WORLD_LOOP_TAG))
+      if (!femu_event_loop_attach_hub(&msg.world->loop, &s->hub, msg.row))
         shard_finish(s, slot, SHARD_EVT_FATAL);
     } else if (slot->world && femu_world_handle_live(FEMU_WORLD_LIVE, slot->generation, msg.generation)) {
       shard_finish(s, slot, SHARD_EVT_STOPPED);
@@ -109,18 +108,26 @@ static int shard_turn(femu_shard_t *s, bool begin) {
     }
     if (!begin) continue;
     wait_ms = femu_world_timeout(wait_ms, own);
-    wait_ms = femu_world_unwatched_timeout(wait_ms, world->loop.backend_fd < 0, WORLD_UNWATCHED_WAIT_MS);
+    if (s->hub.members[i].ready_head != FEMU_EV_NONE) wait_ms = 0;
   }
   if (!begin && s->capacity > 1) s->next = femu_world_turn_row(s->next, 1, s->capacity);
   return wait_ms;
 }
 
+/* A nested Functions pump also runs one physical turn. Leave other members'
+ * events queued until their owner can run on the outer stack. */
+int femu_shard_poll(femu_shard_t *s, int timeout) {
+  femu_io_event_t events[FEMU_EVENT_LOOP_MAX_EVENTS];
+  int n = femu_wake_wait(&s->wake, &s->hub.backend, events, FEMU_EVENT_LOOP_MAX_EVENTS, timeout, shard_pending, s);
+  if (n > 0) femu_event_hub_dispatch(&s->hub, events, (size_t)n);
+  return n;
+}
+
 static void *shard_run(void *ctx) {
   femu_shard_t *s = ctx;
-  femu_io_event_t events[FEMU_EVENT_LOOP_MAX_EVENTS];
   while (shard_commands(s)) {
     int timeout = shard_turn(s, true);
-    if (femu_wake_wait(&s->wake, &s->loop, events, FEMU_EVENT_LOOP_MAX_EVENTS, timeout, shard_pending, s) < 0) {
+    if (femu_shard_poll(s, timeout) < 0) {
       shard_stop_all(s, SHARD_EVT_FATAL);
     } else if (!shard_pending(s)) {
       (void)shard_turn(s, false);
@@ -131,7 +138,7 @@ static void *shard_run(void *ctx) {
 
 static void shard_release(femu_shard_t *s) {
   if (s->wake.loop) femu_wake_destroy(&s->wake);
-  femu_event_loop_destroy(&s->loop);
+  femu_event_hub_destroy(&s->hub);
   free(s->worlds);
   free(s->to_shard.slots);
   free(s->to_root.slots);
@@ -146,7 +153,7 @@ static bool shard_prepare(femu_shard_pool_t *pool, femu_shard_t *s) {
   atomic_init(&s->closing, 0);
   s->worlds = calloc(s->capacity, sizeof(*s->worlds));
   return s->worlds && femu_spsc_init(&s->to_shard, s->capacity) && femu_spsc_init(&s->to_root, s->capacity) &&
-         femu_event_loop_init(&s->loop) && femu_wake_init(&s->wake, &s->loop);
+         femu_event_hub_init(&s->hub, (uint32_t)s->capacity) && femu_wake_init(&s->wake, &s->hub.backend);
 }
 
 static bool shard_start(femu_shard_pool_t *pool, femu_shard_t *s) {
@@ -162,7 +169,7 @@ static bool shard_start(femu_shard_pool_t *pool, femu_shard_t *s) {
 
 /* Synchronous DELETE must never consume unrelated root socket events. */
 static bool shard_watch_completions(femu_shard_pool_t *p, femu_event_loop_t *root_loop) {
-  if (!femu_event_loop_init(&p->completions) || !femu_wake_init(&p->wake, &p->completions)) return false;
+  if (!femu_event_loop_init_direct(&p->completions) || !femu_wake_init(&p->wake, &p->completions)) return false;
   p->watched = p->completions.backend_fd < 0 ? p->wake.reader : p->completions.backend_fd;
   if (femu_event_loop_add(root_loop, p->watched, FEMU_EV_READ, FEMU_WORLD_LOOP_TAG)) return true;
   femu_wake_destroy(&p->wake);
