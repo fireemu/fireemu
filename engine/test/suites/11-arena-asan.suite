@@ -5,3 +5,6 @@ test_arena_asan_rewinds
 test_arena_asan_many_blocks
 test_arena_asan_grpc_error_text
 test_arena_asan_child
+test_arena_realloc
+test_arena_sbuf
+test_arena_json_growth

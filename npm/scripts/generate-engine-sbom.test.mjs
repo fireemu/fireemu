@@ -30,10 +30,12 @@ test("release SBOM is deterministic and identifies the embedded components", (t)
   assert.deepEqual(licenses, {
     zlib: "Zlib",
     musl: "MIT",
+    mimalloc: "MIT",
     "mime-types": "MIT",
     Unicode: "Unicode-3.0",
     "IANA tzdb": "Public domain",
     "Emulator UI": "Apache-2.0",
   });
   assert.equal(bom.components.find((c) => c.name === "zlib").version, "1.3.1");
+  assert.equal(bom.components.find((c) => c.name === "mimalloc").version, "3.7.3");
 });

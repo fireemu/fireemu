@@ -494,6 +494,15 @@ Usage: C standard library statically linked into linux-x64 and linux-arm64 relea
 License: MIT License (standard MIT text appears above).
 Copyright (c) 2005-2024 Rich Felker, et al.
 
+mimalloc (Linux release binaries)
+---------------------------------
+
+Source: https://github.com/microsoft/mimalloc
+Version: 3.7.3
+Usage: Multi-threaded memory allocator statically linked into linux-x64 and linux-arm64 release binaries.
+License: MIT License (standard MIT text appears above).
+Copyright (c) 2018-2025 Microsoft Corporation, Daan Leijen.
+
 mingw-w64 (Windows release binaries)
 ------------------------------------
 

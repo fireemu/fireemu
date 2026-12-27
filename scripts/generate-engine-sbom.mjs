@@ -33,6 +33,13 @@ const bom = {
       licenses: [{ license: { id: "MIT" } }],
     },
     {
+      type: "library",
+      name: "mimalloc",
+      version: "3.7.3",
+      description: "Statically linked multi-threaded allocator on Linux targets only.",
+      licenses: [{ license: { id: "MIT" } }],
+    },
+    {
       type: "data",
       name: "mime-types",
       version: "3.0.2",

@@ -225,10 +225,10 @@ verify_kernel "femu_wc_document_resume_policy" "native/services/femu_wc_document
 verify_kernel "femu_wc_resume" "native/services/femu_fs_webchannel_server.c" \
   femu_wc_resume_next_slot
 
-# 1. femu_arena.{h,c} (6 kernels)
+# 1. femu_arena.{h,c} (7 kernels)
 verify_kernel "femu_arena" "native/base/femu_arena.c" \
   femu_align_up_u64 femu_arena_next_chunk_cap femu_ckpt_keep_on_rollback femu_ckpt_keep_on_rebaseline femu_arena_zero_range \
-  femu_arena_blocks_next_cap
+  femu_arena_blocks_next_cap femu_arena_can_extend_in_place
 
 # 2. femu_slice.h + femu_utf8.c + femu_slice_cmp.h
 verify_kernel "femu_slice_cmp" "native/base/femu_slice_cmp.h" \

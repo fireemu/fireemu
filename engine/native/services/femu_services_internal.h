@@ -22,7 +22,7 @@
 bool femu_grpc_invalid_string(femu_slice_t path, femu_slice_t pb, femu_arena_t *arena,
                               uint32_t *status, const char **message);
 
-/* --- Shared Heap-Backed Scratch Buffer (`femu_sbuf_t`) --- */
+/* --- Shared Scratch Buffer (`femu_sbuf_t`) --- */
 
 typedef struct {
   femu_arena_t *arena;
@@ -30,23 +30,33 @@ typedef struct {
   size_t len;
   size_t cap;
   bool oom;
+  bool own_heap;
 } femu_sbuf_t;
 
-static inline void femu_sbuf_init(femu_sbuf_t *b, femu_arena_t *arena, size_t init_cap) {
+static inline void femu_sbuf_init_mode(femu_sbuf_t *b, femu_arena_t *arena, size_t init_cap, bool own_heap) {
   memset(b, 0, sizeof(*b));
   b->arena = arena;
+  b->own_heap = own_heap;
   uint32_t plan = femu_tail_sbuf_init_cap(init_cap, PTRDIFF_MAX);
   if (plan == 2U) {
     b->oom = true;
   } else if (plan == 1U) {
-    b->buf = (uint8_t *)malloc(init_cap);
+    b->buf = arena && !own_heap ? femu_arena_alloc_aligned(arena, init_cap, 1U) : malloc(init_cap);
     if (b->buf == NULL) b->oom = true;
     else b->cap = init_cap;
   }
 }
 
+static inline void femu_sbuf_init(femu_sbuf_t *b, femu_arena_t *arena, size_t init_cap) {
+  femu_sbuf_init_mode(b, arena, init_cap, false);
+}
+
+static inline void femu_sbuf_init_heap(femu_sbuf_t *b, femu_arena_t *arena, size_t init_cap) {
+  femu_sbuf_init_mode(b, arena, init_cap, true);
+}
+
 static inline void femu_sbuf_free(femu_sbuf_t *b) {
-  free(b->buf);
+  if (!b->arena || b->own_heap) free(b->buf);
   b->buf = NULL;
   b->len = 0U;
   b->cap = 0U;
@@ -61,7 +71,8 @@ static inline bool femu_sbuf_put(femu_sbuf_t *b, const void *src, size_t n) {
   if (action == 1U) return true;
   if (action == 3U) {
     size_t ncap = (size_t)femu_svc_grow(b->cap, b->len + n, PTRDIFF_MAX);
-    uint8_t *nb = (uint8_t *)realloc(b->buf, ncap);
+    uint8_t *nb = b->arena && !b->own_heap ? femu_arena_realloc(b->arena, b->buf, b->cap, ncap, 1U)
+                                            : realloc(b->buf, ncap);
     if (nb == NULL) {
       b->oom = true;
       return false;
@@ -97,16 +108,21 @@ static inline bool femu_sbuf_put_json_str(femu_sbuf_t *b, femu_slice_t s) {
 
 static inline bool femu_sbuf_finish_arena(femu_sbuf_t *b, femu_slice_t *out) {
   size_t bytes = (size_t)femu_svc_finish_size(b->oom, b->len, SIZE_MAX);
-  if (!bytes) {
+  if (!b->arena || !bytes) {
     femu_sbuf_free(b);
     return false;
   }
-  uint8_t *dst = (uint8_t *)femu_arena_alloc(b->arena, bytes);
+  uint8_t *dst = b->buf;
+  if (b->own_heap) {
+    dst = femu_arena_alloc_aligned(b->arena, bytes, 1U);
+    if (dst && b->len) memcpy(dst, b->buf, b->len);
+  } else if (bytes > b->cap) {
+    dst = femu_arena_realloc(b->arena, b->buf, b->cap, bytes, 1U);
+  }
   if (dst == NULL) {
     femu_sbuf_free(b);
     return false;
   }
-  if (b->len > 0U) memcpy(dst, b->buf, b->len);
   dst[b->len] = '\0';
   *out = femu_slice_from_bytes(dst, b->len);
   femu_sbuf_free(b);

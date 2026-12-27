@@ -60,8 +60,23 @@ build_zlib() (
   ar rcsD libz.a "${sources[@]/%/.o}"
 )
 
+build_mimalloc() (
+  mkdir -p "$mimalloc"
+  cd "$mimalloc"
+  archive="mimalloc-3.7.3.tar.gz"
+  if [[ ! -f $archive ]]; then
+    curl -fsSL --retry 3 "https://github.com/microsoft/mimalloc/archive/refs/tags/v3.7.3.tar.gz" -o "$archive.tmp"
+    mv "$archive.tmp" "$archive"
+  fi
+  echo "c588f4c202a6e009258125f163b4964a435aa2c9abc0f158de2a7c8d2682e684  $archive" | sha256sum -c -
+  tar -xzf "$archive" --strip-components=1
+  rm -f mimalloc.o
+  "$cc" -O3 -g0 -DNDEBUG -DMI_LIBC_MUSL=1 -DMI_MALLOC_OVERRIDE=1 -DMI_USE_ENVIRON=0 -fno-builtin-malloc -pthread -Iinclude "-ffile-prefix-map=$mimalloc=/mimalloc" "-fdebug-prefix-map=$mimalloc=/mimalloc" -c src/static.c -o mimalloc.o
+)
+
 target=build/femu_cli
 zlib=$engine/build/zlib-1.3.1-$platform
+mimalloc=$engine/build/mimalloc-3.7.3-$platform
 case "$platform" in
   darwin-arm64|darwin-x64)
     arch=${platform#darwin-}
@@ -74,8 +89,9 @@ case "$platform" in
       *) fail "use a native Linux runner" ;;
     esac
     build_zlib
+    build_mimalloc
     flags+=" -fdebug-prefix-map=$engine=/src -I$zlib"
-    args=("CC=$cc" "LDFLAGS=-static -Wl,--build-id=none -L$zlib -lm -pthread" LDLIBS=-lz) ;;
+    args=("CC=$cc" "LDFLAGS=-static -Wl,--build-id=none -L$zlib -lm -pthread" "LDLIBS=$mimalloc/mimalloc.o -lz") ;;
   win32-x64)
     flags+=" -D__USE_MINGW_ANSI_STDIO=1"
     cc=gcc
@@ -93,6 +109,8 @@ if [[ $platform == linux-* ]]; then
   headers=$(readelf -l "$binary")
   dynamic=$(readelf -d "$binary")
   [[ $headers != *INTERP* && $dynamic != *NEEDED* ]] || fail "dynamic linkage detected"
+  read -r mi_addr ma_addr < <(readelf -sW "$binary" | awk '$8 == "mi_malloc" { mi = $2 } $8 == "malloc" { ma = $2 } END { print mi, ma }')
+  [[ -n ${mi_addr:-} && $mi_addr == "${ma_addr:-}" ]] || fail "mimalloc override missing from static binary"
 fi
 mkdir -p "$(dirname "$out")"
 if [[ ! $binary -ef $out ]]; then cp "$binary" "$out"; fi

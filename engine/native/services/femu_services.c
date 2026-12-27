@@ -146,6 +146,7 @@ typedef struct {
   size_t len;
   size_t cap;
   bool oom;
+  bool own_heap;
   const femu_listen_sink_t *listen_sink;
 } svc_buf_t;
 
@@ -153,14 +154,14 @@ static void sbuf_init(svc_buf_t *b, femu_arena_t *arena, size_t init_cap) {
   memset(b, 0, sizeof(*b));
   b->arena = arena;
   if (init_cap > 0U) {
-    b->buf = (uint8_t *)malloc(init_cap);
+    b->buf = arena ? femu_arena_alloc_aligned(arena, init_cap, 1U) : malloc(init_cap);
     if (b->buf == NULL) b->oom = true;
     else b->cap = init_cap;
   }
 }
 
 static void sbuf_free(svc_buf_t *b) {
-  free(b->buf);
+  if (!b->arena || b->own_heap) free(b->buf);
   b->buf = NULL;
   b->len = 0U;
   b->cap = 0U;
@@ -175,7 +176,8 @@ static bool sbuf_put(svc_buf_t *b, const void *src, size_t n) {
   if (action == 1U) return true;
   if (action == 3U) {
     size_t ncap = (size_t)femu_svc_grow(b->cap, b->len + n, SIZE_MAX);
-    uint8_t *nb = (uint8_t *)realloc(b->buf, ncap);
+    uint8_t *nb = b->arena && !b->own_heap ? femu_arena_realloc(b->arena, b->buf, b->cap, ncap, 1U)
+                                            : realloc(b->buf, ncap);
     if (nb == NULL) {
       b->oom = true;
       return false;
@@ -207,16 +209,21 @@ static bool sbuf_put_json_str(svc_buf_t *b, femu_slice_t s) {
 
 static bool sbuf_finish_arena(svc_buf_t *b, femu_slice_t *out) {
   size_t bytes = (size_t)femu_svc_finish_size(b->oom, b->len, SIZE_MAX);
-  if (!bytes) {
+  if (!b->arena || !bytes) {
     sbuf_free(b);
     return false;
   }
-  uint8_t *dst = (uint8_t *)femu_arena_alloc(b->arena, bytes);
+  uint8_t *dst = b->buf;
+  if (b->own_heap) {
+    dst = femu_arena_alloc_aligned(b->arena, bytes, 1U);
+    if (dst && b->len) memcpy(dst, b->buf, b->len);
+  } else if (bytes > b->cap) {
+    dst = femu_arena_realloc(b->arena, b->buf, b->cap, bytes, 1U);
+  }
   if (dst == NULL) {
     sbuf_free(b);
     return false;
   }
-  if (b->len > 0U) memcpy(dst, b->buf, b->len);
   dst[b->len] = '\0';
   *out = femu_slice_from_bytes(dst, b->len);
   sbuf_free(b);

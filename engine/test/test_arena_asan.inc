@@ -8,6 +8,11 @@
 
    test/test_main.c lists each suite in FEMU_TEST_SUITES_ARENA_ASAN and test/suites/11-arena-asan.suite. */
 
+#if FEMU_ARENA_ASAN
+#include <sanitizer/asan_interface.h>
+#endif
+#include "femu_ps_rest_json.h"
+#include "femu_rtdb_json.h"
 #include <spawn.h>
 #include <sys/wait.h>
 #if defined(__APPLE__)
@@ -15,6 +20,9 @@
 #endif
 
 #define FEMU_TEST_SUITES_ARENA_ASAN(X) \
+  X(test_arena_realloc)                \
+  X(test_arena_json_growth)            \
+  X(test_arena_sbuf)                   \
   X(test_arena_asan_mode)              \
   X(test_arena_asan_pict)              \
   X(test_arena_asan_rewinds)           \
@@ -424,5 +432,132 @@ static FEMU_TEST_NOINLINE void test_arena_asan_many_blocks(void) {
   CHECK(femu_arena_restore(&arena, 1U));
   CHECK(arena.total_used == 0U);
   CHECK(femu_arena_alloc(&arena, 8U) != NULL);
+  femu_arena_destroy(&arena);
+}
+
+static FEMU_TEST_NOINLINE void test_arena_realloc(void) {
+  FILE *cases = fopen("verification/pict/arena-realloc.tsv", "r");
+  char line[128];
+  CHECK(cases && fgets(line, sizeof(line), cases));
+  size_t rows = 0U;
+  femu_arena_t a;
+  while (fgets(line, sizeof(line), cases)) {
+    size_t tail, chunk, budget, align, cap;
+    CHECK(sscanf(line, "%zu%zu%zu%zu%zu", &tail, &chunk, &budget, &align, &cap) == 5);
+    CHECK(femu_arena_init_bounded(&a, chunk, budget));
+    uint8_t *old = femu_arena_realloc(&a, NULL, 0U, 8U, align);
+    CHECK(old != NULL);
+    memcpy(old, "abcdefgh", 8U);
+    uint8_t *guard = tail ? NULL : femu_arena_alloc(&a, 8U);
+    if (!tail) {
+      CHECK(guard != NULL);
+      memset(guard, 42, 8U);
+    }
+    size_t before = a.total_used;
+    bool extend = !FEMU_ARENA_ASAN && tail && cap >= 8U && cap <= chunk;
+    size_t expected = extend ? cap : before + cap;
+    uint8_t *next = femu_arena_realloc(&a, old, 8U, cap, align);
+    CHECK(memcmp(old, "abcdefgh", 8U) == 0);
+    CHECK(a.allocation_failed == (expected > budget));
+    if (expected > budget) {
+      CHECK(next == NULL && a.total_used == before && a.curr->used == before);
+    } else {
+      CHECK(next && (next == old) == extend && (uintptr_t)next % align == 0U);
+      CHECK(a.total_used == expected && a.curr->base_total + a.curr->used == expected);
+      CHECK(memcmp(next, "abcdefgh", cap < 8U ? cap : 8U) == 0);
+      next[cap - 1U] = 99U;
+      if (guard) CHECK(guard[0] == 42 && guard[7] == 42);
+#if FEMU_ARENA_ASAN
+      CHECK(__asan_address_is_poisoned(old + 8U));
+      CHECK(!__asan_address_is_poisoned(next + cap - 1U));
+      CHECK(__asan_address_is_poisoned(next + cap));
+#endif
+    }
+    femu_arena_destroy(&a);
+    rows++;
+  }
+  CHECK(feof(cases) && rows >= 4U);
+  fclose(cases);
+
+  CHECK(femu_arena_init(&a, 8U));
+  CHECK(femu_arena_alloc(&a, 8U));
+  uint8_t *p = femu_arena_alloc(&a, 8U);
+  CHECK(p && a.curr->base_total == 8U);
+  p[0] = 17U;
+  a.max_total_bytes = 23U;
+  CHECK(!femu_arena_realloc(&a, p, 8U, 16U, 8U));
+  CHECK(a.allocation_failed && a.total_used == 16U && a.curr->used == 8U && p[0] == 17U);
+  CHECK(!femu_arena_realloc(&a, p, 8U, SIZE_MAX, 8U));
+  CHECK(!femu_arena_realloc(&a, p, 8U, 9U, 3U));
+  femu_arena_destroy(&a);
+
+  CHECK(femu_arena_init(&a, 64U));
+  CHECK(femu_arena_alloc_aligned(&a, 1U, 1U));
+  p = femu_arena_alloc_aligned(&a, 3U, 1U);
+  CHECK(p);
+  memcpy(p, "abc", 3U);
+  uint8_t *aligned = femu_arena_realloc(&a, p, 3U, 5U, 16U);
+  CHECK(aligned && (uintptr_t)aligned % 16U == 0U && memcmp(aligned, "abc", 3U) == 0);
+  femu_arena_destroy(&a);
+}
+
+static FEMU_TEST_NOINLINE void test_arena_sbuf(void) {
+  femu_arena_t a;
+  CHECK(femu_arena_init(&a, 256U));
+  femu_sbuf_t b;
+  femu_slice_t out;
+  femu_sbuf_init(&b, &a, 4U);
+  CHECK(femu_sbuf_puts(&b, "abc"));
+  uint8_t *p = b.buf;
+  CHECK(femu_sbuf_finish_arena(&b, &out));
+  CHECK(out.ptr == p && out.len == 3U && out.ptr[3] == 0U && !b.buf);
+  femu_sbuf_init(&b, &a, 2U);
+  CHECK(femu_sbuf_puts(&b, "abcd") && b.cap == 4U);
+  CHECK(femu_sbuf_finish_arena(&b, &out));
+  CHECK(out.len == 4U && memcmp(out.ptr, "abcd", 5U) == 0);
+  femu_sbuf_init(&b, &a, 0U);
+  CHECK(femu_sbuf_finish_arena(&b, &out));
+  CHECK(out.ptr && out.len == 0U && !out.ptr[0]);
+  femu_arena_destroy(&a);
+  femu_sbuf_init(&b, NULL, 1U);
+  CHECK(femu_sbuf_puts(&b, "heap") && !memcmp(b.buf, "heap", 4U));
+  femu_sbuf_free(&b);
+}
+
+/* Grow both RTDB parser arrays past 16 and 32, and cross the Pub/Sub stack sort limit. */
+static FEMU_TEST_NOINLINE void test_arena_json_growth(void) {
+  femu_arena_t arena;
+  CHECK(femu_arena_init(&arena, 16384U));
+  femu_ps_jv_t *obj = femu_ps_jv_obj(&arena);
+  char keys[33][4];
+  femu_ps_buf_t text;
+  for (size_t n = 0; n < 33U; n++) {
+    CHECK(snprintf(keys[n], sizeof(keys[n]), "%02zu", 32U - n) == 2);
+    CHECK(femu_ps_jv_put(obj, keys[n], femu_ps_jv_int(&arena, 1)));
+    if (n < 31U) continue;
+    femu_ps_buf_init(&text);
+    size_t before = arena.total_used;
+    CHECK(femu_ps_jv_write(obj, false, FEMU_PS_SCHEMA_MAP, &text));
+    if (n == 31U) {
+      CHECK(arena.total_used == before);
+      femu_ps_buf_free(&text);
+    } else {
+      CHECK(arena.total_used == before);
+    }
+  }
+  femu_rtdb_json_read_opts_t opts = {.record_keys = true};
+  femu_rtdb_json_read_t read;
+  CHECK(femu_rtdb_json_read((const uint8_t *)text.ptr, text.len, &opts, &arena, &read) == FEMU_RTDB_JSON_READ_OK);
+  CHECK(read.key_count == 33U && read.json->count == 33U);
+  for (size_t i = 0; i < read.key_count; i++) {
+    CHECK(read.keys[i].key_len == 2U && !memcmp(read.keys[i].key, keys[32U - i], 2U));
+  }
+  femu_ps_buf_free(&text);
+  /* Tight bounded caller arena must still parse small RTDB JSON without parser scratch consuming budget. */
+  femu_arena_t tight;
+  CHECK(femu_arena_init_bounded(&tight, 256U, 256U));
+  femu_rtdb_json_read_t small_read;
+  CHECK(femu_rtdb_json_read((const uint8_t *)"[null]", 6U, NULL, &tight, &small_read) == FEMU_RTDB_JSON_READ_OK);
+  femu_arena_destroy(&tight);
   femu_arena_destroy(&arena);
 }

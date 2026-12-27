@@ -52,7 +52,7 @@ static bool sbuf_put_grpc_frame(svc_buf_t *wire, const uint8_t *pb_ptr, size_t p
 }
 
 static bool sbuf_finish_heap(svc_buf_t *b, uint8_t **out_heap, size_t *out_len) {
-  if (b->oom) {
+  if (b->oom || (b->arena && !b->own_heap)) {
     sbuf_free(b);
     *out_heap = NULL;
     *out_len = 0U;
@@ -1720,7 +1720,15 @@ bool femu_grpc_invalid_string(femu_slice_t path, femu_slice_t pb, femu_arena_t *
   return false;
 }
 
+/* The pipeline hands off a frame after releasing scratch. Its encoders still need
+ * the arena for nested values, independently of the output buffer's lifetime. */
+#define sbuf_init(b, scratch_arena, cap) do { \
+  sbuf_init((b), NULL, (cap)); \
+  (b)->arena = (scratch_arena); \
+  (b)->own_heap = true; \
+} while (0)
 #include "femu_pipeline_grpc.inc"
+#undef sbuf_init
 
 /* Frames `msg` as the one message of a unary answer. */
 static void grpc_reply(svc_buf_t *msg,
@@ -1730,7 +1738,8 @@ static void grpc_reply(svc_buf_t *msg,
                        uint8_t **out_framed_heap,
                        size_t *out_framed_len) {
   svc_buf_t wire;
-  sbuf_init(&wire, arena, femu_fs_grpc_hint(msg->len, 16U, SIZE_MAX));
+  (void)arena;
+  sbuf_init(&wire, NULL, femu_fs_grpc_hint(msg->len, 16U, SIZE_MAX));
   if (msg->oom || !sbuf_put_grpc_frame(&wire, msg->buf, msg->len) ||
       !sbuf_finish_heap(&wire, out_framed_heap, out_framed_len)) {
     sbuf_free(msg);
@@ -2475,7 +2484,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
     }
     femu_slice_t pb_doc;
     svc_buf_t wire;
-    sbuf_init(&wire, arena, 256U);
+    sbuf_init(&wire, NULL, 256U);
     if (!femu_fs_doc_to_pb(&doc, mask.count > 0U ? &mask : NULL, arena, &pb_doc) ||
         !sbuf_put_grpc_frame(&wire, pb_doc.ptr, pb_doc.len) ||
         !sbuf_finish_heap(&wire, out_framed_heap, out_framed_len)) {
@@ -2576,7 +2585,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
     }
     femu_slice_t pb_doc;
     svc_buf_t wire;
-    sbuf_init(&wire, arena, 256U);
+    sbuf_init(&wire, NULL, 256U);
     if (!femu_fs_doc_to_pb(&created, mask.count > 0U ? &mask : NULL, arena, &pb_doc) ||
         !sbuf_put_grpc_frame(&wire, pb_doc.ptr, pb_doc.len) ||
         !sbuf_finish_heap(&wire, out_framed_heap, out_framed_len)) {
@@ -2671,7 +2680,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
     }
     femu_slice_t pb_doc;
     svc_buf_t wire;
-    sbuf_init(&wire, arena, 256U);
+    sbuf_init(&wire, NULL, 256U);
     if (!femu_fs_doc_to_pb(&updated, rmask.count > 0U ? &rmask : NULL, arena, &pb_doc) ||
         !sbuf_put_grpc_frame(&wire, pb_doc.ptr, pb_doc.len) ||
         !sbuf_finish_heap(&wire, out_framed_heap, out_framed_len)) {
@@ -2750,7 +2759,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
       return true;
     }
     svc_buf_t wire;
-    sbuf_init(&wire, arena, 16U);
+    sbuf_init(&wire, NULL, 16U);
     if (!sbuf_put_grpc_frame(&wire, NULL, 0U) ||
         !sbuf_finish_heap(&wire, out_framed_heap, out_framed_len)) {
       sbuf_free(&wire);
@@ -2823,7 +2832,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
     resp_pb[1] = (uint8_t)FEMU_TX_TOKEN_BYTES;
     memcpy(resp_pb + 2U, tok32, FEMU_TX_TOKEN_BYTES);
     svc_buf_t wire;
-    sbuf_init(&wire, arena, 64U);
+    sbuf_init(&wire, NULL, 64U);
     if (!sbuf_put_grpc_frame(&wire, resp_pb, sizeof(resp_pb)) ||
         !sbuf_finish_heap(&wire, out_framed_heap, out_framed_len)) {
       sbuf_free(&wire);
@@ -2883,7 +2892,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
       return true;
     }
     svc_buf_t wire;
-    sbuf_init(&wire, arena, 16U);
+    sbuf_init(&wire, NULL, 16U);
     if (!sbuf_put_grpc_frame(&wire, NULL, 0U) ||
         !sbuf_finish_heap(&wire, out_framed_heap, out_framed_len)) {
       sbuf_free(&wire);
@@ -3019,7 +3028,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
       pb_resp.oom = true;
     }
     svc_buf_t wire;
-    sbuf_init(&wire, arena, femu_fs_grpc_hint(pb_resp.len, 16U, SIZE_MAX));
+    sbuf_init(&wire, NULL, femu_fs_grpc_hint(pb_resp.len, 16U, SIZE_MAX));
     if (pb_resp.oom || !sbuf_put_grpc_frame(&wire, pb_resp.buf, pb_resp.len) ||
         !sbuf_finish_heap(&wire, out_framed_heap, out_framed_len)) {
       sbuf_free(&pb_resp);
@@ -3176,7 +3185,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
     svc_read_budget_t batch_budget;
     memset(&batch_budget, 0, sizeof(batch_budget));
     svc_buf_t wire;
-    sbuf_init(&wire, arena, 256U);
+    sbuf_init(&wire, NULL, 256U);
 
     if (minted_tx) {
       /* SDK transactions opened on the first read can await an independent write
@@ -3416,7 +3425,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
 
     femu_timestamp_t out_rts = femu_services_i128_to_ts(read_ns);
     svc_buf_t wire;
-    sbuf_init(&wire, arena, 256U);
+    sbuf_init(&wire, NULL, 256U);
 
     /* Frames in the REST element order (reference `local.rs` query_responses): a new transaction
      * is a dedicated first frame that carries nothing else; a skipped count leads the documents,
@@ -3427,6 +3436,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
       (void)sbuf_put_tag_len(&txf, 2U, FEMU_TX_TOKEN_BYTES);
       (void)sbuf_put(&txf, new_tok, FEMU_TX_TOKEN_BYTES);
       (void)sbuf_put_grpc_frame(&wire, txf.buf, txf.len);
+      wire.oom |= txf.oom;
       sbuf_free(&txf);
     }
     uint32_t header = femu_fs_grpc_query_header(explain == FS_EXPLAIN_PLAN, dcnt, skipped);
@@ -3456,12 +3466,13 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
 
     femu_arena_t row_arena;
     bool scratch = dcnt && femu_arena_init(&row_arena, 4096U);
+    femu_arena_t *row_storage = scratch ? &row_arena : arena;
     for (size_t i = 0U; i < dcnt; i++) {
       femu_slice_t doc_pb;
       svc_buf_t row_pb;
-      sbuf_init(&row_pb, arena, 128U);
+      sbuf_init(&row_pb, row_storage, 128U);
       if (femu_fs_grpc_query_metrics(explain == FS_EXPLAIN_ANALYZE, i + 1U, dcnt)) fs_explain_put_pb(&row_pb, 11U, &metrics);
-      if (row_pb.oom || !femu_fs_doc_to_pb(&docs[i], NULL, scratch ? &row_arena : arena, &doc_pb) ||
+      if (row_pb.oom || !femu_fs_doc_to_pb(&docs[i], NULL, row_storage, &doc_pb) ||
           !sbuf_put_tag_len(&row_pb, 1U, doc_pb.len) ||
           !sbuf_put(&row_pb, doc_pb.ptr, doc_pb.len) ||
           !encode_pb_timestamp_msg(&row_pb, 3U, out_rts) ||
@@ -3670,7 +3681,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
     sbuf_free(&res_pb);
 
     svc_buf_t wire;
-    sbuf_init(&wire, arena, femu_fs_grpc_hint(resp_pb.len, 16U, SIZE_MAX));
+    sbuf_init(&wire, NULL, femu_fs_grpc_hint(resp_pb.len, 16U, SIZE_MAX));
     if (res_oom || resp_pb.oom || !sbuf_put_grpc_frame(&wire, resp_pb.buf, resp_pb.len) ||
         !sbuf_finish_heap(&wire, out_framed_heap, out_framed_len)) {
       sbuf_free(&resp_pb);
@@ -3729,7 +3740,7 @@ bool femu_services_dispatch_grpc_framed(femu_services_t *svc,
       out_grpc_status, out_grpc_msg, out_framed_heap, out_framed_len, out_mutated, &producer);
   if (!producer) return handled;
   svc_buf_t wire;
-  sbuf_init(&wire, arena, 0U);
+  sbuf_init(&wire, NULL, 0U);
   bool ok = true;
   while (ok && !femu_grpc_producer_done(producer)) {
     uint8_t *frame;
@@ -3851,7 +3862,9 @@ static bool wc_write_result(femu_arena_t *arena, const char *id, const uint8_t t
   femu_slice_t encoded;
   if (femu_base64_std_encode(femu_slice_from_bytes(token, 16U), arena, &encoded) != FEMU_CRYPTO_OK) return false;
   svc_buf_t b;
-  sbuf_init(&b, arena, 256U);
+  sbuf_init(&b, NULL, 256U);
+  b.arena = arena;
+  b.own_heap = true;
   (void)sbuf_puts(&b, "[{\"streamToken\":");
   (void)sbuf_put_json_str(&b, encoded);
   if (id) {
@@ -4110,7 +4123,7 @@ static bool write_stream_step(bool web, femu_services_t *svc,
     (void)sbuf_put(&resp_pb, tok16, 16U);
 
     svc_buf_t wire;
-    sbuf_init(&wire, arena, femu_fs_grpc_hint(resp_pb.len, 16U, SIZE_MAX));
+    sbuf_init(&wire, NULL, femu_fs_grpc_hint(resp_pb.len, 16U, SIZE_MAX));
     if (resp_pb.oom || !sbuf_put_grpc_frame(&wire, resp_pb.buf, resp_pb.len) ||
         !sbuf_finish_heap(&wire, out_framed_heap, out_framed_len)) {
       sbuf_free(&resp_pb);
@@ -4256,7 +4269,7 @@ static bool write_stream_step(bool web, femu_services_t *svc,
     }
 
     svc_buf_t wire;
-    sbuf_init(&wire, arena, femu_fs_grpc_hint(resp_pb.len, 16U, SIZE_MAX));
+    sbuf_init(&wire, NULL, femu_fs_grpc_hint(resp_pb.len, 16U, SIZE_MAX));
     if (resp_pb.oom || !sbuf_put_grpc_frame(&wire, resp_pb.buf, resp_pb.len) ||
         !sbuf_finish_heap(&wire, out_framed_heap, out_framed_len)) {
       sbuf_free(&resp_pb);
@@ -4604,6 +4617,7 @@ static bool encode_listen_target_change_frame(svc_buf_t *wire,
     }
     (void)sbuf_put_tag_len(&tc, 3U, st.len);
     (void)sbuf_put(&tc, st.buf, st.len);
+    tc.oom |= st.oom;
     sbuf_free(&st);
   }
   if (resume_tok.len > 0U) {
@@ -5111,7 +5125,7 @@ bool femu_services_listen_stream_step_to(femu_services_t *svc,
     return true;
 
   svc_buf_t wire;
-  sbuf_init(&wire, arena, 256U);
+  sbuf_init(&wire, NULL, 256U);
   wire.listen_sink = sink;
 
   if (has_rem) {
@@ -5843,7 +5857,7 @@ bool femu_services_listen_stream_sync_to(femu_services_t *svc,
   femu_slice_t rtok = femu_slice_from_bytes(rtok_buf, 16U);
 
   svc_buf_t wire;
-  sbuf_init(&wire, arena, 128U);
+  sbuf_init(&wire, NULL, 128U);
   wire.listen_sink = sink;
   bool emitted_any = false;
   bool has_targets = false;
