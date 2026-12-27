@@ -41,7 +41,7 @@ LDLIBS += -lz
 
 BASE_SRCS := native/base/femu_arena.c native/base/femu_format.c native/base/femu_utf8.c native/base/femu_dec2flt.c
 # The Unicode property table, shared by the Firestore pipeline and Remote Config.
-BASE_SRCS += native/base/femu_unicode_props.c native/base/femu_ref.c native/os/femu_thread.c
+BASE_SRCS += native/base/femu_unicode_props.c native/base/femu_ref.c native/os/femu_thread.c native/os/femu_spawn.c
 CODEC_SRCS := native/codec/generated/FemuPbWire.c native/codec/femu_order_key.c
 CODEC_SRCS += native/codec/femu_pb_diag.c
 STORE_SRCS := native/store/femu_cow_btree.c
@@ -56,6 +56,7 @@ WIRE_SRCS := native/wire/generated/FemuWireSpec.c native/wire/femu_wire.c
 RE2_SRCS := native/re2/generated/FemuRe2Spec.c native/re2/femu_re2.c
 CEL_SRCS := native/cel/generated/FemuCelSpec.c native/cel/femu_cel.c
 SERVICES_SRCS := native/services/generated/FemuTxAggSpec.c native/services/generated/FemuStorageAuthSpec.c native/services/femu_services.c native/services/femu_storage.c native/services/femu_auth.c native/services/femu_appcheck.c
+SERVICES_SRCS += native/services/femu_appcheck_pool.c
 SERVICES_SRCS += native/services/femu_fs_pipeline.c
 SERVICES_SRCS += native/services/femu_fs_json_syntax.c
 # The compatibility profile, the configuration file, and one file per later product unit (one per line so
@@ -527,7 +528,7 @@ test-re2-tables:
 test-python-runner:
 	python3 -B test/test_python_runner.py
 
-test: test-fs-grpc-wire test-report-script test-re2-tables test-python-runner check-proved-c check-cbmc-sources test-random-sources test-ps-fast-paths test-win32-poll test-event-loop-poll test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
+test: test-fs-grpc-wire test-report-script test-re2-tables test-python-runner check-proved-c check-cbmc-sources test-random-sources test-ps-fast-paths test-win32-poll test-event-loop-poll test-spawn test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
 	sh test/port-lock.sh
 	python3 -B test/run_suites_hang.py
 	@if command -v node >/dev/null 2>&1; then node --test tools/runner-node/femu_isolation.test.mjs tools/runner-node/femu_runner.test.mjs tools/runner-node/femu_task_deadline.test.mjs tools/runner-node/femu_task_identity.test.mjs tools/conformance/storage-probe-audit.test.mjs; fi
@@ -548,7 +549,7 @@ test: test-fs-grpc-wire test-report-script test-re2-tables test-python-runner ch
 	python3 -B test/test_cli_import_limits.py build/femu_cli
 	sh scripts/run-suites.sh ./build/test_main
 
-test-serial: test-fs-grpc-wire test-win32-poll test-event-loop-poll test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
+test-serial: test-fs-grpc-wire test-win32-poll test-event-loop-poll test-spawn test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
 	@if command -v node >/dev/null 2>&1; then node --test tools/runner-node/femu_isolation.test.mjs tools/runner-node/femu_runner.test.mjs tools/runner-node/femu_task_deadline.test.mjs tools/runner-node/femu_task_identity.test.mjs tools/conformance/storage-probe-audit.test.mjs; fi
 	@$(MAKE) --no-print-directory -j$(JOBS) build/test_main build/femu_cli
 	./build/test_main
@@ -989,6 +990,14 @@ test-win32-poll: build/test_win32_poll
 build/test_win32_poll: test/test_win32_poll.c native/os/femu_win32_poll_policy.h native/runtime/pal.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -Inative/runtime -Inative/os test/test_win32_poll.c -o $@
+
+.PHONY: test-spawn
+test-spawn: build/test_spawn
+	./build/test_spawn
+
+build/test_spawn: test/test_spawn.c native/os/femu_spawn.c native/os/femu_spawn.h native/os/femu_spawn_rules.h native/runtime/pal.h
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(CPPFLAGS) test/test_spawn.c native/os/femu_spawn.c $(LDFLAGS) -o $@
 
 # The backend Windows waits with, built and driven on this system.
 .PHONY: test-event-loop-poll

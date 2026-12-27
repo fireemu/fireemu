@@ -9,9 +9,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
-#ifndef _WIN32
-#include <spawn.h>
-#endif
+#include "femu_spawn.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -181,13 +179,8 @@ void femu_find_runner(femu_runner_location_t *r, bool supervised) {
 static bool probe(const char *program, bool feature, char *out, char *error) {
   const char *label = feature ? "loader feature probe" : "--version";
   int fd[2];
-  if (pipe(fd))
+  if (femu_spawn_pipe(fd))
     goto failed;
-  pid_t pid;
-#ifndef _WIN32
-  posix_spawn_file_actions_t actions;
-  posix_spawnattr_t attributes;
-#endif
   char *const args[] = {(char *)program, feature ? "-p" : "--version",
                         feature ? "String(process.features?.require_module === true)" : NULL, NULL};
 #ifdef _WIN32
@@ -207,28 +200,11 @@ static bool probe(const char *program, bool feature, char *out, char *error) {
     }
   }
   env[env_n] = NULL;
-  pid = femu_win_spawn(program, args, env, NULL, -1, fd[1], -1);
-  int err = pid < 0 ? errno : 0;
 #else
   char *const env[] = {NULL};
-  int err = posix_spawn_file_actions_init(&actions);
-  if (!err) {
-    err = posix_spawnattr_init(&attributes);
-    if (!err) {
-      if (!(err = posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP)) &&
-          !(err = posix_spawnattr_setpgroup(&attributes, 0)) &&
-          (fd[0] == STDOUT_FILENO || !(err = posix_spawn_file_actions_addclose(&actions, fd[0]))) &&
-          (fd[1] == STDOUT_FILENO ||
-           (!(err = posix_spawn_file_actions_adddup2(&actions, fd[1], STDOUT_FILENO)) &&
-            !(err = posix_spawn_file_actions_addclose(&actions, fd[1])))) &&
-          !(err = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)) &&
-          !(err = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0)))
-        err = posix_spawn(&pid, program, &actions, &attributes, args, env);
-      posix_spawnattr_destroy(&attributes);
-    }
-    posix_spawn_file_actions_destroy(&actions);
-  }
 #endif
+  pid_t pid = femu_spawn(program, args, env, NULL, -1, fd[1], -1);
+  int err = pid < 0 ? errno : 0;
   close(fd[1]);
   if (err) {
     close(fd[0]);

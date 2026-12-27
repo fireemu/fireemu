@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "femu_appcheck.h"
 #include "femu_thread.h"
+#include "femu_appcheck_pool.h"
 #include "femu_auth_token_scan.h"
 #include "femu_auth_text_scan.h"
 #include "femu_appcheck_scan.h"
@@ -208,8 +209,9 @@ struct femu_appcheck {
   femu_rsa2048_key_t key;
   atomic_int key_state;
   atomic_bool cancel_key;
+  bool pool_acquired; /* 鍵生成スレッドのjoin後に破棄側が読む。 */
   pthread_t key_worker;
-  bool key_worker_joinable; /* Reactor-owned. The worker only touches key material and the atomics. */
+  bool key_worker_joinable; /* joinするのは所有元のリアクターのみ。 */
   uint8_t modulus[FEMU_RSA2048_BYTES];
   char kid[40];
   ac_observed_project_t *observed;
@@ -603,6 +605,7 @@ void femu_appcheck_destroy(femu_appcheck_t *ac) {
   if (ac == NULL) return;
   atomic_store_explicit(&ac->cancel_key, true, memory_order_relaxed);
   ac_join_key_worker(ac);
+  if (ac->pool_acquired) femu_appcheck_pool_release();
   for (size_t i = 0U; i < FEMU_APPCHECK_MAX_CAPTURES; i++) ac_capture_free(&ac->captures[i]);
   ac_registry_free(&ac->reg);
   ac_observations_clear(ac);
@@ -1268,7 +1271,8 @@ static bool ac_key_cancelled(const void *ctx) {
 }
 
 static bool ac_generate_key(femu_appcheck_t *ac) {
-  if (!femu_rsa2048_generate_cancellable(&ac->key, ac_key_cancelled, ac)) {
+  ac->pool_acquired = true;
+  if (!femu_appcheck_pool_acquire(&ac->key, ac_key_cancelled, ac)) {
     atomic_store_explicit(&ac->key_state, AC_KEY_FAILED, memory_order_release);
     return false;
   }

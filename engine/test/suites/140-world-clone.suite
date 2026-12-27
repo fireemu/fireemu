@@ -20,6 +20,7 @@ test_world_clone_context
 test_world_clone_saml_requests
 test_world_clone_admin
 test_world_clone_pubsub_registry
+test_world_clone_key_pool
 test_world_clone_app_check
 test_world_clone_declarations
 test_world_clone_services

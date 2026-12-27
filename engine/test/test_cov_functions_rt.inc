@@ -10,6 +10,7 @@
 #include "femu_fn_auth_event.h"
 #include "femu_fn_runtime_policy.h"
 #include "femu_fn_runtime_rules.h"
+#include "femu_spawn_rules.h"
 #include "femu_fn_task_batch.h"
 #include "femu_functions_control_test.h"
 #include "femu_functions_runtime.h"
@@ -1018,9 +1019,9 @@ static FEMU_TEST_NOINLINE void test_cov_fn_rt_rules_console_and_ingress(void) {
   CHECK(femu_fn_rt_worker_mode(true, false) == 2U);
   CHECK(femu_fn_rt_worker_mode(false, true) == 1U);
   CHECK(femu_fn_rt_worker_mode(false, false) == 0U);
-  CHECK(femu_fn_rt_fd_limit(-1) == 1024);
-  CHECK(femu_fn_rt_fd_limit(8192) == 1024);
-  CHECK(femu_fn_rt_fd_limit(512) == 512);
+  CHECK(femu_spawn_close_last() == UINT32_MAX);
+  CHECK(femu_spawn_flags(2, 4, 8, 0) == 14);
+  CHECK(femu_spawn_flags(2, 4, 8, 16) == 30);
   CHECK(femu_fn_rt_clock_ms(2U, 3456789U) == 2003U);
 
   CHECK(femu_fn_rt_change_kind(false, true) == 0U);
