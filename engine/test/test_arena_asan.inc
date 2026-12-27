@@ -542,7 +542,7 @@ static FEMU_TEST_NOINLINE void test_arena_json_growth(void) {
       CHECK(arena.total_used == before);
       femu_ps_buf_free(&text);
     } else {
-      CHECK(arena.total_used >= before + 33U * sizeof(obj));
+      CHECK(arena.total_used == before);
     }
   }
   femu_rtdb_json_read_opts_t opts = {.record_keys = true};
@@ -553,9 +553,11 @@ static FEMU_TEST_NOINLINE void test_arena_json_growth(void) {
     CHECK(read.keys[i].key_len == 2U && !memcmp(read.keys[i].key, keys[32U - i], 2U));
   }
   femu_ps_buf_free(&text);
-  arena.max_total_bytes = arena.total_used;
-  femu_ps_buf_init(&text);
-  CHECK(!femu_ps_jv_write(obj, false, FEMU_PS_SCHEMA_MAP, &text) && arena.allocation_failed);
-  femu_ps_buf_free(&text);
+  /* Tight bounded caller arena must still parse small RTDB JSON without parser scratch consuming budget. */
+  femu_arena_t tight;
+  CHECK(femu_arena_init_bounded(&tight, 256U, 256U));
+  femu_rtdb_json_read_t small_read;
+  CHECK(femu_rtdb_json_read((const uint8_t *)"[null]", 6U, NULL, &tight, &small_read) == FEMU_RTDB_JSON_READ_OK);
+  femu_arena_destroy(&tight);
   femu_arena_destroy(&arena);
 }

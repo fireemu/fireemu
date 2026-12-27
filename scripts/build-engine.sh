@@ -70,7 +70,8 @@ build_mimalloc() (
   fi
   echo "c588f4c202a6e009258125f163b4964a435aa2c9abc0f158de2a7c8d2682e684  $archive" | sha256sum -c -
   tar -xzf "$archive" --strip-components=1
-  "$cc" -O3 -g0 -DNDEBUG -DMI_OVERRIDE=1 -DMI_MALLOC_OVERRIDE=1 -Iinclude "-ffile-prefix-map=$mimalloc=/mimalloc" "-fdebug-prefix-map=$mimalloc=/mimalloc" -c src/static.c -o mimalloc.o
+  rm -f mimalloc.o
+  "$cc" -O3 -g0 -DNDEBUG -DMI_LIBC_MUSL=1 -DMI_MALLOC_OVERRIDE=1 -DMI_USE_ENVIRON=0 -fno-builtin-malloc -pthread -Iinclude "-ffile-prefix-map=$mimalloc=/mimalloc" "-fdebug-prefix-map=$mimalloc=/mimalloc" -c src/static.c -o mimalloc.o
 )
 
 target=build/femu_cli
@@ -108,6 +109,7 @@ if [[ $platform == linux-* ]]; then
   headers=$(readelf -l "$binary")
   dynamic=$(readelf -d "$binary")
   [[ $headers != *INTERP* && $dynamic != *NEEDED* ]] || fail "dynamic linkage detected"
+  readelf -sW "$binary" | grep -q ' mi_malloc$' || fail "mimalloc override missing from static binary"
 fi
 mkdir -p "$(dirname "$out")"
 if [[ ! $binary -ef $out ]]; then cp "$binary" "$out"; fi

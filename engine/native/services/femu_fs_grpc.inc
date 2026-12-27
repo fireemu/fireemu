@@ -3436,6 +3436,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
       (void)sbuf_put_tag_len(&txf, 2U, FEMU_TX_TOKEN_BYTES);
       (void)sbuf_put(&txf, new_tok, FEMU_TX_TOKEN_BYTES);
       (void)sbuf_put_grpc_frame(&wire, txf.buf, txf.len);
+      wire.oom |= txf.oom;
       sbuf_free(&txf);
     }
     uint32_t header = femu_fs_grpc_query_header(explain == FS_EXPLAIN_PLAN, dcnt, skipped);
@@ -4616,6 +4617,7 @@ static bool encode_listen_target_change_frame(svc_buf_t *wire,
     }
     (void)sbuf_put_tag_len(&tc, 3U, st.len);
     (void)sbuf_put(&tc, st.buf, st.len);
+    tc.oom |= st.oom;
     sbuf_free(&st);
   }
   if (resume_tok.len > 0U) {

@@ -632,8 +632,7 @@ static const femu_rtdb_json_t *read_value(parser_t *p, size_t depth);
 static bool push_entry(parser_t *p, const entry_t *entry) {
   if (p->entry_count == p->entry_cap) {
     size_t cap = rtbdata_grow_array(p->entry_cap, 16U, SIZE_MAX / sizeof(*p->entries));
-    entry_t *grown = cap == 0U ? NULL :
-        femu_arena_realloc(p->arena, p->entries, p->entry_cap * sizeof(*grown), cap * sizeof(*grown), _Alignof(entry_t));
+    entry_t *grown = cap == 0U ? NULL : (entry_t *)realloc(p->entries, cap * sizeof(*grown));
     if (grown == NULL) {
       p->oom = true;
       return false;
@@ -648,8 +647,7 @@ static bool push_entry(parser_t *p, const entry_t *entry) {
 static bool push_key(parser_t *p, const femu_rtdb_json_key_at_t *key) {
   if (p->key_count == p->key_cap) {
     size_t cap = rtbdata_grow_array(p->key_cap, 16U, SIZE_MAX / sizeof(*p->keys));
-    femu_rtdb_json_key_at_t *grown = cap == 0U ? NULL :
-        femu_arena_realloc(p->arena, p->keys, p->key_cap * sizeof(*grown), cap * sizeof(*grown), _Alignof(femu_rtdb_json_key_at_t));
+    femu_rtdb_json_key_at_t *grown = cap == 0U ? NULL : (femu_rtdb_json_key_at_t *)realloc(p->keys, cap * sizeof(*grown));
     if (grown == NULL) {
       p->oom = true;
       return false;
@@ -1161,10 +1159,20 @@ femu_rtdb_json_read_err_t femu_rtdb_json_read(const uint8_t *text, size_t len, c
   if (json != NULL && !p.opts.prefix) {
     p.at = femu_json_skip_ws(p.text, p.len, p.at);
   }
+  femu_rtdb_json_key_at_t *keys = NULL;
   femu_rtdb_json_read_err_t status = rtbdata_json_status(p.oom, json != NULL, p.opts.prefix, p.at, p.len);
+  if (status == FEMU_RTDB_JSON_READ_OK && p.key_count > 0U) {
+    keys = (femu_rtdb_json_key_at_t *)parser_alloc(&p, p.key_count, sizeof(*keys));
+    if (keys != NULL) {
+      memcpy(keys, p.keys, p.key_count * sizeof(*keys));
+    }
+  }
+  free(p.entries);
+  free(p.keys);
+  if (p.oom) return FEMU_RTDB_JSON_READ_OOM;
   if (status != FEMU_RTDB_JSON_READ_OK) return status;
   out->json = json;
-  out->keys = p.keys;
+  out->keys = keys;
   out->key_count = p.key_count;
   out->replaced = p.replaced;
   out->irregular = p.irregular;

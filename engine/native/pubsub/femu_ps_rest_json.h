@@ -41,7 +41,6 @@ typedef struct femu_ps_jv {
   struct femu_ps_jv *last;
   struct femu_ps_jv *next;
   size_t count;
-  femu_arena_t *arena;
 } femu_ps_jv_t;
 
 /* Builders (NULL when the arena is exhausted). Strings are borrowed: they must outlive the write. */
