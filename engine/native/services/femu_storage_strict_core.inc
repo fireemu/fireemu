@@ -1507,8 +1507,7 @@ static bool se_resolve_verified_principal(se_ctx_t *c, femu_slice_t tok, bool fi
   femu_bearer_verdict_t verdict = signs ? femu_bearer_decode(svc, tok, c->arena, &verified)
                                         : femu_bearer_decode_unsigned(tok, c->arena, &verified);
   if (verdict != FEMU_BEARER_OK) {
-    bool has_dot = firebase_scheme && tok.len > 0U && femu_svc_find(tok.ptr, 0U, tok.len, '.') < tok.len;
-    if (femu_storage_anonymous(c->strict, firebase_scheme, tok.len, has_dot)) return true;
+    if (femu_storage_anonymous(c->strict, firebase_scheme, tok.len)) return true;
     return se_refuse_token(c, &verified);
   }
   femu_slice_t owner = se_owner_project(c, NULL);

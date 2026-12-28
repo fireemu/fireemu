@@ -249,12 +249,14 @@ static inline uint32_t femu_storage_mock_route(bool routed, bool allow_cross, bo
   return allow_cross && other_project ? 2U : 1U;
 }
 
-/* Anonymous fallback after a decoding failure follows the recorded nonempty, dot-free Firebase case under strict. */
-static inline bool femu_storage_anonymous(bool strict, bool firebase, size_t len, bool has_dot)
-  _ensures(return == (!strict || (firebase && len > 0 && !has_dot)))
+/* Anonymous fallback after a decoding/signature failure follows the recorded nonempty Firebase `/v0` behavior
+ * (`spec/compatibility/observations/2026-12-28-storage-v0-invalid-token-rules.json`): production evaluates
+ * Security Rules with `request.auth == null` (200 on public read, 403 Permission denied on deny). */
+static inline bool femu_storage_anonymous(bool strict, bool firebase, size_t len)
+  _ensures(return == (!strict || (firebase && len > 0)))
 {
   if (!strict) return true;
-  return firebase && len != 0U && !has_dot;
+  return firebase && len != 0U;
 }
 
 /* A successful verdict (1) needs no fallback. Only an unsigned session opting in can inspect an SDK mock (2). */

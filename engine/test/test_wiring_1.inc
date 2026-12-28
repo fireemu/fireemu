@@ -257,7 +257,7 @@ static FEMU_TEST_NOINLINE void test_wiring_1_issued_tokens(void) {
     CHECK(w1_firestore(&x, W1_DOC, w1_bearer(&x, &unsigned_spec)) == (strict ? 403U : 401U));
     const char *mock = sa2_make_jwt(&x.e.arena, "{\"alg\":\"none\",\"type\":\"JWT\"}", "{\"aud\":\"p1\",\"sub\":\"u1\",\"user_id\":\"u1\"}", NULL);
     CHECK(w1_firestore(&x, W1_DOC, w1_authz(&x, "Bearer", mock)) == (strict ? 403U : 401U));
-    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_authz(&x, "Firebase", mock), "") == (strict ? 401U : 403U));
+    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_authz(&x, "Firebase", mock), "") == 403U);
     w1_close(&x);
   }
 }
@@ -330,7 +330,7 @@ static FEMU_TEST_NOINLINE void test_wiring_1_token_matrix(void) {
       if (!signed_ok || !named_ok) want = strict ? 403U : 401U;
       else if (!unexpired) want = 401U;
     } else if (!signed_ok) {
-      want = strict ? 401U : 403U;
+      want = 403U;
     } else if (strict && audience != 0) {
       want = 403U;
     } else if (!named_ok || !unexpired) {
@@ -787,12 +787,11 @@ static FEMU_TEST_NOINLINE void test_wiring_1_storage_refusals(void) {
     s = w1_good();
     s.signature = W1_SIG_BROKEN;
     const char *broken = w1_token(&x, &s);
-    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_authz(&x, "Firebase", broken), "") == (strict ? 401U : 403U));
-    /* The strict profile writes the envelope indented, as production does. */
-    if (strict) CHECK(w1_storage_has(&x, "\"message\": \"invalid ID token: token signature does not verify\"") && w1_storage_has(&x, "UNAUTHENTICATED"));
+    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_authz(&x, "Firebase", broken), "") == 403U);
+    if (strict) CHECK(w1_storage_has(&x, "\"message\": \"Permission denied.\""));
     CHECK(!w1_storage_has(&x, "eyJ"));
     /* It does not delete either. */
-    CHECK(w1_storage(&x, "DELETE", W1_OBJECT, "", w1_authz(&x, "Firebase", broken), "") == (strict ? 401U : 403U));
+    CHECK(w1_storage(&x, "DELETE", W1_OBJECT, "", w1_authz(&x, "Firebase", broken), "") == 403U);
     CHECK(w1_storage(&x, "GET", W1_OBJECT, "", "Bearer owner", "") == 200U);
 
     s = w1_good();
@@ -822,19 +821,26 @@ static FEMU_TEST_NOINLINE void test_wiring_1_storage_refusals(void) {
     if (strict) CHECK(w1_storage_has(&x, "Permission denied.") && !w1_storage_has(&x, "invalid ID token"));
     else CHECK(w1_storage_has(&x, "invalid ID token: audience p2 != p1"));
 
-    /* No JWT at all: `Firebase` and a value without a dot is the recorded anonymous caller in both profiles; every
-       other shape is 401 under strict and anonymous in the emulator profile. */
-    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", "Firebase abcdefghijklmnopqrstuvwxyz012345", "") == 403U);
-    CHECK(w1_storage_has(&x, "Permission denied"));
-    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", "Firebase x", "") == 403U && w1_storage_has(&x, "Permission denied"));
-    static const char *const k_shapes[] = {"Firebase ", "Firebase a.b", "Firebase a.b.c.d", "Bearer abcdef", "Bearer a.b.c"};
+    /* Non-empty `Firebase` tokens that fail decoding fall back to anonymous (`request.auth == null`) in both profiles
+       (recorded 2026-12-28-storage-v0-invalid-token-rules.json); empty `Firebase ` and malformed `Bearer` stay 401 in strict. */
+    static const char *const k_anon_fb[] = {
+        "Firebase abcdefghijklmnopqrstuvwxyz012345",
+        "Firebase x",
+        "Firebase a.b",
+        "Firebase a.b.c.d",
+    };
+    for (size_t i = 0U; i < sizeof(k_anon_fb) / sizeof(k_anon_fb[0]); i++) {
+      CHECK(w1_storage(&x, "GET", W1_OBJECT, "", k_anon_fb[i], "") == 403U);
+      CHECK(w1_storage_has(&x, "Permission denied"));
+    }
+    static const char *const k_shapes[] = {"Firebase ", "Bearer abcdef", "Bearer a.b.c"};
     for (size_t i = 0U; i < sizeof(k_shapes) / sizeof(k_shapes[0]); i++) {
       uint16_t got = w1_storage(&x, "GET", W1_OBJECT, "", k_shapes[i], "");
       if (got != (strict ? 401U : 403U)) fprintf(stderr, "w1 storage shape %zu strict %d: %u\n", i, strict, got);
       CHECK(got == (strict ? 401U : 403U));
       if (strict) CHECK(w1_storage_has(&x, "invalid ID token: malformed token"));
     }
-    /* A token over the longest length names nobody. */
+    /* A token over the longest length names nobody (anonymous under Firebase). */
     char *huge = (char *)femu_arena_alloc(&x.e.arena, 9100U);
     CHECK(huge != NULL);
     memset(huge, 'A', 9099U);
@@ -842,7 +848,14 @@ static FEMU_TEST_NOINLINE void test_wiring_1_storage_refusals(void) {
     memcpy(huge, "Firebase ", 9U);
     huge[20] = '.';
     huge[30] = '.';
-    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", huge, "") == (strict ? 401U : 403U));
+    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", huge, "") == 403U);
+    /* Under public-read rules, malformed Firebase tokens also read 200 as anonymous (2026-12-28 observation). */
+    CHECK(femu_services_set_storage_rules(
+              &x.e.svc,
+              femu_slice_from_cstr("rules_version = '2'; service firebase.storage { match /b/{bucket}/o { match /{p=**} { allow read: if true; } } }"),
+              NULL, NULL) == FEMU_CEL_OK);
+    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", "Firebase a.b", "") == 200U);
+    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", "Firebase malformed-token-not-jwt", "") == 200U);
     w1_close(&x);
   }
 }
@@ -932,7 +945,7 @@ static FEMU_TEST_NOINLINE void test_wiring_1_unsigned_sessions_keep(void) {
        under strict (`decode_token` without a signer takes `none` alone). */
     const char *rs = sa2_make_jwt(&x.e.arena, "{\"alg\":\"RS256\",\"kid\":\"" W1_OTHER_KID "\",\"typ\":\"JWT\"}", w1_claims(&x, &s), w1_other_key());
     CHECK(w1_firestore(&x, W1_DOC, w1_authz(&x, "Bearer", rs)) == (strict ? 403U : 401U));
-    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_authz(&x, "Firebase", rs), "") == (strict ? 401U : 403U));
+    CHECK(w1_storage(&x, "GET", W1_OBJECT, "", w1_authz(&x, "Firebase", rs), "") == 403U);
     femu_bearer_result_t r;
     CHECK(femu_bearer_decode(&x.e.svc, femu_slice_from_cstr(rs), &x.e.arena, &r) == FEMU_BEARER_KEY_ID);
     w1_close(&x);

@@ -284,11 +284,13 @@ static FEMU_TEST_NOINLINE void test_strict_storage6_unsigned_strict(void) {
                   s6_unsigned(&x, S6_MOCK_HEADER, "{\"aud\":\"p1\",\"sub\":\"u1\",\"firebase\":{\"tenant\":\"ghost-tenant-1\"}}")) == 401U);
     CHECK(w1_storage_has(&x, "unknown tenant"));
 
-    /* A token that is not unsigned is no token of this session: 401, except the recorded anonymous shape. */
+    /* Non-empty `Firebase` tokens that fail decoding/signature verification fall back to anonymous (`request.auth == null`)
+     * as recorded in `2026-12-28-storage-v0-invalid-token-rules.json`, so deny rules answer 403 Permission denied;
+     * `Bearer` invalid tokens remain 401. */
     const char *rs = sa2_make_jwt(&x.e.arena, "{\"alg\":\"RS256\",\"kid\":\"" W1_OTHER_KID "\",\"typ\":\"JWT\"}",
                                   "{\"aud\":\"p1\",\"sub\":\"u1\"}", w1_other_key());
-    CHECK(s6_read(&x, "Firebase", rs) == 401U && w1_storage_has(&x, "invalid ID token: unsupported token algorithm RS256"));
-    CHECK(s6_read(&x, "Firebase", "abc.def") == 401U && w1_storage_has(&x, "invalid ID token: malformed token"));
+    CHECK(s6_read(&x, "Firebase", rs) == 403U && w1_storage_has(&x, "Permission denied."));
+    CHECK(s6_read(&x, "Firebase", "abc.def") == 403U && w1_storage_has(&x, "Permission denied."));
     CHECK(s6_read(&x, "Bearer", "not-a-token") == 401U);
     CHECK(s6_read(&x, "Firebase", "not-a-token") == 403U); /* Anonymous: the rules deny */
 
