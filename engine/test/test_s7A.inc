@@ -1204,14 +1204,14 @@ static FEMU_TEST_NOINLINE void test_s7a_strict_anonymous_shape(void) {
   snprintf(values[n], sizeof(values[n]), "Firebase x"); anonymous[n++] = true;
   snprintf(values[n], sizeof(values[n]), "Firebase "); anonymous[n++] = false;
   snprintf(values[n], sizeof(values[n]), "Bearer abcdefghijklmnopqrstuvwxyz012345"); anonymous[n++] = false;
-  snprintf(values[n], sizeof(values[n]), "Firebase %s.%s", kNone, kPayload); anonymous[n++] = false;
-  snprintf(values[n], sizeof(values[n]), "Firebase %s.%s..x", kNone, kPayload); anonymous[n++] = false;
-  snprintf(values[n], sizeof(values[n]), "Firebase a.b"); anonymous[n++] = false;
-  snprintf(values[n], sizeof(values[n]), "Firebase a.b.c.d"); anonymous[n++] = false;
-  snprintf(values[n], sizeof(values[n]), "Firebase a.b.c"); anonymous[n++] = false;
-  snprintf(values[n], sizeof(values[n]), "Firebase %s.%s.AAAAAAAAAAAA", kRs256, kPayload); anonymous[n++] = false;
-  snprintf(values[n], sizeof(values[n]), "Firebase %s.%s.", kRs256, kPayload); anonymous[n++] = false;
-  snprintf(values[n], sizeof(values[n]), "Firebase %s.%s.", kNone, kNotJson); anonymous[n++] = false;
+  snprintf(values[n], sizeof(values[n]), "Firebase %s.%s", kNone, kPayload); anonymous[n++] = true;
+  snprintf(values[n], sizeof(values[n]), "Firebase %s.%s..x", kNone, kPayload); anonymous[n++] = true;
+  snprintf(values[n], sizeof(values[n]), "Firebase a.b"); anonymous[n++] = true;
+  snprintf(values[n], sizeof(values[n]), "Firebase a.b.c.d"); anonymous[n++] = true;
+  snprintf(values[n], sizeof(values[n]), "Firebase a.b.c"); anonymous[n++] = true;
+  snprintf(values[n], sizeof(values[n]), "Firebase %s.%s.AAAAAAAAAAAA", kRs256, kPayload); anonymous[n++] = true;
+  snprintf(values[n], sizeof(values[n]), "Firebase %s.%s.", kRs256, kPayload); anonymous[n++] = true;
+  snprintf(values[n], sizeof(values[n]), "Firebase %s.%s.", kNone, kNotJson); anonymous[n++] = true;
   for (size_t i = 0U; i < n; i++) {
     for (int strict = 1; strict >= 0; strict--) {
       g_s7a_strict = strict;

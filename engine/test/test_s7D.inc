@@ -1512,7 +1512,7 @@ static FEMU_TEST_NOINLINE void test_s7d_idt_tampered_rs256(void) {
   for (int allow = 0; allow < 2; allow++) {
     s2_env_t s;
     s7d_idt_open(&s, true, allow != 0);
-    CHECK(s7d_idt_read(&s, "alice", s7d_scheme(&s, "Firebase", s7d_tampered_rs256(&s, "alice"))) == 401U);
+    CHECK(s7d_idt_read(&s, "alice", s7d_scheme(&s, "Firebase", s7d_tampered_rs256(&s, "alice"))) == 403U);
     s2_close(&s);
     s7d_idt_open(&s, false, allow != 0);
     CHECK(s7d_idt_read(&s, "alice", s7d_scheme(&s, "Firebase", s7d_tampered_rs256(&s, "alice"))) == 403U);

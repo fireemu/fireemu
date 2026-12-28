@@ -434,6 +434,8 @@ test.describe("Firestore data browser", () => {
     // Hold the watch debounce so the explicit reload sees a restored server behind the view.
     await page.clock.pauseAt(new Date(Date.now() + 1000));
     await api(request, "POST", "control/v1/sessions/default/snapshots/reload-basis:restore", {});
+    const afterRestore = (await api(request, "GET", documentPath)) as { updateTime: string };
+    expect(afterRestore.updateTime > beforeRestore.updateTime).toBe(true);
     await expect(editor.getByText(beforeRestore.updateTime, { exact: true })).toBeVisible();
     await page.getByTestId("document-save").click();
     const reloadDraft = page.getByTestId("document-reload-draft");
@@ -442,12 +444,12 @@ test.describe("Firestore data browser", () => {
     await expect(reloadDraft).not.toBeVisible();
     await expect(editor.getByLabel("Value").first()).toHaveValue("draft");
     await expect(editor.getByLabel("Value").nth(1)).toHaveValue("snapshot");
-    await expect(editor.getByText(restored.updateTime, { exact: true }).last()).toBeVisible();
+    await expect(editor.getByText(afterRestore.updateTime, { exact: true }).last()).toBeVisible();
     const savedRequest = page.waitForRequest(`**/${documentPath}?*`);
     await page.getByTestId("document-save").click();
     const outgoing = await savedRequest;
     expect(new URL(outgoing.url()).searchParams.get("currentDocument.updateTime")).toBe(
-      restored.updateTime,
+      afterRestore.updateTime,
     );
     const response = await outgoing.response();
     expect(response).not.toBeNull();

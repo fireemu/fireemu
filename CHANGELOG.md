@@ -8,6 +8,22 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [1.3.2] - 2026-12-28
+
+### Fixed
+
+- **Firestore Strict Index Validation**: Refused single-field indexes in `indexes` and entries missing a `fields` array at startup under `strict`, matching `firebase deploy` and recorded production rules.
+- **Firestore Index Planner OOM Separation**: Distinguished arena allocation failures from invalid/unplanned field paths so `femu_fs_index_plan` always reports allocation failures cleanly instead of treating them as unplanned queries.
+- **Firestore Text Search under `productionExact`**: Served verified Enterprise lexical text search (`FS-TEXT-SEARCH`) under `productionExact: true` instead of refusing with 501 `FS_TEXT_UNOBSERVED`.
+- **Firestore Client Convergence Across Restore, Reset, and Restart**: Kept watch/read versions and restored document `updateTime` monotonic across `:restore` and Test World `resetState()`, and mixed the per-boot instance key into gRPC resume tokens so open Web SDK and Admin SDK clients converge without stale cache or hangs.
+- **Per-Project Rules & Coverage Isolation**: Isolated `:ruleCoverage`, `/v1/rules/requests`, and owner-only database checks across projects and named databases.
+- **Storage Compatibility & Production Alignment**:
+  - Added `HEAD` support across JSON metadata, `?alt=media`, `/v0`, download, public, signed, and XML object URLs with accurate headers, CORS `HEAD` matching, and 0-byte bodies.
+  - Verified `Content-MD5` and all `x-goog-hash` headers on signed PUT under `strict` (returning 400 `BadDigest` on mismatch), replaced custom metadata and download tokens on `copyTo`/`rewriteTo` when a metadata body is supplied, and accepted empty `"lifecycle": {"rule": []}` on bucket creation (Go SDK).
+  - Treated malformed or bad-signature `Authorization: Firebase <token>` headers on `/v0` as unauthenticated (`request.auth == null`) for Security Rules evaluation, matching 2026-12-28 production observations.
+  - Improved Storage spill error responses (`503` with `Retry-After: 1`), HTTP reason phrases (`402`/`409`/`416`), listing memory usage, and `emulator` missing-object metadata updates (`404`).
+- **Emulator UI Data-Loss & Target Safety**: Sent partial Auth updates preserving concurrent claims/emailVerified and large-integer precision (with email/phone deletion and target-user guard), preserved RTDB `.priority` on Replace via `format=export`, resolved and named RTDB Delete target instance/path, preserved Firestore JSON value types, refreshed Storage metadata on 412 conflict, used un-truncated raw values for Firestore Filter/Copy, and batched Functions log bursts per animation frame.
+
 ## [1.3.1] - 2026-12-27
 
 ### Performance
@@ -2517,7 +2533,8 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - The `strict` and `firebase` compatibility profiles, the Capability Manifest, and the Compatibility Contract pinned to firebase-tools 15.28.2.
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
-[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.3.1...HEAD
+[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.3.2...HEAD
+[1.3.2]: https://github.com/fireemu/fireemu/compare/v1.3.1...v1.3.2
 [1.3.1]: https://github.com/fireemu/fireemu/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/fireemu/fireemu/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/fireemu/fireemu/compare/v1.1.12...v1.2.0
