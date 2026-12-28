@@ -1616,6 +1616,18 @@ static FEMU_TEST_NOINLINE void test_fs_webchannel_server_body_limits(void) {
     CHECK(fswc_live_status(resp) == 200U);
     /* Credentials in a forwarded header block or an unread form must not evict this regular Write SID. */
     if (strict) {
+      for (unsigned duplicate = 0; duplicate < 2; ++duplicate) {
+        n = snprintf(req, sizeof(req), "POST %s%s%s HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                     "x-fireemu-assertion-token: %s\r\nContent-Type: application/x-www-form-urlencoded\r\n"
+                     "Content-Length: %zu\r\n\r\n", pq, duplicate ? "&$httpHeaders=x-fireemu-assertion-token%3A" : "",
+                     duplicate ? srv.assertion_token : "", duplicate ? srv.assertion_token : "wrong", limit + 1U);
+        fd = m7_connect_loopback(srv.bound_firestore_port);
+        m7_send_all(&srv, fd, req, (size_t)n);
+        fswc_live_post_body(&srv, fd, limit + 1U, resp, sizeof(resp));
+        CHECK(fswc_live_status(resp) == 401U && strstr(fswc_live_body(resp), "UNAUTHENTICATED"));
+        fswc_live_post(&srv, pq, 13U, resp, sizeof(resp));
+        CHECK(fswc_live_status(resp) == 200U);
+      }
       snprintf(req, sizeof(req), "%s&$httpHeaders=x-fireemu-assertion-token%%3A%s", pq, srv.assertion_token);
       fswc_live_post(&srv, req, limit + 1U, resp, sizeof(resp));
       CHECK(fswc_live_status(resp) == 400U);

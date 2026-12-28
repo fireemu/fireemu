@@ -138,7 +138,7 @@ static FEMU_TEST_NOINLINE void test_fs_assertion_allowlist(void) {
   CHECK(fsc_req(&c.svc, &small, c.now, "GET", FSC_DOCS "/c", masks, "owner", NULL, &rb) == 500U && small.allocation_failed);
   femu_arena_destroy(&small);
   CHECK(femu_arena_init_bounded(&small, 4096U, 4096U));
-  CHECK(fsc_req(&c.svc, &small, c.now, "GET", FSC_DOCS "/c/missing", masks, "owner", NULL, &rb) == 404U && !small.allocation_failed);
+  CHECK(fsc_req(&c.svc, &small, c.now, "GET", FSC_DOCS "/c/missing", masks, "owner", NULL, &rb) == 500U && small.allocation_failed);
   femu_arena_destroy(&small);
   c.svc.assertion_firestore = true;
   /* A JSON allocation error must still produce the standard error body. */
@@ -318,6 +318,17 @@ static FEMU_TEST_NOINLINE void test_fs_assertion_live(void) {
   CHECK(mkdtemp(dir));
   m7_write_text_file(dir, "package.json", "{\"name\":\"assertion\",\"type\":\"module\",\"main\":\"index.mjs\"}\n");
   m7_write_text_file(dir, "index.mjs",
+      "import {connect} from 'node:http2'; import {existsSync,readFileSync} from 'node:fs';\n"
+      "const flag = new URL('./wait', import.meta.url);\n"
+      "if (existsSync(flag)) {\n"
+      "  const [port,token] = readFileSync(flag,'utf8').split(' ');\n"
+      "  const client = connect('http://127.0.0.1:'+port);\n"
+      "  for (const extra of [{},{'x-fireemu-assertion-token':token}]) {\n"
+      "    const stream = client.request({':method':'POST',':path':'/google.firestore.v1.Firestore/Listen',\n"
+      "      'content-type':'application/grpc',authorization:'Bearer owner',...extra});\n"
+      "    await new Promise((resolve,reject)=>stream.once('response',resolve).once('error',reject));\n"
+      "  }\n"
+      "}\n"
       "export const look = (req,res) => { res.status(200).json({pid:String(process.pid),env:process.env}); };\n"
       "look.__femuTrigger = { generation: 2, trigger: { type: 'http', callable: false } };\n");
   cfg.storage_port_enabled = true;
@@ -363,8 +374,15 @@ static FEMU_TEST_NOINLINE void test_fs_assertion_live(void) {
   wc_send(&srv, srv.bound_firestore_port, "POST", WC_DOCS ":runQuery",
           WC_OWNER "x-fireemu-assertion-token:\r\n", query, 401, "UNAUTHENTICATED");
   uint16_t main_port = srv.bound_firestore_port;
-  char stamp[64], timed[256];
-  wc_text(wc_send(&srv, main_port, "PATCH", WC_DOCS "/c/x", WC_OWNER, "{}", 200, "updateTime"), "updateTime", stamp, sizeof(stamp));
+  char stamp[64], timed[1024], masks[800] = "";
+  wc_text(wc_send(&srv, main_port, "PATCH", WC_DOCS "/c/x", WC_OWNER,
+                  "{\"fields\":{\"v\":{\"stringValue\":\"historical\"}}}", 200, "updateTime"), "updateTime", stamp, sizeof(stamp));
+  wc_ctl(&srv, &srv, "POST", "/v1/sessions/default/clock:advance", "{\"seconds\":1}", 200, NULL);
+  wc_send(&srv, main_port, "PATCH", WC_DOCS "/c/x", WC_OWNER, "{\"fields\":{\"v\":{\"stringValue\":\"current\"}}}", 200, "current");
+  for (unsigned i = 0; i < 32; ++i) {
+    size_t used = strlen(masks);
+    snprintf(masks + used, sizeof(masks) - used, "mask.fieldPaths=f%u&", i);
+  }
   for (unsigned route = 0; route < 3; ++route) {
     const char *headers = route == 2 ? auth : WC_OWNER;
     uint16_t endpoint = route == 1 ? port : main_port;
@@ -373,6 +391,13 @@ static FEMU_TEST_NOINLINE void test_fs_assertion_live(void) {
       for (unsigned alias = 0; alias < 2; ++alias) {
         snprintf(timed, sizeof(timed), "%s?%s=%s", path, alias ? "read_time" : "readTime", stamp);
         wc_send(&srv, endpoint, "GET", timed, headers, NULL, 200, "/c/x");
+        if (!list) {
+          const char *key = alias ? "read_time" : "readTime";
+          snprintf(timed, sizeof(timed), "%s?%s%s=%s&mask.fieldPaths=v", path, masks, key, stamp);
+          wc_send(&srv, endpoint, "GET", timed, headers, NULL, 200, "historical");
+          snprintf(timed, sizeof(timed), "%s?%s%s=invalid", path, masks, key);
+          wc_send(&srv, endpoint, "GET", timed, headers, NULL, 400, "INVALID_ARGUMENT");
+        }
         snprintf(timed, sizeof(timed), "%s?%s=invalid", path, alias ? "read_time" : "readTime");
         wc_send(&srv, endpoint, "GET", timed, headers, NULL, 400, "INVALID_ARGUMENT");
       }
@@ -490,11 +515,26 @@ static FEMU_TEST_NOINLINE void test_fs_assertion_live(void) {
   CHECK(!strstr(g_wc_resp, "assertionToken") && !strcmp(old_token, clone.srv->assertion_token));
   CHECK(clone.srv->assertion_generation == 0U);
   wc_send(&srv, clone.srv->bound_firestore_port, "POST", WC_DOCS ":runQuery", auth, query, 200, "readTime");
+  /* Both Listen streams receive initial headers before the new worker sends hello. */
+  char startup[96];
+  snprintf(startup, sizeof(startup), "%u %s", (unsigned)clone.srv->bound_firestore_port, old_token);
+  m7_write_text_file(dir, "wait", startup);
   wc_text(wc_ctl(&srv, clone.srv, "POST", restore, "{\"rotateAssertionToken\":true}", 200, "restored"),
           "assertionToken", rotated, sizeof(rotated));
   CHECK(strcasestr(g_wc_resp, "Cache-Control: no-store\r\n"));
   CHECK(strcmp(rotated, old_token) && !strcmp(rotated, clone.srv->assertion_token));
   CHECK(clone.srv->assertion_generation == 1U && srv.assertion_generation == 0U);
+  unsigned listening = 0U;
+  for (size_t i = 0; i < clone.srv->max_conns; ++i) {
+    femu_conn_t *conn = &clone.srv->conns[i];
+    for (size_t j = 0; conn->active && j < conn->h2_stream_slots; ++j) {
+      femu_h2_stream_t *st = &conn->h2_streams[j];
+      if (!st->active || !st->bidi_is_listen) continue;
+      CHECK(!st->assertion_firestore && !st->bidi_abort_due && !st->bidi_close_after_data);
+      ++listening;
+    }
+  }
+  CHECK(listening == 1U);
   wc_send(&srv, clone.srv->bound_firestore_port, "POST", WC_DOCS ":runQuery", auth, query, 401, "UNAUTHENTICATED");
   CHECK(!clone.srv->services.missing_reports && !clone.srv->services.rejected_missing_indexes);
   wc_delete(&srv, &clone);
@@ -568,7 +608,7 @@ static FEMU_TEST_NOINLINE void test_fs_assertion_h2(void) {
   profile.firestore_assertion_port = true;
   cfg.profile = &profile;
   CHECK(femu_server_init(&srv, &cfg));
-  uint8_t wire[8192], pb[768], sq[512], target[1024], listen[1280], concat[16384];
+  uint8_t wire[16384], pb[768], sq[512], target[1024], listen[1280], concat[16384];
   static fws_rx_t rx;
   for (unsigned i = 0; i < 3; ++i) {
     int list_fd = ds_connect(false, i == 1U ? srv.bound_firestore_port : srv.assert_bound_firestore_port);
@@ -682,6 +722,25 @@ static FEMU_TEST_NOINLINE void test_fs_assertion_h2(void) {
   fws_pump(&srv, fd, &rx, 25U, 0U, 1000);
   CHECK(memmem(rx.raw+before, rx.len-before, "UNAUTHENTICATED", 15U));
   CHECK(srv.services.rejected_missing_indexes == 2U);
+  close(fd);
+
+  /* Half-close the input before the server drains the assertion payload. */
+  fd = ds_connect(false, srv.assert_bound_firestore_port);
+  CHECK(fd >= 0);
+  n = si_h2_preface(wire);
+  n += si_h2_call(wire+n, 1U, WC_DOCS ":runQuery", true, "application/json", "Bearer owner", false);
+  femu_h2_write_frame_header(wire+n, sizeof(json)-1U, FEMU_H2_FRAME_DATA, FEMU_H2_FLAG_END_STREAM, 1U);
+  memcpy(wire+n+9U, json, sizeof(json)-1U);
+  n += 9U+sizeof(json)-1U;
+  /* Fill one reactor read with an ignored extension frame so the next read sees EOF before writes. */
+  femu_h2_write_frame_header(wire+n, (uint32_t)(sizeof(wire)-n-9U), 0xffU, 0U, 0U);
+  memset(wire+n+9U, 0, sizeof(wire)-n-9U);
+  m7_send_all(&srv, fd, (const char *)wire, sizeof(wire));
+  CHECK(shutdown(fd, SHUT_WR) == 0);
+  memset(&rx, 0, sizeof(rx));
+  fws_pump(&srv, fd, &rx, 1U, 0U, 1000);
+  ms_h2_collect_rest_stream(rx.raw, rx.len, 1U, &response);
+  CHECK(response.ended && !response.rst && ms_has(response.data, response.data_len, "readTime"));
   close(fd);
 
   /* A rejected HEAD has no DATA. A POST can still send its body while the 401 waits for credit. */

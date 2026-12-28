@@ -63,9 +63,11 @@ Notify ==
     IN /\ bad' = (bad \/ (recorded # (sessions \cap {FALSE})))
        /\ UNCHANGED <<generation, pending, queued, last, sessions>>
 
+\* Sessions opened during worker hello belong to the restored world.
+\* Only assertion sessions expire at the subsequent generation change.
 Restart == /\ generation = 0
            /\ generation' = 1
-           /\ sessions' = {}
+           /\ sessions' = sessions \cap {FALSE}
            /\ queued' = [i \in Streams |-> IF Bug = "queued" \/ queued[i] = Ordinary THEN queued[i] ELSE Idle]
            /\ UNCHANGED <<pending, last, bad>>
 

@@ -886,6 +886,12 @@ static void flush_pending_output(femu_server_t *srv, femu_conn_t *c, bool resume
       c->wbuf = NULL;
       c->wcap = 0U;
     }
+    /* A zero-length END_STREAM or trailers need no window credit; flush before peer_eof closes the socket. */
+    if (c->proto == FEMU_CONN_PROTO_H2C) {
+      flush_all_waiting_h2_streams(srv, c);
+      if (!c->active) return;
+      if (c->wpos < c->wlen) continue;
+    }
     if (srv_drained_closes(c->close_after_write, c->peer_eof, resume_pipeline, c->deferred_control, c->paused_fn_proxy,
                            c->paused_await_idle)) {
       bool is_http1 = (c->proto == FEMU_CONN_PROTO_HTTP1 || c->is_control || c->is_functions_port) && !c->is_websocket;
@@ -905,12 +911,6 @@ static void flush_pending_output(femu_server_t *srv, femu_conn_t *c, bool resume
         if (!c->active || c->gen != generation || c->close_draining) return;
         continue;
       }
-    }
-    /* A zero-length END_STREAM or trailers need no window credit. */
-    if (c->proto == FEMU_CONN_PROTO_H2C) {
-      flush_all_waiting_h2_streams(srv, c);
-      if (!c->active) return;
-      if (c->wpos < c->wlen) continue;
     }
     break;
   }
@@ -1310,7 +1310,8 @@ static bool enforce_admission_or_reply(femu_server_t *srv,
 }
 
 static void abort_active_h2_bidi_streams(femu_server_t *srv, const femu_conn_t *exclude_flush,
-                                         const femu_slice_t *project, const femu_slice_t *database);
+                                         const femu_slice_t *project, const femu_slice_t *database,
+                                         bool assertion_only);
 static void notify_active_h2_listen_streams(femu_server_t *srv, const femu_conn_t *exclude_flush);
 
 /* The reference serves Identity Toolkit, Secure Token and the Auth emulator routes on the same socket as
@@ -2080,7 +2081,7 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
       if (srv->product_ops[i] == &femu_rtdb_product_ops)
         femu_rtdb_server_reset_scope(srv->product_ctx[i], femu_slice_from_bytes(NULL, 0U), false);
     }
-    abort_active_h2_bidi_streams(srv, c, NULL, NULL);
+    abort_active_h2_bidi_streams(srv, c, NULL, NULL, false);
     femu_timer_queue_init(&srv->timers);
     if (srv->fn_rt != NULL &&
         !femu_fn_runtime_reset_epoch_and_respawn(srv->fn_rt, true, wait_for_fn)) {
@@ -2333,7 +2334,7 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
       /* Flushing a Listen stream can rewind the request arena. Keep the validated name in this frame. */
       femu_restore_name_t restored_name = femu_restore_save_name(sname);
       warn_listener_rewind(srv, restore_clock.current, restore_clock.restored);
-      abort_active_h2_bidi_streams(srv, c, NULL, NULL);
+      abort_active_h2_bidi_streams(srv, c, NULL, NULL, false);
       srv->clock = next_clock;
       femu_ps_port_clock_changed(srv);
       femu_i128_t now = femu_vclock_sample(&srv->clock, reading);
@@ -2358,9 +2359,9 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
       }
       char credential[96] = "";
       if (restart_assertion != 0U) {
-        /* The worker hello can pump the data port. Expire reads only after a successful restart. */
+        /* The worker hello can pump the data port. Expire only stale assertion reads/sessions after restart. */
         ++srv->assertion_generation;
-        abort_active_h2_bidi_streams(srv, c, NULL, NULL);
+        abort_active_h2_bidi_streams(srv, c, NULL, NULL, true);
       }
       if (rotate_assertion) {
         memcpy(srv->assertion_token, next_token, sizeof(next_token));
@@ -2623,7 +2624,7 @@ static bool clear_scoped_documents(femu_server_t *srv, femu_conn_t *c, femu_slic
   }
   femu_btree_adopt_fork(&srv->store, &wiped);
   femu_fs_timeline_reset_database(&srv->services, project, database, true);
-  abort_active_h2_bidi_streams(srv, c, &project, &database);
+  abort_active_h2_bidi_streams(srv, c, &project, &database, false);
   return true;
 }
 
@@ -3692,8 +3693,9 @@ static void close_bidi_stream_with_status(femu_server_t *srv,
 }
 
 static void abort_active_h2_bidi_streams(femu_server_t *srv, const femu_conn_t *exclude_flush,
-                                         const femu_slice_t *project, const femu_slice_t *database) {
-  femu_fs_webchannel_abort(srv, project, database);
+                                         const femu_slice_t *project, const femu_slice_t *database,
+                                         bool assertion_only) {
+  femu_fs_webchannel_abort(srv, project, database, assertion_only);
   for (size_t ci = 0U; ci < srv->max_conns; ci++) {
     femu_conn_t *oc = &srv->conns[ci];
     /* A product's streams are its own: the session reset is Firestore's. */
@@ -3707,7 +3709,8 @@ static void abort_active_h2_bidi_streams(femu_server_t *srv, const femu_conn_t *
         h2_stream_free(srv, ost);
         send_h2_rst_stream(srv, oc, sid, FEMU_H2_CANCEL);
         touched = true;
-      } else if (srv_bidi_abortable(ost->active, ost->is_bidi, ost->bidi_close_after_data)) {
+      } else if ((!assertion_only || ost->assertion_firestore) &&
+                 srv_bidi_abortable(ost->active, ost->is_bidi, ost->bidi_close_after_data)) {
         if (project && !femu_services_stream_matches_database(ost->listen_state, ost->write_state, *project, *database)) continue;
         ost->bidi_abort_due = true;
         if (oc->paused_reentrant) continue;
@@ -5464,25 +5467,29 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
       send_host_refusal_http1(srv, c, &req);
       break;
     }
-    /* Only the head is available. Check forwarded header values, including duplicate blocks. */
-    if (we == FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE && is_wc_head &&
-        femu_fs_assertion_request(req.headers, req.header_count, &(femu_http1_req_t){.query_raw = req.query_raw},
-                                  &srv->scratch_arena, srv->assertion_token, c->assertion_firestore, c->worker_firestore,
-                                  srv->services.profile.production_exact) == 0U) {
-      if (femu_fs_webchannel_start_discard(srv, c, &req)) queue_http1_continue(srv, c, &req);
-      break;
-    }
     if (we == FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE) {
-      if (c->is_control || c->is_functions_port || max_body == FEMU_AUTH_MAX_BODY_BYTES) {
-        send_http1_json(srv, c, 413U, "Payload Too Large",
-                        "{\"error\":{\"code\":413,\"status\":\"INVALID_ARGUMENT\"}}", false);
-      } else if (is_st_set_rules) {
-        send_http1_slice(srv, c, 413U, "Payload Too Large", NULL, NULL, 0U,
-                         femu_slice_from_cstr("payload too large"), false);
-      } else if (is_st_head) {
-        send_http1_json(srv, c, 413U, "Payload Too Large",
-                        "{\"error\":{\"code\":413,\"message\":\"Object too large\",\"errors\":[{\"reason\":\"uploadTooLarge\"}]}}",
-                        false);
+      uint32_t wc_act = femu_fs_assertion_wc_oversized(
+          is_wc_head,
+          femu_fs_assertion_request(req.headers, req.header_count,
+                                    &(femu_http1_req_t){.query_raw = req.query_raw},
+                                    &srv->scratch_arena, srv->assertion_token, c->assertion_firestore,
+                                    c->worker_firestore, srv->services.profile.production_exact),
+          c->is_control, c->is_functions_port, max_body == FEMU_AUTH_MAX_BODY_BYTES, is_st_set_rules, is_st_head);
+      if (wc_act == 1U) {
+        if (femu_fs_webchannel_start_discard(srv, c, &req)) queue_http1_continue(srv, c, &req);
+      } else if (wc_act == 2U) {
+        femu_http_header_t cors[FEMU_CORS_MAX_HEADERS];
+        size_t count = with_cors_headers(cors, request_origin(&req));
+        send_http1_slice(srv, c, 401U, "Unauthorized", "application/json", cors, count,
+                         femu_slice_from_cstr(FEMU_FS_ASSERTION_AUTH_ERROR), false);
+      } else if (wc_act >= 3U) {
+        static const char *const ct413[3] = {"application/json", NULL, "application/json"};
+        static const char *const body413[3] = {
+            "{\"error\":{\"code\":413,\"status\":\"INVALID_ARGUMENT\"}}",
+            "payload too large",
+            "{\"error\":{\"code\":413,\"message\":\"Object too large\",\"errors\":[{\"reason\":\"uploadTooLarge\"}]}}"};
+        send_http1_slice(srv, c, 413U, "Payload Too Large", ct413[wc_act - 3U], NULL, 0U,
+                         femu_slice_from_cstr(body413[wc_act - 3U]), false);
       } else {
         if (femu_fs_http_start_discard(srv, c, &req, fs_http_commit_route(srv, &req)) && !c->wc_discard_responded) queue_http1_continue(srv, c, &req);
       }

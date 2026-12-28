@@ -500,22 +500,25 @@ static void wc_sync_listen(void *ctx, femu_wc_hub_t *hub, femu_wc_session_t *s) 
 typedef struct {
   const femu_slice_t *project, *database;
   uint64_t now_ms;
+  bool assertion_only;
 } wc_abort_ctx_t;
 
 static void wc_abort_listen(void *ctx, femu_wc_hub_t *hub, femu_wc_session_t *s) {
   const wc_abort_ctx_t *scope = ctx;
   wc_listen_t *state = femu_wc_session_stream_state(s);
+  if (scope->assertion_only && (!state || !state->assertion_session)) return;
   if (scope->project && (!state || !femu_services_stream_matches_database(state->stream, state->write,
                                                                           *scope->project, *scope->database))) return;
   femu_wc_session_refuse(hub, s, FEMU_GRPC_ABORTED, "the session was reset", scope->now_ms);
 }
 
-void femu_fs_webchannel_abort(femu_server_t *srv, const femu_slice_t *project, const femu_slice_t *database) {
+void femu_fs_webchannel_abort(femu_server_t *srv, const femu_slice_t *project, const femu_slice_t *database,
+                              bool assertion_only) {
   wc_server_state_t *st = (wc_server_state_t *)srv->webchannel;
   if (!st) return;
-  wc_abort_ctx_t scope = {project, database, monotonic_ms()};
+  wc_abort_ctx_t scope = {project, database, monotonic_ms(), assertion_only};
   femu_wc_visit_sessions(st->hub, FEMU_WC_LISTEN, wc_abort_listen, &scope);
-  femu_wc_visit_sessions(st->hub, FEMU_WC_WRITE, wc_abort_listen, &scope);
+  if (!assertion_only) femu_wc_visit_sessions(st->hub, FEMU_WC_WRITE, wc_abort_listen, &scope);
 }
 
 static void wc_count_listener(void *ctx, femu_wc_hub_t *hub, femu_wc_session_t *session) {

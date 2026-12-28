@@ -150,6 +150,25 @@ static inline uint32_t femu_fs_assertion_index(bool assertion, bool worker, bool
   return strict && refuse ? 2U : 1U;
 }
 
+/* Oversized HTTP/1 request route: 1 WebChannel discard, 2 HTTP 401 unauthorized,
+ * 3 control/functions/auth 413 JSON, 4 Storage rules 413 text, 5 Storage upload 413 JSON, 0 Firestore HTTP discard. */
+static inline uint32_t femu_fs_assertion_wc_oversized(bool is_wc_head, uint32_t mode, bool is_control,
+                                                      bool is_functions_port, bool is_auth_max,
+                                                      bool is_st_set_rules, bool is_st_head)
+  _ensures(return == (is_wc_head && mode == 0 ? 1 :
+                      is_wc_head && mode == 2 ? 2 :
+                      is_control || is_functions_port || is_auth_max ? 3 :
+                      is_st_set_rules ? 4 :
+                      is_st_head ? 5 : 0))
+{
+  if (is_wc_head && mode == 0U) return 1U;
+  if (is_wc_head && mode == 2U) return 2U;
+  if (is_control || is_functions_port || is_auth_max) return 3U;
+  if (is_st_set_rules) return 4U;
+  if (is_st_head) return 5U;
+  return 0U;
+}
+
 #define FEMU_FS_ASSERTION_MATCH(slice, literal) femu_slice_eq((slice), femu_slice_from_cstr(literal))
 #define FEMU_FS_ASSERTION_GRPC(path) femu_fs_assertion_rpc( \
     FEMU_FS_ASSERTION_MATCH(path, "/google.firestore.v1.Firestore/GetDocument"), \

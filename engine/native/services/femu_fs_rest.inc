@@ -3172,7 +3172,11 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         }
         femu_fs_mask_t mask;
         femu_fs_precond_t pc_unused;
-        if (!extract_query_masks_and_precond(&qp, "mask.fieldPaths", arena, &mask, &pc_unused)) {
+        static const char *const mask_aliases[2] = {NULL, "mask.field_paths"};
+        static const char *const rt_aliases[2] = {NULL, "read_time"};
+        bool strict = svc->profile.kind == FEMU_PROFILE_STRICT;
+        if (!fs_expand_query_parameters(&params, req->query_raw, arena) ||
+            !extract_query_mask_entries(&params, "mask.fieldPaths", mask_aliases[strict], arena, &mask, &pc_unused)) {
           return reply_svc_err(svc, arena->allocation_failed ? FEMU_SVC_ERR_OOM : FEMU_SVC_ERR_INVALID_ARGUMENT,
                                arena, out_status, out_reason, out_content_type, out_body);
         }
@@ -3182,9 +3186,8 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         }
         femu_slice_t q_tx = femu_slice_from_cstr("");
         femu_slice_t q_rt = femu_slice_from_cstr("");
-        bool has_q_tx = femu_svc_get_qparam(&qp, "transaction", &q_tx);
-        bool has_q_rt = (femu_svc_get_qparam(&qp, "readTime", &q_rt) ||
-                         (svc->profile.kind == FEMU_PROFILE_STRICT && femu_svc_get_qparam(&qp, "read_time", &q_rt))) && q_rt.len > 0U;
+        bool has_q_tx = fs_list_query_scalar(&params, "transaction", NULL, &q_tx);
+        bool has_q_rt = fs_list_query_scalar(&params, "readTime", rt_aliases[strict], &q_rt) && q_rt.len > 0U;
         if (has_q_tx && has_q_rt) {
           return reply_svc_err(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
         }
