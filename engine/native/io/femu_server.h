@@ -356,6 +356,8 @@ typedef struct {
   femu_slice_t wc_discard_query;
   femu_slice_t wc_discard_origin;
   bool wc_discard_listen;
+  bool wc_discard_key_start;
+  bool wc_discard_ambiguous;
   bool wc_discard_rest;
   bool wc_discard_responded;
   uint64_t wc_discard_after;

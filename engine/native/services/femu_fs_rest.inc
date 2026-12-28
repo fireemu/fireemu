@@ -2086,8 +2086,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
   if (svc->assertion_firestore) {
     femu_slice_t unused;
     bool allowed = firestore && rp_err == FEMU_WIRE_OK && FEMU_FS_ASSERTION_REST(req, rp);
-    bool tx = fs_jget(&fs_body, "transaction") || fs_list_query_scalar(&params, "transaction", NULL, &unused) ||
-              fs_list_query_scalar(&params, "readTime", "read_time", &unused);
+    bool tx = fs_jget(&fs_body, "transaction") || fs_list_query_scalar(&params, "transaction", NULL, &unused);
     bool begin = fs_jget(&fs_body, "newTransaction") || fs_jget(&fs_body, "new_transaction") ||
                  fs_list_query_scalar(&params, "newTransaction", "new_transaction", &unused);
     bool explain = fs_jget(&fs_body, "explainOptions") || fs_jget(&fs_body, "explain_options") ||
@@ -3184,7 +3183,8 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         femu_slice_t q_tx = femu_slice_from_cstr("");
         femu_slice_t q_rt = femu_slice_from_cstr("");
         bool has_q_tx = femu_svc_get_qparam(&qp, "transaction", &q_tx);
-        bool has_q_rt = femu_svc_get_qparam(&qp, "readTime", &q_rt) && q_rt.len > 0U;
+        bool has_q_rt = (femu_svc_get_qparam(&qp, "readTime", &q_rt) ||
+                         (svc->profile.kind == FEMU_PROFILE_STRICT && femu_svc_get_qparam(&qp, "read_time", &q_rt))) && q_rt.len > 0U;
         if (has_q_tx && has_q_rt) {
           return reply_svc_err(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
         }

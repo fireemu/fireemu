@@ -112,13 +112,15 @@ static FEMU_TEST_NOINLINE void test_fs_assertion_allowlist(void) {
   CHECK(fsc_has(rb, "f32") && !fsc_has(rb, "other"));
   c.svc.assertion_firestore = true;
   CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/c/%2F", "", "owner", NULL, &rb) == 400U && fsc_has(rb, "read-only"));
-  const char *tail[] = {"trans%61ction=", "readTime=", "read_time=", "newTransaction=", "new_transaction=", "explainOptions=", "explain_options="};
+  const char *tail[] = {"trans%61ction=", "newTransaction=", "new_transaction=", "explainOptions=", "explain_options="};
   size_t end = strlen(masks);
   for (size_t i = 0; i < sizeof(tail)/sizeof(*tail); ++i) {
     snprintf(masks + end, sizeof(masks) - end, "&%s", tail[i]);
     CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":runQuery", masks, "owner", "{}", &rb) == 400U && fsc_has(rb, "non-transactional"));
     CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/c", masks, "owner", NULL, &rb) == 400U && fsc_has(rb, "non-transactional"));
   }
+  snprintf(masks + end, sizeof(masks) - end, "&transaction=x");
+  CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/c/x", masks, "owner", NULL, &rb) == 400U && fsc_has(rb, "non-transactional"));
   /* Enough room for the error response, but not the two arrays of 256 slices. */
   femu_arena_t small;
   CHECK(femu_arena_init_bounded(&small, 4096U, 4096U));
@@ -263,6 +265,13 @@ static FEMU_TEST_NOINLINE void test_fs_assertion_decisions(void) {
     wipe_bytes(bytes, n);
     for (size_t j = 0; j < sizeof(bytes); j++) CHECK(bytes[j] == (j < n ? 0U : 0xa5U));
   }
+  const uint8_t fields[] = "count=0&headers=token";
+  const uint8_t encoded[] = "%68eaders=token";
+  CHECK(femu_fs_assertion_form(fields, sizeof(fields)-1U, true) == 8U);
+  CHECK(femu_fs_assertion_form(fields+8U, 7U, true) == 0U);
+  CHECK(femu_fs_assertion_form(fields+8U, 7U, false) == 7U);
+  CHECK(femu_fs_assertion_form(encoded, sizeof(encoded)-1U, true) == 0U);
+  CHECK(femu_fs_assertion_form(encoded, sizeof(encoded)-1U, false) == sizeof(encoded)-1U);
   for (unsigned b = 0; b < 64; b++) {
     bool a = b & 1, w = b & 2, x = b & 4, strict = b & 8, refuse = b & 16, aggregate = b & 32;
     CHECK(femu_fs_assertion_index(a,w,x,strict,refuse) == (!a || w ? 0U : x ? 3U : strict && refuse ? 2U : 1U));
@@ -274,7 +283,8 @@ static FEMU_TEST_NOINLINE void test_fs_assertion_decisions(void) {
     CHECK(femu_fs_assertion_shared_storage(a,w,x,strict) == ((b & 15) == 0));
     CHECK(femu_fs_assertion_wait(a,w) == ((b & 3) != 0));
     CHECK(femu_fs_assertion_method(a,w,x,strict) == (a ? !w || x : strict));
-    CHECK(femu_fs_assertion_rotate(a,w,x,strict,refuse) == ((b & 31) == 23));
+    CHECK(femu_fs_assertion_restart(a,w,x,strict,refuse,aggregate) == ((b & 31) == 23 ? 2U : b == 63 ? 1U : 0U));
+    CHECK(femu_fs_assertion_cancel(a,w,x,strict,refuse) == ((b & 31) == 15 || (b & 31) == 23));
     CHECK(femu_fs_assertion_route(a,w,x) == ((b & 7) != 1));
     CHECK(femu_fs_assertion_sid(a,w,x) == ((b & 3) == 0 || (b & 7) == 7));
     CHECK(femu_fs_assertion_listen(a,w) == ((b & 3) == 1));
@@ -353,6 +363,25 @@ static FEMU_TEST_NOINLINE void test_fs_assertion_live(void) {
   wc_send(&srv, srv.bound_firestore_port, "POST", WC_DOCS ":runQuery",
           WC_OWNER "x-fireemu-assertion-token:\r\n", query, 401, "UNAUTHENTICATED");
   uint16_t main_port = srv.bound_firestore_port;
+  char stamp[64], timed[256];
+  wc_text(wc_send(&srv, main_port, "PATCH", WC_DOCS "/c/x", WC_OWNER, "{}", 200, "updateTime"), "updateTime", stamp, sizeof(stamp));
+  for (unsigned route = 0; route < 3; ++route) {
+    const char *headers = route == 2 ? auth : WC_OWNER;
+    uint16_t endpoint = route == 1 ? port : main_port;
+    for (unsigned list = 0; list < 2; ++list) {
+      const char *path = list ? WC_DOCS "/c" : WC_DOCS "/c/x";
+      for (unsigned alias = 0; alias < 2; ++alias) {
+        snprintf(timed, sizeof(timed), "%s?%s=%s", path, alias ? "read_time" : "readTime", stamp);
+        wc_send(&srv, endpoint, "GET", timed, headers, NULL, 200, "/c/x");
+        snprintf(timed, sizeof(timed), "%s?%s=invalid", path, alias ? "read_time" : "readTime");
+        wc_send(&srv, endpoint, "GET", timed, headers, NULL, 400, "INVALID_ARGUMENT");
+      }
+      if (route != 0) {
+        snprintf(timed, sizeof(timed), "%s?transaction=x", path);
+        wc_send(&srv, endpoint, "GET", timed, headers, NULL, 400, "non-transactional");
+      }
+    }
+  }
   const char *origin = "Origin: http://localhost:3000\r\n";
   const char *allow = "Access-Control-Allow-Origin: http://localhost:3000\r\n";
   const char *reads[] = {WC_DOCS ":runQuery", WC_DOCS ":runAggregationQuery", WC_DOCS ":batchGet",
@@ -618,6 +647,12 @@ static FEMU_TEST_NOINLINE void test_fs_assertion_h2(void) {
   CHECK(memmem(rx.raw, rx.len, "readTime", 8U) && memmem(rx.raw, rx.len, "requires an index", 17U));
   CHECK(srv.services.rejected_missing_indexes == 2U && !srv.services.assertion_firestore);
 
+  /* The assertion success marker follows the socket drain, so a queued payload can still be cancelled. */
+  ms_h2_rest_stream_t response;
+  fws_pump(&srv, fd, &rx, 19U, 0U, 1000);
+  ms_h2_collect_rest_stream(rx.raw, rx.len, 19U, &response);
+  CHECK(response.ended && !response.rst && response.data_frames == 2U && ms_has(response.data, response.data_len, "readTime"));
+
   /* The duplicate on stream 27 acts as a barrier for the two valid HEADERS.
    * Simulate the generation change before those streams submit DATA. */
   n = 0U;
@@ -648,5 +683,100 @@ static FEMU_TEST_NOINLINE void test_fs_assertion_h2(void) {
   CHECK(memmem(rx.raw+before, rx.len-before, "UNAUTHENTICATED", 15U));
   CHECK(srv.services.rejected_missing_indexes == 2U);
   close(fd);
+
+  /* A rejected HEAD has no DATA. A POST can still send its body while the 401 waits for credit. */
+  const uint32_t window[] = {4U, 0U};
+  n = 0U;
+  for (uint32_t sid = 1U; sid <= 3U; sid += 2U) {
+    size_t start = n;
+    n += ms_h2_rest_req(wire+n, sid, sid == 1U ? "HEAD" : "POST", WC_DOCS ":runQuery", "Bearer owner",
+                        "application/json", "http://localhost:3000", NULL, NULL, 0U);
+    n += ms_hp_new(wire+n, "x-fireemu-assertion-token", "wrong");
+    femu_h2_write_frame_header(wire+start, (uint32_t)(n-start-9U), FEMU_H2_FRAME_HEADERS,
+                               FEMU_H2_FLAG_END_HEADERS | (sid == 1U ? FEMU_H2_FLAG_END_STREAM : 0U), sid);
+  }
+  femu_h2_write_frame_header(wire+n, 2U, FEMU_H2_FRAME_DATA, FEMU_H2_FLAG_END_STREAM, 3U);
+  memcpy(wire+n+9U, "{}", 2U);
+  n += 11U;
+  femu_h2_write_frame_header(wire+n, 4U, FEMU_H2_FRAME_WINDOW_UPDATE, 0U, 3U);
+  memcpy(wire+n+9U, "\x00\x00\xff\xff", 4U);
+  rx.len = ms_h2_session(&srv, window, 1U, wire, n+13U, rx.raw, sizeof(rx.raw));
+  for (uint32_t sid = 1U; sid <= 3U; sid += 2U) {
+    ms_h2_collect_rest_stream(rx.raw, rx.len, sid, &response);
+    CHECK(response.ended && !response.rst && ms_has(response.hdr, response.hdr_len, "401"));
+    CHECK(ms_has(response.hdr, response.hdr_len, "application/json") && ms_has(response.hdr, response.hdr_len, "http://localhost:3000"));
+    CHECK(sid == 1U ? !response.data_frames : ms_has(response.data, response.data_len, "UNAUTHENTICATED"));
+  }
+
+  /* Hold one assertion and one ordinary response behind a zero stream window.
+   * The dedicated port has no token in productionExact, so leave its DATA pending. */
+  for (unsigned exact = 0U; exact < 2U; ++exact) {
+    srv.services.profile.production_exact = exact != 0U;
+    wc_world_t clone = wc_create(&srv, "{}");
+    wc_ctl(&srv, clone.srv, "POST", "/v1/sessions/default/snapshots", "{\"name\":\"start\"}", 200, "start");
+    fd = ds_connect(false, exact ? clone.srv->assert_bound_firestore_port : clone.srv->bound_firestore_port);
+    CHECK(fd >= 0);
+    memset(&rx, 0, sizeof(rx));
+    n = si_h2_preface(wire);
+    if (!exact) {
+      femu_h2_write_frame_header(wire + n, 6U, FEMU_H2_FRAME_SETTINGS, 0U, 0U);
+      memcpy(wire + n + 9U, "\x00\x04\x00\x00\x00\x00", 6U);
+      n += 15U;
+    }
+    for (uint32_t sid = 1U; sid <= (exact ? 1U : 3U); sid += 2U) {
+      size_t start = n;
+      n += si_h2_call(wire+n, sid, WC_DOCS ":runQuery", true, "application/json", "Bearer owner", false);
+      if (!exact && sid == 1U) n += ms_hp_new(wire+n, "x-fireemu-assertion-token", clone.srv->assertion_token);
+      femu_h2_write_frame_header(wire+start, (uint32_t)(n-start-9U), FEMU_H2_FRAME_HEADERS, FEMU_H2_FLAG_END_HEADERS, sid);
+      if (!exact) {
+        const char *simple = "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}]}}";
+        femu_h2_write_frame_header(wire+n, (uint32_t)strlen(simple), FEMU_H2_FRAME_DATA, FEMU_H2_FLAG_END_STREAM, sid);
+        n += 9U;
+        memcpy(wire+n, simple, strlen(simple));
+        n += strlen(simple);
+      }
+    }
+    m7_send_all(&srv, fd, (const char *)wire, n);
+    size_t ready = 0U;
+    for (unsigned spin = 0; spin < 200U && ready < (exact ? 1U : 2U); ++spin) {
+      (void)femu_server_step(&srv, 1);
+      ready = 0U;
+      for (size_t i = 0; i < clone.srv->max_conns; ++i) {
+        femu_conn_t *conn = &clone.srv->conns[i];
+        for (size_t j = 0; conn->active && j < conn->h2_stream_slots; ++j) {
+          femu_h2_stream_t *st = &conn->h2_streams[j];
+          if (!st->active || !st->headers_done) continue;
+          CHECK(st->assertion_firestore == (st->sid == 1U));
+          if (exact || (st->resp_waiting_window && !st->peer_window && st->resp_wire_len)) ++ready;
+        }
+      }
+    }
+    CHECK(ready == (exact ? 1U : 2U));
+    wc_ctl(&srv, clone.srv, "POST", "/v1/sessions/default/snapshots/start:restore", "{\"rotateAssertionToken\":true}", 200, "restored");
+    if (exact) {
+      CHECK(!strstr(g_wc_resp, "assertionToken"));
+      femu_h2_write_frame_header(wire, sizeof(json)-1U, FEMU_H2_FRAME_DATA, FEMU_H2_FLAG_END_STREAM, 1U);
+      memcpy(wire+9U, json, sizeof(json)-1U);
+      m7_send_all(&srv, fd, (const char *)wire, 9U+sizeof(json)-1U);
+      fws_pump(&srv, fd, &rx, 1U, 0U, 1000);
+      CHECK(memmem(rx.raw, rx.len, "UNAUTHENTICATED", 15U));
+    } else {
+      n = 0U;
+      for (uint32_t sid = 1U; sid <= 3U; sid += 2U) {
+        femu_h2_write_frame_header(wire+n, 4U, FEMU_H2_FRAME_WINDOW_UPDATE, 0U, sid);
+        memcpy(wire+n+9U, "\x00\x00\xff\xff", 4U);
+        n += 13U;
+      }
+      m7_send_all(&srv, fd, (const char *)wire, n);
+      fws_pump(&srv, fd, &rx, 3U, 0U, 1000);
+      ms_h2_collect_rest_stream(rx.raw, rx.len, 1U, &response);
+      CHECK(response.rst && response.rst_code == FEMU_H2_CANCEL && !response.ended && !response.data_frames);
+      ms_h2_collect_rest_stream(rx.raw, rx.len, 3U, &response);
+      CHECK(!response.rst && response.ended && ms_has(response.data, response.data_len, "readTime"));
+    }
+    CHECK(clone.srv->assertion_generation == 1U);
+    close(fd);
+    wc_delete(&srv, &clone);
+  }
   femu_server_destroy(&srv);
 }

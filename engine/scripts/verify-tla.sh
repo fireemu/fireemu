@@ -710,6 +710,8 @@ schedule_tlc_violation FsAssertionStreams sid Isolation
 schedule_tlc_violation FsAssertionStreams notify Isolation
 schedule_tlc_violation FsAssertionStreams clone Isolation
 schedule_tlc_violation FsAssertionStreams stale Isolation
+schedule_tlc_violation FsAssertionStreams port Isolation
+schedule_tlc_violation FsAssertionStreams queued Isolation
 schedule_tlc FsBatchGetClock "$TLC_WORKERS_LIGHT"
 schedule_tlc FsWebChannelBody "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FsWebChannelBody end_at_head SessionEffects

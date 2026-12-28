@@ -1,7 +1,7 @@
 -------------------------- MODULE FsWebChannelBody --------------------------
 (* HTTP/1 oversized Content-Length bodies on the Firestore WebChannel transport.
  * The symbolic form limit is one byte and the drain cap is three bytes.
- * A completed oversized read and a read-side transport failure can end a strict session.
+ * Only a fully received oversized form of known mode can end a strict Write session.
  * Readiness and timeout are separate abstract transitions. *)
 EXTENDS Naturals
 
@@ -35,7 +35,7 @@ Head ==
           IN /\ phase' = IF wait THEN "draining" ELSE "done"
              /\ continued' = wait /\ requested
              /\ reply' = IF wait THEN "none" ELSE "oversized"
-             /\ session' = ~(profile /\ (EndAtHead \/ ~wait))
+             /\ session' = ~(profile /\ (EndAtHead \/ initial = total))
 
 Read ==
   /\ phase = "draining"
@@ -44,7 +44,7 @@ Read ==
        /\ LET wait == NeedMore(count, declared)
           IN /\ phase' = IF wait THEN "draining" ELSE "done"
              /\ reply' = IF wait THEN "none" ELSE "oversized"
-             /\ session' = session /\ (wait \/ ~strict)
+             /\ session' = session /\ (count < declared \/ ~strict)
   /\ UNCHANGED <<strict, expect, declared, continued>>
 
 Expire ==
@@ -57,8 +57,7 @@ PeerFailure ==
   /\ phase = "draining"
   /\ phase' = "done"
   /\ reply' = "interrupted"
-  /\ session' = ~strict
-  /\ UNCHANGED <<strict, expect, declared, received, continued>>
+  /\ UNCHANGED <<strict, expect, declared, received, continued, session>>
 
 Close ==
   /\ phase = "draining"
@@ -68,7 +67,7 @@ Close ==
 Next == Head \/ Read \/ Expire \/ PeerFailure \/ Close \/ (phase \in {"done", "closed"} /\ UNCHANGED vars)
 Spec == Init /\ [][Next]_vars
 
-SessionEffects == session = ~(strict /\ reply \in {"oversized", "interrupted"})
+SessionEffects == session = ~(strict /\ reply = "oversized" /\ received = declared)
 RejectedAfterRead == reply = "oversized" => ~NeedMore(received, declared)
 ExpiryWhilePending == reply = "timeout" => phase = "done" /\ NeedMore(received, declared)
 InterimOnlyOnDemand == (continued => expect) /\ (phase = "draining" => continued = expect)

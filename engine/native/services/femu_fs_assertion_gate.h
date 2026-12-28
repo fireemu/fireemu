@@ -20,18 +20,49 @@ static inline uint32_t femu_fs_assertion_mode(bool port, bool worker, bool exact
   return 1U;
 }
 
-/* Clones restart in place. Ordinary checkpoint restores preserve tokens. */
-static inline bool femu_fs_assertion_rotate(bool requested, bool clone, bool firestore, bool exact, bool authorized)
-  _ensures(return == (requested && clone && firestore && !exact && authorized))
+/* 0 keeps the generation, 1 expires port reads only, 2 also rotates the token. */
+static inline uint32_t femu_fs_assertion_restart(bool requested, bool clone, bool firestore, bool exact, bool authorized, bool port)
+  _ensures(return == (requested && clone && firestore && authorized ? (exact ? (port ? 1 : 0) : 2) : 0))
 {
-  return requested && clone && firestore && !exact && authorized;
+  if (!requested || !clone || !firestore || !authorized) return 0U;
+  if (!exact) return 2U;
+  return port ? 1U : 0U;
 }
 
-/* Rotation cannot finish before the new worker has reported readiness. */
-static inline bool femu_fs_assertion_wait(bool requested, bool rotate)
-  _ensures(return == (requested || rotate))
+/* Pending requests still receive an authentication error when DATA arrives. */
+static inline bool femu_fs_assertion_cancel(bool active, bool assertion, bool queued, uint64_t admitted, uint64_t current)
+  _ensures(return == (active && assertion && queued && admitted != current))
 {
-  return requested || rotate;
+  return active && assertion && queued && admitted != current;
+}
+
+/* An unread headers field can change the mode. Its key starts with h or a percent escape.
+ * Carry the field boundary across reads without retaining the discarded body. */
+#define FEMU_FS_POSSIBLE_HEADERS(s, i, first) (((i) == 0 ? (first) : s[i - 1] == 38) && (s[i] == 104 || s[i] == 37))
+static inline size_t femu_fs_assertion_form(_array const uint8_t *s, size_t len, bool first)
+  _requires(len <= s._length)
+  _ensures(return <= len)
+  _ensures(return < len ==> FEMU_FS_POSSIBLE_HEADERS(s, return, first))
+  _ensures(_forall(size_t j, j < return ==> !FEMU_FS_POSSIBLE_HEADERS(s, j, first)))
+{
+  size_t i = 0U;
+  while (i < len)
+    _invariant(i <= len && len <= s._length)
+    _invariant(_forall(size_t j, j < i ==> !FEMU_FS_POSSIBLE_HEADERS(s, j, first)))
+    _decreases(len - i)
+  {
+    if (FEMU_FS_POSSIBLE_HEADERS(s, i, first)) return i;
+    ++i;
+  }
+  return len;
+}
+#undef FEMU_FS_POSSIBLE_HEADERS
+
+/* A restart cannot finish before the new worker has reported readiness. */
+static inline bool femu_fs_assertion_wait(bool requested, bool restart)
+  _ensures(return == (requested || restart))
+{
+  return requested || restart;
 }
 
 /* An assertion listener never shares the Storage upload budget. */

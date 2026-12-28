@@ -164,12 +164,28 @@ func TestFirestoreAssertions(t *testing.T) {
 		}
 		previous = values[0]
 	}
-	t.Setenv("FIRESTORE_EMULATOR_HOST", world.Environment["FIRESTORE_EMULATOR_HOST"])
-	if _, err := world.WithFirestoreAssertionBypass(ctx); err != nil {
-		t.Fatal(err)
+	const key = "FIRESTORE_EMULATOR_HOST"
+	parentHost, cloneHost := world.Environment[key], clone.Environment[key]
+	if parentHost == "" || cloneHost == "" || parentHost == cloneHost {
+		t.Fatal("expected distinct Firestore hosts")
 	}
-	if _, err := clone.WithFirestoreAssertionBypass(ctx); err == nil || !strings.Contains(err.Error(), "FIRESTORE_EMULATOR_HOST") {
-		t.Fatal("expected a host conflict on the clone")
+	for _, host := range []string{"", parentHost, cloneHost, "unrelated.invalid:8080"} {
+		t.Setenv(key, host)
+		if host == "" {
+			if err := os.Unsetenv(key); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for own, w := range map[string]asserts{parentHost: world, cloneHost: clone} {
+			_, err := w.WithFirestoreAssertionBypass(ctx)
+			if host == "" || host == own {
+				if err != nil {
+					t.Fatalf("host %q should allow %q: %v", host, own, err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), key) {
+				t.Fatalf("host %q should conflict with %q: %v", host, own, err)
+			}
+		}
 	}
 	if clone.FirestoreAssertAddress() == world.FirestoreAssertAddress() {
 		t.Fatal("shared listener")

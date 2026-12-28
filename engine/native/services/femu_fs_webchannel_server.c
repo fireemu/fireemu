@@ -17,6 +17,7 @@
 
 #include "femu_appcheck.h"
 #include "femu_fs_webchannel.h"
+#include "femu_fs_assertion_gate.h"
 #include "femu_text_slice.h"
 #include "femu_server.h"
 #include "femu_fs_webchannel_write.h"
@@ -661,7 +662,8 @@ void femu_fs_webchannel_discarded(femu_server_t *srv, femu_conn_t *c) {
     return;
   }
   femu_wc_kind_t kind = c->wc_discard_listen ? FEMU_WC_LISTEN : FEMU_WC_WRITE;
-  femu_slice_t query = c->wc_discard_query;
+  /* An indeterminate form gets the channel error but cannot identify a session to end. */
+  femu_slice_t query = c->wc_discard_ambiguous || c->wc_discard_remaining ? femu_slice_from_bytes(NULL, 0U) : c->wc_discard_query;
   femu_slice_t origin = finish_discard(st, c);
   femu_arena_t arena;
   if (!femu_arena_init(&arena, 256U)) {
@@ -695,6 +697,10 @@ static bool start_discard(femu_server_t *srv, femu_conn_t *c, const femu_http1_r
   c->wc_discard_listen = listen;
   c->wc_discard_rest = rest;
   c->wc_discard_query = req->query_raw;
+  const uint8_t *body = c->rbuf + c->roff + head;
+  c->wc_discard_key_start = !arrived || body[arrived - 1U] == '&';
+  c->wc_discard_ambiguous = chunked || declared > target ||
+                            (!rest && !listen && femu_fs_assertion_form(body, arrived, true) < arrived);
   c->wc_discard_origin = request_header(req, "origin", true);
   c->rlen = 0U; /* rbuf's backing bytes remain valid until the drain ends. */
   c->wc_discard_remaining = femu_wc_drain_remaining(first, arrived);

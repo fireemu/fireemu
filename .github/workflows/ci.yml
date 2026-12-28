@@ -285,13 +285,13 @@ jobs:
       - run: pnpm -C ui install --frozen-lockfile
       - run: node --test npm/**/*.test.mjs
       - run: pnpm -C conformance install --frozen-lockfile
-      - name: Test World Rules, Hosting, and Remote Config with the release daemon
+      - name: Test World Rules, Hosting, Remote Config and Functions clones with the release daemon
         env:
           FIREEMU_TEST_BINARY: ${{ github.workspace }}/target/release/fireemu
           FIREEMU_TEST_SDK_MODULES: ${{ github.workspace }}/conformance/node_modules
         run: >-
           node --test
-          --test-name-pattern='a database world resets to the Rules|Hosting readiness follows|parallel Hosting worlds|Remote Config admin|answered with EPERM'
+          --test-name-pattern='a database world resets to the Rules|Hosting readiness follows|parallel Hosting worlds|Remote Config admin|answered with EPERM|a world that runs Functions is cloned|clones with Functions of their own'
           npm/scripts/testing-worlds.test.mjs
       - name: Test World control, clock settling and Firestore assertions with the release daemon
         env:

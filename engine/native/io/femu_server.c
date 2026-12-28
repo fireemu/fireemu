@@ -906,7 +906,8 @@ static void flush_pending_output(femu_server_t *srv, femu_conn_t *c, bool resume
         continue;
       }
     }
-    if (c->proto == FEMU_CONN_PROTO_H2C && c->h2_peer_conn_window > 0LL) {
+    /* A zero-length END_STREAM or trailers need no window credit. */
+    if (c->proto == FEMU_CONN_PROTO_H2C) {
       flush_all_waiting_h2_streams(srv, c);
       if (!c->active) return;
       if (c->wpos < c->wlen) continue;
@@ -1952,7 +1953,7 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
                                   ? k_browser_token_error : k_minimal_browser_token_error;
   const bool no_store = diagnostic || post_error == CONTROL_POST_ERROR_OBSERVATIONS;
   if (!enforce_admission_with_headers(srv, c, req, !is_health && !remote && srv->require_control_auth, is_privileged,
-                                      browser_error, no_store ? k_no_store : NULL, no_store ? 1U : 0U)) {
+                                      browser_error, no_store ? k_no_store : NULL, (size_t)no_store)) {
     return;
   }
 
@@ -2264,17 +2265,20 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
         return;
       }
       femu_restore_clock_t restore_clock = {femu_vclock_sample(&srv->clock, reading), srv->snap_clocks[cidx].instant, NULL};
-      bool wait_for_fn = true, rotate_assertion = false;
+      bool wait_for_fn = true;
+      uint32_t restart_assertion = 0U;
       femu_json_val_t jrb;
       if (req->body.len && femu_json_parse(req->body, &srv->scratch_arena, &jrb) == FEMU_JSON_OK &&
           jrb.kind == FEMU_JSON_OBJECT) {
         const femu_json_val_t *jw = femu_json_object_get(&jrb, femu_slice_from_cstr("waitForFunctions"));
         wait_for_fn = !jw || jw->kind != FEMU_JSON_BOOL || jw->u.bool_val;
         const femu_json_val_t *rotate = femu_json_object_get(&jrb, femu_slice_from_cstr("rotateAssertionToken"));
-        rotate_assertion = femu_fs_assertion_rotate(rotate && rotate->kind == FEMU_JSON_BOOL && rotate->u.bool_val,
-                                                   srv->world_parent != NULL, srv->bound_firestore_port != 0U,
-                                                   srv->services.profile.production_exact, request_token_matches(srv, req));
+        restart_assertion = femu_fs_assertion_restart(rotate && rotate->kind == FEMU_JSON_BOOL && rotate->u.bool_val,
+                                                      srv->world_parent != NULL, srv->bound_firestore_port != 0U,
+                                                      srv->services.profile.production_exact, request_token_matches(srv, req),
+                                                      srv->assert_bound_firestore_port != 0U);
       }
+      bool rotate_assertion = restart_assertion == 2U;
       char next_token[65];
       if (rotate_assertion && !fill_random_token_hex(next_token)) {
         wipe_bytes(next_token, sizeof(next_token));
@@ -2341,7 +2345,7 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
         return;
       }
       if (srv->fn_rt != NULL &&
-          !femu_fn_runtime_reset_epoch_and_respawn(srv->fn_rt, false, femu_fs_assertion_wait(wait_for_fn, rotate_assertion))) {
+          !femu_fn_runtime_reset_epoch_and_respawn(srv->fn_rt, false, femu_fs_assertion_wait(wait_for_fn, restart_assertion != 0U))) {
         wipe_bytes(next_token, sizeof(next_token));
         send_http1_json(
             srv,
@@ -2353,11 +2357,13 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
         return;
       }
       char credential[96] = "";
-      if (rotate_assertion) {
-        /* The worker hello can pump the data port. Close streams admitted under the old generation. */
-        abort_active_h2_bidi_streams(srv, c, NULL, NULL);
-        memcpy(srv->assertion_token, next_token, sizeof(next_token));
+      if (restart_assertion != 0U) {
+        /* The worker hello can pump the data port. Expire reads only after a successful restart. */
         ++srv->assertion_generation;
+        abort_active_h2_bidi_streams(srv, c, NULL, NULL);
+      }
+      if (rotate_assertion) {
+        memcpy(srv->assertion_token, next_token, sizeof(next_token));
         snprintf(credential, sizeof(credential), ",\"assertionToken\":\"%s\"", srv->assertion_token);
       }
       wipe_bytes(next_token, sizeof(next_token));
@@ -3334,7 +3340,7 @@ static void try_flush_h2_stream_response(femu_server_t *srv, femu_conn_t *c, fem
       bool queued = hdr != NULL && conn_queue_write(srv, c, hdr, hdr_len);
       free(hdr);
       if (!queued) {
-        if (c->active) conn_close(srv, c);
+        conn_close(srv, c);
         return;
       }
       st->resp_headers_sent = true;
@@ -3396,10 +3402,10 @@ static void try_flush_h2_stream_response(femu_server_t *srv, femu_conn_t *c, fem
     if (!femu_grpc_producer_next(st->response_producer, &frame, &len, &capacity)) {
       producer_status = FEMU_GRPC_INTERNAL;
       producer_error = "Out of memory";
+      free(frame);
     } else {
       h2_stream_adopt_answer(srv, st, frame, len, capacity);
     }
-    if (producer_error != NULL) free(frame);
   }
   while (st->resp_wire_pos < st->resp_wire_len) {
     uint64_t size = 0U;
@@ -3411,7 +3417,7 @@ static void try_flush_h2_stream_response(femu_server_t *srv, femu_conn_t *c, fem
     if (next != FLOW_SEND) return;
     size_t chunk = (size_t)size;
     uint8_t header[9];
-    uint8_t flags = (st->is_rest && st->resp_wire_pos + chunk == st->resp_wire_len) ? FEMU_H2_FLAG_END_STREAM : 0U;
+    uint8_t flags = (st->is_rest && !st->assertion_firestore && st->resp_wire_pos + chunk == st->resp_wire_len) ? FEMU_H2_FLAG_END_STREAM : 0U;
     femu_h2_write_frame_header(header, (uint32_t)chunk, FEMU_H2_FRAME_DATA, flags, st->sid);
     if (!conn_queue_write(srv, c, header, 9U) ||
         !conn_queue_write(srv, c, st->resp_wire + st->resp_wire_pos, chunk)) {
@@ -3434,9 +3440,18 @@ static void try_flush_h2_stream_response(femu_server_t *srv, femu_conn_t *c, fem
   /* A pipeline's first gRPC message also carries a transaction token. Until all
    * its DATA chunks have been queued, stream teardown must still cancel it. */
   st->pending_rest_tx = 0U;
+  /* Keep an assertion stream cancellable while its payload is in the socket queue.
+   * Its success marker (empty REST DATA or gRPC trailers) follows the drain. */
+  if (st->assertion_firestore && !st->is_bidi && !producer_error && c->wpos < c->wlen) return;
   if (st->is_rest) {
-    /* Final DATA frame already carried END_STREAM; no gRPC trailers for REST responses. */
+    bool finish = st->assertion_firestore;
+    uint32_t sid = st->sid;
     h2_stream_free(srv, st);
+    if (finish) {
+      uint8_t end[9];
+      femu_h2_write_frame_header(end, 0U, FEMU_H2_FRAME_DATA, FEMU_H2_FLAG_END_STREAM, sid);
+      (void)conn_queue_write(srv, c, end, sizeof(end));
+    }
     return;
   }
 
@@ -3686,7 +3701,13 @@ static void abort_active_h2_bidi_streams(femu_server_t *srv, const femu_conn_t *
     bool touched = false;
     for (size_t si = 0U; si < oc->h2_stream_slots && oc->active; si++) {
       femu_h2_stream_t *ost = &oc->h2_streams[si];
-      if (srv_bidi_abortable(ost->active, ost->is_bidi, ost->bidi_close_after_data)) {
+      if (femu_fs_assertion_cancel(ost->active, ost->assertion_firestore, ost->resp_waiting_window,
+                                   ost->assertion_generation, srv->assertion_generation)) {
+        uint32_t sid = ost->sid;
+        h2_stream_free(srv, ost);
+        send_h2_rst_stream(srv, oc, sid, FEMU_H2_CANCEL);
+        touched = true;
+      } else if (srv_bidi_abortable(ost->active, ost->is_bidi, ost->bidi_close_after_data)) {
         if (project && !femu_services_stream_matches_database(ost->listen_state, ost->write_state, *project, *database)) continue;
         ost->bidi_abort_due = true;
         if (oc->paused_reentrant) continue;
@@ -4122,6 +4143,8 @@ static size_t h2_rest_body_limit(const femu_server_t *srv, const femu_http1_req_
 }
 
 static void dispatch_h2_rest(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_t *st) {
+  /* DATA or trailers may finish the request while an early rejection waits for response credit. */
+  if (st->resp_waiting_window) return;
   femu_arena_reset_state(&srv->scratch_arena);
   /* RFC 9113 section 8.1.1: if `content-length` header was sent, DATA payload sum MUST match exactly. */
   uint8_t refusal = srv_h2_rest_refusal(st->has_content_length, st->total_data_seen, st->expected_content_length,
@@ -4168,7 +4191,9 @@ static void dispatch_h2_rest(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_
   (void)femu_host_guard_admits(true, NULL, 0U, false);
 
   if (st->assertion_firestore && st->assertion_generation != srv->assertion_generation) {
-    queue_h2_rest_response(srv, c, st, 401U, "application/json", NULL, 0U, femu_slice_from_cstr(FEMU_FS_ASSERTION_AUTH_ERROR));
+    femu_http_header_t cors[FEMU_CORS_MAX_HEADERS];
+    size_t count = with_cors_headers(cors, request_origin(st->rest_req));
+    queue_h2_rest_response(srv, c, st, 401U, "application/json", cors, count, femu_slice_from_cstr(FEMU_FS_ASSERTION_AUTH_ERROR));
     return;
   }
   st->rest_req->body = femu_slice_from_bytes(st->data_buf, st->data_len);
@@ -4428,13 +4453,13 @@ static bool complete_h2_stream_headers(femu_server_t *srv, femu_conn_t *c, femu_
   if (refuse_h2_forbidden_origin(srv, c, st, &hdrs)) return c->active;
 
   bool grpc = is_valid_grpc_content_type((const char *)hdrs.content_type.ptr, hdrs.content_type.len);
+  uint32_t mode = 0U;
   if (c->product_port == 0U) {
-    uint32_t mode = femu_fs_assertion_request(hdrs.extras, hdrs.extra_count, NULL, &srv->scratch_arena,
-                                               srv->assertion_token, c->assertion_firestore, c->worker_firestore,
-                                               srv->services.profile.production_exact);
-    if (mode == 2U) {
-      if (grpc) send_trailers_only_and_close_stream(srv, c, st, FEMU_GRPC_UNAUTHENTICATED, "Invalid Firestore assertion token");
-      else end_h2_stream_with_status(srv, c, st, 401U, femu_slice_from_cstr(FEMU_FS_ASSERTION_AUTH_ERROR));
+    mode = femu_fs_assertion_request(hdrs.extras, hdrs.extra_count, NULL, &srv->scratch_arena,
+                                     srv->assertion_token, c->assertion_firestore, c->worker_firestore,
+                                     srv->services.profile.production_exact);
+    if (mode == 2U && grpc) {
+      send_trailers_only_and_close_stream(srv, c, st, FEMU_GRPC_UNAUTHENTICATED, "Invalid Firestore assertion token");
       return c->active;
     }
     st->assertion_firestore = mode == 1U;
@@ -4458,7 +4483,11 @@ static bool complete_h2_stream_headers(femu_server_t *srv, femu_conn_t *c, femu_
     st->hdr_len = 0U;
     st->hdr_cap = 0U;
     st->headers_done = true;
-    if (st->end_stream_seen) {
+    if (mode == 2U) {
+      femu_http_header_t cors[FEMU_CORS_MAX_HEADERS];
+      size_t count = with_cors_headers(cors, request_origin(st->rest_req));
+      queue_h2_rest_response(srv, c, st, 401U, "application/json", cors, count, femu_slice_from_cstr(FEMU_FS_ASSERTION_AUTH_ERROR));
+    } else if (st->end_stream_seen) {
       dispatch_h2_rest(srv, c, st);
     }
     return c->active;
@@ -5049,7 +5078,7 @@ static void process_h2c_buffer(femu_server_t *srv, femu_conn_t *c) {
         d_off += 1U;
       }
       st->total_data_seen += (uint64_t)d_len;
-      if (!st->data_overflow && !st->data_oom && d_len > 0U) {
+      if (!(st->is_rest && st->resp_waiting_window) && !st->data_overflow && !st->data_oom && d_len > 0U) {
         size_t stream_buf_lim = st->is_bidi ? (2U * FEMU_FIRESTORE_MAX_REQUEST_BYTES + 64U)
                                             : (st->is_rest ? h2_rest_body_limit(srv, st->rest_req)
                                                            : (FEMU_FIRESTORE_MAX_REQUEST_BYTES + 16U));
@@ -5435,11 +5464,11 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
       send_host_refusal_http1(srv, c, &req);
       break;
     }
-    femu_slice_t ignored;
-    /* Discarded forms may also carry credentials. The oversized handler preserves Listen sessions. */
-    if (we == FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE && is_wc_head && !c->assertion_firestore &&
-        !femu_http1_get_header(&req, "x-fireemu-assertion-token", NULL) &&
-        !femu_wc_form_get(req.query_raw, "$httpHeaders", &srv->scratch_arena, &ignored)) {
+    /* Only the head is available. Check forwarded header values, including duplicate blocks. */
+    if (we == FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE && is_wc_head &&
+        femu_fs_assertion_request(req.headers, req.header_count, &(femu_http1_req_t){.query_raw = req.query_raw},
+                                  &srv->scratch_arena, srv->assertion_token, c->assertion_firestore, c->worker_firestore,
+                                  srv->services.profile.production_exact) == 0U) {
       if (femu_fs_webchannel_start_discard(srv, c, &req)) queue_http1_continue(srv, c, &req);
       break;
     }
@@ -5705,6 +5734,10 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
       /* The rest of an over-bound WebChannel body: read and dropped, then refused (the answer closes the connection,
        * so nothing after the body is read). */
       uint64_t take = femu_http_drain_take(c->wc_discard_remaining, (uint64_t)r);
+      c->wc_discard_ambiguous = c->wc_discard_ambiguous ||
+                                (!c->wc_discard_rest && !c->wc_discard_listen &&
+                                 femu_fs_assertion_form(tmp, take, c->wc_discard_key_start) < take);
+      c->wc_discard_key_start = tmp[take - 1U] == '&';
       c->wc_discard_remaining -= take;
       if (c->wc_discard_remaining == 0U) {
         femu_fs_webchannel_discarded(srv, c);

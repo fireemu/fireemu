@@ -48,6 +48,7 @@
 #define FEMU_H2_STREAM_CLOSED       0x05U
 #define FEMU_H2_FRAME_SIZE_ERROR    0x06U
 #define FEMU_H2_REFUSED_STREAM      0x07U
+#define FEMU_H2_CANCEL              0x08U
 #define FEMU_H2_COMPRESSION_ERROR   0x09U
 
 /* Canonical gRPC status codes (`google.rpc.Code`) */

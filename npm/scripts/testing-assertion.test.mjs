@@ -99,8 +99,9 @@ test('the assertion address is private, generation-aware and guarded against SDK
 });
 
 test('clone restart with a missing or lost reply hides stale headers until a successful retry', native, async t => {
-  await withTestWorld(options, async world => {
+  await withTestWorld({...options, config:{firestore:{assertionPort:false}}}, async world => {
     const clone = await world.clone();
+    assert.equal(clone.firestore.assertHost, null);
     const old = clone.firestore.assertHeaders;
     const original = globalThis.fetch;
     let attempts = 0;
@@ -131,6 +132,42 @@ test('clone restart with a missing or lost reply hides stale headers until a suc
     const read = headers => fetch(url, {headers:{authorization:'Bearer owner',...headers}});
     assert.equal((await read(old)).status, 401);
     assert.equal((await read(current)).status, 200);
+  });
+});
+
+test('port-only clone restart expires pending HTTP/2 reads without issuing a token', native, async () => {
+  const config = { productionExact: true, firestore: { assertionPort: true } };
+  await withTestWorld({...options, config}, async world => {
+    const clone = await world.clone();
+    const client = connect('http://' + clone.firestore.assertHost);
+    try {
+      const origin = 'http://localhost:3000';
+      const open = headers => {
+        const stream = client.request({':method':'POST', ':path':root+':runQuery',
+          'content-type':'application/json', authorization:'Bearer owner', origin, ...headers});
+        const reply = new Promise((resolve, reject) => {
+          stream.on('response', resolve).on('error', reject);
+          stream.resume();
+        });
+        return {stream, reply};
+      };
+      const pending = open();
+      // The second response confirms that both sets of HEADERS reached the server.
+      const invalid = open({'x-fireemu-assertion-token':'invalid'});
+      invalid.stream.end();
+      const rejected = await invalid.reply;
+      await clone.reset({mode:'restart'});
+      assert.equal(clone.firestore.assertHeaders, null);
+      pending.stream.end(JSON.stringify(query));
+      for (const headers of [await pending.reply, rejected]) {
+        assert.equal(headers[':status'], 401);
+        assert.equal(headers['content-type'], 'application/json');
+        assert.equal(headers['access-control-allow-origin'], origin);
+      }
+      const fresh = open();
+      fresh.stream.end(JSON.stringify(query));
+      assert.equal((await fresh.reply)[':status'], 200);
+    } finally { client.destroy(); }
   });
 });
 

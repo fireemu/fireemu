@@ -1614,6 +1614,27 @@ static FEMU_TEST_NOINLINE void test_fs_webchannel_server_body_limits(void) {
     CHECK(fswc_live_status(resp) == 200U && strstr(fswc_live_body(resp), "\n[0,") != NULL);
     fswc_live_post(&srv, pq, limit, resp, sizeof(resp));
     CHECK(fswc_live_status(resp) == 200U);
+    /* Credentials in a forwarded header block or an unread form must not evict this regular Write SID. */
+    if (strict) {
+      snprintf(req, sizeof(req), "%s&$httpHeaders=x-fireemu-assertion-token%%3A%s", pq, srv.assertion_token);
+      fswc_live_post(&srv, req, limit + 1U, resp, sizeof(resp));
+      CHECK(fswc_live_status(resp) == 400U);
+      fswc_live_post(&srv, pq, 13U, resp, sizeof(resp));
+      CHECK(fswc_live_status(resp) == 200U);
+      const char *prefix = "count=0&headers=x-fireemu-assertion-token%3Abad&pad=";
+      n = snprintf(req, sizeof(req), "POST %s HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/x-www-form-urlencoded\r\n"
+                   "Content-Length: %zu\r\n\r\n%s", pq, limit + 1U, prefix);
+      fd = m7_connect_loopback(srv.bound_firestore_port);
+      m7_send_all(&srv, fd, req, (size_t)n);
+      fswc_live_post_body(&srv, fd, limit + 1U - strlen(prefix), resp, sizeof(resp));
+      CHECK(fswc_live_status(resp) == 400U);
+      fswc_live_post(&srv, pq, 13U, resp, sizeof(resp));
+      CHECK(fswc_live_status(resp) == 200U);
+    }
+    snprintf(req, sizeof(req), "%s&$httpHeaders=X-Goog-Api-Client%%3Afoo", pq);
+    fswc_live_post(&srv, req, limit + 1U, resp, sizeof(resp));
+    CHECK(fswc_live_status(resp) == (strict ? 400U : 413U));
+    CHECK(strcmp(fswc_live_body(resp), strict ? femu_wc_strict_unknown_session_body : "") == 0);
     /* One byte over: strict answers the unknown-session page and ends the session; emulator 413, kept. */
     fswc_live_post(&srv, pq, limit + 1U, resp, sizeof(resp));
     if (strict != 0) {
@@ -1974,7 +1995,7 @@ static FEMU_TEST_NOINLINE void test_fs_webchannel_body_refusal_pict(void) {
     }
     other = loopback_exchange(&srv, srv.bound_firestore_port, (const uint8_t *)req, strlen(req),
                              (uint8_t *)resp, sizeof(resp));
-    CHECK(other > 0U && fswc_live_status(resp) == (strict && (complete || eof || reset) ? 400U : 200U));
+    CHECK(other > 0U && fswc_live_status(resp) == (strict && complete ? 400U : 200U));
     CHECK(femu_fs_webchannel_poll_timeout(&srv, -1) == -1);
     femu_server_destroy(&srv);
     rows++;

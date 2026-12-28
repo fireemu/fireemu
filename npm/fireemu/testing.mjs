@@ -210,10 +210,10 @@ const cloneWorld=(parent,cloneOptions)=>parent.queue.ordered(async()=>{
     if(failures.length)throw new AggregateError(failures,'test world clone commands did not stop; cleanup can be retried');
   };
   // A lost restore response can leave the daemon one generation ahead. Retry rotation even without a cached token.
-  const rotateAssertion=Boolean(descriptor.assertionToken);
+  const restartAssertion={rotate:Boolean(descriptor.assertionToken),port:Boolean(descriptor.firestoreAssertHost)};
   core.restart=restoreBaseline=>stopCommands().then(()=>{
     delete core.current.descriptor.assertionToken;
-    return restoreBaseline(rotateAssertion);
+    return restoreBaseline(restartAssertion);
   });
   core.release=async()=>{
     await stopCommands();
@@ -367,8 +367,8 @@ function assembleWorld(core){
     if(!resolved||resolved==='.'||resolved==='..'||resolved===BASELINE_SNAPSHOT)throw TypeError('snapshot/checkpoint name must be a non-empty non-reserved string');
     return resolved;
   };
-  const restoreSnapshot=(name,rotate=false)=>requestFor(
-    core.current,'POST',`/v1/sessions/default/snapshots/${encodeURIComponent(name)}:restore`,{waitForFunctions:true,...(rotate?{rotateAssertionToken:true}:{})},
+  const restoreSnapshot=(name,{rotate=false,port=false}={})=>requestFor(
+    core.current,'POST',`/v1/sessions/default/snapshots/${encodeURIComponent(name)}:restore`,{waitForFunctions:true,...(rotate||port?{rotateAssertionToken:true}:{})},
     AbortSignal.timeout(options.requestTimeoutMs??80_000),
   ).then(result=>{
     if(rotate){
@@ -377,11 +377,11 @@ function assembleWorld(core){
     }
     lastCheckedFailures=failureCounts();
   });
-  const restoreBaseline=async(rotate=false)=>{
+  const restoreBaseline=async(assertion)=>{
     if(!core.current.hasBaseline){
       throw Error(`test world cannot reset state: startup baseline snapshot was not captured${core.current.baselineError?.message?` (${core.current.baselineError.message})`:''}`,{cause:core.current.baselineError});
     }
-    await restoreSnapshot(BASELINE_SNAPSHOT,rotate);
+    await restoreSnapshot(BASELINE_SNAPSHOT,assertion);
   };
   const resetState=()=>queue.exclusive(async()=>{
     check(core);

@@ -68,7 +68,7 @@ func (w *World) Clone(ctx context.Context, options ...CloneOptions) (*ClonedWorl
 		}
 	}
 	session := &World{client: w.client, controlURL: control.URL, controlToken: desc.ControlToken,
-		assertionToken: desc.AssertionToken, assertHost: desc.FirestoreAssertHost, Endpoints: eps, parent: w}
+		assertionToken: desc.AssertionToken, assertHost: desc.FirestoreAssertHost, Environment: desc.Environment, Endpoints: eps, parent: w}
 	c := &ClonedWorld{ID: id, ProjectID: desc.ProjectID, Environment: desc.Environment, parent: w, session: session, path: path}
 	if err = session.rebaseline(ctx); err != nil {
 		return nil, errors.Join(err, c.Close())
