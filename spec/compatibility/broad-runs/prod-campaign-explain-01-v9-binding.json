@@ -1,18 +1,18 @@
 {
-  "durationProjection": {
-    "invalidValues": "rejected by the envelope validator",
-    "marker": {
-      "nondeterministic": true,
-      "type": "google.protobuf.Duration"
-    },
-    "path": "explainMetrics.executionStats.executionDuration",
-    "scope": "successful analyze runQuery and runAggregationQuery responses"
-  },
-  "indeterminateOnIncompleteLifecycle": true,
   "kind": "production-campaign-explain-01-comparison-v3",
-  "manifestDigest": "f1e8af6bfe59738e51df185e75d30ec00e60d1671dabceb3cee52056efdf2139",
+  "manifestDigest": "2c101e6d2f6d44f21f39a900d5273dd3ac7592c8b535df2988bb6edfb7d0c4e8",
+  "observerSha256": "0d410d11ad3af0aa8fc7944bc20c66a762528b363f87f447799519eaf271a02a",
   "normalization": "shared-campaign-typed-json-v2",
-  "observerSha256": "ac0379e8c67549dfe1200211bc378d4a17db56fa5df703f9ff3f682af2f1119d",
+  "durationProjection": {
+    "scope": "successful analyze runQuery and runAggregationQuery responses",
+    "path": "explainMetrics.executionStats.executionDuration",
+    "marker": {
+      "type": "google.protobuf.Duration",
+      "nondeterministic": true
+    },
+    "invalidValues": "rejected by the envelope validator"
+  },
   "requireSameObserver": true,
-  "retainMismatch": true
+  "retainMismatch": true,
+  "indeterminateOnIncompleteLifecycle": true
 }

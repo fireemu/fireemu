@@ -1,178 +1,59 @@
 {
-  "admission": "existing-shared-gate-v2",
-  "budget": {
-    "costCeilingMicrousd": 10000,
-    "costCeilingUsd": 0.01,
-    "formula": "(30 requests * 100 micro-USD) + 1000 micro-USD fixed reserve = 4000 micro-USD; ceiling 10000 micro-USD",
-    "maxElapsedSeconds": 1200,
-    "observationRequests": 18,
-    "pricingQueryExplain": "https://firebase.google.com/docs/firestore/query-data/query-explain",
-    "pricingSnapshot": "https://firebase.google.com/docs/firestore/pricing",
-    "rateConcurrency": 1,
-    "recoveryRequests": 12,
-    "totalRequests": 30
-  },
-  "cases": [
-    {
-      "id": "firestore/explain/query/plan-only",
-      "method": "runQuery",
-      "mode": "plan-only",
-      "path": "/v1/projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}:runQuery",
-      "recoveryBudget": {
-        "costMicrousd": 600,
-        "requestCount": 6,
-        "seconds": 180
-      },
-      "requestBudget": {
-        "costMicrousd": 100,
-        "requestCostMicrousd": 100,
-        "requestCount": 1,
-        "wallSeconds": 300
-      }
-    },
-    {
-      "id": "firestore/explain/query/analyze",
-      "method": "runQuery",
-      "mode": "analyze",
-      "path": "/v1/projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}:runQuery",
-      "recoveryBudget": {
-        "costMicrousd": 600,
-        "requestCount": 6,
-        "seconds": 180
-      },
-      "requestBudget": {
-        "costMicrousd": 100,
-        "requestCostMicrousd": 100,
-        "requestCount": 1,
-        "wallSeconds": 300
-      }
-    },
-    {
-      "id": "firestore/explain/query/empty-analyze",
-      "method": "runQuery",
-      "mode": "empty-analyze",
-      "path": "/v1/projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}:runQuery",
-      "recoveryBudget": {
-        "costMicrousd": 600,
-        "requestCount": 6,
-        "seconds": 180
-      },
-      "requestBudget": {
-        "costMicrousd": 100,
-        "requestCostMicrousd": 100,
-        "requestCount": 1,
-        "wallSeconds": 300
-      }
-    },
-    {
-      "id": "firestore/explain/aggregation/plan-only",
-      "method": "runAggregationQuery",
-      "mode": "plan-only",
-      "path": "/v1/projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}:runAggregationQuery",
-      "recoveryBudget": {
-        "costMicrousd": 600,
-        "requestCount": 6,
-        "seconds": 180
-      },
-      "requestBudget": {
-        "costMicrousd": 100,
-        "requestCostMicrousd": 100,
-        "requestCount": 1,
-        "wallSeconds": 300
-      }
-    },
-    {
-      "id": "firestore/explain/aggregation/analyze",
-      "method": "runAggregationQuery",
-      "mode": "analyze",
-      "path": "/v1/projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}:runAggregationQuery",
-      "recoveryBudget": {
-        "costMicrousd": 600,
-        "requestCount": 6,
-        "seconds": 180
-      },
-      "requestBudget": {
-        "costMicrousd": 100,
-        "requestCostMicrousd": 100,
-        "requestCount": 1,
-        "wallSeconds": 300
-      }
-    },
-    {
-      "id": "firestore/explain/aggregation/empty-analyze",
-      "method": "runAggregationQuery",
-      "mode": "empty-analyze",
-      "path": "/v1/projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}:runAggregationQuery",
-      "recoveryBudget": {
-        "costMicrousd": 600,
-        "requestCount": 6,
-        "seconds": 180
-      },
-      "requestBudget": {
-        "costMicrousd": 100,
-        "requestCostMicrousd": 100,
-        "requestCount": 1,
-        "wallSeconds": 300
-      }
-    }
-  ],
-  "collector": "existing-batch-adapter-shared-v1",
-  "environment": {
-    "configurationDigest": "e3bc85b3786ec8d44969b59cd49e8fd1181d9722eabf53d8d7977729cb89bb37",
-    "database": "(default)",
-    "databaseProjectionContractDigest": "24b4847314fe67940a1e0e8eb53e34e2bd007ef2e1d942639b51564677d30f18",
-    "edition": "STANDARD",
-    "observerSha256": "ac0379e8c67549dfe1200211bc378d4a17db56fa5df703f9ff3f682af2f1119d",
-    "project": "fireemu-35fe6",
-    "projectNumber": "<project-number>"
-  },
   "kind": "production-campaign-explain-01-v9",
-  "networkCalls": 0,
-  "ownerAuthorization": {
-    "noncePolicy": "fresh-generated-32-hex-only",
-    "owner": "t-k",
-    "permissionReference": "conversation-2026-09-14-autonomous-production-under-usd10",
-    "windowPolicy": "current-session-bounded-window"
-  },
+  "status": "prepared-offline",
+  "sourceCommit": "permission-bound-execution-HEAD",
   "preparation": {
     "authorizesProduction": false,
-    "productionExecuted": false,
-    "requiresFreshPermissionBinding": true
+    "requiresFreshPermissionBinding": true,
+    "productionExecuted": false
   },
-  "productionExecutable": true,
-  "scope": "six Query Explain REST recipes over exactly two owned documents; no settings, indexes, rules or auth changes",
-  "sourceCommit": "permission-bound-execution-HEAD",
-  "status": "prepared-offline",
+  "collector": "existing-batch-adapter-shared-v1",
+  "admission": "existing-shared-gate-v2",
+  "ownerAuthorization": {
+    "owner": "t-k",
+    "permissionReference": "conversation-2026-09-14-autonomous-production-under-usd10",
+    "windowPolicy": "current-session-bounded-window",
+    "noncePolicy": "fresh-generated-32-hex-only"
+  },
+  "environment": {
+    "project": "fireemu-35fe6",
+    "projectNumber": "<project-number>",
+    "database": "(default)",
+    "edition": "STANDARD",
+    "databaseProjectionContractDigest": "24b4847314fe67940a1e0e8eb53e34e2bd007ef2e1d942639b51564677d30f18",
+    "observerSha256": "0d410d11ad3af0aa8fc7944bc20c66a762528b363f87f447799519eaf271a02a",
+    "configurationDigest": "e3bc85b3786ec8d44969b59cd49e8fd1181d9722eabf53d8d7977729cb89bb37"
+  },
   "template": {
-    "accounts": 0,
-    "collector": "existing-batch-adapter-shared-v1",
-    "configurationChanges": 0,
-    "configurationDigest": "e3bc85b3786ec8d44969b59cd49e8fd1181d9722eabf53d8d7977729cb89bb37",
     "contract": "shared-local-v1",
-    "coordinatorRequests": 0,
-    "costMicrousd": 10000,
-    "fixedCostMicrousd": 1000,
-    "intervalSeconds": 0.25,
+    "nonce": "{freshNonce}",
     "jobs": {
       "query-explain": {
+        "resources": [
+          "projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}/items/item-a",
+          "projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}/items/item-b"
+        ],
         "observation": [
           {
-            "body": null,
-            "form": false,
-            "method": "GET",
+            "service": "firestore",
             "path": "/v1/projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}/items/item-a",
-            "privileged": true,
-            "service": "firestore"
-          },
-          {
-            "body": null,
-            "form": false,
             "method": "GET",
-            "path": "/v1/projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}/items/item-b",
+            "body": null,
             "privileged": true,
-            "service": "firestore"
+            "form": false
           },
           {
+            "service": "firestore",
+            "path": "/v1/projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}/items/item-b",
+            "method": "GET",
+            "body": null,
+            "privileged": true,
+            "form": false
+          },
+          {
+            "service": "firestore",
+            "path": "/v1/projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}/items/item-a?currentDocument.exists=false",
+            "method": "PATCH",
             "body": {
               "fields": {
                 "a": {
@@ -180,13 +61,13 @@
                 }
               }
             },
-            "form": false,
-            "method": "PATCH",
-            "path": "/v1/projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}/items/item-a?currentDocument.exists=false",
             "privileged": true,
-            "service": "firestore"
+            "form": false
           },
           {
+            "service": "firestore",
+            "path": "/v1/projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}/items/item-b?currentDocument.exists=false",
+            "method": "PATCH",
             "body": {
               "fields": {
                 "a": {
@@ -194,17 +75,34 @@
                 }
               }
             },
-            "form": false,
-            "method": "PATCH",
-            "path": "/v1/projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}/items/item-b?currentDocument.exists=false",
             "privileged": true,
-            "service": "firestore"
+            "form": false
           },
           {
+            "service": "firestore",
+            "path": "/v1/projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}:runQuery",
+            "method": "POST",
             "body": {
+              "structuredQuery": {
+                "from": [
+                  {
+                    "collectionId": "items"
+                  }
+                ],
+                "offset": 0
+              },
               "explainOptions": {
                 "analyze": false
-              },
+              }
+            },
+            "privileged": true,
+            "form": false
+          },
+          {
+            "service": "firestore",
+            "path": "/v1/projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}:runQuery",
+            "method": "POST",
+            "body": {
               "structuredQuery": {
                 "from": [
                   {
@@ -212,67 +110,69 @@
                   }
                 ],
                 "offset": 0
-              }
-            },
-            "form": false,
-            "method": "POST",
-            "path": "/v1/projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}:runQuery",
-            "privileged": true,
-            "service": "firestore"
-          },
-          {
-            "body": {
+              },
               "explainOptions": {
                 "analyze": true
-              },
+              }
+            },
+            "privileged": true,
+            "form": false
+          },
+          {
+            "service": "firestore",
+            "path": "/v1/projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}:runQuery",
+            "method": "POST",
+            "body": {
               "structuredQuery": {
                 "from": [
                   {
                     "collectionId": "items"
                   }
                 ],
-                "offset": 0
-              }
-            },
-            "form": false,
-            "method": "POST",
-            "path": "/v1/projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}:runQuery",
-            "privileged": true,
-            "service": "firestore"
-          },
-          {
-            "body": {
+                "offset": 0,
+                "limit": 0
+              },
               "explainOptions": {
                 "analyze": true
-              },
-              "structuredQuery": {
-                "from": [
-                  {
-                    "collectionId": "items"
-                  }
-                ],
-                "limit": 0,
-                "offset": 0
               }
             },
-            "form": false,
-            "method": "POST",
-            "path": "/v1/projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}:runQuery",
             "privileged": true,
-            "service": "firestore"
+            "form": false
           },
           {
+            "service": "firestore",
+            "path": "/v1/projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}:runAggregationQuery",
+            "method": "POST",
             "body": {
+              "structuredAggregationQuery": {
+                "structuredQuery": {
+                  "from": [
+                    {
+                      "collectionId": "items"
+                    }
+                  ],
+                  "offset": 0
+                },
+                "aggregations": [
+                  {
+                    "alias": "count",
+                    "count": {}
+                  }
+                ]
+              },
               "explainOptions": {
                 "analyze": false
-              },
+              }
+            },
+            "privileged": true,
+            "form": false
+          },
+          {
+            "service": "firestore",
+            "path": "/v1/projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}:runAggregationQuery",
+            "method": "POST",
+            "body": {
               "structuredAggregationQuery": {
-                "aggregations": [
-                  {
-                    "alias": "count",
-                    "count": {}
-                  }
-                ],
                 "structuredQuery": {
                   "from": [
                     {
@@ -280,144 +180,118 @@
                     }
                   ],
                   "offset": 0
-                }
-              }
-            },
-            "form": false,
-            "method": "POST",
-            "path": "/v1/projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}:runAggregationQuery",
-            "privileged": true,
-            "service": "firestore"
-          },
-          {
-            "body": {
+                },
+                "aggregations": [
+                  {
+                    "alias": "count",
+                    "count": {}
+                  }
+                ]
+              },
               "explainOptions": {
                 "analyze": true
-              },
+              }
+            },
+            "privileged": true,
+            "form": false
+          },
+          {
+            "service": "firestore",
+            "path": "/v1/projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}:runAggregationQuery",
+            "method": "POST",
+            "body": {
               "structuredAggregationQuery": {
-                "aggregations": [
-                  {
-                    "alias": "count",
-                    "count": {}
-                  }
-                ],
                 "structuredQuery": {
                   "from": [
                     {
                       "collectionId": "items"
                     }
                   ],
-                  "offset": 0
-                }
-              }
-            },
-            "form": false,
-            "method": "POST",
-            "path": "/v1/projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}:runAggregationQuery",
-            "privileged": true,
-            "service": "firestore"
-          },
-          {
-            "body": {
+                  "offset": 0,
+                  "limit": 0
+                },
+                "aggregations": [
+                  {
+                    "alias": "count",
+                    "count": {}
+                  }
+                ]
+              },
               "explainOptions": {
                 "analyze": true
-              },
-              "structuredAggregationQuery": {
-                "aggregations": [
-                  {
-                    "alias": "count",
-                    "count": {}
-                  }
-                ],
-                "structuredQuery": {
-                  "from": [
-                    {
-                      "collectionId": "items"
-                    }
-                  ],
-                  "limit": 0,
-                  "offset": 0
-                }
               }
             },
-            "form": false,
-            "method": "POST",
-            "path": "/v1/projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}:runAggregationQuery",
             "privileged": true,
-            "service": "firestore"
+            "form": false
           },
           {
-            "body": null,
-            "form": false,
-            "method": "GET",
+            "service": "firestore",
             "path": "/v1/projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}/items/item-a",
+            "method": "GET",
+            "body": null,
             "privileged": true,
-            "service": "firestore"
+            "form": false
           },
           {
-            "body": null,
-            "form": false,
-            "method": "GET",
+            "service": "firestore",
             "path": "/v1/projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}/items/item-b",
+            "method": "GET",
+            "body": null,
             "privileged": true,
-            "service": "firestore"
+            "form": false
           }
         ],
         "recovery": [
           {
-            "body": null,
-            "form": false,
-            "method": "GET",
+            "service": "firestore",
             "path": "/v1/projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}/items/item-a",
+            "method": "GET",
+            "body": null,
             "privileged": true,
-            "service": "firestore"
+            "form": false
           },
           {
-            "body": null,
-            "form": false,
-            "method": "DELETE",
-            "path": "/v1/projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}/items/item-a",
-            "privileged": true,
             "service": "firestore",
+            "path": "/v1/projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}/items/item-a",
+            "method": "DELETE",
+            "body": null,
+            "privileged": true,
+            "form": false,
             "versionFrom": 0
           },
           {
-            "body": null,
-            "form": false,
-            "method": "GET",
-            "path": "/v1/projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}/items/item-a",
-            "privileged": true,
-            "service": "firestore"
-          },
-          {
-            "body": null,
-            "form": false,
-            "method": "GET",
-            "path": "/v1/projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}/items/item-b",
-            "privileged": true,
-            "service": "firestore"
-          },
-          {
-            "body": null,
-            "form": false,
-            "method": "DELETE",
-            "path": "/v1/projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}/items/item-b",
-            "privileged": true,
             "service": "firestore",
+            "path": "/v1/projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}/items/item-a",
+            "method": "GET",
+            "body": null,
+            "privileged": true,
+            "form": false
+          },
+          {
+            "service": "firestore",
+            "path": "/v1/projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}/items/item-b",
+            "method": "GET",
+            "body": null,
+            "privileged": true,
+            "form": false
+          },
+          {
+            "service": "firestore",
+            "path": "/v1/projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}/items/item-b",
+            "method": "DELETE",
+            "body": null,
+            "privileged": true,
+            "form": false,
             "versionFrom": 3
           },
           {
-            "body": null,
-            "form": false,
-            "method": "GET",
+            "service": "firestore",
             "path": "/v1/projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}/items/item-b",
+            "method": "GET",
+            "body": null,
             "privileged": true,
-            "service": "firestore"
+            "form": false
           }
-        ],
-        "resources": [
-          "projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}/items/item-a",
-          "projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}/items/item-b"
         ],
         "stepIds": [
           "setup/absence/item-a",
@@ -435,76 +309,89 @@
         ]
       }
     },
+    "wallSeconds": 1200,
+    "recoverySeconds": 300,
+    "observationRequests": 18,
+    "intervalSeconds": 0.25,
+    "requestCostMicrousd": 100,
+    "costMicrousd": 10000,
+    "fixedCostMicrousd": 1000,
+    "coordinatorRequests": 0,
+    "accounts": 0,
+    "configurationChanges": 0,
+    "metadataRequests": 0,
+    "observerSha256": "0d410d11ad3af0aa8fc7944bc20c66a762528b363f87f447799519eaf271a02a",
+    "transport": "shared-explicit-production-v1",
+    "collector": "existing-batch-adapter-shared-v1",
+    "configurationDigest": "e3bc85b3786ec8d44969b59cd49e8fd1181d9722eabf53d8d7977729cb89bb37",
+    "recoveryRequests": 12,
+    "totalRequests": 30,
     "management": {
       "observation": [
         {
-          "duration": 86,
           "id": "access-command",
+          "duration": 86,
           "timeout": 60
         },
         {
-          "duration": 12,
           "id": "tokeninfo",
+          "duration": 12,
           "timeout": 13
         },
         {
-          "duration": 12,
           "id": "project",
+          "duration": 12,
           "timeout": 13
         },
         {
-          "duration": 12,
           "id": "database",
+          "duration": 12,
           "timeout": 13
         },
         {
-          "duration": 12,
           "id": "auth",
+          "duration": 12,
           "timeout": 13
         },
         {
-          "duration": 12,
           "id": "key",
+          "duration": 12,
           "timeout": 13
         }
       ],
       "recovery": [
         {
-          "duration": 86,
           "id": "access-command",
+          "duration": 86,
           "timeout": 60
         },
         {
-          "duration": 12,
           "id": "tokeninfo",
+          "duration": 12,
           "timeout": 13
         },
         {
-          "duration": 12,
           "id": "project",
+          "duration": 12,
           "timeout": 13
         },
         {
-          "duration": 12,
           "id": "database",
+          "duration": 12,
           "timeout": 13
         },
         {
-          "duration": 12,
           "id": "auth",
+          "duration": 12,
           "timeout": 13
         },
         {
-          "duration": 12,
           "id": "key",
+          "duration": 12,
           "timeout": 13
         }
       ]
     },
-    "metadataRequests": 0,
-    "nonce": "{freshNonce}",
-    "observationRequests": 18,
-    "observerSha256": "ac0379e8c67549dfe1200211bc378d4a17db56fa5df703f9ff3f682af2f1119d",
     "recoveryRequestIds": [
       "recovery:access-command",
       "recovery:tokeninfo",
@@ -512,12 +399,125 @@
       "recovery:database",
       "recovery:auth",
       "recovery:key"
-    ],
+    ]
+  },
+  "cases": [
+    {
+      "id": "firestore/explain/query/plan-only",
+      "method": "runQuery",
+      "mode": "plan-only",
+      "path": "/v1/projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}:runQuery",
+      "requestBudget": {
+        "requestCount": 1,
+        "wallSeconds": 300,
+        "requestCostMicrousd": 100,
+        "costMicrousd": 100
+      },
+      "recoveryBudget": {
+        "requestCount": 6,
+        "seconds": 180,
+        "costMicrousd": 600
+      }
+    },
+    {
+      "id": "firestore/explain/query/analyze",
+      "method": "runQuery",
+      "mode": "analyze",
+      "path": "/v1/projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}:runQuery",
+      "requestBudget": {
+        "requestCount": 1,
+        "wallSeconds": 300,
+        "requestCostMicrousd": 100,
+        "costMicrousd": 100
+      },
+      "recoveryBudget": {
+        "requestCount": 6,
+        "seconds": 180,
+        "costMicrousd": 600
+      }
+    },
+    {
+      "id": "firestore/explain/query/empty-analyze",
+      "method": "runQuery",
+      "mode": "empty-analyze",
+      "path": "/v1/projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}:runQuery",
+      "requestBudget": {
+        "requestCount": 1,
+        "wallSeconds": 300,
+        "requestCostMicrousd": 100,
+        "costMicrousd": 100
+      },
+      "recoveryBudget": {
+        "requestCount": 6,
+        "seconds": 180,
+        "costMicrousd": 600
+      }
+    },
+    {
+      "id": "firestore/explain/aggregation/plan-only",
+      "method": "runAggregationQuery",
+      "mode": "plan-only",
+      "path": "/v1/projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}:runAggregationQuery",
+      "requestBudget": {
+        "requestCount": 1,
+        "wallSeconds": 300,
+        "requestCostMicrousd": 100,
+        "costMicrousd": 100
+      },
+      "recoveryBudget": {
+        "requestCount": 6,
+        "seconds": 180,
+        "costMicrousd": 600
+      }
+    },
+    {
+      "id": "firestore/explain/aggregation/analyze",
+      "method": "runAggregationQuery",
+      "mode": "analyze",
+      "path": "/v1/projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}:runAggregationQuery",
+      "requestBudget": {
+        "requestCount": 1,
+        "wallSeconds": 300,
+        "requestCostMicrousd": 100,
+        "costMicrousd": 100
+      },
+      "recoveryBudget": {
+        "requestCount": 6,
+        "seconds": 180,
+        "costMicrousd": 600
+      }
+    },
+    {
+      "id": "firestore/explain/aggregation/empty-analyze",
+      "method": "runAggregationQuery",
+      "mode": "empty-analyze",
+      "path": "/v1/projects/fireemu-35fe6/databases/(default)/documents/campaign/{freshNonce}:runAggregationQuery",
+      "requestBudget": {
+        "requestCount": 1,
+        "wallSeconds": 300,
+        "requestCostMicrousd": 100,
+        "costMicrousd": 100
+      },
+      "recoveryBudget": {
+        "requestCount": 6,
+        "seconds": 180,
+        "costMicrousd": 600
+      }
+    }
+  ],
+  "budget": {
+    "observationRequests": 18,
     "recoveryRequests": 12,
-    "recoverySeconds": 300,
-    "requestCostMicrousd": 100,
     "totalRequests": 30,
-    "transport": "shared-explicit-production-v1",
-    "wallSeconds": 1200
-  }
+    "rateConcurrency": 1,
+    "maxElapsedSeconds": 1200,
+    "costCeilingMicrousd": 10000,
+    "costCeilingUsd": 0.01,
+    "formula": "(30 requests * 100 micro-USD) + 1000 micro-USD fixed reserve = 4000 micro-USD; ceiling 10000 micro-USD",
+    "pricingSnapshot": "https://firebase.google.com/docs/firestore/pricing",
+    "pricingQueryExplain": "https://firebase.google.com/docs/firestore/query-data/query-explain"
+  },
+  "networkCalls": 0,
+  "productionExecutable": true,
+  "scope": "six Query Explain REST recipes over exactly two owned documents; no settings, indexes, rules or auth changes"
 }
