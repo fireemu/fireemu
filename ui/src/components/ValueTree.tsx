@@ -1,7 +1,7 @@
 import { A } from "@solidjs/router";
 import { createSignal, For, Show, type Component } from "solid-js";
 import { t } from "../i18n";
-import type { FieldType } from "../lib/firestoreValue";
+import { type FieldType, toText as valueText } from "../lib/firestoreValue";
 import type { ValueNode } from "../lib/valueTree";
 import { IconChevron } from "./icons";
 
@@ -119,7 +119,9 @@ const Row: Component<RowProps> = (props) => {
                 class="btn btn-sm"
                 title={t("firestore.copyValue")}
                 aria-label={`${t("app.copy")} ${props.fieldPath}`}
-                onClick={() => copyText("val", props.node.reference ?? props.node.preview)}
+                onClick={() =>
+                  copyText("val", props.node.type === "null" ? "null" : valueText(props.node.raw))
+                }
               >
                 {copied() === "val" ? t("app.copied") : t("app.copy")}
               </button>

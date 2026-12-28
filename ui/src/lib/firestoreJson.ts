@@ -1,5 +1,5 @@
 import { err, ok, type Result } from "neverthrow";
-import type { FsValue } from "./firestoreValue";
+import { parseField, type FsValue } from "./firestoreValue";
 
 const INT64_MIN = -9223372036854775808n;
 const INT64_MAX = 9223372036854775807n;
@@ -16,7 +16,8 @@ const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value) && !isRawInt(value);
 
 const plainDeepEqual = (a: unknown, b: unknown): boolean => {
-  if (Object.is(a, b)) return true;
+  // JSON.stringify serializes both signed zeros as 0. Keep the original wire value.
+  if (a === b) return true;
   if (Array.isArray(a) && Array.isArray(b)) {
     return a.length === b.length && a.every((v, i) => plainDeepEqual(v, b[i]));
   }
@@ -204,17 +205,37 @@ export const plainJsonToFsValue = (
   if (original !== undefined && plainDeepEqual(value, fsValueToPlain(original))) {
     return ok(original);
   }
+  if (original) {
+    if (
+      "doubleValue" in original &&
+      (typeof value === "number" || isRawInt(value) || typeof value === "string")
+    ) {
+      return parseField("number", isRawInt(value) ? value[RAW_INT] : String(value), "", "double");
+    }
+    if (typeof value === "string") {
+      if ("timestampValue" in original) return parseField("timestamp", value, "");
+      if ("bytesValue" in original) return parseField("bytes", value, "");
+      if ("referenceValue" in original)
+        return parseField(
+          "reference",
+          value,
+          original.referenceValue.split("/documents/")[0] + "/documents",
+        );
+    }
+    if ("geoPointValue" in original && isPlainObject(value)) {
+      if (
+        typeof value.latitude !== "number" ||
+        typeof value.longitude !== "number" ||
+        Object.keys(value).length !== 2
+      )
+        return err("Expected latitude and longitude.");
+      return parseField("geopoint", String(value.latitude) + "," + String(value.longitude), "");
+    }
+  }
   if (value === null) return ok({ nullValue: null });
   if (typeof value === "boolean") return ok({ booleanValue: value });
   if (isRawInt(value)) {
     const token = value[RAW_INT];
-    if (
-      original !== undefined &&
-      "doubleValue" in original &&
-      Object.is(Number(token), original.doubleValue)
-    ) {
-      return ok(original);
-    }
     const bi = BigInt(token);
     if (bi < INT64_MIN || bi > INT64_MAX) {
       return err(
@@ -309,7 +330,8 @@ export const plainJsonToFsValue = (
     }
     const values: FsValue[] = [];
     for (let i = 0; i < value.length; i++) {
-      const converted = plainJsonToFsValue(value[i], true, matched[i]);
+      const prior = matched[i] ?? (usedOrig.has(i) ? undefined : origItems[i]);
+      const converted = plainJsonToFsValue(value[i], true, prior);
       if (converted.isErr()) return err(`[${i}]: ${converted.error}`);
       values.push(converted.value);
     }

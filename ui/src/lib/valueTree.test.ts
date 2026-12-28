@@ -19,6 +19,7 @@ test("every wire type gets its type and the one-line preview the list view uses"
   expect(tree.map((n) => n.key)).toEqual(["b", "d", "g", "i", "n", "nan", "r", "s", "t", "y"]);
   expect(byKey.s).toEqual({
     key: "s",
+    raw: { stringValue: "Tokyo" },
     type: "string",
     preview: '"Tokyo"',
     size: 0,

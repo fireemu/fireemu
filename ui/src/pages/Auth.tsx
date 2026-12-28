@@ -227,22 +227,44 @@ const UserEditor: Component<{
   const [claims, setClaims] = createSignal(initial.claims);
   const [error, setError] = createSignal<string | null>(null);
   const [notice, setNotice] = createSignal<string | null>(null);
-  const dirty = () =>
-    email() !== initial.email ||
-    password() !== "" ||
-    phone() !== initial.phone ||
-    displayName() !== initial.displayName ||
-    photoUrl() !== initial.photoUrl ||
-    verified() !== initial.verified ||
-    claims() !== initial.claims;
+  const project = props.project;
+  const localId = props.uid;
+  const [base, setBase] = createSignal(initial);
+  let disposed = false;
+  const current = () =>
+    !disposed &&
+    props.uid === localId &&
+    props.project === project &&
+    props.user?.localId === localId;
+  const draft = () => ({
+    email: email(),
+    phone: phone(),
+    displayName: displayName(),
+    photoUrl: photoUrl(),
+    verified: verified(),
+    claims: claims(),
+  });
+  const dirty = () => {
+    const next = draft();
+    return (
+      password() !== "" ||
+      (Object.keys(next) as (keyof typeof next)[]).some((k) => next[k] !== base()[k])
+    );
+  };
   createEffect(() => props.onDirty(dirty()));
-  onCleanup(() => props.onDirty(false));
-  const apply = async (update: Omit<UserUpdate, "localId">) => {
+  onCleanup(() => {
+    disposed = true;
+    props.onDirty(false);
+  });
+  const apply = async (update: Omit<UserUpdate, "localId">, saved?: () => void) => {
+    if (!current()) return;
     setError(null);
     setNotice(null);
-    const r = await updateUser(props.project, { localId: props.uid, ...update });
+    const r = await updateUser(project, { localId, ...update });
+    if (!current()) return;
     r.match(
       () => {
+        saved?.();
         setNotice(t("auth.saved"));
         props.onSaved();
       },
@@ -250,29 +272,42 @@ const UserEditor: Component<{
     );
   };
   const save = async () => {
-    let parsedClaims: unknown;
-    try {
-      parsedClaims = JSON.parse(claims() || "{}");
-    } catch {
-      setError(t("auth.customClaimsInvalid"));
-      return;
+    const before = base(),
+      next = draft();
+    const update: Omit<UserUpdate, "localId"> = {};
+    if (next.claims !== before.claims) {
+      const raw = next.claims || "{}";
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error();
+      } catch {
+        setError(t("auth.customClaimsInvalid"));
+        return;
+      }
+      update.customAttributes = raw;
     }
-    if (!parsedClaims || typeof parsedClaims !== "object" || Array.isArray(parsedClaims)) {
-      setError(t("auth.customClaimsInvalid"));
-      return;
+    const remove: string[] = [];
+    for (const [key, attribute] of [
+      ["email", "EMAIL"],
+      ["displayName", "DISPLAY_NAME"],
+      ["photoUrl", "PHOTO_URL"],
+    ] as const) {
+      if (next[key] === before[key]) continue;
+      if (next[key]) update[key] = next[key];
+      else remove.push(attribute);
     }
-    const deleteAttribute: string[] = [];
-    if (!displayName() && initial.displayName) deleteAttribute.push("DISPLAY_NAME");
-    if (!photoUrl() && initial.photoUrl) deleteAttribute.push("PHOTO_URL");
-    await apply({
-      ...(email() ? { email: email() } : {}),
-      ...(password() ? { password: password() } : {}),
-      ...(phone() ? { phoneNumber: phone() } : {}),
-      ...(displayName() ? { displayName: displayName() } : {}),
-      ...(photoUrl() ? { photoUrl: photoUrl() } : {}),
-      emailVerified: verified(),
-      customAttributes: JSON.stringify(parsedClaims),
-      ...(deleteAttribute.length > 0 ? { deleteAttribute } : {}),
+    if (remove.length) update.deleteAttribute = remove;
+    if (next.phone !== before.phone) {
+      if (next.phone) update.phoneNumber = next.phone;
+      else update.deleteProvider = ["phone"];
+    }
+    if (next.verified !== before.verified) update.emailVerified = next.verified;
+    const secret = password();
+    if (secret) update.password = secret;
+    if (!dirty()) return;
+    await apply(update, () => {
+      setBase(next);
+      if (password() === secret) setPassword("");
     });
   };
   const withdraw = (enrollmentId: string) =>
@@ -325,7 +360,12 @@ const UserEditor: Component<{
         </label>
         <label class="text-sm">
           <span class="label">{t("auth.phone")}</span>
-          <input class="input" value={phone()} onInput={(e) => setPhone(e.currentTarget.value)} />
+          <input
+            data-testid="edit-phone"
+            class="input"
+            value={phone()}
+            onInput={(e) => setPhone(e.currentTarget.value)}
+          />
         </label>
         <label class="text-sm">
           <span class="label">{t("auth.displayName")}</span>

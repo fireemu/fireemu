@@ -75,7 +75,12 @@ const valueLabel = (type: QueryValueType): string => {
 };
 
 /** Query snapshots never follow live collection refreshes or relabel themselves after editing. */
-const FirestoreQuery: Component<{ root: string; collection: string; db: string }> = (props) => {
+const FirestoreQuery: Component<{
+  root: string;
+  collection: string;
+  db: string;
+  search?: string;
+}> = (props) => {
   const [draft, setDraft] = createStore(defaultQuery());
   const [execution, setExecution] = createSignal<Execution | null>(null);
   const [shareError, setShareError] = createSignal<string | null>(null);
@@ -92,8 +97,9 @@ const FirestoreQuery: Component<{ root: string; collection: string; db: string }
   let reportAbort: AbortController | undefined;
   let addFilterButton: HTMLButtonElement | undefined;
   let addOrderButton: HTMLButtonElement | undefined;
+  const sharedQuery = createMemo(() => new URLSearchParams(props.search).get("query"));
   const scopeKey = createMemo(() =>
-    JSON.stringify([props.root, props.collection, appState.session()]),
+    JSON.stringify([props.root, props.collection, appState.session(), sharedQuery()]),
   );
   const scopeLabel = () =>
     t("firestore.queryScope", {
@@ -125,10 +131,10 @@ const FirestoreQuery: Component<{ root: string; collection: string; db: string }
       setReportsLoading(false);
       setNotice(null);
       setShareError(null);
-      const text = new URL(window.location.href).searchParams.get("query");
+      const text = sharedQuery();
       const shared = text === null ? null : decodeSharedQuery(text);
       if (shared?.isErr()) setShareError(t("firestore.querySharedInvalid"));
-      setDraft(reconcile(drafts.get(scope) ?? (shared?.isOk() ? shared.value : defaultQuery())));
+      setDraft(reconcile(shared?.isOk() ? shared.value : (drafts.get(scope) ?? defaultQuery())));
     }),
   );
   onCleanup(() => {

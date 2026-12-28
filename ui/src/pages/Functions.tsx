@@ -1,6 +1,7 @@
 import { useSearchParams } from "@solidjs/router";
 import { readFunctionFilters, functionFiltersUrl, matchesFunction } from "../lib/functionsFilters";
 import {
+  batch,
   createEffect,
   createMemo,
   createResource,
@@ -65,6 +66,44 @@ const LEVEL_OPTIONS: { value: LevelFilter; key: Parameters<typeof t>[0] }[] = [
 ];
 
 const MAX_LINES = 2000;
+export function logFrame(
+  flush: (lines: string[], records: FunctionLog[], count: number, gap: boolean) => void,
+) {
+  let frame: number | undefined;
+  let lines: string[] = [],
+    records: FunctionLog[] = [];
+  let count = 0,
+    gap = false;
+  const clear = () => {
+    if (frame !== undefined) cancelAnimationFrame(frame);
+    frame = undefined;
+    lines = [];
+    records = [];
+    count = 0;
+    gap = false;
+  };
+  const push = (line: string, record?: FunctionLog) => {
+    lines.push(line);
+    count++;
+    if (record) {
+      records.push(record);
+      gap ||= !!record.truncated;
+    }
+    if (lines.length >= 2 * MAX_LINES) {
+      lines = lines.slice(-MAX_LINES);
+      gap = true;
+    }
+    if (records.length >= 2 * MAX_LINES) records = records.slice(-MAX_LINES);
+    frame ??= requestAnimationFrame(() => {
+      frame = undefined;
+      const args = [lines, records, count, gap] as const;
+      clear();
+      flush(...args);
+    });
+  };
+  return { push, clear };
+}
+
 /**
  * Invocation rows kept in the browser. The server retains a bounded window too, so a
  * long-running session cannot grow either collection without limit.
@@ -1094,6 +1133,15 @@ const Functions: Component = () => {
     if (box && following()) box.scrollTop = box.scrollHeight;
   });
 
+  const pendingLogs = logFrame((incoming, records, count, gap) =>
+    batch(() => {
+      if (gap || logRecords().length + records.length > MAX_LINES) setLogGaps(true);
+      if (records.length)
+        setLogRecords((previous) => mergeFunctionLogs(previous, records, MAX_LINES));
+      setLines((previous) => previous.concat(incoming).slice(-MAX_LINES));
+      if (!following()) setUnseen((n) => n + count);
+    }),
+  );
   const ownerProject = createMemo(() =>
     lastOverview()?.configured ? lastOverview()?.project : undefined,
   );
@@ -1116,6 +1164,7 @@ const Functions: Component = () => {
       (e) => {
         if (disposed || (e.project && o()?.project && e.project !== o()?.project)) return;
         if (e.kind === "snapshot") {
+          pendingLogs.clear();
           setStreamProject(e.project);
           setLogRecords((records) => mergeFunctionLogs(records, e.logRecords, MAX_LINES));
           setLogGaps(
@@ -1129,15 +1178,7 @@ const Functions: Component = () => {
         } else if (e.kind === "logState") {
           if (e.logScopes.some((scope) => scope.truncated || scope.replaced)) setLogGaps(true);
         } else if (e.kind === "log") {
-          if (e.record) {
-            setLogRecords((records) => {
-              if (records.length >= MAX_LINES) setLogGaps(true);
-              return mergeFunctionLogs(records, [e.record!], MAX_LINES);
-            });
-            if (e.record.truncated) setLogGaps(true);
-          }
-          setLines((l) => [...l, e.line].slice(-MAX_LINES));
-          if (!following()) setUnseen((n) => n + 1);
+          pendingLogs.push(e.line, e.record);
         } else if (e.kind === "status") {
           void refetchStatus();
         } else if (e.kind === "resync") {
@@ -1162,6 +1203,7 @@ const Functions: Component = () => {
     );
     onCleanup(() => {
       disposed = true;
+      pendingLogs.clear();
       stop();
     });
   });
@@ -1767,6 +1809,7 @@ const Functions: Component = () => {
                   type="button"
                   class="btn"
                   onClick={() => {
+                    pendingLogs.clear();
                     setLines([]);
                     setLogRecords([]);
                     setLogGaps(true);

@@ -49,3 +49,11 @@ it("keeps denied probes distinct from transport failure and write success", asyn
   vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("offline")));
   expect((await requestText("PUT", "database/data", "1"))._unsafeUnwrapErr().status).toBe(0);
 });
+
+it("loads priorities for replacement", async () => {
+  const fetcher = vi.fn().mockResolvedValue(new Response("null"));
+  vi.stubGlobal("fetch", fetcher);
+  const { databaseRead } = await import("./database");
+  await databaseRead({ project: "p", namespace: "db", session: "s" }, "/tmp");
+  expect(fetcher.mock.calls[0]![0]).toContain("query=format%3Dexport");
+});

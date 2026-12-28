@@ -93,6 +93,7 @@ describe("database scoped editor", () => {
     fireEvent.click(h.getByTestId("database-save"));
     await waitFor(() => expect(api.databaseWrite).toHaveBeenCalled());
     fireEvent.input(editor, { target: { value: '{"newer":true}' } });
+    expect(h.getByTestId("database-delete")).toHaveProperty("disabled", true);
     complete(reply("-0"));
     await h.findByText("Database data saved");
     expect((editor as HTMLTextAreaElement).value).toBe('{"newer":true}');
@@ -179,7 +180,7 @@ it("keeps the acknowledged data visible while its follow-up read is held", async
   fireEvent.input(editor, { target: { value: " -0 " } });
   fireEvent.click(h.getByTestId("database-save"));
   await h.findByText("Database data saved");
-  expect((editor as HTMLTextAreaElement).value.trim()).toBe("-0");
+  expect((editor as HTMLTextAreaElement).value).toBe("-0");
 });
 
 it("never sends invalid JSON or clears the Rules draft on refresh failure", async () => {
@@ -331,4 +332,42 @@ it("fails closed if the comparison read fails", async () => {
   await ui.findByText("offline");
   expect(api.databaseWrite).not.toHaveBeenCalled();
   expect(editor).toHaveProperty("value", "123");
+});
+
+it("deletes exactly the confirmed instance and typed path", async () => {
+  const h = mount();
+  const editor = await h.findByLabelText("JSON source");
+  fireEvent.input(editor, { target: { value: "123" } });
+  const path = h.container.querySelector("#database-path")!;
+  fireEvent.input(path, { target: { value: "" } });
+  expect(h.getByTestId("database-delete")).toHaveProperty("disabled", true);
+  fireEvent.input(path, { target: { value: "tmp/file" } });
+  fireEvent.click(h.getByTestId("database-delete"));
+  const prompt = h.getByRole("alertdialog").textContent;
+  expect(prompt).toContain("demo-a-default-rtdb");
+  expect(prompt).toContain("/tmp/file");
+  fireEvent.input(path, { target: { value: "/other" } });
+  fireEvent.click(h.getByTestId("database-delete-confirm"));
+  await waitFor(() =>
+    expect(api.databaseWrite).toHaveBeenCalledWith(
+      expect.objectContaining({ namespace: "demo-a-default-rtdb" }),
+      "/tmp/file",
+      "DELETE",
+      undefined,
+    ),
+  );
+  await h.findByText("Database data saved");
+  expect(editor).toHaveProperty("value", "123");
+});
+
+it("clears the draft when deleting the opened path", async () => {
+  vi.mocked(api.databaseWrite).mockReturnValue(okAsync(reply("null")));
+  const h = mount();
+  const editor = await h.findByLabelText("JSON source");
+  fireEvent.input(editor, { target: { value: "123" } });
+  fireEvent.click(h.getByTestId("database-delete"));
+  expect(h.getByRole("alertdialog").textContent).toContain('"/"');
+  fireEvent.click(h.getByTestId("database-delete-confirm"));
+  await h.findByText("Database data saved");
+  expect(editor).toHaveProperty("value", "null");
 });

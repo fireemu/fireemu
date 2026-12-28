@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, waitFor } from "@solidjs/testing-library";
 import { Route, Router } from "@solidjs/router";
 import { okAsync } from "neverthrow";
@@ -38,7 +38,8 @@ vi.mock("../api/control", async (importOriginal) => {
   };
 });
 
-vi.mock("../api/events", () => ({
+vi.mock("../api/client", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../api/client")>()),
   subscribe: vi.fn(() => () => {}),
 }));
 
@@ -234,4 +235,43 @@ describe("Firestore page dogfood fixes", () => {
     expect(submittedFields.bigId).toEqual({ integerValue: "9007199254740993" });
     expect(submittedFields.note).toEqual({ stringValue: "after" });
   });
+});
+
+it.each([{ stringValue: '"quoted"' + "x".repeat(150) }, { integerValue: "9007199254740993" }])(
+  "copies and immediately filters the full value %o",
+  async (value) => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    vi.mocked(firestoreApi.getDocument).mockReturnValue(
+      okAsync({
+        name: "projects/demo-app/databases/(default)/documents/notes/n1",
+        fields: { title: value },
+      }),
+    );
+    const view = mountAt("/firestore/notes/n1");
+    fireEvent.click(await view.findByLabelText("Copy title"));
+    expect(writeText).toHaveBeenCalledWith(Object.values(value)[0]);
+    fireEvent.click(view.getByLabelText("Query title"));
+    const filter = await view.findByTestId("query-filter-0");
+    expect(Array.from(filter.querySelectorAll("input"), (i) => i.value)).toEqual([
+      "title",
+      Object.values(value)[0],
+    ]);
+  },
+);
+
+afterEach(() => vi.unstubAllGlobals());
+
+it("copies a null value as JSON null", async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal("navigator", { clipboard: { writeText } });
+  vi.mocked(firestoreApi.getDocument).mockReturnValue(
+    okAsync({
+      name: "projects/demo-app/databases/(default)/documents/notes/n1",
+      fields: { title: { nullValue: null } },
+    }),
+  );
+  const view = mountAt("/firestore/notes/n1");
+  fireEvent.click(await view.findByLabelText("Copy title"));
+  expect(writeText).toHaveBeenCalledWith("null");
 });

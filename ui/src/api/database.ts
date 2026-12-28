@@ -23,7 +23,7 @@ export const databaseInstances = (session: string, project: string) =>
     databaseTarget("instances", { session, project, namespace: "" }),
   );
 export const databaseRead = (scope: DatabaseScope, path: string) =>
-  requestText("GET", databaseTarget("data", scope, path));
+  requestText("GET", databaseTarget("data", scope, path, "format=export"));
 export const databaseWrite = (
   scope: DatabaseScope,
   path: string,

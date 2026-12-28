@@ -40,6 +40,7 @@ type DatabaseTab = "all" | "data" | "rules" | "probe";
 const Editor: Component<{
   scope: DatabaseScope;
   path: string;
+  deleteTarget: string;
   onNavigatePath: (nextPath: string) => void;
 }> = (props) => {
   const key = () => JSON.stringify([props.scope, props.path]);
@@ -92,6 +93,7 @@ const Editor: Component<{
       setConflict(false);
     }
   };
+  const [deletePath, setDeletePath] = createSignal("");
   const mutate = async (which: "data" | "rules", operation: DataMethod, overwrite = false) => {
     if (pending()) return;
     const submitted = which === "rules" ? rulesSource() : source();
@@ -131,7 +133,7 @@ const Editor: Component<{
       ? databaseSaveRules(props.scope, submitted)
       : databaseWrite(
           props.scope,
-          props.path,
+          operation === "DELETE" ? deletePath() : props.path,
           operation,
           operation === "DELETE" ? undefined : submitted,
         ));
@@ -143,6 +145,8 @@ const Editor: Component<{
           rules.replace({ ...reply, body: submitted });
           if (atRevision === rulesRevision) setRulesDraft(null);
           void rules.refetch();
+        } else if (operation === "DELETE" && deletePath() !== props.path) {
+          void data.refetch();
         } else {
           setConflict(false);
           if (operation !== "PATCH") {
@@ -323,7 +327,21 @@ const Editor: Component<{
                 </AsyncButton>
                 <ConfirmButton
                   label={t("app.delete")}
-                  question={t("database.deleteConfirm")}
+                  disabled={pending() || !props.deleteTarget}
+                  onAsk={() =>
+                    setDeletePath(
+                      props.deleteTarget.startsWith("/")
+                        ? props.deleteTarget
+                        : "/" + props.deleteTarget,
+                    )
+                  }
+                  question={
+                    t("database.deleteConfirm") +
+                    " " +
+                    props.scope.namespace +
+                    " " +
+                    JSON.stringify(deletePath())
+                  }
                   onConfirm={() => mutate("data", "DELETE")}
                   testId="database-delete"
                 />
@@ -564,6 +582,7 @@ const Scope: Component<{ session: string; project: string; initialPath: string }
               <Editor
                 scope={{ session: props.session, project: props.project, namespace: selected }}
                 path={location}
+                deleteTarget={pathDraft()}
                 onNavigatePath={navigateToPath}
               />
             );

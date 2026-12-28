@@ -368,3 +368,70 @@ describe("firestoreJson", () => {
     expect(Object.getPrototypeOf(plain)).toBe(Object.prototype);
   });
 });
+
+it("retains REST types on round trip and when editing their plain values", () => {
+  const original = {
+    d: { doubleValue: 1 },
+    t: { timestampValue: "2026-01-01T00:00:00Z" },
+    r: { referenceValue: "projects/p/databases/(default)/documents/c/a" },
+    b: { bytesValue: "AQID" },
+    g: { geoPointValue: { latitude: 1, longitude: 2 } },
+    a: { arrayValue: { values: [{ doubleValue: 1 }] } },
+  };
+  expect(
+    plainJsonToFsFields(JSON.stringify(fsFieldsToPlainJson(original)), original)._unsafeUnwrap(),
+  ).toEqual(original);
+  const edited = {
+    d: { doubleValue: 2 },
+    t: { timestampValue: "2026-02-01T00:00:00Z" },
+    r: { referenceValue: "projects/p/databases/(default)/documents/c/b" },
+    b: { bytesValue: "BAUG" },
+    g: { geoPointValue: { latitude: 3, longitude: 4 } },
+    a: { arrayValue: { values: [{ doubleValue: 2 }] } },
+  };
+  expect(
+    plainJsonToFsFields(JSON.stringify(fsFieldsToPlainJson(edited)), original)._unsafeUnwrap(),
+  ).toEqual(edited);
+});
+
+it("validates edited special values and resolves relative references under the original database", () => {
+  const original = {
+    g: { geoPointValue: { latitude: 1, longitude: 2 } },
+    d: { doubleValue: 1 },
+    r: { referenceValue: "projects/p/databases/d/documents/c/a" },
+  };
+  expect(plainJsonToFsFields('{"r":null}', original)._unsafeUnwrap()).toEqual({
+    r: { nullValue: null },
+  });
+  for (const g of [
+    { latitude: "1", longitude: 2 },
+    { latitude: 1, longitude: "2" },
+    { latitude: 1, longitude: 2, extra: 0 },
+  ]) {
+    expect(plainJsonToFsFields(JSON.stringify({ g }), original).isErr()).toBe(true);
+  }
+  expect(plainJsonToFsFields('{"d":"NaN","r":"a/b","g":null}', original)._unsafeUnwrap()).toEqual({
+    d: { doubleValue: "NaN" },
+    r: { referenceValue: "projects/p/databases/d/documents/a/b" },
+    g: { nullValue: null },
+  });
+  expect(plainJsonToFsFields('{"d":null}', original)._unsafeUnwrap()).toEqual({
+    d: { nullValue: null },
+  });
+});
+
+it("preserves the original wire values when plain JSON erases a zero sign", () => {
+  const original = {
+    zero: { doubleValue: -0 },
+    nested: { mapValue: { fields: { zero: { doubleValue: -0 } } } },
+    special: { doubleValue: "Infinity" as const },
+    large: { integerValue: "9223372036854775807" },
+    empty: { arrayValue: {} },
+    map: { mapValue: {} },
+    flag: { booleanValue: false },
+    text: { stringValue: "NaN" },
+    nil: { nullValue: null },
+  };
+  const raw = JSON.stringify(fsFieldsToPlainJson(original));
+  expect(plainJsonToFsFields(raw, original)._unsafeUnwrap()).toEqual(original);
+});

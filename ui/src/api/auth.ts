@@ -94,6 +94,7 @@ export type UserUpdate = {
   disableUser?: boolean;
   customAttributes?: string;
   deleteAttribute?: string[];
+  deleteProvider?: string[];
   mfa?: { enrollments: MfaEnrollment[] };
 };
 
