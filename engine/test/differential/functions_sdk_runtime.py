@@ -50,11 +50,33 @@ exports.emailed = identity.beforeEmailSent((event) => {
 """
 
 
-def call(port, region, name, body=None):
+CODEBASE_SOURCE = r"""
+const {onRequest, onCall} = require("firebase-functions/v2/https");
+const {beforeUserCreated} = require("firebase-functions/v2/identity");
+const {writeFileSync} = require("node:fs");
+const greeting = require("firebase-functions/params").defineString("GREETING", {default: "hello"}).value();
+exports.form = onRequest((req, res) => res.json({greeting, body: req.body}));
+exports.identityCheck = onCall(req => ({
+  uid: req.auth.token.uid,
+  bearer: req.auth.rawToken === req.rawRequest.headers.authorization.slice(7)
+}));
+exports.created = beforeUserCreated(event => {
+  writeFileSync(process.env.EVENTS_FILE, JSON.stringify([
+    event.authType, event.resource.service, event.resource.name, Boolean(event.timestamp)
+  ]));
+});
+"""
+
+
+def call(port, region, name, body=None, *, token=None, form=None):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=20)
     try:
-        conn.request("POST", f"/{PROJECT}/{region}/{name}", json.dumps(body or {"data": None}),
-                     {"Content-Type": "application/json"})
+        headers = {"Content-Type": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        if form:
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+        conn.request("POST", f"/{PROJECT}/{region}/{name}", form or json.dumps(body or {"data": None}), headers)
         response = conn.getresponse()
         raw = response.read()
         return response.status, json.loads(raw) if response.status == 200 else raw
@@ -67,23 +89,42 @@ def check(binary, modules, root, node_dir, profile, products, isolation):
     src.mkdir()
     (src / "node_modules").symlink_to(modules)
     (src / "package.json").write_text('{"main":"index.cjs"}')
-    (src / "index.cjs").write_text(SOURCE)
+    codebase = isolation == "firebase-json"
+    (src / "index.cjs").write_text(CODEBASE_SOURCE if codebase else SOURCE)
     events = root / "events"
     events.touch()
     (src / ".env").write_text(f"EVENTS_FILE={events}\n")
-    (root / "config.json").write_text(json.dumps({
-        "schemaVersion": 1, "profile": profile, "functions": {"source": "functions", "isolation": isolation}}))
+    settings = {"schemaVersion": 1, "profile": profile}
+    if codebase:
+        (root / "firebase.json").write_text(json.dumps({"functions": [{"source": "functions", "codebase": "api"}]}))
+        runner = ["--firebase-json", "firebase.json", "--hub-port", "auto", "--logging-port", "0", "--eventarc-port", "0"]
+    else:
+        settings["functions"] = {"source": "functions", "isolation": isolation}
+        runner = ["--runner-script", ROOT / "tools/runner-node/femu_runner.mjs"]
+    (root / "config.json").write_text(json.dumps(settings))
     env = {"HOME": str(root), "TMPDIR": str(root), "PATH": node_dir + os.pathsep + os.environ["PATH"]}
     ports = [arg for name in ("http", "functions", "tasks") for arg in (f"--{name}-port", "0")]
     if "database" in products:
         ports += ["--database-port", "0"]
-    args = [binary, "up", "--project", PROJECT, "--config", "config.json", "--only", products, "--runner-script",
-            ROOT / "tools/runner-node/femu_runner.mjs", "--owner-stdin", "--ready-file", "ready.json", *ports]
+    args = [binary, "up", "--project", PROJECT, "--config", "config.json", "--only", products, *runner, "--owner-stdin", "--ready-file", "ready.json", *ports]
     with subprocess.Popen(args, cwd=root, env=env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as child:
         try:
             info = wait_ready(root / "ready.json", child, "sdk runtime")
             hosts = info["environment"]
             port = int(hosts["FIREEMU_FUNCTIONS_HOST"].split(":")[-1])
+
+            if codebase:
+                form = call(port, "us-central1", "form", form="a=1&a=2&user[name]=Ann")
+                assert form == (200, {"greeting": "hello", "body": {"a": ["1", "2"], "user": {"name": "Ann"}}}), form
+                auth = int(hosts["FIREBASE_AUTH_EMULATOR_HOST"].split(":")[-1])
+                status, user = http_json(auth, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp?key=fake",
+                                         {"email": "a@example.com", "password": "secret123", "returnSecureToken": True})
+                assert status == 200, status
+                assert json.loads(events.read_text()) == [
+                    "USER", "identitytoolkit.googleapis.com", f"projects/{PROJECT}", True]
+                result = call(port, "us-central1", "identityCheck", token=user["idToken"])
+                assert result == (200, {"result": {"uid": user["localId"], "bearer": True}}), result
+                return
 
             for region in REGIONS:
                 assert call(port, region, "http2") == (200, "http2"), region
@@ -150,8 +191,14 @@ def check(binary, modules, root, node_dir, profile, products, isolation):
 if __name__ == "__main__":
     # Resolve Node before replacing HOME. A version manager shim may need the caller's configuration.
     node = subprocess.check_output(["node", "-p", "process.execPath"], text=True, timeout=10).strip()
-    for case in (("emulator", "functions,database", "codebase"), ("emulator", "auth,functions,database", "function"),
-                 ("strict", "auth,functions", "codebase")):
+    cases = (
+        ("emulator", "functions,database", "codebase"),
+        ("emulator", "auth,functions,database", "function"),
+        ("strict", "auth,functions", "codebase"),
+    )
+    if sys.argv[3:] == ["--firebase-json"]:
+        cases = (("emulator", "auth,functions", "firebase-json"),)
+    for case in cases:
         with tempfile.TemporaryDirectory() as directory:
             check(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), Path(directory), os.path.dirname(node), *case)
             print("PASS", *case)

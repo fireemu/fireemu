@@ -1,6 +1,6 @@
 // Runs the Firestore semantics programs against one side and records what it answered.
 //
-// Each program wipes the database through the emulator's own
+// Each emulator program wipes the database through the emulator's own
 // `DELETE /emulator/v1/projects/{project}/databases/(default)/documents` route (the same
 // route on both sides), seeds its documents with the privileged `Bearer owner` credential,
 // then runs its steps in order. Every step is one REST request; a step may refer to a value
@@ -38,103 +38,36 @@ const timeoutSignal = () => AbortSignal.timeout(REQUEST_TIMEOUT_MS);
 
 /** Wipes the emulator's documents so one program never sees another's writes. */
 async function clear(database = "(default)") {
-  if (PRODUCTION) {
-    await clearThroughPublicApi(database);
-    return;
-  }
   await fetch(`http://${HOST}/emulator/v1/projects/${PROJECT}/databases/${database}/documents`, {
     method: "DELETE",
     signal: timeoutSignal(),
   });
 }
 
-/**
- * Production has no wipe route: every document under every root collection is deleted
- * through `:runQuery` (names only) and `:commit`, recursing into subcollections. Only the
- * probe project is ever addressed, and only documents the probes seeded can exist there.
- */
-async function clearThroughPublicApi(database) {
-  const base = `${SCHEME}://${HOST}/v1/projects/${PROJECT}/databases/${database}/documents`;
-  // Listing is paged and only eventually reflects deletes: loop until a full listing is empty.
-  for (let round = 0; round < 8; round += 1) {
-    const collectionIds = await listCollectionIds(base, "");
-    if (collectionIds === null || collectionIds.length === 0) return;
-    for (const collectionId of collectionIds) {
-      await deleteCollection(base, "", collectionId);
-    }
-  }
-  throw new Error("clear: the production database still lists collections after 8 rounds");
-}
-
-/** Every collection id under `parentPath` (all pages), or `null` for a missing database. */
-async function listCollectionIds(base, parentPath) {
-  const parent = parentPath ? `${base}/${parentPath}` : base;
-  const ids = [];
-  let pageToken;
-  do {
-    const listed = await fetch(`${parent}:listCollectionIds`, {
-      method: "POST",
-      headers: authorized({ "content-type": "application/json" }),
-      body: JSON.stringify(pageToken ? { pageToken } : {}),
-      signal: timeoutSignal(),
-    });
-    if (listed.status === 404) return null;
-    if (!listed.ok) {
-      throw new Error(`clear: listCollectionIds ${listed.status} ${await listed.text()}`);
-    }
-    const page = await listed.json();
-    ids.push(...(page.collectionIds ?? []));
-    pageToken = page.nextPageToken;
-  } while (pageToken);
-  return ids;
-}
-
-async function deleteCollection(base, parentPath, collectionId) {
-  const parent = parentPath ? `${base}/${parentPath}` : base;
-  // `showMissing` lists the parents that exist only through their subcollections, so the
-  // recursion reaches every document however it was left behind.
-  const names = [];
-  const missing = [];
-  let pageToken;
-  do {
-    const query = new URLSearchParams({
-      showMissing: "true",
-      "mask.fieldPaths": "__name__",
-      pageSize: "300",
-      ...(pageToken ? { pageToken } : {}),
-    });
-    const listed = await fetch(`${parent}/${collectionId}?${query}`, {
-      headers: authorized(),
-      signal: timeoutSignal(),
-    });
-    if (!listed.ok) throw new Error(`clear: list ${listed.status} ${await listed.text()}`);
-    const page = await listed.json();
-    for (const document of page.documents ?? []) {
-      (document.createTime === undefined ? missing : names).push(document.name);
-    }
-    pageToken = page.nextPageToken;
-  } while (pageToken);
-  for (const name of [...names, ...missing]) {
-    const relative = name.slice(name.indexOf("/documents/") + "/documents/".length);
-    for (const child of (await listCollectionIds(base, relative)) ?? []) {
-      await deleteCollection(base, relative, child);
-    }
-  }
-  for (let index = 0; index < names.length; index += 400) {
-    const writes = names.slice(index, index + 400).map((name) => ({ delete: name }));
-    const commit = await fetch(`${base}:commit`, {
-      method: "POST",
-      headers: authorized({ "content-type": "application/json" }),
-      body: JSON.stringify({ writes }),
-      signal: timeoutSignal(),
-    });
-    if (!commit.ok) throw new Error(`clear: commit ${commit.status} ${await commit.text()}`);
+// Only an exclusive create response establishes ownership. Check the incarnation before
+// cleanup and condition the delete on the version just read, including after probe writes.
+async function cleanup(owned) {
+  for (const [href, created] of owned) {
+    const init = { headers: authorized(), redirect: "error", signal: timeoutSignal() };
+    const current = await fetch(href, { ...init, method: "GET" });
+    if (current.status === 404) continue;
+    if (!current.ok) throw new Error(`cleanup read: ${current.status}`);
+    const { createTime, updateTime } = await current.json();
+    if (createTime !== created) continue;
+    if (!updateTime) throw new Error("missing cleanup version");
+    const target = new URL(href);
+    target.searchParams.set("currentDocument.updateTime", updateTime);
+    const deleted = await fetch(target, { ...init, method: "DELETE" });
+    if (!deleted.ok && deleted.status !== 404) throw new Error(`cleanup delete: ${deleted.status}`);
   }
 }
 
-async function seed(documents) {
+async function seed(documents, owned) {
   for (const document of documents ?? []) {
-    const response = await fetch(url(document.path), {
+    const target = new URL(url(document.path));
+    if (owned) target.searchParams.set("currentDocument.exists", "false");
+    const response = await fetch(target, {
+      redirect: "error",
       method: "PATCH",
       headers: authorized({ "content-type": "application/json" }),
       body: JSON.stringify({ fields: substituteProject(document.fields) }),
@@ -142,6 +75,13 @@ async function seed(documents) {
     });
     if (!response.ok) {
       throw new Error(`seed ${document.path}: ${response.status} ${await response.text()}`);
+    }
+    if (owned) {
+      const { createTime, name } = await response.json();
+      if (!createTime || name !== decodeURIComponent(target.pathname.slice(4)))
+        throw new Error("unconfirmed seed");
+      target.search = "";
+      owned.set(target.href, createTime);
     }
   }
 }
@@ -180,12 +120,12 @@ const INSTANT = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$/;
  * year is 2026 or later: every seeded timestamp in the corpus is dated before 2025, the
  * official emulator runs on the wall clock and fireemu's probe configuration pins its clock
  * to 2026, so the rule separates the two without a list of key names. Transaction ids are
- * opaque on both sides.
+ * opaque on both sides. Programs with precision:true retain exact instants.
  */
-function normalize(value, key = "") {
+function normalize(value, key = "", precision = false) {
   if (typeof value === "string") {
     if (PROJECT !== RECORD_PROJECT) value = value.replaceAll(PROJECT, RECORD_PROJECT);
-    if (INSTANT.test(value) && Number(value.slice(0, 4)) >= 2026) return "<now>";
+    if (!precision && INSTANT.test(value) && Number(value.slice(0, 4)) >= 2026) return "<now>";
     if (key === "transaction") return "<txn>";
     // Page tokens are opaque and shaped differently by each side; a generated document id
     // is twenty alphanumerics that no seeded id in this corpus has.
@@ -193,9 +133,11 @@ function normalize(value, key = "") {
     if (key === "name") return value.replace(/\/[A-Za-z0-9]{20}$/, "/<auto-id>");
     return value;
   }
-  if (Array.isArray(value)) return value.map((v) => normalize(v, key));
+  if (Array.isArray(value)) return value.map((v) => normalize(v, key, precision));
   if (value && typeof value === "object") {
-    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, normalize(v, k)]));
+    return Object.fromEntries(
+      Object.entries(value).map(([k, v]) => [k, normalize(v, k, precision)]),
+    );
   }
   return value;
 }
@@ -213,7 +155,22 @@ function resolvePath(path, raw) {
   });
 }
 
-async function step(spec, raw) {
+// CreateDocument names the new child in its response, including server-assigned IDs.
+// Reads and upserts never prove ownership.
+function rememberCreate(owned, request, body) {
+  const target = new URL(request);
+  const parent = decodeURIComponent(target.pathname.slice(4));
+  const id = body.name.split("/").at(-1);
+  if (!id || id === "." || id === ".." || body.name !== parent + "/" + id)
+    throw new Error("unexpected created document name");
+  const requested = target.searchParams.get("documentId");
+  if (requested !== null && requested !== id) throw new Error("unexpected created document id");
+  target.search = "";
+  target.pathname += "/" + encodeURIComponent(id);
+  owned.set(target.href, body.createTime);
+}
+
+async function step(spec, raw, precision, owned) {
   const init = { method: spec.method, headers: { ...spec.headers } };
   const credential = selectCredential(spec, { ownerToken: TOKEN, userToken: USER_TOKEN });
   for (const name of spec.credential === undefined ? [] : Object.keys(init.headers)) {
@@ -231,9 +188,10 @@ async function step(spec, raw) {
   // official emulator's REST adapter drops the connection on a bytes-typed query parameter
   // (`?transaction=`) without writing a response.
   init.signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+  const request = url(resolvePath(spec.path, raw));
   let response;
   try {
-    response = await fetch(url(resolvePath(spec.path, raw)), init);
+    response = await fetch(request, init);
   } catch (error) {
     if (error?.name === "TimeoutError" || error?.name === "AbortError") {
       return {
@@ -265,8 +223,10 @@ async function step(spec, raw) {
       raw: body,
     };
   }
+  if (owned && response.ok && spec.method === "POST" && body?.name && body.createTime)
+    rememberCreate(owned, request, body);
   return {
-    recorded: { status: response.status, code: "OK", body: normalize(body) },
+    recorded: { status: response.status, code: "OK", body: normalize(body, "", precision) },
     raw: body,
   };
 }
@@ -278,39 +238,51 @@ async function main() {
     );
   }
   const programs = JSON.parse(await readFile(IN, "utf8"));
-  const results = {};
-  for (const program of programs) {
-    await clear();
-    for (const database of program.databases ?? []) await clear(database);
-    try {
-      await seed(program.seed);
-    } catch (error) {
-      results[program.id] = { seedError: String(error.message ?? error).slice(0, 400) };
-      continue;
-    }
-    const raw = new Map();
-    const steps = {};
-    for (const spec of program.steps) {
-      let outcome;
-      try {
-        outcome = await step(spec, raw);
-      } catch (error) {
-        outcome = {
-          recorded: { status: 0, code: "probe-error", message: String(error.message ?? error) },
-          raw: null,
-        };
-      }
-      raw.set(spec.id, outcome.raw);
-      steps[spec.id] = {
-        ...outcome.recorded,
-        ...(spec.credential === undefined
-          ? {}
-          : { credential: credentialMetadata({ kind: spec.credential }) }),
-      };
-    }
-    results[program.id] = { steps };
-  }
+  const results = await runPrograms(programs, PRODUCTION);
   await writeFile(OUT, `${JSON.stringify(results, null, 2)}\n`);
 }
 
-await main();
+export async function runPrograms(programs, production) {
+  const results = {};
+  for (const program of programs) {
+    const owned = production ? new Map() : null;
+    try {
+      if (!owned) {
+        await clear();
+        for (const database of program.databases ?? []) await clear(database);
+      }
+      try {
+        await seed(program.seed, owned);
+      } catch (error) {
+        results[program.id] = { seedError: String(error.message ?? error).slice(0, 400) };
+        continue;
+      }
+      const raw = new Map();
+      const steps = {};
+      for (const spec of program.steps) {
+        let outcome;
+        try {
+          outcome = await step(spec, raw, program.precision, owned);
+        } catch (error) {
+          outcome = {
+            recorded: { status: 0, code: "probe-error", message: String(error.message ?? error) },
+            raw: null,
+          };
+        }
+        raw.set(spec.id, outcome.raw);
+        steps[spec.id] = {
+          ...outcome.recorded,
+          ...(spec.credential === undefined
+            ? {}
+            : { credential: credentialMetadata({ kind: spec.credential }) }),
+        };
+      }
+      results[program.id] = { steps };
+    } finally {
+      if (owned) await cleanup(owned);
+    }
+  }
+  return results;
+}
+
+if (import.meta.main) await main();
