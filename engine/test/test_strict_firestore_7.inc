@@ -5,6 +5,7 @@
    test/suites/49-strict-firestore-6.suite. */
 
 #include "femu_report_policy.h"
+#include "femu_fs_timeline_policy.h"
 
 #define FEMU_TEST_SUITES_STRICT_FIRESTORE_7(X) \
   X(test_strict_firestore_7_recursive_delete) \
@@ -1016,6 +1017,7 @@ typedef struct {
   /* What the last answers said. */
   size_t resets, currents, documents, refusals, filters;
   int64_t last_nanos;
+  uint64_t update_nanos;
 } sf7_listen_t;
 
 /* Reads the frames of an answer and frees them. Target `i` of the client has the id `i + 1`. */
@@ -1029,7 +1031,13 @@ static void sf7_listen_read(sf7_listen_t *l, uint8_t *frames, size_t len) {
     CHECK(n <= len - at - 5U);
     at += 5U + n;
     size_t change_len = 0U, token_len = 0U, part_len = 0U;
-    if (fsc_pb_get(msg, n, 3U, 0U, NULL, NULL, NULL)) l->documents++;
+    if (fsc_pb_get(msg, n, 3U, 0U, &part, &part_len, NULL)) {
+      l->documents++;
+      CHECK(fsc_pb_get(part, part_len, 1U, 0U, &part, &part_len, NULL));
+      CHECK(fsc_pb_get(part, part_len, 4U, 0U, &part, &part_len, NULL));
+      l->update_nanos = 0U;
+      (void)fsc_pb_get(part, part_len, 2U, 0U, NULL, NULL, &l->update_nanos);
+    }
     if (fsc_pb_get(msg, n, 5U, 0U, NULL, NULL, NULL)) l->filters++;
     if (!fsc_pb_get(msg, n, 2U, 0U, &change, &change_len, NULL)) continue;
     uint64_t type = 0U, id = 0U, nanos = 0U;
@@ -1125,6 +1133,142 @@ static void sf7_listen_reconnect(sf7_listen_t *l) {
 }
 
 static FEMU_TEST_NOINLINE void test_fs_listen_targets_resume(void) {
+  femu_i128_t boundary = fs_restore_tick((femu_i128_t){-1, UINT64_MAX - 1000U});
+  CHECK(boundary.hi == -1 && boundary.lo == UINT64_MAX);
+  boundary = fs_restore_tick((femu_i128_t){-1, UINT64_MAX - 999U});
+  CHECK(boundary.hi == 0 && boundary.lo == 0U);
+  boundary = fs_restore_tick((femu_i128_t){1, UINT64_MAX});
+  CHECK(boundary.hi == 2 && boundary.lo == 999U);
+  femu_i128_t wall = femu_i128_from_i64(1000), version = femu_i128_from_i64(2000);
+  CHECK(fs_restore_request_time(false, true, wall, version).lo == 2000U);
+  CHECK(fs_restore_request_time(true, false, wall, version).lo == 2000U);
+  CHECK(fs_restore_request_time(true, true, wall, version).lo == 1000U);
+  {
+    sf_ctx_t c;
+    sf_open(&c, FEMU_PROFILE_EMULATOR);
+    femu_slice_t name = femu_slice_from_cstr("scope"), rb;
+    femu_slice_t legacy = femu_slice_from_cstr(SF4_NAME "legacy/a");
+    femu_slice_t raw = femu_slice_from_cstr("{\"value\":\"012345678901234567890123456789\"}");
+    CHECK(femu_btree_upsert(&c.tree, legacy, raw, NULL) == FEMU_STORE_OK);
+    const char *paths[] = {FSC_DOCS "/r/a", "/v1/projects/p2/databases/(default)/documents/r/a",
+                           "/v1/projects/p1/databases/other/documents/r/a"};
+    for (size_t i = 0; i < 3; ++i) {
+      c.now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, (uint32_t)i * 100000U);
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", paths[i], "", "owner", "{}", &rb) == 200U);
+    }
+    CHECK(femu_services_checkpoint(&c.svc, name) == FEMU_STORE_OK);
+    femu_cow_btree_t staged;
+    femu_btree_fork_view(&c.tree, &staged);
+    femu_restore_clock_t clock = {c.now, c.now, &staged};
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+    extern void femu_test_fail_pipeline_allocation(unsigned site);
+    for (unsigned site = 18U; site <= 19U; ++site) {
+      uint64_t epoch = c.svc.stream_epoch;
+      femu_test_fail_pipeline_allocation(site);
+      CHECK(femu_services_restore(&c.svc, name, &clock) == FEMU_STORE_ERR_OOM);
+      CHECK(c.svc.stream_epoch == epoch);
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", paths[0], "", "owner", NULL, &rb) == 200U);
+      CHECK(fsc_has(rb, "2026-08-29T12:01:00Z"));
+      femu_btree_destroy(&staged);
+      femu_btree_fork_view(&c.tree, &staged);
+    }
+#endif
+    CHECK(femu_services_restore(&c.svc, name, &clock) == FEMU_STORE_OK);
+    femu_btree_adopt_fork(&c.tree, &staged);
+    CHECK(femu_btree_get(&c.tree, legacy, &rb) && femu_slice_eq(raw, rb));
+    for (size_t i = 0; i < 3; ++i) {
+      char stamp[64];
+      snprintf(stamp, sizeof stamp, "2026-08-29T12:01:00.%06uZ", (unsigned)i * 100U + 1U);
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", paths[i], "", "owner", NULL, &rb) == 200U);
+      CHECK(fsc_has(rb, stamp));
+    }
+    clock.staged = NULL;
+    uint64_t seq = c.svc.mutation_seq;
+    CHECK(femu_services_restore(&c.svc, name, &clock) == FEMU_STORE_OK);
+    CHECK(femu_services_restore(&c.svc, name, NULL) == FEMU_STORE_OK);
+    CHECK(c.svc.mutation_seq == seq + 2U);
+    sf_close(&c);
+  }
+  {
+    sf_ctx_t c;
+    sf_open(&c, FEMU_PROFILE_EMULATOR);
+    femu_slice_t name = femu_slice_from_cstr("services"), rb;
+    sf7_put(&c, "r/a", "\"n\":" SF7_I("1"));
+    CHECK(femu_services_checkpoint(&c.svc, name) == FEMU_STORE_OK);
+    CHECK(femu_services_restore(&c.svc, name, NULL) == FEMU_STORE_OK);
+    sf7_put(&c, "r/a", "\"n\":" SF7_I("2"));
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/r/a", "", "owner", NULL, &rb) == 200U);
+    CHECK(fsc_has(rb, "\"updateTime\":\"2026-08-29T12:01:00.000001Z\""));
+    sf_close(&c);
+  }
+  for (int wc = 0; wc < 2; wc++) for (int action = 0; action < 3; action++) for (int query = 0; query < 2; query++) {
+    sf_ctx_t c;
+    sf_open(&c, FEMU_PROFILE_EMULATOR);
+    sf7_put(&c, "r/a", "\"n\":" SF7_I("1"));
+    femu_slice_t name = femu_slice_from_cstr("baseline");
+    femu_cow_btree_t staged;
+    femu_btree_fork_view(&c.tree, &staged);
+    CHECK(femu_services_checkpoint(&c.svc, name) == FEMU_STORE_OK);
+    femu_restore_clock_t clock = {c.now, c.now, &staged};
+    if (action == 2) c.now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 500000U);
+    clock.current = c.now;
+    sf7_put(&c, "r/a", "\"n\":" SF7_I("2"));
+    sf7_listen_t l = {.c = &c};
+    l.ls = wc ? femu_services_wc_listen_stream_create(&c.svc) : femu_services_listen_stream_create(&c.svc);
+    const char *path = query ? "r" : "r/a";
+    sf7_listen_add(&l, "p1", 0U, path, query);
+    CHECK(l.documents == 1U && l.token_len[0] > 0U);
+    uint8_t token[64];
+    memcpy(token, l.token[0], l.token_len[0]);
+    int64_t before = l.last_nanos;
+    femu_services_listen_stream_destroy(l.ls);
+    if (!action) {
+      c.svc.jwt_secret_buf[0] ^= 1U;
+    } else {
+      CHECK(femu_services_restore(&c.svc, name, &clock) == FEMU_STORE_OK);
+      femu_btree_adopt_fork(&c.tree, &staged);
+      c.now = clock.restored;
+    }
+    l.ls = wc ? femu_services_wc_listen_stream_create(&c.svc) : femu_services_listen_stream_create(&c.svc);
+    sf7_listen_add(&l, "p1", 0U, path, query);
+    if (action) {
+      femu_slice_t rb;
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/r/a", "readTime=2026-08-29T12:01:00Z",
+                    "owner", NULL, &rb) == 200U);
+      CHECK(fsc_has(rb, "\"integerValue\":\"1\""));
+      CHECK(l.last_nanos == before + 1000);
+      CHECK(l.update_nanos == (uint64_t)l.last_nanos);
+    }
+    CHECK(l.resets == 1U && l.currents == 1U && l.documents == 1U);
+    CHECK(memcmp(token, l.token[0], l.token_len[0]) != 0);
+    sf7_listen_add(&l, "p1", 1U, path, query);
+    CHECK(l.documents == 1U && l.currents == 1U);
+    before = l.last_nanos;
+    femu_services_listen_stream_destroy(l.ls);
+    if (action) {
+      femu_slice_t rb;
+      CHECK(sf7_post(&c, ":commit", "owner", "{\"writes\":[{\"update\":{\"name\":\"" SF4_NAME "r/a\"},"
+                     "\"updateTransforms\":[{\"fieldPath\":\"ts\",\"setToServerValue\":\"REQUEST_TIME\"}]}]}", &rb) == 200U);
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/r/a", "", "owner", NULL, &rb) == 200U);
+      CHECK(fsc_has(rb, action == 1 ? "\"timestampValue\":\"2026-08-29T12:01:00.000003Z\""
+                                   : "\"timestampValue\":\"2026-08-29T12:01:00Z\""));
+      char read_at[80];
+      snprintf(read_at, sizeof read_at, "readTime=2026-08-29T12:01:00.%06uZ", (unsigned)(before / 1000));
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/r/a", read_at, "owner", NULL, &rb) == 200U);
+      CHECK(fsc_has(rb, "\"integerValue\":\"1\"") && fsc_has(rb, read_at + 9));
+      before += 1000;
+    }
+    CHECK(femu_services_reset_all(&c.svc));
+    CHECK(femu_btree_reset_state(&c.tree) == FEMU_STORE_OK);
+    sf7_put(&c, "r/a", "\"n\":" SF7_I("3"));
+    l.ls = wc ? femu_services_wc_listen_stream_create(&c.svc) : femu_services_listen_stream_create(&c.svc);
+    sf7_listen_add(&l, "p1", 0U, path, query);
+    CHECK(l.resets == 1U && l.documents == 1U && l.last_nanos > before);
+    CHECK(l.update_nanos == (uint64_t)l.last_nanos);
+    femu_services_listen_stream_destroy(l.ls);
+    femu_btree_destroy(&staged);
+    sf_close(&c);
+  }
   for (int strict = 0; strict <= 1; strict++) {
     sf_ctx_t c;
     sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);

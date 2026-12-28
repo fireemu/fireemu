@@ -2267,13 +2267,14 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
                         "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", ka);
         return;
       }
-      femu_restore_clock_t restore_clock = {femu_vclock_sample(&srv->clock, reading), srv->snap_clocks[cidx].instant};
+      femu_restore_clock_t restore_clock = {femu_vclock_sample(&srv->clock, reading), srv->snap_clocks[cidx].instant, NULL};
       /* The services go first: their restore can fail (their checkpoint is missing, or memory runs out while Auth
        * stages the store that replaces the project's) and then has changed nothing. The server's own store is
        * restored only after it, from a checkpoint and a name already found valid above, which cannot fail; so a
        * restore is whole or did not happen. */
       /* The named sessions keep their documents as they are now (`Scope::AllExcept`), staged first. */
       femu_cow_btree_t fs_next;
+      restore_clock.staged = &fs_next;
       bool fs_staged = femu_session_scope_stage_tree(&srv->store, &sname, &fs_next);
       if (fs_staged && !femu_session_scope_carry_named(&srv->services, FEMU_SESSION_TREE_FIRESTORE, &srv->store, &fs_next)) {
         femu_btree_destroy(&fs_next);

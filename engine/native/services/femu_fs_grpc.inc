@@ -4864,12 +4864,11 @@ static femu_svc_err_t listen_snapshot(femu_services_t *svc, femu_grpc_listen_str
   uint8_t packed[8], snapshot[8];
   femu_tx_pack_u64_be(packed, timeline->wc_version);
   listen_bind_tag(timeline->generation, packed, snapshot);
-  *version = femu_tx_unpack_u64_be(snapshot);
+  /* 同じ世代と書き込み回数でも別起動の再開トークンは受け付けない。 */
+  uint8_t boot_version[32];
+  femu_hmac_sha256(svc->jwt_secret, femu_slice_from_bytes(snapshot, sizeof snapshot), boot_version);
+  *version = femu_tx_unpack_u64_be(boot_version);
   if (ls->webchannel) {
-    /* Only the scope and MAC key survive a restart. Never skip a snapshot across boots. */
-    uint8_t boot_version[32];
-    femu_hmac_sha256(svc->jwt_secret, femu_slice_from_bytes(snapshot, sizeof snapshot), boot_version);
-    *version = femu_tx_unpack_u64_be(boot_version);
     memcpy(ls->wc_database_tag, ls->wc_database_identity, 8U);
   } else {
     listen_bind_tag(*version, ls->wc_database_identity, ls->wc_database_tag);

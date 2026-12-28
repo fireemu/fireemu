@@ -1209,6 +1209,9 @@ schedule_tlc_violation CelShared missing_retain Lifetime
 schedule_tlc_violation CelShared shared_counts Isolated
 schedule_tlc WorldKeyPool "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation WorldKeyPool reuse_key KeyUsedOnce
+schedule_tlc FirestoreRestore "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FirestoreRestore rewind Drained
+schedule_tlc_violation FirestoreRestore collision Drained
 # femu-registry-end
 if [ "$TLA_SELECTED" -eq 0 ]; then
   echo "verify-tla: shard $TLA_SHARD/$TLA_SHARDS holds none of the $TLA_ENTRIES registered configurations" >&2

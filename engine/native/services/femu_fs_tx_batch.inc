@@ -2383,6 +2383,10 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
   femu_btree_fork_view(svc->firestore_store, out_final_tree);
   femu_i128_t commit_ns = tx_empty_after_read ? tx->pinned_read_ns : next_firestore_commit_ns(svc, proj, db, now);
   femu_timestamp_t commit_ts = femu_services_i128_to_ts(commit_ns);
+  /* 復元で時計を戻しても、文書の版だけは巻き戻さない。 */
+  const femu_fs_timeline_t *request_db = fs_timeline_lookup(svc, proj, db);
+  femu_i128_t request_ns = fs_restore_request_time(svc->profile.kind == FEMU_PROFILE_EMULATOR,
+      request_db && request_db->restored_clock, femu_fs_micros_instant(now), commit_ns);
   bool actual_mut = false;
   /* Under the strict profile a caller the rules judge is answered by the rules before any precondition (reference
    * adapter-grpc `rules.rs` `authorize_writes`: every write is judged against its preview, the precondition only
@@ -2541,7 +2545,7 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
       const char *problem = NULL;
       if (!apply_field_transforms_ast(op->transforms,
                                       op->transform_count,
-                                      commit_ts,
+                                      femu_services_i128_to_ts(request_ns),
                                       &merged,
                                       arena,
                                       &staged[i].transform_results,
@@ -2647,7 +2651,7 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
           staged[i].rule_method,
           auth,
           false,
-          commit_ns,
+          request_ns,
           staged[i].had_existing ? &staged[i].before_doc.fields_map : NULL,
           inc_req,
           req_f,
