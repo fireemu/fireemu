@@ -435,7 +435,8 @@ test.describe("Firestore data browser", () => {
     await page.clock.pauseAt(new Date(Date.now() + 1000));
     await api(request, "POST", "control/v1/sessions/default/snapshots/reload-basis:restore", {});
     const afterRestore = (await api(request, "GET", documentPath)) as { updateTime: string };
-    expect(afterRestore.updateTime > beforeRestore.updateTime).toBe(true);
+    expect(afterRestore.updateTime).not.toBe(beforeRestore.updateTime);
+    expect(afterRestore.updateTime > restored.updateTime).toBe(true);
     await expect(editor.getByText(beforeRestore.updateTime, { exact: true })).toBeVisible();
     await page.getByTestId("document-save").click();
     const reloadDraft = page.getByTestId("document-reload-draft");
