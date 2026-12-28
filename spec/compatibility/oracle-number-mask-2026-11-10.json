@@ -5661,7 +5661,8 @@
         ]
       ],
       "postSha256": "5cafe30f48fc836a2d07ff89ee7dda8536308d0d4bbeb8416ec02ffb2133d86b",
-      "preSha256": "b441dad647b4082d61c42df1f2a110bb42111df8e46ba644740d835bcb97dc4b"
+      "preSha256": "b441dad647b4082d61c42df1f2a110bb42111df8e46ba644740d835bcb97dc4b",
+      "editedAfterCascade": true
     },
     "tools/compat-broad/fs-write-txn/test_txn_expiry_evidence.py": {
       "digestRewrites": [
@@ -5693,7 +5694,8 @@
         ]
       ],
       "postSha256": "797170429283c2f8281e01ab5ab921f15580bf4069c116b0b327cef8c39165b2",
-      "preSha256": "dd5781a972d73a193c689cacd9795c015d420bbedd1a141e882767d36ffd5aef"
+      "preSha256": "dd5781a972d73a193c689cacd9795c015d420bbedd1a141e882767d36ffd5aef",
+      "editedAfterCascade": true
     },
     "tools/compat-broad/production-admission/test_reservations.py": {
       "maskedOccurrences": 3,

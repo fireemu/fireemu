@@ -129,10 +129,10 @@ const INSTANT = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$/;
  * to 2026, so the rule separates the two without a list of key names. Transaction ids are
  * opaque on both sides. Programs with precision:true retain exact instants.
  */
-function normalize(value, key = "", precision = false) {
+function normalize(value, key = "") {
   if (typeof value === "string") {
     if (PROJECT !== RECORD_PROJECT) value = value.replaceAll(PROJECT, RECORD_PROJECT);
-    if (!precision && INSTANT.test(value) && Number(value.slice(0, 4)) >= 2026) return "<now>";
+    if (INSTANT.test(value) && Number(value.slice(0, 4)) >= 2026) return "<now>";
     if (key === "transaction") return "<txn>";
     // Page tokens are opaque and shaped differently by each side; a generated document id
     // is twenty alphanumerics that no seeded id in this corpus has.
@@ -140,11 +140,24 @@ function normalize(value, key = "", precision = false) {
     if (key === "name") return value.replace(/\/[A-Za-z0-9]{20}$/, "/<auto-id>");
     return value;
   }
-  if (Array.isArray(value)) return value.map((v) => normalize(v, key, precision));
+  if (Array.isArray(value)) return value.map((v) => normalize(v, key));
   if (value && typeof value === "object") {
-    return Object.fromEntries(
-      Object.entries(value).map(([k, v]) => [k, normalize(v, k, precision)]),
-    );
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, normalize(v, k)]));
+  }
+  return value;
+}
+
+function normalizePrecision(value, key = "") {
+  if (typeof value === "string") {
+    if (PROJECT !== RECORD_PROJECT) value = value.replaceAll(PROJECT, RECORD_PROJECT);
+    if (key === "transaction") return "<txn>";
+    if (key === "nextPageToken") return "<token>";
+    if (key === "name") return value.replace(/\/[A-Za-z0-9]{20}$/, "/<auto-id>");
+    return value;
+  }
+  if (Array.isArray(value)) return value.map((v) => normalizePrecision(v, key));
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, normalizePrecision(v, k)]));
   }
   return value;
 }
@@ -319,7 +332,11 @@ async function step(spec, raw, precision, owned) {
   if (owned && response.ok && spec.method === "POST" && body?.name && body.createTime)
     rememberCreate(owned, request, body);
   return {
-    recorded: { status: response.status, code: "OK", body: normalize(body, "", precision) },
+    recorded: {
+      status: response.status,
+      code: "OK",
+      body: precision ? normalizePrecision(body) : normalize(body),
+    },
     raw: body,
   };
 }

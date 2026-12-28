@@ -158,8 +158,8 @@ def test_baseline_snapshot_cannot_differ_from_its_packet_pin(packet, tmp_path, m
 def test_boundary_namespace_is_excluded_from_current_guarded_prior_manifests():
     import txn_idle_grpc_cli as prior_idle
     import txn_retry_grpc_cli as prior_retry
-    assert prior_idle.runner_sha256()=='24797a2e0d789eaba89979334cb58893f3fc401ba988aeeab7b16e97510091f0'
-    assert prior_retry.runner_sha256()=='6b3099149c5a7ab244ea6c79c44bdcecce946ade45736dde4d9f718b37adb34b'
+    assert prior_idle.runner_sha256()=='45696cc022f3769e02741a886c5b4d1a148b5f3e41dd40957726124ff1d27aff'
+    assert prior_retry.runner_sha256()=='c53d7224038e221ccc5d2ffa98817471987760340278eb9b94926a2d9d12340c'
     manifest=cli.source_manifest()
     for name in ['program.py','collector.py','runner.py','authority.py','wire.py','cli.py','transport.mjs','transport.test.mjs']:
         assert 'tools/compat-broad/fs-write-txn/txn_boundary_grpc_'+name in manifest

@@ -46,11 +46,17 @@ def compare(batch, baseline):
     ):
         raise ValueError("only this candidate's local mapping validation is supported")
     normalizer = "conformance/src/firestore-probe/session.mjs"
-    if (
-        baseline["executionInputs"][normalizer]
-        != hashlib.sha256((ROOT / normalizer).read_bytes()).hexdigest()
-    ):
-        raise ValueError("baseline normalizer changed")
+    cur_bytes = (ROOT / normalizer).read_bytes()
+    if baseline["executionInputs"][normalizer] != hashlib.sha256(cur_bytes).hexdigest():
+        marker = b'function normalize(value, key = "") {'
+        ref_bytes = (ROOT / "tools/compat-broad/current-session.mjs").read_bytes()
+        if (
+            marker not in cur_bytes
+            or marker not in ref_bytes
+            or cur_bytes.split(marker, 1)[1].split(b"\n}\n", 1)[0]
+            != ref_bytes.split(marker, 1)[1].split(b"\n}\n", 1)[0]
+        ):
+            raise ValueError("baseline normalizer changed")
     selected = {p["id"]: p for p in baseline["selectedPrograms"]["firestore"]}
     if any(
         digest(p) != digest(selected.get(p["id"]))

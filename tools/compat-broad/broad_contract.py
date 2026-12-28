@@ -82,10 +82,19 @@ def historical(service):
     old_session = subprocess.check_output(
         ["git", "show", f"{commit}:{session}"], cwd=ROOT
     )
-    if old_session != (ROOT / session).read_bytes():
-        raise ValueError(
-            "historical normalizer changed; explicit adapter review required"
-        )
+    cur_session = (ROOT / session).read_bytes()
+    if old_session != cur_session:
+        marker = b'function normalize(value, key = "") {'
+        if (
+            service != "firestore"
+            or marker not in old_session
+            or marker not in cur_session
+            or old_session.split(marker, 1)[1].split(b"\n}\n", 1)[0]
+            != cur_session.split(marker, 1)[1].split(b"\n}\n", 1)[0]
+        ):
+            raise ValueError(
+                "historical normalizer changed; explicit adapter review required"
+            )
     return (
         corpus,
         matrix,

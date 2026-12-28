@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 # digest pairs that followed. The record is pinned here by its own sha256, and a frozen file may differ from the
 # anchor only by exactly those substitutions (see `rebuild`); the record's postSha256 is never trusted.
 REBIND_RECORD = "spec/compatibility/oracle-number-mask-2026-11-10.json"
-REBIND_RECORD_SHA256 = "d0b8d3ee7487cf599034de0b1df79f251195a83682ccb5640b5164cd2a8269bf"
+REBIND_RECORD_SHA256 = "631bf669fc93b1928141a8d0f2c4135d85d3393f2b7a3d9a0813c826613cebda"
 PLACEHOLDER = b"<project-number>"
 NUMBER_LENGTH = 12
 HEX64 = re.compile(r"[0-9a-f]{64}")

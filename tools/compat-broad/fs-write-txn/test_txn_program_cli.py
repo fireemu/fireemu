@@ -241,8 +241,8 @@ def test_the_prior_families_manifests_are_unchanged_by_the_shared_graph():
     boundary = importlib.import_module("txn_boundary_grpc_cli")
     prior_idle = importlib.import_module("txn_idle_grpc_cli")
     prior_retry = importlib.import_module("txn_retry_grpc_cli")
-    assert prior_idle.runner_sha256() == "24797a2e0d789eaba89979334cb58893f3fc401ba988aeeab7b16e97510091f0"
-    assert prior_retry.runner_sha256() == "6b3099149c5a7ab244ea6c79c44bdcecce946ade45736dde4d9f718b37adb34b"
+    assert prior_idle.runner_sha256() == "45696cc022f3769e02741a886c5b4d1a148b5f3e41dd40957726124ff1d27aff"
+    assert prior_retry.runner_sha256() == "c53d7224038e221ccc5d2ffa98817471987760340278eb9b94926a2d9d12340c"
     assert not any("txn_program" in path for path in boundary.source_manifest())
 
 
