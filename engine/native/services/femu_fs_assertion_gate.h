@@ -80,9 +80,10 @@ static inline bool femu_fs_assertion_route(bool assertion, bool read, bool liste
 }
 
 static inline bool femu_fs_assertion_sid(bool session, bool request, bool listen)
-  _ensures(return == (session == request && (!session || listen)))
+  _ensures(return == (session == request))
 {
-  return session == request && (!request || listen);
+  (void)listen;
+  return session == request;
 }
 
 static inline bool femu_fs_assertion_listen(bool assertion, bool worker)

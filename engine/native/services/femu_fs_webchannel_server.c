@@ -216,6 +216,7 @@ typedef struct {
   size_t opening_token_count;
   bool worker_firestore;
   bool assertion_session;
+  bool assertion_write_handshaken;
   bool app_bound;
   size_t app_id_len;
   uint8_t app_id[FEMU_APPCHECK_MAX_APP_ID_BYTES];
@@ -434,6 +435,17 @@ static bool wc_listen_deliver(void *ctx, femu_wc_hub_t *hub, femu_wc_session_t *
   bool write = femu_wc_session_kind(s) == FEMU_WC_WRITE;
   uint32_t action = femu_wc_schedule_write(write, write && listen->write != NULL);
   if (action != FEMU_WC_USE_LISTEN) {
+    if (listen->assertion_session) {
+      if (!listen->assertion_write_handshaken) {
+        listen->assertion_write_handshaken = true;
+        (void)femu_wc_session_push(hub, s, femu_slice_from_cstr("[{\"streamToken\":\"Cg==\",\"streamId\":\"assertion-ro\"}]"),
+                                   now_ms);
+      } else {
+        femu_wc_session_fail(hub, s, FEMU_GRPC_FAILED_PRECONDITION, FEMU_FS_ASSERTION_ERROR, now_ms);
+      }
+      femu_arena_destroy(&arena);
+      return true;
+    }
     if (action == FEMU_WC_OPEN_WRITE) {
       listen->write = femu_services_write_stream_create(&st->srv->services);
       listen->check.operation = "Write";
@@ -518,7 +530,7 @@ void femu_fs_webchannel_abort(femu_server_t *srv, const femu_slice_t *project, c
   if (!st) return;
   wc_abort_ctx_t scope = {project, database, monotonic_ms(), assertion_only};
   femu_wc_visit_sessions(st->hub, FEMU_WC_LISTEN, wc_abort_listen, &scope);
-  if (!assertion_only) femu_wc_visit_sessions(st->hub, FEMU_WC_WRITE, wc_abort_listen, &scope);
+  femu_wc_visit_sessions(st->hub, FEMU_WC_WRITE, wc_abort_listen, &scope);
 }
 
 static void wc_count_listener(void *ctx, femu_wc_hub_t *hub, femu_wc_session_t *session) {

@@ -2858,7 +2858,7 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
   bool post = femu_fs_assertion_method(options, supplied, FEMU_FS_ASSERTION_MATCH(requested, "POST"),
                                        FEMU_FS_ASSERTION_MATCH(req->method, "POST"));
   bool read = pe == FEMU_WIRE_OK && FEMU_FS_ASSERTION_REST_METHODS(rp, get, post);
-  if (!femu_fs_assertion_route(assertion, read, channel && listen && (get || post))) {
+  if (!femu_fs_assertion_route(assertion, read, channel && (listen || req->query_raw.len > 0U) && (get || post))) {
     femu_http_header_t cors[FEMU_CORS_MAX_HEADERS];
     size_t count = with_cors_headers(cors, request_origin(req));
     send_http1_slice(srv, c, 400U, "Bad Request", "application/json", cors, count,

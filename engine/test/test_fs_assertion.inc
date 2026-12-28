@@ -286,7 +286,7 @@ static FEMU_TEST_NOINLINE void test_fs_assertion_decisions(void) {
     CHECK(femu_fs_assertion_restart(a,w,x,strict,refuse,aggregate) == ((b & 31) == 23 ? 2U : b == 63 ? 1U : 0U));
     CHECK(femu_fs_assertion_cancel(a,w,x,strict,refuse) == ((b & 31) == 15 || (b & 31) == 23));
     CHECK(femu_fs_assertion_route(a,w,x) == ((b & 7) != 1));
-    CHECK(femu_fs_assertion_sid(a,w,x) == ((b & 3) == 0 || (b & 7) == 7));
+    CHECK(femu_fs_assertion_sid(a,w,x) == (a == w));
     CHECK(femu_fs_assertion_listen(a,w) == ((b & 3) == 1));
     unsigned first = 0;
     for (unsigned i = 0; i < 6 && !first; i++) if (b & (1U << i)) first = i + 1;
