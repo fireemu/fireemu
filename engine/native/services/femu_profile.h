@@ -179,6 +179,7 @@ typedef struct {
   bool firestore_enterprise;                /* Configured gateway edition, independent of Admin catalog rows. */
   bool enforce_limits;                       /* Firestore: a Standard limit refuses rather than reports */
   femu_slice_t firestore_location;           /* `firestore.location` (default `"nam5"`, strict v2 CloudEvents) */
+  bool firestore_assertion_port;
   femu_missing_indexes_t missing_indexes;    /* Firestore: a missing composite index */
   femu_undeclared_buckets_t undeclared_buckets; /* Storage */
   bool storage_cors_unlisted_none;           /* Storage: no CORS for an unlisted bucket (productionExact) */
@@ -375,6 +376,6 @@ bool femu_profile_development_defaults_json(const femu_profile_t *p, femu_arena_
 
 /* The body of `GET /v1/capabilities`: the reference's `version`, `profile`, `productionExact` and
  * `developmentDefaults`, beside this build's own feature flags, members in name order. */
-bool femu_profile_capabilities_json(const femu_profile_t *p, femu_arena_t *arena, femu_slice_t *out);
+bool femu_profile_capabilities_json(const femu_profile_t *p, uint16_t assertion_port, femu_arena_t *arena, femu_slice_t *out);
 
 #endif

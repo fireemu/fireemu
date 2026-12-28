@@ -1,0 +1,12 @@
+Profile	Exact	Setting	Port	RPC	Auth
+strict	false	default	main	RunQuery	owner
+strict	true	default	main	RunQuery	owner
+strict	true	true	assertion	RunQuery	owner
+strict	false	true	assertion	RunAggregationQuery	owner
+strict	false	true	assertion	RunQuery+newTransaction	owner
+strict	false	true	assertion	RunQuery+explain	owner
+strict	false	true	assertion	Commit	owner
+strict	false	true	assertion	GetDocument	user
+strict	false	true	assertion	Listen	user
+strict	false	true	worker	RunQuery	owner
+strict	false	true	main	RunQuery	owner

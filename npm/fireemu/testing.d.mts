@@ -336,6 +336,12 @@ export interface TestWorldSnapshots {
 }
 
 export interface TestWorldFirestore {
+  /** Read-only loopback listener for queries without composite indexes. Null when disabled or Firestore is absent. */
+  readonly assertAddress: Readonly<{ host: string; port: number }> | null;
+  /** Host and port for the current generation, independent of the application endpoint. */
+  readonly assertHost: string | null;
+  /** Throws if the listener is disabled or FIRESTORE_EMULATOR_HOST points elsewhere. */
+  readonly assertSettings: () => { host: string; ssl: false };
   /**
    * Lists missing composite indexes recorded under the `strict` profile (both `refuse` and
    * `report` modes). Rejects with HTTP 409 `FAILED_PRECONDITION` under the `emulator` profile

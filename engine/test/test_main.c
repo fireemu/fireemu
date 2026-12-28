@@ -32681,6 +32681,7 @@ static FEMU_TEST_NOINLINE void test_http1_origin_live(void) {
 #include "test_world_clone.inc"
 #include "test_diag_bundle.inc"
 #include "test_world_clone_isolated.inc"
+#include "test_fs_assertion.inc"
 /* Coverage suites other than auth_providers are compiled in `test_tu_cov.c`. */
 #include "test_cov_auth_providers.inc"
 
@@ -33237,6 +33238,11 @@ void test_google_json(void);
   FEMU_TEST_SUITES_STRICT_FIRESTORE_5(X) \
   FEMU_TEST_SUITES_STRICT_FIRESTORE_6(X) \
   FEMU_TEST_SUITES_STRICT_FIRESTORE_7(X) \
+  X(test_fs_assertion_live) \
+  X(test_fs_assertion_decisions) \
+  X(test_fs_assertion_port) \
+  X(test_fs_assertion_allowlist) \
+  X(test_fs_assertion_pict) \
   FEMU_TEST_SUITES_FS_WEBCHANNEL(X) \
   FEMU_TEST_SUITES_LARGE_RESPONSES(X) \
   FEMU_TEST_SUITES_STRICT_STORAGE(X) \

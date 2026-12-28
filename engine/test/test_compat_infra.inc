@@ -1036,7 +1036,7 @@ static FEMU_TEST_NOINLINE void test_compat_infra_server_profile(void) {
     femu_arena_t arena;
     CHECK(femu_arena_init(&arena, 16384U));
     femu_slice_t want;
-    CHECK(femu_profile_capabilities_json(&srv.services.profile, &arena, &want));
+    CHECK(femu_profile_capabilities_json(&srv.services.profile, srv.assert_bound_firestore_port, &arena, &want));
     CHECK(strlen(body) == want.len && memcmp(body, want.ptr, want.len) == 0);
     femu_json_val_t root;
     CHECK(femu_json_parse(want, &arena, &root) == FEMU_JSON_OK && root.kind == FEMU_JSON_OBJECT);

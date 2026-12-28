@@ -23,6 +23,7 @@ firestore.location
 firestore.indexFile
 firestore.textIndexDefinitionFile
 firestore.enforceLimits
+firestore.assertionPort
 firestore.listenStreamLifetime
 firestore.ttlSweepIntervalSeconds
 firestore.history.maxVersionsPerPath

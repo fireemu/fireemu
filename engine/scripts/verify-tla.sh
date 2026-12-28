@@ -702,6 +702,8 @@ schedule_tlc_violation FsWebChannelResume blocked NoPausedDispatch
 schedule_tlc_violation FsWebChannelResume budget BoundedBatch
 schedule_tlc FsHttpBodyDrain "$TLC_WORKERS_LIGHT"
 schedule_tlc HttpPipelineEof "$TLC_WORKERS_LIGHT"
+schedule_tlc FsAssertionIsolation "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FsAssertionIsolation shared Isolation
 schedule_tlc FsBatchGetClock "$TLC_WORKERS_LIGHT"
 schedule_tlc FsWebChannelBody "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FsWebChannelBody end_at_head SessionEffects

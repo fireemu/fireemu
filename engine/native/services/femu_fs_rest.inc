@@ -2048,7 +2048,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
   femu_cel_auth_t auth;
   bool admin_bypass = false;
   femu_svc_err_t auth_err = FEMU_SVC_ERR_UNAUTHENTICATED;
-  bool firestore = http_request_is_firestore(req->path_raw.len ? req->path_raw.ptr : (const uint8_t *)"", req->path_raw.len);
+  bool firestore = req->path_raw.len && http_request_is_firestore(req->path_raw.ptr, req->path_raw.len);
   femu_json_val_t fs_body;
   memset(&fs_body, 0, sizeof(fs_body));
   if (firestore) {
@@ -2071,9 +2071,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
     rp_err = svc->pre_parsed_rp_err;
     rp.segment_count = pre->segment_count;
     rp.custom_method = pre->custom_method;
-    if (pre->segment_count > 0U) {
-      memcpy(rp.segments, pre->segments, pre->segment_count * sizeof(rp.segments[0]));
-    }
+    memcpy(rp.segments, pre->segments, pre->segment_count * sizeof(rp.segments[0]));
     if (pre->segment_count < sizeof(rp.segments) / sizeof(rp.segments[0])) {
       rp.segments[pre->segment_count] = femu_slice_from_bytes(NULL, 0U);
     }
@@ -2081,6 +2079,19 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
     rp_err = femu_rest_split_and_decode_path(req->path_raw, arena, &rp);
   } else {
     rp.segment_count = 0U;
+  }
+  if (svc->assertion_firestore) {
+    femu_slice_t unused;
+    bool allowed = firestore && rp_err == FEMU_WIRE_OK && FEMU_FS_ASSERTION_REST(req, rp) &&
+                   qp.count == femu_svc_count_qparams(req->query_raw);
+    bool tx = fs_jget(&fs_body, "transaction") || femu_svc_get_qparam(&qp, "transaction", &unused);
+    bool begin = fs_jget(&fs_body, "newTransaction") || fs_jget(&fs_body, "new_transaction") ||
+                 femu_svc_get_qparam(&qp, "newTransaction", &unused) || femu_svc_get_qparam(&qp, "new_transaction", &unused);
+    bool explain = fs_jget(&fs_body, "explainOptions") || fs_jget(&fs_body, "explain_options") ||
+                   femu_svc_get_qparam(&qp, "explainOptions", &unused) || femu_svc_get_qparam(&qp, "explain_options", &unused);
+    if (!femu_fs_assertion_read(allowed, tx, begin, explain))
+      return reply_json_err(arena, 400U, "Bad Request", "FAILED_PRECONDITION", FEMU_FS_ASSERTION_ERROR,
+                            out_status, out_reason, out_content_type, out_body);
   }
   if (rp_err != FEMU_WIRE_OK && rp_err != FEMU_WIRE_ERR_OOM && memchr(req->path_raw.ptr, '%', req->path_raw.len) &&
       fs_reply_path_decode_error(req, svc->profile.kind == FEMU_PROFILE_STRICT, &rp, &rp_err, arena,

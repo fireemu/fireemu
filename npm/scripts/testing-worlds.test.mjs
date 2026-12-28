@@ -1718,7 +1718,6 @@ test('a world that runs Functions is cloned only without them', native, async t 
   const source = await mkdtemp(join(tmpdir(), 'fireemu-clone-functions-'));
   t.after(() => rm(source, { recursive: true, force: true }));
   await writeFile(join(source, 'package.json'), JSON.stringify({ main: 'index.cjs' }));
-  await installFixtureExpress(source);
   await writeFile(join(source, 'index.cjs'), "const api=(req,res)=>res.end('ok');api.__endpoint={platform:'gcfv2',httpsTrigger:{}};module.exports={api};");
   await withTestWorld({ ...options, functionsSource: source, services: ['auth', 'firestore', 'functions'], clock: { timers: 'virtual' } }, async world => {
     await writeValue(world, 'items/shared', 'seed');
@@ -1726,6 +1725,8 @@ test('a world that runs Functions is cloned only without them', native, async t 
     await withClonedWorld(world, { functions: 'none' }, async clone => {
       assert.equal(await readValue(clone, 'items/shared'), 'seed');
       assert.equal(clone.endpoints.functions, undefined);
+      assert.ok(clone.firestore.assertHost);
+      assert.notEqual(clone.firestore.assertHost, world.firestore.assertHost);
       assert.equal((await clone.clock.advanceAndSettle({ seconds: 1 })).timers, undefined);
     });
     assert.equal(await (await fetch(`${world.endpoints.functions.url}/${world.projectId}/us-central1/api`)).text(), 'ok');
@@ -1736,7 +1737,6 @@ test('clones with Functions of their own run them on their own data, clock and p
   const source = await mkdtemp(join(tmpdir(), 'fireemu-clone-isolated-'));
   t.after(() => rm(source, { recursive: true, force: true }));
   await writeFile(join(source, 'package.json'), JSON.stringify({ main: 'index.cjs' }));
-  await installFixtureExpress(source);
   await writeFile(join(source, 'index.cjs'), `
 const documents = \`http://\${process.env.FIRESTORE_EMULATOR_HOST}/v1/projects/\${process.env.GCLOUD_PROJECT}/databases/(default)/documents\`;
 const copy = async () => {
@@ -1746,7 +1746,7 @@ const copy = async () => {
 };
 copy.__endpoint = { platform: 'gcfv2', eventTrigger: { eventType: 'google.cloud.firestore.document.v1.written', retry: false,
   eventFilters: { database: '(default)', namespace: '(default)' }, eventFilterPathPatterns: { document: 'items/{id}' } } };
-const look = (req, res) => res.json({ pid: process.pid, now: Date.now() });
+const look = (req, res) => res.json({ pid: process.pid, now: Date.now(), workerHost: process.env.FIRESTORE_EMULATOR_HOST });
 look.__endpoint = { platform: 'gcfv2', httpsTrigger: {} };
 module.exports = { copy, look };
 `);
@@ -1771,6 +1771,13 @@ module.exports = { copy, look };
     // The timers of the clone's worker are known to be virtual, so the move also runs them.
     assert.ok((await a.clock.advanceAndSettle({ seconds: 3600 })).timers);
     const seen = await Promise.all(all.map(look));
+    const assertions = new Set(all.map(entry => entry.firestore.assertHost));
+    assert.equal(assertions.size, 3);
+    assert.ok(!assertions.has(null));
+    for (const { workerHost } of seen) {
+      assert.ok(workerHost);
+      assert.ok(!assertions.has(workerHost));
+    }
     pids.push(...seen.map(entry => entry.pid));
     assert.equal(new Set(pids).size, 3);
     assert.deepEqual(seen.map(entry => entry.now - seen[0].now), [0, 3_600_000, 0]);

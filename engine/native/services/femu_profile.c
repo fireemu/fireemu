@@ -56,6 +56,7 @@ void femu_profile_set(femu_profile_t *p, femu_profile_kind_t kind) {
   uint8_t mode = femu_profile_default_mode(strict, false);
   p->kind = kind;
   p->enforce_limits = strict;
+  p->firestore_assertion_port = false;
   p->missing_indexes = strict ? FEMU_MISSING_INDEXES_REFUSE : FEMU_MISSING_INDEXES_REPORT;
   p->undeclared_buckets = (femu_undeclared_buckets_t)mode;
   p->storage_cors_unlisted_none = false;
@@ -250,11 +251,15 @@ bool femu_profile_development_defaults_json(const femu_profile_t *p, femu_arena_
   return put_development_defaults(p, buf, sizeof(buf), &len) && finish(arena, buf, len, out);
 }
 
-bool femu_profile_capabilities_json(const femu_profile_t *p, femu_arena_t *arena, femu_slice_t *out) {
+bool femu_profile_capabilities_json(const femu_profile_t *p, uint16_t assertion_port, femu_arena_t *arena, femu_slice_t *out) {
   char buf[FEMU_PROFILE_JSON_CAP] = {0};
   size_t len = 0U;
+  char assertion[80] = "";
+  if (assertion_port != 0U) {
+    (void)snprintf(assertion, sizeof(assertion), ",\"firestoreAssertHost\":\"127.0.0.1:%u\"", (unsigned)assertion_port);
+  }
   bool ok = put(buf, sizeof(buf), &len, "{\"developmentDefaults\":") &&
-            put_development_defaults(p, buf, sizeof(buf), &len) &&
+            put_development_defaults(p, buf, sizeof(buf), &len) && put(buf, sizeof(buf), &len, assertion) &&
             put(buf, sizeof(buf), &len, ",\"functions\":true,\"h2cGrpc\":true,\"productionExact\":") &&
             put(buf, sizeof(buf), &len, femu_profile_switch_text(p->production_exact)) &&
             put(buf, sizeof(buf), &len, ",\"profile\":\"") && put(buf, sizeof(buf), &len, femu_profile_name(p->kind)) &&

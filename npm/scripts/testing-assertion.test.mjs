@@ -1,0 +1,186 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { connect } from 'node:http2';
+import test from 'node:test';
+import { withTestWorld } from '../fireemu/testing.mjs';
+import { normalizeInlineConfig } from '../fireemu/testing-config.mjs';
+
+const binaryPath = process.env.FIREEMU_TEST_BINARY;
+const native = { skip: !binaryPath, timeout: 30000 };
+const options = { binaryPath, projectId: 'demo-assertion', services: ['firestore'], config: false };
+const root = '/v1/projects/demo-assertion/databases/(default)/documents';
+const query = { structuredQuery: { from: [{ collectionId: 'items' }], orderBy: ['a','b'].map(fieldPath => ({ field: { fieldPath }, direction: 'ASCENDING' })) } };
+const request = (host, path, method = 'GET', body) => fetch('http://' + host + path, {
+  method, headers: { authorization: 'Bearer owner', 'content-type': 'application/json' }, body: JSON.stringify(body),
+});
+
+test('assertionPort alone identifies a fireemu configuration', () => {
+  assert.deepEqual(normalizeInlineConfig({firestore:{assertionPort:false}}), {schemaVersion:1,firestore:{assertionPort:false}});
+});
+
+test('the assertion address is private, generation-aware and guarded against SDK overrides', native, async () => {
+  await withTestWorld(options, async world => {
+    const api = world.firestore;
+    const main = world.environment.FIRESTORE_EMULATOR_HOST;
+    const host = api.assertHost;
+    assert.match(host, /^127\.0\.0\.1:[1-9]\d*$/);
+    assert.deepEqual(api.assertAddress, {host:'127.0.0.1', port:Number(host.split(':')[1])});
+    assert.notEqual(main, host);
+    assert.equal((await world.control('GET','/v1/capabilities')).firestoreAssertHost, host);
+    const saved = process.env.FIRESTORE_EMULATOR_HOST;
+    try {
+      delete process.env.FIRESTORE_EMULATOR_HOST;
+      assert.deepEqual(api.assertSettings(), {host, ssl:false});
+      process.env.FIRESTORE_EMULATOR_HOST = host;
+      assert.deepEqual(api.assertSettings(), {host, ssl:false});
+      for (const value of [main, '']) {
+        process.env.FIRESTORE_EMULATOR_HOST = value;
+        assert.throws(() => api.assertSettings(), /FIRESTORE_EMULATOR_HOST/);
+      }
+    } finally {
+      if (saved === undefined) delete process.env.FIRESTORE_EMULATOR_HOST;
+      else process.env.FIRESTORE_EMULATOR_HOST = saved;
+    }
+    const injected = {};
+    const restore = world.injectEnv(injected);
+    let browser;
+    await world.wireBrowser({addInitScript(_, args) { browser = args.payload; }});
+    const child = await world.run(process.execPath, ['-e','console.log(JSON.stringify(process.env))']);
+    for (const target of [world.endpoints, world.environment, injected, browser, JSON.parse(child.stdout)]) {
+      assert.ok(!JSON.stringify(target).includes(host));
+      assert.ok(!JSON.stringify(target).includes('"port":'+api.assertAddress.port));
+    }
+    assert.equal(injected.FIRESTORE_EMULATOR_HOST, main);
+    restore();
+    const clone = await world.clone();
+    const sibling = clone.firestore.assertHost;
+    assert.match(sibling, /^127\.0\.0\.1:\d+$/);
+    assert.notEqual(host, sibling);
+    assert.ok((await request(main, root+'/items/a', 'PATCH', {fields:{}})).ok);
+    assert.equal((await request(host, root+'/items/a')).status, 200);
+    assert.equal((await request(sibling, root+'/items/a')).status, 404);
+    await clone.reset({mode:'restart'});
+    assert.equal(clone.firestore.assertHost, sibling);
+    assert.equal((await clone.control('GET','/v1/capabilities')).firestoreAssertHost, sibling);
+    await clone.dispose();
+    await world.reset({mode:'restart'});
+    assert.equal((await request(api.assertHost, root+'/items/a')).status, 404);
+    assert.equal(api.assertHost, '127.0.0.1:'+api.assertAddress.port);
+    assert.equal((await world.control('GET','/v1/capabilities')).firestoreAssertHost, api.assertHost);
+  });
+});
+
+test('assertion listener selection respects profile, explicit settings and service selection', native, async () => {
+  for (const [config, enabled] of [
+    [{productionExact:true}, false], [{productionExact:true, firestore:{assertionPort:true}}, true],
+    [{firestore:{assertionPort:false}}, false], [{profile:'emulator'}, false],
+    [{profile:'emulator',firestore:{assertionPort:true}}, true],
+  ]) {
+    await withTestWorld({...options,config}, async ({firestore}) => {
+      if (enabled) assert.match(firestore.assertHost, /^127\.0\.0\.1:\d+$/);
+      else {
+        assert.equal(firestore.assertHost, null);
+        assert.equal(firestore.assertAddress, null);
+        assert.throws(() => firestore.assertSettings(), /disabled.*firestore\.assertionPort/);
+      }
+    });
+  }
+  await withTestWorld({...options,services:['auth']}, async world => assert.equal(world.firestore.assertAddress, null));
+});
+
+test('only the assertion listener skips missing indexes and it rejects mutations and streaming RPCs', native, async () => {
+  await withTestWorld(options, async world => {
+    const host = world.firestore.assertHost;
+    const main = world.environment.FIRESTORE_EMULATOR_HOST;
+    assert.ok((await request(host, root+':runQuery', 'POST', query)).ok);
+    assert.deepEqual((await world.firestore.missingIndexes()).missingIndexes, []);
+    await Promise.all(Array.from({length:8}, async (_, i) => {
+      const response = await request(i%2 ? host : main, root+':runQuery', 'POST', query);
+      assert.equal(response.status, i%2 ? 200 : 400);
+      if (!(i%2)) assert.match(await response.text(), /The query requires an index/);
+    }));
+    assert.equal((await world.firestore.missingIndexes()).missingIndexes.length, 1);
+    for (const [method,path] of [['POST',root+':commit'],['DELETE','/emulator'+root],['GET',root.replace('/documents','/collectionGroups/items/indexes')],
+      ['PUT','/emulator/v1/projects/demo-assertion:securityRules'],['POST','/google.firestore.v1.Firestore/Listen/channel'],['GET','/']]) {
+      const res = await request(host,path,method,method==='GET'?undefined:{});
+      assert.equal(res.status,400,path);
+      assert.match(await res.text(), /read-only/);
+    }
+    const client = connect('http://'+host);
+    try {
+      const call = async (rpc, message = Buffer.alloc(0)) => {
+        const stream = client.request({':method':'POST',':path':'/google.firestore.'+rpc,'content-type':'application/grpc',te:'trailers'});
+        return new Promise((resolve,reject) => {
+          stream.on('trailers',resolve).on('error',reject);
+          stream.resume();
+          const header = Buffer.alloc(5);
+          header.writeUInt32BE(message.length, 1);
+          stream.end(Buffer.concat([header, message]));
+        });
+      };
+      const name = Buffer.from(root.slice(4)+'/items/missing');
+      const get = Buffer.concat([Buffer.from([10,name.length]),name]);
+      const responses = await Promise.all([call('v1.Firestore/GetDocument',get),
+        call('v1.Firestore/GetDocument',Buffer.concat([get,Buffer.from([26,0])]))]);
+      assert.deepEqual(responses.map(headers => headers['grpc-status']), ['7','9']);
+      for (const rpc of ['v1.Firestore/Listen','v1.Firestore/Write','v1.Firestore/Commit','admin.v1.FirestoreAdmin/ListIndexes']) {
+        const headers = await call(rpc);
+        assert.equal(headers['grpc-status'],'9');
+        assert.match(decodeURIComponent(headers['grpc-message']), /read-only/);
+      }
+    } finally { client.destroy(); }
+  });
+});
+
+test('standalone exec publishes the opt-in assertion host only in the ready descriptor', native, async t => {
+  const cwd = await mkdtemp(join(tmpdir(),'fireemu-assert-cli-'));
+  t.after(() => rm(cwd,{recursive:true,force:true}));
+  const config = join(cwd,'fireemu.toml');
+  const ready = join(cwd,'ready.json');
+  // Neither valueless flag may consume the other flag or the config path in the first CLI pass.
+  await writeFile(config,'schemaVersion=1\nfirestore.assertionPort=1\n');
+  const invalid = spawnSync(binaryPath, ['up','--no-config-discovery','--firestore-assertion-port','--owner-stdin',
+    '--config',config,'--only','firestore','--firestore-port','0','--http-port','0','--hub-port','0','--logging-port','0'],
+    {cwd, encoding:'utf8', input:''});
+  assert.notEqual(invalid.status, 0);
+  assert.match(invalid.stderr, /firestore\.assertionPort must be a boolean/);
+  let refusal;
+  for (const [setting, flag, enabled] of [['',false,false],['false',true,true],['true',false,true]]) {
+    await writeFile(config,'schemaVersion=1\nprofile="strict"\nproductionExact=true\nnetwork.allowNonLoopbackHosts=true\n'+(setting?'firestore.assertionPort='+setting+'\n':''));
+    const script = `
+      const assert = require('node:assert/strict');
+      const ready = JSON.parse(require('node:fs').readFileSync(process.argv[1]));
+      assert.equal(Boolean(ready.firestoreAssertHost), process.argv[2]==='true');
+      assert.equal(ready.environment.FIRESTORE_EMULATOR_HOST, process.env.FIRESTORE_EMULATOR_HOST);
+      if (ready.firestoreAssertHost) {
+        assert.match(ready.firestoreAssertHost, /^127[.]0[.]0[.]1:[0-9]+$/);
+        assert.ok(!Object.values(process.env).includes(ready.firestoreAssertHost));
+      }
+      (async () => {
+        for (let attempt = 0; attempt < 2; ++attempt) {
+          const response = await fetch('http://'+process.env.FIRESTORE_EMULATOR_HOST+process.argv[3], {
+            method:'POST', headers:{authorization:'Bearer owner','content-type':'application/json'}, body:process.argv[4]
+          });
+          assert.equal(response.status,400);
+          const text = await response.text();
+          assert.match(text, /The query requires an index/);
+          if (!attempt) console.log('REFUSAL '+JSON.stringify(text));
+        }
+      })().catch(error => { console.error(error); process.exitCode = 1; });
+    `;
+    const result = spawnSync(binaryPath, ['exec',...(flag?['--firestore-assertion-port']:[]),'--config',config,
+      '--only','firestore','--project',options.projectId,'--ready-file',ready,'--firestore-port','0','--http-port','0',
+      '--hub-port','0','--logging-port','0','--',process.execPath,'-e',script,ready,String(enabled),root+':runQuery',JSON.stringify(query)], {cwd, encoding:'utf8'});
+    assert.equal(result.status, 0, result.stderr);
+    const body = result.stdout.split('\n').find(line => line.startsWith('REFUSAL '));
+    assert.ok(body);
+    refusal ??= body;
+    assert.equal(body, refusal);
+    assert.equal(result.stderr.match(/note: FAILED_PRECONDITION: missing Firestore index/g)?.length, 1);
+    assert.match(result.stderr, /--write-missing-indexes/);
+    assert.equal(result.stderr.includes('world.firestore.assertAddress'), enabled);
+  }
+});

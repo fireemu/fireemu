@@ -1705,8 +1705,23 @@ static bool grpc_pb_next_field(femu_slice_t msg, uint32_t *pos, grpc_pb_field_t 
 #include "femu_pb_schema.inc"
 
 /* Keep the shared admin entry point. A wire failure precedes resource lookup and semantic validation. */
-bool femu_grpc_invalid_string(femu_slice_t path, femu_slice_t pb, femu_arena_t *arena,
+bool femu_grpc_invalid_string(femu_slice_t path, femu_slice_t pb, bool assertion, femu_arena_t *arena,
                               uint32_t *status, const char **message) {
+  if (assertion) {
+    uint32_t method = FEMU_FS_ASSERTION_GRPC(path);
+    uint32_t cursor = 0U;
+    bool allowed = method != 0U;
+    while (allowed && cursor < pb.len) {
+      grpc_pb_field_t field;
+      allowed = grpc_pb_next_field(pb, &cursor, &field) && femu_fs_assertion_field(method, field.number);
+    }
+    if (!allowed) {
+      *status = FEMU_GRPC_FAILED_PRECONDITION;
+      *message = FEMU_FS_ASSERTION_ERROR;
+      return true;
+    }
+  }
+
   for (size_t i = 0; i < sizeof roots / sizeof roots[0]; ++i) {
     if (!femu_slice_eq(path, femu_slice_from_cstr(roots[i].rpc))) continue;
     femu_pb_diag diag;
@@ -2308,7 +2323,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
   femu_cel_auth_t auth;
   bool admin_bypass = false;
   femu_svc_err_t auth_err = FEMU_SVC_OK;
-  if (femu_grpc_invalid_string(grpc_path, pb_req, arena, out_grpc_status, out_grpc_msg)) {
+  if (femu_grpc_invalid_string(grpc_path, pb_req, svc->assertion_firestore, arena, out_grpc_status, out_grpc_msg)) {
     if (*out_grpc_status == FEMU_GRPC_INVALID_ARGUMENT && svc->profile.kind == FEMU_PROFILE_STRICT &&
         femu_slice_eq(rpc, femu_slice_from_cstr("ExecutePipeline")))
       *out_grpc_msg = "Request contains an invalid argument.";
@@ -3906,7 +3921,7 @@ static bool write_stream_step(bool web, femu_services_t *svc,
   s_fs_decode_detail = NULL;
   svc->fs_err_detail = NULL;
 
-  if (!web && femu_grpc_invalid_string(femu_slice_from_cstr("/google.firestore.v1.Firestore/Write"), pb_msg, arena,
+  if (!web && femu_grpc_invalid_string(femu_slice_from_cstr("/google.firestore.v1.Firestore/Write"), pb_msg, false, arena,
                                out_grpc_status, out_grpc_msg)) return true;
   if (!femu_tx_incarnation_matches(ws->incarnation, svc->stream_epoch)) {
     *out_grpc_status = FEMU_GRPC_ABORTED;
@@ -4938,7 +4953,7 @@ bool femu_services_listen_stream_step_to(femu_services_t *svc,
   s_fs_decode_detail = NULL;
   svc->fs_err_detail = NULL;
 
-  if (femu_grpc_invalid_string(femu_slice_from_cstr("/google.firestore.v1.Firestore/Listen"), pb_msg, arena,
+  if (femu_grpc_invalid_string(femu_slice_from_cstr("/google.firestore.v1.Firestore/Listen"), pb_msg, false, arena,
                                out_grpc_status, out_grpc_msg)) return true;
   if (!femu_tx_incarnation_matches(ls->incarnation, svc->stream_epoch)) {
     *out_grpc_status = FEMU_GRPC_ABORTED;

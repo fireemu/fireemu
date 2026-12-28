@@ -2166,6 +2166,7 @@ static int cmd_up(int argc, char **argv) {
   bool log_quiet = false, debug = false;
   const char *write_indexes = NULL;
   bool explicit_index_path = false;
+  bool assertion_port = false;
   bool inspect = false;
   uint16_t inspect_port = 0;
   for (int i = 2; i < argc; i++) {
@@ -2206,7 +2207,9 @@ static int cmd_up(int argc, char **argv) {
       config_path = argv[++i];
     } else if (strcmp(argv[i], "--no-config-discovery") == 0) {
       no_config_discovery = true;
-    } else if (!strncmp(argv[i], "--export-on-exit=", 17) || strcmp(argv[i], "--owner-stdin") == 0 || strcmp(argv[i], "--require-control-token") == 0) {
+    } else if (!strncmp(argv[i], "--export-on-exit=", 17) || strcmp(argv[i], "--owner-stdin") == 0 ||
+               !strcmp(argv[i], "--require-control-token") || !strcmp(argv[i], "--firestore-assertion-port")) {
+      assertion_port |= !strcmp(argv[i], "--firestore-assertion-port");
       continue;
     } else if (i + 1 < argc) {
       /* A required value may itself be named --only, for example the path after --ready-file. */
@@ -2288,7 +2291,7 @@ static int cmd_up(int argc, char **argv) {
     while (product_id < (size_t)FEMU_PRODUCT_COUNT && strcmp(argv[i], k_product_port_flags[product_id]) != 0) {
       product_id++;
     }
-    if (!strncmp(argv[i], "--profile=", 10)) continue;
+    if (!strncmp(argv[i], "--profile=", 10) || !strcmp(argv[i], "--firestore-assertion-port")) continue;
     if ((strcmp(argv[i], "--profile") == 0 || strcmp(argv[i], "--config") == 0 || strcmp(argv[i], "--firebase-json") == 0) && i + 1 < argc) {
       ++i; /* applied above */
     } else if (strcmp(argv[i], "--no-config-discovery") == 0) {
@@ -2441,6 +2444,7 @@ static int cmd_up(int argc, char **argv) {
   }
 
   femu_profile_t *profile = owned->has_config ? &owned->config.profile : &default_profile;
+  profile->firestore_assertion_port |= assertion_port;
   if (!owned->has_config) profile->functions_allow_localhost_origins = owned->config.profile.functions_allow_localhost_origins;
   if (!owned->has_config) memcpy(profile->functions_passthrough_env, owned->config.profile.functions_passthrough_env,
                                  sizeof profile->functions_passthrough_env);

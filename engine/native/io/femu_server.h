@@ -244,6 +244,7 @@ typedef struct {
   int hosting_fd; /* Owned while hosting_remaining is nonzero. */
   size_t hosting_offset, hosting_remaining;
   bool worker_firestore;
+  bool assertion_firestore;
   bool is_functions_port;
   bool is_storage_port;
   bool paused_fn_proxy;
@@ -382,6 +383,7 @@ typedef struct femu_server {
   bool fault_clock_changed;
   int control_listen_fd;
   int worker_firestore_listen_fd;
+  int assert_firestore_listen_fd;
   int firestore_listen_fd;
   int functions_listen_fd;
   int logging_listen_fd; /* Until the log takes it over at the end of the start. */
@@ -395,6 +397,7 @@ typedef struct femu_server {
   char logging_addr[64];
   uint16_t bound_http_port;
   uint16_t worker_bound_firestore_port;
+  uint16_t assert_bound_firestore_port;
   uint16_t bound_firestore_port;
   const char *firestore_index_file; /* Default database path borrowed from the CLI until server teardown, or NULL. */
   struct femu_hosting *hosting;

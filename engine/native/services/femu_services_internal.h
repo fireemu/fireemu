@@ -19,7 +19,7 @@
 #include "femu_svc_decimal.h"
 #include "femu_tail_sbuf_qparam.h"
 
-bool femu_grpc_invalid_string(femu_slice_t path, femu_slice_t pb, femu_arena_t *arena,
+bool femu_grpc_invalid_string(femu_slice_t path, femu_slice_t pb, bool assertion, femu_arena_t *arena,
                               uint32_t *status, const char **message);
 
 /* --- Shared Scratch Buffer (`femu_sbuf_t`) --- */

@@ -104,7 +104,8 @@ static void banner_database(const up_owned_t *o, const femu_profile_t *p, const 
     printf("  database REST:    http://%s/.json?ns=%s\n", addr, o->rtdb.items[i].instance);
 }
 
-static void banner_rules(const up_owned_t *o, const femu_server_config_t *cfg) {
+static void banner_rules(const up_owned_t *o, const femu_server_config_t *cfg, uint16_t assertion_port) {
+  if (assertion_port) printf("  firestore assertions (read-only): 127.0.0.1:%u\n", (unsigned)assertion_port);
   if (cfg->rules_disabled) {
     puts("  firestore rules:  disabled by config (every request is allowed)");
     return;
@@ -296,7 +297,7 @@ static void up_banner(femu_server_t *s, const femu_server_config_t *cfg, const u
     banner_address(addr, hosts->ui, ui);
     printf("  ui:               http://%s/ui\n", addr);
   }
-  if (s->bound_firestore_port) banner_rules(o, cfg);
+  if (s->bound_firestore_port) banner_rules(o, cfg, s->assert_bound_firestore_port);
   if (!cfg->auth_disabled) {
     puts(p->auth_log_action_codes ? "  auth codes:       email action links and SMS codes are printed here as they are issued (they are credentials: do not forward this output to CI or shared logs; auth.logActionCodes = false silences them)" :
          "  auth codes:       not printed (auth.logActionCodes = false); read /emulator/v1/projects/{project}/oobCodes and verificationCodes");

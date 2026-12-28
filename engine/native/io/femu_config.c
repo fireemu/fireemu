@@ -296,7 +296,7 @@ static const char *const k_auth_keys[] = {
     "passwordPolicyOverrides", "signIn", "client", "configOverrides", "blockingFunctions", "quota",
     "quotaSimulation"};
 static const char *const k_firestore_keys[] = {
-    "apiMode", "databaseCreateTime", "deletedDatabaseIdCooldownSeconds", "edition", "enforceLimits", "explain",
+    "apiMode", "assertionPort", "databaseCreateTime", "deletedDatabaseIdCooldownSeconds", "edition", "enforceLimits", "explain",
     "history", "indexFile", "listenStreamLifetime", "location", "missingIndexes", "pipeline", "rules",
     "textIndexDefinitionFile", "textSearch", "ttlSweepIntervalSeconds"};
 static const char *const k_storage_keys[] = {
@@ -1147,6 +1147,7 @@ static bool read_firestore(cfg_ctx_t *c, const femu_json_val_t *root) {
   }
   uint8_t missing = CFG_ABSENT;
   if (!READ_SETTINGS(c, fs, at,
+                     CFG_BOOL("assertionPort", &p->firestore_assertion_port),
                      {.name = "missingIndexes", .type = CFG_WORD, .words = {"report", "refuse", "refuse"}, .strict_from = 1U,
                       .wrong = "must be \"report\" or \"refuse\"", .out = &missing},
                      {.name = "listenStreamLifetime", .type = CFG_SECOND, .words = {"unlimited", "oneHour", "oneHour"},
@@ -1173,7 +1174,7 @@ static bool read_firestore(cfg_ctx_t *c, const femu_json_val_t *root) {
       return cfg_fail(c, "firestore.pipeline.%s must be one of \"%s\"", k_constants[i][0], k_constants[i][1]);
     }
   }
-  static const char *const k_read[] = {"apiMode", "history", "textIndexDefinitionFile", "ttlSweepIntervalSeconds",
+  static const char *const k_read[] = {"apiMode", "assertionPort", "history", "textIndexDefinitionFile", "ttlSweepIntervalSeconds",
                                        "databaseCreateTime", "deletedDatabaseIdCooldownSeconds", "edition", "enforceLimits",
                                        "indexFile", "listenStreamLifetime", "location", "missingIndexes"};
   for (size_t i = 0U; i < fs->u.object_val.count; i++) {

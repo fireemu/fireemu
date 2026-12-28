@@ -97,6 +97,7 @@ typedef struct {
   int count, allowed_count;
   bool up_mode, attach, inspect;
   char *seed, *seed_ready, *write_indexes, *dump;
+  bool assertion_port;
   char **allow_list;
   const char *profile;
   const char *config, *firebase, *import_dir, *export_dir;
@@ -179,6 +180,11 @@ static char *resolved_output(const char *path) {
 /* The options with a value that `exec` keeps to itself: how many arguments the one at `i` took, 0 when it is another
  * option, or -1 after reporting a mistake. */
 static int own_option(execution *x, char **argv, int i, int end) {
+  if (!strcmp(argv[i], "--firestore-assertion-port")) {
+    x->assertion_port = true;
+    x->up[x->count++] = argv[i];
+    return 1;
+  }
   static const struct { const char *name, *missing; } own[] = {
     {"--seed", "--seed needs a command"},
     {"--seed-ready-file", "--seed-ready-file needs a value"},
@@ -1291,6 +1297,7 @@ static void overrides(writer *w, const execution *x) {
   for (int i = 0; i < DATACONNECT; ++i) override(w, ports[i], x->port[i]);
   override(w, "--functions", x->functions);
   override(w, "--import", x->import_dir);
+  if (x->assertion_port) override(w, "--firestore-assertion-port", "true");
   override(w, "--write-missing-indexes", x->write_indexes);
 }
 

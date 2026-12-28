@@ -8,6 +8,7 @@
 #include "femu_fs_query_topk.h"
 #include "femu_fs_raw_row.h"
 #include "femu_fs_query_index.h"
+#include "femu_fs_assertion_gate.h"
 #include "femu_fs_query_zigzag.h"
 #include "femu_fs_query_metrics.h"
 #include "femu_fs_query_debug.h"
@@ -3306,7 +3307,11 @@ static femu_svc_err_t fs_index_gate(femu_services_t *svc,
   bool strict = svc->profile.kind == FEMU_PROFILE_STRICT;
   uint32_t choice = femu_fs_query_index_policy(strict, svc->profile.firestore_enterprise, explain != FS_EXPLAIN_NONE,
                                                svc->profile.missing_indexes == FEMU_MISSING_INDEXES_REFUSE);
-  if (choice == 3U) return FEMU_SVC_OK;
+  uint32_t assertion = femu_fs_assertion_index(svc->assertion_firestore, svc->worker_firestore,
+                                               explain != FS_EXPLAIN_NONE, strict,
+                                               svc->profile.missing_indexes == FEMU_MISSING_INDEXES_REFUSE);
+  if (assertion == 3U) return fs_fail(svc, FEMU_SVC_ERR_FAILED_PRECONDITION, FEMU_FS_ASSERTION_ERROR);
+  if (choice == 3U && !assertion) return FEMU_SVC_OK;
   /* Only a query the other checks accept is planned; their refusal comes from the runner. */
   const char *saved_detail = svc->fs_err_detail;
   femu_svc_err_t saved_code = svc->fs_err_detail_code;
@@ -3341,16 +3346,21 @@ static femu_svc_err_t fs_index_gate(femu_services_t *svc,
   if (shape != FEMU_SVC_OK) return FEMU_SVC_OK;
   if (message_oom) return FEMU_SVC_ERR_OOM;
   if (unindexable != NULL) return fs_fail(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, unindexable);
+  if (choice == 3U) return FEMU_SVC_OK;
   femu_fs_index_set_t set;
   if (!femu_fs_admin_planning_set(svc, proj, db, now, arena, &set)) return FEMU_SVC_ERR_OOM;
   femu_fs_index_policy_t policy = (femu_fs_index_policy_t)choice;
   if (!femu_fs_index_plan(query, aggregation, aggs, agg_count, &set, policy, arena, p)) return FEMU_SVC_ERR_OOM;
-  if (policy != FEMU_FS_INDEX_POLICY_EMULATOR && p->missing_count > 0U)
+  if (assertion == 2U && p->kind == FEMU_FS_PLAN_MISSING) p->kind = FEMU_FS_PLAN_ASSUMED;
+  if (!assertion && policy != FEMU_FS_INDEX_POLICY_EMULATOR && p->missing_count > 0U)
     fs_report_missing(svc, proj, db, p, arena);
   uint32_t refusal = femu_fs_query_index_refusal(p->kind, explain);
   if (refusal == 0U) return FEMU_SVC_OK;
   if (svc->rejected_missing_indexes++ == 0)
-    fprintf(stderr, "note: FAILED_PRECONDITION: missing Firestore index; re-run with --write-missing-indexes to record missing indexes.\n");
+    fprintf(stderr, "note: FAILED_PRECONDITION: missing Firestore index; re-run with --write-missing-indexes to record missing indexes.%s\n",
+            svc->profile.firestore_assertion_port
+                ? " Add application indexes to firestore.indexes.json. For test-only queries use the assertion port (world.firestore.assertAddress)."
+                : "");
   if (refusal == 1U) return fs_fail(svc, FEMU_SVC_ERR_FAILED_PRECONDITION, FEMU_FS_PLAN_ONLY_MISSING_INDEX);
   char id[16];
   const char *message;

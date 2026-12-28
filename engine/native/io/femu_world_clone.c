@@ -28,6 +28,7 @@
 #define WORLD_DESCRIPTOR_SCAN 16384U
 /* The root must be able to render a reply even if the shard has already destroyed the server. */
 typedef struct {
+  uint16_t assert_bound_firestore_port;
   uint16_t bound_http_port, bound_firestore_port, bound_storage_port, bound_functions_port;
   uint16_t bound_product_port[FEMU_SERVER_MAX_PRODUCT_PORTS];
   bool auth_disabled, storage_disabled, storage_capability_published, session_rsa, appcheck;
@@ -327,6 +328,7 @@ static uint32_t admit_world(const femu_server_t *root, uint32_t functions) {
   const femu_server_config_t cfg = femu_server_world_config(root, runs);
   uint32_t listeners = 1U + (cfg.firestore_disabled ? 0U : 1U) + (!cfg.storage_disabled && cfg.storage_port_enabled ? 1U : 0U);
   for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) listeners += cfg.product_ports[i].enabled ? 1U : 0U;
+  if (root->assert_bound_firestore_port) ++listeners;
   uint64_t limit = descriptor_limit();
   size_t max_worlds = root->worlds != NULL ? root->worlds->cap : femu_worlds_effective_max(cfg.max_worlds);
   uint64_t needed = femu_world_descriptors(listeners, WORLD_CONNECTION_RESERVE, runs);
@@ -371,6 +373,7 @@ static bool start_functions(struct femu_world_set *set, world_row_t *row) {
 static void world_snapshot(world_view_t *v, const femu_server_t *world) {
   v->bound_http_port = world->bound_http_port;
   v->bound_firestore_port = world->bound_firestore_port;
+  v->assert_bound_firestore_port = world->assert_bound_firestore_port;
   v->bound_functions_port = world->bound_functions_port;
   v->bound_storage_port = world->bound_storage_port;
   memcpy(v->bound_product_port, world->bound_product_port, sizeof(v->bound_product_port));
@@ -693,6 +696,10 @@ static bool reply_create(femu_server_t *srv, const femu_http1_req_t *req, femu_s
   (void)femu_sbuf_puts(&b, ",\"controlToken\":\"");
   (void)femu_sbuf_puts(&b, row->view.control_token);
   (void)femu_sbuf_puts(&b, "\",");
+  if (row->view.assert_bound_firestore_port) {
+    put_endpoint(&b, "firestoreAssertHost", row->view.assert_bound_firestore_port);
+    (void)femu_sbuf_put_byte(&b, ',');
+  }
   put_environment(&b, &row->view);
   (void)femu_sbuf_put_byte(&b, '}');
   (void)world_reply(srv, reply, status, "Created", &b);

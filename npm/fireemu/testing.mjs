@@ -633,6 +633,21 @@ function assembleWorld(core){
       delete:name=>control('DELETE',`/v1/sessions/default/snapshots/${encodeURIComponent(assertUserSnapshotName(name))}`),
     }),
     firestore:Object.freeze({
+      get assertHost(){check(core);return core.current.descriptor.firestoreAssertHost??null;},
+      get assertAddress(){
+        const host=world.firestore.assertHost;
+        if(!host)return null;
+        const url=new URL('http://'+host);
+        return Object.freeze({host:url.hostname,port:Number(url.port)});
+      },
+      assertSettings(){
+        const host=world.firestore.assertHost;
+        if(!host)throw Error('Firestore assertion port is disabled. Select Firestore and set firestore.assertionPort to true.');
+        const override=process.env.FIRESTORE_EMULATOR_HOST;
+        if('FIRESTORE_EMULATOR_HOST' in process.env&&override!==host)
+          throw Error('FIRESTORE_EMULATOR_HOST overrides settings.host in @google-cloud/firestore. Unset it before creating an assertion client.');
+        return {host,ssl:false};
+      },
       missingIndexes:()=>control('GET','/v1/sessions/default/firestore/missingIndexes'),
       clearMissingIndexes:()=>control('DELETE','/v1/sessions/default/firestore/missingIndexes'),
     }),
@@ -750,6 +765,9 @@ export async function createTestWorld(options={}){
     const next=core.generation+1;
     const readyFile=join(generationDirectory,'ready.json');
     const args=['up'];
+    const {profile='strict',productionExact=false,firestore}=snapshot.config;
+    if(profile==='strict'&&!productionExact&&firestore?.assertionPort===undefined)
+      args.push('--firestore-assertion-port');
     if(prepared.hostingRootsPath)args.push('--test-world-hosting-roots',prepared.hostingRootsPath);
     args.push('--config',prepared.configPath,'--project',snapshot.config.daemon.authProject,'--only',services.join(','),'--ready-file',readyFile,'--owner-stdin','--log-verbosity','quiet');
     for(const name of ['firestore','http','storage','functions','eventarc','tasks','pubsub','database','logging'])args.push(`--${name}-port`,'0');

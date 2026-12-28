@@ -1,0 +1,9 @@
+Profile: strict, emulator
+Exact: false, true
+Setting: default, false, true
+Port: main, assertion, worker
+RPC: RunQuery, RunAggregationQuery, GetDocument, Commit, RunQuery+newTransaction, RunQuery+explain, Listen
+Auth: user, owner
+
+IF [Profile] = "emulator" THEN [Exact] = "false";
+IF [Port] = "assertion" THEN [Setting] = "true";

@@ -934,7 +934,7 @@ static bool ga_request(bool grpc,
   }
   /* The managed infrastructure (backups, ...) and `WaitOperation` are not served. */
   if (m == NULL) return ga_refuse(FEMU_GRPC_UNIMPLEMENTED, "Method not implemented", out_status, out_message);
-  if (grpc && femu_grpc_invalid_string(path, pb, arena, out_status, out_message)) return true;
+  if (grpc && femu_grpc_invalid_string(path, pb, false, arena, out_status, out_message)) return true;
   if (!ga_well_formed(pb)) return ga_refuse(FEMU_GRPC_INVALID_ARGUMENT, "Malformed request", out_status, out_message);
 
   /* The resource name. */

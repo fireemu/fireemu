@@ -10,7 +10,7 @@ const FIREBASE_SECTIONS=new Set(['emulators','extensions','dataconnect','apphost
 const SHARED_SECTIONS={
   // `firestore.rules` is a deprecated fireemu key that the daemon never reads, so an object with it means
   // the firebase.json key.
-  firestore:{fireemu:['apiMode','databaseCreateTime','deletedDatabaseIdCooldownSeconds','enforceLimits','explain','history','indexFile','listenStreamLifetime','missingIndexes','pipeline','textIndexDefinitionFile','textSearch','ttlSweepIntervalSeconds'],likely:['edition','location']},
+  firestore:{fireemu:['apiMode','assertionPort','databaseCreateTime','deletedDatabaseIdCooldownSeconds','enforceLimits','explain','history','indexFile','listenStreamLifetime','missingIndexes','pipeline','textIndexDefinitionFile','textSearch','ttlSweepIntervalSeconds'],likely:['edition','location']},
   auth:{fireemu:['allowCrossProjectIdTokens','allowUnsignedCustomTokens','allowUnsignedIdTokens','apiKeys','authorizedDomains','blockingFunctions','client','configOverrides','customTokenSigners','enabled','forwardInboundCredentials','idTokenSigning','idpAssertions','idpSigners','improvedEmailPrivacy','logActionCodes','mfa','multiTenant','passwordPolicy','passwordPolicyOverrides','projectIssuer','quota','quotaSimulation','requireClientApiKey','secretMaterialization','signIn','tenantIdFormat','tenants','totp'],either:['providers']},
   storage:{fireemu:['buckets','bufferedBodyBudgetBytes','cors','defaultBucket','maxObjectBytes','maxStoredBytes','mode','objectNameNormalization','persistence','publicBuckets','signedUrlKeys','spillObjectBytes','undeclaredBuckets'],either:['rules']},
   database:{fireemu:['defaultAccess']},
