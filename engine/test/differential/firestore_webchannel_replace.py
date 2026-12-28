@@ -67,10 +67,22 @@ def exercise(binary, profile, operation, kind, scope):
         expected = ["documentChange"] if operation == "restore" else []
         assert event_sequence(rows) == [("ADD", [2]), ("RESET", [2]), *expected,
                                         ("CURRENT", [2]), ("NO_CHANGE", [])], rows
-        if expected:
-            assert documents(rows, "documentChange") == documents(saved, "documentChange"), rows
         after = rows[-1]["targetChange"]["readTime"]
         assert instant(after) > instant(before["readTime"]), (before["readTime"], after)
+        if expected:
+            # 復元時は watch/read の単調性を保つため updateTime のみ新バージョンへ更新される。
+            got_docs = documents(rows, "documentChange")
+            saved_docs = documents(saved, "documentChange")
+            assert len(got_docs) == len(saved_docs), (got_docs, saved_docs)
+            for got, orig in zip(got_docs, saved_docs):
+                assert {k: v for k, v in got.items() if k != "document"} == {
+                    k: v for k, v in orig.items() if k != "document"
+                }, (got, orig)
+                assert {k: v for k, v in got["document"].items() if k != "updateTime"} == {
+                    k: v for k, v in orig["document"].items() if k != "updateTime"
+                }, (got, orig)
+                ut = instant(got["document"]["updateTime"])
+                assert instant(before["readTime"]) < ut <= instant(after), (before["readTime"], got, after)
         set_value(host, 4)
         update = resumed.until(lambda events: any(boundary(e) for e in events))
         change, = documents(update, "documentChange")
