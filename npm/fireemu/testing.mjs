@@ -209,7 +209,12 @@ const cloneWorld=(parent,cloneOptions)=>parent.queue.ordered(async()=>{
     const failures=(await stopClients(core.clients)).filter(result=>result.status==='rejected').map(result=>result.reason);
     if(failures.length)throw new AggregateError(failures,'test world clone commands did not stop; cleanup can be retried');
   };
-  core.restart=restoreBaseline=>stopCommands().then(()=>restoreBaseline(Boolean(core.current.descriptor.assertionToken)));
+  // A lost restore response can leave the daemon one generation ahead. Retry rotation even without a cached token.
+  const rotateAssertion=Boolean(descriptor.assertionToken);
+  core.restart=restoreBaseline=>stopCommands().then(()=>{
+    delete core.current.descriptor.assertionToken;
+    return restoreBaseline(rotateAssertion);
+  });
   core.release=async()=>{
     await stopCommands();
     // A daemon that is stopping, or has stopped, takes its clones with it.

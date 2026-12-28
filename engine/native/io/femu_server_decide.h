@@ -7,6 +7,27 @@
 #include <stdint.h>
 #include "pal.h"
 
+/* Keep the final stores observable when a world or a temporary token goes out of scope. */
+static inline void srv_wipe_bytes(_array volatile uint8_t *bytes, size_t len)
+  _requires(len <= bytes._length)
+  _ensures(bytes._length == _old(bytes._length))
+  _ensures(_forall(size_t j, j < len ==> bytes[j] == 0))
+  _ensures(_forall(size_t j, (len <= j && j < bytes._length) ==> bytes[j] == _old(bytes[j])))
+{
+  size_t i = 0U;
+  while (i < len)
+    _invariant(i <= len && len <= bytes._length && bytes._length == _old(bytes._length))
+    _invariant(_forall(size_t j, j < i ==> bytes[j] == 0))
+    _invariant(_forall(size_t j, (i <= j && j < bytes._length) ==> bytes[j] == _old(bytes[j])))
+    _decreases(len - i)
+  {
+    bytes[i] = 0U;
+    i++;
+  }
+}
+
+#define wipe_bytes(p, n) srv_wipe_bytes((volatile uint8_t *)(p), (n))
+
 #define SRV_IS_GET(s, len) ((len) == 3 && (s)[0] == 71 && (s)[1] == 69 && (s)[2] == 84)
 #define SRV_IS_POST(s, len) ((len) == 4 && (s)[0] == 80 && (s)[1] == 79 && (s)[2] == 83 && (s)[3] == 84)
 #define SRV_IS_PUT(s, len) ((len) == 3 && (s)[0] == 80 && (s)[1] == 85 && (s)[2] == 84)

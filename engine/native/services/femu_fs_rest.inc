@@ -2038,6 +2038,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
 
   femu_qparams_t qp;
   femu_svc_parse_qparams(req->query_raw, arena, &qp);
+  fs_query_parameters_t params = {qp.keys, qp.vals, qp.count};
 
   /* Note: Privileged rules hot-reload (`PUT /v1/rules` on Control port and
    * `PUT /emulator/v1/projects/...:securityRules` on Firestore port) is handled exclusively
@@ -2055,7 +2056,9 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
     femu_fs_json_syntax_status_t bst = femu_fs_json_syntax_parse_rest_body(
         req->path_raw, req->body, svc->profile.kind == FEMU_PROFILE_STRICT, arena, &fs_body,
         out_status, out_reason, out_content_type, out_body);
-    if (bst == FEMU_FS_JSON_SYNTAX_ERR_OOM) {
+    if (bst == FEMU_FS_JSON_SYNTAX_ERR_OOM ||
+        (bst == FEMU_FS_JSON_SYNTAX_OK && svc->assertion_firestore &&
+         !fs_expand_query_parameters(&params, req->query_raw, arena))) {
       if (femu_fs_json_syntax_is_streaming_path(req->path_raw)) {
         return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
@@ -2082,13 +2085,13 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
   }
   if (svc->assertion_firestore) {
     femu_slice_t unused;
-    bool allowed = firestore && rp_err == FEMU_WIRE_OK && FEMU_FS_ASSERTION_REST(req, rp) &&
-                   qp.count == femu_svc_count_qparams(req->query_raw);
-    bool tx = fs_jget(&fs_body, "transaction") || femu_svc_get_qparam(&qp, "transaction", &unused);
+    bool allowed = firestore && rp_err == FEMU_WIRE_OK && FEMU_FS_ASSERTION_REST(req, rp);
+    bool tx = fs_jget(&fs_body, "transaction") || fs_list_query_scalar(&params, "transaction", NULL, &unused) ||
+              fs_list_query_scalar(&params, "readTime", "read_time", &unused);
     bool begin = fs_jget(&fs_body, "newTransaction") || fs_jget(&fs_body, "new_transaction") ||
-                 femu_svc_get_qparam(&qp, "newTransaction", &unused) || femu_svc_get_qparam(&qp, "new_transaction", &unused);
+                 fs_list_query_scalar(&params, "newTransaction", "new_transaction", &unused);
     bool explain = fs_jget(&fs_body, "explainOptions") || fs_jget(&fs_body, "explain_options") ||
-                   femu_svc_get_qparam(&qp, "explainOptions", &unused) || femu_svc_get_qparam(&qp, "explain_options", &unused);
+                   fs_list_query_scalar(&params, "explainOptions", "explain_options", &unused);
     if (!femu_fs_assertion_read(allowed, tx, begin, explain))
       return reply_json_err(arena, 400U, "Bad Request", "FAILED_PRECONDITION", FEMU_FS_ASSERTION_ERROR,
                             out_status, out_reason, out_content_type, out_body);
@@ -3140,7 +3143,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       if (femu_slice_eq(req->method, femu_slice_from_cstr("GET"))) {
         /* `ListDocuments` */
         (void)fs_note_rest_parent(&rp, rp.segment_count - 1U, arena);
-        return rest_list_documents(svc, proj, db, parent_rel, col_id, &qp, req->query_raw, &auth, admin_bypass,
+        return rest_list_documents(svc, proj, db, parent_rel, col_id, params, req->query_raw, &auth, admin_bypass,
                                    database_missing, now, arena, out_status, out_reason, out_content_type, out_body);
       }
     }

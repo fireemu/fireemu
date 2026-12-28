@@ -1389,13 +1389,6 @@ static bool project_management_route(femu_slice_t path) {
          memcmp(path.ptr, management, sizeof(management) - 1U) == 0;
 }
 
-/* App Check lives with the services so every product gate reaches it. It is created even without a configuration:
- * callables verify App Check tokens whatever the product modes are, and the control plane mints test tokens. */
-static void wipe_bytes(void *p, size_t n) {
-  volatile uint8_t *vp = (volatile uint8_t *)p;
-  for (size_t i = 0U; i < n; i++) vp[i] = 0U;
-}
-
 /* Draws the per-run Storage capability and installs it in App Check (reference `daemon.rs` 2832 `random_secret`,
  * `entropy.rs` `hex_128`: 16 bytes of the operating system's CSPRNG as 32 lower-case hex digits). It comes from
  * nowhere else: no configuration key and no flag names one. `false` when no entropy could be read or the value could
@@ -2284,6 +2277,7 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
       }
       char next_token[65];
       if (rotate_assertion && !fill_random_token_hex(next_token)) {
+        wipe_bytes(next_token, sizeof(next_token));
         send_http1_json(srv, c, 500U, "Internal Server Error", "{\"error\":{\"status\":\"INTERNAL\"}}", ka);
         return;
       }
@@ -2316,6 +2310,7 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
         femu_ps_scope_restore_free(ps);
         femu_rc_clear(rc_next);
         if (fs_staged) femu_btree_destroy(&fs_next);
+        wipe_bytes(next_token, sizeof(next_token));
         send_http1_json(srv, c, 500U, "Internal Server Error",
                         "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", ka);
         return;
@@ -2331,13 +2326,6 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
       femu_btree_adopt_fork(&srv->store, &fs_next);
       bool rtdb_restored = srv->rtdb_snapshots[cidx] == NULL ||
                            femu_rtdb_server_snapshot_restore(database, srv->rtdb_snapshots[cidx], NULL);
-      /* Install before any nested pump during Functions restart can admit a listener. */
-      char credential[96] = "";
-      if (rotate_assertion) {
-        memcpy(srv->assertion_token, next_token, sizeof(next_token));
-        ++srv->assertion_generation;
-        snprintf(credential, sizeof(credential), ",\"assertionToken\":\"%s\"", srv->assertion_token);
-      }
       /* Flushing a Listen stream can rewind the request arena. Keep the validated name in this frame. */
       femu_restore_name_t restored_name = femu_restore_save_name(sname);
       warn_listener_rewind(srv, restore_clock.current, restore_clock.restored);
@@ -2347,12 +2335,14 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
       femu_i128_t now = femu_vclock_sample(&srv->clock, reading);
       (void)femu_timer_queue_run_due(&srv->timers, now, FEMU_TIMER_DEFAULT_BUDGET, on_timer_fired, srv, NULL);
       if (!rtdb_restored) {
+        wipe_bytes(next_token, sizeof(next_token));
         send_http1_json(srv, c, 500U, "Internal Server Error",
                         "{\"error\":{\"code\":500,\"status\":\"INTERNAL\",\"message\":\"Realtime Database restore failed\"}}", ka);
         return;
       }
       if (srv->fn_rt != NULL &&
-          !femu_fn_runtime_reset_epoch_and_respawn(srv->fn_rt, false, wait_for_fn)) {
+          !femu_fn_runtime_reset_epoch_and_respawn(srv->fn_rt, false, femu_fs_assertion_wait(wait_for_fn, rotate_assertion))) {
+        wipe_bytes(next_token, sizeof(next_token));
         send_http1_json(
             srv,
             c,
@@ -2362,12 +2352,24 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
             ka);
         return;
       }
+      char credential[96] = "";
+      if (rotate_assertion) {
+        /* The worker hello can pump the data port. Close streams admitted under the old generation. */
+        abort_active_h2_bidi_streams(srv, c, NULL, NULL);
+        memcpy(srv->assertion_token, next_token, sizeof(next_token));
+        ++srv->assertion_generation;
+        snprintf(credential, sizeof(credential), ",\"assertionToken\":\"%s\"", srv->assertion_token);
+      }
+      wipe_bytes(next_token, sizeof(next_token));
       char rfc[FEMU_RFC3339_MAX_BYTES];
       (void)femu_format_rfc3339(now, false, rfc, NULL);
       char body[384];
       snprintf(body, sizeof(body), "{\"clock\":\"%s\",\"name\":\"%.*s\",\"restored\":true,\"session\":\"default\"%s}",
                rfc, restored_name.length, restored_name.bytes, credential);
-      send_http1_json(srv, c, 200U, "OK", body, ka);
+      wipe_bytes(credential, sizeof(credential));
+      send_http1_slice(srv, c, 200U, "OK", "application/json", k_no_store, (size_t)rotate_assertion,
+                       femu_slice_from_cstr(body), ka);
+      wipe_bytes(body, sizeof(body));
       return;
     }
     if (femu_slice_eq(m, femu_slice_from_cstr("DELETE")) && rpath.custom_method.len == 0U) {
@@ -2841,9 +2843,19 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
                     "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", ka);
     return;
   }
-  if (!femu_fs_assertion_route(assertion, pe == FEMU_WIRE_OK && FEMU_FS_ASSERTION_REST(req, rp), channel && listen)) {
-    send_http1_json(srv, c, 400U, "Bad Request",
-                    "{\"error\":{\"code\":400,\"status\":\"FAILED_PRECONDITION\",\"message\":\"" FEMU_FS_ASSERTION_ERROR "\"}}", ka);
+  bool options = FEMU_FS_ASSERTION_MATCH(req->method, "OPTIONS");
+  femu_slice_t requested = {0};
+  bool supplied = options && femu_http1_get_header(req, "access-control-request-method", &requested);
+  bool get = femu_fs_assertion_method(options, supplied, FEMU_FS_ASSERTION_MATCH(requested, "GET"),
+                                      FEMU_FS_ASSERTION_MATCH(req->method, "GET"));
+  bool post = femu_fs_assertion_method(options, supplied, FEMU_FS_ASSERTION_MATCH(requested, "POST"),
+                                       FEMU_FS_ASSERTION_MATCH(req->method, "POST"));
+  bool read = pe == FEMU_WIRE_OK && FEMU_FS_ASSERTION_REST_METHODS(rp, get, post);
+  if (!femu_fs_assertion_route(assertion, read, channel && listen && (get || post))) {
+    femu_http_header_t cors[FEMU_CORS_MAX_HEADERS];
+    size_t count = with_cors_headers(cors, request_origin(req));
+    send_http1_slice(srv, c, 400U, "Bad Request", "application/json", cors, count,
+                     femu_slice_from_cstr("{\"error\":{\"code\":400,\"status\":\"FAILED_PRECONDITION\",\"message\":\"" FEMU_FS_ASSERTION_ERROR "\"}}"), ka);
     return;
   }
   bool is_priv_route = is_privileged_data_route(req, pe, &rp);
@@ -5203,9 +5215,9 @@ static void consume_http1_request(femu_conn_t *c, size_t consumed, bool storage)
   c->rcap = retained_cap;
 }
 
-static bool is_storage_http1_head(const femu_server_t *srv, const uint8_t *buf, size_t len) {
-  /* The shared listener must use its ordinary body budget and dispatch when Storage was excluded. */
-  return !srv->services.storage_disabled &&
+static bool is_storage_http1_head(const femu_server_t *srv, const femu_conn_t *c, const uint8_t *buf, size_t len) {
+  if (c->is_storage_port) return true;
+  return femu_fs_assertion_shared_storage(c->is_control, c->is_functions_port, c->assertion_firestore, srv->services.storage_disabled) &&
          srv_storage_head(buf, len, request_method_end(buf, srv_clamp(len, 16U), 0U));
 }
 
@@ -5299,7 +5311,10 @@ static void dispatch_firestore_http1(femu_server_t *srv, femu_conn_t *c, const f
                                              srv->assertion_token, c->assertion_firestore, c->worker_firestore,
                                              srv->services.profile.production_exact);
   if (mode == 2U) {
-    send_http1_json(srv, c, 401U, "Unauthorized", FEMU_FS_ASSERTION_AUTH_ERROR, req->keep_alive);
+    femu_http_header_t cors[FEMU_CORS_MAX_HEADERS];
+    size_t count = with_cors_headers(cors, request_origin(req));
+    send_http1_slice(srv, c, 401U, "Unauthorized", "application/json", cors, count,
+                     femu_slice_from_cstr(FEMU_FS_ASSERTION_AUTH_ERROR), req->keep_alive);
     return;
   }
   handle_firestore_http1(srv, c, req, mode == 1U);
@@ -5309,8 +5324,7 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
   while (c->active && !c->close_deferred && !c->close_after_write && !c->pending_rest_tx && !output_holds_input(c) && !c->paused_fn_proxy && !c->paused_await_idle &&
          !c->deferred_control && !c->paused_tx_lock && !webchannel_input_paused(c) && c->rlen > 0U) {
     c->cors_reply = false; /* Each request decides its own; a held reply was sent before the next one is read. */
-    bool is_st_head = c->is_storage_port ||
-                      (!c->is_control && !c->is_functions_port && is_storage_http1_head(srv, c->rbuf + c->roff, c->rlen));
+    bool is_st_head = is_storage_http1_head(srv, c, c->rbuf + c->roff, c->rlen);
     size_t max_body = http1_body_limit(srv, c, c->rbuf + c->roff, c->rlen, is_st_head);
     /* The Storage port's rules route is privileged and small: it gets the control port's bound, applied while the
      * body arrives, so a caller cannot make this port buffer a ruleset the size of an object. */
@@ -5422,7 +5436,7 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
       break;
     }
     femu_slice_t ignored;
-    /* Discarded credentials cannot authorize eviction of an ordinary SID. */
+    /* Discarded forms may also carry credentials. The oversized handler preserves Listen sessions. */
     if (we == FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE && is_wc_head && !c->assertion_firestore &&
         !femu_http1_get_header(&req, "x-fireemu-assertion-token", NULL) &&
         !femu_wc_form_get(req.query_raw, "$httpHeaders", &srv->scratch_arena, &ignored)) {
@@ -5596,8 +5610,7 @@ static void drain_http1_buffer(femu_server_t *srv, femu_conn_t *c) {
   /* A request dispatched below borrows rbuf until the handler returns and its bytes are consumed. */
   uint64_t generation = c->gen;
   c->paused_reentrant = true;
-  bool storage = c->is_storage_port || c->storage_body_reservation > 0U ||
-                 (!c->is_control && !c->is_functions_port && is_storage_http1_head(srv, c->rbuf + c->roff, c->rlen));
+  bool storage = c->storage_body_reservation > 0U || is_storage_http1_head(srv, c, c->rbuf + c->roff, c->rlen);
   drain_http1_requests(srv, c, generation);
   if (c->active && c->gen == generation) {
     c->paused_reentrant = false;
@@ -5706,9 +5719,8 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
       if (!c->active) return;
       continue;
     }
-    bool is_st_head = c->is_storage_port || (!c->is_control && !c->is_functions_port &&
-                      (c->rlen > 0U ? is_storage_http1_head(srv, c->rbuf + c->roff, c->rlen)
-                                    : is_storage_http1_head(srv, tmp, (size_t)r)));
+    bool is_st_head = c->rlen > 0U ? is_storage_http1_head(srv, c, c->rbuf + c->roff, c->rlen)
+                                   : is_storage_http1_head(srv, c, tmp, (size_t)r);
     size_t body_limit = c->rlen > 0U ? http1_body_limit(srv, c, c->rbuf + c->roff, c->rlen, is_st_head)
                                      : http1_body_limit(srv, c, tmp, (size_t)r, is_st_head);
     size_t max_buf = body_limit + FEMU_HTTP1_MAX_HEADER_BYTES + 1024U;
@@ -6722,6 +6734,7 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
     char product_env[FEMU_SERVER_MAX_PRODUCT_PORTS * 96U];
     char assertion[192] = "";
     if (!format_product_env(srv, cfg, product_env, sizeof(product_env), assertion, sizeof(assertion))) {
+      wipe_bytes(assertion, sizeof(assertion));
       femu_server_destroy(srv);
       return false;
     }
@@ -6735,6 +6748,7 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
                        ",\"FIREEMU_APP_CHECK_EMULATOR_HOST\":\"%s:%u\","
                        "\"FIREEMU_APP_CHECK_JWKS_URL\":\"http://%s:%u/v1/jwks\"", control_host, port, control_host, port);
       if (n <= 0 || (size_t)n >= sizeof(appcheck_env)) {
+        wipe_bytes(assertion, sizeof(assertion));
         femu_server_destroy(srv);
         return false;
       }
@@ -6753,6 +6767,7 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
                        ",\"FIREBASE_STORAGE_EMULATOR_HOST\":\"%s:%u\","
                        "\"STORAGE_EMULATOR_HOST\":\"http://%s%s:%u\"", st_host, st_port, st_userinfo, st_host, st_port);
       if (n <= 0 || (size_t)n >= sizeof(storage_env)) {
+        wipe_bytes(assertion, sizeof(assertion));
         femu_server_destroy(srv);
         return false;
       }
@@ -6820,6 +6835,7 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
     }
     if (hub_running && dn > 0 && (size_t)dn < sizeof(desc))
       femu_hub_publish(srv, control_host, env);
+    wipe_bytes(assertion, sizeof(assertion));
     wipe_bytes(discovery, sizeof(discovery));
     wipe_bytes(env, sizeof(env));
     wipe_bytes(storage_env, sizeof(storage_env));

@@ -27,3 +27,8 @@ strict	false	true	main	WebListen	owner	duplicate	assertion
 strict	false	true	main	RunQuery	owner	empty	none
 strict	false	true	main	RunQuery	owner	wrong	none
 strict	false	true	main	RunQuery	owner	stale	none
+strict	false	true	assertion	ListDocuments+nameDesc	owner	absent	none
+strict	false	true	main	ListDocuments+nameDesc	owner	valid	none
+strict	false	true	main	ListDocuments+nameDesc	owner	absent	none
+strict	false	true	worker	ListDocuments+nameDesc	owner	absent	none
+strict	true	true	assertion	ListDocuments+nameDesc	owner	absent	none

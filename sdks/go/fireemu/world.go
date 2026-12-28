@@ -912,6 +912,9 @@ func (w *World) FirestoreAssertAddress() string { return w.assertHost }
 // Use it only with this world's main Firestore emulator endpoint.
 func (w *World) WithFirestoreAssertionBypass(ctx context.Context) (context.Context, error) {
 	const key = "x-fireemu-assertion-token"
+	if host := os.Getenv("FIRESTORE_EMULATOR_HOST"); host != "" && host != w.Environment["FIRESTORE_EMULATOR_HOST"] {
+		return nil, errors.New("fireemu: FIRESTORE_EMULATOR_HOST conflicts with this world's main Firestore endpoint")
+	}
 	if w.assertionToken == "" {
 		return nil, errors.New("fireemu: Firestore assertion metadata is unavailable")
 	}

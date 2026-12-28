@@ -98,18 +98,39 @@ test('the assertion address is private, generation-aware and guarded against SDK
   });
 });
 
-test('clone restart fails if the control plane omits the refreshed token', native, async t => {
+test('clone restart with a missing or lost reply hides stale headers until a successful retry', native, async t => {
   await withTestWorld(options, async world => {
     const clone = await world.clone();
+    const old = clone.firestore.assertHeaders;
     const original = globalThis.fetch;
+    let attempts = 0;
     t.mock.method(globalThis, 'fetch', async (url, init) => {
       if (String(url).endsWith(':restore')) {
         assert.equal(JSON.parse(init.body).rotateAssertionToken, true);
-        return Response.json({});
+        assert.equal(clone.firestore.assertHeaders, null);
+        if (++attempts === 1) return Response.json({});
+        if (attempts === 2) {
+          const response = await original(url, init);
+          assert.equal(response.status, 200);
+          await response.arrayBuffer();
+          throw Error('lost restore reply');
+        }
       }
       return original(url, init);
     });
     await assert.rejects(clone.reset({mode:'restart'}), /did not return a Firestore assertion token/);
+    assert.equal(clone.firestore.assertHeaders, null);
+    await assert.rejects(clone.reset({mode:'restart'}), /lost restore reply/);
+    assert.equal(clone.firestore.assertHeaders, null);
+    await clone.reset({mode:'restart'});
+    assert.equal(attempts, 3);
+    const current = clone.firestore.assertHeaders;
+    assert.ok(current);
+    assert.notDeepEqual(current, old);
+    const url = 'http://'+clone.environment.FIRESTORE_EMULATOR_HOST+root+'/items';
+    const read = headers => fetch(url, {headers:{authorization:'Bearer owner',...headers}});
+    assert.equal((await read(old)).status, 401);
+    assert.equal((await read(current)).status, 200);
   });
 });
 

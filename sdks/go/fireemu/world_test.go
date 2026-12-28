@@ -126,6 +126,7 @@ func TestWorldKeepsTheClockOfADiscoveredConfig(t *testing.T) {
 }
 
 func TestFirestoreAssertions(t *testing.T) {
+	t.Setenv("FIRESTORE_EMULATOR_HOST", "")
 	world := fireemu.Start(t, fireemu.Options{BinaryPath: testBinary(t), Services: []string{"firestore"}, ExtraArgs: []string{"--firestore-assertion-port"}})
 	ctx := metadata.AppendToOutgoingContext(context.Background(), "trace", "keep")
 	clone, err := world.Clone(ctx)
@@ -162,6 +163,13 @@ func TestFirestoreAssertions(t *testing.T) {
 			}
 		}
 		previous = values[0]
+	}
+	t.Setenv("FIRESTORE_EMULATOR_HOST", world.Environment["FIRESTORE_EMULATOR_HOST"])
+	if _, err := world.WithFirestoreAssertionBypass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := clone.WithFirestoreAssertionBypass(ctx); err == nil || !strings.Contains(err.Error(), "FIRESTORE_EMULATOR_HOST") {
+		t.Fatal("expected a host conflict on the clone")
 	}
 	if clone.FirestoreAssertAddress() == world.FirestoreAssertAddress() {
 		t.Fatal("shared listener")

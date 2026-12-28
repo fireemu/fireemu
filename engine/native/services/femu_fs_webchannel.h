@@ -166,9 +166,9 @@ size_t femu_wc_max_form_bytes(const femu_wc_hub_t *hub);
 void femu_wc_handle(femu_wc_hub_t *hub, const femu_wc_request_t *req, uint64_t now_ms, void *conn, uint64_t conn_gen,
                     bool keep_alive, femu_arena_t *arena, femu_wc_reply_t *reply);
 
-/* The answer to a body over the bound (`Hub::oversized_form`): strict ends the session named by the query's `SID`
- * (of the same kind and origin) and answers the unknown-session page; the emulator profile answers an empty 413 and
- * keeps it. */
+/* The answer to a body over the bound (`Hub::oversized_form`): strict ends the Write session named by the query's `SID`
+ * (of the same kind and origin) and answers the unknown-session page. Listen forms with unread headers cannot identify
+ * the assertion mode and leave sessions intact. The emulator profile keeps all sessions and answers an empty 413. */
 void femu_wc_oversized(femu_wc_hub_t *hub, femu_wc_kind_t kind, femu_slice_t query, femu_slice_t origin,
                        femu_arena_t *arena, femu_wc_reply_t *reply);
 

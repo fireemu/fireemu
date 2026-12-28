@@ -1,4 +1,5 @@
 #include "femu_config.h"
+#include "femu_server_decide.h"
 #include "femu_fs_webchannel.h"
 #include "femu_fs_assertion_gate.h"
 
@@ -41,6 +42,14 @@ static FEMU_TEST_NOINLINE void test_fs_assertion_port(void) {
   c.svc.assertion_firestore = false;
   CHECK(sf3_run_query(&c, SF3_TWO_ORDERS, &rb) == 400U && fsc_has(rb, SF3_LINK));
   CHECK(c.svc.rejected_missing_indexes == 2U);
+  c.svc.profile.production_exact = true;
+  for (unsigned worker = 0; worker < 2; ++worker) {
+    c.svc.worker_firestore = c.svc.assertion_firestore = worker != 0;
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/c", "orderBy=a%20asc,b%20desc", "owner", NULL, &rb) == 400U);
+    CHECK(c.svc.missing_reports && c.svc.rejected_missing_indexes == 3U + worker);
+  }
+  c.svc.profile.production_exact = false;
+  c.svc.worker_firestore = false;
   c.svc.assertion_firestore = true;
   sf_allow_all(&c);
   char err[256];
@@ -58,6 +67,10 @@ static FEMU_TEST_NOINLINE void test_fs_assertion_allowlist(void) {
   sf_open(&c, FEMU_PROFILE_STRICT);
   c.svc.assertion_firestore = true;
   const char *msg;
+  const uint8_t truncated[] = {0x0a, 0x04, 'x'};
+  CHECK(sf3_grpc(&c, "RunQuery", truncated, sizeof(truncated), &msg, NULL) == 13U &&
+        !strcmp(msg, "failed to decode Protobuf message: RunQueryRequest.parent: buffer underflow"));
+  CHECK(sf3_grpc(&c, "Commit", truncated, sizeof(truncated), &msg, NULL) == 9U && strstr(msg, "read-only"));
   const char *denied[] = {"Commit","CreateDocument","UpdateDocument","DeleteDocument","BeginTransaction","Rollback",
                           "PartitionQuery","ExecutePipeline","BatchWrite","Listen","Write","Unknown"};
   for (size_t i = 0; i < sizeof(denied)/sizeof(*denied); ++i)
@@ -83,6 +96,64 @@ static FEMU_TEST_NOINLINE void test_fs_assertion_allowlist(void) {
   for (size_t i = 0; i < 4; ++i) for (int list = 0; list < 2; ++list)
     CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", list ? FSC_DOCS "/c" : FSC_DOCS "/c/x",
                   params[i], "owner", NULL, &rb) == 400U && fsc_has(rb, "non-transactional"));
+  c.svc.assertion_firestore = false;
+  CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/c/x", "", "owner",
+                "{\"fields\":{\"f32\":{\"integerValue\":\"123\"},\"other\":{\"booleanValue\":true}}}", &rb) == 200U);
+  c.svc.assertion_firestore = true;
+  char masks[1024] = "";
+  for (unsigned i = 0; i < 33; ++i) {
+    snprintf(masks + strlen(masks), sizeof(masks) - strlen(masks), "%smask.fieldPaths=f%u", i ? "&" : "", i);
+    if (i < 31U) continue;
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/c", masks, "owner", NULL, &rb) == 200U);
+    CHECK(fsc_has(rb, "/c/x") && !fsc_has(rb, "other") && fsc_has(rb, "f32") == (i == 32U));
+  }
+  c.svc.assertion_firestore = false;
+  CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/c", masks, "owner", NULL, &rb) == 200U);
+  CHECK(fsc_has(rb, "f32") && !fsc_has(rb, "other"));
+  c.svc.assertion_firestore = true;
+  CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/c/%2F", "", "owner", NULL, &rb) == 400U && fsc_has(rb, "read-only"));
+  const char *tail[] = {"trans%61ction=", "readTime=", "read_time=", "newTransaction=", "new_transaction=", "explainOptions=", "explain_options="};
+  size_t end = strlen(masks);
+  for (size_t i = 0; i < sizeof(tail)/sizeof(*tail); ++i) {
+    snprintf(masks + end, sizeof(masks) - end, "&%s", tail[i]);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":runQuery", masks, "owner", "{}", &rb) == 400U && fsc_has(rb, "non-transactional"));
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/c", masks, "owner", NULL, &rb) == 400U && fsc_has(rb, "non-transactional"));
+  }
+  /* Enough room for the error response, but not the two arrays of 256 slices. */
+  femu_arena_t small;
+  CHECK(femu_arena_init_bounded(&small, 4096U, 4096U));
+  for (size_t i = 0; i < 256U; ++i) memcpy(masks + i * 3U, "x=&", 3U);
+  masks[767] = 0;
+  CHECK(fsc_req(&c.svc, &small, c.now, "POST", FSC_DOCS ":runQuery", masks, "owner", "{", &rb) == 400U);
+  CHECK(!small.allocation_failed);
+  femu_arena_destroy(&small);
+  CHECK(femu_arena_init_bounded(&small, 4096U, 4096U));
+  CHECK(fsc_req(&c.svc, &small, c.now, "GET", FSC_DOCS "/c", masks, "owner", NULL, &rb) == 500U);
+  CHECK(small.allocation_failed);
+  femu_arena_destroy(&small);
+  c.svc.assertion_firestore = false;
+  CHECK(femu_arena_init_bounded(&small, 4096U, 4096U));
+  CHECK(fsc_req(&c.svc, &small, c.now, "GET", FSC_DOCS "/c", masks, "owner", NULL, &rb) == 500U && small.allocation_failed);
+  femu_arena_destroy(&small);
+  CHECK(femu_arena_init_bounded(&small, 4096U, 4096U));
+  CHECK(fsc_req(&c.svc, &small, c.now, "GET", FSC_DOCS "/c/missing", masks, "owner", NULL, &rb) == 404U && !small.allocation_failed);
+  femu_arena_destroy(&small);
+  c.svc.assertion_firestore = true;
+  /* A JSON allocation error must still produce the standard error body. */
+  char large[8192];
+  memset(large, 'x', sizeof(large));
+  large[0] = large[sizeof(large) - 2U] = '"';
+  large[sizeof(large) - 1U] = 0;
+  rb = (femu_slice_t){0};
+  CHECK(femu_arena_init_bounded(&small, 4096U, 4096U));
+  CHECK(fsc_req(&c.svc, &small, c.now, "POST", FSC_DOCS ":runQuery", "", "owner", large, &rb) == 500U && fsc_has(rb, "INTERNAL"));
+  femu_arena_destroy(&small);
+  /* At exactly 32 entries the fixed view fits, but a second copy would exhaust the arena. */
+  strcpy(masks + 31U * 3U, "transaction=");
+  CHECK(femu_arena_init_bounded(&small, 1984U, 1984U));
+  CHECK(fsc_req(&c.svc, &small, c.now, "GET", FSC_DOCS "/c", masks, "owner", NULL, &rb) == 400U && fsc_has(rb, "non-transactional"));
+  CHECK(!small.allocation_failed);
+  femu_arena_destroy(&small);
   CHECK(sf3_post(&c, "commit", "{}", &rb) == 400U && fsc_has(rb, "read-only"));
   CHECK(c.svc.missing_reports == NULL && c.svc.rejected_missing_indexes == 0U);
   sf_close(&c);
@@ -105,6 +176,7 @@ static FEMU_TEST_NOINLINE void test_fs_assertion_pict(void) {
     CHECK(cfg.profile.firestore_assertion_port == !strcmp(setting,"true"));
     sf_ctx_t c;
     sf_open(&c, cfg.profile.kind);
+    c.svc.profile.production_exact = cfg.profile.production_exact;
     femu_config_destroy(&cfg);
     bool dedicated = !strcmp(port,"assertion"), worker = !strcmp(port,"worker");
     bool supplied = strcmp(credential,"absent") != 0, valid = !strcmp(credential,"valid");
@@ -124,6 +196,29 @@ static FEMU_TEST_NOINLINE void test_fs_assertion_pict(void) {
     bool strict = !strcmp(profile,"strict"), owner = !strcmp(auth,"owner");
     const char *token = owner ? "owner" : sf_user(&c,"alice");
     femu_slice_t rb;
+    if (!strcmp(rpc, "ListDocuments+nameDesc")) {
+      bool refuse = strict && mode == 0U;
+      uint16_t status = fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/c", "orderBy=__name__%20desc", token, NULL, &rb);
+      if (owner) {
+        CHECK(status == (refuse ? 400U : 200U));
+        CHECK((c.svc.missing_reports != NULL) == refuse && c.svc.rejected_missing_indexes == (unsigned)refuse);
+        uint8_t pb[256];
+        size_t n = fsc_pb_str(pb, 0U, 1U, FSC_NAME);
+        n = fsc_pb_str(pb, n, 2U, "c");
+        size_t len = fsc_pb_str(pb, n, 6U, "__name__ desc");
+        const char *msg;
+        CHECK(sf3_grpc(&c, "ListDocuments", pb, len, &msg, NULL) == (refuse ? 9U : 0U));
+        CHECK((c.svc.missing_reports != NULL) == refuse && c.svc.rejected_missing_indexes == 2U * refuse);
+        if (dedicated && c.svc.profile.production_exact) {
+          len = fsc_pb_str(pb, n, 6U, "a asc,b desc");
+          CHECK(sf3_grpc(&c, "ListDocuments", pb, len, &msg, NULL) == 0U);
+          CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/c", "orderBy=a%20asc,b%20desc", token, NULL, &rb) == 200U);
+          CHECK(!c.svc.missing_reports && !c.svc.rejected_missing_indexes);
+        }
+      } else if (strict && mode == 1U) CHECK(status == 403U);
+      sf_close(&c);
+      continue;
+    }
     bool get = !strcmp(rpc,"GetDocument"), aggregate = !strcmp(rpc,"RunAggregationQuery");
     bool query = aggregate || !strcmp(rpc,"RunQuery");
     bool tx = !strcmp(rpc,"RunQuery+newTransaction"), explain = !strcmp(rpc,"RunQuery+explain");
@@ -162,6 +257,12 @@ static FEMU_TEST_NOINLINE void test_fs_assertion_pict(void) {
 }
 
 static FEMU_TEST_NOINLINE void test_fs_assertion_decisions(void) {
+  for (size_t n = 0; n <= 65U; n++) {
+    uint8_t bytes[66];
+    memset(bytes, 0xa5, sizeof(bytes));
+    wipe_bytes(bytes, n);
+    for (size_t j = 0; j < sizeof(bytes); j++) CHECK(bytes[j] == (j < n ? 0U : 0xa5U));
+  }
   for (unsigned b = 0; b < 64; b++) {
     bool a = b & 1, w = b & 2, x = b & 4, strict = b & 8, refuse = b & 16, aggregate = b & 32;
     CHECK(femu_fs_assertion_index(a,w,x,strict,refuse) == (!a || w ? 0U : x ? 3U : strict && refuse ? 2U : 1U));
@@ -170,6 +271,9 @@ static FEMU_TEST_NOINLINE void test_fs_assertion_decisions(void) {
       unsigned mode = n == 0 ? (unsigned)(a && !w) : n == 1 && strict && !x && !w ? 1U : 2U;
       CHECK(femu_fs_assertion_mode(a,w,x,n,strict) == mode);
     }
+    CHECK(femu_fs_assertion_shared_storage(a,w,x,strict) == ((b & 15) == 0));
+    CHECK(femu_fs_assertion_wait(a,w) == ((b & 3) != 0));
+    CHECK(femu_fs_assertion_method(a,w,x,strict) == (a ? !w || x : strict));
     CHECK(femu_fs_assertion_rotate(a,w,x,strict,refuse) == ((b & 31) == 23));
     CHECK(femu_fs_assertion_route(a,w,x) == ((b & 7) != 1));
     CHECK(femu_fs_assertion_sid(a,w,x) == ((b & 3) == 0 || (b & 7) == 7));
@@ -206,6 +310,7 @@ static FEMU_TEST_NOINLINE void test_fs_assertion_live(void) {
   m7_write_text_file(dir, "index.mjs",
       "export const look = (req,res) => { res.status(200).json({pid:String(process.pid),env:process.env}); };\n"
       "look.__femuTrigger = { generation: 2, trigger: { type: 'http', callable: false } };\n");
+  cfg.storage_port_enabled = true;
   cfg.functions_dir = dir;
   cfg.ready_file = "unused";
   cfg.defer_ready = true;
@@ -248,11 +353,41 @@ static FEMU_TEST_NOINLINE void test_fs_assertion_live(void) {
   wc_send(&srv, srv.bound_firestore_port, "POST", WC_DOCS ":runQuery",
           WC_OWNER "x-fireemu-assertion-token:\r\n", query, 401, "UNAUTHENTICATED");
   uint16_t main_port = srv.bound_firestore_port;
+  const char *origin = "Origin: http://localhost:3000\r\n";
+  const char *allow = "Access-Control-Allow-Origin: http://localhost:3000\r\n";
+  const char *reads[] = {WC_DOCS ":runQuery", WC_DOCS ":runAggregationQuery", WC_DOCS ":batchGet",
+                         WC_DOCS "/c/x:listCollectionIds", "/google.firestore.v1.Firestore/Listen/channel"};
+  for (size_t i = 0; i < sizeof(reads)/sizeof(*reads); ++i) {
+    wc_send(&srv, port, "OPTIONS", reads[i], "Origin: http://localhost:3000\r\nAccess-Control-Request-Method: POST\r\n", NULL, 204, NULL);
+    CHECK(strcasestr(g_wc_resp, allow));
+  }
+  wc_send(&srv, port, "POST", WC_DOCS "/c", WC_OWNER, "{}", 400, "read-only");
+  wc_send(&srv, port, "GET", WC_DOCS ":runQuery", WC_OWNER, NULL, 400, "read-only");
+  wc_send(&srv, port, "OPTIONS", "/google.firestore.v1.Firestore/Listen/channel", "Access-Control-Request-Method: GET\r\n", NULL, 204, NULL);
+  wc_send(&srv, port, "OPTIONS", WC_DOCS "/c/%2F", origin, NULL, 400, "read-only");
+  wc_send(&srv, port, "OPTIONS", WC_DOCS "/c", origin, NULL, 204, NULL);
+  wc_send(&srv, port, "OPTIONS", WC_DOCS "/c/x", "Access-Control-Request-Method: GET\r\n", NULL, 204, NULL);
+  wc_send(&srv, port, "OPTIONS", WC_DOCS "/c", "Access-Control-Request-Method: POST\r\n", NULL, 400, "read-only");
+  wc_send(&srv, port, "OPTIONS", WC_DOCS ":runQuery", "Access-Control-Request-Method: GET\r\n", NULL, 400, "read-only");
+  wc_send(&srv, port, "OPTIONS", WC_DOCS ":runQuery", origin, NULL, 204, NULL);
+  wc_send(&srv, port, "OPTIONS", WC_DOCS ":commit", origin, NULL, 400, "read-only");
+  CHECK(strcasestr(g_wc_resp, allow));
+  wc_send(&srv, port, "OPTIONS", "/emulator" WC_DOCS, origin, NULL, 400, "read-only");
+  wc_send(&srv, port, "OPTIONS", "/google.firestore.v1.Firestore/Write/channel", origin, NULL, 400, "read-only");
+  wc_send(&srv, port, "OPTIONS", "/google.firestore.v1.Firestore/Listen/channel", "Access-Control-Request-Method: DELETE\r\n", NULL, 400, "read-only");
+  wc_send(&srv, port, "POST", WC_DOCS ":commit", origin, "{}", 400, "read-only");
+  CHECK(strcasestr(g_wc_resp, allow));
+  wc_send(&srv, main_port, "GET", WC_DOCS "/c", "Origin: http://localhost:3000\r\nx-fireemu-assertion-token: wrong\r\n", NULL, 401, "UNAUTHENTICATED");
+  CHECK(strcasestr(g_wc_resp, allow));
+  wc_send(&srv, main_port, "GET", WC_DOCS "/c?orderBy=__name__%20desc", auth, NULL, 200, NULL);
+  wc_send(&srv, port, "GET", WC_DOCS "/c?orderBy=__name__%20desc", WC_OWNER, NULL, 200, NULL);
   wc_send(&srv, main_port, "POST", WC_DOCS ":runQuery", auth, query, 200, "readTime");
   wc_send(&srv, main_port, "POST", WC_DOCS ":runQuery", duplicate, query, 401, "UNAUTHENTICATED");
   wc_send(&srv, main_port, "POST", WC_DOCS ":runQuery", wrong, query, 401, "UNAUTHENTICATED");
   wc_send(&srv, srv.worker_bound_firestore_port, "POST", WC_DOCS ":runQuery", auth, query, 401, "UNAUTHENTICATED");
   srv.services.profile.production_exact = true;
+  wc_send(&srv, port, "GET", WC_DOCS "/c?orderBy=a%20asc,b%20desc", WC_OWNER, NULL, 200, NULL);
+  CHECK(!srv.services.missing_reports && !srv.services.rejected_missing_indexes);
   wc_send(&srv, main_port, "POST", WC_DOCS ":runQuery", auth, query, 401, "UNAUTHENTICATED");
   srv.services.profile.production_exact = false;
   wc_send(&srv, main_port, "POST", WC_DOCS ":commit", auth, "{}", 400, "read-only");
@@ -266,6 +401,14 @@ static FEMU_TEST_NOINLINE void test_fs_assertion_live(void) {
   CHECK(srv.services.rejected_missing_indexes == 2 && !srv.services.worker_firestore);
   wc_send(&srv, port, "PATCH", WC_DOCS "/items/a", WC_OWNER, "{}", 400, "read-only");
   wc_send(&srv, port, "DELETE", "/emulator" WC_DOCS, WC_OWNER, NULL, 400, "read-only");
+  uint64_t budget = srv.services.profile.storage_buffered_body_budget_bytes;
+  srv.services.profile.storage_buffered_body_budget_bytes = 1U;
+  wc_send(&srv, srv.bound_storage_port, "POST", WC_DOCS ":runQuery", WC_OWNER, query, 503, "budget exhausted");
+  wc_send(&srv, srv.bound_storage_port, "POST", "/upload/storage/v1/b/bucket/o", WC_OWNER, "{}", 503, "budget exhausted");
+  wc_send(&srv, main_port, "POST", WC_DOCS ":runQuery", auth, query, 200, "readTime");
+  wc_send(&srv, main_port, "POST", "/upload/storage/v1/b/bucket/o", WC_OWNER, "{}", 503, "budget exhausted");
+  wc_send(&srv, port, "POST", "/upload/storage/v1/b/bucket/o", WC_OWNER, "{}", 400, "read-only");
+  srv.services.profile.storage_buffered_body_budget_bytes = budget;
   wc_send(&srv, port, "GET", "/storage/v1/b", WC_OWNER, NULL, 400, "read-only");
   wc_send(&srv, port, "GET", "/emulator/auth/handler", WC_OWNER, NULL, 400, "read-only");
   wc_send(&srv, port, "POST", "/google.firestore.v1.Firestore/Write/channel", WC_OWNER, "{}", 400, "read-only");
@@ -281,7 +424,21 @@ static FEMU_TEST_NOINLINE void test_fs_assertion_live(void) {
   CHECK(setrlimit(RLIMIT_NOFILE, &files) == 0);
   wc_ctl(&srv, &srv, "POST", "/v1/worlds", "{\"functions\":\"none\"}", 429U, "open file limit");
   CHECK(setrlimit(RLIMIT_NOFILE, &saved) == 0);
-  wc_world_t clone = wc_create(&srv, "{\"functions\":\"none\"}");
+  const char *created = wc_send(&srv, srv.bound_http_port, "POST", "/v1/worlds", "", "{\"functions\":\"none\"}", 201, "controlToken");
+  CHECK(!strstr(created, "assertionToken"));
+  wc_world_t anonymous = {0};
+  wc_text(created, "id", anonymous.id, sizeof(anonymous.id));
+  anonymous.ref.generation = strtoull(anonymous.id + 1, NULL, 10);
+  wc_delete(&srv, &anonymous);
+  srv.services.profile.production_exact = true;
+  wc_world_t exact = wc_create(&srv, "{\"functions\":\"none\"}");
+  CHECK(!strstr(g_wc_resp, "assertionToken"));
+  wc_delete(&srv, &exact);
+  srv.services.profile.production_exact = false;
+  wc_world_t clone = wc_create(&srv, "{\"functions\":\"isolate\"}");
+  char issued[65];
+  wc_text(g_wc_resp, "assertionToken", issued, sizeof(issued));
+  CHECK(!strcmp(issued, clone.srv->assertion_token));
   CHECK(clone.srv->assert_bound_firestore_port && clone.srv->assert_bound_firestore_port != port);
   CHECK(strstr(g_wc_resp, "firestoreAssertHost") && !strstr(g_wc_resp, assertion));
   wc_send(&srv, clone.srv->assert_bound_firestore_port, "POST", WC_DOCS ":runQuery", WC_OWNER, query, 200, "readTime");
@@ -295,8 +452,18 @@ static FEMU_TEST_NOINLINE void test_fs_assertion_live(void) {
   wc_ctl(&srv, clone.srv, "POST", restore, "{\"rotateAssertionToken\":false}", 200, "restored");
   CHECK(!strcmp(old_token, clone.srv->assertion_token) && !strstr(g_wc_resp, "assertionToken"));
   wc_send(&srv, clone.srv->bound_firestore_port, "POST", WC_DOCS ":runQuery", auth, query, 200, "readTime");
+  /* A non-listening descriptor makes the old worker connection drain fail deterministically. */
+  int listener = clone.srv->worker_firestore_listen_fd;
+  CHECK(listener >= 0);
+  clone.srv->worker_firestore_listen_fd = fileno(stderr);
+  wc_ctl(&srv, clone.srv, "POST", restore, "{\"rotateAssertionToken\":true,\"waitForFunctions\":false}", 503, "failed to restart");
+  clone.srv->worker_firestore_listen_fd = listener;
+  CHECK(!strstr(g_wc_resp, "assertionToken") && !strcmp(old_token, clone.srv->assertion_token));
+  CHECK(clone.srv->assertion_generation == 0U);
+  wc_send(&srv, clone.srv->bound_firestore_port, "POST", WC_DOCS ":runQuery", auth, query, 200, "readTime");
   wc_text(wc_ctl(&srv, clone.srv, "POST", restore, "{\"rotateAssertionToken\":true}", 200, "restored"),
           "assertionToken", rotated, sizeof(rotated));
+  CHECK(strcasestr(g_wc_resp, "Cache-Control: no-store\r\n"));
   CHECK(strcmp(rotated, old_token) && !strcmp(rotated, clone.srv->assertion_token));
   CHECK(clone.srv->assertion_generation == 1U && srv.assertion_generation == 0U);
   wc_send(&srv, clone.srv->bound_firestore_port, "POST", WC_DOCS ":runQuery", auth, query, 401, "UNAUTHENTICATED");
@@ -339,6 +506,11 @@ static FEMU_TEST_NOINLINE void test_fs_assertion_channel(void) {
     const char *session = strcasestr(g_wc_resp, "X-HTTP-Session-Id: ");
     CHECK(session && sscanf(session, "X-HTTP-Session-Id: %39s", sid) == 1);
     if (!i) strcpy(first_sid, sid);
+    if (normal) {
+      snprintf(path, sizeof(path), ASSERT_CHANNEL "?SID=%s&RID=2&AID=0", sid);
+      fswc_live_post(&srv, path, FEMU_WC_MAX_FORM_BYTES_STRICT + 1U, g_wc_resp, sizeof(g_wc_resp));
+      CHECK(fswc_live_status(g_wc_resp) == 400U);
+    }
     snprintf(path, sizeof(path), ASSERT_CHANNEL "?SID=%s&TYPE=terminate", sid);
     wc_send(&srv, normal ? port : main_port, "POST", path, WC_OWNER, "count=0", 400, NULL);
     snprintf(path, sizeof(path), ASSERT_CHANNEL "?SID=%s&RID=rpc&AID=0&CI=1&TYPE=xmlhttp", sid);
@@ -367,9 +539,33 @@ static FEMU_TEST_NOINLINE void test_fs_assertion_h2(void) {
   profile.firestore_assertion_port = true;
   cfg.profile = &profile;
   CHECK(femu_server_init(&srv, &cfg));
+  uint8_t wire[8192], pb[768], sq[512], target[1024], listen[1280], concat[16384];
+  static fws_rx_t rx;
+  for (unsigned i = 0; i < 3; ++i) {
+    int list_fd = ds_connect(false, i == 1U ? srv.bound_firestore_port : srv.assert_bound_firestore_port);
+    CHECK(list_fd >= 0);
+    srv.services.profile.production_exact = i == 2U;
+    size_t start = si_h2_preface(wire);
+    size_t len = si_h2_call(wire + start, 1U, "/google.firestore.v1.Firestore/ListDocuments", true, "application/grpc", "Bearer owner", false);
+    if (i == 1U) len += ms_hp_new(wire + start + len, "x-fireemu-assertion-token", srv.assertion_token);
+    femu_h2_write_frame_header(wire + start, (uint32_t)(len - 9U), FEMU_H2_FRAME_HEADERS, FEMU_H2_FLAG_END_HEADERS, 1U);
+    m7_send_all(&srv, list_fd, (const char *)wire, start + len);
+    size_t bytes = fsc_pb_str(pb, 0U, 1U, ASSERT_DB "/documents");
+    bytes = fsc_pb_str(pb, bytes, 2U, "items");
+    bytes = fsc_pb_str(pb, bytes, 6U, i == 2U ? "a asc,b desc" : "__name__ desc");
+    m5_h2_send_grpc_msg(list_fd, &srv, 1U, pb, bytes, true);
+    memset(&rx, 0, sizeof(rx));
+    fws_pump(&srv, list_fd, &rx, 1U, 0U, 1000);
+    bool ended;
+    int status;
+    size_t offsets[8][2];
+    CHECK(fws_msgs(&rx, 1U, concat, sizeof(concat), offsets, 8, &ended, &status) == 1U && ended && status == 0);
+    CHECK(!srv.services.missing_reports && !srv.services.rejected_missing_indexes);
+    close(list_fd);
+  }
+  srv.services.profile.production_exact = false;
   int fd = ds_connect(false, srv.bound_firestore_port);
   CHECK(fd >= 0);
-  uint8_t wire[8192], pb[768], sq[512], target[1024], listen[1280], concat[16384];
   size_t pn = fsc_pb_str(pb, 0U, 1U, ASSERT_DB "/documents");
   pn = fsc_pb_bytes(pb, pn, 2U, sq, sf3_pb_query(sq,"g",1U,"n"));
   size_t tn = fsc_pb_bytes(target, 0U, 2U, pb, pn);
@@ -377,7 +573,6 @@ static FEMU_TEST_NOINLINE void test_fs_assertion_h2(void) {
   size_t ln = fsc_pb_str(listen, 0U, 1U, ASSERT_DB);
   ln = fsc_pb_bytes(listen, ln, 2U, target, tn);
   size_t n = si_h2_preface(wire);
-  static fws_rx_t rx;
   memset(&rx, 0, sizeof(rx));
   const char *rpc[] = {"RunQuery","RunQuery","Commit","Write","RunQuery","RunQuery","Listen","RunQuery","RunQuery"};
   const int expected[] = {0,9,9,9,16,16,-1,9,9};

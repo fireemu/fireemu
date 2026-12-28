@@ -1265,7 +1265,8 @@ void femu_wc_oversized(femu_wc_hub_t *hub, femu_wc_kind_t kind, femu_slice_t que
   req.query = query;
   req.origin = origin;
   femu_slice_t sid;
-  if (request_sid(&req, arena, &sid)) {
+  /* A discarded form may have supplied assertion headers. Only Write has no assertion mode. */
+  if (kind == FEMU_WC_WRITE && request_sid(&req, arena, &sid)) {
     /* Only the session this kind and origin may reach (the reference removes by SID alone). */
     for (size_t i = 0U; i < WC_SESSION_SLOTS; i++) {
       femu_wc_session_t *s = &hub->sessions[i];

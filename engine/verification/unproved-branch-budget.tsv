@@ -70,7 +70,6 @@ native/services/femu_fs_query.inc	parse_json_structured_query	68
 native/services/femu_fs_rest.inc	femu_services_dispatch_http1	290
 native/services/femu_fs_tx_batch.inc	apply_field_transforms_ast	62
 native/services/femu_fs_tx_batch.inc	fs_list_documents	80
-native/services/femu_fs_tx_batch.inc	rest_list_documents	41
 native/services/femu_fs_tx_batch.inc	stage_write_batch	96
 native/services/femu_pipeline_exec.inc	fs_decode_operand	48
 native/services/femu_pipeline_exec.inc	fs_pipeline_evaluate	123

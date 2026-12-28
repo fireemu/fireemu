@@ -27,6 +27,20 @@ static inline bool femu_fs_assertion_rotate(bool requested, bool clone, bool fir
   return requested && clone && firestore && !exact && authorized;
 }
 
+/* Rotation cannot finish before the new worker has reported readiness. */
+static inline bool femu_fs_assertion_wait(bool requested, bool rotate)
+  _ensures(return == (requested || rotate))
+{
+  return requested || rotate;
+}
+
+/* An assertion listener never shares the Storage upload budget. */
+static inline bool femu_fs_assertion_shared_storage(bool control, bool functions, bool assertion, bool disabled)
+  _ensures(return == !(control || functions || assertion || disabled))
+{
+  return !control && !functions && !assertion && !disabled;
+}
+
 /* Streaming Listen is the only addition to the unary read allowlist. */
 static inline bool femu_fs_assertion_route(bool assertion, bool read, bool listen)
   _ensures(return == (!assertion || read || listen))
@@ -56,6 +70,13 @@ static inline uint32_t femu_fs_assertion_rpc(bool get, bool batch, bool list, bo
   if (ids) return 4U;
   if (query) return 5U;
   return aggregate ? 6U : 0U;
+}
+
+/* Preflight without a requested method may match either read verb. */
+static inline bool femu_fs_assertion_method(bool options, bool supplied, bool requested, bool actual)
+  _ensures(return == ((options && (!supplied || requested)) || (!options && actual)))
+{
+  return options ? !supplied || requested : actual;
 }
 
 /* The route must be rooted at the decoded v1 documents resource. BatchGet has no document parent. */
@@ -107,13 +128,16 @@ static inline uint32_t femu_fs_assertion_index(bool assertion, bool worker, bool
     FEMU_FS_ASSERTION_MATCH(path, "/google.firestore.v1.Firestore/RunQuery"), \
     FEMU_FS_ASSERTION_MATCH(path, "/google.firestore.v1.Firestore/RunAggregationQuery"))
 
-#define FEMU_FS_ASSERTION_REST(req, rp) femu_fs_assertion_rest((rp).segment_count, \
+#define FEMU_FS_ASSERTION_REST_METHODS(rp, get, post) femu_fs_assertion_rest((rp).segment_count, \
     (rp).segment_count >= 6U && FEMU_FS_ASSERTION_MATCH((rp).segments[0], "v1") && \
     FEMU_FS_ASSERTION_MATCH((rp).segments[1], "projects") && FEMU_FS_ASSERTION_MATCH((rp).segments[3], "databases") && \
     FEMU_FS_ASSERTION_MATCH((rp).segments[5], "documents"), \
-    FEMU_FS_ASSERTION_MATCH((req)->method, "GET"), FEMU_FS_ASSERTION_MATCH((req)->method, "POST"), \
+    (get), (post), \
     (rp).custom_method.len == 0U, FEMU_FS_ASSERTION_MATCH((rp).custom_method, "batchGet"), \
     FEMU_FS_ASSERTION_MATCH((rp).custom_method, "listCollectionIds"), FEMU_FS_ASSERTION_MATCH((rp).custom_method, "runQuery"), \
     FEMU_FS_ASSERTION_MATCH((rp).custom_method, "runAggregationQuery"))
+
+#define FEMU_FS_ASSERTION_REST(req, rp) FEMU_FS_ASSERTION_REST_METHODS(rp, \
+    FEMU_FS_ASSERTION_MATCH((req)->method, "GET"), FEMU_FS_ASSERTION_MATCH((req)->method, "POST"))
 
 #endif

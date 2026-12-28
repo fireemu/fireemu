@@ -1707,30 +1707,32 @@ static bool grpc_pb_next_field(femu_slice_t msg, uint32_t *pos, grpc_pb_field_t 
 /* Keep the shared admin entry point. A wire failure precedes resource lookup and semantic validation. */
 bool femu_grpc_invalid_string(femu_slice_t path, femu_slice_t pb, bool assertion, femu_arena_t *arena,
                               uint32_t *status, const char **message) {
-  if (assertion) {
-    uint32_t method = FEMU_FS_ASSERTION_GRPC(path);
-    uint32_t cursor = 0U;
-    bool allowed = method != 0U;
-    while (allowed && cursor < pb.len) {
-      grpc_pb_field_t field;
-      allowed = grpc_pb_next_field(pb, &cursor, &field) && femu_fs_assertion_field(method, field.number);
-    }
-    if (!allowed) {
-      *status = FEMU_GRPC_FAILED_PRECONDITION;
-      *message = FEMU_FS_ASSERTION_ERROR;
-      return true;
-    }
+  uint32_t method = assertion ? FEMU_FS_ASSERTION_GRPC(path) : 0U;
+  if (assertion && !method) {
+    *status = FEMU_GRPC_FAILED_PRECONDITION;
+    *message = FEMU_FS_ASSERTION_ERROR;
+    return true;
   }
-
   for (size_t i = 0; i < sizeof roots / sizeof roots[0]; ++i) {
     if (!femu_slice_eq(path, femu_slice_from_cstr(roots[i].rpc))) continue;
     femu_pb_diag diag;
-    if (femu_pb_diagnose(fields, roots[i].root, pb.ptr, pb.len, &diag) == PB_OK) return false;
+    if (femu_pb_diagnose(fields, roots[i].root, pb.ptr, pb.len, &diag) == PB_OK) break;
     char text[8192];
     *message = femu_pb_render(&diag, text, sizeof text) ? fs_fmt(arena, "%s", text) : NULL;
     *status = femu_fs_grpc_decode_status(diag.cause == PB_DEPTH, *message != NULL);
     if (!*message) *message = "Out of memory";
     return true;
+  }
+  if (assertion) {
+    uint32_t cursor = 0U;
+    while (cursor < pb.len) {
+      grpc_pb_field_t field;
+      if (!grpc_pb_next_field(pb, &cursor, &field) || !femu_fs_assertion_field(method, field.number)) {
+        *status = FEMU_GRPC_FAILED_PRECONDITION;
+        *message = FEMU_FS_ASSERTION_ERROR;
+        return true;
+      }
+    }
   }
   return false;
 }

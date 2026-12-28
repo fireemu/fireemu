@@ -30,7 +30,7 @@
 {"firestore.indexFile", "", "null", NULL, NULL},
 {"firestore.textIndexDefinitionFile", "", "null", NULL, NULL},
 {"firestore.enforceLimits", "", "false", "true", NULL},
-{"firestore.assertionPort", "Open a read-only Firestore listener on 127.0.0.1 with an ephemeral port for test queries. It skips missing-index refusals and reporting, preserves Security Rules and App Check, and rejects transactions, Explain and Listen. TestWorld enables it by default under strict unless productionExact is true. An explicit setting wins.", "false", NULL, NULL},
+{"firestore.assertionPort", "Open a read-only Firestore listener on 127.0.0.1 with an ephemeral port for test queries. It supports document reads, queries and Listen, including WebChannel. It skips missing-index refusals and reporting while preserving Security Rules and App Check. Writes, transactions, Explain and Write streams are rejected. TestWorld enables it by default under strict unless productionExact is true. An explicit setting wins.", "false", NULL, NULL},
 {"firestore.missingIndexes", NULL, NULL, NULL, NULL},
 {"firestore.listenStreamLifetime", "Whether an end user's native gRPC Listen stream ends with INTERNAL an hour after it opened, as production ends it. unlimited (the default, and \"oneHour\" under productionExact) keeps a long local session open; oneHour, which requires the strict profile, closes it as production does. POST /v1/firestore/listen:expire on the control API ends every held end-user stream at once in either case.", "\"unlimited\"", NULL, "\"oneHour\""},
 {"firestore.databaseCreateTime", NULL, NULL, NULL, NULL},

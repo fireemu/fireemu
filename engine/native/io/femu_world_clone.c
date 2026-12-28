@@ -19,6 +19,7 @@
 #include "femu_services_internal.h"
 #include "femu_storage_config.h"
 #include "femu_shard.h"
+#include "femu_server_decide.h"
 #include "femu_thread.h"
 #include "femu_thread_rules.h"
 
@@ -126,7 +127,7 @@ static void worlds_collect(struct femu_world_set *set) {
     }
     femu_shard_retire(row->shard);
     set->assigned--;
-    memset(row, 0, sizeof(*row));
+    wipe_bytes(row, sizeof(*row));
     set->states[msg.row] = FEMU_WORLD_DEAD;
   }
 }
@@ -218,7 +219,7 @@ static void world_free(struct femu_world_set *set, size_t i) {
   if (!row->server) return;
   femu_server_destroy(row->server);
   free(row->server);
-  memset(row, 0, sizeof(*row));
+  wipe_bytes(row, sizeof(*row));
   set->states[i] = FEMU_WORLD_DEAD;
 }
 
@@ -649,7 +650,7 @@ static bool world_client_gone(const femu_conn_t *client) {
 #endif
 }
 
-static bool reply_create(femu_server_t *srv, const femu_http1_req_t *req, femu_server_route_reply_t *reply) {
+static bool reply_create(femu_server_t *srv, const femu_http1_req_t *req, bool control_token_ok, femu_server_route_reply_t *reply) {
   femu_slice_t name = femu_slice_from_bytes(NULL, 0U);
   uint32_t functions = FEMU_WORLD_FUNCTIONS_UNSAID;
   const char *problem = read_options(req, &srv->scratch_arena, &name, &functions);
@@ -699,7 +700,7 @@ static bool reply_create(femu_server_t *srv, const femu_http1_req_t *req, femu_s
   (void)femu_sbuf_puts(&b, ",\"controlToken\":\"");
   (void)femu_sbuf_puts(&b, row->view.control_token);
   (void)femu_sbuf_puts(&b, "\",");
-  if (row->view.assertion_token[0]) {
+  if (control_token_ok && row->view.assertion_token[0]) {
     (void)femu_sbuf_puts(&b, "\"assertionToken\":\"");
     (void)femu_sbuf_puts(&b, row->view.assertion_token);
     (void)femu_sbuf_puts(&b, "\",");
@@ -750,7 +751,6 @@ static femu_world_ref_t read_id(femu_slice_t id) {
 
 bool femu_worlds_control_route(femu_server_t *srv, const femu_http1_req_t *req, bool control_token_ok, femu_i128_t now,
                                femu_server_route_reply_t *reply) {
-  (void)control_token_ok; /* The server's admission already required it where the control API does. */
   (void)now;
   static const char k_collection[] = "/v1/worlds";
   const size_t n = sizeof(k_collection) - 1U;
@@ -767,7 +767,7 @@ bool femu_worlds_control_route(femu_server_t *srv, const femu_http1_req_t *req, 
   /* The answer to a creation holds secrets, and every answer is out of date as soon as a test ends. */
   reply->headers[reply->header_count++] =
       (femu_http_header_t){femu_slice_from_cstr("Cache-Control"), femu_slice_from_cstr("no-store")};
-  if (route == FEMU_WORLD_ROUTE_CREATE) return reply_create(srv, req, reply);
+  if (route == FEMU_WORLD_ROUTE_CREATE) return reply_create(srv, req, control_token_ok, reply);
   if (route == FEMU_WORLD_ROUTE_LIST) return reply_list(srv, reply);
   if (route == FEMU_WORLD_ROUTE_METHOD) {
     reply->headers[reply->header_count++] =

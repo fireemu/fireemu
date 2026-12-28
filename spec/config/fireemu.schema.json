@@ -144,7 +144,7 @@
         "assertionPort": {
           "type": "boolean",
           "default": false,
-          "description": "Open a read-only Firestore listener on 127.0.0.1 with an ephemeral port for test queries. It skips missing-index refusals and reporting, preserves Security Rules and App Check, and rejects transactions, Explain and Listen. TestWorld enables it by default under strict unless productionExact is true. An explicit setting wins."
+          "description": "Open a read-only Firestore listener on 127.0.0.1 with an ephemeral port for test queries. It supports document reads, queries and Listen, including WebChannel. It skips missing-index refusals and reporting while preserving Security Rules and App Check. Writes, transactions, Explain and Write streams are rejected. TestWorld enables it by default under strict unless productionExact is true. An explicit setting wins."
         },
         "missingIndexes": {
           "type": "string",

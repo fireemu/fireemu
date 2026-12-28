@@ -3619,7 +3619,7 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
   if ((strict && svc->profile.production_exact && order_cnt > 1U) || (order_cnt == 1U && orders[0].descending &&
       femu_slice_eq(orders[0].field_path, femu_slice_from_cstr("__name__")))) {
     femu_svc_err_t index_err =
-        fs_index_gate(svc, false, false, proj, db, &sq, false, NULL, 0U, FS_EXPLAIN_NONE, now, arena, NULL);
+        fs_index_gate(svc, svc->assertion_firestore, svc->worker_firestore, proj, db, &sq, false, NULL, 0U, FS_EXPLAIN_NONE, now, arena, NULL);
     if (index_err != FEMU_SVC_OK) return index_err;
   }
 
@@ -3783,6 +3783,18 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
   return FEMU_SVC_OK;
 }
 
+/* ListDocuments and the assertion gate must see the same complete set of decoded selectors. */
+static bool fs_expand_query_parameters(fs_query_parameters_t *params, femu_slice_t raw, femu_arena_t *arena) {
+  if (params->count < sizeof(((femu_qparams_t *)0)->keys) / sizeof(femu_slice_t)) return !arena->allocation_failed;
+  size_t count = femu_svc_count_qparams(raw);
+  if (count <= params->count) return !arena->allocation_failed;
+  femu_slice_t *storage = femu_arena_calloc(arena, count, 2U * sizeof(*storage));
+  if (!storage) return false;
+  size_t parsed = femu_svc_parse_qparams_into(raw, arena, storage, storage + count, count);
+  *params = (fs_query_parameters_t){storage, storage + count, parsed};
+  return !arena->allocation_failed;
+}
+
 /* Rust binds sorted names, so a strict proto alias outranks the camel-case spelling.
  * Within either spelling the last occurrence wins, even when its value is empty. */
 static bool fs_list_query_scalar(const fs_query_parameters_t *qp, const char *name, const char *alias, femu_slice_t *out) {
@@ -3854,7 +3866,7 @@ static bool rest_list_documents(femu_services_t *svc,
                                 femu_slice_t db,
                                 femu_slice_t parent_rel,
                                 femu_slice_t col_id,
-                                const femu_qparams_t *qp,
+                                fs_query_parameters_t params,
                                 femu_slice_t raw_query,
                                 const femu_cel_auth_t *auth,
                                 bool admin_bypass,
@@ -3865,19 +3877,7 @@ static bool rest_list_documents(femu_services_t *svc,
                                 const char **out_reason,
                                 const char **out_content_type,
                                 femu_slice_t *out_body) {
-  fs_query_parameters_t params = {qp->keys, qp->vals, qp->count};
-  /* Only a ListDocuments query can grow beyond the fixed shared scratch array. */
-  if (qp->count == sizeof(qp->keys) / sizeof(qp->keys[0])) {
-    size_t count = femu_svc_count_qparams(raw_query);
-    if (count > qp->count) {
-      femu_slice_t *storage = femu_arena_calloc(arena, count, 2U * sizeof(*storage));
-      if (storage == NULL) FS_LIST_FAIL(FEMU_SVC_ERR_OOM);
-      femu_slice_t *values = storage + count;
-      size_t parsed = femu_svc_parse_qparams_into(raw_query, arena, storage, values, count);
-      if (arena->allocation_failed) FS_LIST_FAIL(FEMU_SVC_ERR_OOM);
-      params = (fs_query_parameters_t){storage, values, parsed};
-    }
-  }
+  if (!svc->assertion_firestore && !fs_expand_query_parameters(&params, raw_query, arena)) FS_LIST_FAIL(FEMU_SVC_ERR_OOM);
 
   fs_list_documents_req_t lreq;
   memset(&lreq, 0, sizeof(lreq));
@@ -4517,7 +4517,7 @@ static femu_svc_err_t fs_partition_page(femu_services_t *svc,
   if (err != FEMU_SVC_OK) return err;
   err = validate_structured_query_limits(svc, arena, sq, sq->order_count);
   if (err != FEMU_SVC_OK) return err;
-  err = fs_index_gate(svc, false, false, proj, db, sq, false, NULL, 0U, FS_EXPLAIN_NONE, now, arena, NULL);
+  err = fs_index_gate(svc, svc->assertion_firestore, svc->worker_firestore, proj, db, sq, false, NULL, 0U, FS_EXPLAIN_NONE, now, arena, NULL);
   if (err != FEMU_SVC_OK) return err;
 
   if (sq->find_nearest.present) {

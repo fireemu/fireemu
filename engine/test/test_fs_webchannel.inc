@@ -1436,7 +1436,7 @@ static void fswc_run_row(const fswc_row_t *row) {
     femu_wc_oversized(t.hub, row->kind, femu_slice_from_cstr(q), femu_slice_from_cstr(origin), &t.arena, &t.reply);
     if (row->strict) {
       CHECK(t.reply.status == 400U && fswc_body_is(&t, femu_wc_strict_unknown_session_body));
-      CHECK(femu_wc_session_count(t.hub) == sessions - (live ? 1U : 0U));
+      CHECK(femu_wc_session_count(t.hub) == sessions - (live && row->kind == FEMU_WC_WRITE ? 1U : 0U));
     } else {
       CHECK(t.reply.status == 413U && t.reply.body.len == 0U);
       CHECK(femu_wc_session_count(t.hub) == sessions);
