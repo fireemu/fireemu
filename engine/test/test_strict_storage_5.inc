@@ -1171,7 +1171,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage5_absent_and_malformed(void) {
     s5_open(&s, strict != 0, SS_ALLOW_ALL);
     for (int owner = 0; owner < 2; owner++) {
       const s2_hdr_t h[2] = {{"content-type", "application/json"}, {"authorization", owner != 0 ? "Bearer owner" : NULL}};
-      CHECK(s5_req(&s, "PATCH", "/v0/b/" SS_BUCKET "/o/absent.txt", h, 2U, "{\"cacheControl\": \"no-cache\"}") == 403U);
+      CHECK(s5_req(&s, "PATCH", "/v0/b/" SS_BUCKET "/o/absent.txt", h, 2U, "{\"cacheControl\": \"no-cache\"}") == (strict ? 403U : 404U));
     }
     static const struct {
       const char *method, *path;

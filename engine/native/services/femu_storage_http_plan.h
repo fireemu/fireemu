@@ -5,13 +5,35 @@
 #include <stdint.h>
 #include "pal.h"
 
+/* Only object routes use GET semantics for HEAD. XML names can span several segments. */
+static inline bool femu_storage_head_object(size_t count, size_t resource, bool object, bool firebase)
+  _ensures(return == (resource != 0 ? resource == 4 && object : firebase ? count == 5 : count >= 2))
+{
+  if (resource != 0U) return resource == 4U && object;
+  return firebase ? count == 5U : count >= 2U;
+}
+
+static inline bool femu_storage_shared_head(uint32_t path, size_t length)
+  _ensures(return == (length != 0 && (path == 2 || path == 3 || path == 5)))
+{
+  return length != 0U && (path == 2U || path == 3U || path == 5U);
+}
+
+/* Go serializes the default lifecycle as an empty rule array. */
+static inline bool femu_storage_empty_lifecycle(size_t fields, bool array, size_t rules)
+  _ensures(return == (fields == 0 || (fields == 1 && array && rules == 0)))
+{
+  return fields == 0U || (fields == 1U && array && rules == 0U);
+}
+
 /* Index into the Storage reason phrases. Unlisted codes retain the historical fallback. */
 static inline uint32_t femu_storage_reason_index(uint32_t status)
-  _ensures(return < 15)
+  _ensures(return < 19)
   _ensures(return == (status == 200 ? 0 : status == 204 ? 1 : status == 206 ? 2 : status == 304 ? 3 :
                       status == 308 ? 4 : status == 400 ? 5 : status == 401 ? 6 : status == 403 ? 7 :
                       status == 404 ? 8 : status == 412 ? 9 : status == 413 ? 10 : status == 429 ? 11 :
-                      status == 499 ? 12 : status == 501 ? 13 : 14))
+                      status == 499 ? 12 : status == 501 ? 13 : status == 402 ? 15 : status == 409 ? 16 :
+                      status == 416 ? 17 : status == 503 ? 18 : 14))
 {
   if (status == 200U) return 0U;
   if (status == 204U) return 1U;
@@ -27,6 +49,10 @@ static inline uint32_t femu_storage_reason_index(uint32_t status)
   if (status == 429U) return 11U;
   if (status == 499U) return 12U;
   if (status == 501U) return 13U;
+  if (status == 402U) return 15U;
+  if (status == 409U) return 16U;
+  if (status == 416U) return 17U;
+  if (status == 503U) return 18U;
   return 14U;
 }
 

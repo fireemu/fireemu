@@ -396,7 +396,7 @@ static bool se_fb_patch(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
   bool found = false;
   if (!se_load(c, false, 0ULL, bucket, name, &existing, &found)) return se_oom(c);
   uint32_t map = femu_storage_fb_patch_map(found, found ? existing.custom_count : 0U, SIZE_MAX / sizeof(se_kv_t));
-  if (map == 0U) return se_fb_denied(c, FEMU_CEL_METHOD_UPDATE);
+  if (map == 0U) return c->strict ? se_fb_denied(c, FEMU_CEL_METHOD_UPDATE) : se_prod_err(c, 404U, k_storage_not_found);
   if (map == 3U) return se_oom(c);
   patched = existing;
   if (map == 2U) {
@@ -1841,14 +1841,9 @@ static bool se_gcs_copy(se_ctx_t *c,
   dst = src;
   dst.bucket = dst_bucket;
   dst.name = dst_name;
-  const femu_json_val_t *custom = femu_json_object_get(doc, femu_slice_from_cstr("metadata"));
-  uint32_t custom_kind = custom != NULL ? custom->kind : FEMU_JSON_NULL;
-  if (femu_storage_copy_reset(custom_kind, custom_kind == FEMU_JSON_OBJECT ? custom->u.object_val.count : 0U)) {
-    /* A copy that names custom metadata starts from it; the source's tokens do not follow. */
-    dst.custom = NULL;
-    dst.custom_count = 0U;
-    dst.download_tokens = femu_slice_from_cstr("");
-  }
+  /* An empty resource preserves the source. A supplied resource replaces all writable metadata. */
+  if (doc != NULL && femu_storage_copy_reset(doc->kind, doc->kind == FEMU_JSON_OBJECT ? doc->u.object_val.count : 0U))
+    se_new_meta(&dst, dst_bucket, dst_name);
   const char *refusal = se_apply_patch(c, &dst, doc, SE_PATCH_COPY);
   if (refusal != NULL) return se_gcs_err(c, 400U, femu_slice_from_cstr(refusal), "invalid");
   dst.public_read = false;
@@ -2172,8 +2167,13 @@ static bool se_soft_delete(const femu_json_val_t *v, uint64_t *seconds) {
 }
 
 /* A creation's `location` and `storageClass`, kept in upper case as production answers them. `locationType` follows from
- * the location, so one that is given is accepted and not kept. False for any other field or a value that is no such word. */
+ * the location, so one that is given is accepted and not kept. Also accept Go's empty lifecycle on creation. */
 static bool se_bucket_placement(se_ctx_t *c, femu_slice_t key, const femu_json_val_t *value, femu_st_bucket_conf_t *conf) {
+  if (se_is(key, "lifecycle") && value->kind == FEMU_JSON_OBJECT) {
+    const femu_json_val_t *rules = femu_json_object_get(value, femu_slice_from_cstr("rule"));
+    bool array = rules != NULL && rules->kind == FEMU_JSON_ARRAY;
+    return femu_storage_empty_lifecycle(value->u.object_val.count, array, array ? rules->u.array_val.count : 0U);
+  }
   if (value->kind != FEMU_JSON_STRING || !femu_storage_place_word(value->u.str_val.ptr, value->u.str_val.len)) return false;
   if (se_is(key, "locationType")) return true;
   femu_slice_t *slot = se_is(key, "location") ? &conf->location : se_is(key, "storageClass") ? &conf->storage_class : NULL;
@@ -2797,7 +2797,7 @@ static bool se_signature_verifies(se_ctx_t *c) {
   const femu_storage_settings_t *keys = c->svc->storage_settings;
   if (!femu_storage_xml_verify(c->strict, keys != NULL, c->strict && keys != NULL ? keys->key_count : 0U)) return true;
   femu_slice_t to_sign = femu_slice_from_cstr(""), canonical = femu_slice_from_cstr("");
-  femu_st_verdict_t v = femu_storage_verify_v4(keys, c->req->method, c->req->path_raw, c->req->query_raw,
+  femu_st_verdict_t v = femu_storage_verify_v4(keys, c->head ? femu_slice_from_cstr("HEAD") : c->req->method, c->req->path_raw, c->req->query_raw,
                                                se_signed_header_value, c, c->arena, &to_sign, &canonical);
   bool body_matches = v == FEMU_ST_VERDICT_VALID && femu_storage_v4_body_matches(canonical, c->req->body);
   if (femu_storage_xml_verdict(v, body_matches)) return true;
@@ -3050,6 +3050,18 @@ static bool se_xml_upload(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
     if (!se_load(c, false, 0ULL, bucket, name, &live, &found)) return se_oom(c);
     if (se_pre_check(&pre, found ? &live : NULL) != SE_PRE_OK)
       return se_xml_error_text(c, 412U, "PreconditionFailed", "At least one of the pre-conditions you specified did not hold.", NULL);
+  }
+  if (c->strict) {
+    se_hashes_t declared;
+    femu_slice_t error = {0};
+    if (!se_declared_hashes(c, NULL, &declared, &error))
+      return se_xml_error_text(c, 400U, "BadDigest", "Invalid checksum.", NULL);
+    if (declared.has_md5 || declared.has_crc) {
+      uint8_t md5[16], crc[4];
+      se_digests(c->req->body, md5, crc);
+      if (femu_storage_checksum_fault(declared.has_md5, declared.md5, md5, declared.has_crc, declared.crc, crc))
+        return se_xml_error_text(c, 400U, "BadDigest", "The provided checksum did not match the uploaded data.", NULL);
+    }
   }
   if (!se_finish_new(c, &m, c->req->body)) return se_oom(c);
   if (!se_put(c, &m, SE_EV_FINALIZE, NULL)) return true;
@@ -3587,6 +3599,14 @@ static bool se_override_method(se_ctx_t *c, const se_path_t *p) {
   size_t base;
   size_t k = femu_storage_resource_base(p->count, se_seg_is(p, 0U, "storage") && se_seg_is(p, 1U, "v1") && se_seg_is(p, 2U, "b"),
                                         se_seg_is(p, 0U, "b"), &base);
+  /* Keep HEAD for V4 verification. The transport emits the GET length without the payload. */
+  if (se_is(c->req->method, "HEAD")) {
+    if (!femu_storage_head_object(p->count, k, se_seg_is(p, base + 2U, "o"), se_seg_is(p, 0U, "v0"))) return true;
+    c->head = true;
+    if (!se_replace_request(c, femu_slice_from_cstr("GET"), c->req->body)) return false;
+    c->shape.method = c->req->method;
+    return true;
+  }
   uint32_t verb = femu_storage_method_code(c->req->method.ptr, c->req->method.len);
   femu_slice_t named;
   if (!femu_storage_override_route(verb, k, k == 4U && se_seg_is(p, base + 2U, "o")) ||
@@ -4175,9 +4195,11 @@ _Static_assert(ST_PATH_FB_V0 == 2 && ST_PATH_GCS_OBJ == 3 && ST_PATH_GCS_UPLOAD 
 bool femu_storage_request_needs_storage_handler(const femu_services_t *svc, const femu_http1_req_t *req,
                                                 femu_arena_t *arena) {
   uint32_t method = femu_storage_method_code(req->method.ptr, req->method.len);
-  if (method == 0U) return false;
+  bool head = se_is(req->method, "HEAD");
+  if (!head && method == 0U) return false;
   femu_slice_t bucket, name;
   st_path_kind_t path = classify_storage_path(req->path_raw, arena, &bucket, &name);
+  if (head) return femu_storage_shared_head((uint32_t)path, name.len);
   if (femu_storage_shared_put(path == ST_PATH_GCS_OBJ, name.len, method == 5U)) return true;
   /* The upload collection's DELETE always addresses a session. The handler owns
    * the missing-ID and unknown-ID responses even when spilling is disabled. */
@@ -4282,7 +4304,8 @@ bool femu_storage_serve_http1(femu_services_t *svc,
   /* Under strict, the JSON API's own CORS policy or the bucket's `storage.cors` decides the CORS headers. */
   femu_storage_cors_route_t cors_route;
   memset(&cors_route, 0, sizeof(cors_route));
-  if (c.strict && !femu_storage_cors_route(req->method, req->path_raw, arena, &cors_route)) return se_oom(&c);
+  femu_slice_t cors_method = se_is(req->method, "HEAD") ? femu_slice_from_cstr("GET") : req->method;
+  if (c.strict && !femu_storage_cors_route(cors_method, req->path_raw, arena, &cors_route)) return se_oom(&c);
   femu_storage_bucket_cors_t dynamic = {0};
   const femu_storage_bucket_cors_t *bucket_cors = se_bucket_cors_for(&c, &cors_route, &dynamic);
   bool json_api_cors = c.strict && cors_route.json_api_endpoint;

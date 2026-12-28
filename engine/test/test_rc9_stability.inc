@@ -657,7 +657,8 @@ static FEMU_TEST_NOINLINE void test_storage_spill_directory(void) {
     s5_open(&s, false, SS_ALLOW_ALL);
     s.e.svc.profile.storage_spill_object_bytes = 2U;
     uint16_t status = s5_req(&s, "POST", "/v0/b/" SS_BUCKET "/o?name=spilled.bin", S5_NONE, "abcd");
-    CHECK(i == 1U ? status >= 500U : status == 200U);
+    CHECK(status == (i == 1U ? 503U : 200U));
+    if (i == 1U) CHECK(s2_header_is("retry-after", "1"));
     if (i == 0U) {
       DIR *files = opendir(dir);
       size_t blobs = 0U;

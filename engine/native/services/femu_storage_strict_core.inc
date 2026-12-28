@@ -18,6 +18,7 @@ _Static_assert(SE_MAX_OBJECT_NAME_BYTES == 1024U, "Storage upload name unit limi
 
 typedef struct {
   femu_services_t *svc;
+  bool head;
   const femu_http1_req_t *req;
   const femu_qparams_t *qp;
   femu_slice_t project;
@@ -70,8 +71,8 @@ typedef struct {
 static const char *const k_se_reason_phrases[] = {
     "OK", "No Content", "Partial Content", "Not Modified", "Resume Incomplete", "Bad Request", "Unauthorized",
     "Forbidden", "Not Found", "Precondition Failed", "Payload Too Large", "Too Many Requests", "Client Closed Request",
-    "Not Implemented", "Internal Server Error"};
-_Static_assert(sizeof(k_se_reason_phrases) / sizeof(k_se_reason_phrases[0]) == 15U, "Storage reason phrases");
+    "Not Implemented", "Internal Server Error", "Payment Required", "Conflict", "Range Not Satisfiable", "Service Unavailable"};
+_Static_assert(sizeof(k_se_reason_phrases) / sizeof(k_se_reason_phrases[0]) == 19U, "Storage reason phrases");
 
 static bool se_reply(se_ctx_t *c, uint16_t status, const char *ct, femu_slice_t body) {
   *c->status = status;
@@ -1036,7 +1037,8 @@ static bool se_load(se_ctx_t *c, bool selected, uint64_t generation, femu_slice_
     femu_btree_attachment_t *attachment;
     bool present = femu_btree_get_attached(&c->svc->storage_store, key, &ref, &attachment);
     if (present) {
-      femu_slice_t copy = femu_svc_arena_dup(c->arena, ref);
+      /* Listings serialize borrowed fields before any store mutation. */
+      femu_slice_t copy = c->shape.list ? ref : femu_svc_arena_dup(c->arena, ref);
       femu_json_val_t *root = (femu_json_val_t *)femu_arena_alloc(c->arena, sizeof(femu_json_val_t));
       if (copy.ptr == NULL || root == NULL || femu_json_parse(copy, c->arena, root) != FEMU_JSON_OK) return false;
       if (!se_extract_stored_meta(bucket, name, root, c->arena, out)) return false;
@@ -1271,7 +1273,7 @@ static bool se_put(se_ctx_t *c, const se_obj_meta_t *m, se_event_t kind, const s
   se_obj_meta_t stored = *m;
   stored.blob = se_blob_write(m->spill_bytes);
   if (stored.blob == NULL) {
-    (void)se_oom(c);
+    (void)se_spill_refusal(c);
     return false;
   }
   bool ok = se_put_materialized(c, &stored, kind, previous);
