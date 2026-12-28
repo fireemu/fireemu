@@ -10,6 +10,7 @@ vi.mock("../api/auth", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../api/auth")>()),
   listUsers: vi.fn(),
   updateUser: vi.fn(),
+  createUser: vi.fn(),
   lookupUser: vi.fn(),
   listOobCodes: vi.fn(),
   listVerificationCodes: vi.fn(),
@@ -446,4 +447,21 @@ it("does not apply an old editor's save after switching users", async () => {
   fireEvent.input(ui.getByTestId("edit-name"), { target: { value: "new" } });
   fireEvent.click(ui.getByTestId("edit-save"));
   expect(update.mock.lastCall?.[1]).toEqual({ localId: "two", displayName: "new" });
+});
+
+it("keeps large integers in new user claims", async () => {
+  vi.mocked(auth.createUser).mockReturnValueOnce(okAsync({ localId: "new" }));
+  vi.mocked(auth.updateUser).mockReturnValueOnce(okAsync({}));
+  const ui = mount();
+  await vi.advanceTimersByTimeAsync(0);
+  fireEvent.click(ui.getByTestId("add-user"));
+  const raw = '{"number":9007199254740993}';
+  fireEvent.input(ui.getByTestId("new-user-claims"), { target: { value: raw } });
+  fireEvent.click(ui.getByTestId("new-user-save"));
+  await waitFor(() =>
+    expect(vi.mocked(auth.updateUser).mock.lastCall?.[1]).toEqual({
+      localId: "new",
+      customAttributes: raw,
+    }),
+  );
 });

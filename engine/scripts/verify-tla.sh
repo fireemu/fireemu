@@ -1209,6 +1209,8 @@ schedule_tlc_violation CelShared shared_counts Isolated
 schedule_tlc WorldKeyPool "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation WorldKeyPool reuse_key KeyUsedOnce
 schedule_tlc FirestoreRestore "$TLC_WORKERS_LIGHT"
+schedule_tlc FirestoreRequestClock "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FirestoreRequestClock stale UsesCommit
 schedule_tlc_violation FirestoreRestore rewind Drained
 schedule_tlc_violation FirestoreRestore collision Drained
 # femu-registry-end

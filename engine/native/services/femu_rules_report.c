@@ -309,13 +309,13 @@ bool femu_rules_report_data_route(femu_server_t *srv, const femu_http1_req_t *re
   bool matches = (html || femu_fs_json_syntax_ends_with(path.ptr, path.len, json_suffix, sizeof(json_suffix) - 1U)) &&
                  femu_svc_prefix(path.ptr, path.len, (const uint8_t *)prefix, sizeof(prefix) - 1U);
   if (!matches) return false;
-  femu_rest_path_t route;
+  femu_rest_path_t route = {0};
   femu_wire_err_t parsed = femu_rest_split_and_decode_path(path, &srv->scratch_arena, &route);
   bool get = femu_slice_eq(req->method, femu_slice_from_cstr("GET"));
   bool named = parsed == FEMU_WIRE_OK && route.segment_count == 6U &&
                femu_slice_eq(route.segments[4], femu_slice_from_cstr("databases")) &&
                femu_fs_database_id_creatable(route.segments[5]);
-  uint16_t status = femu_report_coverage_action(matches, get, parsed == FEMU_WIRE_OK && route.segments[3].len,
+  uint16_t status = femu_report_coverage_action(matches, get, parsed == FEMU_WIRE_OK && route.segment_count >= 4U && route.segments[3].len,
                                                 route.segment_count, named);
   femu_sbuf_t b;
   femu_sbuf_init(&b, &srv->scratch_arena, 0);

@@ -68,7 +68,7 @@ jobs:
             <meta charset="utf-8">
             <title>Redirecting to https://fireemu.github.io/</title>
             <link rel="canonical" href="https://fireemu.github.io/">
-            <meta http-equiv="refresh" content="0; url=https://fireemu.github.io/">
+            <noscript><meta http-equiv="refresh" content="0; url=https://fireemu.github.io/"></noscript>
             <script>
               (function () {
                 var p = location.pathname.replace(/^\/fireemu(\/|$)/, "/");

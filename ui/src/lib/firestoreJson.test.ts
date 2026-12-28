@@ -435,3 +435,16 @@ it("preserves the original wire values when plain JSON erases a zero sign", () =
   const raw = JSON.stringify(fsFieldsToPlainJson(original));
   expect(plainJsonToFsFields(raw, original)._unsafeUnwrap()).toEqual(original);
 });
+
+it("allows ordinary strings after doubles and in formerly typed array positions", () => {
+  const original = {
+    d: { doubleValue: 1.5 },
+    a: {
+      arrayValue: { values: [{ timestampValue: "2020-01-01T00:00:00Z" }, { integerValue: "1" }] },
+    },
+  };
+  expect(plainJsonToFsFields('{"d":"hello","a":["hello",1]}', original)._unsafeUnwrap()).toEqual({
+    d: { stringValue: "hello" },
+    a: { arrayValue: { values: [{ stringValue: "hello" }, { integerValue: "1" }] } },
+  });
+});

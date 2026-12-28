@@ -851,7 +851,7 @@ jobs:
             --notes-file dist/release-notes.md dist/fireemu-* dist/SHA256SUMS dist/recovery-provenance.txt
 
   nightly-failure:
-    needs: [strict-production]
+    needs: [plan, ui, build-linux-x64, strict-production]
     if: github.event_name == 'schedule' && failure()
     runs-on: ubuntu-latest
     permissions:

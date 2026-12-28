@@ -1489,7 +1489,7 @@ static bool st_default_bucket_project(femu_slice_t bucket, femu_slice_t *out_pro
  * `principal_or_message` 2684-2801; `jwt.rs` `verify_for_project`, `mock_fallback`), in the reference's order:
  *   1. the header and the signature (`SignatureCheckedToken::decode`): a signing session takes only a token its key
  *      signed, any other only an unsigned one. A value that does not stand is 401 under strict, except the recorded
- *      anonymous shape (the `Firebase` scheme and a non-empty value without a dot), and no caller in the emulator
+ *      anonymous shape (the `Firebase` scheme and a non-empty value), and no caller in the emulator
  *      profile;
  *   2. another project's audience is a plain 403 under strict;
  *   3. a token that names a tenant is judged against that tenant, which must exist now (`unknown tenant`);

@@ -81,7 +81,7 @@ const NewUserForm: Component<{ project: string; onDone: () => void; onCancel: ()
           setError(t("auth.customClaimsInvalid"));
           return;
         }
-        customAttributes = JSON.stringify(parsed);
+        customAttributes = rawClaims;
       } catch {
         setError(t("auth.customClaimsInvalid"));
         return;

@@ -727,6 +727,7 @@ void femu_fs_timeline_replace(femu_services_t *svc, const femu_slice_t *project,
         if (!target) {
           /* Reuse the key when the snapshot predates this database. Publication cannot allocate. */
           fs_timeline_destroy_history(item);
+          item->restored_clock = false;
           item->has_commit = false;
           item->wc_version = 0U;
           item->next = list;
@@ -1649,8 +1650,9 @@ static femu_i128_t next_firestore_commit_ns(const femu_services_t *svc, femu_sli
   femu_timestamp_t ts = femu_services_i128_to_ts(now);
   uint32_t aligned_nanos = femu_svc_align_micros(ts.nanos);
   femu_i128_t aligned = femu_i128_from_sec_nanos(ts.seconds, aligned_nanos);
-  const femu_fs_timeline_t *item = fs_timeline_lookup(svc, project, database);
+  femu_fs_timeline_t *item = fs_timeline_lookup(svc, project, database);
   if (item == NULL) return aligned;
+  if (item->restored_clock && femu_i128_cmp(now, item->floor_ns) >= 0) item->restored_clock = false;
   aligned = fs_timeline_now(true, item->floor_ns, aligned);
   if (femu_svc_bump_clock(item->has_commit, item->has_commit ? femu_i128_cmp(aligned, item->commit_ns) : 0)) {
     femu_i128_t bumped;

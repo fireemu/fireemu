@@ -47,19 +47,26 @@ async function clear(database = "(default)") {
 // Only an exclusive create response establishes ownership. Check the incarnation before
 // cleanup and condition the delete on the version just read, including after probe writes.
 async function cleanup(owned) {
+  const errors = [];
   for (const [href, created] of owned) {
-    const init = { headers: authorized(), redirect: "error", signal: timeoutSignal() };
-    const current = await fetch(href, { ...init, method: "GET" });
-    if (current.status === 404) continue;
-    if (!current.ok) throw new Error(`cleanup read: ${current.status}`);
-    const { createTime, updateTime } = await current.json();
-    if (createTime !== created) continue;
-    if (!updateTime) throw new Error("missing cleanup version");
-    const target = new URL(href);
-    target.searchParams.set("currentDocument.updateTime", updateTime);
-    const deleted = await fetch(target, { ...init, method: "DELETE" });
-    if (!deleted.ok && deleted.status !== 404) throw new Error(`cleanup delete: ${deleted.status}`);
+    try {
+      const init = { headers: authorized(), redirect: "error", signal: timeoutSignal() };
+      const current = await fetch(href, { ...init, method: "GET" });
+      if (current.status === 404) continue;
+      if (!current.ok) throw new Error(`cleanup read: ${current.status}`);
+      const { createTime, updateTime } = await current.json();
+      if (createTime !== created) continue;
+      if (!updateTime) throw new Error("missing cleanup version");
+      const target = new URL(href);
+      target.searchParams.set("currentDocument.updateTime", updateTime);
+      const deleted = await fetch(target, { ...init, method: "DELETE" });
+      if (!deleted.ok && deleted.status !== 404)
+        throw new Error(`cleanup delete: ${deleted.status}`);
+    } catch (error) {
+      errors.push(error);
+    }
   }
+  if (errors.length) throw new AggregateError(errors, errors.map(String).join("; "));
 }
 
 async function seed(documents, owned) {
@@ -156,7 +163,7 @@ function resolvePath(path, raw) {
 }
 
 // CreateDocument names the new child in its response, including server-assigned IDs.
-// Reads and upserts never prove ownership.
+// Unconditional upserts never prove ownership.
 function rememberCreate(owned, request, body) {
   const target = new URL(request);
   const parent = decodeURIComponent(target.pathname.slice(4));
@@ -168,6 +175,89 @@ function rememberCreate(owned, request, body) {
   target.search = "";
   target.pathname += "/" + encodeURIComponent(id);
   owned.set(target.href, body.createTime);
+}
+
+// Only an exclusive insert may touch an unknown name. Pin later mutations to
+// the version of the same incarnation so a concurrent replacement survives.
+async function guardWrite(owned, href, deleting, condition = {}) {
+  const created = owned.get(href);
+  if (!created) {
+    if (deleting || condition.exists === true || condition.updateTime !== undefined)
+      throw new Error("refusing mutation of unowned document");
+    return { exists: false };
+  }
+  if (condition.exists === false) return condition;
+  const current = await fetch(href, {
+    method: "GET",
+    headers: authorized(),
+    redirect: "error",
+    signal: timeoutSignal(),
+  });
+  if (!current.ok) throw new Error(`ownership read: ${current.status}`);
+  const { createTime, updateTime } = await current.json();
+  if (createTime !== created || !updateTime) throw new Error("unconfirmed document ownership");
+  if (condition.updateTime !== undefined && condition.updateTime !== updateTime)
+    throw new Error("stale document version");
+  return { updateTime };
+}
+
+async function guardMutations(owned, target, init) {
+  init.redirect = "error";
+  const method = init.method.toUpperCase();
+  if (method === "PATCH" || method === "DELETE") {
+    const href = target.origin + target.pathname;
+    const params = target.searchParams;
+    const exists = params.get("currentDocument.exists");
+    const condition = await guardWrite(owned, href, method === "DELETE", {
+      exists: exists === null ? undefined : exists === "true",
+      updateTime: params.get("currentDocument.updateTime") ?? undefined,
+    });
+    params.delete("currentDocument.exists");
+    params.delete("currentDocument.updateTime");
+    for (const [key, value] of Object.entries(condition))
+      params.set("currentDocument." + key, value);
+    return (body) => {
+      if (method === "DELETE") owned.delete(href);
+      else if (condition.exists === false) {
+        if (!body?.createTime || body.name !== decodeURIComponent(target.pathname.slice(4)))
+          throw new Error("unconfirmed patch");
+        owned.set(href, body.createTime);
+      }
+    };
+  }
+  if (method !== "POST" || !/:(commit|batchWrite)$/.test(decodeURIComponent(target.pathname)))
+    return;
+  const payload = JSON.parse(init.body);
+  const endpoint = decodeURIComponent(target.pathname.slice(4));
+  const prefix = endpoint.slice(0, endpoint.lastIndexOf(":")) + "/";
+  const changes = [];
+  const atomic = endpoint.endsWith(":commit");
+  for (const [index, write] of (payload.writes ?? []).entries()) {
+    if (write.verify && !write.update && !write.delete && !write.transform) continue;
+    const name = write.update?.name ?? write.delete ?? write.transform?.document;
+    if (!name?.startsWith(prefix)) throw new Error("unexpected write target");
+    const href = target.origin + "/v1/" + name.split("/").map(encodeURIComponent).join("/");
+    const deleting = write.delete !== undefined;
+    // An atomic commit may write the same document twice. A second exists:false
+    // would reject the very document the first write just created.
+    const previous = atomic ? changes.findLast((change) => change.href === href) : undefined;
+    if (previous?.deleting && !deleting) {
+      write.currentDocument ??= { exists: false };
+    } else if (!previous) {
+      write.currentDocument = await guardWrite(owned, href, deleting, write.currentDocument);
+    }
+    changes.push({ index, href, deleting, creating: write.currentDocument?.exists === false });
+  }
+  init.body = JSON.stringify(payload);
+  return (body) => {
+    for (const { index, href, deleting, creating } of changes) {
+      if (body.status?.[index]?.code) continue;
+      if (deleting) owned.delete(href);
+      // For an exclusive insert the first updateTime is also the createTime.
+      const version = body.writeResults?.[index]?.updateTime;
+      if (creating && version) owned.set(href, version);
+    }
+  };
 }
 
 async function step(spec, raw, precision, owned) {
@@ -188,10 +278,12 @@ async function step(spec, raw, precision, owned) {
   // official emulator's REST adapter drops the connection on a bytes-typed query parameter
   // (`?transaction=`) without writing a response.
   init.signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
-  const request = url(resolvePath(spec.path, raw));
+  const path = url(resolvePath(spec.path, raw));
+  const request = owned ? new URL(path) : null;
+  const remember = request && (await guardMutations(owned, request, init));
   let response;
   try {
-    response = await fetch(request, init);
+    response = await fetch(request?.href ?? path, init);
   } catch (error) {
     if (error?.name === "TimeoutError" || error?.name === "AbortError") {
       return {
@@ -223,6 +315,7 @@ async function step(spec, raw, precision, owned) {
       raw: body,
     };
   }
+  if (response.ok) remember?.(body);
   if (owned && response.ok && spec.method === "POST" && body?.name && body.createTime)
     rememberCreate(owned, request, body);
   return {
@@ -238,11 +331,11 @@ async function main() {
     );
   }
   const programs = JSON.parse(await readFile(IN, "utf8"));
-  const results = await runPrograms(programs, PRODUCTION);
-  await writeFile(OUT, `${JSON.stringify(results, null, 2)}\n`);
+  const save = (results) => writeFile(OUT, `${JSON.stringify(results, null, 2)}\n`);
+  await save(await runPrograms(programs, PRODUCTION, save));
 }
 
-export async function runPrograms(programs, production) {
+export async function runPrograms(programs, production, onCleanupError) {
   const results = {};
   for (const program of programs) {
     const owned = production ? new Map() : null;
@@ -279,7 +372,14 @@ export async function runPrograms(programs, production) {
       }
       results[program.id] = { steps };
     } finally {
-      if (owned) await cleanup(owned);
+      if (owned) {
+        try {
+          await cleanup(owned);
+        } catch (error) {
+          await onCleanupError?.(results);
+          throw error;
+        }
+      }
     }
   }
   return results;

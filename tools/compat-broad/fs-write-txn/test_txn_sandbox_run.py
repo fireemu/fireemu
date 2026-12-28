@@ -264,3 +264,9 @@ def test_budget_legacy_status_and_unlinked_rows():
         row[key] = "started"
         assert spent([row, cost(.02)]) == .04
     assert spent([cost(.05, None), cost(.03, None)]) == .08
+
+
+def test_budget_includes_unknown_project():
+    missing = cost(.05)
+    missing.pop("project")
+    assert spent([missing, dict(cost(.03, "b"), project=None)]) == .08

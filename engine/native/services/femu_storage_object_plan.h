@@ -140,7 +140,7 @@ static inline uint32_t femu_storage_copy_metadata(bool parsed, bool oom, bool va
   return valid ? 2U : 3U;
 }
 
-/* A copy with a nonempty custom metadata object drops inherited tokens and custom fields together. */
+/* A nonempty destination resource replaces all writable metadata. An empty object inherits it. */
 static inline bool femu_storage_copy_reset(uint32_t kind, size_t members)
   _ensures(return == (kind == 6 && members > 0))
 {

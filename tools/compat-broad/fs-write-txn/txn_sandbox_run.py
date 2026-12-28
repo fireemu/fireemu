@@ -41,7 +41,7 @@ def _remaining_task_budget(rows, estimate):
                  "needs-recovery", "stopped-needs-review", "recovered-exact-name",
                  "recovered-saved-evidence-no-send-v1", "failed", "prepared", "recovered"}
     for row in rows:
-        if row.get("taskId") != TASK_ID or row.get("project") != contract.PROJECT:
+        if row.get("taskId") != TASK_ID or row.get("project") not in (None, contract.PROJECT):
             continue
         value = row.get("estimatedUsd")
         extra = row.get("additionalApprovedUsd", 0)

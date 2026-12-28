@@ -1385,6 +1385,11 @@ static FEMU_TEST_NOINLINE void test_strict_storage2_signed_url_accepts(void) {
     CHECK(s2_body_has("<Code>BadDigest</Code>") && !s2_exists(&s, name));
     CHECK(s2_put(&s, u.target, sent, 2U, "hello") == 200U);
   }
+  const s2_hdr_t host_only[] = {{"host", S2_HOST}};
+  const s2_hdr_t split[] = {{"authorization", NULL}, hashes[1], {"x-goog-hash", "md5=AAAAAAAAAAAAAAAAAAAAAA=="}};
+  s2_sign(&u, &g_s2_key, S2_EMAIL, "PUT", "split", S2_DATE, "3600", host_only, 1U);
+  CHECK(s2_put(&s, u.target, split, 3U, "hello") == 400U);
+  CHECK(s2_body_has("<Code>BadDigest</Code>") && !s2_exists(&s, "split"));
   const s2_hdr_t malformed[] = {{"host", S2_HOST}, {"x-goog-hash", "crc32c=bad"}};
   const s2_hdr_t bad_sent[] = {{"authorization", NULL}, malformed[1]};
   s2_sign(&u, &g_s2_key, S2_EMAIL, "PUT", "bad-crc", S2_DATE, "3600", malformed, 2U);
@@ -1923,6 +1928,10 @@ static FEMU_TEST_NOINLINE void test_strict_storage2_xml_signed_read(void) {
   s.e.svc.profile.storage_cors_unlisted_none = true;
   CHECK(s2_send(&s, "HEAD", urls[5], browser, 1U) == 200U && s2_cors_count() == 0U);
   s.e.svc.profile.storage_cors_unlisted_none = false;
+  s2_set_cors(&s, SS_BUCKET, "[{\"origin\":[\"*\"],\"method\":[\"HEAD\"]}]");
+  CHECK(s2_send(&s, "HEAD", urls[3], browser, 1U) == 200U && s2_cors_count() > 0U);
+  s2_set_cors(&s, SS_BUCKET, "[{\"origin\":[\"*\"],\"method\":[\"GET\"]}]");
+  CHECK(s2_send(&s, "HEAD", urls[3], browser, 1U) == 200U && s2_cors_count() == 0U);
   femu_arena_t original = s.e.arena;
   CHECK(femu_arena_init_bounded(&s.e.arena, 4096U, 4096U));
   CHECK(s2_send(&s, "HEAD", urls[0], NULL, 0U) == 500U && s.e.arena.allocation_failed);

@@ -145,7 +145,10 @@ const Editor: Component<{
           rules.replace({ ...reply, body: submitted });
           if (atRevision === rulesRevision) setRulesDraft(null);
           void rules.refetch();
-        } else if (operation === "DELETE" && deletePath() !== props.path) {
+        } else if (
+          operation === "DELETE" &&
+          deletePath() !== (props.path.startsWith("/") ? props.path : "/" + props.path)
+        ) {
           void data.refetch();
         } else {
           setConflict(false);

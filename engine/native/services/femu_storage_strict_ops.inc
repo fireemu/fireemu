@@ -1318,7 +1318,9 @@ static bool se_declared_hashes(se_ctx_t *c, const femu_json_val_t *meta, se_hash
   memset(out, 0, sizeof(*out));
   femu_slice_t md5 = femu_slice_from_bytes(NULL, 0U), crc = femu_slice_from_bytes(NULL, 0U), h;
   bool has_md5 = false, has_crc = false;
-  if (se_fwd(c, "x-goog-hash", &h)) {
+  for (size_t i = 0U; i < c->req->header_count; i++) {
+    if (!ascii_ieq_cstr(c->req->headers[i].name, "x-goog-hash")) continue;
+    h = c->req->headers[i].value;
     size_t p = 0U;
     while (p <= h.len) {
       size_t st = p;
@@ -3054,8 +3056,10 @@ static bool se_xml_upload(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
   if (c->strict) {
     se_hashes_t declared;
     femu_slice_t error = {0};
-    if (!se_declared_hashes(c, NULL, &declared, &error))
+    if (!se_declared_hashes(c, NULL, &declared, &error)) {
+      if (c->arena->allocation_failed) return se_oom(c);
       return se_xml_error_text(c, 400U, "BadDigest", "Invalid checksum.", NULL);
+    }
     if (declared.has_md5 || declared.has_crc) {
       uint8_t md5[16], crc[4];
       se_digests(c->req->body, md5, crc);
@@ -4176,7 +4180,8 @@ static void se_json_api_cors(se_ctx_t *c, femu_slice_t origin) {
 static void se_apply_bucket_cors(se_ctx_t *c, const femu_storage_bucket_cors_t *cors, bool has_origin,
                                  femu_slice_t origin, bool firebase) {
   femu_storage_cors_headers_t matched;
-  bool hit = has_origin && femu_storage_cors_actual(cors, origin, c->req->method, c->arena, &matched);
+  bool hit = has_origin && femu_storage_cors_actual(cors, origin, c->head ? femu_slice_from_cstr("HEAD") : c->req->method,
+                                                     c->arena, &matched);
   uint32_t response = femu_storage_bucket_response(has_origin, hit, firebase);
   if (response == 2U) {
     for (size_t i = 0U; i < matched.count; i++) {

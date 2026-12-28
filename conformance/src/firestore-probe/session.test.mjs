@@ -172,3 +172,162 @@ test("emulator clears only configured databases before seeding", async (t) => {
   assert.equal(result.one.seedError, "unavailable");
   assert.equal(result.two.seedError, "");
 });
+
+test("failed create never authorizes deleting an existing document", async (t) => {
+  const deleted = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (init.method === "DELETE") deleted.push(String(url));
+    return Response.json({ error: { status: "ALREADY_EXISTS" } }, { status: 409 });
+  });
+  const { p } = await runPrograms(
+    [
+      {
+        id: "p",
+        steps: [
+          { id: "create", method: "POST", path: root + "wr?documentId=created" },
+          { id: "remove", method: "DELETE", path: root + "wr/created" },
+        ],
+      },
+    ],
+    true,
+  );
+  assert.equal(p.steps.create.status, 409);
+  assert.equal(p.steps.remove.code, "probe-error");
+  assert.deepEqual(deleted, []);
+});
+
+test("exclusive PATCH, commit and partial batchWrite creations leave no residue", async (t) => {
+  const docs = new Map([[root + "wr/foreign", "old"]]);
+  const version = (path) => ({
+    name: path.slice(4),
+    createTime: docs.get(path),
+    updateTime: docs.get(path),
+  });
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const { pathname, searchParams } = new URL(url);
+    if (init.method === "GET")
+      return docs.has(pathname)
+        ? Response.json(version(pathname))
+        : new Response(null, { status: 404 });
+    if (init.method === "DELETE") {
+      assert.equal(searchParams.get("currentDocument.updateTime"), instant);
+      docs.delete(pathname);
+      return Response.json({});
+    }
+    if (init.method === "PATCH") {
+      assert.equal(searchParams.get("currentDocument.exists"), "false");
+      assert.ok(!docs.has(pathname));
+      docs.set(pathname, instant);
+      return Response.json(version(pathname));
+    }
+    const { writes } = JSON.parse(init.body);
+    const status = writes.map((write) => {
+      assert.deepEqual(write.currentDocument, { exists: false });
+      const path = "/v1/" + write.update.name;
+      if (docs.has(path)) return { code: 6 };
+      docs.set(path, instant);
+      return {};
+    });
+    return Response.json({
+      status,
+      writeResults: status.map((s) => (s.code ? {} : { updateTime: instant })),
+    });
+  });
+  const write = (id) => ({ update: { name: root.slice(4) + "wr/" + id } });
+  for (let i = 0; i < 2; i++) {
+    const { p } = await runPrograms(
+      [
+        {
+          id: "p",
+          steps: [
+            { id: "patch", method: "PATCH", path: root + "wr/patched", body: {} },
+            {
+              id: "commit",
+              method: "POST",
+              path: root.slice(0, -1) + ":commit",
+              body: { writes: [write("new")] },
+            },
+            {
+              id: "batch",
+              method: "POST",
+              path: root.slice(0, -1) + ":batchWrite",
+              body: { writes: [write("foreign"), write("batch")] },
+            },
+          ],
+        },
+      ],
+      true,
+    );
+    for (const step of Object.values(p.steps)) assert.equal(step.code, "OK", step.message);
+    assert.deepEqual([...docs], [[root + "wr/foreign", "old"]]);
+  }
+});
+
+test("cleanup attempts all deletes and retains results on error", async (t) => {
+  const deleted = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const { pathname } = new URL(url);
+    if (init.method === "DELETE" && deleted.push(pathname) === 1)
+      return new Response(null, { status: 500 });
+    return Response.json({ name: pathname.slice(4), createTime: instant, updateTime: instant });
+  });
+  let saved;
+  await assert.rejects(
+    runPrograms([{ id: "p", seed: [doc("c/a"), doc("c/b")], steps: [] }], true, async (results) => {
+      saved = results;
+    }),
+    (error) => {
+      assert.deepEqual(deleted, [root + "c/a", root + "c/b"]);
+      assert.deepEqual(saved, { p: { steps: {} } });
+      return /500/.test(error.message);
+    },
+  );
+});
+
+test("atomic writes guard the first mutation and pin later requests to the same incarnation", async (t) => {
+  const path = root + "wr/twice";
+  const name = path.slice(4);
+  const update = { update: { name } };
+  let replaced = false;
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (init.method === "POST") {
+      const { writes } = JSON.parse(init.body);
+      assert.deepEqual(
+        writes.map((w) => w.currentDocument),
+        [{ exists: false }, undefined],
+      );
+      return Response.json({ writeResults: [{ updateTime: instant }, { updateTime: instant }] });
+    }
+    if (init.method === "GET")
+      return Response.json({
+        name,
+        createTime: replaced ? "other" : instant,
+        updateTime: "current",
+      });
+    assert.equal(init.method, "PATCH");
+    assert.equal(new URL(url).searchParams.get("currentDocument.updateTime"), "current");
+    replaced = true;
+    return Response.json({ name, createTime: instant, updateTime: "next" });
+  });
+  const { p } = await runPrograms(
+    [
+      {
+        id: "p",
+        steps: [
+          {
+            id: "commit",
+            method: "POST",
+            path: root.slice(0, -1) + ":commit",
+            body: { writes: [update, update] },
+          },
+          { id: "patch", method: "PATCH", path, body: {} },
+          { id: "delete", method: "DELETE", path },
+        ],
+      },
+    ],
+    true,
+  );
+  assert.equal(p.steps.commit.code, "OK");
+  assert.equal(p.steps.patch.code, "OK");
+  assert.match(p.steps.delete.message, /ownership/);
+});

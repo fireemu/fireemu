@@ -371,3 +371,37 @@ it("clears the draft when deleting the opened path", async () => {
   await h.findByText("Database data saved");
   expect(editor).toHaveProperty("value", "null");
 });
+
+it("clears a deleted draft opened without a leading slash", async () => {
+  vi.mocked(api.databaseWrite).mockReturnValue(okAsync(reply("null")));
+  const h = mount();
+  await h.findByLabelText("JSON source");
+  const path = h.container.querySelector("#database-path")!;
+  fireEvent.input(path, { target: { value: "tmp/file" } });
+  fireEvent.submit(path.closest("form")!);
+  await waitFor(() => expect(vi.mocked(api.databaseRead).mock.lastCall?.[1]).toBe("tmp/file"));
+  const editor = await h.findByLabelText("JSON source");
+  fireEvent.input(editor, { target: { value: "123" } });
+  fireEvent.click(h.getByTestId("database-delete"));
+  fireEvent.click(h.getByTestId("database-delete-confirm"));
+  await h.findByText("Database data saved");
+  expect(editor).toHaveProperty("value", "null");
+});
+
+it("keeps priorities when editing again immediately after replacing a node", async () => {
+  let saved = "null";
+  vi.mocked(api.databaseRead).mockImplementation(() => okAsync(reply(saved)));
+  vi.mocked(api.databaseWrite).mockImplementation((_scope, _path, _method, body) => {
+    saved = body!;
+    return okAsync(reply(saved));
+  });
+  const h = mount();
+  const editor = await h.findByLabelText("JSON source");
+  for (const priority of [1, 2]) {
+    const body = JSON.stringify({ ".value": "a", ".priority": priority });
+    fireEvent.input(editor, { target: { value: body } });
+    fireEvent.click(h.getByTestId("database-save"));
+    await waitFor(() => expect(saved).toBe(body));
+    expect(h.queryByText("Overwrite anyway")).toBeNull();
+  }
+});

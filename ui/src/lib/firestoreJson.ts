@@ -208,7 +208,11 @@ export const plainJsonToFsValue = (
   if (original) {
     if (
       "doubleValue" in original &&
-      (typeof value === "number" || isRawInt(value) || typeof value === "string")
+      (typeof value === "number" ||
+        isRawInt(value) ||
+        value === "NaN" ||
+        value === "Infinity" ||
+        value === "-Infinity")
     ) {
       return parseField("number", isRawInt(value) ? value[RAW_INT] : String(value), "", "double");
     }
@@ -331,7 +335,9 @@ export const plainJsonToFsValue = (
     const values: FsValue[] = [];
     for (let i = 0; i < value.length; i++) {
       const prior = matched[i] ?? (usedOrig.has(i) ? undefined : origItems[i]);
-      const converted = plainJsonToFsValue(value[i], true, prior);
+      let converted = plainJsonToFsValue(value[i], true, prior);
+      // A positional hint can belong to a removed or replaced element.
+      if (converted.isErr() && prior && !matched[i]) converted = plainJsonToFsValue(value[i], true);
       if (converted.isErr()) return err(`[${i}]: ${converted.error}`);
       values.push(converted.value);
     }

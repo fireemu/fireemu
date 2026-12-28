@@ -29,7 +29,7 @@ export const databaseWrite = (
   path: string,
   method: DataMethod,
   source?: string,
-) => requestText(method, databaseTarget("data", scope, path), source);
+) => requestText(method, databaseTarget("data", scope, path, "format=export"), source);
 export const databaseRules = (scope: DatabaseScope) =>
   requestText("GET", databaseTarget("rules", scope));
 export const databaseSaveRules = (scope: DatabaseScope, source: string) =>

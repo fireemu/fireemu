@@ -11,7 +11,7 @@
     "tempRulesetDeleted": true,
     "objectsDeletedAnd404": true
   },
-  "conclusion": "Firebase Storage /v0 treats malformed or future-dated `Authorization: Firebase <token>` as unauthenticated (`request.auth == null`) and evaluates Security Rules: public-read rules return 200 OK, deny rules return 403 `Permission denied.` (never 401).",
+  "conclusion": "Firebase Storage /v0 treats decoding or signature-verification failures for `Authorization: Firebase <token>` as unauthenticated (`request.auth == null`) and evaluates Security Rules: public-read rules return 200 OK, deny rules return 403 `Permission denied.` (never 401).",
   "cases": {
     "pub_no_auth": {
       "rules": "allow read: if true",
@@ -25,7 +25,7 @@
     },
     "pub_future_token": {
       "rules": "allow read: if true",
-      "auth": "Firebase <future iat/auth_time JWT>",
+      "auth": "Firebase <future iat/auth_time JWT with a synthetic invalid RS256 signature (zeroed signature bytes)>",
       "status": 200
     },
     "deny_no_auth": {
@@ -44,7 +44,7 @@
     },
     "deny_future_token": {
       "rules": "allow read: if false",
-      "auth": "Firebase <future iat/auth_time JWT>",
+      "auth": "Firebase <future iat/auth_time JWT with a synthetic invalid RS256 signature (zeroed signature bytes)>",
       "status": 403,
       "bodyBytes": 73,
       "body": "{\n  \"error\": {\n    \"code\": 403,\n    \"message\": \"Permission denied.\"\n  }\n}"

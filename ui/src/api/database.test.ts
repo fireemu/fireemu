@@ -57,3 +57,12 @@ it("loads priorities for replacement", async () => {
   await databaseRead({ project: "p", namespace: "db", session: "s" }, "/tmp");
   expect(fetcher.mock.calls[0]![0]).toContain("query=format%3Dexport");
 });
+
+it("requests export format for the post-replace baseline", async () => {
+  const raw = '{".value":"a",".priority":1}';
+  const fetcher = vi.fn().mockResolvedValue(new Response(raw));
+  vi.stubGlobal("fetch", fetcher);
+  const { databaseWrite } = await import("./database");
+  await databaseWrite({ project: "p", namespace: "db", session: "s" }, "/tmp", "PUT", raw);
+  expect(fetcher.mock.calls[0]![0]).toContain("query=format%3Dexport");
+});
