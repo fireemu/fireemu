@@ -348,6 +348,7 @@ struct femu_fs_timeline {
   femu_slice_t project;
   femu_slice_t database;
   bool has_commit;
+  bool restored_clock;
   /* Observed reads affect the next incarnation only. */
   femu_i128_t high_ns, floor_ns;
   uint64_t generation;
@@ -618,6 +619,7 @@ static femu_fs_timeline_t *fs_timeline_clone(const femu_fs_timeline_t *source, b
   femu_fs_timeline_t *copy = fs_timeline_alloc(source->project, source->database);
   if (copy == NULL) return NULL;
   copy->has_commit = source->has_commit;
+  copy->restored_clock = source->restored_clock;
   copy->wc_version = source->wc_version;
   copy->commit_ns = source->commit_ns;
   copy->high_ns = source->high_ns;
@@ -731,8 +733,8 @@ void femu_fs_timeline_replace(femu_services_t *svc, const femu_slice_t *project,
           target = list = item;
         }
         /* A named snapshot may predate a rewind of the shared clock. */
-        if (target->has_commit) target->commit_ns = fs_timeline_rewound(target->commit_ns, item->high_ns, item->high_ns);
-        (void)femu_i128_checked_add(item->high_ns, femu_i128_from_i64(1000LL), &target->floor_ns);
+        if (project && target->has_commit) target->commit_ns = fs_timeline_rewound(target->commit_ns, item->high_ns, item->high_ns);
+        target->floor_ns = fs_restore_tick(item->high_ns);
         target->high_ns = fs_timeline_now(target->has_commit, target->commit_ns, target->floor_ns);
         if (target == item) continue;
       }
@@ -1371,6 +1373,46 @@ femu_store_err_t femu_services_checkpoint(femu_services_t *svc, femu_slice_t nam
   return FEMU_STORE_OK;
 }
 
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+static _Thread_local unsigned fs_fail_site;
+void femu_test_fail_pipeline_allocation(unsigned site) { fs_fail_site = site; }
+static bool fs_fail_allocation(unsigned site) {
+  return femu_svc_take_failure(&fs_fail_site, site);
+}
+#else
+#define fs_fail_allocation(site) false
+#endif
+
+typedef struct {
+  femu_cow_btree_t *tree;
+  femu_fs_timeline_t *timelines;
+  femu_services_t *svc;
+  bool ok;
+} fs_restore_ctx_t;
+
+static bool fs_restore_stamp(femu_slice_t key, femu_slice_t raw, void *user) {
+  fs_restore_ctx_t *ctx = user;
+  femu_doc_path_view_t path;
+  if (femu_firestore_parse_document_path(key, &path) != FEMU_PATH_OK ||
+      !femu_svc_document_format(raw.ptr, raw.len)) return true;
+  for (femu_fs_timeline_t *db = ctx->timelines; db; db = db->next) {
+    if (!femu_slice_eq(db->project, path.project_id) || !femu_slice_eq(db->database, path.database_id)) continue;
+    femu_timestamp_t ts = femu_services_i128_to_ts(db->commit_ns);
+    uint8_t *copy = fs_fail_allocation(18) ? NULL : malloc(raw.len);
+    if (!copy) {
+      ctx->ok = false;
+      return false;
+    }
+    history_replace(ctx->svc, db, key);
+    memcpy(copy, raw.ptr, raw.len);
+    femu_svc_write_stamp(copy, 16U, (const uint8_t *)&ts.seconds, (const uint8_t *)&ts.nanos);
+    ctx->ok = femu_btree_upsert(ctx->tree, key, femu_slice_from_bytes(copy, raw.len), NULL) == FEMU_STORE_OK;
+    free(copy);
+    return ctx->ok;
+  }
+  return true;
+}
+
 femu_store_err_t femu_services_restore(femu_services_t *svc, femu_slice_t name, const femu_restore_clock_t *clock) {
   int slot = find_svc_snap_slot(svc, name);
   if (slot < 0) return FEMU_STORE_ERR_SNAPSHOT_NOT_FOUND;
@@ -1392,11 +1434,27 @@ femu_store_err_t femu_services_restore(femu_services_t *svc, femu_slice_t name, 
   bool has_storage = has_auth && femu_session_scope_stage_tree(&svc->storage_store, &name, &storage_next);
   bool has_named = has_storage && femu_session_scope_carry_named(svc, FEMU_SESSION_TREE_STORAGE, &svc->storage_store, &storage_next);
   femu_fs_timeline_t *restored = NULL;
-  rules_snapshot_t *rules = has_named ? rules_snapshot_prepare(svc, svc->snap_rules[slot], NULL) : NULL;
+  rules_snapshot_t *rules = has_named && !fs_fail_allocation(19) ? rules_snapshot_prepare(svc, svc->snap_rules[slot], NULL) : NULL;
   femu_fs_admin_t *admin = NULL;
   /* Named sessions keep their Admin rows. App Check allocates before swapping and is the last fallible step. */
-  bool has_history = rules && femu_fs_timeline_clone_list(svc->snap_fs_timelines[slot], &restored) &&
+  bool has_history = rules && fs_timeline_copy_list(svc, NULL, svc->snap_fs_timelines[slot], &restored) &&
                      femu_fs_admin_prepare_restore_where(svc, svc->snap_fs_admin[slot], femu_session_default_owns, svc, &admin);
+  femu_cow_btree_t *staged = clock ? clock->staged : NULL;
+  if (has_history && staged) {
+    for (femu_fs_timeline_t *db = restored; db; db = db->next) {
+      const femu_fs_timeline_t *live = fs_timeline_lookup(svc, db->project, db->database);
+      db->commit_ns = fs_restore_tick(live ? fs_timeline_now(true, live->high_ns, db->high_ns) : db->high_ns);
+      db->pending_keep = db->history_count;
+    }
+    /* 走査元のルートを保持し、公開前のツリーだけを更新する。 */
+    femu_cow_btree_t source;
+    femu_btree_fork_view(staged, &source);
+    femu_range_bound_t all = {0};
+    fs_restore_ctx_t ctx = {staged, restored, svc, true};
+    femu_btree_range_scan(&source, all, all, false, 0, 0, fs_restore_stamp, &ctx);
+    femu_btree_destroy(&source);
+    has_history = ctx.ok;
+  }
   bool ready = has_history && femu_appcheck_restore_dynamic_tokens(svc->appcheck, (size_t)slot);
   uint32_t release;
   femu_store_err_t status = femu_svc_restore_status(has_auth, has_storage, has_named, ready, &release);
@@ -1436,16 +1494,21 @@ femu_store_err_t femu_services_restore(femu_services_t *svc, femu_slice_t name, 
   svc->next_uid_seq = svc->snap_uid_seq[slot];
   svc->next_oob_seq = femu_svc_restore_sequence(svc->next_oob_seq, svc->snap_oob_seq[slot]);
   svc->next_storage_gen = svc->snap_storage_gen[slot];
-  bool rewind = clock && femu_i128_cmp(clock->restored, clock->current) < 0;
-  if (rewind) {
-    femu_timestamp_t ts = femu_services_i128_to_ts(clock->restored);
-    femu_i128_t floor = femu_i128_from_sec_nanos(ts.seconds, femu_svc_align_micros(ts.nanos));
-    for (femu_fs_timeline_t *item = restored; item; item = item->next) {
-      item->floor_ns = floor;
-      item->high_ns = fs_timeline_now(item->has_commit, item->commit_ns, floor);
+  if (staged) {
+    /* 保存時の版を残し、復元を通常の履歴制限に従う新しいコミットとして記録する。 */
+    femu_cow_btree_t *live = svc->firestore_store;
+    svc->firestore_store = staged;
+    for (femu_fs_timeline_t *db = restored; db; db = db->next) {
+      record_firestore_commit(svc, db, db->commit_ns);
+    }
+    svc->firestore_store = live;
+  }
+  femu_fs_timeline_replace(svc, NULL, restored, true);
+  if (clock && femu_i128_cmp(clock->restored, clock->current) < 0) {
+    for (femu_fs_timeline_t *db = svc->fs_timelines; db; db = db->next) {
+      if (!femu_session_is_named(svc, db->project)) db->restored_clock = true;
     }
   }
-  femu_fs_timeline_replace(svc, NULL, restored, !rewind);
   femu_fs_admin_commit_restore_where(svc, femu_session_default_owns, svc, admin);
   femu_services_bump_incarnation(svc);
   femu_appcheck_rotate_epochs(svc->appcheck); /* Tokens issued before a restore stop verifying */
@@ -2134,16 +2197,6 @@ static const char *fs_writes_value_problem(const femu_json_val_t *writes, femu_a
 
 /* The dispatcher clears this request-arena diagnostic before each request, including each bidi message. */
 static _Thread_local const char *s_fs_map_detail;
-
-#ifdef FEMU_TEST_ALLOC_COUNTERS
-static _Thread_local unsigned fs_fail_site;
-void femu_test_fail_pipeline_allocation(unsigned site) { fs_fail_site = site; }
-static bool fs_fail_allocation(unsigned site) {
-  return femu_svc_take_failure(&fs_fail_site, site);
-}
-#else
-#define fs_fail_allocation(site) false
-#endif
 
 static void fs_map_key_refusal(femu_arena_t *arena, uint32_t reason, femu_slice_t key) {
   bool found = false;
@@ -4392,7 +4445,7 @@ static void fs_rules_log_denial(femu_services_t *svc,
 static inline femu_i128_t femu_fs_rules_request_time(const femu_services_t *svc, femu_i128_t now_ns,
                                                        const femu_fs_timeline_t *timeline) {
   if (svc->profile.kind != FEMU_PROFILE_EMULATOR) return now_ns;
-  if (timeline) {
+  if (timeline && !timeline->restored_clock) {
     now_ns = fs_timeline_now(true, timeline->floor_ns, now_ns);
     now_ns = fs_timeline_now(timeline->has_commit, timeline->commit_ns, now_ns);
   }

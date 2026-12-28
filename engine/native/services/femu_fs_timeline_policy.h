@@ -41,5 +41,31 @@ static inline void fs_note_request_time(bool *known, femu_i128_t *first, femu_i1
   }
 }
 
+/* Firestore timestamps fit well below the signed upper limb limit. */
+static inline femu_i128_t fs_restore_tick(femu_i128_t high)
+  _requires(high.hi < 9223372036854775807)
+  _ensures(FEMU_FS_BEFORE(high.hi, high.lo, return.hi, return.lo))
+  _ensures(high.lo <= 18446744073709550615 ==> (return.hi == high.hi && return.lo == high.lo + 1000))
+  _ensures(high.lo > 18446744073709550615 ==> (return.hi == high.hi + 1 && return.lo == high.lo - 18446744073709550616))
+{
+  femu_i128_t result;
+  if (high.lo > 18446744073709550615ULL) {
+    result.hi = high.hi + 1;
+    result.lo = high.lo - 18446744073709550616ULL;
+  } else {
+    result.hi = high.hi;
+    result.lo = high.lo + 1000U;
+  }
+  return result;
+}
+
+static inline femu_i128_t fs_restore_request_time(bool emulator, bool restored, femu_i128_t now, femu_i128_t version)
+  _ensures(emulator && restored ==> (return.hi == now.hi && return.lo == now.lo))
+  _ensures(!emulator || !restored ==> (return.hi == version.hi && return.lo == version.lo))
+{
+  if (emulator && restored) return now;
+  return version;
+}
+
 #undef FEMU_FS_BEFORE
 #endif

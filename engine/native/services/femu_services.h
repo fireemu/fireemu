@@ -791,6 +791,7 @@ const char *femu_auth_artifact_export_accounts(const femu_services_t *svc, femu_
 femu_store_err_t femu_services_checkpoint(femu_services_t *svc, femu_slice_t name);
 typedef struct {
   femu_i128_t current, restored;
+  femu_cow_btree_t *staged;
 } femu_restore_clock_t;
 femu_store_err_t femu_services_restore(femu_services_t *svc, femu_slice_t name, const femu_restore_clock_t *clock);
 femu_store_err_t femu_services_delete_checkpoint(femu_services_t *svc, femu_slice_t name);
