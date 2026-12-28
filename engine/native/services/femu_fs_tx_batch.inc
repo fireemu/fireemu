@@ -4062,19 +4062,12 @@ static bool fs_resource_database(femu_slice_t resource, femu_slice_t *out_proj, 
 
 /* These methods have no Security Rules method of their own. With a ruleset loaded only the owner
  * may call them, whatever the rules allow; without one, anyone may, unless requests without a
- * ruleset are refused (strict) (reference `rules.rs` require_owner). The reference asks only about the
- * default database, so its emulator profile lists the collections of a named database that has rules
- * of its own; here the rules of the database asked for count as well. */
+ * ruleset are refused (strict). Only the requested database participates. */
 static bool fs_owner_only_refuses(femu_services_t *svc, femu_slice_t project, femu_slice_t database, bool admin_bypass) {
-  bool defaults = false, named = false, deny_default = false, deny_named = false;
-  if (!admin_bypass) {
-    defaults = femu_services_firestore_ruleset(svc, project, femu_slice_from_cstr("(default)")) != NULL;
-    named = !defaults && femu_services_firestore_ruleset(svc, project, database) != NULL;
-    deny_default = !defaults && !named && fs_unruled_refuses(svc, project, femu_slice_from_cstr("(default)"));
-    deny_named = !defaults && !named && !deny_default && fs_unruled_refuses(svc, project, database);
-  }
-  if (deny_default || deny_named) svc->unruled_denials.firestore++;
-  return femu_fs_listing_refused(admin_bypass, defaults, named, deny_default, deny_named);
+  bool loaded = !admin_bypass && femu_services_firestore_ruleset(svc, project, database) != NULL;
+  bool denied = !admin_bypass && !loaded && svc->profile.refuse_without_ruleset;
+  if (denied) svc->unruled_denials.firestore++;
+  return femu_fs_listing_refused(admin_bypass, loaded, denied);
 }
 
 /* The same for a gRPC message that names its database or a document in it. */

@@ -430,7 +430,7 @@ The local `fireemu-lexical-v1` engine uses deterministic Unicode normalization a
 
 - Creation-time ordering is supported, and score ordering follows the recorded production result orders. Numeric `score()` values are approximations.
 - There is no stemming, synonym expansion, typo correction or language autodetection.
-- `productionExact` refuses search until corresponding production behavior is recorded.
+- `productionExact` serves text search with the same known differences in CJK/kana segmentation, `İpek` matching and numeric scores.
 - Explicit Fireemu control actions advance, complete, fail and repair a generation-scoped build.
 
 See the [local text search guide](https://github.com/fireemu/fireemu/blob/main/docs/text-search.md) for setup, controls and exact limits.

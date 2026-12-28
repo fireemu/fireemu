@@ -941,6 +941,24 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_admin_configured_indexes(
     CHECK(femu_fs_admin_configure_indexes(&c.svc, femu_slice_from_cstr("(default)"), femu_slice_from_cstr(big),
                                           "firestore.indexes.json", err, sizeof(err)));
     CHECK(femu_fs_admin_configured_indexes(&c.svc, femu_slice_from_cstr("(default)"), &defs) == 1024U);
+    femu_slice_t db = femu_slice_from_cstr("(default)");
+    const char *bad[] = {"", ",\"feilds\":[]", ",\"fields\":{}", ",\"fields\":null"};
+    for (size_t i = 0; i < sizeof(bad)/sizeof(*bad); ++i) {
+      char invalid[128];
+      snprintf(invalid, sizeof(invalid), "{\"indexes\":[{\"collectionGroup\":\"notes\"%s}]}", bad[i]);
+      CHECK(!femu_fs_admin_configure_indexes(&c.svc, db, femu_slice_from_cstr(invalid), "i.json", err, sizeof(err)));
+      CHECK(strstr(err, "Must contain \"fields\""));
+      CHECK(femu_fs_admin_configured_indexes(&c.svc, db, &defs) == 1024U);
+    }
+    const char *single = "{\"indexes\":[{\"collectionGroup\":\"notes\",\"queryScope\":\"COLLECTION_GROUP\","
+                         "\"fields\":[{\"fieldPath\":\"owner\",\"order\":\"ASCENDING\"}]}]}";
+    CHECK(femu_fs_admin_configure_indexes(&c.svc, db, femu_slice_from_cstr(single), "i.json", err, sizeof(err)) == !strict);
+    if (strict) CHECK(strstr(err, "this index is not necessary, configure using single field index controls"));
+    CHECK(femu_fs_admin_configured_indexes(&c.svc, db, &defs) == (strict ? 1024U : 1U));
+    const char *search = "{\"indexes\":[{\"collectionGroup\":\"notes\",\"fields\":[{\"fieldPath\":\"title\","
+                         "\"searchConfig\":{\"textSpec\":{\"indexSpecs\":[{\"indexType\":\"TOKENIZED\"}]}}}]}]}";
+    CHECK(femu_fs_admin_configure_indexes(&c.svc, db, femu_slice_from_cstr(search), "i.json", err, sizeof(err)));
+    CHECK(femu_fs_admin_configured_indexes(&c.svc, db, &defs) == 0U);
     sf_close(&c);
   }
   free(big);

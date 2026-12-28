@@ -8,6 +8,9 @@
    test/test_main.c includes this file after test_mut_firestore.inc (it uses the `mf_` and `sf_` helpers); each suite here is
    listed in FEMU_TEST_SUITES_STRICT_FIRESTORE_5 and in test/suites/48-strict-firestore-5.suite. */
 
+#include "femu_rules_report.h"
+#include "femu_report_policy.h"
+
 #define FEMU_TEST_SUITES_STRICT_FIRESTORE_5(X) \
   X(test_strict_firestore_5_partition_unit) \
   X(test_strict_firestore_5_partition_query_corpus) \
@@ -16,6 +19,7 @@
   X(test_strict_firestore_5_partition_grpc_refusals) \
   X(test_strict_firestore_5_database_rules_selection) \
   X(test_strict_firestore_5_database_rules_bounds) \
+  X(test_strict_firestore_5_project_coverage) \
   X(test_strict_firestore_5_database_rules_route) \
   X(test_strict_firestore_5_database_rules_forgotten_on_delete) \
   X(test_strict_firestore_5_database_rules_pict)
@@ -1032,6 +1036,130 @@ static uint16_t sf5_http(femu_server_t *srv, const char *method, const char *pat
   return (uint16_t)code;
 }
 
+static FEMU_TEST_NOINLINE void test_strict_firestore_5_project_coverage(void) {
+  femu_server_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.project_id = "demo-dbr";
+  cfg.pinned_clock = true;
+  cfg.clock_start = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 0U);
+  cfg.require_control_auth = true;
+  femu_server_t srv;
+  CHECK(femu_server_init(&srv, &cfg));
+  const char *tok = srv.control_token;
+  static const char kOpen[] = "{\"rules\":{\"files\":[{\"name\":\"firestore.rules\",\"content\":\"" SF5_OPEN "\"}]}}";
+  static const char kClosed[] = "{\"rules\":{\"files\":[{\"name\":\"firestore.rules\",\"content\":\"" SF5_CLOSED "\"}]}}";
+  const char *dflt = "/v1/projects/demo-dbr/databases/(default)/documents/items/a";
+  femu_http1_req_t req = {.method = femu_slice_from_cstr("GET"),
+                          .path_raw = femu_slice_from_cstr("/v1/sessions/default/rules/requests")};
+  femu_server_route_reply_t reply = {0};
+  CHECK(femu_services_set_rules(&srv.services, femu_slice_from_cstr(SF5_OPEN), NULL, NULL) == FEMU_CEL_OK);
+  CHECK(femu_report_coverage_action(true, true, true, 5U, true) == 400U);
+  /* The database is identifiable at two segments. Storage paths use a different namespace. */
+  femu_slice_t segments[] = {femu_slice_from_cstr("databases"), femu_slice_from_cstr("other")};
+  femu_cel_eval_req_t eval = {.service = FEMU_CEL_SERVICE_FIRESTORE, .method = FEMU_CEL_METHOD_GET,
+                              .path_segs = segments, .path_seg_count = 2U};
+  femu_cel_eval_res_t result;
+  CHECK(femu_rules_evaluate(&srv.services, srv.services.active_rules, srv.services.project_id, &eval,
+                            &srv.scratch_arena, &result) == FEMU_CEL_OK);
+  CHECK(!eval.coverage);
+  /* A segment beyond the logical end must not select a different database. */
+  eval.path_seg_count = 1U;
+  CHECK(femu_rules_evaluate(&srv.services, srv.services.active_rules, srv.services.project_id, &eval,
+                            &srv.scratch_arena, &result) == FEMU_CEL_OK);
+  CHECK(eval.coverage);
+  eval.coverage = NULL;
+  eval.path_seg_count = 2U;
+  eval.service = FEMU_CEL_SERVICE_STORAGE;
+  CHECK(femu_rules_evaluate(&srv.services, srv.services.active_rules, srv.services.project_id, &eval,
+                            &srv.scratch_arena, &result) == FEMU_CEL_OK);
+  CHECK(eval.coverage);
+  CHECK(femu_rules_report_control_route(&srv, &req, true, cfg.clock_start, &reply));
+  CHECK(sf5_http(&srv, "GET", "/v1/projects/demo-worker/databases/(default)/documents/items/foreign", NULL, NULL) == 404U);
+  CHECK(sf5_http(&srv, "GET", "/v1/projects/demo-dbr/databases/other/documents/items/foreign", NULL, NULL) == 404U);
+  CHECK(sf5_http(&srv, "GET", dflt, NULL, NULL) == 404U);
+  CHECK(femu_rules_report_control_route(&srv, &req, true, cfg.clock_start, &reply));
+  CHECK(fsc_has(reply.body, "items/a") && !fsc_has(reply.body, "foreign"));
+  req.path_raw = femu_slice_from_cstr("/emulator/v1/projects/demo-worker:ruleCoverage");
+  CHECK(femu_rules_report_data_route(&srv, &req, false, cfg.clock_start, &reply));
+  CHECK(fsc_is(reply.body, "{\"rules\":{\"files\":[]},\"report\":[]}"));
+  req.path_raw = femu_slice_from_cstr("/emulator/v1/projects/demo-dbr:ruleCoverage");
+  CHECK(femu_rules_report_data_route(&srv, &req, false, cfg.clock_start, &reply));
+  CHECK(fsc_has(reply.body, "\"count\":1") && !fsc_has(reply.body, "\"count\":2"));
+  req.method = femu_slice_from_cstr("POST");
+  CHECK(femu_rules_report_data_route(&srv, &req, false, cfg.clock_start, &reply) && reply.status == 400U);
+  req.method = femu_slice_from_cstr("GET");
+  req.path_raw = femu_slice_from_cstr("/emulator/v1/projects/demo-dbr/databases/other:ruleCoverage");
+  CHECK(femu_rules_report_data_route(&srv, &req, false, cfg.clock_start, &reply));
+  CHECK(fsc_is(reply.body, "{\"rules\":{\"files\":[]},\"report\":[]}"));
+  CHECK(femu_services_set_database_rules(&srv.services, femu_slice_from_cstr("configured"), femu_slice_from_cstr(SF5_CLOSED), NULL, NULL) == FEMU_CEL_OK);
+  req.path_raw = femu_slice_from_cstr("/v1/sessions/default/rules/requests");
+  CHECK(femu_rules_report_control_route(&srv, &req, true, cfg.clock_start, &reply));
+  CHECK(fsc_has(reply.body, "configured"));
+  CHECK(sf5_http(&srv, "GET", "/v1/projects/demo-dbr/databases/configured/documents/items/local", NULL, NULL) == 403U);
+  req.path_raw = femu_slice_from_cstr("/emulator/v1/projects/demo-dbr/databases/configured:ruleCoverage");
+  CHECK(femu_rules_report_data_route(&srv, &req, false, cfg.clock_start, &reply));
+  CHECK(fsc_has(reply.body, "\"boolValue\":false"));
+  CHECK(femu_services_set_rules(&srv.services, femu_slice_from_cstr(""), NULL, NULL) == FEMU_CEL_OK);
+  CHECK(sf5_http(&srv, "PUT", "/emulator/v1/projects/demo-dbr:securityRules", tok, kClosed) == 200U);
+  CHECK(sf5_http(&srv, "PUT", "/emulator/v1/projects/demo-dbr/databases/other:securityRules", tok, kOpen) == 200U);
+  CHECK(sf5_http(&srv, "GET", "/v1/projects/demo-dbr/databases/other/documents/items/local", NULL, NULL) == 404U);
+  /* The project default must not close an unrelated database in emulator mode. */
+  CHECK(sf5_http(&srv, "POST", "/v1/projects/demo-dbr/databases/bare/documents:listCollectionIds", NULL, "{}") == 200U);
+  CHECK(sf5_http(&srv, "POST", "/v1/projects/demo-dbr/databases/other/documents:listCollectionIds", NULL, "{}") == 403U);
+  CHECK(sf5_http(&srv, "POST", "/v1/projects/demo-dbr/databases/(default)/documents:listCollectionIds", NULL, "{}") == 403U);
+  srv.services.profile.refuse_without_ruleset = true;
+  uint64_t denied = srv.services.unruled_denials.firestore;
+  CHECK(sf5_http(&srv, "POST", "/v1/projects/demo-dbr/databases/other/documents:listCollectionIds", NULL, "{}") == 403U);
+  CHECK(srv.services.unruled_denials.firestore == denied);
+  CHECK(sf5_http(&srv, "POST", "/v1/projects/demo-dbr/databases/bare/documents:listCollectionIds", NULL, "{}") == 403U);
+  CHECK(srv.services.unruled_denials.firestore == denied + 1U);
+  srv.services.profile.refuse_without_ruleset = false;
+  req.path_raw = femu_slice_from_cstr("/v1/sessions/default/rules/requests");
+  CHECK(sf5_http(&srv, "PUT", "/emulator/v1/projects/demo-worker:securityRules", tok, kOpen) == 200U);
+  CHECK(sf5_http(&srv, "PUT", "/emulator/v1/projects/demo-worker/databases/other:securityRules", tok, kClosed) == 200U);
+  CHECK(femu_rules_report_control_route(&srv, &req, true, cfg.clock_start, &reply));
+  CHECK(sf5_http(&srv, "GET", "/v1/projects/demo-worker/databases/(default)/documents/items/foreign", NULL, NULL) == 404U);
+  CHECK(sf5_http(&srv, "GET", "/v1/projects/demo-worker/databases/other/documents/items/foreign", NULL, NULL) == 403U);
+  CHECK(sf5_http(&srv, "GET", dflt, NULL, NULL) == 403U);
+  CHECK(femu_rules_report_control_route(&srv, &req, true, cfg.clock_start, &reply));
+  CHECK(fsc_has(reply.body, "items/a") && !fsc_has(reply.body, "foreign"));
+  for (unsigned worker = 0; worker < 2; ++worker) for (unsigned named = 0; named < 2; ++named)
+    for (unsigned html = 0; html < 2; ++html) {
+      char report[128];
+      snprintf(report, sizeof(report), "/emulator/v1/projects/%s%s:ruleCoverage%s",
+               worker ? "demo-worker" : "demo-dbr", named ? "/databases/other" : "", html ? ".html" : "");
+      req.path_raw = femu_slice_from_cstr(report);
+      femu_arena_reset_state(&srv.scratch_arena);
+      CHECK(femu_rules_report_data_route(&srv, &req, false, cfg.clock_start, &reply) && reply.status == 200U);
+      bool allow = worker != named;
+      CHECK(fsc_has(reply.body, allow ? "if true" : "if false"));
+      CHECK(fsc_has(reply.body, allow ? "\"boolValue\":true" : "\"boolValue\":false"));
+      CHECK(!fsc_has(reply.body, allow ? "\"boolValue\":false" : "\"boolValue\":true"));
+    }
+  const char *invalid[] = {"demo-worker/other", "demo-worker/databases/", "demo-worker/databases/Bad_Id",
+                           "demo-worker/databases/other/extra", "demo-worker/wrong/other", "/databases/other",
+                           "demo-worker/%GG", "demo-worker/databases/other/%GG"};
+  for (size_t i = 0; i < sizeof(invalid)/sizeof(*invalid); ++i) {
+    char url[128];
+    snprintf(url, sizeof(url), "/emulator/v1/projects/%s:ruleCoverage", invalid[i]);
+    req.path_raw = femu_slice_from_cstr(url);
+    CHECK(femu_rules_report_data_route(&srv, &req, false, cfg.clock_start, &reply) && reply.status == 400U);
+  }
+  req.path_raw = femu_slice_from_cstr("/emulator/v1/projects/demo-worker:securityRules");
+  CHECK(!femu_rules_report_data_route(&srv, &req, false, cfg.clock_start, &reply));
+  char oversized[1024];
+  memset(oversized, 'x', sizeof(oversized) - 1U);
+  oversized[sizeof(oversized) - 1U] = 0;
+  char report[1152];
+  snprintf(report, sizeof(report), "/emulator/v1/projects/%s:ruleCoverage", oversized);
+  req.path_raw = femu_slice_from_cstr(report);
+  femu_arena_destroy(&srv.scratch_arena);
+  CHECK(femu_arena_init_bounded(&srv.scratch_arena, 512U, 512U));
+  CHECK(femu_rules_report_data_route(&srv, &req, false, cfg.clock_start, &reply));
+  CHECK(srv.scratch_arena.allocation_failed && reply.status == 500U);
+  femu_server_destroy(&srv);
+}
+
 static FEMU_TEST_NOINLINE void test_strict_firestore_5_database_rules_route(void) {
   femu_server_config_t cfg;
   memset(&cfg, 0, sizeof(cfg));
@@ -1042,12 +1170,8 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_5_database_rules_route(void
   femu_server_t srv;
   CHECK(femu_server_init(&srv, &cfg));
   const char *tok = srv.control_token;
-  static const char kOpen[] =
-      "{\"rules\":{\"files\":[{\"name\":\"firestore.rules\",\"content\":\"rules_version = '2'; service cloud.firestore { "
-      "match /databases/{db}/documents/{p=**} { allow read, write: if true; } }\"}]}}";
-  static const char kClosed[] =
-      "{\"rules\":{\"files\":[{\"name\":\"firestore.rules\",\"content\":\"rules_version = '2'; service cloud.firestore { "
-      "match /databases/{db}/documents/{p=**} { allow read, write: if false; } }\"}]}}";
+  static const char kOpen[] = "{\"rules\":{\"files\":[{\"name\":\"firestore.rules\",\"content\":\"" SF5_OPEN "\"}]}}";
+  static const char kClosed[] = "{\"rules\":{\"files\":[{\"name\":\"firestore.rules\",\"content\":\"" SF5_CLOSED "\"}]}}";
   static const char kDoc[] = "{\"fields\":{\"n\":{\"integerValue\":\"1\"}}}";
   const char *other = "/v1/projects/demo-dbr/databases/other/documents/items/a";
   const char *dflt = "/v1/projects/demo-dbr/databases/(default)/documents/items/a";

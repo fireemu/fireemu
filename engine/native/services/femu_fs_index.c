@@ -2043,7 +2043,7 @@ bool femu_fs_index_plan(const femu_structured_query_t *query,
   fsi_agg_t *fa = NULL;
   size_t nagg = aggregation ? agg_count : 0U;
   bool read = fsi_read_query(c, query, &q) && fsi_read_set(c, src_set, &set) && fsi_read_aggs(c, aggs, nagg, &fa);
-  uint32_t input = femu_fsi_plan_input(read, c->oom, q.collection.len);
+  uint32_t input = femu_fsi_plan_input(read, c->oom || arena->allocation_failed, q.collection.len);
   if (input == FEMU_FSI_INPUT_OOM) return false;
   if (input == FEMU_FSI_INPUT_UNPLANNED) return true;
   if (input == FEMU_FSI_INPUT_KINDLESS) {

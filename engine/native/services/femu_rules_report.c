@@ -1,4 +1,5 @@
 #include "femu_rules_report.h"
+#include "femu_firestore_admin.h"
 #include "femu_server.h"
 #include "femu_auth_internal.h"
 #include "femu_clock.h"
@@ -181,6 +182,13 @@ femu_cel_err_t femu_rules_evaluate(femu_services_t *svc, const femu_cel_ruleset_
                                    femu_slice_t project, femu_cel_eval_req_t *req,
                                    femu_arena_t *arena, femu_cel_eval_res_t *res) {
   femu_cel_coverage_t *c = femu_cel_coverage(rules, req->service);
+  if (c && req->service == FEMU_CEL_SERVICE_FIRESTORE && req->path_seg_count >= 2U) {
+    femu_slice_t db = req->path_segs[1];
+    if (!femu_report_project(rules == femu_services_firestore_ruleset(svc, (femu_slice_t){0}, db),
+                             !svc->project_id.len || femu_slice_eq(project, svc->project_id),
+                             rules != svc->active_rules || femu_slice_eq(db, femu_slice_from_cstr("(default)"))))
+      c = NULL;
+  }
   if (c && femu_cel_coverage_init(c, rules)) req->coverage = c;
   femu_cel_err_t err = femu_cel_evaluate(rules, req, arena, res);
   if (!femu_report_trace_allowed(err, c && c->tracing, req->coverage != NULL)) return err;
@@ -300,20 +308,32 @@ bool femu_rules_report_data_route(femu_server_t *srv, const femu_http1_req_t *re
   bool html = femu_fs_json_syntax_ends_with(path.ptr, path.len, html_suffix, sizeof(html_suffix) - 1U);
   bool matches = (html || femu_fs_json_syntax_ends_with(path.ptr, path.len, json_suffix, sizeof(json_suffix) - 1U)) &&
                  femu_svc_prefix(path.ptr, path.len, (const uint8_t *)prefix, sizeof(prefix) - 1U);
-  size_t fixed = sizeof(prefix) - 1U + (html ? sizeof(html_suffix) : sizeof(json_suffix)) - 1U;
-  bool get = matches && femu_slice_eq(req->method, femu_slice_from_cstr("GET"));
-  bool slash = get && path.len > fixed && memchr(path.ptr + sizeof(prefix) - 1U, '/', path.len - fixed);
-  uint16_t status = femu_report_coverage_action(matches, get, slash, path.len, fixed);
-  if (!status) return false;
+  if (!matches) return false;
+  femu_rest_path_t route;
+  femu_wire_err_t parsed = femu_rest_split_and_decode_path(path, &srv->scratch_arena, &route);
+  bool get = femu_slice_eq(req->method, femu_slice_from_cstr("GET"));
+  bool named = parsed == FEMU_WIRE_OK && route.segment_count == 6U &&
+               femu_slice_eq(route.segments[4], femu_slice_from_cstr("databases")) &&
+               femu_fs_database_id_creatable(route.segments[5]);
+  uint16_t status = femu_report_coverage_action(matches, get, parsed == FEMU_WIRE_OK && route.segments[3].len,
+                                                route.segment_count, named);
   femu_sbuf_t b;
   femu_sbuf_init(&b, &srv->scratch_arena, 0);
+  if (parsed == FEMU_WIRE_ERR_OOM) return error_reply(&b, reply, 500, "INTERNAL");
   if (status == 400U)
     return error_reply(&b, reply, 400, "INVALID_ARGUMENT : coverage requires GET and a named project");
   femu_services_t *svc = &srv->services;
-  femu_slice_t project = femu_slice_from_bytes(path.ptr + sizeof(prefix) - 1U, path.len - fixed);
-  const femu_cel_ruleset_t *rules = femu_services_firestore_ruleset(svc, project, femu_slice_from_cstr("(default)"));
+  femu_slice_t project = route.segments[3];
+  femu_slice_t database = named ? route.segments[5] : femu_slice_from_cstr("(default)");
+  const femu_cel_ruleset_t *rules = femu_services_firestore_ruleset(svc, project, database);
+  bool local = femu_slice_eq(project, femu_slice_from_cstr(srv->project_id));
+  if (rules && !femu_report_project(rules == femu_services_firestore_ruleset(svc, (femu_slice_t){0}, database),
+                                    local, rules != svc->active_rules || femu_slice_eq(database, femu_slice_from_cstr("(default)"))))
+    rules = NULL;
   femu_cel_coverage_t *c = femu_cel_coverage(rules, FEMU_CEL_SERVICE_FIRESTORE);
-  femu_slice_t source = femu_slice_from_bytes((const uint8_t *)svc->active_rules_source, svc->active_rules_source_len);
+  femu_slice_t source = {0};
+  if (rules && rules == svc->active_rules)
+    source = femu_slice_from_bytes((const uint8_t *)svc->active_rules_source, svc->active_rules_source_len);
   for (size_t i = 0; rules && i < svc->fs_db_ruleset_count; ++i) {
     const femu_fs_database_ruleset_t *entry = &svc->fs_db_rulesets[i];
     if (entry->rules == rules) source = femu_slice_from_bytes((const uint8_t *)entry->source, entry->source_len);
@@ -395,6 +415,8 @@ static void requests(femu_sbuf_t *b, femu_services_t *svc) {
   femu_sbuf_puts(b, "}");
   for (size_t i = 0; i < svc->fs_db_ruleset_count; i++) {
     const femu_fs_database_ruleset_t *db = &svc->fs_db_rulesets[i];
+    if (db->project_len && !femu_slice_eq(svc->project_id, femu_slice_from_bytes((const uint8_t *)db->project, db->project_len)))
+      continue;
     slots[i + 2U] = femu_cel_coverage(db->rules, FEMU_CEL_SERVICE_FIRESTORE);
     femu_sbuf_puts(b, ",{\"database\":");
     string(b, femu_slice_from_bytes((const uint8_t *)db->database, db->database_len));

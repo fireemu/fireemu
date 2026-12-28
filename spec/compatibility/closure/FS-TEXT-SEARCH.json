@@ -30,7 +30,7 @@
         "outcome": "Opus general-purpose: delta APPROVE (Must 0) at 39330346a16de0904c66a8b82a1685df2c5ec136"
       }
     ],
-    "followUps": "Non-blocking, tracked privately: the known-difference lookup matches on collection and query rather than the exact corpus state (docs.local/issues/open/text-known-difference-lookup-matches-collection-not-corpus.md); the Admin lifecycle and failed-build tests should replay sanitized production bodies (docs.local/issues/open/text-admin-lifecycle-tests-should-replay-sanitized-production-bodies.md); a binary-level release harness for the comparison; productionExact serving verified search."
+    "followUps": "Non-blocking, tracked privately: the known-difference lookup matches on collection and query rather than the exact corpus state (docs.local/issues/open/text-known-difference-lookup-matches-collection-not-corpus.md); the Admin lifecycle and failed-build tests should replay sanitized production bodies (docs.local/issues/open/text-admin-lifecycle-tests-should-replay-sanitized-production-bodies.md); a binary-level release harness for the comparison."
   },
   "scopeDecisions": [
     {
@@ -423,9 +423,9 @@
       "statement": "The Admin lifecycle and the search-root OR refusal were observed over REST only; their gRPC answers are checked against the local REST answers, not against production. The option refusals (score sort ascending, retrieval_depth 0, language_code) were recorded over both REST and gRPC."
     },
     "productionExactSearch": {
-      "statement": "productionExact: true still refuses every text search with FS_TEXT_UNOBSERVED (501). The conditions are verified on the strict profile without productionExact, where text search runs by default. Kept for now by ruling 1787; tracked privately (docs.local/issues/open/text-search-production-exact-refuses-verified-search.md).",
+      "statement": "productionExact: true serves text search with the same known differences as strict for CJK/kana segmentation, İpek matching and numeric scores.",
       "rules": [
-        "1787"
+        "2416"
       ]
     }
   },

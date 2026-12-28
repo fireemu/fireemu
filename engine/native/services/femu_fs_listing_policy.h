@@ -168,11 +168,11 @@ static inline bool femu_fs_listing_size_prefix(_array const uint8_t *text, size_
 }
 
 /* Only the administrator may bypass either a loaded ruleset or a refusal to run without one. */
-static inline bool femu_fs_listing_refused(bool bypass, bool default_rules, bool named_rules, bool deny_default, bool deny_named)
-  _ensures(return == (!bypass && (default_rules || named_rules || deny_default || deny_named)))
+static inline bool femu_fs_listing_refused(bool bypass, bool loaded, bool denied)
+  _ensures(return == (!bypass && (loaded || denied)))
 {
   if (bypass) return false;
-  return default_rules || named_rules || deny_default || deny_named;
+  return loaded || denied;
 }
 
 /* Count both recognized spellings even when a null or higher-priority alias shadows one of them. */
