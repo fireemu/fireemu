@@ -81,13 +81,11 @@ femu_ws_status_t femu_ws_decode_frame(uint8_t *buf, size_t len, uint64_t max_pay
 uint16_t femu_ws_close_code_for(femu_ws_status_t status)
   _ensures(return == ((status == 6 || status == 11) ? 1009 : (status == 9 ? 1007 : 1002)));
 
-/* --- C-with-PAL verified kernels --- */
+/* RFC 6455 section 5.3. A disjoint four-byte mask is constant. With overlap, each byte
+ * reads mask[i % 4] after all preceding writes, as in the sequential scalar loop. */
+void femu_ws_unmask(uint8_t *buf, size_t len, const uint8_t *mask);
 
-/* XORs `len` bytes with the four-byte masking key, starting at key offset 0 (RFC 6455 section 5.3). */
-void femu_ws_unmask(_array uint8_t *buf, size_t len, _array const uint8_t *mask)
-  _requires(buf._length == len && mask._length == 4)
-  _ensures(buf._length == len)
-  _ensures(_forall(size_t k, k < len ==> buf[k] == (uint8_t)((uint32_t)_old(buf[k]) ^ (uint32_t)mask[k % 4])));
+/* --- C-with-PAL verified kernels --- */
 
 /* Writes the header of one final, unmasked server frame (reference `encode`: the shortest length form) and returns
  * its length: 2 for payloads up to 125 bytes, 4 up to 65535, 10 beyond. `out` holds at least 10 bytes. */

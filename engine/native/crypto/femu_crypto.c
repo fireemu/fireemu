@@ -1249,8 +1249,49 @@ bool femu_hmac_sha256_verify(femu_slice_t key,
 /* --- Castagnoli CRC32C (`0x82F63B78` reflected) --- */
 
 #ifdef FEMU_HW_CRC32C
+#if defined(__aarch64__)
+/* Keep the matrix registers and their spills off the short-input path. */
+static __attribute__((noinline)) uint32_t crc32c_stripes(uint32_t state, const uint8_t *data, size_t len) {
+  size_t pos = 0U;
+#include "femu_crc32c_shift.inc"
+  while (len - pos >= 768U) {
+    size_t stripe = femu_crypto_simd_blocks(len, pos) >= 3072U / 64U ? 1024U : 256U;
+    const uint32_t *shift = stripe == 1024U ? shift1024 : shift256;
+    uint32_t c0 = state, c1 = 0U, c2 = 0U;
+    for (size_t i = 0U; i < stripe; i += 8U) {
+      const uint8_t *p = data + pos + i;
+      uint64_t a, b, c;
+      memcpy(&a, p, 8U);
+      memcpy(&b, p + stripe, 8U);
+      memcpy(&c, p + 2U * stripe, 8U);
+      c0 = FEMU_CRC32C_U64(c0, a);
+      c1 = FEMU_CRC32C_U64(c1, b);
+      c2 = FEMU_CRC32C_U64(c2, c);
+    }
+    /* Append the two zero-seeded stripes in order. */
+    for (unsigned lane = 1U; lane <= 2U; lane++) {
+      uint32_t next = lane == 1U ? c1 : c2;
+      for (unsigned bit = 0U; bit < 32U; bit++) {
+        next ^= shift[bit] & (0U - ((c0 >> bit) & 1U));
+      }
+      c0 = next;
+    }
+    state = c0;
+    pos += 3U * stripe;
+  }
+  return state;
+}
+#endif
+
 static uint32_t crc32c_hw(uint32_t state, const uint8_t *data, size_t len) {
   size_t pos = 0U;
+#if defined(__aarch64__)
+  if (len >= 768U) {
+    state = crc32c_stripes(state, data, len);
+    /* Both stripe sizes consume a multiple of 768 bytes. */
+    pos = len - len % 768U;
+  }
+#endif
   while (len - pos >= 8U) {
     uint64_t w64 = 0ULL;
     memcpy(&w64, data + pos, 8U);

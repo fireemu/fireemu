@@ -1,4 +1,4 @@
-/* WebSocket frames (native/wire/femu_ws.c): what the PAL contracts of `femu_ws_unmask` and `femu_ws_encode_header`
+/* WebSocket frames (native/wire/femu_ws.c): what the PAL contracts of `femu_ws_unmask_scalar` and `femu_ws_encode_header`
  * leave to tests (the bytes they write), and memory safety of the frame decoder (the header decoder extracted from
  * FemuWsSpec.fst plus the C that unmasks the payload) over every input up to the bound. */
 #define FEMU_SCALAR_SCANS 1

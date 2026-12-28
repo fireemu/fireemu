@@ -5,6 +5,8 @@
 
 #include "femu_crypto.h"
 #include "femu_wire.h"
+#include "femu_ws.h"
+#include "femu_simd_scan.h"
 
 typedef struct {
   uint32_t code;
@@ -16,6 +18,8 @@ typedef struct {
 
 #define FEMU_TEST_SUITES_WIRE_CRYPTO(X) \
   X(test_crc32c_tables_and_paths)       \
+  X(test_ws_unmask_boundaries)          \
+  X(test_http_crlf_and_utf8_controls)   \
   X(test_rsa_montgomery_constants)      \
   X(test_hpack_huffman_index_tables)    \
   X(test_hpack_huffman_decoder)
@@ -37,6 +41,14 @@ static uint32_t wct_crc_reference(uint32_t crc, const uint8_t *p, size_t n) {
 }
 
 static FEMU_TEST_NOINLINE void test_crc32c_tables_and_paths(void) {
+#include "../native/crypto/femu_crc32c_shift.inc"
+  for (unsigned b = 0U; b < 32U; b++) {
+    uint32_t reg = 1U << b;
+    for (unsigned i = 0U; i < 256U; i++) reg = femu_crc32c_byte_sw(reg, 0U);
+    CHECK(reg == shift256[b]);
+    for (unsigned i = 256U; i < 1024U; i++) reg = femu_crc32c_byte_sw(reg, 0U);
+    CHECK(reg == shift1024[b]);
+  }
   /* FemuCrc32cSlice.tables, the precondition of crc32c_sliced */
   for (uint32_t i = 0U; i < 256U; i++) {
     uint32_t reg = 0U;
@@ -60,8 +72,15 @@ static FEMU_TEST_NOINLINE void test_crc32c_tables_and_paths(void) {
         uint32_t crc = (uint32_t)wct_random(&rng);
         CHECK(femu_crc32c_update(crc, buf + offset, n) == wct_crc_reference(crc, buf + offset, n));
       }
-      static const size_t kLong[] = {1000U, 4095U, 4096U, 65535U, 65536U};
+      static const size_t kLong[] = {0, 1, 7, 8, 15, 16, 63, 64, 191, 192, 255, 256, 767, 768, 769, 1000,
+                                     1024, 1535, 1536, 3071, 3072, 3073, 3839, 3840, 3841, 4095, 4096, 6143, 6144, 65535, 65536};
       for (size_t i = 0U; i < sizeof(kLong) / sizeof(kLong[0]); i++) {
+        size_t n = kLong[i], split = n / 3U;
+        uint32_t seed = (uint32_t)wct_random(&rng) | 1U;
+        uint32_t expected = wct_crc_reference(seed, buf + offset, n);
+        CHECK(femu_crc32c_update(seed, buf + offset, n) == expected);
+        uint32_t prefix = femu_crc32c_update(seed, buf + offset, split);
+        CHECK(femu_crc32c_update(prefix, buf + offset + split, n - split) == expected);
         CHECK(femu_crc32c_update(0U, buf + offset, kLong[i]) == wct_crc_reference(0U, buf + offset, kLong[i]));
       }
     }
@@ -74,8 +93,99 @@ static FEMU_TEST_NOINLINE void test_crc32c_tables_and_paths(void) {
       at += take;
     }
     CHECK(pieces == whole);
+    const size_t cuts[] = {767, 769, 3071, 3073};
+    for (size_t j = 0; j < sizeof(cuts) / sizeof(*cuts); j++) {
+      size_t cut = cuts[j];
+      uint32_t prefix = femu_crc32c_update(0U, buf, cut);
+      CHECK(femu_crc32c_update(prefix, buf + cut, 65536U - cut) == whole);
+    }
   }
   femu_crypto_force_scalar = false;
+  free(buf);
+}
+
+static FEMU_TEST_NOINLINE void test_ws_unmask_boundaries(void) {
+  const uint8_t mask[] = {1, 7, 31, 255};
+  const size_t sizes[] = {15, 16, 17, 31, 32, 33};
+  for (size_t j = 0; j < sizeof(sizes) / sizeof(*sizes); j++) {
+    size_t n = sizes[j];
+    uint8_t *exact = malloc(n);
+    CHECK(exact != NULL);
+    memset(exact, 0x55, n);
+    femu_ws_unmask(exact, n, mask);
+    for (size_t i = 0; i < n; i++) CHECK(exact[i] == (0x55 ^ mask[i % 4]));
+    free(exact);
+  }
+  uint64_t rng = 0x9E3779B97F4A7C15ULL;
+  uint8_t *buf = malloc(65552U);
+  CHECK(buf != NULL);
+  uint8_t *ref = malloc(65552U);
+  CHECK(ref != NULL);
+  for (size_t k = 0; k <= 67; k++) {
+    size_t n = k == 66 ? 4096 : k == 67 ? 65536 : k;
+    size_t masks[] = {0, 2, 5, 6, 5 + n, 5 + n - 1};
+    for (size_t j = 0; j < sizeof(masks) / sizeof(masks[0]); j++) {
+      for (size_t i = 0; i < n + 10; i++) buf[i] = (uint8_t)wct_random(&rng);
+      memcpy(ref, buf, n + 10);
+      for (size_t i = 0; i < n; i++) ref[5 + i] ^= ref[masks[j] + i % 4];
+      femu_ws_unmask(buf + 5, n, buf + masks[j]);
+      CHECK(memcmp(ref, buf, n + 10) == 0);
+    }
+  }
+  free(ref);
+  free(buf);
+}
+
+static FEMU_TEST_NOINLINE void test_http_crlf_and_utf8_controls(void) {
+  uint8_t *buf = malloc(2048U);
+  CHECK(buf != NULL);
+  for (size_t i = 0; i < 33; i++) {
+    for (unsigned b = 0; b < 256; b++) {
+      memset(buf, 'A', 64);
+      buf[i] = (uint8_t)b;
+      CHECK(femu_scalar_first_cr_or_lf16(buf) == ((i < 16 && (b == 10 || b == 13)) ? i : 16));
+      CHECK(femu_scalar_any_ctl_or_non_ascii16(buf) == (i < 16 && (b < 32 || b >= 127)));
+      CHECK(femu_simd_first_cr_or_lf16(buf) == ((i < 16 && (b == 10 || b == 13)) ? i : 16));
+      CHECK(femu_simd_any_ctl_or_non_ascii16(buf) == (i < 16 && (b < 32 || b >= 127)));
+      CHECK(femu_utf8_has_control_char(femu_slice_from_bytes(buf, 64)) == (b < 32 || b == 127));
+      if (b >= 128 && b <= 191) {
+        buf[i] = 0xC2;
+        buf[i + 1] = (uint8_t)b;
+        CHECK(femu_utf8_has_control_char(femu_slice_from_bytes(buf, 64)) == (b < 160));
+      }
+    }
+  }
+  static const char head[] = "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n";
+  /* End the allocation at the last input byte so ASan sees a one-byte overread. */
+  for (size_t len = 15; len <= 47; len += 16) {
+    size_t total = sizeof(head) - 1 + len;
+    uint8_t *exact = malloc(total);
+    CHECK(exact != NULL);
+    memcpy(exact, head, sizeof(head) - 1);
+    uint8_t *line = exact + sizeof(head) - 1;
+    memset(line, '0', len);
+    CHECK(!femu_utf8_has_control_char(femu_slice_from_bytes(line, len)));
+    femu_http1_req_t req;
+    CHECK(femu_http1_parse_request_ex(femu_slice_from_bytes(exact, total), 4096, false, true, &req) ==
+          FEMU_WIRE_NEED_MORE);
+    free(exact);
+  }
+  memcpy(buf, head, sizeof(head) - 1);
+  for (size_t n = 0; n <= 1100; n++) {
+    if (n > 32 && n != 64 && n != 255 && n != 256 && n != 1100) continue;
+    size_t end = sizeof(head) - 1 + n;
+    memset(buf + sizeof(head) - 1, '0', n);
+    const char *suffix[] = {"\n", "\rx", "\r", "\r\n\r\n"};
+    for (size_t j = 0; j < 4; j++) {
+      size_t count = strlen(suffix[j]);
+      memcpy(buf + end, suffix[j], count);
+      femu_http1_req_t req;
+      femu_wire_err_t expected = FEMU_WIRE_ERR_BAD_REQUEST;
+      if (n < 256 && j == 2) expected = FEMU_WIRE_NEED_MORE;
+      if (n > 0 && n < 256 && j == 3) expected = FEMU_WIRE_OK;
+      CHECK(femu_http1_parse_request_ex(femu_slice_from_bytes(buf, end + count), 4096, false, true, &req) == expected);
+    }
+  }
   free(buf);
 }
 

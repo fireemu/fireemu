@@ -48,7 +48,7 @@ native/services/femu_auth_tenant.c	auth_tenant_enter	60
 native/services/femu_firestore_admin.c	femu_fs_admin_http1_ex	54
 native/services/femu_firestore_admin.c	fsa_export_documents	52
 native/services/femu_firestore_admin.c	fsa_import_documents	83
-native/services/femu_fs_grpc.inc	femu_services_dispatch_grpc_streaming	262
+native/services/femu_fs_grpc.inc	femu_services_dispatch_grpc_streaming	261
 native/services/femu_fs_grpc.inc	femu_services_listen_stream_step_to	144
 native/services/femu_fs_grpc.inc	femu_services_listen_stream_sync_to	56
 native/services/femu_fs_grpc.inc	femu_services_wc_listen_response	69
@@ -67,7 +67,7 @@ native/services/femu_fs_pipeline.c	transform	51
 native/services/femu_fs_pipeline.c	unary_value	60
 native/services/femu_fs_query.inc	fs_consume_query	96
 native/services/femu_fs_query.inc	parse_json_structured_query	68
-native/services/femu_fs_rest.inc	femu_services_dispatch_http1	290
+native/services/femu_fs_rest.inc	femu_services_dispatch_http1	289
 native/services/femu_fs_tx_batch.inc	apply_field_transforms_ast	62
 native/services/femu_fs_tx_batch.inc	fs_list_documents	80
 native/services/femu_fs_tx_batch.inc	stage_write_batch	96

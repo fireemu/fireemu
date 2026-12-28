@@ -744,24 +744,19 @@ def clauses(head, keyword):
     return out
 
 
-def c2pulse_in_kernel_bodies(contracts):
-    """Find registered kernels whose body or enclosing file-scope conditional splits on C2PULSE or FEMU_SCALAR_SCANS.
-
-    A C2PULSE/FEMU_SCALAR_SCANS branch inside or around a proved kernel splits what PAL verifies from what the compiler
-    ships. Move harmless compiler hints (like asm barriers) into a macro outside the body that expands to nothing under
-    C2PULSE."""
+def _split_macro_hits(contracts, pattern):
     by_file = {}
     for path, name in contracts:
         by_file.setdefault(path, set()).add(name)
     pp_re = re.compile(r"^[ \t]*#[ \t]*(if|ifdef|ifndef|elif|else|endif)\b(?:(?:[^\n]*\\\r?\n)*[^\n]*)", re.M)
-    split_macro = re.compile(r"\b(?:C2PULSE|FEMU_SCALAR_SCANS)\b")
+    split_macro = re.compile(pattern)
     hits = {}
     for path, target_names in sorted(by_file.items()):
         file = ROOT / path
         if not file.is_file():
             continue
         source = file.read_text(errors="replace")
-        if "C2PULSE" not in source and "FEMU_SCALAR_SCANS" not in source:
+        if not split_macro.search(source):
             continue
         blank = lambda match: " " + "\n" * match[0].count("\n")
         text = re.sub(COMMENTS, blank, source, flags=re.S)
@@ -835,6 +830,21 @@ def c2pulse_in_kernel_bodies(contracts):
                 candidate = word
             previous = word
     return hits
+
+
+def c2pulse_in_kernel_bodies(contracts):
+    """Find registered kernels whose body or enclosing file-scope conditional splits on C2PULSE."""
+    return _split_macro_hits(contracts, r"\bC2PULSE\b")
+
+
+def scalar_scans_in_kernel_bodies(contracts):
+    """Find registered kernels whose body or enclosing conditional splits on FEMU_SCALAR_SCANS."""
+    return _split_macro_hits(contracts, r"\bFEMU_SCALAR_SCANS\b")
+
+
+def simd_split_in_kernel_bodies(contracts):
+    """Find registered kernels whose body or enclosing conditional splits on FEMU_SIMD_BACKEND_*."""
+    return _split_macro_hits(contracts, r"\bFEMU_SIMD_BACKEND_\w+\b")
 
 
 def pal_macro_names():
@@ -1049,6 +1059,23 @@ def main():
                   "do not split proved and shipped bodies (move harmless compiler hints to a macro outside the body)",
                   file=sys.stderr)
             failed = True
+    scalar_scans_allowlist = {
+        k for k, v in C2PULSE_BODY_ALLOWLIST.items() if "FEMU_SCALAR_SCANS" in v
+    }
+    scalar_scans_hits = scalar_scans_in_kernel_bodies(contracts)
+    for (path, name), lines in sorted(scalar_scans_hits.items()):
+        if (path, name) not in scalar_scans_allowlist:
+            line_list = ", ".join(str(ln) for ln in lines)
+            print(f"check-proved-c: {path}: {name} has a FEMU_SCALAR_SCANS conditional inside its body (line {line_list}); "
+                  "do not split proved and shipped bodies (move SIMD fast paths to an unproved wrapper)",
+                  file=sys.stderr)
+            failed = True
+    for (path, name), lines in sorted(simd_split_in_kernel_bodies(contracts).items()):
+        line_list = ", ".join(str(ln) for ln in lines)
+        print(f"check-proved-c: {path}: {name} has a FEMU_SIMD_BACKEND_* conditional inside its body (line {line_list}); "
+              "do not split proved and shipped bodies (move SIMD fast paths to an unproved wrapper)",
+              file=sys.stderr)
+        failed = True
     for (path, name) in sorted((set(C2PULSE_BODY_ALLOWLIST) & contracts) - set(c2pulse_hits)):
         print(f"check-proved-c: stale C2PULSE_BODY_ALLOWLIST entry (no C2PULSE in body anymore): {path}: {name}",
               file=sys.stderr)

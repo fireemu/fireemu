@@ -40,6 +40,9 @@ static int fs_cmp_values_checked(const femu_value_t *a,
                                  const femu_value_t *b,
                                  femu_arena_t *arena,
                                  bool *io_oom) {
+  if (a->kind == FEMU_VAL_INT64 && b->kind == FEMU_VAL_INT64) {
+    return (a->u.int64_val > b->u.int64_val) - (a->u.int64_val < b->u.int64_val);
+  }
   femu_slice_t ka, kb;
   bool scratch = femu_arena_checkpoint(arena, kFsKeyCkpt);
   femu_codec_err_t ea = femu_encode_order_key(a, arena, &ka);

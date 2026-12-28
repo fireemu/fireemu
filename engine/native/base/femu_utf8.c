@@ -112,7 +112,7 @@ static inline bool femu_utf8_c1_pair(uint8_t lead, uint8_t next)
   return lead == 194U && next >= 128U && next <= 159U;
 }
 
-static inline bool femu_utf8_has_control(_array const uint8_t *text, size_t size)
+static inline bool femu_utf8_has_control_scalar(_array const uint8_t *text, size_t size)
   _requires(size <= text._length)
   _ensures(!return ==> _forall(size_t j, j < size ==> (text[j] >= 32 && text[j] != 127)))
   _ensures(!return ==> _forall(size_t j, (0 < j && j < size) ==> !(text[j - 1] == 194 && text[j] >= 128 && text[j] <= 159)))
@@ -134,6 +134,19 @@ static inline bool femu_utf8_has_control(_array const uint8_t *text, size_t size
     at = at + 1U;
   }
   return false;
+}
+
+static inline bool femu_utf8_has_control(const uint8_t *text, size_t size) {
+#if defined(FEMU_SIMD_BACKEND_NEON) || defined(FEMU_SIMD_BACKEND_SSE2)
+  /* A skipped ASCII prefix cannot end with the C1 lead byte 0xC2. */
+  if (size >= 16U && text[0] >= 0x20U && text[0] < 0x7FU) {
+    while (size >= 16U && !femu_simd_any_ctl_or_non_ascii16(text)) {
+      text += 16U;
+      size -= 16U;
+    }
+  }
+#endif
+  return femu_utf8_has_control_scalar(text, size);
 }
 
 static inline bool femu_utf8_has_byte(_array const uint8_t *text, size_t size, uint8_t wanted)

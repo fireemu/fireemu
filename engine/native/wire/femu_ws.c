@@ -1,3 +1,4 @@
+#include "femu_simd_scan.h"
 #include "femu_ws.h"
 
 /* --- C-with-PAL verified kernels --- */
@@ -18,7 +19,15 @@ _include_pulse(FemuWsMask,
     FStar.UInt.logxor_self #32 0
 ); /* (the `;` ends the block for scripts/check-proved-c.py) */
 
-void femu_ws_unmask(_array uint8_t *buf, size_t len, _array const uint8_t *mask)
+#if defined(FEMU_SIMD_BACKEND_NEON) || defined(FEMU_SIMD_BACKEND_SSE2)
+static inline uint32_t ws_mask_word(const uint8_t *mask) {
+  uint32_t m4;
+  memcpy(&m4, mask, 4U);
+  return m4;
+}
+#endif
+
+static void femu_ws_unmask_scalar(_array uint8_t *buf, size_t len, _array const uint8_t *mask)
   _requires(buf._length == len && mask._length == 4)
   _ensures(buf._length == len)
   _ensures(_forall(size_t k, k < len ==> buf[k] == (uint8_t)((uint32_t)_old(buf[k]) ^ (uint32_t)mask[k % 4])))
@@ -38,6 +47,43 @@ void femu_ws_unmask(_array uint8_t *buf, size_t len, _array const uint8_t *mask)
     buf[i] = (uint8_t)((uint32_t)byte ^ (uint32_t)key);
     i = i + 1U;
   }
+}
+
+void femu_ws_unmask(uint8_t *buf, size_t len, const uint8_t *mask) {
+  size_t i = 0U;
+#if defined(FEMU_SIMD_BACKEND_NEON) || defined(FEMU_SIMD_BACKEND_SSE2)
+  /* An overlapping key can change during the scalar loop. */
+  if (len >= 16U && ((uintptr_t)(buf + len) <= (uintptr_t)mask || (uintptr_t)(mask + 4U) <= (uintptr_t)buf)) {
+    uint32_t m4 = ws_mask_word(mask);
+#if defined(FEMU_SIMD_BACKEND_NEON)
+    uint8x16_t key = vreinterpretq_u8_u32(vdupq_n_u32(m4));
+    while (len - i >= 32U) {
+      vst1q_u8(buf + i, veorq_u8(vld1q_u8(buf + i), key));
+      vst1q_u8(buf + i + 16U, veorq_u8(vld1q_u8(buf + i + 16U), key));
+      i += 32U;
+    }
+    if (len - i >= 16U) {
+      vst1q_u8(buf + i, veorq_u8(vld1q_u8(buf + i), key));
+      i += 16U;
+    }
+#else
+    __m128i key = _mm_set1_epi32((int)m4);
+    while (len - i >= 32U) {
+      __m128i_u *p = (__m128i_u *)(buf + i);
+      _mm_storeu_si128(p, _mm_xor_si128(_mm_loadu_si128(p), key));
+      __m128i_u *q = (__m128i_u *)(buf + i + 16U);
+      _mm_storeu_si128(q, _mm_xor_si128(_mm_loadu_si128(q), key));
+      i += 32U;
+    }
+    if (len - i >= 16U) {
+      __m128i_u *p = (__m128i_u *)(buf + i);
+      _mm_storeu_si128(p, _mm_xor_si128(_mm_loadu_si128(p), key));
+      i += 16U;
+    }
+#endif
+  }
+#endif
+  if (i < len) femu_ws_unmask_scalar(buf + i, len - i, mask);
 }
 
 size_t femu_ws_encode_header(_array uint8_t *out, size_t out_len, uint8_t opcode, uint64_t payload_len)

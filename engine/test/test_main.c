@@ -408,6 +408,19 @@ static FEMU_TEST_NOINLINE void test_order_key_tricky_boundaries(void) {
   femu_value_t d_neg_2p63 = {.kind = FEMU_VAL_DOUBLE, .u.double_val = -9223372036854775808.0};
   femu_value_t i_max = {.kind = FEMU_VAL_INT64, .u.int64_val = INT64_MAX};
   femu_value_t d_pos_2p63 = {.kind = FEMU_VAL_DOUBLE, .u.double_val = 9223372036854775808.0};
+  {
+    const int64_t edge[] = {INT64_MIN, -1, 0, 1, INT64_MAX};
+    uint64_t seed = 17U;
+    for (size_t i = 0; i < 1049U; i++) {
+      seed = seed * 6364136223846793005ULL + 1U;
+      int64_t x = i < 25 ? edge[i / 5] : (int64_t)seed;
+      seed = seed * 6364136223846793005ULL + 1U;
+      int64_t y = i < 25 ? edge[i % 5] : (int64_t)seed;
+      femu_value_t a = {.kind = FEMU_VAL_INT64, .u.int64_val = x};
+      femu_value_t b = {.kind = FEMU_VAL_INT64, .u.int64_val = y};
+      CHECK(sign_int(compare_values_via_keys(&arena, &a, &b)) == (x > y) - (x < y));
+    }
+  }
   CHECK(compare_values_via_keys(&arena, &i_min, &d_neg_2p63) == 0);
   CHECK(compare_values_via_keys(&arena, &d_neg_2p63, &i_min_plus1) < 0);
   CHECK(compare_values_via_keys(&arena, &i_max, &d_pos_2p63) < 0);
@@ -23580,7 +23593,7 @@ static FEMU_TEST_NOINLINE void test_fs_conformance_writes_and_gets(void) {
   CHECK(fsc_is(rb, "[]"));
   CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":batchGet", "", "owner",
                 "{\"documents\":[\"" FSC_NAME "/wr/zz\",\"" FSC_NAME "/wr/b\",\"" FSC_NAME "/wr/none\",\""
-                FSC_NAME "/wr/a\"]}", &rb) == 200U);
+                FSC_NAME "/wr/a\",\"" FSC_NAME "/wr/a\",\"" FSC_NAME "/wr/zz\"]}", &rb) == 200U);
   {
     char *copy = (char *)malloc(rb.len + 1U);
     CHECK(copy != NULL);
@@ -23591,8 +23604,47 @@ static FEMU_TEST_NOINLINE void test_fs_conformance_writes_and_gets(void) {
     const char *pn = strstr(copy, "\"missing\":\"" FSC_NAME "/wr/none\"");
     const char *pz = strstr(copy, "\"missing\":\"" FSC_NAME "/wr/zz\"");
     CHECK(pa != NULL && pb != NULL && pn != NULL && pz != NULL && pa < pb && pb < pn && pn < pz);
+    CHECK(strstr(pa + 1, "\"found\":{\"name\":\"" FSC_NAME "/wr/a\"") == NULL);
+    CHECK(strstr(pz + 1, "\"missing\":\"" FSC_NAME "/wr/zz\"") == NULL);
+    /* Verify each found document carries its own fields (no doc/name mismatch in batch cache). */
+    const char *pa_field = strstr(pa, "\"a\":{\"integerValue\":\"1\"}");
+    CHECK(pa_field != NULL && pa_field < pb);
     free(copy);
   }
+
+  /* Query filter exercising fs_cmp_values_checked integer fast path (INT64_MIN..INT64_MAX + double). */
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/intcmp/min", "", "owner",
+                "{\"fields\":{\"v\":{\"integerValue\":\"-9223372036854775808\"}}}", &rb) == 200U);
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/intcmp/neg", "", "owner",
+                "{\"fields\":{\"v\":{\"integerValue\":\"-1\"}}}", &rb) == 200U);
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/intcmp/zero", "", "owner",
+                "{\"fields\":{\"v\":{\"integerValue\":\"0\"}}}", &rb) == 200U);
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/intcmp/max", "", "owner",
+                "{\"fields\":{\"v\":{\"integerValue\":\"9223372036854775807\"}}}", &rb) == 200U);
+  CHECK(fsc_req(&svc, &arena, now, "PATCH", FSC_DOCS "/intcmp/dbl", "", "owner",
+                "{\"fields\":{\"v\":{\"doubleValue\":0.5}}}", &rb) == 200U);
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":runQuery", "", "owner",
+                "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"intcmp\"}],"
+                "\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"v\"},"
+                "\"op\":\"GREATER_THAN\",\"value\":{\"integerValue\":\"0\"}}}}}", &rb) == 200U);
+  CHECK(fsc_has(rb, "/intcmp/max") && fsc_has(rb, "/intcmp/dbl") &&
+        !fsc_has(rb, "/intcmp/min") && !fsc_has(rb, "/intcmp/neg") && !fsc_has(rb, "/intcmp/zero"));
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":runQuery", "", "owner",
+                "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"intcmp\"}],"
+                "\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"v\"},"
+                "\"op\":\"LESS_THAN\",\"value\":{\"integerValue\":\"0\"}}}}}", &rb) == 200U);
+  CHECK(fsc_has(rb, "/intcmp/min") && fsc_has(rb, "/intcmp/neg") &&
+        !fsc_has(rb, "/intcmp/zero") && !fsc_has(rb, "/intcmp/max") && !fsc_has(rb, "/intcmp/dbl"));
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":runQuery", "", "owner",
+                "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"intcmp\"}],"
+                "\"where\":{\"fieldFilter\":{\"field\":{\"fieldPath\":\"v\"},"
+                "\"op\":\"EQUAL\",\"value\":{\"integerValue\":\"-9223372036854775808\"}}}}}", &rb) == 200U);
+  CHECK(fsc_has(rb, "/intcmp/min") && !fsc_has(rb, "/intcmp/max"));
+
+  CHECK(femu_btree_upsert(&ftree, femu_slice_from_cstr(FSC_NAME "/wr/broken"),
+                          femu_slice_from_cstr("\xff"), NULL) == FEMU_STORE_OK);
+  CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":batchGet", "", "owner",
+                "{\"documents\":[\"" FSC_NAME "/wr/a\",\"" FSC_NAME "/wr/broken\"]}", &rb) == 500U);
 
   femu_arena_destroy(&arena);
   femu_services_destroy(&svc);

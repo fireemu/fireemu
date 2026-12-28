@@ -3099,29 +3099,35 @@ static int fs_slice_qsort_cmp(const void *a, const void *b) {
 
 /* BatchGetDocuments answers the found documents first, in name order, then the missing names in
  * name order (reference `local.rs`). Reorders `names` in place; each name is returned once. */
-static bool fs_batch_get_order(const femu_cow_btree_t *tree, femu_slice_t *names, size_t *name_count, femu_arena_t *arena) {
+static bool fs_batch_get_order(const femu_cow_btree_t *tree, femu_slice_t *names, size_t *name_count,
+                               femu_arena_t *arena, femu_fs_doc_t **docs, size_t *found_count) {
+  *docs = NULL;
+  *found_count = 0U;
   size_t count = *name_count;
-  uint32_t storage = femu_fs_clone_count(count >= 2U, count, SIZE_MAX / sizeof(femu_slice_t));
+  uint32_t storage = femu_fs_clone_count(count != 0U, count, SIZE_MAX / sizeof(femu_slice_t));
   if (storage != 1U) return storage == 0U;
-  femu_slice_t *missing = (femu_slice_t *)femu_arena_alloc(arena, count * sizeof(femu_slice_t));
-  if (missing == NULL) return false;
   qsort(names, count, sizeof(femu_slice_t), fs_slice_qsort_cmp);
   size_t unique = 1U;
   for (size_t i = 1U; i < count; i++) {
     if (!femu_slice_eq(names[unique - 1U], names[i])) names[unique++] = names[i];
   }
   *name_count = count = unique;
+  /* Only the found prefix has documents. Missing names follow in sorted order. */
+  if (count > SIZE_MAX / sizeof(femu_fs_doc_t)) return false;
+  *docs = femu_arena_alloc(arena, count * sizeof(femu_fs_doc_t));
+  femu_slice_t *missing = femu_arena_alloc(arena, count * sizeof(femu_slice_t));
+  if (*docs == NULL || missing == NULL) return false;
   size_t found_cnt = 0U;
   for (size_t i = 0U; i < count; i++) {
     bool exists = false;
-    femu_fs_doc_t doc;
-    if (!load_stored_doc(tree, names[i], arena, &exists, &doc)) return false;
+    if (!load_stored_doc(tree, names[i], arena, &exists, &(*docs)[found_cnt])) return false;
     size_t dest = femu_fs_partition_step(i, found_cnt, count, exists, &found_cnt);
     if (dest == count) return false;
     if (exists) names[dest] = names[i];
     else missing[dest] = names[i];
   }
   if (found_cnt < count) memcpy(names + found_cnt, missing, (count - found_cnt) * sizeof(femu_slice_t));
+  *found_count = found_cnt;
   return true;
 }
 

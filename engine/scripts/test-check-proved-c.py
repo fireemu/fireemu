@@ -772,7 +772,16 @@ class MacroAndPreprocessed(unittest.TestCase):
             )
             hits2 = lint.c2pulse_in_kernel_bodies({("native/m.c", "split_fn"), ("native/m.c", "scalar_fn")})
             self.assertIn(("native/m.c", "split_fn"), hits2)
-            self.assertIn(("native/m.c", "scalar_fn"), hits2)
+            self.assertNotIn(("native/m.c", "scalar_fn"), hits2)
+            scalar_hits = lint.scalar_scans_in_kernel_bodies({("native/m.c", "split_fn"), ("native/m.c", "scalar_fn")})
+            self.assertIn(("native/m.c", "scalar_fn"), scalar_hits)
+            self.assertNotIn(("native/m.c", "split_fn"), scalar_hits)
+            (lint.ROOT / "native/m.c").write_text(
+                "int f(void) {\n#if defined(FEMU_SIMD_BACKEND_NEON) || defined(FEMU_SIMD_BACKEND_SSE2)\n"
+                "return 1;\n#endif\nreturn 0;\n}\n"
+            )
+            self.assertEqual(lint.simd_split_in_kernel_bodies({("native/m.c", "f")}), {("native/m.c", "f"): [2]})
+            self.assertEqual(lint.c2pulse_in_kernel_bodies({("native/m.c", "f")}), {})
             (lint.ROOT / "native/m.c").write_text(
                 "#ifndef OTHER\n"
                 "int elif_split(int x) { return x; }\n"

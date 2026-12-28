@@ -2849,7 +2849,9 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         return reply_svc_err_stream(svc, cerr, arena, out_status, out_reason, out_content_type, out_body);
       }
 
-      if (!fs_batch_get_order(rtree, bg_names, &bg_cnt, arena)) {
+      femu_fs_doc_t *batch_docs;
+      size_t found_count;
+      if (!fs_batch_get_order(rtree, bg_names, &bg_cnt, arena, &batch_docs, &found_count)) {
         if (new_tx_b64.len > 0U && rtx != NULL) tx_slot_clear(rtx);
         return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
@@ -2872,13 +2874,8 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         femu_slice_t dname = bg_names[i];
         femu_doc_path_view_t dvw;
         (void)femu_firestore_parse_document_path(dname, &dvw);
-        bool exists = false;
-        femu_fs_doc_t doc;
-        if (!load_stored_doc(rtree, dname, arena, &exists, &doc)) {
-          sbuf_free(&rb);
-          if (new_tx_b64.len > 0U && rtx != NULL) tx_slot_clear(rtx);
-          return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
-        }
+        bool exists = i < found_count;
+        femu_fs_doc_t doc = exists ? batch_docs[i] : (femu_fs_doc_t){0};
         femu_svc_err_t rerr = check_firestore_rules_query(svc,
                                                        &dvw,
                                                        FEMU_CEL_METHOD_GET,

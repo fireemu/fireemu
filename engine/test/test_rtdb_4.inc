@@ -687,6 +687,23 @@ static FEMU_TEST_NOINLINE void test_rtdb_4_strings(void) {
 /* --- O4: lone surrogate escapes under each reading --- */
 
 static FEMU_TEST_NOINLINE void test_rtdb_4_lone_surrogates(void) {
+  const size_t offsets[] = {0, 3, 15, 16, 31, 64, 4096};
+  const char *tails[] = {"", "\\n", "日本語😀", "\\ud800", "\xc0\x80", "\x01"};
+  for (size_t i = 0; i < RT4_COUNT(offsets); i++) {
+    for (size_t j = 0; j < RT4_COUNT(tails); j++) {
+      char text[4140];
+      text[0] = '"';
+      memset(text + 1, 'a', offsets[i]);
+      strcpy(text + 1 + offsets[i], tails[j]);
+      strcat(text, "\"");
+      femu_arena_t arena;
+      CHECK(femu_arena_init(&arena, 4096U));
+      char *got = rt4_read_bytes('p', text, strlen(text), NULL, &arena);
+      CHECK(strcmp(got, j < 3 ? text : "ERR") == 0);
+      free(got);
+      femu_arena_destroy(&arena);
+    }
+  }
   static const struct {
     char mode;
     const char *text;

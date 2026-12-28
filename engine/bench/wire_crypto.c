@@ -75,6 +75,8 @@ int main(void) {
   volatile uint32_t sink = 0U;
   BEST("crc32c 64 KiB", 100, sink ^= femu_crc32c(femu_slice_from_bytes(data, sizeof(data))));
   BEST("crc32c 100 B", 20000, sink ^= femu_crc32c(femu_slice_from_bytes(data + 1, 100U)));
+  BEST("crc32c 768 B", 5000, sink ^= femu_crc32c(femu_slice_from_bytes(data, 768U)));
+  BEST("crc32c 3072 B", 2000, sink ^= femu_crc32c(femu_slice_from_bytes(data, 3072U)));
 
   femu_rsa2048_key_t key;
   double started = now();

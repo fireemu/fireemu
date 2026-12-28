@@ -710,8 +710,9 @@ _include_pulse(FemuWireText,
 /* The line from `p[0]` up to its CRLF, looked for in the first `max_line` bytes. `*stop` is the first CR or LF there
  * (or where the look stopped); the answer is `FEMU_WIRE_OK` (0) when a CRLF is there, `FEMU_WIRE_NEED_MORE` (1)
  * while it may still arrive, and `FEMU_WIRE_ERR_BAD_REQUEST` (5) for a bare CR or LF or a line too long. */
-static uint32_t wire_crlf_line(_array const uint8_t *p, size_t len, size_t max_line, _out size_t *stop)
-  _requires(len <= p._length)
+static uint32_t wire_crlf_line_from(_array const uint8_t *p, size_t len, size_t max_line, size_t start, _out size_t *stop)
+  _requires(len <= p._length && start <= len && start <= max_line)
+  _requires(_forall(size_t j, j < start ==> (p[j] != 13 && p[j] != 10)))
   _ensures(*stop <= len && *stop <= max_line)
   _ensures(_forall(size_t j, j < *stop ==> (p[j] != 13 && p[j] != 10)))
   _ensures((*stop < len && *stop < max_line) ==> (p[*stop] == 13 || p[*stop] == 10))
@@ -720,7 +721,7 @@ static uint32_t wire_crlf_line(_array const uint8_t *p, size_t len, size_t max_l
                         : (len >= max_line ? 5 : 1)))
 {
   size_t lim = len < max_line ? len : max_line;
-  size_t i = 0U;
+  size_t i = start;
   *stop = 0U;
   while (i < lim)
     _invariant(i <= lim && lim == (len < max_line ? len : max_line) && len <= p._length)
@@ -738,6 +739,19 @@ static uint32_t wire_crlf_line(_array const uint8_t *p, size_t len, size_t max_l
   }
   *stop = i;
   return len >= max_line ? 5U : 1U;
+}
+
+static uint32_t wire_crlf_line(const uint8_t *p, size_t len, size_t max_line, size_t *stop) {
+  size_t i = 0U;
+#if defined(FEMU_SIMD_BACKEND_NEON) || defined(FEMU_SIMD_BACKEND_SSE2)
+  size_t lim = len < max_line ? len : max_line;
+  while (lim - i >= 16U) {
+    uint32_t hit = femu_simd_first_cr_or_lf16(p + i);
+    i += hit;
+    if (hit < 16U) break;
+  }
+#endif
+  return wire_crlf_line_from(p, len, max_line, i, stop);
 }
 
 /* The hexadecimal digits from `start`, as FemuWireText.hex_end. */

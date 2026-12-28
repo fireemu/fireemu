@@ -9,6 +9,8 @@
 
 /* The scalar scans of 16 bytes, proved; every backend below is equal to them (`verification/smt/verify_simd_equiv.smt2`,
  * `verification/pequiv.json`), and the scalar build uses them as they are. */
+#define FEMU_SCAN_CR_OR_LF(b) ((b) == 13 || (b) == 10)
+#define FEMU_SCAN_CTL_OR_NON_ASCII(b) ((b) < 32 || (b) >= 127)
 #define FEMU_SCAN_NON_ASCII(b) ((b) >= 128)
 #define FEMU_SCAN_ZERO_OR_SLASH(b) ((b) == 0 || (b) == 47)
 #define FEMU_SCAN_JSON_SPECIAL(b) ((b) < 32 || (b) == 34 || (b) == 92)
@@ -67,6 +69,23 @@ static inline uint32_t femu_scalar_first_zero_or_slash16(_array const uint8_t *p
   return 16U;
 }
 
+static inline uint32_t femu_scalar_first_cr_or_lf16(_array const uint8_t *p)
+  _requires(p._length >= 16)
+  _ensures(return <= 16 && (return < 16 ==> FEMU_SCAN_CR_OR_LF(p[return])))
+  _ensures(_forall(uint32_t j, j < return ==> !FEMU_SCAN_CR_OR_LF(p[j])))
+{
+  uint32_t i = 0U;
+  while (i < 16U)
+    _invariant(i <= 16 && p._length >= 16)
+    _invariant(_forall(uint32_t j, j < i ==> !FEMU_SCAN_CR_OR_LF(p[j])))
+    _decreases(16 - i)
+  {
+    if (FEMU_SCAN_CR_OR_LF(p[i])) return i;
+    i = i + 1U;
+  }
+  return 16U;
+}
+
 static inline uint32_t femu_scalar_first_json_special16(_array const uint8_t *p)
   _requires(p._length >= 16)
   _ensures(return <= 16 && (return < 16 ==> FEMU_SCAN_JSON_SPECIAL(p[return])))
@@ -95,6 +114,22 @@ static inline uint32_t femu_scalar_any_strict_ctl16(_array const uint8_t *p)
     _decreases(16 - i)
   {
     if (FEMU_SCAN_STRICT_CTL(p[i])) return 1U;
+    i = i + 1U;
+  }
+  return 0U;
+}
+
+static inline uint32_t femu_scalar_any_ctl_or_non_ascii16(_array const uint8_t *p)
+  _requires(p._length >= 16)
+  _ensures((return == 0 || return == 1) && ((return != 0) == _exists(uint32_t j, j < 16 && FEMU_SCAN_CTL_OR_NON_ASCII(p[j]))))
+{
+  uint32_t i = 0U;
+  while (i < 16U)
+    _invariant(i <= 16 && p._length >= 16)
+    _invariant(!_exists(uint32_t j, j < i && FEMU_SCAN_CTL_OR_NON_ASCII(p[j])))
+    _decreases(16 - i)
+  {
+    if (FEMU_SCAN_CTL_OR_NON_ASCII(p[i])) return 1U;
     i = i + 1U;
   }
   return 0U;
@@ -155,7 +190,7 @@ static inline uint32_t femu_simd_first_non_ascii16(const uint8_t *p) {
   uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0);
   return mask == 0ULL ? 16U : (uint32_t)(__builtin_ctzll(mask) >> 2);
 #elif defined(FEMU_SIMD_BACKEND_SSE2)
-  __m128i v = _mm_loadu_si128((const __m128i *)p);
+  __m128i v = _mm_loadu_si128((const __m128i_u *)p);
   int mask = _mm_movemask_epi8(v);
   return mask == 0 ? 16U : (uint32_t)__builtin_ctz((unsigned int)mask);
 #else
@@ -175,7 +210,7 @@ static inline uint32_t femu_simd_first_zero16(const uint8_t *p) {
   uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0);
   return mask == 0ULL ? 16U : (uint32_t)(__builtin_ctzll(mask) >> 2);
 #elif defined(FEMU_SIMD_BACKEND_SSE2)
-  __m128i v = _mm_loadu_si128((const __m128i *)p);
+  __m128i v = _mm_loadu_si128((const __m128i_u *)p);
   __m128i hits = _mm_cmpeq_epi8(v, _mm_setzero_si128());
   int mask = _mm_movemask_epi8(hits);
   return mask == 0 ? 16U : (uint32_t)__builtin_ctz((unsigned int)mask);
@@ -196,13 +231,31 @@ static inline uint32_t femu_simd_first_zero_or_slash16(const uint8_t *p) {
   uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0);
   return mask == 0ULL ? 16U : (uint32_t)(__builtin_ctzll(mask) >> 2);
 #elif defined(FEMU_SIMD_BACKEND_SSE2)
-  __m128i v = _mm_loadu_si128((const __m128i *)p);
+  __m128i v = _mm_loadu_si128((const __m128i_u *)p);
   __m128i hits = _mm_or_si128(_mm_cmpeq_epi8(v, _mm_setzero_si128()),
                               _mm_cmpeq_epi8(v, _mm_set1_epi8(0x2F)));
   int mask = _mm_movemask_epi8(hits);
   return mask == 0 ? 16U : (uint32_t)__builtin_ctz((unsigned int)mask);
 #else
   return femu_scalar_first_zero_or_slash16(p);
+#endif
+}
+
+static inline uint32_t femu_simd_first_cr_or_lf16(const uint8_t *p) {
+#if defined(FEMU_SIMD_BACKEND_NEON)
+  uint8x16_t v = vld1q_u8(p);
+  uint8x16_t hits = vorrq_u8(vceqq_u8(v, vdupq_n_u8(10U)), vceqq_u8(v, vdupq_n_u8(13U)));
+  uint8x8_t narrowed = vshrn_n_u16(vreinterpretq_u16_u8(hits), 4);
+  uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0);
+  return mask == 0ULL ? 16U : (uint32_t)(__builtin_ctzll(mask) >> 2);
+#elif defined(FEMU_SIMD_BACKEND_SSE2)
+  __m128i v = _mm_loadu_si128((const __m128i_u *)p);
+  __m128i hits = _mm_or_si128(_mm_cmpeq_epi8(v, _mm_set1_epi8(10)),
+                              _mm_cmpeq_epi8(v, _mm_set1_epi8(13)));
+  int mask = _mm_movemask_epi8(hits);
+  return mask == 0 ? 16U : (uint32_t)__builtin_ctz((unsigned int)mask);
+#else
+  return femu_scalar_first_cr_or_lf16(p);
 #endif
 }
 
@@ -222,7 +275,7 @@ static inline uint32_t femu_simd_first_json_special16(const uint8_t *p) {
   uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0);
   return mask == 0ULL ? 16U : (uint32_t)(__builtin_ctzll(mask) >> 2);
 #elif defined(FEMU_SIMD_BACKEND_SSE2)
-  __m128i v = _mm_loadu_si128((const __m128i *)p);
+  __m128i v = _mm_loadu_si128((const __m128i_u *)p);
   /* Unsigned `b < 0x20` holds iff `(b & 0xE0) == 0` */
   __m128i ctrl = _mm_cmpeq_epi8(_mm_and_si128(v, _mm_set1_epi8((char)0xE0)), _mm_setzero_si128());
   __m128i quot = _mm_cmpeq_epi8(v, _mm_set1_epi8(0x22));
@@ -258,7 +311,7 @@ static inline uint32_t femu_simd_any_zero16(const uint8_t *p) {
   uint8x16_t v = vld1q_u8(p);
   return vmaxvq_u8(vceqzq_u8(v)) != 0U ? 1U : 0U;
 #elif defined(FEMU_SIMD_BACKEND_SSE2)
-  __m128i v = _mm_loadu_si128((const __m128i *)p);
+  __m128i v = _mm_loadu_si128((const __m128i_u *)p);
   return _mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_setzero_si128())) != 0 ? 1U : 0U;
 #else
   return femu_simd_first_zero16(p) != 16U ? 1U : 0U;
@@ -271,7 +324,7 @@ static inline uint32_t femu_simd_any_zero_or_slash16(const uint8_t *p) {
   uint8x16_t hits = vorrq_u8(vceqzq_u8(v), vceqq_u8(v, vdupq_n_u8(0x2FU)));
   return vmaxvq_u8(hits) != 0U ? 1U : 0U;
 #elif defined(FEMU_SIMD_BACKEND_SSE2)
-  __m128i v = _mm_loadu_si128((const __m128i *)p);
+  __m128i v = _mm_loadu_si128((const __m128i_u *)p);
   __m128i hits = _mm_or_si128(_mm_cmpeq_epi8(v, _mm_setzero_si128()),
                               _mm_cmpeq_epi8(v, _mm_set1_epi8(0x2F)));
   return _mm_movemask_epi8(hits) != 0 ? 1U : 0U;
@@ -288,7 +341,7 @@ static inline uint32_t femu_simd_any_json_special16(const uint8_t *p) {
   uint8x16_t bsls = vceqq_u8(v, vdupq_n_u8(0x5CU));
   return vmaxvq_u8(vorrq_u8(ctrl, vorrq_u8(quot, bsls))) != 0U ? 1U : 0U;
 #elif defined(FEMU_SIMD_BACKEND_SSE2)
-  __m128i v = _mm_loadu_si128((const __m128i *)p);
+  __m128i v = _mm_loadu_si128((const __m128i_u *)p);
   __m128i ctrl = _mm_cmpeq_epi8(_mm_and_si128(v, _mm_set1_epi8((char)0xE0)), _mm_setzero_si128());
   __m128i quot = _mm_cmpeq_epi8(v, _mm_set1_epi8(0x22));
   __m128i bsls = _mm_cmpeq_epi8(v, _mm_set1_epi8(0x5C));
@@ -306,12 +359,27 @@ static inline uint32_t femu_simd_any_strict_ctl16(const uint8_t *p) {
   uint8x16_t hits = vorrq_u8(vcltq_u8(v, vdupq_n_u8(32U)), vceqq_u8(v, vdupq_n_u8(127U)));
   return vmaxvq_u32(vreinterpretq_u32_u8(hits)) != 0U ? 1U : 0U;
 #elif defined(FEMU_SIMD_BACKEND_SSE2)
-  __m128i v = _mm_loadu_si128((const __m128i *)p);
+  __m128i v = _mm_loadu_si128((const __m128i_u *)p);
   __m128i ctrl = _mm_cmpeq_epi8(_mm_and_si128(v, _mm_set1_epi8((char)0xE0)), _mm_setzero_si128());
   __m128i del = _mm_cmpeq_epi8(v, _mm_set1_epi8(127));
   return _mm_movemask_epi8(_mm_or_si128(ctrl, del)) != 0 ? 1U : 0U;
 #else
   return femu_scalar_any_strict_ctl16(p);
+#endif
+}
+
+static inline uint32_t femu_simd_any_ctl_or_non_ascii16(const uint8_t *p) {
+#if defined(FEMU_SIMD_BACKEND_NEON)
+  uint8x16_t v = vld1q_u8(p);
+  uint8x16_t hits = vcleq_u8(vsubq_u8(v, vdupq_n_u8(127U)), vdupq_n_u8(160U));
+  return vmaxvq_u32(vreinterpretq_u32_u8(hits)) != 0U ? 1U : 0U;
+#elif defined(FEMU_SIMD_BACKEND_SSE2)
+  __m128i v = _mm_loadu_si128((const __m128i_u *)p);
+  __m128i ctrl = _mm_cmpgt_epi8(_mm_set1_epi8(32), v);
+  __m128i del = _mm_cmpeq_epi8(v, _mm_set1_epi8(127));
+  return _mm_movemask_epi8(_mm_or_si128(ctrl, del)) != 0 ? 1U : 0U;
+#else
+  return femu_scalar_any_ctl_or_non_ascii16(p);
 #endif
 }
 
@@ -329,7 +397,7 @@ static inline uint32_t femu_simd_any_header_ctl16(const uint8_t *p) {
   uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0);
   return mask != 0ULL ? 1U : 0U;
 #elif defined(FEMU_SIMD_BACKEND_SSE2)
-  __m128i v = _mm_loadu_si128((const __m128i *)p);
+  __m128i v = _mm_loadu_si128((const __m128i_u *)p);
   __m128i ctrl = _mm_cmpeq_epi8(_mm_and_si128(v, _mm_set1_epi8((char)0xE0)), _mm_setzero_si128());
   __m128i tab = _mm_cmpeq_epi8(v, _mm_set1_epi8(9));
   __m128i del = _mm_cmpeq_epi8(v, _mm_set1_epi8(127));
@@ -351,7 +419,7 @@ static inline uint32_t femu_simd_any_json_ascii_special16(const uint8_t *p) {
   uint8x16_t hits = vorrq_u8(ctrl_or_hi, vorrq_u8(quot, bsls));
   return vmaxvq_u32(vreinterpretq_u32_u8(hits)) != 0U ? 1U : 0U;
 #elif defined(FEMU_SIMD_BACKEND_SSE2)
-  __m128i v = _mm_loadu_si128((const __m128i *)p);
+  __m128i v = _mm_loadu_si128((const __m128i_u *)p);
   __m128i ctrl_or_hi = _mm_cmpgt_epi8(_mm_set1_epi8(32), v);
   __m128i quot = _mm_cmpeq_epi8(v, _mm_set1_epi8(34));
   __m128i bsls = _mm_cmpeq_epi8(v, _mm_set1_epi8(92));

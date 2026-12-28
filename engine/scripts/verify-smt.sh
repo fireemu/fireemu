@@ -117,8 +117,8 @@ if [ -z "$pequiv_missing" ]; then
   python3 "$pequiv_root/tools/pequiv-suite.py" verification/pequiv.json \
     --cache-dir build/pequiv-cache --report build/pequiv-report.json --markdown build/pequiv-summary.md
 else
-  # These proofs are older and cover the femu_simd_first_* scans only.
-  echo "[smt] No PulseEquiv ($pequiv_missing): the femu_simd_any_* scans are not proved in this run" >&2
+  # These proofs are older and cover the original femu_simd_first_* scans only.
+  echo "[smt] No PulseEquiv ($pequiv_missing): femu_simd_any_* and femu_simd_first_cr_or_lf16 are not proved in this run" >&2
   schedule_smt "verification/smt/verify_simd_equiv.smt2" 5
 fi
 # Order heaviest first so long jobs start earliest.

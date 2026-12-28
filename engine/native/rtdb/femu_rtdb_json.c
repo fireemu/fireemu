@@ -704,6 +704,25 @@ static bool read_string(parser_t *p, bool key, const uint8_t **out, size_t *out_
       continue;
     }
     uint8_t c = p->text[p->at];
+#if defined(FEMU_SIMD_BACKEND_NEON) || defined(FEMU_SIMD_BACKEND_SSE2)
+    if (p->at < end && end - p->at >= 16U && c >= 32U && c < 128U) {
+      size_t next = p->at;
+      while (end - next >= 16U && !femu_simd_any_json_ascii_special16(p->text + next)) next += 16U;
+      while (next < end) {
+        uint8_t b = p->text[next];
+        if (b < 32U || b == '"' || b == '\\' || b >= 128U) break;
+        next++;
+      }
+      size_t run = next - p->at;
+      if (run != 0U) {
+        if (run > cap - n) return false;
+        memcpy(bytes + n, p->text + p->at, run);
+        n += run;
+        p->at = next;
+        continue;
+      }
+    }
+#endif
     size_t from = p->at, after;
     size_t width = femu_utf8_step(p->text, p->len, from);
     if (!rtbdata_json_raw_span(c, width, end, n, cap, &p->at, &after)) return false;

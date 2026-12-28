@@ -3192,7 +3192,9 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
       return true;
     }
 
-    if (!fs_batch_get_order(rtree, dnames, &dcnt, arena)) {
+    femu_fs_doc_t *batch_docs;
+    size_t found_count;
+    if (!fs_batch_get_order(rtree, dnames, &dcnt, arena, &batch_docs, &found_count)) {
       if (femu_fs_grpc_clear_read(minted_tx, rtx != NULL)) tx_slot_clear(rtx);
       *out_grpc_status = FEMU_GRPC_INTERNAL;
       *out_grpc_msg = "Out of memory";
@@ -3219,15 +3221,8 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
     for (size_t i = 0U; i < dcnt; i++) {
       femu_doc_path_view_t dvw;
       (void)femu_firestore_parse_document_path(dnames[i], &dvw);
-      bool exists = false;
-      femu_fs_doc_t doc;
-      if (!load_stored_doc(rtree, dnames[i], arena, &exists, &doc)) {
-        sbuf_free(&wire);
-        if (femu_fs_grpc_clear_read(minted_tx, rtx != NULL)) tx_slot_clear(rtx);
-        *out_grpc_status = FEMU_GRPC_INTERNAL;
-        *out_grpc_msg = "Out of memory";
-        return true;
-      }
+      bool exists = i < found_count;
+      femu_fs_doc_t doc = exists ? batch_docs[i] : (femu_fs_doc_t){0};
       femu_svc_err_t rerr = check_firestore_rules_query(svc,
                                                      &dvw,
                                                      FEMU_CEL_METHOD_GET,
