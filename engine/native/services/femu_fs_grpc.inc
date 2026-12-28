@@ -3390,7 +3390,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
     }
 
     femu_fs_plan_t plan;
-    femu_svc_err_t gerr = fs_index_gate(svc, proj, db, &sq, false, NULL, 0U, explain, now, arena, &plan);
+    femu_svc_err_t gerr = fs_index_gate(svc, svc->assertion_firestore, svc->worker_firestore, proj, db, &sq, false, NULL, 0U, explain, now, arena, &plan);
     if (gerr != FEMU_SVC_OK) {
       if (femu_fs_grpc_clear_read(minted_tx, rtx != NULL)) tx_slot_clear(rtx);
       *out_grpc_status = svc_err_to_grpc_code(svc, gerr, out_grpc_msg);
@@ -3626,7 +3626,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
     }
 
     femu_fs_plan_t plan;
-    femu_svc_err_t gerr = fs_index_gate(svc, proj, db, &sq, true, aggs, agg_cnt, explain, now, arena, &plan);
+    femu_svc_err_t gerr = fs_index_gate(svc, svc->assertion_firestore, svc->worker_firestore, proj, db, &sq, true, aggs, agg_cnt, explain, now, arena, &plan);
     if (gerr != FEMU_SVC_OK) {
       if (femu_fs_grpc_clear_read(minted_tx, rtx != NULL)) tx_slot_clear(rtx);
       *out_grpc_status = svc_err_to_grpc_code(svc, gerr, out_grpc_msg);
@@ -4379,6 +4379,7 @@ typedef struct {
 } listen_target_t;
 
 struct femu_grpc_listen_stream {
+  bool assertion_session;
   femu_grpc_listen_stream_t **link;
   femu_grpc_listen_stream_t *next;
   femu_grpc_appcheck_context_t *appcheck;
@@ -4492,7 +4493,7 @@ bool femu_services_listen_stream_deadline_reached(const femu_services_t *svc,
   return femu_i128_cmp(now, deadline) >= 0;
 }
 
-femu_grpc_listen_stream_t *femu_services_listen_stream_create(femu_services_t *svc) {
+femu_grpc_listen_stream_t *femu_services_listen_stream_create_scoped(femu_services_t *svc, bool web, bool assertion, bool worker) {
   femu_grpc_listen_stream_t *ls =
       (femu_grpc_listen_stream_t *)calloc(1U, sizeof(femu_grpc_listen_stream_t));
   if (ls == NULL) return NULL;
@@ -4502,14 +4503,18 @@ femu_grpc_listen_stream_t *femu_services_listen_stream_create(femu_services_t *s
     if (ls->next) ls->next->link = &ls->next;
     svc->listeners = ls;
   }
+  ls->webchannel = web;
+  ls->assertion_session = femu_fs_assertion_listen(assertion, worker);
   ls->incarnation = svc != NULL ? svc->stream_epoch : 1ULL;
   return ls;
 }
 
+femu_grpc_listen_stream_t *femu_services_listen_stream_create(femu_services_t *svc) {
+  return femu_services_listen_stream_create_scoped(svc, false, false, false);
+}
+
 femu_grpc_listen_stream_t *femu_services_wc_listen_stream_create(femu_services_t *svc) {
-  femu_grpc_listen_stream_t *ls = femu_services_listen_stream_create(svc);
-  if (ls != NULL) ls->webchannel = true;
-  return ls;
+  return femu_services_listen_stream_create_scoped(svc, true, false, false);
 }
 
 /* The token authenticates a version and, in strict mode, the issuance timestamp
@@ -4826,7 +4831,7 @@ static femu_svc_err_t eval_listen_target_view(femu_services_t *svc,
       if (gate != FEMU_SVC_OK) return gate;
     }
     if (femu_fs_listen_index_gate(svc->profile.kind == FEMU_PROFILE_STRICT, t->sq.order_count != 0U, t->sq.where != NULL)) {
-      femu_svc_err_t gate = fs_index_gate(svc, proj, db, &t->sq, false, NULL, 0U, FS_EXPLAIN_NONE, now, arena, NULL);
+      femu_svc_err_t gate = fs_index_gate(svc, ls->assertion_session, false, proj, db, &t->sq, false, NULL, 0U, FS_EXPLAIN_NONE, now, arena, NULL);
       if (gate != FEMU_SVC_OK) return gate;
     }
     femu_svc_err_t qerr = femu_fs_run_query_ex(

@@ -1,12 +1,29 @@
-Profile	Exact	Setting	Port	RPC	Auth
-strict	false	default	main	RunQuery	owner
-strict	true	default	main	RunQuery	owner
-strict	true	true	assertion	RunQuery	owner
-strict	false	true	assertion	RunAggregationQuery	owner
-strict	false	true	assertion	RunQuery+newTransaction	owner
-strict	false	true	assertion	RunQuery+explain	owner
-strict	false	true	assertion	Commit	owner
-strict	false	true	assertion	GetDocument	user
-strict	false	true	assertion	Listen	user
-strict	false	true	worker	RunQuery	owner
-strict	false	true	main	RunQuery	owner
+Profile	Exact	Setting	Port	RPC	Auth	Token	SID
+strict	false	default	main	RunQuery	owner	absent	none
+strict	true	default	main	RunQuery	owner	absent	none
+strict	true	true	assertion	RunQuery	owner	absent	none
+strict	false	true	assertion	RunAggregationQuery	owner	absent	none
+strict	false	true	assertion	RunQuery+newTransaction	owner	absent	none
+strict	false	true	assertion	RunQuery+explain	owner	absent	none
+strict	false	true	assertion	Commit	owner	absent	none
+strict	false	true	assertion	GetDocument	user	absent	none
+strict	false	true	assertion	Listen	user	absent	none
+strict	false	true	worker	RunQuery	owner	absent	none
+strict	false	true	main	RunQuery	owner	absent	none
+strict	false	true	main	RunQuery	owner	valid	none
+strict	true	true	main	RunQuery	owner	valid	none
+strict	false	true	worker	RunQuery	owner	valid	none
+strict	false	true	main	Commit	owner	valid	none
+strict	false	true	main	RunQuery+newTransaction	owner	valid	none
+strict	false	true	main	RunQuery+explain	owner	valid	none
+strict	false	true	main	Listen	owner	valid	none
+strict	false	true	assertion	WebListen	owner	absent	assertion
+strict	false	true	main	WebListen	owner	valid	assertion
+strict	false	true	main	WebListen	owner	absent	assertion
+strict	false	true	main	WebListen	owner	valid	normal
+strict	false	true	assertion	WebListen	user	absent	normal
+strict	false	true	main	WebWrite	owner	valid	none
+strict	false	true	main	WebListen	owner	duplicate	assertion
+strict	false	true	main	RunQuery	owner	empty	none
+strict	false	true	main	RunQuery	owner	wrong	none
+strict	false	true	main	RunQuery	owner	stale	none

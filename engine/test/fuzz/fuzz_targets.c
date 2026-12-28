@@ -2494,6 +2494,14 @@ static void wcf_form(const uint8_t *data, size_t size) {
   FUZZ_REQUIRE(femu_arena_init(&arena, 4096U));
   femu_slice_t got;
   bool found = femu_wc_form_get(form, key, &arena, &got);
+  const char token[] = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  femu_http1_req_t channel = {0};
+  channel.body = channel.query_raw = form;
+  uint32_t mode = femu_fs_assertion_request(NULL, 0U, &channel, &arena, token, false, false, false);
+  FUZZ_REQUIRE(mode <= 2U);
+  femu_http_header_t header = {femu_slice_from_cstr("x-fireemu-assertion-token"), femu_slice_from_cstr(token)};
+  FUZZ_REQUIRE(femu_fs_assertion_request(&header, 1U, &channel, &arena, token, false, false, false) ==
+               (mode == 0U ? 1U : 2U));
   uint8_t *dk = malloc(form.len + 1U);
   uint8_t *dv = malloc(form.len + 1U);
   FUZZ_REQUIRE(dk != NULL && dv != NULL);

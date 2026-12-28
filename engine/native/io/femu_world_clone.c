@@ -32,7 +32,7 @@ typedef struct {
   uint16_t bound_http_port, bound_firestore_port, bound_storage_port, bound_functions_port;
   uint16_t bound_product_port[FEMU_SERVER_MAX_PRODUCT_PORTS];
   bool auth_disabled, storage_disabled, storage_capability_published, session_rsa, appcheck;
-  char control_token[65], project_id[64], storage_capability[33];
+  char control_token[65], assertion_token[65], project_id[64], storage_capability[33];
   const char *storage_suffix;
 } world_view_t;
 
@@ -384,6 +384,9 @@ static void world_snapshot(world_view_t *v, const femu_server_t *world) {
   v->storage_suffix = femu_storage_default_suffix(world->services.storage_settings);
   v->storage_capability_published = world->storage_capability_published;
   memcpy(v->control_token, world->control_token, sizeof(v->control_token));
+  v->assertion_token[0] = '\0';
+  if (world->bound_firestore_port && !world->services.profile.production_exact)
+    memcpy(v->assertion_token, world->assertion_token, sizeof(v->assertion_token));
   memcpy(v->project_id, world->project_id, sizeof(v->project_id));
   memcpy(v->storage_capability, world->storage_capability, sizeof(v->storage_capability));
 }
@@ -696,6 +699,11 @@ static bool reply_create(femu_server_t *srv, const femu_http1_req_t *req, femu_s
   (void)femu_sbuf_puts(&b, ",\"controlToken\":\"");
   (void)femu_sbuf_puts(&b, row->view.control_token);
   (void)femu_sbuf_puts(&b, "\",");
+  if (row->view.assertion_token[0]) {
+    (void)femu_sbuf_puts(&b, "\"assertionToken\":\"");
+    (void)femu_sbuf_puts(&b, row->view.assertion_token);
+    (void)femu_sbuf_puts(&b, "\",");
+  }
   if (row->view.assert_bound_firestore_port) {
     put_endpoint(&b, "firestoreAssertHost", row->view.assert_bound_firestore_port);
     (void)femu_sbuf_put_byte(&b, ',');

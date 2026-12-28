@@ -62,7 +62,11 @@ extern const char femu_wc_emulator_unknown_session_body[];
 
 /* --- The codec (pure) --- */
 
-/* `true` for `.../Listen/channel` (`*is_listen`) and `.../Write/channel`, the exact paths. */
+/* Count all instances, including repeated WebChannel fields, before authorizing the request. */
+uint32_t femu_fs_assertion_request(const femu_http_header_t *headers, size_t count, const femu_http1_req_t *channel,
+                                    femu_arena_t *arena, const char token[65], bool port, bool worker, bool exact);
+
+/* Match the exact Listen and Write channel paths. */
 bool femu_wc_channel_path(femu_slice_t path, bool *is_listen);
 
 /* UTF-16 code units of well-formed UTF-8 (a four-byte scalar is two units, every other scalar one). */
@@ -97,6 +101,7 @@ typedef struct {
   femu_slice_t authorization; /* the `Authorization` header, or empty */
   const femu_http1_req_t *http; /* Original headers, borrowed during dispatch. */
   bool worker_firestore;
+  bool assertion_session;
 } femu_wc_request_t;
 
 typedef enum {

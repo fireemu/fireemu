@@ -2168,7 +2168,7 @@ static FEMU_TEST_NOINLINE void test_fs_webchannel_resume_pict(void) {
     }
     femu_http1_req_t request;
     CHECK(femu_http1_parse_request(femu_slice_from_cstr(req), 4096U, false, &request) == FEMU_WIRE_OK);
-    CHECK(femu_fs_webchannel_serve(&srv, trigger, &request));
+    CHECK(femu_fs_webchannel_serve(&srv, trigger, &request, false));
     CHECK(held->active && !held->paused_webchannel && held->rlen == strlen(buffered));
     CHECK(femu_fs_webchannel_poll_timeout(&srv, -1) == (*buffered ? 0 : -1));
     if (close_pending) {
@@ -2398,7 +2398,7 @@ static FEMU_TEST_NOINLINE void test_fs_webchannel_reentrant_budget(void) {
     CHECK(n > 0 && (size_t)n < sizeof(req));
     femu_http1_req_t request;
     CHECK(femu_http1_parse_request(femu_slice_from_cstr(req), 4096U, false, &request) == FEMU_WIRE_OK);
-    CHECK(femu_fs_webchannel_serve(&srv, trigger, &request));
+    CHECK(femu_fs_webchannel_serve(&srv, trigger, &request, false));
     CHECK(held[i]->active && held[i]->wc_resume_pending);
   }
 

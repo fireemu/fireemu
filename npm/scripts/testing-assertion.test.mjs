@@ -26,6 +26,17 @@ test('the assertion address is private, generation-aware and guarded against SDK
     const api = world.firestore;
     const main = world.environment.FIRESTORE_EMULATOR_HOST;
     const host = api.assertHost;
+    const headers = api.assertHeaders;
+    const token = headers?.['x-fireemu-assertion-token'];
+    assert.match(token, /^[0-9a-f]{64}$/);
+    assert.deepEqual(headers, {'x-fireemu-assertion-token':token});
+    assert.ok(Object.isFrozen(headers));
+    assert.notEqual(token, world.environment.FIREEMU_CONTROL_TOKEN);
+    const read = async (address, auth) => (await fetch('http://'+address+root+':runQuery', {
+      method:'POST', headers:{authorization:'Bearer owner','content-type':'application/json',...auth}, body:JSON.stringify(query),
+    })).status;
+    assert.equal(await read(main, headers), 200);
+    assert.deepEqual((await api.missingIndexes()).missingIndexes, []);
     assert.match(host, /^127\.0\.0\.1:[1-9]\d*$/);
     assert.deepEqual(api.assertAddress, {host:'127.0.0.1', port:Number(host.split(':')[1])});
     assert.notEqual(main, host);
@@ -38,7 +49,7 @@ test('the assertion address is private, generation-aware and guarded against SDK
       assert.deepEqual(api.assertSettings(), {host, ssl:false});
       for (const value of [main, '']) {
         process.env.FIRESTORE_EMULATOR_HOST = value;
-        assert.throws(() => api.assertSettings(), /FIRESTORE_EMULATOR_HOST/);
+        assert.throws(() => api.assertSettings(), /FIRESTORE_EMULATOR_HOST.*assertHeaders.*customHeaders/);
       }
     } finally {
       if (saved === undefined) delete process.env.FIRESTORE_EMULATOR_HOST;
@@ -51,25 +62,54 @@ test('the assertion address is private, generation-aware and guarded against SDK
     const child = await world.run(process.execPath, ['-e','console.log(JSON.stringify(process.env))']);
     for (const target of [world.endpoints, world.environment, injected, browser, JSON.parse(child.stdout)]) {
       assert.ok(!JSON.stringify(target).includes(host));
+      assert.ok(!JSON.stringify(target).includes(token));
       assert.ok(!JSON.stringify(target).includes('"port":'+api.assertAddress.port));
     }
     assert.equal(injected.FIRESTORE_EMULATOR_HOST, main);
     restore();
     const clone = await world.clone();
     const sibling = clone.firestore.assertHost;
+    const cloneHeaders = clone.firestore.assertHeaders;
+    const cloneMain = clone.environment.FIRESTORE_EMULATOR_HOST;
+    assert.equal(await read(cloneMain, headers), 401);
+    assert.equal(await read(main, cloneHeaders), 401);
+    assert.equal(await read(cloneMain, cloneHeaders), 200);
     assert.match(sibling, /^127\.0\.0\.1:\d+$/);
     assert.notEqual(host, sibling);
     assert.ok((await request(main, root+'/items/a', 'PATCH', {fields:{}})).ok);
     assert.equal((await request(host, root+'/items/a')).status, 200);
     assert.equal((await request(sibling, root+'/items/a')).status, 404);
+    await clone.resetState();
+    assert.deepEqual(clone.firestore.assertHeaders, cloneHeaders);
     await clone.reset({mode:'restart'});
+    assert.notDeepEqual(clone.firestore.assertHeaders, cloneHeaders);
     assert.equal(clone.firestore.assertHost, sibling);
+    assert.equal(await read(cloneMain, cloneHeaders), 401);
+    assert.equal(await read(cloneMain, clone.firestore.assertHeaders), 200);
+    assert.equal(await read(main, headers), 200);
     assert.equal((await clone.control('GET','/v1/capabilities')).firestoreAssertHost, sibling);
     await clone.dispose();
     await world.reset({mode:'restart'});
+    assert.equal(await read(world.environment.FIRESTORE_EMULATOR_HOST, headers), 401);
+    assert.equal(await read(world.environment.FIRESTORE_EMULATOR_HOST, api.assertHeaders), 200);
     assert.equal((await request(api.assertHost, root+'/items/a')).status, 404);
     assert.equal(api.assertHost, '127.0.0.1:'+api.assertAddress.port);
     assert.equal((await world.control('GET','/v1/capabilities')).firestoreAssertHost, api.assertHost);
+  });
+});
+
+test('clone restart fails if the control plane omits the refreshed token', native, async t => {
+  await withTestWorld(options, async world => {
+    const clone = await world.clone();
+    const original = globalThis.fetch;
+    t.mock.method(globalThis, 'fetch', async (url, init) => {
+      if (String(url).endsWith(':restore')) {
+        assert.equal(JSON.parse(init.body).rotateAssertionToken, true);
+        return Response.json({});
+      }
+      return original(url, init);
+    });
+    await assert.rejects(clone.reset({mode:'restart'}), /did not return a Firestore assertion token/);
   });
 });
 
@@ -80,6 +120,8 @@ test('assertion listener selection respects profile, explicit settings and servi
     [{profile:'emulator',firestore:{assertionPort:true}}, true],
   ]) {
     await withTestWorld({...options,config}, async ({firestore}) => {
+      if (config.productionExact) assert.equal(firestore.assertHeaders, null);
+      else assert.match(firestore.assertHeaders['x-fireemu-assertion-token'], /^[0-9a-f]{64}$/);
       if (enabled) assert.match(firestore.assertHost, /^127\.0\.0\.1:\d+$/);
       else {
         assert.equal(firestore.assertHost, null);
@@ -88,10 +130,10 @@ test('assertion listener selection respects profile, explicit settings and servi
       }
     });
   }
-  await withTestWorld({...options,services:['auth']}, async world => assert.equal(world.firestore.assertAddress, null));
+  await withTestWorld({...options,services:['auth']}, async world => { assert.equal(world.firestore.assertAddress, null); assert.equal(world.firestore.assertHeaders, null); });
 });
 
-test('only the assertion listener skips missing indexes and it rejects mutations and streaming RPCs', native, async () => {
+test('the assertion listener skips missing indexes and rejects mutations and streaming writes', native, async () => {
   await withTestWorld(options, async world => {
     const host = world.firestore.assertHost;
     const main = world.environment.FIRESTORE_EMULATOR_HOST;
@@ -104,7 +146,7 @@ test('only the assertion listener skips missing indexes and it rejects mutations
     }));
     assert.equal((await world.firestore.missingIndexes()).missingIndexes.length, 1);
     for (const [method,path] of [['POST',root+':commit'],['DELETE','/emulator'+root],['GET',root.replace('/documents','/collectionGroups/items/indexes')],
-      ['PUT','/emulator/v1/projects/demo-assertion:securityRules'],['POST','/google.firestore.v1.Firestore/Listen/channel'],['GET','/']]) {
+      ['PUT','/emulator/v1/projects/demo-assertion:securityRules'],['POST','/google.firestore.v1.Firestore/Write/channel'],['GET','/']]) {
       const res = await request(host,path,method,method==='GET'?undefined:{});
       assert.equal(res.status,400,path);
       assert.match(await res.text(), /read-only/);
@@ -126,7 +168,7 @@ test('only the assertion listener skips missing indexes and it rejects mutations
       const responses = await Promise.all([call('v1.Firestore/GetDocument',get),
         call('v1.Firestore/GetDocument',Buffer.concat([get,Buffer.from([26,0])]))]);
       assert.deepEqual(responses.map(headers => headers['grpc-status']), ['7','9']);
-      for (const rpc of ['v1.Firestore/Listen','v1.Firestore/Write','v1.Firestore/Commit','admin.v1.FirestoreAdmin/ListIndexes']) {
+      for (const rpc of ['v1.Firestore/Write','v1.Firestore/Commit','admin.v1.FirestoreAdmin/ListIndexes']) {
         const headers = await call(rpc);
         assert.equal(headers['grpc-status'],'9');
         assert.match(decodeURIComponent(headers['grpc-message']), /read-only/);
@@ -153,6 +195,7 @@ test('standalone exec publishes the opt-in assertion host only in the ready desc
     const script = `
       const assert = require('node:assert/strict');
       const ready = JSON.parse(require('node:fs').readFileSync(process.argv[1]));
+      assert.equal(ready.assertionToken, undefined);
       assert.equal(Boolean(ready.firestoreAssertHost), process.argv[2]==='true');
       assert.equal(ready.environment.FIRESTORE_EMULATOR_HOST, process.env.FIRESTORE_EMULATOR_HOST);
       if (ready.firestoreAssertHost) {

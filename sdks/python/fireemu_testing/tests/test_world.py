@@ -32,6 +32,24 @@ DEFAULT_BINARY = _test_binary(Path(__file__))
 
 @unittest.skipUnless(DEFAULT_BINARY is not None and DEFAULT_BINARY.is_file(), "requires built fireemu binary")
 class PythonTestWorldTests(unittest.TestCase):
+    def test_assertion_access(self):
+        with create_test_world(binary_path=DEFAULT_BINARY, services=("firestore",), extra_args=("--firestore-assertion-port",)) as world:
+            with world.clone() as clone:
+                for current in (world, clone):
+                    self.assertEqual(current.assert_address.host, "127.0.0.1")
+                    self.assertGreater(current.assert_address.port, 0)
+                    self.assertNotIn(current.assert_address, current.endpoints.values())
+                    token = current.assert_headers["x-fireemu-assertion-token"]
+                    self.assertRegex(token, r"^[a-f0-9]{64}$")
+                    self.assertNotIn(token, current.environment.values())
+                    self.assertEqual(current.assertion_metadata, (("x-fireemu-assertion-token", token),))
+                self.assertNotEqual(world.assert_headers, clone.assert_headers)
+                self.assertNotEqual(world.assert_address, clone.assert_address)
+        with create_test_world(binary_path=DEFAULT_BINARY, services=("auth",)) as world:
+            self.assertIsNone(world.assert_address)
+            self.assertIsNone(world.assert_headers)
+            self.assertIsNone(world.assertion_metadata)
+
     def test_state_rewind_checkpoints_and_clock(self):
         with create_test_world(
             binary_path=DEFAULT_BINARY,

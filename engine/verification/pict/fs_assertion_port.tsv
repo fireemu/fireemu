@@ -1,28 +1,71 @@
-Profile	Exact	Setting	Port	RPC	Auth
-strict	false	default	main	RunQuery	owner
-strict	true	default	main	RunQuery	owner
-strict	true	true	assertion	RunQuery	owner
-strict	false	true	assertion	RunAggregationQuery	owner
-strict	false	true	assertion	RunQuery+newTransaction	owner
-strict	false	true	assertion	RunQuery+explain	owner
-strict	false	true	assertion	Commit	owner
-strict	false	true	assertion	GetDocument	user
-strict	false	true	assertion	Listen	user
-strict	false	true	worker	RunQuery	owner
-strict	false	true	main	RunQuery	owner
-strict	true	default	worker	Listen	user
-emulator	false	false	main	Listen	owner
-strict	true	default	main	Commit	user
-strict	true	false	worker	RunQuery	user
-strict	true	default	worker	RunAggregationQuery	user
-strict	true	false	worker	GetDocument	owner
-strict	true	default	worker	RunQuery+explain	user
-strict	true	default	main	RunQuery+newTransaction	user
-emulator	false	false	worker	Commit	user
-emulator	false	true	assertion	RunQuery+explain	user
-strict	true	false	main	RunAggregationQuery	user
-emulator	false	default	main	GetDocument	owner
-emulator	false	false	worker	RunQuery+newTransaction	owner
-emulator	false	true	assertion	RunQuery	user
-emulator	false	false	main	RunAggregationQuery	owner
-strict	false	false	main	RunQuery+explain	user
+Profile	Exact	Setting	Port	RPC	Auth	Token	SID
+strict	false	default	main	RunQuery	owner	absent	none
+strict	true	default	main	RunQuery	owner	absent	none
+strict	true	true	assertion	RunQuery	owner	absent	none
+strict	false	true	assertion	RunAggregationQuery	owner	absent	none
+strict	false	true	assertion	RunQuery+newTransaction	owner	absent	none
+strict	false	true	assertion	RunQuery+explain	owner	absent	none
+strict	false	true	assertion	Commit	owner	absent	none
+strict	false	true	assertion	GetDocument	user	absent	none
+strict	false	true	assertion	Listen	user	absent	none
+strict	false	true	worker	RunQuery	owner	absent	none
+strict	false	true	main	RunQuery	owner	absent	none
+strict	false	true	main	RunQuery	owner	valid	none
+strict	true	true	main	RunQuery	owner	valid	none
+strict	false	true	worker	RunQuery	owner	valid	none
+strict	false	true	main	Commit	owner	valid	none
+strict	false	true	main	RunQuery+newTransaction	owner	valid	none
+strict	false	true	main	RunQuery+explain	owner	valid	none
+strict	false	true	main	Listen	owner	valid	none
+strict	false	true	assertion	WebListen	owner	absent	assertion
+strict	false	true	main	WebListen	owner	valid	assertion
+strict	false	true	main	WebListen	owner	absent	assertion
+strict	false	true	main	WebListen	owner	valid	normal
+strict	false	true	assertion	WebListen	user	absent	normal
+strict	false	true	main	WebWrite	owner	valid	none
+strict	false	true	main	WebListen	owner	duplicate	assertion
+strict	false	true	main	RunQuery	owner	empty	none
+strict	false	true	main	RunQuery	owner	wrong	none
+strict	false	true	main	RunQuery	owner	stale	none
+strict	true	false	worker	WebWrite	user	absent	none
+strict	true	default	worker	RunQuery+newTransaction	user	wrong	none
+strict	true	false	worker	WebListen	user	empty	assertion
+emulator	false	false	main	GetDocument	owner	valid	none
+strict	true	default	worker	GetDocument	user	duplicate	none
+strict	true	default	worker	WebListen	user	wrong	normal
+strict	true	false	main	RunAggregationQuery	user	wrong	none
+strict	true	true	assertion	Listen	user	wrong	none
+emulator	false	true	assertion	RunQuery+newTransaction	user	duplicate	none
+strict	true	default	worker	Commit	user	empty	none
+emulator	false	true	assertion	WebWrite	owner	wrong	none
+strict	true	default	worker	RunAggregationQuery	owner	duplicate	none
+strict	true	default	worker	Listen	user	stale	none
+emulator	false	false	worker	Commit	user	duplicate	none
+emulator	false	true	assertion	WebListen	user	stale	normal
+strict	true	default	worker	RunQuery+explain	user	duplicate	none
+strict	false	false	main	Commit	user	stale	none
+emulator	false	default	main	RunAggregationQuery	user	stale	none
+emulator	false	true	assertion	RunAggregationQuery	owner	empty	none
+strict	true	false	worker	RunQuery+explain	owner	stale	none
+strict	true	default	main	GetDocument	owner	empty	none
+strict	true	default	main	GetDocument	user	wrong	none
+strict	true	true	assertion	RunQuery+explain	user	empty	none
+strict	true	default	worker	WebWrite	owner	duplicate	none
+emulator	false	false	worker	Listen	owner	duplicate	none
+emulator	false	false	main	RunQuery+explain	owner	wrong	none
+strict	false	true	worker	Commit	owner	wrong	none
+strict	false	false	main	GetDocument	owner	stale	none
+strict	true	true	assertion	RunQuery	user	duplicate	none
+strict	true	default	worker	Listen	user	empty	none
+emulator	false	default	main	WebWrite	user	stale	none
+emulator	false	true	worker	WebWrite	user	empty	none
+strict	false	false	worker	WebListen	owner	duplicate	normal
+strict	true	default	main	WebListen	owner	stale	assertion
+strict	false	true	assertion	RunAggregationQuery	user	valid	none
+emulator	false	false	worker	RunQuery+newTransaction	owner	empty	none
+strict	true	default	worker	WebListen	owner	wrong	assertion
+emulator	false	true	assertion	WebListen	owner	absent	assertion
+strict	false	true	main	RunQuery+newTransaction	owner	stale	none
+emulator	false	false	main	RunQuery	owner	valid	none
+emulator	false	default	worker	WebListen	user	valid	none
+strict	true	false	worker	WebListen	owner	empty	normal

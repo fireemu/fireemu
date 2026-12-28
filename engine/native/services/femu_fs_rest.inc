@@ -2462,7 +2462,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       }
 
       femu_fs_plan_t plan;
-      femu_svc_err_t gerr = fs_index_gate(svc, proj, db, &sq, false, NULL, 0U, explain, now, arena, &plan);
+      femu_svc_err_t gerr = fs_index_gate(svc, svc->assertion_firestore, svc->worker_firestore, proj, db, &sq, false, NULL, 0U, explain, now, arena, &plan);
       if (gerr != FEMU_SVC_OK) {
         if (new_tx_b64.len > 0U && rtx != NULL) tx_slot_clear(rtx);
         return reply_svc_err_stream(svc, gerr, arena, out_status, out_reason, out_content_type, out_body);
@@ -2666,7 +2666,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       }
 
       femu_fs_plan_t plan;
-      femu_svc_err_t gerr = fs_index_gate(svc, proj, db, &sq, true, aggs, agg_cnt, explain, now, arena, &plan);
+      femu_svc_err_t gerr = fs_index_gate(svc, svc->assertion_firestore, svc->worker_firestore, proj, db, &sq, true, aggs, agg_cnt, explain, now, arena, &plan);
       if (gerr != FEMU_SVC_OK) {
         if (new_tx_b64.len > 0U && rtx != NULL) tx_slot_clear(rtx);
         return reply_svc_err_stream(svc, gerr, arena, out_status, out_reason, out_content_type, out_body);

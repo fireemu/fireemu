@@ -3,6 +3,25 @@ import XCTest
 @testable import FireemuTesting
 
 final class TestWorldTests: XCTestCase, @unchecked Sendable {
+    func testAssertionAccess() async throws {
+        guard let binary = ProcessInfo.processInfo.environment["FIREEMU_TEST_BINARY"] else { throw XCTSkip("Requires fireemu") }
+        let world = try await TestWorld(options: .init(binaryPath: binary, services: ["firestore"], extraArgs: ["--firestore-assertion-port"]))
+        defer { world.dispose() }
+        let clone = try await world.clone()
+        let host = try XCTUnwrap(world.assertHost)
+        let token = try XCTUnwrap(world.assertHeaders?["x-fireemu-assertion-token"])
+        XCTAssertEqual(token.count, 64)
+        XCTAssertEqual(world.assertAddress?.host, "127.0.0.1")
+        XCTAssertEqual(world.assertAddress?.url, "http://" + host)
+        XCTAssertFalse(world.environment.values.contains(token))
+        XCTAssertFalse(world.environment.values.contains(host))
+        XCTAssertNotEqual(clone.assertHost, host)
+        XCTAssertNotNil(clone.assertAddress)
+        XCTAssertNotEqual(clone.assertHeaders, world.assertHeaders)
+        XCTAssertEqual(clone.assertHeaders?["x-fireemu-assertion-token"]?.count, 64)
+        try await clone.dispose()
+    }
+
     func testControlPathSegment() {
         XCTAssertEqual(controlPathSegment("a b/../:restore"), "a%20b%2F..%2F%3Arestore")
         XCTAssertEqual(controlPathSegment(".."), "%2E%2E")

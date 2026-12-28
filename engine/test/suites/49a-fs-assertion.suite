@@ -3,3 +3,5 @@ test_fs_assertion_decisions
 test_fs_assertion_port
 test_fs_assertion_allowlist
 test_fs_assertion_pict
+test_fs_assertion_channel
+test_fs_assertion_h2

@@ -27,6 +27,7 @@ import (
 	"google.golang.org/api/option"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 )
 
 const (
@@ -60,14 +61,16 @@ type Options struct {
 }
 
 type readyDescriptor struct {
-	SchemaVersion int               `json:"schemaVersion"`
-	PID           int               `json:"pid"`
-	ProjectID     string            `json:"projectId"`
-	ControlURL    string            `json:"controlUrl"`
-	ControlToken  string            `json:"controlToken"`
-	UIURL         string            `json:"uiUrl"`
-	HostingURL    string            `json:"hostingUrl"`
-	Environment   map[string]string `json:"environment"`
+	AssertionToken      string            `json:"assertionToken"`
+	FirestoreAssertHost string            `json:"firestoreAssertHost"`
+	SchemaVersion       int               `json:"schemaVersion"`
+	PID                 int               `json:"pid"`
+	ProjectID           string            `json:"projectId"`
+	ControlURL          string            `json:"controlUrl"`
+	ControlToken        string            `json:"controlToken"`
+	UIURL               string            `json:"uiUrl"`
+	HostingURL          string            `json:"hostingUrl"`
+	Environment         map[string]string `json:"environment"`
 }
 
 // World owns an isolated fireemu daemon process and provides Control API helpers.
@@ -79,16 +82,18 @@ type World struct {
 	UIURL       string
 	HostingURL  string
 
-	controlURL    string
-	controlToken  string
-	client        *http.Client
-	cmd           *exec.Cmd
-	stdin         io.WriteCloser
-	exited        chan error
-	dir           string
-	workDir       string
-	hasBaseline   bool
-	baselineError error
+	controlURL     string
+	assertionToken string
+	assertHost     string
+	controlToken   string
+	client         *http.Client
+	cmd            *exec.Cmd
+	stdin          io.WriteCloser
+	exited         chan error
+	dir            string
+	workDir        string
+	hasBaseline    bool
+	baselineError  error
 
 	mu                          sync.Mutex
 	closed                      bool
@@ -342,6 +347,8 @@ func New(opts Options) (*World, error) {
 			if json.Unmarshal(raw, &desc) == nil && desc.SchemaVersion == 1 && desc.PID > 0 && desc.ControlURL != "" && desc.ControlToken != "" {
 				w.controlURL = strings.TrimRight(desc.ControlURL, "/")
 				w.controlToken = desc.ControlToken
+				w.assertionToken = desc.AssertionToken
+				w.assertHost = desc.FirestoreAssertHost
 				w.Environment = desc.Environment
 				w.UIURL = desc.UIURL
 				w.HostingURL = desc.HostingURL
@@ -897,6 +904,23 @@ func (OwnerCredentials) GetRequestMetadata(context.Context, ...string) (map[stri
 
 // RequireTransportSecurity permits plaintext emulator connections.
 func (OwnerCredentials) RequireTransportSecurity() bool { return false }
+
+// FirestoreAssertAddress returns the dedicated read-only host:port, or "" when disabled.
+func (w *World) FirestoreAssertAddress() string { return w.assertHost }
+
+// WithFirestoreAssertionBypass scopes read-only metadata to one context.
+// Use it only with this world's main Firestore emulator endpoint.
+func (w *World) WithFirestoreAssertionBypass(ctx context.Context) (context.Context, error) {
+	const key = "x-fireemu-assertion-token"
+	if w.assertionToken == "" {
+		return nil, errors.New("fireemu: Firestore assertion metadata is unavailable")
+	}
+	md, _ := metadata.FromOutgoingContext(ctx)
+	if len(md.Get(key)) != 0 {
+		return nil, errors.New("fireemu: duplicate Firestore assertion metadata")
+	}
+	return metadata.AppendToOutgoingContext(ctx, key, w.assertionToken), nil
+}
 
 // FirestoreClientOptions returns options for firestore.NewClient(ctx, w.ProjectID, opts...).
 // Leave FIRESTORE_EMULATOR_HOST unset so the Firestore SDK uses this world's endpoint.

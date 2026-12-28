@@ -209,7 +209,7 @@ const cloneWorld=(parent,cloneOptions)=>parent.queue.ordered(async()=>{
     const failures=(await stopClients(core.clients)).filter(result=>result.status==='rejected').map(result=>result.reason);
     if(failures.length)throw new AggregateError(failures,'test world clone commands did not stop; cleanup can be retried');
   };
-  core.restart=async restoreBaseline=>{await stopCommands();await restoreBaseline();};
+  core.restart=restoreBaseline=>stopCommands().then(()=>restoreBaseline(Boolean(core.current.descriptor.assertionToken)));
   core.release=async()=>{
     await stopCommands();
     // A daemon that is stopping, or has stopped, takes its clones with it.
@@ -362,15 +362,21 @@ function assembleWorld(core){
     if(!resolved||resolved==='.'||resolved==='..'||resolved===BASELINE_SNAPSHOT)throw TypeError('snapshot/checkpoint name must be a non-empty non-reserved string');
     return resolved;
   };
-  const restoreSnapshot=name=>requestFor(
-    core.current,'POST',`/v1/sessions/default/snapshots/${encodeURIComponent(name)}:restore`,{waitForFunctions:true},
+  const restoreSnapshot=(name,rotate=false)=>requestFor(
+    core.current,'POST',`/v1/sessions/default/snapshots/${encodeURIComponent(name)}:restore`,{waitForFunctions:true,...(rotate?{rotateAssertionToken:true}:{})},
     AbortSignal.timeout(options.requestTimeoutMs??80_000),
-  ).then(()=>{lastCheckedFailures=failureCounts();});
-  const restoreBaseline=async()=>{
+  ).then(result=>{
+    if(rotate){
+      if(!result?.assertionToken)throw Error('Clone restart did not return a Firestore assertion token.');
+      core.current.descriptor.assertionToken=result.assertionToken;
+    }
+    lastCheckedFailures=failureCounts();
+  });
+  const restoreBaseline=async(rotate=false)=>{
     if(!core.current.hasBaseline){
       throw Error(`test world cannot reset state: startup baseline snapshot was not captured${core.current.baselineError?.message?` (${core.current.baselineError.message})`:''}`,{cause:core.current.baselineError});
     }
-    await restoreSnapshot(BASELINE_SNAPSHOT);
+    await restoreSnapshot(BASELINE_SNAPSHOT,rotate);
   };
   const resetState=()=>queue.exclusive(async()=>{
     check(core);
@@ -633,6 +639,11 @@ function assembleWorld(core){
       delete:name=>control('DELETE',`/v1/sessions/default/snapshots/${encodeURIComponent(assertUserSnapshotName(name))}`),
     }),
     firestore:Object.freeze({
+      get assertHeaders(){
+        check(core);
+        const token=core.current.descriptor.assertionToken;
+        return token?Object.freeze({'x-fireemu-assertion-token':token}):null;
+      },
       get assertHost(){check(core);return core.current.descriptor.firestoreAssertHost??null;},
       get assertAddress(){
         const host=world.firestore.assertHost;
@@ -645,7 +656,7 @@ function assembleWorld(core){
         if(!host)throw Error('Firestore assertion port is disabled. Select Firestore and set firestore.assertionPort to true.');
         const override=process.env.FIRESTORE_EMULATOR_HOST;
         if('FIRESTORE_EMULATOR_HOST' in process.env&&override!==host)
-          throw Error('FIRESTORE_EMULATOR_HOST overrides settings.host in @google-cloud/firestore. Unset it before creating an assertion client.');
+          throw Error('FIRESTORE_EMULATOR_HOST overrides settings.host in @google-cloud/firestore. Unset it, or use world.firestore.assertHeaders as customHeaders only with this world’s main Firestore emulator host when available.');
         return {host,ssl:false};
       },
       missingIndexes:()=>control('GET','/v1/sessions/default/firestore/missingIndexes'),

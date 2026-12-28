@@ -704,6 +704,12 @@ schedule_tlc FsHttpBodyDrain "$TLC_WORKERS_LIGHT"
 schedule_tlc HttpPipelineEof "$TLC_WORKERS_LIGHT"
 schedule_tlc FsAssertionIsolation "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FsAssertionIsolation shared Isolation
+schedule_tlc FsAssertionStreams "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FsAssertionStreams shared Isolation
+schedule_tlc_violation FsAssertionStreams sid Isolation
+schedule_tlc_violation FsAssertionStreams notify Isolation
+schedule_tlc_violation FsAssertionStreams clone Isolation
+schedule_tlc_violation FsAssertionStreams stale Isolation
 schedule_tlc FsBatchGetClock "$TLC_WORKERS_LIGHT"
 schedule_tlc FsWebChannelBody "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FsWebChannelBody end_at_head SessionEffects

@@ -3619,7 +3619,7 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
   if ((strict && svc->profile.production_exact && order_cnt > 1U) || (order_cnt == 1U && orders[0].descending &&
       femu_slice_eq(orders[0].field_path, femu_slice_from_cstr("__name__")))) {
     femu_svc_err_t index_err =
-        fs_index_gate(svc, proj, db, &sq, false, NULL, 0U, FS_EXPLAIN_NONE, now, arena, NULL);
+        fs_index_gate(svc, false, false, proj, db, &sq, false, NULL, 0U, FS_EXPLAIN_NONE, now, arena, NULL);
     if (index_err != FEMU_SVC_OK) return index_err;
   }
 
@@ -4517,7 +4517,7 @@ static femu_svc_err_t fs_partition_page(femu_services_t *svc,
   if (err != FEMU_SVC_OK) return err;
   err = validate_structured_query_limits(svc, arena, sq, sq->order_count);
   if (err != FEMU_SVC_OK) return err;
-  err = fs_index_gate(svc, proj, db, sq, false, NULL, 0U, FS_EXPLAIN_NONE, now, arena, NULL);
+  err = fs_index_gate(svc, false, false, proj, db, sq, false, NULL, 0U, FS_EXPLAIN_NONE, now, arena, NULL);
   if (err != FEMU_SVC_OK) return err;
 
   if (sq->find_nearest.present) {

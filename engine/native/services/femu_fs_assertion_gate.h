@@ -6,7 +6,45 @@
 #include <stdint.h>
 #include "pal.h"
 
-#define FEMU_FS_ASSERTION_ERROR "Firestore assertion port is read-only and non-transactional. Explain and streaming writes or listeners are unsupported."
+#define FEMU_FS_ASSERTION_AUTH_ERROR "{\"error\":{\"code\":401,\"status\":\"UNAUTHENTICATED\",\"message\":\"Invalid Firestore assertion token\"}}"
+#define FEMU_FS_ASSERTION_ERROR "Firestore assertion port or token is read-only and non-transactional. Explain and streaming writes are unsupported."
+
+/* 0: ordinary request, 1: assertion read, 2: invalid credentials. A supplied
+ * credential is mandatory to validate even on the dedicated listener. */
+static inline uint32_t femu_fs_assertion_mode(bool port, bool worker, bool exact, size_t count, bool matches)
+  _ensures(return == (count == 0 ? (port && !worker ? 1 : 0) :
+                      count == 1 && matches && !worker && !exact ? 1 : 2))
+{
+  if (count == 0U) return port && !worker ? 1U : 0U;
+  if (worker || exact || count != 1U || !matches) return 2U;
+  return 1U;
+}
+
+/* Clones restart in place. Ordinary checkpoint restores preserve tokens. */
+static inline bool femu_fs_assertion_rotate(bool requested, bool clone, bool firestore, bool exact, bool authorized)
+  _ensures(return == (requested && clone && firestore && !exact && authorized))
+{
+  return requested && clone && firestore && !exact && authorized;
+}
+
+/* Streaming Listen is the only addition to the unary read allowlist. */
+static inline bool femu_fs_assertion_route(bool assertion, bool read, bool listen)
+  _ensures(return == (!assertion || read || listen))
+{
+  return !assertion || read || listen;
+}
+
+static inline bool femu_fs_assertion_sid(bool session, bool request, bool listen)
+  _ensures(return == (session == request && (!session || listen)))
+{
+  return session == request && (!request || listen);
+}
+
+static inline bool femu_fs_assertion_listen(bool assertion, bool worker)
+  _ensures(return == (assertion && !worker))
+{
+  return assertion && !worker;
+}
 
 /* Zero rejects every unrecognized operation. The six IDs also select the protobuf field policy below. */
 static inline uint32_t femu_fs_assertion_rpc(bool get, bool batch, bool list, bool ids, bool query, bool aggregate)

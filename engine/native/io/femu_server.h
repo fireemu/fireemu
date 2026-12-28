@@ -186,6 +186,8 @@ typedef struct {
 
   /* Chunked / flow-controlled gRPC response `HEADERS` + `DATA` + `TRAILERS` (unary, server-stream, & bidi) */
   bool is_rest;
+  bool assertion_firestore;
+  uint64_t assertion_generation;
   bool rest_resp_end_stream_on_headers;
   uint8_t *rest_hdr_blob;
   size_t rest_hdr_blob_len;
@@ -425,6 +427,8 @@ typedef struct femu_server {
   bool browser_token_warned;
   uint64_t started_ms; /* Monotonic, for the uptime of the diagnostic bundle (femu_diag_bundle.h). */
   char control_token[65];
+  char assertion_token[65];
+  uint64_t assertion_generation;
   /* The per-run Storage capability (reference `daemon.rs` `storage_admin_capability`): 32 hex digits drawn from the
    * operating system at startup, installed in App Check, wiped at shutdown. It is written to exactly one place, the
    * ready file's `STORAGE_EMULATOR_HOST` (for a test world, which has no ready file, the same variable in the answer to its
@@ -743,7 +747,7 @@ bool femu_fs_admin_grpc_route(femu_server_t *srv,
  * receives an oversized request head and returns true if the reader needs more body bytes. `discarded` answers
  * after the body or the maximum drain has been read. `poll_timeout` bounds the wait by the nearest drain deadline.
  * `tick` runs every reactor turn; `conn_closed` before a connection's state is cleared; `destroy` at shutdown. */
-bool femu_fs_webchannel_serve(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req);
+bool femu_fs_webchannel_serve(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req, bool assertion);
 bool femu_fs_webchannel_is_head(const uint8_t *buf, size_t len);
 size_t femu_fs_webchannel_max_body(femu_server_t *srv);
 bool femu_fs_webchannel_start_discard(femu_server_t *srv, femu_conn_t *c, const femu_http1_req_t *req);

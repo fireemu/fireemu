@@ -177,6 +177,11 @@ public final class TestWorld: @unchecked Sendable {
 
     public let projectId: String
     public private(set) var endpoints: [String: Endpoint] = [:]
+    /// Dedicated read-only listener, when configured.
+    public private(set) var assertHost: String?
+    public var assertAddress: Endpoint? { assertHost.map(Self.parseEndpoint) }
+    /// Per-call read-only headers for this world's main Firestore emulator only.
+    public private(set) var assertHeaders: [String: String]?
     public private(set) var environment: [String: String] = [:]
     public private(set) var uiUrl: String?
     public private(set) var hostingUrl: String?
@@ -285,6 +290,8 @@ public final class TestWorld: @unchecked Sendable {
             }
             self.controlBaseURL = parsedControl
             self.controlToken = token
+            self.assertHost = desc["firestoreAssertHost"] as? String
+            self.assertHeaders = (desc["assertionToken"] as? String).map { ["x-fireemu-assertion-token": $0] }
             self.uiUrl = desc["uiUrl"] as? String
             self.hostingUrl = desc["hostingUrl"] as? String
             self.environment = (desc["environment"] as? [String: String]) ?? [:]
@@ -355,7 +362,7 @@ public final class TestWorld: @unchecked Sendable {
         throw TestWorldError.startupTimedOut
     }
 
-    private static func parseEndpoint(_ raw: String) -> Endpoint {
+    fileprivate static func parseEndpoint(_ raw: String) -> Endpoint {
         let target = raw.contains("://") ? raw : "http://\(raw)"
         guard let comps = URLComponents(string: target) else {
             return Endpoint(host: "127.0.0.1", port: 0, url: raw)
@@ -625,6 +632,8 @@ public final class TestWorld: @unchecked Sendable {
             environment: env,
             controlBaseURL: parsedControl,
             controlToken: token,
+            assertHost: desc["firestoreAssertHost"] as? String,
+            assertionToken: desc["assertionToken"] as? String,
             requestTimeout: requestTimeout,
             session: session,
             parent: self
@@ -670,6 +679,9 @@ public final class ClonedTestWorld: @unchecked Sendable {
     public let id: String
     public let projectId: String
     public let endpoints: [String: Endpoint]
+    public let assertHost: String?
+    public var assertAddress: Endpoint? { assertHost.map(TestWorld.parseEndpoint) }
+    public let assertHeaders: [String: String]?
     public let environment: [String: String]
 
     private let stateLock = NSLock()
@@ -687,6 +699,8 @@ public final class ClonedTestWorld: @unchecked Sendable {
         environment: [String: String],
         controlBaseURL: URL,
         controlToken: String,
+        assertHost: String?,
+        assertionToken: String?,
         requestTimeout: TimeInterval,
         session: URLSession,
         parent: TestWorld
@@ -697,6 +711,8 @@ public final class ClonedTestWorld: @unchecked Sendable {
         self.environment = environment
         self.controlBaseURL = controlBaseURL
         self.controlToken = controlToken
+        self.assertHost = assertHost
+        self.assertHeaders = assertionToken.map { ["x-fireemu-assertion-token": $0] }
         self.requestTimeout = requestTimeout
         self.session = session
         self.parent = parent

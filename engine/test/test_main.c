@@ -33238,6 +33238,8 @@ void test_google_json(void);
   FEMU_TEST_SUITES_STRICT_FIRESTORE_5(X) \
   FEMU_TEST_SUITES_STRICT_FIRESTORE_6(X) \
   FEMU_TEST_SUITES_STRICT_FIRESTORE_7(X) \
+  X(test_fs_assertion_channel) \
+  X(test_fs_assertion_h2) \
   X(test_fs_assertion_live) \
   X(test_fs_assertion_decisions) \
   X(test_fs_assertion_port) \

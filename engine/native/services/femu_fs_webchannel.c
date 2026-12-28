@@ -42,6 +42,7 @@ size_t femu_wc_decimal_digits(uint64_t value)
 #ifndef C2PULSE
 
 #include "femu_fs_webchannel.h"
+#include "femu_fs_assertion_gate.h"
 #include "femu_wc_listen_checks.h"
 #include "femu_wc_map_checks.h"
 #include "femu_wc_reply_checks.h"
@@ -167,6 +168,49 @@ bool femu_wc_form_get_checked(femu_slice_t form, const char *key, femu_arena_t *
 bool femu_wc_form_get(femu_slice_t form, const char *key, femu_arena_t *arena, femu_slice_t *out) {
   bool present = false;
   return femu_wc_form_get_checked(form, key, arena, &present, out) && present;
+}
+
+/* Regular headers and WebChannel header blocks share one credential slot. Do
+ * not use last-value form lookup here: an earlier duplicate must not disappear. */
+uint32_t femu_fs_assertion_request(const femu_http_header_t *headers, size_t count, const femu_http1_req_t *channel,
+                                    femu_arena_t *arena, const char token[65], bool port, bool worker, bool exact) {
+  static const char key[] = "x-fireemu-assertion-token";
+  femu_slice_t value = {0};
+  size_t seen = 0U;
+  for (size_t i = 0U; i < count; ++i) {
+    if (!ascii_ieq_cstr(headers[i].name, key)) continue;
+    value = headers[i].value;
+    ++seen;
+  }
+  if (channel) {
+    const femu_slice_t forms[] = {channel->query_raw, channel->body};
+    const char *names[] = {"$httpHeaders", "headers"};
+    for (size_t i = 0U; i < 2U; ++i) {
+      femu_slice_t k, v, block;
+      size_t at = 0U;
+      bool oom = false;
+      while (form_next(forms[i], &at, &k, &v)) {
+        if (!form_key_is(k, femu_slice_from_cstr(names[i]), arena, &oom)) {
+          if (oom) return 2U;
+          continue;
+        }
+        if (!form_decode(v, arena, &block)) return 2U;
+        for (size_t start = 0U, end; start < block.len;) {
+          size_t next = femu_svc_split_next(block.ptr, start, block.len, '\n', &end);
+          size_t colon = femu_svc_find(block.ptr, start, end, ':');
+          femu_slice_t name = femu_text_trim(femu_slice_from_bytes(block.ptr + start, colon - start));
+          if (ascii_ieq_cstr(name, key)) {
+            if (colon == end) return 2U;
+            value = femu_text_trim(femu_slice_from_bytes(block.ptr + colon + 1U, end - colon - 1U));
+            ++seen;
+          }
+          start = next;
+        }
+      }
+    }
+  }
+  bool matches = seen == 1U && femu_ct_slice_eq(value, femu_slice_from_bytes((const uint8_t *)token, 64U));
+  return femu_fs_assertion_mode(port, worker, exact, seen, matches);
 }
 
 /* The parts of a forward-channel form the hub reads: `count`, `ofs`, `headers` and `req<n>___data__` for every `n`
@@ -295,6 +339,7 @@ typedef struct {
 struct femu_wc_session {
   bool used;
   bool opening;
+  bool assertion_session;
   bool terminated;
   femu_wc_kind_t kind;
   char sid[33];
@@ -482,7 +527,7 @@ void femu_wc_hub_destroy(femu_wc_hub_t *hub) {
 
 /* 1671 `Hub::session`: a live session of this kind opened from this origin; touched. */
 static femu_wc_session_t *find_session(femu_wc_hub_t *hub, femu_slice_t sid, femu_wc_kind_t kind, femu_slice_t origin,
-                                       uint64_t now_ms) {
+                                       bool assertion, bool *mismatch, uint64_t now_ms) {
   if (sid.len == 0U || sid.len > 32U) return NULL;
   for (size_t i = 0U; i < WC_SESSION_SLOTS; i++) {
     femu_wc_session_t *s = &hub->sessions[i];
@@ -491,6 +536,10 @@ static femu_wc_session_t *find_session(femu_wc_hub_t *hub, femu_slice_t sid, fem
     bool same_origin = same_sid && femu_svc_same(origin.ptr, origin.len, (const uint8_t *)s->origin, s->origin_len);
     uint32_t reach = femu_wc_session_reach(live, same_sid, s->kind == kind, same_origin);
     if (reach == 0U) continue;
+    if (!femu_fs_assertion_sid(s->assertion_session, assertion, kind == FEMU_WC_LISTEN)) {
+      *mismatch = true;
+      return NULL;
+    }
     if (reach == 2U) return NULL;
     s->last_seen_ms = now_ms;
     return s;
@@ -1019,6 +1068,7 @@ static void handshake(femu_wc_hub_t *hub, const femu_wc_request_t *req, uint64_t
     return;
   }
   s->opening = true;
+  s->assertion_session = req->assertion_session;
   s->kind = req->kind;
   memcpy(s->sid, sid, sid_len + 1U);
   s->sid_len = sid_len;
@@ -1162,13 +1212,14 @@ void femu_wc_handle(femu_wc_hub_t *hub, const femu_wc_request_t *req, uint64_t n
   bool post = femu_slice_eq(req->method, femu_slice_from_cstr("POST"));
   bool get = femu_slice_eq(req->method, femu_slice_from_cstr("GET"));
   uint32_t asks = femu_wc_request_kind(terminate, post, get, has_sid);
+  bool mismatch = false;
   if (asks == 1U) {
     /* Sent as POST, or as a GET image request when the page unloads (1747). */
     if (has_sid) {
-      femu_wc_session_t *s = find_session(hub, sid, req->kind, req->origin, now_ms);
+      femu_wc_session_t *s = find_session(hub, sid, req->kind, req->origin, req->assertion_session, &mismatch, now_ms);
       if (s != NULL) {
         free_session(hub, s);
-      } else if (hub->strict) {
+      } else if (hub->strict || mismatch) {
         *reply = unknown_session(hub);
         return;
       }
@@ -1184,7 +1235,7 @@ void femu_wc_handle(femu_wc_hub_t *hub, const femu_wc_request_t *req, uint64_t n
     *reply = text_reply(400U, "Bad Request", "unsupported channel request");
     return;
   }
-  femu_wc_session_t *s = find_session(hub, sid, req->kind, req->origin, now_ms);
+  femu_wc_session_t *s = find_session(hub, sid, req->kind, req->origin, req->assertion_session, &mismatch, now_ms);
   if (s == NULL) {
     *reply = unknown_session(hub);
     return;
@@ -1218,7 +1269,7 @@ void femu_wc_oversized(femu_wc_hub_t *hub, femu_wc_kind_t kind, femu_slice_t que
     /* Only the session this kind and origin may reach (the reference removes by SID alone). */
     for (size_t i = 0U; i < WC_SESSION_SLOTS; i++) {
       femu_wc_session_t *s = &hub->sessions[i];
-      if (s->used && s->kind == kind && femu_svc_same(origin.ptr, origin.len, (const uint8_t *)s->origin, s->origin_len) &&
+      if (s->used && !s->assertion_session && s->kind == kind && femu_svc_same(origin.ptr, origin.len, (const uint8_t *)s->origin, s->origin_len) &&
           femu_svc_same((const uint8_t *)s->sid, s->sid_len, sid.ptr, sid.len)) {
         free_session(hub, s);
         break;

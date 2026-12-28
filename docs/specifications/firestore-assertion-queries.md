@@ -1,11 +1,11 @@
 # Firestore Assertion Queries Specification
 
-- Status: active design specification (Phase 1 implementation target)
+- Status: implemented through Phase 2
 - Specification date: 2026-12-28
 - Target: `fireemu`
 - Phased delivery:
-  - **Phase 1 (this delivery)**: Loopback-only, read-only Firestore assertion port, `TestWorld` (`fireemu/testing`) exposure with `FIRESTORE_EMULATOR_HOST` conflict guard, `fireemu.toml` / CLI opt-in, improved `stderr` diagnostic guidance, and full formal verification (PAL, TLA+, PICT, TMT, ASan/UBSan).
-  - **Phase 2 (planned)**: Per-request assertion-scoped low-privilege token header/gRPC metadata on the main Firestore port (strictly separated from `controlToken`, ignored on the Functions worker port, refused under `productionExact = true`) for `fireemu exec` Node Admin / Go / Python single-client workflows, plus WebChannel `Listen` support bound to connection kind/SID and multi-language SDK helpers (Go, Python, Swift).
+  - **Phase 1**: Loopback-only, read-only Firestore assertion port, `TestWorld` (`fireemu/testing`) exposure with `FIRESTORE_EMULATOR_HOST` conflict guard, `fireemu.toml` / CLI opt-in, improved `stderr` diagnostic guidance, and full formal verification (PAL, TLA+, PICT, TMT, ASan/UBSan).
+  - **Phase 2**: Per-request assertion-scoped low-privilege token header/gRPC metadata on the main Firestore port (strictly separated from `controlToken`, rejected on the Functions worker port, refused under `productionExact = true`) for `fireemu exec` Node Admin / Go / Python single-client workflows, plus WebChannel `Listen` support bound to connection kind/SID and multi-language SDK helpers (Go, Python, Swift).
   - **Optional future (Phase 3, only if independent demand arises)**: Control API `POST /v1/sessions/<id>/firestore:inspectQuery` for SDK-free inspection.
 
 ## 1. Problem statement and decision summary
@@ -27,9 +27,9 @@ This catches missing application indexes before deployment, but creates friction
   - Only an explicit **allowlist of read-only RPCs** is accepted; writes, commits, Admin APIs, `Explain`, and any read RPC carrying `transaction` or `newTransaction` are rejected.
   - All query structural validation, cursor checks, `__name__`-trailing aggregation rejections, vector clause validation, Security Rules evaluation, and App Check enforcement remain identical to the main Firestore port.
   - Only the final missing-index refusal, `fs_report_missing()` ledger recording, and `rejected_missing_indexes` counter increment are bypassed.
-- **Phase 2** will add an independent, session-and-epoch-scoped low-privilege assertion token header/metadata on the main port for environments where `FIRESTORE_EMULATOR_HOST` overrides `settings.host` (such as Node Admin SDK under `fireemu exec`), while keeping the Functions worker port and `productionExact = true` strictly closed.
+- **Phase 2** adds an independent, session-and-epoch-scoped low-privilege assertion token header/metadata on the main port for environments where `FIRESTORE_EMULATOR_HOST` overrides `settings.host` (such as Node Admin SDK under `fireemu exec`), while keeping the Functions worker port and `productionExact = true` strictly closed.
 
-## 2. Phase 1 requirements and invariants
+## 2. Shared requirements and invariants
 
 ### 2.1 Listener and transport scope
 1. **Loopback-only binding**: Even when `daemon.allowNonLoopbackHosts = true`, the assertion listener binds strictly to `127.0.0.1:0` (ephemeral loopback port).
@@ -41,7 +41,7 @@ This catches missing application indexes before deployment, but creates friction
    - On `world.reset({ mode: 'restart' })`, parent worlds expose the new generation's assertion address via dynamic getters; clones preserve their existing port-rebinding contract.
 
 ### 2.2 Strict read-only allowlist (Must not use a write denylist)
-On any connection tagged `assertion_firestore`:
+The same allowlist applies to the dedicated listener and every request authenticated with the assertion token.
 - **Allowed gRPC methods** (unary / server-streaming read-only queries without transactions):
   - `google.firestore.v1.Firestore/GetDocument`
   - `google.firestore.v1.Firestore/BatchGetDocuments`
@@ -55,11 +55,12 @@ On any connection tagged `assertion_firestore`:
   - `POST /v1/projects/{p}/databases/{db}/documents...:runQuery`
   - `POST /v1/projects/{p}/databases/{db}/documents...:runAggregationQuery`
   - `POST /v1/projects/{p}/databases/{db}/documents...:listCollectionIds`
-- **Explicitly rejected on the assertion port**:
+- **Allowed subscriptions**: gRPC `google.firestore.v1.Firestore/Listen` and HTTP/1 WebChannel `/google.firestore.v1.Firestore/Listen/channel`, including forward requests, backchannel polls and termination.
+- **Explicitly rejected in assertion mode**:
   - All write/mutation/admin RPCs (`CreateDocument`, `UpdateDocument`, `DeleteDocument`, `Commit`, `BatchWrite`, `Write`, `BeginTransaction`, `Rollback`, `PartitionQuery`, all Firestore Admin API routes, Emulator clear/rules routes).
   - **Transactional reads**: Any `GetDocument`, `BatchGetDocuments`, `ListDocuments`, `RunQuery`, or `RunAggregationQuery` that specifies `transaction` or `newTransaction` is rejected with `FAILED_PRECONDITION` / `INVALID_ARGUMENT` (consistent explicit error stating assertion port is read-only and non-transactional).
-  - **`Explain` queries**: Any `RunQuery` or `RunAggregationQuery` with `explain_options` (`explain != FS_EXPLAIN_NONE`) is rejected in Phase 1.
-  - **WebChannel / `Listen`**: Rejected in Phase 1 with a clear unsupported/read-only error (deferred to Phase 2 with SID-bound connection verification).
+  - **`Explain` queries**: Any `RunQuery` or `RunAggregationQuery` with `explain_options` (`explain != FS_EXPLAIN_NONE`) is rejected.
+  - **Streaming writes**: Both gRPC `Write` and WebChannel `Write/channel` fail before the server opens a stream or accepts a mutation.
   - **Functions worker isolation**: The Functions worker port (`worker_firestore`) never enables assertion bypass, and the Functions runner never receives the assertion port.
 
 ### 2.3 Exact bypass point in `fs_index_gate`
@@ -72,7 +73,7 @@ In `engine/native/services/femu_fs_query.inc`:
 3. Request-scoped state must be saved/restored around every dispatch (matching `worker_firestore` save/restore in `femu_server.c`) so connection/request flags never leak across pooled/pipelined/HTTP2 requests.
 
 ### 2.4 Security Rules and App Check
-Security Rules and App Check evaluation remain **unchanged** on the assertion port. Index enforcement is orthogonal to authorization:
+Security Rules and App Check evaluation remain **unchanged** in assertion mode. Index enforcement is orthogonal to authorization:
 - An unauthenticated or user-token request on the assertion port is still evaluated against Security Rules and App Check.
 - An Admin/owner-authenticated request (`Authorization: Bearer owner`) bypasses Security Rules as usual, and on the assertion port also bypasses missing composite index refusal.
 
@@ -80,8 +81,9 @@ Security Rules and App Check evaluation remain **unchanged** on the assertion po
 - Expose assertion connection details **only** under `world.firestore`:
   - `world.firestore.assertAddress`: `{ host: string, port: number } | null`
   - `world.firestore.assertHost`: `string | null` (e.g. `"127.0.0.1:54322"`)
+  - `world.firestore.assertHeaders`: `Readonly<Record<string, string>> | null`, a frozen map containing only `x-fireemu-assertion-token` when available.
   - `world.firestore.assertSettings()`: returns `{ host, ssl: false }` (or throws an explicit error if the assertion port is disabled, OR if `process.env.FIRESTORE_EMULATOR_HOST` is currently set to a different host — preventing silent misconnection in `@google-cloud/firestore` where `FIRESTORE_EMULATOR_HOST` overrides `settings.host`).
-- **Exposure boundary**: `world.endpoints`, `world.environment`, `world.injectEnv()`, `world.run()`, and `world.wireBrowser()` MUST NOT include the assertion port.
+- **Exposure boundary**: `world.endpoints`, `world.environment`, `world.injectEnv()`, `world.run()`, and `world.wireBrowser()` MUST NOT include the assertion address, token or header map.
 
 ### 2.6 Diagnostic `stderr` message
 Keep the gRPC/REST `FAILED_PRECONDITION` response body 100% identical to production Firestore.
@@ -89,11 +91,51 @@ Update the one-time `stderr` hint in `femu_fs_query.inc`:
 - When assertion port is enabled: mention both adding the index to `firestore.indexes.json` (`--write-missing-indexes`) for app queries and using the assertion port (`world.firestore.assertAddress`) for test-only assertion queries.
 - When assertion port is disabled: keep the existing concise hint (optionally noting `firestore.assertionPort` for test-only assertions).
 
-## 3. Formal verification and testing gates (Phase 1)
+In either case the hint mentions `world.firestore.assertHeaders` when the main port accepts tokens. It never prints the credential.
+
+## 3. Token, stream and session lifetime
+
+### 3.1 Credential and transport
+
+Each daemon generation and clone generates an independent 32-byte random credential encoded as 64 lowercase hex digits. The private ready file and authenticated clone descriptor expose `assertionToken` only when Firestore is running and `productionExact` is false. Treat these descriptors as secrets. Capabilities may advertise the loopback assertion address but never the credential. The control token grants no assertion privileges and must never be sent to the Firestore endpoint.
+
+`firestore.assertionPort` controls the separate listener only. The main data port accepts one `x-fireemu-assertion-token` HTTP header or gRPC metadata entry. A WebChannel request can also carry the header inside the decoded `$httpHeaders` query parameter or `headers` form field. All occurrences across these sources count together. An empty, malformed, repeated, stale or foreign credential fails with HTTP 401 or gRPC `UNAUTHENTICATED`. The server compares the credential bytes in constant time. A supplied credential is checked even on the dedicated listener. Functions workers and production-exact worlds reject it unconditionally. An explicitly enabled dedicated listener still works without a token in production-exact worlds.
+
+The parent restarts with a new process and credential. Clone restart preserves the listener addresses and requests `rotateAssertionToken: true` on the authenticated baseline restore. The server prepares fresh randomness before committing the restore, advances the assertion generation and returns the new token. Ordinary state resets and checkpoint restores preserve the credential. Recreate clients and metadata after a restart.
+
+### 3.2 Concurrent reads and subscriptions
+
+HTTP/1 determines the mode afresh for each request. HTTP/2 records the decision and generation on the individual stream at HEADERS completion. A pending assertion read cannot complete under a new generation. A stream with no token on the main port always follows the ordinary index policy, even if another stream on that connection carries a token.
+
+Each gRPC and WebChannel listener retains its own assertion flag for the initial target evaluation and all notifications. Every WebChannel SID is bound to its effective assertion mode, channel kind and origin. A token-based client must supply its credential on each main-port request, including polls and termination. A mode mismatch yields an unknown-session error and leaves the original session intact. An assertion SID alone grants no privileges. The full Web SDK can use `initializeFirestore(app, world.firestore.assertSettings())` with the dedicated listener for `getDocs()` and `onSnapshot()`.
+
+### 3.3 SDK access
+
+When `FIRESTORE_EMULATOR_HOST` points to this world's main Firestore endpoint, use a separate read-only Node client. Verify the destination before attaching a credential. An absent header map means assertion metadata is unavailable.
+
+```js
+const customHeaders = world.firestore.assertHeaders;
+if (!customHeaders || process.env.FIRESTORE_EMULATOR_HOST !== world.environment.FIRESTORE_EMULATOR_HOST) {
+  throw new Error('Expected this world’s main Firestore emulator');
+}
+const reads = new Firestore({ projectId: world.projectId, customHeaders });
+try {
+  await reads.collection('items').orderBy('a').orderBy('b').get();
+} finally {
+  await reads.terminate();
+}
+```
+
+- Go worlds and clones provide `FirestoreAssertAddress() string` (empty when disabled) and `WithFirestoreAssertionBypass(ctx) (context.Context, error)`. The latter appends outgoing gRPC metadata, preserves unrelated values and rejects an existing assertion header or an unavailable token.
+- Python provides `assert_address` (an endpoint), `assert_headers` (a dictionary) and `assertion_metadata` (a tuple of key/value pairs). Unavailable values are `None`.
+- Swift worlds and clones expose optional `assertAddress`, `assertHost` and `assertHeaders`. SDKs that cannot set request metadata can use the dedicated address.
+
+## 4. Formal verification and testing gates
 
 1. **C-with-PAL**:
    - Extract pure C decision logic into a PAL-annotated header (e.g., `engine/native/services/femu_fs_assertion_gate.h`):
      - Read-only RPC allowlist & transaction/explain rejection decision.
+     - Credential cardinality, worker and production-exact guards, authenticated clone rotation, read routing, SID matching and listener isolation.
      - Assertion bypass policy decision (combining `assertion_connection`, `worker_connection`, `explain`, `strict`, `refuse`, and ledger-skip outcome).
    - Prove with zero assumes via `engine/scripts/prove-kernel.sh` and register in `engine/scripts/verify-pal.sh`.
    - Verify `python3 -B engine/scripts/test-verify-pal.py` and `python3 -B engine/scripts/check-proved-c.py` (`0 legacy`).
@@ -101,9 +143,9 @@ Update the one-time `stderr` hint in `femu_fs_query.inc`:
    - Add a TLA+ model (e.g., `FsAssertionIsolation`) modeling concurrent main-port queries, assertion-port queries, Functions worker queries, and `missingIndexes` ledger updates, verifying:
      - Positive `.cfg`: main-port and worker queries always refuse missing indexes and record to ledger; assertion-port queries never pollute the ledger and never leak bypass state to concurrent/subsequent main or worker requests; assertion-port writes/transactions are always refused.
      - Negative `.cfg`: deliberately broken variant storing bypass state in shared service state (or leaking across HTTP/2 dispatch) violates isolation and is caught by TLC.
-   - Register in `engine/scripts/verify-tla.sh`.
+   - `FsAssertionStreams` models concurrent streams, generations, clone credentials, SID reuse and write notifications. Its five negative configurations break stream isolation, SID binding, notification scope, clone isolation or token expiry. Both models are registered in `engine/scripts/verify-tla.sh`.
 3. **PICT**:
-   - Add combinatorial model (`engine/verification/pict/`) covering profile (`strict`, `emulator`), `productionExact`, `firestore.assertionPort`, port kind (`main`, `assertion`, `worker`), RPC kind (`RunQuery`, `RunAggregationQuery`, `GetDocument`, `Commit`, `RunQuery+newTransaction`, `RunQuery+explain`, `Listen`), and auth (`user`, `owner`), with `.seed.tsv` for critical paths.
+   - Add combinatorial model (`engine/verification/pict/`) covering profile (`strict`, `emulator`), `productionExact`, `firestore.assertionPort`, port kind (`main`, `assertion`, `worker`), RPC kind (`RunQuery`, `RunAggregationQuery`, `GetDocument`, `Commit`, `RunQuery+newTransaction`, `RunQuery+explain`, `Listen`), WebChannel Listen and Write, token state, SID mode and auth (`user`, `owner`), with `.seed.tsv` for critical paths.
 4. **Targeted Mutation Testing (TMT)**:
    - Run `tmtc` (`engine/scripts/run-mutation.sh`) on changed C files and `targeted-mutation` on changed JS/TS files; kill all real gaps.
 5. **ASan + UBSan & Suite Tests**:

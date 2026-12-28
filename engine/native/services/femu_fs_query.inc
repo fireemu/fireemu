@@ -3290,6 +3290,7 @@ static const char *fs_key_index_message(const femu_structured_query_t *q, femu_a
  * still builds, or one that was deleted. A query the other checks refuse is left to them (they run first in the
  * reference). `plan` (optional) receives the plan. */
 static femu_svc_err_t fs_index_gate(femu_services_t *svc,
+                                    bool assertion_session, bool worker,
                                     femu_slice_t proj,
                                     femu_slice_t db,
                                     const femu_structured_query_t *query,
@@ -3307,7 +3308,7 @@ static femu_svc_err_t fs_index_gate(femu_services_t *svc,
   bool strict = svc->profile.kind == FEMU_PROFILE_STRICT;
   uint32_t choice = femu_fs_query_index_policy(strict, svc->profile.firestore_enterprise, explain != FS_EXPLAIN_NONE,
                                                svc->profile.missing_indexes == FEMU_MISSING_INDEXES_REFUSE);
-  uint32_t assertion = femu_fs_assertion_index(svc->assertion_firestore, svc->worker_firestore,
+  uint32_t assertion = femu_fs_assertion_index(assertion_session, worker,
                                                explain != FS_EXPLAIN_NONE, strict,
                                                svc->profile.missing_indexes == FEMU_MISSING_INDEXES_REFUSE);
   if (assertion == 3U) return fs_fail(svc, FEMU_SVC_ERR_FAILED_PRECONDITION, FEMU_FS_ASSERTION_ERROR);
@@ -3357,10 +3358,11 @@ static femu_svc_err_t fs_index_gate(femu_services_t *svc,
   uint32_t refusal = femu_fs_query_index_refusal(p->kind, explain);
   if (refusal == 0U) return FEMU_SVC_OK;
   if (svc->rejected_missing_indexes++ == 0)
-    fprintf(stderr, "note: FAILED_PRECONDITION: missing Firestore index; re-run with --write-missing-indexes to record missing indexes.%s\n",
+    fprintf(stderr, "note: FAILED_PRECONDITION: missing Firestore index; re-run with --write-missing-indexes to record missing indexes.%s%s\n",
             svc->profile.firestore_assertion_port
                 ? " Add application indexes to firestore.indexes.json. For test-only queries use the assertion port (world.firestore.assertAddress)."
-                : "");
+                : "",
+            svc->profile.production_exact ? "" : " For test-only reads on the main port use world.firestore.assertHeaders.");
   if (refusal == 1U) return fs_fail(svc, FEMU_SVC_ERR_FAILED_PRECONDITION, FEMU_FS_PLAN_ONLY_MISSING_INDEX);
   char id[16];
   const char *message;

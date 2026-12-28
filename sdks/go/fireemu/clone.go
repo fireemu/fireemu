@@ -67,12 +67,21 @@ func (w *World) Clone(ctx context.Context, options ...CloneOptions) (*ClonedWorl
 			eps[service] = parseEndpoint(addr)
 		}
 	}
-	session := &World{client: w.client, controlURL: control.URL, controlToken: desc.ControlToken, Endpoints: eps, parent: w}
+	session := &World{client: w.client, controlURL: control.URL, controlToken: desc.ControlToken,
+		assertionToken: desc.AssertionToken, assertHost: desc.FirestoreAssertHost, Endpoints: eps, parent: w}
 	c := &ClonedWorld{ID: id, ProjectID: desc.ProjectID, Environment: desc.Environment, parent: w, session: session, path: path}
 	if err = session.rebaseline(ctx); err != nil {
 		return nil, errors.Join(err, c.Close())
 	}
 	return c, nil
+}
+
+// FirestoreAssertAddress returns the clone's read-only host:port, or "" when disabled.
+func (c *ClonedWorld) FirestoreAssertAddress() string { return c.session.FirestoreAssertAddress() }
+
+// WithFirestoreAssertionBypass scopes a read to this clone's main Firestore endpoint.
+func (c *ClonedWorld) WithFirestoreAssertionBypass(ctx context.Context) (context.Context, error) {
+	return c.session.WithFirestoreAssertionBypass(ctx)
 }
 
 // Endpoints returns the clone's service addresses.

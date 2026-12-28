@@ -340,6 +340,8 @@ export interface TestWorldFirestore {
   readonly assertAddress: Readonly<{ host: string; port: number }> | null;
   /** Host and port for the current generation, independent of the application endpoint. */
   readonly assertHost: string | null;
+  /** Main-port read-only metadata for this generation. Null without Firestore or under productionExact. */
+  readonly assertHeaders: Readonly<Record<string, string>> | null;
   /** Throws if the listener is disabled or FIRESTORE_EMULATOR_HOST points elsewhere. */
   readonly assertSettings: () => { host: string; ssl: false };
   /**

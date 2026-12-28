@@ -1,6 +1,7 @@
 package fireemu_test
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"github.com/fireemu/fireemu/sdks/go/fireemu"
+	"google.golang.org/grpc/metadata"
 )
 
 func testBinary(t *testing.T) string {
@@ -120,5 +122,51 @@ func TestWorldKeepsTheClockOfADiscoveredConfig(t *testing.T) {
 			t.Fatalf("fireemu.toml %q: clock %q, want it to start at %s", c.toml, got, c.want)
 		}
 		_ = world.Close()
+	}
+}
+
+func TestFirestoreAssertions(t *testing.T) {
+	world := fireemu.Start(t, fireemu.Options{BinaryPath: testBinary(t), Services: []string{"firestore"}, ExtraArgs: []string{"--firestore-assertion-port"}})
+	ctx := metadata.AppendToOutgoingContext(context.Background(), "trace", "keep")
+	clone, err := world.Clone(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clone.Close()
+	type asserts interface {
+		FirestoreAssertAddress() string
+		WithFirestoreAssertionBypass(context.Context) (context.Context, error)
+	}
+	var previous string
+	for _, w := range []asserts{world, clone} {
+		if !strings.HasPrefix(w.FirestoreAssertAddress(), "127.0.0.1:") {
+			t.Fatal("invalid assertion address")
+		}
+		scoped, err := w.WithFirestoreAssertionBypass(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		md, ok := metadata.FromOutgoingContext(scoped)
+		values := md.Get("x-fireemu-assertion-token")
+		if !ok || len(values) != 1 || len(values[0]) != 64 || values[0] == previous || md.Get("trace")[0] != "keep" {
+			t.Fatal("wrong assertion metadata")
+		}
+		if _, err := w.WithFirestoreAssertionBypass(scoped); err == nil {
+			t.Fatal("duplicate metadata")
+		}
+		for _, env := range []map[string]string{world.Environment, clone.Environment} {
+			for _, v := range env {
+				if v == values[0] || v == w.FirestoreAssertAddress() {
+					t.Fatal("assertion leak")
+				}
+			}
+		}
+		previous = values[0]
+	}
+	if clone.FirestoreAssertAddress() == world.FirestoreAssertAddress() {
+		t.Fatal("shared listener")
+	}
+	if _, err := new(fireemu.World).WithFirestoreAssertionBypass(ctx); err == nil {
+		t.Fatal("missing token")
 	}
 }

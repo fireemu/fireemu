@@ -606,6 +606,24 @@ class TestWorld:
             self._has_baseline = False
             self._baseline_error = err
 
+    @property
+    def assert_address(self) -> Endpoint | None:
+        """Dedicated read-only Firestore listener, if enabled."""
+        host = self.descriptor.get("firestoreAssertHost")
+        return _parse_endpoint(host) if host else None
+
+    @property
+    def assert_headers(self) -> dict[str, str] | None:
+        """Read-only headers for this world's main Firestore endpoint only."""
+        token = self.descriptor.get("assertionToken")
+        return {"x-fireemu-assertion-token": token} if token else None
+
+    @property
+    def assertion_metadata(self) -> tuple[tuple[str, str], ...] | None:
+        """Per-call gRPC metadata, unavailable under productionExact or without Firestore."""
+        headers = self.assert_headers
+        return tuple(headers.items()) if headers else None
+
     def _populate_endpoints(self) -> None:
         env = dict(self.descriptor.get("environment") or {})
         self.environment = env

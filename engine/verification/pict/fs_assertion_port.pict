@@ -2,8 +2,11 @@ Profile: strict, emulator
 Exact: false, true
 Setting: default, false, true
 Port: main, assertion, worker
-RPC: RunQuery, RunAggregationQuery, GetDocument, Commit, RunQuery+newTransaction, RunQuery+explain, Listen
+RPC: RunQuery, RunAggregationQuery, GetDocument, Commit, RunQuery+newTransaction, RunQuery+explain, Listen, WebListen, WebWrite
 Auth: user, owner
+Token: absent, valid, duplicate, empty, wrong, stale
+SID: none, normal, assertion
 
 IF [Profile] = "emulator" THEN [Exact] = "false";
 IF [Port] = "assertion" THEN [Setting] = "true";
+IF [RPC] <> "WebListen" THEN [SID] = "none";
