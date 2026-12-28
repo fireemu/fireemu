@@ -297,6 +297,17 @@ Fireemu 按照 `firebase deploy` 读取这些形式的方式读取它们：
 
 `emulator` profile 不会拒绝这些条目，因为官方模拟器从不读取该文件。它按照 `firebase deploy` 使用的优先级和真值判断读取条目的复合字段模式，并忽略同时设置了 order 或 array 模式的字段覆盖的搜索配置。
 
+### 仅限测试的断言查询
+
+测试代码经常为了断言持久化状态而运行临时的复合查询或`collectionGroup`查询。若将这些仅用于测试的索引加入`firestore.indexes.json`，会将不必要的索引部署到生产环境。
+
+Fireemu提供两种隔离的只读方式来运行断言查询，不会放宽应用本体或Cloud Functions的索引校验，也不会污染`GET /v1/firestore/missingIndexes`或`--write-missing-indexes`：
+
+1. **只读断言端口**（`firestore.assertionPort = true`或`--firestore-assertion-port`；在`strict`模式的`TestWorld`中默认启用，除非`productionExact = true`）：绑定仅限回环的临时端口（`world.firestore.assertAddress` / `world.firestore.assertSettings()`），共享同一数据存储与虚拟时钟，可直接用于未修改的Web SDK（`getDocs`、`onSnapshot`、`getCountFromServer`、Lite）、Admin SDK、`@firebase/rules-unit-testing`以及Go、Python、Swift客户端。
+2. **按请求的断言令牌请求头**（`world.firestore.assertHeaders`，发送`x-fireemu-assertion-token`）：适用于进程中已设置`FIRESTORE_EMULATOR_HOST`的环境（如`fireemu exec`下的Node Admin SDK，环境变量优先级高于`settings.host`），或Go/Python/REST单客户端断言。使用`firebase-admin`时，请在专用命名应用上于首次查询前调用`getFirestore(assertApp).settings({ customHeaders: world.firestore.assertHeaders })`（`initializeFirestore`会忽略`customHeaders`）。
+
+两条路径均严格保持**只读且非事务**（拒绝写入、`transaction`/`newTransaction`、`Explain`和Admin API；照常校验Security Rules、App Check和查询结构）。断言端口与令牌不会暴露给`world.endpoints`、`world.environment`、`wireBrowser()`或Functions工作进程环境，且主端口上的令牌请求头在`productionExact = true`和Functions工作进程端口上会被拒绝。
+
 ## 存活时间（TTL）
 
 过期文档在被删除前仍可读取。默认情况下，Fireemu 按模拟器时钟每 24 小时（86400 秒）检查一次过期文档。要在测试中将间隔缩短到一分钟，请在 `fireemu.toml` 中设置 `firestore.ttlSweepIntervalSeconds = 60`。间隔必须是 1 到 259200 之间的整数，单位为秒。

@@ -297,6 +297,17 @@ Con ambos perfiles, un archivo contiene como máximo 200 índices compuestos, 10
 
 El perfil `emulator` no rechaza estas entradas, porque el emulador oficial nunca lee el archivo. Lee los modos de campo compuesto de una entrada con la precedencia y la veracidad que usa `firebase deploy`, e ignora la configuración de búsqueda de una anulación de campo que también define un modo de orden o de array.
 
+### Consultas de aserción solo para pruebas
+
+Las pruebas suelen ejecutar consultas compuestas o de `collectionGroup` únicamente para verificar el estado persistido. Añadir esos índices a `firestore.indexes.json` desplegaría índices innecesarios en producción.
+
+Fireemu ofrece dos vías aisladas de solo lectura para ejecutar consultas de aserción sin relajar la validación de índices de tu aplicación o Cloud Functions, ni registrarlas en `GET /v1/firestore/missingIndexes` ni en `--write-missing-indexes`:
+
+1. **Puerto de aserción de solo lectura** (`firestore.assertionPort = true` o `--firestore-assertion-port`; habilitado por defecto en `TestWorld` bajo `strict` salvo que `productionExact = true`): abre un puerto efímero limitado a loopback (`world.firestore.assertAddress` / `world.firestore.assertSettings()`) que comparte el mismo almacén y reloj virtual. Funciona con Web SDK (`getDocs`, `onSnapshot`, `getCountFromServer`, Lite), Admin SDK, `@firebase/rules-unit-testing` y clientes de Go, Python y Swift sin cambios.
+2. **Cabecera de token de aserción por solicitud** (`world.firestore.assertHeaders`, enviando `x-fireemu-assertion-token`): útil cuando `FIRESTORE_EMULATOR_HOST` ya está definido en el proceso (como `fireemu exec` con Node Admin SDK, donde la variable de entorno prevalece sobre `settings.host`) o para aserciones en un único cliente Go/Python/REST. Con `firebase-admin`, llama a `getFirestore(assertApp).settings({ customHeaders: world.firestore.assertHeaders })` en una app dedicada antes de la primera consulta (`initializeFirestore` ignora `customHeaders`).
+
+Ambas vías son estrictamente de **solo lectura y no transaccionales** (se rechazan escrituras, `transaction`/`newTransaction`, `Explain` y APIs de Admin; Security Rules, App Check y la validación estructural de consultas siguen activas). Los puertos y tokens de aserción nunca se exponen en `world.endpoints`, `world.environment`, `wireBrowser()` ni en los workers de Functions, y la cabecera en el puerto principal se rechaza bajo `productionExact = true` y en el puerto del worker de Functions.
+
 ## Tiempo de vida (TTL)
 
 Los documentos caducados siguen disponibles hasta que se eliminan. De forma predeterminada, Fireemu comprueba la caducidad cada 24 horas (86400 segundos) según el reloj del emulador. Para reducir el intervalo a un minuto, configura `firestore.ttlSweepIntervalSeconds = 60` en `fireemu.toml`. Se admiten valores enteros de 1 a 259200 segundos.

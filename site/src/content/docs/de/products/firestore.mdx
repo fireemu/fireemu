@@ -297,6 +297,17 @@ Unter beiden Profilen enthält eine Datei höchstens 200 zusammengesetzte Indize
 
 Das Profil `emulator` lehnt diese Einträge nicht ab, weil der offizielle Emulator die Datei nie liest. Es liest die Modi der zusammengesetzten Felder eines Eintrags mit dem Vorrang und der Truthiness, die `firebase deploy` verwendet, und ignoriert die Suchkonfiguration eines Field-Overrides, der auch einen Order- oder Array-Modus setzt.
 
+### Test-only Assertion-Abfragen
+
+Tests führen oft zusammengesetzte oder `collectionGroup`-Abfragen ausschließlich zur Prüfung des gespeicherten Zustands aus. Würden diese Indizes in `firestore.indexes.json` eingetragen, würden unnötige Indizes in die Produktion ausgerollt.
+
+Fireemu bietet zwei isolierte, schreibgeschützte Wege für solche Assertion-Abfragen, ohne die Indexprüfung für die Anwendung oder Cloud Functions zu lockern und ohne `GET /v1/firestore/missingIndexes` oder `--write-missing-indexes` zu verunreinigen:
+
+1. **Schreibgeschützter Assertion-Port** (`firestore.assertionPort = true` oder `--firestore-assertion-port`; in `TestWorld` unter `strict` standardmäßig aktiv, sofern nicht `productionExact = true`): bindet einen flüchtigen Loopback-Port (`world.firestore.assertAddress` / `world.firestore.assertSettings()`), der denselben Datenspeicher und dieselbe virtuelle Uhr teilt. Funktioniert unverändert mit Web SDK (`getDocs`, `onSnapshot`, `getCountFromServer`, Lite), Admin SDK, `@firebase/rules-unit-testing` sowie Go-, Python- und Swift-Clients.
+2. **Anfragebezogener Assertion-Token-Header** (`world.firestore.assertHeaders` mit `x-fireemu-assertion-token`): hilfreich, wenn `FIRESTORE_EMULATOR_HOST` bereits im Prozess gesetzt ist (z. B. `fireemu exec` mit Node Admin SDK, wo die Umgebungsvariable `settings.host` überschreibt) oder für Einzelclient-Assertions in Go/Python/REST. Rufen Sie bei `firebase-admin` vor der ersten Abfrage `getFirestore(assertApp).settings({ customHeaders: world.firestore.assertHeaders })` auf einer eigenen benannten App auf (`initializeFirestore` ignoriert `customHeaders`).
+
+Beide Wege sind strikt **schreibgeschützt und nicht-transaktional** (Schreibvorgänge, `transaction`/`newTransaction`, `Explain` und Admin-APIs werden abgelehnt; Security Rules, App Check und die strukturelle Abfrageprüfung bleiben unverändert aktiv). Assertion-Ports und -Tokens werden niemals in `world.endpoints`, `world.environment`, `wireBrowser()` oder Functions-Worker-Umgebungen offengelegt, und der Header am Hauptport wird unter `productionExact = true` sowie am Functions-Worker-Port abgelehnt.
+
 ## Lebensdauer (TTL)
 
 Abgelaufene Dokumente bleiben bis zum nächsten Löschlauf lesbar. Standardmäßig prüft Fireemu alle 24 Stunden (86400 Sekunden) nach der Emulatoruhr, welche Dokumente abgelaufen sind. Mit `firestore.ttlSweepIntervalSeconds = 60` in `fireemu.toml` verkürzt du das Intervall auf eine Minute. Zulässig sind ganze Sekunden von 1 bis 259200.

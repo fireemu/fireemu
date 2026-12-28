@@ -8,6 +8,17 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-28
+
+### Added
+
+- **Firestore Assertion Queries (Read-Only Index-Check Bypass for Tests)**:
+  - Added an opt-in loopback-only, read-only Firestore assertion listener (`firestore.assertionPort` / `--firestore-assertion-port`, enabled by default in `TestWorld` under `strict` unless `productionExact` is `true`) that shares the same store, MVCC state, and virtual clock while skipping only missing composite-index refusal and `missingIndexes` / `--write-missing-indexes` ledger recording.
+  - Added an independent, session-and-generation-scoped low-privilege `x-fireemu-assertion-token` header/gRPC metadata mechanism for read-only assertion queries on the main Firestore port (strictly separated from `controlToken`, rotated on restart, isolated per clone, ignored on the Functions worker port, refused under `productionExact = true`, and fail-closed on malformed/duplicate/stale tokens).
+  - Enforced an explicit read-only RPC allowlist across gRPC, HTTP/1 & HTTP/2 REST, and WebChannel (`GetDocument`, `BatchGetDocuments`, `ListDocuments`, `ListCollectionIds`, `RunQuery`, `RunAggregationQuery`, and `Listen` with SID-to-mode binding and per-listener notification isolation), rejecting writes, transactional reads (`transaction` / `newTransaction`), `Explain`, Admin APIs, and streaming writes (including terminal `FAILED_PRECONDITION` rejection for Web SDK `Write/channel` after handshake so `addDoc`/`setDoc` reject promptly without retrying) while preserving Security Rules, App Check, cursor checks, and query structural validation.
+  - Added Test World assertion helpers across Node (`world.firestore.assertAddress`, `assertHost`, `assertSettings()` with `FIRESTORE_EMULATOR_HOST` conflict guard, and `assertHeaders`), Go (`FirestoreAssertAddress`, `WithFirestoreAssertionBypass`), Python (`assert_address`, `assert_headers`, `assertion_metadata`), and Swift (`assertAddress`, `assertHost`, `assertHeaders`), keeping assertion endpoints and tokens isolated from `world.endpoints`, `world.environment`, `wireBrowser()`, and child process environments.
+  - Updated the one-time `stderr` missing-index hint to distinguish application index additions from test-only assertion queries without altering production-identical error response bodies.
+
 ## [1.3.2] - 2026-12-28
 
 ### Fixed
@@ -2533,7 +2544,8 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - The `strict` and `firebase` compatibility profiles, the Capability Manifest, and the Compatibility Contract pinned to firebase-tools 15.28.2.
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
-[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.3.2...HEAD
+[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/fireemu/fireemu/compare/v1.3.2...v1.4.0
 [1.3.2]: https://github.com/fireemu/fireemu/compare/v1.3.1...v1.3.2
 [1.3.1]: https://github.com/fireemu/fireemu/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/fireemu/fireemu/compare/v1.2.0...v1.3.0

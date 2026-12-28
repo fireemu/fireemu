@@ -298,6 +298,17 @@ Fireemuは、次の形式を`firebase deploy`と同じように読み取りま�
 
 `emulator`プロファイルは、公式エミュレータがこのファイルを一切読まないため、これらのエントリを拒否しません。エントリの複合フィールドモードは、`firebase deploy`が使う優先順位と真偽判定で読み取り、順序モードや配列モードも設定しているフィールドオーバーライドの検索設定は無視します。
 
+### テスト専用のアサーションクエリ
+
+テストコード側で保存結果を検証（アサート）するためだけに投げる複合クエリや`collectionGroup`クエリを、本番用の`firestore.indexes.json`に追加すると、本番環境に不要なインデックスがデプロイされてしまいます。
+
+Fireemuは、アプリ本体やCloud Functionsに対する複合インデックス強制を一切緩めず、`GET /v1/firestore/missingIndexes`や`--write-missing-indexes`の台帳も汚さずにテスト専用クエリを実行できる、読み取り専用の2つの入口を提供します。
+
+1. **読み取り専用アサーションポート**（`firestore.assertionPort = true`または`--firestore-assertion-port`。`strict`プロファイルの`TestWorld`では`productionExact = true`でない限り既定で有効）：同一のデータストアと仮想クロックを共有するループバック限定のエフェメラルポート（`world.firestore.assertAddress` / `world.firestore.assertSettings()`）を開きます。Web SDK（`getDocs`・`onSnapshot`・`getCountFromServer`・Lite）、Admin SDK、`@firebase/rules-unit-testing`、Go・Python・Swiftの各SDKを無改変のまま使えます。
+2. **リクエスト単位のアサーショントークンヘッダー**（`world.firestore.assertHeaders`、`x-fireemu-assertion-token`）：`fireemu exec`配下のNode Admin SDKのようにプロセス全体で`FIRESTORE_EMULATOR_HOST`が設定されている環境（`settings.host`より環境変数が優先される環境）や、Go・Python・RESTで単一クライアントのまま1クエリだけバイパスしたい場合に使います。`firebase-admin`では、アサート専用の名前付きアプリに対して最初の操作の前に`getFirestore(assertApp).settings({ customHeaders: world.firestore.assertHeaders })`を呼び出してください（`initializeFirestore`は`customHeaders`を無視します）。
+
+どちらの経路も厳格に**読み取り専用・非トランザクション**です（書き込み、`transaction`/`newTransaction`、`Explain`、Admin APIは拒否され、Security Rules・App Check・クエリ構造検証は通常どおり評価されます）。アサーション用のポートとトークンは`world.endpoints`・`world.environment`・`wireBrowser()`・Functionsワーカー環境には一切露出せず、通常ポートのトークンヘッダーは`productionExact = true`およびFunctionsワーカーポートで拒否されます。
+
 ## 有効期限（TTL）
 
 期限切れのドキュメントも、削除処理が走るまでは読み取れます。既定ではエミュレーターの時計で24時間（86400秒）ごとに期限を確認します。テストで間隔を短くするには、`fireemu.toml`に`firestore.ttlSweepIntervalSeconds = 60`のように1〜259200の整数で秒数を指定します。

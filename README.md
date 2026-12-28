@@ -12,7 +12,7 @@ Fireemu is an independent open-source project and is not affiliated with Google 
 
 What you get out of the box:
 
-- **Composite index checks**: under the default `strict` settings, Firestore queries that need a composite index missing from `firestore.indexes.json` fail with `FAILED_PRECONDITION`, as in production.
+- **Composite index checks**: under the default `strict` settings, Firestore queries that need a composite index missing from `firestore.indexes.json` fail with `FAILED_PRECONDITION`, as in production. For test-only assertion queries that should not pollute `firestore.indexes.json`, use the read-only assertion port (`world.firestore.assertAddress` / `firestore.assertionPort`) or per-request assertion header (`world.firestore.assertHeaders`).
 - **Remote Config & App Check**: test services missing from the official emulator, including Remote Config template management and real-time updates, plus configurable App Check enforcement across Auth, Firestore, Storage, and callable functions.
 - **Identity Platform & Auth flows**: test TOTP and SMS MFA, multi-tenancy, sign-up and sign-in blocking functions (and, under `strict`, `beforeEmailSent` for password-reset and email sign-in messages), and account policies through the standard Firebase SDKs.
 - **Virtual clock**: freeze, set, or advance emulator time to test token expiry, TTL, and scheduled Node.js functions without waiting.
