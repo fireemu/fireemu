@@ -1,0 +1,80 @@
+{
+  "observationId": "RTDB-PRIORITY-POST-AND-READ-20261228",
+  "recordedAtUtc": "2026-12-28T04:39:00Z",
+  "project": "<PROJECT_ID>",
+  "instance": "<RTDB_INSTANCE>",
+  "rounds": 2,
+  "round1EqualsRound2": true,
+  "totalRequests": 41,
+  "cleanupVerified": {
+    "rulesByteExact": true,
+    "prefixesNull": true
+  },
+  "cases": {
+    "post_priority_object": {
+      "request": "POST /<PREFIX>/users/u1/.priority.json {\"a\":1}",
+      "status": 400,
+      "body": "{\n  \"error\" : \"Invalid path\"\n}\n"
+    },
+    "post_priority_scalar": {
+      "request": "POST /<PREFIX>/users/u1/.priority.json 1",
+      "status": 400,
+      "body": "{\n  \"error\" : \"Invalid path\"\n}\n"
+    },
+    "post_priority_null": {
+      "request": "POST /<PREFIX>/users/u1/.priority.json null",
+      "status": 400,
+      "body": "{\n  \"error\" : \"Invalid path\"\n}\n"
+    },
+    "post_priority_invalid_json": {
+      "request": "POST /<PREFIX>/users/u1/.priority.json {bad",
+      "status": 400,
+      "body": "{\n  \"error\" : \"Invalid path\"\n}\n"
+    },
+    "post_len747_one": { "parentPathBytes": 747, "body": "1", "status": 200, "returnsPushName": true },
+    "post_len747_null": { "parentPathBytes": 747, "body": "null", "status": 200, "returnsPushName": true },
+    "post_len747_empty_obj": { "parentPathBytes": 747, "body": "{}", "status": 200, "returnsPushName": true },
+    "post_len747_x_null": {
+      "parentPathBytes": 747,
+      "body": "{\"x\":null}",
+      "status": 400,
+      "bodyResponse": "{\n  \"error\" : \"Invalid data; couldn't parse JSON object, array, or value.\"\n}\n"
+    },
+    "post_len748_one": {
+      "parentPathBytes": 748,
+      "body": "1",
+      "status": 400,
+      "bodyResponse": "{\n  \"error\" : \"Invalid data; couldn't parse JSON object, array, or value.\"\n}\n"
+    },
+    "post_len748_null": { "parentPathBytes": 748, "body": "null", "status": 200, "returnsPushName": true },
+    "post_len748_empty_obj": {
+      "parentPathBytes": 748,
+      "body": "{}",
+      "status": 400,
+      "bodyResponse": "{\n  \"error\" : \"Invalid data; couldn't parse JSON object, array, or value.\"\n}\n"
+    },
+    "post_len748_x_null": {
+      "parentPathBytes": 748,
+      "body": "{\"x\":null}",
+      "status": 400,
+      "bodyResponse": "{\n  \"error\" : \"Invalid data; couldn't parse JSON object, array, or value.\"\n}\n"
+    },
+    "get_priority_under_child_wildcard": {
+      "rules": "{prefix: {users: {$uid: {$field: {.read: true}}}}}",
+      "request": "GET /<PREFIX>/users/u1/.priority.json (unauthenticated)",
+      "status": 200,
+      "body": "7.0",
+      "note": "Production allows reading .priority through the $field child wildcard below <path>."
+    },
+    "get_child_under_child_wildcard_control": {
+      "request": "GET /<PREFIX>/users/u1/child.json (unauthenticated)",
+      "status": 200,
+      "body": "\"ok\""
+    },
+    "get_parent_under_child_wildcard_control": {
+      "request": "GET /<PREFIX>/users/u1.json (unauthenticated)",
+      "status": 401,
+      "body": "{\n  \"error\" : \"Permission denied\"\n}\n"
+    }
+  }
+}

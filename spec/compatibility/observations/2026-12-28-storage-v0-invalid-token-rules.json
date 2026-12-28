@@ -1,0 +1,53 @@
+{
+  "observationId": "STORAGE-V0-INVALID-TOKEN-RULES-20261228",
+  "recordedAtUtc": "2026-12-28T04:49:17Z",
+  "project": "<PROJECT_ID>",
+  "bucket": "<PROJECT_ID>.firebasestorage.app",
+  "rounds": 2,
+  "round1EqualsRound2": true,
+  "totalRequests": 23,
+  "cleanupVerified": {
+    "releaseRestored": true,
+    "tempRulesetDeleted": true,
+    "objectsDeletedAnd404": true
+  },
+  "conclusion": "Firebase Storage /v0 treats malformed or future-dated `Authorization: Firebase <token>` as unauthenticated (`request.auth == null`) and evaluates Security Rules: public-read rules return 200 OK, deny rules return 403 `Permission denied.` (never 401).",
+  "cases": {
+    "pub_no_auth": {
+      "rules": "allow read: if true",
+      "auth": null,
+      "status": 200
+    },
+    "pub_malformed_token": {
+      "rules": "allow read: if true",
+      "auth": "Firebase malformed-token-not-jwt",
+      "status": 200
+    },
+    "pub_future_token": {
+      "rules": "allow read: if true",
+      "auth": "Firebase <future iat/auth_time JWT>",
+      "status": 200
+    },
+    "deny_no_auth": {
+      "rules": "allow read: if false",
+      "auth": null,
+      "status": 403,
+      "bodyBytes": 73,
+      "body": "{\n  \"error\": {\n    \"code\": 403,\n    \"message\": \"Permission denied.\"\n  }\n}"
+    },
+    "deny_malformed_token": {
+      "rules": "allow read: if false",
+      "auth": "Firebase malformed-token-not-jwt",
+      "status": 403,
+      "bodyBytes": 73,
+      "body": "{\n  \"error\": {\n    \"code\": 403,\n    \"message\": \"Permission denied.\"\n  }\n}"
+    },
+    "deny_future_token": {
+      "rules": "allow read: if false",
+      "auth": "Firebase <future iat/auth_time JWT>",
+      "status": 403,
+      "bodyBytes": 73,
+      "body": "{\n  \"error\": {\n    \"code\": 403,\n    \"message\": \"Permission denied.\"\n  }\n}"
+    }
+  }
+}

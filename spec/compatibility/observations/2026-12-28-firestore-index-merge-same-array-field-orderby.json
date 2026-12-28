@@ -1,0 +1,52 @@
+{
+  "observationId": "FIRESTORE-INDEX-MERGE-SAME-ARRAY-20261228",
+  "recordedAtUtc": "2026-12-28T04:44:07Z",
+  "project": "<PROJECT_ID>",
+  "database": "obs-idx-261228a (disposable Standard DB, deleted and verified 404)",
+  "databaseEdition": "STANDARD",
+  "rounds": 2,
+  "round1EqualsRound2": true,
+  "totalRequests": 161,
+  "cleanupVerified": {
+    "deleteStatus": 200,
+    "readbackStatus": 404
+  },
+  "cases": {
+    "same_array_eq_only_orderby": {
+      "indexes": ["COLLECTION (tags ASC, e ASC)"],
+      "query": "tags == ['x'] AND tags array-contains 'x' ORDER BY e ASC",
+      "status": 400,
+      "verdict": "REFUSED (requires composite index)"
+    },
+    "same_array_contains_only_orderby": {
+      "indexes": ["COLLECTION (tags CONTAINS, e ASC)"],
+      "query": "tags == ['x'] AND tags array-contains 'x' ORDER BY e ASC",
+      "status": 400,
+      "verdict": "REFUSED (requires composite index)"
+    },
+    "same_array_both_orderby": {
+      "indexes": ["COLLECTION (tags ASC, e ASC)", "COLLECTION (tags CONTAINS, e ASC)"],
+      "query": "tags == ['x'] AND tags array-contains 'x' ORDER BY e ASC",
+      "status": 400,
+      "verdict": "REFUSED (production does not merge same-array equality + array-contains with orderBy)"
+    },
+    "carrier_front_merge": {
+      "indexes": ["COLLECTION (tags CONTAINS, a ASC) + automatic b"],
+      "query": "tags array-contains 'x' AND a == 1 AND b == 2",
+      "status": 200,
+      "verdict": "SERVED"
+    },
+    "two_carriers_front_merge": {
+      "indexes": ["COLLECTION (tags CONTAINS, a ASC)", "COLLECTION (tags CONTAINS, b ASC)"],
+      "query": "tags array-contains 'x' AND a == 1 AND b == 2",
+      "status": 200,
+      "verdict": "SERVED (production is monotone even with two front carriers)"
+    },
+    "vec_cg_index_for_coll_query": {
+      "indexes": ["COLLECTION_GROUP (emb VECTOR<3> FLAT)"],
+      "query": "COLLECTION findNearest(emb, EUCLIDEAN, limit=5)",
+      "status": 400,
+      "verdict": "REFUSED (Missing vector index configuration)"
+    }
+  }
+}

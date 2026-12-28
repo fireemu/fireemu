@@ -54,15 +54,38 @@ jobs:
       - name: compatibility data mapping
         run: pnpm -C site test
       - run: pnpm -C site build
-        env:
-          FIREEMU_SITE_BASE: /fireemu
       - name: internal links and anchors
-        env:
-          FIREEMU_SITE_BASE: /fireemu
         run: pnpm -C site check:links
+      - name: prepare redirect artifact for /fireemu/
+        if: github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/main'
+        run: |
+          mkdir -p site/redirect-dist
+          touch site/redirect-dist/.nojekyll
+          cat <<'EOF' > site/redirect-dist/index.html
+          <!doctype html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8">
+            <title>Redirecting to https://fireemu.github.io/</title>
+            <link rel="canonical" href="https://fireemu.github.io/">
+            <meta http-equiv="refresh" content="0; url=https://fireemu.github.io/">
+            <script>
+              (function () {
+                var p = location.pathname.replace(/^\/fireemu(\/|$)/, "/");
+                location.replace("https://fireemu.github.io" + p + location.search + location.hash);
+              })();
+            </script>
+          </head>
+          <body>
+            <p>Documentation has moved to <a href="https://fireemu.github.io/">https://fireemu.github.io/</a>.</p>
+          </body>
+          </html>
+          EOF
+          cp site/redirect-dist/index.html site/redirect-dist/404.html
       - uses: actions/upload-pages-artifact@v5.0.0
+        if: github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/main'
         with:
-          path: site/dist
+          path: site/redirect-dist
 
   deploy:
     needs: build

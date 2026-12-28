@@ -1,0 +1,119 @@
+{
+  "observationId": "STORAGE-V0-AUTH-HEAD-COPYTO-20261228",
+  "recordedAtUtc": "2026-12-28T04:36:00Z",
+  "project": "<PROJECT_ID>",
+  "bucket": "<PROJECT_ID>.firebasestorage.app",
+  "rounds": 2,
+  "round1EqualsRound2": true,
+  "totalRequests": 28,
+  "cleanupVerified": true,
+  "cases": {
+    "v0_malformed_token": {
+      "request": "GET /v0/b/<BUCKET>/o/<MISSING> (Authorization: Firebase malformed-token-not-jwt)",
+      "status": 403,
+      "bodyBytes": 73,
+      "headers": {
+        "cache-control": "private, max-age=0",
+        "content-length": "73",
+        "content-type": "application/json; charset=UTF-8"
+      },
+      "body": "{\n  \"error\": {\n    \"code\": 403,\n    \"message\": \"Permission denied.\"\n  }\n}"
+    },
+    "v0_future_token": {
+      "request": "GET /v0/b/<BUCKET>/o/<MISSING> (Authorization: Firebase <future iat/auth_time JWT>)",
+      "status": 403,
+      "bodyBytes": 73,
+      "headers": {
+        "cache-control": "private, max-age=0",
+        "content-length": "73",
+        "content-type": "application/json; charset=UTF-8"
+      },
+      "body": "{\n  \"error\": {\n    \"code\": 403,\n    \"message\": \"Permission denied.\"\n  }\n}"
+    },
+    "v0_valid_control": {
+      "request": "GET /v0/b/<BUCKET>/o/<SRC> (valid Bearer ADC)",
+      "status": 200,
+      "bodyBytes": 549,
+      "headers": {
+        "cache-control": "private, max-age=0",
+        "content-length": "549",
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    "head_json_meta": {
+      "request": "HEAD /storage/v1/b/<BUCKET>/o/<SRC>",
+      "status": 200,
+      "bodyBytes": 0,
+      "headers": {
+        "cache-control": "private, max-age=0, must-revalidate, no-transform",
+        "content-type": "application/json; charset=UTF-8",
+        "etag": "<ETAG>",
+        "vary": "X-Origin"
+      }
+    },
+    "head_media": {
+      "request": "HEAD /storage/v1/b/<BUCKET>/o/<SRC>?alt=media",
+      "status": 200,
+      "bodyBytes": 0,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
+        "content-disposition": "attachment",
+        "content-length": "17",
+        "content-type": "text/plain",
+        "etag": "<ETAG>",
+        "vary": "X-Origin",
+        "x-goog-generation": "<GENERATION>",
+        "x-goog-hash": "crc32c=oTb2TA==,md5=bM8Fi8Pkge850msqoBDAxQ==",
+        "x-goog-metageneration": "1"
+      }
+    },
+    "head_v0": {
+      "request": "HEAD /v0/b/<BUCKET>/o/<SRC>",
+      "status": 200,
+      "bodyBytes": 0,
+      "headers": {
+        "cache-control": "private, max-age=0",
+        "content-length": "549",
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    "head_xml": {
+      "request": "HEAD https://storage.googleapis.com/<BUCKET>/<SRC>",
+      "status": 200,
+      "bodyBytes": 0,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
+        "content-length": "17",
+        "content-type": "text/plain",
+        "etag": "\"6ccf058bc3e481ef39d26b2aa010c0c5\"",
+        "x-goog-generation": "<GENERATION>",
+        "x-goog-hash": "md5=bM8Fi8Pkge850msqoBDAxQ==",
+        "x-goog-metageneration": "1"
+      }
+    },
+    "head_missing": {
+      "request": "HEAD /storage/v1/b/<BUCKET>/o/<MISSING>",
+      "status": 404,
+      "bodyBytes": 0,
+      "headers": {
+        "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
+        "content-type": "application/json; charset=UTF-8",
+        "vary": "X-Origin"
+      }
+    },
+    "copyTo_with_body": {
+      "request": "POST /storage/v1/b/<BUCKET>/o/<SRC>/copyTo/b/<BUCKET>/o/<DST> with {\"contentType\":\"application/octet-stream\",\"metadata\":{\"c\":\"3\"}}",
+      "sourceMetadata": {
+        "a": "1",
+        "b": "2",
+        "firebaseStorageDownloadTokens": "obs-src-token-123"
+      },
+      "status": 200,
+      "observedContentType": "application/octet-stream",
+      "observedMetadata": {
+        "c": "3"
+      },
+      "note": "Source custom metadata (a, b) and source firebaseStorageDownloadTokens are completely replaced when a metadata body is supplied."
+    }
+  }
+}
