@@ -355,6 +355,95 @@ it("keeps existing profile attributes when saving an unrelated edit", async () =
   const update = vi.mocked(auth.updateUser).mockReturnValueOnce(okAsync(user));
   fireEvent.click(ui.getByTestId("edit-save"));
   await vi.advanceTimersByTimeAsync(0);
-  expect(update.mock.lastCall?.[1]).toMatchObject(user);
+  expect(update.mock.lastCall?.[1]).toEqual({ localId: "current", email: "new@example.org" });
   expect(update.mock.lastCall?.[1]).not.toHaveProperty("deleteAttribute");
+});
+
+it("clears both contacts and preserves exact claim tokens", async () => {
+  const user = {
+    localId: "current",
+    email: "a@example.org",
+    phoneNumber: "+12345678900",
+    emailVerified: true,
+    customAttributes: '{"id":9007199254740993}',
+  };
+  vi.mocked(auth.listUsers).mockReturnValue(okAsync({ users: [user] }));
+  const ui = mount();
+  await vi.advanceTimersByTimeAsync(0);
+  fireEvent.click(ui.getByTestId("user-row-current").querySelector("button")!);
+  const update = vi.mocked(auth.updateUser).mockReturnValue(okAsync(user));
+  fireEvent.input(ui.getByTestId("edit-name"), { target: { value: "New" } });
+  fireEvent.click(ui.getByTestId("edit-save"));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(update.mock.lastCall?.[1]).toEqual({ localId: "current", displayName: "New" });
+  for (const field of ["email", "phone"])
+    fireEvent.input(ui.getByTestId("edit-" + field), { target: { value: "" } });
+  const raw = '{"id":9007199254740993,"role":"admin"}';
+  fireEvent.input(ui.getByTestId("edit-claims"), { target: { value: raw } });
+  fireEvent.click(ui.getByTestId("edit-save"));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(update.mock.lastCall?.[1]).toEqual({
+    localId: "current",
+    deleteAttribute: ["EMAIL"],
+    deleteProvider: ["phone"],
+    customAttributes: raw,
+  });
+});
+
+it("rejects invalid claims and sends only changed flags, password and cleared claims", async () => {
+  const user = { localId: "one", customAttributes: '{"role":true}' };
+  vi.mocked(auth.listUsers).mockReturnValue(okAsync({ users: [user] }));
+  const update = vi.mocked(auth.updateUser).mockReset().mockReturnValue(okAsync(user));
+  const ui = mount();
+  await vi.advanceTimersByTimeAsync(0);
+  fireEvent.click(ui.getByText("one"));
+  const save = async () => {
+    fireEvent.click(ui.getByTestId("edit-save"));
+    await vi.advanceTimersByTimeAsync(0);
+  };
+  await save();
+  for (const value of ["null", "true", "[]", "{"]) {
+    fireEvent.input(ui.getByTestId("edit-claims"), { target: { value } });
+    await save();
+  }
+  expect(update).not.toHaveBeenCalled();
+  fireEvent.input(ui.getByTestId("edit-claims"), { target: { value: "" } });
+  const editor = ui.getByTestId("user-editor");
+  fireEvent.click(editor.querySelector('input[type="checkbox"]')!);
+  await save();
+  expect(update.mock.lastCall?.[1]).toEqual({
+    localId: "one",
+    emailVerified: true,
+    customAttributes: "{}",
+  });
+  const password = editor.querySelector('input[type="password"]')!;
+  fireEvent.input(password, { target: { value: "secret1" } });
+  await save();
+  expect(update.mock.lastCall?.[1]).toEqual({ localId: "one", password: "secret1" });
+  expect(password).toHaveProperty("value", "");
+  fireEvent.input(password, { target: { value: "secret2" } });
+  fireEvent.click(ui.getByTestId("edit-save"));
+  fireEvent.input(password, { target: { value: "next" } });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(password).toHaveProperty("value", "next");
+});
+
+it("does not apply an old editor's save after switching users", async () => {
+  const users = [{ localId: "one" }, { localId: "two" }];
+  vi.mocked(auth.listUsers).mockReturnValue(okAsync({ users }));
+  const update = vi.mocked(auth.updateUser).mockReset().mockReturnValue(okAsync({}));
+  const ui = mount();
+  await vi.advanceTimersByTimeAsync(0);
+  fireEvent.click(ui.getByText("one"));
+  fireEvent.input(ui.getByTestId("edit-name"), { target: { value: "old" } });
+  const stale = ui.getByTestId("edit-save");
+  fireEvent.click(ui.getByText("two"));
+  fireEvent.click(ui.getByTestId("unsaved-discard"));
+  fireEvent.click(stale);
+  fireEvent.click(ui.getByTestId("edit-save"));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(update).not.toHaveBeenCalled();
+  fireEvent.input(ui.getByTestId("edit-name"), { target: { value: "new" } });
+  fireEvent.click(ui.getByTestId("edit-save"));
+  expect(update.mock.lastCall?.[1]).toEqual({ localId: "two", displayName: "new" });
 });

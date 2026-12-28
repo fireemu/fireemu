@@ -6,6 +6,7 @@ import { summarize, typeOf, type FieldType, type FsValue } from "./firestoreValu
 export type ValueNode = {
   /** The field name, or the index of an array element. */
   key: string;
+  raw: FsValue;
   type: FieldType;
   /** `integer` or `double` for numbers, which the wire tells apart. */
   numberKind?: "integer" | "double";
@@ -46,8 +47,9 @@ const nodeOf = (key: string, value: FsValue, depth: number, limits: TreeLimits):
   const entries = entriesOf(value);
   const numberKind: ValueNode["numberKind"] =
     "integerValue" in value ? "integer" : "doubleValue" in value ? "double" : undefined;
-  const base: Pick<ValueNode, "key" | "type" | "numberKind" | "reference" | "preview"> = {
+  const base: Pick<ValueNode, "raw" | "key" | "type" | "numberKind" | "reference" | "preview"> = {
     key,
+    raw: value,
     type,
     ...(numberKind ? { numberKind } : {}),
     ...("referenceValue" in value ? { reference: value.referenceValue } : {}),

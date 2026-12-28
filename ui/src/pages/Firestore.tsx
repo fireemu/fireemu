@@ -1,5 +1,5 @@
 import DatabasePicker from "../components/DatabasePicker";
-import { A, useNavigate, useParams, useSearchParams } from "@solidjs/router";
+import { A, useLocation, useNavigate, useParams, useSearchParams } from "@solidjs/router";
 import {
   createEffect,
   createMemo,
@@ -70,6 +70,7 @@ import {
   relativePath,
   summarize,
   toEditable,
+  toText as valueText,
   type EditableField,
   type FieldType,
   type FsDocument,
@@ -874,21 +875,19 @@ const DocumentView: Component<{
     const col = parentPath(props.path);
     if (!col) return;
     let qType: QueryValueType = "string";
-    let text = node.preview;
+    const text = valueText(node.raw);
     if (node.type === "number") {
       qType = node.numberKind === "integer" ? "integer" : "double";
     } else if (node.type === "boolean") {
       qType = "boolean";
     } else if (node.type === "null") {
       qType = "null";
-      text = "";
     } else if (node.type === "timestamp") {
       qType = "timestamp";
     } else if (node.type === "geopoint") {
       qType = "geopoint";
     } else if (node.type === "reference") {
       qType = "reference";
-      text = node.reference ?? node.preview;
     } else if (node.type === "bytes") {
       qType = "bytes";
     }
@@ -1156,6 +1155,7 @@ const CollectionView: Component<{
   rowUpdates: string[];
   onDeleted: () => void;
 }> = (props) => {
+  const location = useLocation();
   const navigate = useNavigate();
   const rowReadGuard = createRowReadGuard();
   const list = createPagedList(
@@ -1399,7 +1399,12 @@ const CollectionView: Component<{
           </AsyncButton>
         </Show>
       </FetchState>
-      <FirestoreQuery root={props.root} collection={props.path} db={props.db} />
+      <FirestoreQuery
+        search={location.search}
+        root={props.root}
+        collection={props.path}
+        db={props.db}
+      />
     </div>
   );
 };

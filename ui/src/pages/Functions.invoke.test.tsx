@@ -161,3 +161,60 @@ describe("Functions invoke identity", () => {
     expect(sentAuthorization()).toBe("Bearer manual");
   });
 });
+
+it("flushes a burst in one frame and cancels pending work", async () => {
+  const { logFrame } = await import("./Functions");
+  const request = vi.spyOn(window, "requestAnimationFrame").mockReturnValue(42);
+  const cancel = vi.spyOn(window, "cancelAnimationFrame");
+  try {
+    const flush = vi.fn();
+    const queue = logFrame(flush);
+    const lines = Array.from({ length: 1000 }, (_, i) => String(i));
+    for (const line of lines) queue.push(line);
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(flush).not.toHaveBeenCalled();
+    request.mock.calls[0]![0](0);
+    expect(flush).toHaveBeenCalledWith(lines, [], 1000, false);
+    queue.push("next");
+    expect(request).toHaveBeenCalledTimes(2);
+    queue.clear();
+    expect(cancel).toHaveBeenCalledWith(42);
+  } finally {
+    request.mockRestore();
+    cancel.mockRestore();
+  }
+});
+
+it("bounds queued lines and records even while animation frames are suspended", async () => {
+  const { logFrame } = await import("./Functions");
+  const request = vi.spyOn(window, "requestAnimationFrame").mockReturnValue(0);
+  const cancel = vi.spyOn(window, "cancelAnimationFrame");
+  try {
+    const flush = vi.fn();
+    const queue = logFrame(flush);
+    const record = {
+      project: "p",
+      codebase: "c",
+      runner: "r",
+      cursor: "1",
+      line: "x",
+      function: null,
+      invocationId: null,
+      truncated: false,
+    };
+    for (let i = 0; i < 4000; i++) queue.push(String(i), record);
+    request.mock.calls[0]![0](0);
+    expect(cancel).not.toHaveBeenCalled();
+    expect(flush.mock.calls[0]![0]).toHaveLength(2000);
+    expect(flush.mock.calls[0]![0][0]).toBe("2000");
+    expect(flush.mock.calls[0]![1]).toHaveLength(2000);
+    expect(flush.mock.calls[0]!.slice(2)).toEqual([4000, true]);
+    for (let i = 0; i < 2002; i++) queue.push(String(i), record);
+    request.mock.calls[1]![0](0);
+    expect(flush.mock.calls[1]![0]).toHaveLength(2002);
+    expect(flush.mock.calls[1]![1]).toHaveLength(2002);
+  } finally {
+    request.mockRestore();
+    cancel.mockRestore();
+  }
+});

@@ -222,11 +222,13 @@ const ObjectDetail: Component<{
       (e) => {
         if (e.status === 412) {
           setError(
-            "Object changed on the server since you started editing. Latest metadata reloaded; review and click Save again to apply.",
+            "Object changed on the server since you started editing. Review the latest metadata and reapply your edits.",
           );
-          void Promise.resolve(refetch()).then(() => {
-            const latest = m();
-            if (latest) {
+          setEditBase(null);
+          void Promise.resolve(refetch()).then((result) => {
+            const latest = result?.unwrapOr(null);
+            if (latest && editingMeta() && !editBase()) {
+              setMetaDraft(JSON.stringify(latest.metadata ?? {}, null, 2));
               setEditBase({
                 generation: latest.generation,
                 metageneration: latest.metageneration,
@@ -359,6 +361,7 @@ const ObjectDetail: Component<{
                   <AsyncButton
                     class="btn btn-primary"
                     testId="object-metadata-save"
+                    disabled={!editBase()}
                     onClick={saveMetadata}
                   >
                     {t("app.save")}

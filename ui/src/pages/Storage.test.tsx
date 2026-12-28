@@ -14,6 +14,7 @@ vi.mock("../api/storage", async (importOriginal) => ({
   getObject: vi.fn(),
   uploadObject: vi.fn(),
   downloadObject: vi.fn(),
+  patchObjectMetadata: vi.fn(),
 }));
 
 const info = (name: string, contentType = "text/plain", size = "5"): storage.ObjectInfo => ({
@@ -493,4 +494,51 @@ it("refreshes objects while preserving the upload path and stops on disposal", a
   } finally {
     vi.useRealTimers();
   }
+});
+
+it("refreshes the draft together with the generation after a conflict", async () => {
+  const old = info("docs/old", "application/octet-stream");
+  vi.mocked(storage.listObjects).mockReturnValue(okAsync({ items: [old] }));
+  vi.mocked(storage.getObject).mockReturnValue(okAsync(old));
+  vi.mocked(storage.patchObjectMetadata).mockReturnValue(
+    errAsync({ status: 412, message: "changed" }),
+  );
+  const ui = mount();
+  fireEvent.click(await ui.findByText("old"));
+  fireEvent.click(await ui.findByTestId("object-edit-metadata"));
+  vi.mocked(storage.getObject).mockReturnValue(
+    okAsync({ ...old, metadata: { external: "new" }, metageneration: "2" }),
+  );
+  fireEvent.click(ui.getByTestId("object-metadata-save"));
+  await waitFor(() =>
+    expect(
+      JSON.parse((ui.getByTestId("object-metadata-editor") as HTMLTextAreaElement).value),
+    ).toEqual({ external: "new" }),
+  );
+  fireEvent.click(ui.getByTestId("object-metadata-save"));
+  await waitFor(() =>
+    expect(storage.patchObjectMetadata).toHaveBeenLastCalledWith(
+      old.bucket,
+      old.name,
+      { external: "new" },
+      { ifGenerationMatch: "1", ifMetagenerationMatch: "2" },
+    ),
+  );
+});
+
+it("drops stale keys when the conflicting update cleared all metadata", async () => {
+  const old = info("docs/old", "application/octet-stream");
+  vi.mocked(storage.listObjects).mockReturnValue(okAsync({ items: [old] }));
+  vi.mocked(storage.getObject).mockReturnValue(okAsync({ ...old, metadata: { old: "key" } }));
+  vi.mocked(storage.patchObjectMetadata).mockReturnValue(
+    errAsync({ status: 412, message: "changed" }),
+  );
+  const ui = mount();
+  fireEvent.click(await ui.findByText("old"));
+  fireEvent.click(await ui.findByTestId("object-edit-metadata"));
+  vi.mocked(storage.getObject).mockReturnValue(okAsync({ ...old, metageneration: "2" }));
+  fireEvent.click(ui.getByTestId("object-metadata-save"));
+  await waitFor(() =>
+    expect(ui.getByTestId("object-metadata-editor")).toHaveProperty("value", "{}"),
+  );
 });

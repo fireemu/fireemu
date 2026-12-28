@@ -748,3 +748,76 @@ it("hides reload error banner when lastReload succeeded and shows backoff notice
   expect(flakyErr.textContent).toContain("Retrying with backoff.");
   expect(flakyErr.textContent).toContain("runner start timed out after 10s");
 });
+
+it("renders and scrolls once per log frame and counts unseen lines", async () => {
+  const ui = render(() => (
+    <Router>
+      <Route path="*" component={Functions} />
+    </Router>
+  ));
+  const box = await ui.findByTestId("function-logs");
+  const height = vi.fn(() => 100);
+  Object.defineProperty(box, "scrollHeight", { get: height });
+  const request = vi.spyOn(window, "requestAnimationFrame").mockReturnValue(42);
+  try {
+    for (let i = 0; i < 1000; i++) mocks.event?.({ kind: "log", line: String(i) });
+    expect(height).not.toHaveBeenCalled();
+    expect(request).toHaveBeenCalledTimes(1);
+    request.mock.calls[0]![0](0);
+    expect(height).toHaveBeenCalledTimes(1);
+    expect(box.textContent?.split("\n")).toHaveLength(1000);
+    box.scrollTop = 0;
+    fireEvent.scroll(box);
+    for (let i = 0; i < 3; i++) mocks.event?.({ kind: "log", line: "more" });
+    request.mock.calls[1]![0](0);
+    expect(ui.getByTestId("log-jump").textContent).toBe(t("functions.logsNewLines", { count: 3 }));
+  } finally {
+    request.mockRestore();
+  }
+});
+
+it.each(["overflow", "truncated"])("reports a log gap only after %s", async (reason) => {
+  const ui = render(() => (
+    <Router>
+      <Route path="*" component={Functions} />
+    </Router>
+  ));
+  await ui.findByTestId("timeline-owner");
+  const record = {
+    project: "demo-owner",
+    codebase: "a",
+    runner: "r",
+    cursor: "0",
+    line: "line",
+    invocationId: "7-1",
+    function: "consume",
+    truncated: false,
+  };
+  mocks.event?.({
+    kind: "snapshot",
+    project: "demo-owner",
+    generation: 1,
+    logs: [],
+    invocations: [{ eventId: "7", function: "consume", attempt: 1, outcome: "failed" }],
+    logRecords: [],
+    logScopes: [],
+  });
+  fireEvent.click(ui.getByTestId("event-timeline").querySelector("a")!);
+  const request = vi.spyOn(window, "requestAnimationFrame").mockReturnValue(42);
+  try {
+    const count = reason === "overflow" ? 2000 : 1;
+    for (let i = 0; i < count; i++)
+      mocks.event?.({ kind: "log", line: record.line, record: { ...record, cursor: String(i) } });
+    request.mock.calls[0]![0](0);
+    expect(ui.queryByTestId("timeline-log-gaps")).toBeNull();
+    mocks.event?.({
+      kind: "log",
+      line: record.line,
+      record: { ...record, cursor: "next", truncated: reason === "truncated" },
+    });
+    request.mock.calls[1]![0](0);
+    expect(ui.getByTestId("timeline-log-gaps")).toBeTruthy();
+  } finally {
+    request.mockRestore();
+  }
+});
