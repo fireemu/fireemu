@@ -1718,6 +1718,7 @@ test('a world that runs Functions is cloned only without them', native, async t 
   const source = await mkdtemp(join(tmpdir(), 'fireemu-clone-functions-'));
   t.after(() => rm(source, { recursive: true, force: true }));
   await writeFile(join(source, 'package.json'), JSON.stringify({ main: 'index.cjs' }));
+  await installFixtureExpress(source);
   await writeFile(join(source, 'index.cjs'), "const api=(req,res)=>res.end('ok');api.__endpoint={platform:'gcfv2',httpsTrigger:{}};module.exports={api};");
   await withTestWorld({ ...options, functionsSource: source, services: ['auth', 'firestore', 'functions'], clock: { timers: 'virtual' } }, async world => {
     await writeValue(world, 'items/shared', 'seed');
@@ -1737,6 +1738,7 @@ test('clones with Functions of their own run them on their own data, clock and p
   const source = await mkdtemp(join(tmpdir(), 'fireemu-clone-isolated-'));
   t.after(() => rm(source, { recursive: true, force: true }));
   await writeFile(join(source, 'package.json'), JSON.stringify({ main: 'index.cjs' }));
+  await installFixtureExpress(source);
   await writeFile(join(source, 'index.cjs'), `
 const documents = \`http://\${process.env.FIRESTORE_EMULATOR_HOST}/v1/projects/\${process.env.GCLOUD_PROJECT}/databases/(default)/documents\`;
 const copy = async () => {
