@@ -6,11 +6,10 @@
 #include <stdint.h>
 #include "pal.h"
 
-/* Exact-production refusal and index lookup errors take precedence over an empty result. */
-static inline uint32_t femu_match_ready(bool production, bool fields, bool positive, size_t rows)
-  _ensures(return == (production ? 1 : !fields ? 2 : !positive || !rows ? 3 : 0))
+/* Index lookup errors take precedence over an empty result. */
+static inline uint32_t femu_match_ready(bool fields, bool positive, size_t rows)
+  _ensures(return == (!fields ? 2 : !positive || !rows ? 3 : 0))
 {
-  if (production) return 1U;
   if (!fields) return 2U;
   return !positive || !rows ? 3U : 0U;
 }

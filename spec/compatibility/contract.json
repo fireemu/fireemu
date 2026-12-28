@@ -1067,7 +1067,7 @@
         },
         {
           "id": "FS-CLAIM-TEXT-INDEX",
-          "statement": "Firestore Enterprise validates text index definitions, serves explicit local build/failure/repair controls and finite deterministic lexical collection search; productionExact refuses unobserved search semantics.",
+          "statement": "Firestore Enterprise validates text index definitions, serves explicit local build/failure/repair controls and finite deterministic lexical collection search; productionExact serves text search with the same limitations.",
           "capabilities": [
             {
               "id": "FS-TEXT-VAL-1",

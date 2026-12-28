@@ -2746,12 +2746,8 @@ static Error search(const Env *env, const Json *options, femu_slice_t text, Row 
   size_t offset = wanted.offset, limit = wanted.limit, depth = wanted.depth;
   const Json *scores = wanted.scores;
   bool sort = wanted.sort;
-  const Json *fields = env->production_exact ? NULL : search_fields(env, (femu_slice_t){0});
-  uint32_t ready = femu_match_ready(env->production_exact, fields != NULL, query.positive, *n);
-  if (ready == 1U) {
-    *env->detail = "FS_TEXT_UNOBSERVED: lexical search and ranking have no recorded production equivalence; productionExact refuses execution";
-    return UNSUPPORTED;
-  }
+  const Json *fields = search_fields(env, (femu_slice_t){0});
+  uint32_t ready = femu_match_ready(fields != NULL, query.positive, *n);
   if (ready == 2U) return FEMU_SVC_ERR_FAILED_PRECONDITION;
   if (ready == 3U) { *n = 0; return FEMU_SVC_OK; }
   size_t bytes = 0;

@@ -729,6 +729,14 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_transform(void) {
   CHECK(femu_json_parse(femu_slice_from_cstr(matching), &arena, &entries) == FEMU_JSON_OK);
   CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", search, &body) == 200U);
   CHECK(fsc_has(body, "/book/a"));
+  svc.profile.kind = FEMU_PROFILE_STRICT;
+  for (int exact = 0; exact < 2; ++exact) {
+    svc.profile.production_exact = exact != 0;
+    CHECK(fsc_req(&svc, &arena, now, "POST", FSC_DOCS ":executePipeline", "", "owner", search, &body) == 200U);
+    CHECK(fsc_has(body, "/book/a"));
+  }
+  svc.profile.production_exact = false;
+  svc.profile.kind = FEMU_PROFILE_EMULATOR;
   /* M4: omitted queryScope defaults to COLLECTION; buildPolicy="manual" with omitted state defaults to CREATING. */
   const char *default_scope = "[{\"index\":{\"name\":\"projects/p1/databases/(default)/collectionGroups/book/indexes/words\",\"fields\":[{\"fieldPath\":\"title\",\"searchConfig\":{\"textSpec\":{\"indexSpecs\":[{\"indexType\":\"TOKENIZED\",\"matchType\":\"MATCH_GLOBALLY\"}]}}}]}}]";
   CHECK(femu_json_parse(femu_slice_from_cstr(default_scope), &arena, &entries) == FEMU_JSON_OK);

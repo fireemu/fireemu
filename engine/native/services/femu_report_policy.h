@@ -83,13 +83,21 @@ static inline uint32_t femu_report_field_action(uint32_t kind, bool present)
   return kind == 4U ? 1U : 2U;
 }
 
-/* Zero declines the route. An empty project or another slash is a malformed coverage request. */
-static inline uint16_t femu_report_coverage_action(bool matches, bool get, bool slash, size_t len, size_t fixed)
-  _ensures(return == (!matches ? 0 : !get || len <= fixed || slash ? 400 : 200))
+/* Accept project reports and explicit database reports only. */
+static inline uint16_t femu_report_coverage_action(bool matches, bool get, bool project, size_t segments, bool database)
+  _ensures(return == (!matches ? 0 : get && project && (segments == 4 || (segments == 6 && database)) ? 200 : 400))
 {
   if (!matches) return 0U;
-  if (!get || len <= fixed || slash) return 400U;
-  return 200U;
+  if (!get || !project) return 400U;
+  if (segments == 4U || (segments == 6U && database)) return 200U;
+  return 400U;
+}
+
+/* Shared file rules belong to the server project for diagnostics. */
+static inline bool femu_report_project(bool shared, bool server_project, bool own_database)
+  _ensures(return == (!shared || (server_project && own_database)))
+{
+  return !shared || (server_project && own_database);
 }
 
 /* Never expose a disabled account or treat an Auth read failure as a missing account. */

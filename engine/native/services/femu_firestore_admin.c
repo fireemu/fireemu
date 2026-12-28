@@ -4457,7 +4457,11 @@ bool femu_fs_admin_configure_indexes_counted(femu_services_t *svc,
     }
     const femu_json_val_t *fields = femu_json_object_get(idx, femu_slice_from_cstr("fields"));
     bool search = false;
-    size_t fn = fields != NULL && fields->kind == FEMU_JSON_ARRAY ? fields->u.array_val.count : 0U;
+    if (!fields || fields->kind != FEMU_JSON_ARRAY) {
+      ok = fsa_cfg_fail(err, err_cap, "%s: indexes[%zu]: Must contain \"fields\"", path, i);
+      break;
+    }
+    size_t fn = fields->u.array_val.count;
     for (size_t k = 0U; ok && k < fn; k++) {
       const femu_json_val_t *f = &fields->u.array_val.items[k];
       if (f->kind != FEMU_JSON_OBJECT) {
@@ -4470,7 +4474,7 @@ bool femu_fs_admin_configure_indexes_counted(femu_services_t *svc,
     if (ok && !search) {
       d.collection_group = fsa_strdup_slice(group);
       if (d.collection_group == NULL) ok = fsa_cfg_fail(err, err_cap, "%s: out of memory", path);
-      const char *shape = ok ? fsa_shape_refusal(&d, false) : NULL;
+      const char *shape = ok ? fsa_shape_refusal(&d, svc->profile.kind == FEMU_PROFILE_STRICT) : NULL;
       if (shape != NULL) ok = fsa_cfg_fail(err, err_cap, "%s: %s", path, shape);
     }
     size_t destination;

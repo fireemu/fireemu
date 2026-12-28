@@ -63,7 +63,6 @@ native/services/femu_fs_managed_export.c	me_decode_prop	64
 native/services/femu_fs_pipeline.c	binary_value	69
 native/services/femu_fs_pipeline.c	eval	184
 native/services/femu_fs_pipeline.c	reduce	40
-native/services/femu_fs_pipeline.c	search	40
 native/services/femu_fs_pipeline.c	transform	51
 native/services/femu_fs_pipeline.c	unary_value	60
 native/services/femu_fs_query.inc	fs_consume_query	96

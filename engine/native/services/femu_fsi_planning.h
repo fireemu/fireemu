@@ -13,9 +13,10 @@
 
 /* The reader runs first. A failed read without exhaustion yields an unplanned query even with no collection. */
 static inline uint32_t femu_fsi_plan_input(bool read, bool oom, size_t collection)
-  _ensures(return == (!read ? (oom ? 0 : 1) : collection == 0 ? 2 : 3))
+  _ensures(return == (oom ? 0 : !read ? 1 : collection == 0 ? 2 : 3))
 {
-  if (!read) return oom ? FEMU_FSI_INPUT_OOM : FEMU_FSI_INPUT_UNPLANNED;
+  if (oom) return FEMU_FSI_INPUT_OOM;
+  if (!read) return FEMU_FSI_INPUT_UNPLANNED;
   return collection == 0U ? FEMU_FSI_INPUT_KINDLESS : FEMU_FSI_INPUT_OK;
 }
 

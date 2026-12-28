@@ -1392,10 +1392,32 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_index_prefix_pict(void) {
   CHECK(failures == 0U);
 }
 
-/* An arena that runs out at any allocation of a merge makes the planner fail. It never yields another decision. A field
- * path that does not fit reads as one that does not parse, so a failure may also be FEMU_FS_PLAN_UNPLANNED. */
+/* An arena that runs out at any allocation of a merge makes the planner fail. */
 static FEMU_TEST_NOINLINE void test_strict_firestore_4_index_merge_exhausted_arena(void) {
+  {
+    femu_arena_t arena;
+    CHECK(femu_arena_init(&arena, 65536U));
+    femu_structured_query_t huge = {.order_count = SIZE_MAX};
+    femu_fs_plan_t plan;
+    CHECK(!femu_fs_index_plan(&huge, false, NULL, 0U, NULL, FEMU_FS_INDEX_POLICY_PRODUCTION, &arena, &plan));
+    CHECK(!arena.allocation_failed);
+    femu_arena_destroy(&arena);
+  }
+  const char *invalid[] = {"qx C|eq:a..b", "qx C||a..b:asc", "qx C|||sum:a..b", "qx C||||a..b"};
+  for (size_t i = 0; i < sizeof(invalid)/sizeof(*invalid); ++i) {
+    femu_arena_t arena;
+    CHECK(femu_arena_init(&arena, 65536U));
+    sf4_query_t q;
+    sf4_query_parse(&arena, &q, invalid[i]);
+    femu_fs_plan_t plan;
+    CHECK(femu_fs_index_plan(&q.q, q.aggregation, &q.agg, q.aggregation ? 1U : 0U, NULL,
+                             FEMU_FS_INDEX_POLICY_PRODUCTION, &arena, &plan));
+    CHECK(!arena.allocation_failed && plan.kind == FEMU_FS_PLAN_UNPLANNED);
+    femu_arena_destroy(&arena);
+  }
   static const sf4_row_t k_rows[] = {
+      {"", "qx C|eq:a||sum:b", "production", NULL},
+      {"", "qx C|eq:a|||embedding", "production", NULL},
       {SF4_POSTS "tags:contains,a:asc,createdAt:desc;" SF4_REST_B, SF4_ORDERED_Q("contains:tags"), "production",
        "merge qx C tags:contains,a:asc,createdAt:desc ; qx C b:asc,createdAt:desc"},
       {"", "qx C|" SF4_Q_F1, "production",
@@ -1418,8 +1440,12 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_index_merge_exhausted_are
       femu_arena_t a;
       CHECK(femu_arena_init_bounded(&a, limit, limit));
       femu_fs_plan_t plan;
-      bool planned = femu_fs_index_plan(&q.q, false, NULL, 0U, &view, FEMU_FS_INDEX_POLICY_PRODUCTION, &a, &plan);
-      if (planned && plan.kind != FEMU_FS_PLAN_UNPLANNED) {
+      bool planned = femu_fs_index_plan(&q.q, q.aggregation, &q.agg, q.aggregation ? 1U : 0U, &view, FEMU_FS_INDEX_POLICY_PRODUCTION, &a, &plan);
+      CHECK(planned == !a.allocation_failed);
+      if (planned) CHECK(plan.kind != FEMU_FS_PLAN_UNPLANNED);
+      if (planned && !k_rows[i].expect) {
+        complete = true;
+      } else if (planned) {
         char got[1024];
         sf4_render(&plan, got, sizeof(got));
         if (!sf4_matches(k_rows[i].expect, got)) fprintf(stderr, "arena of %zu bytes: %s\n", limit, got);
