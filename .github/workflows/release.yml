@@ -9,6 +9,8 @@ name: release
 # v0.38.1 recovery input instead reuses the verified artifacts from the original release run.
 # Recovery npm provenance identifies the recovery workflow SHA, not the original build SHA.
 on:
+  schedule:
+    - cron: '17 3 * * *'
   push:
     tags: ["v*"]
   workflow_dispatch:
@@ -120,6 +122,7 @@ jobs:
           retention-days: 1
 
   test:
+    if: github.event_name != 'schedule'
     needs: [ui]
     runs-on: ubuntu-latest
     steps:
@@ -203,6 +206,7 @@ jobs:
           retention-days: 3
 
   build:
+    if: github.event_name != 'schedule'
     needs: [plan, ui]
     strategy:
       fail-fast: true
@@ -297,6 +301,7 @@ jobs:
 
   # Compare binaries built under different paths on independent runners.
   reproducible:
+    if: github.event_name != 'schedule'
     needs: [plan, ui, build-linux-x64]
     runs-on: ubuntu-latest
     steps:
@@ -342,6 +347,7 @@ jobs:
   # profile of the same package is compared with production by `strict-production` below. The
   # npm SBOM of that installation is attached to the release next to the engine SBOM.
   verify-artifact:
+    if: github.event_name != 'schedule'
     needs: [plan, build-linux-x64]
     runs-on: ubuntu-latest
     steps:
@@ -497,6 +503,11 @@ jobs:
           npm ci --prefix conformance/task-queue-functions/functions --ignore-scripts --no-audit --no-fund
           # The AUTH-TENANT-BLOCKING blocking fixture's Functions dependencies, served by the daemon.
           npm ci --prefix conformance/src/auth-tenant-blocking/function --ignore-scripts --no-audit --no-fund
+      - name: Smoke test the installed firebase.json Functions runner
+        if: matrix.group == 'rest'
+        env:
+          FIREEMU_BIN: ${{ steps.install.outputs.dir }}/node_modules/@fireemu/linux-x64/bin/fireemu
+        run: python3 engine/test/differential/functions_sdk_runtime.py "$FIREEMU_BIN" conformance/node_modules --firebase-json
       - name: verify RTDB namespace timeout cleanup
         run: sudo env PATH="$PATH" HOME="$HOME" node conformance/src/rtdb-namespace-probe.mjs --out strict-namespace-probe
       - name: pinned OpenSSL for the frozen federation certificate fixtures
@@ -527,6 +538,7 @@ jobs:
           retention-days: 3
 
   test-asan:
+    if: github.event_name != 'schedule'
     needs: [plan]
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -538,8 +550,30 @@ jobs:
         run: |
           FEMU_SUITES_JOBS="$(nproc)" make -C engine -j"$(nproc)" test-asan
 
-  publish:
+  release-checks:
+    if: github.event_name != 'schedule'
     needs: [plan, build-linux-x64, build, test, test-asan, verify-artifact, reproducible, strict-production]
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    steps:
+      - name: Require successful main checks for the release commit
+        if: needs.plan.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for workflow in ci.yml formal-verification.yml; do
+            result=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "$workflow" --commit "$GITHUB_SHA" \
+              --branch main --event push --limit 1 --json conclusion,status,headSha)
+            jq -e --arg sha "$GITHUB_SHA" '.[0] | .headSha == $sha and .status == "completed" and .conclusion == "success"' <<<"$result" || {
+              echo "::error::$workflow has no successful latest main push run for $GITHUB_SHA"
+              exit 1
+            }
+          done
+
+  publish:
+    if: github.event_name != 'schedule'
+    needs: [release-checks, plan, build-linux-x64, build, test, test-asan, verify-artifact, reproducible, strict-production]
     runs-on: ubuntu-latest
     environment: npm-release
     permissions:
@@ -815,3 +849,17 @@ jobs:
           gh release view v0.38.1 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 && exit 1
           gh release create v0.38.1 --repo "$GITHUB_REPOSITORY" --verify-tag --title "Fireemu 0.38.1" \
             --notes-file dist/release-notes.md dist/fireemu-* dist/SHA256SUMS dist/recovery-provenance.txt
+
+  nightly-failure:
+    needs: [strict-production]
+    if: github.event_name == 'schedule' && failure()
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Report failed nightly run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh issue create --repo "$GITHUB_REPOSITORY" --title "Nightly strict-production failed ($GITHUB_SHA)" \
+            --body "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"

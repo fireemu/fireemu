@@ -111,7 +111,7 @@ EOF
     output=$(run_tlc "$name" "$workers") || rc=$?
   else
     variant=${label#"$name."}
-    output=$(run_tlc_expect_violation "$name" "$variant" "$expected" "$workers") || rc=$?
+    output=$(run_tlc_expect_violation "$name" "$variant" "$expected") || rc=$?
   fi
   printf '%s\n' "$output"
   if [ "$rc" -ne 0 ]; then return "$rc"; fi
@@ -166,9 +166,8 @@ run_tlc_expect_violation() {
   name=$1
   variant=$2
   invariant=$3
-  workers=$4
   rc=0
-  out=$(tlc "$name-$variant" -tool -workers "$workers" -metadir "$TLC_SCRATCH/meta-$name-$variant" \
+  out=$(tlc "$name-$variant" -tool -workers 1 -metadir "$TLC_SCRATCH/meta-$name-$variant" \
     -config "verification/tla/$name.$variant.cfg" "verification/tla/$name.tla" 2>&1) || rc=$?
   if [ "$rc" -ne 12 ] || ! printf '%s\n' "$out" | python3 scripts/tla-cache-key.py expect-violation "$invariant"; then
     printf '%s\n' "$out"
@@ -184,7 +183,7 @@ schedule_tlc_violation() {
   variant=$2
   invariant=$3
   femu_schedule "$name.$variant" - run_tlc_with_receipt "$name.$variant" "$name" \
-    "verification/tla/$name.$variant.cfg" negative "$TLC_WORKERS_LIGHT" "$invariant"
+    "verification/tla/$name.$variant.cfg" negative 1 "$invariant"
 }
 
 FEMU_SUMMARY_RE='^tla-summary:'

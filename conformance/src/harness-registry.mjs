@@ -571,10 +571,12 @@ export const gitDataReader = (commit) => (path) =>
  * The conformance/src files a module comes from: itself and, transitively, every file it imports
  * with a relative specifier (static, re-exported or a dynamic import of a literal), read through
  * `read` (a path under conformance/). A dynamic import of a computed specifier throws, a JSON module
- * is a leaf that is listed and not parsed, and bare and node: specifiers are dependencies, not sources.
+ * and a literal URL relative to import.meta.url are byte-compared leaves. Bare and node: specifiers
+ * are dependencies, not sources.
  */
 export function importClosure(module, read) {
   const found = new Set();
+  const leaves = new Set();
   const pending = [module];
   while (pending.length > 0) {
     const file = pending.pop();
@@ -584,6 +586,25 @@ export function importClosure(module, read) {
       if (node === null || typeof node !== "object") return;
       if (node.type === "ImportExpression" && typeof node.source.value !== "string")
         throw new Error(`${file}: a dynamic import of a computed specifier cannot be followed`);
+      if (node.type === "NewExpression" && node.callee.name === "URL") {
+        const [arg, base] = node.arguments;
+        if (
+          base?.object?.type === "MetaProperty" &&
+          (base.computed ? base.property.value : base.property.name) === "url"
+        ) {
+          const path = arg.value;
+          if (typeof path !== "string" || !path || /[\s:?#%\\]/.test(path) || path.startsWith("/"))
+            throw new Error(`${file}: unresolved URL relative to import.meta.url`);
+          const target = posix.join(posix.dirname(file), path);
+          if (
+            target === ".." ||
+            target.startsWith("../") ||
+            typeof read(`src/${target}`) !== "string"
+          )
+            throw new Error(`${file}: missing URL target ${target}`);
+          leaves.add(target);
+        }
+      }
       const source = node.source?.value;
       if (typeof source === "string" && source.startsWith(".")) {
         const target = posix.normalize(posix.join(posix.dirname(file), source));
@@ -598,7 +619,7 @@ export function importClosure(module, read) {
     if (typeof text !== "string") throw new Error(`${file} is missing`);
     visit(parse(text, { ecmaVersion: "latest", sourceType: "module" }));
   }
-  return [...found].toSorted();
+  return [...found.union(leaves)].toSorted();
 }
 
 // ---- the acceptance rule -----------------------------------------------------------------------

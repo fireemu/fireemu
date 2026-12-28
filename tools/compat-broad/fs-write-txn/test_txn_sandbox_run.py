@@ -198,3 +198,69 @@ def test_legacy_shared_lock_prevents_any_recording(tmp_path):
         )
     assert calls == [] and len(ledger.read_text().splitlines()) == 1
     assert not (tmp_path / "sandbox-locks/fireemu-oracle-sbx.lock").exists()
+
+
+def cost(value, attempt="a", outcome="reserved", **extra):
+    return {"taskId": runner.TASK_ID, "project": runner.contract.PROJECT,
+            "attemptId": attempt, "estimatedUsd": value, "outcome": outcome, **extra}
+
+
+def spent(rows):
+    return round(runner.TASK_LIMIT_USD - runner._remaining_task_budget(rows, .01), 8)
+
+
+def test_budget_keeps_peak_once():
+    rows = [cost(.05), cost(.05, outcome="stopped-needs-review"),
+            {"taskId": runner.TASK_ID, "project": runner.contract.PROJECT, "attemptId": "a",
+             "event": "cleanup-verified", "estimatedUsd": 0},
+            cost(.05, "b"), cost(.05, "b", "needs-recovery"),
+            cost(.07, "b", recoveryEstimatedUsd=.02),
+            cost(.07, "b", "recovered-exact-name", recoveryEstimatedUsd=.02)]
+    for i, value in enumerate([.05, .05, .01, .01, .01, .01, .01, .01]):
+        rows.append(cost(value, str(i)))
+        if i == 5:
+            rows += [cost(value, str(i), "stopped-needs-review"),
+                     cost(value, str(i), "recovered-saved-evidence-no-send-v1")]
+        else:
+            rows.append(cost(value, str(i), "recorded"))
+    assert len(rows) == 24
+    latest = {row["attemptId"]: row["estimatedUsd"] for row in rows}
+    assert sum(latest.values()) == pytest.approx(.23)
+    assert sum(r["estimatedUsd"] for r in rows) == pytest.approx(.67)
+    assert spent(rows) == spent(reversed(rows)) == .28
+    with pytest.raises(ValueError, match="budget exceeded"):
+        runner._remaining_task_budget(rows, 9.73)
+
+
+@pytest.mark.parametrize("scope,reverse,duplicate", [
+    ("own", False, True), ("own", True, False), ("project", True, True),
+    ("taskId", False, False), ("project", False, False), ("taskId", True, True),
+])
+def test_budget_scope(scope, reverse, duplicate):
+    rows = [cost(.05), cost(.09, outcome="started"), cost(.01, outcome="recorded")]
+    if duplicate:
+        rows.append(cost(.05))
+    if scope != "own":
+        for row in rows:
+            row[scope] = "other"
+    assert spent(reversed(rows) if reverse else rows) == (.09 if scope == "own" else 0)
+
+
+def test_budget_recovery_and_unknown():
+    recovery = cost(.07, recoveryPacketId="r", recoveryEstimatedUsd=.02)
+    assert spent([cost(.05), recovery, recovery]) == .07
+    assert spent([cost(.05), cost(.02, outcome="recovery"), cost(.03, outcome="additional-approved")]) == .10
+    assert spent([cost(.05), cost(.02, outcome="future"), cost(.01, None)]) == .08
+    assert spent([cost(.05), cost(.01, outcome="cleanup-verified", additionalApprovedUsd=.03)]) == .08
+    for bad in [-1, float("nan"), True, "1"]:
+        with pytest.raises(ValueError):
+            spent([cost(.05, additionalApprovedUsd=bad)])
+
+
+def test_budget_legacy_status_and_unlinked_rows():
+    for key in ("event", "status"):
+        row = cost(.04)
+        del row["outcome"]
+        row[key] = "started"
+        assert spent([row, cost(.02)]) == .04
+    assert spent([cost(.05, None), cost(.03, None)]) == .08

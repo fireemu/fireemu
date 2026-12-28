@@ -2803,6 +2803,33 @@ test("a JSON module a hop's export imports counts as bytes, identical or refused
   );
 });
 
+test("a file read through import.meta.url counts as bytes, identical or refused", () => {
+  const modules = {
+    "src/m.mjs":
+      'const dep = readFileSync(new URL("./hash-vectors.json", import.meta.url));\nexport const X = dep;\n',
+    "src/hash-vectors.json": '{"n": 1}\n',
+  };
+  const inputs = {
+    ...todayInputs,
+    data: (p) => modules[p] ?? DATA,
+    committed: (p) => modules[p] ?? DATA,
+  };
+  const run = (changed) =>
+    exportProblems(exportHop("scheme"), changed, {
+      currentInputs: inputs,
+      dataReader: (commit) => (path) =>
+        Object.hasOwn(changed[commit] ?? {}, path) ? changed[commit][path] : inputs.data(path),
+    });
+  assert.deepEqual(run({}), []);
+  const found = run({ [REC]: { "src/hash-vectors.json": '{"n": 2}\n' } });
+  assert.equal(found.length, 1);
+  assert.match(found[0], /hash-vectors\.json is not the same at/);
+  assert.match(
+    run({ [REC]: { "src/hash-vectors.json": undefined } }).join("\n"),
+    /hash-vectors\.json is not the same at/,
+  );
+});
+
 test("a computed dynamic import in a module an export comes from refuses the hop", () => {
   const modules = {
     "src/m.mjs": 'const p = "./dep.mjs";\nexport const X = (await import(p)).X;\n',

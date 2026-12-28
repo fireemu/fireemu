@@ -107,3 +107,17 @@ jobs:
             engine/build/fuzz/artifacts/
             engine/build/fuzz/*.log
           if-no-files-found: warn
+
+  nightly-failure:
+    needs: [replay, explore]
+    if: github.event_name == 'schedule' && failure()
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Report failed nightly run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh issue create --repo "$GITHUB_REPOSITORY" --title "Nightly fuzz failed ($GITHUB_SHA)" \
+            --body "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"

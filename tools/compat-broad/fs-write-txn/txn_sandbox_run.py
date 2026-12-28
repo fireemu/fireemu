@@ -35,20 +35,29 @@ def _save_private(path, value):
 def _remaining_task_budget(rows, estimate):
     if not isinstance(estimate, (int, float)) or not math.isfinite(estimate) or estimate <= 0:
         raise ValueError("finite positive sandbox estimate required")
-    latest = {}
-    unlinked = 0.0
+    peaks = {}
+    additional = 0.0
+    lifecycle = {"reserved", "started", "recorded", "finished", "cleanup-verified",
+                 "needs-recovery", "stopped-needs-review", "recovered-exact-name",
+                 "recovered-saved-evidence-no-send-v1", "failed", "prepared", "recovered"}
     for row in rows:
-        if row.get("taskId") != TASK_ID:
+        if row.get("taskId") != TASK_ID or row.get("project") != contract.PROJECT:
             continue
         value = row.get("estimatedUsd")
-        if not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
-            raise ValueError("invalid FS-TRANSACTION sandbox ledger cost")
+        extra = row.get("additionalApprovedUsd", 0)
+        for amount in (value, extra):
+            if type(amount) not in (int, float) or not math.isfinite(amount) or amount < 0:
+                raise ValueError("invalid FS-TRANSACTION sandbox ledger cost")
+        additional += extra
         attempt = row.get("attemptId")
-        if attempt:
-            latest[attempt] = value
+        status = row.get("outcome", row.get("event", row.get("status")))
+        # Recovery reservations already include recoveryEstimatedUsd in the cumulative estimate.
+        # Standalone charges and unknown events cannot safely be folded into a reservation.
+        if attempt and status in lifecycle:
+            peaks[attempt] = max(peaks.get(attempt, 0), value)
         else:
-            unlinked += value
-    spent = unlinked + sum(latest.values())
+            additional += value
+    spent = additional + sum(peaks.values())
     if spent + estimate > TASK_LIMIT_USD + 1e-9:
         raise ValueError("FS-TRANSACTION sandbox budget exceeded")
     return TASK_LIMIT_USD - spent
