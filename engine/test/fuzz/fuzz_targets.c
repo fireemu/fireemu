@@ -2110,15 +2110,13 @@ static int fuzz_one(const uint8_t *data, size_t size) {
   size_t rlen = size - off;
   bool is_index = rlen == 0U || (rlen == 10U && memcmp(rel, "index.html", 10U) == 0);
   bool refused = !is_index && ((rlen == 15U && memcmp(rel, "fireemu-ui.json", 15U) == 0) || uip_has_dotdot(rel, rlen));
-  size_t last = 0U;
-  for (size_t i = 0U; i < rlen; i++) {
-    if (rel[i] == '/') last = i + 1U;
-  }
-  bool dotted = memchr(rel + last, '.', rlen - last) != NULL;
-  femu_ui_path_class_t want = is_index ? FEMU_UI_PATH_INDEX
-                              : refused ? FEMU_UI_PATH_REFUSED
-                              : dotted  ? FEMU_UI_PATH_FILE_ONLY
-                                        : FEMU_UI_PATH_FILE_OR_ROUTE;
+  bool is_assets = rlen >= 7U && (rel[0] == 'a' || rel[0] == 'A') && memcmp(rel + 1U, "ssets/", 6U) == 0;
+  bool file_only = !is_index && !refused &&
+                   (is_assets || rel[0] == '.' || (memchr(rel, '/', rlen) == NULL && memchr(rel, '.', rlen) != NULL));
+  femu_ui_path_class_t want = is_index    ? FEMU_UI_PATH_INDEX
+                              : refused   ? FEMU_UI_PATH_REFUSED
+                              : file_only ? FEMU_UI_PATH_FILE_ONLY
+                                          : FEMU_UI_PATH_FILE_OR_ROUTE;
   FUZZ_REQUIRE(cls == want);
   /* Resolution against the embedded bundle. */
   size_t index = (size_t)-1;
