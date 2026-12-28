@@ -492,6 +492,10 @@ static uint16_t s2_send_body(s2_env_t *s, int64_t now, const char *method, const
   CHECK(femu_test_storage_serve(&s->e.svc, &req, femu_slice_from_cstr("demo-app"), femu_i128_from_sec_nanos(now, 0U),
                                  &s->e.arena, &g_s2.status, &reason, &g_s2.ct, g_s2.h, S2_MAX_HEADERS, &g_s2.n, &g_s2.body, true));
   CHECK(reason != NULL);
+  if (g_s2.status == 402U) CHECK(strcmp(reason, "Payment Required") == 0);
+  if (g_s2.status == 409U) CHECK(strcmp(reason, "Conflict") == 0);
+  if (g_s2.status == 416U) CHECK(strcmp(reason, "Range Not Satisfiable") == 0);
+  if (g_s2.status == 503U) CHECK(strcmp(reason, "Service Unavailable") == 0);
   return g_s2.status;
 }
 
@@ -1369,6 +1373,27 @@ static FEMU_TEST_NOINLINE void test_strict_storage2_signed_url_accepts(void) {
   s2_env_t s;
   s2_url_t u;
   s2_open_with_key(&s);
+  const s2_hdr_t hashes[] = {{"content-md5", "XUFAKrxLKna5cZ2REBfFkg=="}, {"x-goog-hash", "crc32c=mnG7TA=="},
+                             {"x-goog-hash", "md5=XUFAKrxLKna5cZ2REBfFkg=="}};
+  for (unsigned i = 0; i < 3; i++) {
+    const s2_hdr_t host = {"host", S2_HOST};
+    const s2_hdr_t signed_headers[] = {i == 0 ? hashes[i] : host, i == 0 ? host : hashes[i]};
+    const s2_hdr_t sent[] = {{"authorization", NULL}, hashes[i]};
+    const char *name = i == 0 ? "md5" : i == 1 ? "crc" : "goog-md5";
+    s2_sign(&u, &g_s2_key, S2_EMAIL, "PUT", name, S2_DATE, "3600", signed_headers, 2U);
+    CHECK(s2_put(&s, u.target, sent, 2U, "world") == 400U);
+    CHECK(s2_body_has("<Code>BadDigest</Code>") && !s2_exists(&s, name));
+    CHECK(s2_put(&s, u.target, sent, 2U, "hello") == 200U);
+  }
+  const s2_hdr_t malformed[] = {{"host", S2_HOST}, {"x-goog-hash", "crc32c=bad"}};
+  const s2_hdr_t bad_sent[] = {{"authorization", NULL}, malformed[1]};
+  s2_sign(&u, &g_s2_key, S2_EMAIL, "PUT", "bad-crc", S2_DATE, "3600", malformed, 2U);
+  CHECK(s2_put(&s, u.target, bad_sent, 2U, "hello") == 400U);
+  CHECK(s2_body_has("<Code>BadDigest</Code>") && !s2_exists(&s, "bad-crc"));
+  const s2_hdr_t head_host[] = {{"host", S2_HOST}};
+  s2_sign(&u, &g_s2_key, S2_EMAIL, "HEAD", "md5", S2_DATE, "3600", head_host, 1U);
+  CHECK(s2_send(&s, "HEAD", u.target, k_s2_anonymous, 1U) == 200U);
+  CHECK(s2_send(&s, "GET", u.target, k_s2_anonymous, 1U) == 403U);
   s2_signed_put(&u, "up/a.png");
   CHECK(s2_put(&s, u.target, k_s2_sent, 3U, "png!") == 200U);
   CHECK(s2_exists(&s, "up/a.png"));
@@ -1856,6 +1881,99 @@ static FEMU_TEST_NOINLINE void test_strict_storage2_xml_signed_read(void) {
   s2_env_t s;
   s2_open(&s, false, SS_ALLOW_ALL);
   ss_seed(&s.e, SS_BUCKET, "a.txt");
+  static const char *const urls[] = {
+      "/storage/v1/b/" SS_BUCKET "/o/a.txt",
+      "/storage/v1/b/" SS_BUCKET "/o/a.txt?alt=media",
+      "/download/storage/v1/b/" SS_BUCKET "/o/a.txt?alt=media",
+      "/" SS_BUCKET "/a.txt",
+      "/" SS_BUCKET "/a.txt?GoogleAccessId=sa%40demo-app.iam.gserviceaccount.com&Expires=1788004860&Signature=abc",
+      "/v0/b/" SS_BUCKET "/o/a.txt?alt=media"};
+  for (unsigned profile = 0; profile < 2; profile++) {
+    femu_profile_set(&s.e.svc.profile, profile ? FEMU_PROFILE_EMULATOR : FEMU_PROFILE_STRICT);
+    for (size_t i = 0; i < sizeof(urls) / sizeof(urls[0]); i++) {
+      for (unsigned range = 0; range < 2; range++) {
+        const s2_hdr_t hdr[] = {{"range", "bytes=1-2"}, {"authorization", NULL}};
+        const s2_hdr_t *h = hdr + (1U - range);
+        size_t count = range + (i == 4U);
+        uint16_t status = s2_send(&s, "GET", urls[i], h, count);
+        CHECK(status == 200U || status == 206U);
+        s2_answer_t get = g_s2;
+        CHECK(s2_send(&s, "HEAD", urls[i], h, count) == status);
+        /* The transport suppresses the body after computing Content-Length. */
+        CHECK(g_s2.body.len == get.body.len && g_s2.n == get.n);
+        CHECK(g_s2.ct && get.ct && strcmp(g_s2.ct, get.ct) == 0);
+        for (size_t j = 0; j < get.n; j++) {
+          CHECK(femu_slice_eq(g_s2.h[j].name, get.h[j].name));
+          CHECK(femu_slice_eq(g_s2.h[j].value, get.h[j].value));
+        }
+      }
+    }
+  }
+  CHECK(s2_send_body(&s, S2_START, "PATCH", "/v0/b/" SS_BUCKET "/o/missing", NULL, 0, "{}", 2) == 404U);
+  femu_profile_set(&s.e.svc.profile, FEMU_PROFILE_STRICT);
+  CHECK(s2_send(&s, "HEAD", "/storage/v1/b/" SS_BUCKET "/o/missing", NULL, 0) == 404U);
+  CHECK(s2_send(&s, "HEAD", "/storage/v1/b/" SS_BUCKET "/o/a.txt?ifGenerationMatch=0", NULL, 0) == 412U);
+  CHECK(s2_send(&s, "HEAD", "/" SS_BUCKET "/a.txt", k_s2_anonymous, 1U) == 403U);
+  CHECK(s2_send(&s, "HEAD", "/v0", NULL, 0) == 501U);
+  CHECK(s2_send(&s, "HEAD", "/v0/b/" SS_BUCKET "/o", NULL, 0) == 501U);
+  CHECK(s2_send(&s, "HEAD", "/storage/v1/b/" SS_BUCKET "/o", NULL, 0) == 501U);
+  CHECK(s2_send(&s, "HEAD", "/storage/v1/b/" SS_BUCKET "/o/a.txt/acl", NULL, 0) == 501U);
+  CHECK(s2_send(&s, "HEAD", "/b/" SS_BUCKET "/o/a.txt", NULL, 0) == 200U);
+  const s2_hdr_t browser[] = {{"origin", S2_ORIGIN}};
+  s.e.svc.profile.storage_cors_unlisted_none = true;
+  CHECK(s2_send(&s, "HEAD", urls[5], browser, 1U) == 200U && s2_cors_count() == 0U);
+  s.e.svc.profile.storage_cors_unlisted_none = false;
+  femu_arena_t original = s.e.arena;
+  CHECK(femu_arena_init_bounded(&s.e.arena, 4096U, 4096U));
+  CHECK(s2_send(&s, "HEAD", urls[0], NULL, 0U) == 500U && s.e.arena.allocation_failed);
+  femu_arena_destroy(&s.e.arena);
+  s.e.arena = original;
+  const char *attrs = "{\"metadata\":{\"old\":\"source-only\",\"firebaseStorageDownloadTokens\":\"old-token\"},\"cacheControl\":\"private\"}";
+  CHECK(s2_send_body(&s, S2_START, "PATCH", "/storage/v1/b/" SS_BUCKET "/o/a.txt", NULL, 0, attrs, strlen(attrs)) == 200U);
+  const char *copies[] = {"", "{}", "{\"contentType\":\"text/plain\"}", "{\"metadata\":{}}", "{\"metadata\":{\"new\":\"yes\"}}"};
+  for (unsigned rewrite = 0; rewrite < 2; rewrite++) {
+    const char *url = rewrite ? "/storage/v1/b/" SS_BUCKET "/o/a.txt/rewriteTo/b/" SS_BUCKET "/o/dst"
+                              : "/storage/v1/b/" SS_BUCKET "/o/a.txt/copyTo/b/" SS_BUCKET "/o/dst";
+    CHECK(s2_send_body(&s, S2_START, "POST", url, NULL, 0, "{", 1) == 200U);
+    CHECK(s2_body_has("source-only") && s2_body_has("old-token"));
+    for (size_t i = 0; i < sizeof(copies) / sizeof(copies[0]); i++) {
+      CHECK(s2_send_body(&s, S2_START, "POST", url, NULL, 0, copies[i], strlen(copies[i])) == 200U);
+      CHECK(s2_body_has("source-only") == (i < 2));
+      CHECK(s2_body_has("old-token") == (i < 2));
+      CHECK(s2_body_has("\"yes\"") == (i == 4));
+    }
+  }
+  const char *buckets[] = {
+      "{\"name\":\"go-one\",\"lifecycle\":{}}", "{\"name\":\"go-two\",\"lifecycle\":{\"rule\":[]}}",
+      "{\"name\":\"go-bad\",\"lifecycle\":{\"rule\":[{}]}}", "{\"name\":\"go-null\",\"lifecycle\":{\"rule\":null}}",
+      "{\"name\":\"go-extra\",\"lifecycle\":{\"rule\":[],\"other\":true}}", "{\"name\":\"go-other\",\"lifecycle\":{\"other\":[]}}",
+      "{\"name\":\"go-unknown\",\"unknown\":{}}", "{\"name\":\"go-array\",\"lifecycle\":[]}"};
+  for (size_t i = 0; i < sizeof(buckets) / sizeof(buckets[0]); i++)
+    CHECK(s2_send_body(&s, S2_START, "POST", "/storage/v1/b?project=demo-app", NULL, 0, buckets[i], strlen(buckets[i])) == (i < 2 ? 200U : 400U));
+  CHECK(s2_send_body(&s, S2_START, "POST", "/storage/v1/b?project=demo-app", NULL, 0, buckets[0], strlen(buckets[0])) == 409U);
+  const s2_hdr_t beyond[] = {{"range", "bytes=100-200"}};
+  CHECK(s2_send(&s, "HEAD", urls[1], beyond, 1U) == 416U);
+  femu_http1_req_t shared = {0};
+  shared.method = femu_slice_from_cstr("HEAD");
+  const char *paths[] = {urls[0], "/v0/b/" SS_BUCKET "/o/a.txt", "/download/storage/v1/b/" SS_BUCKET "/o/a.txt",
+                         "/storage/v1/b/" SS_BUCKET "/o", "/upload/storage/v1/b/" SS_BUCKET "/o/a.txt", "/v0"};
+  for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+    shared.path_raw = femu_slice_from_cstr(paths[i]);
+    CHECK(femu_storage_request_needs_storage_handler(&s.e.svc, &shared, &s.e.arena) == (i < 3));
+  }
+  static const char payload[512 * 1024] = {0};
+  s.e.svc.profile.storage_spill_object_bytes = 0;
+  CHECK(s2_send_body(&s, S2_START, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=media&name=bulky",
+                     NULL, 0, payload, sizeof(payload)) == 200U);
+  size_t before = s.e.arena.total_used;
+  CHECK(s2_send(&s, "GET", "/storage/v1/b/" SS_BUCKET "/o?prefix=bulky", NULL, 0) == 200U);
+  CHECK(s2_body_has("bulky") && s.e.arena.total_used - before < sizeof(payload));
+  char large[8300];
+  memset(large, 'a', sizeof(large));
+  memcpy(large, "{\"metadata\":{\"k\":\"", 18);
+  memcpy(large + sizeof(large) - 4, "\"}}", 4);
+  CHECK(s2_send_body(&s, S2_START, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=resumable&name=big",
+                     NULL, 0, large, strlen(large)) == 400U);
   CHECK(s2_signed_get(&s, S2_START, "20260829T120000Z", "3600") == 200U && s2_body_is("hello"));
   CHECK(s2_signed_get(&s, S2_START, "20260829T100000Z", "60") == 400U);
   CHECK(s2_body_has("<Code>ExpiredToken</Code>") && !s2_body_has("hello"));

@@ -2833,20 +2833,20 @@ static FEMU_TEST_NOINLINE void test_mut_storage_tokens_and_routes(void) {
   CHECK(sp_text(&w, "GET", "/storage/v1/b/b1/o/tk", strcmp(gen, "9") == 0 ? "generation=8" : "generation=9", NULL, NULL,
                 NULL) == 404U);
 
-  /* A copy naming custom metadata starts from it and drops the source's tokens; an empty map keeps the tokens only. */
+  /* An explicit metadata field never carries forward source tokens. */
   CHECK(sp_text(&w, "POST", "/upload/storage/v1/b/b1/o", "uploadType=media&name=cs", NULL, "text/plain", "s") == 200U);
   CHECK(sp_text(&w, "PUT", "/storage/v1/b/b1/o/cs", "", NULL, "application/json",
                 "{\"metadata\":{\"k\":\"v\",\"firebaseStorageDownloadTokens\":\"tok\"}}") == 200U);
   CHECK(sp_body_has(&w, "\"metadata\":{\"k\":\"v\",\"firebaseStorageDownloadTokens\":\"tok\"}"));
   CHECK(sp_text(&w, "POST", "/storage/v1/b/b1/o/cs/copyTo/b/b1/o/c1", "", NULL, "application/json",
                 "{\"metadata\":{}}") == 200U);
-  CHECK(sp_body_has(&w, "\"metadata\":{\"firebaseStorageDownloadTokens\":\"tok\"}"));
+  CHECK(!sp_body_has(&w, "firebaseStorageDownloadTokens") && !sp_body_has(&w, "\"k\":\"v\""));
   CHECK(sp_text(&w, "POST", "/storage/v1/b/b1/o/cs/copyTo/b/b1/o/c2", "", NULL, "application/json",
                 "{\"metadata\":{\"n\":\"1\"}}") == 200U);
   CHECK(sp_body_has(&w, "\"metadata\":{\"n\":\"1\"}"));
   CHECK(sp_text(&w, "POST", "/storage/v1/b/b1/o/cs/copyTo/b/b1/o/c3", "", NULL, "application/json",
                 "{\"metadata\":[\"n\"]}") == 200U);
-  CHECK(sp_body_has(&w, "\"metadata\":{\"firebaseStorageDownloadTokens\":\"tok\"}"));
+  CHECK(!sp_body_has(&w, "firebaseStorageDownloadTokens") && !sp_body_has(&w, "\"k\":\"v\""));
 
   /* The bucket list names each bucket of the stored keys once, up to the first slash or the end of the key. */
   CHECK(femu_btree_upsert(&svc.storage_store, femu_slice_from_cstr("obj/xy"), femu_slice_from_cstr("{}"), NULL) ==

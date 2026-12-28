@@ -28211,7 +28211,7 @@ static FEMU_TEST_NOINLINE void test_storage_port_firebase_dialect(void) {
         sp_body_has(&w, "\"downloadTokens\":\""));
   CHECK(sp_text(&w, "PATCH", "/v0/b/b1/o/dir%2Fhello.txt", "", NULL, "application/json", "{not json") == 400U);
   CHECK(sp_body_has(&w, "Parser Error"));
-  CHECK(sp_text(&w, "PATCH", "/v0/b/b1/o/none.txt", "", "Bearer owner", "application/json", "{}") == 403U);
+  CHECK(sp_text(&w, "PATCH", "/v0/b/b1/o/none.txt", "", "Bearer owner", "application/json", "{}") == 404U);
   /* A header field may not smuggle a line break into later responses; custom metadata is capped. */
   CHECK(sp_text(&w, "PATCH", "/v0/b/b1/o/dir%2Fhello.txt", "", NULL, "application/json",
                 "{\"contentDisposition\":\"inline\\r\\nSet-Cookie: a=b\"}") == 400U);
@@ -29194,6 +29194,15 @@ static FEMU_TEST_NOINLINE void test_storage_port_live_listener(void) {
   rlen = loopback_exchange(&srv, srv.bound_storage_port, (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
   CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL &&
         strstr((const char *)resp, "application/json; charset=utf-8") != NULL);
+  const uint16_t ports[] = {srv.bound_storage_port, srv.bound_firestore_port};
+  for (unsigned i = 0; i < 2; i++) {
+    n = snprintf(req, sizeof(req),
+                 "HEAD /storage/v1/b/demo-bucket/o/a.txt?alt=media HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n"
+                 "Authorization: Bearer owner\r\nConnection: close\r\n\r\n", (unsigned)ports[i]);
+    rlen = loopback_exchange(&srv, ports[i], (const uint8_t *)req, (size_t)n, resp, sizeof(resp));
+    CHECK(rlen >= 4U && strstr((const char *)resp, "200 OK") && strstr((const char *)resp, "Content-Length: 1\r\n"));
+    CHECK(strstr((const char *)resp, "\r\n\r\n") == (const char *)resp + rlen - 4U);
+  }
   /* Shared-listener GCS metadata PUT enforces the same browser admission and control-token rewrite as PATCH. */
   n = snprintf(req, sizeof(req),
                "PUT /storage/v1/b/demo-bucket/o/a.txt HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n"
