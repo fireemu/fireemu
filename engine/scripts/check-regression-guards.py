@@ -10,6 +10,20 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 
+def _strip_yaml_comment(text: str) -> str:
+    """Strip unquoted YAML `# ...` comments."""
+    in_single = False
+    in_double = False
+    for idx, ch in enumerate(text):
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double and (idx == 0 or text[idx - 1].isspace()):
+            return text[:idx].rstrip()
+    return text.rstrip()
+
+
 def _extract_yaml_if_expressions(text: str) -> list[tuple[int, str]]:
     """Extract single-line and folded/literal multiline `if:` expressions from GitHub Actions YAML."""
     lines = text.splitlines()
@@ -22,7 +36,7 @@ def _extract_yaml_if_expressions(text: str) -> list[tuple[int, str]]:
             i += 1
             continue
         indent = len(m.group(1))
-        rest = m.group(2).strip()
+        rest = _strip_yaml_comment(m.group(2)).strip()
         start_line = i + 1
         if rest in (">", ">-", ">+", "|", "|-", "|+"):
             parts: list[str] = []
@@ -44,8 +58,142 @@ def _extract_yaml_if_expressions(text: str) -> list[tuple[int, str]]:
     return results
 
 
+_TAG_MATCH_RE = re.compile(r"startsWith\(\s*github\.ref\s*,\s*'refs/tags/[^']*'\s*\)")
+
+
+def _eval_atom_on_dispatch_tag(atom: str) -> bool:
+    """Evaluate a boolean atom under event_name='workflow_dispatch', tag ref, and all inputs.*=false."""
+    s = atom.strip()
+    if s.startswith("${{") and s.endswith("}}"):
+        s = s[3:-2].strip()
+    if re.search(r"github\.event_name\s*==\s*'push'", s):
+        return False
+    if re.search(r"github\.event_name\s*!=\s*'push'", s):
+        return True
+    if re.search(r"github\.event_name\s*==\s*'workflow_dispatch'", s):
+        return True
+    if re.search(r"github\.event_name\s*!=\s*'workflow_dispatch'", s):
+        return False
+    if re.search(r"\binputs\.[A-Za-z0-9_-]+\s*==\s*true\b", s):
+        return False
+    if re.search(r"^\s*inputs\.[A-Za-z0-9_-]+\s*$", s):
+        return False
+    if _TAG_MATCH_RE.search(s):
+        return True
+    # Unknown predicates (e.g. github.repository == '...', success()) are conservatively assumed True.
+    return True
+
+
+def _eval_expr_on_dispatch_tag(expr: str) -> bool:
+    """Evaluate a GitHub Actions boolean expression with `||`, `&&`, `!`, and parentheses."""
+    s = expr.strip()
+    if s.startswith("${{") and s.endswith("}}"):
+        s = s[3:-2].strip()
+    tokens: list[str] = []
+    i = 0
+    n = len(s)
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    paren_call = 0
+
+    def flush() -> None:
+        chunk = "".join(buf).strip()
+        if chunk:
+            tokens.append(chunk)
+        buf.clear()
+
+    while i < n:
+        ch = s[i]
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            buf.append(ch)
+            i += 1
+            continue
+        if not in_single and not in_double:
+            if paren_call == 0 and s[i : i + 2] in ("||", "&&"):
+                flush()
+                tokens.append(s[i : i + 2])
+                i += 2
+                continue
+            if ch == "(":
+                prev = "".join(buf).rstrip()
+                if prev and re.search(r"[A-Za-z0-9_]$", prev):
+                    paren_call += 1
+                    buf.append(ch)
+                else:
+                    flush()
+                    tokens.append("(")
+                i += 1
+                continue
+            if ch == ")":
+                if paren_call > 0:
+                    paren_call -= 1
+                    buf.append(ch)
+                else:
+                    flush()
+                    tokens.append(")")
+                i += 1
+                continue
+            if ch == "!" and s[i : i + 2] != "!=" and paren_call == 0 and not "".join(buf).strip():
+                tokens.append("!")
+                i += 1
+                continue
+        buf.append(ch)
+        i += 1
+    flush()
+
+    pos = 0
+
+    def parse_or() -> bool:
+        nonlocal pos
+        val = parse_and()
+        while pos < len(tokens) and tokens[pos] == "||":
+            pos += 1
+            rhs = parse_and()
+            val = val or rhs
+        return val
+
+    def parse_and() -> bool:
+        nonlocal pos
+        val = parse_not()
+        while pos < len(tokens) and tokens[pos] == "&&":
+            pos += 1
+            rhs = parse_not()
+            val = val and rhs
+        return val
+
+    def parse_not() -> bool:
+        nonlocal pos
+        if pos < len(tokens) and tokens[pos] == "!":
+            pos += 1
+            return not parse_not()
+        return parse_primary()
+
+    def parse_primary() -> bool:
+        nonlocal pos
+        if pos >= len(tokens):
+            return True
+        tok = tokens[pos]
+        if tok == "(":
+            pos += 1
+            val = parse_or()
+            if pos < len(tokens) and tokens[pos] == ")":
+                pos += 1
+            return val
+        pos += 1
+        return _eval_atom_on_dispatch_tag(tok)
+
+    return parse_or()
+
+
 def check_workflow_tag_guards(root: pathlib.Path) -> list[str]:
-    """Ensure tag-triggered publish jobs/steps in workflow_dispatch workflows require push."""
+    """Ensure tag-triggered publish jobs/steps in workflow_dispatch workflows cannot fire on dispatch with inputs=false."""
     errors: list[str] = []
     wf_dir = root / ".github" / "workflows"
     if not wf_dir.is_dir():
@@ -55,16 +203,13 @@ def check_workflow_tag_guards(root: pathlib.Path) -> list[str]:
         if "workflow_dispatch" not in text:
             continue
         for start_line, expr in _extract_yaml_if_expressions(text):
-            if "startsWith(github.ref, 'refs/tags/" not in expr:
+            if not _TAG_MATCH_RE.search(expr):
                 continue
-            # Split by `||` so each disjunct carrying a tag match must be conjoined with `github.event_name == 'push'`.
-            for branch in expr.split("||"):
-                for m in re.finditer(r"startsWith\(github\.ref,\s*'refs/tags/[^']*'\)", branch):
-                    if "github.event_name == 'push'" not in branch:
-                        errors.append(
-                            f"{path.relative_to(root)}:{start_line}: tag condition in workflow_dispatch "
-                            f"workflow must conjoin `{m.group(0)}` with `github.event_name == 'push'`"
-                        )
+            if _eval_expr_on_dispatch_tag(expr):
+                errors.append(
+                    f"{path.relative_to(root)}:{start_line}: tag condition in workflow_dispatch "
+                    f"workflow still evaluates true on workflow_dispatch with publish inputs=false ({expr})"
+                )
     return errors
 
 

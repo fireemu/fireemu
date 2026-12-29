@@ -80,21 +80,33 @@ class RegressionGuardsTest(unittest.TestCase):
             )
             self.assertEqual(len(MOD.check_firestore_rest_fixed_qparams(root)), 2)
 
-    def test_workflow_tag_guard_rejects_or_bypass_and_step_if(self) -> None:
+    def test_workflow_tag_guard_boolean_structure_and_comments(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             self._write(
                 root,
                 ".github/workflows/sdks-ci.yml",
-                "on:\n  workflow_dispatch:\njobs:\n  pub:\n"
+                "on:\n  workflow_dispatch:\njobs:\n"
+                "  bad-or:\n"
                 "    if: >-\n"
-                "      github.event_name == 'push' ||\n"
+                "      (github.event_name == 'workflow_dispatch' ||\n"
+                "       github.event_name == 'push') &&\n"
                 "      startsWith(github.ref, 'refs/tags/sdk-python-v')\n"
+                "  bad-nospace:\n"
+                "    if: startsWith(github.ref,'refs/tags/sdk-jvm-v')\n"
+                "  bad-comment:\n"
+                "    if: startsWith(github.ref, 'refs/tags/sdk-go-v') # github.event_name == 'push'\n"
+                "  good-outer-push:\n"
+                "    if: >-\n"
+                "      github.event_name == 'push' &&\n"
+                "      (startsWith(github.ref, 'refs/tags/sdk-a-') ||\n"
+                "       startsWith(github.ref, 'refs/tags/sdk-b-'))\n"
                 "    steps:\n"
                 "      - if: startsWith(github.ref, 'refs/tags/sdk-dart-v')\n"
                 "        run: echo hi\n",
             )
-            self.assertEqual(len(MOD.check_workflow_tag_guards(root)), 2)
+            errs = MOD.check_workflow_tag_guards(root)
+            self.assertEqual(len(errs), 4)
 
     def test_arena_align_smt_inside_if_fails_and_outside_passes(self) -> None:
         with tempfile.TemporaryDirectory() as td:

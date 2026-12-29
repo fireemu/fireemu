@@ -583,14 +583,33 @@ class RegionalDelivery(unittest.TestCase):
         deliver_mock.assert_not_called()
         self.assertEqual(result, ("task function execution timed out", "task function execution timed out"))
         self.assertEqual(metadata, {"taskStatus": 504, "taskTimedOut": True})
-        # If the budget expires before the worker starts (passed via received_ns), do not invoke user code.
-        metadata = {}
-        with patch.object(dispatch, "_deliver_task", return_value=200) as deliver_mock, patch.object(dispatch, "time") as clock:
-            clock.monotonic_ns.side_effect = [100 + 1_000_000_000]
-            result = worker._deliver_held(message, metadata, received_ns=100)
+        # If the budget expires between Dispatcher.start() and worker execution, do not invoke user code.
+        frames = []
+        writer = type("W", (), {"write": lambda self, frame: frames.append(frame)})()
+        start_worker = dispatch.Dispatcher({"work": lambda: None}, {"functions": [spec]}, writer, fixed_identity=True)
+        start_msg = {"invocationId": "inv-1", "trigger": "tasks", "function": "work", "taskStrict": True,
+                     "taskTimeoutMs": 1000, "taskFunctionLimited": True}
+        launched = []
+        class _FakeThread:
+            def __init__(self, target, args, daemon, name):
+                launched.append((target, args))
+            def start(self):
+                pass
+        self.assertTrue(start_worker.reserve())
+        with patch.object(dispatch.threading, "Thread", _FakeThread), \
+             patch.object(dispatch, "_deliver_task", return_value=200) as deliver_mock, \
+             patch.object(dispatch, "time") as clock:
+            clock.monotonic_ns.side_effect = [100, 100 + 1_000_000_000]
+            start_worker.start(start_msg)
+            self.assertEqual(len(launched), 1)
+            target, args = launched[0]
+            target(*args)
         deliver_mock.assert_not_called()
-        self.assertEqual(result, ("task function execution timed out", "task function execution timed out"))
-        self.assertEqual(metadata, {"taskStatus": 504, "taskTimedOut": True})
+        result_frames = [f for f in frames if f.get("type") == "result"]
+        self.assertEqual(len(result_frames), 1)
+        self.assertFalse(result_frames[0]["ok"])
+        self.assertTrue(result_frames[0]["taskTimedOut"])
+        self.assertEqual(result_frames[0]["taskStatus"], 504)
         # If _deliver_task raises after the budget expires, report timeout rather than generic failure.
         metadata = {}
         with patch.object(dispatch, "_deliver_task", side_effect=RuntimeError("boom")), patch.object(dispatch, "time") as clock:
