@@ -612,10 +612,11 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_versioned_overwrite(void) {
     s3_set_versioning(&env, true);
     uint64_t old = s3_upload(&env, "x", "before");
     const char *del = i == 2 ? "/v0/b/" S3_BUCKET "/o/x" : S3_B "/o/x";
-    const char *paths[] = {uploads[i], del, S3_B "/o?versions=true", S3_B, "/storage/v1/b"};
-    for (unsigned j = 0; j < 5; j++) {
+    const char *paths[] = {uploads[i], del, S3_B "/o?versions=true", S3_B, "/storage/v1/b",
+                           "/upload/storage/v1/b/primary%2Ebucket/o"};
+    for (unsigned j = 0; j < 6; j++) {
       femu_http1_req_t req = {0};
-      req.method = femu_slice_from_cstr(j == 0 ? "POST" : j == 1 ? "DELETE" : "GET");
+      req.method = femu_slice_from_cstr((j == 0 || j == 5) ? "POST" : j == 1 ? "DELETE" : "GET");
       req.path_raw = femu_slice_from_bytes((const uint8_t *)paths[j], strcspn(paths[j], "?"));
       CHECK(femu_storage_request_needs_storage_handler(&env.e.svc, &req, &env.e.arena));
     }

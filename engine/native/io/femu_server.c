@@ -2630,9 +2630,9 @@ static bool clear_scoped_documents(femu_server_t *srv, femu_conn_t *c, femu_slic
 }
 
 static bool is_shared_gcs_route(const femu_http1_req_t *req) {
-  return (req->path_raw.len > 3U && memcmp(req->path_raw.ptr, "/b/", 3U) == 0) ||
+  return (req->path_raw.len >= 3U && memcmp(req->path_raw.ptr, "/b/", 3U) == 0) ||
       (req->path_raw.len == 13U && memcmp(req->path_raw.ptr, "/storage/v1/b", 13U) == 0) ||
-      (req->path_raw.len > 14U && memcmp(req->path_raw.ptr, "/storage/v1/b/", 14U) == 0) ||
+      (req->path_raw.len >= 14U && memcmp(req->path_raw.ptr, "/storage/v1/b/", 14U) == 0) ||
       (req->path_raw.len > 21U && memcmp(req->path_raw.ptr, "/upload/storage/v1/b/", 21U) == 0) ||
       (req->path_raw.len > 23U && memcmp(req->path_raw.ptr, "/download/storage/v1/b/", 23U) == 0);
 }
@@ -4243,7 +4243,8 @@ static void dispatch_h2_rest(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_
   }
   st->rest_req->body = femu_slice_from_bytes(st->data_buf, st->data_len);
   c->h2_active_rest_stream = st;
-  if (!st->assertion_firestore && !srv->services.storage_disabled &&
+  bool scoped = st->assertion_firestore || femu_http1_get_header(st->rest_req, "x-fireemu-assertion-token", NULL);
+  if (!scoped && !srv->services.storage_disabled &&
       femu_storage_request_needs_storage_handler(&srv->services, st->rest_req, &srv->scratch_arena)) {
     femu_http1_req_t dispatched_buf;
     const femu_http1_req_t *dispatched = NULL;

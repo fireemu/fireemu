@@ -212,6 +212,8 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_rest_modes(void) {
                           : snake ? "updateMask.fieldPaths=a&mask.field_paths=b" : "updateMask.fieldPaths=a&mask.fieldPaths=b";
       CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS "/items", snake ? "document_id=a%2Fsub%2Fb" : "documentId=a%2Fsub%2Fb", "owner", fields, &rb) == 400U &&
             fsc_has(rb, "INVALID_ARGUMENT"));
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS "/items", snake ? "document_id=.." : "documentId=.", "owner", fields, &rb) == 400U &&
+            fsc_has(rb, "INVALID_ARGUMENT"));
       CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/items/a/sub/b", "", "owner", NULL, &rb) == 404U);
       CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS "/items", "documentId=m&mask.fieldPaths=a..b", "owner", fields, &rb) == 400U);
       CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/items/m", "", "owner", NULL, &rb) == 404U);

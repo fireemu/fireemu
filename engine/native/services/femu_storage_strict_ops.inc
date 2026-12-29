@@ -4221,8 +4221,9 @@ bool femu_storage_request_needs_storage_handler(const femu_services_t *svc, cons
   uint32_t kind = femu_storage_handler_kind(method, (uint32_t)path, name.len == 0U, selected);
   if (kind == 3U) {
     /* Preserve inline uploads on legacy buckets. A stored bucket configuration
-     * can enable versioning, so let Storage interpret it without parsing it twice. */
-    if (svc->profile.storage_spill_object_bytes != 0U || req->body.len > FEMU_STORAGE_SHARED_BODY_BYTES) return true;
+     * can enable versioning, and percent-encoded bucket names must decode consistently. */
+    if (svc->profile.storage_spill_object_bytes != 0U || req->body.len > FEMU_STORAGE_SHARED_BODY_BYTES ||
+        memchr(bucket.ptr, '%', bucket.len) != NULL) return true;
     femu_slice_t config_key, config;
     return !femu_st_bucket_conf_key(bucket, arena, &config_key) || femu_btree_get(&svc->storage_store, config_key, &config);
   }
