@@ -80,16 +80,39 @@ class RegressionGuardsTest(unittest.TestCase):
             )
             self.assertEqual(len(MOD.check_firestore_rest_fixed_qparams(root)), 2)
 
-    def test_arena_align_smt_inside_if_fails(self) -> None:
+    def test_workflow_tag_guard_rejects_or_bypass_and_step_if(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            self._write(
+                root,
+                ".github/workflows/sdks-ci.yml",
+                "on:\n  workflow_dispatch:\njobs:\n  pub:\n"
+                "    if: >-\n"
+                "      github.event_name == 'push' ||\n"
+                "      startsWith(github.ref, 'refs/tags/sdk-python-v')\n"
+                "    steps:\n"
+                "      - if: startsWith(github.ref, 'refs/tags/sdk-dart-v')\n"
+                "        run: echo hi\n",
+            )
+            self.assertEqual(len(MOD.check_workflow_tag_guards(root)), 2)
+
+    def test_arena_align_smt_inside_if_fails_and_outside_passes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             self._write(root, "engine/verification/smt/verify_arena_align_equiv.smt2", "(check-sat)\n")
             self._write(
                 root,
                 "engine/scripts/verify-smt.sh",
-                "if [ -z \"$PEQUIV\" ]; then\n  run_smt verify_arena_align_equiv.smt2\nfi\n",
+                'if [ -z "$PEQUIV" ]; then\n  schedule_smt "verification/smt/verify_arena_align_equiv.smt2" 1\nfi\n',
             )
             self.assertEqual(len(MOD.check_arena_align_smt_always_on(root)), 1)
+            self._write(
+                root,
+                "engine/scripts/verify-smt.sh",
+                'if [ -z "$PEQUIV" ]; then\n  schedule_smt "verification/smt/verify_simd_equiv.smt2" 4\nfi\n'
+                'schedule_smt "verification/smt/verify_arena_align_equiv.smt2" 1\n',
+            )
+            self.assertEqual(MOD.check_arena_align_smt_always_on(root), [])
 
     def test_storage_generation_routing_missing_selected_fails(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -17,7 +17,7 @@ def _extract_yaml_if_expressions(text: str) -> list[tuple[int, str]]:
     i = 0
     while i < len(lines):
         line = lines[i]
-        m = re.match(r"^(\s*)if:\s*(.*)$", line)
+        m = re.match(r"^(\s*(?:-\s+)?)if:\s*(.*)$", line)
         if not m:
             i += 1
             continue
@@ -57,16 +57,14 @@ def check_workflow_tag_guards(root: pathlib.Path) -> list[str]:
         for start_line, expr in _extract_yaml_if_expressions(text):
             if "startsWith(github.ref, 'refs/tags/" not in expr:
                 continue
-            # Check each tag trigger branch in the expression has a push guard nearby.
-            for m in re.finditer(r"startsWith\(github\.ref,\s*'refs/tags/[^']*'\)", expr):
-                window_start = max(0, m.start() - 80)
-                window_end = min(len(expr), m.end() + 80)
-                window = expr[window_start:window_end]
-                if "github.event_name == 'push'" not in window:
-                    errors.append(
-                        f"{path.relative_to(root)}:{start_line}: tag condition in workflow_dispatch "
-                        f"workflow must guard `{m.group(0)}` with `github.event_name == 'push'`"
-                    )
+            # Split by `||` so each disjunct carrying a tag match must be conjoined with `github.event_name == 'push'`.
+            for branch in expr.split("||"):
+                for m in re.finditer(r"startsWith\(github\.ref,\s*'refs/tags/[^']*'\)", branch):
+                    if "github.event_name == 'push'" not in branch:
+                        errors.append(
+                            f"{path.relative_to(root)}:{start_line}: tag condition in workflow_dispatch "
+                            f"workflow must conjoin `{m.group(0)}` with `github.event_name == 'push'`"
+                        )
     return errors
 
 

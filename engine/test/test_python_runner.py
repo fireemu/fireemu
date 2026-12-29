@@ -583,6 +583,21 @@ class RegionalDelivery(unittest.TestCase):
         deliver_mock.assert_not_called()
         self.assertEqual(result, ("task function execution timed out", "task function execution timed out"))
         self.assertEqual(metadata, {"taskStatus": 504, "taskTimedOut": True})
+        # If the budget expires before the worker starts (passed via received_ns), do not invoke user code.
+        metadata = {}
+        with patch.object(dispatch, "_deliver_task", return_value=200) as deliver_mock, patch.object(dispatch, "time") as clock:
+            clock.monotonic_ns.side_effect = [100 + 1_000_000_000]
+            result = worker._deliver_held(message, metadata, received_ns=100)
+        deliver_mock.assert_not_called()
+        self.assertEqual(result, ("task function execution timed out", "task function execution timed out"))
+        self.assertEqual(metadata, {"taskStatus": 504, "taskTimedOut": True})
+        # If _deliver_task raises after the budget expires, report timeout rather than generic failure.
+        metadata = {}
+        with patch.object(dispatch, "_deliver_task", side_effect=RuntimeError("boom")), patch.object(dispatch, "time") as clock:
+            clock.monotonic_ns.side_effect = [100, 100 + 1_000_000_000]
+            result = worker._deliver_held(message, metadata, received_ns=100)
+        self.assertEqual(result, ("task function execution timed out", "task function execution timed out"))
+        self.assertEqual(metadata, {"taskStatus": 504, "taskTimedOut": True})
 
     def test_task_delivery(self):
         import base64

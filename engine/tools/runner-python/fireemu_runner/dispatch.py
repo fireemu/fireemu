@@ -172,21 +172,35 @@ class Dispatcher:
 
     def start(self, message: dict) -> None:
         """Runs one invoke frame on a new thread; the caller has reserved a slot with `reserve`."""
-        threading.Thread(target=self._run, args=(message,), daemon=True, name=f"invoke-{message['invocationId']}").start()
+        received_ns = time.monotonic_ns()
+        threading.Thread(target=self._run, args=(message, received_ns), daemon=True, name=f"invoke-{message['invocationId']}").start()
 
-    def _deliver_held(self, message: dict, metadata: dict | None = None) -> tuple[str, str] | None:
+    @staticmethod
+    def _task_timeout_error(message: dict, metadata: dict | None, received_ns: int) -> tuple[str, str] | None:
+        budget = message.get("taskTimeoutMs")
+        if budget is not None and time.monotonic_ns() - received_ns >= budget * 1_000_000:
+            if metadata is not None:
+                metadata["taskTimedOut"] = True
+                if message.get("taskStrict"):
+                    metadata["taskStatus"] = 504
+            error = "task function execution timed out" if message.get("taskFunctionLimited") else "task dispatch deadline exceeded"
+            return error, error
+        return None
+
+    def _deliver_held(self, message: dict, metadata: dict | None = None, received_ns: int | None = None) -> tuple[str, str] | None:
         """Runs the invocation and returns `(diagnostic, text)` of its failure, or None.
 
         The failure is described here, inside the gate: turning an exception into text can run user code
         (`__str__`), and after the invocation leaves the gate another invocation's secrets may be present.
         """
+        if received_ns is None:
+            received_ns = time.monotonic_ns()
         try:
             spec, function = self._check(message)
         except BaseException as error:  # not user code, but a malformed frame: still answered, never raised
             return describe(error)
         if is_async_handler(function):
             return ASYNC_HANDLER, ASYNC_HANDLER
-        received_ns = time.monotonic_ns()
         with self._gate.hold(spec.get("platformOptions", {}).get("secrets")):
             try:
                 if not self._fixed_identity:
@@ -197,22 +211,13 @@ class Dispatcher:
                     os.environ["FUNCTION_SIGNATURE_TYPE"] = _SIGNATURE_TYPES.get(message["trigger"], "cloudevent")
                     os.environ["K_SERVICE"] = spec["name"]
                 if message["trigger"] == "tasks":
-                    budget = message.get("taskTimeoutMs")
-                    if budget is not None and time.monotonic_ns() - received_ns >= budget * 1_000_000:
-                        if metadata is not None:
-                            metadata["taskTimedOut"] = True
-                            if message.get("taskStrict"):
-                                metadata["taskStatus"] = 504
-                        error = "task function execution timed out" if message.get("taskFunctionLimited") else "task dispatch deadline exceeded"
-                        return error, error
+                    timed_out = self._task_timeout_error(message, metadata, received_ns)
+                    if timed_out is not None:
+                        return timed_out
                     status = _deliver_task(function, message, spec)
-                    if budget is not None and time.monotonic_ns() - received_ns >= budget * 1_000_000:
-                        if metadata is not None:
-                            metadata["taskTimedOut"] = True
-                            if message.get("taskStrict"):
-                                metadata["taskStatus"] = 504
-                        error = "task function execution timed out" if message.get("taskFunctionLimited") else "task dispatch deadline exceeded"
-                        return error, error
+                    timed_out = self._task_timeout_error(message, metadata, received_ns)
+                    if timed_out is not None:
+                        return timed_out
                     if metadata is not None:
                         metadata["taskStatus"] = status
                     if not 200 <= status < 300:
@@ -221,16 +226,20 @@ class Dispatcher:
                     return None
                 _deliver(message["trigger"], function, message["event"], message.get("rawEventData"))
             except BaseException as error:  # a SystemExit in user code must still answer the daemon
+                if message.get("trigger") == "tasks":
+                    timed_out = self._task_timeout_error(message, metadata, received_ns)
+                    if timed_out is not None:
+                        return timed_out
                 diagnostic, text = describe(error)
                 # A scheduled attempt the SDK wrapper answered 500 has been logged by the SDK; its status is the news.
                 return (str(error) if isinstance(error, SchedulerFailure) else diagnostic), text
         return None
 
-    def _run(self, message: dict) -> None:
+    def _run(self, message: dict, received_ns: int | None = None) -> None:
         invocation = message["invocationId"]
         try:
             metadata = {}
-            failure = self._deliver_held(message, metadata)
+            failure = self._deliver_held(message, metadata, received_ns)
             if failure is None:
                 result = {"type": "result", "invocationId": invocation, "ok": True}
             else:
