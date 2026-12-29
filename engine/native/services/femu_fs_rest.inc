@@ -3064,6 +3064,28 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       collection_route = false;
     }
 
+    /* Validate response projection before either write can change storage. */
+    femu_fs_mask_t response_mask = {0};
+    femu_slice_t doc_id = femu_slice_from_cstr("");
+    static const char *const mask_aliases[2] = {NULL, "mask.field_paths"};
+    bool body_oom = false;
+    const char *body_problem = NULL;
+    if ((collection_route && post) || (!collection_route && femu_slice_eq(req->method, femu_slice_from_cstr("PATCH")))) {
+      if (strict && req->body.len != 0U)
+        body_problem = fs_document_typed_bytes_problem(&fs_body, NULL, arena, &body_oom);
+      if (body_problem) {
+        (void)fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, body_problem);
+        return reply_svc_err(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
+      }
+      if (!extract_query_mask_entries(&params, "mask.fieldPaths", mask_aliases[strict], arena,
+                                      &response_mask, NULL, true, post ? &doc_id : NULL))
+        return reply_svc_err(svc, arena->allocation_failed ? FEMU_SVC_ERR_OOM : FEMU_SVC_ERR_INVALID_ARGUMENT,
+                             arena, out_status, out_reason, out_content_type, out_body);
+      femu_svc_err_t mask_err = fs_rest_mask_check(svc, arena, &response_mask, false);
+      if (mask_err != FEMU_SVC_OK)
+        return reply_svc_err(svc, mask_err, arena, out_status, out_reason, out_content_type, out_body);
+    }
+
     /* 5d. Collection routes (`rp.segment_count >= 7`, odd segment count: `CreateDocument` & `ListDocuments`) */
     if (collection_route) {
       femu_slice_t parent_rel = femu_slice_from_cstr("");
@@ -3084,14 +3106,6 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       if (femu_slice_eq(req->method, femu_slice_from_cstr("POST"))) {
         /* `CreateDocument`: `?documentId={id}` or auto-generated ID */
         femu_value_t fields;
-        bool body_oom = false;
-        const char *body_problem = NULL;
-        if (svc->profile.kind == FEMU_PROFILE_STRICT && req->body.len != 0U)
-          body_problem = fs_document_typed_bytes_problem(&fs_body, NULL, arena, &body_oom);
-        if (body_problem) {
-          (void)fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, body_problem);
-          return reply_svc_err(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
-        }
         if (body_oom || !parse_doc_fields_value_ex(&fs_body, req->body.len == 0U, arena, &fields, NULL, &body_oom, &body_problem)) {
           if (body_problem) return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", body_problem,
                                                   out_status, out_reason, out_content_type, out_body);
@@ -3108,8 +3122,6 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
           if (admit != FEMU_SVC_OK)
             return reply_svc_err(svc, admit, arena, out_status, out_reason, out_content_type, out_body);
         }
-        femu_slice_t doc_id = femu_slice_from_cstr("");
-        (void)femu_svc_first_qparam(params.keys, params.vals, params.count, "documentId", &doc_id);
         if (doc_id.len == 0U) {
           char auto_id[FEMU_FS_AUTO_ID_LEN];
           if (!fs_generate_auto_id(auto_id)) {
@@ -3137,7 +3149,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
             (void)fs_rest_write_precond_refusal(svc, cerr, doc_name, true, (femu_timestamp_t){0}, (femu_timestamp_t){0}, arena);
           return reply_svc_err(svc, cerr, arena, out_status, out_reason, out_content_type, out_body);
         }
-        if (!femu_fs_doc_to_json(&created, NULL, arena, out_body)) {
+        if (!femu_fs_doc_to_json(&created, &response_mask, arena, out_body)) {
           return reply_svc_err(svc, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
         }
         *out_status = 200U;
@@ -3179,10 +3191,9 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         }
         femu_fs_mask_t mask;
         femu_fs_precond_t pc_unused;
-        static const char *const mask_aliases[2] = {NULL, "mask.field_paths"};
         static const char *const rt_aliases[2] = {NULL, "read_time"};
         bool strict = svc->profile.kind == FEMU_PROFILE_STRICT;
-        if (!extract_query_mask_entries(&params, "mask.fieldPaths", mask_aliases[strict], arena, &mask, &pc_unused)) {
+        if (!extract_query_mask_entries(&params, "mask.fieldPaths", mask_aliases[strict], arena, &mask, &pc_unused, false, NULL)) {
           return reply_svc_err(svc, arena->allocation_failed ? FEMU_SVC_ERR_OOM : FEMU_SVC_ERR_INVALID_ARGUMENT,
                                arena, out_status, out_reason, out_content_type, out_body);
         }
@@ -3269,7 +3280,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
                                 out_status, out_reason, out_content_type, out_body);
         }
         // tmt:ignore[comparison-boundary] apply_projection_mask treats a mask with no paths as none
-        if (!femu_fs_doc_to_json(&doc, mask.count > 0U ? &mask : NULL, arena, out_body)) {
+        if (!femu_fs_doc_to_json(&doc, &mask, arena, out_body)) {
           return reply_svc_err(svc, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
         }
         *out_status = 200U;
@@ -3282,19 +3293,11 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         femu_fs_mask_t umask;
         femu_fs_precond_t pc;
         femu_value_t fields;
-        bool body_oom = false;
-        const char *body_problem = NULL;
-        if (svc->profile.kind == FEMU_PROFILE_STRICT && req->body.len != 0U)
-          body_problem = fs_document_typed_bytes_problem(&fs_body, NULL, arena, &body_oom);
-        if (body_problem) {
-          (void)fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, body_problem);
-          return reply_svc_err(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
-        }
         static const char *const kPatchMaskAlias[2] = {NULL, "update_mask.field_paths"};
         if (body_oom ||
             !extract_query_mask_entries(&params, "updateMask.fieldPaths",
                                         kPatchMaskAlias[svc->profile.kind == FEMU_PROFILE_STRICT],
-                                        arena, &umask, &pc) ||
+                                        arena, &umask, &pc, true, NULL) ||
             !parse_doc_fields_value_ex(&fs_body, req->body.len == 0U, arena, &fields, NULL, &body_oom, &body_problem)) {
           if (body_problem) return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", body_problem,
                                                   out_status, out_reason, out_content_type, out_body);
@@ -3312,7 +3315,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
             doc_name,
             &fields,
             umask.count > 0U ? &umask : NULL,
-            (pc.has_exists || pc.has_update_time) ? &pc : NULL,
+            &pc,
             &auth,
             admin_bypass,
             now,
@@ -3322,7 +3325,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         if (uerr != FEMU_SVC_OK) {
           return reply_svc_err(svc, uerr, arena, out_status, out_reason, out_content_type, out_body);
         }
-        if (!femu_fs_doc_to_json(&updated, NULL, arena, out_body)) {
+        if (!femu_fs_doc_to_json(&updated, &response_mask, arena, out_body)) {
           return reply_svc_err(svc, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
         }
         *out_status = 200U;
@@ -3334,7 +3337,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       if (femu_slice_eq(req->method, femu_slice_from_cstr("DELETE"))) {
         femu_fs_mask_t unused_m;
         femu_fs_precond_t pc;
-        if (!extract_query_mask_entries(&params, "mask.fieldPaths", NULL, arena, &unused_m, &pc) ||
+        if (!extract_query_mask_entries(&params, "mask.fieldPaths", NULL, arena, &unused_m, &pc, true, NULL) ||
             !fs_mask_paths_are_valid(&unused_m)) {
           static const femu_svc_err_t kMaskErr[2] = {FEMU_SVC_ERR_INVALID_ARGUMENT, FEMU_SVC_ERR_OOM};
           return reply_svc_err(svc, kMaskErr[arena->allocation_failed],
@@ -3343,7 +3346,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         femu_svc_err_t derr = fs_delete_doc(
             svc,
             doc_name,
-            (pc.has_exists || pc.has_update_time) ? &pc : NULL,
+            &pc,
             &auth,
             admin_bypass,
             now,

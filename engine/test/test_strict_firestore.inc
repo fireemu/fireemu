@@ -205,6 +205,39 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_rest_modes(void) {
     sf_ctx_t c;
     sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
     femu_slice_t rb;
+    for (unsigned snake = 0; snake <= 1; ++snake) {
+      const char *fields = "{\"fields\":{\"a\":{\"stringValue\":\"old\"},\"b\":{\"stringValue\":\"keep\"}}}";
+      const char *create = snake ? "document_id=m&mask.field_paths=b" : "documentId=m&mask.fieldPaths=b";
+      const char *patch = snake ? "updateMask.fieldPaths=a&mask.field_paths=b" : "updateMask.fieldPaths=a&mask.fieldPaths=b";
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS "/items", "document_id=m&documentId=m", "owner", fields, &rb) == 400U);
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS "/items", "documentId=m&mask.fieldPaths=a..b", "owner", fields, &rb) == 400U);
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS "/items", create, "owner", fields, &rb) == 200U);
+      CHECK(fsc_has(rb, "/items/m\"") && fsc_has(rb, "keep") && fsc_has(rb, "old") == (snake && !strict));
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/items/m", "", "owner", NULL, &rb) == 200U && fsc_has(rb, "old"));
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/items/m", patch, "owner",
+                    "{\"fields\":{\"a\":{\"stringValue\":\"new\"},\"b\":{\"stringValue\":\"skip\"}}}", &rb) == 200U);
+      CHECK(fsc_has(rb, "keep") && fsc_has(rb, "new") == (snake && !strict));
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/items/m", "mask.fieldPaths=a..b", "owner", "{}", &rb) == 400U);
+      const char *invalid[] = {"current_document.exists=true&currentDocument.exists=true",
+                               "current_document.updateTime=bad",
+                               "current_document.exists=true&currentDocument.updateTime=2000-01-01T00:00:00Z"};
+      for (unsigned del = 0; del <= 1; ++del) {
+        const char *method = del ? "DELETE" : "PATCH";
+        const char *payload = del ? NULL : "{}";
+        for (size_t j = 0; j < sizeof(invalid) / sizeof(*invalid); ++j)
+          CHECK(fsc_req(&c.svc, &c.arena, c.now, method, FSC_DOCS "/items/m", invalid[j], "owner", payload, &rb) == 400U &&
+                fsc_has(rb, "INVALID_ARGUMENT"));
+        CHECK(fsc_req(&c.svc, &c.arena, c.now, method, FSC_DOCS "/items/m", "current_document.update_time=2000-01-01T00:00:00Z", "owner", payload, &rb) == 400U &&
+              fsc_has(rb, "FAILED_PRECONDITION"));
+        CHECK(fsc_req(&c.svc, &c.arena, c.now, method, FSC_DOCS "/items/m", "currentDocument.update_time=2000-01-01T00:00:00Z", "owner", payload, &rb) == 400U &&
+              fsc_has(rb, "FAILED_PRECONDITION"));
+        CHECK(fsc_req(&c.svc, &c.arena, c.now, method, FSC_DOCS "/items/m", "current_document.exists=false", "owner", payload, &rb) == 409U &&
+              fsc_has(rb, "ALREADY_EXISTS"));
+      }
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/items/m", "", "owner", NULL, &rb) == 200U);
+      CHECK(fsc_has(rb, "new") && fsc_has(rb, "keep"));
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "DELETE", FSC_DOCS "/items/m", "current_document.exists=true", "owner", NULL, &rb) == 200U);
+    }
     const char *bad[] = {
       "{\"options\":{\"read_only\":{\"readTime\":\"2020-01-01T00:00:00Z\",\"read_time\":\"2020-01-01T00:00:00Z\"}}}",
       "{\"options\":{\"read_write\":{\"concurrency_mode\":\"UNKNOWN\"}}}",

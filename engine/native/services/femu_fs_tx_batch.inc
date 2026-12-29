@@ -795,9 +795,11 @@ static bool extract_query_mask_entries(const fs_query_parameters_t *qp,
                                        const char *mask_alias,
                                        femu_arena_t *arena,
                                        femu_fs_mask_t *out_mask,
-                                       femu_fs_precond_t *out_precond) {
+                                       femu_fs_precond_t *out_precond,
+                                       bool write, femu_slice_t *doc_id) {
   memset(out_mask, 0, sizeof(*out_mask));
-  memset(out_precond, 0, sizeof(*out_precond));
+  if (out_precond) memset(out_precond, 0, sizeof(*out_precond));
+  bool found_id = false;
   femu_slice_t small_paths[32];
   femu_slice_t *paths = small_paths;
   if (qp->count > sizeof(small_paths) / sizeof(small_paths[0])) {
@@ -806,12 +808,29 @@ static bool extract_query_mask_entries(const fs_query_parameters_t *qp,
   }
   size_t mcnt = 0U;
   for (size_t i = 0U; i < qp->count; i++) {
-    uint32_t key = femu_fs_mask_target(femu_slice_eq(qp->keys[i], femu_slice_from_cstr(mask_key)),
-                                        femu_slice_eq(qp->keys[i], femu_slice_from_cstr("currentDocument.exists")),
-                                        femu_slice_eq(qp->keys[i], femu_slice_from_cstr("currentDocument.updateTime")),
-                                        out_precond->has_exists, out_precond->has_update_time);
+    femu_slice_t name = qp->keys[i];
+    bool mask = femu_slice_eq(name, femu_slice_from_cstr(mask_key));
+    bool exists = femu_slice_eq(name, femu_slice_from_cstr("currentDocument.exists"));
+    bool time = femu_slice_eq(name, femu_slice_from_cstr("currentDocument.updateTime"));
+    uint32_t key;
+    if (write) {
+      exists |= femu_slice_eq(name, femu_slice_from_cstr("current_document.exists"));
+      time |= femu_slice_eq(name, femu_slice_from_cstr("current_document.update_time")) ||
+              femu_slice_eq(name, femu_slice_from_cstr("currentDocument.update_time")) ||
+              femu_slice_eq(name, femu_slice_from_cstr("current_document.updateTime"));
+      bool id = doc_id && (femu_slice_eq(name, femu_slice_from_cstr("documentId")) ||
+                           femu_slice_eq(name, femu_slice_from_cstr("document_id")));
+      /* The response mask pass leaves preconditions to the update mask pass. */
+      key = femu_fs_write_target(mask, out_precond && exists, out_precond && time,
+                                 out_precond && (out_precond->has_exists || out_precond->has_update_time), id, found_id);
+    } else {
+      key = femu_fs_mask_target(mask, exists, time, out_precond->has_exists, out_precond->has_update_time);
+    }
     if (key == 4U) return false;
-    if (key == 1U) {
+    if (key == 5U) {
+      *doc_id = qp->vals[i];
+      found_id = true;
+    } else if (key == 1U) {
       if (!femu_fs_bounded_growth(mcnt, 1U, qp->count, &mcnt)) return false;
       paths[mcnt - 1U] = qp->vals[i];
     } else if (key == 2U) {
@@ -3975,7 +3994,7 @@ static bool rest_list_documents(femu_services_t *svc,
   lreq.order_by = femu_slice_from_cstr("");
   (void)fs_list_query_scalar(&params, "orderBy", strict ? "order_by" : NULL, &lreq.order_by);
   femu_fs_precond_t pc_unused;
-  if (!extract_query_mask_entries(&params, "mask.fieldPaths", strict ? "mask.field_paths" : NULL, arena, &lreq.mask, &pc_unused)) {
+  if (!extract_query_mask_entries(&params, "mask.fieldPaths", strict ? "mask.field_paths" : NULL, arena, &lreq.mask, &pc_unused, false, NULL)) {
     FS_LIST_FAIL(arena->allocation_failed ? FEMU_SVC_ERR_OOM : FEMU_SVC_ERR_INVALID_ARGUMENT);
   }
   femu_svc_err_t mask_err = fs_rest_mask_check(svc, arena, &lreq.mask, true);

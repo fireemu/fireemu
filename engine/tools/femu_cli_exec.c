@@ -648,7 +648,8 @@ static bool resolve(execution *x) {
 
   x->reason[FUNCTIONS] = "no Functions codebase is configured (functions in firebase.json, or --functions <dir>)";
   snprintf(x->hosting_skip, sizeof(x->hosting_skip), "skipped due to configuration error: %s", fb->hosting_reason);
-  x->reason[HOSTING] = *fb->hosting_reason ? x->hosting_skip : "firebase.json has no hosting.public";
+  static const char *const hosting_missing[] = {"no firebase.json loaded", "firebase.json has no hosting.public"};
+  x->reason[HOSTING] = *fb->hosting_reason ? x->hosting_skip : hosting_missing[x->firebase_path != NULL];
   x->reason[EVENTARC] = x->reason[TASKS] = "starts only with a loaded Functions codebase";
   x->reason[PUBSUB] = "not configured (emulators.pubsub in firebase.json, daemon.pubsubPort, or --pubsub-port)";
   x->reason[DATABASE] = "not configured (database.rules or emulators.database in firebase.json, daemon.databasePort, or --database-port)";

@@ -107,6 +107,16 @@ static inline uint32_t femu_fs_mask_target(bool mask, bool exists, bool time, bo
   return 0U;
 }
 
+/* Write scalars occur at most once across camelCase and snake_case spellings. */
+static inline uint32_t femu_fs_write_target(bool mask, bool exists, bool time, bool prior,
+                                            bool document_id, bool prior_id)
+  _ensures(return == (document_id ? (prior_id ? 4 : 5) : mask ? 1 :
+                      exists ? (prior ? 4 : 2) : time ? (prior ? 4 : 3) : 0))
+{
+  if (document_id) return prior_id ? 4U : 5U;
+  return femu_fs_mask_target(mask, exists, time, prior, prior);
+}
+
 /* A oneof conflict precedes either type error. The final two cases permit reading the matching union member. */
 static inline uint32_t femu_fs_precondition_case(bool exists, bool boolean, bool time, bool text)
   _ensures(return == (exists && time ? 1 : exists ? (boolean ? 4 : 2) : time ? (text ? 5 : 3) : 0))

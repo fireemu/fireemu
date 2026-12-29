@@ -280,7 +280,10 @@ exports.probe.__endpoint = {platform: "gcfv2", httpsTrigger: {}, secretEnvironme
         config.write_text('schemaVersion = 1\n[appCheck]\nenabled = true\n[appCheck.services]\n'
                           'auth = "unenforced"\nfirestore = "enforced"\nstorage = "enforced"\ndatabase = "metrics"\n')
         args = ("up", "--plan", "--config", str(config))
+        (self.root / "firebase.json").write_text("{}")
         plan = self.cli(*args).stdout
+        self.assertIn("no firebase.json loaded", plan)
+        self.assertIn("firebase.json has no hosting.public", self.cli(*args, "--firebase-json", "firebase.json").stdout)
         self.assertIn("auth=unenforced, firestore=enforced, storage=enforced, database=metrics (REST/SSE only)", plan)
         self.assertIn("limited-use token replay protection is supported", plan)
         services = json.loads(self.cli(*args, "--only", "firestore", "--json").stdout)["services"]
