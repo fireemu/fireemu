@@ -8,7 +8,7 @@ test("task completion checks the effective deadline before accepting a response"
   let now = 10_000_000_000n;
   t.mock.method(process.hrtime, "bigint", () => now);
   let elapsed, status;
-  // 実際のHTTPでは最終応答にならない199も境界として注入する。
+  // Inject 199 as a boundary status even though real HTTP treats it as non-final.
   t.mock.method(http, "request", (_options, accept) => {
     const request = new EventEmitter();
     request.destroy = (error) => request.emit("error", error);

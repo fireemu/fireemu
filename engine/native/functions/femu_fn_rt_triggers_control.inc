@@ -1790,7 +1790,7 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
     }
     uint32_t budget_ms = rec->timeout_ms;
     if (task) {
-      /* 再読込後の定義を試行開始時に固定する。 */
+      /* Pin the reloaded definition when the attempt starts. */
       const femu_fn_def_t *current = femu_fn_registry_find(&rt->registry, rec->function_name, rec->region);
       if (current) rec->timeout_ms = current->timeout_ms;
       budget_ms = femu_fn_task_budget_ms(rec->timeout_ms, rec->task_deadline_seconds);
@@ -1818,8 +1818,9 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
     if (task) {
       fn_db_printf(&inv, ",\"dispatchDeadlineSeconds\":\"%" PRIu64 "\",\"taskExecutionCount\":%u,\"taskStrict\":%s",
                    rec->task_deadline_seconds, rec->task_execution_count, rec->task_strict ? "true" : "false");
-      fn_db_printf(&inv, ",\"taskTimeoutMs\":%u,\"taskFunctionLimited\":%d", budget_ms,
-                   rec->task_deadline_seconds > rec->timeout_ms / 1000U);
+      static const char *const kBoolText[2] = {"false", "true"};
+      fn_db_printf(&inv, ",\"taskTimeoutMs\":%u,\"taskFunctionLimited\":%s", budget_ms,
+                   kBoolText[rec->task_deadline_seconds > rec->timeout_ms / 1000U]);
       if (rec->task_strict) {
         __int128 epoch = femu_i128_to_native(rt_task_schedule_clock(rt, now_inst)) / 1000000000;
         fn_db_printf(&inv, ",\"taskEpochSeconds\":%" PRIu64, epoch < 0 ? 0U : (uint64_t)epoch);

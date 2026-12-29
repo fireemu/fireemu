@@ -344,7 +344,7 @@ static FEMU_TEST_NOINLINE void test_ps_5_destination_recreated(void) {
   CHECK(forwarded == 0U);
   CHECK(ps5_pull_count(reg, dead_sub, 10U, ps5_ns(now + ps4_s(100))) == 1U);
 
-  /* 17件を保留し、再入時は0件、次の2回で16件と1件を転送する。 */
+  /* Queue 17 pending forwards: re-entrant call forwards 0, then two ticks forward 16 and 1. */
   now += ps4_s(101);
   for (unsigned i = 0U; i < 17U; ++i) ps5_publish_at(reg, main_topic, "batch", "", now);
   for (unsigned i = 0U; i < 5U; ++i) {

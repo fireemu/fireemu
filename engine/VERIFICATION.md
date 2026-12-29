@@ -193,10 +193,6 @@ The public differential runs the two seeded tables `pubsub-rest-unsigned.tsv` an
 
 The walk over JSON values (`resolve`, `has_server_value`), nodes, the tree and the transports are later units and are not covered here.
 
-CBMC registrations live in `scripts/verify-cbmc.sh`. Run `sh scripts/verify-cbmc.sh --check-registry` to compare every proof definition with the expanded registry, including wrappers that include another harness. `make check-cbmc-sources` also checks that each entry survives preprocessing with its registered flags. The branch check follows direct calls from registered roots through local helpers. It does not establish runtime branch coverage. `verification/cbmc/pending.tsv` records outstanding failures and incomplete runs. These entries are excluded from proof evidence. Remove the pending row when registering a proof and verify it with `FEMU_MODEL_CHECKER=cbmc FEMU_CBMC_ONLY=proof_name sh scripts/verify-cbmc.sh --no-cache` before citing it. The rules allocation fixtures model relaxed atomics as single-thread operations. They check failure injection, not concurrent access.
-
-CBMC cache keys include both the original harness and the translation unit preprocessed with `__CPROVER__`. The arena alignment theorem instantiates the five allowed alignments separately within one query. This preserves the PAL domain and lets Z3 simplify each constant remainder.
-
 Caching: every layer stores a success stamp keyed by the SHA-256 of the tool version, flags, the preprocessed or generated input, and the verification scripts themselves. Failures are never cached, a failed preprocessing step aborts instead of producing a key, and interrupting a script terminates its solver processes.
 
 **ThreadSanitizer** is outside the current verification gates. The Logging Emulator uses an accept thread and per-client threads, so races involving shared log state and shutdown remain a verification gap.

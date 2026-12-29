@@ -186,6 +186,7 @@ class Dispatcher:
             return describe(error)
         if is_async_handler(function):
             return ASYNC_HANDLER, ASYNC_HANDLER
+        received_ns = time.monotonic_ns()
         with self._gate.hold(spec.get("platformOptions", {}).get("secrets")):
             try:
                 if not self._fixed_identity:
@@ -196,10 +197,16 @@ class Dispatcher:
                     os.environ["FUNCTION_SIGNATURE_TYPE"] = _SIGNATURE_TYPES.get(message["trigger"], "cloudevent")
                     os.environ["K_SERVICE"] = spec["name"]
                 if message["trigger"] == "tasks":
-                    started = time.monotonic_ns()
-                    status = _deliver_task(function, message, spec)
                     budget = message.get("taskTimeoutMs")
-                    if budget is not None and time.monotonic_ns() - started >= budget * 1_000_000:
+                    if budget is not None and time.monotonic_ns() - received_ns >= budget * 1_000_000:
+                        if metadata is not None:
+                            metadata["taskTimedOut"] = True
+                            if message.get("taskStrict"):
+                                metadata["taskStatus"] = 504
+                        error = "task function execution timed out" if message.get("taskFunctionLimited") else "task dispatch deadline exceeded"
+                        return error, error
+                    status = _deliver_task(function, message, spec)
+                    if budget is not None and time.monotonic_ns() - received_ns >= budget * 1_000_000:
                         if metadata is not None:
                             metadata["taskTimedOut"] = True
                             if message.get("taskStrict"):

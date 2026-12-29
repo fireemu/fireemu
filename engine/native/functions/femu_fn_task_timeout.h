@@ -4,7 +4,7 @@
 #include <stdint.h>
 #include "pal.h"
 
-/* 比較を先に行い、巨大な配送期限のミリ秒換算による桁あふれを避ける。 */
+/* Compare before converting large dispatch deadlines to milliseconds to avoid overflow. */
 static inline uint32_t femu_fn_task_budget_ms(uint32_t execution, uint64_t seconds)
   _ensures((_specint)seconds * 1000 < execution ==> return == (_specint)seconds * 1000)
   _ensures((_specint)seconds * 1000 >= execution ==> return == execution)
@@ -13,7 +13,7 @@ static inline uint32_t femu_fn_task_budget_ms(uint32_t execution, uint64_t secon
   return (uint32_t)seconds * 1000U;
 }
 
-/* 実効期限に監視用の猶予を加えない。 */
+/* Do not add extra watchdog slack beyond the effective deadline. */
 static inline uint64_t femu_fn_task_watchdog_deadline_ms(uint64_t now_ms, uint64_t budget_ms)
   _ensures((_specint)now_ms + budget_ms <= 18446744073709551615ULL ==> return == (_specint)now_ms + budget_ms)
   _ensures((_specint)now_ms + budget_ms > 18446744073709551615ULL ==> return == 18446744073709551615ULL)

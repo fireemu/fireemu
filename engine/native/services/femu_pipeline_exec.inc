@@ -2126,9 +2126,9 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
                                femu_slice_from_cstr(""), !producer, status, reason, ct, out);
   const femu_json_val_t *read_time = NULL, *existing = NULL, *options_tx = NULL;
   if (!producer && (fs_pipeline_bytes_problem(&root) ||
-      !fs_tx_field(&root, "transaction", NULL, &existing) ||
-      !fs_tx_field(&root, "newTransaction", "new_transaction", &options_tx) ||
-      !fs_tx_field(&root, "readTime", "read_time", &read_time) ||
+      !fs_tx_field(&root, "transaction", NULL, true, &existing) ||
+      !fs_tx_field(&root, "newTransaction", "new_transaction", true, &options_tx) ||
+      !fs_tx_field(&root, "readTime", "read_time", true, &read_time) ||
       femu_fs_rest_selectors_conflict(existing != NULL, read_time != NULL, options_tx != NULL)))
     return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr(kFsPayloadInvalid), femu_slice_from_cstr(""), true,
                                status, reason, ct, out);

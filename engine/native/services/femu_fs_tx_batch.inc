@@ -1948,11 +1948,18 @@ static femu_svc_err_t fs_decode_rest_transaction(femu_services_t *svc, femu_slic
 static const fs_tc_enum_t kFsConcurrency;
 
 /* Do not silently drop a selector when both ProtoJSON spellings are present. */
-static bool fs_tx_field(const femu_json_val_t *object, const char *name, const char *alias, const femu_json_val_t **out) {
+static bool fs_tx_field(const femu_json_val_t *object, const char *name, const char *alias, bool allow_null,
+                        const femu_json_val_t **out) {
   const femu_json_val_t *a = femu_json_object_get(object, femu_slice_from_cstr(name));
   const femu_json_val_t *b = alias ? femu_json_object_get(object, femu_slice_from_cstr(alias)) : NULL;
-  *out = a ? a : b;
-  return femu_fs_tx_field_valid(a != NULL, b != NULL, *out && (*out)->kind == FEMU_JSON_NULL);
+  const femu_json_val_t *val = a ? a : b;
+  bool is_null = val != NULL && val->kind == FEMU_JSON_NULL;
+  if (!femu_fs_tx_field_valid(a != NULL, b != NULL, allow_null, is_null)) {
+    *out = NULL;
+    return false;
+  }
+  *out = is_null ? NULL : val;
+  return true;
 }
 
 static bool parse_json_tx_options(femu_services_t *svc, const femu_json_val_t *jopt,
@@ -1964,8 +1971,8 @@ static bool parse_json_tx_options(femu_services_t *svc, const femu_json_val_t *j
   if (jopt == NULL) return true;
   if (jopt->kind != FEMU_JSON_OBJECT) return false;
   const femu_json_val_t *jro, *jrw;
-  if (!fs_tx_field(jopt, "readOnly", "read_only", &jro) ||
-      !fs_tx_field(jopt, "readWrite", "read_write", &jrw)) return false;
+  if (!fs_tx_field(jopt, "readOnly", "read_only", false, &jro) ||
+      !fs_tx_field(jopt, "readWrite", "read_write", false, &jrw)) return false;
   uint32_t mode = femu_fs_tx_options(jro != NULL, jro != NULL && jro->kind == FEMU_JSON_OBJECT,
                                      jrw != NULL, jrw != NULL && jrw->kind == FEMU_JSON_OBJECT);
   if (mode == 3U) return false;
@@ -1973,7 +1980,7 @@ static bool parse_json_tx_options(femu_services_t *svc, const femu_json_val_t *j
     out->is_read_only = true;
     out->mode_read_only = true;
     const femu_json_val_t *jrt;
-    if (!fs_tx_field(jro, "readTime", "read_time", &jrt)) return false;
+    if (!fs_tx_field(jro, "readTime", "read_time", true, &jrt)) return false;
     if (jrt != NULL) {
       if (jrt->kind != FEMU_JSON_STRING ||
           femu_parse_rfc3339(jrt->u.str_val, &out->read_time_ns, NULL) != FEMU_CLOCK_OK) {
@@ -1984,8 +1991,8 @@ static bool parse_json_tx_options(femu_services_t *svc, const femu_json_val_t *j
   } else if (mode == 2U) {
     out->is_read_only = false;
     const femu_json_val_t *jret, *concurrency;
-    if (!fs_tx_field(jrw, "retryTransaction", "retry_transaction", &jret) ||
-        !fs_tx_field(jrw, "concurrencyMode", "concurrency_mode", &concurrency)) return false;
+    if (!fs_tx_field(jrw, "retryTransaction", "retry_transaction", true, &jret) ||
+        !fs_tx_field(jrw, "concurrencyMode", "concurrency_mode", true, &concurrency)) return false;
     if (concurrency) {
       int64_t value = 0;
       if (concurrency->kind == FEMU_JSON_STRING) {
@@ -2017,13 +2024,22 @@ typedef struct {
   femu_i128_t read_time;
 } fs_json_read_selector_t;
 
+/* Returns true iff no non-null read consistency selector is present and all spellings are valid. */
+static bool fs_json_agg_is_latest(const femu_json_val_t *jbody) {
+  const femu_json_val_t *jtx = NULL, *jntx = NULL, *jrt = NULL;
+  if (!fs_tx_field(jbody, "transaction", NULL, true, &jtx)) return false;
+  if (!fs_tx_field(jbody, "newTransaction", "new_transaction", true, &jntx)) return false;
+  if (!fs_tx_field(jbody, "readTime", "read_time", true, &jrt)) return false;
+  return femu_fs_selector_case(jtx != NULL, jntx != NULL, jrt != NULL) == FS_READ_LATEST;
+}
+
 /* Decode the selector without acquiring a transaction or observing the read clock. */
 static femu_svc_err_t fs_parse_json_read_selector(femu_services_t *svc, const femu_json_val_t *jbody,
                                                   femu_arena_t *arena, fs_json_read_selector_t *selector) {
   const femu_json_val_t *jtx, *jntx, *jrt;
-  if (!fs_tx_field(jbody, "transaction", NULL, &jtx) ||
-      !fs_tx_field(jbody, "newTransaction", "new_transaction", &jntx) ||
-      !fs_tx_field(jbody, "readTime", "read_time", &jrt)) return FEMU_SVC_ERR_INVALID_ARGUMENT;
+  if (!fs_tx_field(jbody, "transaction", NULL, true, &jtx) ||
+      !fs_tx_field(jbody, "newTransaction", "new_transaction", true, &jntx) ||
+      !fs_tx_field(jbody, "readTime", "read_time", true, &jrt)) return FEMU_SVC_ERR_INVALID_ARGUMENT;
   uint32_t which = femu_fs_selector_case(jtx != NULL, jntx != NULL, jrt != NULL);
   if (which == 4U) return FEMU_SVC_ERR_INVALID_ARGUMENT;
   selector->kind = (fs_json_read_kind_t)which;

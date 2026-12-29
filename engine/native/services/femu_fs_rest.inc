@@ -2660,9 +2660,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         return reply_svc_err_stream(svc, perr, arena, out_status, out_reason, out_content_type, out_body);
       }
       fs_explain_t explain = fs_json_explain(&jbody);
-      bool latest = femu_fs_selector_case(fs_jget(&jbody, "transaction") != NULL,
-                                          fs_jget(&jbody, "newTransaction") || fs_jget(&jbody, "new_transaction"),
-                                          fs_jget(&jbody, "readTime") || fs_jget(&jbody, "read_time")) == FS_READ_LATEST;
+      bool latest = fs_json_agg_is_latest(&jbody);
       bool zero_latest = explain == FS_EXPLAIN_NONE && latest && fs_all_counts_capped_at_zero(aggs, agg_cnt);
       femu_tx_entry_t *rtx = NULL;
       const femu_cow_btree_t *rtree = svc->firestore_store;
@@ -2780,9 +2778,9 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         return reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
       }
       const femu_json_val_t *jtx, *jrt, *jntx;
-      if (!fs_tx_field(&jbody, "transaction", NULL, &jtx) ||
-          !fs_tx_field(&jbody, "readTime", "read_time", &jrt) ||
-          !fs_tx_field(&jbody, "newTransaction", "new_transaction", &jntx) ||
+      if (!fs_tx_field(&jbody, "transaction", NULL, true, &jtx) ||
+          !fs_tx_field(&jbody, "readTime", "read_time", true, &jrt) ||
+          !fs_tx_field(&jbody, "newTransaction", "new_transaction", true, &jntx) ||
           femu_fs_rest_selectors_conflict(jtx != NULL, jrt != NULL, jntx != NULL)) {
         fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
                         "transaction, readTime and newTransaction are mutually exclusive");
@@ -3292,11 +3290,17 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
           (void)fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, body_problem);
           return reply_svc_err(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
         }
-        if (body_oom || !extract_query_mask_entries(&params, "updateMask.fieldPaths", NULL, arena, &umask, &pc) ||
+        static const char *const kPatchMaskAlias[2] = {NULL, "update_mask.field_paths"};
+        if (body_oom ||
+            !extract_query_mask_entries(&params, "updateMask.fieldPaths",
+                                        kPatchMaskAlias[svc->profile.kind == FEMU_PROFILE_STRICT],
+                                        arena, &umask, &pc) ||
             !parse_doc_fields_value_ex(&fs_body, req->body.len == 0U, arena, &fields, NULL, &body_oom, &body_problem)) {
           if (body_problem) return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", body_problem,
                                                   out_status, out_reason, out_content_type, out_body);
-          return reply_svc_err(svc, body_oom ? FEMU_SVC_ERR_OOM : FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
+          body_oom |= arena->allocation_failed;
+          return reply_svc_err(svc, body_oom ? FEMU_SVC_ERR_OOM : FEMU_SVC_ERR_INVALID_ARGUMENT,
+                               arena, out_status, out_reason, out_content_type, out_body);
         }
         femu_svc_err_t mask_err = fs_rest_mask_check(svc, arena, &umask, false);
         if (mask_err != FEMU_SVC_OK) {
@@ -3332,7 +3336,9 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         femu_fs_precond_t pc;
         if (!extract_query_mask_entries(&params, "mask.fieldPaths", NULL, arena, &unused_m, &pc) ||
             !fs_mask_paths_are_valid(&unused_m)) {
-          return reply_svc_err(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
+          static const femu_svc_err_t kMaskErr[2] = {FEMU_SVC_ERR_INVALID_ARGUMENT, FEMU_SVC_ERR_OOM};
+          return reply_svc_err(svc, kMaskErr[arena->allocation_failed],
+                               arena, out_status, out_reason, out_content_type, out_body);
         }
         femu_svc_err_t derr = fs_delete_doc(
             svc,

@@ -1,7 +1,7 @@
 static FEMU_TEST_NOINLINE void check_cel_let_stacks(femu_arena_t *arena, const femu_cel_eval_req_t *req) {
   char src[16384];
   uint32_t seed = 12345U;
-  /* 6×10の反例、受理される全サイズ、関数ごとに長さが異なる連鎖、既定予算超過。 */
+  /* 6x10 counterexample, all admitted sizes, variable-length chains per function, and default budget overflow. */
   for (unsigned row = 0; row <= 317; ++row) {
     unsigned depth = row == 0 ? 6 : row <= 252 ? (row - 1) / 12 + 1 : 21;
     size_t pos = 0;

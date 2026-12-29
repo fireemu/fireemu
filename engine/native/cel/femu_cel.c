@@ -3197,7 +3197,7 @@ typedef struct {
 
 typedef struct {
   uint32_t return_pc;
-  /* let_countなら関数本体、それ以外は評価中のletの添字。先行するletだけが見える。 */
+  /* let_count means function body; otherwise the index of the let currently being evaluated (only earlier lets are visible). */
   uint32_t visible_lets;
   uint32_t param_count;
   femu_slice_t param_names[FEMU_CEL_MAX_FN_ARGS];
@@ -4693,7 +4693,7 @@ static femu_cel_val_t run_vm_at(cel_vm_t *vm, uint32_t entry_pc) {
                 found = true;
                 break;
               }
-              /* 未評価のスロット自身に復帰先を保存する。添字は入れ子ごとに小さくなる。 */
+              /* Save the return address in the unevaluated let slot itself; indices strictly decrease with nesting. */
               ls->state = LET_STATE_EVALUATING;
               ls->return_pc = pc;
               ls->previous_visible_lets = fr->visible_lets;

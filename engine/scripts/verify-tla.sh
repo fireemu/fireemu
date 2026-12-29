@@ -402,6 +402,7 @@ schedule_tlc_violation AuthBatchPriority skip Rejected
 schedule_tlc PubSubKeepalive "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation PubSubKeepalive wait IdleIndependent
 schedule_tlc_violation PubSubKeepalive late NoLateSend
+schedule_tlc_violation PubSubKeepalive nosend NoMissedKeepalive
 schedule_tlc PubSubTransport "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation PubSubTransport leak ClosedBeforeStop
 schedule_tlc_violation PubSubTransport retry NoRetry

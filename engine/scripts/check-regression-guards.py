@@ -10,8 +10,42 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 
+def _extract_yaml_if_expressions(text: str) -> list[tuple[int, str]]:
+    """Extract single-line and folded/literal multiline `if:` expressions from GitHub Actions YAML."""
+    lines = text.splitlines()
+    results: list[tuple[int, str]] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        m = re.match(r"^(\s*)if:\s*(.*)$", line)
+        if not m:
+            i += 1
+            continue
+        indent = len(m.group(1))
+        rest = m.group(2).strip()
+        start_line = i + 1
+        if rest in (">", ">-", ">+", "|", "|-", "|+"):
+            parts: list[str] = []
+            i += 1
+            while i < len(lines):
+                nxt = lines[i]
+                if nxt.strip() == "":
+                    i += 1
+                    continue
+                nxt_indent = len(nxt) - len(nxt.lstrip(" "))
+                if nxt_indent <= indent:
+                    break
+                parts.append(nxt.strip())
+                i += 1
+            results.append((start_line, " ".join(parts)))
+        else:
+            results.append((start_line, rest))
+            i += 1
+    return results
+
+
 def check_workflow_tag_guards(root: pathlib.Path) -> list[str]:
-    """Ensure tag-triggered publish jobs in workflow_dispatch workflows require push."""
+    """Ensure tag-triggered publish jobs/steps in workflow_dispatch workflows require push."""
     errors: list[str] = []
     wf_dir = root / ".github" / "workflows"
     if not wf_dir.is_dir():
@@ -20,17 +54,19 @@ def check_workflow_tag_guards(root: pathlib.Path) -> list[str]:
         text = path.read_text(encoding="utf-8")
         if "workflow_dispatch" not in text:
             continue
-        for idx, line in enumerate(text.splitlines(), 1):
-            stripped = line.strip()
-            if not stripped.startswith("if:"):
+        for start_line, expr in _extract_yaml_if_expressions(text):
+            if "startsWith(github.ref, 'refs/tags/" not in expr:
                 continue
-            if "startsWith(github.ref, 'refs/tags/" not in stripped:
-                continue
-            if "github.event_name == 'push'" not in stripped:
-                errors.append(
-                    f"{path.relative_to(root)}:{idx}: tag condition in workflow_dispatch "
-                    f"workflow must guard with `github.event_name == 'push'`"
-                )
+            # Check each tag trigger branch in the expression has a push guard nearby.
+            for m in re.finditer(r"startsWith\(github\.ref,\s*'refs/tags/[^']*'\)", expr):
+                window_start = max(0, m.start() - 80)
+                window_end = min(len(expr), m.end() + 80)
+                window = expr[window_start:window_end]
+                if "github.event_name == 'push'" not in window:
+                    errors.append(
+                        f"{path.relative_to(root)}:{start_line}: tag condition in workflow_dispatch "
+                        f"workflow must guard `{m.group(0)}` with `github.event_name == 'push'`"
+                    )
     return errors
 
 
@@ -65,6 +101,10 @@ def check_firestore_rest_fixed_qparams(root: pathlib.Path) -> list[str]:
                 f"{path.relative_to(root)}:{idx}: extract_query_masks_and_precond must use "
                 f"expanded variable-length query parameters, not fixed-size &qp"
             )
+        if re.search(r'femu_svc_get_qparam\s*\(\s*&qp\s*,\s*"(documentId|updateMask\.fieldPaths|currentDocument\.)', line):
+            errors.append(
+                f"{path.relative_to(root)}:{idx}: Firestore REST write parameter lookup must not use fixed-size &qp"
+            )
     return errors
 
 
@@ -77,9 +117,23 @@ def check_arena_align_smt_always_on(root: pathlib.Path) -> list[str]:
         errors.append(f"missing {smt.relative_to(root)}")
     if not script.is_file():
         return errors + [f"missing {script.relative_to(root)}"]
-    text = script.read_text(encoding="utf-8")
-    if "verify_arena_align_equiv.smt2" not in text:
-        errors.append(f"{script.relative_to(root)}: does not invoke verify_arena_align_equiv.smt2")
+    unconditional_found = False
+    depth = 0
+    for line in script.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        code = stripped.split("#", 1)[0]
+        opens = len(re.findall(r"(?:^|[;&|]\s*)if\b", code))
+        closes = len(re.findall(r"(?:^|[;&|]\s*)fi\b", code))
+        depth += opens
+        if depth == 0 and re.search(r"^\s*schedule_smt\s+['\"]?verification/smt/verify_arena_align_equiv\.smt2['\"]?", code):
+            unconditional_found = True
+        depth = max(0, depth - closes)
+    if not unconditional_found:
+        errors.append(
+            f"{script.relative_to(root)}: verify_arena_align_equiv.smt2 must be scheduled unconditionally (outside if/else)"
+        )
     return errors
 
 

@@ -287,10 +287,10 @@ static inline bool femu_fs_tx_mode_valid(uint64_t mode)
   return mode <= 2U;
 }
 
-static inline bool femu_fs_tx_field_valid(bool canonical, bool alias, bool null_value)
-  _ensures(return == (!(canonical && alias) && !null_value))
+static inline bool femu_fs_tx_field_valid(bool canonical, bool alias, bool allow_null, bool null_value)
+  _ensures(return == (!(canonical && alias) && (allow_null || !null_value)))
 {
-  return !(canonical && alias) && !null_value;
+  return !(canonical && alias) && (allow_null || !null_value);
 }
 
 static inline bool femu_fs_tx_holder(bool self, bool optimistic, uint32_t state, uint64_t database, uint64_t expected)

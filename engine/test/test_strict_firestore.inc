@@ -224,19 +224,34 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_rest_modes(void) {
     CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":beginTransaction", "", "owner",
                   "{\"options\":{\"read_write\":{\"concurrency_mode\":1}}}", &rb) == 200U);
     CHECK(c.svc.txs[1].optimistic);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":beginTransaction", "", "owner",
+                  "{\"options\":{\"readWrite\":{\"retryTransaction\":null,\"concurrencyMode\":null}}}", &rb) == 200U);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":batchGet", "", "owner",
+                  "{\"documents\":[],\"transaction\":null,\"readTime\":null,\"newTransaction\":null}", &rb) == 200U);
     CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":batchGet", "", "owner",
                   "{\"new_transaction\":{},\"readTime\":\"2020-01-01T00:00:00Z\"}", &rb) == 400U);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":runQuery", "", "owner",
+                  "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"items\"}]},\"transaction\":null}", &rb) == 200U);
     CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":runQuery", "", "owner",
                   "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"items\"}]},\"new_transaction\":{\"read_only\":{}}}", &rb) == 200U);
     CHECK(fsc_has(rb, "\"transaction\""));
     const char *count = "{\"structuredAggregationQuery\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"items\"}]},"
                         "\"aggregations\":[{\"alias\":\"n\",\"count\":{\"upTo\":0}}]},";
     char request[512];
+    snprintf(request, sizeof(request), "%s\"readTime\":null}", count);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":runAggregationQuery", "", "owner", request, &rb) == 200U);
     snprintf(request, sizeof(request), "%s\"new_transaction\":{\"read_only\":{}}}", count);
     CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":runAggregationQuery", "", "owner", request, &rb) == 200U);
     CHECK(fsc_has(rb, "\"transaction\""));
     snprintf(request, sizeof(request), "%s\"read_time\":\"bad\"}", count);
     CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":runAggregationQuery", "", "owner", request, &rb) == 400U);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/items/a", "", "owner",
+                  "{\"fields\":{\"a\":{\"integerValue\":\"1\"},\"b\":{\"integerValue\":\"2\"}}}", &rb) == 200U);
+    if (strict) {
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/items/a", "update_mask.field_paths=a", "owner",
+                    "{\"fields\":{\"a\":{\"integerValue\":\"3\"}}}", &rb) == 200U);
+      CHECK(fsc_has(rb, "\"integerValue\":\"3\"") && fsc_has(rb, "\"b\"") && fsc_has(rb, "\"integerValue\":\"2\""));
+    }
     CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/items/a", "", "owner", "{}", &rb) == 200U);
     CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/items/a", "", "owner", "{\"fields\":false}", &rb) == 400U);
     CHECK(fsc_req(&c.svc, &c.arena, c.now, "DELETE", FSC_DOCS "/items/a", "mask.fieldPaths=a..b", "owner", NULL, &rb) == 400U);

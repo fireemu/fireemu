@@ -565,7 +565,7 @@ class RegionalDelivery(unittest.TestCase):
                            "taskTimeoutMs": 1000, "taskFunctionLimited": limited}
                 metadata = {}
                 with patch.object(dispatch, "_deliver_task", return_value=200), patch.object(dispatch, "time") as clock:
-                    clock.monotonic_ns.side_effect = [100, 100 + elapsed]
+                    clock.monotonic_ns.side_effect = [100, 100, 100 + elapsed]
                     result = worker._deliver_held(message, metadata)
                 if elapsed < 1_000_000_000:
                     self.assertIsNone(result)
@@ -573,6 +573,16 @@ class RegionalDelivery(unittest.TestCase):
                 else:
                     self.assertEqual(result, (reason, reason))
                     self.assertEqual(metadata, {"taskStatus": 504, "taskTimedOut": True})
+        # If the budget expires while waiting at EnvironmentGate, do not invoke the user handler.
+        message = {"trigger": "tasks", "function": "work", "taskStrict": True,
+                   "taskTimeoutMs": 1000, "taskFunctionLimited": True}
+        metadata = {}
+        with patch.object(dispatch, "_deliver_task", return_value=200) as deliver_mock, patch.object(dispatch, "time") as clock:
+            clock.monotonic_ns.side_effect = [100, 100 + 1_000_000_000]
+            result = worker._deliver_held(message, metadata)
+        deliver_mock.assert_not_called()
+        self.assertEqual(result, ("task function execution timed out", "task function execution timed out"))
+        self.assertEqual(metadata, {"taskStatus": 504, "taskTimedOut": True})
 
     def test_task_delivery(self):
         import base64

@@ -497,7 +497,7 @@ static void fn100_fn_cover_remote_pubsub_await(void) {
     const char *ps_hdr = "Content-Type: application/json\r\n";
     fn100_fn_http(&srv, ps_port, "PUT", "/v1/projects/demo-fn100/topics/demo-topic",
                   ps_hdr, "{}", fn100_fn_resp, sizeof(fn100_fn_resp));
-    /* 転送予約だけが残る間はidleを返さず、次のtickで転送する。 */
+    /* Stay non-idle while forward-pending transfers remain, then forward them on the next tick. */
     fn100_fn_http(&srv, ps_port, "PUT", "/v1/projects/demo-fn100/topics/poison",
                   ps_hdr, "{}", fn100_fn_resp, sizeof(fn100_fn_resp));
     fn100_fn_http(&srv, ps_port, "PUT", "/v1/projects/demo-fn100/subscriptions/source",
@@ -521,7 +521,7 @@ static void fn100_fn_cover_remote_pubsub_await(void) {
       CHECK(i == 5 ? result.dead_letter_count == 1U : result.received_count == 1U);
       femu_ps_pull_result_free(&result);
     }
-    /* 同期的な転送試行の間だけFunctionsの容量を使い切る。 */
+    /* Saturate Functions capacity only during the synchronous forward attempt. */
     femu_fn_outbox_t *box = (femu_fn_outbox_t *)femu_fn_test_outbox(srv.fn_rt);
     uint64_t bytes = box->active_bytes;
     box->active_bytes = FEMU_FN_MAX_ACTIVE_BYTES;
