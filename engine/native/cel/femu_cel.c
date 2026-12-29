@@ -3177,7 +3177,7 @@ static femu_cel_val_t cel_stringify(femu_arena_t *arena, const femu_cel_val_t *v
 /* --- Bounded Non-Recursive Bytecode VM --- */
 
 #define CEL_VM_MAX_VAL_STACK  512U
-#define CEL_VM_MAX_CALL_STACK 64U
+#define CEL_VM_MAX_CALL_STACK (FEMU_CEL_MAX_CALL_DEPTH + 1U)
 #define CEL_VM_MAX_DOC_CACHE  32U
 
 typedef enum {
@@ -3190,16 +3190,14 @@ typedef struct {
   femu_slice_t name;
   cel_let_state_t state;
   uint32_t entry_pc;
-  uint32_t visible_lets;
+  uint32_t return_pc;
+  uint32_t previous_visible_lets;
   femu_cel_val_t val;
 } cel_let_slot_t;
 
 typedef struct {
-  bool is_let_thunk;
-  uint32_t fn_id;
   uint32_t return_pc;
-  uint32_t target_frame_idx;
-  uint32_t target_let_idx;
+  /* let_countなら関数本体、それ以外は評価中のletの添字。先行するletだけが見える。 */
   uint32_t visible_lets;
   uint32_t param_count;
   femu_slice_t param_names[FEMU_CEL_MAX_FN_ARGS];
@@ -3253,7 +3251,7 @@ typedef struct {
 
   cel_vm_frame_t cstack[CEL_VM_MAX_CALL_STACK];
   uint32_t csp;
-  uint32_t user_call_depth, max_call_depth;
+  uint32_t max_call_depth;
 } cel_vm_t;
 
 static femu_cel_val_t eval_doc_access(cel_vm_t *vm,
@@ -4626,7 +4624,6 @@ omitted:
 static femu_cel_val_t run_vm_at(cel_vm_t *vm, uint32_t entry_pc) {
   vm->vsp = 0U;
   vm->csp = 0U;
-  vm->user_call_depth = 0U;
   uint32_t pc = entry_pc;
 
   while (pc < vm->rs->code_count) {
@@ -4681,14 +4678,8 @@ static femu_cel_val_t run_vm_at(cel_vm_t *vm, uint32_t entry_pc) {
 
         /* 1. Active user function frame (`lets` up to `visible_lets`, then `params`, then match binds) */
         if (vm->csp > 0U) {
-          uint32_t fidx = vm->csp - 1U;
-          uint32_t vis_lets = vm->cstack[fidx].let_count;
-          if (vm->cstack[fidx].is_let_thunk) {
-            vis_lets = vm->cstack[fidx].visible_lets;
-            fidx = vm->cstack[fidx].target_frame_idx;
-          }
-          cel_vm_frame_t *fr = &vm->cstack[fidx];
-          for (uint32_t l = vis_lets; l > 0U; l--) {
+          cel_vm_frame_t *fr = &vm->cstack[vm->csp - 1U];
+          for (uint32_t l = fr->visible_lets; l > 0U; l--) {
             cel_let_slot_t *ls = &fr->lets[l - 1U];
             if (femu_slice_eq(ls->name, name)) {
               if (ls->state == LET_STATE_RESOLVED) {
@@ -4702,17 +4693,11 @@ static femu_cel_val_t run_vm_at(cel_vm_t *vm, uint32_t entry_pc) {
                 found = true;
                 break;
               }
-              /* Lazy thunk invocation */
-              if (vm->csp >= CEL_VM_MAX_CALL_STACK) return make_hard_err();
+              /* 未評価のスロット自身に復帰先を保存する。添字は入れ子ごとに小さくなる。 */
               ls->state = LET_STATE_EVALUATING;
-              cel_vm_frame_t *th = &vm->cstack[vm->csp++];
-              memset(th, 0, sizeof(*th));
-              th->is_let_thunk = true;
-              th->return_pc = pc;
-              th->target_frame_idx = fidx;
-              th->target_let_idx = l - 1U;
-              th->visible_lets = ls->visible_lets;
-              th->cap_bind_count = fr->cap_bind_count;
+              ls->return_pc = pc;
+              ls->previous_visible_lets = fr->visible_lets;
+              fr->visible_lets = l - 1U;
               pc = ls->entry_pc;
               found = true;
               break;
@@ -5129,14 +5114,9 @@ static femu_cel_val_t run_vm_at(cel_vm_t *vm, uint32_t entry_pc) {
           break;
         }
         /* 20 calls between functions are 21 frames (`eval.rs:321`) */
-        if (vm->user_call_depth + 1U > FEMU_CEL_MAX_CALL_DEPTH + 1U ||
-            vm->csp >= CEL_VM_MAX_CALL_STACK) {
-          return make_hard_err();
-        }
+        if (vm->csp >= CEL_VM_MAX_CALL_STACK) return make_hard_err();
         cel_vm_frame_t *fr = &vm->cstack[vm->csp++];
         memset(fr, 0, sizeof(*fr));
-        fr->is_let_thunk = false;
-        fr->fn_id = in->a;
         fr->return_pc = pc;
         fr->param_count = argc;
         for (uint16_t i = 0U; i < argc; i++) {
@@ -5145,16 +5125,15 @@ static femu_cel_val_t run_vm_at(cel_vm_t *vm, uint32_t entry_pc) {
         }
         vm->vsp -= argc;
         fr->let_count = fn->let_count;
+        fr->visible_lets = fn->let_count;
         for (uint32_t l = 0U; l < fn->let_count; l++) {
           fr->lets[l].name = fn->lets[l].name;
           fr->lets[l].state = LET_STATE_LAZY;
           fr->lets[l].entry_pc = fn->lets[l].entry_pc;
-          fr->lets[l].visible_lets = l;
         }
         uint32_t lex_caps = (fn->scope_id < vm->rs->scope_count) ? vm->rs->scopes[fn->scope_id].cap_bind_count : 0U;
         fr->cap_bind_count = lex_caps < vm->match_bind_count ? lex_caps : vm->match_bind_count;
-        vm->user_call_depth++;
-        if (vm->max_call_depth < vm->user_call_depth) vm->max_call_depth = vm->user_call_depth;
+        if (vm->max_call_depth < vm->csp) vm->max_call_depth = vm->csp;
         pc = fn->body_pc;
         break;
       }
@@ -5212,17 +5191,19 @@ static femu_cel_val_t run_vm_at(cel_vm_t *vm, uint32_t entry_pc) {
         if (vm->csp == 0U) {
           return rv;
         }
-        cel_vm_frame_t *fr = &vm->cstack[--vm->csp];
-        if (fr->is_let_thunk) {
-          cel_let_slot_t *ls = &vm->cstack[fr->target_frame_idx].lets[fr->target_let_idx];
+        cel_vm_frame_t *fr = &vm->cstack[vm->csp - 1U];
+        if (fr->visible_lets < fr->let_count) {
+          cel_let_slot_t *ls = &fr->lets[fr->visible_lets];
           ls->state = LET_STATE_RESOLVED;
           ls->val = rv;
+          pc = ls->return_pc;
+          fr->visible_lets = ls->previous_visible_lets;
         } else {
-          vm->user_call_depth--;
+          pc = fr->return_pc;
+          vm->csp--;
         }
         if (!femu_cel_stack_can_push(vm->vsp, 1U, CEL_VM_MAX_VAL_STACK)) return make_hard_err();
         vm->vstack[vm->vsp++] = rv;
-        pc = fr->return_pc;
         break;
       }
     }

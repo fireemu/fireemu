@@ -4728,6 +4728,7 @@ static bool test_cel_doc_lookup_cb(void *user_ctx,
 }
 
 #include "test_cel_shared.inc"
+#include "test_cel_stack.inc"
 
 static FEMU_TEST_NOINLINE void run_pict_cel_security_rules(void) {
   FILE *fp = fopen("verification/pict/cel-security-rules.tsv", "r");
@@ -5775,6 +5776,7 @@ static FEMU_TEST_NOINLINE void test_cel_reference_builtin_parity(void) {
     CHECK(res.decision == FEMU_CEL_DECISION_ALLOW);
     femu_cel_destroy(rs);
 
+    check_cel_let_stacks(&arena, &req);
     /* The depth is measured from the conditions: 30 functions, entered at the 10th, make
      * 20 calls; entered at the 9th, 21. */
     CHECK(cel_compile_call_chain(30, 9, &rs) == FEMU_CEL_OK);
