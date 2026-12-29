@@ -4209,21 +4209,19 @@ bool femu_storage_request_needs_storage_handler(const femu_services_t *svc, cons
   /* The upload collection's DELETE always addresses a session. The handler owns
    * the missing-ID and unknown-ID responses even when spilling is disabled. */
   bool large = svc->profile.storage_spill_object_bytes != 0U || req->body.len > FEMU_STORAGE_SHARED_BODY_BYTES;
-  uint32_t kind = femu_storage_handler_kind(method, (uint32_t)path, name.len == 0U, large);
+  bool selected = false;
+  if (name.len != 0U && (path == ST_PATH_GCS_OBJ || path == ST_PATH_GCS_DOWNLOAD) && req->query_raw.len != 0U) {
+    femu_st_query_t query;
+    if (!femu_storage_query_occurrences(req->query_raw, arena, &query)) return true;
+    selected = femu_storage_list_last(query.names, query.count, femu_slice_from_cstr("generation")) != query.count ||
+               (method == 4U && se_copy_source_value(&query) != NULL);
+  }
+  uint32_t kind = femu_storage_handler_kind(method, (uint32_t)path, name.len == 0U, large, selected);
   if (kind != 2U) return kind == 1U;
   femu_slice_t key;
   femu_btree_attachment_t *attachment;
   const femu_cow_btree_t *store = &svc->storage_store;
-  if (build_storage_key(bucket, name, arena, &key) &&
-      femu_btree_get_attached(store, key, NULL, &attachment) && attachment != NULL) return true;
-  if (path == ST_PATH_FB_V0 || req->query_raw.len == 0U) return false;
-  femu_qparams_t query;
-  femu_slice_t param;
-  uint64_t generation;
-  femu_svc_parse_qparams(req->query_raw, arena, &query);
-  return femu_svc_get_qparam(&query, "generation", &param) &&
-         femu_svc_parse_u64_strict(param, &generation) &&
-         femu_st_version_key(bucket, name, generation, arena, &key) &&
+  return build_storage_key(bucket, name, arena, &key) &&
          femu_btree_get_attached(store, key, NULL, &attachment) && attachment != NULL;
 }
 

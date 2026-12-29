@@ -163,20 +163,23 @@ static inline bool femu_storage_in_offsets(bool has_start, int start_order, bool
 }
 
 /* Whether a request needs the storage handler (with spilled bodies and attachments): 0 no, 1 yes, 2 when its object has
- * an attachment. Methods: 1 GET, 2 PATCH, 3 DELETE, 4 POST, 5 PUT, 0 any other. Paths are `st_path_kind_t`: 2 the
+ * an attachment. Explicit generation selectors need the handler even for inline objects and invalid values.
+ * Methods: 1 GET, 2 PATCH, 3 DELETE, 4 POST, 5 PUT, 0 any other. Paths are `st_path_kind_t`: 2 the
  * Firebase API, 3 a JSON API object, 4 an upload, 5 a download. `large`: bodies spill, or this one is over the limit. */
-static inline uint32_t femu_storage_handler_kind(uint32_t method, uint32_t path, bool unnamed, bool large)
+static inline uint32_t femu_storage_handler_kind(uint32_t method, uint32_t path, bool unnamed, bool large, bool selected)
   _ensures(return == ((method == 0 || method > 5) ? 0
                       : (method == 3 && path == 4 && unnamed) ? 1
                       : (method >= 4 && (path == 2 || (path == 4 && unnamed))) ? (large ? 1 : 0)
                       : unnamed ? 0
+                      : (selected && (path == 3 || (path == 5 && method < 4))) ? 1
                       : (path == 3 || (method < 4 && (path == 2 || path == 5))) ? 2 : 0))
 {
   if (method == 0U || method > 5U) return 0U;
   if (method == 3U && path == 4U && unnamed) return 1U;
   if (method >= 4U && (path == 2U || (path == 4U && unnamed))) return large ? 1U : 0U;
   if (unnamed) return 0U;
-  if (path == 3U) return 2U;
+  if (path == 3U) return selected ? 1U : 2U;
+  if (method < 4U && path == 5U && selected) return 1U;
   return method < 4U && (path == 2U || path == 5U) ? 2U : 0U;
 }
 

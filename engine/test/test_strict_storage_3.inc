@@ -6,6 +6,8 @@
    Each test names the reference test it ports (`crates/fireemu-core-storage/src/glob.rs`,
    `crates/fireemu-adapter-http/tests/storage_versioning.rs`, `storage_obs_v41.rs`, `storage.rs`). */
 
+#include "femu_storage_requests.h"
+
 #define FEMU_TEST_SUITES_STRICT_STORAGE_3(X) \
   X(test_strict_storage3_glob_validate)      \
   X(test_strict_storage3_glob_double_star)   \
@@ -585,6 +587,48 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_bucket_patch_refusals(void) 
  * (storage_versioning.rs:236) and `an_overwrite_in_an_unversioned_bucket_keeps_nothing_and_announces_no_archive`
  * (294). */
 static FEMU_TEST_NOINLINE void test_strict_storage3_versioned_overwrite(void) {
+  /* GET, PATCH, DELETE, POST, PUT. A selector only affects supported GCS routes. */
+  for (uint32_t method = 1U; method <= 5U; method++) {
+    for (unsigned selected = 0; selected < 2; selected++) {
+      uint32_t kind = selected ? 1U : 2U;
+      CHECK(femu_storage_handler_kind(method, 3U, false, false, selected) == kind);
+      CHECK(femu_storage_handler_kind(method, 5U, false, false, selected) == (method <= 3U ? kind : 0U));
+      CHECK(femu_storage_handler_kind(method, 2U, false, false, selected) == (method <= 3U ? 2U : 0U));
+    }
+  }
+  static const char *const methods[] = {"DELETE", "GET", "PATCH"};
+  for (unsigned spill = 0; spill < 2; spill++) {
+    for (unsigned op = 0; op < 3; op++) {
+      for (unsigned target = 0; target < 4; target++) {
+        s2_env_t env;
+        s3_open(&env);
+        env.e.svc.profile.storage_spill_object_bytes = spill ? 2U : 0U;
+        s3_set_versioning(&env, true);
+        uint64_t old = s3_upload(&env, "sel", "before");
+        uint64_t live = s3_upload(&env, "sel", "after");
+        (void)s3_drain();
+        char query[64];
+        const char *selector = target == 3 ? "generation=x" : target == 2 ? "generation=18446744073709551615"
+            : s3_gq(query, sizeof(query), target == 0 ? old : live);
+        femu_http1_req_t req = {0};
+        req.method = femu_slice_from_cstr(methods[op]);
+        req.path_raw = femu_slice_from_cstr(S3_B "/o/sel");
+        req.query_raw = femu_slice_from_cstr(selector);
+        CHECK(femu_storage_request_needs_storage_handler(&env.e.svc, &req, &env.e.arena));
+        uint16_t status = s3_object(&env, methods[op], "sel", selector, op == 2 ? "{\"contentType\":\"text/plain\"}" : "");
+        CHECK(status == (target == 3 ? 400U : target == 2 ? 404U : op == 0 ? 204U : 200U));
+        if (status == 200U) CHECK(s3_gen_of(s3_body(&env)) == (target == 0 ? old : live));
+        if (status == 204U) {
+          char event[64];
+          snprintf(event, sizeof(event), "deleted:%" PRIu64, target == 0 ? old : live);
+          CHECK(s3_events_are(event));
+        }
+        if (op != 0 || target != 1) CHECK(s3_media_is(&env, "sel", "", "after"));
+        if (op != 0 || target != 0) CHECK(s3_media_is(&env, "sel", s3_gq(query, sizeof(query), old), "before"));
+        s2_close(&env);
+      }
+    }
+  }
   s2_env_t s;
   char q[64], want[128];
   s3_open(&s);

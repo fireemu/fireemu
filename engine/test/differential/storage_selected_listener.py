@@ -30,6 +30,56 @@ def exercise(host, operation):
     return status, result
 
 
+def generations(dedicated, shared):
+    bucket = "/storage/v1/b/primary.bucket"
+    headers = {"Content-Type": "application/json"}
+    assert request(dedicated, "PATCH", bucket, b'{"versioning":{"enabled":true}}', headers)[0] == 200
+    for port, host in enumerate((dedicated, shared)):
+        for method in ("DELETE", "GET", "PATCH"):
+            for target in ("old", "live", "absent", "invalid"):
+                name = f"version-{port}-{method}-{target}"
+                path = f"{bucket}/o/{name}"
+                upload = f"/upload{bucket}/o?uploadType=media&name={name}"
+                payloads = (b"a" * 72, b"b" * 73)
+                old, live = [json.loads(request(dedicated, "POST", upload, data)[2])["generation"]
+                             for data in payloads]
+                assert old != live
+                value = {"old": old, "live": live, "absent": "18446744073709551615", "invalid": "x"}[target]
+                body = b'{"metadata":{"label":"changed"}}' if method == "PATCH" else None
+                code, _, data = request(host, method, f"{path}?generation={value}", body, headers)
+                expected = {"absent": 404, "invalid": 400}.get(target, 204 if method == "DELETE" else 200)
+                assert code == expected, (name, code, data)
+                if code == 200:
+                    assert json.loads(data)["generation"] == value, (name, data)
+                if method == "GET":
+                    download = f"/download{path}?generation={value}&alt=media"
+                    status, _, media = request(host, "GET", download)
+                    assert status == expected, (download, status, media)
+                    if status == 200:
+                        assert media == (payloads[0] if target == "old" else payloads[1]), download
+                for gen, payload in zip((old, live), payloads):
+                    selected = f"{path}?generation={gen}"
+                    status, _, meta = request(dedicated, "GET", selected)
+                    if method == "DELETE" and gen == value:
+                        assert status == 404, name
+                        continue
+                    assert status == 200, name
+                    changed = json.loads(meta).get("metadata", {}).get("label") == "changed"
+                    assert changed == (method == "PATCH" and gen == value), name
+                    assert request(host, "GET", selected + "&alt=media")[2] == payload, name
+                current = request(dedicated, "GET", path)
+                if method == "DELETE" and value == live:
+                    assert current[0] == 404
+                else:
+                    assert json.loads(current[2])["generation"] == live, name
+                if method == "GET" and target == "old":
+                    for action in ("copyTo", "rewriteTo"):
+                        dest = f"{bucket}/o/{name}-{action}"
+                        url = f"{path}/{action}/b/primary.bucket/o/{name}-{action}?sourceGeneration={old}"
+                        assert request(host, "POST", url, b"{}", headers)[0] == 200, url
+                        assert request(dedicated, "GET", dest + "?alt=media")[2] == payloads[0]
+
+
 def observe(binary, reference, cases):
     results = {}
     for profile, selection, spill in sorted({(r["Profile"], r["Selection"], r["Spill"]) for r in cases}):
@@ -48,6 +98,8 @@ def observe(binary, reference, cases):
             def shared(desc, dedicated):
                 listener = desc["environment"]["FIRESTORE_EMULATOR_HOST"]
                 assert listener != dedicated
+                if profile == "strict":
+                    generations(dedicated, listener)
                 return [exercise(listener, r["Operation"]) for r in group]
 
             extra = run(binary, False, profile, "targets", TARGETS, MAPPING, shared,
