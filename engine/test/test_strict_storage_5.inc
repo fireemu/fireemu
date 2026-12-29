@@ -318,7 +318,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage5_json_cancel_499(void) {
     shared.query_raw = femu_slice_from_cstr("upload_id=");
     CHECK(femu_storage_request_needs_storage_handler(&s.e.svc, &shared, &s.e.arena));
     shared.path_raw = femu_slice_from_cstr("/storage/v1/b/" SS_BUCKET "/o/c.bin");
-    CHECK(!femu_storage_request_needs_storage_handler(&s.e.svc, &shared, &s.e.arena));
+    CHECK(femu_storage_request_needs_storage_handler(&s.e.svc, &shared, &s.e.arena));
     s2_close(&s);
   }
 }

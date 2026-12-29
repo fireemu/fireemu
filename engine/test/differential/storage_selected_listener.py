@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import sys
 
-from storage_declared_bucket import MAPPING, TARGETS, run
+from storage_declared_bucket import MAPPING, PROJECT, TARGETS, run
 from storage_gcs_cancel_id import request
 
 
@@ -28,6 +28,45 @@ def exercise(host, operation):
         error = json.loads(result)["error"]
         return status, error["code"], error["status"]
     return status, result
+
+
+def shared_versions(dedicated, shared):
+    bucket = "/storage/v1/b/primary.bucket"
+    firebase = "/v0/b/primary.bucket/o"
+    headers = {"Content-Type": "application/json"}
+    assert request(shared, "PATCH", bucket, b'{"versioning":{"enabled":true}}', headers)[0] == 200
+    for url in (bucket, f"/storage/v1/b?project={PROJECT}"):
+        code, _, body = request(shared, "GET", url)
+        assert code == 200 and json.loads(body).keys() == json.loads(request(dedicated, "GET", url)[2]).keys(), body
+    for mode in ("media", "multipart", "firebase"):
+        name = f"shared-{mode}"
+        path = f"{bucket}/o/{name}"
+        upload = f"/upload{bucket}/o?uploadType=media&name={name}"
+        old = json.loads(request(dedicated, "POST", upload, b"before")[2])["generation"]
+        data, extra = b"after", {}
+        if mode == "multipart":
+            upload = upload.replace("=media", "=multipart")
+            extra = {"Content-Type": "multipart/related; boundary=part"}
+            data = (b'--part\r\nContent-Type: application/json\r\n\r\n' + json.dumps({"name": name}).encode()
+                    + b'\r\n--part\r\nContent-Type: text/plain\r\n\r\nafter\r\n--part--\r\n')
+        elif mode == "firebase":
+            upload = f"{firebase}?name={name}"
+        code, _, body = request(shared, "POST", upload, data, extra)
+        assert code == 200, (mode, body)
+        live = json.loads(body)["generation"]
+        assert old != live
+        for deleted in (False, True):
+            if deleted:
+                target = f"{firebase}/{name}" if mode == "firebase" else path
+                assert request(shared, "DELETE", target)[0] == 204
+            assert request(shared, "GET", path)[0] == (404 if deleted else 200)
+            for gen, expected in ((old, b"before"), (live, b"after")):
+                assert request(shared, "GET", f"{path}?generation={gen}&alt=media")[2] == expected, (mode, gen)
+            listing = f"{bucket}/o?versions=true&prefix={name}"
+            items = json.loads(request(shared, "GET", listing)[2])["items"]
+            reference = json.loads(request(dedicated, "GET", listing)[2])["items"]
+            assert sorted(i["generation"] for i in items) == sorted([old, live])
+            assert [(i["generation"], i.keys()) for i in items] == [(i["generation"], i.keys()) for i in reference]
 
 
 def generations(dedicated, shared):
@@ -98,6 +137,7 @@ def observe(binary, reference, cases):
             def shared(desc, dedicated):
                 listener = desc["environment"]["FIRESTORE_EMULATOR_HOST"]
                 assert listener != dedicated
+                shared_versions(dedicated, listener)
                 if profile == "strict":
                     generations(dedicated, listener)
                 return [exercise(listener, r["Operation"]) for r in group]

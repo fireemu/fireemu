@@ -162,25 +162,27 @@ static inline bool femu_storage_in_offsets(bool has_start, int start_order, bool
   return !has_end || end_order < 0;
 }
 
-/* Whether a request needs the storage handler (with spilled bodies and attachments): 0 no, 1 yes, 2 when its object has
- * an attachment. Explicit generation selectors need the handler even for inline objects and invalid values.
- * Methods: 1 GET, 2 PATCH, 3 DELETE, 4 POST, 5 PUT, 0 any other. Paths are `st_path_kind_t`: 2 the
- * Firebase API, 3 a JSON API object, 4 an upload, 5 a download. `large`: bodies spill, or this one is over the limit. */
-static inline uint32_t femu_storage_handler_kind(uint32_t method, uint32_t path, bool unnamed, bool large, bool selected)
+/* 0: fallback, 1: Storage handler, 2: check for an attachment,
+ * 3: use Storage for configured buckets or spilled uploads.
+ * Methods: GET, PATCH, DELETE, POST, PUT (1..5). Paths: Firebase, JSON, upload, download (2..5). */
+static inline uint32_t femu_storage_handler_kind(uint32_t method, uint32_t path, bool unnamed, bool selected)
   _ensures(return == ((method == 0 || method > 5) ? 0
-                      : (method == 3 && path == 4 && unnamed) ? 1
-                      : (method >= 4 && (path == 2 || (path == 4 && unnamed))) ? (large ? 1 : 0)
+                      : path == 3 || (path == 4 && unnamed && method == 3) ? 1
+                      : path == 4 && unnamed && method >= 4 ? 3
+                      : path == 2 && method >= 4 ? 3
+                      : path == 2 && method == 3 && !unnamed ? 1
                       : unnamed ? 0
-                      : (selected && (path == 3 || (path == 5 && method < 4))) ? 1
-                      : (path == 3 || (method < 4 && (path == 2 || path == 5))) ? 2 : 0))
+                      : path == 2 ? 2
+                      : path == 5 && method <= 3 ? (selected ? 1 : 2) : 0))
 {
   if (method == 0U || method > 5U) return 0U;
-  if (method == 3U && path == 4U && unnamed) return 1U;
-  if (method >= 4U && (path == 2U || (path == 4U && unnamed))) return large ? 1U : 0U;
+  if (path == 3U) return 1U;
+  if (path == 4U && unnamed && method == 3U) return 1U;
+  if (method >= 4U && (path == 2U || (path == 4U && unnamed))) return 3U;
   if (unnamed) return 0U;
-  if (path == 3U) return selected ? 1U : 2U;
-  if (method < 4U && path == 5U && selected) return 1U;
-  return method < 4U && (path == 2U || path == 5U) ? 2U : 0U;
+  if (path == 2U) return method == 3U ? 1U : 2U;
+  if (path == 5U && method <= 3U) return selected ? 1U : 2U;
+  return 0U;
 }
 
 /* The delimiter of a multipart body at `at` closes it: two dashes follow. */
