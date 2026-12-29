@@ -529,7 +529,7 @@ test-re2-tables:
 test-python-runner:
 	python3 -B test/test_python_runner.py
 
-test: test-fs-grpc-wire test-report-script test-re2-tables test-python-runner check-proved-c check-cbmc-sources test-random-sources test-ps-fast-paths test-win32-poll test-event-loop-poll test-spawn test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
+test: test-fs-grpc-wire test-report-script test-re2-tables test-python-runner check-proved-c check-cbmc-sources check-regression-guards test-random-sources test-ps-fast-paths test-win32-poll test-event-loop-poll test-spawn test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
 	sh test/port-lock.sh
 	python3 -B test/run_suites_hang.py
 	@if command -v node >/dev/null 2>&1; then node --test tools/runner-node/femu_isolation.test.mjs tools/runner-node/femu_runner.test.mjs tools/runner-node/femu_task_deadline.test.mjs tools/runner-node/femu_task_identity.test.mjs tools/conformance/storage-probe-audit.test.mjs; fi
@@ -1238,7 +1238,11 @@ conformance-own-grammars: build/conformance/own_grammars_driver
 	$(WITH_DIFF_DEBUG) python3 test/conformance/compare_own_grammars.py $< @oracle@
 
 OWN_CBMC = PATH="/usr/bin:$$PATH" cbmc -DFEMU_SCALAR_SCANS $(CPPFLAGS) --bounds-check --pointer-check --signed-overflow-check --div-by-zero-check --unwinding-assertions --malloc-may-fail --malloc-fail-null
-.PHONY: check-proved-c check-cbmc-sources
+.PHONY: check-proved-c check-cbmc-sources check-regression-guards
+check-regression-guards:
+	python3 -B scripts/test-check-regression-guards.py -q
+	python3 -B scripts/check-regression-guards.py
+
 # A harness that lost a header, or a function it calls, would otherwise fail only when verify-cbmc reaches it.
 check-cbmc-sources:
 	python3 -B scripts/test-check-cbmc-sources.py
