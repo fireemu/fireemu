@@ -19,6 +19,8 @@
 #include "femu_functions_pal.h"
 #include "femu_functions_runtime.h"
 #include "femu_profile.h"
+#include "femu_ps_port.h"
+#include "femu_ps_dead_letter.h"
 
 #define FEMU_TEST_SUITES_COV_FN100_FUNCTIONS(X) \
   X(test_cov_fn100_functions)
@@ -495,6 +497,50 @@ static void fn100_fn_cover_remote_pubsub_await(void) {
     const char *ps_hdr = "Content-Type: application/json\r\n";
     fn100_fn_http(&srv, ps_port, "PUT", "/v1/projects/demo-fn100/topics/demo-topic",
                   ps_hdr, "{}", fn100_fn_resp, sizeof(fn100_fn_resp));
+    /* 転送予約だけが残る間はidleを返さず、次のtickで転送する。 */
+    fn100_fn_http(&srv, ps_port, "PUT", "/v1/projects/demo-fn100/topics/poison",
+                  ps_hdr, "{}", fn100_fn_resp, sizeof(fn100_fn_resp));
+    fn100_fn_http(&srv, ps_port, "PUT", "/v1/projects/demo-fn100/subscriptions/source",
+                  ps_hdr, "{\"topic\":\"projects/demo-fn100/topics/poison\","
+                  "\"deadLetterPolicy\":{\"deadLetterTopic\":\"projects/demo-fn100/topics/demo-topic\",\"maxDeliveryAttempts\":5}}",
+                  fn100_fn_resp, sizeof(fn100_fn_resp));
+    CHECK(fn100_fn_status(fn100_fn_resp) == 200U);
+    fn100_fn_http(&srv, ps_port, "POST", "/v1/projects/demo-fn100/topics/poison:publish",
+                  ps_hdr, "{\"messages\":[{\"data\":\"eA==\"}]}", fn100_fn_resp, sizeof(fn100_fn_resp));
+    CHECK(fn100_fn_status(fn100_fn_resp) == 200U);
+    femu_ps_service_t *svc = femu_ps_port_service(&srv);
+    femu_slice_t source = femu_slice_from_cstr("projects/demo-fn100/subscriptions/source");
+    femu_ps_pull_request_t request = {.max = 1U};
+    femu_ps_error_t err;
+    femu_ps_error_init(&err);
+    int64_t start = (int64_t)femu_vclock_sample(&srv.clock, (femu_i128_t){0}).lo;
+    for (int i = 0; i <= 5; i++) {
+      femu_ps_pull_result_t result;
+      femu_ps_pull_result_init(&result);
+      CHECK(femu_ps_pull(svc->reg, source, &request, femu_ps_times_logical(start + i * 11000000000LL), &result, &err));
+      CHECK(i == 5 ? result.dead_letter_count == 1U : result.received_count == 1U);
+      femu_ps_pull_result_free(&result);
+    }
+    /* 同期的な転送試行の間だけFunctionsの容量を使い切る。 */
+    femu_fn_outbox_t *box = (femu_fn_outbox_t *)femu_fn_test_outbox(srv.fn_rt);
+    uint64_t bytes = box->active_bytes;
+    box->active_bytes = FEMU_FN_MAX_ACTIVE_BYTES;
+    femu_ps_service_retry_dead_letters(svc, (femu_ps_reading_t){.logical = start});
+    box->active_bytes = bytes;
+    CHECK(femu_ps_has_pending_dead_letters(svc->reg));
+    svc->forwarding = true;
+    fn100_fn_http(&srv, srv.bound_http_port, "POST", "/v1/sessions/default:awaitIdle",
+                  auth_hdr, "{\"includeBroker\":true,\"timeoutSeconds\":0,\"scope\":\"all\"}",
+                  fn100_fn_resp, sizeof(fn100_fn_resp));
+    CHECK(fn100_fn_status(fn100_fn_resp) == 504U);
+    CHECK(strstr(fn100_fn_body(fn100_fn_resp), "\"forwardPending\":1") != NULL);
+    svc->forwarding = false;
+    fn100_fn_http(&srv, srv.bound_http_port, "POST", "/v1/sessions/default:awaitIdle",
+                  auth_hdr, "{\"includeBroker\":true,\"timeoutSeconds\":10,\"scope\":\"all\"}",
+                  fn100_fn_resp, sizeof(fn100_fn_resp));
+    CHECK(fn100_fn_status(fn100_fn_resp) == 200U);
+    CHECK(!femu_ps_has_pending_dead_letters(svc->reg));
+    femu_ps_error_reset(&err);
     fn100_fn_http(&srv, ps_port, "PUT", "/v1/projects/demo-fn100/subscriptions/push-sub",
                   ps_hdr,
                   "{\"topic\":\"projects/demo-fn100/topics/demo-topic\","

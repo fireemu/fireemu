@@ -12,6 +12,7 @@
 #undef vsnprintf
 
 #include "femu_functions.h"
+#include "femu_fn_task_timeout.h"
 #include "FemuFunctionsSpec.c"
 #include "femu_functions_pal.h"
 #ifdef CBMC_LINK_FUNCTIONS_C
@@ -572,9 +573,9 @@ void proof_functions_task_deadline_ms(void) {
   const uint64_t expected[] = {60U, 0U, 1U, 60U, 60U, 60U, UINT64_MAX, 60U};
   femu_slice_t duration = femu_slice_from_bytes((const uint8_t *)durations[sample], lengths[sample]);
   assert(femu_fn_task_emulator_deadline_seconds(duration) == expected[sample]);
-  assert(femu_fn_task_watchdog_deadline_ms(10U, 2147484U) == 2147485010U);
+  assert(femu_fn_task_watchdog_deadline_ms(10U, 2147484U) == 2147494U);
   assert(femu_fn_task_watchdog_deadline_ms(10U, UINT64_MAX) == UINT64_MAX);
-  assert(femu_fn_task_watchdog_deadline_ms(UINT64_MAX - 1000U, 0U) == UINT64_MAX);
+  assert(femu_fn_task_watchdog_deadline_ms(UINT64_MAX - 1000U, 1000U) == UINT64_MAX);
 }
 #endif
 

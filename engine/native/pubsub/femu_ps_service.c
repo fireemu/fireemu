@@ -249,6 +249,8 @@ bool femu_ps_service_seek_to_snapshot(femu_ps_service_t *svc, femu_slice_t subsc
 }
 
 void femu_ps_service_retry_dead_letters(femu_ps_service_t *svc, femu_ps_reading_t at) {
+  if (svc->forwarding) return;
+  svc->forwarding = true;
   femu_ps_error_t ignored;
   femu_ps_error_init(&ignored);
   femu_ps_service_t *previous = femu_ps_forward_service;
@@ -256,6 +258,7 @@ void femu_ps_service_retry_dead_letters(femu_ps_service_t *svc, femu_ps_reading_
   (void)femu_ps_retry_pending_dead_letters(svc->reg, at.logical, NULL, &ignored);
   femu_ps_forward_service = previous;
   femu_ps_error_reset(&ignored);
+  svc->forwarding = false;
 }
 
 void femu_ps_service_after_mode_change(femu_ps_service_t *svc, femu_slice_t subscription, femu_ps_reading_t at) {

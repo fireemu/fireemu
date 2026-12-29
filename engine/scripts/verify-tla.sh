@@ -1231,6 +1231,10 @@ schedule_tlc FirestoreRequestClock "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FirestoreRequestClock stale UsesCommit
 schedule_tlc_violation FirestoreRestore rewind Drained
 schedule_tlc_violation FirestoreRestore collision Drained
+schedule_tlc ForwardPending "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation ForwardPending ignorepending Sound
+schedule_tlc_violation ForwardPending reenter Once
+schedule_tlc_violation ForwardPending skipretry Retry
 # femu-registry-end
 if [ "$TLA_SELECTED" -eq 0 ]; then
   echo "verify-tla: shard $TLA_SHARD/$TLA_SHARDS holds none of the $TLA_ENTRIES registered configurations" >&2

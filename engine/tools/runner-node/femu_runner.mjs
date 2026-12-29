@@ -2760,20 +2760,22 @@ function invokeTask(spec, msg, server) {
       response.resume();
       response.once("error", fail);
       response.once("end", () => {
-        cancelDeadline();
+        if (cancelDeadline()) return expireTask();
         if (response.statusCode >= 200 && response.statusCode < 300) resolveDelivery(response.statusCode);
         else rejectDelivery(Object.assign(new Error(`task dispatch returned HTTP ${response.statusCode}`),
           { taskStatus: response.statusCode }));
       });
     });
-    const cancelDeadline = scheduleTaskDeadline(msg.dispatchDeadlineSeconds, () => {
-      const error = new Error("task dispatch deadline exceeded");
+    const expireTask = () => {
+      const error = new Error(msg.taskFunctionLimited ? "task function execution timed out" : "task dispatch deadline exceeded");
       if (msg.taskStrict) {
         error.taskStatus = 504;
         error.taskTimedOut = true;
       }
+      rejectDelivery(error);
       req.destroy(error);
-    });
+    };
+    const cancelDeadline = scheduleTaskDeadline(msg.dispatchDeadlineSeconds, expireTask, undefined, msg.taskTimeoutMs);
     req.once("error", fail);
     req.end(body);
   });

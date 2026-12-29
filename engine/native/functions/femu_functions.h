@@ -525,7 +525,6 @@ typedef struct {
   ((box)->active[slot].fifo_next == (box)->active_head ? UINT32_MAX : (box)->active[slot].fifo_next)
 
 uint64_t femu_fn_task_emulator_deadline_seconds(femu_slice_t text);
-uint64_t femu_fn_task_watchdog_deadline_ms(uint64_t now_ms, uint64_t seconds);
 
 #ifndef FEMU_TASK_STAT_BUCKETS
 #define FEMU_TASK_STAT_BUCKETS 512U

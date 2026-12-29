@@ -7,6 +7,8 @@
    operation sequences against the reference. */
 
 #include "femu_ps_dead_letter.h"
+#include "femu_ps_clock_poll.h"
+#include "femu_ps_service.h"
 
 #define FEMU_TEST_SUITES_PS_5(X)        \
   X(test_ps_5_kernels)                  \
@@ -147,6 +149,10 @@ static size_t ps5_pending(const femu_ps_registry_t *reg, const char *sub) {
 /* --- Kernels --- */
 
 static FEMU_TEST_NOINLINE void test_ps_5_kernels(void) {
+  for (uint64_t now = 0; now <= 200; ++now) {
+    CHECK(femu_ps_forward_due(false, now, 100U) == (now >= 100U));
+    CHECK(!femu_ps_forward_due(true, now, 100U));
+  }
   CHECK(!femu_ps_dead_letter_exhausted(false, 5U, 5U));
   CHECK(!femu_ps_dead_letter_exhausted(true, 4U, 5U));
   CHECK(femu_ps_dead_letter_exhausted(true, 5U, 5U));
@@ -337,6 +343,29 @@ static FEMU_TEST_NOINLINE void test_ps_5_destination_recreated(void) {
   PS3_OK(femu_ps_retry_pending_dead_letters(reg, now, &forwarded, &err));
   CHECK(forwarded == 0U);
   CHECK(ps5_pull_count(reg, dead_sub, 10U, ps5_ns(now + ps4_s(100))) == 1U);
+
+  /* 17件を保留し、再入時は0件、次の2回で16件と1件を転送する。 */
+  now += ps4_s(101);
+  for (unsigned i = 0U; i < 17U; ++i) ps5_publish_at(reg, main_topic, "batch", "", now);
+  for (unsigned i = 0U; i < 5U; ++i) {
+    CHECK(ps5_pull_count(reg, source, 17U, ps5_ns(now)) == 17U);
+    now += ps4_s(11);
+    femu_ps_expire_all(reg, ps5_ns(now));
+  }
+  femu_ps_pull_request_t request = {.max = 17U};
+  femu_ps_pull_result_init(&result);
+  PS3_OK(femu_ps_pull(reg, ps2_s(source), &request, ps5_ns(now), &result, &err));
+  CHECK(result.dead_letter_count == 17U);
+  femu_ps_pull_result_free(&result);
+  femu_ps_service_t svc = {.reg = reg, .forward_tick = true, .forwarding = true};
+  femu_ps_reading_t at = {.logical = now};
+  femu_ps_service_retry_dead_letters(&svc, at);
+  CHECK(ps5_pending(reg, source) == 17U);
+  svc.forwarding = false;
+  femu_ps_service_retry_dead_letters(&svc, at);
+  CHECK(ps5_pending(reg, source) == 1U && svc.forward_cursor == 16U);
+  femu_ps_service_retry_dead_letters(&svc, at);
+  CHECK(ps5_pending(reg, source) == 0U && !svc.forwarding);
   femu_ps_registry_free(reg);
 }
 

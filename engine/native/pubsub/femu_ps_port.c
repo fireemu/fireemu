@@ -57,6 +57,7 @@ typedef struct {
   char *unary_message; /* the last unary status message, alive until the next call */
   bool delivery_stale; /* a request may have changed what the streams and push subscriptions can deliver */
   uint64_t next_delivery_poll_ms;
+  uint64_t next_forward_ms;
   /* When the waiting Pulls run again. The counters tell of a message published or leased without a request. */
   bool pulls_stale;
   uint64_t pulls_run_ms, pulls_lapse_ms;
@@ -781,6 +782,12 @@ static void ps_on_tick(femu_server_t *srv, void *ctx, uint64_t tick_ms) {
   ps_port_t *port = (ps_port_t *)ctx;
   port->tick_ms = tick_ms;
   uint64_t now = tick_ms;
+  if (femu_ps_forward_due(port->svc.forwarding, now, port->next_forward_ms)) {
+    port->next_forward_ms = now + 100U;
+    port->svc.forward_tick = true;
+    femu_ps_service_retry_dead_letters(&port->svc, read_clocks(srv));
+    port->svc.forward_tick = false;
+  }
   pulls_tick(srv, port, now);
   bool due = femu_ps_clock_poll_due(port->delivery_stale, now, port->next_delivery_poll_ms);
   if (due) {

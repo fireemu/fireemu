@@ -45,6 +45,9 @@ typedef _plain struct {
   char *local_bearer_token; /* NULL: none */
   femu_ps_delivery_clock_t delivery;
   /* The bridge borrows a prepared publication and commits it only after staging all deliveries. */
+  size_t forward_cursor;
+  bool forward_tick;
+  bool forwarding;
   void *bridge_ctx;
   bool (*publish_prepared)(void *, femu_ps_registry_t *, femu_slice_t, const femu_ps_prepared_t *,
                            int64_t, femu_ps_published_t *, femu_ps_error_t *);

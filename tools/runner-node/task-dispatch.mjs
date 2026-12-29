@@ -8,8 +8,8 @@ const nativeClock = { now: nowNanos, set: setTimeout, clear: clearTimeout };
 
 // Node clamps an oversized timeout to one millisecond. Keep the actual deadline
 // separately and arm only one representable slice at a time.
-function scheduleTaskDeadline(seconds, expire, clock = nativeClock) {
-  const deadline = clock.now() + BigInt(seconds) * 1_000_000_000n;
+function scheduleTaskDeadline(seconds, expire, clock = nativeClock, budgetMs) {
+  const deadline = clock.now() + (budgetMs == null ? BigInt(seconds) * 1000n : BigInt(budgetMs)) * nanosPerMillisecond;
   let timer;
   function arm() {
     timer = undefined;
@@ -27,6 +27,7 @@ function scheduleTaskDeadline(seconds, expire, clock = nativeClock) {
       clock.clear(timer);
       timer = undefined;
     }
+    return clock.now() >= deadline;
   };
 }
 
@@ -123,20 +124,22 @@ export function invokeTask(spec, msg, port) {
       response.resume();
       response.once("error", fail);
       response.once("end", () => {
-        cancelDeadline();
+        if (cancelDeadline()) return expireTask();
         if (response.statusCode >= 200 && response.statusCode < 300) resolveDelivery(response.statusCode);
         else rejectDelivery(Object.assign(new Error(`task dispatch returned HTTP ${response.statusCode}`),
           { taskStatus: response.statusCode }));
       });
     });
-    const cancelDeadline = scheduleTaskDeadline(msg.dispatchDeadlineSeconds, () => {
-      const error = new Error("task dispatch deadline exceeded");
+    const expireTask = () => {
+      const error = new Error(msg.taskFunctionLimited ? "task function execution timed out" : "task dispatch deadline exceeded");
       if (msg.taskStrict) {
         error.taskStatus = 504;
         error.taskTimedOut = true;
       }
+      rejectDelivery(error);
       req.destroy(error);
-    });
+    };
+    const cancelDeadline = scheduleTaskDeadline(msg.dispatchDeadlineSeconds, expireTask, undefined, msg.taskTimeoutMs);
     req.once("error", fail);
     req.end(body);
   });

@@ -3488,18 +3488,6 @@ const char *femu_fn_event_state_name(femu_fn_event_state_t st)
   return "unknown";
 }
 
-/* The deadline a task watchdog sets `seconds` after `now_ms`, one second after the native request timer so its IPC
- * response arrives first: 2^64 - 1 when that passes it. */
-uint64_t femu_fn_task_watchdog_deadline_ms(uint64_t now_ms, uint64_t seconds)
-  _ensures((_specint)now_ms + (_specint)seconds * 1000 + 1000 <= 18446744073709551615ULL ==>
-           return == (_specint)now_ms + (_specint)seconds * 1000 + 1000)
-  _ensures((_specint)now_ms + (_specint)seconds * 1000 + 1000 > 18446744073709551615ULL ==> return == 18446744073709551615ULL)
-{
-  uint64_t space = 18446744073709551615ULL - now_ms;
-  if (space < 1000U || seconds > (space - 1000U) / 1000U) return 18446744073709551615ULL;
-  return now_ms + seconds * 1000U + 1000U;
-}
-
 /* A strict Cloud Tasks task id: a splitmix64 mix of the instant and counter (FnCore.stream), as a 19-digit number from
  * 10^18. */
 uint64_t femu_fn_task_strict_id(uint64_t instant_residue, uint64_t counter)

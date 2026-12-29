@@ -1,5 +1,6 @@
 #include <assert.h>
 #include "femu_functions_task_lookup.h"
+#include "femu_fn_task_timeout.h"
 
 static void check_name(const char *queue, const char *prefix, femu_slice_t suffix, femu_slice_t leaf) {
   size_t head = strlen(queue) + 1U, path = strlen(prefix);
@@ -18,6 +19,12 @@ static void check_name(const char *queue, const char *prefix, femu_slice_t suffi
 }
 
 int main(void) {
+  for (uint32_t ms = 1; ms <= 60001; ms += 3) {
+    for (uint64_t sec = 1; sec <= 61; sec++) {
+      assert(femu_fn_task_budget_ms(ms, sec) == (ms < sec * 1000 ? ms : sec * 1000));
+    }
+    assert(femu_fn_task_budget_ms(ms, UINT64_MAX) == ms);
+  }
   static const uint8_t embedded[] = {'/', 0, '/', 'a', 0, 'b'};
   uint8_t bad[] = {'q', 'r'};
   femu_slice_t empty = {0};

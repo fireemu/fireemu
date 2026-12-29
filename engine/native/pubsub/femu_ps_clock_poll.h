@@ -6,6 +6,12 @@
 #include <stdint.h>
 #include "pal.h"
 
+static inline bool femu_ps_forward_due(bool busy, uint64_t now, uint64_t next)
+  _ensures(return == (!busy && now >= next))
+{
+  return !busy && now >= next;
+}
+
 /* A shared-clock change wakes delivery even when the next wall-clock poll is still in the future. */
 static inline bool femu_ps_clock_poll_due(bool stale, uint64_t now, uint64_t next)
   _ensures(return == (stale || now >= next))

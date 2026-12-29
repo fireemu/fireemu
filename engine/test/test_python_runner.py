@@ -550,6 +550,30 @@ class RegionalDelivery(unittest.TestCase):
 
             _deliver_task(handler, {"event": event, "taskStrict": True, **extra}, {"name": "work"})
 
+    def test_task_timeout(self):
+        from fireemu_runner import dispatch
+
+        spec = {"name": "work", "entryPoint": "work", "trigger": {"type": "tasks"}}
+        worker = dispatch.Dispatcher({"work": lambda: None}, {"functions": [spec]}, None, fixed_identity=True)
+        with patch.object(dispatch, "_deliver_task", return_value=200):
+            metadata = {}
+            self.assertIsNone(worker._deliver_held({"trigger": "tasks", "function": "work"}, metadata))
+            self.assertEqual(metadata, {"taskStatus": 200})
+        for limited, reason in [(True, "task function execution timed out"), (False, "task dispatch deadline exceeded")]:
+            for elapsed in (999_999_999, 1_000_000_000, 1_000_000_001):
+                message = {"trigger": "tasks", "function": "work", "taskStrict": True,
+                           "taskTimeoutMs": 1000, "taskFunctionLimited": limited}
+                metadata = {}
+                with patch.object(dispatch, "_deliver_task", return_value=200), patch.object(dispatch, "time") as clock:
+                    clock.monotonic_ns.side_effect = [100, 100 + elapsed]
+                    result = worker._deliver_held(message, metadata)
+                if elapsed < 1_000_000_000:
+                    self.assertIsNone(result)
+                    self.assertEqual(metadata, {"taskStatus": 200})
+                else:
+                    self.assertEqual(result, (reason, reason))
+                    self.assertEqual(metadata, {"taskStatus": 504, "taskTimedOut": True})
+
     def test_task_delivery(self):
         import base64
         from firebase_functions import tasks_fn

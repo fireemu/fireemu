@@ -196,7 +196,16 @@ class Dispatcher:
                     os.environ["FUNCTION_SIGNATURE_TYPE"] = _SIGNATURE_TYPES.get(message["trigger"], "cloudevent")
                     os.environ["K_SERVICE"] = spec["name"]
                 if message["trigger"] == "tasks":
+                    started = time.monotonic_ns()
                     status = _deliver_task(function, message, spec)
+                    budget = message.get("taskTimeoutMs")
+                    if budget is not None and time.monotonic_ns() - started >= budget * 1_000_000:
+                        if metadata is not None:
+                            metadata["taskTimedOut"] = True
+                            if message.get("taskStrict"):
+                                metadata["taskStatus"] = 504
+                        error = "task function execution timed out" if message.get("taskFunctionLimited") else "task dispatch deadline exceeded"
+                        return error, error
                     if metadata is not None:
                         metadata["taskStatus"] = status
                     if not 200 <= status < 300:

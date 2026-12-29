@@ -1274,7 +1274,7 @@ typedef struct {
 } rt_await_push_t;
 
 typedef struct {
-  size_t count, in_flight, ready, deferred;
+  size_t count, in_flight, ready, deferred, forward_pending;
   int64_t earliest;
   rt_await_push_t rows[FEMU_FN_AWAIT_LIMIT];
 } rt_await_broker_t;
@@ -1308,10 +1308,15 @@ static bool rt_await_settled(femu_server_t *srv, const femu_conn_t *conn, const 
   for (size_t i = 0U; i < total; i++) {
     femu_ps_sub_ref_t sub;
     femu_ps_registry_sub_ref_at(svc->reg, i, &sub);
-    if (sub.config->push_endpoint.len == 0U) continue;
     femu_slice_t name = sub.config->name, project, id;
     if (!femu_ps_name_split(name, "subscriptions", &project, &id) ||
         !femu_fn_await_has_project(projects, conn->await_idle_project_count, conn->await_idle_named, project)) continue;
+    if (sub.config->has_dead_letter_policy) {
+      size_t pending = femu_ps_sub_pending_forward_count(sub.state);
+      broker->forward_pending += pending;
+      if (pending != 0U) idle = false;
+    }
+    if (sub.config->push_endpoint.len == 0U) continue;
     bool in_flight = femu_ps_sub_outstanding_count(sub.state) != 0U;
     int64_t due = now;
     if (!in_flight && !femu_ps_sub_next_available_at(sub.state, sub.config, &due)) continue;
@@ -1337,7 +1342,9 @@ static void rt_await_push_time(fn_dynbuf_t *out, int64_t nanos) {
 
 static void rt_await_broker_json(fn_dynbuf_t *out, const rt_await_broker_t *broker) {
   const size_t listed = femu_fn_await_listed(broker->count);
-  fn_db_printf(out, ",\"broker\":{\"inFlight\":%zu,\"ready\":%zu,\"deferred\":%zu,\"truncated\":%zu,\"nextEligibleRetryAt\":",
+  fn_db_puts(out, ",\"broker\":{");
+  if (broker->forward_pending) fn_db_printf(out, "\"forwardPending\":%zu,", broker->forward_pending);
+  fn_db_printf(out, "\"inFlight\":%zu,\"ready\":%zu,\"deferred\":%zu,\"truncated\":%zu,\"nextEligibleRetryAt\":",
                broker->in_flight, broker->ready, broker->deferred, broker->count - listed);
   if (broker->deferred == 0U) fn_db_puts(out, "null");
   else rt_await_push_time(out, broker->earliest);
@@ -1772,7 +1779,7 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
         rec->retry.max_attempts = rec->attempt;
         rec->schedule_retry_window_ms = 0;
       }
-      (void)rt_complete_attempt(rt, rec, false, fault.message, now_v_ms, fault.http, false, fault.http == 504, NULL);
+      (void)rt_complete_attempt_inner(rt, true, rec, false, fault.message, now_v_ms, fault.http, false, fault.http == 504, NULL);
       continue;
     }
     char invocation[FEMU_FN_REC_ID_CAP];
@@ -1781,7 +1788,12 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
     if (rec->causal_event_type[0] != '\0') {
       rt_causal_transition(rt, rec->ui_event_id, "running", rec->attempt, now_inst, false);
     }
+    uint32_t budget_ms = rec->timeout_ms;
     if (task) {
+      /* 再読込後の定義を試行開始時に固定する。 */
+      const femu_fn_def_t *current = femu_fn_registry_find(&rt->registry, rec->function_name, rec->region);
+      if (current) rec->timeout_ms = current->timeout_ms;
+      budget_ms = femu_fn_task_budget_ms(rec->timeout_ms, rec->task_deadline_seconds);
       rec->ui_event_id = rt_ui_next_event(rt);
       if (rec->attempt == 1U) {
         rt->task_next_queue = femu_fn_rt_ring_slot(rec->task_queue_index, 1U, rt->task_definition_count);
@@ -1806,6 +1818,8 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
     if (task) {
       fn_db_printf(&inv, ",\"dispatchDeadlineSeconds\":\"%" PRIu64 "\",\"taskExecutionCount\":%u,\"taskStrict\":%s",
                    rec->task_deadline_seconds, rec->task_execution_count, rec->task_strict ? "true" : "false");
+      fn_db_printf(&inv, ",\"taskTimeoutMs\":%u,\"taskFunctionLimited\":%d", budget_ms,
+                   rec->task_deadline_seconds > rec->timeout_ms / 1000U);
       if (rec->task_strict) {
         __int128 epoch = femu_i128_to_native(rt_task_schedule_clock(rt, now_inst)) / 1000000000;
         fn_db_printf(&inv, ",\"taskEpochSeconds\":%" PRIu64, epoch < 0 ? 0U : (uint64_t)epoch);
@@ -1828,7 +1842,7 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
         rec->task_last_used_retry_schedule = rec->task_has_retry_schedule;
         rec->task_last_schedule = rec->task_retry_schedule;
       }
-      rec->watchdog_mono_ms = task ? femu_fn_task_watchdog_deadline_ms(now_m_ms, rec->task_deadline_seconds)
+      rec->watchdog_mono_ms = task ? femu_fn_task_watchdog_deadline_ms(rt_mono_ms(), budget_ms)
                                   : now_m_ms + (uint64_t)rec->timeout_ms;
     } else {
       (void)rt_complete_attempt(rt, rec, false, "IPC write failed", now_v_ms, 0U, false, false, NULL);

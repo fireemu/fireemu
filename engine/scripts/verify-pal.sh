@@ -364,7 +364,7 @@ verify_kernel "femu_ps_clock" "native/pubsub/femu_ps_clock.c" \
 verify_kernel "femu_ps_delivery" "native/pubsub/femu_ps_delivery.c" \
   femu_ps_splitmix_next_state femu_ps_retention_fits femu_ps_index_capacity femu_ps_ct_equal
 verify_kernel "femu_ps_rest_unsigned" "native/pubsub/femu_ps_rest.c" femu_ps_rest_unsigned_fits
-verify_kernel "femu_ps_clock_poll" "native/pubsub/femu_ps_clock_poll.h" femu_ps_clock_poll_due femu_ps_pull_wake_spacing femu_ps_pull_wake_due femu_ps_pull_wake_ms femu_ps_pull_tick
+verify_kernel "femu_ps_clock_poll" "native/pubsub/femu_ps_clock_poll.h" femu_ps_forward_due femu_ps_clock_poll_due femu_ps_pull_wake_spacing femu_ps_pull_wake_due femu_ps_pull_wake_ms femu_ps_pull_tick
 # 15e. femu_ps_dead_letter.{h,c}: the attempt limit, the fraction digits of the strict publish-time attribute, the project number check (3 kernels)
 verify_kernel "femu_ps_dead_letter" "native/pubsub/femu_ps_dead_letter.c" \
   femu_ps_dead_letter_exhausted femu_ps_fraction_digits femu_ps_project_number_ok femu_ps_forward_uses_bridge
@@ -446,6 +446,7 @@ verify_kernel "femu_fn_schedule_limits" "native/functions/femu_fn_schedule_limit
 verify_kernel "femu_fn_schedule_retry" "native/functions/femu_fn_schedule_retry.h" femu_fn_schedule_millis femu_fn_schedule_attempts femu_fn_schedule_extend
 verify_kernel "femu_fs_aggregation_order" "native/services/femu_fs_aggregation_order.h" femu_fs_fold_scan_order femu_fs_fold_mode femu_fs_path_byte_less femu_fs_aggregate_cursor_fits
 verify_kernel "femu_functions_task_run_now" "native/functions/femu_functions_pal.h" femu_fn_choose_python femu_python_clock_supported femu_fn_task_can_release femu_fn_task_waits_for_schedule
+verify_kernel "femu_fn_task_timeout" "native/functions/femu_fn_task_timeout.h" femu_fn_task_budget_ms femu_fn_task_watchdog_deadline_ms
 verify_kernel "femu_functions_task_lookup" "native/functions/femu_functions_task_lookup.h" femu_fn_task_leaf_offset femu_fn_task_queue_end femu_fn_task_key_size
 verify_kernel "femu_fn_manifest_name" "native/functions/femu_fn_manifest_name.h" femu_fn_manifest_name_ok
 verify_kernel "femu_text_fit" "native/base/femu_text_fit.h" femu_text_fit
@@ -1063,7 +1064,7 @@ verify_kernel "femu_fn_r11_core_rules_14" "native/functions/femu_fn_core_rules.h
 verify_kernel "femu_fn_r11_core_rules_15" "native/functions/femu_fn_core_rules.h" femu_fn_next_minute femu_fn_seconds_ms femu_fn_zone_source femu_fn_cron_bit femu_fn_cron_sum femu_fn_cron_mask femu_fn_schedule_delays femu_fn_task_extended
 verify_kernel "femu_fn_r11_core_rules_16" "native/functions/femu_fn_core_rules.h" femu_fn_may_retry femu_fn_completion_action femu_fn_retired_total femu_fn_task_cancellable femu_fn_generation femu_fn_default_concurrency femu_fn_concurrency_refusal
 verify_kernel "femu_fn_r11_core_rules_17" "native/functions/femu_fn_core_rules.h" femu_fn_app_check_on femu_fn_zone_choice femu_fn_has_suffix femu_fn_segment_shape femu_fn_tzif_second
-verify_kernel "femu_fn_r11_core_functions" "native/functions/femu_functions.c" femu_fn_http_interim_head_len femu_fn_task_strict_id femu_fn_pattern_is_document femu_fn_task_watchdog_deadline_ms femu_fn_retry_policy_disabled femu_fn_retry_policy_enabled_default femu_fn_retry_backoff_for_failure
+verify_kernel "femu_fn_r11_core_functions" "native/functions/femu_functions.c" femu_fn_http_interim_head_len femu_fn_task_strict_id femu_fn_pattern_is_document femu_fn_retry_policy_disabled femu_fn_retry_policy_enabled_default femu_fn_retry_backoff_for_failure
 verify_kernel "femu_fn_r11_core_event_trace" "native/functions/femu_functions_event_trace.h" femu_fn_event_trace_prefix
 verify_kernel "femu_fn_r11_core_control_view" "native/functions/femu_functions_control_view.h" femu_fn_control_view
 verify_kernel "femu_fn_r11_core_database" "native/functions/femu_fn_database.h" fn_database_star fn_database_tail fn_database_glob fn_database_part

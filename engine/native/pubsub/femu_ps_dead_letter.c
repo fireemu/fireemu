@@ -453,12 +453,18 @@ bool femu_ps_pending_dead_letters(const femu_ps_registry_t *reg, femu_ps_forward
  * delivery); the next retry tries it again. */
 static size_t commit_each(femu_ps_registry_t *reg, const femu_ps_forwards_t *pending, int64_t now_nanos) {
   size_t done = 0U;
-  for (size_t i = 0U; i < pending->count; i++) {
+  femu_ps_service_t *svc = femu_ps_forward_service;
+  bool tick = svc && svc->reg == reg && svc->forward_tick;
+  size_t limit = tick && pending->count > 16U ? 16U : pending->count;
+  size_t i = tick && svc->forward_cursor < pending->count ? svc->forward_cursor : 0U;
+  for (size_t n = 0U; n < limit; n++) {
     femu_ps_error_t ignored;
     femu_ps_error_init(&ignored);
     done += femu_ps_commit_dead_letter(reg, &pending->items[i], now_nanos, &ignored) ? 1U : 0U;
     femu_ps_error_reset(&ignored);
+    if (++i == pending->count) i = 0U;
   }
+  if (tick) svc->forward_cursor = i;
   return done;
 }
 

@@ -10,6 +10,7 @@ function simulatedClock() {
   let pending;
   return {
     now: () => now,
+    advanceTo: (instant) => { now = instant; },
     set(callback, millis) {
       assert.equal(pending, undefined);
       assert(millis >= 0 && millis <= cap);
@@ -64,4 +65,32 @@ test("a zero deadline expires once without retaining a timer", () => {
   assert.equal(expiries, 1);
   cancel();
   assert.equal(clock.nextDelay(), undefined);
+});
+
+test("the effective attempt budget can expire before dispatch", () => {
+  const clock = simulatedClock();
+  let expired = 0;
+  scheduleTaskDeadline("60", () => expired++, clock, 1001);
+  assert.equal(clock.nextDelay(), 1001);
+  clock.fireAt(1001n * nanosPerMillisecond - 1n);
+  assert.equal(expired, 0);
+  clock.fireAt(1001n * nanosPerMillisecond);
+  assert.equal(expired, 1);
+});
+
+test("a null budget preserves the delivery deadline", () => {
+  const clock = simulatedClock();
+  const cancel = scheduleTaskDeadline("60", () => assert.fail("early timeout"), clock, null);
+  assert.equal(clock.nextDelay(), 60000);
+  cancel();
+});
+
+test("response completion checks the clock even before a delayed timer fires", () => {
+  for (const offset of [-1n, 0n, 1n]) {
+    const clock = simulatedClock();
+    const cancel = scheduleTaskDeadline("60", () => assert.fail("timer did not run"), clock, 1000);
+    clock.advanceTo(1_000_000_000n + offset);
+    assert.equal(cancel(), offset >= 0n);
+    assert.equal(clock.nextDelay(), undefined);
+  }
 });

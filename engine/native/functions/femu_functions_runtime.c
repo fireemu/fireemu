@@ -30,6 +30,7 @@
 #include "femu_functions_control_test.h"
 #include "femu_functions_control_view.h"
 #include "femu_functions_task_lookup.h"
+#include "femu_fn_task_timeout.h"
 #include "femu_functions_task_route.h"
 #include "femu_functions_runtime.h"
 #include "femu_capacity.h"
@@ -2013,6 +2014,16 @@ static bool rt_complete_attempt_inner(femu_fn_runtime_t *rt, bool sweep, femu_fn
 
 static bool rt_complete_attempt(femu_fn_runtime_t *rt, femu_fn_event_record_t *rec, bool ok,
     const char *failure, uint64_t now_ms, uint16_t status, bool has_response, bool history_timeout, const char *history_error) {
+  if (rec->task_dispatch && (history_timeout || ((ok || has_response) &&
+      femu_fn_rt_attempt_expired(rec->state, rec->watchdog_mono_ms, rt_mono_ms())))) {
+    ok = false;
+    status = rec->task_strict ? 504U : 0U;
+    has_response = false;
+    history_timeout = true;
+    failure = rec->task_deadline_seconds > rec->timeout_ms / 1000U
+        ? "task function execution timed out" : "task dispatch deadline exceeded";
+    history_error = NULL;
+  }
   return rt_complete_attempt_inner(rt, true, rec, ok, failure, now_ms, status, has_response, history_timeout, history_error);
 }
 

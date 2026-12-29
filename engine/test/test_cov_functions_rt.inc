@@ -1306,7 +1306,7 @@ static FEMU_TEST_NOINLINE void test_cov_fn_rt_loopback_http_and_control(void) {
       "onTopic.__femuTrigger = { generation: 2, timeoutSeconds: 17, trigger: { type: 'pubsub', topic: 'demo-topic' } };\n"
       "import { writeFileSync } from 'node:fs'; export const onTick = async () => { writeFileSync(new URL('tick', import.meta.url), 'ok'); };\n"
       "onTick.__femuTrigger = { generation: 2, trigger: { type: 'schedule', schedule: 'every 5 minutes' } };\n"
-      "export const onTask = async (req, res) => { res.status(204).end(); };\n"
+      "export const onTask = async (req, res) => { await new Promise(r => setTimeout(r, 2000)); res.status(204).end(); };\n"
       "onTask.__femuTrigger = { generation: 2, trigger: { type: 'tasks' } };\n"
       "export const onRc = async () => {};\n"
       "onRc.__femuTrigger = { generation: 2, trigger: { type: 'remoteConfig' } };\n");
@@ -1561,12 +1561,31 @@ static FEMU_TEST_NOINLINE void test_cov_fn_rt_loopback_http_and_control(void) {
     }
     if (mode == 3) {
       for (int restore = 0; restore < 2; ++restore) {
-        cov_fnrt_write_file(fn_dir, ".env.local", restore ? "" : "FUNCTIONS_EMULATOR_TIMEOUT_SECONDS=22s\n");
-        for (int step = 0; step < 2000 && (loaded->defs[0].timeout_ms == 22000U) == restore; ++step)
+        cov_fnrt_write_file(fn_dir, ".env.local", restore ? "" : "FUNCTIONS_EMULATOR_TIMEOUT_SECONDS=1s\n");
+        for (int step = 0; step < 2000 && (loaded->defs[0].timeout_ms == 1000U) == restore; ++step)
           (void)femu_server_step(&srv, 5);
         for (uint32_t j = 0; j < loaded->count; ++j) {
           const femu_fn_def_t *def = &loaded->defs[j];
-          CHECK(def->timeout_ms == (restore ? def->base_timeout_ms : 22000U));
+          CHECK(def->timeout_ms == (restore ? def->base_timeout_ms : 1000U));
+        }
+        const femu_fn_outbox_t *box = femu_fn_test_outbox(srv.fn_rt);
+        uint32_t before = box->history_count;
+        cov_fnrt_http_exchange(&srv, srv.bound_product_port[FEMU_PRODUCT_TASKS], "POST",
+                               "/projects/demo-fnrt/locations/us-central1/queues/onTask/tasks",
+                               "Content-Type: application/json\r\n",
+                               "{\"task\":{\"dispatchDeadline\":\"45s\",\"retryConfig\":{\"maxAttempts\":1},\"httpRequest\":{\"body\":\"e30=\"}}}",
+                               g_cov_fnrt_resp, sizeof(g_cov_fnrt_resp));
+        CHECK(cov_fnrt_status(g_cov_fnrt_resp) == 200U);
+        for (int step = 0; step < 2000 && box->history_count == before; ++step) (void)femu_server_step(&srv, 5);
+        CHECK(box->history_count == before + 1U);
+        const femu_fn_event_record_t *delivered = &box->history[(box->history_head + before) % FEMU_FN_MAX_HISTORY_RECORDS];
+        CHECK(delivered->task_dispatch && delivered->task_deadline_seconds == 45U);
+        CHECK(delivered->timeout_ms == (restore ? 60000U : 1000U));
+        CHECK(delivered->attempt == 1U);
+        if (restore) CHECK(delivered->state == FEMU_FN_EV_SUCCEEDED);
+        else {
+          CHECK(delivered->task_response_count == 0U);
+          CHECK(strcmp(delivered->last_error, "task function execution timed out") == 0);
         }
       }
     }
