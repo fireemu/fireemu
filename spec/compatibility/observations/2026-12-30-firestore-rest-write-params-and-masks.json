@@ -1,0 +1,71 @@
+{
+  "schema": "fireemu.production-observation.v1",
+  "recordedAt": "2026-12-29T22:39:43Z",
+  "service": "Cloud Firestore (Standard edition, FIRESTORE_NATIVE, REST v1)",
+  "rounds": 2,
+  "identicalAcrossRounds": true,
+  "project": "<PROJECT_ID>",
+  "database": "<DATABASE_ID>",
+  "cases": {
+    "patch_camel_update_and_mask": {
+      "request": "PATCH /v1/projects/<PROJECT_ID>/databases/<DATABASE_ID>/documents/<COL>/d1?updateMask.fieldPaths=a&mask.fieldPaths=a",
+      "status": 200,
+      "returnedFieldKeys": ["a"],
+      "a": "10"
+    },
+    "patch_snake_update_and_mask": {
+      "request": "PATCH /v1/projects/<PROJECT_ID>/databases/<DATABASE_ID>/documents/<COL>/d1?update_mask.field_paths=a&mask.field_paths=a",
+      "status": 200,
+      "returnedFieldKeys": ["a"],
+      "a": "11"
+    },
+    "patch_update_a_mask_b": {
+      "request": "PATCH /v1/projects/<PROJECT_ID>/databases/<DATABASE_ID>/documents/<COL>/d1?updateMask.fieldPaths=a&mask.fieldPaths=b",
+      "status": 200,
+      "returnedFieldKeys": ["b"],
+      "b": "2",
+      "storedAfterPatch": {"a": "12", "b": "2", "c": "3"}
+    },
+    "patch_snake_current_doc_exists_false": {
+      "request": "PATCH /v1/projects/<PROJECT_ID>/databases/<DATABASE_ID>/documents/<COL>/d1?current_document.exists=false",
+      "status": 409,
+      "errorStatus": "ALREADY_EXISTS",
+      "errorMessage": "Document already exists: projects/<PROJECT_ID>/databases/<DATABASE_ID>/documents/<COL>/d1"
+    },
+    "delete_snake_current_doc_update_time": {
+      "request": "DELETE /v1/projects/<PROJECT_ID>/databases/<DATABASE_ID>/documents/<COL>/d1?current_document.update_time=2000-01-01T00:00:00Z",
+      "status": 400,
+      "errorStatus": "FAILED_PRECONDITION",
+      "errorMessage": "the stored version does not match the required base version"
+    },
+    "patch_mixed_current_doc_update_time": {
+      "request": "PATCH /v1/projects/<PROJECT_ID>/databases/<DATABASE_ID>/documents/<COL>/d1?currentDocument.update_time=2000-01-01T00:00:00Z",
+      "status": 400,
+      "errorStatus": "FAILED_PRECONDITION",
+      "errorMessage": "the stored version does not match the required base version"
+    },
+    "post_snake_doc_id_and_camel_mask": {
+      "request": "POST /v1/projects/<PROJECT_ID>/databases/<DATABASE_ID>/documents/<COL>?document_id=snake_doc&mask.fieldPaths=a",
+      "status": 200,
+      "docId": "snake_doc",
+      "returnedFieldKeys": ["a"]
+    },
+    "post_camel_doc_id_and_snake_mask": {
+      "request": "POST /v1/projects/<PROJECT_ID>/databases/<DATABASE_ID>/documents/<COL>?documentId=camel_doc&mask.field_paths=b",
+      "status": 200,
+      "docId": "camel_doc",
+      "returnedFieldKeys": ["b"]
+    },
+    "patch_unknown_qparam": {
+      "request": "PATCH /v1/projects/<PROJECT_ID>/databases/<DATABASE_ID>/documents/<COL>/d1?zzz=1",
+      "status": 400,
+      "errorStatus": "INVALID_ARGUMENT",
+      "errorMessage": "Invalid JSON payload received. Unknown name \"zzz\": Cannot bind query parameter. Field 'zzz' could not be found in request message."
+    },
+    "begin_tx_explicit_nulls": {
+      "options_null": {"status": 200, "hasTransaction": true},
+      "readOnly_null": {"status": 200, "hasTransaction": true},
+      "read_only_null_and_readWrite": {"status": 200, "hasTransaction": true}
+    }
+  }
+}
