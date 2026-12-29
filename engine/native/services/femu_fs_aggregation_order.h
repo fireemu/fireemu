@@ -11,6 +11,15 @@ static inline bool femu_fs_fold_scan_order(bool aggregate, bool nearest, bool li
 {
   return aggregate && !nearest && !limited && offset == 0U;
 }
+
+/* Cursor-free folds need only field existence (1). A single collection also permits immediate reduction (2). */
+static inline uint32_t femu_fs_fold_mode(bool fold, bool start, bool end, uint32_t prefix)
+  _ensures(return == (!fold || start || end ? 0 : prefix == 0 ? 1 : 2))
+{
+  if (!fold || start || end) return 0U;
+  return prefix == 0U ? 1U : 2U;
+}
+
 /* A slash ends a component before any additional byte in that component. */
 static inline bool femu_fs_path_byte_less(uint8_t a, uint8_t b)
   _ensures(return == (a != b && (a == 47 || (b != 47 && a < b))))

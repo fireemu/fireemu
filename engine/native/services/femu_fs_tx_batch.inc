@@ -1341,7 +1341,7 @@ static femu_svc_err_t compute_query_tree_digest(femu_services_t *svc,
   femu_fs_doc_t *docs = NULL;
   size_t dcnt = 0U;
   femu_svc_err_t qerr = fs_consume_query(
-      svc, proj, db, sq, tree, false, NULL, true, now, scratch_arena, &docs, &dcnt, NULL, false, 0U, true, false);
+      svc, proj, db, sq, tree, false, NULL, true, now, scratch_arena, &docs, &dcnt, NULL, false, 0U, true, false, NULL);
   if (qerr != FEMU_SVC_OK) {
     return qerr;
   }
@@ -1738,7 +1738,7 @@ static bool tx_lock_doc_passes(femu_slice_t name,
   femu_fs_doc_t doc;
   bool oom = false;
   bool decoded = decode_stored_doc_bytes_ex(name, raw, arena, &doc, &oom);
-  bool matched = decoded && eval_query_filter_checked(&doc, filter, arena, &oom);
+  bool matched = decoded && eval_query_filter_checked(&doc, filter, arena, &oom, NULL);
   return femu_fs_lock_accepts(decoded, oom, matched);
 }
 

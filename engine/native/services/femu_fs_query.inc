@@ -93,6 +93,40 @@ static bool fs_value_keys(const femu_value_t *values, size_t count, bool query, 
   return true;
 }
 
+typedef struct fs_query_list {
+  const femu_query_filter_t *filter;
+  fs_value_key_t *keys;
+  size_t count;
+  struct fs_query_list *next;
+} fs_query_list_t;
+
+/* Prepare before the document checkpoint. Skip on bounded arenas so caching can never turn a
+ * previously succeeding lazy-evaluated query into OOM or set `allocation_failed`. */
+static void fs_prepare_lists(const femu_query_filter_t *f, femu_arena_t *arena, fs_query_list_t **head) {
+  if (arena->max_total_bytes != 0U) return;
+  if (f->kind == FEMU_FILTER_AND || f->kind == FEMU_FILTER_OR) {
+    for (size_t i = 0U; i < f->sub_count; i++) fs_prepare_lists(&f->subfilters[i], arena, head);
+    return;
+  }
+  if (f->kind != FEMU_FILTER_FIELD || f->value.kind != FEMU_VAL_ARRAY ||
+      (f->fop != FEMU_QOP_IN && f->fop != FEMU_QOP_NOT_IN && f->fop != FEMU_QOP_ARRAY_CONTAINS_ANY)) return;
+  size_t n = f->value.u.array_val.count;
+  const femu_value_t *items = f->value.u.array_val.items;
+  if (!n || !femu_fs_query_array_fits(n, 0U, SIZE_MAX / sizeof(fs_value_key_t))) return;
+  if (f->fop == FEMU_QOP_NOT_IN) {
+    for (size_t i = 0U; i < n; i++) if (items[i].kind == FEMU_VAL_NULL) return;
+  }
+  if (!femu_arena_checkpoint(arena, kFsKeyListCkpt)) return;
+  fs_query_list_t *entry = femu_arena_alloc(arena, sizeof(*entry));
+  if (!entry || !fs_value_keys(items, n, true, arena, &entry->keys, &entry->count)) {
+    (void)femu_arena_restore(arena, kFsKeyListCkpt);
+    return;
+  }
+  entry->filter = f;
+  entry->next = *head;
+  *head = entry;
+}
+
 /* The first of `keys` equal to `value`, or `count`. */
 static size_t fs_value_keys_find(const fs_value_key_t *keys, size_t count, const femu_value_t *value, femu_arena_t *arena,
                                  bool *io_oom) {
@@ -113,12 +147,15 @@ static size_t fs_value_keys_find(const fs_value_key_t *keys, size_t count, const
 
 /* Whether a query takes one of `values` for equal to one of `wanted`. */
 static bool fs_query_lists(const femu_value_t *values, size_t count, const femu_value_t *wanted, size_t wanted_count,
-                           femu_arena_t *arena, bool *io_oom) {
+                           femu_arena_t *arena, bool *io_oom, const fs_query_list_t *list) {
   fs_value_key_t *keys;
   size_t key_count;
   bool oom = false, found = false;
-  bool scratch = femu_arena_checkpoint(arena, kFsKeyListCkpt);
-  if (!fs_value_keys(wanted, wanted_count, true, arena, &keys, &key_count)) oom = true;
+  bool scratch = !list && femu_arena_checkpoint(arena, kFsKeyListCkpt);
+  if (list) {
+    keys = list->keys;
+    key_count = list->count;
+  } else if (!fs_value_keys(wanted, wanted_count, true, arena, &keys, &key_count)) oom = true;
   for (size_t i = 0U; !oom && !found && key_count > 0U && i < count; i++) {
     uint8_t rank = fs_val_type_rank(values[i].kind);
     if (femu_fs_query_comparison(FEMU_QOP_EQUAL, rank, rank, fs_val_is_nan(&values[i])) != 2U) continue;
@@ -155,18 +192,18 @@ static const femu_value_t *resolve_doc_field_or_name(const femu_fs_doc_t *doc,
 static bool eval_query_filter_checked(const femu_fs_doc_t *doc,
                                       const femu_query_filter_t *f,
                                       femu_arena_t *arena,
-                                      bool *io_oom) {
+                                      bool *io_oom, const fs_query_list_t *lists) {
   if (f == NULL) return true;
   if (io_oom != NULL && *io_oom) return false;
   switch (f->kind) {
     case FEMU_FILTER_AND:
       for (size_t i = 0U; i < f->sub_count; i++) {
-        if (!eval_query_filter_checked(doc, &f->subfilters[i], arena, io_oom)) return false;
+        if (!eval_query_filter_checked(doc, &f->subfilters[i], arena, io_oom, lists)) return false;
       }
       return true;
     case FEMU_FILTER_OR:
       for (size_t i = 0U; i < f->sub_count; i++) {
-        bool m = eval_query_filter_checked(doc, &f->subfilters[i], arena, io_oom);
+        bool m = eval_query_filter_checked(doc, &f->subfilters[i], arena, io_oom, lists);
         if (io_oom != NULL && *io_oom) return false;
         if (m) return true;
       }
@@ -199,25 +236,31 @@ static bool eval_query_filter_checked(const femu_fs_doc_t *doc,
         }
         case FEMU_QOP_ARRAY_CONTAINS: {
           if (!femu_fs_query_membership(f->fop, fv->kind, f->value.kind)) return false;
-          return fs_query_lists(fv->u.array_val.items, fv->u.array_val.count, &f->value, 1U, arena, io_oom);
+          return fs_query_lists(fv->u.array_val.items, fv->u.array_val.count, &f->value, 1U, arena, io_oom, NULL);
         }
         case FEMU_QOP_IN: {
           if (!femu_fs_query_membership(f->fop, fv->kind, f->value.kind)) return false;
-          return fs_query_lists(fv, 1U, f->value.u.array_val.items, f->value.u.array_val.count, arena, io_oom);
+          const fs_query_list_t *list = lists;
+          while (list && list->filter != f) list = list->next;
+          return fs_query_lists(fv, 1U, f->value.u.array_val.items, f->value.u.array_val.count, arena, io_oom, list);
         }
         case FEMU_QOP_NOT_IN: {
           if (!femu_fs_query_membership(f->fop, fv->kind, f->value.kind)) return false;
-          for (size_t i = 0U; i < f->value.u.array_val.count; i++) {
+          const fs_query_list_t *list = lists;
+          while (list && list->filter != f) list = list->next;
+          for (size_t i = 0U; !list && i < f->value.u.array_val.count; i++) {
             /* A null candidate makes NOT_IN match nothing */
             if (f->value.u.array_val.items[i].kind == FEMU_VAL_NULL) return false;
           }
-          bool m = fs_query_lists(fv, 1U, f->value.u.array_val.items, f->value.u.array_val.count, arena, io_oom);
+          bool m = fs_query_lists(fv, 1U, f->value.u.array_val.items, f->value.u.array_val.count, arena, io_oom, list);
           return !m && !(io_oom != NULL && *io_oom);
         }
         case FEMU_QOP_ARRAY_CONTAINS_ANY: {
           if (!femu_fs_query_membership(f->fop, fv->kind, f->value.kind)) return false;
+          const fs_query_list_t *list = lists;
+          while (list && list->filter != f) list = list->next;
           return fs_query_lists(fv->u.array_val.items, fv->u.array_val.count, f->value.u.array_val.items,
-                                f->value.u.array_val.count, arena, io_oom);
+                                f->value.u.array_val.count, arena, io_oom, list);
         }
       }
     }
@@ -236,11 +279,46 @@ typedef struct {
  * decoded) to compare with. */
 static _Thread_local size_t s_fs_query_visits;
 static _Thread_local size_t s_fs_query_raw_rows;
-static _Thread_local bool s_fs_query_reference;
 size_t femu_fs_debug_query_visits(void) { return s_fs_query_visits; }
 size_t femu_fs_debug_query_raw_rows(void) { return s_fs_query_raw_rows; }
 void femu_fs_debug_query_reference(bool on) { s_fs_query_reference = on; }
 #endif
+
+typedef struct {
+  const femu_aggregation_t *aggs;
+  size_t count;
+  uint64_t matched_rows;
+  bool sum_is_double[5];
+  femu_i128_t sum_int[5];
+  double sum_f64[5];
+  uint64_t avg_cnt[5];
+} fs_fold_t;
+
+/* The caller has checked required fields. No pointer into document scratch escapes. */
+static void fs_fold_row(fs_fold_t *state, const femu_value_t *fields) {
+  const femu_aggregation_t *aggs = state->aggs;
+  state->matched_rows++;
+
+  for (size_t i = 0U; i < state->count; i++) {
+    if (aggs[i].op == FEMU_AGG_COUNT) continue;
+    const femu_value_t *fv = lookup_field_path(fields, aggs[i].field_path);
+    if (fv == NULL) continue;
+    uint32_t step = femu_fs_query_sum_step(fv->kind, state->sum_is_double[i]);
+    if (step == 0U) continue;
+    state->avg_cnt[i]++;
+    if (step == 1U) {
+      femu_fs_sum_add(state->sum_int[i].hi, state->sum_int[i].lo, fv->u.int64_val, &state->sum_int[i].hi, &state->sum_int[i].lo);
+    } else if (step == 2U) {
+      state->sum_f64[i] += (double)fv->u.int64_val;
+    } else {
+      if (step == 3U) {
+        state->sum_is_double[i] = true;
+        state->sum_f64[i] = (double)femu_i128_to_native(state->sum_int[i]);
+      }
+      state->sum_f64[i] += fv->u.double_val;
+    }
+  }
+}
 
 typedef struct {
   femu_arena_t *arena;
@@ -257,6 +335,9 @@ typedef struct {
   bool bounded; /* `cands` is a heap of at most `window` rows */
   bool kept;    /* the document of this visit is among `cands` */
   uint64_t window;
+  fs_query_list_t *lists;
+  fs_fold_t *stream;
+  bool count_without_fields;
   bool existence_only;
   bool selective;
   bool aggregate;
@@ -437,6 +518,12 @@ static bool query_scan_visit(query_scan_ctx_t *ctx, femu_slice_t key, femu_slice
   femu_fs_doc_t doc = {0};
   bool step_oom = false;
   bool partial = ctx->selective && femu_svc_document_format(val.ptr, val.len) == 2U;
+  /* With no predicate or ordered field, the empty projection only checks the FPB2 payload length. */
+  if (partial && ctx->count_without_fields) {
+    uint32_t limit;
+    if (femu_tail_pb_doc_limit_u32(val.len - 28U, &limit)) ctx->stream->matched_rows++;
+    return true;
+  }
   doc.name = key;
   bool decoded = partial
       ? decode_pb_doc_entries(femu_slice_from_bytes(val.ptr + 28U, val.len - 28U), 1U, false, ctx->arena,
@@ -450,7 +537,7 @@ static bool query_scan_visit(query_scan_ctx_t *ctx, femu_slice_t key, femu_slice
     return true;
   }
 
-  bool matched = eval_query_filter_checked(&doc, ctx->q->where, ctx->arena, &step_oom);
+  bool matched = eval_query_filter_checked(&doc, ctx->q->where, ctx->arena, &step_oom, ctx->lists);
   if (step_oom) {
     ctx->oom = true;
     return false;
@@ -479,6 +566,15 @@ static bool query_scan_visit(query_scan_ctx_t *ctx, femu_slice_t key, femu_slice
       !cursor_allows_key(skey, ctx->start_key, true, ctx->q->start_at.before)) return true;
   if (!ctx->end_in_tree && ctx->q->end_at.present &&
       !cursor_allows_key(skey, ctx->end_key, false, ctx->q->end_at.before)) return true;
+
+  if (ctx->stream) {
+    for (size_t i = 0U; i < ctx->stream->count; i++) {
+      if (ctx->stream->aggs[i].op != FEMU_AGG_COUNT &&
+          lookup_field_path(&doc.fields_map, ctx->stream->aggs[i].field_path) == NULL) return true;
+    }
+    fs_fold_row(ctx->stream, &doc.fields_map);
+    return true;
+  }
 
   query_cand_t row = {.doc = doc, .raw = partial && !ctx->aggregate ? val : (femu_slice_t){0}, .composite_sort_key = skey};
   bool full = ctx->bounded && ctx->count > 0U && ctx->count >= ctx->window;
@@ -2579,6 +2675,45 @@ static bool fs_raw_row(femu_slice_t entries, const femu_slice_t *mask, size_t ma
   return true;
 }
 
+static void fs_prepare_scan(query_scan_ctx_t *ctx, bool fold, uint32_t prefix, bool borrow_rows, fs_fold_t *state) {
+  const femu_structured_query_t *query = ctx->q;
+  size_t eff_cnt = ctx->eff_order_count;
+  uint32_t mode = femu_fs_fold_mode(fold, query->start_at.present, query->end_at.present, prefix);
+  ctx->existence_only = mode != 0U;
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  if (!s_fs_query_reference)
+#endif
+  {
+    if (query->where) fs_prepare_lists(query->where, ctx->arena, &ctx->lists);
+    if (mode == 2U) ctx->stream = state;
+  }
+  /* Aggregate normalization has already inserted every SUM/AVG operand into the effective order. */
+  const femu_query_filter_t *filters = query->where;
+  size_t filter_count = filters ? 1U : 0U;
+  if (filters && (filters->kind == FEMU_FILTER_AND || filters->kind == FEMU_FILTER_OR)) {
+    filter_count = filters->sub_count;
+    filters = filters->subfilters;
+  }
+  size_t capacity = sizeof(ctx->wanted) / sizeof(ctx->wanted[0]);
+  ctx->selective = !query->find_nearest.present && eff_cnt <= capacity && filter_count <= capacity - eff_cnt &&
+                   (ctx->aggregate || borrow_rows || query->has_limit || query->offset || query->where ||
+                    query->start_at.present || query->end_at.present);
+  for (size_t i = 0U; ctx->selective && i < eff_cnt + filter_count; i++) {
+    if (i >= eff_cnt && filters[i - eff_cnt].kind != FEMU_FILTER_FIELD && filters[i - eff_cnt].kind != FEMU_FILTER_UNARY) {
+      ctx->selective = false;
+      break;
+    }
+    femu_slice_t path = i < eff_cnt ? ctx->eff_orders[i].field_path : filters[i - eff_cnt].field_path;
+    if (!path.len || memchr(path.ptr, '.', path.len) || memchr(path.ptr, '`', path.len)) ctx->selective = false;
+    else if (!femu_fs_query_name(path.ptr, path.len)) ctx->wanted[ctx->wanted_count++] = path;
+  }
+  bool count_only = ctx->stream != NULL;
+  for (size_t i = 0U; count_only && i < ctx->stream->count; i++) {
+    if (ctx->stream->aggs[i].op != FEMU_AGG_COUNT) count_only = false;
+  }
+  ctx->count_without_fields = count_only && !query->where && !ctx->wanted_count && ctx->selective;
+}
+
 static femu_svc_err_t fs_consume_query(femu_services_t *svc,
                                        femu_slice_t project_id,
                                        femu_slice_t database_id,
@@ -2594,7 +2729,7 @@ static femu_svc_err_t fs_consume_query(femu_services_t *svc,
                                        size_t *out_skipped,
                                        bool aggregate,
                                        size_t explicit_order_count,
-                                       bool skip_limits, bool borrow_rows) {
+                                       bool skip_limits, bool borrow_rows, fs_fold_t *state) {
   if (svc == NULL || query == NULL || arena == NULL || out_count == NULL) {
     return FEMU_SVC_ERR_INVALID_ARGUMENT;
   }
@@ -2703,29 +2838,9 @@ static femu_svc_err_t fs_consume_query(femu_services_t *svc,
   femu_range_bound_t lo = {FEMU_BOUND_INCLUDED, femu_slice_from_bytes((const uint8_t *)pfx, n)};
   femu_range_bound_t hi = {FEMU_BOUND_EXCLUDED, femu_slice_from_bytes((const uint8_t *)pfx_hi, n)};
   bool fold = femu_fs_fold_scan_order(aggregate, query->find_nearest.present, query->has_limit, query->offset);
-  sctx.existence_only = fold && !query->start_at.present && !query->end_at.present;
   sctx.prefix_len = prefix ? n : 0U;
   sctx.aggregate = aggregate;
-  /* Aggregate normalization has already inserted every SUM/AVG operand into the effective order. */
-  const femu_query_filter_t *filters = query->where;
-  size_t filter_count = filters ? 1U : 0U;
-  if (filters && (filters->kind == FEMU_FILTER_AND || filters->kind == FEMU_FILTER_OR)) {
-    filter_count = filters->sub_count;
-    filters = filters->subfilters;
-  }
-  size_t capacity = sizeof(sctx.wanted) / sizeof(sctx.wanted[0]);
-  sctx.selective = !query->find_nearest.present && eff_cnt <= capacity && filter_count <= capacity - eff_cnt &&
-                   (aggregate || borrow_rows || query->has_limit || query->offset || query->where ||
-                    query->start_at.present || query->end_at.present);
-  for (size_t i = 0U; sctx.selective && i < eff_cnt + filter_count; i++) {
-    if (i >= eff_cnt && filters[i - eff_cnt].kind != FEMU_FILTER_FIELD && filters[i - eff_cnt].kind != FEMU_FILTER_UNARY) {
-      sctx.selective = false;
-      break;
-    }
-    femu_slice_t path = i < eff_cnt ? eff_orders[i].field_path : filters[i - eff_cnt].field_path;
-    if (!path.len || memchr(path.ptr, '.', path.len) || memchr(path.ptr, '`', path.len)) sctx.selective = false;
-    else if (!femu_fs_query_name(path.ptr, path.len)) sctx.wanted[sctx.wanted_count++] = path;
-  }
+  fs_prepare_scan(&sctx, fold, prefix, borrow_rows, state);
   bool by_name = prefix && eff_cnt == 1U && femu_fs_query_name(eff_orders[0].field_path.ptr, eff_orders[0].field_path.len);
   /* Byte-order limits and cursor bounds are safe only if the collection has no numeric ID candidates. */
   if (by_name) {
@@ -2770,6 +2885,7 @@ static femu_svc_err_t fs_consume_query(femu_services_t *svc,
     return FEMU_SVC_ERR_OOM;
   }
 
+  if (sctx.stream) return FEMU_SVC_OK;
   uint32_t sort = femu_fs_query_sort(sctx.count, fold || sctx.natural, prefix);
   if (sort == 1U) {
     qsort(sctx.cands, sctx.count, sizeof(query_cand_t), cmp_query_cand);
@@ -2981,7 +3097,7 @@ static femu_svc_err_t femu_fs_run_query_ex(femu_services_t *svc,
                                            size_t *out_skipped) {
   return fs_consume_query(svc, project_id, database_id, query, read_tree_override, apply_select,
                           auth, bypass_rules, now, arena, out_docs, out_count, out_skipped, false,
-                          query != NULL ? query->order_count : 0U, false, false);
+                          query != NULL ? query->order_count : 0U, false, false, NULL);
 }
 
 femu_svc_err_t femu_fs_run_query(femu_services_t *svc,
@@ -4067,10 +4183,11 @@ femu_svc_err_t femu_fs_run_aggregation_query(femu_services_t *svc,
    * whereas ordinary queries fold unprojected documents (`store.rs:6531`)! */
   femu_fs_doc_t *docs = NULL;
   size_t dcnt = 0U;
+  fs_fold_t state = {.aggs = aggs, .count = agg_count};
   bool zero_count = fs_all_counts_capped_at_zero(aggs, agg_count);
   femu_svc_err_t qerr = fs_consume_query(
       svc, project_id, database_id, &norm_q, read_tree_override, norm_q.find_nearest.present, auth, bypass_rules,
-      now, arena, zero_count ? NULL : &docs, &dcnt, NULL, true, query->order_count, false, false);
+      now, arena, zero_count ? NULL : &docs, &dcnt, NULL, true, query->order_count, false, false, &state);
   if (qerr != FEMU_SVC_OK) return qerr;
 
   femu_map_entry_t *ents = (femu_map_entry_t *)femu_arena_alloc(arena, agg_count * sizeof(femu_map_entry_t));
@@ -4079,12 +4196,6 @@ femu_svc_err_t femu_fs_run_aggregation_query(femu_services_t *svc,
 
   /* Filter `docs` by `required_fields` index existence (`store.rs:6480-6534`):
    * Documents missing any `SUM`/`AVG` target field are excluded from ALL aggregations in the query! */
-  uint64_t matched_rows = 0ULL;
-  bool sum_is_double[5] = {false};
-  femu_i128_t sum_int[5] = {{0}};
-  double sum_f64[5] = {0.0};
-  uint64_t avg_cnt[5] = {0ULL};
-
   for (size_t d = 0U; d < dcnt; d++) {
     if (!norm_q.find_nearest.present) {
       bool all_req_exist = true;
@@ -4096,41 +4207,21 @@ femu_svc_err_t femu_fs_run_aggregation_query(femu_services_t *svc,
       }
       if (!all_req_exist) continue;
     }
-    matched_rows++;
-
-    for (size_t i = 0U; i < agg_count; i++) {
-      if (aggs[i].op == FEMU_AGG_COUNT) continue;
-      const femu_value_t *fv = lookup_field_path(&docs[d].fields_map, aggs[i].field_path);
-      if (fv == NULL) continue;
-      uint32_t step = femu_fs_query_sum_step(fv->kind, sum_is_double[i]);
-      if (step == 0U) continue;
-      avg_cnt[i]++;
-      if (step == 1U) {
-        femu_fs_sum_add(sum_int[i].hi, sum_int[i].lo, fv->u.int64_val, &sum_int[i].hi, &sum_int[i].lo);
-      } else if (step == 2U) {
-        sum_f64[i] += (double)fv->u.int64_val;
-      } else {
-        if (step == 3U) {
-          sum_is_double[i] = true;
-          sum_f64[i] = (double)femu_i128_to_native(sum_int[i]);
-        }
-        sum_f64[i] += fv->u.double_val;
-      }
-    }
+    fs_fold_row(&state, &docs[d].fields_map);
   }
 
   for (size_t i = 0U; i < agg_count; i++) {
     memset(&vals[i], 0, sizeof(vals[i]));
-    bool fits = aggs[i].op == FEMU_AGG_SUM && !sum_is_double[i] && femu_fs_sum_fits_i64(sum_int[i].hi, sum_int[i].lo);
-    vals[i].kind = (femu_val_kind_t)femu_fs_query_aggregate_result(aggs[i].op, sum_is_double[i], fits, avg_cnt[i],
-                                                                       svc->profile.firestore_enterprise, matched_rows);
+    bool fits = aggs[i].op == FEMU_AGG_SUM && !state.sum_is_double[i] && femu_fs_sum_fits_i64(state.sum_int[i].hi, state.sum_int[i].lo);
+    vals[i].kind = (femu_val_kind_t)femu_fs_query_aggregate_result(aggs[i].op, state.sum_is_double[i], fits, state.avg_cnt[i],
+                                                                       svc->profile.firestore_enterprise, state.matched_rows);
     if (aggs[i].op == FEMU_AGG_COUNT) {
-      vals[i].u.int64_val = femu_agg_clamp_up_to(matched_rows, aggs[i].has_up_to, aggs[i].up_to);
+      vals[i].u.int64_val = femu_agg_clamp_up_to(state.matched_rows, aggs[i].has_up_to, aggs[i].up_to);
     } else if (vals[i].kind == FEMU_VAL_INT64) {
-      vals[i].u.int64_val = (int64_t)femu_i128_to_native(sum_int[i]);
+      vals[i].u.int64_val = (int64_t)femu_i128_to_native(state.sum_int[i]);
     } else if (vals[i].kind == FEMU_VAL_DOUBLE) {
-      double total = sum_is_double[i] ? sum_f64[i] : (double)femu_i128_to_native(sum_int[i]);
-      vals[i].u.double_val = aggs[i].op == FEMU_AGG_SUM ? total : total / (double)avg_cnt[i];
+      double total = state.sum_is_double[i] ? state.sum_f64[i] : (double)femu_i128_to_native(state.sum_int[i]);
+      vals[i].u.double_val = aggs[i].op == FEMU_AGG_SUM ? total : total / (double)state.avg_cnt[i];
     }
     ents[i].key = aliases[i];
     ents[i].value = &vals[i];

@@ -3361,6 +3361,70 @@ bool femu_fs_doc_to_pb(const femu_fs_doc_t *doc,
   return sbuf_finish_arena(&b, out_pb);
 }
 
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+static _Thread_local bool s_fs_query_reference;
+#endif
+
+typedef struct { femu_slice_t key, value; } fs_raw_hit_t;
+
+/* Publish hits only after validating the entire row, including the suffix beyond the last wanted key. */
+static bool fs_select_entries(femu_slice_t owned_pb, uint32_t entry_field_no, bool parse_doc_name,
+                              const femu_slice_t *wanted, size_t wanted_count, fs_raw_hit_t hits[8], size_t *count) {
+  if (!wanted || wanted_count > 8U || parse_doc_name || entry_field_no != 1U) return false;
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  if (s_fs_query_reference) return false;
+#endif
+  size_t entry_cnt = 0U;
+  femu_slice_t previous = {0};
+  for (size_t at = 0U; at < owned_pb.len;) {
+    size_t k, end, v;
+    size_t next = femu_fs_raw_entry(owned_pb.ptr, at, owned_pb.len, &k, &end, &v);
+    if (!next) return false;
+    femu_slice_t key = femu_slice_from_bytes(owned_pb.ptr + k, end - k);
+    if (!femu_utf8_validate(key.ptr, key.len) ||
+        (at && femu_tail_cmp_key_sign(femu_svc_key_order(previous.ptr, previous.len, key.ptr, key.len)) >= 0)) {
+      return false;
+    }
+    previous = key;
+    for (size_t i = 0U; i < wanted_count; i++) {
+      if (!femu_slice_eq(wanted[i], key)) continue;
+      size_t slot = femu_fs_raw_hit(entry_cnt, wanted_count);
+      if (!slot) return false;
+      hits[entry_cnt].key = key;
+      hits[entry_cnt].value = femu_slice_from_bytes(owned_pb.ptr + v, next - v);
+      entry_cnt = slot;
+      break;
+    }
+    at = next;
+  }
+  *count = entry_cnt;
+  return true;
+}
+
+static bool fs_decode_entry_value(femu_slice_t vslice, bool parse_doc_name, femu_arena_t *arena,
+                                  femu_value_t *out, bool *out_oom) {
+  femu_value_t decoded_v = {0};
+  femu_codec_err_t cerr = FEMU_CODEC_OK;
+  /* FPB2 emits a single canonical string tag. Keep the checked length and fall back on any other encoding. */
+  uint32_t first = 0U, last = 0U;
+  if (!parse_doc_name && vslice.len >= 3U && vslice.ptr[0] == 0x8aU && vslice.ptr[1] == 1U &&
+      FemuPbWire_pb_read_len_delim((uint8_t *)(uintptr_t)vslice.ptr, (uint32_t)vslice.len, 2U,
+                                  (uint32_t)vslice.len, &first, &last) == 0U && last == vslice.len) {
+    decoded_v.kind = FEMU_VAL_STRING;
+    decoded_v.u.slice_val = femu_slice_from_bytes(vslice.ptr + first, last - first);
+  } else {
+    cerr = fs_decode_pb_value(vslice, arena, &decoded_v);
+  }
+  uint32_t dstat = femu_tail_pb_entry_decode_status((uint32_t)cerr, (uint32_t)FEMU_CODEC_OK, (uint32_t)FEMU_CODEC_ERR_OOM);
+  if (dstat != 0U) {
+    if (dstat == 2U && out_oom != NULL) *out_oom = true;
+    return false;
+  }
+
+  *out = decoded_v;
+  return true;
+}
+
 /* Decode repeated `entry_field_no: MapEntry { 1: string key, 2: Value value }` directly at
  * top-level `depth = 0` so `Document.fields` does not consume a synthetic outer `MapValue` level! */
 static bool decode_pb_doc_entries(femu_slice_t pb_buf,
@@ -3389,7 +3453,9 @@ static bool decode_pb_doc_entries(femu_slice_t pb_buf,
 
   uint32_t pos = 0U;
   size_t entry_cnt = 0U;
-  while (pos < lim) {
+  fs_raw_hit_t hits[8];
+  bool fast = fs_select_entries(owned_pb, entry_field_no, parse_doc_name, wanted, wanted_count, hits, &entry_cnt);
+  while (!fast && pos < lim) {
     uint32_t fno = 0U, next = 0U;
     uint8_t wtype = 0U;
     if (femu_pb_tag((uint8_t *)(uintptr_t)owned_pb.ptr, lim, pos, lim, &fno, &wtype, &next) != 0U) {
@@ -3443,18 +3509,26 @@ static bool decode_pb_doc_entries(femu_slice_t pb_buf,
   size_t actual_cnt = 0U;
   bool strictly_sorted = true;
   pos = 0U;
-  while (pos < lim) {
-    uint32_t fno = 0U, next = 0U;
-    uint8_t wtype = 0U;
-    (void)femu_pb_tag((uint8_t *)(uintptr_t)owned_pb.ptr, lim, pos, lim, &fno, &wtype, &next);
-    pos = next;
-    if (femu_svc_doc_member(fno, wtype, entry_field_no, parse_doc_name) == 2U) {
+  while (fast ? actual_cnt < entry_cnt : pos < lim) {
+    femu_slice_t kslice = femu_slice_from_bytes((const uint8_t *)"", 0U);
+    femu_slice_t vslice = kslice;
+    if (fast) {
+      kslice = hits[actual_cnt].key;
+      vslice = hits[actual_cnt].value;
+    } else {
+      uint32_t fno = 0U, next = 0U;
+      uint8_t wtype = 0U;
+      (void)femu_pb_tag((uint8_t *)(uintptr_t)owned_pb.ptr, lim, pos, lim, &fno, &wtype, &next);
+      pos = next;
+      if (femu_svc_doc_member(fno, wtype, entry_field_no, parse_doc_name) != 2U) {
+        uint32_t snext = 0U;
+        (void)femu_pb_skip((uint8_t *)(uintptr_t)owned_pb.ptr, lim, wtype, pos, lim, &snext);
+        pos = snext;
+        continue;
+      }
       uint32_t pf = 0U, pl = 0U;
       (void)FemuPbWire_pb_read_len_delim((uint8_t *)(uintptr_t)owned_pb.ptr, lim, pos, lim, &pf, &pl);
       pos = pl;
-
-      femu_slice_t kslice = femu_slice_from_bytes((const uint8_t *)"", 0U);
-      femu_slice_t vslice = femu_slice_from_bytes((const uint8_t *)"", 0U);
       bool has_val = false;
       uint32_t ep = pf;
       while (ep < pl) {
@@ -3497,40 +3571,20 @@ static bool decode_pb_doc_entries(femu_slice_t pb_buf,
         while (i < wanted_count && !femu_slice_eq(wanted[i], kslice)) i++;
         if (i == wanted_count) continue;
       }
-      femu_value_t decoded_v = {0};
-      femu_codec_err_t cerr = FEMU_CODEC_OK;
-      /* FPB2 emits a single canonical string tag. Keep the checked length and fall back on any other encoding. */
-      uint32_t first = 0U, last = 0U;
-      if (!parse_doc_name && vslice.len >= 3U && vslice.ptr[0] == 0x8aU && vslice.ptr[1] == 1U &&
-          FemuPbWire_pb_read_len_delim((uint8_t *)(uintptr_t)vslice.ptr, (uint32_t)vslice.len, 2U,
-                                      (uint32_t)vslice.len, &first, &last) == 0U && last == vslice.len) {
-        decoded_v.kind = FEMU_VAL_STRING;
-        decoded_v.u.slice_val = femu_slice_from_bytes(vslice.ptr + first, last - first);
-      } else {
-        cerr = fs_decode_pb_value(vslice, arena, &decoded_v);
-      }
-      uint32_t dstat = femu_tail_pb_entry_decode_status((uint32_t)cerr, (uint32_t)FEMU_CODEC_OK, (uint32_t)FEMU_CODEC_ERR_OOM);
-      if (dstat != 0U) {
-        if (dstat == 2U && out_oom != NULL) *out_oom = true;
-        return false;
-      }
-
-      /* Collect entries in O(1); track key-only strict ascending order so pre-sorted stored docs skip qsort/dedup. */
-      if (actual_cnt >= entry_cnt) return false;
-      if (strictly_sorted && actual_cnt > 0U &&
-          femu_tail_cmp_key_sign(femu_svc_key_order(ents[actual_cnt - 1U].key.ptr, ents[actual_cnt - 1U].key.len,
-                                                    kslice.ptr, kslice.len)) >= 0) {
-        strictly_sorted = false;
-      }
-      vs[actual_cnt] = decoded_v;
-      ents[actual_cnt].key = kslice;
-      ents[actual_cnt].value = &vs[actual_cnt];
-      actual_cnt++;
-    } else {
-      uint32_t snext = 0U;
-      (void)femu_pb_skip((uint8_t *)(uintptr_t)owned_pb.ptr, lim, wtype, pos, lim, &snext);
-      pos = snext;
     }
+    /* Preserve decode errors (including OOM) before rejecting an excess duplicate. */
+    femu_value_t decoded;
+    if (!fs_decode_entry_value(vslice, parse_doc_name, arena, &decoded, out_oom) || actual_cnt >= entry_cnt) return false;
+    /* Collect entries in O(1); track key-only strict ascending order so pre-sorted stored docs skip qsort/dedup. */
+    if (!fast && strictly_sorted && actual_cnt > 0U &&
+        femu_tail_cmp_key_sign(femu_svc_key_order(ents[actual_cnt - 1U].key.ptr, ents[actual_cnt - 1U].key.len,
+                                                  kslice.ptr, kslice.len)) >= 0) {
+      strictly_sorted = false;
+    }
+    vs[actual_cnt] = decoded;
+    ents[actual_cnt].key = kslice;
+    ents[actual_cnt].value = &vs[actual_cnt];
+    actual_cnt++;
   }
 
   if (actual_cnt > 1U && !strictly_sorted) {

@@ -3400,7 +3400,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
     size_t skipped = 0U;
     femu_svc_err_t qerr = fs_consume_query(
         svc, proj, db, &sq, rtree, true, &auth, admin_bypass, now, arena, &docs, &dcnt, &skipped,
-        false, sq.order_count, false, rtx == NULL && explain == FS_EXPLAIN_NONE);
+        false, sq.order_count, false, rtx == NULL && explain == FS_EXPLAIN_NONE, NULL);
     if (qerr != FEMU_SVC_OK) {
       if (femu_fs_grpc_clear_read(minted_tx, rtx != NULL)) tx_slot_clear(rtx);
       *out_grpc_status = svc_err_to_grpc_code(svc, qerr, out_grpc_msg);

@@ -429,6 +429,168 @@ static FEMU_TEST_NOINLINE void test_fs_query_raw_rows(void) {
   static const char *const fields[] = {"a", "b", "c", "m", "z"};
   static const char *const masks[] = {"a", "m", "z", "missing", "m.b", "__name__", "`b`"};
   qf_pb_t *p = calloc(5U, sizeof(*p)), *value = p + 1, *q = p + 2, *select = p + 3, *ref = p + 4;
+  /* Compare every fold with materialization, including promotion after two large integers. */
+  {
+    sf_ctx_t c;
+    sf_open(&c, FEMU_PROFILE_EMULATOR);
+    femu_slice_t project = femu_slice_from_cstr("p1"), db = femu_slice_from_cstr("(default)");
+    femu_slice_t field = femu_slice_from_cstr("a");
+    femu_aggregation_t ops[] = {{.op = FEMU_AGG_COUNT}, {.op = FEMU_AGG_COUNT, .has_up_to = true, .up_to = 2},
+                                {.op = FEMU_AGG_SUM, .field_path = field}, {.op = FEMU_AGG_AVG, .field_path = field}};
+    for (int i = 0; i < 130; i++) {
+      char id[40];
+      snprintf(id, sizeof(id), "%sf/d%03d", i == 129 ? "parent/p/" : "", i);
+      p->n = value->n = 0U;
+      if (i == 2) qf_double(value, -0x1p64);
+      else qf_int(value, i < 2 ? INT64_MAX : i);
+      if (i != 128) qf_entry(p, 1U, "a", value);
+      qf_entry(p, 1U, "b", value);
+      qf_store(&c, id, p);
+    }
+    for (int scope = 0; scope < 3; scope++) {
+      femu_structured_query_t sq = {.collection_id = femu_slice_from_cstr(scope == 2 ? "empty" : "f"),
+                                    .all_descendants = scope == 1};
+      for (size_t n = 1U; n <= 4U; n++) {
+        femu_map_entry_t *results[2];
+        size_t count;
+        for (int plain = 0; plain < 2; plain++) {
+          femu_fs_debug_query_reference(plain != 0);
+          size_t before = c.arena.total_used;
+          CHECK(femu_fs_run_aggregation_query(&c.svc, project, db, &sq, ops, n, NULL, NULL, true, c.now,
+                                              &c.arena, &results[plain], &count) == FEMU_SVC_OK);
+          CHECK(count == n);
+          if (!plain && !scope) CHECK(c.arena.total_used - before < 8192U);
+        }
+        femu_fs_debug_query_reference(false);
+        for (size_t i = 0; i < n; i++) {
+          CHECK(femu_slice_eq(results[0][i].key, results[1][i].key));
+          CHECK(memcmp(results[0][i].value, results[1][i].value, sizeof(femu_value_t)) == 0);
+        }
+        CHECK(results[0][0].value->u.int64_val == (scope == 2 ? 0 : 129 + scope - (n >= 3U)));
+      }
+    }
+    /* Component order puts p before p!, whereas raw byte order visits p! before p/. */
+    const char *parents[] = {"roots/p/group/a", "roots/p/group/b", "roots/p!/group/a"};
+    const double terms[] = {0x1p60, -0x1p60, 1.0};
+    for (size_t i = 0U; i < 3U; i++) {
+      p->n = value->n = 0U;
+      qf_double(value, terms[i]);
+      qf_entry(p, 1U, "a", value);
+      qf_store(&c, parents[i], p);
+    }
+    femu_structured_query_t group = {.collection_id = femu_slice_from_cstr("group"), .all_descendants = true};
+    for (int plain = 0; plain < 2; plain++) {
+      femu_map_entry_t *result;
+      size_t count;
+      femu_fs_debug_query_reference(plain != 0);
+      CHECK(femu_fs_run_aggregation_query(&c.svc, project, db, &group, ops + 2, 2U, NULL, NULL, true, c.now,
+                                          &c.arena, &result, &count) == FEMU_SVC_OK);
+      CHECK(count == 2U && result[0].value->u.double_val == 1.0 && result[1].value->u.double_val == 1.0 / 3.0);
+    }
+    femu_fs_debug_query_reference(false);
+    /* Projection uses the same selective decoder with one through eight wanted keys. */
+    p->n = value->n = 0U;
+    qf_int(value, 7);
+    for (char ch = 'a'; ch <= 'h'; ch++) qf_entry(p, 1U, (char[]){ch, 0}, value);
+    qf_store(&c, "wide/ok", p);
+    /* Canonical entry framing, but a value that must be decoded before projection. */
+    value->n = 0U;
+    qf_raw(value, "\x10\x87\x00", 3U);
+    select->n = 0U;
+    for (char ch = 'a'; ch <= 'h'; ch++) qf_entry(select, 1U, (char[]){ch, 0}, value);
+    qf_store(&c, "wide/reencode", select);
+    size_t canonical = p->n;
+    qf_entry(p, 1U, "h", value);
+    qf_store(&c, "wide/duplicate", p);
+    p->n = canonical;
+    qf_entry(p, 1U, "A", value);
+    qf_store(&c, "wide/reverse", p);
+    p->n = canonical;
+    qf_raw(p, "\x18\x01", 2U);
+    qf_store(&c, "wide/unknown", p);
+    p->n = canonical;
+    qf_raw(p, "\x0a\x80", 2U);
+    qf_store(&c, "wide/truncated", p);
+    for (size_t width = 1U; width <= 8U; width++) {
+      for (int missing = 0; missing <= 1; missing++) {
+        q->n = select->n = 0U;
+        qf_from(q, "wide", false);
+        qf_order(q, "a", false);
+        for (size_t j = 0; j < width; j++) {
+          qf_field(select, 2U, missing && j == 0U ? "missing" : (char[]){(char)('a' + j), 0});
+        }
+        qf_len(q, 1U, select->b, select->n);
+        /* Selecting all eight fields also matches the ninth (duplicate) entry, exceeding the decoder cap. */
+        CHECK(qf_same(&c, q, NULL, NULL) == (width == 8U && !missing ? 13U : 0U));
+      }
+    }
+
+    /* Exercise list keys after repeated scratch restores, both directly and under AND/OR. */
+    for (int i = 0; i < 40; i++) {
+      char id[32];
+      snprintf(id, sizeof(id), "lists/d%d", i);
+      p->n = value->n = select->n = ref->n = 0U;
+      qf_int(value, i);
+      qf_entry(p, 1U, "a", value);
+      qf_len(select, 1U, value->b, value->n);
+      qf_len(ref, 9U, select->b, select->n);
+      qf_entry(p, 1U, "b", ref);
+      qf_store(&c, id, p);
+    }
+    for (uint8_t op = FEMU_QOP_IN; op <= FEMU_QOP_NOT_IN; op++) {
+      for (int variant = 0; variant < 5; variant++) {
+        size_t length = variant == 0 ? 0U : variant <= 2 ? 30U : 7U;
+        for (int nested = 0; nested < 2; nested++) {
+          q->n = p->n = select->n = ref->n = 0U;
+          qf_from(q, "lists", false);
+          for (size_t i = 0U; i < length; i++) {
+            value->n = 0U;
+            if (!i && (variant == 2 || variant == 4)) qf_raw(value, "\x58\x00", 2U);
+            else if (i == 1U) qf_double(value, NAN);
+            else if (i % 2U) qf_double(value, (double)i);
+            else qf_int(value, (int64_t)i);
+            qf_len(select, 1U, value->b, value->n);
+          }
+          value->n = 0U;
+          qf_len(value, 9U, select->b, select->n);
+          qf_field(p, 1U, op == FEMU_QOP_ARRAY_CONTAINS_ANY ? "b" : "a");
+          qf_byte(p, 16U);
+          qf_byte(p, op);
+          qf_len(p, 3U, value->b, value->n);
+          qf_len(ref, 2U, p->b, p->n);
+          if (nested) {
+            for (uint8_t kind = 1U; kind <= 2U; kind++) {
+              p->n = 0U;
+              qf_byte(p, 8U);
+              qf_byte(p, kind);
+              qf_len(p, 2U, ref->b, ref->n);
+              if (op == FEMU_QOP_IN && length == 7U) {
+                /* A second list with different keys forces independent cache entries. */
+                value->n = select->n = ref->n = 0U;
+                qf_int(value, kind == 1U ? 4 : 31);
+                qf_len(select, 1U, value->b, value->n);
+                value->n = 0U;
+                qf_len(value, 9U, select->b, select->n);
+                qf_field(ref, 1U, "a");
+                qf_byte(ref, 16U);
+                qf_byte(ref, FEMU_QOP_IN);
+                qf_len(ref, 3U, value->b, value->n);
+                select->n = 0U;
+                qf_len(select, 2U, ref->b, ref->n);
+                qf_len(p, 2U, select->b, select->n);
+              }
+              ref->n = 0U;
+              qf_len(ref, 1U, p->b, p->n);
+            }
+          }
+          qf_len(q, 3U, ref->b, ref->n);
+          uint32_t status = qf_same(&c, q, NULL, NULL);
+          CHECK(status == (!length || (op == FEMU_QOP_NOT_IN && length > 10U) ? 3U : 0U));
+        }
+      }
+    }
+    sf_close(&c);
+  }
   size_t refused = 0U, kept_canonical = 0U, rows_canonical = 0U, kept_odd = 0U;
   for (uint32_t set = 0U; set < 160U; set++) {
     sf_ctx_t c;

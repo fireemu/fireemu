@@ -10,6 +10,15 @@
  * as they are when decoding and encoding them again would change nothing. These functions recognise that form.
  * Whatever they do not recognise is decoded as before. */
 
+/* The next one-based slot, or zero when the fixed buffer cannot accept a hit. */
+static inline size_t femu_fs_raw_hit(size_t count, size_t wanted)
+  _ensures(return == (count < wanted && wanted <= 8 ? count + 1 : 0))
+  _ensures(return <= 8 && return <= wanted)
+{
+  if (wanted > 8U || count >= wanted) return 0U;
+  return count + 1U;
+}
+
 /* The bytes of the length at `p`: one to four groups in the shortest form, or 0 for any other form. */
 #define FEMU_FS_RAW_WIDTH(b, p, end) \
   ((_specint)p + 1 <= (_specint)end && b[p] < 128 ? 1 : \
