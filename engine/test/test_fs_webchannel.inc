@@ -1053,6 +1053,32 @@ static FEMU_TEST_NOINLINE void test_fs_webchannel_outbound_bounds(void) {
 
 static FEMU_TEST_NOINLINE void test_fs_webchannel_batch_and_wait(void) {
   char sid[40];
+  {
+    fswc_t t;
+    fswc_open(&t, true, true);
+    femu_wc_session_t *s = fswc_quiet_session(&t, sid);
+    CHECK(fswc_push_len(&t, s, 1U, 8192U));
+    femu_arena_t saved = t.arena;
+    CHECK(femu_arena_init_bounded(&t.arena, 4096U, 4096U));
+    fswc_back(&t, FEMU_WC_WRITE, sid, "&AID=0&CI=1", &t);
+    CHECK(t.reply.status == 500U);
+    femu_arena_destroy(&t.arena);
+    t.arena = saved;
+    fswc_back(&t, FEMU_WC_WRITE, sid, "&AID=1&CI=1", &t);
+    CHECK(t.reply.status == 400U && fswc_body_has(&t, "not committed"));
+    fswc_close(&t);
+    fswc_open(&t, true, true);
+    s = fswc_quiet_session(&t, sid);
+    CHECK(femu_wc_session_push(t.hub, s, femu_slice_from_cstr("\"😀漢\""), t.now));
+    for (int i = 0; i < 2; i++) {
+      if (i) CHECK(femu_wc_session_push(t.hub, s, femu_slice_from_cstr("42"), t.now));
+      fswc_back(&t, FEMU_WC_WRITE, sid, "&AID=0&CI=1", &t);
+      femu_slice_t expected;
+      CHECK(femu_wc_frame(femu_slice_from_cstr(i ? "[[1,\"😀漢\"],[2,42]]" : "[[1,\"😀漢\"]]"), &t.arena, &expected));
+      CHECK(femu_slice_eq(t.reply.body, expected));
+    }
+    fswc_close(&t);
+  }
   /* One back-channel response carries at most 4 MiB of framed batch: exactly 4 MiB takes both arrays, one byte more
    * leaves the second for the next response. */
   for (int over = 0; over < 2; over++) {

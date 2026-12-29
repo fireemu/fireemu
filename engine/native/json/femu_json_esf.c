@@ -2,6 +2,7 @@
 #include "femu_dec2flt.h"
 #include "femu_json_esf.h"
 #include "femu_json_text_scan.h"
+#include "femu_simd_scan.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -710,27 +711,52 @@ static femu_slice_t fs_js_bare_key(fs_js_parser_t *p) {
 static femu_json_esf_status_t fs_js_string(fs_js_parser_t *p, femu_slice_t *out_str) {
   size_t start = p->at;
   uint8_t quote = p->body[start];
-  esf_buf_t out;
-  esf_buf_init(&out, p->arena, 64U);
+  esf_buf_t out = {0};
   size_t i = start + 1U;
   for (;;) {
-    if (i >= p->len) {
+    size_t run = i;
+    bool ascii = true;
+    while (i < p->len) {
+      size_t span = p->len - i;
+      if (quote == '"' && span >= 16U) {
+        if (!femu_simd_any_json_ascii_special16(p->body + i)) {
+          i += 16U;
+          continue;
+        }
+        span = 16U;
+      }
+      /* Consume the whole hit block unless a delimiter ends the run. */
+      size_t end = i + span;
+      while (i < end && p->body[i] != quote && p->body[i] != '\\') {
+        ascii = ascii && p->body[i] < 0x80U;
+        i++;
+      }
+      if (i < end) break;
+    }
+    if (i == p->len) {
       esf_buf_free(&out);
       fs_js_stop_first_pass(p, p->len);
       return fs_js_fail_pos(p, false, FEMU_JSON_ESF_QUOTE, p->len);
     }
-    uint8_t byte = p->body[i];
-    if (byte == quote) {
+    size_t len = i - run;
+    if (run == start + 1U && ascii && p->body[i] == quote) {
+      if (!p->arena) return FEMU_JSON_ESF_ERR_OOM;
+      uint8_t *dst = femu_arena_alloc_aligned(p->arena, len + 1U, 1U);
+      if (!dst) return FEMU_JSON_ESF_ERR_OOM;
+      memcpy(dst, p->body + run, len);
+      dst[len] = 0U;
+      *out_str = femu_slice_from_bytes(dst, len);
+      p->at = i + 1U;
+      return FEMU_JSON_ESF_OK;
+    }
+    if (run == start + 1U) esf_buf_init(&out, p->arena, 64U);
+    if (!esf_buf_put(&out, p->body + run, len)) {
+      esf_buf_free(&out);
+      return FEMU_JSON_ESF_ERR_OOM;
+    }
+    if (p->body[i] == quote) {
       p->at = i + 1U;
       break;
-    }
-    if (byte != '\\') {
-      if (!esf_buf_put_byte(&out, byte)) {
-        esf_buf_free(&out);
-        return FEMU_JSON_ESF_ERR_OOM;
-      }
-      i++;
-      continue;
     }
     if (i + 1U >= p->len) {
       esf_buf_free(&out);

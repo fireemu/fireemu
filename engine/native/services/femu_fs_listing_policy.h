@@ -108,6 +108,13 @@ static inline bool femu_fs_listing_query_cursor(uint32_t resume)
   return resume == FEMU_FS_LIST_RESUME_IMPLICIT || resume == FEMU_FS_LIST_RESUME_EXPLICIT;
 }
 
+static inline uint32_t femu_fs_listing_lookahead(bool missing, bool local, size_t page)
+  _ensures((_specint)return == (!missing && !local && (_specint)page < 4294967295 ? (_specint)page + 1 : 0))
+{
+  if (missing || local || page >= UINT32_MAX) return 0U;
+  return (uint32_t)page + 1U;
+}
+
 static inline bool femu_fs_listing_local_cursor(uint32_t resume)
   _ensures(return == (resume == 3 || resume == 4))
 {

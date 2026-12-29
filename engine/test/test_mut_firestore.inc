@@ -1903,6 +1903,8 @@ static FEMU_TEST_NOINLINE void test_mut_firestore_list_in_transaction(void) {
   mf_env_t e;
   mf_env_init(&e);
   CHECK(mf_req(&e, "PATCH", FSC_DOCS "/lt/a", "", "{\"fields\":{\"v\":{\"integerValue\":\"1\"}}}") == 200U);
+  CHECK(mf_req(&e, "PATCH", FSC_DOCS "/lt/c", "", "{\"fields\":{}}") == 200U);
+  CHECK(mf_req(&e, "PATCH", FSC_DOCS "/lt/d", "", "{\"fields\":{}}") == 200U);
   CHECK(mf_req(&e, "PATCH", FSC_DOCS "/other/a", "", "{\"fields\":{}}") == 200U);
   CHECK(mf_req(&e, "POST", FSC_DOCS ":beginTransaction", "", "{}") == 200U);
   char tx[256];
@@ -1932,6 +1934,11 @@ static FEMU_TEST_NOINLINE void test_mut_firestore_list_in_transaction(void) {
   }
   e.svc.profile.kind = saved_kind;
   e.svc.profile.implicit_database_creation = implicit_creation;
+  char limited[1100];
+  snprintf(limited, sizeof(limited), "%s&pageSize=1", q);
+  CHECK(mf_req(&e, "GET", FSC_DOCS "/lt", limited, "") == 200U);
+  CHECK(mf_has(&e, "nextPageToken") && !fsc_has(e.rb, "/lt/d\""));
+  CHECK(mf_req(&e, "PATCH", FSC_DOCS "/lt/d", "", "{\"fields\":{}}") == 409U);
   CHECK(mf_req(&e, "GET", FSC_DOCS "/lt", q, "") == 200U);
   CHECK(mf_has(&e, "/lt/a\""));
   /* A new document in the listed collection is refused while the transaction lives; one elsewhere is not. */

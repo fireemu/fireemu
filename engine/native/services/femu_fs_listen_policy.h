@@ -146,6 +146,22 @@ static inline uint32_t femu_fs_listen_departure(bool readable, bool documents, b
   return FEMU_FS_LISTEN_FULL_DOCUMENT;
 }
 
+/* Zero selects the linear fallback. Otherwise the table is at most half full. */
+static inline uint64_t femu_fs_listen_capacity(uint64_t count, uint64_t incoming)
+  _ensures(((return == 0) == (count == 0 || incoming == 0 || (count < 32 && incoming < 32) || (_specint)count >= 1152921504606846976)))
+  _ensures(return != 0 ==> (_specint)return >= 2 * (_specint)count && (_specint)return <= 4 * (_specint)count)
+{
+  if (!count || !incoming || (count < 32U && incoming < 32U) || count >= 1152921504606846976ULL) return 0U;
+  uint64_t cap = 2U;
+  while (cap / 2U < count)
+    _invariant(cap >= 2 && (_specint)cap <= 4 * (_specint)count)
+    _decreases(4 * (_specint)count - cap)
+  {
+    cap = cap + cap;
+  }
+  return cap;
+}
+
 #define FEMU_FS_LISTEN_EMPTY 1U
 #define FEMU_FS_LISTEN_COMPARE 2U
 /* Only compare buffers of equal, nonzero length. Empty names or values need no memory access. */

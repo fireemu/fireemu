@@ -260,6 +260,79 @@ static FEMU_TEST_NOINLINE void test_fs_query_name_descending(void) {
   /* Documents below the last ones, and a neighbour: none of them is a result. */
   qf_store(&c, "c/d499/sub/x", p);
   qf_store(&c, "c0/d", p);
+  for (int n = 0; n <= 8; n++) {
+    if (n) {
+      snprintf(id, sizeof(id), "edge/d%d", n);
+      qf_store(&c, id, p);
+    }
+    if (n && n < 6) continue;
+    femu_slice_t page;
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/edge", "pageSize=7", "owner", NULL, &page) == 200U);
+    CHECK(fsc_count(page, "\"name\":") == (size_t)(n < 7 ? n : 7));
+    CHECK(fsc_has(page, "nextPageToken") == (n > 7));
+  }
+  for (int i = 0; i < 50; i++) {
+    snprintf(id, sizeof(id), "pages/d%02d", i);
+    qf_store(&c, id, p);
+  }
+  qf_store(&c, "pages/d03/sub/x", p);
+  char token[1024] = "", params[1100];
+  for (int first = 0; first < 50; first += 7) {
+    snprintf(params, sizeof(params), "pageSize=7%s%s", first ? "&pageToken=" : "", token);
+    femu_slice_t rb;
+    size_t before = femu_fs_debug_query_visits();
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/pages", params, "owner", NULL, &rb) == 200U);
+    CHECK(femu_fs_debug_query_visits() - before <= 9U);
+    for (int j = 0; j < 50; j++) {
+      snprintf(id, sizeof(id), "/pages/d%02d\"", j);
+      CHECK(fsc_has(rb, id) == (j >= first && j < first + 7));
+    }
+    CHECK(fsc_json_str(rb, "nextPageToken", token, sizeof(token)) == (first + 7 < 50));
+  }
+  qf_store(&c, "pages/__id123__", p);
+  qf_store(&c, "pages/absent/sub/x", p);
+  const char *list_cases[] = {"pageSize=7", "pageSize=7&orderBy=v%20desc", "pageSize=7&showMissing=true"};
+  for (size_t i = 0; i < sizeof(list_cases) / sizeof(list_cases[0]); i++) {
+    femu_slice_t fast, plain;
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/pages", list_cases[i], "owner", NULL, &fast) == 200U);
+    CHECK(fsc_count(fast, "\"name\":") == 7U && fsc_has(fast, "nextPageToken"));
+    if (i != 1U) CHECK(fsc_has(fast, "/pages/__id123__"));
+    CHECK(fsc_has(fast, "/pages/absent\"") == (i == 2U));
+    uint8_t *copy = malloc(fast.len);
+    CHECK(copy != NULL);
+    memcpy(copy, fast.ptr, fast.len);
+    femu_fs_debug_query_reference(true);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/pages", list_cases[i], "owner", NULL, &plain) == 200U);
+    femu_fs_debug_query_reference(false);
+    CHECK(femu_slice_eq(plain, femu_slice_from_bytes(copy, fast.len)));
+    free(copy);
+  }
+  /* Move the last row to the front without changing membership. Only the edited row should be sent. */
+  {
+    sf7_listen_t listener;
+    sf7_listen_open(&listener, &c);
+    qf_pb_t *wire = calloc(4U, sizeof(*wire));
+    CHECK(wire != NULL);
+    qf_from(wire, "c", false);
+    qf_order(wire, "v", false);
+    qf_text(wire + 1, 1U, FSC_NAME);
+    qf_len(wire + 1, 2U, wire->b, wire->n);
+    qf_len(wire + 2, 2U, wire[1].b, wire[1].n);
+    qf_raw(wire + 2, "\x28\x01", 2U);
+    qf_text(wire + 3, 1U, "projects/p1/databases/(default)");
+    qf_len(wire + 3, 2U, wire[2].b, wire[2].n);
+    sf7_listen_send(&listener, wire[3].b, wire[3].n);
+    CHECK(listener.documents == 500U);
+    wire->n = wire[1].n = 0U;
+    qf_int(wire + 1, 1);
+    qf_entry(wire, 1U, "v", wire + 1);
+    qf_store(&c, "c/d499", wire);
+    sf7_listen_sync(&listener);
+    CHECK(listener.documents == 1U && !listener.deletes);
+    femu_services_listen_stream_destroy(listener.ls);
+    free(wire);
+    qf_store(&c, "c/d499", p);
+  }
   static const struct { bool descending; uint32_t offset, limit; const char *want; size_t count; } cases[] = {
       {true, 0U, 3U, "c/d499,c/d498,c/d497", 3U}, {true, 2U, 2U, "c/d497,c/d496", 2U},
       {false, 0U, 3U, "c/d000,c/d001,c/d002", 3U}, {false, 1U, 1U, "c/d001", 1U},

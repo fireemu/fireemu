@@ -613,13 +613,14 @@ static bool push_array(femu_wc_hub_t *hub, femu_wc_session_t *s, femu_slice_t pa
 }
 
 /* The arrays after `cursor` that fit one batch (1205 `pending_batch_plan_after`): the index of the first and the count. */
-static bool pending_batch(const femu_wc_session_t *s, uint64_t cursor, size_t *first, size_t *count, size_t *units) {
+static bool pending_batch(const femu_wc_session_t *s, uint64_t cursor, size_t *first, size_t *count, size_t *bytes, size_t *units) {
   size_t i = 0U;
   while (i < s->out_count && s->out[i].aid <= cursor) i++;
   size_t body_bytes = 2U, body_units = 2U, n = 0U;
   for (size_t j = i; j < s->out_count; j++) {
     size_t sep = n != 0U ? 1U : 0U;
-    size_t cand_bytes = body_bytes + sep + s->out[j].len;
+    size_t cand_bytes = femu_wc_batch_size(body_bytes, s->out[j].len, n != 0U, FEMU_WC_MAX_BACKCHANNEL_BATCH_BYTES);
+    if (!cand_bytes) break;
     size_t cand_units = body_units + sep + (size_t)femu_wc_utf16_units(s->out[j].text, s->out[j].len);
     if (!femu_wc_batch_fits(cand_bytes, femu_wc_decimal_digits((uint64_t)cand_units), FEMU_WC_MAX_BACKCHANNEL_BATCH_BYTES)) break;
     body_bytes = cand_bytes;
@@ -629,22 +630,23 @@ static bool pending_batch(const femu_wc_session_t *s, uint64_t cursor, size_t *f
   if (n == 0U) return false;
   *first = i;
   *count = n;
+  *bytes = body_bytes;
   *units = body_units;
   return true;
 }
 
 /* Frames the batch and commits it (2185 `commit_backchannel_chunk`). */
-static bool batch_reply(femu_wc_session_t *s, size_t first, size_t count, femu_arena_t *arena, femu_wc_reply_t *r) {
+static bool batch_reply(femu_wc_session_t *s, size_t first, size_t count, size_t body, size_t units,
+                        femu_arena_t *arena, femu_wc_reply_t *r) {
   size_t end = femu_wc_batch_end(s->out_count, first, count);
   if (end == 0U) return false;
-  size_t body = 2U;
-  for (size_t j = first; j < end; j++) {
-    body = femu_wc_batch_size(body, s->out[j].len, j > first, FEMU_WC_MAX_BACKCHANNEL_BATCH_BYTES);
-    if (body == 0U) return false;
-  }
-  uint8_t *text = (uint8_t *)femu_arena_alloc(arena, body);
+  size_t digits = femu_wc_decimal_digits((uint64_t)units);
+  if (!femu_wc_batch_fits(body, digits, FEMU_WC_MAX_BACKCHANNEL_BATCH_BYTES)) return false;
+  uint8_t *text = (uint8_t *)femu_arena_alloc(arena, digits + 1U + body + 1U);
   if (text == NULL) return false;
-  size_t at = 0U;
+  femu_wc_decimal_put((uint64_t)units, digits, text);
+  size_t at = digits;
+  text[at++] = (uint8_t)'\n';
   text[at++] = (uint8_t)'[';
   for (size_t j = first; j < end; j++) {
     if (j > first) text[at++] = (uint8_t)',';
@@ -653,7 +655,7 @@ static bool batch_reply(femu_wc_session_t *s, size_t first, size_t count, femu_a
   }
   text[at++] = (uint8_t)']';
   *r = text_reply(200U, "OK", "");
-  if (!femu_wc_frame(femu_slice_from_bytes(text, at), arena, &r->body)) return false;
+  r->body = femu_slice_from_bytes(text, at);
   s->committed_aid = femu_wc_commit_aid(s->committed_aid, s->out[end - 1U].aid);
   return true;
 }
@@ -696,8 +698,8 @@ static void serve_held(femu_wc_hub_t *hub, femu_wc_session_t *s, uint64_t now_ms
   femu_arena_t arena;
   if (!femu_arena_init(&arena, 4096U)) return;
   femu_wc_reply_t r;
-  size_t first = 0U, count = 0U, units = 0U;
-  while (s->held && pending_batch(s, s->held_cursor, &first, &count, &units) && batch_reply(s, first, count, &arena, &r)) {
+  size_t first = 0U, count = 0U, bytes = 0U, units = 0U;
+  while (s->held && pending_batch(s, s->held_cursor, &first, &count, &bytes, &units) && batch_reply(s, first, count, bytes, units, &arena, &r)) {
     s->held_cursor = s->out[first + count - 1U].aid;
     if (femu_wc_window_open(s->held_cursor, s->acknowledged_aid, s->retained_bytes) &&
         femu_wc_continue(s->streaming, s->stream_ended, s->acknowledged_aid, s->terminal_aid)) {
@@ -1167,10 +1169,10 @@ static void backchannel(femu_wc_hub_t *hub, femu_wc_session_t *s, const femu_wc_
   femu_wc_reply_t empty = text_reply(200U, "OK", "");
   send_held(hub, s, &empty, now_ms);
   s->disconnected_ms = now_ms;
-  size_t first = 0U, count = 0U, units = 0U;
+  size_t first = 0U, count = 0U, bytes = 0U, units = 0U;
   *reply = text_reply(200U, "OK", "");
-  if (pending_batch(s, acked, &first, &count, &units)) {
-    if (!batch_reply(s, first, count, arena, reply)) {
+  if (pending_batch(s, acked, &first, &count, &bytes, &units)) {
+    if (!batch_reply(s, first, count, bytes, units, arena, reply)) {
       *reply = text_reply(500U, "Internal Server Error", "out of memory");
       return;
     }

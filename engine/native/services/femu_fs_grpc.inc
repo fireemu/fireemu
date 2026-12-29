@@ -5778,6 +5778,53 @@ bool femu_services_listen_stream_sync(femu_services_t *svc,
                                              out_framed_heap, out_framed_len, NULL);
 }
 
+/* A zero slot ends a probe. In linear mode the position is the old row itself. */
+static size_t listen_find_old(const listen_doc_snap_t *view, size_t count, const listen_doc_snap_t *doc,
+                              const size_t *slots, size_t cap, size_t *position) {
+  femu_slice_t key = femu_slice_from_bytes((const uint8_t *)doc->doc_name, doc->doc_name_len);
+  size_t pos = slots ? femu_crc32c(key) & (cap - 1U) : 0U;
+  for (;;) {
+    *position = pos;
+    if (slots && !slots[pos]) return count;
+    size_t oi = slots ? slots[pos] - 1U : pos;
+    if (oi == count) return count;
+    uint32_t name = femu_fs_listen_match(true, view[oi].doc_name_len, key.len);
+    if (name == FEMU_FS_LISTEN_EMPTY || (name == FEMU_FS_LISTEN_COMPARE &&
+        !memcmp(view[oi].doc_name, key.ptr, key.len))) return oi;
+    pos = slots ? (pos + 1U) & (cap - 1U) : pos + 1U;
+  }
+}
+
+/* The trailing bytes record membership. Duplicates require the original first-match and removal scans. */
+static size_t *listen_index_old(const listen_target_t *t, const listen_doc_snap_t *rows, size_t incoming,
+                                bool *same_order, size_t *capacity, uint8_t **matched) {
+  const listen_doc_snap_t *view = t->view;
+  size_t count = t->view_count;
+  /* A documents target may repeat names. Only query rows are known to be unique. */
+  *same_order = !t->is_docs_target && incoming == count;
+  for (size_t i = 0; *same_order && i < count; i++) {
+    *same_order = view[i].doc_name_len == rows[i].doc_name_len &&
+                  (!rows[i].doc_name_len || !memcmp(view[i].doc_name, rows[i].doc_name, rows[i].doc_name_len));
+  }
+  if (*same_order) return NULL;
+  uint64_t need = femu_fs_listen_capacity(count, incoming);
+  if (!need || need > (SIZE_MAX - count) / sizeof(size_t)) return NULL;
+  size_t cap = (size_t)need;
+  size_t *slots = calloc(1U, cap * sizeof(*slots) + count);
+  if (!slots) return NULL;
+  for (size_t i = 0; i < count; i++) {
+    size_t pos;
+    if (listen_find_old(view, count, &view[i], slots, cap, &pos) != count) {
+      free(slots);
+      return NULL;
+    }
+    slots[pos] = i + 1U;
+  }
+  *capacity = cap;
+  *matched = (uint8_t *)(slots + cap);
+  return slots;
+}
+
 bool femu_services_listen_stream_sync_to(femu_services_t *svc,
                                       femu_grpc_listen_stream_t *ls,
                                       femu_i128_t now,
@@ -5935,23 +5982,25 @@ bool femu_services_listen_stream_sync_to(femu_services_t *svc,
 
     has_targets = true;
     int32_t tid = t->target_id;
-    /* 1. Emit `DocumentChange` for newly matched or modified documents */
+    size_t old_cnt = t->view_count, cap = 0U;
+    bool same_order;
+    uint8_t *matched = NULL;
+    size_t *slots = listen_index_old(t, new_snaps, new_cnt, &same_order, &cap, &matched);
+
+    /* 1. Emit changes in new query order, independently of hash bucket order. */
     for (size_t ni = 0U; ni < new_cnt; ni++) {
+      size_t pos;
+      size_t oi = same_order ? ni : listen_find_old(t->view, old_cnt, &new_snaps[ni], slots, cap, &pos);
+      if (matched && oi < old_cnt) matched[oi] = 1U;
       bool unchanged = false;
-      for (size_t oi = 0U; oi < t->view_count; oi++) {
-        uint32_t name = femu_fs_listen_match(true, t->view[oi].doc_name_len, new_snaps[ni].doc_name_len);
-        if (name == FEMU_FS_LISTEN_EMPTY || (name == FEMU_FS_LISTEN_COMPARE &&
-            memcmp(t->view[oi].doc_name, new_snaps[ni].doc_name, new_snaps[ni].doc_name_len) == 0)) {
-          uint32_t value = femu_fs_listen_match(true, t->view[oi].raw_val_len, new_snaps[ni].raw_val_len);
-          if (value == FEMU_FS_LISTEN_EMPTY || (value == FEMU_FS_LISTEN_COMPARE &&
-              memcmp(t->view[oi].raw_val, new_snaps[ni].raw_val, new_snaps[ni].raw_val_len) == 0)) {
-            unchanged = true;
-          }
-          break;
-        }
+      if (oi < old_cnt) {
+        uint32_t value = femu_fs_listen_match(true, t->view[oi].raw_val_len, new_snaps[ni].raw_val_len);
+        unchanged = value == FEMU_FS_LISTEN_EMPTY || (value == FEMU_FS_LISTEN_COMPARE &&
+            memcmp(t->view[oi].raw_val, new_snaps[ni].raw_val, new_snaps[ni].raw_val_len) == 0);
       }
       if (!unchanged) {
         if (!encode_listen_doc_change_frame(&wire, arena, &new_docs[ni], &tid, 1U, NULL, 0U)) {
+          free(slots);
           listen_free_view(new_snaps, new_cnt);
           sbuf_free(&wire);
           *out_grpc_status = FEMU_GRPC_INTERNAL;
@@ -5963,9 +6012,9 @@ bool femu_services_listen_stream_sync_to(femu_services_t *svc,
     }
 
     /* 2. Emit `DocumentChange(removed_target_ids=[tid])` if doc left query filter, or `DocumentDelete` if deleted */
-    for (size_t oi = 0U; oi < t->view_count; oi++) {
-      bool still_in_target = false;
-      for (size_t ni = 0U; ni < new_cnt; ni++) {
+    for (size_t oi = 0U; !same_order && oi < old_cnt; oi++) {
+      bool still_in_target = matched && matched[oi];
+      for (size_t ni = 0U; !matched && ni < new_cnt; ni++) {
         uint32_t name = femu_fs_listen_match(true, t->view[oi].doc_name_len, new_snaps[ni].doc_name_len);
         if (name == FEMU_FS_LISTEN_EMPTY || (name == FEMU_FS_LISTEN_COMPARE &&
             memcmp(t->view[oi].doc_name, new_snaps[ni].doc_name, new_snaps[ni].doc_name_len) == 0)) {
@@ -5979,6 +6028,7 @@ bool femu_services_listen_stream_sync_to(femu_services_t *svc,
         bool exists_in_db = false;
         femu_fs_doc_t cur_doc;
         if (!load_stored_doc(svc->firestore_store, odn, arena, &exists_in_db, &cur_doc)) {
+          free(slots);
           listen_free_view(new_snaps, new_cnt);
           sbuf_free(&wire);
           *out_grpc_status = FEMU_GRPC_INTERNAL;
@@ -6004,6 +6054,7 @@ bool femu_services_listen_stream_sync_to(femu_services_t *svc,
              * target's query, not `limit` / `offset` alone. */
             femu_cel_val_t request_query;
             if (!t->is_docs_target && !build_request_query_value(dvw.database_id, &t->sq, arena, &request_query)) {
+              free(slots);
               listen_free_view(new_snaps, new_cnt);
               sbuf_free(&wire);
               *out_grpc_status = FEMU_GRPC_INTERNAL;
@@ -6043,6 +6094,7 @@ bool femu_services_listen_stream_sync_to(femu_services_t *svc,
               femu_value_t pmap;
               uint32_t proj = femu_fs_query_projection(t->sq.select_present, t->sq.select_mask.count);
               if (!apply_query_projection(&t->sq, proj, &cur_doc.fields_map, arena, &pmap)) {
+                free(slots);
                 listen_free_view(new_snaps, new_cnt);
                 sbuf_free(&wire);
                 *out_grpc_status = FEMU_GRPC_INTERNAL;
@@ -6055,6 +6107,7 @@ bool femu_services_listen_stream_sync_to(femu_services_t *svc,
           }
         }
         if (!ok_rem) {
+          free(slots);
           listen_free_view(new_snaps, new_cnt);
           sbuf_free(&wire);
           *out_grpc_status = FEMU_GRPC_INTERNAL;
@@ -6065,6 +6118,7 @@ bool femu_services_listen_stream_sync_to(femu_services_t *svc,
       }
     }
 
+    free(slots);
     listen_free_view(t->view, t->view_count);
     t->view = new_snaps;
     t->view_count = new_cnt;

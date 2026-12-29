@@ -28,6 +28,32 @@ static FEMU_TEST_NOINLINE void test_fs_json_syntax_parser(void) {
 
   femu_json_esf_error_t diag;
   femu_slice_t input = femu_slice_from_cstr("[1");
+  FILE *cases = fopen("verification/pict/esf-batch.tsv", "r");
+  char text[4140];
+  CHECK(cases && fgets(text, sizeof(text), cases));
+  unsigned quote, len, suffix, rows = 0;
+  while (cases && fscanf(cases, "%u%u%u", &quote, &len, &suffix) == 3) {
+    const char *encoded[] = {"", "\\n", "\\u0041\\ud83d\\ude00", "é", "\x01"};
+    const char *decoded[] = {"", "\n", "A😀", "é", "\x01"};
+    CHECK(len <= 4096U && suffix < 5U);
+    if (len > 4096U || suffix >= 5U) break;
+    text[0] = (char)quote;
+    memset(text + 1, 'x', len);
+    snprintf(text + len + 1, sizeof(text) - len - 1, "%s%c", encoded[suffix], quote);
+    femu_arena_reset_state(&arena);
+    CHECK(femu_json_esf_parse(femu_slice_from_cstr(text), false, &arena, &val, &diag) == FEMU_JSON_ESF_OK);
+    CHECK(val.kind == FEMU_JSON_STRING && val.u.str_val.len == len + strlen(decoded[suffix]) &&
+          !memcmp(val.u.str_val.ptr, text + 1, len) && !strcmp((const char *)val.u.str_val.ptr + len, decoded[suffix]));
+    rows++;
+  }
+  if (cases) fclose(cases);
+  CHECK(rows >= 40U);
+  const char *bad[] = {"\"0123456789abcdef", "\"0123456789abcdef\\q\"", "\"0123456789abcdef\xff\""};
+  for (size_t k = 0; k < 3; k++) {
+    CHECK(femu_json_esf_parse(femu_slice_from_cstr(bad[k]), true, &arena, &val, &diag) == FEMU_JSON_ESF_ERR_SYNTAX);
+    CHECK(diag.kind == (k == 0 ? FEMU_JSON_ESF_QUOTE : k == 1 ? FEMU_JSON_ESF_ESCAPE : FEMU_JSON_ESF_UTF8));
+    CHECK(k == 2 ? !diag.has_position : diag.has_position && diag.position == 17U);
+  }
   CHECK(femu_json_esf_parse(input, false, &arena, &val, &diag) == FEMU_JSON_ESF_ERR_SYNTAX);
   CHECK(diag.kind == FEMU_JSON_ESF_ARRAY_SEPARATOR && diag.has_position);
   CHECK(diag.position == 2U && diag.context_start == 1U && diag.eof_prefix);

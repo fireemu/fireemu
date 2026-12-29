@@ -1015,14 +1015,14 @@ typedef struct {
   size_t token_len[SF7_TARGETS];
   uint8_t token[SF7_TARGETS][64];
   /* What the last answers said. */
-  size_t resets, currents, documents, refusals, filters;
+  size_t resets, currents, documents, refusals, filters, deletes;
   int64_t last_nanos;
   uint64_t update_nanos;
 } sf7_listen_t;
 
 /* Reads the frames of an answer and frees them. Target `i` of the client has the id `i + 1`. */
 static void sf7_listen_read(sf7_listen_t *l, uint8_t *frames, size_t len) {
-  l->resets = l->currents = l->documents = l->refusals = l->filters = 0U;
+  l->resets = l->currents = l->documents = l->refusals = l->filters = l->deletes = 0U;
   size_t at = 0U;
   while (at < len) {
     CHECK(len - at >= 5U && frames[at] == 0U);
@@ -1038,6 +1038,7 @@ static void sf7_listen_read(sf7_listen_t *l, uint8_t *frames, size_t len) {
       l->update_nanos = 0U;
       (void)fsc_pb_get(part, part_len, 2U, 0U, NULL, NULL, &l->update_nanos);
     }
+    if (fsc_pb_get(msg, n, 4U, 0U, NULL, NULL, NULL)) l->deletes++;
     if (fsc_pb_get(msg, n, 5U, 0U, NULL, NULL, NULL)) l->filters++;
     if (!fsc_pb_get(msg, n, 2U, 0U, &change, &change_len, NULL)) continue;
     uint64_t type = 0U, id = 0U, nanos = 0U;
@@ -1133,6 +1134,52 @@ static void sf7_listen_reconnect(sf7_listen_t *l) {
 }
 
 static FEMU_TEST_NOINLINE void test_fs_listen_targets_resume(void) {
+  const int sizes[] = {0, 1, 31, 32, 200};
+  for (size_t k = 0; k < sizeof(sizes) / sizeof(sizes[0]); k++) {
+    sf_ctx_t c;
+    sf_open(&c, FEMU_PROFILE_EMULATOR);
+    sf7_listen_t l;
+    sf7_listen_open(&l, &c);
+    femu_slice_t rb;
+    char path[128];
+    for (int j = 0; j < sizes[k]; j++) {
+      snprintf(path, sizeof(path), FSC_DOCS "/diff/d%03d", j);
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", path, "", "owner", "{}", &rb) == 200U);
+    }
+    sf7_listen_add(&l, "p1", 0U, "diff", true);
+    CHECK(l.documents == (size_t)sizes[k]);
+    sf7_listen_sync(&l);
+    CHECK(l.documents == 0U);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/diff/a", "", "owner", "{}", &rb) == 200U);
+    sf7_listen_sync(&l);
+    CHECK(l.documents == 1U);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/diff/a", "", "owner",
+                  "{\"fields\":{\"v\":{\"integerValue\":\"2\"}}}", &rb) == 200U);
+    sf7_listen_sync(&l);
+    CHECK(l.documents == 1U);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "DELETE", FSC_DOCS "/diff/a", "", "owner", NULL, &rb) == 200U);
+    sf7_listen_sync(&l);
+    CHECK(l.documents == 0U && l.deletes == 1U);
+    if (sizes[k] == 32) {
+      /* A duplicate documents target must retain all 32 occurrences. */
+      uint8_t inner[2048], target[2100], req[2200];
+      size_t n = 0;
+      for (int j = 0; j < 32; j++) n += m5_pb_cstr(inner + n, 2U, FSC_NAME "/diff/d000");
+      size_t tn = m5_pb_bytes(target, 3U, inner, n);
+      tn += m5_pb_varint_field(target + tn, 5U, 2U);
+      size_t rn = m5_pb_cstr(req, 1U, "projects/p1/databases/(default)");
+      rn += m5_pb_bytes(req + rn, 2U, target, tn);
+      sf7_listen_send(&l, req, rn);
+      CHECK(l.documents == 32U);
+      sf7_listen_sync(&l);
+      CHECK(!l.documents && !l.deletes);
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "DELETE", FSC_DOCS "/diff/d000", "", "owner", NULL, &rb) == 200U);
+      sf7_listen_sync(&l);
+      CHECK(l.deletes == 33U);
+    }
+    femu_services_listen_stream_destroy(l.ls);
+    sf_close(&c);
+  }
   femu_i128_t boundary = fs_restore_tick((femu_i128_t){-1, UINT64_MAX - 1000U});
   CHECK(boundary.hi == -1 && boundary.lo == UINT64_MAX);
   boundary = fs_restore_tick((femu_i128_t){-1, UINT64_MAX - 999U});

@@ -252,6 +252,7 @@ typedef struct {
   size_t eff_order_count;
   femu_slice_t start_key, end_key;
   size_t prefix_len;
+  bool start_in_tree, end_in_tree;
   bool natural; /* the scan yields the rows in result order */
   bool bounded; /* `cands` is a heap of at most `window` rows */
   bool kept;    /* the document of this visit is among `cands` */
@@ -474,9 +475,9 @@ static bool query_scan_visit(query_scan_ctx_t *ctx, femu_slice_t key, femu_slice
     return true; /* Missing ordered field -> excluded */
   }
 
-  if (ctx->q->start_at.present &&
+  if (!ctx->start_in_tree && ctx->q->start_at.present &&
       !cursor_allows_key(skey, ctx->start_key, true, ctx->q->start_at.before)) return true;
-  if (ctx->q->end_at.present &&
+  if (!ctx->end_in_tree && ctx->q->end_at.present &&
       !cursor_allows_key(skey, ctx->end_key, false, ctx->q->end_at.before)) return true;
 
   query_cand_t row = {.doc = doc, .raw = partial && !ctx->aggregate ? val : (femu_slice_t){0}, .composite_sort_key = skey};
@@ -2735,14 +2736,13 @@ static femu_svc_err_t fs_consume_query(femu_services_t *svc,
     femu_range_bound_t end = {FEMU_BOUND_EXCLUDED, femu_slice_from_cstr(after)};
     by_name = femu_btree_range_scan(scan_tree, begin, end, false, 0U, 1U, NULL, NULL) == 0U;
   }
-  sctx.natural = by_name && !query->start_at.present && !query->end_at.present;
-  sctx.window = femu_fs_topk_window(query->offset, query->limit);
-  sctx.bounded = femu_fs_topk_bounded(query->has_limit, fold, sctx.natural);
 #ifdef FEMU_TEST_ALLOC_COUNTERS
-  sctx.natural = sctx.natural && !s_fs_query_reference;
-  sctx.bounded = sctx.bounded && !s_fs_query_reference;
+  by_name = by_name && !s_fs_query_reference;
 #endif
+  sctx.start_in_tree = !query->start_at.present;
+  sctx.end_in_tree = !query->end_at.present;
   if (by_name) {
+    bool *translated[] = {&sctx.start_in_tree, &sctx.end_in_tree};
     const femu_query_cursor_t *bounds[] = {&query->start_at, &query->end_at};
     for (size_t i = 0U; i < 2U; i++) {
       const femu_query_cursor_t *cur = bounds[i];
@@ -2756,8 +2756,15 @@ static femu_svc_err_t fs_consume_query(femu_services_t *svc,
       femu_range_bound_t bound = {(endpoint & 2U) ? FEMU_BOUND_INCLUDED : FEMU_BOUND_EXCLUDED, ref};
       if (endpoint & 1U) lo = bound;
       else hi = bound;
+      *translated[i] = true;
     }
   }
+  sctx.natural = by_name && sctx.start_in_tree && sctx.end_in_tree;
+  sctx.window = femu_fs_topk_window(query->offset, query->limit);
+  sctx.bounded = femu_fs_topk_bounded(query->has_limit, fold, sctx.natural);
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  sctx.bounded = sctx.bounded && !s_fs_query_reference;
+#endif
   (void)femu_btree_range_scan(scan_tree, lo, hi, sctx.natural && eff_orders[0].descending, 0U, 0U, query_scan_visit_cb, &sctx);
   if (sctx.oom) {
     return FEMU_SVC_ERR_OOM;

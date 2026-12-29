@@ -3629,8 +3629,8 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
     if (index_err != FEMU_SVC_OK) return index_err;
   }
 
-  /* The rules judge the page (`request.query.limit` = page size); the scan itself is unlimited so
-   * the token applies before truncation. */
+  /* The rules judge the page (`request.query.limit` = page size); `page_query` caps the scan at
+   * `page_size + 1` whenever no local cursor or missing-parent merge is required. */
   femu_structured_query_t proof = sq;
   proof.has_limit = true;
   proof.limit = (uint32_t)page_size;
@@ -3643,6 +3643,12 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
   femu_structured_query_t page_query = sq;
   femu_value_t implicit_name = {.kind = FEMU_VAL_REFERENCE, .u.slice_val = after};
   uint32_t resume = femu_fs_listing_resume(has_after, show_missing, order_cnt, given);
+  /* Keep one lookahead row for the token only when the query handles the cursor and all parents. */
+  page_query.limit = femu_fs_listing_lookahead(show_missing, femu_fs_listing_local_cursor(resume), page_size);
+  page_query.has_limit = page_query.limit != 0U;
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  page_query.has_limit = page_query.has_limit && !s_fs_query_reference;
+#endif
   if (resume == FEMU_FS_LIST_RESUME_IMPLICIT) {
     /* The query orders document references by path segment, including across collection IDs. */
     after_values.u.array_val.items = &implicit_name;
