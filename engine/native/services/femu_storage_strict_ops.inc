@@ -4196,27 +4196,36 @@ static void se_apply_bucket_cors(se_ctx_t *c, const femu_storage_bucket_cors_t *
 
 _Static_assert(ST_PATH_FB_V0 == 2 && ST_PATH_GCS_OBJ == 3 && ST_PATH_GCS_UPLOAD == 4 && ST_PATH_GCS_DOWNLOAD == 5, "path kinds");
 
-/* Use the Storage handler for metadata PUT before considering upload size or spill attachments. */
+/* Shared listeners must use the same bucket configuration and generation history. */
 bool femu_storage_request_needs_storage_handler(const femu_services_t *svc, const femu_http1_req_t *req,
                                                 femu_arena_t *arena) {
   uint32_t method = femu_storage_method_code(req->method.ptr, req->method.len);
   bool head = se_is(req->method, "HEAD");
   if (!head && method == 0U) return false;
+  /* Match the bucket collection as well as individual resources. Let the handler
+   * decode the object name once, including for copy and rewrite requests. */
+  if (!head && (se_is(req->path_raw, "/storage/v1/b") ||
+                femu_svc_prefix(req->path_raw.ptr, req->path_raw.len, (const uint8_t *)"/storage/v1/b/", 14U) ||
+                femu_svc_prefix(req->path_raw.ptr, req->path_raw.len, (const uint8_t *)"/b/", 3U))) {
+    return femu_storage_handler_kind(method, ST_PATH_GCS_OBJ, true, false) == 1U;
+  }
   femu_slice_t bucket, name;
   st_path_kind_t path = classify_storage_path(req->path_raw, arena, &bucket, &name);
   if (head) return femu_storage_shared_head((uint32_t)path, name.len);
-  if (femu_storage_shared_put(path == ST_PATH_GCS_OBJ, name.len, method == 5U)) return true;
-  /* The upload collection's DELETE always addresses a session. The handler owns
-   * the missing-ID and unknown-ID responses even when spilling is disabled. */
-  bool large = svc->profile.storage_spill_object_bytes != 0U || req->body.len > FEMU_STORAGE_SHARED_BODY_BYTES;
   bool selected = false;
-  if (name.len != 0U && (path == ST_PATH_GCS_OBJ || path == ST_PATH_GCS_DOWNLOAD) && req->query_raw.len != 0U) {
+  if (name.len != 0U && path == ST_PATH_GCS_DOWNLOAD && req->query_raw.len != 0U) {
     femu_st_query_t query;
     if (!femu_storage_query_occurrences(req->query_raw, arena, &query)) return true;
-    selected = femu_storage_list_last(query.names, query.count, femu_slice_from_cstr("generation")) != query.count ||
-               (method == 4U && se_copy_source_value(&query) != NULL);
+    selected = femu_storage_list_last(query.names, query.count, femu_slice_from_cstr("generation")) != query.count;
   }
-  uint32_t kind = femu_storage_handler_kind(method, (uint32_t)path, name.len == 0U, large, selected);
+  uint32_t kind = femu_storage_handler_kind(method, (uint32_t)path, name.len == 0U, selected);
+  if (kind == 3U) {
+    /* Preserve inline uploads on legacy buckets. A stored bucket configuration
+     * can enable versioning, so let Storage interpret it without parsing it twice. */
+    if (svc->profile.storage_spill_object_bytes != 0U || req->body.len > FEMU_STORAGE_SHARED_BODY_BYTES) return true;
+    femu_slice_t config_key, config;
+    return !femu_st_bucket_conf_key(bucket, arena, &config_key) || femu_btree_get(&svc->storage_store, config_key, &config);
+  }
   if (kind != 2U) return kind == 1U;
   femu_slice_t key;
   femu_btree_attachment_t *attachment;

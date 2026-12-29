@@ -854,8 +854,8 @@ static inline bool srv_ipv6_unspecified(_array const uint8_t *a)
 #define SRV_LIT_V0(s, o) ((s)[(o) + 0] == 47 && (s)[(o) + 1] == 118 && (s)[(o) + 2] == 48)
 /* `/b/` at offset o of s (3 bytes). */
 #define SRV_LIT_B(s, o) ((s)[(o) + 0] == 47 && (s)[(o) + 1] == 98 && (s)[(o) + 2] == 47)
-/* `/storage/v1/b/` at offset o of s (14 bytes). */
-#define SRV_LIT_STORAGE_B(s, o) ((s)[(o) + 0] == 47 && (s)[(o) + 1] == 115 && (s)[(o) + 2] == 116 && (s)[(o) + 3] == 111 && (s)[(o) + 4] == 114 && (s)[(o) + 5] == 97 && (s)[(o) + 6] == 103 && (s)[(o) + 7] == 101 && (s)[(o) + 8] == 47 && (s)[(o) + 9] == 118 && (s)[(o) + 10] == 49 && (s)[(o) + 11] == 47 && (s)[(o) + 12] == 98 && (s)[(o) + 13] == 47)
+/* `/storage/v1/b` at offset o of s (13 bytes). */
+#define SRV_LIT_STORAGE_B(s, o) ((s)[(o) + 0] == 47 && (s)[(o) + 1] == 115 && (s)[(o) + 2] == 116 && (s)[(o) + 3] == 111 && (s)[(o) + 4] == 114 && (s)[(o) + 5] == 97 && (s)[(o) + 6] == 103 && (s)[(o) + 7] == 101 && (s)[(o) + 8] == 47 && (s)[(o) + 9] == 118 && (s)[(o) + 10] == 49 && (s)[(o) + 11] == 47 && (s)[(o) + 12] == 98)
 /* `/upload/storage/v1/b/` at offset o of s (21 bytes). */
 #define SRV_LIT_UPLOAD_B(s, o) ((s)[(o) + 0] == 47 && (s)[(o) + 1] == 117 && (s)[(o) + 2] == 112 && (s)[(o) + 3] == 108 && (s)[(o) + 4] == 111 && (s)[(o) + 5] == 97 && (s)[(o) + 6] == 100 && (s)[(o) + 7] == 47 && (s)[(o) + 8] == 115 && (s)[(o) + 9] == 116 && (s)[(o) + 10] == 111 && (s)[(o) + 11] == 114 && (s)[(o) + 12] == 97 && (s)[(o) + 13] == 103 && (s)[(o) + 14] == 101 && (s)[(o) + 15] == 47 && (s)[(o) + 16] == 118 && (s)[(o) + 17] == 49 && (s)[(o) + 18] == 47 && (s)[(o) + 19] == 98 && (s)[(o) + 20] == 47)
 /* `/download/storage/v1/b/` at offset o of s (23 bytes). */
@@ -993,13 +993,15 @@ static inline bool srv_b_at(_array const uint8_t *buf, size_t len, size_t o)
   return SRV_LIT_B(buf, o);
 }
 
-/* Whether the target at `o` starts with `/storage/v1/b/`. */
+/* Whether the target at `o` names the bucket collection or a resource under it. */
 static inline bool srv_storage_b_at(_array const uint8_t *buf, size_t len, size_t o)
   _requires(buf._length == len && o <= len)
-  _ensures(return == (len - o >= 14 && SRV_LIT_STORAGE_B(buf, o)))
+  _ensures(return == (len - o >= 13 && SRV_LIT_STORAGE_B(buf, o) &&
+                       (len - o == 13 || buf[o + 13] == 47 || buf[o + 13] == 63 || buf[o + 13] == 32)))
 {
-  if (len - o < 14U) return false;
-  return SRV_LIT_STORAGE_B(buf, o);
+  if (len - o < 13U) return false;
+  if (!SRV_LIT_STORAGE_B(buf, o)) return false;
+  return len - o == 13U || buf[o + 13U] == 47U || buf[o + 13U] == 63U || buf[o + 13U] == 32U;
 }
 
 /* Whether the target at `o` starts with `/upload/storage/v1/b/`. */
@@ -1021,13 +1023,14 @@ static inline bool srv_download_b_at(_array const uint8_t *buf, size_t len, size
 }
 
 /* Whether the target at `o` is Storage's on the shared listener: under `/v0` (alone or followed by '/', '?' or ' '), `/b/`,
- * `/storage/v1/b/`, `/upload/storage/v1/b/` or `/download/storage/v1/b/`. */
+ * `/storage/v1/b` (collection or resource), `/upload/storage/v1/b/` or `/download/storage/v1/b/`. */
 static inline bool srv_storage_target(_array const uint8_t *buf, size_t len, size_t o)
   _requires(buf._length == len && o <= len)
   _ensures(return == ((len - o >= 3 && SRV_LIT_V0(buf, o) &&
                        (len - o == 3 || buf[o + 3] == 47 || buf[o + 3] == 63 || buf[o + 3] == 32)) ||
                       (len - o >= 3 && SRV_LIT_B(buf, o)) ||
-                      (len - o >= 14 && SRV_LIT_STORAGE_B(buf, o)) ||
+                      (len - o >= 13 && SRV_LIT_STORAGE_B(buf, o) &&
+                       (len - o == 13 || buf[o + 13] == 47 || buf[o + 13] == 63 || buf[o + 13] == 32)) ||
                       (len - o >= 21 && SRV_LIT_UPLOAD_B(buf, o)) ||
                       (len - o >= 23 && SRV_LIT_DOWNLOAD_B(buf, o))))
 {
@@ -1046,7 +1049,8 @@ static inline bool srv_storage_head(_array const uint8_t *buf, size_t len, size_
                       ((len - sp - 1 >= 3 && SRV_LIT_V0(buf, sp + 1) &&
                         (len - sp - 1 == 3 || buf[sp + 4] == 47 || buf[sp + 4] == 63 || buf[sp + 4] == 32)) ||
                        (len - sp - 1 >= 3 && SRV_LIT_B(buf, sp + 1)) ||
-                       (len - sp - 1 >= 14 && SRV_LIT_STORAGE_B(buf, sp + 1)) ||
+                       (len - sp - 1 >= 13 && SRV_LIT_STORAGE_B(buf, sp + 1) &&
+                        (len - sp - 1 == 13 || buf[sp + 14] == 47 || buf[sp + 14] == 63 || buf[sp + 14] == 32)) ||
                        (len - sp - 1 >= 21 && SRV_LIT_UPLOAD_B(buf, sp + 1)) ||
                        (len - sp - 1 >= 23 && SRV_LIT_DOWNLOAD_B(buf, sp + 1)))))
 {

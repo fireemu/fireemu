@@ -587,14 +587,52 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_bucket_patch_refusals(void) 
  * (storage_versioning.rs:236) and `an_overwrite_in_an_unversioned_bucket_keeps_nothing_and_announces_no_archive`
  * (294). */
 static FEMU_TEST_NOINLINE void test_strict_storage3_versioned_overwrite(void) {
-  /* GET, PATCH, DELETE, POST, PUT. A selector only affects supported GCS routes. */
+  /* Only downloads still need a selector to distinguish inline reads. */
   for (uint32_t method = 1U; method <= 5U; method++) {
     for (unsigned selected = 0; selected < 2; selected++) {
       uint32_t kind = selected ? 1U : 2U;
-      CHECK(femu_storage_handler_kind(method, 3U, false, false, selected) == kind);
-      CHECK(femu_storage_handler_kind(method, 5U, false, false, selected) == (method <= 3U ? kind : 0U));
-      CHECK(femu_storage_handler_kind(method, 2U, false, false, selected) == (method <= 3U ? 2U : 0U));
+      CHECK(femu_storage_handler_kind(method, 3U, false, selected) == 1U);
+      CHECK(femu_storage_handler_kind(method, 3U, true, selected) == 1U);
+      CHECK(femu_storage_handler_kind(method, 4U, true, selected) == (method >= 4U ? 3U : method == 3U ? 1U : 0U));
+      CHECK(femu_storage_handler_kind(method, 4U, false, selected) == 0U);
+      CHECK(femu_storage_handler_kind(method, 2U, true, selected) == (method >= 4U ? 3U : 0U));
+      CHECK(femu_storage_handler_kind(method, 5U, false, selected) == (method <= 3U ? kind : 0U));
+      CHECK(femu_storage_handler_kind(method, 2U, false, selected) == (method <= 2U ? 2U : method == 3U ? 1U : 3U));
     }
+  }
+  static const char *const uploads[] = {
+      "/upload" S3_B "/o?uploadType=media&name=x", "/upload" S3_B "/o?uploadType=multipart&name=x",
+      "/v0/b/" S3_BUCKET "/o?name=x"};
+  static const char multipart[] = "--part\r\nContent-Type: application/json\r\n\r\n{\"name\":\"x\"}\r\n"
+                                  "--part\r\nContent-Type: text/plain\r\n\r\nafter\r\n--part--\r\n";
+  static const s2_hdr_t type[] = {{"Content-Type", "multipart/related; boundary=part"}};
+  for (unsigned i = 0; i < 3; i++) {
+    s2_env_t env;
+    s3_open(&env);
+    s3_set_versioning(&env, true);
+    uint64_t old = s3_upload(&env, "x", "before");
+    const char *del = i == 2 ? "/v0/b/" S3_BUCKET "/o/x" : S3_B "/o/x";
+    const char *paths[] = {uploads[i], del, S3_B "/o?versions=true", S3_B, "/storage/v1/b"};
+    for (unsigned j = 0; j < 5; j++) {
+      femu_http1_req_t req = {0};
+      req.method = femu_slice_from_cstr(j == 0 ? "POST" : j == 1 ? "DELETE" : "GET");
+      req.path_raw = femu_slice_from_bytes((const uint8_t *)paths[j], strcspn(paths[j], "?"));
+      CHECK(femu_storage_request_needs_storage_handler(&env.e.svc, &req, &env.e.arena));
+    }
+    if (i == 1) {
+      CHECK(s2_send_body(&env, S2_START, "POST", uploads[i], type, 1U, multipart, sizeof(multipart) - 1U) == 200U);
+    } else {
+      CHECK(s3_call(&env, "POST", uploads[i], "after") == 200U);
+    }
+    uint64_t live = s3_gen_of(s3_body(&env));
+    CHECK(old != live);
+    CHECK(s3_call(&env, "DELETE", del, "") == 204U);
+    char query[64];
+    CHECK(s3_media_is(&env, "x", s3_gq(query, sizeof(query), old), "before"));
+    CHECK(s3_media_is(&env, "x", s3_gq(query, sizeof(query), live), "after"));
+    CHECK(s3_call(&env, "GET", paths[2], "") == 200U);
+    CHECK(s3_has(&env, "items.1.generation") && !s3_has(&env, "items.2"));
+    s2_close(&env);
   }
   static const char *const methods[] = {"DELETE", "GET", "PATCH"};
   for (unsigned spill = 0; spill < 2; spill++) {
