@@ -12,9 +12,11 @@ The legacy list only shrinks. A function that was proved, renamed, moved or remo
 
 import argparse
 from collections import Counter
+import os
 from pathlib import Path
 import posixpath
 import re
+import shlex
 import subprocess
 import sys
 
@@ -259,7 +261,7 @@ C2PULSE_DIRECTIVE = re.compile(r"^[ \t]*#[ \t]*(?:if|ifdef|ifndef|elif)\b(?:(?:[
 # Registered kernels whose bodies still contain a C2PULSE conditional. Each entry states why the two branches exist.
 # This allowlist only shrinks: remove an entry once its C2PULSE conditional is moved out of the kernel body.
 C2PULSE_BODY_ALLOWLIST = {
-    ("native/base/femu_arena.h", "femu_align_up_u64"): "bitwise fast path proved equivalent to modulo spec in Z3 (verify_simd_equiv.smt2)",
+    ("native/base/femu_arena.h", "femu_align_up_u64"): "bitwise fast path proved equivalent to modulo spec in Z3 (verify_arena_align_equiv.smt2)",
     ("native/base/femu_bytes_decide.h", "femu_bytes_has_control"): "SIMD fast path guarded by !defined(C2PULSE), proved equal in PulseEquiv (verification/pequiv.json)",
     ("native/base/femu_utf8.c", "femu_utf8_validate"): "SIMD fast path guarded by !defined(C2PULSE)",
     ("native/base/femu_utf8.c", "femu_utf8_count_utf16_units"): "SIMD fast path guarded by !defined(C2PULSE)",
@@ -520,15 +522,52 @@ def exception_bodies(exceptions):
     return bodies
 
 
+def harness_code(source, flags):
+    """Use the executed branch and include specialized harnesses, keeping native implementations out of the roots."""
+    code = (ROOT / source).read_text()
+    if not re.search(r'^\s*#\s*(?:if|include\s*"[^"/]+\.c")', code, re.M):
+        return code
+    compiler = os.environ.get("CC_PRE") or ("/usr/bin/clang" if Path("/usr/bin/clang").exists() else "cc")
+    expanded = subprocess.check_output([compiler, "-E", "-D__CPROVER__", *shlex.split(flags), source],
+                                       cwd=ROOT, text=True)
+    keep = False
+    lines = []
+    for line in expanded.splitlines():
+        if line.startswith("#"):
+            if marker := re.match(r'#\s*\d+ "([^"]+)"', line):
+                keep = posixpath.normpath(marker[1]).startswith("verification/cbmc/")
+        elif keep:
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def harness_calls():
+    """Follow direct calls through local helpers, starting only at the executed entry points."""
+    registry = subprocess.check_output(["sh", "scripts/verify-cbmc.sh", "--list-inputs"], cwd=ROOT, text=True)
+    roots = {}
+    for row in registry.splitlines():
+        source, entry, flags, _ = row.split("\t")
+        roots.setdefault((source, flags), set()).add(entry)
+    harnessed = set()
+    for (source, flags), pending in roots.items():
+        local = {}
+        functions(harness_code(source, flags), source, local)
+        seen = set()
+        while pending:
+            name = pending.pop()
+            seen.add(name)
+            for body in local.get(name, ()):
+                calls = set(re.findall(r"\b([A-Za-z_]\w*)\s*\(", body))
+                harnessed.update(calls - local.keys())
+                pending.update((calls & local.keys()) - seen)
+    return harnessed
+
+
 def undelegated(exceptions, contracts, bodies=None):
     """The excused functions that branch more than glue does, call no proved function and no CBMC harness calls, with
     their branch count."""
     proved_names = {name for _, name in contracts}
-    # A function that a CBMC harness calls is checked there, for every branch, within the harness's bounds.
-    harnessed = set()
-    for harness in sorted((ROOT / "verification/cbmc").glob("*.c")):
-        harnessed |= set(re.findall(r"\b([A-Za-z_]\w*)\s*\(", re.sub(COMMENTS, " ", harness.read_text(errors="replace"),
-                                                                       flags=re.S)))
+    harnessed = harness_calls()
     if bodies is None:
         bodies = exception_bodies(exceptions)
     found = {}

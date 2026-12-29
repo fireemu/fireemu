@@ -104,7 +104,7 @@ void proof_cel_scope(void) {
       {.name = {&x, 1U}, .scope_id = 0U},
       {.name = {&y, 1U}, .scope_id = 1U},
   };
-  cel_scope_info_t scopes[] = {{UINT32_MAX}, {0U}};
+  cel_scope_info_t scopes[] = {{.parent_scope_id = UINT32_MAX}, {.parent_scope_id = 0U}};
   cel_index_slot_t slots[4] = {0};
   femu_cel_program_t rs = {
       .scopes = scopes, .scope_count = 2U, .fns = fns, .fn_count = 2U,
@@ -177,13 +177,14 @@ void proof_cel_index_lifecycle(void) {
 }
 
 void proof_cel_scalar_order(void) {
+  uint32_t steps = 0U;
   int64_t x = nondet_i64(), y = nondet_i64();
   femu_cel_val_t a = make_int_val(x), b = make_int_val(y), c = make_bool_val(nondet_bool());
   int order = 4;
   assert(cel_compare_ord(&a, &b, &order) && order == (int)(x > y) - (int)(x < y));
   assert(!cel_compare_ord(&c, &b, &order) && !cel_compare_ord(&c, &c, &order));
-  assert(cel_strict_equal(&a, &b) == (x == y) && cel_values_equal(&a, &b) == (x == y));
-  assert(!cel_strict_equal(&a, &c) && !cel_values_equal(&c, &b));
+  assert(cel_strict_equal(&a, &b, &steps) == (x == y) && cel_values_equal(&a, &b, NULL) == (x == y));
+  assert(!cel_strict_equal(&a, &c, &steps) && !cel_values_equal(&c, &b, NULL));
 }
 
 /* Vary membership independently by changing the two one-byte keys. */
@@ -195,7 +196,7 @@ void proof_cel_map_diff(void) {
   femu_cel_val_t lm = {.kind = FEMU_CEL_VAL_MAP, .u.map_v = {.entries = left, .count = 1U}};
   femu_cel_val_t rm = {.kind = FEMU_CEL_VAL_MAP, .u.map_v = {.entries = right, .count = 1U}};
   int expected = x == z ? (y == z ? (a == b ? 4 : 3) : 1) : (y == z ? 2 : 0);
-  assert(cel_map_diff_key_class(&lm, &rm, (femu_slice_t){&z, 1U}) == expected);
+  assert(cel_map_diff_key_class(&lm, &rm, (femu_slice_t){&z, 1U}, NULL) == expected);
 }
 
 /* All directed graphs on two nodes. A self-loop on node 1 matters only if node 0 can reach it. */

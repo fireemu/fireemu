@@ -1,5 +1,6 @@
 /* The entry points requiring erased callback types or mutable file-local state. Keep the two independent sets of injection counters distinct. */
 #include <assert.h>
+#include "rules_atomic.h"
 #include <stdint.h>
 
 #include "../../native/rtdb/femu_rtdb_rules_eval.c"

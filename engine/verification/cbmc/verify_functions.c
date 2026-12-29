@@ -528,7 +528,7 @@ void proof_functions_task_rate_refill(void) {
   assert(bucket.budget_nanos == (expected >= 3U ? expected - 3U : expected));
 }
 
-static bool proof_task_select_queue(const femu_fn_event_record_t *event, void *context) {
+static bool task_select_queue_callback(const femu_fn_event_record_t *event, void *context) {
   return event->task_queue_index == *(const uint32_t *)context;
 }
 
@@ -542,13 +542,13 @@ void proof_functions_task_lease_selected(void) {
   events[0].fifo_prev = events[0].fifo_next = 1U;
   femu_fn_outbox_t outbox = {.active_count = 2U, .active = events, .pending_count = 2U};
   femu_fn_event_record_t *leased = femu_fn_outbox_lease_selected(&outbox, 0U, femu_i128_zero(), 0U,
-      proof_task_select_queue, &selected);
+      task_select_queue_callback, &selected);
   assert(leased == &events[selected]);
   assert(events[selected].state == FEMU_FN_EV_RUNNING && events[selected].attempt == 1U);
   assert(events[1U - selected].state == FEMU_FN_EV_PENDING && events[1U - selected].attempt == 0U);
   assert(outbox.running_count == 1U && outbox.pending_count == 1U);
   assert(femu_fn_outbox_lease_selected(&outbox, 0U, femu_i128_zero(), 0U,
-      proof_task_select_queue, &selected) == NULL);
+      task_select_queue_callback, &selected) == NULL);
 }
 void proof_functions_task_lease_due(void) {
   int32_t now = (int32_t)nondet_u32();

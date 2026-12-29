@@ -191,6 +191,12 @@ static int hidden(int x) { return x; }
 
 
 
+def write_harness(root, text):
+    (root / "verification/cbmc/h.c").write_text(text)
+    (root / "scripts").mkdir(exist_ok=True)
+    (root / "scripts/verify-cbmc.sh").write_text("printf 'verification/cbmc/h.c\\tproof_h\\t-DENABLED\\targs\\n'\n")
+
+
 class Undelegated(unittest.TestCase):
     """An excused function that branches like code that decides must call a proved function or be called by a CBMC
     harness."""
@@ -201,7 +207,7 @@ class Undelegated(unittest.TestCase):
             (Path(root) / "native").mkdir()
             (Path(root) / "verification/cbmc").mkdir(parents=True)
             (Path(root) / "native/a.c").write_text(source)
-            (Path(root) / "verification/cbmc/h.c").write_text(harness)
+            write_harness(Path(root), harness)
             saved, lint.ROOT = lint.ROOT, Path(root)
             try:
                 return lint.undelegated({("native/a.c", "glue")}, {("native/k.h", "kernel")})
@@ -215,8 +221,14 @@ class Undelegated(unittest.TestCase):
 
     def test_a_proved_call_or_a_harness_lets_it_through(self):
         self.assertEqual(self.run_on(self.deciding.replace("return x ? 1 : 2;", "return kernel(x) ? 1 : 2;")), {})
-        self.assertEqual(self.run_on(self.deciding, "void h(void) { glue(1); }"), {})
-        self.assertEqual(self.run_on(self.deciding, "/* glue(1); */ void h(void) {}"), {("native/a.c", "glue"): 5})
+        self.assertEqual(self.run_on(self.deciding, "void proof_h(void) { glue(1); }"), {})
+        self.assertEqual(self.run_on(self.deciding, "void helper(void) { glue(1); } void proof_h(void) { helper(); }"), {})
+        self.assertEqual(self.run_on(self.deciding, "void proof_other(void) { glue(1); } void proof_h(void) {}"),
+                         {("native/a.c", "glue"): 5})
+        disabled = "void proof_h(void) {\n#ifndef ENABLED\n glue(1);\n#endif\n}"
+        self.assertEqual(self.run_on(self.deciding, disabled), {("native/a.c", "glue"): 5})
+        self.assertEqual(self.run_on(self.deciding, disabled.replace("ifndef", "ifdef")), {})
+        self.assertEqual(self.run_on(self.deciding, "/* glue(1); */ void proof_h(void) {}"), {("native/a.c", "glue"): 5})
 
     allocating = "int glue(int x) { void *p = malloc(x); if (!p) return 1; while (x) {} return x ? 1 : 0; }"
 
@@ -257,7 +269,7 @@ class BranchBudget(unittest.TestCase):
             (root / lint.LEGACY).write_text("")
             (root / lint.WEAK).write_text("")
             (root / lint.BRANCHING).write_text("")
-            (root / "verification/cbmc/h.c").write_text("void h(void) { glue(1); }")
+            write_harness(root, "void proof_h(void) { glue(1); }")
             (root / lint.EXCEPTIONS).write_text(f"native/a.c\tglue\t{reason}\n")
             if budget is not None:
                 (root / lint.BRANCH_BUDGET).write_text("# note\n" + budget)
@@ -353,8 +365,8 @@ class ExceptionChecks(unittest.TestCase):
                     if prefix == "Function":
                         source = "static int _type(int x) { return x; }\n" + source
                     (root / "native/a.c").write_text(source)
-                    harness = "void h(void) { glue(1); }" if body == "Harnessed" else ""
-                    (root / "verification/cbmc/h.c").write_text(harness)
+                    harness = "void proof_h(void) { glue(1); }" if body == "Harnessed" else ""
+                    write_harness(root, harness)
                     names = "glue _type" if prefix == "Function" else "glue"
                     (root / lint.EXCEPTIONS).write_text(f"native/a.c\t{names}\talloc: grows a buffer\n"
                                                         "native/b.c\tglue\talloc: grows a buffer\n")
@@ -373,7 +385,7 @@ class ExceptionChecks(unittest.TestCase):
                     self.assertEqual("branches more than" in errors.getvalue(), body == "Deciding")
                     self.assertEqual("shows no alloc" in errors.getvalue(), body != "Allocating")
                     self.assertTrue(all(line.endswith(": native/a.c: glue") for line in errors.getvalue().splitlines()))
-                    self.assertEqual(parse.call_count, 2)
+                    self.assertEqual(parse.call_count, 3)  # Two native sources and the registered harness.
 
 
 class Weak(unittest.TestCase):

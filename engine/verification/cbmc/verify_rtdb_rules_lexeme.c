@@ -1,5 +1,6 @@
 /* A failed scratch-pool append must never deliver a partial numeric token. Use the allocator and lexer from their original translation units. */
 #include <assert.h>
+#include "rules_atomic.h"
 
 #include "../../native/rtdb/femu_rtdb_rules_parse.c"
 #define fail_at cbmc_reader_fail_at

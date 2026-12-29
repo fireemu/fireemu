@@ -92,7 +92,7 @@ static inline uint64_t femu_align_up_u64(uint64_t val, uint64_t align)
   }
   return val + (align - rem);
 #else
-  /* Bitwise fast path proved equivalent to the `%` spec across all 2^64 inputs in Z3 (`verify_simd_equiv.smt2`) */
+  /* Bitwise fast path proved equivalent to the `%` spec across all 2^64 inputs in Z3 (`verify_arena_align_equiv.smt2`) */
   uint64_t mask = align - 1ULL;
   return (val + mask) & ~mask;
 #endif

@@ -43,6 +43,13 @@ void proof_json_decimal_append(void) {
   assert((__uint128_t)next == (fits ? expected : accumulated));
 }
 
+void proof_ct_slice_eq(void) {
+  uint8_t x = nondet_u8(), y = nondet_u8();
+  femu_slice_t a = {&x, nondet_u8() & 1U}, b = {&y, nondet_u8() & 1U};
+  assert(femu_ct_slice_eq(a, b) == (a.len == b.len && (!a.len || x == y)));
+  assert(!femu_ct_slice_eq(a, (femu_slice_t){NULL, 1U}));
+}
+
 /* Harness 1: Pulse `ct_memeq` exact equivalence + untrusted `Base64url` decoder roundtrips (`0..3` B) */
 void proof_crypto_ct_and_b64url(void) {
   uint32_t clen = nondet_u32();

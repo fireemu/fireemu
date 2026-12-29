@@ -43,3 +43,12 @@ void proof_json_number_kinds_with_options(void) {
     assert(value.u.double_val == 0.0 && signbit(value.u.double_val));
   }
 }
+
+void proof_json_object_lookup(uint8_t left, uint8_t right, uint8_t query) {
+  __CPROVER_assume(left < right);
+  femu_json_val_t a = {0}, b = {0};
+  femu_json_member_t members[] = {{{&left, 1U}, &a}, {{&right, 1U}, &b}};
+  femu_json_val_t obj = {.kind = FEMU_JSON_OBJECT, .u.object_val = {.members = members, .count = 2U}};
+  assert(femu_json_object_get(&obj, (femu_slice_t){&query, 1U}) ==
+         (query == left ? &a : query == right ? &b : NULL));
+}

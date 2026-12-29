@@ -77,5 +77,5 @@ void proof_cel_coverage_lifecycle(void) {
     femu_cel_coverage_destroy(c);
     assert(c->traces[0].json == NULL && c->positions == NULL && c->counts == NULL && c->size == 0U);
   }
-  cel_coverage_release(c);
+  free(c);
 }

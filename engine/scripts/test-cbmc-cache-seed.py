@@ -253,7 +253,8 @@ def check_registry(root):
     makefile = root / "Makefile"
     source = root / "verification/cbmc/verify_http1_framing.c"
     source.parent.mkdir(parents=True)
-    for file in (launcher, makefile, source):
+    shutil.copytree(WORKSPACE / "verification/cbmc", source.parent, dirs_exist_ok=True)
+    for file in (launcher, makefile, scripts / "check-cbmc-sources.py", root / "verification/unproved-c.tsv"):
         shutil.copyfile(WORKSPACE / file.relative_to(root), file)
     original = launcher.read_text()
     rules = makefile.read_text()
@@ -269,6 +270,15 @@ def check_registry(root):
     verify(only="proof_functions_outbox_stage_commit", valid=True)
     verify(only="proof_fs_charge_usage,proof_missing")
     verify(only=",,,")
+    extra = source.parent / "extra.c"
+    extra.write_text("void proof_unregistered(int x) {}")
+    verify()
+    extra.unlink()
+    other = source.parent / "verify_cel_values.c"
+    saved = other.read_text()
+    other.write_text(saved.replace("proof_cel_values(", "proof_unknown("))
+    verify()
+    other.write_text(saved)
     launcher.write_text(original.replace("http1_parameters_valid.0:2", "http1_parameters_valid.0:3"))
     verify()
     launcher.write_text("".join(line for line in original.splitlines(True) if " proof_transfer_parameters " not in line))
@@ -288,19 +298,21 @@ def check_solver_selection(root):
     """A fixed SMT proof must keep its own solver even with an explicit SAT override."""
     scripts = root / "scripts"
     scripts.mkdir()
-    for name in ("cbmc-cache-seed.py", "verify-lib.sh"):
+    for name in ("cbmc-cache-seed.py", "verify-lib.sh", "check-cbmc-sources.py"):
         (scripts / name).write_bytes((WORKSPACE / "scripts" / name).read_bytes())
     launcher = (WORKSPACE / "scripts/verify-cbmc.sh").read_text()
     start = launcher.index("\n", launcher.index("# femu-registry-begin")) + 1
     stop = launcher.index("# femu-registry-end", start)
     source = root / "verification/cbmc/verify_http1_framing.c"
     source.parent.mkdir(parents=True)
-    source.write_text("void proof_sat(void) {}\n")
+    header = source.with_suffix(".h")
+    header.write_text("#define INPUT 1\n")
+    source.write_text('#ifdef __CPROVER__\n#include "verify_http1_framing.h"\nvoid proof_sat(void) { int x = 1 + INPUT; }\n#endif\n')
     (root / "Makefile").write_text("list-http1-framing:\n\t@echo proof_sat --unwind 2\n")
     registry = ('harness verification/cbmc/verify_http1_framing.c proof_sat 0 "" "--unwind 2"\n'
-                'harness input.c proof_smt 0 "" "--z3"\n')
+                'harness verification/cbmc/input.c proof_smt 0 "" "--z3"\n')
     (scripts / "verify-cbmc.sh").write_text(launcher[:start] + registry + launcher[stop:])
-    (root / "input.c").write_text("void proof_sat(void) {}\nvoid proof_smt(void) {}\n")
+    (source.parent / "input.c").write_text("void proof_smt(void) {}\n")
     for name in ("cadical", "z3", "cbmc"):
         program = root / name
         program.write_text("""#!/bin/sh
@@ -329,6 +341,12 @@ echo '** 0 of 1 failed (1 iterations)'
             assert ("--external-sat-solver" in args) == (name == "proof_sat"), args
 
     check(["proof_sat", "proof_smt"])
+    check([])
+    source.write_text(source.read_text().replace("x = 1", "x = 2"))
+    check(["proof_sat"])
+    check([])
+    header.write_text("#define INPUT 2\n")
+    check(["proof_sat"])
     check([])
     with (root / "z3").open("a") as output:
         output.write("# changed solver with the same version\n")
@@ -379,7 +397,7 @@ echo "PASS $proof (bounded, unwind=8)"
     env["FEMU_CBMC_ONLY"] = ",".join([*options, "proof_smt"])
 
     def check_options(checker, expected, independent=None):
-        extra = "".join(f'harness input.c {name} 0 "" "{flags}"\n' for name, flags in options.items())
+        extra = "".join(f'harness verification/cbmc/input.c {name} 0 "" "{flags}"\n' for name, flags in options.items())
         (scripts / "verify-cbmc.sh").write_text(launcher[:start] + registry + extra + launcher[stop:])
         env["FEMU_MODEL_CHECKER"] = checker
         calls = run()
@@ -393,11 +411,12 @@ echo "PASS $proof (bounded, unwind=8)"
                 assert "--unsigned-overflow-check" in args, args
             else:
                 flags = options.get(name, "--z3").split()
-                assert args[-len(flags) - 3:] == flags + ["--function", name, "input.c"], args
+                assert args[-len(flags) - 3:] == flags + ["--function", name, "verification/cbmc/input.c"], args
                 assert common.issubset(args), args
                 assert ("--external-sat-solver" in args) == (name != "proof_smt"), args
 
     proofs = [*options, "proof_smt"]
+    (source.parent / "input.c").write_text("".join(f"void {fn}(void) {{}}\n" for fn in proofs))
     check_options("tmc", proofs, independent="proof_supported")
     check_options("cbmc", proofs)
     check_options("auto", proofs, independent="proof_supported")

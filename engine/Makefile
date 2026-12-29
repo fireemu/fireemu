@@ -1059,6 +1059,7 @@ diff-google-json: build/femu_cli
 .PHONY: dec2flt-diff
 dec2flt-diff:
 	sh scripts/dec2flt-diff.sh 12000000 1600000
+	python3 -B scripts/test-dec2flt-diff.py build/dec2flt/diff
 
 # ESF conformance uses only the base and JSON libraries.
 .PHONY: conformance-json-esf
@@ -1241,6 +1242,7 @@ OWN_CBMC = PATH="/usr/bin:$$PATH" cbmc -DFEMU_SCALAR_SCANS $(CPPFLAGS) --bounds-
 # A harness that lost a header, or a function it calls, would otherwise fail only when verify-cbmc reaches it.
 check-cbmc-sources:
 	python3 -B scripts/test-check-cbmc-sources.py
+	python3 -B scripts/test-cbmc-cache-seed.py
 	python3 -B scripts/check-cbmc-sources.py
 
 # New C needs a PAL contract, or a reason in verification/unproved-c.tsv.

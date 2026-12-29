@@ -2,9 +2,12 @@
 set -eu
 cd "$(dirname "$0")/.."
 
+INC_FLAGS="-Inative/rtdb -Inative/runtime -Inative/base -Inative/os -Inative/codec -Inative/codec/generated -Inative/store -Inative/json -Inative/json/generated -Inative/crypto -Inative/crypto/generated -Inative/io -Inative/wire -Inative/wire/generated -Inative/re2 -Inative/re2/generated -Inative/cel -Inative/cel/generated -Inative/services -Inative/services/generated -Inative/functions -Inative/functions/generated"
+
 check_cbmc_registry_parity() {
   python3 -B - <<'PY'
 import os
+import runpy
 import re
 import sys
 import subprocess
@@ -21,12 +24,14 @@ proofs = set(re.findall(r"^\s*void\s+(proof_\w+)\s*\(\s*(?:void)?\s*\)\s*\{", so
 if not proofs:
     sys.exit("[cbmc-parity] no HTTP/1 proofs found")
 
+entries = set()
 harnesses = set()
 aggregate = {}
 for row in inventory(["sh", "scripts/verify-cbmc.sh", "--list-registry"]):
     src, fn, args = row.split("\t")
     if fn in harnesses:
         sys.exit(f"[cbmc-parity] duplicate harness: {fn}")
+    entries.add((src, fn))
     harnesses.add(fn)
     if src == str(source):
         aggregate[fn] = args.split()
@@ -38,7 +43,7 @@ for row in inventory(["make", "-s", "--no-print-directory", "list-http1-framing"
         sys.exit(f"[cbmc-parity] duplicate standalone proof: {fn}")
     standalone[fn] = args
 
-errors = []
+errors = runpy.run_path("scripts/check-cbmc-sources.py")["registry_errors"](entries)
 for fn in sorted(proofs | aggregate.keys() | standalone.keys()):
     if fn not in proofs or fn not in aggregate or aggregate[fn] != standalone.get(fn):
         errors.append(f"{fn}: in harness={fn in proofs}, aggregate={aggregate.get(fn)}, standalone={standalone.get(fn)}")
@@ -198,7 +203,6 @@ if [ "${FEMU_CBMC_SEED_FROM:-}" ] && [ "$FEMU_NO_CACHE" = 0 ]; then
     echo "[cbmc] seed unavailable; continuing with the local cache" >&2
 fi
 COMMON_FLAGS="--bounds-check --pointer-check --signed-overflow-check --div-by-zero-check --unwinding-assertions --malloc-may-fail --malloc-fail-null"
-INC_FLAGS="-Inative/rtdb -Inative/runtime -Inative/base -Inative/os -Inative/codec -Inative/codec/generated -Inative/store -Inative/json -Inative/json/generated -Inative/crypto -Inative/crypto/generated -Inative/io -Inative/wire -Inative/wire/generated -Inative/re2 -Inative/re2/generated -Inative/cel -Inative/cel/generated -Inative/services -Inative/services/generated -Inative/functions -Inative/functions/generated"
 
 # Use the independent engine only when it can honor every requested check and loop bound.
 prepare_tmc_args() {
@@ -291,14 +295,15 @@ harness() {
   esac
 
   # Cache key: SHA-256 of CBMC version, solver, flags, function name, and the translation unit preprocessed with
-  # this harness's -D flags (including all included sources/headers). Abort if preprocessing fails rather than
+  # __CPROVER__ and this harness's flags, plus the original source. Abort if preprocessing fails rather than
   # deriving a key from truncated output.
   pp_file="$FEMU_SCRATCH/pp_${fn}.i"
   # shellcheck disable=SC2086
-  if ! "$cc_pre" -E -P $INC_FLAGS $extra_cpp "$src" >"$pp_file"; then
+  if ! "$cc_pre" -E -P -D__CPROVER__ $INC_FLAGS $extra_cpp "$src" >"$pp_file"; then
     echo "[cbmc] ERROR: preprocessing $src for $fn failed; cannot derive a cache key" >&2
     exit 1
   fi
+  cat "$src" >>"$pp_file"
   digest=$(
     {
       printf 'tool-environment=%s\nchecker=%s\ntmc=%s\ncbmc=%s\nsolver=%s\ncommon=%s\ncpp=%s\nargs=%s\nsrc=%s\nfn=%s\n' \
@@ -927,17 +932,102 @@ harness verification/cbmc/verify_cel_values.c proof_cel_values 0 "" "--object-bi
 harness verification/cbmc/verify_cel_values.c proof_cel_accessors 0 "" "--object-bits 14 --unwind 5"
 harness verification/cbmc/verify_cel_values.c proof_cel_comparators 0 "" "--object-bits 14 --unwind 5"
 harness verification/cbmc/verify_cel_values.c proof_cel_map_lookup 0 "" "--object-bits 14 --unwind 5"
+
+# Additional bounded proofs
+harness verification/cbmc/verify_json_crypto.c proof_ct_slice_eq 0 "" "--drop-unused-functions --slice-formula --unwind 3"
+harness verification/cbmc/verify_json_number_kind.c proof_json_object_lookup 0 "-DFEMU_SCALAR_SCANS" "--drop-unused-functions --slice-formula --unwind 4"
+harness verification/cbmc/verify_saml_render.c proof_saml_render 0 "" "--drop-unused-functions --slice-formula --unwind 10"
+BOUNDED_CPP="-Inative/pubsub -Inative/ui -Inative/hosting -DFEMU_SCALAR_SCANS"
+BOUNDED_ARGS="--drop-unused-functions --slice-formula --object-bits 14"
+harness verification/cbmc/verify_authcfg_capture.c proof_authcfg_capture 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6 --unwindset ac_capture_app.0:1025"
+harness verification/cbmc/verify_authcfg_capture.c proof_authcfg_named_capture 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6 --unwindset ac_capture_app.0:1025"
+harness verification/cbmc/verify_authcfg_capture.c proof_authcfg_session_refresh 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6 --unwindset ac_install_project_epoch.0:17"
+harness verification/cbmc/verify_cel_boundaries.c proof_cel_arena_lists 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6 --unwindset femu_arena_init_bounded.0:17"
+harness verification/cbmc/verify_cel_boundaries.c proof_cel_compile_inputs 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_cel_boundaries.c proof_cel_coverage_lifecycle 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6 --unwindset femu_arena_init_bounded.0:17,femu_cel_coverage_destroy.0:101 --no-sat-preprocessor --symex-cache-dereferences --max-field-sensitivity-array-size 8"
+harness verification/cbmc/verify_cel_values.c proof_cel_constant_intern 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_cel_values.c proof_cel_constants 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_cel_values.c proof_cel_cycle_order 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 4"
+harness verification/cbmc/verify_cel_values.c proof_cel_graph 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 4 --no-sat-preprocessor --symex-cache-dereferences --max-field-sensitivity-array-size 8"
+harness verification/cbmc/verify_cel_values.c proof_cel_index_lifecycle 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_cel_values.c proof_cel_scalar_order 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_cel_values.c proof_cel_scope 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 4"
+harness verification/cbmc/verify_cli_rtdb_regex_probe.c proof_cli_rtdb_regex_probe 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6 --unwindset strcmp.0:192"
+harness verification/cbmc/verify_fs_admin_batch.c proof_fsadmin_batch_budget 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_fs_admin_batch.c proof_fsadmin_batch_join 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_fs_admin_catalog.c proof_fsadmin_catalog_id_reply 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_fs_admin_catalog.c proof_fsadmin_catalog_lookup 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_fs_admin_fields.c proof_fsadmin_fields_catalog 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_fs_admin_fields.c proof_fsadmin_fields_modes 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_fs_admin_fields.c proof_fsadmin_fields_order 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_fs_admin_fields.c proof_fsadmin_fields_ttl 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_fs_admin_operations.c proof_fsadmin_operations_truth 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_fs_admin_operations.c proof_fsadmin_operations_visibility 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_fs_grpc_write_digit.c proof_fs_grpc_write_digit 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_fs_service_boundaries.c proof_fs_service_boundaries 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_fs_service_json.c proof_fs_service_json 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_fsadmin_grpc_wire.c proof_fsadmin_grpc_cursor 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_fsadmin_grpc_wire.c proof_fsadmin_grpc_message 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_fsadmin_grpc_wire.c proof_fsadmin_grpc_overflow 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_gson_decisions.c proof_gson_copy 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 9"
+harness verification/cbmc/verify_gson_decisions.c proof_gson_diagnostic 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 12"
+harness verification/cbmc/verify_gson_decisions.c proof_gson_hex_pair 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_gson_decisions.c proof_gson_quoted 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 8"
+harness verification/cbmc/verify_gson_decisions.c proof_gson_slots 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 3 --unwindset proof_gson_slots.0:12 --no-sat-preprocessor --symex-cache-dereferences --max-field-sensitivity-array-size 8"
+harness verification/cbmc/verify_misc_json.c proof_misc_json_views 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_misc_report.c proof_misc_report_order 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_misc_session.c proof_misc_session_views 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_rtbdata_lookup.c proof_rtbdata_lookup 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_rtbdata_order.c proof_rtbdata_group_order 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_rtbdata_order.c proof_rtbdata_member_index 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_rtbdata_order.c proof_rtbdata_permutation 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_rtbdata_order.c proof_rtbdata_visit 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_rtbdata_path.c proof_rtbdata_write_path 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 4 --unwindset strlen.0:10,memcmp.0:10,femu_rtdb_path_segment_end.0:10,femu_rtdb_bytes_is.0:10 --no-sat-preprocessor --symex-cache-dereferences --max-field-sensitivity-array-size 8"
+harness verification/cbmc/verify_rtbdata_record.c proof_rtbdata_projection_size 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_rtbdata_record.c proof_rtbdata_record 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6 --unwindset memcmp.0:65"
+harness verification/cbmc/verify_rtbdata_scalar.c proof_rtbdata_scalar 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_rtdb_rest_fields.c proof_rtdb_rest_required_index 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 11"
+harness verification/cbmc/verify_rtdb_rest_fields.c proof_rtdb_rest_response_fields 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 17"
+harness verification/cbmc/verify_rtdb_rest_fields.c proof_rtdb_rest_server_value 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 17"
+harness verification/cbmc/verify_rtdb_rest_listens.c proof_rtdb_rest_frame 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_rtdb_rest_listens.c proof_rtdb_rest_unlink 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_rtdb_rest_listens.c proof_rtdb_rest_visitors 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_rtdb_rest_literals.c proof_rtdb_rest_conditions 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 14 --unwindset strlen.0:128"
+harness verification/cbmc/verify_rtdb_rest_literals.c proof_rtdb_rest_literals 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_rtdb_rest_orders.c proof_rtdb_rest_hearing 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_rtdb_rest_orders.c proof_rtdb_rest_names 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_rtdb_rules_equality.c proof_rtdb_rules_expression_equality 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_rtdb_rules_equality.c proof_rtdb_rules_json_equality 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_rtdb_rules_equality.c proof_rtdb_rules_projection 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_rtdb_rules_hooks.c proof_rtdb_rules_callbacks 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_rtdb_rules_hooks.c proof_rtdb_rules_counters 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_rtdb_rules_lexeme.c proof_rtdb_rules_array_growth 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_rtdb_rules_lexeme.c proof_rtdb_rules_failed_lexeme 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_rtdb_rules_lexeme.c proof_rtdb_rules_owned_block 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6 --memory-leak-check"
+harness verification/cbmc/verify_rtdb_rules_lexeme.c proof_rtdb_rules_units_growth 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_rtdb_rules_search.c proof_rtdb_rules_search 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_rtdb_rules_store.c proof_rtdb_rules_store_lookup 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_service_adapters.c proof_service_object_limit 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_service_adapters.c proof_service_query_lookup 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_service_adapters.c proof_service_slice_copy 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
+harness verification/cbmc/verify_storage_config_lists.c proof_storage_config_lists 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6 --unwindset strcmp.0:128"
+harness verification/cbmc/verify_storage_config_lists.c proof_storage_config_segments 0 "$BOUNDED_CPP" "$BOUNDED_ARGS --unwind 6"
 # femu-registry-end
 }
 
 # femu-registry-begin (option check only; kept out of the cache key, as it cannot change a result)
 for arg in "$@"; do
   case "$arg" in
-    --no-cache|--force|--list-registry|--check-registry) ;;
-    *) echo "Unknown option: $arg (supported: --no-cache, --force, --list-registry, --check-registry)" >&2; exit 2 ;;
+    --no-cache|--force|--list-registry|--list-inputs|--check-registry) ;;
+    *) echo "Unknown option: $arg (supported: --no-cache, --force, --list-registry, --list-inputs, --check-registry)" >&2; exit 2 ;;
   esac
 done
 # femu-registry-end
+if [ "${1:-}" = "--list-inputs" ]; then
+  harness() { printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$INC_FLAGS $4" "$5"; }
+  register_harnesses
+  exit 0
+fi
 if [ "${1:-}" = "--list-registry" ]; then
   harness() { printf '%s\t%s\t%s\n' "$1" "$2" "$5"; }
   register_harnesses

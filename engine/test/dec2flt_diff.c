@@ -1,10 +1,11 @@
 /* The differential test of femu_parse_f64 / femu_parse_f32 against Rust's `str::parse` (tools/dec2flt-oracle).
  *
  *   dec2flt_diff gen <seed> <count>   writes <count> texts, one per line, from the random families below
- *   dec2flt_diff check                reads the oracle's lines `<f64 hex|-> <f32 hex|-> <text>` and compares
+ *   dec2flt_diff check --expected N    reads the oracle's lines `<f64 hex|-> <f32 hex|-> <text>` and compares
  *
  * scripts/dec2flt-diff.sh joins them: gen (and test/dec2flt_cases.py) | oracle | check. The check is built with
  * ASan and UBSan. */
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -176,7 +177,7 @@ static int gen(uint64_t seed, uint64_t count) {
     buf[n++] = '\n';
     if (fwrite(buf, 1, n, stdout) != n) return 1;
   }
-  return 0;
+  return fflush(stdout) != 0;
 }
 
 static int hexval(const char *s, size_t n, uint64_t *v) {
@@ -191,7 +192,7 @@ static int hexval(const char *s, size_t n, uint64_t *v) {
   return 1;
 }
 
-static int check(void) {
+static int check(uint64_t expected) {
   size_t cap = 1 << 16;
   char *line = malloc(cap);
   if (!line) return 2;
@@ -204,18 +205,29 @@ static int check(void) {
       if (len + 1 >= cap) {
         cap *= 2;
         char *grown = realloc(line, cap);
-        if (!grown) return 2;
+        if (!grown) {
+          free(line);
+          return 2;
+        }
         line = grown;
       }
       line[len++] = (char)c;
     }
-    if (c == EOF && len == 0) break;
+    if (c == EOF) {
+      if (ferror(stdin) || len != 0) {
+        fprintf(stderr, "dec2flt_diff: %s\n", ferror(stdin) ? "read error" : "truncated oracle line");
+        free(line);
+        return 2;
+      }
+      break;
+    }
     line[len] = 0;
     /* <f64> <f32> <text> */
     char *sp1 = memchr(line, ' ', len);
     char *sp2 = sp1 ? memchr(sp1 + 1, ' ', len - (size_t)(sp1 + 1 - line)) : NULL;
     if (!sp1 || !sp2) {
       fprintf(stderr, "malformed oracle line %llu\n", (unsigned long long)total);
+      free(line);
       return 2;
     }
     const uint8_t *text = (const uint8_t *)sp2 + 1;
@@ -246,13 +258,23 @@ static int check(void) {
   printf("dec2flt_diff: %llu texts (%llu floats), %llu mismatches\n", (unsigned long long)total,
          (unsigned long long)accepted, (unsigned long long)mismatches);
   free(line);
+  if (!total || total != expected) {
+    fprintf(stderr, "expected %llu comparisons, got %llu\n", (unsigned long long)expected, (unsigned long long)total);
+    return 2;
+  }
   return mismatches != 0;
 }
 
 int main(int argc, char **argv) {
   if (argc == 4 && strcmp(argv[1], "gen") == 0)
     return gen(strtoull(argv[2], NULL, 10), strtoull(argv[3], NULL, 10));
-  if (argc == 2 && strcmp(argv[1], "check") == 0) return check();
-  fprintf(stderr, "usage: dec2flt_diff gen <seed> <count> | dec2flt_diff check\n");
+  if (argc == 4 && strcmp(argv[1], "check") == 0 && strcmp(argv[2], "--expected") == 0) {
+    errno = 0;
+    char *end;
+    unsigned long long expected = strtoull(argv[3], &end, 10);
+    if (argv[3][0] >= '0' && argv[3][0] <= '9' && !errno && !*end && expected <= UINT64_MAX)
+      return check((uint64_t)expected);
+  }
+  fprintf(stderr, "usage: dec2flt_diff gen <seed> <count> | dec2flt_diff check --expected N\n");
   return 2;
 }

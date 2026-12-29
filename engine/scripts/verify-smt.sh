@@ -119,8 +119,9 @@ if [ -z "$pequiv_missing" ]; then
 else
   # These proofs are older and cover the original femu_simd_first_* scans only.
   echo "[smt] No PulseEquiv ($pequiv_missing): femu_simd_any_* and femu_simd_first_cr_or_lf16 are not proved in this run" >&2
-  schedule_smt "verification/smt/verify_simd_equiv.smt2" 5
+  schedule_smt "verification/smt/verify_simd_equiv.smt2" 4
 fi
+schedule_smt "verification/smt/verify_arena_align_equiv.smt2" 1
 # Order heaviest first so long jobs start earliest.
 schedule_smt "verification/smt/verify_number_order_equiv.smt2" 6
 schedule_smt "verification/smt/verify_fs_exact_sum.smt2" 3
