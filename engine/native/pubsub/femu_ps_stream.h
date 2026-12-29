@@ -37,7 +37,7 @@ bool femu_ps_stream_receive(femu_ps_stream_t *stream, femu_slice_t request, femu
 bool femu_ps_stream_half_close(femu_ps_stream_t *stream, femu_ps_grpc_reply_t *reply);
 
 /* Tries one delivery. `queued` is how many bytes of this stream are sent and not yet written (the budget in use). On
- * true, `reply->response` holds the encoded response to send, or is empty when there is nothing to send now. */
+ * true, `reply->response` holds the encoded response to send, or is empty (send only if reply->keepalive). */
 bool femu_ps_stream_deliver(femu_ps_stream_t *stream, size_t queued, femu_ps_reading_t at,
                             femu_ps_grpc_reply_t *reply);
 

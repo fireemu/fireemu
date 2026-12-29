@@ -34,6 +34,7 @@ typedef struct {
   uint32_t status;
   femu_ps_buf_t message;  /* the status message (empty for OK) */
   femu_ps_buf_t response; /* the encoded response message (OK only) */
+  bool keepalive;         /* Send an empty StreamingPullResponse. */
   bool may_wait;          /* a strict Pull without `return_immediately` found nothing: poll it again (`pull_unary`) */
 } femu_ps_grpc_reply_t;
 

@@ -718,6 +718,10 @@ static FEMU_TEST_NOINLINE void test_ps_2_memory_bound(void) {
 
 static FEMU_TEST_NOINLINE void test_ps_2_encode_vectors(void) {
   ps2_begin();
+  CHECK(ps2_recodes(FEMU_PS_PB_DESC_MESSAGE_TRANSFORM, PS2_BYTES(0x20, 1), PS2_BYTES(0x20, 1)));
+  CHECK(ps2_recodes(FEMU_PS_PB_DESC_BIG_QUERY_CONFIG, PS2_BYTES(0x10, 1, 0x3a, 1, 'a'),
+                    PS2_BYTES(0x10, 1, 0x3a, 1, 'a')));
+  CHECK(ps2_recodes(FEMU_PS_PB_DESC_CLOUD_STORAGE_CONFIG, PS2_BYTES(0x5a, 1, 'a'), PS2_BYTES(0x5a, 1, 'a')));
   femu_arena_t *a = &ps2_arena;
   /* Defaults are left out; a map is written in key order whatever the insertion order. */
   femu_ps_pb_msg_t *topic = femu_ps_pb_new(a, FEMU_PS_PB_DESC_TOPIC);

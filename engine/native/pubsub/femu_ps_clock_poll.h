@@ -12,6 +12,19 @@ static inline bool femu_ps_forward_due(bool busy, uint64_t now, uint64_t next)
   return !busy && now >= next;
 }
 
+static inline bool femu_ps_stream_heartbeat(bool opened, size_t len)
+  _ensures(return == (opened && len == 0))
+{
+  return opened && len == 0U;
+}
+
+/* Only negotiated streams with an empty output queue need a heartbeat after five monotonic seconds. */
+static inline bool femu_ps_keepalive_due(int64_t version, size_t queued, uint64_t now, uint64_t last)
+  _ensures(return == (version >= 1 && queued == 0 && now >= last && now - last >= 5000000000))
+{
+  return version >= 1 && queued == 0U && now >= last && now - last >= 5000000000ULL;
+}
+
 /* A shared-clock change wakes delivery even when the next wall-clock poll is still in the future. */
 static inline bool femu_ps_clock_poll_due(bool stale, uint64_t now, uint64_t next)
   _ensures(return == (stale || now >= next))

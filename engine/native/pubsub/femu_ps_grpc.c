@@ -17,6 +17,7 @@ void femu_ps_grpc_reply_init(femu_ps_grpc_reply_t *reply) {
   reply->status = FEMU_PS_GRPC_OK;
   femu_ps_buf_init(&reply->message);
   femu_ps_buf_init(&reply->response);
+  reply->keepalive = false;
   reply->may_wait = false;
 }
 

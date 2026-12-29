@@ -17,6 +17,7 @@
 #include "femu_ps_push.h"
 #include "femu_ps_pusher.h"
 #include "femu_ps_stream.h"
+#include "femu_ps_clock_poll.h"
 #include "femu_ps_pb_delivery.h"
 
 #define FEMU_TEST_SUITES_PS_7(X)  \
@@ -1950,6 +1951,63 @@ static femu_ps_stream_t *ps7_stream_opened(femu_ps_service_t *svc, int64_t deadl
  * message); the emulator reports a missing subscription from the first delivery. Strict responses carry the
  * subscription properties (also when both are false), the emulator reports them for ordered subscriptions. */
 static FEMU_TEST_NOINLINE void test_ps_7_stream_open(void) {
+  CHECK(!femu_ps_keepalive_due(1, 0, 0, 1));
+  for (int64_t v = 0; v <= 2; v++) {
+    for (uint64_t ms = 4999; ms <= 5001; ms++) {
+      for (size_t q = 0; q <= 1; q++) {
+        CHECK(femu_ps_keepalive_due(v, q, 17 + ms * 1000000ULL, 17) == (v != 0 && q == 0 && ms >= 5000));
+      }
+    }
+  }
+  for (int64_t version = -1; version <= 2; version++) {
+    femu_ps_service_t empty;
+    ps7_service(&empty, true, NULL);
+    ps7_stream_setup(&empty, false, 0U, 1U);
+    femu_ps_stream_t *idle = femu_ps_stream_new(&empty);
+    uint8_t opener[256];
+    size_t len = ps7_stream_opener(opener, PS7_SUB, 30, 1);
+    opener[len++] = 0x50U;
+    ps7_put_varint(opener, &len, (uint64_t)version);
+    bool accepted = false;
+    CHECK(ps7_stream_receive(idle, opener, len, ps7_reading(), &accepted, NULL, 0U) == 0U && accepted);
+    CHECK(ps7_stream_receive(idle, NULL, 0U, ps7_after(4900), &accepted, NULL, 0U) == 0U && accepted);
+    const uint64_t ticks[] = {4999, 5000, 5000, 5001, 9999, 10000};
+    for (size_t i = 0; i < 6; i++) {
+      femu_ps_grpc_reply_t r;
+      femu_ps_grpc_reply_init(&r);
+      femu_ps_reading_t at = ps7_after(ticks[i]);
+      if (i == 0) at.logical = INT64_MAX;
+      CHECK(femu_ps_stream_deliver(idle, i == 1 ? 1U : 0U, at, &r));
+      CHECK(r.keepalive == (version > 0 && (i == 2 || i == 5)));
+      CHECK(r.response.len == 0U && !r.may_wait);
+      femu_ps_grpc_reply_free(&r);
+    }
+    femu_ps_stream_free(idle);
+    femu_ps_service_destroy(&empty);
+  }
+  /* A delivery wins at the deadline. Heartbeats continue while credit is exhausted. */
+  for (int64_t limit = 0; limit <= 1; limit++) {
+    femu_ps_service_t svc;
+    ps7_service(&svc, true, NULL);
+    ps7_stream_setup(&svc, false, 1U, 1U);
+    femu_ps_stream_t *stream = femu_ps_stream_new(&svc);
+    uint8_t msg[256];
+    size_t n = ps7_stream_opener(msg, PS7_SUB, 30, limit);
+    msg[n++] = 0x50U;
+    msg[n++] = 1U;
+    bool open = false;
+    CHECK(ps7_stream_receive(stream, msg, n, ps7_reading(), &open, NULL, 0U) == 0U && open);
+    const uint64_t times[] = {5000, 9999, 10000, 10001};
+    for (size_t i = 0; i < 4; i++) {
+      femu_ps_grpc_reply_t r;
+      femu_ps_grpc_reply_init(&r);
+      CHECK(femu_ps_stream_deliver(stream, 0U, ps7_after(times[i]), &r));
+      CHECK((r.response.len > 0U) == (i == 0) && r.keepalive == (i == 2));
+      femu_ps_grpc_reply_free(&r);
+    }
+    femu_ps_stream_free(stream);
+    femu_ps_service_destroy(&svc);
+  }
   for (int strict = 0; strict < 2; strict++) {
     femu_ps_service_t svc;
     ps7_service(&svc, strict != 0, NULL);
@@ -2411,6 +2469,11 @@ static void ps7_grpc_data(femu_server_t *srv, int fd, uint32_t sid, const uint8_
   m7_send_all(srv, fd, (const char *)out, 9U + body);
 }
 
+/* Control helpers defined in test_infra_s3.inc. */
+static const char *s3_bearer(const femu_server_t *srv, char out[128]);
+static const char *s3_ctl(femu_server_t *srv, const char *method, const char *path, const char *headers, const char *body,
+                          char *resp, size_t cap);
+
 /* StreamingPull over the port: authentication before the opener; a publication reaches an open stream on the same
  * turn of the reactor, and one made behind the port's back (no request through it) by the 25 ms poll, not at 24 ms;
  * a strict stream half-closed before its first delivery stays open for it, and one half-closed after a delivery ends
@@ -2478,7 +2541,14 @@ static FEMU_TEST_NOINLINE void test_ps_7_stream_port(void) {
 
     /* A publication through the port reaches the open stream at once. */
     ps7_grpc_open(&srv, fd, 9U, path, auth);
-    ps7_grpc_data(&srv, fd, 9U, opener, opener_len, false);
+    opener[opener_len] = 0x50U;
+    opener[opener_len + 1U] = 1U;
+    ps7_grpc_data(&srv, fd, 9U, opener, opener_len + 2U, false);
+    ps7_grpc_data(&srv, fd, 9U, opener, 0U, false);
+    char bearer[128], idle_response[4096];
+    s3_ctl(&srv, "POST", "/v1/sessions/default:awaitIdle", s3_bearer(&srv, bearer), "{}", idle_response,
+           sizeof(idle_response));
+    CHECK(strstr(idle_response, "HTTP/1.1 200 ") == idle_response && strstr(idle_response, "\"idle\":true") != NULL);
     ps7_spin(&srv, fd, &rx);
     CHECK(!ps7_grpc_ended(&rx, 9U, &status, &count, NULL) && count == 0U);
     ps7_grpc_send(&srv, fd, 11U, "/google.pubsub.v1.Publisher/Publish", auth, publish, publish_len);
@@ -2495,6 +2565,7 @@ static FEMU_TEST_NOINLINE void test_ps_7_stream_port(void) {
     ps7_spin(&srv, fd, &rx);
     CHECK(femu_ps_service_publish(femu_ps_port_service(&srv), femu_slice_from_cstr("projects/demo-app/topics/orders"),
                                   &m, 1U, ps7_reading(), NULL, &err));
+    ps7_grpc_data(&srv, fd, 9U, opener, 0U, false);
     g_ps7_now += 24U;
     ps7_spin(&srv, fd, &rx);
     CHECK(!ps7_grpc_ended(&rx, 9U, &status, &count, NULL) && count == 1U);

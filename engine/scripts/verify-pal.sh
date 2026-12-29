@@ -364,7 +364,7 @@ verify_kernel "femu_ps_clock" "native/pubsub/femu_ps_clock.c" \
 verify_kernel "femu_ps_delivery" "native/pubsub/femu_ps_delivery.c" \
   femu_ps_splitmix_next_state femu_ps_retention_fits femu_ps_index_capacity femu_ps_ct_equal
 verify_kernel "femu_ps_rest_unsigned" "native/pubsub/femu_ps_rest.c" femu_ps_rest_unsigned_fits
-verify_kernel "femu_ps_clock_poll" "native/pubsub/femu_ps_clock_poll.h" femu_ps_forward_due femu_ps_clock_poll_due femu_ps_pull_wake_spacing femu_ps_pull_wake_due femu_ps_pull_wake_ms femu_ps_pull_tick
+verify_kernel "femu_ps_clock_poll" "native/pubsub/femu_ps_clock_poll.h" femu_ps_forward_due femu_ps_stream_heartbeat femu_ps_keepalive_due femu_ps_clock_poll_due femu_ps_pull_wake_spacing femu_ps_pull_wake_due femu_ps_pull_wake_ms femu_ps_pull_tick
 # 15e. femu_ps_dead_letter.{h,c}: the attempt limit, the fraction digits of the strict publish-time attribute, the project number check (3 kernels)
 verify_kernel "femu_ps_dead_letter" "native/pubsub/femu_ps_dead_letter.c" \
   femu_ps_dead_letter_exhausted femu_ps_fraction_digits femu_ps_project_number_ok femu_ps_forward_uses_bridge

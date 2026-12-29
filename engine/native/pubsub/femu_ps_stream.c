@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "femu_arena.h"
+#include "femu_ps_clock_poll.h"
 #include "femu_ps_flow_rules.h"
 #include "femu_snapshot_bytes.h"
 #include "femu_ps_pb_delivery.h"
@@ -24,6 +25,8 @@ _Static_assert(SIZE_MAX == UINT64_MAX, "size_t has 64 bits");
 struct _plain femu_ps_stream {
   femu_ps_service_t *svc;
   bool opened;
+  int64_t protocol_version;
+  uint64_t last_response_ns;
   bool delivered; /* a response went out (a strict half-close then ends the stream) */
   uint8_t *subscription;
   size_t subscription_len;
@@ -87,6 +90,7 @@ static bool open_stream(femu_ps_stream_t *stream, const femu_ps_pb_msg_t *reques
   stream->message_ordering_enabled = open.message_ordering_enabled;
   stream->has_message_limit = open.has_message_limit;
   stream->message_limit = open.message_limit;
+  stream->protocol_version = femu_ps_pb_i64(request, FEMU_PS_PB_STREAMING_PULL_REQUEST__PROTOCOL_VERSION);
   stream->opened = true;
   return true;
 }
@@ -112,6 +116,8 @@ bool femu_ps_stream_receive(femu_ps_stream_t *stream, femu_slice_t request, femu
                             femu_ps_grpc_reply_t *reply) {
   reply->status = FEMU_PS_GRPC_OK;
   bool first = !stream->opened;
+  if (femu_ps_stream_heartbeat(stream->opened, request.len)) return true;
+  if (first) stream->last_response_ns = at.wall_nanos;
   /* tonic's decoder fails the read. The opener's failure is the call's status (`inbound.message().await?`); a later
    * one ends the response stream (`Err(_) => break`), which closes OK. */
   if (!femu_ps_grpc_within(request.len, FEMU_PS_GRPC_MAX_MESSAGE_BYTES)) {
@@ -267,7 +273,12 @@ bool femu_ps_stream_deliver(femu_ps_stream_t *stream, size_t queued, femu_ps_rea
   if (!stream->opened) return true;
   size_t max = 0U;
   if (!pull_max(stream, at, &max, reply)) return false;
-  if (max == 0U) return true;
+  bool due = femu_ps_keepalive_due(stream->protocol_version, queued, at.wall_nanos, stream->last_response_ns);
+  if (max == 0U) {
+    reply->keepalive = due;
+    if (due) stream->last_response_ns = at.wall_nanos;
+    return true;
+  }
   femu_ps_pull_request_t request;
   memset(&request, 0, sizeof(request));
   request.max = max;
@@ -295,6 +306,8 @@ bool femu_ps_stream_deliver(femu_ps_stream_t *stream, size_t queued, femu_ps_rea
     ok = encode_delivery(stream, &result, report, reply);
     if (ok) stream->delivered = true;
   }
+  reply->keepalive = ok && due && reply->response.len == 0U;
+  if (reply->keepalive || reply->response.len != 0U) stream->last_response_ns = at.wall_nanos;
   femu_ps_pull_result_free(&result);
   if (!ok) {
     femu_ps_buf_free(&reply->response);

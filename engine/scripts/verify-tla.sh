@@ -399,6 +399,9 @@ schedule_tlc_violation AuthEmailCase width Lookup
 schedule_tlc AuthBatchPriority "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AuthBatchPriority late Priority
 schedule_tlc_violation AuthBatchPriority skip Rejected
+schedule_tlc PubSubKeepalive "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation PubSubKeepalive wait IdleIndependent
+schedule_tlc_violation PubSubKeepalive late NoLateSend
 schedule_tlc PubSubTransport "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation PubSubTransport leak ClosedBeforeStop
 schedule_tlc_violation PubSubTransport retry NoRetry

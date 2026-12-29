@@ -544,6 +544,9 @@ static void stream_deliver(femu_server_t *srv, femu_grpc_stream_ref_t ref, femu_
     bool sent = femu_ps_stream_sends(ok, reply.response.len) &&
                 femu_server_grpc_stream_send(srv, ref, femu_slice_from_bytes((const uint8_t *)reply.response.ptr,
                                                                              reply.response.len));
+    if (reply.keepalive) {
+      (void)femu_server_grpc_stream_send(srv, ref, femu_slice_from_bytes(NULL, 0U));
+    }
     if (!ok) stream_end(srv, port, ref, &reply);
     femu_ps_grpc_reply_free(&reply);
     if (!sent) return;
@@ -578,6 +581,7 @@ static void stream_message(femu_server_t *srv, femu_grpc_stream_ref_t ref, void 
   if (!ok) stream_end(srv, port, ref, &reply);
   femu_ps_grpc_reply_free(&reply);
   if (!ok) return;
+  if (femu_ps_stream_heartbeat(femu_ps_stream_opened(stream), pb_msg.len)) return;
   /* An ack or a deadline change can make room on other streams too. */
   port->delivery_stale = true;
   stream_deliver(srv, ref, stream);
