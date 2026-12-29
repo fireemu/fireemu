@@ -379,6 +379,10 @@ Node.jsコードベースは、HTTP関数とcallable関数、イベントトリ�
 
 Pythonコードベースには、6つのイベントファミリーについて独自の検証の記述があります。Pythonのページにある[本番検証](../functions-python/#本番検証)を参照してください。
 
+## 探索タイムアウト
+
+大規模コードベースや高並列テスト実行時にワーカーの起動・探索タイムアウトを延長するには、ホスト環境変数 `FUNCTIONS_DISCOVERY_TIMEOUT` を**秒単位**（`firebase-tools`互換）で設定します。既定値は`15`秒、有効範囲は正の10進整数で最大`600`秒です。`.env`ファイル内の値ではホスト設定を上書きできません。
+
 ## 関連
 
 - [Cloud Functions (Python)](../functions-python/)

@@ -379,6 +379,10 @@ Node.js-Codebasen sind gegen Aufzeichnungen aus deployten Funktionen verifiziert
 
 Python-Codebasen haben ihre eigene Verifikationsaussage, für sechs Event-Familien; siehe [Verifikation gegen die Produktion](../functions-python/#verifikation-gegen-die-produktion) auf der Python-Seite.
 
+## Discovery-Timeout
+
+Setze `FUNCTIONS_DISCOVERY_TIMEOUT` in der Host-Umgebung (in **Sekunden**, wie bei `firebase-tools`), um das Start- und Discovery-Timeout pro Worker für große Codebasen oder stark parallele Testläufe zu erhöhen. Der Standardwert beträgt `15` Sekunden, gültig sind positive Dezimalzahlen bis `600` Sekunden, und `.env`-Dateien überschreiben die Host-Einstellung nicht.
+
 ## Siehe auch
 
 - [Cloud Functions (Python)](../functions-python/)

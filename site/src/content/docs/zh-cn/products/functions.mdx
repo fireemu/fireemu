@@ -379,6 +379,10 @@ Node.js 代码库已针对 HTTP 和 callable 函数、事件触发器以及定�
 
 Python 代码库有自己的验证说明，涵盖六类事件；参见 Python 页面上的[生产环境验证](../functions-python/#production-verification)。
 
+## 发现超时
+
+对于大型代码库或高并发测试，可在宿主环境变量中设置 `FUNCTIONS_DISCOVERY_TIMEOUT`（单位为**秒**，与 `firebase-tools` 一致）以延长每个 worker 的启动与发现超时时间。默认值为 `15` 秒，有效值为正十进制整数，上限为 `600` 秒；`.env` 文件不会覆盖宿主环境变量。
+
 ## 相关内容
 
 - [Cloud Functions（Python）](../functions-python/)

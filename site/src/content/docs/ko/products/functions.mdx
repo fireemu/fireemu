@@ -379,6 +379,10 @@ Node.js 코드베이스는 HTTP 및 callable 함수, 이벤트 트리거, 예약
 
 Python 코드베이스는 여섯 가지 이벤트 계열에 대해 별도의 검증 서술을 가집니다. Python 페이지의 [프로덕션 검증](../functions-python/#프로덕션-검증)을 참고하십시오.
 
+## 디스커버리 타임아웃
+
+대규모 코드베이스나 고병렬 테스트 실행 시 워커 시작 및 디스커버리 타임아웃을 늘리려면 호스트 환경 변수 `FUNCTIONS_DISCOVERY_TIMEOUT`을 **초 단위**(`firebase-tools`와 동일)로 설정하십시오. 기본값은 `15`초이며, 유효한 값은 최대 `600`초까지의 양의 십진 정수입니다. `.env` 파일의 값은 호스트 설정을 덮어쓰지 않습니다.
+
 ## 관련 문서
 
 - [Cloud Functions (Python)](../functions-python/)

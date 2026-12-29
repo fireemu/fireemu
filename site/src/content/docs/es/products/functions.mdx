@@ -379,6 +379,10 @@ Los codebases de Node.js se verifican con grabaciones de funciones desplegadas p
 
 Los codebases de Python tienen su propia declaración de verificación, para seis familias de eventos; consulta [Verificación en producción](../functions-python/#verificación-en-producción) en la página de Python.
 
+## Tiempo de espera de descubrimiento
+
+Define `FUNCTIONS_DISCOVERY_TIMEOUT` en el entorno del host (en **segundos**, igual que `firebase-tools`) para aumentar el tiempo de espera de arranque y descubrimiento por worker en codebases grandes o ejecuciones de pruebas muy paralelas. El valor predeterminado es `15` segundos, los valores válidos son enteros decimales positivos hasta `600` segundos y los archivos `.env` no sobrescriben la configuración del host.
+
 ## Relacionado
 
 - [Cloud Functions (Python)](../functions-python/)

@@ -8,6 +8,22 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [1.4.1] - 2026-12-29
+
+### Added
+
+- **`FUNCTIONS_DISCOVERY_TIMEOUT` Support (Seconds)**: Honored the host `FUNCTIONS_DISCOVERY_TIMEOUT` environment variable (in seconds, matching `firebase-tools`; default `15`, clamped to `600`, read strictly from the host environment) across the C daemon, Node.js runner, and Python runner. Multi-stage isolated startups refresh the daemon deadline per stage (bounded to 16 stages while keeping HTTP/Auth recovery fixed at 5s), and startup timeout diagnostics now report the effective timeout and `FUNCTIONS_DISCOVERY_TIMEOUT` hint.
+
+### Changed
+
+- **SIMD & Hardware CRC32C Acceleration**:
+  - Upgraded ARM64 hardware CRC32C (`crc32c_hw`) to a 3-way pipelined implementation (`stripe=1024`/`256`, GF(2) affine normal-form verified via `pulse-superopt v2.8.1`), improving throughput up to 2.5x across 768B–64KiB payloads without regressing short 100B inputs.
+  - Added formally verified NEON/SSE2 fast paths (`pequiv.json` 39/39 F* LRAT equal) for WebSocket frame unmasking (`femu_ws_unmask`), HTTP/1.1 CRLF line scanning (`wire_crlf_line`), UTF-8 control-character validation (`femu_utf8_has_control`), RTDB JSON string parsing (`read_string`), and Firestore REST ESF JSON string parsing (`fs_js_string`).
+- **Firestore & WebChannel Hot-Path Optimizations**:
+  - Reduced Firestore `Listen` view diffing from O(N²) to O(N) via a same-order fast path and temporary CRC32C hash index with matched bitset, preserving exact notification ordering and Security Rules re-evaluation.
+  - Enabled `pageSize + 1` early termination in `ListDocuments` when no local cursor or missing-parent merge is required, keeping B-tree natural-order scans active across translated cursor bounds.
+  - Eliminated duplicate B-tree lookups and protobuf decoding in `BatchGetDocuments`, added an integer fast path in `fs_cmp_values_checked`, precomputed `IN` / `NOT_IN` / `ARRAY_CONTAINS_ANY` OrderKey lists once per query on unbounded arenas, added 1-pass selective FPB2 decoding for canonical stored rows, streamed unbounded single-collection `COUNT`/`SUM`/`AVG` aggregations in O(1) arena memory, and eliminated duplicate UTF-16 length scanning and body copying in WebChannel batch framing.
+
 ## [1.4.0] - 2026-12-28
 
 ### Added
@@ -2544,7 +2560,8 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - The `strict` and `firebase` compatibility profiles, the Capability Manifest, and the Compatibility Contract pinned to firebase-tools 15.28.2.
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
-[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.4.0...HEAD
+[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.4.1...HEAD
+[1.4.1]: https://github.com/fireemu/fireemu/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/fireemu/fireemu/compare/v1.3.2...v1.4.0
 [1.3.2]: https://github.com/fireemu/fireemu/compare/v1.3.1...v1.3.2
 [1.3.1]: https://github.com/fireemu/fireemu/compare/v1.3.0...v1.3.1
