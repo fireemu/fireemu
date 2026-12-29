@@ -383,6 +383,8 @@ Pythonコードベースには、6つのイベントファミリーについて�
 
 大規模コードベースや高並列テスト実行時にワーカーの起動・探索タイムアウトを延長するには、ホスト環境変数 `FUNCTIONS_DISCOVERY_TIMEOUT` を**秒単位**（`firebase-tools`互換）で設定します。既定値は`15`秒、有効範囲は正の10進整数で最大`600`秒です。`.env`ファイル内の値ではホスト設定を上書きできません。
 
+各関数の実行タイムアウトを一括上書きするには、ホスト環境変数またはコードベースの`.env` / `.env.local`に `FUNCTIONS_EMULATOR_TIMEOUT_SECONDS`（**秒単位**、末尾`s`可、最大`3600`秒）を設定します（優先順位：ホスト環境変数 > コードベースdotenv > マニフェストの`timeoutSeconds` > 既定`60`秒。`strict`のBlocking Authは本番準拠の7秒上限を維持します）。1プロジェクトあたり最大`1024`関数まで登録できます。
+
 ## 関連
 
 - [Cloud Functions (Python)](../functions-python/)

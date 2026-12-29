@@ -383,6 +383,8 @@ Python 코드베이스는 여섯 가지 이벤트 계열에 대해 별도의 검
 
 대규모 코드베이스나 고병렬 테스트 실행 시 워커 시작 및 디스커버리 타임아웃을 늘리려면 호스트 환경 변수 `FUNCTIONS_DISCOVERY_TIMEOUT`을 **초 단위**(`firebase-tools`와 동일)로 설정하십시오. 기본값은 `15`초이며, 유효한 값은 최대 `600`초까지의 양의 십진 정수입니다. `.env` 파일의 값은 호스트 설정을 덮어쓰지 않습니다.
 
+함수 실행 타임아웃을 일괄 재정의하려면 호스트 환경 변수 또는 코드베이스의 `.env` / `.env.local`에 `FUNCTIONS_EMULATOR_TIMEOUT_SECONDS`(**초 단위**, 선택적 `s` 접미사, 최대 `3600`초)를 설정하십시오(우선순위: 호스트 환경 변수 > 코드베이스 dotenv > 매니페스트 `timeoutSeconds` > 기본 `60`초. `strict` Blocking Auth는 프로덕션 7초 제한을 유지합니다). 최대 `1024`개 함수 등록을 지원합니다.
+
 ## 관련 문서
 
 - [Cloud Functions (Python)](../functions-python/)

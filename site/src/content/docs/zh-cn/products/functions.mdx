@@ -383,6 +383,8 @@ Python 代码库有自己的验证说明，涵盖六类事件；参见 Python �
 
 对于大型代码库或高并发测试，可在宿主环境变量中设置 `FUNCTIONS_DISCOVERY_TIMEOUT`（单位为**秒**，与 `firebase-tools` 一致）以延长每个 worker 的启动与发现超时时间。默认值为 `15` 秒，有效值为正十进制整数，上限为 `600` 秒；`.env` 文件不会覆盖宿主环境变量。
 
+可在宿主环境变量或代码库的 `.env` / `.env.local` 中设置 `FUNCTIONS_EMULATOR_TIMEOUT_SECONDS`（单位为**秒**，支持末尾 `s`，上限 `3600` 秒）以覆盖函数执行超时（优先级：宿主环境变量 > 代码库 dotenv > 清单 `timeoutSeconds` > 默认 `60` 秒；`strict` 下的 Blocking Auth 保持生产环境的 7 秒上限）。最多支持注册 `1024` 个函数。
+
 ## 相关内容
 
 - [Cloud Functions（Python）](../functions-python/)

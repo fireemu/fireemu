@@ -383,6 +383,8 @@ Los codebases de Python tienen su propia declaración de verificación, para sei
 
 Define `FUNCTIONS_DISCOVERY_TIMEOUT` en el entorno del host (en **segundos**, igual que `firebase-tools`) para aumentar el tiempo de espera de arranque y descubrimiento por worker en codebases grandes o ejecuciones de pruebas muy paralelas. El valor predeterminado es `15` segundos, los valores válidos son enteros decimales positivos hasta `600` segundos y los archivos `.env` no sobrescriben la configuración del host.
 
+Define `FUNCTIONS_EMULATOR_TIMEOUT_SECONDS` (en **segundos**, sufijo `s` opcional, límite `3600` segundos) en el entorno del host o en `.env` / `.env.local` del codebase para sobrescribir el tiempo de espera de ejecución de funciones (prioridad: entorno del host > dotenv del codebase > `timeoutSeconds` del manifiesto > `60` segundos por defecto; Blocking Auth en `strict` mantiene el límite de 7 segundos de producción). Se admiten hasta `1024` funciones registradas.
+
 ## Relacionado
 
 - [Cloud Functions (Python)](../functions-python/)

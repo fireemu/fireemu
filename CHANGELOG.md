@@ -8,6 +8,26 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-29
+
+### Added
+
+- **Opt-In `fireemu exec --firestore-assertion-env` Flag**: Added an explicit opt-in flag for standalone `fireemu exec` to export `FIREEMU_FIRESTORE_ASSERT_HOST` and `FIREEMU_FIRESTORE_ASSERT_TOKEN` directly to the child process without parsing `--ready-file`. Both variables remain hidden by default, are cleared from inherited environments in default `exec` and `exec --attach`, are rejected in `up` / `emulators:start` / `exec --attach`, and are never exposed to Functions workers.
+- **`FUNCTIONS_EMULATOR_TIMEOUT_SECONDS` Support**: Honored the `firebase-tools`-compatible `FUNCTIONS_EMULATOR_TIMEOUT_SECONDS` environment variable (in seconds, optional trailing `s`/`S`, clamped to `3600` seconds) with precedence `host env > codebase .env/.env.local > manifest timeoutSeconds > 60s default`, including supervised Node/Python hot-reload recomputation while preserving strict Blocking Auth's 7-second deadline.
+- **Strict-vs-Official Failure Triage Diagnostics**:
+  - Added a structured `strictDivergences` array to `--dump-on-failure` diagnostic bundles (`FIRESTORE_MISSING_INDEX`, `HTTP_OR_FIRESTORE_LIMIT`, `AUTH_IDP_ASSERTION`, `AUTH_EXPIRED_TOKEN`, `FIRESTORE_ASSERTION_READ_ONLY`) with `classification`, `observationRef`, and `remediation` fields without altering any HTTP/gRPC wire responses.
+  - Added concise `fireemu exec` exit summaries separating `strict production-parity refusals` (with a `--profile emulator` triage tip under `strict`) from profile-independent `assertion_port_write` refusals.
+
+### Changed
+
+- **Raised Functions Registry Limit to `1024`**: Increased `FEMU_FN_MAX_FUNCTIONS` from `256` to `1024` for large monorepo codebases and included the numeric cap in the manifest refusal error.
+- **Actionable Assertion Port Error & Missing-Index Hints**: Added a `db.doc(ref.path)` regular-client hint to `FEMU_FS_ASSERTION_ERROR` and mentioned `--firestore-assertion-port --firestore-assertion-env` in the one-time missing-index `stderr` hint.
+
+### Fixed
+
+- **Firestore `serverTimestamp()` (`REQUEST_TIME`) Millisecond Precision**: Truncated `FieldValue.serverTimestamp()` (`REQUEST_TIME`) and write-time Security Rules `request.time` to millisecond precision (`nanos % 1_000_000 == 0`, `<= commitTime`) matching `write.proto` and recorded live production behavior (`spec/compatibility/observations/2026-12-29-firestore-request-time-and-key-order.json`), while preserving microsecond precision on `commitTime` / `updateTime` and read-time `request.time`.
+- **Node.js `@firebase/firestore` gRPC `Write` Rejection on Assertion Port**: Completed the empty SDK stream handshake on assertion gRPC `Write` streams (without opening a writable stream or mutating the store) before failing with `FAILED_PRECONDITION`, so Node.js `firebase/firestore` and `@firebase/rules-unit-testing` reject `setDoc` / `deleteDoc` immediately instead of retrying indefinitely.
+
 ## [1.4.1] - 2026-12-29
 
 ### Added
@@ -2560,7 +2580,8 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - The `strict` and `firebase` compatibility profiles, the Capability Manifest, and the Compatibility Contract pinned to firebase-tools 15.28.2.
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
-[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.4.1...HEAD
+[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.5.0...HEAD
+[1.5.0]: https://github.com/fireemu/fireemu/compare/v1.4.1...v1.5.0
 [1.4.1]: https://github.com/fireemu/fireemu/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/fireemu/fireemu/compare/v1.3.2...v1.4.0
 [1.3.2]: https://github.com/fireemu/fireemu/compare/v1.3.1...v1.3.2

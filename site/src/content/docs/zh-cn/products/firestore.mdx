@@ -306,7 +306,7 @@ Fireemu提供两种隔离的只读方式来运行断言查询，不会放宽应�
 1. **只读断言端口**（`firestore.assertionPort = true`或`--firestore-assertion-port`；在`strict`模式的`TestWorld`中默认启用，除非`productionExact = true`）：绑定仅限回环的临时端口（`world.firestore.assertAddress` / `world.firestore.assertSettings()`），共享同一数据存储与虚拟时钟，可直接用于未修改的Web SDK（`getDocs`、`onSnapshot`、`getCountFromServer`、Lite）、Admin SDK、`@firebase/rules-unit-testing`以及Go、Python、Swift客户端。
 2. **按请求的断言令牌请求头**（`world.firestore.assertHeaders`，发送`x-fireemu-assertion-token`）：适用于进程中已设置`FIRESTORE_EMULATOR_HOST`的环境（如`fireemu exec`下的Node Admin SDK，环境变量优先级高于`settings.host`），或Go/Python/REST单客户端断言。使用`firebase-admin`时，请在专用命名应用上于首次查询前调用`getFirestore(assertApp).settings({ customHeaders: world.firestore.assertHeaders })`（`initializeFirestore`会忽略`customHeaders`）。
 
-两条路径均严格保持**只读且非事务**（拒绝写入、`transaction`/`newTransaction`、`Explain`和Admin API；照常校验Security Rules、App Check和查询结构）。断言端口与令牌不会暴露给`world.endpoints`、`world.environment`、`wireBrowser()`或Functions工作进程环境，且主端口上的令牌请求头在`productionExact = true`和Functions工作进程端口上会被拒绝。
+两条路径均严格保持**只读且非事务**（拒绝写入、`transaction`/`newTransaction`、`Explain`和Admin API；照常校验Security Rules、App Check和查询结构）。从断言客户端获得的`DocumentReference`无法直接写入或删除，请改用常规的`FIRESTORE_EMULATOR_HOST`客户端（例如`db.doc(ref.path)`）。在独立的`fireemu exec`中，可显式传入`--firestore-assertion-port --firestore-assertion-env`以向子命令导出`FIREEMU_FIRESTORE_ASSERT_HOST`和`FIREEMU_FIRESTORE_ASSERT_TOKEN`。断言端口与令牌不会暴露给`world.endpoints`、`world.environment`、`wireBrowser()`、默认`exec`/`exec --attach`或Functions工作进程环境，且主端口上的令牌请求头在`productionExact = true`和Functions工作进程端口上会被拒绝。
 
 ## 存活时间（TTL）
 

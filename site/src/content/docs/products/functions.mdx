@@ -385,6 +385,8 @@ Python codebases have their own verification statement, for six event families; 
 
 Set `FUNCTIONS_DISCOVERY_TIMEOUT` in the host environment (in **seconds**, matching `firebase-tools`) to raise the per-worker startup and discovery timeout for large codebases or heavily parallel test runs. The default is `15` seconds, valid values are positive decimal integers up to `600` seconds, and `.env` files do not override the host setting.
 
+Set `FUNCTIONS_EMULATOR_TIMEOUT_SECONDS` (in **seconds**, optional trailing `s`, clamped to `3600` seconds) in the host environment or in a codebase's `.env` / `.env.local` to override the per-function execution timeout (precedence: host environment > codebase dotenv > manifest `timeoutSeconds` > `60` seconds default; strict Blocking Auth keeps production's 7-second deadline). A Functions registry supports up to `1024` functions.
+
 ## Related
 
 - [Cloud Functions (Python)](../functions-python/)
