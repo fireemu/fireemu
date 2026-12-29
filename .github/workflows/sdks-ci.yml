@@ -51,6 +51,14 @@ jobs:
       - uses: actions/setup-python@v5.6.0
         with:
           python-version: '3.12'
+      - name: Verify Python SDK tag matches package version
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/sdk-python-v')
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("sdks/python/fireemu_testing/pyproject.toml", "rb"))["project"]["version"])')
+          if [[ -z "$version" || "$GITHUB_REF_NAME" != "sdk-python-v$version" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match python SDK version $version"
+            exit 1
+          fi
       - name: Run Python SDK tests
         run: |
           PYTHONPATH=sdks/python/fireemu_testing python3 -m unittest discover -s sdks/python/fireemu_testing/tests -v
@@ -86,6 +94,14 @@ jobs:
       - uses: actions/checkout@v4.4.0
         with:
           persist-credentials: false
+      - name: Verify JVM SDK tag matches package version
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/sdk-jvm-v')
+        run: |
+          version=$(sed -nE 's/^version = "([^"]+)"$/\1/p' sdks/jvm/build.gradle.kts)
+          if [[ -z "$version" || "$GITHUB_REF_NAME" != "sdk-jvm-v$version" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match jvm SDK version $version"
+            exit 1
+          fi
       - uses: actions/setup-java@v6.3.0
         with:
           distribution: temurin
@@ -114,6 +130,14 @@ jobs:
       - uses: actions/checkout@v4.4.0
         with:
           persist-credentials: false
+      - name: Verify Dart SDK tag matches package version
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/sdk-dart-v')
+        run: |
+          version=$(sed -nE 's/^version: ([^[:space:]]+)$/\1/p' sdks/dart/pubspec.yaml)
+          if [[ -z "$version" || "$GITHUB_REF_NAME" != "sdk-dart-v$version" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match dart SDK version $version"
+            exit 1
+          fi
       - uses: dart-lang/setup-dart@v1.7.1
         with:
           sdk: stable
@@ -128,7 +152,7 @@ jobs:
     needs: [python]
     if: >-
       github.repository == 'fireemu/fireemu' &&
-      (startsWith(github.ref, 'refs/tags/sdk-python-v') ||
+      ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/sdk-python-v')) ||
        (github.event_name == 'workflow_dispatch' && inputs.publish_pypi == true))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -148,7 +172,7 @@ jobs:
     needs: [jvm]
     if: >-
       github.repository == 'fireemu/fireemu' &&
-      (startsWith(github.ref, 'refs/tags/sdk-jvm-v') ||
+      ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/sdk-jvm-v')) ||
        (github.event_name == 'workflow_dispatch' && inputs.publish_maven_central == true))
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -193,7 +217,7 @@ jobs:
     needs: [dart]
     if: >-
       github.repository == 'fireemu/fireemu' &&
-      (startsWith(github.ref, 'refs/tags/sdk-dart-v') ||
+      ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/sdk-dart-v')) ||
        (github.event_name == 'workflow_dispatch' && inputs.publish_pubdev == true))
     runs-on: ubuntu-24.04
     timeout-minutes: 10

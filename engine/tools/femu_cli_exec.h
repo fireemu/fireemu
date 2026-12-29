@@ -19,7 +19,7 @@ static inline bool femu_exec_refuse(bool deny, bool started, bool allowed)
   return deny && !started && !allowed;
 }
 
-static inline uint32_t femu_exec_status(uint8_t code, uint8_t sig)
+static inline uint32_t femu_exec_status(uint32_t code, uint8_t sig)
   _ensures(return == (sig == 0 ? code : 128 + sig))
 {
   return sig == 0U ? code : 128U + sig;

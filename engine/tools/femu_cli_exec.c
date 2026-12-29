@@ -576,7 +576,8 @@ static bool resolve(execution *x) {
   if (mask & FEMU_APPCHECK_TARGET_FUNCTIONS) {
     char message[512];
     const femu_fn_codebase_t *bases = NULL;
-    if (femu_exec_search_functions(x->functions != NULL, *cfg->functions_source != 0, x->firebase_path != NULL, x->no_discovery) &&
+    if (femu_exec_search_functions(x->functions != NULL, *cfg->functions_source != 0, x->firebase_path != NULL,
+                                   x->no_discovery, x->canonical != NULL) &&
         !femu_load_local_firebase(x->fb, message, sizeof message)) {
       fprintf(stderr, "error: %s\n", message);
       return false;

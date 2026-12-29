@@ -327,6 +327,30 @@ exports.probe.__endpoint = {platform: "gcfv2", httpsTrigger: {}, secretEnvironme
                     self.assertIn("subscriptions", notes[0])
                     self.assertIn("POST /v1/sessions/default/snapshots", notes[0])
 
+    def test_canonical_firebase_selection(self):
+        config = self.root / "fireemu.toml"
+        (self.root / "firebase.json").write_text('{"emulators":{"pubsub":{"port":8765}}}')
+        for link in ("none", "flag", "entry"):
+            with self.subTest(link=link):
+                config.write_text("schemaVersion = 1\n" + ('firebaseJson = "./firebase.json"\n' if link == "entry" else ""))
+                args = ["--config", "fireemu.toml"]
+                if link == "flag":
+                    args.extend(["--firebase-json", "firebase.json"])
+                for command, tail in (("up", ()), ("exec", ("--", "true"))):
+                    plan = self.cli(command, "--plan", "--json", *args, *tail)
+                    services = json.loads(plan.stdout)["services"]
+                    self.assertEqual(next(x["start"] for x in services if x["name"] == "pubsub"), link != "none")
+                shown = self.cli("config", "show", "--json", *args)
+                port = next(row["value"] for row in json.loads(shown.stdout) if row["key"] == "daemon.pubsubPort")
+                self.assertEqual(port == 8765, link != "none")
+                if link == "none":
+                    with self.up(*args) as ready:
+                        self.assertNotIn("PUBSUB_EMULATOR_HOST", ready["environment"])
+        config.write_text("schemaVersion = 1\n")
+        (self.root / "firebase.json").write_text("{")
+        with self.up("--config", config, name="invalid") as ready:
+            self.assertNotIn("PUBSUB_EMULATOR_HOST", ready["environment"])
+
     def test_database_rules_selection(self):
         name, rules = OPEN_RULES["database"]
         (self.root / name).write_text(rules)
@@ -1190,7 +1214,7 @@ exports.probe = Object.assign((req, res) => {
                                                (0o600, 0o777, True), (0o666, 0o777, False), (0o666, 0o777, True)):
             with self.subTest(file=oct(file_mode), dir=oct(dir_mode), canonical=canonical):
                 if canonical:
-                    settings.write_text('{"schemaVersion": 1}')
+                    settings.write_text('{"schemaVersion": 1, "firebaseJson": "firebase.json"}')
                 path.chmod(file_mode)
                 self.root.chmod(dir_mode)
                 try:
@@ -1286,7 +1310,7 @@ exports.probe = Object.assign((req, res) => {
         firebase, settings, deploy = (self.root / name for name in ("firebase.json", "fireemu.json", "deploy.json"))
         cases = {
             "discovered": ({firebase: "firebase.json"}, None),
-            "beside a configuration": ({firebase: "firebase.json"}, '{"schemaVersion": 1}'),
+            "linked firebase.json": ({firebase: "firebase.json"}, '{"schemaVersion": 1, "firebaseJson": "firebase.json"}'),
             "named by a configuration": ({deploy: "firebase.json"}, '{"schemaVersion": 1, "firebaseJson": "deploy.json"}'),
             "configuration": ({settings: "fireemu.json"}, None),
         }
@@ -1316,11 +1340,12 @@ exports.probe = Object.assign((req, res) => {
         mark = self.marked_source()
         (self.root / "firebase.json").write_text('{"functions": {}}')
         (self.root / "fireemu.json").write_text('{"schemaVersion": 1}')
-        self.exec_only("--only", "functions")
-        self.assertTrue(mark.exists())
-        mark.unlink()
-        with self.up("--only", "functions", "--project", "demo-dx"):
-            self.assertTrue(mark.exists())
+        for flags in ((), ("--config", "fireemu.json")):
+            self.exec_only("--only", "functions", *flags)
+            self.assertFalse(mark.exists())
+            with self.up("--only", "functions", "--project", "demo-dx", *flags):
+                self.assertFalse(mark.exists())
+        self.accepted(mark, "--config", "fireemu.json", "--firebase-json", "firebase.json")
 
     def test_worker_startup_failure_names_its_cause(self):
         source = self.root / "functions"

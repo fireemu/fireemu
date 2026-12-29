@@ -2570,12 +2570,11 @@ static int cmd_up(int argc, char **argv) {
   bool auth_only_selection = exclusive == CLI_SELECTION_AUTH;
   bool functions_selected = (selection.appcheck_targets & FEMU_APPCHECK_TARGET_FUNCTIONS) != 0U;
 
-  /* Without a `firebase.json` named (`--firebase-json` or the configuration's `firebaseJson`), the one in the working
-   * directory still gives the Functions source, as it did before this build read `firebase.json` itself. A named one
-   * is read whole (`apply_up_firebase_json`) and stands alone. */
+  /* A canonical configuration must explicitly link firebase.json, including for Functions. */
   cfg.functions_selected = functions_selected;
   uint32_t functions_source = cli_functions_source(functions_selected, cfg.functions_dir != NULL, owned->has_firebase_json,
-                                                    owned->no_config_discovery, owned->firebase_json.has_functions,
+                                                    owned->no_config_discovery || owned->has_config,
+                                                    owned->firebase_json.has_functions,
                                                     cfg.functions_dir == owned->firebase_json.functions_source);
   if (functions_source == CLI_FUNCTIONS_DISCOVER) {
     char error[512];

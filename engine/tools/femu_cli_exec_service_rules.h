@@ -33,11 +33,11 @@ static inline uint32_t femu_exec_config_port(uint32_t fallback, bool configured,
   return configured ? config : fallback;
 }
 
-static inline bool femu_exec_search_functions(bool flag, bool configured, bool firebase_path, bool disabled)
-  _ensures(return == (!flag && !configured && !firebase_path && !disabled))
+static inline bool femu_exec_search_functions(bool flag, bool configured, bool firebase_path, bool disabled, bool canonical)
+  _ensures(return == (!flag && !configured && !firebase_path && !disabled && !canonical))
 {
   if (flag || configured) return false;
-  return !firebase_path && !disabled;
+  return !firebase_path && !disabled && !canonical;
 }
 
 enum { FEMU_EXEC_NO_BASE, FEMU_EXEC_ONE_BASE, FEMU_EXEC_SELECT_BASES };

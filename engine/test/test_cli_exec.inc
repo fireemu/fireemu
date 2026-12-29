@@ -1,3 +1,6 @@
+#include "../native/os/femu_win32_decide.h"
+#include "../tools/femu_cli_exec_run_rules.h"
+#include "../tools/femu_cli_exec_service_rules.h"
 #include "../tools/femu_cli_exec.h"
 #include "../tools/femu_cli_exec_writer_rules.h"
 #include "femu_config.h"
@@ -120,6 +123,16 @@ static void test_cli_exec(void) {
   femu_config_destroy(&cfg);
   for (unsigned mask = 0; mask < 8; ++mask)
     assert(femu_exec_refuse(mask & 1, mask & 2, mask & 4) == (mask == 1));
+  const uint32_t codes[] = {0, 1, 255, 256, 257, 512, INT32_MAX, UINT32_MAX};
+  for (size_t i = 0; i < sizeof codes / sizeof codes[0]; ++i) {
+    uint32_t status = femu_exec_status(femu_win_exit_status(codes[i]), 0);
+    assert(status == (codes[i] > INT32_MAX ? 1U : codes[i]));
+    assert(femu_exec_seed_completed(false, true, status) == (codes[i] == 0));
+    assert(femu_exec_dump_action(true, (int32_t)status, true) == (codes[i] ? FEMU_EXEC_DUMP : FEMU_EXEC_NO_DUMP));
+    assert(femu_exec_status(codes[i], 15) == 143);
+  }
+  for (unsigned mask = 0; mask < 32; ++mask)
+    assert(femu_exec_search_functions(mask & 8, mask & 16, mask & 2, mask & 4, mask & 1) == (mask == 0));
   for (unsigned sig = 0; sig < 128; ++sig)
     assert(femu_exec_status(37, sig) == (sig ? 128 + sig : 37));
 }
