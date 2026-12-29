@@ -1065,6 +1065,7 @@ static fsa_db_t *fsa_get(femu_services_t *svc, femu_fs_admin_t *a, femu_slice_t 
   rec.native_data_access = true;
   rec.free_tier = femu_slice_eq(database, femu_slice_from_cstr("(default)"));
   rec.edition = rec.free_tier && svc->profile.firestore_enterprise ? FSA_ENTERPRISE : FSA_STANDARD;
+  rec.concurrency = rec.edition == FSA_ENTERPRISE ? FSA_OPTIMISTIC : FSA_PESSIMISTIC;
   /* Official `firestore:databases:create` defaults Firestore-mode Enterprise DBs to realtime ENABLED. */
   rec.realtime_updates_mode = FSA_REALTIME_ENABLED;
   return fsa_insert_db(a, &rec);
@@ -4543,6 +4544,12 @@ size_t femu_fs_admin_configured_indexes(const femu_services_t *svc, femu_slice_t
 _Static_assert(FEMU_FS_ADMIN_DB_UNKNOWN == 0 && FEMU_FS_ADMIN_DB_LIVE == 1 && FEMU_FS_ADMIN_DB_DELETED == 2 &&
                    FEMU_FS_ADMIN_DB_DATASTORE == 3 && FEMU_FS_ADMIN_DB_NO_NATIVE_ACCESS == 4 &&
                    FEMU_FS_ADMIN_DB_REALTIME_DISABLED == 5, "database states");
+
+bool femu_fs_admin_optimistic(const femu_services_t *svc, femu_slice_t project, femu_slice_t database) {
+  const fsa_db_t *d = svc->fs_admin ? fsa_live(svc->fs_admin, project, database) : NULL;
+  if (d) return d->concurrency != FSA_PESSIMISTIC;
+  return svc->profile.firestore_enterprise && femu_slice_eq(database, femu_slice_from_cstr("(default)"));
+}
 
 femu_fs_admin_db_state_t femu_fs_admin_database_state(const femu_services_t *svc, femu_slice_t project, femu_slice_t database) {
   femu_fs_admin_t *a = svc->fs_admin;

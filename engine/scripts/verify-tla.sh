@@ -1224,6 +1224,9 @@ schedule_tlc_violation CelShared shared_counts Isolated
 schedule_tlc WorldKeyPool "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation WorldKeyPool reuse_key KeyUsedOnce
 schedule_tlc FirestoreRestore "$TLC_WORKERS_LIGHT"
+schedule_tlc FirestoreTxModes "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FirestoreTxModes lock Isolation
+schedule_tlc_violation FirestoreTxModes stale Isolation
 schedule_tlc FirestoreRequestClock "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FirestoreRequestClock stale UsesCommit
 schedule_tlc_violation FirestoreRestore rewind Drained

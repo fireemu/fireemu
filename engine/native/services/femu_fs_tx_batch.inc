@@ -850,12 +850,6 @@ static bool extract_query_mask_entries(const fs_query_parameters_t *qp,
   return true;
 }
 
-static bool extract_query_masks_and_precond(const femu_qparams_t *qp, const char *mask_key, femu_arena_t *arena,
-                                            femu_fs_mask_t *out_mask, femu_fs_precond_t *out_precond) {
-  const fs_query_parameters_t params = {qp->keys, qp->vals, qp->count};
-  return extract_query_mask_entries(&params, mask_key, NULL, arena, out_mask, out_precond);
-}
-
 static const char kFsPayloadInvalid[] = "Payload isn't valid for request.";
 
 static const femu_json_val_t *fs_json_nonnull_field(const femu_json_val_t *obj, const char *key) {
@@ -1421,6 +1415,7 @@ static femu_svc_err_t tx_begin(femu_services_t *svc,
                                bool mode_read_only,
                                femu_slice_t proj,
                                femu_slice_t db,
+                               uint32_t concurrency_mode,
                                bool is_read_only,
                                bool has_read_time,
                                femu_i128_t read_time_ns,
@@ -1510,6 +1505,7 @@ static femu_svc_err_t tx_begin(femu_services_t *svc,
   uint64_t db_hash = tx_compute_db_hash64(proj, db);
   slot->state = is_read_only ? FEMU_TX_SLOT_ACTIVE_RO : FEMU_TX_SLOT_ACTIVE_RW;
   slot->read_only = is_read_only;
+  slot->optimistic = femu_fs_tx_optimistic(concurrency_mode, femu_fs_admin_optimistic(svc, proj, db));
   slot->tx_id = tx_id;
   slot->db_hash64 = db_hash;
   if (db.len < sizeof(slot->database)) {
@@ -1863,7 +1859,7 @@ static femu_svc_err_t tx_lock_check(femu_services_t *svc,
   size_t hn = 0U;
   for (size_t i = 0U; i < svc->tx_capacity; i++) {
     femu_tx_entry_t *h = &svc->txs[i];
-    if (!femu_fs_tx_holder(h == own, h->state, h->db_hash64, db_hash)) continue;
+    if (!femu_fs_tx_holder(h == own, h->optimistic, h->state, h->db_hash64, db_hash)) continue;
     if (tx_entry_is_expired(now, h->created_ns, h->last_used_ns, svc->profile.kind == FEMU_PROFILE_STRICT)) {
       h->expired = true;
       /* A holder past its budget ends here and frees its locks (reference `prune_transactions`). */
@@ -1924,6 +1920,7 @@ static femu_svc_err_t tx_lock_check_single(femu_services_t *svc,
 }
 
 typedef struct {
+  uint32_t concurrency_mode;
   bool is_read_only;
   bool mode_read_only; /* the options name the read-only mode themselves (not only by default) */
   bool has_read_time;
@@ -1948,6 +1945,16 @@ static femu_svc_err_t fs_decode_rest_transaction(femu_services_t *svc, femu_slic
   return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, (const char *)text.ptr);
 }
 
+static const fs_tc_enum_t kFsConcurrency;
+
+/* Do not silently drop a selector when both ProtoJSON spellings are present. */
+static bool fs_tx_field(const femu_json_val_t *object, const char *name, const char *alias, const femu_json_val_t **out) {
+  const femu_json_val_t *a = femu_json_object_get(object, femu_slice_from_cstr(name));
+  const femu_json_val_t *b = alias ? femu_json_object_get(object, femu_slice_from_cstr(alias)) : NULL;
+  *out = a ? a : b;
+  return femu_fs_tx_field_valid(a != NULL, b != NULL, *out && (*out)->kind == FEMU_JSON_NULL);
+}
+
 static bool parse_json_tx_options(femu_services_t *svc, const femu_json_val_t *jopt,
                                   bool default_read_only,
                                   femu_arena_t *arena,
@@ -1956,15 +1963,17 @@ static bool parse_json_tx_options(femu_services_t *svc, const femu_json_val_t *j
   out->is_read_only = default_read_only;
   if (jopt == NULL) return true;
   if (jopt->kind != FEMU_JSON_OBJECT) return false;
-  const femu_json_val_t *jro = femu_json_object_get(jopt, femu_slice_from_cstr("readOnly"));
-  const femu_json_val_t *jrw = femu_json_object_get(jopt, femu_slice_from_cstr("readWrite"));
+  const femu_json_val_t *jro, *jrw;
+  if (!fs_tx_field(jopt, "readOnly", "read_only", &jro) ||
+      !fs_tx_field(jopt, "readWrite", "read_write", &jrw)) return false;
   uint32_t mode = femu_fs_tx_options(jro != NULL, jro != NULL && jro->kind == FEMU_JSON_OBJECT,
                                      jrw != NULL, jrw != NULL && jrw->kind == FEMU_JSON_OBJECT);
   if (mode == 3U) return false;
   if (mode == 1U) {
     out->is_read_only = true;
     out->mode_read_only = true;
-    const femu_json_val_t *jrt = femu_json_object_get(jro, femu_slice_from_cstr("readTime"));
+    const femu_json_val_t *jrt;
+    if (!fs_tx_field(jro, "readTime", "read_time", &jrt)) return false;
     if (jrt != NULL) {
       if (jrt->kind != FEMU_JSON_STRING ||
           femu_parse_rfc3339(jrt->u.str_val, &out->read_time_ns, NULL) != FEMU_CLOCK_OK) {
@@ -1974,8 +1983,19 @@ static bool parse_json_tx_options(femu_services_t *svc, const femu_json_val_t *j
     }
   } else if (mode == 2U) {
     out->is_read_only = false;
-    const femu_json_val_t *jret =
-        femu_json_object_get(jrw, femu_slice_from_cstr("retryTransaction"));
+    const femu_json_val_t *jret, *concurrency;
+    if (!fs_tx_field(jrw, "retryTransaction", "retry_transaction", &jret) ||
+        !fs_tx_field(jrw, "concurrencyMode", "concurrency_mode", &concurrency)) return false;
+    if (concurrency) {
+      int64_t value = 0;
+      if (concurrency->kind == FEMU_JSON_STRING) {
+        const fs_tc_enum_value_t *entry = fs_tc_named_value(&kFsConcurrency, concurrency->u.str_val, true);
+        if (!entry) return false;
+        value = entry->number;
+      } else if (!fs_tc_integer(concurrency, 0, 2, &value)) return false;
+      if (!femu_fs_tx_mode_valid((uint64_t)value)) return false;
+      out->concurrency_mode = (uint32_t)value;
+    }
     bool text = jret != NULL && jret->kind == FEMU_JSON_STRING;
     uint32_t action = femu_fs_retry_token_action(jret != NULL, jret != NULL && jret->kind == FEMU_JSON_NULL, text,
                                                  text ? jret->u.str_val.len : 0U);
@@ -2000,9 +2020,10 @@ typedef struct {
 /* Decode the selector without acquiring a transaction or observing the read clock. */
 static femu_svc_err_t fs_parse_json_read_selector(femu_services_t *svc, const femu_json_val_t *jbody,
                                                   femu_arena_t *arena, fs_json_read_selector_t *selector) {
-  const femu_json_val_t *jtx = fs_json_nonnull_field(jbody, "transaction");
-  const femu_json_val_t *jntx = fs_json_nonnull_field(jbody, "newTransaction");
-  const femu_json_val_t *jrt = fs_json_nonnull_field(jbody, "readTime");
+  const femu_json_val_t *jtx, *jntx, *jrt;
+  if (!fs_tx_field(jbody, "transaction", NULL, &jtx) ||
+      !fs_tx_field(jbody, "newTransaction", "new_transaction", &jntx) ||
+      !fs_tx_field(jbody, "readTime", "read_time", &jrt)) return FEMU_SVC_ERR_INVALID_ARGUMENT;
   uint32_t which = femu_fs_selector_case(jtx != NULL, jntx != NULL, jrt != NULL);
   if (which == 4U) return FEMU_SVC_ERR_INVALID_ARGUMENT;
   selector->kind = (fs_json_read_kind_t)which;
@@ -2056,7 +2077,7 @@ static femu_svc_err_t parse_json_read_consistency(femu_services_t *svc,
   if (route == FS_READ_NEW_TRANSACTION) {
     const parsed_tx_opts_t *opts = &selector.new_transaction;
     uint8_t tok32[FEMU_TX_TOKEN_BYTES];
-    femu_svc_err_t be = tx_begin(svc, admin_bypass, opts->mode_read_only, proj, db, opts->is_read_only,
+    femu_svc_err_t be = tx_begin(svc, admin_bypass, opts->mode_read_only, proj, db, opts->concurrency_mode, opts->is_read_only,
                                 opts->has_read_time, opts->read_time_ns, opts->retry_tok, now, tok32);
     if (be != FEMU_SVC_OK) return be;
     if (svc->rest_handoff) *svc->rest_handoff = svc->next_tx_id - 1U;
@@ -3627,8 +3648,8 @@ static femu_svc_err_t fs_list_documents(femu_services_t *svc,
     if (rte != FEMU_SVC_OK) return rte;
   }
 
-  if ((strict && svc->profile.production_exact && order_cnt > 1U) || (order_cnt == 1U && orders[0].descending &&
-      femu_slice_eq(orders[0].field_path, femu_slice_from_cstr("__name__")))) {
+  if (order_cnt && femu_fs_list_index_required(strict, order_cnt, orders[0].descending,
+                                                femu_slice_eq(orders[0].field_path, femu_slice_from_cstr("__name__")))) {
     femu_svc_err_t index_err =
         fs_index_gate(svc, svc->assertion_firestore, svc->worker_firestore, proj, db, &sq, false, NULL, 0U, FS_EXPLAIN_NONE, now, arena, NULL);
     if (index_err != FEMU_SVC_OK) return index_err;
@@ -3884,7 +3905,6 @@ static bool rest_list_documents(femu_services_t *svc,
                                 femu_slice_t parent_rel,
                                 femu_slice_t col_id,
                                 fs_query_parameters_t params,
-                                femu_slice_t raw_query,
                                 const femu_cel_auth_t *auth,
                                 bool admin_bypass,
                                 bool database_missing,
@@ -3894,8 +3914,6 @@ static bool rest_list_documents(femu_services_t *svc,
                                 const char **out_reason,
                                 const char **out_content_type,
                                 femu_slice_t *out_body) {
-  if (!svc->assertion_firestore && !fs_expand_query_parameters(&params, raw_query, arena)) FS_LIST_FAIL(FEMU_SVC_ERR_OOM);
-
   fs_list_documents_req_t lreq;
   memset(&lreq, 0, sizeof(lreq));
   lreq.rest_diagnostics = true;

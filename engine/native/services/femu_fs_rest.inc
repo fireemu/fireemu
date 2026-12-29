@@ -30,6 +30,10 @@ static const fs_tc_enum_t kFsCompositeOperator = FS_TC_ENUM(
     kFsCompositeOperatorValues, "type.googleapis.com/google.firestore.v1.StructuredQuery.CompositeFilter.Operator");
 static const fs_tc_enum_t kFsUnaryOperator =
     FS_TC_ENUM(kFsUnaryOperatorValues, "type.googleapis.com/google.firestore.v1.StructuredQuery.UnaryFilter.Operator");
+static const fs_tc_enum_value_t kFsConcurrencyValues[] = {
+    {"CONCURRENCY_MODE_UNSPECIFIED", 0}, {"OPTIMISTIC", 1}, {"PESSIMISTIC", 2}};
+static const fs_tc_enum_t kFsConcurrency =
+    FS_TC_ENUM(kFsConcurrencyValues, "type.googleapis.com/google.firestore.v1.TransactionOptions.ConcurrencyMode");
 static const fs_tc_enum_t kFsDirection =
     FS_TC_ENUM(kFsDirectionValues, "type.googleapis.com/google.firestore.v1.StructuredQuery.Direction");
 static const fs_tc_enum_t kFsDistanceMeasure = FS_TC_ENUM(
@@ -569,9 +573,9 @@ static const char *fs_rq_aggregation_query(const femu_json_val_t *v, femu_arena_
 /* The reference's first refusal of a `:runQuery` (or `:runAggregationQuery`) body, or NULL when
  * its parser reads the body (`rest/mod.rs` run_query, run_aggregation_query). */
 static const char *fs_rq_body(const femu_json_val_t *body, bool aggregation, bool strict, bool counts_checked, femu_arena_t *arena) {
-  static const char *const kQueryKeys[] = {"structuredQuery", "transaction", "newTransaction",
+  static const char *const kQueryKeys[] = {"structuredQuery", "transaction", "newTransaction", "new_transaction", "read_time",
                                            "readTime", "explainOptions", "requestOptions", "parent"};
-  static const char *const kAggregationKeys[] = {"structuredAggregationQuery", "transaction", "newTransaction",
+  static const char *const kAggregationKeys[] = {"structuredAggregationQuery", "transaction", "newTransaction", "new_transaction", "read_time",
                                                  "readTime", "explainOptions", "requestOptions", "parent"};
   const char *const *keys = aggregation ? kAggregationKeys : kQueryKeys;
   bool allowed = body->kind == FEMU_JSON_OBJECT && fs_json_keys_within(body, keys, sizeof(kQueryKeys) / sizeof(*kQueryKeys));
@@ -737,7 +741,9 @@ FS_TC_SCHEMA(kTcExplainOptions, "type.googleapis.com/google.firestore.v1.Explain
 static const fs_tc_field_t kTcReadOnlyFields[] = {
     FS_TC_OF("readTime", "read_time", FS_TC_TIMESTAMP, "consistency_selector")};
 FS_TC_SCHEMA(kTcReadOnly, "type.googleapis.com/google.firestore.v1.TransactionOptions.ReadOnly", kTcReadOnlyFields);
-static const fs_tc_field_t kTcReadWriteFields[] = {FS_TC_F("retryTransaction", "retry_transaction", FS_TC_BYTES)};
+static const fs_tc_field_t kTcReadWriteFields[] = {
+    FS_TC_F("retryTransaction", "retry_transaction", FS_TC_BYTES),
+    FS_TC_E("concurrencyMode", "concurrency_mode", kFsConcurrency)};
 FS_TC_SCHEMA(kTcReadWrite, "type.googleapis.com/google.firestore.v1.TransactionOptions.ReadWrite", kTcReadWriteFields);
 static const fs_tc_field_t kTcTransactionOptionsFields[] = {FS_TC_OM("readOnly", "read_only", kTcReadOnly, "mode"),
                                                             FS_TC_OM("readWrite", "read_write", kTcReadWrite, "mode")};
@@ -2057,7 +2063,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         req->path_raw, req->body, svc->profile.kind == FEMU_PROFILE_STRICT, arena, &fs_body,
         out_status, out_reason, out_content_type, out_body);
     if (bst == FEMU_FS_JSON_SYNTAX_ERR_OOM ||
-        (bst == FEMU_FS_JSON_SYNTAX_OK && svc->assertion_firestore &&
+        (bst == FEMU_FS_JSON_SYNTAX_OK && req->query_raw.len != 0U &&
          !fs_expand_query_parameters(&params, req->query_raw, arena))) {
       if (femu_fs_json_syntax_is_streaming_path(req->path_raw)) {
         return reply_svc_err_stream(svc, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
@@ -2349,7 +2355,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         return reply_svc_err(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
       }
       uint8_t tok32[FEMU_TX_TOKEN_BYTES];
-      femu_svc_err_t be = tx_begin(svc, admin_bypass, opts.mode_read_only, proj, db, opts.is_read_only, opts.has_read_time, opts.read_time_ns, opts.retry_tok, now, tok32);
+      femu_svc_err_t be = tx_begin(svc, admin_bypass, opts.mode_read_only, proj, db, opts.concurrency_mode, opts.is_read_only, opts.has_read_time, opts.read_time_ns, opts.retry_tok, now, tok32);
       if (be != FEMU_SVC_OK) {
         return reply_svc_err(svc, be, arena, out_status, out_reason, out_content_type, out_body);
       }
@@ -2654,8 +2660,9 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         return reply_svc_err_stream(svc, perr, arena, out_status, out_reason, out_content_type, out_body);
       }
       fs_explain_t explain = fs_json_explain(&jbody);
-      bool latest = fs_jnull(fs_jget(&jbody, "transaction")) && fs_jnull(fs_jget(&jbody, "newTransaction")) &&
-                    fs_jnull(fs_jget(&jbody, "readTime"));
+      bool latest = femu_fs_selector_case(fs_jget(&jbody, "transaction") != NULL,
+                                          fs_jget(&jbody, "newTransaction") || fs_jget(&jbody, "new_transaction"),
+                                          fs_jget(&jbody, "readTime") || fs_jget(&jbody, "read_time")) == FS_READ_LATEST;
       bool zero_latest = explain == FS_EXPLAIN_NONE && latest && fs_all_counts_capped_at_zero(aggs, agg_cnt);
       femu_tx_entry_t *rtx = NULL;
       const femu_cow_btree_t *rtree = svc->firestore_store;
@@ -2745,7 +2752,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       if (jbody.kind != FEMU_JSON_OBJECT) {
         return reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
       }
-      static const char *const kBatchGetKeys[] = {"database", "documents", "mask", "transaction", "newTransaction", "readTime"};
+      static const char *const kBatchGetKeys[] = {"database", "documents", "mask", "transaction", "newTransaction", "new_transaction", "read_time", "readTime"};
       if (!fs_json_keys_within(&jbody, kBatchGetKeys, sizeof(kBatchGetKeys) / sizeof(kBatchGetKeys[0]))) {
         fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "Payload isn't valid for request.");
         return reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
@@ -2772,11 +2779,11 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, documents_error);
         return reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
       }
-      const femu_json_val_t *jtx = femu_json_object_get(&jbody, femu_slice_from_cstr("transaction"));
-      const femu_json_val_t *jrt = femu_json_object_get(&jbody, femu_slice_from_cstr("readTime"));
-      const femu_json_val_t *jntx = femu_json_object_get(&jbody, femu_slice_from_cstr("newTransaction"));
-      if (femu_fs_rest_selectors_conflict(jtx && jtx->kind != FEMU_JSON_NULL, jrt && jrt->kind != FEMU_JSON_NULL,
-                                          jntx && jntx->kind != FEMU_JSON_NULL)) {
+      const femu_json_val_t *jtx, *jrt, *jntx;
+      if (!fs_tx_field(&jbody, "transaction", NULL, &jtx) ||
+          !fs_tx_field(&jbody, "readTime", "read_time", &jrt) ||
+          !fs_tx_field(&jbody, "newTransaction", "new_transaction", &jntx) ||
+          femu_fs_rest_selectors_conflict(jtx != NULL, jrt != NULL, jntx != NULL)) {
         fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
                         "transaction, readTime and newTransaction are mutually exclusive");
         return reply_svc_err_stream(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
@@ -3104,7 +3111,8 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
             return reply_svc_err(svc, admit, arena, out_status, out_reason, out_content_type, out_body);
         }
         femu_slice_t doc_id = femu_slice_from_cstr("");
-        if (!femu_svc_get_qparam(&qp, "documentId", &doc_id) || doc_id.len == 0U) {
+        (void)femu_svc_first_qparam(params.keys, params.vals, params.count, "documentId", &doc_id);
+        if (doc_id.len == 0U) {
           char auto_id[FEMU_FS_AUTO_ID_LEN];
           if (!fs_generate_auto_id(auto_id)) {
             return reply_svc_err(svc, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
@@ -3143,7 +3151,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       if (femu_slice_eq(req->method, femu_slice_from_cstr("GET"))) {
         /* `ListDocuments` */
         (void)fs_note_rest_parent(&rp, rp.segment_count - 1U, arena);
-        return rest_list_documents(svc, proj, db, parent_rel, col_id, params, req->query_raw, &auth, admin_bypass,
+        return rest_list_documents(svc, proj, db, parent_rel, col_id, params, &auth, admin_bypass,
                                    database_missing, now, arena, out_status, out_reason, out_content_type, out_body);
       }
     }
@@ -3176,8 +3184,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
         static const char *const mask_aliases[2] = {NULL, "mask.field_paths"};
         static const char *const rt_aliases[2] = {NULL, "read_time"};
         bool strict = svc->profile.kind == FEMU_PROFILE_STRICT;
-        if (!fs_expand_query_parameters(&params, req->query_raw, arena) ||
-            !extract_query_mask_entries(&params, "mask.fieldPaths", mask_aliases[strict], arena, &mask, &pc_unused)) {
+        if (!extract_query_mask_entries(&params, "mask.fieldPaths", mask_aliases[strict], arena, &mask, &pc_unused)) {
           return reply_svc_err(svc, arena->allocation_failed ? FEMU_SVC_ERR_OOM : FEMU_SVC_ERR_INVALID_ARGUMENT,
                                arena, out_status, out_reason, out_content_type, out_body);
         }
@@ -3285,7 +3292,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
           (void)fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, body_problem);
           return reply_svc_err(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
         }
-        if (body_oom || !extract_query_masks_and_precond(&qp, "updateMask.fieldPaths", arena, &umask, &pc) ||
+        if (body_oom || !extract_query_mask_entries(&params, "updateMask.fieldPaths", NULL, arena, &umask, &pc) ||
             !parse_doc_fields_value_ex(&fs_body, req->body.len == 0U, arena, &fields, NULL, &body_oom, &body_problem)) {
           if (body_problem) return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", body_problem,
                                                   out_status, out_reason, out_content_type, out_body);
@@ -3323,7 +3330,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       if (femu_slice_eq(req->method, femu_slice_from_cstr("DELETE"))) {
         femu_fs_mask_t unused_m;
         femu_fs_precond_t pc;
-        if (!extract_query_masks_and_precond(&qp, "mask.fieldPaths", arena, &unused_m, &pc) ||
+        if (!extract_query_mask_entries(&params, "mask.fieldPaths", NULL, arena, &unused_m, &pc) ||
             !fs_mask_paths_are_valid(&unused_m)) {
           return reply_svc_err(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, arena, out_status, out_reason, out_content_type, out_body);
         }

@@ -1165,25 +1165,17 @@ typedef struct {
 static femu_svc_err_t fs_pipeline_acquire(femu_services_t *svc, femu_slice_t proj, femu_slice_t db,
     const femu_json_val_t *existing, const femu_json_val_t *options, bool admin, femu_i128_t now,
     femu_arena_t *arena, fs_pipeline_tx_t *tx, const femu_cow_btree_t **view, femu_i128_t *instant) {
-  if (existing) {
+  uint32_t selector = femu_fs_selector_case(existing != NULL, options != NULL, false);
+  if (selector == 4U) return FEMU_SVC_ERR_INVALID_ARGUMENT;
+  if (selector == FS_READ_TRANSACTION) {
     if (existing->kind != FEMU_JSON_STRING) return FEMU_SVC_ERR_INVALID_ARGUMENT;
     femu_svc_err_t err = fs_decode_rest_transaction(svc, existing->u.str_val, arena, &tx->token, "transaction");
     if (err != FEMU_SVC_OK) return err;
   } else {
-    const femu_json_val_t *ro = fs_pipeline_member(options, "readOnly", "read_only");
-    const femu_json_val_t *rw = fs_pipeline_member(options, "readWrite", "read_write");
-    const femu_json_val_t *at = fs_pipeline_member(ro, "readTime", "read_time");
-    const femu_json_val_t *retry = fs_pipeline_member(rw, "retryTransaction", "retry_transaction");
-    femu_i128_t stamp = now;
-    femu_slice_t retry_token = {0};
-    bool parsed = at && at->kind == FEMU_JSON_STRING && femu_parse_rfc3339(at->u.str_val, &stamp, NULL) == FEMU_CLOCK_OK;
-    if (femu_stage_tx_error(at != NULL, parsed, retry != NULL, retry && retry->kind == FEMU_JSON_STRING))
-      return FEMU_SVC_ERR_INVALID_ARGUMENT;
-    if (retry) {
-      femu_svc_err_t err = fs_decode_rest_transaction(svc, retry->u.str_val, arena, &retry_token, "new_transaction.read_write.retry_transaction");
-      if (err != FEMU_SVC_OK) return err;
-    }
-    femu_svc_err_t err = tx_begin(svc, admin, ro != NULL, proj, db, rw == NULL, at != NULL, stamp, retry_token, now, tx->minted);
+    parsed_tx_opts_t opts;
+    if (!parse_json_tx_options(svc, options, true, arena, &opts)) return FEMU_SVC_ERR_INVALID_ARGUMENT;
+    femu_svc_err_t err = tx_begin(svc, admin, opts.mode_read_only, proj, db, opts.concurrency_mode, opts.is_read_only,
+                                  opts.has_read_time, opts.read_time_ns, opts.retry_tok, now, tx->minted);
     if (err != FEMU_SVC_OK) return err;
     tx->owned = true;
     tx->token = femu_slice_from_bytes(tx->minted, sizeof(tx->minted));
@@ -2132,10 +2124,14 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
   if (producer && producer->input->kind == FS_READ_TIME && producer->input->commit)
     return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr("auto_commit_transaction requires a transaction or new_transaction consistency selector"),
                                femu_slice_from_cstr(""), !producer, status, reason, ct, out);
-  if (!producer && fs_pipeline_bytes_problem(&root))
+  const femu_json_val_t *read_time = NULL, *existing = NULL, *options_tx = NULL;
+  if (!producer && (fs_pipeline_bytes_problem(&root) ||
+      !fs_tx_field(&root, "transaction", NULL, &existing) ||
+      !fs_tx_field(&root, "newTransaction", "new_transaction", &options_tx) ||
+      !fs_tx_field(&root, "readTime", "read_time", &read_time) ||
+      femu_fs_rest_selectors_conflict(existing != NULL, read_time != NULL, options_tx != NULL)))
     return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr(kFsPayloadInvalid), femu_slice_from_cstr(""), true,
                                status, reason, ct, out);
-  const femu_json_val_t *read_time = NULL, *existing = NULL, *options_tx = NULL;
   const femu_json_val_t *options = fs_pipeline_member(structured, "options", NULL);
   bool option_map = options && options->kind == FEMU_JSON_OBJECT;
   bool has_options = femu_result_options(producer != NULL, options != NULL, option_map, option_map ? options->u.object_val.count : 0U);
@@ -2166,10 +2162,7 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
                         root.kind == FEMU_JSON_OBJECT ? root.u.object_val.count : 0U, invalid_database)) {
     const femu_json_val_t *database = fs_pipeline_member(&root, "database", NULL);
     const femu_json_val_t *commit = fs_pipeline_member(&root, "autoCommitTransaction", "auto_commit_transaction");
-    existing = fs_pipeline_member(&root, "transaction", NULL);
-    options_tx = fs_pipeline_member(&root, "newTransaction", "new_transaction");
     tx->commit = fs_pipeline_commit_enabled(commit);
-    read_time = fs_pipeline_member(&root, "readTime", "read_time");
     femu_slice_t project_id, database_id;
     bool string = database && database->kind == FEMU_JSON_STRING;
     bool parsed = string && parse_database_resource_name(database->u.str_val, &project_id, &database_id);

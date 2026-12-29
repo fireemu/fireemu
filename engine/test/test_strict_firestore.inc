@@ -4,6 +4,7 @@
 
 #define FEMU_TEST_SUITES_STRICT_FIRESTORE(X) \
   X(test_strict_firestore_refuse_without_ruleset) \
+  X(test_strict_firestore_rest_modes) \
   X(test_strict_firestore_end_user_transactions) \
   X(test_strict_firestore_implicit_database) \
   X(test_strict_firestore_contention_wait) \
@@ -147,6 +148,123 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_refuse_without_ruleset(void
   }
 }
 
+static FEMU_TEST_NOINLINE void test_strict_firestore_rest_modes(void) {
+  FILE *fp = fopen("verification/pict/firestore-rest-tx.tsv", "r");
+  char line[128];
+  CHECK(fp && fgets(line, sizeof(line), fp));
+  unsigned rows = 0U;
+  while (fgets(line, sizeof(line), fp)) {
+    unsigned count, snake, optimistic;
+    CHECK(sscanf(line, "%u%u%u", &count, &snake, &optimistic) == 3 && count <= 65U && count > 0U);
+    sf_ctx_t c;
+    sf_open(&c, FEMU_PROFILE_STRICT);
+    femu_slice_t rb;
+    char query[4096] = "", body[512], tok[128];
+    for (unsigned i = 0; i < count; ++i) {
+      size_t n = strlen(query);
+      snprintf(query + n, sizeof(query) - n, "updateMask.fieldPaths=f%u&", i);
+    }
+    size_t n = strlen(query);
+    strcpy(query + n, "documentId=d");
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS "/items", query, "owner", "{\"fields\":{}}", &rb) == 200U);
+    CHECK(fsc_has(rb, "/items/d\""));
+    strcpy(query + n, "currentDocument.exists=false");
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/items/d", query, "owner", "{}", &rb) == 409U);
+    strcpy(query + n, "currentDocument.updateTime=2000-01-01T00:00:00Z");
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/items/d", query, "owner", "{}", &rb) == 400U);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "DELETE", FSC_DOCS "/items/d", query, "owner", NULL, &rb) == 400U);
+    strcpy(query + n, "currentDocument.exists=true");
+    snprintf(body, sizeof(body), "{\"fields\":{\"f%u\":{\"stringValue\":\"last\"},\"other\":{\"stringValue\":\"skip\"}}}", count - 1U);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/items/d", query, "owner", body, &rb) == 200U);
+    CHECK(fsc_has(rb, "last") && !fsc_has(rb, "skip"));
+    snprintf(body, sizeof(body), "{\"documents\":[\"" FSC_NAME "/items/d\"],\"%s\":{\"%s\":{\"%s\":\"%s\"}}}",
+             snake ? "new_transaction" : "newTransaction", snake ? "read_write" : "readWrite",
+             snake ? "concurrency_mode" : "concurrencyMode", optimistic ? "OPTIMISTIC" : "PESSIMISTIC");
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":batchGet", "", "owner", body, &rb) == 200U);
+    CHECK(fsc_json_str(rb, "transaction", tok, sizeof(tok)));
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/items/d", "", "owner", "{\"fields\":{}}", &rb) == (optimistic ? 200U : 409U));
+    snprintf(body, sizeof(body), "{\"transaction\":\"%s\"}", tok);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":commit", "", "owner", body, &rb) == (optimistic ? 409U : 200U));
+    sf_close(&c);
+    rows++;
+  }
+  CHECK(rows >= 8U && feof(fp));
+  for (unsigned enterprise = 0; enterprise <= 1; ++enterprise) {
+    sf_ctx_t c;
+    sf_open(&c, FEMU_PROFILE_EMULATOR);
+    c.svc.profile.firestore_enterprise = enterprise != 0;
+    femu_slice_t rb;
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":beginTransaction", "", "owner", "{}", &rb) == 200U);
+    CHECK(c.svc.txs[0].optimistic == (enterprise != 0));
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", "/v1/projects/p1/databases/named-db/documents:beginTransaction",
+                  "", "owner", "{}", &rb) == 200U);
+    CHECK(!c.svc.txs[1].optimistic);
+    sf_close(&c);
+  }
+  for (unsigned strict = 0; strict <= 1; ++strict) {
+    sf_ctx_t c;
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    femu_slice_t rb;
+    const char *bad[] = {
+      "{\"options\":{\"read_only\":{\"readTime\":\"2020-01-01T00:00:00Z\",\"read_time\":\"2020-01-01T00:00:00Z\"}}}",
+      "{\"options\":{\"read_write\":{\"concurrency_mode\":\"UNKNOWN\"}}}",
+      "{\"options\":{\"readOnly\":{},\"read_only\":{}}}",
+      "{\"options\":{\"read_only\":{},\"readWrite\":{}}}",
+      "{\"options\":{\"read_only\":null}}",
+      "{\"options\":{\"read_only\":{\"read_time\":\"bad\"}}}",
+      "{\"options\":{\"read_write\":{\"retry_transaction\":\"!\"}}}",
+      "{\"options\":{\"read_write\":{\"concurrency_mode\":3}}}",
+      "{\"options\":{\"readWrite\":{\"concurrencyMode\":1,\"concurrency_mode\":2}}}"
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i)
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":beginTransaction", "", "owner", bad[i], &rb) == 400U);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":beginTransaction", "", "owner",
+                  "{\"options\":{\"read_only\":{}}}", &rb) == 200U);
+    CHECK(c.svc.txs[0].state == FEMU_TX_SLOT_ACTIVE_RO);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":beginTransaction", "", "owner",
+                  "{\"options\":{\"read_write\":{\"concurrency_mode\":1}}}", &rb) == 200U);
+    CHECK(c.svc.txs[1].optimistic);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":batchGet", "", "owner",
+                  "{\"new_transaction\":{},\"readTime\":\"2020-01-01T00:00:00Z\"}", &rb) == 400U);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":runQuery", "", "owner",
+                  "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"items\"}]},\"new_transaction\":{\"read_only\":{}}}", &rb) == 200U);
+    CHECK(fsc_has(rb, "\"transaction\""));
+    const char *count = "{\"structuredAggregationQuery\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"items\"}]},"
+                        "\"aggregations\":[{\"alias\":\"n\",\"count\":{\"upTo\":0}}]},";
+    char request[512];
+    snprintf(request, sizeof(request), "%s\"new_transaction\":{\"read_only\":{}}}", count);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":runAggregationQuery", "", "owner", request, &rb) == 200U);
+    CHECK(fsc_has(rb, "\"transaction\""));
+    snprintf(request, sizeof(request), "%s\"read_time\":\"bad\"}", count);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":runAggregationQuery", "", "owner", request, &rb) == 400U);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/items/a", "", "owner", "{}", &rb) == 200U);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/items/a", "", "owner", "{\"fields\":false}", &rb) == 400U);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "DELETE", FSC_DOCS "/items/a", "mask.fieldPaths=a..b", "owner", NULL, &rb) == 400U);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "DELETE", FSC_DOCS "/items/a", "currentDocument.exists=bad", "owner", NULL, &rb) == 400U);
+    CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/items/a", "currentDocument.exists=bad", "owner", NULL, &rb) == 400U);
+    uint8_t pb[128];
+    size_t n = fsc_pb_str(pb, 0U, 1U, "projects/p1/databases/(default)");
+    const uint8_t mode[] = {0x12, 4, 0x1a, 2, 0x10, 3};
+    memcpy(pb + n, mode, sizeof(mode));
+    const char *msg = NULL;
+    CHECK(sf_grpc(&c, "BeginTransaction", "Bearer owner", pb, n + sizeof(mode), &msg) == 3U);
+    pb[n + 4U] = 0x18;
+    CHECK(sf_grpc(&c, "BeginTransaction", "Bearer owner", pb, n + sizeof(mode), &msg) == 0U);
+    c.svc.profile.firestore_enterprise = true;
+    const char *pipeline = "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/items\"}]}]}},";
+    const char *conflicts[] = {"\"new_transaction\":{\"read_only\":{},\"readWrite\":{}}}", "\"new_transaction\":{},\"newTransaction\":{}}"};
+    for (size_t i = 0; i < sizeof(conflicts) / sizeof(*conflicts); ++i) {
+      snprintf(request, sizeof(request), "%s%s", pipeline, conflicts[i]);
+      uint64_t before = c.svc.next_tx_id;
+      uint16_t status = fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":executePipeline", "", "owner", request, &rb);
+      /* Strict can report an unobserved Pipeline refusal as UNIMPLEMENTED. */
+      CHECK((status == 400U || (strict && status == 501U)) && c.svc.next_tx_id == before);
+    }
+    sf_close(&c);
+  }
+  fclose(fp);
+}
+
 /* Reference `rules.rs` `check_new_transaction`: production refuses an end user, signed in or not, a read-write
  * transaction with its usual denial whatever the rules say, and opens a read-only one (strict); the official emulator
  * opens both (emulator). A read's `newTransaction` is judged the same way. */
@@ -174,6 +292,8 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_end_user_transactions(void)
       CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":runQuery", "", bearers[b],
                     "{\"structuredQuery\":{\"from\":[{\"collectionId\":\"c\"}]},\"newTransaction\":{\"readWrite\":{}}}",
                     &rb) == want);
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":beginTransaction", "", bearers[b],
+                    "{\"options\":{\"read_only\":{}}}", &rb) == 200U);
       /* gRPC `BeginTransaction` (`1: database`, `2: options`; `options.read_only` is field 2). */
       uint8_t pb[256];
       size_t n = fsc_pb_str(pb, 0U, 1U, "projects/p1/databases/(default)");
@@ -821,7 +941,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_list_documents_wording(void
       {"orderBy=a%20sideways", "Invalid order by clause \\\"a sideways\\\".", false},
       {"orderBy=a,", "Invalid order by clause \\\"a,\\\".", false},
       {"orderBy=a,a", "order by clause cannot contain duplicate fields a", true},
-      {"orderBy=a,b", NULL, false},
+      {"orderBy=a,b", "FAILED_PRECONDITION", true},
       {"orderBy=b,a,b", "order by clause cannot contain duplicate fields b", true},
       {"pageSize=%2B", "Invalid value at 'page_size' (TYPE_INT32), \\\"+\\\"", false},
       {"showMissing=true&orderBy=a", "cannot specify an order when show_missing is true", false},

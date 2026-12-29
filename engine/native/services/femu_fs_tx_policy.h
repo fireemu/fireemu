@@ -274,10 +274,29 @@ static inline bool femu_fs_tx_wait_copy(bool name, bool has_after, bool after)
   return name && (!has_after || after);
 }
 
-static inline bool femu_fs_tx_holder(bool self, uint32_t state, uint64_t database, uint64_t expected)
-  _ensures(return == (!self && state == 1 && database == expected))
+/* TransactionOptions uses 0 for inheritance, 1 for optimistic and 2 for pessimistic. */
+static inline bool femu_fs_tx_optimistic(uint32_t requested, bool database)
+  _ensures(return == (requested == 1 || (requested == 0 && database)))
 {
-  return !self && state == 1U && database == expected;
+  return requested == 1U || (requested == 0U && database);
+}
+
+static inline bool femu_fs_tx_mode_valid(uint64_t mode)
+  _ensures(return == (mode <= 2))
+{
+  return mode <= 2U;
+}
+
+static inline bool femu_fs_tx_field_valid(bool canonical, bool alias, bool null_value)
+  _ensures(return == (!(canonical && alias) && !null_value))
+{
+  return !(canonical && alias) && !null_value;
+}
+
+static inline bool femu_fs_tx_holder(bool self, bool optimistic, uint32_t state, uint64_t database, uint64_t expected)
+  _ensures(return == (!self && !optimistic && state == 1 && database == expected))
+{
+  return !self && !optimistic && state == 1U && database == expected;
 }
 
 /* A 2 marks an older holder in a cycle, a 1 a younger holder in a cycle, and a 0 an unrelated wait. A self-abort precedes any release of younger holders. */

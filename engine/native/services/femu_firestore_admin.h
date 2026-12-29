@@ -283,6 +283,7 @@ typedef enum {
   FEMU_FS_ADMIN_DB_REALTIME_DISABLED = 5,
 } femu_fs_admin_db_state_t;
 
+bool femu_fs_admin_optimistic(const femu_services_t *svc, femu_slice_t project, femu_slice_t database);
 femu_fs_admin_db_state_t femu_fs_admin_database_state(const femu_services_t *svc, femu_slice_t project, femu_slice_t database);
 
 #endif

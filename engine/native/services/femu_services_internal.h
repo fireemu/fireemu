@@ -230,16 +230,21 @@ static inline void femu_svc_parse_qparams(femu_slice_t qraw, femu_arena_t *arena
   out->count = femu_svc_parse_qparams_into(qraw, arena, out->keys, out->vals, sizeof(out->keys) / sizeof(out->keys[0]));
 }
 
-static inline bool femu_svc_get_qparam(const femu_qparams_t *qp, const char *name, femu_slice_t *out) {
+static inline bool femu_svc_first_qparam(const femu_slice_t *keys, const femu_slice_t *vals, size_t count,
+                                          const char *name, femu_slice_t *out) {
   for (size_t i = 0U;; i++) {
-    bool matched = i < qp->count && femu_slice_eq(qp->keys[i], femu_slice_from_cstr(name));
-    uint32_t step = femu_tail_qparam_lookup_step(i, qp->count, matched);
+    bool matched = i < count && femu_slice_eq(keys[i], femu_slice_from_cstr(name));
+    uint32_t step = femu_tail_qparam_lookup_step(i, count, matched);
     if (step == 0U) return false;
     if (step == 1U) {
-      *out = qp->vals[i];
+      *out = vals[i];
       return true;
     }
   }
+}
+
+static inline bool femu_svc_get_qparam(const femu_qparams_t *qp, const char *name, femu_slice_t *out) {
+  return femu_svc_first_qparam(qp->keys, qp->vals, qp->count, name, out);
 }
 
 static inline bool femu_svc_parse_u64_strict(femu_slice_t s, uint64_t *out) {

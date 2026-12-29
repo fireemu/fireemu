@@ -26767,7 +26767,9 @@ static FEMU_TEST_NOINLINE void test_fs_pipeline_dml_loopback(void) {
              "{\"update\":{\"name\":\"" FSW_NAME "/src/b\",\"fields\":{\"v\":{\"stringValue\":\"b\"}}}}]}", resp, sizeof(resp));
     CHECK(strstr((char *)resp, "200 OK"));
     if (failure == LOCK) {
-      fsw_http(&srv, port, "POST", FSW_DOCS ":beginTransaction", "{}", resp, sizeof(resp));
+      /* Enterprise defaults to optimistic, but these cases require a held read lock. */
+      fsw_http(&srv, port, "POST", FSW_DOCS ":beginTransaction",
+               "{\"options\":{\"readWrite\":{\"concurrencyMode\":\"PESSIMISTIC\"}}}", resp, sizeof(resp));
       const char *json = strstr((char *)resp, "\r\n\r\n");
       CHECK(json && fsc_json_str(femu_slice_from_cstr(json + 4), "transaction", token, sizeof(token)));
       snprintf(body, sizeof(body), "{\"transaction\":\"%s\",\"documents\":[\"" FSW_NAME "/dst/b\"]}", token);

@@ -599,8 +599,23 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_admin_database_lifecycle(
                     &rb) == 200U);
     CHECK(fsc_has(rb, "UpdateDatabaseMetadata") && fsc_has(rb, "\"done\":true"));
     CHECK(fsc_has(rb, "\"deleteProtectionState\":\"DELETE_PROTECTION_DISABLED\"") && fsc_has(rb, "\"concurrencyMode\":\"OPTIMISTIC\""));
+    uint8_t request[128];
+    size_t len = fsc_pb_str(request, 0U, 1U, "projects/p1/databases/life");
+    const char *message = NULL;
+    CHECK(sf_grpc(&c, "BeginTransaction", "Bearer owner", request, len, &message) == 0U);
+    CHECK(c.svc.txs[0].optimistic);
+    const uint8_t options[] = {0x12, 4, 0x1a, 2, 0x10, 2};
+    memcpy(request + len, options, sizeof(options));
+    CHECK(sf_grpc(&c, "BeginTransaction", "Bearer owner", request, len + sizeof(options), &message) == 0U);
+    CHECK(!c.svc.txs[1].optimistic);
     /* Without a mask every field given applies. */
     CHECK(sf2_admin(&c, "PATCH", SF2_DBS "/life", NULL, "owner", "{\"concurrencyMode\":\"PESSIMISTIC\"}", &rb) == 200U);
+    CHECK(c.svc.txs[0].optimistic);
+    request[len + sizeof(options) - 1U] = 1U;
+    CHECK(sf_grpc(&c, "BeginTransaction", "Bearer owner", request, len + sizeof(options), &message) == 0U);
+    CHECK(c.svc.txs[2].optimistic);
+    CHECK(sf_grpc(&c, "BeginTransaction", "Bearer owner", request, len, &message) == 0U);
+    CHECK(!c.svc.txs[3].optimistic);
     CHECK(sf2_admin(&c, "GET", SF2_DBS "/life", NULL, "owner", NULL, &rb) == 200U);
     CHECK(fsc_has(rb, "\"concurrencyMode\":\"PESSIMISTIC\""));
     CHECK(fsc_has(rb, "\"updateTime\":\"2026-") && !fsc_has(rb, "deleteTime"));

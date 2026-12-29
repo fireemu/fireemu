@@ -424,6 +424,13 @@ static bool pb_parse_tx_options_msg(femu_slice_t pb,
           }
           out->retry_tok = femu_svc_arena_dup(arena, femu_slice_from_bytes(pb.ptr + rpf, (size_t)(rpl - rpf)));
           sp = rpl;
+        } else if (sf == 2U && sw == 0U) {
+          uint64_t value = 0U;
+          uint32_t next = 0U;
+          if (FemuPbWire_pb_read_varint64((uint8_t *)(uintptr_t)pb.ptr, lim, sp, pl, &value, &next) != 0U ||
+              !femu_fs_tx_mode_valid(value)) return false;
+          out->concurrency_mode = (uint32_t)value;
+          sp = next;
         } else {
           uint32_t ssn = 0U;
           if (FemuPbWire_pb_skip_payload((uint8_t *)(uintptr_t)pb.ptr, lim, sw, sp, pl, &ssn) != 0U) {
@@ -1595,6 +1602,7 @@ static femu_svc_err_t pb_resolve_read_consistency(femu_services_t *svc,
                                  new_tx_opts->mode_read_only,
                                  proj,
                                  db,
+                                 new_tx_opts->concurrency_mode,
                                  new_tx_opts->is_read_only,
                                  new_tx_opts->has_read_time,
                                  new_tx_opts->read_time_ns,
@@ -2839,7 +2847,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
       return true;
     }
     uint8_t tok32[FEMU_TX_TOKEN_BYTES];
-    femu_svc_err_t be = tx_begin(svc, admin_bypass, opts.mode_read_only, proj, db, opts.is_read_only, opts.has_read_time, opts.read_time_ns, opts.retry_tok, now, tok32);
+    femu_svc_err_t be = tx_begin(svc, admin_bypass, opts.mode_read_only, proj, db, opts.concurrency_mode, opts.is_read_only, opts.has_read_time, opts.read_time_ns, opts.retry_tok, now, tok32);
     if (be != FEMU_SVC_OK) {
       *out_grpc_status = svc_err_to_grpc_code(svc, be, out_grpc_msg);
       return true;

@@ -16,6 +16,14 @@ static inline uint32_t femu_fs_query_explain_mode(bool present, bool flag, bool 
   return flag || text ? 2U : 1U;
 }
 
+/* ListDocuments preserves the single descending name check on both profiles. */
+static inline bool femu_fs_list_index_required(bool strict, size_t count, bool descending, bool name)
+  _ensures(return == ((strict && count > 1) || (count == 1 && descending && name)))
+{
+  if (count == 1U) return descending && name;
+  return strict && count > 1U;
+}
+
 /* The emulator and Enterprise only request the planner for Explain. Strict Standard either rejects or reports missing indexes. */
 static inline uint32_t femu_fs_query_index_policy(bool strict, bool enterprise, bool explain, bool refuse)
   _ensures(return == (!strict || enterprise ? (explain ? 2 : 3) : refuse ? 0 : 1))

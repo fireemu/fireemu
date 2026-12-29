@@ -443,6 +443,9 @@ static FEMU_TEST_NOINLINE void test_fs_assertion_live(void) {
   CHECK(strcasestr(g_wc_resp, allow));
   wc_send(&srv, main_port, "GET", WC_DOCS "/c", "Origin: http://localhost:3000\r\nx-fireemu-assertion-token: wrong\r\n", NULL, 401, "UNAUTHENTICATED");
   CHECK(strcasestr(g_wc_resp, allow));
+  wc_send(&srv, main_port, "GET", WC_DOCS "/c?orderBy=a%20asc,b%20desc", auth, NULL, 200, NULL);
+  wc_send(&srv, port, "GET", WC_DOCS "/c?orderBy=a%20asc,b%20desc", WC_OWNER, NULL, 200, NULL);
+  CHECK(!srv.services.missing_reports && !srv.services.rejected_missing_indexes);
   wc_send(&srv, main_port, "GET", WC_DOCS "/c?orderBy=__name__%20desc", auth, NULL, 200, NULL);
   wc_send(&srv, port, "GET", WC_DOCS "/c?orderBy=__name__%20desc", WC_OWNER, NULL, 200, NULL);
   wc_send(&srv, main_port, "POST", WC_DOCS ":runQuery", auth, query, 200, "readTime");

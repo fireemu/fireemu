@@ -4,6 +4,7 @@
    FEMU_TEST_SUITES_STRICT_FIRESTORE_3 and in test/suites/46-strict-firestore-3.suite. */
 
 #include "femu_fs_index.h"
+#include "femu_fs_query_index.h"
 
 #define FEMU_TEST_SUITES_STRICT_FIRESTORE_3(X) \
   X(test_strict_firestore_3_configured_composite_serves) \
@@ -106,6 +107,14 @@ static bool sf3_error_message(femu_slice_t body, char *out, size_t cap) {
  * index (a ASC, b DESC); with no such index the strict profile refuses it with the console link; the emulator
  * profile serves it either way. */
 static FEMU_TEST_NOINLINE void test_strict_firestore_3_configured_composite_serves(void) {
+  for (unsigned flags = 0U; flags < 8U; ++flags) {
+    bool strict = (flags & 1U) != 0U;
+    bool descending = (flags & 2U) != 0U;
+    bool name = (flags & 4U) != 0U;
+    const bool expected[] = {false, descending && name, strict, strict};
+    for (size_t count = 0U; count < sizeof(expected) / sizeof(*expected); ++count)
+      CHECK(femu_fs_list_index_required(strict, count, descending, name) == expected[count]);
+  }
   static const char k_file[] =
       "{\"indexes\":[{\"collectionGroup\":\"items\",\"queryScope\":\"COLLECTION\",\"fields\":[{\"fieldPath\":\"a\","
       "\"order\":\"ASCENDING\"},{\"fieldPath\":\"b\",\"order\":\"DESCENDING\"}]}],\"fieldOverrides\":[]}";
@@ -116,7 +125,11 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_configured_composite_serv
   CHECK(fsc_has(rb, "\"status\":\"FAILED_PRECONDITION\""));
   CHECK(fsc_has(rb, "The query requires an index. You can create it here: " SF3_LINK));
   CHECK(sf3_run_query(&c, SF3_TWO_ORDERS, &rb) == 400U);
+  c.svc.assertion_firestore = true;
+  CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/items", "orderBy=a,b%20desc", "owner", NULL, &rb) == 200U);
+  c.svc.assertion_firestore = false;
   sf3_configure(&c, k_file);
+  CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/items", "orderBy=a,b%20desc", "owner", NULL, &rb) == 200U);
   CHECK(sf3_run_query(&c, SF3_EQ_THEN_ORDER, &rb) == 200U);
   CHECK(sf3_run_query(&c, SF3_TWO_ORDERS, &rb) == 200U);
   /* A group-scoped index serves a collection query as well (R1 `scopes-and-exemptions#group-scope-composite-for-
@@ -144,6 +157,10 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_configured_composite_serv
   CHECK(sf3_run_query(&c, "{\"from\":[{\"collectionId\":\"items\"}]}", &rb) == 200U);
   /* `missingIndexes: report` serves the query (and only notes it). */
   c.svc.profile.missing_indexes = FEMU_MISSING_INDEXES_REPORT;
+  CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/unconfigured", "orderBy=a,b", "owner", NULL, &rb) == 200U);
+  femu_missing_report_t *report = c.svc.missing_reports;
+  while (report && (!report->fragment || !strstr(report->fragment, "unconfigured"))) report = report->next;
+  CHECK(report && strstr(report->fragment, "\"a\"") && strstr(report->fragment, "\"b\""));
   CHECK(sf3_run_query(&c, SF3_TWO_ORDERS, &rb) == 200U);
   sf_close(&c);
 
