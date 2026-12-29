@@ -1994,7 +1994,7 @@ bool femu_fn_runtime_reset_epoch_and_respawn(femu_fn_runtime_t *rt,
     return false;
   }
   if (wait_for_hello) {
-    if (!rt_wait_for_hello(rt, 60000ULL, serr, sizeof(serr))) return false;
+    if (!rt_wait_for_hello(rt, rt->startup_timeout_ms, true, serr, sizeof(serr))) return false;
   }
   if (!rt_provision_pubsub(rt, serr, sizeof(serr))) return false;
   return true;
@@ -5939,7 +5939,7 @@ femu_fn_runtime_t *femu_fn_runtime_create(femu_server_t *srv,
 
   srv->fn_rt = rt;
   srv->admission_closed_for_startup = true;
-  bool worker_ready = rt_spawn_worker(rt, err_buf, err_cap) && rt_wait_for_hello(rt, 60000ULL, err_buf, err_cap);
+  bool worker_ready = rt_spawn_worker(rt, err_buf, err_cap) && rt_wait_for_hello(rt, rt->startup_timeout_ms, true, err_buf, err_cap);
   if (!worker_ready || !rt_provision_pubsub(rt, err_buf, err_cap)) {
     srv->admission_closed_for_startup = false;
     femu_fn_runtime_destroy(rt);

@@ -16,6 +16,7 @@ import tempfile
 import threading
 import tracemalloc
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools" / "runner-python"))
@@ -29,6 +30,19 @@ try:
     AUTH_EVENTS = hasattr(identity_fn, "on_user_created")
 except ImportError:
     AUTH_EVENTS = False
+
+
+class DiscoveryTimeout(unittest.TestCase):
+    def test_timeout_seconds(self):
+        with patch.dict(os.environ):
+            os.environ.pop("FUNCTIONS_DISCOVERY_TIMEOUT", None)
+            self.assertEqual(reload._discovery_timeout(), 15.0)
+            for value, seconds in [("", 15), ("0", 15), ("01", 15), ("-1", 15), ("abc", 15), ("123ms", 15),
+                                   ("4294967296", 15), ("9" * 5000, 15), ("1\n", 15), ("1\r", 15), ("1\r\n", 15),
+                                   ("1 ", 15), ("1", 1), ("60", 60), ("600", 600), ("9999", 600),
+                                   ("4294967295", 600)]:
+                os.environ["FUNCTIONS_DISCOVERY_TIMEOUT"] = value
+                self.assertEqual(reload._discovery_timeout(), seconds, value)
 
 
 class ClockDeadlines(unittest.TestCase):

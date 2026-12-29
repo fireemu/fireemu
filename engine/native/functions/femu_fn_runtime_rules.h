@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 #include "pal.h"
+#include "femu_svc_decimal.h"
 
 _include_pulse(FemuFnRtSpec,
   let rec grow (c need: int) : Tot int (decreases (if c > 0 && c < need then need - c else 0)) =
@@ -785,6 +786,41 @@ static inline bool femu_fn_rt_attempts_override(uint32_t max_attempts, bool retr
   _ensures(return == (max_attempts > 0 && retry_enabled && kind != 7))
 {
   return max_attempts > 0U && retry_enabled && kind != 7U;
+}
+
+/* Canonical positive uint32 seconds converted to milliseconds. */
+static inline uint32_t femu_fn_rt_discovery_ms(_array const uint8_t *s, size_t len)
+  _requires(len <= s._length)
+  _ensures(return <= 600000)
+  _ensures((len > 0 && s[0] != 48 && _forall(size_t j, j < len ==> FEMU_SVC_DIGIT(s[j])) &&
+            FEMU_SVC_DECIMAL(s, 0, len) <= 4294967295U) ==>
+           return == (FEMU_SVC_DECIMAL(s, 0, len) > 600 ? 600000 : FEMU_SVC_DECIMAL(s, 0, len) * 1000))
+  _ensures((len == 0 || s[0] == 48 || !(_forall(size_t j, j < len ==> FEMU_SVC_DIGIT(s[j])) &&
+            FEMU_SVC_DECIMAL(s, 0, len) <= 4294967295U)) ==> return == 0)
+{
+  uint64_t secs = 0U;
+  if (len == 0U || s[0] == 48U) return 0U;
+  if (!femu_svc_decimal_bounded(s, 0U, len, 4294967295U, &secs)) return 0U;
+  return secs > 600U ? 600000U : (uint32_t)secs * 1000U;
+}
+
+/* Preserve the daemon default and let an explicit supervisor timeout report first. */
+static inline uint32_t femu_fn_rt_outer_startup_ms(uint32_t ms, bool supervised)
+  _requires(ms <= 600000)
+  _ensures(return == (ms == 0 ? 60000 : (supervised ? ms + 5000 : ms)))
+  _ensures(return <= 605000)
+{
+  if (ms == 0U) return 60000U;
+  return supervised ? ms + 5000U : ms;
+}
+
+/* Allow sequential isolated workers while bounding repeated progress reports. */
+static inline uint64_t femu_fn_rt_startup_ms(uint64_t ms, uint64_t elapsed)
+  _requires(ms <= 605000)
+  _ensures(return == (elapsed >= 15 * ms ? 16 * ms : elapsed + ms))
+{
+  if (elapsed >= 15ULL * ms) return 16ULL * ms;
+  return elapsed + ms;
 }
 
 /* The runner's report of callable App Check support when App Check is served (`served`): 0 nothing to refuse,

@@ -342,6 +342,14 @@ def _worker_specs(functions):
     return workers.values()
 
 
+def _discovery_timeout():
+    value = os.environ.get("FUNCTIONS_DISCOVERY_TIMEOUT", "")
+    if not re.fullmatch(r"[1-9][0-9]{0,9}", value):
+        return 15.0
+    secs = int(value)
+    return 15.0 if secs > 0xFFFFFFFF else float(min(secs, 600))
+
+
 def supervise(args):
     index = args.index("--source") + 1
     source = Path(args[index]).resolve(strict=True)
@@ -567,7 +575,16 @@ def supervise(args):
         candidate.launches[name] = command, env
         worker = spawn(command, env, candidate.root)
         candidate.workers[name] = worker
-        hello = receive(("hello",), worker)
+        if diagnostics:
+            writer.write({"type": "python:starting"})
+        startup_timeout = _discovery_timeout()
+        try:
+            hello = receive(("hello",), worker, timeout=startup_timeout)
+        except queue.Empty as exc:
+            raise RuntimeError(
+                f"Python discovery timed out after {round(startup_timeout * 1000)}ms "
+                "(set FUNCTIONS_DISCOVERY_TIMEOUT in seconds to increase)"
+            ) from exc
         if "revision" in clock:
             # A clock change may have arrived while the SDK was importing the codebase.
             FrameWriter(worker.stdin).write({**launch_clock(), "type": "clock:set", "invocationId": "clk-ready"})

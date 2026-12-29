@@ -457,6 +457,24 @@ static FEMU_TEST_NOINLINE void test_cov_fn_rt_rules_bytes_and_http(void) {
 /* --- Suite 2: femu_fn_runtime_rules.h (worker, dispatch, events, tasks) --- */
 
 static FEMU_TEST_NOINLINE void test_cov_fn_rt_rules_worker_and_dispatch(void) {
+  static const struct { const char *text; uint32_t ms; } cases[] = {
+    {NULL, 0}, {"", 0}, {"0", 0}, {"-1", 0}, {"abc", 0}, {"123ms", 0},
+    {"01", 0}, {"1\n", 0}, {"1\r\n", 0}, {"1\r", 0}, {"1 ", 0},
+    {"4294967296", 0}, {"18446744073709551616", 0}, {"1", 1000}, {"60", 60000},
+    {"599", 599000}, {"600", 600000}, {"601", 600000}, {"9999", 600000}, {"4294967295", 600000},
+  };
+  for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+    const char *text = cases[i].text;
+    uint32_t ms = femu_fn_rt_discovery_ms((const uint8_t *)(text ? text : ""), text ? strlen(text) : 0U);
+    CHECK(ms == cases[i].ms);
+    CHECK(femu_fn_rt_outer_startup_ms(ms, false) == (ms ? ms : 60000U));
+    CHECK(femu_fn_rt_outer_startup_ms(ms, true) == (ms ? ms + 5000U : 60000U));
+  }
+  CHECK(femu_fn_rt_startup_ms(1000, 900) == 1900);
+  CHECK(femu_fn_rt_startup_ms(1000, 4800) == 5800);
+  CHECK(femu_fn_rt_startup_ms(1000, 14999) == 15999);
+  CHECK(femu_fn_rt_startup_ms(1000, 15000) == 16000);
+  CHECK(femu_fn_rt_startup_ms(605000, UINT64_MAX) == 9680000);
   CHECK(femu_fn_rt_abort_plan(true, true, true) == 1U);
   CHECK(femu_fn_rt_abort_plan(false, true, false) == 14U);
   CHECK(femu_fn_rt_abort_plan(false, false, true) == 9U);

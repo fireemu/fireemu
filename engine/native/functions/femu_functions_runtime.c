@@ -454,6 +454,8 @@ struct femu_fn_runtime {
   uint64_t next_blocking_req_id;
   uint64_t blocking_ids[64];
   bool shutting_down;
+  uint32_t startup_timeout_ms;
+  bool startup_progress;
   bool startup_failed;
   char startup_err[FEMU_FN_STARTUP_ERROR_CAP];
   /* The first error the worker logged over its frames before `hello`. */
@@ -1159,11 +1161,12 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
     return false;
   }
   size_t ecnt = 0U;
+  pid_t pid = -1;
   int spawn_error = 0;
 
   static const char *const k_host_allow[] = {
       "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE",
-      "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+      "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "FUNCTIONS_DISCOVERY_TIMEOUT",
   };
   if (rt->is_python) {
     const char *path = getenv("PATH");
@@ -1327,7 +1330,7 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
     snprintf(fixed_vars[n_fixed++], 512U, "FIREBASE_LOGGING_EMULATOR_HOST=%s", rt->srv->logging_addr);
   for (size_t i = 0U; i < n_fixed; i++) {
     char *entry = strdup(fixed_vars[i]);
-    if (!entry) goto env_failed;
+    if (!entry) goto release_env;
     envp[ecnt++] = entry;
   }
 
@@ -1342,7 +1345,7 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
   for (size_t i = 0U; !rt->is_python && i < rt->user_env.count; i++) {
     const femu_fn_env_entry_t *e = &rt->user_env.entries[i];
     size_t len = strlen(e->key);
-    if (rt_daemon_route(e->key, len)) continue;
+    if (rt_daemon_route(e->key, len) || !strcmp(e->key, "FUNCTIONS_DISCOVERY_TIMEOUT")) continue;
     bool fixed = false;
     for (size_t j = 0; j < n_fixed; ++j) {
       if (!strncmp(fixed_vars[j], e->key, len) && fixed_vars[j][len] == '=') {
@@ -1398,10 +1401,10 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
         name += width;
         if (*name) ++name;
       }
-      /* Secrets travel separately to the runner. Never fill their names with host values. */
+      /* Secrets travel separately to the runner. The host-only discovery setting cannot be a secret. */
       for (size_t j = 0; allowed && j < rt->user_env.count; ++j) {
         const femu_fn_env_entry_t *item = &rt->user_env.entries[j];
-        if (item->is_secret && strlen(item->key) == len && !memcmp(item->key, entry, len)) allowed = false;
+        if (item->is_secret && strcmp(item->key, "FUNCTIONS_DISCOVERY_TIMEOUT") && strlen(item->key) == len && !memcmp(item->key, entry, len)) allowed = false;
       }
       if (!femu_fn_worker_allow_host(allowed, rt->is_python, timezone)) continue;
     } else {
@@ -1416,31 +1419,32 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
       if (!strncmp(envp[j], entry, len + 1U)) { present = true; break; }
     if (present) continue;
     char *copy = strdup(entry);
-    if (!copy) goto env_failed;
+    if (!copy) goto release_env;
     has_timezone |= timezone;
     envp[ecnt++] = copy;
   }
-  if (!has_timezone && !(envp[ecnt++] = strdup("TZ=UTC"))) goto env_failed;
+  if (!has_timezone && !(envp[ecnt++] = strdup("TZ=UTC"))) goto release_env;
   envp[ecnt] = NULL;
 
-  pid_t pid = femu_spawn(executable, argv_exec, envp, rt->functions_dir, p_in[0], p_out[1], p_err[1]);
+  const char *timeout = getenv("FUNCTIONS_DISCOVERY_TIMEOUT");
+  if (!timeout) timeout = "";
+  uint32_t discovery_ms = femu_fn_rt_discovery_ms((const uint8_t *)timeout, strlen(timeout));
+  rt->startup_timeout_ms = femu_fn_rt_outer_startup_ms(discovery_ms, rt->is_python || rt->supervise_sources);
+  pid = femu_spawn(executable, argv_exec, envp, rt->functions_dir, p_in[0], p_out[1], p_err[1]);
+  spawn_error = errno;
+release_env:
+  for (size_t i = 0U; i < ecnt; i++) free(envp[i]);
+  free(envp);
   if (pid < 0) {
-    spawn_error = errno;
-  env_failed:
     if (err_buf && err_cap > 0U) {
       if (spawn_error) snprintf(err_buf, err_cap, "worker spawn failed (os error %d)", spawn_error);
       else snprintf(err_buf, err_cap, "worker environment or spawn failed");
     }
-    for (size_t i = 0U; i < ecnt; i++) free(envp[i]);
-    free(envp);
     close(p_in[0]); close(p_in[1]);
     close(p_out[0]); close(p_out[1]);
     close(p_err[0]); close(p_err[1]);
     return false;
   }
-
-  for (size_t i = 0U; i < ecnt; i++) free(envp[i]);
-  free(envp);
 
   close(p_in[0]);
   close(p_out[1]);
@@ -2185,7 +2189,7 @@ static void rt_append_environment(femu_fn_runtime_t *rt, fn_dynbuf_t *frame, con
     for (size_t i = 0; i < env->count; ++i) {
       const femu_fn_env_entry_t *e = &env->entries[i];
       size_t key_len = strlen(e->key);
-      if (e->is_secret != secret || rt_daemon_route(e->key, key_len) ||
+      if (e->is_secret != secret || !strcmp(e->key, "FUNCTIONS_DISCOVERY_TIMEOUT") || rt_daemon_route(e->key, key_len) ||
           femu_fn_rt_bytes_eq((const uint8_t *)e->key, key_len, RT_LIT("PYTHONPATH")) ||
           femu_fn_rt_bytes_eq((const uint8_t *)e->key, key_len, RT_LIT("VIRTUAL_ENV"))) continue;
       /* Discovery runs after this environment is released. Retain only ordinary key names. */
@@ -2346,10 +2350,20 @@ static void rt_reload_rejection(femu_fn_runtime_t *rt, size_t index, femu_slice_
   fn_db_free(&quoted);
 }
 
+static void rt_startup_note(femu_fn_runtime_t *rt, const char *text, size_t len) {
+  size_t used = strlen(rt->startup_err);
+  size_t copy = femu_fn_rt_startup_err_copy_len(used, sizeof(rt->startup_err), len);
+  if (copy == 0U) return;
+  if (used > 0U) rt->startup_err[used++] = '\n';
+  memcpy(rt->startup_err + used, text, copy);
+  rt->startup_err[used + copy] = '\0';
+}
+
 /* The supervisor inherits only daemon-owned variables. Rebuild dotenv for each immutable generation. */
 static void rt_python_refresh(femu_fn_runtime_t *rt, const femu_json_val_t *request) {
   const femu_json_val_t *failure = femu_json_object_get(request, femu_slice_from_cstr("failure"));
   if (failure && failure->kind == FEMU_JSON_STRING) {
+    if (!rt->hello_received) rt_startup_note(rt, (const char *)failure->u.str_val.ptr, failure->u.str_val.len);
     if (rt->is_python) {
       rt_reload_rejection(rt, 0U, failure->u.str_val);
     } else if (rt->supervise_sources) {
@@ -2477,6 +2491,7 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
   femu_slice_t mtype = jtype->u.str_val;
 
   if (rt->supervise_sources && femu_slice_eq(mtype, femu_slice_from_cstr("sources:refresh"))) {
+    rt->startup_progress = true;
     rt_source_plan(rt);
     femu_arena_destroy(&arena);
     return;
@@ -2507,6 +2522,7 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
   }
   bool planning = !rt->hello_received && femu_slice_eq(mtype, femu_slice_from_cstr("isolation:discovery")) &&
                   femu_function_workers(rt->srv->services.profile.functions_isolation_function, rt->runner_argv != NULL);
+  rt->startup_progress |= planning || (rt->is_python && femu_slice_eq(mtype, femu_slice_from_cstr("python:starting")));
   if (planning || femu_slice_eq(mtype, femu_slice_from_cstr("hello"))) {
     const femu_json_val_t *jport = femu_json_object_get(&root, femu_slice_from_cstr("httpPort"));
     const femu_json_val_t *jman = femu_json_object_get(&root, femu_slice_from_cstr("manifest"));
@@ -2621,6 +2637,7 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
     const femu_json_val_t *alive = femu_json_object_get(&root, femu_slice_from_cstr("alive"));
     bool given = jpid && jpid->kind == FEMU_JSON_INT64;
     if (femu_fn_rt_pid_value(given, given ? jpid->u.int64_val : 0) && alive && alive->kind == FEMU_JSON_BOOL) {
+      rt->startup_progress |= alive->u.bool_val;
       int32_t pgid = jpid->u.int64_val;
       size_t held = femu_fn_rt_find_group(rt->detached_pgids, rt->detached_pgid_count, pgid);
       size_t capacity = sizeof(rt->detached_pgids) / sizeof(rt->detached_pgids[0]);
@@ -2631,6 +2648,7 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
     const femu_json_val_t *name = femu_json_object_get(&root, femu_slice_from_cstr("name"));
     const femu_json_val_t *alive = femu_json_object_get(&root, femu_slice_from_cstr("alive"));
     bool isolated = femu_function_workers(rt->srv->services.profile.functions_isolation_function, rt->runner_argv != NULL);
+    rt->startup_progress |= alive && alive->kind == FEMU_JSON_BOOL && alive->u.bool_val;
     uint32_t report = femu_fn_rt_worker_report(rt->hello_received, isolated, name && name->kind == FEMU_JSON_STRING,
                                                alive && alive->kind == FEMU_JSON_BOOL, rt->is_python);
     if (report != 0U) {
@@ -2881,6 +2899,7 @@ static bool rt_replace_node(femu_fn_runtime_t *rt) {
   rt->startup_err[0] = '\0';
   if (verdict == 2U) snprintf(rt->startup_err, sizeof rt->startup_err, "node executable not found in PATH");
   if (verdict == 2U || !rt_spawn_worker(rt, rt->startup_err, sizeof rt->startup_err)) rt->startup_failed = true;
+  else rt->startup_progress = true;
   return true;
 }
 
@@ -2942,15 +2961,6 @@ static void rt_recover_after_worker_death(femu_fn_runtime_t *rt, const char *rea
 }
 
 /* Add one line to the startup error, as far as it fits. */
-static void rt_startup_note(femu_fn_runtime_t *rt, const char *text, size_t len) {
-  size_t used = strlen(rt->startup_err);
-  size_t copy = femu_fn_rt_startup_err_copy_len(used, sizeof(rt->startup_err), len);
-  if (copy == 0U) return;
-  if (used > 0U) rt->startup_err[used++] = '\n';
-  memcpy(rt->startup_err + used, text, copy);
-  rt->startup_err[used + copy] = '\0';
-}
-
 /* Say how the worker ended before `hello`, then what to do about it, what it logged and its stderr. */
 static void rt_startup_exit(femu_fn_runtime_t *rt) {
   /* The pipe closes a moment before the process can be reaped. rt_stop_worker tolerates a reaped worker. */
@@ -3166,10 +3176,11 @@ bool femu_fn_test_python_hellos(const char **frames, size_t count, bool timers, 
 void (*femu_fn_test_wait_deadline)(int fd, uint64_t *deadline);
 #endif
 
-static bool rt_wait_for_hello(femu_fn_runtime_t *rt, uint64_t timeout_ms, char *err_buf, size_t err_cap) {
+static bool rt_wait_for_hello(femu_fn_runtime_t *rt, uint64_t timeout_ms, bool allow_extend, char *err_buf, size_t err_cap) {
   /* A reset can pump an HTTP request from the very worker whose hello we await. */
   bool was_waiting = rt->waiting_recovery;
   rt->waiting_recovery = true;
+  rt->startup_progress = false;
   uint64_t started = rt_mono_ms();
   uint64_t deadline = started + timeout_ms;
 #ifdef FEMU_TEST_ALLOC_COUNTERS
@@ -3179,6 +3190,10 @@ static bool rt_wait_for_hello(femu_fn_runtime_t *rt, uint64_t timeout_ms, char *
     /* A sibling can hold the reactor past the deadline with our hello already in the pipe. */
     rt_on_stdout_readable(rt);
     rt_on_stderr_readable(rt);
+    if (allow_extend && rt->startup_progress) {
+      rt->startup_progress = false;
+      deadline = started + femu_fn_rt_startup_ms(timeout_ms, rt_mono_ms() - started);
+    }
     if (rt->restart_paused || !femu_fn_rt_hello_wait(rt_is_stopping(rt), rt->hello_received, rt->startup_failed, rt_mono_ms() < deadline)) break;
     /* Admission is closed during startup, so a waiting client keeps its listener readable and the event
      * loop would return at once. Sleep on the worker's pipes instead, then let the server notice a stop
@@ -3196,11 +3211,15 @@ static bool rt_wait_for_hello(femu_fn_runtime_t *rt, uint64_t timeout_ms, char *
   if (!rt->hello_received) {
     if (err_buf && err_cap > 0U) {
       uint32_t cause = femu_fn_rt_hello_failure(rt_is_stopping(rt), rt->startup_err[0] != '\0');
-      snprintf(err_buf,
-               err_cap,
-               "%s",
-               cause == 0U ? "server stop requested while waiting for Node worker hello"
-                           : (cause == 1U ? rt->startup_err : "timed out waiting for Node worker hello"));
+      if (cause == 0U || cause == 1U)
+        snprintf(err_buf, err_cap, "%s", cause == 0U ? "server stop requested while waiting for Node worker hello" : rt->startup_err);
+      else if (allow_extend)
+        snprintf(err_buf, err_cap, "timed out waiting for Functions worker hello (stage timeout %llums, elapsed %llums) "
+                 "(set FUNCTIONS_DISCOVERY_TIMEOUT in seconds to increase)",
+                 (unsigned long long)timeout_ms, (unsigned long long)(rt_mono_ms() - started));
+      else
+        snprintf(err_buf, err_cap, "timed out waiting for Functions worker recovery after %llums",
+                 (unsigned long long)(rt_mono_ms() - started));
     }
     return false;
   }

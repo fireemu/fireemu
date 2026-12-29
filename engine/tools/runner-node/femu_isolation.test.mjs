@@ -7,7 +7,35 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { createServer, request } from "node:http";
 import { spawn, spawnSync } from "node:child_process";
-import { RestartBudget, rawHeadersObject, signature, supervise } from "./femu_isolation.mjs";
+import { discoveryTimeoutMs, RestartBudget, rawHeadersObject, signature, supervise } from "./femu_isolation.mjs";
+
+test("discovery timeout accepts bounded decimal seconds", () => {
+  for (const value of ["", "0", "01", "-1", "abc", "123ms", "1\n", "1\r", "1\r\n", "1 ", 1, "4294967296", "9".repeat(5000)]) {
+    assert.equal(discoveryTimeoutMs(value), 15000);
+  }
+  assert.equal(discoveryTimeoutMs("1"), 1000);
+  assert.equal(discoveryTimeoutMs("60"), 60000);
+  assert.equal(discoveryTimeoutMs("600"), 600000);
+  assert.equal(discoveryTimeoutMs("9999"), 600000);
+  assert.equal(discoveryTimeoutMs("4294967295"), 600000);
+});
+
+test("a silent worker times out at FUNCTIONS_DISCOVERY_TIMEOUT", async t => {
+  const previous = process.env.FUNCTIONS_DISCOVERY_TIMEOUT;
+  t.after(() => {
+    if (previous === undefined) delete process.env.FUNCTIONS_DISCOVERY_TIMEOUT;
+    else process.env.FUNCTIONS_DISCOVERY_TIMEOUT = previous;
+  });
+  process.env.FUNCTIONS_DISCOVERY_TIMEOUT = "1";
+  const start = performance.now();
+  await assert.rejects(supervise({
+    Reader: TestReader, send: () => {}, localSecrets: new Map(), admitted: () => true,
+    spawnImpl: () => spawn(process.execPath, ["-e", "process.stdin.resume()"], { stdio: "pipe" }),
+    stdin: new PassThrough(), exit: () => {}, onSigterm: () => {},
+  }), { message: "Functions worker startup timed out after 1000ms (set FUNCTIONS_DISCOVERY_TIMEOUT in seconds to increase)" });
+  const elapsed = performance.now() - start;
+  assert.ok(elapsed >= 950 && elapsed < 3000, String(elapsed));
+});
 
 function encodeFrame(msg) {
   const text = JSON.stringify(msg);

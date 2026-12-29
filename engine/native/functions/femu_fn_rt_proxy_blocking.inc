@@ -822,7 +822,7 @@ static const char *const k_html_entities[] = {"", "&amp;", "&lt;", "&gt;", "&quo
 
 static bool rt_http_recovering(femu_fn_runtime_t *rt) {
   if (femu_function_wait_recovery(rt->ever_discovered && rt->worker_pid > 0, rt->hello_received, rt->waiting_recovery)) {
-    (void)rt_wait_for_hello(rt, 5000ULL, NULL, 0U);
+    (void)rt_wait_for_hello(rt, 5000ULL, false, NULL, 0U);
   }
   return rt->recovering;
 }
@@ -1691,7 +1691,7 @@ static bool rt_cb_auth_blocking(void *ctx,
       }
       if (rt->worker_pid > 0) {
         rt->active_blocking_count++;
-        (void)rt_wait_for_hello(rt, 5000ULL, serr, sizeof(serr));
+        (void)rt_wait_for_hello(rt, 5000ULL, false, serr, sizeof(serr));
         rt->active_blocking_count--;
       }
     }

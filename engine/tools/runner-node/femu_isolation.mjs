@@ -7,6 +7,13 @@ import { isDeepStrictEqual } from "node:util";
 import { createServer, request } from "node:http";
 import { connect } from "node:net";
 
+export function discoveryTimeoutMs(value = process.env.FUNCTIONS_DISCOVERY_TIMEOUT) {
+  if (typeof value !== "string" || value.length > 10 || value.includes("\n") || value.includes("\r") ||
+      !/^[1-9][0-9]*$/.test(value)) return 15000;
+  const secs = Number(value);
+  return secs > 0xffffffff ? 15000 : Math.min(secs, 600) * 1000;
+}
+
 // Use nanosecond timestamps and file identities to notice rapid writes and atomic renames.
 async function fingerprint(base) {
   const entries = [];
@@ -311,9 +318,10 @@ export async function supervise({
       write: (msg, raw) => child.stdin.write(frame(msg, base?.python ? raw : undefined)),
     };
     workers.set(key, worker);
+    const startupTimeoutMs = discoveryTimeoutMs();
     const deadline = setTimeout(() => {
-      fail(new Error("Functions worker startup timed out"));
-    }, 15000);
+      fail(new Error(`Functions worker startup timed out after ${startupTimeoutMs}ms (set FUNCTIONS_DISCOVERY_TIMEOUT in seconds to increase)`));
+    }, startupTimeoutMs);
     let exitDrainTimer = null;
     const fail = error => {
       if (worker.failed) return;
