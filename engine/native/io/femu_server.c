@@ -221,6 +221,7 @@ static inline uint32_t server_rbuf_append_action(size_t roff, size_t rlen, size_
 #include "femu_h2_rest.h"
 #include "femu_server_decide.h"
 #include "femu_fs_assertion_gate.h"
+#include "femu_pb_groups.h"
 #include "femu_fs_webchannel.h"
 #include "femu_referer.h"
 #include "femu_diagnostic_policy.h"
@@ -3704,6 +3705,8 @@ static void abort_active_h2_bidi_streams(femu_server_t *srv, const femu_conn_t *
     bool touched = false;
     for (size_t si = 0U; si < oc->h2_stream_slots && oc->active; si++) {
       femu_h2_stream_t *ost = &oc->h2_streams[si];
+      /* Assertion Write owns no database state. Check its generation on the next message. */
+      if (ost->active && ost->assertion_firestore && ost->is_bidi && !ost->bidi_is_listen && !ost->route) continue;
       if (femu_fs_assertion_cancel(ost->active, ost->assertion_firestore, ost->resp_waiting_window,
                                    ost->assertion_generation, srv->assertion_generation)) {
         uint32_t sid = ost->sid;
@@ -3972,6 +3975,39 @@ static void process_bidi_stream_data(femu_server_t *srv, femu_conn_t *c, femu_h2
                                              &gmsg,
                                              &framed,
                                              &framed_len, &sink);
+    } else if (st->assertion_firestore) {
+      /* Never open a store-backed Write stream. Only inspect top-level WriteRequest fields. */
+      if (st->assertion_generation != srv->assertion_generation) {
+        close_bidi_stream_with_status(srv, c, st, FEMU_GRPC_UNAUTHENTICATED, "Expired Firestore assertion token");
+        return;
+      }
+      uint8_t *request = st->data_buf + 5U;
+      uint32_t pos = 0U, field = 0U;
+      bool decoded = true;
+      while (!st->assertion_write_handshaken && pos < mlen) {
+        uint32_t payload;
+        uint8_t wire;
+        decoded = femu_pb_tag(request, mlen, pos, mlen, &field, &wire, &payload) == 0U;
+        if (!decoded || field == 3U) break;
+        decoded = femu_pb_skip(request, mlen, wire, payload, mlen, &pos) == 0U;
+        if (!decoded) break;
+      }
+      if (!femu_fs_assertion_handshake(st->assertion_write_handshaken, decoded, field == 3U)) {
+        ++srv->services.strict_divergences.assertion_port_write;
+        close_bidi_stream_with_status(srv, c, st, FEMU_GRPC_FAILED_PRECONDITION, FEMU_FS_ASSERTION_ERROR);
+        return;
+      }
+      static const uint8_t response[] = "\x0a\x0c" "assertion-ro" "\x12\x01\x0a";
+      framed_len = 5U + sizeof(response) - 1U;
+      framed = malloc(framed_len);
+      if (!framed) {
+        close_bidi_stream_with_status(srv, c, st, FEMU_GRPC_INTERNAL, "Out of memory");
+        return;
+      }
+      femu_grpc_write_frame_header(framed, 0U, (uint32_t)(sizeof(response) - 1U));
+      memcpy(framed + 5U, response, sizeof(response) - 1U);
+      st->assertion_write_handshaken = true;
+      gstatus = FEMU_GRPC_OK;
     } else {
       tx_wait_saved_t tx_saved = tx_wait_prepare(srv, &st->tx_wait_owner, &st->tx_wait_deadline_ms, &st->tx_wait_virtual_start);
       bool previous_worker = srv->services.worker_firestore;
@@ -4503,9 +4539,10 @@ static bool complete_h2_stream_headers(femu_server_t *srv, femu_conn_t *c, femu_
     }
     return c->active;
   }
-  /* Reject before opening a bidi stream or entering the Admin dispatcher. */
-  if (!femu_fs_assertion_route(st->assertion_firestore, FEMU_FS_ASSERTION_GRPC(hdrs.path) != 0U,
-                               FEMU_FS_ASSERTION_MATCH(hdrs.path, "/google.firestore.v1.Firestore/Listen"))) {
+  /* Reject unary mutations before dispatch. Write has a rejection-only handshake. */
+  bool is_listen = false, is_write = false;
+  bool firestore_bidi = femu_services_grpc_classify_bidi(hdrs.path, &is_listen, &is_write);
+  if (!femu_fs_assertion_route(st->assertion_firestore, FEMU_FS_ASSERTION_GRPC(hdrs.path) != 0U, firestore_bidi)) {
     ++srv->services.strict_divergences.assertion_port_write;
     send_trailers_only_and_close_stream(srv, c, st, FEMU_GRPC_FAILED_PRECONDITION, FEMU_FS_ASSERTION_ERROR);
     return c->active;
@@ -4575,7 +4612,8 @@ static bool complete_h2_stream_headers(femu_server_t *srv, femu_conn_t *c, femu_
 
   const femu_grpc_stream_route_t *route =
       femu_product_port_stream_route(srv, c, femu_slice_from_bytes((const uint8_t *)st->path, st->path_len));
-  if (route != NULL) {
+  bool fs_stream = c->product_port == 0U && firestore_bidi;
+  if (route != NULL || fs_stream) {
     if (st->method_len != 4U || memcmp(st->method, "POST", 4U) != 0) {
       send_trailers_only_and_close_stream(srv, c, st, FEMU_GRPC_UNIMPLEMENTED, "gRPC requires :method POST");
       return c->active;
@@ -4584,6 +4622,8 @@ static bool complete_h2_stream_headers(femu_server_t *srv, femu_conn_t *c, femu_
       send_trailers_only_and_close_stream(srv, c, st, FEMU_GRPC_INTERNAL, "invalid content-type");
       return c->active;
     }
+  }
+  if (route != NULL) {
     uint32_t ostatus = FEMU_GRPC_INTERNAL;
     const char *omsg = "Internal error";
     void *state = NULL;
@@ -4603,17 +4643,7 @@ static bool complete_h2_stream_headers(femu_server_t *srv, femu_conn_t *c, femu_
     return c->active;
   }
 
-  bool is_listen = false, is_write = false;
-  if (c->product_port == 0U && femu_services_grpc_classify_bidi(
-          femu_slice_from_bytes((const uint8_t *)st->path, st->path_len), &is_listen, &is_write)) {
-    if (st->method_len != 4U || memcmp(st->method, "POST", 4U) != 0) {
-      send_trailers_only_and_close_stream(srv, c, st, FEMU_GRPC_UNIMPLEMENTED, "gRPC requires :method POST");
-      return c->active;
-    }
-    if (!is_valid_grpc_content_type(st->content_type, st->content_type_len)) {
-      send_trailers_only_and_close_stream(srv, c, st, FEMU_GRPC_INTERNAL, "invalid content-type");
-      return c->active;
-    }
+  if (fs_stream) {
     st->is_bidi = true;
     st->bidi_is_listen = is_listen;
     if (is_listen) {
@@ -4628,7 +4658,7 @@ static bool complete_h2_stream_headers(femu_server_t *srv, femu_conn_t *c, femu_
                                        femu_slice_from_bytes((const uint8_t *)st->auth_hdr, st->auth_hdr_len),
                                        femu_slice_from_cstr(srv->project_id),
                                        femu_vclock_sample(&srv->clock, os_monotonic_ns()), &srv->scratch_arena);
-    } else {
+    } else if (!st->assertion_firestore) {
       st->write_state = femu_services_write_stream_create(&srv->services);
       if (st->write_state == NULL) {
         send_trailers_only_and_close_stream(srv, c, st, FEMU_GRPC_INTERNAL, "Out of memory");

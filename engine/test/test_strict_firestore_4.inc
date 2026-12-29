@@ -2468,7 +2468,9 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_session_signed_tokens(voi
   CHECK(sf4_get(&c, NULL, "authed/x") == 403U && sf4_get(&c, NULL, "open/x") == 404U);
 
   /* Refused tokens. */
+  uint64_t expired_before = c.svc.strict_divergences.auth_expired_token;
   CHECK(sf4_get_as(&c, expired, "open/x", &rb) == 401U);
+  CHECK(c.svc.strict_divergences.auth_expired_token == expired_before + 1U);
   CHECK(sf4_get_as(&c, other_project, "open/x", &rb) == 403U);
   CHECK(rb.len > 0U && rb.ptr[0] == '{');
   femu_slice_t expired_other_project;

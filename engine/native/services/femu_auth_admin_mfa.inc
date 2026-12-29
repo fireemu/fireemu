@@ -2156,7 +2156,7 @@ static bool auth_session_cookie_payload(const femu_json_val_t *claims,
 }
 
 /* Re-issues a verified session's claims as an unsigned session cookie valid for 5 minutes to 2 weeks. */
-static bool auth_create_session_cookie(const femu_services_t *svc,
+static bool auth_create_session_cookie(femu_services_t *svc,
                                        const femu_json_val_t *jb,
                                        femu_slice_t project_id,
                                        femu_i128_t now,
@@ -3399,7 +3399,7 @@ static bool auth_emulator_totp_codes(const femu_services_t *svc,
 /* The session of an enrollment request (`verify_enrollment_session`) or of a withdrawal
  * (`verify_honouring_legacy`): the account and the first factor its token names. The enrollment routes refuse a
  * missing token as an invalid one. NULL when it holds; "" when out of memory. */
-static const char *auth_mfa_session(const femu_services_t *svc,
+static const char *auth_mfa_session(femu_services_t *svc,
                                     femu_slice_t project,
                                     const femu_json_val_t *jb,
                                     bool missing_is_invalid,

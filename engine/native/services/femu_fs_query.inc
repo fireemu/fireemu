@@ -3487,7 +3487,7 @@ static femu_svc_err_t fs_index_gate(femu_services_t *svc,
   uint32_t refusal = femu_fs_query_index_refusal(p->kind, explain);
   if (refusal == 0U) return FEMU_SVC_OK;
   if (svc->rejected_missing_indexes++ == 0)
-    fprintf(stderr, "note: FAILED_PRECONDITION: missing Firestore index; re-run with --write-missing-indexes to record missing indexes.%s%s\n",
+    fprintf(stderr, "note: FAILED_PRECONDITION: missing Firestore index; re-run with --write-missing-indexes to record missing indexes.%s%s For standalone fireemu exec use --firestore-assertion-port --firestore-assertion-env.\n",
             svc->profile.firestore_assertion_port
                 ? " Add application indexes to firestore.indexes.json. For test-only queries use the assertion port (world.firestore.assertAddress)."
                 : "",
@@ -4453,7 +4453,10 @@ static bool fs_extract_bearer_verified(femu_services_t *svc,
     if (!auth_session_token_caller(svc, true, tok, project, now, FS_TOKEN_EXPIRY_LEEWAY_SECS, arena, out_auth, &verdict,
                                    NULL, out_signed_result)) {
       claims = out_signed_result->decoded ? &out_signed_result->claims : NULL;
-      if (verdict == FEMU_BEARER_EXPIRED) *out_err = fs_fail(svc, FEMU_SVC_ERR_UNAUTHENTICATED, kFsExpiredCredentials);
+      if (verdict == FEMU_BEARER_EXPIRED) {
+        if (!probe && svc->profile.kind == FEMU_PROFILE_STRICT) ++svc->strict_divergences.auth_expired_token;
+        *out_err = fs_fail(svc, FEMU_SVC_ERR_UNAUTHENTICATED, kFsExpiredCredentials);
+      }
       goto refused;
     }
     svc->fs_err_detail = NULL;
@@ -4536,7 +4539,10 @@ static bool fs_extract_bearer_verified(femu_services_t *svc,
                       femu_base64url_decode(femu_slice_from_bytes(tok.ptr, first), arena, &raw) == FEMU_CRYPTO_OK &&
                       femu_slice_eq(raw, femu_slice_from_cstr("{\"alg\":\"none\",\"type\":\"JWT\"}"));
     if (!femu_fs_mock_allowed(permitted, shape, sdk_header, aud_ok, sub_ok)) {
-      if (expired) *out_err = fs_fail(svc, FEMU_SVC_ERR_UNAUTHENTICATED, kFsExpiredCredentials);
+      if (expired) {
+        if (!probe && svc->profile.kind == FEMU_PROFILE_STRICT) ++svc->strict_divergences.auth_expired_token;
+        *out_err = fs_fail(svc, FEMU_SVC_ERR_UNAUTHENTICATED, kFsExpiredCredentials);
+      }
       return false;
     }
   }

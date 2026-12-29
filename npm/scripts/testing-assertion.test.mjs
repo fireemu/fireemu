@@ -228,7 +228,23 @@ test('the assertion listener skips missing indexes and rejects mutations and str
       const responses = await Promise.all([call('v1.Firestore/GetDocument',get),
         call('v1.Firestore/GetDocument',Buffer.concat([get,Buffer.from([26,0])]))]);
       assert.deepEqual(responses.map(headers => headers['grpc-status']), ['7','9']);
-      for (const rpc of ['v1.Firestore/Write','v1.Firestore/Commit','admin.v1.FirestoreAdmin/ListIndexes']) {
+      const write = Buffer.from([26,0]);
+      const direct = await call('v1.Firestore/Write', write);
+      assert.equal(direct['grpc-status'],'9');
+      assert.match(decodeURIComponent(direct['grpc-message']), /db\.doc\(ref\.path\)/);
+      const stream = client.request({':method':'POST',':path':'/google.firestore.v1.Firestore/Write','content-type':'application/grpc',te:'trailers'});
+      const trailers = new Promise((resolve,reject) => stream.on('trailers',resolve).on('error',reject));
+      const response = [];
+      stream.on('data', chunk => {
+        response.push(chunk);
+        if (Buffer.concat(response).length === 22) stream.end(Buffer.from([0,0,0,0,2,26,0]));
+      });
+      stream.write(Buffer.from([0,0,0,0,0]));
+      const denied = await trailers;
+      assert.deepEqual(Buffer.concat(response), Buffer.concat([Buffer.from([0,0,0,0,17,10,12]),Buffer.from('assertion-ro'),Buffer.from([18,1,10])]));
+      assert.equal(denied['grpc-status'],'9');
+      assert.match(decodeURIComponent(denied['grpc-message']), /db\.doc\(ref\.path\)/);
+      for (const rpc of ['v1.Firestore/Commit','admin.v1.FirestoreAdmin/ListIndexes']) {
         const headers = await call(rpc);
         assert.equal(headers['grpc-status'],'9');
         assert.match(decodeURIComponent(headers['grpc-message']), /read-only/);
@@ -284,6 +300,7 @@ test('standalone exec publishes the opt-in assertion host only in the ready desc
     assert.equal(body, refusal);
     assert.equal(result.stderr.match(/note: FAILED_PRECONDITION: missing Firestore index/g)?.length, 1);
     assert.match(result.stderr, /--write-missing-indexes/);
+    assert.match(result.stderr, /--firestore-assertion-port --firestore-assertion-env/);
     assert.equal(result.stderr.includes('world.firestore.assertAddress'), enabled);
   }
 });

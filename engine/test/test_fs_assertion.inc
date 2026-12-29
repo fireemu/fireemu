@@ -284,6 +284,7 @@ static FEMU_TEST_NOINLINE void test_fs_assertion_decisions(void) {
   for (unsigned b = 0; b < 64; b++) {
     bool a = b & 1, w = b & 2, x = b & 4, strict = b & 8, refuse = b & 16, aggregate = b & 32;
     CHECK(femu_fs_assertion_index(a,w,x,strict,refuse) == (!a || w ? 0U : x ? 3U : strict && refuse ? 2U : 1U));
+    CHECK(femu_fs_assertion_handshake(a,w,x) == ((b & 7U) == 2U));
     CHECK(femu_fs_assertion_read(a,w,x,strict) == ((b & 15) == 1));
     for (size_t n = 0; n <= 3; ++n) {
       unsigned mode = n == 0 ? (unsigned)(a && !w) : n == 1 && strict && !x && !w ? 1U : 2U;
@@ -667,6 +668,21 @@ static FEMU_TEST_NOINLINE void test_fs_assertion_h2(void) {
   m7_send_all(&srv, fd, (const char *)wire, n);
   for (size_t i = 0; i < 9; ++i) {
     uint32_t sid = 1U + (uint32_t)i * 2U;
+    if (i == 3) {
+      uint64_t before = srv.services.strict_divergences.assertion_port_write;
+      size_t size = fsc_pb_str(wire, 0U, 1U, ASSERT_DB);
+      m5_h2_send_grpc_msg(fd, &srv, sid, wire, size, false);
+      fws_pump(&srv, fd, &rx, sid, 1U, 1000);
+      bool done;
+      int code;
+      size_t parts[1][2];
+      CHECK(fws_msgs(&rx, sid, concat, sizeof(concat), parts, 1, &done, &code) == 1U && !done);
+      CHECK(srv.services.strict_divergences.assertion_port_write == before);
+      const uint8_t write[] = {26, 0};
+      m5_h2_send_grpc_msg(fd, &srv, sid, write, sizeof(write), false);
+      fws_pump(&srv, fd, &rx, sid, 0U, 1000);
+      CHECK(srv.services.strict_divergences.assertion_port_write == before + 1U);
+    }
     if (i < 2 || i >= 6) {
       size_t len = i == 6 ? ln : i >= 7 ? fsc_pb_str(pb, pn, i == 7 ? 6U : 10U, "") : pn;
       m5_h2_send_grpc_msg(fd, &srv, sid, i == 6 ? listen : pb, len, i != 6);

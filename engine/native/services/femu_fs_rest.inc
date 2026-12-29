@@ -2128,6 +2128,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
                                           out_body);
       }
       if (verdict == FEMU_BEARER_EXPIRED) {
+        svc->strict_divergences.auth_expired_token += svc->profile.kind == FEMU_PROFILE_STRICT;
         auth_err = fs_fail(svc, FEMU_SVC_ERR_UNAUTHENTICATED, kFsExpiredCredentials);
       }
     }

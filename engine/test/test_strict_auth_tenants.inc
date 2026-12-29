@@ -335,7 +335,14 @@ static FEMU_TEST_NOINLINE void test_strict_auth_tenants_boundary(void) {
   CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sat_token_body(&e, tok_a, "nope-12345")), kMismatch));
   CHECK(sa2_refused_with(&e, sac_client(&e, "delete", sat_token_body(&e, tok_a, b)), kMismatch));
   /* The project's token named into A is no token of A's store (jwt.rs `TenantRule::Store`). */
+  uint64_t expired_before = e.svc.strict_divergences.auth_expired_token;
   CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sat_token_body(&e, tok_p, a)), "INVALID_ID_TOKEN"));
+  CHECK(e.svc.strict_divergences.auth_expired_token == expired_before);
+  femu_i128_t issued = e.c.now;
+  e.c.now = femu_i128_from_sec_nanos(femu_services_i128_to_ts(issued).seconds + 3901, 0U);
+  CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sat_token_body(&e, tok_p, NULL)), "INVALID_ID_TOKEN"));
+  CHECK(e.svc.strict_divergences.auth_expired_token == expired_before + 1U);
+  e.c.now = issued;
   /* The project token with no tenant stays in the project; A's account is still there. */
   CHECK(sac_client(&e, "lookup", sat_token_body(&e, tok_p, NULL)) == 200U && sac_has(&e, "p1@example.com") && !sac_has(&e, "tenantId"));
   /* The Admin routes of B and of the project do not see A's account; B's path refuses A's token. */

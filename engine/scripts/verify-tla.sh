@@ -707,6 +707,8 @@ schedule_tlc FsHttpBodyDrain "$TLC_WORKERS_LIGHT"
 schedule_tlc HttpPipelineEof "$TLC_WORKERS_LIGHT"
 schedule_tlc FsAssertionIsolation "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FsAssertionIsolation shared Isolation
+schedule_tlc FsAssertionWrite "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FsAssertionWrite early Protocol
 schedule_tlc FsAssertionStreams "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FsAssertionStreams shared Isolation
 schedule_tlc_violation FsAssertionStreams sid Isolation

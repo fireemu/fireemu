@@ -2623,7 +2623,7 @@ static bool auth_js_number(const femu_json_val_t *v, double *out) {
  *     `validSince`, a token whose `Number(iat)` is not before it (TOKEN_EXPIRED).
  * `auth_time` is not read, and neither is any claim this emulator adds: a token made elsewhere in this shape is
  * taken as the official emulator takes it. */
-static bool verify_id_token_uid(const femu_services_t *svc,
+static bool verify_id_token_uid(femu_services_t *svc,
                                 femu_slice_t project,
                                 femu_slice_t tok,
                                 femu_i128_t now,
@@ -2657,6 +2657,7 @@ static bool verify_id_token_uid(const femu_services_t *svc,
   double now_secs = (double)femu_services_i128_to_ts(now).seconds;
   if (auth_js_number(femu_json_object_get(&claims, femu_slice_from_cstr("exp")), &exp_at) &&
       now_secs >= exp_at + (double)AUTH_ID_TOKEN_EXPIRY_LEEWAY_SECONDS) {
+    if (svc->profile.kind == FEMU_PROFILE_STRICT) ++svc->strict_divergences.auth_expired_token;
     return false;
   }
   const femu_json_val_t *jsub = femu_json_object_get(&claims, femu_slice_from_cstr("sub"));
@@ -2809,7 +2810,7 @@ static bool auth_verify_legacy_token(const femu_services_t *svc,
 
 /* The session of a route production honours the legacy token on (`verify_honouring_legacy`): an ID token, or, when
  * that verifier names no account, a legacy token. */
-static bool auth_verify_account_token(const femu_services_t *svc,
+static bool auth_verify_account_token(femu_services_t *svc,
                                       femu_slice_t project,
                                       femu_slice_t tok,
                                       femu_i128_t now,
@@ -2904,7 +2905,7 @@ static void auth_put_update_answer(femu_sbuf_t *b, const auth_user_rec_t *u, fem
   auth_put_password_hash(b, u);
 }
 
-static bool resolve_account_uid(const femu_services_t *svc,
+static bool resolve_account_uid(femu_services_t *svc,
                                 femu_slice_t project,
                                 const femu_json_val_t *jb,
                                 bool admin_bypass,

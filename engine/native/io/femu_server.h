@@ -206,6 +206,7 @@ typedef struct {
   char bidi_close_msg[1024];
   femu_grpc_listen_stream_t *listen_state;
   struct femu_listen_backlog *listen_backlog;
+  bool assertion_write_handshaken;
   femu_grpc_write_stream_t *write_state;
   uint64_t write_token_deadline_ms;
   bool write_responded;

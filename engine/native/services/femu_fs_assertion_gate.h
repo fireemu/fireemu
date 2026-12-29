@@ -74,11 +74,18 @@ static inline bool femu_fs_assertion_shared_storage(bool control, bool functions
   return !control && !functions && !assertion && !disabled;
 }
 
-/* Streaming Listen is the only addition to the unary read allowlist. */
-static inline bool femu_fs_assertion_route(bool assertion, bool read, bool listen)
-  _ensures(return == (!assertion || read || listen))
+/* Write only admits one empty handshake. A malformed request also fails closed. */
+static inline bool femu_fs_assertion_handshake(bool handshaken, bool decoded, bool writes)
+  _ensures(return == (!handshaken && decoded && !writes))
 {
-  return !assertion || read || listen;
+  return !handshaken && decoded && !writes;
+}
+
+/* Streaming routes handle Listen and the read-only Write handshake separately. */
+static inline bool femu_fs_assertion_route(bool assertion, bool read, bool streaming)
+  _ensures(return == (!assertion || read || streaming))
+{
+  return !assertion || read || streaming;
 }
 
 static inline bool femu_fs_assertion_sid(bool session, bool request, bool listen)

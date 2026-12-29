@@ -60,7 +60,7 @@ The same allowlist applies to the dedicated listener and every request authentic
   - All write/mutation/admin RPCs (`CreateDocument`, `UpdateDocument`, `DeleteDocument`, `Commit`, `BatchWrite`, `Write`, `BeginTransaction`, `Rollback`, `PartitionQuery`, all Firestore Admin API routes, Emulator clear/rules routes).
   - **Transactional reads**: Any `GetDocument`, `BatchGetDocuments`, `ListDocuments`, `RunQuery`, or `RunAggregationQuery` that specifies `transaction` or `newTransaction` is rejected with `FAILED_PRECONDITION` / `INVALID_ARGUMENT` (consistent explicit error stating assertion port is read-only and non-transactional).
   - **`Explain` queries**: Any `RunQuery` or `RunAggregationQuery` with `explain_options` (`explain != FS_EXPLAIN_NONE`) is rejected.
-  - **Streaming writes**: Both gRPC `Write` and WebChannel `Write/channel` fail before the server opens a stream or accepts a mutation.
+  - **Streaming writes**: Both gRPC `Write` and WebChannel `Write/channel` complete the empty SDK handshake without opening a writable stream. The next message (and on gRPC, an initial request that already contains writes) fails with `FAILED_PRECONDITION` so `@firebase/firestore` rejects `setDoc` and `deleteDoc` immediately instead of retrying indefinitely.
   - **Functions worker isolation**: The Functions worker port (`worker_firestore`) never enables assertion bypass, and the Functions runner never receives the assertion port.
 
 ### 2.3 Exact bypass point in `fs_index_gate`
