@@ -61,32 +61,64 @@ def _extract_yaml_if_expressions(text: str) -> list[tuple[int, str]]:
 _TAG_MATCH_RE = re.compile(r"startsWith\(\s*github\.ref\s*,\s*'refs/tags/[^']*'\s*\)")
 
 
-def _eval_atom_on_dispatch_tag(atom: str) -> bool:
-    """Evaluate a boolean atom under event_name='workflow_dispatch', tag ref, and all inputs.*=false."""
-    s = atom.strip()
+def _unquote_yaml_scalar(text: str) -> str:
+    """Strip outer single or double YAML quotes if the entire scalar is quoted."""
+    s = text.strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        return s[1:-1]
+    if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
+        return s[1:-1].replace("''", "'")
+    return s
+
+
+def _eval_atom_on_dispatch_tag(atom: str) -> bool | None:
+    """Kleene 3-valued evaluation (True, False, None=Unknown) under workflow_dispatch + tag ref + inputs.*=false."""
+    s = _unquote_yaml_scalar(atom).strip()
     if s.startswith("${{") and s.endswith("}}"):
         s = s[3:-2].strip()
-    if re.search(r"github\.event_name\s*==\s*'push'", s):
-        return False
-    if re.search(r"github\.event_name\s*!=\s*'push'", s):
+    if s == "true":
         return True
-    if re.search(r"github\.event_name\s*==\s*'workflow_dispatch'", s):
+    if s == "false":
+        return False
+    if re.fullmatch(r"github\.event_name\s*==\s*'push'", s):
+        return False
+    if re.fullmatch(r"github\.event_name\s*!=\s*'push'", s):
         return True
-    if re.search(r"github\.event_name\s*!=\s*'workflow_dispatch'", s):
-        return False
-    if re.search(r"\binputs\.[A-Za-z0-9_-]+\s*==\s*true\b", s):
-        return False
-    if re.search(r"^\s*inputs\.[A-Za-z0-9_-]+\s*$", s):
-        return False
-    if _TAG_MATCH_RE.search(s):
+    if re.fullmatch(r"github\.event_name\s*==\s*'workflow_dispatch'", s):
         return True
-    # Unknown predicates (e.g. github.repository == '...', success()) are conservatively assumed True.
-    return True
+    if re.fullmatch(r"github\.event_name\s*!=\s*'workflow_dispatch'", s):
+        return False
+    if re.fullmatch(r"inputs\.[A-Za-z0-9_-]+\s*==\s*true", s) or re.fullmatch(r"inputs\.[A-Za-z0-9_-]+", s):
+        return False
+    if re.fullmatch(r"inputs\.[A-Za-z0-9_-]+\s*==\s*false", s):
+        return True
+    # Any tag match or other predicate could be True or False depending on the concrete tag/context.
+    return None
+
+
+def _k_not(v: bool | None) -> bool | None:
+    return None if v is None else (not v)
+
+
+def _k_and(a: bool | None, b: bool | None) -> bool | None:
+    if a is False or b is False:
+        return False
+    if a is True and b is True:
+        return True
+    return None
+
+
+def _k_or(a: bool | None, b: bool | None) -> bool | None:
+    if a is True or b is True:
+        return True
+    if a is False and b is False:
+        return False
+    return None
 
 
 def _eval_expr_on_dispatch_tag(expr: str) -> bool:
-    """Evaluate a GitHub Actions boolean expression with `||`, `&&`, `!`, and parentheses."""
-    s = expr.strip()
+    """Return True if expr can possibly evaluate true on workflow_dispatch with inputs.*=false (or fails to parse)."""
+    s = _unquote_yaml_scalar(expr).strip()
     if s.startswith("${{") and s.endswith("}}"):
         s = s[3:-2].strip()
     tokens: list[str] = []
@@ -149,47 +181,58 @@ def _eval_expr_on_dispatch_tag(expr: str) -> bool:
     flush()
 
     pos = 0
+    parse_error = False
 
-    def parse_or() -> bool:
+    def parse_or() -> bool | None:
         nonlocal pos
         val = parse_and()
         while pos < len(tokens) and tokens[pos] == "||":
             pos += 1
             rhs = parse_and()
-            val = val or rhs
+            val = _k_or(val, rhs)
         return val
 
-    def parse_and() -> bool:
+    def parse_and() -> bool | None:
         nonlocal pos
         val = parse_not()
         while pos < len(tokens) and tokens[pos] == "&&":
             pos += 1
             rhs = parse_not()
-            val = val and rhs
+            val = _k_and(val, rhs)
         return val
 
-    def parse_not() -> bool:
+    def parse_not() -> bool | None:
         nonlocal pos
         if pos < len(tokens) and tokens[pos] == "!":
             pos += 1
-            return not parse_not()
+            return _k_not(parse_not())
         return parse_primary()
 
-    def parse_primary() -> bool:
-        nonlocal pos
+    def parse_primary() -> bool | None:
+        nonlocal pos, parse_error
         if pos >= len(tokens):
-            return True
+            parse_error = True
+            return None
         tok = tokens[pos]
         if tok == "(":
             pos += 1
             val = parse_or()
             if pos < len(tokens) and tokens[pos] == ")":
                 pos += 1
+            else:
+                parse_error = True
             return val
+        if tok in (")", "||", "&&"):
+            parse_error = True
+            return None
         pos += 1
         return _eval_atom_on_dispatch_tag(tok)
 
-    return parse_or()
+    result = parse_or()
+    if parse_error or pos != len(tokens):
+        return True
+    # Conservative: only False proves the expression cannot fire on workflow_dispatch with inputs=false.
+    return result is not False
 
 
 def check_workflow_tag_guards(root: pathlib.Path) -> list[str]:

@@ -86,27 +86,40 @@ class RegressionGuardsTest(unittest.TestCase):
             self._write(
                 root,
                 ".github/workflows/sdks-ci.yml",
-                "on:\n  workflow_dispatch:\njobs:\n"
-                "  bad-or:\n"
-                "    if: >-\n"
-                "      (github.event_name == 'workflow_dispatch' ||\n"
-                "       github.event_name == 'push') &&\n"
-                "      startsWith(github.ref, 'refs/tags/sdk-python-v')\n"
-                "  bad-nospace:\n"
-                "    if: startsWith(github.ref,'refs/tags/sdk-jvm-v')\n"
-                "  bad-comment:\n"
-                "    if: startsWith(github.ref, 'refs/tags/sdk-go-v') # github.event_name == 'push'\n"
-                "  good-outer-push:\n"
-                "    if: >-\n"
-                "      github.event_name == 'push' &&\n"
-                "      (startsWith(github.ref, 'refs/tags/sdk-a-') ||\n"
-                "       startsWith(github.ref, 'refs/tags/sdk-b-'))\n"
-                "    steps:\n"
-                "      - if: startsWith(github.ref, 'refs/tags/sdk-dart-v')\n"
-                "        run: echo hi\n",
+                "on:\n"                                                                                          # 1
+                "  workflow_dispatch:\n"                                                                         # 2
+                "jobs:\n"                                                                                        # 3
+                "  bad-or:\n"                                                                                    # 4
+                "    if: >-\n"                                                                                   # 5
+                "      (github.event_name == 'workflow_dispatch' ||\n"                                           # 6
+                "       github.event_name == 'push') &&\n"                                                       # 7
+                "      startsWith(github.ref, 'refs/tags/sdk-python-v')\n"                                       # 8
+                "  bad-nospace:\n"                                                                               # 9
+                "    if: startsWith(github.ref,'refs/tags/sdk-jvm-v')\n"                                         # 10
+                "  bad-comment:\n"                                                                               # 11
+                "    if: startsWith(github.ref, 'refs/tags/sdk-go-v') # github.event_name == 'push'\n"           # 12
+                "  bad-neg-unknown:\n"                                                                           # 13
+                "    if: startsWith(github.ref, 'refs/tags/sdk-a-') && !cancelled()\n"                           # 14
+                "  bad-neg-tag:\n"                                                                               # 15
+                "    if: startsWith(github.ref, 'refs/tags/sdk-a-') && !startsWith(github.ref, 'refs/tags/b-')\n" # 16
+                "  bad-quoted:\n"                                                                                # 17
+                "    if: \"${{ github.event_name == 'push' || startsWith(github.ref, 'refs/tags/sdk-c-') }}\"\n" # 18
+                "  bad-trailing:\n"                                                                              # 19
+                "    if: (github.event_name == 'push') == false && startsWith(github.ref, 'refs/tags/sdk-d-')\n" # 20
+                "  good-outer-push:\n"                                                                           # 21
+                "    if: >-\n"                                                                                   # 22
+                "      github.event_name == 'push' && !cancelled() &&\n"                                         # 23
+                "      (startsWith(github.ref, 'refs/tags/sdk-a-') ||\n"                                         # 24
+                "       startsWith(github.ref, 'refs/tags/sdk-b-'))\n"                                          # 25
+                "  good-quoted:\n"                                                                               # 26
+                "    if: \"${{ github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/sdk-a-') || startsWith(github.ref, 'refs/tags/sdk-b-')) }}\"\n" # 27
+                "    steps:\n"                                                                                   # 28
+                "      - if: startsWith(github.ref, 'refs/tags/sdk-dart-v')\n"                                   # 29
+                "        run: echo hi\n",                                                                        # 30
             )
             errs = MOD.check_workflow_tag_guards(root)
-            self.assertEqual(len(errs), 4)
+            lines = {int(e.split(":")[1]) for e in errs}
+            self.assertEqual(lines, {5, 10, 12, 14, 16, 18, 20, 29})
 
     def test_arena_align_smt_inside_if_fails_and_outside_passes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
