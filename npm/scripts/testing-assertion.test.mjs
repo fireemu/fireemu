@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { connect } from 'node:http2';
@@ -207,7 +207,9 @@ test('the assertion listener skips missing indexes and rejects mutations and str
       ['PUT','/emulator/v1/projects/demo-assertion:securityRules'],['POST','/google.firestore.v1.Firestore/Write/channel'],['GET','/']]) {
       const res = await request(host,path,method,method==='GET'?undefined:{});
       assert.equal(res.status,400,path);
-      assert.match(await res.text(), /read-only/);
+      const message = await res.text();
+      assert.match(message, /read-only/);
+      if (path === root+':commit') assert.ok(message.includes('db.doc(ref.path)'));
     }
     const client = connect('http://'+host);
     try {
@@ -284,4 +286,58 @@ test('standalone exec publishes the opt-in assertion host only in the ready desc
     assert.match(result.stderr, /--write-missing-indexes/);
     assert.equal(result.stderr.includes('world.firestore.assertAddress'), enabled);
   }
+});
+
+test('assertion environment requires a standalone exec command', native, () => {
+  for (const args of [['up'], ['emulators:start'], ['exec','--attach']]) {
+    const result = spawnSync(binaryPath, [...args, '--firestore-assertion-env',
+      ...(args[0] === 'exec' ? ['--',process.execPath,'-e',''] : [])], {encoding:'utf8', timeout:5000});
+    assert.equal(result.status, 2, result.stderr);
+    assert.match(result.stderr, args[0] === 'exec' ? /--attach does not accept --firestore-assertion-env/ : /--firestore-assertion-env.*exec, not up/);
+  }
+});
+
+test('exec exports only opted-in assertion values from this daemon', native, async t => {
+  const cwd = await mkdtemp(join(tmpdir(),'fireemu-assert-env-'));
+  t.after(() => rm(cwd,{recursive:true,force:true}));
+  const table = await readFile(new URL('../../engine/verification/pict/exec_assertion_env.tsv', import.meta.url), 'utf8');
+  for (const row of table.trim().split('\n').slice(1)) {
+    const [optIn, port, exact] = row.split('\t').map(Number);
+    await writeFile(join(cwd,'fireemu.toml'), 'schemaVersion=1\nproductionExact='+Boolean(exact)+'\n');
+    const script = `
+      const assert = require('node:assert/strict');
+      const ready = JSON.parse(require('node:fs').readFileSync('ready.json'));
+      assert.equal(Boolean(ready.firestoreAssertHost), ${Boolean(port)});
+      assert.equal(Boolean(ready.assertionToken), ${!exact});
+      assert.equal(process.env.FIREEMU_FIRESTORE_ASSERT_HOST, ${optIn} ? ready.firestoreAssertHost : undefined);
+      assert.ok(process.env.FIREEMU_FIRESTORE_ASSERT_TOKEN === (${optIn} ? ready.assertionToken : undefined));
+    `;
+    const result = spawnSync(binaryPath, ['exec', ...(port ? ['--firestore-assertion-port'] : []),
+      ...(optIn ? ['--firestore-assertion-env'] : []), '--config','fireemu.toml','--ready-file','ready.json',
+      '--only','firestore','--project',options.projectId,'--firestore-port','0','--http-port','0','--hub-port','0',
+      '--logging-port','0','--',process.execPath,'-e',script], {cwd, encoding:'utf8',
+      env:{...process.env, FIREEMU_FIRESTORE_ASSERT_HOST:'stale', FIREEMU_FIRESTORE_ASSERT_TOKEN:'stale'}});
+    assert.equal(result.status, 0, row+' '+result.stderr);
+  }
+});
+
+test('exec --attach clears inherited assertion values', native, async t => {
+  const cwd = await mkdtemp(join(tmpdir(),'fireemu-attach-'));
+  t.after(() => rm(cwd,{recursive:true,force:true}));
+  const project = 'demo-attach-' + process.pid;
+  const script = `
+    const assert = require('node:assert/strict');
+    assert.ok(process.env.FIRESTORE_EMULATOR_HOST);
+    assert.equal(process.env.FIREEMU_FIRESTORE_ASSERT_HOST, undefined);
+    assert.equal(process.env.FIREEMU_FIRESTORE_ASSERT_TOKEN, undefined);
+  `;
+  const result = spawnSync(binaryPath, ['exec','--only','firestore','--project',project,
+    '--firestore-port','0','--http-port','0','--hub-port','auto','--logging-port','0',
+    '--',process.execPath,'-e',`
+      const child = require('node:child_process').spawnSync(process.argv[1],
+        ['exec','--attach','--project',process.argv[2],'--',process.execPath,'-e',process.argv[3]],
+        {stdio:'inherit', env:{...process.env, FIREEMU_FIRESTORE_ASSERT_HOST:'stale', FIREEMU_FIRESTORE_ASSERT_TOKEN:'stale'}});
+      process.exitCode = child.status ?? 1;
+    `,binaryPath,project,script], {cwd, encoding:'utf8', timeout:25000});
+  assert.equal(result.status, 0, result.stderr);
 });

@@ -22656,11 +22656,12 @@ static FEMU_TEST_NOINLINE void test_fs_enterprise_pipeline_grpc(void) {
       const char *write = "{\"writes\":[{\"transform\":{\"document\":\"" FSC_NAME "/nums/__id7__\",\"fieldTransforms\":[{\"fieldPath\":\"ts\",\"setToServerValue\":\"REQUEST_TIME\"}]}}]}";
       femu_i128_t fixed = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 123456789U);
       for (unsigned i = 0; i < 4; i++) {
-        char stamp[96];
-        snprintf(stamp, sizeof(stamp), "\"timestampValue\":\"2026-08-29T12:01:00.%06uZ\"", 123456U + i);
+        char commit_stamp[96];
+        snprintf(commit_stamp, sizeof(commit_stamp), "\"commitTime\":\"2026-08-29T12:01:00.%06uZ\"", 123456U + i);
+        const char *ms_stamp = "\"timestampValue\":\"2026-08-29T12:01:00.123Z\"";
         CHECK(fsc_req(&svc, &arena, fixed, "POST", FSC_DOCS ":commit", "", "owner", write, &body) == 200);
-        CHECK(fsc_has(body, stamp));
-        CHECK(fsc_req(&svc, &arena, fixed, "GET", FSC_DOCS "/nums/__id7__", "", "owner", "", &body) == 200 && fsc_has(body, stamp));
+        CHECK(fsc_has(body, commit_stamp) && fsc_has(body, ms_stamp));
+        CHECK(fsc_req(&svc, &arena, fixed, "GET", FSC_DOCS "/nums/__id7__", "", "owner", "", &body) == 200 && fsc_has(body, ms_stamp));
       }
     }
     if (strcmp(collection, "Empty") != 0)

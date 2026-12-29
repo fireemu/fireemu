@@ -2,8 +2,15 @@
 #include "femu_server_decide.h"
 #include "femu_fs_webchannel.h"
 #include "femu_fs_assertion_gate.h"
+#include "../tools/femu_cli_exec_plan_rules.h"
+#include "../tools/femu_cli_exec_run_rules.h"
 
 static FEMU_TEST_NOINLINE void test_fs_assertion_port(void) {
+  CHECK(strstr(FEMU_FS_ASSERTION_ERROR, "db.doc(ref.path)") != NULL);
+  for (unsigned i = 0; i < 4; ++i) {
+    CHECK(femu_exec_assertion_env_allowed(i & 1U, i & 2U) == (i == 0));
+    CHECK(femu_exec_assertion_env_install(i & 1U, i & 2U) == (i == 3));
+  }
   sf_ctx_t c;
   sf_open(&c, FEMU_PROFILE_STRICT);
   femu_slice_t rb;
@@ -70,7 +77,9 @@ static FEMU_TEST_NOINLINE void test_fs_assertion_allowlist(void) {
   const uint8_t truncated[] = {0x0a, 0x04, 'x'};
   CHECK(sf3_grpc(&c, "RunQuery", truncated, sizeof(truncated), &msg, NULL) == 13U &&
         !strcmp(msg, "failed to decode Protobuf message: RunQueryRequest.parent: buffer underflow"));
+  CHECK(c.svc.strict_divergences.assertion_port_write == 0U);
   CHECK(sf3_grpc(&c, "Commit", truncated, sizeof(truncated), &msg, NULL) == 9U && strstr(msg, "read-only"));
+  CHECK(c.svc.strict_divergences.assertion_port_write == 1U);
   const char *denied[] = {"Commit","CreateDocument","UpdateDocument","DeleteDocument","BeginTransaction","Rollback",
                           "PartitionQuery","ExecutePipeline","BatchWrite","Listen","Write","Unknown"};
   for (size_t i = 0; i < sizeof(denied)/sizeof(*denied); ++i)

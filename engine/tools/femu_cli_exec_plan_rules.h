@@ -200,4 +200,10 @@ static inline bool femu_exec_missing_index_refused(bool firebase, bool strict, b
   return !firebase || (strict && !write_missing && !initializing);
 }
 
+static inline bool femu_exec_assertion_env_allowed(bool up, bool attach)
+  _ensures(return == (!up && !attach))
+{
+  return !up && !attach;
+}
+
 #endif

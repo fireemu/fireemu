@@ -415,7 +415,15 @@ typedef struct {
 } femu_unruled_denials_t;
 
 typedef struct {
+  uint64_t request_limits;
+  uint64_t auth_idp_assertion;
+  uint64_t auth_expired_token;
+  uint64_t assertion_port_write;
+} femu_strict_divergences_t;
+
+typedef struct {
   uint64_t rejected_missing_indexes;
+  femu_strict_divergences_t strict_divergences;
   femu_unruled_denials_t unruled_denials;
   femu_diag_log_t denials; /* The recent Security Rules denials, for the diagnostic bundle. */
   femu_missing_report_t *missing_reports;

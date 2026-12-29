@@ -992,7 +992,9 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_legacy_token_edges(void) {
   CHECK(sac_client(&e, "lookup", sa5_fmt(&e, "{\"idToken\":\"%s\"}", tok)) == 200U);
   sa2_at(&e, SA5_LEGACY_T0 + 1LL, 0U);
   CHECK(sa5_ok(&e, sac_owner_post(&e, kSa5Update, "{\"localId\":\"lg1\",\"password\":\"password789\"}")));
+  uint64_t expired_before = e.svc.strict_divergences.auth_expired_token;
   CHECK(sa2_refused_with(&e, sac_client(&e, "lookup", sa5_fmt(&e, "{\"idToken\":\"%s\"}", tok)), "TOKEN_EXPIRED"));
+  CHECK(e.svc.strict_divergences.auth_expired_token == expired_before + 1U);
 
   /* Where only an ID token stands: the secure token exchange knows no legacy token, and neither do the routes that
      were not observed to honour one. */

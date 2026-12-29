@@ -457,6 +457,43 @@ static FEMU_TEST_NOINLINE void test_cov_fn_rt_rules_bytes_and_http(void) {
 /* --- Suite 2: femu_fn_runtime_rules.h (worker, dispatch, events, tasks) --- */
 
 static FEMU_TEST_NOINLINE void test_cov_fn_rt_rules_worker_and_dispatch(void) {
+  /* An unset environment variable yields a null, zero-length slice. */
+  size_t start, end;
+  CHECK(femu_fn_rt_emulator_timeout_ms(NULL, 0U, &start, &end) == 0U);
+  const char *ws[] = {"", " ", "\t", "\r", "\n"};
+  const char *suffix[] = {"", "s", "S"};
+  for (unsigned n = 0; n <= 9999; ++n) {
+    for (unsigned a = 0; a < 5; ++a) for (unsigned b = 0; b < 5; ++b) for (unsigned k = 0; k < 3; ++k) {
+      char value[32];
+      int len = snprintf(value, sizeof value, "%s%u%s%s", ws[a], n, suffix[k], ws[b]);
+      CHECK(femu_fn_rt_emulator_timeout_ms((const uint8_t *)value, (size_t)len, &start, &end) == (n > 3600 ? 3600 : n) * 1000U);
+    }
+  }
+  const char *bad[] = {"", " ", "-5", "+1", "abc", "540ms", "s", "1 s", "1ss", "1\v", "1\f", "1.0", "1 2", "9999999999999999999999x", "/", ":"};
+  for (size_t i = 0; i < sizeof bad / sizeof *bad; ++i)
+    CHECK(femu_fn_rt_emulator_timeout_ms((const uint8_t *)bad[i], strlen(bad[i]), &start, &end) == 0U);
+  CHECK(femu_fn_rt_emulator_timeout_ms((const uint8_t *)"18446744073709551616", 20, &start, &end) == 3600000U);
+  CHECK(femu_fn_rt_emulator_timeout_ms((const uint8_t *)" \t001S\r\n", 8, &start, &end) == 1000U);
+  CHECK(start == 2 && end == 6);
+  CHECK(femu_fn_timeout_override_ms(1234, 0) == 1234);
+  CHECK(femu_fn_timeout_override_ms(1234, 1) == 1);
+  CHECK(FEMU_FN_MAX_FUNCTIONS == 1024U);
+  char *doc = malloc(65536);
+  CHECK(doc != NULL);
+  size_t used = (size_t)snprintf(doc, 65536, "{\"functions\":[");
+  for (unsigned n = 1; n <= 1025; ++n) {
+    used += (size_t)snprintf(doc + used, 65536 - used, "%s{\"name\":\"f%u\",\"trigger\":{\"type\":\"http\"}}", n == 1 ? "" : ",", n);
+    if (n != 300 && n != 1024 && n != 1025) continue;
+    strcpy(doc + used, "]}");
+    char error[128] = "";
+    femu_fn_registry_t reg;
+    femu_fn_registry_init(&reg);
+    bool ok = femu_fn_registry_load_manifest_json(&reg, doc, used + 2, NULL, 0, error, sizeof error);
+    if (n <= 1024) CHECK(ok && reg.count == n);
+    else CHECK(!ok && !strcmp(error, "too many functions in manifest (limit 1024)"));
+    femu_fn_registry_destroy(&reg);
+  }
+  free(doc);
   static const struct { const char *text; uint32_t ms; } cases[] = {
     {NULL, 0}, {"", 0}, {"0", 0}, {"-1", 0}, {"abc", 0}, {"123ms", 0},
     {"01", 0}, {"1\n", 0}, {"1\r\n", 0}, {"1\r", 0}, {"1 ", 0},
@@ -1266,7 +1303,7 @@ static FEMU_TEST_NOINLINE void test_cov_fn_rt_loopback_http_and_control(void) {
       "export const guardedCall = call(async (req) => ({ ok: true, appId: req.app ? req.app.appId : null }), { enforceAppCheck: true });\n"
       "export const replayCall = call(async () => ({ ok: true }), { consumeAppCheckToken: true });\n"
       "export const onTopic = async () => {};\n"
-      "onTopic.__femuTrigger = { generation: 2, trigger: { type: 'pubsub', topic: 'demo-topic' } };\n"
+      "onTopic.__femuTrigger = { generation: 2, timeoutSeconds: 17, trigger: { type: 'pubsub', topic: 'demo-topic' } };\n"
       "import { writeFileSync } from 'node:fs'; export const onTick = async () => { writeFileSync(new URL('tick', import.meta.url), 'ok'); };\n"
       "onTick.__femuTrigger = { generation: 2, trigger: { type: 'schedule', schedule: 'every 5 minutes' } };\n"
       "export const onTask = async (req, res) => { res.status(204).end(); };\n"
@@ -1509,7 +1546,32 @@ static FEMU_TEST_NOINLINE void test_cov_fn_rt_loopback_http_and_control(void) {
     femu_profile_set_production_exact(&profile, mode == 3);
     cfg.profile = &profile;
     cfg.product_ports[FEMU_PRODUCT_PUBSUB].enabled = mode == 2;
+    const char *key = "FUNCTIONS_EMULATOR_TIMEOUT_SECONDS";
+    char *saved = getenv(key) ? strdup(getenv(key)) : NULL;
+    cov_fnrt_write_file(fn_dir, ".env.local", mode == 3 ? "FUNCTIONS_EMULATOR_TIMEOUT_SECONDS=0\n" : "FUNCTIONS_EMULATOR_TIMEOUT_SECONDS=41s\n");
+    CHECK((mode == 0 ? unsetenv(key) : setenv(key, mode == 1 ? "75" : "bad", 1)) == 0);
     CHECK(femu_server_init(&srv, &cfg));
+    const femu_fn_registry_t *loaded = femu_fn_test_registry(srv.fn_rt);
+    CHECK(loaded && loaded->count > 1);
+    for (uint32_t j = 0; j < loaded->count; ++j) {
+      const femu_fn_def_t *def = &loaded->defs[j];
+      uint32_t base = !strcmp(def->name, "onTopic") ? 17000U : 60000U;
+      CHECK(def->base_timeout_ms == base);
+      CHECK(def->timeout_ms == (mode == 3 ? base : mode == 1 ? 75000U : 41000U));
+    }
+    if (mode == 3) {
+      for (int restore = 0; restore < 2; ++restore) {
+        cov_fnrt_write_file(fn_dir, ".env.local", restore ? "" : "FUNCTIONS_EMULATOR_TIMEOUT_SECONDS=22s\n");
+        for (int step = 0; step < 2000 && (loaded->defs[0].timeout_ms == 22000U) == restore; ++step)
+          (void)femu_server_step(&srv, 5);
+        for (uint32_t j = 0; j < loaded->count; ++j) {
+          const femu_fn_def_t *def = &loaded->defs[j];
+          CHECK(def->timeout_ms == (restore ? def->base_timeout_ms : 22000U));
+        }
+      }
+    }
+    CHECK((saved ? setenv(key, saved, 1) : unsetenv(key)) == 0);
+    free(saved);
     if (mode < 2) {
       cov_fnrt_http_exchange(&srv, srv.bound_functions_port, "GET", scheduled_paths[1], NULL, NULL, g_cov_fnrt_resp, sizeof(g_cov_fnrt_resp));
       CHECK(cov_fnrt_status(g_cov_fnrt_resp) == 405U);

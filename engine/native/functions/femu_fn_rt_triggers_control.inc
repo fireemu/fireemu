@@ -1141,6 +1141,7 @@ static void rt_advance_due_schedules(femu_fn_runtime_t *rt,
   rt->catch_up_backlog_pending = false;
   bool retry_admission = false;
   femu_fn_schedule_head_t heads[FEMU_FN_MAX_FUNCTIONS];
+  _Static_assert(sizeof heads <= 16384U, "move schedule heads off the stack before increasing capacity");
   uint32_t count = 0U;
   for (uint32_t i = 0U; i < rt->registry.count; i++) {
     femu_fn_def_t *def = &rt->registry.defs[i];
@@ -5909,6 +5910,10 @@ femu_fn_runtime_t *femu_fn_runtime_create(femu_server_t *srv,
     femu_fn_runtime_destroy(rt);
     return NULL;
   }
+
+  femu_slice_t timeout = femu_slice_from_cstr(femu_fn_env_get(&rt->user_env, RT_TIMEOUT_KEY));
+  size_t timeout_start, timeout_end;
+  rt->sources[0].dotenv_timeout_ms = femu_fn_rt_emulator_timeout_ms(timeout.ptr, timeout.len, &timeout_start, &timeout_end);
 
   /* Create 0700 isolated credential sandbox so worker SDKs never leak host ADC / gcloud credentials! */
   snprintf(rt->sandbox_dir, sizeof(rt->sandbox_dir), "/tmp/fireemu-fn-sbx-XXXXXX");

@@ -119,6 +119,15 @@ static inline uint32_t femu_fs_precondition_case(bool exists, bool boolean, bool
   return 0U;
 }
 
+/* `REQUEST_TIME` (`FieldValue.serverTimestamp()`) has millisecond precision and is never later than `commit_ts`
+ * (`write.proto` and `spec/compatibility/observations/2026-12-29-firestore-request-time-and-key-order.json`). */
+static inline uint32_t femu_fs_request_time_nanos(uint32_t commit_nanos)
+  _requires(commit_nanos < 1000000000)
+  _ensures(return <= commit_nanos && return < 1000000000 && return % 1000000 == 0 && commit_nanos - return < 1000000)
+{
+  return (commit_nanos / 1000000U) * 1000000U;
+}
+
 /* Empty maps need no storage. Each entry must have space for both a key pair and its value. */
 static inline uint32_t femu_fs_parallel_extent(size_t count, size_t entries, size_t values)
   _ensures(return == (count == 0 ? 0 : count > entries || count > values ? 2 : 1))

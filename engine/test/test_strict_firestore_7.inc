@@ -1296,9 +1296,11 @@ static FEMU_TEST_NOINLINE void test_fs_listen_targets_resume(void) {
       femu_slice_t rb;
       CHECK(sf7_post(&c, ":commit", "owner", "{\"writes\":[{\"update\":{\"name\":\"" SF4_NAME "r/a\"},"
                      "\"updateTransforms\":[{\"fieldPath\":\"ts\",\"setToServerValue\":\"REQUEST_TIME\"}]}]}", &rb) == 200U);
+      char commit_at[80];
+      snprintf(commit_at, sizeof commit_at, "\"updateTime\":\"2026-08-29T12:01:00.%06uZ\"", (unsigned)(before / 1000) + 1U);
+      CHECK(fsc_has(rb, commit_at) && fsc_has(rb, "\"timestampValue\":\"2026-08-29T12:01:00Z\""));
       CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/r/a", "", "owner", NULL, &rb) == 200U);
-      CHECK(fsc_has(rb, action == 1 ? "\"timestampValue\":\"2026-08-29T12:01:00.000003Z\""
-                                   : "\"timestampValue\":\"2026-08-29T12:01:00Z\""));
+      CHECK(fsc_has(rb, "\"timestampValue\":\"2026-08-29T12:01:00Z\""));
       char read_at[80];
       snprintf(read_at, sizeof read_at, "readTime=2026-08-29T12:01:00.%06uZ", (unsigned)(before / 1000));
       CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/r/a", read_at, "owner", NULL, &rb) == 200U);
@@ -1306,9 +1308,10 @@ static FEMU_TEST_NOINLINE void test_fs_listen_targets_resume(void) {
       before += 1000;
       if (action == 2 && query) {
         c.now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 501000U);
-        CHECK(sf7_post(&c, ":commit", "owner", "{\"writes\":[{\"update\":{\"name\":\"" SF4_NAME "r/a\"},"
+        CHECK(sf7_post(&c, ":commit", "owner", "{\"writes\":[{\"update\":{\"name\":\"" SF4_NAME "r/a\",\"fields\":{\"n\":{\"integerValue\":\"9\"}}},"
                        "\"updateTransforms\":[{\"fieldPath\":\"ts\",\"setToServerValue\":\"REQUEST_TIME\"}]}]}", &rb) == 200U);
-        CHECK(fsc_has(rb, "\"timestampValue\":\"2026-08-29T12:01:00.000503Z\""));
+        CHECK(fsc_has(rb, "\"updateTime\":\"2026-08-29T12:01:00.000503Z\"") &&
+              fsc_has(rb, "\"timestampValue\":\"2026-08-29T12:01:00Z\""));
       }
     }
     CHECK(femu_services_reset_all(&c.svc));
@@ -1322,12 +1325,19 @@ static FEMU_TEST_NOINLINE void test_fs_listen_targets_resume(void) {
     if (action == 2) {
       femu_slice_t rb;
       for (unsigned i = 1; i <= 2; i++) {
-        CHECK(sf7_post(&c, ":commit", "owner", "{\"writes\":[{\"update\":{\"name\":\"" SF4_NAME "r/a\"},"
-                       "\"updateTransforms\":[{\"fieldPath\":\"ts\",\"setToServerValue\":\"REQUEST_TIME\"}]}]}", &rb) == 200U);
-        char expected[80];
-        snprintf(expected, sizeof expected, "\"timestampValue\":\"2026-08-29T12:01:00.%06uZ\"",
-                 (unsigned)(l.last_nanos / 1000) + i);
+        char body[256];
+        snprintf(body, sizeof body,
+                 "{\"writes\":[{\"update\":{\"name\":\"" SF4_NAME "r/a\",\"fields\":{\"n\":{\"integerValue\":\"%u\"}}},"
+                 "\"updateTransforms\":[{\"fieldPath\":\"ts\",\"setToServerValue\":\"REQUEST_TIME\"}]}]}",
+                 10U + i);
+        CHECK(sf7_post(&c, ":commit", "owner", body, &rb) == 200U);
+        char expected[80], expected_ts[80];
+        unsigned us = (unsigned)(l.last_nanos / 1000) + i;
+        snprintf(expected, sizeof expected, "\"updateTime\":\"2026-08-29T12:01:00.%06uZ\"", us);
+        if (us / 1000U) snprintf(expected_ts, sizeof expected_ts, "\"timestampValue\":\"2026-08-29T12:01:00.%03uZ\"", us / 1000U);
+        else snprintf(expected_ts, sizeof expected_ts, "\"timestampValue\":\"2026-08-29T12:01:00Z\"");
         CHECK(fsc_has(rb, expected));
+        CHECK(fsc_has(rb, expected_ts));
       }
     }
     femu_btree_destroy(&staged);

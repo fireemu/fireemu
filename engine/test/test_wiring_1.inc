@@ -1536,7 +1536,7 @@ static FEMU_TEST_NOINLINE void test_wiring_1_reset_restore_whole(void) {
     CHECK(femu_server_init(&x.srv, &cfg));
     femu_vclock_init_frozen(&x.srv.clock, femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, 123456000U), true);
     const char *rules = "{\"source\":\"rules_version = '2'; service cloud.firestore { match /databases/{db}/documents/c/{id} { "
-        "allow write: if request.resource.data.ts == request.time; allow read: if resource.data.ts == request.time; } }\"}";
+        "allow write: if request.resource.data.ts == request.time; allow read: if resource.data.ts <= request.time; } }\"}";
     CHECK(s3_is(s3_ctl(&x.srv, "PUT", "/v1/rules", NULL, rules, x.resp, sizeof(x.resp)), 200U, "{\"loaded\":true}"));
     s3_ctl(&x.srv, "POST", "/v1/sessions/default/snapshots", NULL, "{\"name\":\"before\"}", x.resp, sizeof(x.resp));
     CHECK(strstr(x.resp, "HTTP/1.1 200 ") == x.resp);
@@ -1549,7 +1549,7 @@ static FEMU_TEST_NOINLINE void test_wiring_1_reset_restore_whole(void) {
         "{\"writes\":[{\"update\":{\"name\":\"projects/demo-test/databases/(default)/documents/c/now\"},"
         "\"updateTransforms\":[{\"fieldPath\":\"ts\",\"setToServerValue\":\"REQUEST_TIME\"}]}]}") == 200U);
     CHECK(w1r_data(&x, "GET", W1R_DOCS "now", false, NULL) == 200U);
-    CHECK(strstr(x.resp, "\"timestampValue\":\"2026-08-29T12:01:00.123456Z\""));
+    CHECK(strstr(x.resp, "\"timestampValue\":\"2026-08-29T12:01:00.123Z\""));
     femu_server_destroy(&x.srv);
   }
   for (int restore = 0; restore < 2; restore++) {

@@ -2859,6 +2859,7 @@ static void handle_firestore_http1(femu_server_t *srv, femu_conn_t *c, const fem
                                        FEMU_FS_ASSERTION_MATCH(req->method, "POST"));
   bool read = pe == FEMU_WIRE_OK && FEMU_FS_ASSERTION_REST_METHODS(rp, get, post);
   if (!femu_fs_assertion_route(assertion, read, channel && (listen || req->query_raw.len > 0U) && (get || post))) {
+    ++srv->services.strict_divergences.assertion_port_write;
     femu_http_header_t cors[FEMU_CORS_MAX_HEADERS];
     size_t count = with_cors_headers(cors, request_origin(req));
     send_http1_slice(srv, c, 400U, "Bad Request", "application/json", cors, count,
@@ -3888,6 +3889,7 @@ static bool bidi_stream_input_refused(femu_server_t *srv, femu_conn_t *c, femu_h
     return true;
   }
   if (st->data_overflow) {
+    srv->services.strict_divergences.request_limits += srv->services.profile.kind == FEMU_PROFILE_STRICT;
     close_bidi_stream_with_status(
         srv, c, st, FEMU_GRPC_INVALID_ARGUMENT,
         "Request payload size exceeds the limit: 11534336 bytes.");
@@ -3931,6 +3933,7 @@ static void process_bidi_stream_data(femu_server_t *srv, femu_conn_t *c, femu_h2
       return;
     }
     if (input == FLOW_INPUT_TOO_LARGE) {
+      srv->services.strict_divergences.request_limits += srv->services.profile.kind == FEMU_PROFILE_STRICT;
       close_bidi_stream_with_status(
           srv, c, st, FEMU_GRPC_INVALID_ARGUMENT,
           "Request payload size exceeds the limit: 11534336 bytes.");
@@ -4169,6 +4172,7 @@ static void dispatch_h2_rest(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_
     return;
   }
   if (refusal == 4U) {
+    srv->services.strict_divergences.request_limits += !c->is_control && !c->is_functions_port && srv->services.profile.kind == FEMU_PROFILE_STRICT;
     femu_http_header_t cors[FEMU_CORS_MAX_HEADERS + 1U];
     size_t cn = with_cors_headers(cors, request_origin(st->rest_req));
     cors[cn].name = femu_slice_from_cstr("Access-Control-Expose-Headers");
@@ -4185,6 +4189,7 @@ static void dispatch_h2_rest(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_
   }
   if (srv_target_refused(srv->services.profile.kind == FEMU_PROFILE_STRICT, true, false, true, st->rest_req->target.len,
                          false, false)) {
+    srv->services.strict_divergences.request_limits += srv->services.profile.kind == FEMU_PROFILE_STRICT;
     bool storage = !srv->services.storage_disabled && srv_storage_target(st->rest_req->target.ptr, st->rest_req->target.len, 0U);
     queue_h2_rest_response(srv, c, st, 400U, storage ? "text/plain; charset=utf-8" : FEMU_GFE_HTML_TYPE, NULL, 0U,
                            femu_slice_from_cstr(storage ? "Bad Request" : FEMU_GFE_BAD_REQUEST_HTML));
@@ -4238,6 +4243,7 @@ static void dispatch_grpc_unary(femu_server_t *srv, femu_conn_t *c, femu_h2_stre
     return;
   }
   if (refusal == 2U) {
+    srv->services.strict_divergences.request_limits += srv->services.profile.kind == FEMU_PROFILE_STRICT;
     send_trailers_only_and_close_stream(
         srv, c, st, FEMU_GRPC_INVALID_ARGUMENT,
         "Request payload size exceeds the limit: 11534336 bytes.");
@@ -4271,6 +4277,7 @@ static void dispatch_grpc_unary(femu_server_t *srv, femu_conn_t *c, femu_h2_stre
     return;
   }
   if (frame == 2U) {
+    srv->services.strict_divergences.request_limits += srv->services.profile.kind == FEMU_PROFILE_STRICT;
     send_trailers_only_and_close_stream(
         srv, c, st, FEMU_GRPC_INVALID_ARGUMENT,
         "Request payload size exceeds the limit: 11534336 bytes.");
@@ -4442,6 +4449,7 @@ static bool complete_h2_stream_headers(femu_server_t *srv, femu_conn_t *c, femu_
   }
   if (he == FEMU_WIRE_ERR_HEADER_TOO_LARGE) {
     /* More fields than a request may carry (RFC 9110 section 15.5.32, RFC 6585 section 5): none is dropped in silence. */
+    srv->services.strict_divergences.request_limits += srv->services.profile.kind == FEMU_PROFILE_STRICT;
     end_h2_stream_with_status(srv, c, st, 431U, femu_slice_from_cstr("too many header fields"));
     return c->active;
   }
@@ -4498,12 +4506,14 @@ static bool complete_h2_stream_headers(femu_server_t *srv, femu_conn_t *c, femu_
   /* Reject before opening a bidi stream or entering the Admin dispatcher. */
   if (!femu_fs_assertion_route(st->assertion_firestore, FEMU_FS_ASSERTION_GRPC(hdrs.path) != 0U,
                                FEMU_FS_ASSERTION_MATCH(hdrs.path, "/google.firestore.v1.Firestore/Listen"))) {
+    ++srv->services.strict_divergences.assertion_port_write;
     send_trailers_only_and_close_stream(srv, c, st, FEMU_GRPC_FAILED_PRECONDITION, FEMU_FS_ASSERTION_ERROR);
     return c->active;
   }
   if (hdrs.method.len >= sizeof(st->method) || hdrs.path.len >= sizeof(st->path) ||
       hdrs.content_type.len >= sizeof(st->content_type) ||
       hdrs.authorization.len >= sizeof(st->auth_hdr)) {
+    srv->services.strict_divergences.request_limits += srv->services.profile.kind == FEMU_PROFILE_STRICT;
     send_trailers_only_and_close_stream(srv, c, st, FEMU_GRPC_INVALID_ARGUMENT, "Header too long");
     return c->active;
   }
@@ -5420,6 +5430,7 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
                            we == FEMU_WIRE_ERR_HEADER_TOO_LARGE,
                            femu_http1_target_over(c->rbuf + c->roff, srv_clamp(c->rlen, FEMU_HTTP1_MAX_HEADER_BYTES),
                                                   FEMU_GFE_MAX_TARGET_BYTES))) {
+      srv->services.strict_divergences.request_limits += srv->services.profile.kind == FEMU_PROFILE_STRICT;
       bool whole = we == FEMU_WIRE_OK;
       send_http1_slice(srv, c, 400U, "Bad Request", is_st_head ? "text/plain; charset=utf-8" : FEMU_GFE_HTML_TYPE, NULL, 0U,
                        femu_slice_from_cstr(is_st_head ? "Bad Request" : FEMU_GFE_BAD_REQUEST_HTML), whole && req.keep_alive);
@@ -5483,6 +5494,7 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
         send_http1_slice(srv, c, 401U, "Unauthorized", "application/json", cors, count,
                          femu_slice_from_cstr(FEMU_FS_ASSERTION_AUTH_ERROR), false);
       } else if (wc_act >= 3U) {
+        srv->services.strict_divergences.request_limits += !c->is_control && !c->is_functions_port && srv->services.profile.kind == FEMU_PROFILE_STRICT;
         static const char *const ct413[3] = {"application/json", NULL, "application/json"};
         static const char *const body413[3] = {
             "{\"error\":{\"code\":413,\"status\":\"INVALID_ARGUMENT\"}}",
@@ -5498,6 +5510,9 @@ static void drain_http1_requests(femu_server_t *srv, femu_conn_t *c, uint64_t ge
     if (we != FEMU_WIRE_OK) {
       const char *reason;
       uint16_t status = femu_http1_parse_error_status(we, femu_slice_from_bytes(c->rbuf + c->roff, c->rlen), &reason);
+      srv->services.strict_divergences.request_limits +=
+          srv->services.profile.kind == FEMU_PROFILE_STRICT && !c->is_control && !c->is_functions_port &&
+          (status == 414U || status == 431U);
       send_http1_slice(srv, c, status, reason, NULL, NULL, 0U, femu_slice_from_bytes(NULL, 0U), false);
       break;
     }
@@ -5801,6 +5816,7 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
       if (ar == APPEND_LIMIT &&
           (c->proto == FEMU_CONN_PROTO_HTTP1 || c->is_control || c->is_functions_port)) {
         femu_arena_reset_state(&srv->scratch_arena);
+        srv->services.strict_divergences.request_limits += !c->is_control && !c->is_functions_port && srv->services.profile.kind == FEMU_PROFILE_STRICT;
         if (c->is_control || c->is_functions_port || body_limit == FEMU_AUTH_MAX_BODY_BYTES) {
           send_http1_json(srv, c, 413U, "Payload Too Large",
                           "{\"error\":{\"code\":413,\"status\":\"INVALID_ARGUMENT\"}}", false);

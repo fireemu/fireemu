@@ -318,7 +318,9 @@ static FEMU_TEST_NOINLINE void test_strict_auth_8_token_refusals(void) {
   };
   for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {
     if (!a8_refused(&x, cases[i].body, cases[i].message)) fprintf(stderr, "case: %s\n", cases[i].name);
+    uint64_t refused_before = x.e.svc.strict_divergences.auth_idp_assertion;
     CHECK(a8_refused(&x, cases[i].body, cases[i].message));
+    if (!strcmp(cases[i].message, kA8Signature)) CHECK(x.e.svc.strict_divergences.auth_idp_assertion == refused_before + 1U);
   }
   /* An unverified token in another member never replaces the verified one: the query's id_token is the verified
      token's, and `oauthIdToken` (an old fixture member) names another identity. */

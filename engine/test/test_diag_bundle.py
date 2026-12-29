@@ -115,6 +115,7 @@ seen = [
     call("PUT", database + "/orders/o1.json?ns=demo-diag-default-rtdb", b"1"),
     call("PATCH", database + "/orders.json?ns=demo-diag-default-rtdb", b'{"o2": 2}'),
     call("POST", documents + ":runQuery", json.dumps(query).encode(), "owner"),
+    call("GET", documents + "/orders/" + "x" * 20000),
 ]
 print(json.dumps(seen), flush=True)
 if sys.argv[1] == "signal":
@@ -162,7 +163,7 @@ class Bundle(unittest.TestCase):
         self.assert_clean(text)
         bundle = json.loads(text)
         self.assertEqual(set(bundle), {"schemaVersion", "fireemuVersion", "profile", "productionExact", "edition", "uptimeMs",
-                                       "services", "rulesDenials", "missingIndexes", "functionErrors", "warnings"})
+                                       "services", "rulesDenials", "missingIndexes", "functionErrors", "warnings", "strictDivergences"})
         self.assertEqual((bundle["schemaVersion"], bundle["profile"], bundle["edition"]), (1, "strict", "standard"))
         self.assertEqual("fireemu " + bundle["fireemuVersion"], subprocess.check_output([CLI, "--version"], text=True).strip())
         self.assertIs(type(bundle["productionExact"]), bool)
@@ -186,6 +187,8 @@ class Bundle(unittest.TestCase):
                          {"database": "(default)", "signedIn": False, "reason": "no allow rule matched", "count": 1})
 
         self.assertEqual(len(bundle["missingIndexes"]), 1, bundle["missingIndexes"])
+        self.assertEqual([(entry["code"], entry["count"]) for entry in bundle["strictDivergences"]],
+                         [("FIRESTORE_MISSING_INDEX", 1), ("HTTP_OR_FIRESTORE_LIMIT", 1)])
         missing = bundle["missingIndexes"][0]
         self.assertEqual((missing["project"], missing["index"]["collectionGroup"]), ("demo-diag", "orders"))
         self.assertEqual([f["fieldPath"] for f in missing["index"]["fields"]], ["total", "[REDACTED]", "__name__"])
@@ -291,6 +294,45 @@ while (msg := read_frame(sys.stdin.buffer)):
                     daemon.kill()
                     raise
 
+    def test_local_port_limits_do_not_trigger_strict_reminder(self):
+        script = """
+import os
+from http.client import HTTPConnection
+from urllib.parse import urlsplit
+for host in (urlsplit(os.environ['FIREEMU_CONTROL_URL']).netloc, os.environ['FIREEMU_FUNCTIONS_HOST']):
+    conn = HTTPConnection(host, timeout=5)
+    try:
+        conn.request('POST', '/', headers={'Content-Length': '1073741824'})
+        response = conn.getresponse()
+        assert response.status == 413, (host, response.status)
+    finally:
+        conn.close()
+"""
+        run = self.exec(command=[sys.executable, "-c", script])
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertNotIn("strict production-parity", run.stderr)
+
+    def test_assertion_write_reminder(self):
+        script = """
+import os
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError
+url = 'http://' + os.environ['FIREEMU_FIRESTORE_ASSERT_HOST'] + '/v1/projects/demo-diag/databases/(default)/documents/open/item'
+try:
+    urlopen(Request(url, data=b'{}', method='PATCH'), timeout=5)
+except HTTPError as error:
+    assert 400 <= error.code < 500
+else:
+    raise AssertionError('write accepted')
+"""
+        for profile in ("emulator", "strict"):
+            run = self.exec("--firestore-assertion-port", "--firestore-assertion-env", only="firestore",
+                            command=[sys.executable, "-c", script], profile=profile)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn("Firestore assertion port/token refused 1 write/transaction/Explain request(s)", run.stderr)
+            self.assertNotIn("strict production-parity", run.stderr)
+            self.assertNotIn("--profile emulator", run.stderr)
+
     def test_dump_on_failure(self):
         dump = self.root / "bundle.json"
         for end, code in (("3", 3), ("signal", 128 + signal.SIGTERM)):
@@ -302,6 +344,8 @@ while (msg := read_frame(sys.stdin.buffer)):
                 self.assertEqual(run.returncode, code, (run.stdout, run.stderr))
                 self.assertIn(f"note: diagnostic bundle written to {dump}\n", run.stderr)
                 self.assertEqual(run.stderr.count("diagnostic bundle"), 1)
+                self.assertEqual(run.stderr.count("note: strict production-parity refusals: HTTP_OR_FIRESTORE_LIMIT=1 FIRESTORE_MISSING_INDEX=1\n"), 1)
+                self.assertEqual(run.stderr.count("re-run with --profile emulator or inspect --dump-on-failure."), 1)
                 self.assertEqual(stat.S_IMODE(dump.stat().st_mode), 0o600)
                 refused = json.loads(next(line for line in run.stdout.splitlines() if line.startswith("[")))
                 self.assertTrue(all(code >= 400 for code in refused), refused)

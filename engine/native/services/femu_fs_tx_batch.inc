@@ -568,7 +568,9 @@ static bool apply_field_transforms_ast(const femu_field_transform_t *tfs,
     memset(&results[t], 0, sizeof(results[t]));
 
     if (tf->kind == FEMU_FT_REQUEST_TIME) {
-      femu_value_t tv = {.kind = FEMU_VAL_TIMESTAMP, .u.timestamp_val = commit_ts};
+      femu_timestamp_t req_ts = commit_ts;
+      req_ts.nanos = (int32_t)femu_fs_request_time_nanos((uint32_t)commit_ts.nanos);
+      femu_value_t tv = {.kind = FEMU_VAL_TIMESTAMP, .u.timestamp_val = req_ts};
       if (!map_set_path(io_merged, segs, scnt, &tv, arena)) {
         if (out_oom != NULL) *out_oom = true;
         return false;
@@ -2385,8 +2387,11 @@ static femu_svc_err_t stage_write_batch(femu_services_t *svc,
   femu_timestamp_t commit_ts = femu_services_i128_to_ts(commit_ns);
   /* 復元で時計を戻しても、文書の版だけは巻き戻さない。 */
   const femu_fs_timeline_t *request_db = fs_timeline_lookup(svc, proj, db);
-  femu_i128_t request_ns = fs_restore_request_time(svc->profile.kind == FEMU_PROFILE_EMULATOR,
+  femu_i128_t request_raw_ns = fs_restore_request_time(svc->profile.kind == FEMU_PROFILE_EMULATOR,
       request_db && request_db->restored_clock, femu_fs_micros_instant(now), commit_ns);
+  femu_timestamp_t request_ts = femu_services_i128_to_ts(request_raw_ns);
+  request_ts.nanos = (int32_t)femu_fs_request_time_nanos((uint32_t)request_ts.nanos);
+  femu_i128_t request_ns = femu_i128_from_sec_nanos(request_ts.seconds, (uint32_t)request_ts.nanos);
   bool actual_mut = false;
   /* Under the strict profile a caller the rules judge is answered by the rules before any precondition (reference
    * adapter-grpc `rules.rs` `authorize_writes`: every write is judged against its preview, the precondition only

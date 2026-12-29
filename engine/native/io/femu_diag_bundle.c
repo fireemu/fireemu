@@ -1,3 +1,4 @@
+#include "femu_triage_rules.h"
 #include "femu_diag_bundle.h"
 #include "femu_diag_log.h"
 #include "femu_diag_redact.h"
@@ -408,6 +409,37 @@ static bool bundle_json(const femu_server_t *srv, femu_arena_t *arena, femu_slic
   uint64_t indexes = missing_indexes(&b, srv->services.missing_reports);
   function_errors(&b, srv->fn_rt);
   warnings(&b, srv, denials, indexes);
+  const femu_strict_divergences_t *d = &srv->services.strict_divergences;
+  const uint64_t counts[FEMU_TRIAGE_COUNT] = {
+      srv->services.rejected_missing_indexes, d->request_limits, d->auth_idp_assertion, d->auth_expired_token, d->assertion_port_write};
+  static const struct {
+    const char *code, *service, *summary, *reference, *remediation;
+  } categories[FEMU_TRIAGE_COUNT] = {
+      {"FIRESTORE_MISSING_INDEX", "firestore", "Query requires a composite index.",
+       "https://fireemu.github.io/products/firestore/", "Run with --write-missing-indexes and review the generated indexes."},
+      {"HTTP_OR_FIRESTORE_LIMIT", "http", "Request or document exceeds a production limit.",
+       "https://fireemu.github.io/compatibility/", "Reduce the URI, headers, payload or document size."},
+      {"AUTH_IDP_ASSERTION", "auth", "Identity provider assertion was rejected.",
+       "https://fireemu.github.io/products/auth/", "Check the issuer, audience, signature and provider configuration."},
+      {"AUTH_EXPIRED_TOKEN", "auth", "Auth credential expired or was revoked.",
+       "https://fireemu.github.io/products/auth/", "Sign in again or request a fresh verification code."},
+      {"FIRESTORE_ASSERTION_READ_ONLY", "firestore", "The assertion endpoint is read-only.",
+       "https://fireemu.github.io/products/firestore/", "Use the regular Firestore endpoint for writes, transactions and Explain."},
+  };
+  begin(&b, "strictDivergences", "[");
+  for (uint32_t i = 0; i < FEMU_TRIAGE_COUNT; ++i) {
+    if (!femu_triage_category_active(counts[i])) continue;
+    begin(&b, NULL, "{");
+    text(&b, "code", categories[i].code);
+    text(&b, "service", categories[i].service);
+    number(&b, "count", counts[i]);
+    text(&b, "classification", femu_triage_classification_kind(i) ? "assertion_port_guard" : "intentional_production_parity");
+    text(&b, "summary", categories[i].summary);
+    text(&b, "observationRef", categories[i].reference);
+    text(&b, "remediation", categories[i].remediation);
+    end(&b, "}");
+  }
+  end(&b, "]");
   end(&b, "}\n");
   return femu_sbuf_finish_arena(&b.buf, out);
 }

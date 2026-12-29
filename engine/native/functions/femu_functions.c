@@ -2002,7 +2002,7 @@ bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
   for (size_t i = 0U; i < fns_arr->u.array_val.count; i++) {
     current = "";
     if (reg->count >= FEMU_FN_MAX_FUNCTIONS) {
-      fn_set_err(err_buf, err_cap, "too many functions in manifest");
+      fn_set_err(err_buf, err_cap, "too many functions in manifest (limit %u)", FEMU_FN_MAX_FUNCTIONS);
       goto fail;
     }
     if (reg->count == reg->cap) {
@@ -2074,7 +2074,8 @@ bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
     }
     const femu_json_val_t *to_v = fn_jget(item, "timeoutSeconds");
     bool timed = to_v && to_v->kind == FEMU_JSON_INT64;
-    def->timeout_ms = femu_fn_timeout_ms(timed, timed ? to_v->u.int64_val : 0);
+    def->base_timeout_ms = femu_fn_timeout_ms(timed, timed ? to_v->u.int64_val : 0);
+    def->timeout_ms = def->base_timeout_ms;
 
     const femu_json_val_t *ret_v = fn_jget(item, "retry");
     def->retry_enabled = (ret_v && ret_v->kind == FEMU_JSON_BOOL && ret_v->u.bool_val);

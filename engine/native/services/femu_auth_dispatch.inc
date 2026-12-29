@@ -1007,6 +1007,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
   bool strict_body = svc->profile.kind == FEMU_PROFILE_STRICT;
   bool firestore = strict_body && req->body.len > FEMU_AUTH_MAX_BODY_BYTES && auth_path_is_firestore_documents(rp);
   if (femu_auth_dispatch_size(strict_body, req->body.len, FEMU_AUTH_MAX_BODY_BYTES, firestore)) {
+    ++svc->strict_divergences.request_limits;
     *out_status = 413U;
     *out_reason = "Payload Too Large";
     *out_content_type = "application/json";
@@ -1112,6 +1113,19 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
   svc->auth_quota_res = &qres;
   bool answered = auth_dispatch_in_project(svc, location, req, rp, qp, svc->auth_active_project, admin_bypass,
                                            now, arena, AUTH_OUT);
+  /* Identity Toolkit and Secure Token share this prefix. Count only the final error, including MFA and tenant routes. */
+  if (answered && *out_status == 400U && strict_body) {
+    static const char *const expired[] = {
+        "{\"error\":{\"code\":400,\"message\":\"TOKEN_EXPIRED\"",
+        "{\"error\":{\"code\":400,\"message\":\"SESSION_EXPIRED\"",
+        "{\"error\":{\"code\":400,\"message\":\"EXPIRED_OOB_CODE\""};
+    for (size_t i = 0; i < sizeof expired / sizeof *expired; ++i) {
+      if (femu_svc_prefix(out_body->ptr, out_body->len, (const uint8_t *)expired[i], strlen(expired[i]))) {
+        ++svc->strict_divergences.auth_expired_token;
+        break;
+      }
+    }
+  }
   svc->oidc_request = idp.outer;
   auth_signup_quota_release(svc, &qres);
   svc->auth_quota_res = qres.outer;
@@ -2603,6 +2617,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
                                        &jb, now, arena, svc->oidc_request, &refusal);
       if (resumed == AUTH_OIDC_OOM) return auth_reply_oom(arena, out_status, out_reason, out_content_type, out_body);
       if (resumed == AUTH_OIDC_REFUSED) {
+        svc->strict_divergences.auth_idp_assertion += svc->profile.kind == FEMU_PROFILE_STRICT;
         return auth_oidc_reply_refusal(arena, refusal, out_status, out_reason, out_content_type, out_body);
       }
       resuming = resumed == AUTH_OIDC_VERIFIED;
@@ -2628,6 +2643,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       if (verdict == AUTH_OIDC_VERIFIED) verdict = auth_oidc_reserve(svc, &oidc, now, arena, &refusal, &reservation);
       if (verdict == AUTH_OIDC_OOM) return auth_reply_oom(arena, out_status, out_reason, out_content_type, out_body);
       if (verdict == AUTH_OIDC_REFUSED) {
+        ++svc->strict_divergences.auth_idp_assertion;
         return auth_oidc_reply_refusal(arena, refusal, out_status, out_reason, out_content_type, out_body);
       }
       if (verdict == AUTH_OIDC_VERIFIED) {
@@ -2639,6 +2655,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       auth_oidc_outcome_t verdict = auth_oidc_fixture_check(svc, &jb, arena, &fixture, &refusal);
       if (verdict == AUTH_OIDC_OOM) return auth_reply_oom(arena, out_status, out_reason, out_content_type, out_body);
       if (verdict == AUTH_OIDC_REFUSED) {
+        ++svc->strict_divergences.auth_idp_assertion;
         return auth_oidc_reply_refusal(arena, refusal, out_status, out_reason, out_content_type, out_body);
       }
     }
@@ -2719,6 +2736,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
                                                   &a_email, &a_ev, &a_dname, &a_photo, &fixture_claims,
                                                   &sign_in_attributes, &fixture_raw, &fixture_attributes, inbound_id_tok, inbound_acc_tok, fixture.expires_in);
       if (parsed == FEMU_SVC_ERR_OOM) return auth_reply_oom(arena, AUTH_OUT);
+      svc->strict_divergences.auth_idp_assertion += strict_fixture && parsed != FEMU_SVC_OK;
       if (parsed != FEMU_SVC_OK) return auth_reply_invalid(arena, parsed == FEMU_SVC_ERR_INVALID_ARGUMENT ?
                                                           "INVALID_IDP_RESPONSE" : "INVALID_CREDENTIAL", AUTH_OUT);
     }

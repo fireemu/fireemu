@@ -380,9 +380,12 @@ struct femu_fn_runtime {
     size_t rejection_len;
     bool has_rejection;
     femu_fn_env_t dotenv_keys;
+    uint32_t dotenv_timeout_ms;
     uint64_t revision;
   } sources[FEMU_FN_CODEBASE_LIMIT];
   uint8_t owner[FEMU_FN_MAX_FUNCTIONS];
+  uint8_t pending_owner[FEMU_FN_MAX_FUNCTIONS];
+  uint32_t pending_timeout_ms[FEMU_FN_MAX_FUNCTIONS];
   bool is_python;
   char python_ignore[8192];
   char *python_manifest;
@@ -1623,6 +1626,9 @@ static bool rt_validate_blocking_selections(const femu_fn_runtime_t *rt,
          rt_resolve_blocking_def(reg, p, FEMU_FN_BLOCK_BEFORE_SIGN_IN, &ignored, err, err_cap);
 }
 
+/* The daemon enforces invocation timeouts. Do not inject a duplicate host key into runner envp. */
+#define RT_TIMEOUT_KEY "FUNCTIONS_EMULATOR_TIMEOUT_SECONDS"
+
 static bool rt_load_worker_manifest(femu_fn_runtime_t *rt,
                                     femu_fn_registry_t *next,
                                     const femu_json_val_t *frame, femu_slice_t discovery,
@@ -1671,8 +1677,25 @@ static bool rt_load_worker_manifest(femu_fn_runtime_t *rt,
       err[(size_t)prefix + rlen] = '\0';
     }
   }
-  if (ok && rt->srv->events_max_attempts > 0U) {
+  /* Resolve before Tasks snapshots the definitions. Publish ownership only after validation. */
+  if (ok) {
+    femu_slice_t timeout = femu_slice_from_cstr(getenv(RT_TIMEOUT_KEY));
+    size_t timeout_start, timeout_end;
+    uint32_t host_ms = femu_fn_rt_emulator_timeout_ms(timeout.ptr, timeout.len, &timeout_start, &timeout_end);
+    const femu_json_val_t *owners = femu_json_object_get(frame, femu_slice_from_cstr("owners"));
+    memset(rt->pending_owner, 0, sizeof rt->pending_owner);
     for (uint32_t i = 0U; i < next->count; i++) {
+      femu_fn_def_t *def = &next->defs[i];
+      char key[sizeof def->region + sizeof def->name];
+      snprintf(key, sizeof key, "%s/%s", def->region, def->name);
+      const femu_json_val_t *id = femu_json_object_get(owners, femu_slice_from_cstr(key));
+      if (!id) id = femu_json_object_get(owners, femu_slice_from_cstr(def->name));
+      bool is_int = id != NULL && id->kind == FEMU_JSON_INT64;
+      if (femu_fn_rt_owner_index(is_int, is_int ? id->u.int64_val : 0, rt->source_count)) {
+        rt->pending_owner[i] = (uint8_t)id->u.int64_val;
+      }
+      uint32_t local_ms = rt->sources[rt->pending_owner[i]].dotenv_timeout_ms;
+      def->timeout_ms = femu_fn_timeout_override_ms(def->base_timeout_ms, femu_fn_timeout_override_ms(local_ms, host_ms));
       if (femu_fn_rt_attempts_override(rt->srv->events_max_attempts, next->defs[i].retry_enabled,
                                        (uint32_t)next->defs[i].kind)) {
         next->defs[i].retry_policy.max_attempts = rt->srv->events_max_attempts;
@@ -2181,6 +2204,9 @@ static bool rt_plan_function_workers(femu_fn_runtime_t *rt, const femu_fn_regist
 }
 
 static void rt_append_environment(femu_fn_runtime_t *rt, fn_dynbuf_t *frame, const femu_fn_env_t *env, size_t source) {
+  femu_slice_t timeout = femu_slice_from_cstr(femu_fn_env_get(env, RT_TIMEOUT_KEY));
+  size_t timeout_start, timeout_end;
+  rt->sources[source].dotenv_timeout_ms = femu_fn_rt_emulator_timeout_ms(timeout.ptr, timeout.len, &timeout_start, &timeout_end);
   femu_fn_env_t *keys = &rt->sources[source].dotenv_keys;
   femu_fn_env_destroy(keys);
   for (int secret = 0; secret <= 1; ++secret) {
@@ -2267,19 +2293,11 @@ static void rt_source_plan(femu_fn_runtime_t *rt) {
 static uint32_t rt_source_owners(femu_fn_runtime_t *rt, const femu_json_val_t *frame,
                                  const femu_fn_registry_t *registry, bool planning, femu_arena_t *arena) {
   uint32_t counts[FEMU_FN_CODEBASE_LIMIT] = {0}, largest = 0;
-  memset(rt->owner, 0, sizeof rt->owner);
+  memcpy(rt->owner, rt->pending_owner, sizeof rt->owner);
   const femu_json_val_t *owners = femu_json_object_get(frame, femu_slice_from_cstr("owners"));
 
   for (uint32_t i = 0; i < registry->count; ++i) {
     const femu_fn_def_t *def = &registry->defs[i];
-    char key[sizeof def->region + sizeof def->name];
-    snprintf(key, sizeof key, "%s/%s", def->region, def->name);
-    const femu_json_val_t *id = femu_json_object_get(owners, femu_slice_from_cstr(key));
-    if (!id) id = femu_json_object_get(owners, femu_slice_from_cstr(def->name));
-    bool is_int = id != NULL && id->kind == FEMU_JSON_INT64;
-    if (femu_fn_rt_owner_index(is_int, is_int ? id->u.int64_val : 0, rt->source_count)) {
-      rt->owner[i] = (uint8_t)id->u.int64_val;
-    }
     if (!planning) continue;
     /* All regions of an export in this source share a worker. */
     bool counted = false;
@@ -2437,6 +2455,7 @@ static bool rt_python_accept(femu_fn_runtime_t *rt, const femu_json_val_t *hello
   const femu_json_val_t *jwks = femu_json_object_get(hello, femu_slice_from_cstr("localJwks"));
   rt->pending_local_jwks = jwks && jwks->kind == FEMU_JSON_BOOL && jwks->u.bool_val;
   memcpy(rt->pending_ports, ports, sizeof ports);
+  for (uint32_t i = 0; i < registry->count; ++i) rt->pending_timeout_ms[i] = registry->defs[i].timeout_ms;
   return true;
 }
 
@@ -2467,9 +2486,23 @@ static void rt_python_activated(femu_fn_runtime_t *rt, const femu_json_val_t *fr
   rt->python_local_jwks = rt->pending_local_jwks;
   rt->worker_http_port = rt->pending_http_port;
   memcpy(rt->python_ports, rt->pending_ports, sizeof rt->python_ports);
+  /* Python reload preserves the manifest and live definition addresses. */
+  for (uint32_t i = 0; i < rt->registry.count; ++i) rt->registry.defs[i].timeout_ms = rt->pending_timeout_ms[i];
   if (!rt->hello_received) rt_adopt_worker_logs(rt);
   rt->hello_received = true;
   rt_python_drain(rt, old);
+}
+
+static void rt_apply_source_timeouts(femu_fn_runtime_t *rt, size_t index) {
+  femu_slice_t timeout = femu_slice_from_cstr(getenv(RT_TIMEOUT_KEY));
+  size_t timeout_start, timeout_end;
+  uint32_t host_ms = femu_fn_rt_emulator_timeout_ms(timeout.ptr, timeout.len, &timeout_start, &timeout_end);
+  uint32_t override_ms = femu_fn_timeout_override_ms(rt->sources[index].dotenv_timeout_ms, host_ms);
+  for (uint32_t j = 0; j < rt->registry.count; ++j) {
+    if (rt->owner[j] != index) continue;
+    femu_fn_def_t *def = &rt->registry.defs[j];
+    def->timeout_ms = femu_fn_timeout_override_ms(def->base_timeout_ms, override_ms);
+  }
 }
 
 static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload, size_t len) {
@@ -2501,6 +2534,7 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
     bool given = id && id->kind == FEMU_JSON_INT64;
     if (femu_fn_rt_owner_index(given, given ? id->u.int64_val : 0, rt->source_count)) {
       size_t index = (size_t)id->u.int64_val;
+      rt_apply_source_timeouts(rt, index);
       rt->sources[index].has_rejection = false;
       ++rt->sources[index].revision;
       ++rt->trigger_generation;

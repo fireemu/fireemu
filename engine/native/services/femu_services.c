@@ -81,6 +81,7 @@ femu_timestamp_t femu_services_i128_to_ts(femu_i128_t now)
 #include "femu_fs_ids.h"
 #include "femu_fs_field_path.h"
 #include "femu_fs_value_limits.h"
+#include "femu_fs_transform_policy.h"
 #include "femu_fs_number.h"
 #include "femu_fs_partition_token.h"
 #include "femu_fs_rest_json_syntax.h"
@@ -4227,13 +4228,14 @@ static const char *fs_invalid_nested_entity(femu_arena_t *arena, const fs_prop_p
  * `field_value_too_long` and `invalid_nested_entity`), or NULL: a string or bytes payload over the value limit, an
  * empty or over-long map key, and a key over 1,494 bytes of a map an array holds. A map is read in key order. */
 static const char *fs_value_refusal(femu_arena_t *arena, bool enterprise, const femu_value_t *v, bool production, bool inside_array, const fs_prop_path_t *path,
-                                    uint32_t depth) {
+                                    uint32_t depth, bool *over_limit) {
   size_t bytes = 0U;
   size_t slice_len = (v != NULL && (v->kind == FEMU_VAL_STRING || v->kind == FEMU_VAL_BYTES)) ? v->u.slice_val.len : 0U;
   if (!femu_tail_value_refusal_precheck(v != NULL, depth, FEMU_MAX_NESTING_DEPTH, v ? v->kind : 0U, slice_len, &bytes)) return NULL;
   _Static_assert(FEMU_FS_MAX_VALUE_BYTES == 1048487U && FEMU_MAX_FIELD_NAME_BYTES == 1500U && FEMU_FS_MAX_PATH_BYTES == 1500U,
                  "Stored value or path limits changed");
   uint32_t fault = femu_svc_payload_fault(v->kind, femu_fs_value_bytes_ok(bytes, enterprise) ? 0U : bytes, path->parent != NULL, inside_array);
+  if (fault == 1U || fault == 2U) *over_limit = true;
   if (fault == 3U) return "Nested arrays are not allowed";
   if (fault == 2U) return fs_invalid_nested_entity(arena, path);
   if (fault == 1U) {
@@ -4253,32 +4255,36 @@ static const char *fs_value_refusal(femu_arena_t *arena, bool enterprise, const 
   }
   if (kstep == 2U) {
     for (size_t i = 0U; i < v->u.array_val.count; i++) {
-      const char *text = fs_value_refusal(arena, enterprise, &v->u.array_val.items[i], production, true, path, depth + 1U);
+      const char *text = fs_value_refusal(arena, enterprise, &v->u.array_val.items[i], production, true, path, depth + 1U, over_limit);
       if (text != NULL) return text;
     }
     return NULL;
   }
   if (kstep != 3U) return NULL;
   const char *first = NULL;
+  bool first_limit = false;
   femu_slice_t first_key = femu_slice_from_bytes(NULL, 0U);
   for (size_t i = 0U; i < v->u.map_val.count; i++) {
     femu_slice_t key = v->u.map_val.entries[i].key;
     if (first != NULL && !fs_key_before(key.ptr, key.len, first_key.ptr, first_key.len)) continue;
     const char *text = NULL;
     uint32_t problem = femu_svc_nested_key(key.len, production, inside_array);
+    bool entry_limit = (problem == 1U && key.len != 0U) || problem == 2U;
     if (problem == 1U) {
       text = fs_invalid_nested_entity(arena, path);
     } else if (problem == 2U) {
       text = "Property array contains an invalid nested entity.";
     } else {
       fs_prop_path_t child = {path, key, femu_tail_prop_child_bytes(path->bytes, key.len, SIZE_MAX), path->top};
-      text = fs_value_refusal(arena, enterprise, v->u.map_val.entries[i].value, production, false, &child, depth + 1U);
+      text = fs_value_refusal(arena, enterprise, v->u.map_val.entries[i].value, production, false, &child, depth + 1U, &entry_limit);
     }
     if (text != NULL) {
       first = text;
       first_key = key;
+      first_limit = entry_limit;
     }
   }
+  *over_limit = first_limit;
   return first;
 }
 
@@ -4328,18 +4334,22 @@ static bool fs_fields_refused(femu_services_t *svc, femu_arena_t *arena, femu_sl
                               bool whole_document) {
   bool production = svc->profile.kind == FEMU_PROFILE_STRICT;
   if (femu_tail_fields_refused_phase(fields != NULL, fields ? fields->kind : 0U, FEMU_VAL_MAP, production) == 0U) return false;
+  bool value_limit = false;
   const char *text = NULL;
   femu_slice_t text_key = femu_slice_from_bytes(NULL, 0U);
   for (size_t i = 0U; i < fields->u.map_val.count; i++) {
     femu_slice_t key = fields->u.map_val.entries[i].key;
     if (text != NULL && !fs_key_before(key.ptr, key.len, text_key.ptr, text_key.len)) continue;
     fs_prop_path_t root = {NULL, key, key.len, key};
-    const char *found = fs_value_refusal(arena, svc->profile.firestore_enterprise, fields->u.map_val.entries[i].value, production, false, &root, 0U);
+    bool over_limit = false;
+    const char *found = fs_value_refusal(arena, svc->profile.firestore_enterprise, fields->u.map_val.entries[i].value, production, false, &root, 0U, &over_limit);
     if (found != NULL) {
+      value_limit = over_limit;
       text = found;
       text_key = key;
     }
   }
+  if (production && value_limit) ++svc->strict_divergences.request_limits;
   uint32_t phase = femu_svc_limit_phase(production, whole_document, text != NULL);
   if (phase == 2U && validate_fields_map_write(fields, svc->profile.firestore_enterprise)) {
     uint64_t doc_limit = svc->profile.firestore_enterprise
@@ -4348,6 +4358,7 @@ static bool fs_fields_refused(femu_services_t *svc, femu_arena_t *arena, femu_sl
     uint64_t size = 0U;
     if (femu_tail_doc_size_exceeded(femu_fs_document_name_size(doc_name), fs_value_size(fields, 0U),
                                     doc_limit, UINT64_MAX, &size)) {
+      ++svc->strict_divergences.request_limits;
       uint8_t current[32], maximum[32];
       fs_format_grouped(size, current);
       fs_format_grouped(doc_limit, maximum);
@@ -4363,6 +4374,7 @@ static bool fs_fields_refused(femu_services_t *svc, femu_arena_t *arena, femu_sl
       fs_prop_path_t root = {NULL, key, key.len, key};
       const char *found = fs_implied_path_refusal(arena, fields->u.map_val.entries[i].value, &root, 0U, production);
       if (found != NULL) {
+        if (text == NULL && production) ++svc->strict_divergences.request_limits;
         text = found;
         text_key = key;
       }

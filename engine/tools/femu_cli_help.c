@@ -225,6 +225,8 @@ static const char exec_page[] =
   "        Run a one-shot shell command once all emulators are bound (with emulator host variables set), then keep serving. Fails startup if the seed command exits non-zero. Default: none.\n"
   "  --seed-ready-file <file>\n"
   "        Publish endpoint discovery (with seed.status = \"completed\") to this private file only after --seed exits 0, and remove it on graceful shutdown. Never published if --seed fails or is interrupted. Requires --seed and a different path from --ready-file. Default: none.\n"
+  "  --firestore-assertion-env\n"
+  "        Export FIREEMU_FIRESTORE_ASSERT_HOST and FIREEMU_FIRESTORE_ASSERT_TOKEN to the command when available. Default: off.\n"
   "  --dump-on-failure <path>\n"
   "        When the command (or --seed) fails or is ended by a signal, write a diagnostic bundle to this file before the emulators stop: the services, recent Security Rules denials, missing indexes, Functions errors and warnings, as JSON. Credentials are replaced by [REDACTED], so the file can be kept as a CI artifact; it is readable by its owner only. Nothing is written when the command succeeds, and the exit status stays the command's. Default: none.\n"
   "  --clock-start <rfc3339>\n"
@@ -470,6 +472,7 @@ int femu_cli_supervised_up(int argc, char **argv) {
   if (argc < 2 || (strcmp(argv[1], "up") && strcmp(argv[1], "emulators:start"))) return 0;
   for (int i = 2; i < argc;) {
     const char *arg = argv[i];
+    if (!strcmp(arg, "--firestore-assertion-env")) return 1;
     if (cli_help_supervised(!strcmp(arg, "--attach"), !strncmp(arg, "--inspect-functions=", sizeof("--inspect-functions=") - 1),
                             !strcmp(arg, "--plan"), !strcmp(arg, "--json"), !strcmp(arg, "--seed"),
                             !strcmp(arg, "--seed-ready-file"), !strcmp(arg, "--deny-inherited-emulator-env"),

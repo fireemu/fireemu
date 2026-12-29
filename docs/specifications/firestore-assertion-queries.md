@@ -85,6 +85,17 @@ Security Rules and App Check evaluation remain **unchanged** in assertion mode. 
   - `world.firestore.assertSettings()`: returns `{ host, ssl: false }` (or throws an explicit error if the assertion port is disabled, OR if `process.env.FIRESTORE_EMULATOR_HOST` is currently set to a different host — preventing silent misconnection in `@google-cloud/firestore` where `FIRESTORE_EMULATOR_HOST` overrides `settings.host`).
 - **Exposure boundary**: `world.endpoints`, `world.environment`, `world.injectEnv()`, `world.run()`, and `world.wireBrowser()` MUST NOT include the assertion address, token or header map.
 
+### Standalone exec commands
+
+Run `fireemu exec --firestore-assertion-port --firestore-assertion-env -- node test.mjs` to read assertion settings directly from the child environment without a ready file. The port flag opens the listener. The environment flag independently exports the available values from the current daemon.
+
+- `FIREEMU_FIRESTORE_ASSERT_HOST` contains `firestoreAssertHost` (loopback host and port) when the assertion listener is enabled.
+- `FIREEMU_FIRESTORE_ASSERT_TOKEN` contains the private `assertionToken` for reads on the regular port when available. Keep it out of logs. With `productionExact = true`, the token is absent even when the listener is enabled.
+
+By default, exec removes both variables from the child environment. With opt-in, it still removes any variable whose value is unavailable, including stale inherited values. Functions workers receive neither variable. The flag is unavailable with `up`, `emulators:start` and `exec --attach`.
+
+A snapshot’s `DocumentReference` stays bound to the read-only assertion client. For writes or deletes, recreate the reference with `db.doc(ref.path)` on a regular client using `FIRESTORE_EMULATOR_HOST` without assertion headers.
+
 ### 2.6 Diagnostic `stderr` message
 Keep the gRPC/REST `FAILED_PRECONDITION` response body 100% identical to production Firestore.
 Update the one-time `stderr` hint in `femu_fs_query.inc`:

@@ -7,7 +7,9 @@
 #include "pal.h"
 
 #define FEMU_FS_ASSERTION_AUTH_ERROR "{\"error\":{\"code\":401,\"status\":\"UNAUTHENTICATED\",\"message\":\"Invalid Firestore assertion token\"}}"
-#define FEMU_FS_ASSERTION_ERROR "Firestore assertion port or token is read-only and non-transactional. Explain and streaming writes are unsupported."
+#define FEMU_FS_ASSERTION_ERROR \
+  "Firestore assertion port or token is read-only and non-transactional. Explain and streaming writes are unsupported. " \
+  "For writes or deletes, use the regular FIRESTORE_EMULATOR_HOST client (for example, db.doc(ref.path))."
 
 /* 0: ordinary request, 1: assertion read, 2: invalid credentials. A supplied
  * credential is mandatory to validate even on the dedicated listener. */

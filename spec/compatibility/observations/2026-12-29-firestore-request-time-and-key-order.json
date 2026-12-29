@@ -1,0 +1,58 @@
+{
+  "observationId": "FIRESTORE-REQUEST-TIME-AND-KEY-ORDER-20261229",
+  "recordedAtUtc": "2026-12-29T06:12:23Z",
+  "project": "<PROJECT_ID>",
+  "database": "obs-ts-key-261229a (disposable Standard DB, deleted and verified 404)",
+  "databaseEdition": "STANDARD",
+  "rounds": 2,
+  "totalRequests": 38,
+  "cleanupVerified": {
+    "deleteStatus": 200,
+    "readbackStatus": 404
+  },
+  "findings": {
+    "requestTimePrecision": {
+      "samples": 10,
+      "storedWithSubMillisecondDigits": 0,
+      "commitTimeWithSubMillisecondDigits": 10,
+      "transformResultEqualsStoredAt": 10,
+      "storedAtStrictlyBeforeCommitTime": 10,
+      "exampleRound1": {
+        "transformResult": "2026-12-29T06:11:45.324Z",
+        "storedAt": "2026-12-29T06:11:45.324Z",
+        "commitTime": "2026-12-29T06:11:45.457867Z",
+        "updateTime": "2026-12-29T06:11:45.457867Z"
+      },
+      "verdict": "Production REQUEST_TIME (FieldValue.serverTimestamp()) has millisecond precision (nanos % 1000000 == 0) and is <= commitTime, matching google.firestore.v1.DocumentTransform.FieldTransform.ServerValue.REQUEST_TIME (write.proto), while commitTime and updateTime retain microsecond precision."
+    },
+    "mapAndDocumentFieldOrder": {
+      "writtenTopLevelOrder": ["z", "map", "a", "M"],
+      "writtenMapOrder": ["owner", "Xabc", "abc", "9z"],
+      "round1RestGetAfterCreate": {
+        "top": ["z", "map", "a", "M"],
+        "map": ["abc", "owner", "9z", "Xabc"]
+      },
+      "round2RestGetAfterCreate": {
+        "top": ["a", "z", "M", "map"],
+        "map": ["abc", "owner", "Xabc", "9z"]
+      },
+      "round1RestGetAfterAdd_k0_b": {
+        "top": ["a", "map", "z", "b", "M"],
+        "map": ["k0", "abc", "owner", "Xabc", "9z"]
+      },
+      "round2RestGetAfterAdd_k0_b": {
+        "top": ["z", "M", "map", "a", "b"],
+        "map": ["abc", "k0", "9z", "owner", "Xabc"]
+      },
+      "round1RestGetAfterModify_Xabc": {
+        "top": ["map", "z", "b", "M", "a"],
+        "map": ["Xabc", "owner", "k0", "9z", "abc"]
+      },
+      "round2RestGetAfterModify_Xabc": {
+        "top": ["M", "z", "map", "b", "a"],
+        "map": ["k0", "abc", "9z", "owner", "Xabc"]
+      },
+      "verdict": "Production does NOT guarantee written insertion order for document fields or map keys. Even on identical create/update payloads, REST GET returns different, non-sorted, nondeterministic key orders across rounds and updates, consistent with Protocol Buffers map semantics. Fireemu retains canonical deterministic key ordering."
+    }
+  }
+}

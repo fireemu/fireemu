@@ -2091,9 +2091,11 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
                  fs_list_query_scalar(&params, "newTransaction", "new_transaction", &unused);
     bool explain = fs_jget(&fs_body, "explainOptions") || fs_jget(&fs_body, "explain_options") ||
                    fs_list_query_scalar(&params, "explainOptions", "explain_options", &unused);
-    if (!femu_fs_assertion_read(allowed, tx, begin, explain))
+    if (!femu_fs_assertion_read(allowed, tx, begin, explain)) {
+      ++svc->strict_divergences.assertion_port_write;
       return reply_json_err(arena, 400U, "Bad Request", "FAILED_PRECONDITION", FEMU_FS_ASSERTION_ERROR,
                             out_status, out_reason, out_content_type, out_body);
+    }
   }
   if (rp_err != FEMU_WIRE_OK && rp_err != FEMU_WIRE_ERR_OOM && memchr(req->path_raw.ptr, '%', req->path_raw.len) &&
       fs_reply_path_decode_error(req, svc->profile.kind == FEMU_PROFILE_STRICT, &rp, &rp_err, arena,
@@ -2164,6 +2166,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
   femu_slice_t appcheck_project = default_project_id;
   if (femu_auth_preflight_emulator_api_key(svc, req, &rp, &qp, default_project_id, arena, &appcheck_project,
                                            out_status, out_reason, out_content_type, out_body)) {
+    svc->strict_divergences.request_limits += *out_status == 413U && svc->profile.kind == FEMU_PROFILE_STRICT;
     return true;
   }
   if (!femu_appcheck_gate_auth_http1(svc->appcheck, req, &rp, appcheck_project, admin_bypass, now, arena, out_status,

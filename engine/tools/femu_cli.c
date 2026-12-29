@@ -63,6 +63,7 @@
 #include "femu_ps_service.h"
 #include "femu_re2.h"
 #include "femu_server.h"
+#include "femu_triage_rules.h"
 #include "femu_services.h"
 #include "femu_slice.h"
 #include "femu_ui.h"
@@ -2097,6 +2098,24 @@ static bool diagnostic_redirect(int fd, struct diagnostic_sink *sink) {
 }
 #endif
 
+static void triage_reminder(const femu_services_t *svc, bool daemon, bool log_quiet, bool write_indexes) {
+  const femu_strict_divergences_t *div = &svc->strict_divergences;
+  if (daemon && !log_quiet && div->assertion_port_write)
+    femu_diagnostic_line("note: Firestore assertion port/token refused %" PRIu64 " write/transaction/Explain request(s); use the regular FIRESTORE_EMULATOR_HOST client (for example, db.doc(ref.path)).", div->assertion_port_write);
+  bool other = div->request_limits || div->auth_idp_assertion || div->auth_expired_token;
+  if (femu_triage_should_emit_summary(daemon, log_quiet, other, svc->rejected_missing_indexes != 0,
+                                      write_indexes, svc->profile.kind == FEMU_PROFILE_STRICT)) {
+    char limits[64] = "", idp[64] = "", expired[64] = "", indexes[64] = "";
+    if (div->request_limits) snprintf(limits, sizeof limits, " HTTP_OR_FIRESTORE_LIMIT=%" PRIu64, div->request_limits);
+    if (div->auth_idp_assertion) snprintf(idp, sizeof idp, " AUTH_IDP_ASSERTION=%" PRIu64, div->auth_idp_assertion);
+    if (div->auth_expired_token) snprintf(expired, sizeof expired, " AUTH_EXPIRED_TOKEN=%" PRIu64, div->auth_expired_token);
+    if (!write_indexes && svc->rejected_missing_indexes)
+      snprintf(indexes, sizeof indexes, " FIRESTORE_MISSING_INDEX=%" PRIu64, (uint64_t)svc->rejected_missing_indexes);
+    femu_diagnostic_line("note: strict production-parity refusals:%s%s%s%s", limits, idp, expired, indexes);
+    femu_diagnostic_line("note: to separate strict production-parity checks from Fireemu bugs, re-run with --profile emulator or inspect --dump-on-failure.");
+  }
+}
+
 /* Say why requests were refused when the project has no rules file, with one to start from. */
 static void unruled_reminder(const femu_unruled_denials_t *denials) {
   const struct { const char *file, *key, *rules; uint64_t count; } products[] = {
@@ -2938,6 +2957,7 @@ static int cmd_up(int argc, char **argv) {
   if (!strcmp(argv[1], "__exec-daemon") && srv.services.rejected_missing_indexes && !write_indexes)
     femu_diagnostic_line("note: %" PRIu64 " %s rejected for missing indexes; re-run with --write-missing-indexes to record them.",
                          srv.services.rejected_missing_indexes, srv.services.rejected_missing_indexes == 1 ? "query" : "queries");
+  triage_reminder(&srv.services, !strcmp(argv[1], "__exec-daemon"), log_quiet, write_indexes != NULL);
   bool indexes_ok = !write_indexes || write_missing_indexes(&srv, owned, write_indexes, explicit_index_path, log_quiet);
   bool export_ok = true;
   if (rc == 0 && export_dir != NULL) {

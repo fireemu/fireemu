@@ -42,8 +42,7 @@
 #define FEMU_FN_LOOP_WARN_WINDOW_MS 5000ULL
 
 #define FEMU_FN_MAX_PATTERN_CAPTURES 32U
-#define FEMU_FN_MAX_FUNCTIONS 256U
-#define FEMU_FN_MAX_ENV_VARS 256U
+#define FEMU_FN_MAX_FUNCTIONS 1024U
 
 /* Event actions matching `FemuFunctionsSpec_fn_event_step` (`0..=7`): */
 typedef enum {
@@ -257,7 +256,8 @@ typedef struct {
   char entry_point[128]; /* dotted export path (`group.fn`) */
   char region[64];       /* default `us-central1` */
   uint8_t generation;    /* 1 or 2 */
-  uint32_t timeout_ms;   /* default 60000 */
+  uint32_t base_timeout_ms; /* Manifest timeout before environment overrides. */
+  uint32_t timeout_ms;
   uint32_t event_concurrency;
   uint32_t configured_concurrency; /* Zero if the worker reports the managed default. */
   bool retry_enabled;

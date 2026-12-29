@@ -2892,12 +2892,20 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_value_limit_refusals(void
     (void)sf4_appendf(f, CAP, n, "}}}}");
     CHECK(sf4_fields_case(&c, "string in a map", f, 400U, "\"Property m contains an invalid nested entity.\""));
 
+    uint64_t before_map = c.svc.strict_divergences.request_limits;
+    n = sf4_appendf(f, CAP, 0U, "{\"m\":{\"mapValue\":{\"fields\":{");
+    n = sf4_string_field(f, CAP, n, "z", 1048488U);
+    (void)sf4_appendf(f, CAP, n, ",\"a\":{\"arrayValue\":{\"values\":[{\"arrayValue\":{}}]}}}}}}");
+    CHECK(sf4_fields_case(&c, "earlier nested array wins", f, 400U, "\"Nested arrays are not allowed\""));
+    CHECK(c.svc.strict_divergences.request_limits == before_map);
+
     /* The document's size: 52 bytes of name and overhead, and each string its name, its bytes and two more. */
     n = sf4_appendf(f, CAP, 0U, "{");
     n = sf4_string_field(f, CAP, n, "a", 600000U);
     n = sf4_appendf(f, CAP, n, ",");
     n = sf4_string_field(f, CAP, n, "b", 448518U);
     (void)sf4_appendf(f, CAP, n, "}");
+    uint64_t limits_before = c.svc.strict_divergences.request_limits;
     CHECK(sf4_fields_case(&c, "document at the limit", f, 200U, NULL));
     n = sf4_appendf(f, CAP, 0U, "{");
     n = sf4_string_field(f, CAP, n, "a", 600000U);
@@ -2907,6 +2915,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_4_value_limit_refusals(void
     CHECK(sf4_fields_case(&c, "document over the limit", f, 400U,
                           SF4_WORDED("\"Document '" SF4_NAME "c/d' cannot be written because its size (1,048,577 bytes) "
                                      "exceeds the maximum allowed size of 1,048,576 bytes.\"")));
+    CHECK(c.svc.strict_divergences.request_limits == limits_before + (c.svc.profile.kind == FEMU_PROFILE_STRICT));
 
     /* Both profiles identify the top-level property when a nested map key is empty or exceeds 1,500 bytes. */
     CHECK(sf4_fields_case(&c, "empty key", "{\"m\":{\"mapValue\":{\"fields\":{\"\":{\"integerValue\":\"1\"}}}}}", 400U, "Property m contains an invalid nested entity."));

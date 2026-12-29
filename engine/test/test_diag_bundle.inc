@@ -1,6 +1,7 @@
 /* The diagnostic bundle: what a text may show, the ring of refused requests, and the control route.
  * The end-to-end run, with a Functions worker and `fireemu exec`, is test/test_diag_bundle.py. */
 #include "femu_diag_bundle.h"
+#include "femu_triage_rules.h"
 #include "femu_diag_log.h"
 #include "femu_diag_redact.h"
 
@@ -251,7 +252,26 @@ static FEMU_TEST_NOINLINE void test_diag_bundle_route(void) {
   CHECK(strstr(diag_ask(&srv, "GET", true, 200U), "\"uptimeMs\":0,") != NULL);
   srv.started_ms = started;
   const char *empty = diag_ask(&srv, "GET", true, 200U);
-  CHECK(strstr(empty, "\"rulesDenials\":[],\"missingIndexes\":[],\"functionErrors\":[],\"warnings\":[]}\n") != NULL);
+  CHECK(strstr(empty, "\"rulesDenials\":[],\"missingIndexes\":[],\"functionErrors\":[],\"warnings\":[],\"strictDivergences\":[]}\n") != NULL);
+
+  CHECK(femu_triage_total(1, 2, 3, 4, 5) == 15);
+  CHECK(femu_triage_total(0, 0, 0, 0, 0) == 0);
+  CHECK(femu_triage_total(UINT64_MAX - 4, 1, 1, 1, 0) == UINT64_MAX - 1);
+  CHECK(femu_triage_total(UINT64_MAX, 1, 0, 0, 0) == UINT64_MAX);
+  CHECK(femu_triage_total(UINT64_MAX, 0, 1, 0, 0) == UINT64_MAX);
+  CHECK(femu_triage_total(UINT64_MAX, 0, 0, 1, 0) == UINT64_MAX);
+  CHECK(femu_triage_total(UINT64_MAX, 0, 0, 0, 1) == UINT64_MAX);
+  CHECK(!femu_triage_category_active(0) && femu_triage_category_active(1));
+  for (unsigned i = 0; i < 5; i++) {
+    uint64_t counts[5] = {1, 1, 1, 1, 1};
+    counts[i] = UINT64_MAX;
+    CHECK(femu_triage_total(counts[0], counts[1], counts[2], counts[3], counts[4]) == UINT64_MAX);
+    CHECK(femu_triage_classification_kind(i) == (i == FEMU_TRIAGE_ASSERTION_READ_ONLY));
+  }
+  for (unsigned mask = 0; mask < 64; mask++) {
+    bool expected = (mask & 35U) == 33U && ((mask & 4U) || (mask & 24U) == 8U);
+    CHECK(femu_triage_should_emit_summary(mask & 1U, mask & 2U, mask & 4U, mask & 8U, mask & 16U, mask & 32U) == expected);
+  }
 
   /* Every text of a denial, valid UTF-8 or not. */
   femu_services_t *svc = &srv.services;
@@ -264,6 +284,7 @@ static FEMU_TEST_NOINLINE void test_diag_bundle_route(void) {
                          femu_slice_from_cstr("demo.appspot.com"), NULL, "no allow rule matched");
   svc->unruled_denials.database = 7U;
   svc->rejected_missing_indexes = 2U;
+  svc->strict_divergences = (femu_strict_divergences_t){3, 4, 5, 6};
   srv.browser_token_warned = true;
   /* A missing index whose fields are named after secrets, and one record that stands for queries left out. */
   static char fragment[] = "{\"fields\":[{\"fieldPath\":\"password\",\"order\":\"ASCENDING\"},{\"apiKey\":{\"a\":1},\"n\":[true,null,-2]}]}";
@@ -274,6 +295,12 @@ static FEMU_TEST_NOINLINE void test_diag_bundle_route(void) {
   svc->missing_reports = reports;
   const char *full = diag_ask(&srv, "GET", true, 200U);
   svc->missing_reports = NULL;
+  CHECK(strstr(full, "\"strictDivergences\":["
+      "{\"code\":\"FIRESTORE_MISSING_INDEX\",\"service\":\"firestore\",\"count\":2,\"classification\":\"intentional_production_parity\",\"summary\":\"Query requires a composite index.\",\"observationRef\":\"https://fireemu.github.io/products/firestore/\",\"remediation\":\"Run with --write-missing-indexes and review the generated indexes.\"},"
+      "{\"code\":\"HTTP_OR_FIRESTORE_LIMIT\",\"service\":\"http\",\"count\":3,\"classification\":\"intentional_production_parity\",\"summary\":\"Request or document exceeds a production limit.\",\"observationRef\":\"https://fireemu.github.io/compatibility/\",\"remediation\":\"Reduce the URI, headers, payload or document size.\"},"
+      "{\"code\":\"AUTH_IDP_ASSERTION\",\"service\":\"auth\",\"count\":4,\"classification\":\"intentional_production_parity\",\"summary\":\"Identity provider assertion was rejected.\",\"observationRef\":\"https://fireemu.github.io/products/auth/\",\"remediation\":\"Check the issuer, audience, signature and provider configuration.\"},"
+      "{\"code\":\"AUTH_EXPIRED_TOKEN\",\"service\":\"auth\",\"count\":5,\"classification\":\"intentional_production_parity\",\"summary\":\"Auth credential expired or was revoked.\",\"observationRef\":\"https://fireemu.github.io/products/auth/\",\"remediation\":\"Sign in again or request a fresh verification code.\"},"
+      "{\"code\":\"FIRESTORE_ASSERTION_READ_ONLY\",\"service\":\"firestore\",\"count\":6,\"classification\":\"assertion_port_guard\",\"summary\":\"The assertion endpoint is read-only.\",\"observationRef\":\"https://fireemu.github.io/products/firestore/\",\"remediation\":\"Use the regular Firestore endpoint for writes, transactions and Explain.\"}]") != NULL);
   static const char *const present[] = {
       "\"path\":\"users/[REDACTED]\"", "\"path\":\"links/postgres[REDACTED]\"", "\"database\":\"[REDACTED]\"", "\"uid\":\"[REDACTED]\"", "\"signedIn\":true",
       "\"path\":\"a?\\u0001\\\"b\"", "\"bucket\":\"demo.appspot.com\"", "\"signedIn\":false", "\"method\":\"create\"",

@@ -3437,7 +3437,10 @@ static femu_svc_err_t fs_index_gate(femu_services_t *svc,
   uint32_t assertion = femu_fs_assertion_index(assertion_session, worker,
                                                explain != FS_EXPLAIN_NONE, strict,
                                                svc->profile.missing_indexes == FEMU_MISSING_INDEXES_REFUSE);
-  if (assertion == 3U) return fs_fail(svc, FEMU_SVC_ERR_FAILED_PRECONDITION, FEMU_FS_ASSERTION_ERROR);
+  if (assertion == 3U) {
+    ++svc->strict_divergences.assertion_port_write;
+    return fs_fail(svc, FEMU_SVC_ERR_FAILED_PRECONDITION, FEMU_FS_ASSERTION_ERROR);
+  }
   if (choice == 3U && !assertion) return FEMU_SVC_OK;
   /* Only a query the other checks accept is planned; their refusal comes from the runner. */
   const char *saved_detail = svc->fs_err_detail;

@@ -108,4 +108,10 @@ static inline uint32_t femu_exec_dump_action(bool requested, int32_t status, boo
   return answering ? FEMU_EXEC_DUMP : FEMU_EXEC_DUMP_LATE;
 }
 
+static inline bool femu_exec_assertion_env_install(bool opt_in, bool has_value)
+  _ensures(return == (opt_in && has_value))
+{
+  return opt_in && has_value;
+}
+
 #endif

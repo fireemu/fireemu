@@ -97,7 +97,7 @@ typedef struct {
   int count, allowed_count;
   bool up_mode, attach, inspect;
   char *seed, *seed_ready, *write_indexes, *dump;
-  bool assertion_port;
+  bool assertion_port, assertion_env;
   char **allow_list;
   const char *profile;
   const char *config, *firebase, *import_dir, *export_dir;
@@ -180,6 +180,14 @@ static char *resolved_output(const char *path) {
 /* The options with a value that `exec` keeps to itself: how many arguments the one at `i` took, 0 when it is another
  * option, or -1 after reporting a mistake. */
 static int own_option(execution *x, char **argv, int i, int end) {
+  if (!strcmp(argv[i], "--firestore-assertion-env")) {
+    if (!femu_exec_assertion_env_allowed(x->up_mode, x->attach)) {
+      usage("--firestore-assertion-env exports assertion variables to a child command, so it works with exec, not up");
+      return -1;
+    }
+    x->assertion_env = true;
+    return 1;
+  }
   if (!strcmp(argv[i], "--firestore-assertion-port")) {
     x->assertion_port = true;
     x->up[x->count++] = argv[i];
@@ -835,7 +843,7 @@ static bool install(const char *name, const femu_json_val_t *value, const char *
   size_t size = extra ? femu_cli_reserve_size(s.len, extra, SIZE_MAX) : 0;
   char *v = size ? malloc(size) : NULL;
   if (!v) return false;
-  memcpy(v, s.ptr, s.len);
+  if (s.len) memcpy(v, s.ptr, s.len);
   strcpy(v + s.len, suffix);
   bool ok = setenv(name, v, 1) == 0;
   free(v);
@@ -859,6 +867,14 @@ static bool firebase_config(const execution *x, femu_arena_t *arena) {
   return ok;
 }
 
+static bool clear_assertion_env(void) {
+#ifdef _WIN32
+  return _putenv_s("FIREEMU_FIRESTORE_ASSERT_HOST", "") == 0 && _putenv_s("FIREEMU_FIRESTORE_ASSERT_TOKEN", "") == 0;
+#else
+  return unsetenv("FIREEMU_FIRESTORE_ASSERT_HOST") == 0 && unsetenv("FIREEMU_FIRESTORE_ASSERT_TOKEN") == 0;
+#endif
+}
+
 static bool prepare(const execution *x, femu_slice_t bytes) {
   femu_arena_t arena;
   femu_json_val_t doc;
@@ -871,6 +887,17 @@ static bool prepare(const execution *x, femu_slice_t bytes) {
        install("FIREEMU_CONTROL_URL", field(&doc, "controlUrl"), "/v1/") &&
        install("GCLOUD_PROJECT", field(env, "GCLOUD_PROJECT"), "") &&
        install("GOOGLE_CLOUD_PROJECT", field(env, "GOOGLE_CLOUD_PROJECT"), "") && firebase_config(x, &arena);
+  if (ok) ok = clear_assertion_env();
+  static const struct { const char *key, *name; } assertions[] = {
+    {"firestoreAssertHost", "FIREEMU_FIRESTORE_ASSERT_HOST"},
+    {"assertionToken", "FIREEMU_FIRESTORE_ASSERT_TOKEN"},
+  };
+  for (size_t i = 0; ok && i < sizeof assertions / sizeof *assertions; ++i) {
+    const femu_json_val_t *v = field(&doc, assertions[i].key);
+    const char *name = assertions[i].name;
+    if (femu_exec_assertion_env_install(x->assertion_env, v && v->kind == FEMU_JSON_STRING && v->u.str_val.len))
+      ok = install(name, v, "");
+  }
   /* The signing session can publish this URL even when only the control listener is bound. */
   const femu_json_val_t *jwks = ok ? field(env, "FIREEMU_AUTH_JWKS_URL") : NULL;
   if (jwks) ok = install("FIREEMU_AUTH_JWKS_URL", jwks, "");
@@ -1298,6 +1325,7 @@ static void overrides(writer *w, const execution *x) {
   override(w, "--functions", x->functions);
   override(w, "--import", x->import_dir);
   if (x->assertion_port) override(w, "--firestore-assertion-port", "true");
+  if (x->assertion_env) override(w, "--firestore-assertion-env", "true");
   override(w, "--write-missing-indexes", x->write_indexes);
 }
 
@@ -2037,6 +2065,7 @@ static int execute(execution *x, bool validate_only) {
   if (x->attach) {
     if (femu_cli_attach_environment(x->project) || !handlers(notify, false)) return 1;
     pid_t daemon = 0;
+    if (!clear_assertion_env()) return 1;
     return run_child(x, -1, &daemon);
   }
   int result = load_configuration(x);

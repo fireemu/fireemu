@@ -788,6 +788,81 @@ static inline bool femu_fn_rt_attempts_override(uint32_t max_attempts, bool retr
   return max_attempts > 0U && retry_enabled && kind != 7U;
 }
 
+static inline uint32_t femu_fn_timeout_override_ms(uint32_t base_ms, uint32_t override_ms)
+  _ensures(return == (override_ms != 0 ? override_ms : base_ms))
+{
+  return override_ms != 0U ? override_ms : base_ms;
+}
+
+/* Validate the whole digit run even when its value exceeds machine precision. */
+static inline uint32_t femu_fn_rt_timeout_digits(_array const uint8_t *s, size_t lo, size_t hi)
+  _requires(lo <= hi && hi <= s._length)
+  _ensures(return <= 3600000)
+  _ensures((lo == hi || !_forall(size_t j, (lo <= j && j < hi) ==> FEMU_SVC_DIGIT(s[j]))) ==> return == 0)
+  _ensures((lo < hi && _forall(size_t j, (lo <= j && j < hi) ==> FEMU_SVC_DIGIT(s[j]))) ==>
+           return == (FEMU_SVC_DECIMAL(s, lo, hi) > 3600 ? 3600000 : FEMU_SVC_DECIMAL(s, lo, hi) * 1000))
+{
+  if (lo == hi) return 0U;
+  uint64_t seconds = 0U;
+  if (femu_svc_decimal_bounded(s, lo, hi, 3600U, &seconds)) return (uint32_t)seconds * 1000U;
+  size_t i = lo;
+  while (i < hi)
+    _invariant(lo <= i && i <= hi && hi <= s._length)
+    _invariant(_forall(size_t j, (lo <= j && j < i) ==> FEMU_SVC_DIGIT(s[j])))
+    _decreases(hi - i)
+  {
+    if (s[i] < 48U || s[i] > 57U) return 0U;
+    i++;
+  }
+  return 3600000U;
+}
+
+#define FEMU_FN_TIMEOUT_WS(c) ((c) == 32U || (c) == 9U || (c) == 13U || (c) == 10U)
+#define FEMU_FN_TIMEOUT_SUFFIX(c) ((c) == 115U || (c) == 83U)
+#define FEMU_FN_TIMEOUT_VALID(s, a, b) \
+  ((a) < (b) && _forall(size_t j, ((a) <= j && j < (b)) ==> FEMU_SVC_DIGIT(s[j])))
+#define FEMU_FN_TIMEOUT_RESULT(s, a, b, r) \
+  ((!FEMU_FN_TIMEOUT_VALID(s, a, b) ==> (r) == 0) && (FEMU_FN_TIMEOUT_VALID(s, a, b) ==> \
+   (r) == (FEMU_SVC_DECIMAL(s, a, b) > 3600 ? 3600000 : FEMU_SVC_DECIMAL(s, a, b) * 1000)))
+/* Report the trimmed interval before removing the optional suffix. */
+static inline uint32_t femu_fn_rt_emulator_timeout_ms(_array const uint8_t *s, size_t len, _out size_t *start, _out size_t *end)
+  _requires(len <= s._length)
+  _ensures(return <= 3600000)
+  _ensures(*start <= *end && *end <= len)
+  _ensures(_forall(size_t x, x < *start ==> FEMU_FN_TIMEOUT_WS(s[x])))
+  _ensures(_forall(size_t y, (*end <= y && y < len) ==> FEMU_FN_TIMEOUT_WS(s[y])))
+  _ensures(*start < *end ==> (!FEMU_FN_TIMEOUT_WS(s[*start]) && !FEMU_FN_TIMEOUT_WS(s[*end - 1])))
+  _ensures((*start < *end && FEMU_FN_TIMEOUT_SUFFIX(s[*end - 1])) ==> FEMU_FN_TIMEOUT_RESULT(s, *start, *end - 1, return))
+  _ensures(!(*start < *end && FEMU_FN_TIMEOUT_SUFFIX(s[*end - 1])) ==> FEMU_FN_TIMEOUT_RESULT(s, *start, *end, return))
+{
+  size_t lo = 0U;
+  size_t hi = len;
+  while (lo < hi && FEMU_FN_TIMEOUT_WS(s[lo]))
+    _invariant(lo <= hi && hi == len && len <= s._length)
+    _invariant(_forall(size_t x, x < lo ==> FEMU_FN_TIMEOUT_WS(s[x])))
+    _decreases(hi - lo)
+  {
+    lo++;
+  }
+  while (lo < hi && FEMU_FN_TIMEOUT_WS(s[hi - 1U]))
+    _invariant(lo <= hi && hi <= len && len <= s._length)
+    _invariant(_forall(size_t x, x < lo ==> FEMU_FN_TIMEOUT_WS(s[x])))
+    _invariant(lo < len ==> !FEMU_FN_TIMEOUT_WS(s[lo]))
+    _invariant(_forall(size_t y, (hi <= y && y < len) ==> FEMU_FN_TIMEOUT_WS(s[y])))
+    _decreases(hi - lo)
+  {
+    hi--;
+  }
+  *start = lo;
+  *end = hi;
+  if (lo < hi && FEMU_FN_TIMEOUT_SUFFIX(s[hi - 1U])) return femu_fn_rt_timeout_digits(s, lo, hi - 1U);
+  return femu_fn_rt_timeout_digits(s, lo, hi);
+}
+#undef FEMU_FN_TIMEOUT_VALID
+#undef FEMU_FN_TIMEOUT_RESULT
+#undef FEMU_FN_TIMEOUT_SUFFIX
+#undef FEMU_FN_TIMEOUT_WS
+
 /* Canonical positive uint32 seconds converted to milliseconds. */
 static inline uint32_t femu_fn_rt_discovery_ms(_array const uint8_t *s, size_t len)
   _requires(len <= s._length)

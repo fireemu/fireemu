@@ -1,0 +1,4 @@
+Left: none, space, tab, cr, lf
+Seconds: 0, 1, 540, 3599, 3600, 3601, 9999
+Suffix: none, lower, upper
+Right: none, space, tab, cr, lf
