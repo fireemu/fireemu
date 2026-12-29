@@ -2631,6 +2631,7 @@ static bool clear_scoped_documents(femu_server_t *srv, femu_conn_t *c, femu_slic
 
 static bool is_shared_gcs_route(const femu_http1_req_t *req) {
   return (req->path_raw.len > 3U && memcmp(req->path_raw.ptr, "/b/", 3U) == 0) ||
+      (req->path_raw.len == 13U && memcmp(req->path_raw.ptr, "/storage/v1/b", 13U) == 0) ||
       (req->path_raw.len > 14U && memcmp(req->path_raw.ptr, "/storage/v1/b/", 14U) == 0) ||
       (req->path_raw.len > 21U && memcmp(req->path_raw.ptr, "/upload/storage/v1/b/", 21U) == 0) ||
       (req->path_raw.len > 23U && memcmp(req->path_raw.ptr, "/download/storage/v1/b/", 23U) == 0);
@@ -4242,8 +4243,12 @@ static void dispatch_h2_rest(femu_server_t *srv, femu_conn_t *c, femu_h2_stream_
   }
   st->rest_req->body = femu_slice_from_bytes(st->data_buf, st->data_len);
   c->h2_active_rest_stream = st;
-  if (!st->assertion_firestore && femu_storage_request_needs_storage_handler(&srv->services, st->rest_req, &srv->scratch_arena)) {
-    handle_storage_port_http1(srv, c, st->rest_req);
+  if (!st->assertion_firestore && !srv->services.storage_disabled &&
+      femu_storage_request_needs_storage_handler(&srv->services, st->rest_req, &srv->scratch_arena)) {
+    femu_http1_req_t dispatched_buf;
+    const femu_http1_req_t *dispatched = NULL;
+    if (prepare_data_request(srv, c, st->rest_req, is_shared_gcs_route(st->rest_req), &dispatched_buf, &dispatched))
+      handle_storage_port_http1(srv, c, dispatched);
   } else {
     handle_firestore_http1(srv, c, st->rest_req, st->assertion_firestore);
   }

@@ -107,14 +107,33 @@ static inline uint32_t femu_fs_mask_target(bool mask, bool exists, bool time, bo
   return 0U;
 }
 
-/* Write scalars occur at most once across camelCase and snake_case spellings. */
-static inline uint32_t femu_fs_write_target(bool mask, bool exists, bool time, bool prior,
-                                            bool document_id, bool prior_id)
-  _ensures(return == (document_id ? (prior_id ? 4 : 5) : mask ? 1 :
-                      exists ? (prior ? 4 : 2) : time ? (prior ? 4 : 3) : 0))
+/* Strict write query parameter table selector: 0 none, 1 CreateDocument, 2 UpdateDocument, 3 DeleteDocument. */
+static inline uint32_t femu_fs_write_query_kind(bool strict, bool collection_route, bool post, bool patch, bool del)
+  _ensures(return == (!strict ? 0 : (collection_route && post) ? 1 : (!collection_route && patch) ? 2 : (!collection_route && del) ? 3 : 0))
 {
-  if (document_id) return prior_id ? 4U : 5U;
-  return femu_fs_mask_target(mask, exists, time, prior, prior);
+  if (!strict) return 0U;
+  if (collection_route && post) return 1U;
+  if (!collection_route && patch) return 2U;
+  if (!collection_route && del) return 3U;
+  return 0U;
+}
+
+/* A CreateDocument document_id must be a single path segment (no '/', and neither "." nor ".."). */
+static inline bool femu_fs_doc_id_segment_ok(_array const uint8_t *buf, size_t len)
+  _requires(buf._length == len)
+  _ensures(return == (!(len == 1 && buf[0] == 46) && !(len == 2 && buf[0] == 46 && buf[1] == 46) &&
+                      _forall(size_t k, k < len ==> buf[k] != 47)))
+{
+  if (len == 1U && buf[0] == 46U) return false;
+  if (len == 2U && buf[0] == 46U && buf[1] == 46U) return false;
+  for (size_t i = 0U; i < len; i++)
+    _invariant(i <= len)
+    _invariant(_forall(size_t k, k < i ==> buf[k] != 47))
+    _decreases(len - i)
+  {
+    if (buf[i] == 47U) return false;
+  }
+  return true;
 }
 
 /* A oneof conflict precedes either type error. The final two cases permit reading the matching union member. */

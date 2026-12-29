@@ -208,18 +208,35 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_rest_modes(void) {
     for (unsigned snake = 0; snake <= 1; ++snake) {
       const char *fields = "{\"fields\":{\"a\":{\"stringValue\":\"old\"},\"b\":{\"stringValue\":\"keep\"}}}";
       const char *create = snake ? "document_id=m&mask.field_paths=b" : "documentId=m&mask.fieldPaths=b";
-      const char *patch = snake ? "updateMask.fieldPaths=a&mask.field_paths=b" : "updateMask.fieldPaths=a&mask.fieldPaths=b";
-      CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS "/items", "document_id=m&documentId=m", "owner", fields, &rb) == 400U);
+      const char *patch = (snake && strict) ? "update_mask.field_paths=a&mask.field_paths=b"
+                          : snake ? "updateMask.fieldPaths=a&mask.field_paths=b" : "updateMask.fieldPaths=a&mask.fieldPaths=b";
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS "/items", snake ? "document_id=a%2Fsub%2Fb" : "documentId=a%2Fsub%2Fb", "owner", fields, &rb) == 400U &&
+            fsc_has(rb, "INVALID_ARGUMENT"));
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/items/a/sub/b", "", "owner", NULL, &rb) == 404U);
       CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS "/items", "documentId=m&mask.fieldPaths=a..b", "owner", fields, &rb) == 400U);
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/items/m", "", "owner", NULL, &rb) == 404U);
       CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS "/items", create, "owner", fields, &rb) == 200U);
       CHECK(fsc_has(rb, "/items/m\"") && fsc_has(rb, "keep") && fsc_has(rb, "old") == (snake && !strict));
       CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/items/m", "", "owner", NULL, &rb) == 200U && fsc_has(rb, "old"));
+      if (strict) {
+        CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/items/m", "zzz=1", "owner",
+                      "{\"fields\":{\"a\":{\"stringValue\":\"bad\"}}}", &rb) == 400U && fsc_has(rb, "Unknown name"));
+        CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/items/m", "", "owner", NULL, &rb) == 200U &&
+              fsc_has(rb, "old") && fsc_has(rb, "keep"));
+      }
       CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/items/m", patch, "owner",
                     "{\"fields\":{\"a\":{\"stringValue\":\"new\"},\"b\":{\"stringValue\":\"skip\"}}}", &rb) == 200U);
       CHECK(fsc_has(rb, "keep") && fsc_has(rb, "new") == (snake && !strict));
-      CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/items/m", "mask.fieldPaths=a..b", "owner", "{}", &rb) == 400U);
-      const char *invalid[] = {"current_document.exists=true&currentDocument.exists=true",
-                               "current_document.updateTime=bad",
+      if (strict && snake) {
+        CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/items/m", "updateMask.field_paths=a&mask.field_paths=b", "owner",
+                      "{\"fields\":{\"a\":{\"stringValue\":\"new2\"},\"b\":{\"stringValue\":\"skip2\"}}}", &rb) == 200U &&
+              fsc_has(rb, "keep") && !fsc_has(rb, "new2"));
+        CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/items/m", "", "owner", NULL, &rb) == 200U &&
+              fsc_has(rb, "new2") && fsc_has(rb, "keep"));
+      }
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/items/m", "mask.fieldPaths=a..b", "owner",
+                    "{\"fields\":{\"a\":{\"stringValue\":\"corrupt\"}}}", &rb) == 400U);
+      const char *invalid[] = {"current_document.updateTime=bad",
                                "current_document.exists=true&currentDocument.updateTime=2000-01-01T00:00:00Z"};
       for (unsigned del = 0; del <= 1; ++del) {
         const char *method = del ? "DELETE" : "PATCH";
@@ -231,11 +248,13 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_rest_modes(void) {
               fsc_has(rb, "FAILED_PRECONDITION"));
         CHECK(fsc_req(&c.svc, &c.arena, c.now, method, FSC_DOCS "/items/m", "currentDocument.update_time=2000-01-01T00:00:00Z", "owner", payload, &rb) == 400U &&
               fsc_has(rb, "FAILED_PRECONDITION"));
+        CHECK(fsc_req(&c.svc, &c.arena, c.now, method, FSC_DOCS "/items/m", "current_document.updateTime=2000-01-01T00:00:00Z", "owner", payload, &rb) == 400U &&
+              fsc_has(rb, "FAILED_PRECONDITION"));
         CHECK(fsc_req(&c.svc, &c.arena, c.now, method, FSC_DOCS "/items/m", "current_document.exists=false", "owner", payload, &rb) == 409U &&
               fsc_has(rb, "ALREADY_EXISTS"));
       }
       CHECK(fsc_req(&c.svc, &c.arena, c.now, "GET", FSC_DOCS "/items/m", "", "owner", NULL, &rb) == 200U);
-      CHECK(fsc_has(rb, "new") && fsc_has(rb, "keep"));
+      CHECK(fsc_has(rb, "new") && fsc_has(rb, "keep") && !fsc_has(rb, "corrupt"));
       CHECK(fsc_req(&c.svc, &c.arena, c.now, "DELETE", FSC_DOCS "/items/m", "current_document.exists=true", "owner", NULL, &rb) == 200U);
     }
     const char *bad[] = {
@@ -243,7 +262,6 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_rest_modes(void) {
       "{\"options\":{\"read_write\":{\"concurrency_mode\":\"UNKNOWN\"}}}",
       "{\"options\":{\"readOnly\":{},\"read_only\":{}}}",
       "{\"options\":{\"read_only\":{},\"readWrite\":{}}}",
-      "{\"options\":{\"read_only\":null}}",
       "{\"options\":{\"read_only\":{\"read_time\":\"bad\"}}}",
       "{\"options\":{\"read_write\":{\"retry_transaction\":\"!\"}}}",
       "{\"options\":{\"read_write\":{\"concurrency_mode\":3}}}",
@@ -251,12 +269,20 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_rest_modes(void) {
     };
     for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i)
       CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":beginTransaction", "", "owner", bad[i], &rb) == 400U);
+    const char *null_tx[] = {
+      "{\"options\":null}",
+      "{\"options\":{\"readOnly\":null}}",
+      "{\"options\":{\"read_only\":null,\"readWrite\":{}}}"
+    };
+    for (size_t i = 0; i < sizeof(null_tx) / sizeof(*null_tx); ++i)
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":beginTransaction", "", "owner", null_tx[i], &rb) == 200U &&
+            fsc_has(rb, "\"transaction\""));
     CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":beginTransaction", "", "owner",
                   "{\"options\":{\"read_only\":{}}}", &rb) == 200U);
-    CHECK(c.svc.txs[0].state == FEMU_TX_SLOT_ACTIVE_RO);
+    CHECK(c.svc.txs[3].state == FEMU_TX_SLOT_ACTIVE_RO);
     CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":beginTransaction", "", "owner",
                   "{\"options\":{\"read_write\":{\"concurrency_mode\":1}}}", &rb) == 200U);
-    CHECK(c.svc.txs[1].optimistic);
+    CHECK(c.svc.txs[4].optimistic);
     CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":beginTransaction", "", "owner",
                   "{\"options\":{\"readWrite\":{\"retryTransaction\":null,\"concurrencyMode\":null}}}", &rb) == 200U);
     CHECK(fsc_req(&c.svc, &c.arena, c.now, "POST", FSC_DOCS ":batchGet", "", "owner",
