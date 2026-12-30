@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
-use fireemu_core_rules::ast::{Item, LoneSurrogates};
+use fireemu_core_rules::ast::{Expr, ExprKind, Item, LoneSurrogates, PathSegment, Ruleset};
 use fireemu_core_rules::coverage::ExprValue;
 use fireemu_core_rules::eval::{
     evaluate_request_traced, Decision, DenyReason, Method as RulesMethod, RequestContext,
@@ -28,7 +28,19 @@ const RULESET_PREFIX: &str = concat!(
     "  match /databases/{db}/documents/items/{id} {\n",
     "    allow get: if ("
 );
-const RULESET_SUFFIX: &str = ");\n  }\n}\n";
+// DOC-C02/C04: use the legacy crate's floor division only after rounding a
+// negative duration toward zero or reducing a timestamp to its UTC time of day.
+// Both operations must precede the crate's narrowing of seconds to i64.
+const TIME_HELPERS: &str = r#"
+    function fuzzSeconds(x) {
+      return x is timestamp ? x.time().seconds() % 60
+        : x < duration.value(0, 's') ? (x + duration.value(999999999, 'ns')).seconds()
+        : x.seconds();
+    }
+    function fuzzNanos(x) {
+      return x is duration && x < duration.value(0, 's') ? -duration.abs(x).nanos() : x.nanos();
+    }
+"#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Verdict {
@@ -201,22 +213,102 @@ impl Profile {
     }
 }
 
-fn eval_ref(expr: &str, ctx: &RequestContext, lone: LoneSurrogates) -> (Verdict, Option<ExprValue>) {
-    let mut src = String::with_capacity(RULESET_PREFIX.len() + expr.len() + RULESET_SUFFIX.len());
-    src.push_str(RULESET_PREFIX);
-    src.push_str(expr);
-    src.push_str(RULESET_SUFFIX);
+// Rewrite only the fuzz condition, including nested accessors and companion
+// probes. Keep the receiver as a single argument, even for deliberate type errors.
+fn adapt_time_accessors(expr: &mut Expr) {
+    use ExprKind::*;
+    match expr.kind.as_mut() {
+        Call { callee, args, .. } => {
+            adapt_time_accessors(callee);
+            args.iter_mut().for_each(adapt_time_accessors);
+            if args.is_empty() {
+                if let Member { object, name } = callee.kind() {
+                    let helper = match name.as_str() {
+                        "seconds" => "fuzzSeconds",
+                        "nanos" => "fuzzNanos",
+                        _ => return,
+                    };
+                    args.push(object.clone());
+                    *callee.kind = Ident(helper.into());
+                }
+            }
+        }
+        Member { object, .. } | Unary { expr: object, .. } | Is { expr: object, .. } => {
+            adapt_time_accessors(object);
+        }
+        Index {
+            object: left,
+            index: right,
+        }
+        | Binary { left, right, .. } => {
+            adapt_time_accessors(left);
+            adapt_time_accessors(right);
+        }
+        Slice { object, start, end }
+        | Ternary {
+            cond: object,
+            then: start,
+            otherwise: end,
+        } => {
+            adapt_time_accessors(object);
+            adapt_time_accessors(start);
+            adapt_time_accessors(end);
+        }
+        List(items) => items.iter_mut().for_each(adapt_time_accessors),
+        Map(entries) => entries
+            .iter_mut()
+            .for_each(|(_, v)| adapt_time_accessors(v)),
+        Path(segments) => {
+            for segment in segments {
+                if let PathSegment::Binding(e) = segment {
+                    adapt_time_accessors(e);
+                }
+            }
+        }
+        Literal(_) | Ident(_) => {}
+    }
+}
 
-    eval_program(&src, ctx, lone).map(|(v, value, _)| (v, value)).unwrap_or((Verdict::CompileErr, None))
+fn eval_ref(
+    expr: &str,
+    ctx: &RequestContext,
+    lone: LoneSurrogates,
+) -> (Verdict, Option<ExprValue>) {
+    let helpers = if expr.contains("seconds") || expr.contains("nanos") {
+        TIME_HELPERS
+    } else {
+        ""
+    };
+    let src = format!("{RULESET_PREFIX}{expr});\n{helpers}  }}\n}}\n");
+    let Ok(loaded) = LoadedRules::from_source(&src) else {
+        return (Verdict::CompileErr, None);
+    };
+    let mut loaded = loaded.with_lone_surrogates(lone);
+    let rs = std::sync::Arc::make_mut(loaded.ruleset.as_mut().expect("compiled ruleset"));
+    if !helpers.is_empty() {
+        let Item::Match(m) = &mut rs.services[0].items[0] else {
+            unreachable!("fuzz ruleset must start with a match");
+        };
+        adapt_time_accessors(m.allows[0].condition.as_mut().expect("fuzz condition"));
+    }
+    let (v, value, _) = evaluate_loaded(rs, ctx);
+    (v, value)
 }
 
 fn eval_program(src: &str, ctx: &RequestContext, lone: LoneSurrogates)
     -> Result<(Verdict, Option<ExprValue>, fireemu_core_rules::eval::EvaluationReport), fireemu_core_rules::parse::ParseError> {
-    let loaded = match LoadedRules::from_source(src) {
-        Ok(l) => l.with_lone_surrogates(lone),
-        Err(e) => return Err(e),
-    };
-    let rs = loaded.ruleset.as_ref().expect("compiled ruleset");
+    let loaded = LoadedRules::from_source(src)?.with_lone_surrogates(lone);
+    Ok(evaluate_loaded(loaded.ruleset.as_ref().expect("compiled ruleset"), ctx))
+}
+
+fn evaluate_loaded(
+    rs: &Ruleset,
+    ctx: &RequestContext,
+) -> (
+    Verdict,
+    Option<ExprValue>,
+    fireemu_core_rules::eval::EvaluationReport,
+) {
     let (report, coverage) = evaluate_request_traced(rs, ctx, None);
 
     // Find the top-level allow condition expression value in coverage.
@@ -243,14 +335,16 @@ fn eval_program(src: &str, ctx: &RequestContext, lone: LoneSurrogates)
     let verdict = match report.decision {
         Decision::Allow => Verdict::Allow,
         Decision::Deny(DenyReason::BudgetExceeded { .. }) => Verdict::HardErr,
-        Decision::Deny(DenyReason::NoMatchingAllow | DenyReason::NoMatchingRule) => match &top_val {
-            Some(ExprValue::Bool(false)) => Verdict::Deny,
-            _ => Verdict::SoftErr,
-        },
+        Decision::Deny(DenyReason::NoMatchingAllow | DenyReason::NoMatchingRule) => {
+            match &top_val {
+                Some(ExprValue::Bool(false)) => Verdict::Deny,
+                _ => Verdict::SoftErr,
+            }
+        }
         Decision::Deny(DenyReason::Unsupported(_)) => Verdict::SoftErr,
     };
 
-    Ok((verdict, top_val, report))
+    (verdict, top_val, report)
 }
 
 fn format_cel_string_literal(s: &str) -> String {
@@ -381,11 +475,13 @@ fn build_value_probe(
         }
         ExprValue::Composite("timestamp") => {
             let ms_expr = format!("({expr}).toMillis()");
+            let s_expr = format!("({expr}).seconds()");
             let ns_expr = format!("({expr}).nanos()");
             let ms = eval_ref_int_expr(&ms_expr, ctx, lone)?;
+            let secs = eval_ref_int_expr(&s_expr, ctx, lone)?;
             let ns = eval_ref_int_expr(&ns_expr, ctx, lone)?;
             format!(
-                "(({expr}) is timestamp) && (({expr}).toMillis() == {}) && (({expr}).nanos() == {ns})",
+                "(({expr}) is timestamp) && (({expr}).toMillis() == {}) && (({expr}).seconds() == {secs}) && (({expr}).nanos() == {ns})",
                 format_cel_int_literal(ms)
             )
         }
@@ -437,6 +533,51 @@ fn build_value_probe(
         Some(probe)
     } else {
         None
+    }
+}
+
+#[test]
+fn production_time_accessors() {
+    let ctx = build_request_context();
+    for lone in [LoneSurrogates::Official, LoneSurrogates::Production] {
+        for (expr, expected) in [
+            ("duration.value(-1, 'ns').seconds()", 0),
+            ("duration.value(-1, 'ns').nanos()", -1),
+            ("duration.time(-1, 0, 0, -1).nanos()", -1),
+            ("duration.value(-1500, 'ms').seconds()", -1),
+            ("duration.value(-1500, 'ms').nanos()", -500_000_000),
+            ("timestamp.value(61500).seconds()", 1),
+            ("timestamp.value(-1).seconds()", 59),
+            ("timestamp.value(-1).nanos()", 999_000_000),
+            (
+                "(timestamp.value(9223372036854775807) + duration.value(1, 'w')).seconds()",
+                55,
+            ),
+        ] {
+            assert_eq!(
+                eval_ref_int_expr(expr, &ctx, lone),
+                Some(expected),
+                "{expr}"
+            );
+        }
+        let nested = "((timestamp.value(-1)).seconds() + (duration.value(-1, 'ns')).nanos()) == 58";
+        assert_eq!(eval_ref(nested, &ctx, lone).0, Verdict::Allow);
+        let probe = build_value_probe(
+            "duration.value(-1, 'ns')",
+            &ExprValue::Composite("duration"),
+            &ctx,
+            lone,
+        )
+        .unwrap();
+        assert!(probe.contains(".seconds() == 0") && probe.contains(".nanos() == -1"));
+        let probe = build_value_probe(
+            "timestamp.value(61500)",
+            &ExprValue::Composite("timestamp"),
+            &ctx,
+            lone,
+        )
+        .unwrap();
+        assert!(probe.contains(".seconds() == 1)") && probe.contains(".nanos() == 500000000"));
     }
 }
 
@@ -737,6 +878,7 @@ fn targeted_edge_cases() -> Vec<String> {
         "duration.value(2, 'h').seconds()",
         "duration.value(-1, 'ns').seconds()",
         "duration.value(-1, 'ns').nanos()",
+        "duration.value(-1500, 'ms')",
         "duration.value(1, 'us')",
         "duration.time(1, 2, 3, 4).seconds()",
         "duration.time(-1, 0, 0, -1).nanos()",
@@ -744,6 +886,8 @@ fn targeted_edge_cases() -> Vec<String> {
         "timestamp.value(0).year()",
         "timestamp.value(-1).year()",
         "timestamp.value(-1).nanos()",
+        "timestamp.value(-1).seconds()",
+        "timestamp.value(61500).seconds()",
         "timestamp.date(2024, 2, 29).dayOfYear()",
         "timestamp.date(2023, 2, 29)",
         "timestamp.date(1970, 1, 1).dayOfWeek()",
