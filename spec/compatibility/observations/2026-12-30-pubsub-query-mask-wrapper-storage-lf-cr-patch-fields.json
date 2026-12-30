@@ -1,0 +1,35 @@
+{
+  "schema": "fireemu.production-observation.v1",
+  "recordedAt": "2026-12-30T08:50:52Z",
+  "service": "Cloud Pub/Sub REST v1, Cloud Storage JSON v1",
+  "rounds": 2,
+  "identicalAcrossRounds": true,
+  "project": "<PROJECT_ID>",
+  "cases": {
+    "w5a_02_pubsub_query_updateMask": {
+      "topic_query_mask_status": 200,
+      "topic_query_mask_labels": { "env": "dev" },
+      "topic_body_mask_control_status": 200,
+      "sub_query_mask_status": 200,
+      "sub_query_mask_ackDeadline": 30,
+      "sub_query_mask_labels": { "env": "dev" }
+    },
+    "w5a_04_pubsub_pushConfig_pubsubWrapper": {
+      "status": 200,
+      "hasPubsubWrapper": true
+    },
+    "w5a_03_multipart_lf_trailing_cr": {
+      "lf_status": 200,
+      "lf_stored_len": 4,
+      "lf_stored_hex": "4142430d",
+      "crlf_status": 200,
+      "crlf_stored_len": 4,
+      "crlf_stored_hex": "4142430d"
+    },
+    "w5a_12_storage_patch_fields_metadata": {
+      "status": 200,
+      "topKeys": ["metadata"],
+      "metadata": { "k1": "v1", "k2": "v2" }
+    }
+  }
+}
