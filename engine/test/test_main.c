@@ -5517,7 +5517,6 @@ static FEMU_TEST_NOINLINE void test_cel_reference_builtin_parity(void) {
       {"(timestamp.value(0) + duration.value(9223372036854775807, 'h')).time().seconds() == 25200", CEL_T},
       {"(timestamp.value(0) + duration.value(9223372036854775807, 'h')).year() == 1052197288658909", CEL_T},
       {"(timestamp.value(0) + duration.value(9223372036854775807, 'w')).year() == 1970", CEL_T},
-      {"(timestamp.value(0) + duration.value(-9223372036854775808, 's')).date().seconds() == 9223372036854775807", CEL_T},
       /* `math.round` answers an int and rounds a half towards positive infinity */
       {"math.round(-1.5) == -1", CEL_T},
       {"math.round(-1.5) == -2", CEL_F},
@@ -5576,8 +5575,19 @@ static FEMU_TEST_NOINLINE void test_cel_reference_builtin_parity(void) {
       {"duration.time(1, 2, 3, 4).nanos() == 4", CEL_T},
       {"duration.time(1, 2, 3) == duration.value(1, 's')", CEL_E},
       {"duration.time(1, 2, 3, 4.0) == duration.value(1, 's')", CEL_E},
-      {"duration.value(-1, 'ns').seconds() == -1", CEL_T},
-      {"duration.value(-1, 'ns').nanos() == 999999999", CEL_T},
+      /* DOC-C02: duration components truncate toward zero. */
+      {"duration.value(-1, 'ns').seconds() == 0", CEL_T},
+      {"duration.value(-1, 'ns').nanos() == -1", CEL_T},
+      {"duration.value(-1500, 'ms').seconds() == -1", CEL_T},
+      {"duration.value(-1500, 'ms').seconds() == -2", CEL_F},
+      {"duration.value(-1500, 'ms').nanos() == -500000000", CEL_T},
+      {"duration.value(-1500, 'ms').nanos() == 500000000", CEL_F},
+      {"(timestamp.value(0) - timestamp.value(1500)).nanos() == -500000000", CEL_T},
+      {"duration.value(-1, 'ns').toMillis() == 0", CEL_E},
+      /* Round before narrowing. Out-of-range seconds retain the existing sentinel. */
+      {"(duration.value(-9223372036854775808, 's') - duration.value(1, 'ns')).seconds() == -9223372036854775808", CEL_T},
+      {"(duration.value(-9223372036854775808, 's') - duration.value(1, 's')).seconds() == 9223372036854775807", CEL_T},
+      {"(duration.value(-9223372036854775808, 'w') - duration.value(1, 'ns')).nanos() == -1", CEL_T},
       /* `latlng.distance` is the haversine distance in metres */
       {"latlng.value(0.0, 0.0).distance(latlng.value(0.0, 0.0)) == 0.0", CEL_T},
       {"latlng.value(0.0, 0.0).distance(latlng.value(1.0, 0.0)) > 111000.0", CEL_T},
@@ -5642,6 +5652,25 @@ static FEMU_TEST_NOINLINE void test_cel_reference_builtin_parity(void) {
   };
   check_cel_probe_claims(&arena, kGetClaims, sizeof(kGetClaims) / sizeof(kGetClaims[0]),
                          FEMU_CEL_METHOD_GET);
+
+  /* Compare both receivers at the same offset. C division truncates, UTC uses floor. */
+  static const long long magnitudes[] = {
+      0, 1, 999999999, 1000000000, 1500000000, 60000000000LL, 61500000000LL, 86400000000001LL};
+  for (size_t i = 0; i < sizeof(magnitudes) / sizeof(magnitudes[0]); ++i) {
+    for (int sign = -1; sign <= 1; sign += 2) {
+      long long ns = sign * magnitudes[i];
+      long long sec = ns / 1000000000LL, rem = ns % 1000000000LL;
+      long long utc = sec - (rem < 0);
+      char expr[384];
+      int n = snprintf(expr, sizeof(expr),
+                       "duration.value(%lld, 'ns').seconds() == %lld && duration.value(%lld, 'ns').nanos() == %lld"
+                       " && (timestamp.value(0) + duration.value(%lld, 'ns')).seconds() == %lld"
+                       " && (timestamp.value(0) + duration.value(%lld, 'ns')).nanos() == %lld",
+                       ns, sec, ns, rem, ns, (utc % 60 + 60) % 60, ns, ns - utc * 1000000000LL);
+      CHECK(n > 0 && (size_t)n < sizeof(expr));
+      CHECK(cel_probe_decision(&arena, expr, FEMU_CEL_METHOD_GET) == CEL_T);
+    }
+  }
 
   /* A `list` has one, and its offset is 0 when the query names none */
   static const cel_probe_claim_t kListClaims[] = {
@@ -5792,12 +5821,17 @@ static FEMU_TEST_NOINLINE void test_cel_diff_fuzz_regressions(void) {
   CHECK(femu_arena_init(&arena, 65536U));
 
   static const cel_probe_claim_t kClaims[] = {
-      /* 1. `timestamp.seconds()` returns Unix epoch seconds (Euclidean div by 1e9), not second-of-minute. */
-      {"timestamp.date(2024, 2, 29).seconds() == 1709164800", CEL_T},
-      {"timestamp.value(-1).seconds() == -1", CEL_T},
+      /* 1. DOC-C04: timestamp.seconds() returns the UTC second of the minute. */
+      {"timestamp.value(61500).seconds() == 1", CEL_T},
+      {"timestamp.value(61500).seconds() == 61", CEL_F},
+      {"(timestamp.value(0) + duration.value(-9223372036854775808, 's')).date().seconds() == 0", CEL_T},
+      {"timestamp.date(2024, 2, 29).seconds() == 0", CEL_T},
+      {"timestamp.value(-1).seconds() == 59", CEL_T},
+      {"timestamp.value(-60001).seconds() == 59", CEL_T},
+      {"timestamp.value(-1).toMillis() == -1", CEL_T},
       {"timestamp.value(-1).nanos() == 999000000", CEL_T},
       {"timestamp.value(0).seconds() == 0", CEL_T},
-      {"request.time.seconds() == 1788004860", CEL_T},
+      {"request.time.seconds() == 0", CEL_T},
       {"(timestamp.value(9223372036854775807) + duration.value(1, 'w')).toMillis() == 9223372036854775807", CEL_T},
       /* 2. `map.get([], default)` walks zero steps and returns the receiver map itself. */
       {"{'a': 1}.get([], 9) == {'a': 1}", CEL_T},

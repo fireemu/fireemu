@@ -67,12 +67,12 @@ def time_programs():
             era, delta = divmod(narrow(days, 0), 146097)
             date = datetime.date(1970, 1, 1) + datetime.timedelta(days=delta)
             expected = {
-                "seconds": narrow(t // units["s"]),
+                "seconds": within // units["s"] % 60,
                 "nanos": t % units["s"],
                 "toMillis": narrow(t // units["ms"]),
                 "hours": within // units["h"],
                 "minutes": within // (60 * units["s"]) % 60,
-                "date_seconds": narrow(days * 86400),
+                "date_seconds": 0,
                 "time_seconds": within // units["s"],
                 "year": date.year + era * 400,
                 "dayOfWeek": date.isoweekday(),
@@ -82,7 +82,10 @@ def time_programs():
             }[method]
             call = method.replace("_", "().") + "()"
             expr = f"(timestamp.value(0) + duration.value({n}, '{unit}')).{call} == {expected}"
-            yield f"time/{mag}/{unit}/{method}", program(expr), profile == "strict", "ALLOW"
+            # DOC-C04: the Rust reference still returns epoch seconds for timestamps.
+            legacy = {"seconds": narrow(t // units["s"]), "date_seconds": narrow(days * 86400)}
+            decisions = ("ALLOW", "DENY") if legacy.get(method, expected) != expected else "ALLOW"
+            yield f"time/{mag}/{unit}/{method}", program(expr), profile == "strict", decisions
 
 
 def corpus():
@@ -147,7 +150,11 @@ def compare(driver, oracle):
             c[1:4] = map(int, c[1:4])
         if len(c) == 5:
             c[2:] = [int(c[2]), int(c[3]), bool(int(c[4]))]
-        if c != rust or (expected and rust[:2] != ["evaluation", expected]) or (not expected and len(rust) != 7):
+        if isinstance(expected, tuple):
+            c_decision, rust_decision = expected
+            if c[:2] != ["evaluation", c_decision] or rust[:2] != ["evaluation", rust_decision] or c[2:] != rust[2:]:
+                failures.append((name, strict, c, rust, expected))
+        elif c != rust or (expected and rust[:2] != ["evaluation", expected]) or (not expected and len(rust) != 7):
             failures.append((name, strict, c, rust, expected))
         if name.startswith("recursion-"):
             record = official[name]

@@ -66,7 +66,7 @@ static inline bool split_timestamp_utc(int64_t hi, uint64_t lo, _out int64_t *da
 
 #define CEL_EPOCH_UNITS(days, within, millis) ((millis) ? ((_specint)days * 86400000 + (within) / 1000000) : ((_specint)days * 86400 + (within) / 1000000000))
 
-/* Timestamp and duration seconds, or timestamp milliseconds. Rust maps an out-of-range quotient of either sign to i64::MAX. */
+/* Whole duration seconds or timestamp milliseconds. Either overflow maps to INT64_MAX. */
 static inline int64_t femu_cel_epoch_units(bool valid_days, int64_t days, uint64_t within, bool millis)
   _requires(within < CEL_NS_PER_DAY)
   _ensures(return == (!valid_days || CEL_EPOCH_UNITS(days, within, millis) < -9223372036854775808 ||
@@ -92,6 +92,44 @@ static inline int64_t femu_cel_epoch_units(bool valid_days, int64_t days, uint64
   if (days == 106751991167300LL && tail > 55807) return INT64_MAX;
   return days * 86400LL + tail;
 }
+
+/* UTC days contain a whole number of minutes, even before the epoch. */
+static inline int64_t femu_cel_calendar_second(uint64_t within)
+  _requires(within < CEL_NS_PER_DAY)
+  _ensures(0 <= return && return < 60)
+  _ensures(return == within / 1000000000 % 60)
+{
+  return (int64_t)(within / 1000000000U % 60U);
+}
+
+#define CEL_DURATION_SECONDS(days, within, negative) ((_specint)days * 86400 + ((_specint)within + (negative ? 999999999 : 0)) / 1000000000)
+
+/* Keep the original sign even when the day count overflowed. Only durations truncate toward zero. */
+static inline int64_t femu_cel_time_parts(bool duration, bool negative, bool valid_days, int64_t days,
+                                          uint64_t within, _out int64_t *nanos)
+  _requires(within < CEL_NS_PER_DAY)
+  _requires(negative ==> days <= 0)
+  _ensures(!duration ==> return == within / 1000000000 % 60 && *nanos == within % 1000000000)
+  _ensures(duration ==> *nanos == (_specint)days * CEL_NS_PER_DAY + within - CEL_DURATION_SECONDS(days, within, negative) * 1000000000)
+  _ensures(duration ==> return == (!valid_days || CEL_DURATION_SECONDS(days, within, negative) < -9223372036854775808 ||
+            CEL_DURATION_SECONDS(days, within, negative) > 9223372036854775807 ? 9223372036854775807 : CEL_DURATION_SECONDS(days, within, negative)))
+{
+  int64_t fraction = (int64_t)(within % 1000000000U);
+  *nanos = fraction;
+  if (!duration) return femu_cel_calendar_second(within);
+  if (negative && fraction != 0) {
+    *nanos = fraction - 1000000000LL;
+    /* Round before narrowing so INT64_MIN seconds minus a fraction still fits. */
+    within += 1000000000U - (uint64_t)fraction;
+    if (within == CEL_NS_PER_DAY) {
+      within = 0U;
+      days += 1;
+    }
+  }
+  return femu_cel_epoch_units(valid_days, days, within, false);
+}
+
+#undef CEL_DURATION_SECONDS
 
 /* The Gregorian calendar repeats every 400 years. Reduce to the cycle beginning in 1970 before calling the bounded civil calendar routines. */
 static inline int64_t femu_cel_calendar_shift(int64_t days, _out int64_t *day_in_cycle)

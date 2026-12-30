@@ -4203,15 +4203,18 @@ static femu_cel_val_t eval_method_call(cel_vm_t *vm,
     return pv;
   }
 
-  /* Timestamp and duration methods share the Euclidean split, including the full range of duration.value(). */
+  /* Split the full 128-bit value before selecting calendar or signed duration components. */
   if ((recv->kind == FEMU_CEL_VAL_TIMESTAMP || recv->kind == FEMU_CEL_VAL_DURATION) && argc == 0U) {
     int64_t days = 0;
     uint64_t within = 0U;
     bool fits = split_timestamp_utc(recv->u.time_ns.hi, recv->u.time_ns.lo, &days, &within);
-    if (femu_slice_eq(mname, femu_slice_from_cstr("seconds"))) {
-      return make_int_val(femu_cel_epoch_units(fits, days, within, false));
+    bool seconds = femu_slice_eq(mname, femu_slice_from_cstr("seconds"));
+    if (seconds || femu_slice_eq(mname, femu_slice_from_cstr("nanos"))) {
+      int64_t nanos = 0;
+      int64_t sec = femu_cel_time_parts(recv->kind == FEMU_CEL_VAL_DURATION, recv->u.time_ns.hi < 0,
+                                        fits, days, within, &nanos);
+      return make_int_val(seconds ? sec : nanos);
     }
-    if (femu_slice_eq(mname, femu_slice_from_cstr("nanos"))) return make_int_val((int64_t)(within % 1000000000U));
     if (recv->kind == FEMU_CEL_VAL_DURATION) return make_soft_err();
     if (femu_slice_eq(mname, femu_slice_from_cstr("toMillis"))) {
       return make_int_val(femu_cel_epoch_units(fits, days, within, true));

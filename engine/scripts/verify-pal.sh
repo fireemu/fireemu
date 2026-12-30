@@ -1555,7 +1555,7 @@ verify_kernel "femu_cel_index" "native/cel/femu_cel_index.h" fn_key_hash str_key
 verify_kernel "femu_cel_scan" "native/cel/femu_cel_scan.h" cel_text_step cel_text_utf16_units cel_text_has_lone_unit
 verify_kernel "femu_cel_parser" "native/cel/femu_cel_parser.h" tok_is_punct tok_is_ident parser_line_col cel_req_seg_form
 verify_kernel "femu_cel_state" "native/cel/femu_cel.c" p_fail method_to_str
-verify_kernel "femu_cel_timestamp" "native/cel/femu_cel_timestamp.h" femu_cel_day_digit split_timestamp_utc femu_cel_epoch_units femu_cel_calendar_shift
+verify_kernel "femu_cel_timestamp" "native/cel/femu_cel_timestamp.h" femu_cel_day_digit split_timestamp_utc femu_cel_epoch_units femu_cel_calendar_second femu_cel_time_parts femu_cel_calendar_shift
 verify_kernel "femu_cel_pairs" "native/cel/femu_cel_pairs.h" femu_cel_pair_units
 verify_kernel "femu_cel_trivia" "native/cel/femu_cel_trivia.h" femu_cel_trivia_end
 # Verify decisions in authextra and exercise outstanding integration boundaries.
