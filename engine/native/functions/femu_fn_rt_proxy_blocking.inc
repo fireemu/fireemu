@@ -1252,7 +1252,11 @@ void femu_fn_runtime_handle_rewrite(femu_fn_runtime_t *rt, femu_conn_t *client_c
   fn_db_puts(&ureq, "\r\n");
   fn_db_printf(&ureq, "X-Fireemu-Runner-Secret: %s\r\n", rt->runner_secret);
   fn_db_puts(&ureq, "Connection: close\r\n");
-  fn_db_printf(&ureq, "Content-Length: %zu\r\n", req->body.len);
+  /* Runners distinguish an absent body from an explicitly empty body. */
+  if (req->body.len > 0U || femu_http1_get_header(req, "content-length", NULL) ||
+      femu_http1_get_header(req, "transfer-encoding", NULL)) {
+    fn_db_printf(&ureq, "Content-Length: %zu\r\n", req->body.len);
+  }
   const bool strict = rt_strict(rt);
 
   for (size_t i = 0U; i < req->header_count; i++) {
@@ -1323,9 +1327,7 @@ void femu_fn_runtime_handle_rewrite(femu_fn_runtime_t *rt, femu_conn_t *client_c
     fn_db_puts(&ureq, "\r\n");
   }
   fn_db_puts(&ureq, "\r\n");
-  if (req->body.len > 0U) {
-    fn_db_append(&ureq, (const char *)req->body.ptr, req->body.len);
-  }
+  fn_db_append(&ureq, (const char *)req->body.ptr, req->body.len);
   bool req_is_head = femu_slice_eq(req->method, femu_slice_from_cstr("HEAD"));
   char saved_orig[256];
   size_t saved_orig_len = 0U;

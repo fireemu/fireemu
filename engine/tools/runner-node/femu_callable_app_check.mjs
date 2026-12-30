@@ -132,9 +132,12 @@ export function instrumentCallables(sourceDir, wrapCors) {
   loaded.commonHttps.onCallHandler = function onCallHandler(opts, handler, version_) {
     return observe(originalOnCallHandler.call(this, opts, handler, version_), opts);
   };
+  // Identity exports the trace wrapper. Its .run may be shared by both SDK builds.
+  const cjsWrappers = new WeakSet();
   const originalWrapTrace = loaded.trace.wrapTraceContext;
   loaded.trace.wrapTraceContext = function wrapTraceContext(handler) {
     const fn = originalWrapTrace.call(this, handler);
+    cjsWrappers.add(fn);
     carry(handler, fn);
     return fn;
   };
@@ -212,6 +215,15 @@ export function instrumentCallables(sourceDir, wrapCors) {
     version,
     cors,
     sdkInstalled: true,
+    // Blocking delivery calls fn.run directly. Reuse the SDK guards without loading
+    // the ESM build into a CommonJS-only application during discovery.
+    async withSdkInit(handler) {
+      const wrapped = originalWithInit(handler);
+      if (!esmLoaded.has("onInit") && !esmFailed.has("onInit") && !esmFailed.has("loader")) return wrapped;
+      const { withInit } = await import(pathToFileURL(join(root, ESM_MODULES.onInit)).href);
+      const esm = withInit(handler);
+      return (fn, ...args) => (cjsWrappers.has(fn) ? wrapped : esm)(fn, ...args);
+    },
     optionsOf: (fn) => options.get(fn),
   };
 }

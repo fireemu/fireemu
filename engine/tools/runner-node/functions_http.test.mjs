@@ -12,6 +12,7 @@ function source(version, express) {
   return `
 const greeting = ${express ? 'require("firebase-functions/params").defineString("GREETING", {default:"hello"}).value()' : '"hello"'};
 const handler = (req, res) => {
+  if (req.path === "/body") return res.json(req.body);
   if (req.path === "/form") return res.json([greeting, req.originalUrl, req.body, process.env.TZ, new Date().getTimezoneOffset()]);
   if (req.path === "/log") {
     process.stderr.write("ordinary-worker-log\\n");
@@ -120,6 +121,16 @@ exports.exit = Object.assign((req, res) => req.path === "/kill" ? process.exit(1
         }
         const info = JSON.parse(ready);
         const url = "http://" + info.environment.FIREEMU_FUNCTIONS_HOST + "/demo-http/us-central1/api";
+        if (single && !shared && !checkout) {
+          for (const type of ["text/plain", "application/octet-stream"]) {
+            const headers = { "Content-Type": type };
+            assert.deepEqual(await (await fetch(url + "/body", { headers })).json(), {}, type);
+            const post = await fetch(url + "/body", {
+              method: "POST", headers: { ...headers, "Content-Length": "0" },
+            });
+            assert.deepEqual(await post.json(), type === "text/plain" ? "" : Buffer.alloc(0).toJSON(), type);
+          }
+        }
         if (express || shared) {
           const response = await fetch(url + "/form?q=1", {
             method: "POST", body: new URLSearchParams("a=1&a=2&user[name]=Ann"),
