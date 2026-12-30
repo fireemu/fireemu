@@ -1,0 +1,51 @@
+{
+  "schema": "fireemu.production-observation.v1",
+  "recordedAt": "2026-12-30T08:42:16Z",
+  "service": "Cloud Storage JSON v1",
+  "rounds": 2,
+  "identicalAcrossRounds": true,
+  "project": "<PROJECT_ID>",
+  "cases": {
+    "w4b_02_invalid_rewriteToken": {
+      "request": "POST /storage/v1/b/<BUCKET>/o/<SRC>/rewriteTo/b/<BUCKET>/o/<DST>?rewriteToken=invalid-token-xyz",
+      "status": 400,
+      "errorMessage": "Invalid argument.",
+      "dstReadbackStatus": 404
+    },
+    "w4b_06_resumable_ifGenMatch0": {
+      "start_when_already_exists_status": 200,
+      "start_when_absent_status": 200,
+      "finalize_after_concurrent_create_status": 412
+    },
+    "w4b_07_list_cursor_mid_mutation": {
+      "page1_names": ["a"],
+      "page2_names_after_del_a_ins_b": ["b", "c"]
+    },
+    "w4b_08_list_delimiter_matchGlob": {
+      "glob_star_slash_status": 200,
+      "glob_star_slash_prefixes": ["a/", "b/"],
+      "glob_star_slash_items_count": 0,
+      "glob_doublestar_prefixes": ["a/", "b/"]
+    },
+    "w4b_04_gzip_range": {
+      "accept_identity": {
+        "status": 200,
+        "contentEncoding": null,
+        "storedContentEncoding": "gzip",
+        "contentRange": null,
+        "len": 16,
+        "isPlainFull": true,
+        "isPlainSlice": false,
+        "isCompressedSlice": false
+      },
+      "accept_gzip": {
+        "status": 206,
+        "contentEncoding": "gzip",
+        "storedContentEncoding": "gzip",
+        "contentRange": "bytes 2-5/36",
+        "len": 4,
+        "isCompressedSlice": true
+      }
+    }
+  }
+}
