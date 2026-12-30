@@ -3,6 +3,8 @@ import { spawn } from "node:child_process";
 import { symlink, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { request } from "node:http";
+import { gzipSync } from "node:zlib";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
@@ -11,10 +13,10 @@ const PROJECT = "demo-runner";
 const SECRET = "runner-test-secret";
 
 // Load `source` in a real runner and pass its manifest and a caller for its loopback port to `body`.
-async function withRunner(source, body, env = {}, modules) {
+async function withRunner(source, body, env = {}, modules, entry = "index.cjs") {
   const root = await mkdtemp(join(tmpdir(), "femu-runner-"));
-  await writeFile(join(root, "package.json"), '{"main":"index.cjs"}');
-  await writeFile(join(root, "index.cjs"), source);
+  await writeFile(join(root, "package.json"), JSON.stringify({ main: entry }));
+  await writeFile(join(root, entry), source);
   if (modules) await symlink(modules, join(root, "node_modules"));
   const child = spawn(process.execPath, [RUNNER, "--source", root], {
     env: { ...process.env, ...env, GCLOUD_PROJECT: PROJECT, FIREEMU_RUNNER_SECRET: SECRET, FIREBASE_CONFIG: `{"projectId":"${PROJECT}"}` },
@@ -67,7 +69,7 @@ async function withRunner(source, body, env = {}, modules) {
       child.stdin.write(frames.join(""));
       return Promise.all(replies);
     };
-    await body(hello.manifest, call, hello.httpPort, () => diagnostics, invoke, batch);
+    await body(hello.manifest, call, hello.httpPort, () => diagnostics, invoke, batch, hello.appCheck);
   } finally {
     child.stdin.end();
     const timer = setTimeout(() => child.kill("SIGKILL"), 5000);
@@ -502,5 +504,194 @@ test("form fields preserve duplicates and nested names", async () => {
       body: "a=1&a=2&user[name]=Ann",
     });
     assert.deepEqual(await response.json(), { a: ["1", "2"], user: { name: "Ann" } });
+  });
+});
+
+for (const sdk of [false, true]) {
+  test(`HTTP body media types (SDK ${sdk})`, { skip: sdk && !modules }, async () => {
+    await withRunner(`
+      exports.api = Object.assign((req, res) => res.json({
+        buffer: Buffer.isBuffer(req.body), raw: req.rawBody.toString("hex"),
+        body: Buffer.isBuffer(req.body) ? req.body.toString("hex") : req.body
+      }), { __endpoint: { platform: "gcfv2", httpsTrigger: {} } });
+    `, async (_, call, port) => {
+      for (const framing of ["none", "zero", "chunked"]) {
+        const method = framing === "none" ? "GET" : "POST";
+        for (const type of [null, "text/plain", "application/octet-stream", "application/json", "application/x-www-form-urlencoded"]) {
+          const headers = { "x-fireemu-runner-secret": SECRET };
+          if (type) headers["content-type"] = type;
+          if (framing === "zero") headers["content-length"] = "0";
+          if (framing === "chunked") headers["transfer-encoding"] = "chunked";
+          const result = await new Promise((resolve, reject) => {
+            request({ host: "127.0.0.1", port, path: `/${PROJECT}/us-central1/api`, method, headers }, res => {
+              let data = "";
+              res.on("data", chunk => { data += chunk; });
+              res.on("end", () => resolve(data));
+              res.on("error", reject);
+            }).on("error", reject).end();
+          });
+          const buffer = method === "POST" && type === "application/octet-stream";
+          const text = method === "POST" && type === "text/plain";
+          assert.deepEqual(JSON.parse(result), { buffer, raw: "", body: buffer || text ? "" : {} }, framing + " " + type);
+        }
+      }
+      if (sdk) {
+        for (const body of ["42", '{"a":1}']) {
+          const response = await fetch(`http://127.0.0.1:${port}/${PROJECT}/us-central1/api`, {
+            method: "POST", body: gzipSync(body),
+            headers: { "x-fireemu-runner-secret": SECRET, "content-type": "application/cloudevents+json", "content-encoding": "gzip" },
+          });
+          assert.equal(response.status, body === "42" ? 400 : 200);
+          if (response.ok) assert.deepEqual((await response.json()).body, { a: 1 });
+        }
+      }
+      for (const [type, body, expected] of [
+        [null, Buffer.from("raw")], ["application/json", "", {}], ["text/xml", "<x/>"], ["text/csv", "a,b"], ["application/vnd.api+json", "{}"],
+        ["application/ld+json", "[]"], ["application/vnd.api+json", "{"],
+        ["application/octet-stream", ""], ["application/octet-stream", Buffer.from([0, 255])], ["application/jsonp", "{"],
+        ["application/json; charset=utf-8", '{"a":1}', { a: 1 }],
+        ["application/cloudevents+json", '{"a":2}', { a: 2 }],
+        ["Application/CloudEvents+JSON; charset=utf-8", "{}", {}],
+        ["text/plain; charset=utf-8", "hello", "hello"],
+        ["application/x-www-form-urlencoded", "a=b+c", { a: "b c" }],
+        ["application/json", "{", 400], ["application/cloudevents+json", "{", 400],
+      ]) {
+        const response = await fetch(`http://127.0.0.1:${port}/${PROJECT}/us-central1/api`, {
+          method: "POST", headers: { ...(type && { "content-type": type }), "x-fireemu-runner-secret": SECRET }, body,
+        });
+        const result = await response.text();
+        assert.equal(response.status, expected === 400 ? 400 : 200, type);
+        const raw = Buffer.from(body).toString("hex");
+        if (expected !== 400) assert.deepEqual(JSON.parse(result), { buffer: expected === undefined, raw, body: expected ?? raw }, type);
+      }
+    }, {}, sdk ? modules : undefined);
+  });
+}
+
+for (const profile of ["strict", "emulator"]) {
+  for (const ext of ["cjs", "mjs"]) {
+    for (const trigger of ["beforeUserCreated", "beforeUserSignedIn", "beforeEmailSent", "beforeSmsSent", "schedule"]) {
+      test(`SDK onInit ${profile} ${ext} ${trigger}`, { skip: !modules }, async () => {
+        const schedule = trigger === "schedule";
+        const provider = schedule ? "scheduler" : "identity";
+        const name = schedule ? "onSchedule" : trigger;
+        const load = (symbol, path) => ext === "mjs"
+          ? `import { ${symbol} } from "firebase-functions/v2/${path}";`
+          : `const { ${symbol} } = require("firebase-functions/v2/${path}");`;
+        const expose = ext === "mjs" ? "export const " : "exports.";
+        await withRunner(`
+          ${load("onInit", "core")}
+          ${load(name, provider)}
+          const seen = [];
+          onInit(async () => { await new Promise(resolve => setImmediate(resolve)); seen.push("init"); });
+          ${expose}sample = ${name}(${schedule ? '"every day 00:00",' : ""} event => {
+            seen.push(${schedule ? "{ ...event, context: event.context }" : "event.data?.uid ?? null"});
+          });
+          ${expose}report = Object.assign((req, res) => res.json(seen), {
+            __endpoint: { platform: "gcfv2", httpsTrigger: {} }
+          });
+        `, async (_, call, port, diagnostics, invoke, batch, appCheck) => {
+          if (!schedule) assert.equal(appCheck.instrumentation, "ok");
+          const data = { jobName: "projects/demo-runner/locations/us-central1/jobs/test", scheduleTime: "2025-01-01T08:00:00.123400Z" };
+          for (let i = 0; i < 2; i++) {
+            if (schedule) {
+              const result = await invoke("sample", "schedule", { data });
+              assert.equal(result.ok, true, JSON.stringify(result) + diagnostics());
+            } else {
+              const result = await call("us-central1", "sample", { user: { uid: "u" } });
+              assert.equal(result.status, 200, result.body);
+            }
+          }
+          const jobName = profile === "strict" ? "test" : data.jobName;
+          const scheduleTime = profile === "strict" ? "2025-01-01T00:00:00.1234-08:00" : data.scheduleTime;
+          const expected = schedule ? {
+            jobName, scheduleTime,
+            context: {
+              eventId: jobName, timestamp: scheduleTime, eventType: "google.pubsub.topic.publish",
+              resource: { service: "pubsub.googleapis.com", name: "projects/demo-runner/topics/" + jobName }, params: {},
+            },
+          } : trigger.startsWith("beforeUser") ? "u" : null;
+          assert.deepEqual(JSON.parse((await call("us-central1", "report")).body), ["init", expected, expected]);
+        }, { FIREEMU_HTTP_PROFILE: profile }, modules, "index." + ext);
+      });
+    }
+  }
+}
+
+for (const failing of ["cjs", "esm"]) {
+  test(`mixed Blocking isolates failing ${failing} onInit`, { skip: !modules }, async () => {
+    await withRunner(`
+      import { createRequire } from "node:module";
+      import { onInit } from "firebase-functions/v2/core";
+      import { beforeUserCreated } from "firebase-functions/v2/identity";
+      const require = createRequire(import.meta.url);
+      const init = kind => () => { if (kind === "${failing}") throw Error(kind + " failed"); };
+      onInit(init("esm"));
+      require("firebase-functions/v2/core").onInit(init("cjs"));
+      const shared = () => ({});
+      export const esm = beforeUserCreated(shared);
+      export const cjs = require("firebase-functions/v2/identity").beforeUserCreated(shared);
+    `, async (_, call) => {
+      for (const name of ["cjs", "esm"]) {
+        const result = await call("us-central1", name, { user: { uid: "u" } });
+        assert.equal(result.status, name === failing ? 503 : 200, result.body);
+      }
+    }, {}, modules, "index.mjs");
+  });
+}
+
+test("ESM Blocking keeps onInit when the callable loader cannot transform it", { skip: !modules }, async () => {
+  // Change only whitespace in the SDK declaration to defeat the exact source match.
+  const moduleUrl = source => "data:text/javascript;base64," + Buffer.from(source).toString("base64");
+  const loader = moduleUrl(`
+    export async function load(url, context, next) {
+      const result = await next(url, context);
+      if (!url.endsWith("/esm/common/onInit.mjs")) return result;
+      return { ...result, source: String(result.source).replace("function withInit(", "function withInit (") };
+    }
+  `);
+  const preload = moduleUrl(`import { register } from "node:module"; register("${loader}");`);
+  await withRunner(`
+    import { onInit } from "firebase-functions/v2/core";
+    import { beforeUserCreated } from "firebase-functions/v2/identity";
+    let ready = false;
+    onInit(() => { ready = true; });
+    export const sample = beforeUserCreated(() => { if (!ready) throw Error("missing init"); });
+  `, async (_, call, port, diagnostics, invoke, batch, appCheck) => {
+    assert.match(appCheck.instrumentation, /failed: onInit/);
+    const result = await call("us-central1", "sample", { user: { uid: "u" } });
+    assert.equal(result.status, 200, result.body);
+  }, { NODE_OPTIONS: "--import=" + preload }, modules, "index.mjs");
+});
+
+test("SDK v1 blocking keeps user and context arguments", { skip: !modules }, async () => {
+  await withRunner(`
+    exports.create = require("firebase-functions/v1").auth.user().beforeCreate((user, context) => {
+      if (user.uid !== "u" || context.eventId !== "e") throw Error("wrong arguments");
+    });
+  `, async (_, call) => {
+    const result = await call("us-central1", "create", { user: { uid: "u" }, context: { eventId: "e" } });
+    assert.equal(result.status, 200, result.body);
+  }, {}, modules);
+});
+
+test("standalone schedules receive the original data without an SDK wrapper", async () => {
+  await withRunner(`
+    for (const name of ["plain", "self"]) {
+      const fn = async data => {
+        await new Promise(resolve => setImmediate(resolve));
+        if (data.jobName !== "job") throw Error("expected schedule data");
+      };
+      fn.__endpoint = { platform: "gcfv2", scheduleTrigger: { schedule: "* * * * *" } };
+      if (name === "self") fn.run = fn;
+      exports[name] = fn;
+    }
+  `, async (_, call, port, diagnostics, invoke) => {
+    for (const name of ["plain", "self"]) {
+      const result = await invoke(name, "schedule", { data: { jobName: "job" } });
+      assert.equal(result.ok, true, JSON.stringify(result));
+      const failure = await invoke(name, "schedule", { data: {} });
+      assert.equal(failure.ok, false, JSON.stringify(failure));
+    }
   });
 });

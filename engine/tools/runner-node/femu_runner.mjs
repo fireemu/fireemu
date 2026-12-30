@@ -1709,9 +1709,11 @@ function parseFormFields(bytes) {
   return form;
 }
 
+const jsonTypes = ["application/json", "application/cloudevents+json"];
+
 function bodyMiddleware(express, form = false) {
   return (form ? express.urlencoded : express.json)({
-    ...(form && { extended: true }),
+    ...(form ? { extended: true } : { type: jsonTypes }),
     limit: MAX_HTTP_BODY_BYTES,
     verify(req, _res, bytes) {
       req.rawBody = bytes;
@@ -1960,17 +1962,19 @@ function fallbackHttp(req, res) {
   };
 }
 
-function decorateExpressLike(req, res, rawBody) {
+function decorateExpressLike(req, res, rawBody, mime) {
   req.rawBody = rawBody;
-  const ct = String(req.headers["content-type"] || "").toLowerCase();
-  if (rawBody.length === 0) {
-    req.body = {};
-  } else if (ct.includes("application/json") || ct.includes("+json")) {
-    if (req.body === undefined) req.body = JSON.parse(rawBody.toString("utf8"));
-  } else if (ct.includes("application/x-www-form-urlencoded")) {
+  const length = req.headers["content-length"];
+  const hasBody = req.headers["transfer-encoding"] !== undefined ||
+    (length !== undefined && String(length).trim() !== "" && !Number.isNaN(Number(length)));
+  if (!hasBody || (rawBody.length === 0 && !mime)) {
+    req.body ??= {};
+  } else if (jsonTypes.includes(mime)) {
+    req.body ??= rawBody.length ? JSON.parse(rawBody.toString("utf8")) : {};
+  } else if (mime === "application/x-www-form-urlencoded") {
     // SDK-free fixtures have no Express middleware.
     req.body ??= parseFormFields(rawBody);
-  } else if (ct.startsWith("text/")) {
+  } else if (mime === "text/plain") {
     req.body = rawBody.toString("utf8");
   } else {
     req.body = rawBody;
@@ -2481,7 +2485,7 @@ function installTaskAuthEnvironment(sourceDir) {
   taskAuthEnvInstalled = true;
 }
 
-function startLoopbackHttpServer(functionsMap, manifest, httpsErrorCtors) {
+function startLoopbackHttpServer(functionsMap, manifest, httpsErrorCtors, runBlocking) {
   const secretBuf = Buffer.from(process.env.FIREEMU_RUNNER_SECRET || "", "utf8");
   const expectedProject = process.env.GCLOUD_PROJECT || "";
 
@@ -2562,10 +2566,10 @@ function startLoopbackHttpServer(functionsMap, manifest, httpsErrorCtors) {
       return;
     }
 
+    const mime = req.headers["content-type"]?.split(";")[0].trim().toLowerCase();
     let rawBody;
     try {
-      const mime = String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
-      const parseBody = mime === "application/json" ? parseJsonBody
+      const parseBody = jsonTypes.includes(mime) ? parseJsonBody
         : mime === "application/x-www-form-urlencoded" ? parseFormBody : null;
       if (parseBody) {
         await new Promise((resolve, reject) => {
@@ -2590,7 +2594,7 @@ function startLoopbackHttpServer(functionsMap, manifest, httpsErrorCtors) {
     req.url = `/${restPath}${queryPart}`;
     req.originalUrl = req.url;
     try {
-      decorateExpressLike(req, res, rawBody);
+      decorateExpressLike(req, res, rawBody, mime);
     } catch (err) {
       sendBodyParseFailure(req, res, err);
       return;
@@ -2617,7 +2621,7 @@ function startLoopbackHttpServer(functionsMap, manifest, httpsErrorCtors) {
           const target = typeof fn.run === "function" ? fn.run : fn;
           const val = await (spec.generation === 1
             ? (userless ? target(context) : target(user, context))
-            : target({ ...context, data: user }));
+            : runBlocking(fn, target, { ...context, data: user }));
           const payload = buildBlockingResponse(val, spec.trigger.eventType);
           if (!res.writableEnded && !res.destroyed) {
             res.status(200).json(payload);
@@ -2781,7 +2785,7 @@ function invokeTask(spec, msg, server) {
   });
 }
 
-// The Gen2 SDK reports schedule failures through its HTTP wrapper. Its request carries the job ID
+// The Gen2 SDK reports schedule failures through its HTTP wrapper. In strict mode its request carries the job ID
 // and the Los Angeles time at the scheduled instant, independent of the job's scheduling zone.
 const schedulerTime = new Intl.DateTimeFormat("en-US", {
   timeZone: "America/Los_Angeles", timeZoneName: "longOffset", hourCycle: "h23",
@@ -2789,14 +2793,19 @@ const schedulerTime = new Intl.DateTimeFormat("en-US", {
 });
 
 async function deliverSchedule(fn, { jobName, scheduleTime }) {
-  const parts = Object.fromEntries(schedulerTime.formatToParts(new NativeDate(scheduleTime)).map(({ type, value }) => [type, value]));
-  const digits = scheduleTime.split(".")[1]?.slice(0, -1).replace(/0+$/, "");
-  const fraction = digits ? "." + digits : "";
-  const local = parts.year + "-" + parts.month + "-" + parts.day + "T" + parts.hour + ":" + parts.minute + ":" + parts.second;
+  let schedulerJob = jobName;
+  if (strictProfile()) {
+    schedulerJob = jobName.split("/").at(-1);
+    const parts = Object.fromEntries(schedulerTime.formatToParts(new NativeDate(scheduleTime)).map(({ type, value }) => [type, value]));
+    const digits = scheduleTime.split(".")[1]?.slice(0, -1).replace(/0+$/, "");
+    const fraction = digits ? "." + digits : "";
+    const local = parts.year + "-" + parts.month + "-" + parts.day + "T" + parts.hour + ":" + parts.minute + ":" + parts.second;
+    scheduleTime = local + fraction + parts.timeZoneName.slice(3);
+  }
   const headers = {
     "x-cloudscheduler": "true",
-    "x-cloudscheduler-jobname": jobName.split("/").at(-1),
-    "x-cloudscheduler-scheduletime": local + fraction + parts.timeZoneName.slice(3),
+    "x-cloudscheduler-jobname": schedulerJob,
+    "x-cloudscheduler-scheduletime": scheduleTime,
     "user-agent": "Google-Cloud-Scheduler",
     "content-length": "0",
     "accept-encoding": "gzip, deflate, br",
@@ -2929,12 +2938,11 @@ async function invokeBackground(functionsMap, manifest, msg, httpServer) {
         return;
       }
       case "schedule": {
-        if (strictProfile() && typeof fn.run === "function" && fn.run !== fn) {
+        if (typeof fn.run === "function" && fn.run !== fn) {
           await deliverSchedule(fn, msg.event.data);
           return;
         }
-        const target = typeof fn.run === "function" ? fn.run : fn;
-        await target(msg.event?.data);
+        await fn(msg.event?.data);
         return;
       }
       default:
@@ -3262,7 +3270,9 @@ async function main() {
 
   let httpPort = 0;
   if (specs.some((s) => s.trigger?.type === "http" || s.trigger?.type === "blockingAuth" || s.trigger?.type === "tasks")) {
-    httpServer = await startLoopbackHttpServer(collected.functions, builtManifest, httpsErrorCtors);
+    const invoke = (_fn, target, event) => target(event);
+    const runBlocking = await callableInstrumentation.withSdkInit?.(invoke) ?? invoke;
+    httpServer = await startLoopbackHttpServer(collected.functions, builtManifest, httpsErrorCtors, runBlocking);
     const addr = httpServer.address();
     httpPort = typeof addr === "object" && addr ? addr.port : 0;
   }
