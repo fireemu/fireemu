@@ -335,7 +335,7 @@ typedef struct {
   uint64_t sequence;
   uint32_t attempt;
   bool task;
-  bool secret_task;
+  bool has_secrets;
 } rt_late_event_t;
 
 #define RT_CAUSAL_RETENTION 512U

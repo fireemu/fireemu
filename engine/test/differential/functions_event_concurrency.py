@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import time
 from urllib.request import urlopen
 
 from cli_toml_number import outcome
@@ -55,6 +56,25 @@ exports.queue = async (req,res) => {
 exports.queue.__endpoint = {platform:"gcfv2",taskQueueTrigger:{retryConfig:{maxAttempts:1}}};
 exports.privateQueue = (req,res) => exports.queue(req,res);
 exports.privateQueue.__endpoint = {...exports.queue.__endpoint,secretEnvironmentVariables:[{key:"PRIVATE_VALUE"}]};
+exports.asyncQueue = (req,res) => exports.queue(req,res);
+exports.asyncQueue.__endpoint = {...exports.privateQueue.__endpoint,timeoutSeconds:1};
+exports.singleQueue = (req,res) => exports.queue(req,res);
+exports.singleQueue.__endpoint = {platform:"gcfv2",concurrency:1,timeoutSeconds:1,
+    taskQueueTrigger:{rateLimits:{maxConcurrentDispatches:1},retryConfig:{maxAttempts:1}}};
+exports.parallelQueue = (req,res) => exports.queue(req,res);
+exports.parallelQueue.__endpoint = {platform:"gcfv2",concurrency:1,timeoutSeconds:5,
+    taskQueueTrigger:{rateLimits:{maxConcurrentDispatches:6},retryConfig:{maxAttempts:1}}};
+exports.retryQueue = async (req,res) => {
+    if (!failed.has("queue")) {
+        failed.add("queue");
+        mark("fail","queue");
+        res.status(500).end();
+        return;
+    }
+    await exports.queue(req,res);
+};
+exports.retryQueue.__endpoint = {...exports.privateQueue.__endpoint,
+    taskQueueTrigger:{retryConfig:{maxAttempts:2,minBackoffSeconds:1,maxBackoffSeconds:1}}};
 exports.lateQueue = (req,res) => {
     mark("task","late");
     // Keep the runner from sending its own deadline response before the native watchdog fires.
@@ -201,6 +221,100 @@ def observe(info, root, scenario):
         (root / "first").touch()
         idle()
         assert [step for step, _, _ in rows()][:2] == ["start", "end"]
+    elif scenario.startswith(("serial:", "configured:")):
+        mode, second, third = scenario.split(":")
+        publish("alpha", 1, "first")
+        wait("start", "alpha0")
+        publish(second, 1)
+        publish(third, 1)
+        (root / "first").touch()
+        idle()
+        if mode == "serial" or second == "secret":
+            assert seen("start") == ["alpha0", second + "0", third + "0"], rows()
+        else:
+            assert sorted(seen("end")) == ["alpha0", "beta0", "gamma0"]
+    elif scenario == "secretFair":
+        command("/clock:advance", {"seconds": 1})
+        publish("secret", 8, "first")
+        wait("start", "secret0")
+        enqueue()
+        (root / "first").touch()
+        idle()
+        assert [step for step, _, _ in rows()][:4] == ["start", "end", "task", "done"], rows()
+        assert len(seen("end")) == 8
+    elif scenario == "retryEpoch":
+        command("/clock:set", {"instant": "1970-01-01T00:00:00Z", "allowBackwards": True})
+        enqueue("retryQueue")
+        wait("fail", "queue")
+        publish("alpha", 1, "first")
+        wait("start", "alpha0")
+        time.sleep(1.4)
+        publish("gamma", 1)
+        (root / "first").touch()
+        wait("done", "queue")
+        idle()
+        assert [step for step, _, _ in rows()][:5] == ["fail", "start", "end", "task", "done"], rows()
+    elif scenario == "parallelQueue":
+        command("/clock:advance", {"seconds": 1})
+        (root / "holdTask").touch()
+        started = time.monotonic()
+        for _ in range(6):
+            enqueue("parallelQueue")
+        wait_for(lambda: len(seen("task")) == 6, scenario)
+        assert not seen("done")
+        (root / "release").touch()
+        idle()
+        assert len(seen("done")) == 6 and time.monotonic() - started < 5, rows()
+    elif scenario == "serialTasks":
+        command("/clock:advance", {"seconds": 1})
+        (root / "holdTask").touch()
+        enqueue("privateQueue")
+        wait("task", "queue")
+        for _ in range(3):
+            enqueue("privateQueue")
+        publish("alpha", 2)
+        (root / "release").touch()
+        idle()
+        assert [step for step, _, _ in rows() if step in ("task", "start")] == [
+            "task", "start", "task", "start", "task", "task"], rows()
+    elif scenario == "asyncSlot":
+        command("/clock:advance", {"seconds": 1})
+        (root / "holdTask").touch()
+        enqueue("singleQueue")
+        wait("task", "queue")
+        time.sleep(1.4)
+        command("/clock:advance", {"seconds": 1})
+        enqueue("singleQueue")
+        time.sleep(0.2)
+        assert seen("task") == ["queue"], rows()
+        (root / "release").touch()
+        wait_for(lambda: len(seen("done")) == 2, scenario)
+        assert [step for step, _, _ in rows()] == ["task", "done"] * 2, rows()
+    elif scenario == "asyncTimeout":
+        command("/clock:advance", {"seconds": 1})
+        (root / "holdTask").touch()
+        enqueue("asyncQueue")
+        wait("task", "queue")
+        time.sleep(1.4)
+        publish("alpha", 1)
+        time.sleep(0.2)
+        assert not seen("start"), rows()
+        (root / "release").touch()
+        wait("done", "queue")
+        wait("end", "alpha0")
+    elif scenario in ("reloadRunning", "reloadLate"):
+        name = "secret" if scenario == "reloadRunning" else "secretLate"
+        publish(name, 1, "first")
+        wait("start", name + "0")
+        (root / "reload").touch()
+        wait_for(lambda: (root / "sent").exists(), scenario)
+        if scenario == "reloadLate":
+            wait_for(late_only, scenario)
+        publish("alpha", 1)
+        time.sleep(0.2)
+        assert not seen("start")[1:], rows()
+        (root / "first").touch()
+        wait("end", "alpha0")
     elif scenario == "eventWriter":
         command("/clock:advance", {"seconds": 1})
         (root / "holdTask").touch()
@@ -246,16 +360,20 @@ def observe(info, root, scenario):
         (root / "release").touch()
         idle()
         assert [step for step, _, _ in rows()] == ["task", "done", "start", "end"], rows()
-    elif scenario in ("httpBusy", "httpSecret"):
+    elif scenario in ("httpBusy", "httpSecret", "serialHttp"):
         (root / "hold").touch()
         with ThreadPoolExecutor(1) as pool:
             http = pool.submit(ping)
             try:
                 wait("http", "ping")
-                publish("secret" if scenario == "httpBusy" else "alpha", 1)
+                publish("alpha" if scenario == "httpSecret" else "secret", 1)
                 command("/clock:advance", {"seconds": 1})
                 assert not seen("start")
-                if scenario == "httpBusy":
+                if scenario == "serialHttp":
+                    publish("gamma", 1)
+                    command("/clock:advance", {"seconds": 1})
+                    assert not seen("start"), rows()
+                elif scenario == "httpBusy":
                     publish("gamma", 1)
                     wait("end", "gamma0")
                     assert seen("start") == ["gamma0"]
@@ -263,7 +381,8 @@ def observe(info, root, scenario):
                 (root / "release").touch()
             http.result()
         idle()
-        assert seen("end") == (["gamma0", "secret0"] if scenario == "httpBusy" else ["alpha0"])
+        assert seen("end") == {"httpBusy": ["gamma0", "secret0"], "httpSecret": ["alpha0"],
+                               "serialHttp": ["secret0", "gamma0"]}[scenario], rows()
     elif scenario in ("privateTask", "taskBlocksSecret"):
         command("/clock:advance", {"seconds": 1})
         (root / "holdTask").touch()
@@ -364,7 +483,8 @@ if __name__ == "__main__":
                 else:
                     assert code == 0, error
                     assert json.loads(rows)[0]["value"] == (value or ("production" if exact else "configured")), rows
-    for scenario in sys.argv[2:] or ("codebase", "function", "configured", "production", "serial", "reserve", "fair",
+    matrix = ("serial:beta:secretLate", "configured:beta:gamma", "configured:secret:secretLate", "serial:secret:gamma")
+    for scenario in sys.argv[2:] or (*matrix, "parallelQueue", "serialTasks", "serialHttp", "asyncSlot", "secretFair", "asyncTimeout", "retryEpoch", "reloadRunning", "reloadLate", "codebase", "function", "configured", "production", "serial", "reserve", "fair",
                                       "ordered", "retry", "late", "secret", "declaredOnly", "reserve2", "reserve3", "taskFair",
                                       "duplicate", "serialLate", "secretLate", "privateTask", "taskBlocksSecret", "secretTaskWaits",
                                       "eventWriter", "taskWriter", "httpBusy", "httpSecret", "lateTask",
@@ -378,12 +498,38 @@ if __name__ == "__main__":
                 options["eventConcurrency"] = scenario
             if scenario in ("reserve2", "reserve3"):
                 options["maxGlobalConcurrency"] = int(scenario[-1])
-            if scenario == "serialLate":
+            if scenario in ("serialLate", "serialTasks", "serialHttp"):
                 options["eventConcurrency"] = "serial"
+            if ":" in scenario:
+                options["eventConcurrency"] = scenario.split(":")[0]
+            runner = None
+            if scenario.startswith("reload"):
+                # Send a second manifest on the same IPC channel while the original handler remains live.
+                runner = root / "reload.mjs"
+                original = Path(__file__).resolve().parents[2] / "tools/runner-node/femu_runner.mjs"
+                runner.write_text(r'''import {existsSync, writeFileSync} from "node:fs";
+const send = process.stdout.write.bind(process.stdout);
+process.stdout.write = frame => {
+    const msg = JSON.parse(frame.slice(frame.indexOf("\n") + 1));
+    if (msg.type === "hello") {
+        const timer = setInterval(() => {
+            if (!existsSync(new URL("reload", import.meta.url))) return;
+            clearInterval(timer);
+            for (const fn of msg.manifest.functions) delete fn.secrets;
+            const json = JSON.stringify(msg);
+            send(Buffer.byteLength(json) + "\n" + json);
+            writeFileSync(new URL("sent", import.meta.url), "");
+        }, 10);
+    }
+    return send(frame);
+};
+''' + f"await import({json.dumps(original.as_uri())});")
             try:
                 sample(Path(sys.argv[1]).resolve(), False, sdk, root, "emulator", scenario, FIXTURE, observe,
                        isolation="function" if scenario == "function" else "codebase", event_options=options,
-                       local_secrets="PRIVATE_VALUE=fixture\n" if scenario in (
+                       runner=runner, clock={"tasks": "real"} if scenario == "retryEpoch" else None,
+                       local_secrets="UNRELATED=fixture\n" if runner or scenario in matrix or scenario == "retryEpoch" else
+                       "PRIVATE_VALUE=fixture\n" if scenario in ("asyncTimeout", "secretFair", "serialTasks", "serialHttp",
                            "secret", "secretLate", "privateTask", "taskBlocksSecret", "secretTaskWaits",
                            "eventWriter", "taskWriter", "httpBusy", "httpSecret", "lateTask", "limitedWriter", "futureWriter") else None)
             except Exception:

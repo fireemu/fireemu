@@ -465,6 +465,9 @@ static int match_pattern(const char *pattern, bool regex, const char *path,
     if (err == FEMU_RE2_OK) err = femu_re2_iter_next(it, matches, &ok);
     femu_re2_iter_destroy(it);
   }
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  if (femu_test_hosting_fault) femu_test_fail_scratch_alloc = false;
+#endif
   if (regex && ok && dest) {
     /* The names outlive the program in `expr`, which only a glob fills. Together they are shorter than the pattern, and
      * they come in the order of their groups. */
@@ -475,8 +478,8 @@ static int match_pattern(const char *pattern, bool regex, const char *path,
     for (uint32_t i = 0U; i < re.num_names && re.names[i].group <= names.count; i++) {
       const femu_re2_group_name_t *name = &re.names[i];
       if (name->len > sizeof(expr) - len) {
-        ok = false;
-        break;
+        femu_re2_destroy(&re);
+        return 0;
       }
       names.at[name->group] = (uint32_t)len;
       names.len[name->group] = name->len;
@@ -486,9 +489,6 @@ static int match_pattern(const char *pattern, bool regex, const char *path,
     s = (const uint8_t *)expr;
   }
   femu_re2_destroy(&re);
-#ifdef FEMU_TEST_ALLOC_COUNTERS
-  if (femu_test_hosting_fault) femu_test_fail_scratch_alloc = false;
-#endif
   if (err != FEMU_RE2_OK) return err == FEMU_RE2_ERR_OOM ? -1 : 0;
   if (ok && excluded) {
     femu_slice_t part = matches[excluded_group];

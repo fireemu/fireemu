@@ -2489,6 +2489,41 @@ function startLoopbackHttpServer(functionsMap, manifest, httpsErrorCtors, runBlo
   const secretBuf = Buffer.from(process.env.FIREEMU_RUNNER_SECRET || "", "utf8");
   const expectedProject = process.env.GCLOUD_PROJECT || "";
 
+  // The daemon can retry after the HTTP deadline even while the old handler is still running.
+  const taskSlots = new Map();
+  async function runTask(spec, res, run) {
+    const limit = spec.trigger.rateLimits?.maxConcurrentDispatches;
+    if (!Number.isInteger(limit) || limit <= 0) return run();
+    if (!taskSlots.has(spec)) taskSlots.set(spec, { active: 0, waiting: new Set() });
+    const slots = taskSlots.get(spec);
+    if (slots.active >= limit) {
+      const admitted = await new Promise(resolve => {
+        const cancel = () => {
+          slots.waiting.delete(admit);
+          resolve(false);
+        };
+        const admit = () => {
+          slots.waiting.delete(admit);
+          res.off("close", cancel);
+          resolve(true);
+        };
+        slots.waiting.add(admit);
+        res.once("close", cancel);
+        if (res.destroyed) cancel();
+      });
+      if (!admitted) return;
+    } else {
+      slots.active++;
+    }
+    try {
+      if (!res.destroyed) await run();
+    } finally {
+      const next = slots.waiting.values().next().value;
+      if (next) next();
+      else slots.active--;
+    }
+  }
+
   const handleRequest = async (req, res, isCheckContinue = false) => {
     if (shuttingDown) {
       res.statusCode = 503;
@@ -2605,7 +2640,9 @@ function startLoopbackHttpServer(functionsMap, manifest, httpsErrorCtors, runBlo
     const isCallable = spec.trigger.type === "http" && spec.trigger.callable === true;
 
     // HTTP calls, including task deliveries, have no background invocation ID in runner logs.
-    await withScopedExecution(spec, undefined, async () => {
+    const execute = () => withScopedExecution(spec, undefined, async () => {
+      // The request may have expired while waiting for another invocation's environment.
+      if (taskDispatch && res.destroyed) return;
       if (isBlocking) {
         try {
           let user = req.body?.data?.user;
@@ -2659,10 +2696,10 @@ function startLoopbackHttpServer(functionsMap, manifest, httpsErrorCtors, runBlo
         const invoke = () => (taskDispatch && taskIdentity && spec.trigger?.type === "tasks"
           ? runWithTaskAuth(() => fn(req, res))
           : fn(req, res));
-        await Promise.race([
-          Promise.resolve(invoke()).then(() => finishedPromise),
-          finishedPromise,
-        ]);
+        // A task deadline closes the socket while user code can still be using its secret environment.
+        const handler = Promise.resolve(invoke());
+        if (taskDispatch) await Promise.all([handler, finishedPromise]);
+        else await Promise.race([handler.then(() => finishedPromise), finishedPromise]);
       } catch (err) {
         emitLog("ERROR", formatDiagnostic(err), true, spec.name);
         if (!res.writableEnded && !res.destroyed) {
@@ -2671,6 +2708,7 @@ function startLoopbackHttpServer(functionsMap, manifest, httpsErrorCtors, runBlo
         }
       }
     });
+    return taskDispatch ? runTask(spec, res, execute) : execute();
   };
 
   const dispatch = (req, res, checkContinue) => {

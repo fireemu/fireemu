@@ -2949,6 +2949,11 @@ static bool se_signed_headers_present(se_ctx_t *c, const femu_st_query_t *q, fem
   femu_slice_t source, directive;
   bool copy = se_hdr(c, "x-goog-copy-source", &source);
   if (copy) {
+    /* XML copy has no separate source read authorization. */
+    if (!c->owner) {
+      (void)se_xml_error_text(c, 403U, "AccessDenied", "Access denied.", NULL);
+      return false;
+    }
     if (!se_fwd(c, "x-goog-copy-source", &source) || !femu_storage_header_safe(source.ptr, source.len)) goto invalid;
     if (source.len && (memchr(source.ptr, ' ', source.len) || memchr(source.ptr, '\t', source.len))) goto invalid;
     size_t first = femu_storage_xml_start(source.ptr, source.len), end;
@@ -3161,6 +3166,7 @@ static bool se_xml_upload(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
   if (c->strict && judged == FEMU_ST_SIGNED_ABSENT && !missing && bearer) {
     femu_slice_t header;
     bearer = se_fwd(c, "authorization", &header);
+    c->owner = false;
     if (bearer && !se_resolve_principal(c, true, header)) return true;
     bearer = bearer && (c->owner || c->auth.present);
   }

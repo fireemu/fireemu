@@ -369,6 +369,19 @@ static void test_ps_6_seek_to_time(void) {
   reg = femu_ps_registry_new();
   CHECK(reg != NULL);
   femu_ps_topic_t topic = {.name = ps2_s(PS6_T), .has_message_retention = true, .message_retention = {600, 0}};
+  /* No intervening read or publish prunes the history before the extension. */
+  PS3_OK(femu_ps_registry_create_topic(reg, &topic, &err));
+  ps6_publish(reg, PS6_T, "expired", NULL, 100);
+  femu_ps_topic_update_t extend = {.set_message_retention = true, .has_message_retention = true,
+                                    .message_retention = {1200, 0}, .logical_now = 701 * PS6_SEC};
+  PS3_OK(femu_ps_registry_update_topic(reg, topic.name, &extend, false, &err));
+  PS3_OK(ps3_create_sub(reg, PS6_SRC, PS6_T, &err));
+  PS3_OK(femu_ps_seek_to_time(reg, ps2_s(PS6_SRC), 0, ps6_at(701), &err));
+  CHECK(ps6_pull_bodies(reg, PS6_SRC, 10U, ps6_at(701), ""));
+  femu_ps_registry_free(reg);
+
+  reg = femu_ps_registry_new();
+  CHECK(reg != NULL);
   PS3_OK(femu_ps_registry_create_topic(reg, &topic, &err));
   PS3_OK(ps3_create_sub(reg, PS6_SRC, PS6_T, &err));
   ps6_publish(reg, PS6_T, "default", NULL, 100);

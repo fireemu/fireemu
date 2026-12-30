@@ -215,7 +215,10 @@ void femu_ps_push_request(femu_ps_buf_t *out, const femu_ps_push_endpoint_t *end
       if (i >= n && (name_is(k, "host") || name_is(k, "connection") || name_is(k, "content-length") ||
                      name_is(k, "transfer-encoding") || name_is(k, "content-type") || name_is(k, "expect") ||
                      name_is(k, "upgrade") || name_is(k, "authorization") || name_is(k, "cookie") ||
-                     name_is(k, "proxy-authorization") ||
+                     name_is(k, "proxy-authorization") || name_is(k, "proxy-authenticate") ||
+                     name_is(k, "te") || name_is(k, "trailer") || name_is(k, "keep-alive") ||
+                     name_is(k, "x-forwarded-for") || name_is(k, "x-forwarded-proto") ||
+                     (k.len >= 10U && name_is(femu_slice_from_bytes(k.ptr, 10U), "x-fireemu-")) ||
                      (k.len >= 14U && name_is(femu_slice_from_bytes(k.ptr, 14U), "x-goog-pubsub-")))) continue;
       femu_ps_buf_str(out, "\r\n");
       femu_ps_buf_slice(out, k);

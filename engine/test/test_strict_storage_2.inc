@@ -1757,6 +1757,33 @@ static FEMU_TEST_NOINLINE void test_strict_storage2_xml_put_shapes(void) {
   CHECK(s2_send(&s, "POST", "/" SS_BUCKET "/bad?uploads", bogus, 1U) == 401U);
   CHECK(s2_put(&s, src, create, 2U, "abc") == 200U);
   CHECK(s2_put(&s, src, create, 2U, "bad") == 412U && s2_body_has("PreconditionFailed"));
+  const s2_hdr_t invalid_token[] = {{"authorization", "Bearer invalid-token"},
+                                    {"x-goog-copy-source", "/" SS_BUCKET "/a%20b/c"}};
+  for (size_t n = 1U; n <= 2U; n++) {
+    uint16_t status = s2_put(&s, dst, invalid_token, n, "");
+    CHECK(status == 401U || status == 403U);
+  }
+  femu_http1_req_t signup = {0};
+  signup.method = femu_slice_from_cstr("POST");
+  signup.path_raw = femu_slice_from_cstr("/identitytoolkit.googleapis.com/v1/accounts:signUp");
+  signup.query_raw = femu_slice_from_cstr("key=fake-api-key");
+  signup.body = femu_slice_from_cstr("{}");
+  sp_world_t *w = &s.e.w;
+  s.e.svc.project_id = femu_slice_from_cstr(w->project);
+  const char *reason = NULL;
+  CHECK(femu_services_dispatch_http1(&s.e.svc, &signup, femu_slice_from_cstr(w->project),
+                                     femu_i128_from_sec_nanos(S2_START, 0U), &s.e.arena, &w->status, &reason,
+                                     &w->ct, w->xh, &w->xhc, &w->body) && w->status == 200U);
+  char bearer[4096] = "Bearer ";
+  CHECK(*ss_field(w, "idToken", bearer + 7, sizeof(bearer) - 7U));
+  const s2_hdr_t user_copy[] = {{"authorization", bearer}, {"x-goog-copy-source", src}};
+  femu_cel_auth_t user = {0};
+  bool admin = false;
+  CHECK(femu_auth_extract_bearer(&s.e.svc, femu_slice_from_cstr(bearer), femu_i128_from_sec_nanos(S2_START, 0U),
+                                 &s.e.arena, &user, &admin) && user.present && !admin);
+  CHECK(s2_put(&s, dst, user_copy, 1U, "") == 401U);
+  CHECK(s2_put(&s, dst, user_copy, 2U, "") == 403U && s2_body_has("<Code>AccessDenied</Code>"));
+  CHECK(s2_owner_status_is(&s, dst, 404U));
   const s2_hdr_t copy[] = {{"x-goog-copy-source", SS_BUCKET "/a%20b%2Fc"}, {"x-goog-if-generation-match", "0"}};
   CHECK(s2_put(&s, "/" SS_BUCKET "/copy?uploadId=missing&partNumber=1", copy, 1U, "") == 501U &&
         s2_body_has("<Code>NotImplemented</Code>"));
