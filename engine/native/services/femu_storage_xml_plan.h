@@ -29,13 +29,42 @@ static inline bool femu_storage_xml_verdict(uint32_t verdict, bool body_matches)
 }
 
 /* Preserve the order of expired (1), invalid (2), missing header (3), and denied unsigned (4) responses. */
-static inline uint32_t femu_storage_xml_upload_status(uint32_t judged, bool strict, bool missing)
-  _ensures(return == (judged == 2 ? 1 : judged == 3 ? 2 : judged == 0 && strict ? (missing ? 3 : 4) : 0))
+static inline uint32_t femu_storage_xml_upload_status(uint32_t judged, bool strict, bool missing, bool bearer)
+  _ensures(return == (judged == 2 ? 1 : judged == 3 ? 2 : judged == 0 && strict ? (missing ? 3 : bearer ? 0 : 4) : 0))
 {
   if (judged == 2U) return 1U;
   if (judged == 3U) return 2U;
-  if (judged == 0U && strict) return missing ? 3U : 4U;
+  if (judged == 0U && strict) return missing ? 3U : bearer ? 0U : 4U;
   return 0U;
+}
+
+/* A copy source has one optional leading slash, a nonempty bucket and a nonempty remainder. */
+static inline size_t femu_storage_xml_start(_array const uint8_t *s, size_t n)
+  _requires(n <= s._length)
+  _ensures(return == (n > 0 && s[0] == 47 ? 1 : 0))
+  _ensures(return <= n)
+{
+  return n > 0U && s[0] == 47U ? 1U : 0U;
+}
+
+static inline bool femu_storage_xml_source(size_t start, size_t end, size_t next, size_t n)
+  _ensures(return == (start < end && end < next && next < n))
+{
+  return start < end && end < next && next < n;
+}
+
+/* Strong comparison for If-Match and weak comparison for If-None-Match. */
+static inline bool femu_storage_xml_matches(bool star, bool equal, bool weak, bool none)
+  _ensures(return == (star || (equal && (!weak || none))))
+{
+  return star || (equal && (!weak || none));
+}
+
+static inline uint32_t femu_storage_xml_condition(bool none, bool hit)
+  _ensures(return == (none ? (hit ? 304 : 0) : (hit ? 0 : 412)))
+{
+  if (none) return hit ? 304U : 0U;
+  return hit ? 0U : 412U;
 }
 
 /* A multipart selector takes precedence over a single PUT. */

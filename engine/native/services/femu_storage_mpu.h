@@ -82,39 +82,56 @@ static const char *mpu_storage_class(se_ctx_t *c) {
   return NULL;
 }
 
-static bool mpu_start(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
-  femu_sbuf_t b;
-  const char *storage_class = mpu_storage_class(c);
-  if (!storage_class) return mpu_bad(c, "InvalidArgument");
-  se_obj_meta_t tmp;
-  memset(&tmp, 0, sizeof(tmp));
+/* Share the sorted custom map and writable HTTP fields across both XML upload forms. */
+static bool se_xml_metadata(se_ctx_t *c, se_obj_meta_t *m) {
   for (size_t i = 0; i < c->req->header_count; ++i) {
     femu_slice_t key = c->req->headers[i].name, value = c->req->headers[i].value;
     if (key.len < 12 || !ascii_ieq_cstr(femu_slice_from_bytes(key.ptr, 12), "x-goog-meta-"))
       continue;
     key = femu_slice_from_bytes(key.ptr + 12, key.len - 12);
     if (!mpu_metadata_ok(key.len, mpu_text(key), mpu_text(value), ascii_ieq_cstr(key, SE_TOKENS_KEY)))
-      return mpu_bad(c, "InvalidArgument");
+      return false;
     uint8_t *lbuf = (uint8_t *)femu_arena_alloc(c->arena, key.len);
-    if (!lbuf) return se_oom(c);
+    if (!lbuf) return false;
     femu_svc_lower_copy(key.ptr, key.len, lbuf);
     femu_slice_t lkey = femu_slice_from_bytes(lbuf, key.len);
     size_t at = 0U;
-    while (at < tmp.custom_count && femu_slice_cmp(tmp.custom[at].key, lkey) < 0) at++;
+    while (at < m->custom_count && femu_slice_cmp(m->custom[at].key, lkey) < 0) at++;
     size_t tail;
-    bool equal = at < tmp.custom_count && femu_slice_eq(tmp.custom[at].key, lkey);
-    uint32_t action = femu_storage_form_insert(at, tmp.custom_count, equal, &tail);
-    if (action == 0U) return se_oom(c);
+    bool equal = at < m->custom_count && femu_slice_eq(m->custom[at].key, lkey);
+    uint32_t action = femu_storage_form_insert(at, m->custom_count, equal, &tail);
+    if (action == 0U) return false;
     if (action == 1U) {
-      tmp.custom[at].val = value;
+      m->custom[at].val = value;
       continue;
     }
-    if (!se_custom_reserve(c->arena, &tmp, 1U)) return se_oom(c);
-    memmove(&tmp.custom[at + 1U], &tmp.custom[at], tail * sizeof(se_kv_t));
-    tmp.custom[at].key = lkey;
-    tmp.custom[at].val = value;
-    tmp.custom_count++;
+    if (!se_custom_reserve(c->arena, m, 1U)) return false;
+    memmove(&m->custom[at + 1U], &m->custom[at], tail * sizeof(se_kv_t));
+    m->custom[at].key = lkey;
+    m->custom[at].val = value;
+    m->custom_count++;
   }
+  const char *headers[] = {"content-disposition", "cache-control", "content-encoding", "content-language"};
+  femu_slice_t *fields[] = {&m->content_disposition, &m->cache_control, &m->content_encoding, &m->content_language};
+  for (size_t i = 0; i < 4U; i++) {
+    femu_slice_t v;
+    if (se_hdr(c, headers[i], &v)) {
+      if (!mpu_text(v)) return false;
+      *fields[i] = v;
+    }
+  }
+  m->has_content_encoding = m->content_encoding.ptr != NULL;
+  m->has_content_language = m->content_language.ptr != NULL;
+  return true;
+}
+
+static bool mpu_start(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
+  femu_sbuf_t b;
+  const char *storage_class = mpu_storage_class(c);
+  if (!storage_class) return mpu_bad(c, "InvalidArgument");
+  se_obj_meta_t tmp;
+  memset(&tmp, 0, sizeof(tmp));
+  if (!se_xml_metadata(c, &tmp)) return c->arena->allocation_failed ? se_oom(c) : mpu_bad(c, "InvalidArgument");
   femu_sbuf_init(&b, c->arena, 256U);
   femu_sbuf_puts(&b, "{\"metadata\":{");
   for (size_t i = 0; i < tmp.custom_count; ++i) {
@@ -125,18 +142,10 @@ static bool mpu_start(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
     femu_sbuf_put_json_str(&b, tmp.custom[i].val);
   }
   femu_sbuf_puts(&b, "}");
-  const char *headers[] = {"content-disposition", "cache-control", "content-encoding", "content-language"};
-  const char *fields[] = {"contentDisposition", "cacheControl", "contentEncoding", "contentLanguage"};
-  for (size_t i = 0; i < 4; i++) {
-    femu_slice_t v;
-    if (se_hdr(c, headers[i], &v)) {
-      if (!mpu_text(v)) {
-        femu_sbuf_free(&b);
-        return mpu_bad(c, "InvalidArgument");
-      }
-      se_put_field(&b, fields[i], v);
-    }
-  }
+  if (tmp.content_disposition.ptr) se_put_field(&b, "contentDisposition", tmp.content_disposition);
+  if (tmp.cache_control.ptr) se_put_field(&b, "cacheControl", tmp.cache_control);
+  if (tmp.content_encoding.ptr) se_put_field(&b, "contentEncoding", tmp.content_encoding);
+  if (tmp.content_language.ptr) se_put_field(&b, "contentLanguage", tmp.content_language);
   femu_sbuf_puts(&b, "}");
   femu_slice_t meta, ct = femu_slice_from_cstr("application/octet-stream");
   if (!femu_sbuf_finish_arena(&b, &meta))
@@ -542,7 +551,11 @@ static bool mpu_list_uploads(se_ctx_t *c, femu_slice_t bucket, const se_list_que
   return mpu_reply(c, &b, "</ListMultipartUploadsResult>");
 }
 
-static bool mpu_dispatch(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, se_list_query_t *q) {
+static bool mpu_dispatch(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, se_list_query_t *q,
+                         uint32_t transfer, bool copy) {
+  if (transfer == 0U) return mpu_bad(c, "InvalidArgument");
+  if (copy && transfer == 1U)
+    return se_xml_error_text(c, 501U, "NotImplemented", "Multipart copy is not supported.", NULL);
   femu_slice_t id = {0}, number = {0}, ignored, method = c->req->method;
   bool uploads = se_list_param(q, "uploads", &ignored);
   bool has_id = se_list_param(q, "uploadId", &id);

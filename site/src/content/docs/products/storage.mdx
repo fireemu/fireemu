@@ -343,7 +343,8 @@ Under `strict` the Storage emulator also refuses what production refuses and the
 | End-user request in a project without Security Rules | 400, "bucket has not been set up" |
 | `GET /{bucket}/{object}` (public URL) for a private object | 403 `AccessDenied` |
 | Signed URL past its lifetime | 400 `ExpiredToken` |
-| Signed upload: a signed header missing, a body outside the signed range, an unsigned upload | 400 `MalformedSecurityHeader`, `EntityTooLarge` or `EntityTooSmall`; an unsigned upload is refused |
+| Signed upload with a missing signed header or a body outside the signed range | 400 `MalformedSecurityHeader`, `EntityTooLarge` or `EntityTooSmall` |
+| XML PUT without a signed URL or credentials | 403 `AccessDenied` |
 | Signed URL naming every signing parameter but the signature | 400 `MissingSecurityHeader` |
 | Form upload without a signed policy | Refused; the policy's expiry and conditions are enforced |
 | Firebase ID token as an OAuth bearer on the JSON API | 401 `Invalid Credentials` |
@@ -377,11 +378,13 @@ A V4 or V2 signed URL past its lifetime answers 400 `ExpiredToken`, and a V4 lif
 </details>
 
 <details>
-<summary>Signed XML uploads</summary>
+<summary>XML uploads and copies</summary>
 
-`PUT /{bucket}/{object}` accepts a V4 signed URL for local uploads. Set `FIREBASE_STORAGE_EMULATOR_HOST` to the host and port without a scheme, or `STORAGE_EMULATOR_HOST` to the HTTP URL, before initializing the Admin SDK. The SDK still needs signing credentials; a locally generated test service account key can be used for development. Strict mode rejects an unsigned upload.
+`PUT /{bucket}/{object}` accepts a V4 signed URL for local uploads. Set `FIREBASE_STORAGE_EMULATOR_HOST` to the host and port without a scheme, or `STORAGE_EMULATOR_HOST` to the HTTP URL, before initializing the Admin SDK. The SDK still needs signing credentials; a locally generated test service account key can be used for development. In strict mode, an upload without a signed URL requires a valid Bearer credential. This also applies to multipart uploads.
 
-This upload path stores `Content-Type`; other object metadata and conditional write headers are not supported. Only `Content-Type` and `x-goog-content-length-range` are forwarded for this use; arbitrary signed extension headers are not supported. The range is inclusive.
+XML PUT stores `Content-Type`, `Content-Disposition`, `Content-Encoding`, `Content-Language`, `Cache-Control`, `x-goog-storage-class` and up to 8 KiB of `x-goog-meta-*` custom metadata. Use `x-goog-if-generation-match` or `x-goog-if-metageneration-match` to condition the destination write. The `x-goog-content-length-range` bounds are inclusive.
+
+To copy an object, send `x-goog-copy-source: /bucket/object` on the destination PUT. Strict V4 URLs must include this header in `X-Goog-SignedHeaders`. Cross-project copies require `Bearer owner`. The default `COPY` directive preserves source metadata except for Firebase download tokens. Set `x-goog-metadata-directive: REPLACE` to supply fresh metadata. Source generation selection and `x-goog-copy-source-if-*` conditions return `501 NotImplemented`.
 
 - **Measured against production** (a real Firebase project, 2026-11-03, `getSignedUrl` V4 `write` for `image/png` with `x-goog-content-length-range: 0,10485760`, two recordings of 16 cases). A signed header missing from the request is `400 MalformedSecurityHeader` naming it (`content-type` and the range header were measured). A body above or below the range is `400 EntityTooLarge` or `400 EntityTooSmall`. An expired URL is `400 ExpiredToken` naming the end of the signed lifetime. These refusals, and the success headers (`ETag`, `x-goog-generation`, `x-goog-metageneration`, `x-goog-hash`, `x-goog-stored-content-length`, `x-goog-stored-content-encoding`), have production's body and values in both profiles. Under `strict`, a URL that names every signing parameter but the signature is `400 MissingSecurityHeader`, and the range header sent without being among the signed headers is `400 MalformedSecurityHeader`; the `emulator` profile keeps accepting both, as it did before (what firebase-tools 15.28.2 does with them was not measured).
 - **Not verified by default, a documented difference.** Production answers `403 SignatureDoesNotMatch` when the signature is altered, when the `Content-Type` or the range value differs from the signed one, and when the object name differs from the signed one. fireemu has no key to check a signature with unless `storage.signedUrlKeys` registers one (see [Signed URL signatures](#signed-url-signatures)), and otherwise accepts all four in both profiles, so changes to the method or signed header values cannot be authenticated; do not use this behavior as an authorization check.

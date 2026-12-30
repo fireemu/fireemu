@@ -2296,7 +2296,7 @@ typedef enum { SE_RANGE_NONE, SE_RANGE_OK, SE_RANGE_UNSATISFIABLE, SE_RANGE_EMPT
 
 /* Which dialect's production answer a media read takes under strict (`RangeStyle`); `EMULATOR` keeps the official
  * emulator's answer (the emulator profile, and the XML-style read in both profiles). */
-typedef enum { SE_MEDIA_EMULATOR, SE_MEDIA_GCS, SE_MEDIA_FIREBASE } se_media_style_t;
+typedef enum { SE_MEDIA_EMULATOR, SE_MEDIA_GCS, SE_MEDIA_FIREBASE, SE_MEDIA_XML } se_media_style_t;
 _Static_assert(SE_RANGE_NONE == 0 && SE_RANGE_OK == 1 && SE_RANGE_UNSATISFIABLE == 2 && SE_RANGE_EMPTY_SUFFIX == 3, "Storage media ranges");
 _Static_assert(SE_MEDIA_EMULATOR == 0 && SE_MEDIA_GCS == 1 && SE_MEDIA_FIREBASE == 2, "Storage media styles");
 
@@ -2414,6 +2414,8 @@ static bool se_firebase_range_not_satisfiable(se_ctx_t *c, const se_obj_meta_t *
   return se_reply(c, 416U, "application/xml; charset=UTF-8", out);
 }
 
+static bool se_xml_error_text(se_ctx_t *c, uint16_t status, const char *code, const char *message, const char *details);
+
 static bool se_send_media_as(se_ctx_t *c, const se_obj_meta_t *m, se_media_style_t style, bool exact_disposition) {
   femu_slice_t bytes = {0};
   if (m->blob == NULL && !se_object_bytes(c, m, &bytes)) return se_oom(c);
@@ -2423,12 +2425,13 @@ static bool se_send_media_as(se_ctx_t *c, const se_obj_meta_t *m, se_media_style
   se_range_kind_t range = se_hdr(c, "range", &range_hdr)
                               ? (se_range_kind_t)femu_storage_range(range_hdr.ptr, range_hdr.len, (uint64_t)total, &start, &end)
                               : SE_RANGE_NONE;
-  uint32_t delivery = femu_storage_media_range(range, style);
+  bool xml = style == SE_MEDIA_XML;
+  uint32_t delivery = femu_storage_media_range(range, xml ? SE_MEDIA_FIREBASE : style);
   if (delivery == 4U) {
     se_hdr_made(c, "content-range", se_fmt(c, "bytes */%zu", total));
     return se_html_text(c, 416U, femu_slice_from_cstr("Request range not satisfiable"));
   }
-  if (delivery == 5U) {
+  if (delivery == 5U && !xml) {
     return se_firebase_range_not_satisfiable(c, m, range_hdr);
   }
   femu_slice_t disposition = m->content_disposition;
@@ -2454,9 +2457,52 @@ static bool se_send_media_as(se_ctx_t *c, const se_obj_meta_t *m, se_media_style
   uint32_t type = femu_storage_media_type(m->content_type.len, formatted,
                                          formatted && femu_storage_header_safe(m->content_type.ptr, m->content_type.len));
   if (type == 1U) ct = "application/octet-stream";
-  if (style != SE_MEDIA_EMULATOR) se_production_media_headers(c, m, style);
+  if (style != SE_MEDIA_EMULATOR) se_production_media_headers(c, m, xml ? SE_MEDIA_FIREBASE : style);
   else if (m->mpu_tag.len) se_multipart_headers(c, m, femu_storage_media_tag(style, m->mpu_tag.len, m->metageneration));
-  bool custom = style == SE_MEDIA_FIREBASE || (style == SE_MEDIA_EMULATOR && m->mpu_tag.len != 0U);
+  if (xml) {
+    if (m->content_language.len) se_hdr_out(c, "content-language", m->content_language);
+    /* Compare against the actual wire validator, including multipart revisions. */
+    femu_slice_t tag = {0};
+    for (size_t h = 0U; h < *c->hdr_cnt; h++)
+      if (se_is(c->hdrs[h].name, "etag")) tag = c->hdrs[h].value;
+    if (!tag.len) return se_oom(c);
+    for (unsigned i = 0U; i < 2U; i++) {
+      bool none = i != 0U, hit = false;
+      uint32_t status = 0U;
+      for (size_t h = 0U; h < c->req->header_count && !hit; h++) {
+        if (!ascii_ieq_cstr(c->req->headers[h].name, none ? "if-none-match" : "if-match")) continue;
+        femu_slice_t validators = c->req->headers[h].value;
+        for (size_t at = 0U; at < validators.len;) {
+          size_t lo, hi;
+          size_t stop = femu_storage_list_item(validators.ptr, at, validators.len, &lo, &hi);
+          femu_slice_t item = femu_slice_from_bytes(validators.ptr + lo, hi - lo);
+          bool weak = femu_storage_validator_prefix(item.ptr, item.len) == 3U;
+          if (weak) item = femu_slice_from_bytes(item.ptr + 2U, item.len - 2U);
+          hit = femu_storage_xml_matches(!weak && se_is(item, "*"), femu_slice_eq(item, tag), weak, none);
+          if (hit || !femu_storage_delimiter_next(stop, validators.len, &at)) break;
+        }
+        status = femu_storage_xml_condition(none, hit);
+      }
+      if (status == 304U) {
+        *c->hdr_cnt = 0U;
+        se_hdr_out(c, "etag", tag);
+        se_hdr_out(c, "cache-control",
+                   m->cache_control.len > 0U ? m->cache_control
+                                             : femu_slice_from_cstr("no-cache, no-store, max-age=0, must-revalidate"));
+        return se_reply(c, 304U, NULL, femu_slice_from_bytes(NULL, 0U));
+      }
+      if (status == 412U) {
+        *c->hdr_cnt = 0U;
+        return se_xml_error_text(c, 412U, "PreconditionFailed", "At least one of the pre-conditions you specified did not hold.", NULL);
+      }
+    }
+    if (delivery == 5U) {
+      *c->hdr_cnt = 0U;
+      se_hdr_made(c, "content-range", se_fmt(c, "bytes */%zu", total));
+      return se_xml_error_text(c, 416U, "InvalidRange", "The requested range cannot be satisfied.", NULL);
+    }
+  }
+  bool custom = xml || style == SE_MEDIA_FIREBASE || (style == SE_MEDIA_EMULATOR && m->mpu_tag.len != 0U);
   if (type == 0U) {
     /* The wire formatter omits an empty primary Content-Type. Extra headers preserve it on 200 and 206. */
     se_hdr_out(c, "Content-Type", m->content_type);

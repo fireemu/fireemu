@@ -1,6 +1,6 @@
 """Compare the XML API's object upload and delete (PUT and DELETE /{bucket}/{name}) with Rust in both profiles.
 
-The emulator profile takes them unsigned; strict holds them to a V4 signed URL. The cases cover the signed-header
+The emulator profile takes them unsigned; strict accepts Bearer credentials or a V4 signed URL. The cases cover the signed-header
 list (missing, empty entry, a header it names that is absent, spellings and repeats), the content-length range header
 (in range, outside, unreadable, unsigned), the expiry parameters, conflicting repeats, the Content-Type that becomes the
 object's, object and bucket names, and a delete with and without credentials, of a present and a missing object.
@@ -544,10 +544,61 @@ def bucket_post(host, index, query):
     return [status, ET.fromstring(raw).findtext("Code")]
 
 
+def production_xml(host, index, profile):
+    auth = {"Authorization": "Bearer owner"}
+    path = f"/{BUCKET}/xml-test"
+    headers = {**auth, "Content-Type": "text/plain", "Content-Language": "en", "Content-Encoding": "identity",
+               "Cache-Control": "public, max-age=120", "Content-Disposition": 'attachment; filename="a.txt"',
+               "x-goog-storage-class": "NEARLINE", "X-Goog-Meta-K": "v1", "x-goog-if-generation-match": "0"}
+    if profile == "strict":
+        assert send(host, "PUT", path)[0] == 403
+        assert send(host, "POST", path + "?uploads")[0] == 403
+    assert send(host, "PUT", path, headers={**auth, "Origin": "https://example.org"})[0] == 403
+    status, created, _ = send(host, "PUT", path, b"abc", headers)
+    assert status == 200, (profile, status)
+    assert send(host, "PUT", path, b"bad", headers)[0] == 412
+    doc = json.loads(send(host, "GET", f"/storage/v1/b/{BUCKET}/o/xml-test", headers=auth)[2])
+    for field, header in zip(("contentType", "contentLanguage", "contentEncoding", "cacheControl", "contentDisposition",
+                              "storageClass"), ("Content-Type", "Content-Language", "Content-Encoding", "Cache-Control",
+                                                "Content-Disposition", "x-goog-storage-class")):
+        assert doc.get(field) == headers[header], (field, doc)
+    assert doc["metadata"]["k"] == "v1"
+    for method in ("GET", "HEAD"):
+        status, result, body = send(host, method, path, headers=auth)
+        assert status == 200 and body == (b"abc" if method == "GET" else b"")
+        assert result["last-modified"] and result["x-goog-meta-k"] == "v1"
+        assert "x-goog-metadatageneration" not in result
+        for key in ("etag", "x-goog-generation", "x-goog-metageneration", "x-goog-stored-content-length"):
+            assert result[key] == created[key], (key, result)
+        for key, value, expected in (("If-None-Match", created["etag"], 304), ("If-Match", '"other"', 412),
+                                     ("If-Match", created["etag"], 200), ("If-None-Match", '"other"', 200)):
+            status, _, raw = send(host, method, path, headers={**auth, key: value})
+            assert status == expected, (method, key, status)
+            if method == "HEAD" or status == 304:
+                assert not raw
+            elif status == 412:
+                assert ET.fromstring(raw).findtext("Code") == "PreconditionFailed"
+    for start in range(12):
+        status, result, raw = send(host, "GET", path, headers={**auth, "Range": f"bytes={start}-"})
+        if start < 3:
+            assert status == 206 and raw == b"abc"[start:]
+        else:
+            assert status == 416 and result["content-range"] == "bytes */3"
+            assert ET.fromstring(raw).findtext("Code") == "InvalidRange"
+    for length in (0, 1, 127, 256, 4097):
+        data = bytes(i % 256 for i in range(length))
+        assert send(host, "PUT", path, data, auth)[0] == 200
+        status, result, raw = send(host, "PUT", path, headers={**auth, "x-goog-copy-source": path})
+        assert status == 200 and ET.fromstring(raw).findtext("ETag") == result["etag"]
+        assert send(host, "GET", path, headers=auth)[2] == data
+
+
 def main():
     native, rust = [Path(arg).resolve() for arg in sys.argv[1:3]]
     multipart_cases(native, rust)
-    observe(native, False, "emulator", [None], multipart_metadata)
+    for profile in ("strict", "emulator"):
+        observe(native, False, profile, [profile], production_xml)
+        observe(native, False, profile, [None], multipart_metadata)
     payload_cases(native, rust)
     differences, total = [], 0
     for profile in ("emulator", "strict"):
@@ -562,8 +613,16 @@ def main():
         expected = observe(rust, True, profile, CASES, exercise)
         actual = observe(native, False, profile, CASES, exercise)
         total += len(CASES)
+        # w3a_04_xml_bearer_put supersedes the Rust denial. A following DELETE can now find the object.
+        admitted = {"put-unsigned-bearer", "raw-PUT-/%69nternal/setRules", "raw-PUT-/%73torage/v1/b/x",
+                    "raw-PUT-/download/storage/v1/b/x/o/y"}
+        deleted = {"raw-DELETE-/%69nternal/setRules", "raw-DELETE-/%73torage/v1/b/x"}
         for left, right in zip(expected, actual):
-            if left != right:
+            if profile == "strict" and left[0] in admitted:
+                check(right[1][0] == 200 and right[1][1].get("x-goog-generation") == "present", right)
+            elif profile == "strict" and left[0] in deleted:
+                check(right[1][0] == 204 and not right[1][2], right)
+            elif left != right:
                 differences.append((profile, left, right))
     for profile, left, right in differences[:10]:
         print(f"{profile} {left[0]}\n  reference {left[1:]}\n  server    {right[1:]}", file=sys.stderr)

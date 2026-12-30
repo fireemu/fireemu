@@ -344,13 +344,14 @@ static FEMU_TEST_NOINLINE void test_s7d_cap_admit_paths(void) {
     CHECK(s5_fb_command(&s, session, "upload, finalize", "0", "abc") == 200U);
     CHECK(s7d_stored_size(&s, "fb-one-ok.bin", 3U));
 
-    /* The XML-style PUT under strict answers AccessDenied before any size check (the reference says the same in its
-     * comment at storage_object_cap.rs:405); the emulator profile's admission is `test_s7d_gap_cap_xml_put`. */
+    /* w3a_04_xml_bearer_put admits the owner to the same size checks in both profiles. */
     if (strict == 1) {
-      CHECK(s5_req(&s, "PUT", "/" S7D_BUCKET "/xml-ok.txt", S5_HDRS({"content-type", "text/plain"}), S7D_CAP_DATA) ==
-            403U);
+      CHECK(s5_req(&s, "PUT", "/" S7D_BUCKET "/xml-ok.txt", S5_HDRS({"authorization", NULL}), S7D_CAP_DATA) == 403U);
       CHECK(s7_absent(&s, S7D_BUCKET, "xml-ok.txt"));
     }
+    CHECK(s5_req(&s, "PUT", "/" S7D_BUCKET "/xml-ok.txt", S5_HDRS({"content-type", "text/plain"}), S7D_CAP_DATA) == 200U);
+    CHECK(s5_req(&s, "PUT", "/" S7D_BUCKET "/xml-ok.txt", S5_HDRS({"content-type", "text/plain"}), "abcd") == 413U);
+    CHECK(s7d_stored_size(&s, "xml-ok.txt", 3U));
     s2_close(&s);
   }
 }
