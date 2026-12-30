@@ -1,0 +1,224 @@
+{
+  "diffs": [],
+  "diffs_between_rounds": 0,
+  "recorded_at_utc": "2026-12-30T13:46:41Z",
+  "requests_sent": 34,
+  "results": {
+    "w8_01_rtdb_rules_dryRun": {
+      "dryRun_invalid_body": {
+        "error": "1:22: Rule expressions may not contain '++' operator.\n"
+      },
+      "dryRun_invalid_status": 400,
+      "dryRun_valid_body": {
+        "status": "ok"
+      },
+      "dryRun_valid_status": 200,
+      "get_before_status": 200,
+      "live_rules_unchanged": true
+    },
+    "w8_02_fs_fields_colon_or_ttl": {
+      "body": {
+        "fields": [
+          {
+            "indexConfig": {
+              "indexes": [
+                {
+                  "fields": [
+                    {
+                      "fieldPath": "*",
+                      "order": "ASCENDING"
+                    }
+                  ],
+                  "queryScope": "COLLECTION",
+                  "state": "READY"
+                },
+                {
+                  "fields": [
+                    {
+                      "fieldPath": "*",
+                      "order": "DESCENDING"
+                    }
+                  ],
+                  "queryScope": "COLLECTION",
+                  "state": "READY"
+                },
+                {
+                  "fields": [
+                    {
+                      "arrayConfig": "CONTAINS",
+                      "fieldPath": "*"
+                    }
+                  ],
+                  "queryScope": "COLLECTION",
+                  "state": "READY"
+                }
+              ]
+            },
+            "name": "projects/<PROJECT_ID>/databases/<DB_ID>/collectionGroups/__default__/fields/*"
+          }
+        ]
+      },
+      "status": 200
+    },
+    "w8_02_fs_fields_eq_only": {
+      "body": {
+        "fields": [
+          {
+            "indexConfig": {
+              "indexes": [
+                {
+                  "fields": [
+                    {
+                      "fieldPath": "*",
+                      "order": "ASCENDING"
+                    }
+                  ],
+                  "queryScope": "COLLECTION",
+                  "state": "READY"
+                },
+                {
+                  "fields": [
+                    {
+                      "fieldPath": "*",
+                      "order": "DESCENDING"
+                    }
+                  ],
+                  "queryScope": "COLLECTION",
+                  "state": "READY"
+                },
+                {
+                  "fields": [
+                    {
+                      "arrayConfig": "CONTAINS",
+                      "fieldPath": "*"
+                    }
+                  ],
+                  "queryScope": "COLLECTION",
+                  "state": "READY"
+                }
+              ]
+            },
+            "name": "projects/<PROJECT_ID>/databases/<DB_ID>/collectionGroups/__default__/fields/*"
+          }
+        ]
+      },
+      "status": 200
+    },
+    "w8_02_fs_fields_eq_or_ttl": {
+      "body": {
+        "fields": [
+          {
+            "indexConfig": {
+              "indexes": [
+                {
+                  "fields": [
+                    {
+                      "fieldPath": "*",
+                      "order": "ASCENDING"
+                    }
+                  ],
+                  "queryScope": "COLLECTION",
+                  "state": "READY"
+                },
+                {
+                  "fields": [
+                    {
+                      "fieldPath": "*",
+                      "order": "DESCENDING"
+                    }
+                  ],
+                  "queryScope": "COLLECTION",
+                  "state": "READY"
+                },
+                {
+                  "fields": [
+                    {
+                      "arrayConfig": "CONTAINS",
+                      "fieldPath": "*"
+                    }
+                  ],
+                  "queryScope": "COLLECTION",
+                  "state": "READY"
+                }
+              ]
+            },
+            "name": "projects/<PROJECT_ID>/databases/<DB_ID>/collectionGroups/__default__/fields/*"
+          }
+        ]
+      },
+      "status": 200
+    },
+    "w8_02_fs_fields_ttl_or_eq": {
+      "body": {
+        "fields": [
+          {
+            "indexConfig": {
+              "indexes": [
+                {
+                  "fields": [
+                    {
+                      "fieldPath": "*",
+                      "order": "ASCENDING"
+                    }
+                  ],
+                  "queryScope": "COLLECTION",
+                  "state": "READY"
+                },
+                {
+                  "fields": [
+                    {
+                      "fieldPath": "*",
+                      "order": "DESCENDING"
+                    }
+                  ],
+                  "queryScope": "COLLECTION",
+                  "state": "READY"
+                },
+                {
+                  "fields": [
+                    {
+                      "arrayConfig": "CONTAINS",
+                      "fieldPath": "*"
+                    }
+                  ],
+                  "queryScope": "COLLECTION",
+                  "state": "READY"
+                }
+              ]
+            },
+            "name": "projects/<PROJECT_ID>/databases/<DB_ID>/collectionGroups/__default__/fields/*"
+          }
+        ]
+      },
+      "status": 200
+    },
+    "w8_03_rc_rollback_query_vs_empty": {
+      "no_version_empty_body": {
+        "error": {
+          "code": 400,
+          "message": "[VALIDATION_ERROR]: Version to roll back to must be >= 1 [0 specified].",
+          "status": "INVALID_ARGUMENT"
+        }
+      },
+      "no_version_empty_body_status": 400,
+      "query_version_999999999_empty_body": {
+        "error": {
+          "code": 404,
+          "message": "[NOT_FOUND]: Template version [999999999] not found for project [ProjectKey{projectNumber=<PROJECT_NUMBER>, namespace=firebase}]",
+          "status": "NOT_FOUND"
+        }
+      },
+      "query_version_999999999_empty_body_status": 404
+    },
+    "w8_08_rtdb_patch_null": {
+      "patch_null_empty_body": "",
+      "patch_null_empty_status": 204,
+      "patch_null_nonempty_body": "",
+      "patch_null_nonempty_status": 204,
+      "readback_after_patch_null": null,
+      "seed_status": 200
+    }
+  },
+  "rounds": 2,
+  "schema_version": 1
+}
