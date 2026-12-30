@@ -1773,7 +1773,10 @@ static bool se_copy_crosses_projects_refused(se_ctx_t *c, femu_slice_t src_bucke
   femu_slice_t presented = femu_slice_from_cstr("");
   bool owner = auth_count == 1U && se_hdr(c, "authorization", &presented) && se_is(presented, "Bearer owner");
   if (femu_storage_copy_access(same, auth_count, owner)) return false;
-  (void)se_gcs_err(c, 403U, femu_slice_from_cstr("the destination bucket belongs to another project"), "forbidden");
+  if (c->gate_surface == SE_SURFACE_XML)
+    (void)se_xml_error_text(c, 403U, "AccessDenied", "Access denied.", NULL);
+  else
+    (void)se_gcs_err(c, 403U, femu_slice_from_cstr("the destination bucket belongs to another project"), "forbidden");
   return true;
 }
 
@@ -2593,6 +2596,7 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
 /* The headers the reference's storage server forwards to the handler (`storage_server.rs` `FORWARDED_HEADERS`, the
  * App Check header aside), plus the V4 payload hash. A header outside the list is absent to the handler. */
 static const char *const k_se_forwarded[] = {
+    "x-goog-copy-source", "x-goog-metadata-directive",
     "cache-control", "content-disposition", "content-encoding", "content-language",
     "authorization",       "content-type",           "content-range",
     "x-goog-if-generation-match", "x-goog-if-metageneration-match",
@@ -2822,9 +2826,38 @@ static bool se_malformed_header(se_ctx_t *c, const char *reason, femu_slice_t he
 
 /* `check_signed_headers` (strict: every spelling of `X-Goog-SignedHeaders`, in the byte order of the spellings and
  * the query order within one). `false` after writing the refusal. */
-static bool se_signed_headers_present(se_ctx_t *c, const femu_st_query_t *q) {
+static bool se_signed_headers_present(se_ctx_t *c, const femu_st_query_t *q, femu_slice_t *src_bucket,
+                                      femu_slice_t *src_name, bool *replace) {
+  /* Reject unsupported selectors before signature verification can treat them as missing headers. */
+  for (size_t i = 0U; i < c->req->header_count; i++) {
+    femu_slice_t key = c->req->headers[i].name;
+    const size_t prefix = sizeof("x-goog-copy-source-if-") - 1U;
+    if (ascii_ieq_cstr(key, "x-goog-copy-source-generation") ||
+        (key.len >= prefix && ascii_ieq_cstr(femu_slice_from_bytes(key.ptr, prefix), "x-goog-copy-source-if-"))) {
+      (void)se_xml_error_text(c, 501U, "NotImplemented", "The requested copy condition is not supported.", NULL);
+      return false;
+    }
+  }
+  femu_slice_t source, directive;
+  bool copy = se_hdr(c, "x-goog-copy-source", &source);
+  if (copy) {
+    if (!se_fwd(c, "x-goog-copy-source", &source) || !femu_storage_header_safe(source.ptr, source.len)) goto invalid;
+    if (source.len && (memchr(source.ptr, ' ', source.len) || memchr(source.ptr, '\t', source.len))) goto invalid;
+    size_t first = femu_storage_xml_start(source.ptr, source.len), end;
+    size_t next = femu_svc_split_next(source.ptr, first, source.len, '/', &end);
+    if (!femu_storage_xml_source(first, end, next, source.len)) goto invalid;
+    if (!femu_svc_percent_decode_ex(femu_slice_from_bytes(source.ptr + first, end - first), false, c->arena, src_bucket) ||
+        !femu_svc_percent_decode_ex(femu_slice_from_bytes(source.ptr + next, source.len - next), false, c->arena, src_name))
+      goto invalid;
+    if (se_hdr(c, "x-goog-metadata-directive", &directive)) {
+      if (!se_fwd(c, "x-goog-metadata-directive", &directive)) goto invalid;
+      *replace = ascii_ieq_cstr(directive, "replace");
+      if (!*replace && !ascii_ieq_cstr(directive, "copy")) goto invalid;
+    }
+  }
   size_t order[64];
   size_t lists = 0U;
+  bool v4 = false;
   /* The emulator profile reads the one list `query_params` keeps: the last `X-Goog-SignedHeaders`, spelt exactly
    * (reference `canonical_signed_header_list`). Strict reads every spelling and repeat (`signed_header_lists`). */
   if (!c->strict) {
@@ -2838,6 +2871,7 @@ static bool se_signed_headers_present(se_ctx_t *c, const femu_st_query_t *q) {
   }
   for (size_t i = 0U; c->strict && i < q->count && lists < 64U; i++) {
     femu_slice_t n = q->names[i];
+    if (ascii_ieq_cstr(n, "x-goog-signature")) v4 = true;
     if (n.len != 20U || !ascii_ieq_cstr(n, "x-goog-signedheaders")) continue;
     size_t at = lists++;
     while (at > 0U && femu_slice_cmp(q->names[order[at - 1U]], n) > 0) {
@@ -2846,10 +2880,10 @@ static bool se_signed_headers_present(se_ctx_t *c, const femu_st_query_t *q) {
     }
     order[at] = i;
   }
-  bool range_unsigned = false;
+  bool range_unsigned = false, copy_unsigned = v4 && lists == 0U;
   for (size_t l = 0U; l < lists; l++) {
     femu_slice_t list = q->values[order[l]];
-    bool names_range = false;
+    bool names_range = false, names_copy = false;
     size_t st = 0U;
     for (bool more = true; more;) {
       size_t end;
@@ -2867,21 +2901,32 @@ static bool se_signed_headers_present(se_ctx_t *c, const femu_st_query_t *q) {
         femu_svc_lower_copy(header.ptr, header.len, small);
         lower = femu_slice_from_bytes(small, header.len);
       }
+      names_copy = names_copy || se_is(lower, "x-goog-copy-source");
       names_range = names_range || se_is(lower, "x-goog-content-length-range");
       if (!se_is(header, "host") && !se_fwd_header(c, lower, &unused)) {
         (void)se_malformed_header(c, "Header was included in signedheaders, but not in the request.", lower);
         return false;
       }
     }
+    copy_unsigned = copy_unsigned || !names_copy;
     range_unsigned = range_unsigned || !names_range;
   }
   femu_slice_t unused;
   /* The emulator profile keeps accepting an unsigned range header: a local run has no signature to protect. */
+  if (c->strict && copy_unsigned && copy) {
+    (void)se_malformed_header(c, "Header must be signed.", femu_slice_from_cstr("x-goog-copy-source"));
+    return false;
+  }
   if (c->strict && range_unsigned && se_fwd(c, "x-goog-content-length-range", &unused)) {
     (void)se_malformed_header(c, "Header must be signed.", femu_slice_from_cstr("x-goog-content-length-range"));
     return false;
   }
   return true;
+
+invalid:
+  if (c->arena->allocation_failed) (void)se_oom(c);
+  else (void)se_xml_error_text(c, 400U, "InvalidArgument", "Invalid argument.", NULL);
+  return false;
 }
 
 /* `check_content_length_range`: production's Policy Document wording for a body outside the range. `false` after
@@ -2990,12 +3035,12 @@ static bool se_xml_style_get(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name
       exact_disposition = true;
     }
   }
-  return se_send_media_as(c, &m, SE_MEDIA_EMULATOR, exact_disposition);
+  return se_send_media_as(c, &m, SE_MEDIA_XML, exact_disposition);
 }
 
 #include "femu_storage_mpu.h"
 
-/* `xml_style_put`: an upload, signed under strict. */
+/* Strict uploads admit signed URLs and Bearer credentials. */
 static bool se_xml_upload(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
   femu_st_query_t q;
   if (!femu_storage_query_occurrences(c->req->query_raw, c->arena, &q)) return se_oom(c);
@@ -3004,7 +3049,14 @@ static bool se_xml_upload(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
   femu_slice_t note = {0};
   femu_st_signed_url_t judged = se_judged_signed_url(c, &q, &details, &note);
   bool missing = judged == FEMU_ST_SIGNED_ABSENT && c->strict && femu_storage_v4_signature_missing(&q);
-  uint32_t refusal = femu_storage_xml_upload_status(judged, c->strict, missing);
+  bool bearer = se_has_bearer_credential(c);
+  if (c->strict && judged == FEMU_ST_SIGNED_ABSENT && !missing && bearer) {
+    femu_slice_t header;
+    bearer = se_fwd(c, "authorization", &header);
+    if (bearer && !se_resolve_principal(c, true, header)) return true;
+    bearer = bearer && (c->owner || c->auth.present);
+  }
+  uint32_t refusal = femu_storage_xml_upload_status(judged, c->strict, missing, bearer);
   if (refusal == 1U) {
     femu_slice_t expired = femu_storage_v4_expiry_details(&q, c->arena);
     if (expired.len == 0U) expired = femu_slice_from_cstr("The provided token has expired.");
@@ -3022,30 +3074,56 @@ static bool se_xml_upload(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
     }
     return se_xml_error_text(c, 403U, "AccessDenied", "Access denied.", NULL);
   }
-  if (!se_signed_headers_present(c, &q) || !se_signature_verifies(c) || !se_content_length_in_range(c)) return true;
+  femu_slice_t src_bucket = {0}, src_name = {0};
+  bool replace = false;
+  if (!se_signed_headers_present(c, &q, &src_bucket, &src_name, &replace) ||
+      !se_signature_verifies(c) || !se_content_length_in_range(c)) return true;
+  bool copy = src_bucket.len != 0U;
   se_list_query_t params = {q.names, q.values, q.count};
   femu_slice_t ignored;
   bool id = se_list_param(&params, "uploadId", &ignored);
   bool part = !id && se_list_param(&params, "partNumber", &ignored);
   bool uploads = !id && !part && se_list_param(&params, "uploads", &ignored);
   uint32_t transfer = femu_storage_xml_transfer(id, part, uploads, se_is(c->req->method, "PUT"));
-  if (transfer == 1U) return mpu_dispatch(c, bucket, name, &params);
-  if (transfer == 0U) return mpu_bad(c, "InvalidArgument");
+  if (transfer != 2U) return mpu_dispatch(c, bucket, name, &params, transfer, copy);
   if (!se_upload_name_ok(c, bucket, name, false)) return true;
   if ((uint64_t)c->req->body.len > femu_storage_object_limit(&c->svc->profile)) {
     return se_gcs_err(c, 413U, femu_slice_from_cstr("object too large"), "uploadTooLarge");
   }
   se_obj_meta_t m;
-  se_new_meta(&m, bucket, name);
-  femu_slice_t content_type;
-  /* The header's value becomes the object's type as sent, an empty one included (`req.header("content-type")`). */
-  if (se_fwd(c, "content-type", &content_type) && femu_storage_content_type_fits(true, content_type.len) &&
-      femu_storage_header_safe(content_type.ptr, content_type.len)) {
-    m.content_type = content_type;
+  femu_slice_t bytes = c->req->body;
+  if (copy) {
+    if (se_copy_crosses_projects_refused(c, src_bucket, bucket)) return true;
+    bool found = false;
+    if (!se_load(c, false, 0ULL, src_bucket, src_name, &m, &found)) return se_oom(c);
+    if (!found) return se_xml_error_text(c, 404U, "NoSuchKey", "The specified key does not exist.", NULL);
+    if (m.size > femu_storage_object_limit(&c->svc->profile))
+      return se_gcs_err(c, 413U, femu_slice_from_cstr("object too large"), "uploadTooLarge");
+    /* Materialize before replacing the destination, including a copy onto itself. */
+    if (!se_object_bytes(c, &m, &bytes)) return se_oom(c);
+    m.bucket = bucket;
+    m.name = name;
+    m.public_read = false;
+    m.mpu_tag = femu_slice_from_cstr("");
+    m.download_tokens = femu_slice_from_cstr("");
   }
-  m.custom_defined = true;
+  if (!copy || replace) {
+    se_new_meta(&m, bucket, name);
+    femu_slice_t content_type;
+    /* The header's value becomes the object's type as sent, an empty one included (`req.header("content-type")`). */
+    if (se_fwd(c, "content-type", &content_type) && femu_storage_content_type_fits(true, content_type.len) &&
+        femu_storage_header_safe(content_type.ptr, content_type.len)) {
+      m.content_type = content_type;
+    }
+    m.custom_defined = true;
+    const char *storage_class = mpu_storage_class(c);
+    if (!storage_class || !se_xml_metadata(c, &m))
+      return c->arena->allocation_failed ? se_oom(c) : mpu_bad(c, "InvalidArgument");
+    if (se_metadata_budget_size(&m) > SE_MAX_CUSTOM_METADATA_BYTES) return mpu_bad(c, "MetadataTooLarge");
+    m.storage_class = femu_slice_from_cstr(storage_class);
+  }
   se_pre_t pre;
-  if (!se_preconditions(c, NULL, &pre)) return true;
+  if (!se_read_preconditions(c, NULL, &pre)) return true;
   if (pre.has_gen_match || pre.has_meta_match || pre.has_gen_not_match || pre.has_meta_not_match) {
     se_obj_meta_t live;
     bool found = false;
@@ -3067,11 +3145,11 @@ static bool se_xml_upload(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
         return se_xml_error_text(c, 400U, "BadDigest", "The provided checksum did not match the uploaded data.", NULL);
     }
   }
-  if (!se_finish_new(c, &m, c->req->body)) return se_oom(c);
+  if (!se_finish_new(c, &m, bytes)) return se_oom(c);
   if (!se_put(c, &m, SE_EV_FINALIZE, NULL)) return true;
   /* What production sent with the 200 (recorded 2026-11-03). */
   uint8_t digest[16];
-  femu_md5_digest(c->req->body.ptr, c->req->body.len, digest);
+  femu_md5_digest(bytes.ptr, bytes.len, digest);
   uint8_t md5_hex[33];
   femu_storage_etag_hex(digest, md5_hex);
   se_hdr_out(c, "etag", se_fmt(c, "\"%s\"", (const char *)md5_hex));
@@ -3082,6 +3160,12 @@ static bool se_xml_upload(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
   se_hdr_out(c, "x-goog-stored-content-encoding",
              m.content_encoding.len > 0U ? m.content_encoding : femu_slice_from_cstr("identity"));
   se_hdr_out(c, "x-goog-stored-content-length", se_fmt(c, "%llu", (unsigned long long)m.size));
+  if (copy) {
+    femu_slice_t result = se_fmt(c, "<CopyObjectResult><LastModified>%.*s</LastModified><ETag>\"%s\"</ETag></CopyObjectResult>",
+                                 (int)m.time_created.len, (const char *)m.time_created.ptr, (const char *)md5_hex);
+    if (!result.len) return se_oom(c);
+    return se_reply(c, 200U, "application/xml; charset=UTF-8", result);
+  }
   return se_reply(c, 200U, "text/html; charset=UTF-8", femu_slice_from_bytes(NULL, 0U));
 }
 

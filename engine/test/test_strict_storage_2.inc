@@ -7,6 +7,8 @@
    `crates/fireemu-adapter-http/tests/storage_permissive_gaps.rs`, `storage_cors.rs`,
    `storage_signed_url_signature.rs`). No test prints key material. */
 
+#include "femu_storage_xml_plan.h"
+
 #define FEMU_TEST_SUITES_STRICT_STORAGE_2(X) \
   X(test_strict_storage2_config_bucket_lists) \
   X(test_strict_storage2_config_default_bucket) \
@@ -1366,6 +1368,11 @@ static bool s2_body_is(const char *want) {
   return g_s2.body.len == strlen(want) && memcmp(g_s2.body.ptr, want, g_s2.body.len) == 0;
 }
 
+static const char *s2_copy_project(const void *ctx, femu_slice_t bucket) {
+  (void)ctx;
+  return femu_slice_eq(bucket, femu_slice_from_cstr("other-bucket")) ? "other" : "demo-app";
+}
+
 /* Ports `a_correctly_signed_upload_is_stored`, `a_host_signed_without_its_port_is_accepted_as_the_admin_sdk_signs_it`
  * and `an_object_name_with_reserved_characters_verifies` (storage_signed_url_signature.rs:229-266). */
 static FEMU_TEST_NOINLINE void test_strict_storage2_signed_url_accepts(void) {
@@ -1386,6 +1393,19 @@ static FEMU_TEST_NOINLINE void test_strict_storage2_signed_url_accepts(void) {
     CHECK(s2_put(&s, u.target, sent, 2U, "hello") == 200U);
   }
   const s2_hdr_t host_only[] = {{"host", S2_HOST}};
+  const s2_hdr_t signed_copy[] = {host_only[0], {"x-goog-copy-source", "/" SS_BUCKET "/md5"}};
+  const s2_hdr_t sent_copy[] = {k_s2_anonymous[0], signed_copy[1]};
+  s2_sign(&u, &g_s2_key, S2_EMAIL, "PUT", "copied", S2_DATE, "3600", host_only, 1U);
+  CHECK(s2_put(&s, u.target, sent_copy, 2U, "") == 400U && s2_body_has("MalformedSecurityHeader"));
+  s2_sign(&u, &g_s2_key, S2_EMAIL, "PUT", "copied", S2_DATE, "3600", signed_copy, 2U);
+  CHECK(s2_put(&s, u.target, sent_copy, 2U, "") == 200U && s2_body_has("CopyObjectResult"));
+  s.e.svc.storage_bucket_project = s2_copy_project;
+  const s2_hdr_t cross[] = {host_only[0], {"x-goog-copy-source", "/other-bucket/missing"}};
+  const s2_hdr_t sent_cross[] = {k_s2_anonymous[0], cross[1]};
+  s2_sign(&u, &g_s2_key, S2_EMAIL, "PUT", "copied", S2_DATE, "3600", cross, 2U);
+  CHECK(s2_put(&s, u.target, sent_cross, 2U, "") == 403U && s2_body_has("AccessDenied"));
+  CHECK(s2_send(&s, "GET", "/" SS_BUCKET "/copied", NULL, 0U) == 200U && s2_body_is("hello"));
+  s.e.svc.storage_bucket_project = NULL;
   const s2_hdr_t split[] = {{"authorization", NULL}, hashes[1], {"x-goog-hash", "md5=AAAAAAAAAAAAAAAAAAAAAA=="}};
   s2_sign(&u, &g_s2_key, S2_EMAIL, "PUT", "split", S2_DATE, "3600", host_only, 1U);
   CHECK(s2_put(&s, u.target, split, 3U, "hello") == 400U);
@@ -1715,11 +1735,133 @@ static FEMU_TEST_NOINLINE void test_strict_storage2_xml_put_shapes(void) {
   CHECK(sig != NULL);
   sig[15] = 'e';
   CHECK(s2_put(&s, target, k_range, 3U, "\x89PNG") == 200U);
-  /* An unsigned upload with no signed URL: 403 AccessDenied with no details, even for the owner. */
-  static const s2_hdr_t k_owner[] = {{"content-type", "image/png"}};
-  CHECK(s2_put(&s, "/" SS_BUCKET "/w.png", k_owner, 1U, "\x89PNG") == 403U);
-  CHECK(s2_body_is(S2_XML_HEAD "AccessDenied</Code><Message>Access denied.</Message></Error>"));
+  /* w3a_04_xml_bearer_put and w3a_01_xml_copy. The harness supplies Bearer owner by default. */
+  const uint8_t slash[] = {'/'};
+  CHECK(femu_storage_xml_start(slash, 0U) == 0U);
+  CHECK(femu_storage_xml_start(slash, 1U) == 1U);
+  CHECK(!femu_storage_xml_source(0U, 1U, 1U, 2U));
+  const s2_hdr_t bad_class[] = {{"x-goog-storage-class", "INVALID"}};
+  CHECK(s2_send(&s, "POST", "/" SS_BUCKET "/bad?uploads", bad_class, 1U) == 400U);
+  const s2_hdr_t bad_language[] = {{"content-language", "en\x01"}};
+  CHECK(s2_put(&s, "/" SS_BUCKET "/bad", bad_language, 1U, "") == 400U);
+  const char *src = "/" SS_BUCKET "/a%20b/c";
+  const char *dst = "/" SS_BUCKET "/copy";
+  const s2_hdr_t create[] = {{"x-goog-if-generation-match", "0"}, {"X-Goog-Meta-Origin", "arrow"}};
+  CHECK(s2_put(&s, src, k_s2_anonymous, 1U, "abc") == 403U);
+  const s2_hdr_t foreign[] = {{"origin", "https://example.org"}};
+  CHECK(s2_put(&s, src, foreign, 1U, "abc") == 403U);
+  const s2_hdr_t blank[] = {{"authorization", "Bearer  "}};
+  CHECK(s2_put(&s, src, blank, 1U, "abc") == 403U);
+  const s2_hdr_t bogus[] = {{"authorization", "Bearer bogus"}};
+  CHECK(s2_put(&s, src, bogus, 1U, "abc") == 401U);
+  CHECK(s2_send(&s, "POST", "/" SS_BUCKET "/bad?uploads", bogus, 1U) == 401U);
+  CHECK(s2_put(&s, src, create, 2U, "abc") == 200U);
+  CHECK(s2_put(&s, src, create, 2U, "bad") == 412U && s2_body_has("PreconditionFailed"));
+  const s2_hdr_t copy[] = {{"x-goog-copy-source", SS_BUCKET "/a%20b%2Fc"}, {"x-goog-if-generation-match", "0"}};
+  CHECK(s2_put(&s, "/" SS_BUCKET "/copy?uploadId=missing&partNumber=1", copy, 1U, "") == 501U &&
+        s2_body_has("<Code>NotImplemented</Code>"));
+  uint64_t old_limit = s.e.svc.profile.storage_max_object_bytes;
+  s.e.svc.profile.storage_max_object_bytes = 2U;
+  CHECK(s2_put(&s, dst, copy, 1U, "") == 413U);
+  s.e.svc.profile.storage_max_object_bytes = 3U;
+  CHECK(s2_put(&s, dst, copy, 2U, "") == 200U && s2_body_has("<CopyObjectResult>"));
+  s.e.svc.profile.storage_max_object_bytes = old_limit;
+  CHECK(s2_body_has("<LastModified>") && s2_body_has("<ETag>"));
+  CHECK(s2_put(&s, dst, copy, 2U, "") == 412U);
+  CHECK(s2_put(&s, src, copy, 1U, "") == 200U);
+  const s2_hdr_t absent[] = {{"x-goog-copy-source", "/" SS_BUCKET "/absent"}};
+  CHECK(s2_put(&s, dst, absent, 1U, "") == 404U && s2_body_has("NoSuchKey"));
+  CHECK(s2_send(&s, "GET", src, NULL, 0U) == 200U && s2_body_is("abc"));
+  CHECK(s2_send(&s, "GET", dst, NULL, 0U) == 200U && s2_body_is("abc"));
+  CHECK(s2_header_is("cache-control", "no-cache, no-store, max-age=0, must-revalidate"));
+  CHECK(s2_header_is("x-goog-meta-origin", "arrow") && s2_header_is("x-goog-stored-content-length", "3"));
+  CHECK(s2_header_is("x-goog-metageneration", "1") && s2_header("last-modified") != NULL);
+  const s2_hdr_t range[] = {{"range", "bytes=3-4"}};
+  CHECK(s2_send(&s, "GET", dst, range, 1U) == 416U && s2_body_has("<Code>InvalidRange</Code>"));
+  CHECK(s2_header_is("content-range", "bytes */3"));
+  const s2_hdr_t cached[] = {{"if-none-match", "\"900150983cd24fb0d6963f7d28e17f72\""}};
+  CHECK(s2_send(&s, "GET", dst, cached, 1U) == 304U && g_s2.body.len == 0U);
+  CHECK(s2_header_is("cache-control", "no-cache, no-store, max-age=0, must-revalidate"));
+  const s2_hdr_t stale[] = {{"if-match", "\"stale\""}};
+  CHECK(s2_send(&s, "GET", dst, stale, 1U) == 412U && s2_body_has("PreconditionFailed"));
+  const s2_hdr_t weak[] = {{"if-none-match", "\"stale\", W/\"900150983cd24fb0d6963f7d28e17f72\""}};
+  CHECK(s2_send(&s, "HEAD", dst, weak, 1U) == 304U);
+  const s2_hdr_t strong[] = {{"if-match", "W/\"900150983cd24fb0d6963f7d28e17f72\""}};
+  CHECK(s2_send(&s, "HEAD", dst, strong, 1U) == 412U);
+  const s2_hdr_t star[] = {{"if-match", "*"}, {"if-none-match", "\"other\""}};
+  CHECK(s2_send(&s, "GET", dst, star, 2U) == 200U && s2_body_is("abc"));
+  const char *invalid[] = {"", "/", "//a", "bucket", "/bucket/", "/bucket/a%2", "/bucket/%FF", "/bucket/a\x01",
+                           "/" SS_BUCKET "/a b/c", "/" SS_BUCKET "/a\tb/c"};
+  for (size_t i = 0U; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+    const s2_hdr_t bad[] = {{"x-goog-copy-source", invalid[i]}};
+    CHECK(s2_put(&s, dst, bad, 1U, "") == 400U && s2_body_has("InvalidArgument"));
+  }
+  const s2_hdr_t attrs[] = {{"content-disposition", "inline"}, {"cache-control", "max-age=120"},
+                            {"content-encoding", "identity"}, {"content-language", "en"},
+                            {"x-goog-storage-class", "NEARLINE"}, {"x-goog-meta-z", "last"},
+                            {"x-goog-meta-a", "first"}, {"x-goog-meta-A", "updated"},
+                            {"x-goog-meta-b", "second"}};
+  CHECK(s2_put(&s, src, attrs, 9U, "xyz") == 200U);
+  const s2_hdr_t replace[] = {{"x-goog-copy-source", "/" SS_BUCKET "/a%20b/c"}};
+  CHECK(s2_put(&s, dst, replace, 1U, "") == 200U);
+  CHECK(s2_send(&s, "GET", dst, NULL, 0U) == 200U && s2_body_is("xyz"));
+  CHECK(s2_header_is("content-language", "en") && s2_header_is("content-encoding", "identity"));
+  CHECK(s2_header_is("content-disposition", "inline") && s2_header_is("cache-control", "max-age=120"));
+  CHECK(s2_header_is("x-goog-meta-z", "last") && s2_header_is("x-goog-meta-a", "updated"));
+  CHECK(s2_header_is("x-goog-storage-class", "NEARLINE"));
+  const s2_hdr_t repeated[] = {stale[0], {"If-Match", "*"}, {"If-None-Match", "other"}, {"if-none-match", "*"}};
+  const s2_hdr_t single[] = {{"if-none-match", "*"}};
+  CHECK(s2_send(&s, "GET", dst, single, 1U) == 304U && s2_header_is("cache-control", "max-age=120"));
+  CHECK(s2_send(&s, "GET", dst, repeated, 4U) == 304U && s2_header_is("cache-control", "max-age=120"));
+  CHECK(s2_header_is("etag", "\"d16fb36f0911f878998c136191af705e\""));
+  CHECK(s2_put(&s, "/" SS_BUCKET "/copy?X-Goog-Date=20260829T120000Z&X-Goog-Expires=300&X-Goog-Signature=abcd",
+               replace, 1U, "") == 400U && s2_body_has("MalformedSecurityHeader"));
+  const s2_hdr_t duplicate[] = {replace[0], replace[0]};
+  CHECK(s2_put(&s, dst, duplicate, 2U, "") == 400U);
+  const s2_hdr_t modifiers[] = {{"x-goog-copy-source-generation", "2"}, {"X-Goog-Copy-Source-If-Match", "tag"}};
+  for (size_t j = 0; j < 2; j++) {
+    const s2_hdr_t unsupported[] = {copy[0], modifiers[j]};
+    CHECK(s2_put(&s, dst, unsupported, 2U, "") == 501U && s2_body_has("NotImplemented"));
+  }
+  const s2_hdr_t unknown[] = {copy[0], {"x-goog-metadata-directive", "invalid"}};
+  CHECK(s2_put(&s, dst, unknown, 2U, "") == 400U && s2_body_has("InvalidArgument"));
+  char large[8193];
+  memset(large, 'a', sizeof(large) - 1U);
+  large[8192] = 0;
+  const s2_hdr_t over[] = {{"x-goog-meta-k", large}};
+  CHECK(s2_put(&s, dst, over, 1U, "bad") == 400U && s2_body_has("MetadataTooLarge"));
+  CHECK(s2_send(&s, "GET", dst, NULL, 0U) == 200U && s2_header_is("x-goog-meta-z", "last"));
+  large[8191] = 0;
+  CHECK(s2_put(&s, "/" SS_BUCKET "/limit", over, 1U, "ok") == 200U);
+  const s2_hdr_t fresh[] = {replace[0], {"x-goog-metadata-directive", "RePlAcE"}, {"x-goog-meta-new", "yes"}};
+  CHECK(s2_put(&s, dst, fresh, 3U, "") == 200U);
+  CHECK(s2_send(&s, "GET", dst, NULL, 0U) == 200U && s2_body_is("xyz"));
+  CHECK(s2_header_is("x-goog-meta-new", "yes") && !s2_header("x-goog-meta-z") && !s2_header("content-language"));
+  /* Check the shared map before JSON readback can normalize duplicate keys or their order. */
+  CHECK(s2_send(&s, "POST", "/" SS_BUCKET "/sorted?uploads", attrs + 5, 4U) == 200U);
+  const char expected_map[] = "{\"metadata\":{\"a\":\"updated\",\"b\":\"second\",\"z\":\"last\"}}";
+  CHECK(s.e.svc.uploads[0].meta_json_len == sizeof(expected_map) - 1U);
+  CHECK(memcmp(s.e.svc.uploads[0].meta_json, expected_map, sizeof(expected_map) - 1U) == 0);
+  femu_storage_clear_uploads(&s.e.svc);
   s2_close(&s);
+
+  /* Exhaust the request arena during key normalization and during map growth. */
+  char long_key[8193] = "x-goog-meta-";
+  memset(long_key + 12, 'x', sizeof(long_key) - 13U);
+  const s2_hdr_t huge_key[] = {{long_key, "v"}};
+  for (unsigned i = 0; i < 2U; i++) {
+    s2_open(&s, false, SS_ALLOW_ALL);
+    s.e.arena.max_total_bytes = s.e.arena.total_used + 4096U;
+    CHECK(s2_put(&s, dst, huge_key, 1U, "") == 500U);
+    CHECK(s.e.arena.allocation_failed);
+    if (i == 0U) {
+      /* Leave room for alignment and the key alone on the second request. */
+      size_t remaining = s.e.arena.max_total_bytes - s.e.arena.total_used;
+      CHECK(remaining > 16U && remaining <= 4096U);
+      long_key[12U + remaining - 15U] = '\0';
+    }
+    s2_close(&s);
+  }
 }
 
 /* Ports `signed_xml_put_success_carries_the_production_headers` (storage.rs:11893),
@@ -1939,6 +2081,10 @@ static FEMU_TEST_NOINLINE void test_strict_storage2_xml_signed_read(void) {
   s.e.arena = original;
   const char *attrs = "{\"metadata\":{\"old\":\"source-only\",\"firebaseStorageDownloadTokens\":\"old-token\"},\"cacheControl\":\"private\"}";
   CHECK(s2_send_body(&s, S2_START, "PATCH", "/storage/v1/b/" SS_BUCKET "/o/a.txt", NULL, 0, attrs, strlen(attrs)) == 200U);
+  const s2_hdr_t xml_copy[] = {{"x-goog-copy-source", "/" SS_BUCKET "/a.txt"}, {"x-goog-metadata-directive", "COPY"}};
+  CHECK(s2_put(&s, "/" SS_BUCKET "/xml-copy", xml_copy, 2U, "") == 200U);
+  CHECK(s2_send(&s, "GET", "/storage/v1/b/" SS_BUCKET "/o/xml-copy", NULL, 0U) == 200U);
+  CHECK(s2_body_has("source-only") && !s2_body_has("old-token"));
   const char *copies[] = {"", "{}", "{\"contentType\":\"text/plain\"}", "{\"metadata\":{}}", "{\"metadata\":{\"new\":\"yes\"}}"};
   for (unsigned rewrite = 0; rewrite < 2; rewrite++) {
     const char *url = rewrite ? "/storage/v1/b/" SS_BUCKET "/o/a.txt/rewriteTo/b/" SS_BUCKET "/o/dst"

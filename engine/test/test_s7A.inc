@@ -1234,7 +1234,7 @@ static FEMU_TEST_NOINLINE void test_s7a_strict_anonymous_shape(void) {
 
 /* Ports `json_api_routing_and_range_edges` (storage.rs:3853): `moveTo` is no verb (501: only `copyTo` and `rewriteTo`
    are), a range of one byte is 206 with `bytes 2-2/5`, a reversed range is served whole (200), and the XML-style read
-   keeps the official emulator's answer for a range past the end (200, the whole object). The short spelling takes an ACL entry
+   returns InvalidRange past the end (w3a_03_xml_range). The short spelling takes an ACL entry
    (200 `storage#objectAccessControl`) under strict; the emulator profile's 501 is `test_s7a_gap_acl_route_emulator`.
    Both profiles. */
 static FEMU_TEST_NOINLINE void test_s7a_routing_and_range_edges(void) {
@@ -1252,8 +1252,8 @@ static FEMU_TEST_NOINLINE void test_s7a_routing_and_range_edges(void) {
     CHECK(s2_body_is("l") && s2_header_is("content-range", "bytes 2-2/5"));
     S7A_STATUS(s5_req(&s, "GET", S7A_FB "/o/f.txt?alt=media", S5_HDRS({"authorization", NULL}, {"range", "bytes=3-1"}), ""), 200U);
     CHECK(s2_body_is("hello"));
-    S7A_STATUS(s5_req(&s, "GET", "/" SS_BUCKET "/f.txt", S5_HDRS({"range", "bytes=50-60"}), ""), 200U);
-    CHECK(s2_body_is("hello"));
+    S7A_STATUS(s5_req(&s, "GET", "/" SS_BUCKET "/f.txt", S5_HDRS({"range", "bytes=50-60"}), ""), 416U);
+    CHECK(s2_body_has("<Code>InvalidRange</Code>") && s2_header_is("content-range", "bytes */5"));
     s2_close(&s);
   }
 }
