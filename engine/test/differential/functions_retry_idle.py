@@ -115,9 +115,11 @@ def exercise(info, root, rows, *, check_message=False):
     return results
 
 
-def sample(binary, reference, sdk, root, profile, rows, fixture=FIXTURE, observe=exercise, seed=None, *, exact=False, backoff=None, clock=None, products="functions", isolation=None):
+def sample(binary, reference, sdk, root, profile, rows, fixture=FIXTURE, observe=exercise, seed=None, *, exact=False, backoff=None, clock=None, products="functions", isolation=None, event_options=None, local_secrets=None):
     source = root / "functions"
     source.mkdir(parents=True)
+    if local_secrets is not None:
+        (source / ".secret.local").write_text(local_secrets)
     (source / "node_modules").symlink_to(sdk, target_is_directory=True)
     (source / "package.json").write_text('{"name":"retry-idle","main":"index.cjs"}')
     (source / "index.cjs").write_text(f"const state = {json.dumps(str(root))};\n" + fixture)
@@ -127,7 +129,7 @@ def sample(binary, reference, sdk, root, profile, rows, fixture=FIXTURE, observe
         "daemon": {**({"seed": seed} if seed is not None else {}), "clock": "frozen", "clockStart": "2026-02-01T08:00:00Z"},
         "functions": {**({"isolation": isolation} if isolation is not None else {}),
                       **({"taskRetryBackoff": backoff} if backoff is not None else {}),
-                      "source": "functions", "maxGlobalConcurrency": 3, "clock": {"tasks": "virtual"} if clock is None else clock},
+                      "source": "functions", "maxGlobalConcurrency": 3, **(event_options or {}), "clock": {"tasks": "virtual"} if clock is None else clock},
     }))
     args = [binary, "up", "--only", products, "--project", PROJECT, "--config", config,
             "--owner-stdin", "--ready-file", ready, "--http-port", "0", "--firestore-port", "0",

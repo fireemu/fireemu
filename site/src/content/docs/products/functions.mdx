@@ -248,6 +248,12 @@ Node and Python codebases reload source changes automatically.
 
 On Windows, reload snapshots are created with a protected DACL before source or local secret files are copied. Fireemu checks the snapshot directory, temporary parent and ancestors for unsafe permissions or reparse points, and refuses the snapshot if it cannot verify them within 30 seconds. This requires Windows PowerShell; see [Troubleshooting](../../guides/troubleshooting/).
 
+## Background event concurrency
+
+Set `functions.eventConcurrency` to `"configured"` to honor each function’s declared concurrency and run undeclared functions one event at a time. This is the default. With `"production"` (the default under `productionExact`), undeclared functions allow up to 80 concurrent events on a full CPU and one on a fractional CPU. Use `"serial"` to dispatch ordinary events in FIFO order across functions. Schedules with overlap enabled follow their own policy.
+
+When `functions.maxGlobalConcurrency` is at least two, the emulator reserves a quarter of the slots (rounded down, at least one) for HTTP and task queues. Pub/Sub messages with the same nonempty ordering key wait for earlier attempts of the same function, including retries and timed-out attempts still running.
+
 ## Process isolation (`functions.isolation`)
 
 Production runs every function in its own instance:

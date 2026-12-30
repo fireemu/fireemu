@@ -64,6 +64,7 @@ typedef struct {
   bool functions_allow_localhost_origins_override;
   bool functions_passthrough_env_override;
   bool functions_max_outbox_records_env;
+  uint8_t functions_event_mode; /* 0 default, 1 production, 2 serial, 3 configured */
   uint64_t functions_max_running;
   bool functions_date_virtual;
   bool functions_timers_virtual;

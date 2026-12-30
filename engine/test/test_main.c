@@ -13810,7 +13810,12 @@ static void check_functions_task_retry(void) {
       } else {
         CHECK(femu_fn_outbox_promote_due_retries_at(&ob, task ? 10000U : due, due) == 1U);
         if (task && extended) {
-          CHECK(femu_fn_outbox_lease_and_start_next_at(&ob, 10001U, femu_i128_zero(), 4501U) == NULL);
+          if (status == 503U) {
+            CHECK(femu_fn_outbox_promote_due_retries_at(&ob, 10001U, 4500U) == 0U && ob.pending_count == 1U);
+            CHECK(femu_fn_outbox_promote_due_retries_at(&ob, 10001U, 4501U) == 0U);
+          } else {
+            CHECK(femu_fn_outbox_lease_and_start_next_at(&ob, 10001U, femu_i128_zero(), 4501U) == NULL);
+          }
           CHECK(ob.active_count == 0U && ob.pending_count == 0U);
           CHECK(ob.history[0].state == FEMU_FN_EV_CANCELLED && ob.history[0].attempt == 1U);
         } else if (task) {
@@ -16956,18 +16961,16 @@ static FEMU_TEST_NOINLINE void test_m7_r1_review_regressions(void) {
       "  platform: 'gcfv1',\n"
       "  eventTrigger: { eventType: 'providers/firebase.auth/eventTypes/user.create', resource: 'projects/demo-r1' }\n"
       "});\n"
+      "let held = false;\n"
       "export const onHold = attach(async () => {\n"
+      "  if (held) return; held = true;\n"
       "  await fsReq('PATCH', '/v1/projects/demo-r1/databases/(default)/documents/control/holding', {\n"
       "    fields: { ok: { booleanValue: true } }\n"
       "  });\n"
       "  await new Promise((res) => setTimeout(res, 60000));\n"
       "}, {\n"
-      "  platform: 'gcfv2',\n"
+      "  concurrency: 1, platform: 'gcfv2',\n"
       "  eventTrigger: { eventType: 'google.cloud.pubsub.topic.v1.messagePublished', eventFilters: { topic: 'hold' } }\n"
-      "});\n"
-      "export const onFill = attach(async () => {}, {\n"
-      "  platform: 'gcfv2',\n"
-      "  eventTrigger: { eventType: 'google.cloud.pubsub.topic.v1.messagePublished', eventFilters: { topic: 'fill' } }\n"
       "});\n"
       "export const onMinutely = attach(async () => {\n"
       "  await fsReq('PATCH', '/v1/projects/demo-r1/databases/(default)/documents/sched_caught_up/1', {\n"
@@ -17187,7 +17190,7 @@ static FEMU_TEST_NOINLINE void test_m7_r1_review_regressions(void) {
     }
     pos += (size_t)snprintf(batch1000 + pos, 4096U - pos, "]}");
     n = snprintf(req, 16384U,
-                 "POST /v1/sessions/default/pubsub/topics/fill:publish HTTP/1.1\r\nHost: localhost\r\n"
+                 "POST /v1/sessions/default/pubsub/topics/hold:publish HTTP/1.1\r\nHost: localhost\r\n"
                  "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
                  pos, batch1000);
     rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
@@ -17211,7 +17214,7 @@ static FEMU_TEST_NOINLINE void test_m7_r1_review_regressions(void) {
   /* 2. Pub/Sub 2-message batch when only 1 slot remains -> `429` all-or-nothing (`accepted count` unchanged = 4095!) */
   static const char kTwoPub[] = "{\"messages\":[{},{}]}";
   n = snprintf(req, 16384U,
-               "POST /v1/sessions/default/pubsub/topics/fill:publish HTTP/1.1\r\nHost: localhost\r\n"
+               "POST /v1/sessions/default/pubsub/topics/hold:publish HTTP/1.1\r\nHost: localhost\r\n"
                "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
                sizeof(kTwoPub) - 1U, kTwoPub);
   rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
@@ -17220,7 +17223,7 @@ static FEMU_TEST_NOINLINE void test_m7_r1_review_regressions(void) {
   /* 3. Pub/Sub malformed 2nd message -> `400` all-or-nothing (`accepted count` unchanged = 4095!) */
   static const char kBadSecondPub[] = "{\"messages\":[{},\"not-an-object\"]}";
   n = snprintf(req, 16384U,
-               "POST /v1/sessions/default/pubsub/topics/fill:publish HTTP/1.1\r\nHost: localhost\r\n"
+               "POST /v1/sessions/default/pubsub/topics/hold:publish HTTP/1.1\r\nHost: localhost\r\n"
                "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
                sizeof(kBadSecondPub) - 1U, kBadSecondPub);
   rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
@@ -17228,7 +17231,7 @@ static FEMU_TEST_NOINLINE void test_m7_r1_review_regressions(void) {
 
   /* 4. Publish 1 message -> `200 OK` with the 4096th ID, filling Outbox to exact `4096/4096`! */
   n = snprintf(req, 16384U,
-               "POST /v1/sessions/default/pubsub/topics/fill:publish HTTP/1.1\r\nHost: localhost\r\n"
+               "POST /v1/sessions/default/pubsub/topics/hold:publish HTTP/1.1\r\nHost: localhost\r\n"
                "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
                sizeof(kHoldPub) - 1U, kHoldPub);
   rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
@@ -17318,7 +17321,7 @@ static FEMU_TEST_NOINLINE void test_m7_r1_review_regressions(void) {
   CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
 
   /* Fire `onHold`'s 60s virtual `setTimeout` via `clock:runDue` (`executed: 1`), freeing Outbox slots
-   * so `onMinutely` catches up automatically and all 4,095 `onFill` events drain cleanly! */
+   * so `onMinutely` catches up automatically and all 4,095 queued events drain cleanly! */
   n = snprintf(req, 16384U,
                "POST /v1/sessions/default/clock:runDue HTTP/1.1\r\nHost: localhost\r\n"
                "Content-Length: 2\r\nConnection: close\r\n\r\n{}");
@@ -21559,15 +21562,13 @@ static FEMU_TEST_NOINLINE void test_m7_r2_review_regressions(void) {
       "}, { platform: 'gcfv2', entryPoint: 'onStFinal', eventTrigger: {\n"
       "  eventType: 'google.cloud.storage.object.v1.finalized',\n"
       "  eventFilters: { bucket: 'demo-r2.appspot.com' } } });\n"
+      "let heldR2 = false;\n"
       "export const onHoldR2 = attach(async () => {\n"
+      "  if (heldR2) return; heldR2 = true;\n"
       "  await new Promise((resolve) => setTimeout(resolve, 60000));\n"
-      "}, { platform: 'gcfv2', entryPoint: 'onHoldR2', eventTrigger: {\n"
+      "}, { concurrency: 1, platform: 'gcfv2', entryPoint: 'onHoldR2', eventTrigger: {\n"
       "  eventType: 'google.cloud.pubsub.topic.v1.messagePublished',\n"
       "  eventFilters: { topic: 'holdr2' } } });\n"
-      "export const onFillR2 = attach(async () => {}, {\n"
-      "  platform: 'gcfv2', entryPoint: 'onFillR2', eventTrigger: {\n"
-      "  eventType: 'google.cloud.pubsub.topic.v1.messagePublished',\n"
-      "  eventFilters: { topic: 'fillr2' } } });\n"
       "export const onCountMinutely = attach(async () => { schedRuns += 1; }, {\n"
       "  platform: 'gcfv2', entryPoint: 'onCountMinutely',\n"
       "  scheduleTrigger: { schedule: '* * * * *', timeZone: 'UTC' } });\n";
@@ -21828,7 +21829,7 @@ static FEMU_TEST_NOINLINE void test_m7_r2_review_regressions(void) {
       bp += (size_t)snprintf(batch + bp, 81920U - bp, "]}");
       char hdr[256];
       int hn = snprintf(hdr, sizeof(hdr),
-                        "POST /v1/sessions/default/pubsub/topics/fillr2:publish HTTP/1.1\r\nHost: localhost\r\n"
+                        "POST /v1/sessions/default/pubsub/topics/holdr2:publish HTTP/1.1\r\nHost: localhost\r\n"
                         "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
                         bp);
       char *w = (char *)malloc((size_t)hn + bp + 1U);
@@ -21847,7 +21848,7 @@ static FEMU_TEST_NOINLINE void test_m7_r2_review_regressions(void) {
       }
       bp += (size_t)snprintf(batch + bp, 81920U - bp, "]}");
       n = snprintf(req, 65536U,
-                   "POST /v1/sessions/default/pubsub/topics/fillr2:publish HTTP/1.1\r\nHost: localhost\r\n"
+                   "POST /v1/sessions/default/pubsub/topics/holdr2:publish HTTP/1.1\r\nHost: localhost\r\n"
                    "Content-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
                    bp, batch);
       rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
@@ -21888,6 +21889,12 @@ static FEMU_TEST_NOINLINE void test_m7_r2_review_regressions(void) {
     rlen = loopback_exchange_eof(&srv, cport, (const uint8_t *)req, (size_t)n, resp, 65536U);
     CHECK(rlen > 0U && strstr((const char *)resp, "200 OK") != NULL);
 
+    /* Give each serial delivery a bounded chance to cross the worker IPC boundary before
+     * starting the HTTP helper's independent spin budget. Keep the idle assertion below. */
+    for (unsigned step = 0; step < 4U * cfg.functions_max_outbox_records &&
+                            !femu_fn_runtime_is_quiescent(srv.fn_rt, false); ++step) {
+      (void)femu_server_step(&srv, 1);
+    }
     static const char kAwait15s[] = "{\"timeoutSeconds\":15}";
     n = snprintf(req, 65536U,
                  "POST /v1/sessions/default:awaitIdle HTTP/1.1\r\nHost: localhost\r\n"

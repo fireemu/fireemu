@@ -286,7 +286,7 @@ static const char *const k_daemon_keys[] = {
     "pubsubPort", "databasePort", "hubPort", "uiPort", "loggingPort", "clockStart", "clock", "callerTimes", "seed",
     "maxConnections", "h2MaxConcurrentStreams", "maxActiveTransactions", "maxWorlds", "worldThreads", "authProject", "authProjectNumbers"};
 static const char *const k_functions_keys[] = {
-    "manifest", "source", "runner", "maxGlobalConcurrency", "maxOutboxRecords", "unservedTriggers", "isolation", "authBlockingToken",
+    "manifest", "source", "runner", "maxGlobalConcurrency", "maxOutboxRecords", "eventConcurrency", "unservedTriggers", "isolation", "authBlockingToken",
     "allowLocalhostOrigins", "passthroughEnv", "taskNameReuse", "taskDispatchDeadlineSeconds", "taskRetryDefaults", "taskRetryBackoff", "clock"};
 static const char *const k_auth_keys[] = {
     "enabled", "apiKeys", "requireClientApiKey", "projectIssuer", "idTokenSigning", "customTokenSigners",
@@ -1648,6 +1648,7 @@ static bool read_functions(cfg_ctx_t *c, const femu_json_val_t *root) {
     if (manifest->u.str_val.len != 0U && !read_path(c, "functions.manifest", manifest, cfg->functions_manifest)) return false;
   }
   const femu_json_val_t *runner = member(f, "runner");
+  uint8_t event_mode = CFG_ABSENT;
   bool isolation_given = false;
   if (!READ_SETTINGS(c, f, at,
                      {.name = "authBlockingToken", .type = CFG_SECOND, .words = {"emulated", "production", "production"},
@@ -1658,11 +1659,14 @@ static bool read_functions(cfg_ctx_t *c, const femu_json_val_t *root) {
       !READ_SETTINGS(c, f, at,
                      {.name = "unservedTriggers", .type = CFG_WORD, .words = {"refuse", "report", "report"},
                       .wrong = "must be \"refuse\" or \"report\"", .out = &unserved},
+                     {.name = "eventConcurrency", .type = CFG_WORD, .words = {"configured", "production", "serial"},
+                      .wrong = "must be configured, production or serial", .out = &event_mode},
                      {.name = "isolation", .type = CFG_SECOND, .words = {"codebase", "function", "function"},
                       .wrong = "must be \"codebase\" or \"function\"", .out = &p->functions_isolation_function,
                       .given = &isolation_given, .option = CFG_OPTION(FEMU_DEVDEF_FUNCTIONS_ISOLATION)})) {
     return false;
   }
+  if (event_mode != CFG_ABSENT) cfg->functions_event_mode = event_mode == 0U ? 3U : event_mode;
   if (unserved == 1U) p->functions_report_unserved = true;
   if (femu_config_runner_conflict(runner != NULL, isolation_given, p->functions_isolation_function)) {
     return cfg_fail(c, "functions.isolation \"function\" cannot be combined with functions.runner: "
@@ -1708,7 +1712,7 @@ static bool read_functions(cfg_ctx_t *c, const femu_json_val_t *root) {
     return false;
   }
   static const char *const k_read[] = {"source", "manifest", "runner", "taskNameReuse", "clock", "taskDispatchDeadlineSeconds", "taskRetryDefaults",
-                                      "unservedTriggers", "taskRetryBackoff", "maxGlobalConcurrency", "maxOutboxRecords", "isolation", "authBlockingToken",
+                                      "unservedTriggers", "taskRetryBackoff", "maxGlobalConcurrency", "maxOutboxRecords", "eventConcurrency", "isolation", "authBlockingToken",
                                       "allowLocalhostOrigins", "passthroughEnv"};
   note_unimplemented(c, "functions", f, k_read, COUNT_OF(k_read));
   return true;

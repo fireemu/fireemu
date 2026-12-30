@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 #include "pal.h"
+#include "femu_fn_event_dispatch.h"
 #include "femu_svc_decimal.h"
 
 _include_pulse(FemuFnRtSpec,
@@ -1200,20 +1201,6 @@ static inline uint32_t femu_fn_rt_overlap_refusal(uint32_t overlap, bool busy)
   if (!busy) return 0U;
   if (overlap == 2U) return 1U;
   return overlap == 4U ? 2U : 0U;
-}
-
-/* Which capacity decides whether a record is dispatched: 0 none, it is refused (the workers are all busy, or no late
- * slot is free for it), 1 the schedule's own parallel capacity, 2 the ordinary queue's capacity, 3 the task queue. */
-static inline uint32_t femu_fn_rt_dispatch_gate(uint32_t running, uint32_t max_running, bool task, uint32_t late,
-                                                uint32_t late_cap, bool parallel_schedule, bool ordinary_running)
-  _ensures(return == (running >= max_running ? 0 : (task ? 3 : (late >= late_cap ? 0 :
-                      (parallel_schedule ? 1 : (ordinary_running ? 0 : 2))))))
-{
-  if (running >= max_running) return 0U;
-  if (task) return 3U;
-  if (late >= late_cap) return 0U;
-  if (parallel_schedule) return 1U;
-  return ordinary_running ? 0U : 2U;
 }
 
 /* A task takes a worker: a retry keeps the queue slot it has, a first attempt needs a free worker slot and a free

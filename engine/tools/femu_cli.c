@@ -1361,6 +1361,7 @@ static bool apply_up_config(femu_server_config_t *cfg, up_owned_t *o) {
   cfg->functions_seed = c->functions_seed;
   cfg->functions_tasks_virtual = c->functions_tasks_virtual;
   cfg->scheduler = c->scheduler;
+  cfg->functions_event_mode = c->functions_event_mode;
   cfg->functions_max_running = c->functions_max_running;
   cfg->functions_timers_virtual = c->functions_timers_virtual;
   cfg->functions_date_virtual = c->functions_date_virtual;

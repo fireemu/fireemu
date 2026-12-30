@@ -1,0 +1,10 @@
+mode	limit	cpu
+configured	unset	full
+configured	six	full
+production	unset	fractional
+serial	unset	full
+configured	one	fractional
+production	one	full
+production	six	full
+serial	one	fractional
+serial	six	full

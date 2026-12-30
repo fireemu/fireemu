@@ -2043,6 +2043,10 @@ bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
     const bool gen_int = gen_v != NULL && gen_v->kind == FEMU_JSON_INT64;
     def->generation = femu_fn_generation(gen_int, gen_int ? gen_v->u.int64_val : 0);
 
+    const femu_json_val_t *secrets = fn_jget(item, "secrets");
+    const femu_json_val_t *bindings = fn_jget(fn_jget(item, "platformOptions"), "secrets");
+    def->has_secrets = (secrets && secrets->kind == FEMU_JSON_ARRAY && secrets->u.array_val.count != 0U) ||
+                       (bindings && bindings->kind == FEMU_JSON_ARRAY && bindings->u.array_val.count != 0U);
     def->event_concurrency = femu_fn_default_concurrency(def->generation, true);
     if (configured_manifest) {
       bool full_cpu;
@@ -2492,6 +2496,8 @@ const femu_fn_def_t *femu_fn_registry_find_blocking(const femu_fn_registry_t *re
 
 static void fn_record_free_payloads(femu_fn_event_record_t *rec) {
   if (!rec) return;
+  free(rec->ordering.bytes);
+  rec->ordering = (femu_fn_ordering_t){0};
   free(rec->event_json);
   rec->event_json = NULL;
   rec->event_json_len = 0U;
@@ -2507,6 +2513,7 @@ static void fn_record_free_payloads(femu_fn_event_record_t *rec) {
 static void fn_record_clone_meta(femu_fn_event_record_t *dst, const femu_fn_event_record_t *src) {
   fn_record_free_payloads(dst);
   *dst = *src;
+  dst->ordering = (femu_fn_ordering_t){0};
   dst->event_json = NULL;
   dst->event_json_len = 0U;
   dst->params_json = NULL;
@@ -3152,22 +3159,24 @@ uint32_t femu_fn_outbox_promote_due_retries(femu_fn_outbox_t *ob, uint64_t now_m
 }
 
 uint32_t femu_fn_outbox_promote_due_retries_at(femu_fn_outbox_t *ob, uint64_t now_ms, uint64_t task_now_ms) {
-  if (!ob || ob->retry_waiting_count == 0U) return 0U;
+  if (!ob || (!ob->retry_waiting_count && !ob->pending_count)) return 0U;
   uint32_t promoted = 0U;
   uint32_t i = ob->active_head;
   while (i < ob->active_count) {
     uint32_t next = FEMU_FN_FIFO_NEXT(ob, i);
     femu_fn_event_record_t *rec = &ob->active[i];
+    /* A promoted retry may have expired while waiting for a dispatch slot. */
+    if ((rec->state == FEMU_FN_EV_PENDING || rec->state == FEMU_FN_EV_RETRY_WAITING) &&
+        fn_outbox_retire_expired_task(ob, i, now_ms, task_now_ms)) {
+      if (next != ob->active_count) i = next;
+      continue;
+    }
     if (rec->state != FEMU_FN_EV_RETRY_WAITING) {
       i = next;
       continue;
     }
     uint8_t st = (uint8_t)rec->state;
     uint32_t att = rec->attempt;
-    if (fn_outbox_retire_expired_task(ob, i, now_ms, task_now_ms)) {
-      if (next != ob->active_count) i = next;
-      continue;
-    }
     if (FemuFunctionsSpec_fn_event_step((uint8_t)FEMU_FN_ACT_PROMOTE_DUE,
                                         rec->retry.max_attempts,
                                         femu_fn_event_clock(rec->task_dispatch, task_now_ms, now_ms),
