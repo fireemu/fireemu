@@ -413,6 +413,156 @@ class Snapshots(unittest.TestCase):
         self.assertNotIn(b"changed during snapshot", errors[0])
 
 
+@unittest.skipUnless("firebase_functions" in sys.modules, "requires firebase-functions")
+class FirebaseAlerts(unittest.TestCase):
+    EVENT = "google.firebase.firebasealerts.alerts.v1.published"
+    APP = "1:123:ios:abc"
+
+    def test_sdk_alerts_register_on_the_google_channel(self):
+        from firebase_functions import alerts_fn
+        from firebase_functions.alerts import app_distribution_fn, billing_fn, crashlytics_fn, performance_fn
+        from fireemu_runner.manifest import build_manifest
+
+        cases = [
+            (crashlytics_fn.on_new_fatal_issue_published, "crashlytics.newFatalIssue", self.APP),
+            (app_distribution_fn.on_new_tester_ios_device_published, "appDistribution.newTesterIosDevice", self.APP),
+            (performance_fn.on_threshold_alert_published, "performance.threshold", None),
+            (billing_fn.on_plan_update_published, "billing.planUpdate", None),
+        ]
+        for decorator, alert_type, app_id in cases:
+            with self.subTest(alert_type=alert_type):
+                filters = {"alerttype": alert_type}
+                kwargs = {}
+                if app_id is not None:
+                    filters["appid"] = app_id
+                    kwargs["app_id"] = app_id
+                specific = decorator(**kwargs)(lambda event: None)
+                generic = alerts_fn.on_alert_published(alert_type=options.AlertType(alert_type), retry=True, **kwargs)(lambda event: None)
+                manifest = json.loads(json.dumps(build_manifest({"specific": specific, "generic": generic})))
+                self.assertEqual(manifest["ignored"], [])
+                self.assertEqual([spec["name"] for spec in manifest["functions"]], ["specific", "generic"])
+                for spec in manifest["functions"]:
+                    self.assertEqual(spec["generation"], 2)
+                    self.assertIs(spec["retry"], spec["name"] == "generic")
+                    self.assertEqual(spec["trigger"], {
+                        "type": "eventarc", "eventType": self.EVENT, "channel": "google", "filters": filters,
+                    })
+
+    def test_only_google_alerts_select_the_native_alert_filters(self):
+        from fireemu_runner.manifest import Unserved, _event_trigger
+
+        filters = {"alerttype": "custom.alert", "appid": "", "other": "value"}
+        trigger = {"eventType": self.EVENT, "eventFilters": filters}
+        self.assertEqual(_event_trigger(trigger)["filters"], {"alerttype": "custom.alert", "appid": ""})
+        self.assertEqual(_event_trigger({**trigger, "channel": "google"})["filters"], {"alerttype": "custom.alert", "appid": ""})
+        self.assertEqual(_event_trigger({**trigger, "channel": "custom"}), {
+            "type": "eventarc", "eventType": self.EVENT, "channel": "custom", "filters": filters,
+        })
+        other = {**trigger, "eventType": self.EVENT + ".unknown"}
+        self.assertEqual(_event_trigger({**other, "channel": "google"})["filters"], filters)
+        with self.assertRaises(Unserved):
+            _event_trigger(other)
+
+    def test_explicit_google_alerts_validate_filters_without_losing_http_siblings(self):
+        from firebase_functions import eventarc_fn, https_fn
+        from fireemu_runner.manifest import build_manifest
+
+        http = https_fn.on_request()(lambda request: "ok")
+        limits = {"alerttype": "é" * 64, "appid": "界" * 85}
+        for filters, invalid_field in [
+            (limits, None),
+            ({"alerttype": "custom.alert"}, None),
+            ({"appid": self.APP}, "alerttype"),
+            ({**limits, "alerttype": limits["alerttype"] + "a"}, "alerttype"),
+            ({**limits, "alerttype": "a\x00b"}, "alerttype"),
+            ({**limits, "appid": limits["appid"] + "b"}, "appid"),
+            ({**limits, "appid": "a\x00b"}, "appid"),
+        ]:
+            with self.subTest(filters=filters):
+                alert = eventarc_fn.on_custom_event_published(event_type=self.EVENT, channel="google", filters=filters)(lambda event: None)
+                manifest = build_manifest({"alert": alert, "http": http})
+                triggers = {spec["name"]: spec["trigger"] for spec in manifest["functions"]}
+                self.assertEqual(triggers.pop("http"), {"type": "http", "callable": False})
+                if invalid_field is None:
+                    self.assertEqual(manifest["ignored"], [])
+                    self.assertEqual(triggers["alert"], {
+                        "type": "eventarc", "eventType": self.EVENT, "channel": "google", "filters": filters,
+                    })
+                else:
+                    self.assertEqual(triggers, {})
+                    (ignored,) = manifest["ignored"]
+                    self.assertEqual(ignored["name"], "alert")
+                    self.assertEqual(ignored["triggerType"], "eventarc")
+                    self.assertIn("eventFilters." + invalid_field, ignored["reason"])
+
+    def test_invalid_alert_filters_do_not_reach_native_registration(self):
+        from fireemu_runner.manifest import Unserved, _event_trigger
+
+        for filters, field in [({}, "alerttype"), ({"alerttype": 1}, "alerttype"),
+                               ({"alerttype": "billing.planUpdate", "appid": False}, "appid")]:
+            with self.subTest(filters=filters):
+                with self.assertRaises(Unserved) as failure:
+                    _event_trigger({"eventType": self.EVENT, "eventFilters": filters})
+                self.assertEqual(failure.exception.trigger_type, "eventarc")
+                self.assertIn("eventFilters." + field, failure.exception.reason)
+
+    def test_alert_filters_accept_the_native_byte_limits(self):
+        from fireemu_runner.manifest import _event_trigger
+
+        for alert_type, app_id in [("a" * 128, "b" * 255), ("é" * 64, "界" * 85)]:
+            with self.subTest(alert_type=alert_type):
+                filters = {"alerttype": alert_type, "appid": app_id}
+                trigger = _event_trigger({"eventType": self.EVENT, "eventFilters": filters})
+                self.assertEqual(trigger["filters"], filters)
+
+    def test_invalid_alert_strings_are_ignored_without_losing_http_siblings(self):
+        from firebase_functions import alerts_fn, https_fn
+        from fireemu_runner.manifest import build_manifest
+
+        http = https_fn.on_request()(lambda request: "ok")
+        for field, value in [
+            ("alerttype", "a" * 129),
+            ("alerttype", "é" * 64 + "a"),
+            ("alerttype", "a\x00b"),
+            ("appid", "b" * 256),
+            ("appid", "界" * 85 + "b"),
+            ("appid", "a\x00b"),
+            ("appid", "\ud800"),
+        ]:
+            with self.subTest(field=field, value=value):
+                alert_type = value if field == "alerttype" else "custom.alert"
+                app_id = value if field == "appid" else self.APP
+                alert = alerts_fn.on_alert_published(alert_type=alert_type, app_id=app_id)(lambda event: None)
+                manifest = build_manifest({"alert": alert, "http": http})
+                self.assertEqual([spec["name"] for spec in manifest["functions"]], ["http"])
+                self.assertEqual(manifest["functions"][0]["trigger"], {"type": "http", "callable": False})
+                (ignored,) = manifest["ignored"]
+                self.assertEqual(ignored["name"], "alert")
+                self.assertEqual(ignored["triggerType"], "eventarc")
+                self.assertEqual(ignored["scope"], "unsupported")
+                self.assertIn("eventFilters." + field, ignored["reason"])
+
+    def test_eventarc_delivers_alert_attributes_and_typed_payload_to_crashlytics(self):
+        from firebase_functions.alerts import crashlytics_fn
+        from fireemu_runner.dispatch import _deliver
+
+        seen = []
+        handler = crashlytics_fn.on_new_fatal_issue_published()(seen.append)
+        event = {
+            "specversion": "1.0", "id": "ui-alert", "type": self.EVENT,
+            "source": "//firebasealerts.googleapis.com/projects/demo-proj", "alerttype": "crashlytics.newFatalIssue",
+            "data": {"createTime": "2026-01-02T03:04:05Z", "payload": {
+                "issue": {"id": "issue-1", "title": "Crash", "subtitle": "main", "appVersion": "1.2.3"},
+            }},
+        }
+        _deliver("eventarc", handler, event)
+        _deliver("eventarc", handler, {**event, "appid": self.APP})
+        self.assertEqual([alert.app_id for alert in seen], [None, self.APP])
+        for alert in seen:
+            self.assertEqual(alert.alert_type, "crashlytics.newFatalIssue")
+            self.assertEqual(alert.data.payload.issue.id, "issue-1")
+
+
 @unittest.skipUnless(AUTH_EVENTS, "needs firebase-functions 0.7.0")
 class AuthEvents(unittest.TestCase):
     CREATED = "google.firebase.auth.user.v2.created"
