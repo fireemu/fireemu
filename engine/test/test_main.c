@@ -13649,7 +13649,7 @@ static FEMU_TEST_NOINLINE void run_pict_functions_triggers_outbox(void) {
     def.retry_policy =
         def.retry_enabled ? femu_fn_retry_policy_enabled_default() : femu_fn_retry_policy_disabled();
     if (strcmp(tkind, "ScheduleCron") == 0) {
-      CHECK(femu_fn_schedule_parse("every 5 minutes", "UTC", &def.schedule, NULL, 0U));
+      CHECK(femu_fn_schedule_parse(false, "every 5 minutes", "UTC", &def.schedule, NULL, 0U));
       int64_t nxt = 0;
       CHECK(femu_fn_schedule_next_after(&def.schedule, 1000LL, &nxt) && nxt == 300000LL);
     }
@@ -16432,47 +16432,160 @@ static FEMU_TEST_NOINLINE void test_m7_mutation_boundary_edges(void) {
     femu_fn_schedule_t sc;
     char err[128] = {0};
     int64_t run = 0;
-    CHECK(femu_fn_schedule_parse("every 5 minutes from 10:00 to 14:00", "UTC", &sc, err, sizeof(err)));
+    static const struct { const char *expr, *zone, *error; int64_t next; } calendar[] = {
+      {"@daily", "UTC", "The provided schedule or timezone are invalid.", 0},
+      {"every mond 09:00", "UTC", "The provided schedule or timezone are invalid.", 0},
+      {"0 0 30 2 *", "UTC", "The provided schedule or timezone are invalid.", 0},
+      {"0 0 30/2 2 *", "UTC", "The provided schedule or timezone are invalid.", 0},
+      {"0 0 30 2 */1", "UTC", "The provided schedule or timezone are invalid.", 0},
+      {"0 0 31 4,6 *", "UTC", "The provided schedule or timezone are invalid.", 0},
+      {"31 of 2 09:00", "UTC", "Cannot find next schedule time.", 0},
+      {"0 0 30,31 2 *", "UTC", "Cannot find next schedule time.", 0},
+      {"0 0 31 apr,jun *", "UTC", "Cannot find next schedule time.", 0},
+      {"0 0 31 4,5 *", "UTC", NULL, 0},
+      {"2nd sun of mar 2:30", "America/New_York", "Cannot find next schedule time.", 0},
+      {"2nd sun of mar 2:30", "UTC", NULL, 0},
+      {"every mon 09:00", "UTC", NULL, 0},
+      {"every monday 09:00", "UTC", NULL, 0},
+      {"0 0 29 2 *", "UTC", NULL, 0},
+      {"5/15 * * * *", "UTC", NULL, 65},
+      {"*/15 * * * *", "UTC", NULL, 45},
+      {"every 7 minutes", "UTC", NULL, 37},
+      {"every 7 minutes from 10:00 to 14:00", "UTC", NULL, 600},
+      {"every 2 hours synchronized", "UTC", NULL, 120},
+      {"every 2 hours", "UTC", NULL, 150},
+    };
+    const int64_t day = 1791158400000LL;
+    const int64_t anchor = day + 30 * 60000 + 27733;
+    for (size_t i = 0; i < sizeof(calendar) / sizeof(calendar[0]); ++i) {
+      char doc[512], why[512];
+      snprintf(doc, sizeof(doc), "{\"functions\":[{\"name\":\"job\",\"generation\":2,\"trigger\":{\"type\":\"schedule\","
+               "\"schedule\":\"%s\",\"timeZone\":\"%s\"}}]}", calendar[i].expr, calendar[i].zone);
+      femu_fn_registry_t jobs;
+      femu_fn_registry_init(&jobs);
+      bool ok = femu_fn_registry_load_worker(&jobs, false, true, true, NULL, doc, strlen(doc), "demo.appspot.com", anchor, why, sizeof(why));
+      CHECK(ok == (calendar[i].error == NULL));
+      if (calendar[i].error) CHECK(strstr(why, calendar[i].error) != NULL);
+      if (ok && (jobs.defs[0].schedule.kind != FEMU_FN_SCHED_INTERVAL || jobs.defs[0].schedule.windowed))
+        CHECK(jobs.defs[0].schedule.interval_phase_secs == 0);
+      if (ok && calendar[i].next) {
+        CHECK(femu_fn_schedule_next_after(&jobs.defs[0].schedule, anchor, &run));
+        CHECK(run == day + calendar[i].next * 60000);
+      }
+      femu_fn_registry_destroy(&jobs);
+    }
+    static const char *const emulator_cases[] = {"every 7 minutes", "0 0 30 2 *", "60 * * * *"};
+    for (unsigned i = 0; i < 3; ++i) {
+      char doc[256];
+      snprintf(doc, sizeof(doc), "{\"functions\":[{\"name\":\"job\",\"trigger\":{\"type\":\"schedule\",\"schedule\":\"%s\"}}]}", emulator_cases[i]);
+      femu_fn_registry_t jobs;
+      femu_fn_registry_init(&jobs);
+      bool loaded = femu_fn_registry_load_worker(&jobs, false, false, false, NULL, doc, strlen(doc), "demo.appspot.com", anchor, err, sizeof(err));
+      CHECK(loaded == (i != 2));
+      if (loaded) {
+        CHECK(jobs.defs[0].schedule.interval_phase_secs == 0);
+        CHECK(!jobs.defs[0].schedule.impossible_day);
+      }
+      femu_fn_registry_destroy(&jobs);
+    }
+    CHECK(!femu_fn_schedule_parse(true, "60 * * * *", "UTC", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_parse(true, "0 0 30 2 2", "UTC", &sc, err, sizeof(err)) && !sc.impossible_day);
+    CHECK(femu_fn_schedule_parse(true, "0 0 30 2 */2", "UTC", &sc, err, sizeof(err)) && !sc.impossible_day);
+    for (unsigned start = 0; start < 60; ++start) {
+      for (unsigned step = 1; step <= 60; ++step) {
+        char expr[48];
+        snprintf(expr, sizeof(expr), "%u/%u * * * *", start, step);
+        CHECK(femu_fn_schedule_parse(true, expr, "UTC", &sc, err, sizeof(err)));
+        CHECK(sc.cron_minutes == (UINT64_C(1) << start));
+        CHECK(femu_fn_schedule_next_after(&sc, start * 60000LL, &run) && run == (start + 60) * 60000LL);
+      }
+    }
+    CHECK(femu_fn_schedule_parse(true, "every mon,friday 09:00", "UTC", &sc, err, sizeof(err)));
+    CHECK(sc.dow_restricted && sc.cron_dow == 34U);
+    CHECK(femu_fn_schedule_parse(false, "every mond 09:00", "UTC", &sc, err, sizeof(err)));
+    CHECK(sc.dow_restricted && sc.cron_dow == 2U);
+    CHECK(femu_fn_schedule_parse(true, "every day 09:00", "UTC", &sc, err, sizeof(err)));
+    CHECK(!sc.dow_restricted);
+    CHECK(femu_fn_schedule_parse(true, "0 0 * JAN/2 MON/2", "UTC", &sc, err, sizeof(err)));
+    CHECK(sc.cron_months == 0xAAAU);
+    CHECK(femu_fn_schedule_parse(true, "every 7 minutes", "UTC", &sc, err, sizeof(err)));
+    sc.interval_phase_secs = 60;
+    CHECK(femu_fn_schedule_next_after(&sc, -1, &run) && run == 60000);
+    CHECK(femu_fn_schedule_next_after(&sc, 60000, &run) && run == 480000);
+    CHECK(!femu_fn_schedule_next_after(&sc, INT64_MAX, &run));
+    sc.interval_phase_secs = -1;
+    CHECK(!femu_fn_schedule_next_after(&sc, 0, &run));
+    sc.interval_phase_secs = 419;
+    CHECK(femu_fn_schedule_next_after(&sc, 0, &run) && run == 419000);
+    sc.interval_phase_secs = 1;
+    sc.interval_ms = 9223372036854775000ULL;
+    CHECK(femu_fn_schedule_next_after(&sc, 0, &run) && run == 1000);
+    sc.interval_ms = 9223372036854776000ULL;
+    CHECK(!femu_fn_schedule_next_after(&sc, 0, &run));
+    sc.interval_ms = 420000;
+    sc.interval_phase_secs = 420;
+    CHECK(!femu_fn_schedule_next_after(&sc, 0, &run));
+    CHECK(femu_fn_schedule_parse(false, "5/15 * * * *", "UTC", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_next_after(&sc, anchor, &run) && run == day + 35 * 60000);
+    for (unsigned i = 0; i < 16; ++i) {
+      bool strict = i & 8U, google = i & 4U, source = i & 2U, subject = i & 1U;
+      bool refused = strict && !google && (source || subject);
+      char doc[512], why[512];
+      snprintf(doc, sizeof(doc), "{\"functions\":[{\"name\":\"custom\",\"generation\":2,\"trigger\":{\"type\":\"eventarc\","
+               "\"eventType\":\"example.done\",\"channel\":\"%s\",\"filters\":{\"type\":\"example.done\"%s%s}}}]}",
+               google ? "google" : "custom", source ? ",\"source\":\"example\"" : "", subject ? ",\"subject\":\"item\"" : "");
+      femu_fn_registry_t jobs;
+      femu_fn_registry_init(&jobs);
+      CHECK(femu_fn_registry_load_worker(&jobs, false, true, strict, NULL, doc, strlen(doc), "demo.appspot.com", anchor, why, sizeof(why)) == !refused);
+      if (refused) {
+        const char *attr = source ? "source" : "subject";
+        char detail[160];
+        snprintf(detail, sizeof(detail), "invalid filter '%s' in trigger.event_filters: filter '%s' is not allowed", attr, attr);
+        CHECK(strstr(why, "HTTP 400") && strstr(why, detail));
+      }
+      femu_fn_registry_destroy(&jobs);
+    }
+    CHECK(femu_fn_schedule_parse(false, "every 5 minutes from 10:00 to 14:00", "UTC", &sc, err, sizeof(err)));
     CHECK(femu_fn_schedule_next_after(&sc, 36000000, &run) && run == 36300000);
-    CHECK(femu_fn_schedule_parse("every 2 hours from 10:00 to 14:00", "UTC", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_parse(false, "every 2 hours from 10:00 to 14:00", "UTC", &sc, err, sizeof(err)));
     CHECK(femu_fn_schedule_next_after(&sc, 43200000, &run) && run == 50400000);
     CHECK(femu_fn_schedule_next_after(&sc, 50400000, &run) && run == 122400000);
-    CHECK(femu_fn_schedule_parse("every 2 hours synchronized", "Asia/Tokyo", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_parse(false, "every 2 hours synchronized", "Asia/Tokyo", &sc, err, sizeof(err)));
     CHECK(femu_fn_schedule_next_after(&sc, 0, &run) && run == 3600000);
-    CHECK(!femu_fn_schedule_parse("every 5 minutes from 24:00 to 14:00", "UTC", &sc, err, sizeof(err)));
-    CHECK(!femu_fn_schedule_parse("every 5 hours synchronized", "UTC", &sc, err, sizeof(err)));
+    CHECK(!femu_fn_schedule_parse(false, "every 5 minutes from 24:00 to 14:00", "UTC", &sc, err, sizeof(err)));
+    CHECK(!femu_fn_schedule_parse(false, "every 5 hours synchronized", "UTC", &sc, err, sizeof(err)));
     /* Digit & length boundaries in `fn_parse_u32_strict` (`len == 9` vs `len == 10`, `'/'`, `':'`, `'0'`, `'9'`) */
-    CHECK(!femu_fn_schedule_parse("every 1234567890 hours", "UTC", &sc, err, sizeof(err)));
-    CHECK(!femu_fn_schedule_parse("every 0 minutes", "UTC", &sc, err, sizeof(err)));
-    CHECK(!femu_fn_schedule_parse("every 1441 minutes", "UTC", &sc, err, sizeof(err)));
-    CHECK(!femu_fn_schedule_parse("every /5 minutes", "UTC", &sc, err, sizeof(err)));
-    CHECK(!femu_fn_schedule_parse("every 5: minutes", "UTC", &sc, err, sizeof(err)));
-    CHECK(femu_fn_schedule_parse("every 1440 minutes", "UTC", &sc, err, sizeof(err)));
-    CHECK(femu_fn_schedule_parse("every 123456789 hours", "UTC", &sc, err, sizeof(err)));
+    CHECK(!femu_fn_schedule_parse(false, "every 1234567890 hours", "UTC", &sc, err, sizeof(err)));
+    CHECK(!femu_fn_schedule_parse(false, "every 0 minutes", "UTC", &sc, err, sizeof(err)));
+    CHECK(!femu_fn_schedule_parse(false, "every 1441 minutes", "UTC", &sc, err, sizeof(err)));
+    CHECK(!femu_fn_schedule_parse(false, "every /5 minutes", "UTC", &sc, err, sizeof(err)));
+    CHECK(!femu_fn_schedule_parse(false, "every 5: minutes", "UTC", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_parse(false, "every 1440 minutes", "UTC", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_parse(false, "every 123456789 hours", "UTC", &sc, err, sizeof(err)));
 
     /* Uppercase & non-alpha boundaries (`A`, `Z`, `@`, `[`) in `fn_ascii_ieq_n` & whitespace splitting */
-    CHECK(femu_fn_schedule_parse("  EVERY   15   MINUTES  ", "UTC", &sc, err, sizeof(err)));
-    CHECK(!femu_fn_schedule_parse("@HOURL[", "UTC", &sc, err, sizeof(err)));
-    CHECK(!femu_fn_schedule_parse("@@OURLY", "UTC", &sc, err, sizeof(err)));
-    CHECK(femu_fn_schedule_parse("@ANNUALly", "UTC", &sc, err, sizeof(err)));
-    CHECK(femu_fn_schedule_parse("0 9 1,15 JAN,DEC FRI", "Asia/Tokyo", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_parse(false, "  EVERY   15   MINUTES  ", "UTC", &sc, err, sizeof(err)));
+    CHECK(!femu_fn_schedule_parse(false, "@HOURL[", "UTC", &sc, err, sizeof(err)));
+    CHECK(!femu_fn_schedule_parse(false, "@@OURLY", "UTC", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_parse(false, "@ANNUALly", "UTC", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_parse(false, "0 9 1,15 JAN,DEC FRI", "Asia/Tokyo", &sc, err, sizeof(err)));
     CHECK(sc.dom_restricted && sc.dow_restricted);
 
     int64_t nxt = 0;
     /* Pre-1970 negative `after_epoch_ms` exercises negative remainder `r == -1` in Euclidean floor division! */
-    CHECK(femu_fn_schedule_parse("@hourly", "UTC", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_parse(false, "@hourly", "UTC", &sc, err, sizeof(err)));
     CHECK(femu_fn_schedule_next_after(&sc, -1LL, &nxt) && nxt == 0LL);
     CHECK(femu_fn_schedule_next_after(&sc, -3600001LL, &nxt) && nxt == -3600000LL);
 
-    CHECK(femu_fn_schedule_parse("1st,3rd,fifth friday of quarter 17:05", "UTC", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_parse(false, "1st,3rd,fifth friday of quarter 17:05", "UTC", &sc, err, sizeof(err)));
     CHECK(femu_fn_schedule_next_after(&sc, 1700000000000LL, &nxt) && nxt > 1700000000000LL);
-    CHECK(femu_fn_schedule_parse("every 12 hours", "UTC", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_parse(false, "every 12 hours", "UTC", &sc, err, sizeof(err)));
     CHECK(femu_fn_schedule_next_after(&sc, 1000LL, &nxt) && nxt == 43200000LL);
-    CHECK(femu_fn_schedule_parse("every friday 14:05", "UTC", &sc, err, sizeof(err)));
-    CHECK(femu_fn_schedule_parse("1,15 of jan,jul 08:00", "UTC", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_parse(false, "every friday 14:05", "UTC", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_parse(false, "1,15 of jan,jul 08:00", "UTC", &sc, err, sizeof(err)));
 
     /* `runs_between` truncation at `max_runs` */
-    CHECK(femu_fn_schedule_parse("every 1 minutes", "UTC", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_parse(false, "every 1 minutes", "UTC", &sc, err, sizeof(err)));
     int64_t runs[4] = {0};
     uint32_t rcnt = 0U;
     bool trunc = false;
@@ -16754,58 +16867,58 @@ static FEMU_TEST_NOINLINE void test_m7_r1_review_regressions(void) {
     char err[128] = {0};
     int64_t nxt = 0;
 
-    CHECK(!femu_fn_schedule_parse("0 0 * * *", "Factory", &sc, err, sizeof(err)));
+    CHECK(!femu_fn_schedule_parse(false, "0 0 * * *", "Factory", &sc, err, sizeof(err)));
 
     /* c01: UTC midnight */
-    CHECK(femu_fn_schedule_parse("0 0 * * *", "UTC", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_parse(false, "0 0 * * *", "UTC", &sc, err, sizeof(err)));
     CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2026-03-01T00:00:00Z"), &nxt) &&
           nxt == m7_rfc3339_to_ms("2026-03-02T00:00:00Z"));
 
     /* c02: Asia/Tokyo 09:00 JST (+09:00) */
-    CHECK(femu_fn_schedule_parse("0 9 * * *", "Asia/Tokyo", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_parse(false, "0 9 * * *", "Asia/Tokyo", &sc, err, sizeof(err)));
     CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2026-03-01T00:00:00Z"), &nxt) &&
           nxt == m7_rfc3339_to_ms("2026-03-02T00:00:00Z"));
 
     /* c03: Mon-Fri 09:30 UTC across weekend */
-    CHECK(femu_fn_schedule_parse("30 9 * * 1-5", "UTC", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_parse(false, "30 9 * * 1-5", "UTC", &sc, err, sizeof(err)));
     CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2026-02-27T09:30:00Z"), &nxt) &&
           nxt == m7_rfc3339_to_ms("2026-03-02T09:30:00Z"));
 
     /* c04: Vixie DOM (10) OR DOW (5 = Friday) -> 2026-03-06 is Friday */
-    CHECK(femu_fn_schedule_parse("0 12 10 3 5", "UTC", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_parse(false, "0 12 10 3 5", "UTC", &sc, err, sizeof(err)));
     CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2026-03-01T00:00:00Z"), &nxt) &&
           nxt == m7_rfc3339_to_ms("2026-03-06T12:00:00Z"));
 
     /* c05: America/New_York spring-forward DST gap (`02:30` does not exist on 2027-03-14 -> skips to 2028-03-14 EDT) */
-    CHECK(femu_fn_schedule_parse("30 2 14 3 *", "America/New_York", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_parse(false, "30 2 14 3 *", "America/New_York", &sc, err, sizeof(err)));
     CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2027-03-14T06:00:00Z"), &nxt) &&
           nxt == m7_rfc3339_to_ms("2028-03-14T06:30:00Z"));
 
     /* c06: America/New_York fall-back DST fold (`01:30` on 2026-11-01 chooses first occurrence EDT `-04:00` = `05:30Z`) */
-    CHECK(femu_fn_schedule_parse("30 1 1 11 *", "America/New_York", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_parse(false, "30 1 1 11 *", "America/New_York", &sc, err, sizeof(err)));
     CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2026-11-01T04:00:00Z"), &nxt) &&
           nxt == m7_rfc3339_to_ms("2026-11-01T05:30:00Z"));
 
     /* Summer vs winter offsets across US, EU, AU, and NZ DST rules */
-    CHECK(femu_fn_schedule_parse("0 9 * * *", "America/Los_Angeles", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_parse(false, "0 9 * * *", "America/Los_Angeles", &sc, err, sizeof(err)));
     CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2026-07-01T00:00:00Z"), &nxt) &&
           nxt == m7_rfc3339_to_ms("2026-07-01T16:00:00Z"));
     CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2026-01-15T00:00:00Z"), &nxt) &&
           nxt == m7_rfc3339_to_ms("2026-01-15T17:00:00Z"));
 
-    CHECK(femu_fn_schedule_parse("0 9 * * *", "Europe/London", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_parse(false, "0 9 * * *", "Europe/London", &sc, err, sizeof(err)));
     CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2026-07-01T00:00:00Z"), &nxt) &&
           nxt == m7_rfc3339_to_ms("2026-07-01T08:00:00Z"));
     CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2026-01-15T00:00:00Z"), &nxt) &&
           nxt == m7_rfc3339_to_ms("2026-01-15T09:00:00Z"));
 
-    CHECK(femu_fn_schedule_parse("0 9 * * *", "Australia/Sydney", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_parse(false, "0 9 * * *", "Australia/Sydney", &sc, err, sizeof(err)));
     CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2026-01-15T00:00:00Z"), &nxt) &&
           nxt == m7_rfc3339_to_ms("2026-01-15T22:00:00Z"));
     CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2026-07-01T00:00:00Z"), &nxt) &&
           nxt == m7_rfc3339_to_ms("2026-07-01T23:00:00Z"));
 
-    CHECK(femu_fn_schedule_parse("0 14 * * *", "Pacific/Auckland", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_parse(false, "0 14 * * *", "Pacific/Auckland", &sc, err, sizeof(err)));
     CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2026-01-15T00:00:00Z"), &nxt) &&
           nxt == m7_rfc3339_to_ms("2026-01-15T01:00:00Z"));
     CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2026-07-01T00:00:00Z"), &nxt) &&
@@ -21382,45 +21495,45 @@ static FEMU_TEST_NOINLINE void test_m7_r2_review_regressions(void) {
     int64_t nxt = 0;
 
     /* Case-sensitive IANA lookup (rejects lowercase `"asia/tokyo"` even on case-insensitive APFS) & `"Factory"` */
-    CHECK(!femu_fn_schedule_parse("0 9 * * *", "asia/tokyo", &sc, err, sizeof(err)));
-    CHECK(!femu_fn_schedule_parse("0 9 * * *", "america/new_york", &sc, err, sizeof(err)));
-    CHECK(!femu_fn_schedule_parse("0 9 * * *", "Factory", &sc, err, sizeof(err)));
+    CHECK(!femu_fn_schedule_parse(false, "0 9 * * *", "asia/tokyo", &sc, err, sizeof(err)));
+    CHECK(!femu_fn_schedule_parse(false, "0 9 * * *", "america/new_york", &sc, err, sizeof(err)));
+    CHECK(!femu_fn_schedule_parse(false, "0 9 * * *", "Factory", &sc, err, sizeof(err)));
 
     /* Fractional-offset & negative-DST IANA zones from the bundled database */
-    CHECK(femu_fn_schedule_parse("0 9 * * *", "Asia/Kathmandu", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_parse(false, "0 9 * * *", "Asia/Kathmandu", &sc, err, sizeof(err)));
     CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2026-03-01T00:00:00Z"), &nxt) &&
           nxt == m7_rfc3339_to_ms("2026-03-01T03:15:00Z")); /* +05:45 */
 
-    CHECK(femu_fn_schedule_parse("0 9 * * *", "America/St_Johns", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_parse(false, "0 9 * * *", "America/St_Johns", &sc, err, sizeof(err)));
     CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2026-01-15T00:00:00Z"), &nxt) &&
           nxt == m7_rfc3339_to_ms("2026-01-15T12:30:00Z")); /* -03:30 NST */
     CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2026-07-15T00:00:00Z"), &nxt) &&
           nxt == m7_rfc3339_to_ms("2026-07-15T11:30:00Z")); /* -02:30 NDT */
 
-    CHECK(femu_fn_schedule_parse("0 9 * * *", "Pacific/Chatham", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_parse(false, "0 9 * * *", "Pacific/Chatham", &sc, err, sizeof(err)));
     CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2026-07-15T00:00:00Z"), &nxt) &&
           nxt == m7_rfc3339_to_ms("2026-07-15T20:15:00Z")); /* +12:45 */
 
-    CHECK(femu_fn_schedule_parse("0 9 * * *", "Europe/Dublin", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_parse(false, "0 9 * * *", "Europe/Dublin", &sc, err, sizeof(err)));
     CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2026-07-15T00:00:00Z"), &nxt) &&
           nxt == m7_rfc3339_to_ms("2026-07-15T08:00:00Z")); /* IST +01:00 */
     CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2026-01-15T00:00:00Z"), &nxt) &&
           nxt == m7_rfc3339_to_ms("2026-01-15T09:00:00Z")); /* GMT +00:00 */
 
     /* Historical pre-2007 US DST transition (`2006-04-02` first Sunday of April; March 15 2006 was still EST `-05:00`) */
-    CHECK(femu_fn_schedule_parse("0 9 * * *", "America/New_York", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_parse(false, "0 9 * * *", "America/New_York", &sc, err, sizeof(err)));
     CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2006-03-15T00:00:00Z"), &nxt) &&
           nxt == m7_rfc3339_to_ms("2006-03-15T14:00:00Z"));
-    CHECK(femu_fn_schedule_parse("30 2 2 4 *", "America/New_York", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_parse(false, "30 2 2 4 *", "America/New_York", &sc, err, sizeof(err)));
     CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2006-04-02T06:00:00Z"), &nxt) &&
           nxt == m7_rfc3339_to_ms("2007-04-02T06:30:00Z")); /* 2006-04-02 02:30 skipped by historical gap! */
 
     /* `Australia/Lord_Howe` 30-minute fall-back fold on `2024-04-07`: `01:45` chooses first occurrence `+11:00` (`1_712_414_700s`) */
-    CHECK(femu_fn_schedule_parse("45 1 7 4 *", "Australia/Lord_Howe", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_parse(false, "45 1 7 4 *", "Australia/Lord_Howe", &sc, err, sizeof(err)));
     CHECK(femu_fn_schedule_next_after(&sc, 1712400000000LL, &nxt) && nxt == 1712414700000LL);
 
     /* Year-2100 `America/New_York` POSIX recurring footer rule (`4_118_115_600s` -> `09:00 EDT` = `4_118_130_000s`) */
-    CHECK(femu_fn_schedule_parse("0 9 * * *", "America/New_York", &sc, err, sizeof(err)));
+    CHECK(femu_fn_schedule_parse(false, "0 9 * * *", "America/New_York", &sc, err, sizeof(err)));
     CHECK(femu_fn_schedule_next_after(&sc, 4118115600000LL, &nxt) && nxt == 4118130000000LL);
 
     /* Signed overflow & Groc length bounds */
@@ -21430,7 +21543,7 @@ static FEMU_TEST_NOINLINE void test_m7_r2_review_regressions(void) {
     strcpy(huge_groc, "every ");
     memset(huge_groc + 6, '9', 280U);
     strcpy(huge_groc + 286, " minutes");
-    CHECK(!femu_fn_schedule_parse(huge_groc, "UTC", &sc, err, sizeof(err)));
+    CHECK(!femu_fn_schedule_parse(false, huge_groc, "UTC", &sc, err, sizeof(err)));
   }
 
   /* 2. Unlimited-depth streaming `PathPattern` (`130` and `200` segments) */
@@ -22010,7 +22123,7 @@ static void test_m7_tzif_parser_bounds(void) {
   CHECK(femu_fn_tzif_bytes_usable("Asia/Seoul", utc, utc_len));
   femu_fn_schedule_t probe_sched;
   char probe_err[128];
-  CHECK(femu_fn_schedule_parse("0 0 * * *", "Asia/Seoul", &probe_sched, probe_err, sizeof(probe_err)));
+  CHECK(femu_fn_schedule_parse(false, "0 0 * * *", "Asia/Seoul", &probe_sched, probe_err, sizeof(probe_err)));
   int64_t probe_next = 0;
   CHECK(femu_fn_schedule_next_after(&probe_sched, 1700000000000LL, &probe_next));
   CHECK(probe_next % 86400000LL == 15LL * 3600000LL); /* midnight in Seoul is 15:00 UTC */
@@ -22031,7 +22144,7 @@ static void test_m7_bundled_tzdb_is_host_independent(void) {
     const char *name = femu_tzdb_zone_name(i);
     CHECK(name != NULL);
     if (i > 0U) CHECK(strcmp(femu_tzdb_zone_name(i - 1U), name) < 0);
-    bool ok = femu_fn_schedule_parse("0 9 * * *", name, &sc, err, sizeof(err));
+    bool ok = femu_fn_schedule_parse(false, "0 9 * * *", name, &sc, err, sizeof(err));
     if (strcmp(name, "Factory") == 0) {
       CHECK(!ok);
     } else {
@@ -22059,18 +22172,18 @@ static void test_m7_bundled_tzdb_is_host_independent(void) {
        "America/Argentina/ComodRivadavia/America/Argentina/ComodRivadavia"),
   };
   for (size_t i = 0U; i < sizeof(k_refused) / sizeof(k_refused[0]); i++) {
-    CHECK(!femu_fn_schedule_parse("0 9 * * *", k_refused[i], &sc, err, sizeof(err)));
+    CHECK(!femu_fn_schedule_parse(false, "0 9 * * *", k_refused[i], &sc, err, sizeof(err)));
   }
 
   /* A zone not yet loaded resolves the same with TZDIR pointing at a directory that has no zones. */
-  CHECK(femu_fn_schedule_parse("0 9 * * *", "Antarctica/Troll", &sc, err, sizeof(err)));
+  CHECK(femu_fn_schedule_parse(false, "0 9 * * *", "Antarctica/Troll", &sc, err, sizeof(err)));
   CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2026-07-15T00:00:00Z"), &with_host));
   CHECK(with_host == m7_rfc3339_to_ms("2026-07-15T07:00:00Z")); /* +02:00 in the austral winter */
   const char *saved = getenv("TZDIR");
   char saved_copy[512] = {0};
   if (saved) snprintf(saved_copy, sizeof(saved_copy), "%s", saved);
   CHECK(setenv("TZDIR", "/var/empty", 1) == 0);
-  CHECK(femu_fn_schedule_parse("0 9 * * *", "Pacific/Kiritimati", &sc, err, sizeof(err)));
+  CHECK(femu_fn_schedule_parse(false, "0 9 * * *", "Pacific/Kiritimati", &sc, err, sizeof(err)));
   CHECK(femu_fn_schedule_next_after(&sc, m7_rfc3339_to_ms("2026-07-15T00:00:00Z"), &without_host));
   CHECK(without_host == m7_rfc3339_to_ms("2026-07-15T19:00:00Z")); /* +14:00 */
   if (saved) {

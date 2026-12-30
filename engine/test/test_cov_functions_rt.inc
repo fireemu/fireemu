@@ -10,6 +10,7 @@
 #include "femu_fn_auth_event.h"
 #include "femu_fn_runtime_policy.h"
 #include "femu_fn_runtime_rules.h"
+#include "femu_fn_profile.h"
 #include "femu_spawn_rules.h"
 #include "femu_fn_task_batch.h"
 #include "femu_functions_control_test.h"
@@ -1054,6 +1055,41 @@ static FEMU_TEST_NOINLINE void test_cov_fn_rt_rules_console_and_ingress(void) {
   size_t mstart = femu_fn_rt_media_span((const uint8_t *)" text/plain ; q=1", 0U, 17U, &mend, &cut);
   CHECK(mstart == 1U && mend == 11U && cut == 12U);
 
+  /* Full PICT product. Credentials are absent, Firebase ID, Google identity and owner. */
+  const unsigned kinds[] = {0, 1, 8, 7};
+  for (unsigned profile = 0; profile < 2; ++profile) {
+    for (unsigned k = 0; k < 4; ++k) {
+      for (unsigned c = 0; c < 4; ++c) {
+        unsigned mode = femu_fn_public_mode(kinds[k], profile != 0, false);
+        unsigned code = mode == 0 ? 404 : mode == 1 ? 0 : femu_fn_rt_invoker_refusal(c == 3, c == 2, c != 0);
+        CHECK(code == (k == 3 || (k == 2 && !profile) ? 404U : k == 2 && c < 2 ? (c ? 401U : 403U) : 0U));
+      }
+    }
+  }
+  CHECK(femu_fn_reload_time(true, 60, 120) == 60);
+  CHECK(femu_fn_reload_time(false, 60, 120) == 120);
+  CHECK(femu_fn_refused_filter(true, false, true, true) == 1U);
+  CHECK(femu_fn_refused_filter(true, false, false, true) == 2U);
+  CHECK(!femu_fn_refused_filter(true, true, true, true));
+  CHECK(!femu_fn_refused_filter(false, false, true, true));
+  CHECK(!femu_fn_refused_filter(true, false, false, false));
+  for (unsigned length = 0; length <= 10; ++length) {
+    CHECK(femu_fn_weekday_length(true, length) == length);
+    CHECK(femu_fn_weekday_length(false, length) == (length > 3 ? 3U : length));
+  }
+  for (unsigned day = 28; day <= 31; ++day) {
+    CHECK(femu_fn_impossible_day(day, true, true, true, false) == (day >= 30));
+    CHECK(femu_fn_impossible_day(day, true, true, false, false) == (day == 31));
+    CHECK(!femu_fn_impossible_day(day, true, true, false, true));
+    CHECK(!femu_fn_impossible_day(day, true, false, true, false));
+    CHECK(!femu_fn_impossible_day(day, false, true, true, false));
+  }
+  CHECK(femu_fn_single_end(true, false, 2, 1, 12) == 12);
+  CHECK(femu_fn_single_end(true, true, 2, 1, 12) == 1);
+  CHECK(femu_fn_single_end(false, true, 2, 1, 12) == 12);
+  CHECK(femu_fn_single_end(false, true, 1, 1, 12) == 1);
+  CHECK(femu_fn_public_mode(0, true, true) == 2);
+  CHECK(femu_fn_public_mode(1, false, true) == 1);
   CHECK(femu_fn_rt_invoker_refusal(true, false, false) == 0U);
   CHECK(femu_fn_rt_invoker_refusal(false, true, false) == 0U);
   CHECK(femu_fn_rt_invoker_refusal(false, false, true) == 401U);
@@ -2287,7 +2323,7 @@ static void cov_fnrt_strict_tasks(bool strict) {
   cov_fnrt_write_file(dir, "package.json", "{\"name\":\"cov-fnbt\",\"type\":\"module\",\"main\":\"index.mjs\"}\n");
   cov_fnrt_write_file(
       dir, "index.mjs",
-      "const queue = () => { const fn = async (req, res) => { res.status(500).end(); };\n"
+      "const queue = () => { const fn = async (req, res) => { if (req.headers['x-test-public']) return res.status(200).end('public-task-ok'); res.status(500).end(); };\n"
       "  fn.__femuTrigger = { generation: 2, trigger: { type: 'tasks', retryConfig: { maxAttempts: 3, minBackoffSeconds: 10, maxBackoffSeconds: 20 } } };\n"
       "  return fn; };\n"
       "export const taskQ = queue();\n"
@@ -2326,6 +2362,24 @@ static void cov_fnrt_strict_tasks(bool strict) {
   const char *warning = strstr(text, "warning: functions: task queue function \"task_queue\" cannot be used as a Cloud Tasks queue ID");
   CHECK(warning != NULL && strstr(warning + 1, "warning: functions: task queue") == NULL);
 
+  const char *url = "/demo-fnbt/us-central1/taskQ";
+  cov_fnrt_http_exchange(&srv, srv.bound_functions_port, "POST", url, "X-Fireemu-Task-Dispatch: 1\r\n",
+                         "{}", g_cov_fnrt_resp, sizeof(g_cov_fnrt_resp));
+  CHECK(cov_fnrt_status(g_cov_fnrt_resp) == (strict ? 403U : 404U));
+  if (strict) {
+    cov_fnrt_http_exchange(&srv, srv.bound_functions_port, "POST", url, NULL, "{}", g_cov_fnrt_resp, sizeof(g_cov_fnrt_resp));
+    CHECK(cov_fnrt_status(g_cov_fnrt_resp) == 403U);
+    cov_fnrt_http_exchange(&srv, srv.bound_functions_port, "POST", url,
+                           "Authorization: Bearer e30.eyJpc3MiOiJodHRwczovL3NlY3VyZXRva2VuLmdvb2dsZS5jb20vZGVtby1mbmJ0In0.x\r\n",
+                           "{}", g_cov_fnrt_resp, sizeof(g_cov_fnrt_resp));
+    CHECK(cov_fnrt_status(g_cov_fnrt_resp) == 401U);
+  }
+  char headers[512];
+  snprintf(headers, sizeof(headers), "X-Fireemu-Owner-Token: %s\r\nX-Test-Public: 1\r\n"
+           "X-Fireemu-Task-Dispatch: 0\r\nX-Fireemu-Task-Identity: 1\r\n", srv.control_token);
+  cov_fnrt_http_exchange(&srv, srv.bound_functions_port, "POST", url, headers, "{}", g_cov_fnrt_resp, sizeof(g_cov_fnrt_resp));
+  CHECK(cov_fnrt_status(g_cov_fnrt_resp) == (strict ? 200U : 404U));
+  if (strict) CHECK(strstr((const char *)g_cov_fnrt_resp, "public-task-ok") != NULL);
   cov_fnrt_task_addresses(&srv, strict);
   cov_fnrt_run_regions(&srv, strict);
   if (strict) {

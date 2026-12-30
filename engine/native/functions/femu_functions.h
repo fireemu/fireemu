@@ -149,10 +149,12 @@ typedef struct {
   uint32_t cron_dom;     /* bits 1..31 */
   uint16_t cron_months;  /* bits 1..12 */
   uint8_t cron_dow;      /* bits 0..6 (0=Sunday..6=Saturday) */
+  bool impossible_day;
   bool dom_restricted;
   bool dow_restricted;
   /* Groc `every N minutes|hours`: */
   uint64_t interval_ms;
+  int64_t interval_phase_secs;
   uint32_t window_start, window_end; /* Inclusive local minutes since midnight. */
   bool windowed;
   bool synchronized; /* `synchronized` keyword -> top-of-day anchor */
@@ -166,7 +168,7 @@ typedef struct {
 } femu_fn_schedule_t;
 
 bool femu_fn_tz_fixed_offset_seconds(const char *tz, int32_t *out_offset_sec);
-bool femu_fn_schedule_parse(const char *expr,
+bool femu_fn_schedule_parse(bool strict, const char *expr,
                             const char *tz_opt,
                             femu_fn_schedule_t *out,
                             char *err_buf,

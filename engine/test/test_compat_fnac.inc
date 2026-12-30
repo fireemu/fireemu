@@ -1405,7 +1405,7 @@ static const char *const kFnacAdminFiles[][2] = {
      "export const observe = callable(false), consume = callable(true);\n"
      "export const replay = http((req, res) => outcome(new AppCheckApiClient().verifyReplayProtection(req.get('x-firebase-appcheck') || 't').then(sub => ({ sub })), res));\n"
      "export const env = http((req, res) => res.status(200).json({ admin: process.env.FIREEMU_APP_CHECK_ADMIN ?? null,\n"
-     "  jwks: process.env.FIREEMU_AUTH_BLOCKING_JWKS ?? null, kept: process.env.FNAC_KEPT ?? null }));\n"},
+     "  url: process.env.FIREEMU_APP_CHECK_JWKS_URL ?? null, jwks: process.env.FIREEMU_AUTH_BLOCKING_JWKS ?? null, kept: process.env.FNAC_KEPT ?? null }));\n"},
 };
 
 static bool fnac_admin_start(femu_server_t *srv, char *fn_dir, size_t cap, bool app_check) {
@@ -1466,7 +1466,10 @@ static FEMU_TEST_NOINLINE void test_compat_fnac_admin_verify_through_runner(void
   char control[160];
   snprintf(control, sizeof(control), "Authorization: Bearer %s\r\n", srv.control_token);
 
-  CHECK(strcmp(fnac_admin_get(&srv, "env", NULL, resp, sizeof(resp)), "{\"admin\":\"1\",\"jwks\":null,\"kept\":\"kept\"}") == 0);
+  char expected_env[192];
+  snprintf(expected_env, sizeof(expected_env),
+           "{\"admin\":\"1\",\"url\":\"http://127.0.0.1:%u/v1/jwks\",\"jwks\":null,\"kept\":\"kept\"}", (unsigned)srv.bound_http_port);
+  CHECK(strcmp(fnac_admin_get(&srv, "env", NULL, resp, sizeof(resp)), expected_env) == 0);
 
   CHECK(ace_call(&srv, srv.bound_http_port, "POST", "/v1/projects/demo-fnac/apps/" FNAC_APP ":exchangeDebugToken", NULL,
                  NULL, "{\"debugToken\":\"" AC_SECRET "\",\"limitedUse\":false}", resp, sizeof(resp)) == 200U);
@@ -1536,7 +1539,7 @@ static FEMU_TEST_NOINLINE void test_compat_fnac_admin_verify_through_runner(void
 
   /* Without App Check: not asked for, nothing patched. */
   if (!fnac_admin_start(&srv, fn_dir, sizeof(fn_dir), false)) return;
-  CHECK(strcmp(fnac_admin_get(&srv, "env", NULL, resp, sizeof(resp)), "{\"admin\":null,\"jwks\":null,\"kept\":\"kept\"}") == 0);
+  CHECK(strcmp(fnac_admin_get(&srv, "env", NULL, resp, sizeof(resp)), "{\"admin\":null,\"url\":null,\"jwks\":null,\"kept\":\"kept\"}") == 0);
   CHECK(strcmp(fnac_admin_get(&srv, "verify", token, resp, sizeof(resp)),
                "{\"ok\":false,\"code\":null,\"message\":\"stock: would fetch Google keys\"}") == 0);
   CHECK(strcmp(fnac_admin_get(&srv, "replay", NULL, resp, sizeof(resp)),

@@ -44,7 +44,9 @@ Read a published version with `?versionNumber=n` and history with `:listVersions
 
 ## Server templates for the Admin SDK
 
-`GET projects/{project}/namespaces/firebase-server/serverRemoteConfig` serves the current server template in the shape the Node Admin SDK reads: conditions in their structured form, parameters without `valueType`, and `version` holding only `versionNumber` and `isLegacy`. Before the first server publish it answers 404 `NOT_FOUND`, which the SDK reports as `remote-config/not-found`. Point the SDK at the control listener with `FIREBASE_REMOTE_CONFIG_URL_BASE` and give it the control token as its access token:
+`GET projects/{project}/namespaces/firebase-server/serverRemoteConfig` serves the current server template in the shape the Node Admin SDK reads: conditions in their structured form, parameters without `valueType`, and `version` holding only `versionNumber` and `isLegacy`. Before the first server publish it answers 404 `NOT_FOUND`, which the SDK reports as `remote-config/not-found`. `fireemu exec` sets `FIREBASE_REMOTE_CONFIG_URL_BASE` to the control listener origin by default. A nested invocation replaces an inherited value matching the outer `FIREEMU_CONTROL_URL` without its trailing `/v1/`. Other overrides, including an empty string, are preserved.
+
+Outside `fireemu exec`, set the origin explicitly. In both cases, use the control token as the SDK access token:
 
 ```js
 process.env.FIREBASE_REMOTE_CONFIG_URL_BASE = new URL(world.endpoints.control.apiBaseUrl).origin;

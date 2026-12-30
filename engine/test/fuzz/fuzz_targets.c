@@ -309,7 +309,8 @@ static int fuzz_one(const uint8_t *data, size_t size) {
       char *expr_c = fuzz_dup_cstr(expr);
       char *tz_c = fuzz_dup_cstr(tz);
       femu_fn_schedule_t sched;
-      if (femu_fn_schedule_parse(expr_c, tz.len > 0U ? tz_c : NULL, &sched, err, sizeof(err))) {
+      for (unsigned strict = 0; strict < 2; ++strict) {
+        if (!femu_fn_schedule_parse(strict != 0, expr_c, tz.len > 0U ? tz_c : NULL, &sched, err, sizeof(err))) continue;
         static const int64_t anchors[] = {0LL, 1767225600000LL, 1143961200000LL, 4102444800000LL};
         for (size_t a = 0; a < sizeof(anchors) / sizeof(anchors[0]); a++) {
           int64_t next_ms = 0;

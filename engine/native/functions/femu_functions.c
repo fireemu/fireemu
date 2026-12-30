@@ -16,6 +16,7 @@
 #include "femu_calendar_zone.h"
 #include "femu_functions_task_lookup.h"
 #include "femu_fn_schedule_limits.h"
+#include "femu_fn_profile.h"
 #include "femu_fn_runtime_policy.h"
 
 #include <ctype.h>
@@ -782,7 +783,7 @@ static bool fn_cron_parse_val(const char *s,
   return false;
 }
 
-static bool fn_cron_parse_field(const char *s,
+static bool fn_cron_parse_field(bool strict, const char *s,
                                 size_t len,
                                 uint32_t min_v,
                                 uint32_t max_v,
@@ -834,7 +835,7 @@ static bool fn_cron_parse_field(const char *s,
           return false;
         }
         lo = v;
-        hi = (step > 1U) ? max_v : v;
+        hi = femu_fn_single_end(strict, range_ptr[0] >= '0' && range_ptr[0] <= '9', step, v, max_v);
       }
     }
 
@@ -1182,7 +1183,7 @@ static bool fn_resolve_tz_rules(const char *tz,
   return false;
 }
 
-bool femu_fn_schedule_parse(const char *expr,
+bool femu_fn_schedule_parse(bool strict, const char *expr,
                             const char *tz_opt,
                             femu_fn_schedule_t *out,
                             char *err_buf,
@@ -1335,9 +1336,14 @@ bool femu_fn_schedule_parse(const char *expr,
 
   /* 3. Expand `@...` macros and `every day|<weekday> HH:MM` / `1,15 of jan,jul HH:MM` into 5-field cron */
   char expanded[256];
+  uint64_t weekdays = 0;
   const char *cron_str = expr;
   size_t cron_len = len;
 
+  if (strict && expr[0] == '@') {
+    fn_set_err(err_buf, err_cap, "The provided schedule or timezone are invalid.");
+    return false;
+  }
   if (fn_ascii_ieq_n(expr, len, "@hourly")) {
     cron_str = "0 * * * *";
     cron_len = strlen(cron_str);
@@ -1364,24 +1370,13 @@ bool femu_fn_schedule_parse(const char *expr,
       fn_set_err(err_buf, err_cap, "unrecognised schedule \"%.*s\"", (int)len, expr);
       return false;
     }
-    char dow_buf[8];
-    if (fn_ascii_ieq_n(w_ptrs[1], w_lens[1], "day")) {
-      strcpy(dow_buf, "*");
-    } else {
-      int matched_dow = -1;
-      for (size_t d = 0U; d < 7U; d++) {
-        if (w_lens[1] >= 3U && fn_ascii_ieq_n(w_ptrs[1], 3U, k_cron_days_short[d])) {
-          matched_dow = (int)d;
-          break;
-        }
-      }
-      if (matched_dow < 0) {
-        fn_set_err(err_buf, err_cap, "unrecognised schedule \"%.*s\"", (int)len, expr);
-        return false;
-      }
-      (void)snprintf(dow_buf, sizeof(dow_buf), "%d", matched_dow);
+    if (!fn_ascii_ieq_n(w_ptrs[1], w_lens[1], "day") &&
+        !fn_parse_name_list(w_ptrs[1], femu_fn_weekday_length(strict, w_lens[1]),
+                            k_cron_days_short, k_cron_days_full, 7U, 0U, &weekdays)) {
+      fn_set_err(err_buf, err_cap, "unrecognised schedule \"%.*s\"", (int)len, expr);
+      return false;
     }
-    int n = snprintf(expanded, sizeof(expanded), "%u %u * * %s", mm, hh, dow_buf);
+    int n = snprintf(expanded, sizeof(expanded), "%u %u * * *", mm, hh);
     if (n <= 0 || (size_t)n >= sizeof(expanded)) {
       fn_set_err(err_buf, err_cap, "unrecognised schedule \"%.*s\"", (int)len, expr);
       return false;
@@ -1430,19 +1425,33 @@ bool femu_fn_schedule_parse(const char *expr,
   bool dom_rest = false;
   bool dow_rest = false;
 
-  if (!fn_cron_parse_field(f_ptrs[0], f_lens[0], 0U, 59U, NULL, 0U, &m_mask, &dummy) ||
-      !fn_cron_parse_field(f_ptrs[1], f_lens[1], 0U, 23U, NULL, 0U, &h_mask, &dummy) ||
-      !fn_cron_parse_field(f_ptrs[2], f_lens[2], 1U, 31U, NULL, 0U, &dom_mask, &dom_rest) ||
-      !fn_cron_parse_field(
+  if (!fn_cron_parse_field(strict, f_ptrs[0], f_lens[0], 0U, 59U, NULL, 0U, &m_mask, &dummy) ||
+      !fn_cron_parse_field(strict, f_ptrs[1], f_lens[1], 0U, 23U, NULL, 0U, &h_mask, &dummy) ||
+      !fn_cron_parse_field(strict, f_ptrs[2], f_lens[2], 1U, 31U, NULL, 0U, &dom_mask, &dom_rest) ||
+      !fn_cron_parse_field(strict,
           f_ptrs[3], f_lens[3], 1U, 12U, k_cron_months_short, 12U, &mon_mask, &dummy) ||
-      !fn_cron_parse_field(
+      !fn_cron_parse_field(strict,
           f_ptrs[4], f_lens[4], 0U, 7U, k_cron_days_short, 7U, &dow_mask, &dow_rest)) {
     fn_set_err(err_buf, err_cap, "cron field out of range in \"%.*s\"", (int)len, expr);
     return false;
   }
 
+  if (weekdays != 0U) {
+    dow_mask = weekdays;
+    dow_rest = true;
+  }
   dow_mask = femu_fn_sunday_zero(dow_mask);
 
+  if (strict && cron_str == expr) {
+    uint32_t day = 0;
+    const uint64_t long_months = 0x15AAU; /* January, March, May, July, August, October, December. */
+    /* Strict numeric n/step denotes n. Keep lists and ranges distinct from a single day. */
+    size_t day_len = femu_fn_find_byte((const uint8_t *)f_ptrs[2], 0U, f_lens[2], '/');
+    bool numeric_months = femu_fn_numeric_month_end((const uint8_t *)f_ptrs[3], f_lens[3]) == f_lens[3];
+    out->impossible_day = !memchr(f_ptrs[2], ',', f_lens[2]) &&
+        femu_fn_digits_u32((const uint8_t *)f_ptrs[2], day_len, &day) &&
+        femu_fn_impossible_day(day, numeric_months, !dow_rest, mon_mask == 4U, (mon_mask & long_months) != 0U);
+  }
   out->kind = FEMU_FN_SCHED_CRON;
   out->cron_minutes = m_mask;
   out->cron_hours = (uint32_t)h_mask;
@@ -1560,6 +1569,12 @@ bool femu_fn_schedule_next_after(const femu_fn_schedule_t *sched,
   int64_t after_secs = femu_fn_div_euclid(after_epoch_ms, 1000);
 
   if (sched->kind == FEMU_FN_SCHED_INTERVAL && !sched->windowed) {
+    if (sched->interval_phase_secs != 0) {
+      int64_t period = (int64_t)(sched->interval_ms / 1000U);
+      if (sched->interval_phase_secs < 0 || sched->interval_phase_secs >= period || period > 9223372036854775LL) return false;
+      int64_t elapsed = femu_fn_rem_euclid(after_secs - sched->interval_phase_secs, period);
+      return femu_fn_seconds_ms(femu_fn_period_next(after_secs, period, elapsed), out_next_ms);
+    }
     int64_t next_secs = 0;
     if (!femu_fn_interval_next(after_secs, sched->interval_ms, &next_secs)) return false;
     *out_next_ms = next_secs * 1000LL;
@@ -2312,6 +2327,17 @@ bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
         def->kind = FEMU_FN_TRIG_ALERT;
         def->alert_has_app = app != NULL;
       } else {
+        uint8_t refused = femu_fn_refused_filter(strict, strcmp(channel, "google") == 0,
+                                                 fn_jget(filters, "source") != NULL, fn_jget(filters, "subject") != NULL);
+        if (refused) {
+          static const char *const attrs[] = {"", "source", "subject"};
+          const char *attr = attrs[refused];
+          fn_set_err(err_buf, err_cap, "manifest: function \"%s\": Cloud Functions refuses this Eventarc trigger (HTTP 400): "
+                     "Validation failed for trigger projects/<project>/locations/%s/triggers/<trigger-id>: "
+                     "The request was invalid: invalid filter '%s' in trigger.event_filters: filter '%s' is not allowed for this trigger",
+                     def->name, def->region, attr, attr);
+          goto fail;
+        }
         def->kind = FEMU_FN_TRIG_EVENTARC;
         snprintf(def->eventarc_event_type, sizeof(def->eventarc_event_type), "%s", event);
         snprintf(def->eventarc_channel, sizeof(def->eventarc_channel), "%s", channel);
@@ -2378,8 +2404,17 @@ bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
       } else {
         fn_copy_cstr(def->schedule_tz, sizeof(def->schedule_tz), "UTC", 3U);
       }
-      if (!femu_fn_schedule_parse(
-              def->schedule_expr, def->schedule_tz, &def->schedule, err_buf, err_cap)) {
+      femu_fn_schedule_t *schedule = &def->schedule;
+      bool parsed = femu_fn_schedule_parse(strict, def->schedule_expr, def->schedule_tz, schedule, err_buf, err_cap);
+      if (strict && parsed && schedule->kind == FEMU_FN_SCHED_INTERVAL && !schedule->windowed) {
+        int64_t minute = femu_fn_div_euclid(anchor_now_ms, 60000);
+        schedule->interval_phase_secs = femu_fn_rem_euclid(minute * 60, (int64_t)(schedule->interval_ms / 1000U));
+      }
+      int64_t first;
+      if (!parsed || (strict && !femu_fn_schedule_next_after(schedule, anchor_now_ms, &first))) {
+        static const char *const errors[] = {"Cannot find next schedule time.", "The provided schedule or timezone are invalid."};
+        if (strict) fn_set_err(err_buf, err_cap, "manifest: function \"%s\": schedule: %s", def->name,
+                               errors[!parsed || schedule->impossible_day]);
         goto fail;
       }
       if (refusal == NULL) {
@@ -2387,9 +2422,13 @@ bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
         const femu_fn_schedule_retry_t retry = def->schedule_retry;
         const uint8_t reason = femu_fn_schedule_refusal(strict, retry.retry_count, isfinite(seconds) && trunc(seconds) != seconds,
                                                        retry.min_backoff_seconds, retry.max_backoff_seconds);
-        if (reason == 1U) refusal = "invalid retry count. The retry_count must be a positive integer less than 5: invalid argument";
-        if (reason == 2U) refusal = "retryConfig.max_retry_duration.nanos cannot be set: invalid argument";
-        if (reason == 3U) refusal = "retryConfig.min_backoff_duration must be less than or equal to retryConfig.max_backoff_duration: invalid argument";
+        static const char *const reasons[] = {
+          NULL,
+          "invalid retry count. The retry_count must be a positive integer less than 5: invalid argument",
+          "retryConfig.max_retry_duration.nanos cannot be set: invalid argument",
+          "retryConfig.min_backoff_duration must be less than or equal to retryConfig.max_backoff_duration: invalid argument"
+        };
+        refusal = reasons[reason];
         refused_index = reg->count;
       }
       def->has_last_scheduled = true;

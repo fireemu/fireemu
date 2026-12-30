@@ -141,6 +141,20 @@ class Hints(unittest.TestCase):
                     self.assertEqual(json.loads(body)["entries"]["x"], "fallback")
                     self.assertEqual((self.root / "up.log").read_text().count("Server Template"), expected, expression)
 
+    def test_exec_remote_config_url(self):
+        key = "FIREBASE_REMOTE_CONFIG_URL_BASE"
+        probe = "import json, os; print(json.dumps([os.environ['FIREEMU_CONTROL_URL'], os.environ['FIREBASE_REMOTE_CONFIG_URL_BASE']]))"
+        outer = "http://127.0.0.1:12345"
+        self.env["FIREEMU_CONTROL_URL"] = outer + "/v1/"
+        for override in (None, "", "http://example.invalid", outer):
+            with self.subTest(override=override):
+                if override is not None:
+                    self.env[key] = override
+                result = self.cli("exec", "--only", "auth", "--project", "demo-dx", *PORTS,
+                                  "--log-verbosity", "quiet", "--", sys.executable, "-c", probe)
+                control, actual = json.loads(result.stdout)
+                self.assertEqual(actual, control.removesuffix("/v1/") if override in (None, outer) else override)
+
     def test_exec_environment_help(self):
         page = self.cli("exec", "--help").stdout
         for key in ("FIRESTORE", "FIREBASE_AUTH", "FIREBASE_STORAGE", "FIREBASE_DATABASE", "PUBSUB"):

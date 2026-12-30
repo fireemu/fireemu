@@ -132,6 +132,7 @@ class RunnerRouter:
         environ.pop("HTTP_X_FIREEMU_CREDENTIAL_VERIFIED", None)
         environ.pop("HTTP_X_FIREEMU_APPCHECK_VERIFIED", None)
         environ.pop("HTTP_X_FIREEMU_INVOCATION_ID", None)
+        environ.pop("HTTP_X_FIREEMU_TASK_DISPATCH", None)
         parts = environ.get("PATH_INFO", "").split("/")
         # ["", project, region, name, *rest]
         if len(parts) < 4 or parts[0] != "" or parts[1] != self._project:

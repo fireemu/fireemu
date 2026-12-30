@@ -8,6 +8,12 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+### Fixed
+
+- **Strict Functions Task Queue & Eventarc**: Strict Functions now routes authorized Task Queue public URL requests to the handler (returning 403/401 for unauthorized callers) and rejects custom Eventarc channel filters on `source` or `subject`.
+- **Strict Cloud Scheduler Calendar Rules**: Strict scheduling now rejects unsupported `@` macros, truncated weekday names, impossible calendar dates, and DST spring-forward-only times, evaluates single-value cron steps (`5/15`) per production, and anchors `every N minutes/hours` intervals to registration minute.
+- **Node App Check JWKS & `fireemu exec` Remote Config URL**: Node.js Functions receive `FIREEMU_APP_CHECK_JWKS_URL`, and `fireemu exec` exports `FIREBASE_REMOTE_CONFIG_URL_BASE` (updating auto-populated values for nested `exec` while preserving explicit overrides).
+
 ## [1.5.0] - 2026-12-29
 
 ### Added
