@@ -1,0 +1,38 @@
+{
+  "observedAt": "2026-12-31",
+  "project": "<PROJECT_ID>",
+  "bucket": "<BUCKET>",
+  "rounds": 2,
+  "roundDiff": 0,
+  "summary": "Production GCS JSON API vs Firebase Storage v0 resumable upload behavior for a 262145-byte (non-multiple > 256 KiB) non-final chunk.",
+  "cases": {
+    "gcs_json_262145": {
+      "request": "PUT <upload_uri> Content-Range: bytes 0-262144/300000 (262145 bytes)",
+      "put_262145": {
+        "status": 308,
+        "range": "bytes=0-262143",
+        "body": ""
+      },
+      "probe_after": {
+        "status": 308,
+        "range": "bytes=0-262143",
+        "body": ""
+      },
+      "cancel_status": 499
+    },
+    "firebase_v0_262145": {
+      "request": "POST <upload_uri> X-Goog-Upload-Command: upload X-Goog-Upload-Offset: 0 (262145 bytes)",
+      "upload_262145": {
+        "status": 400,
+        "body": "The client sent 262145 bytes, which is not a multiple of the 262144 byte chunk granularity."
+      },
+      "query_after": {
+        "status": 200,
+        "x-goog-upload-status": "active",
+        "x-goog-upload-size-received": "262144",
+        "x-goog-upload-chunk-granularity": "262144"
+      },
+      "cancel_status": 200
+    }
+  }
+}
