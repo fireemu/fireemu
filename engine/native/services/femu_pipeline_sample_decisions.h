@@ -52,19 +52,18 @@ static inline size_t femu_sample_message(bool expected, size_t label, size_t act
   return size + label;
 }
 
-/* Non-vector fields are refused in strict mode. Both modes skip incompatible dimensions. */
-static inline uint32_t femu_sample_candidate(bool vector, bool strict, size_t dimensions, size_t query)
-  _ensures(return == (!vector ? (strict ? 1 : 2) : dimensions != query ? 2 : 0))
+/* Skip missing, non-vector and dimensionally incompatible fields. */
+static inline bool femu_sample_candidate(bool vector, size_t dimensions, size_t query)
+  _ensures(return == (vector && dimensions == query))
 {
-  if (!vector) return strict ? 1U : 2U;
-  return dimensions == query ? 0U : 2U;
+  return vector && dimensions == query;
 }
 
-static inline uint32_t femu_sample_measure(bool dot, bool cosine, bool euclidean, size_t arguments, size_t alias, bool vector)
-  _ensures(return == (!dot && !cosine && !euclidean ? 1 : arguments != 3 || !alias || !vector ? 2 : 0))
+static inline uint32_t femu_sample_measure(bool dot, bool cosine, bool euclidean, size_t arguments, bool vector)
+  _ensures(return == (!dot && !cosine && !euclidean ? 1 : arguments != 3 || !vector ? 2 : 0))
 {
   if (!dot && !cosine && !euclidean) return 1U;
-  return arguments != 3U || !alias || !vector ? 2U : 0U;
+  return arguments != 3U || !vector ? 2U : 0U;
 }
 
 #endif

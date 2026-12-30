@@ -10,6 +10,7 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ### Added
 
+- **Enterprise Firestore Pipelines (`let` + `scalar` & Parity Fixes)**: Restored `let` bindings and correlated `scalar` subqueries (with per-scalar scan caching and a 65,536-unit work cap), added `__create_time__` / `__update_time__` field references, made `find_nearest` `limit` and `distance_field` optional, rejected `options.index_mode` with 400, returned `null` for `length`/`reverse`/`vector_length` on missing/null inputs, and aligned `unnest` `index_field` and `replace_with` non-map behavior with recorded production responses.
 - **Compressed gRPC Requests**: Accepted `grpc-encoding: gzip` request messages on unary and streaming calls, with the decompressed size held to the 11 MiB Firestore request limit. Unsupported or repeated `grpc-encoding` headers are refused with `UNIMPLEMENTED`, and running out of memory is reported apart from exceeding the limit.
 - **Session Control API for Text Indexes**: Added `/v1/sessions/{session}/firestore/text-indexes` to create, load, list, read and delete Enterprise text indexes and to drive their builds (`:failBuild`, `:repair`, `:advanceBackfill`, `:completeBackfill`). Definitions and build state follow the session's reset, snapshots and deletion and outlive edits of `firestore.indexFile`, and a duplicate definition is reported in `warnings`.
 

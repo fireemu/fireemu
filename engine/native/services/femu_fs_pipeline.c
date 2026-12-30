@@ -117,7 +117,7 @@ bool femu_pipeline_extended(const Json *stages) {
     const Json *step = at(stages, i);
     femu_slice_t name = str(step, "name");
     uint32_t step_kind = is(name, "sort") ? 1U : is(name, "remove_fields") ? 2U : is(name, "select") ? 3U : 0U;
-    if (!step_kind && (is(name, "where") || is(name, "add_fields") || is(name, "aggregate") ||
+    if (!step_kind && (is(name, "where") || is(name, "let") || is(name, "add_fields") || is(name, "aggregate") ||
                        is(name, "distinct") || is(name, "unnest") || is(name, "replace_with") ||
                        is(name, "sample") || is(name, "union") || is(name, "find_nearest") || is(name, "search"))) return true;
     uint32_t action = femu_expr_stage(step_kind, sorted, selected, removed);
@@ -131,6 +131,7 @@ bool femu_pipeline_extended(const Json *stages) {
         const femu_json_member_t *item = &fields->u.object_val.members[j];
         const Json *v = femu_pipeline_get(item->value, "fieldReferenceValue");
         femu_slice_t path = v && v->kind == FEMU_JSON_STRING ? v->u.str_val : (femu_slice_t){0};
+        if (is(path, "__create_time__") || is(path, "__update_time__")) return true;
         if (femu_expr_projection(femu_alias_name_kind(item->key.ptr, item->key.len),
                                  femu_alias_name_kind(path.ptr, path.len), v != NULL)) return true;
       }
@@ -1393,6 +1394,7 @@ static const Json *operand_member(const Json *expr, const char *key, const char 
   return femu_eval_member(member->value->kind == FEMU_JSON_NULL, is(member->key, key), is(member->key, alias)) ? member->value : NULL;
 }
 
+static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n, unsigned depth);
 static Error eval(const Env *env, const Row *row, const Json *expr, unsigned depth, Value *out, bool *missing);
 
 static Error eval_logic(const Env *env, const Row *row, femu_slice_t op, const Json *args, unsigned depth, Value *out) {
@@ -1410,7 +1412,7 @@ static Error eval_logic(const Env *env, const Row *row, femu_slice_t op, const J
     bool absent;
     Error rc = eval(&inner, row, at(args, i), depth + 1, &value, &absent);
     if (rc != FEMU_SVC_OK) {
-      uint32_t action = femu_logic_error(rc == OOM, env->strict, exclusive, failure != FEMU_SVC_OK);
+      uint32_t action = femu_logic_error(rc == OOM || rc == FEMU_SVC_ERR_RESOURCE_EXHAUSTED, rc == FEMU_SVC_ERR_PERMISSION_DENIED, env->strict, exclusive, failure != FEMU_SVC_OK);
       if (action == 1U) return rc;
       if (action == 2U) failure = rc;
       inner.detail = &ignored_detail;
@@ -1436,24 +1438,26 @@ static Error eval_logic(const Env *env, const Row *row, femu_slice_t op, const J
   return FEMU_SVC_OK;
 }
 
-static Error eval(const Env *env, const Row *row, const Json *expr, unsigned depth, Value *out, bool *missing) {
-  *missing = false;
-  *out = (Value){0};
-  if (!expr || depth > 32) return INVALID;
-  const Json *variable = operand_member(expr, "variableReferenceValue", "variable_reference_value");
+static Error eval_reference(const Env *env, const Row *row, const Json *variable, const Json *field, Value *out, bool *missing) {
   if (variable) {
     femu_slice_t name = variable->kind == FEMU_JSON_STRING ? variable->u.str_val : (femu_slice_t){0};
     for (const Binding *binding = env->binding; binding; binding = binding->outer) {
       if (femu_slice_eq(name, binding->name)) { *out = binding->value; return FEMU_SVC_OK; }
     }
+    for (const Binding *binding = row->pipeline_vars; binding; binding = binding->outer) {
+      if (femu_slice_eq(name, binding->name)) { *out = binding->value; return FEMU_SVC_OK; }
+    }
     *missing = true;
     return FEMU_SVC_OK;
   }
-  const Json *field = operand_member(expr, "fieldReferenceValue", "field_reference_value");
   femu_slice_t path = field && field->kind == FEMU_JSON_STRING ? field->u.str_val : (femu_slice_t){0};
   if (path.len) {
     if (femu_alias_name_kind(path.ptr, path.len) && row->name.len) {
       *out = (Value){.kind = FEMU_VAL_REFERENCE, .u.slice_val = row->name};
+      return FEMU_SVC_OK;
+    }
+    if (row->name.len && !row->omit_timestamps && (is(path, "__create_time__") || is(path, "__update_time__"))) {
+      *out = (Value){.kind = FEMU_VAL_TIMESTAMP, .u.timestamp_val = is(path, "__create_time__") ? row->create_time : row->update_time};
       return FEMU_SVC_OK;
     }
     const Value *v = env->lookup(&row->fields_map, path);
@@ -1461,6 +1465,50 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
     else *missing = true;
     return FEMU_SVC_OK;
   }
+  return INVALID;
+}
+
+static Error eval_scalar(const Env *env, const Row *row, const Json *args, Value *out) {
+  if (!env->allow_subquery) return FEMU_SVC_ERR_PERMISSION_DENIED;
+  const Json *steps = femu_pipeline_get(femu_pipeline_get(at(args, 0), "pipelineValue"), "stages");
+  femu_scalar_plan_t *plan = env->scalars;
+  while (plan && plan->stages != steps) plan = plan->next;
+  if (!plan || !env->scan || !env->scalar_remaining) return INVALID;
+  if (!*env->scalar_remaining) return FEMU_SVC_ERR_RESOURCE_EXHAUSTED;
+  if (!plan->scanned) {
+    TRY(env->scan(env->source, at(steps, 0), &plan->source, &plan->count));
+    plan->scanned = true;
+  }
+  size_t count = plan->count;
+  if (!femu_group_scalar_fits(*env->scalar_remaining, count)) return FEMU_SVC_ERR_RESOURCE_EXHAUSTED;
+  *env->scalar_remaining -= count + 1U;
+  if (count && !plan->work) {
+    plan->work = femu_arena_calloc(env->arena, count, sizeof(Row));
+    if (!plan->work) return OOM;
+  }
+  Row *results = plan->work;
+  if (count) memcpy(results, plan->source, count * sizeof(Row));
+  /* Callback bindings stay in the environment and precede the outer row's let bindings. */
+  for (size_t i = 0; i < count; ++i) results[i].pipeline_vars = row->pipeline_vars;
+  Env nested = *env;
+  nested.allow_subquery = false;
+  const struct fs_pipeline_order *cursor = plan->orders;
+  nested.sort_cursor = &cursor;
+  TRY(transform(&nested, steps, &results, &count, 1));
+  if (count > 1) return invalid(env, "Subpipeline returned multiple results.");
+  if (count && results->fields_map.u.map_val.count) *out = *results->fields_map.u.map_val.entries[0].value;
+  else if (count && results->name.len) *out = (Value){.kind = FEMU_VAL_REFERENCE, .u.slice_val = results->name};
+  else out->kind = FEMU_VAL_NULL;
+  return FEMU_SVC_OK;
+}
+
+static Error eval(const Env *env, const Row *row, const Json *expr, unsigned depth, Value *out, bool *missing) {
+  *missing = false;
+  *out = (Value){0};
+  if (!expr || depth > 32) return INVALID;
+  const Json *variable = operand_member(expr, "variableReferenceValue", "variable_reference_value");
+  const Json *field = operand_member(expr, "fieldReferenceValue", "field_reference_value");
+  if (variable || field) return eval_reference(env, row, variable, field, out, missing);
   const Json *fn = operand_member(expr, "functionValue", "function_value");
   if (!fn) {
     bool oom = false;
@@ -1470,6 +1518,7 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
   const Json *args = femu_pipeline_get(fn, "args");
   femu_slice_t op = str(fn, "name");
   size_t n = length(args);
+  if (is(op, "scalar")) return eval_scalar(env, row, args, out);
   if (is(op, "score")) return invalid(env, "The 'score' function can only be used in the search(...) stage.");
   if (!n && is(op, "current_timestamp")) {
     *out = (Value){.kind = FEMU_VAL_TIMESTAMP, .u.timestamp_val = env->now};
@@ -1567,6 +1616,10 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
   if (n >= 2 && (is(op, "and") || is(op, "or") || is(op, "xor") || is(op, "nor")))
     return eval_logic(env, row, op, args, depth, out);
   TRY(eval(env, row, at(args, 0), depth + 1, &a, &absent));
+  if (n == 1 && (absent || a.kind == FEMU_VAL_NULL) && (is(op, "length") || is(op, "reverse") || is(op, "vector_length"))) {
+    out->kind = FEMU_VAL_NULL;
+    return FEMU_SVC_OK;
+  }
   const Signature *sig = signature(op);
   bool variadic = is(op, "map_set") || is(op, "concat") || is(op, "array_concat") || is(op, "string_concat") || is(op, "map_merge") || is(op, "map_remove");
   Value checked[3] = {a};
@@ -1863,7 +1916,7 @@ static bool constant_operand(const Json *expr, unsigned depth) {
   const Json *fn = femu_pipeline_get(expr, "functionValue");
   if (!fn) return true;
   femu_slice_t op = str(fn, "name");
-  if (is(op, "current_document") || is(op, "current_timestamp") || is(op, "rand") || is(op, "autogen_document_id") ||
+  if (is(op, "scalar") || is(op, "current_document") || is(op, "current_timestamp") || is(op, "rand") || is(op, "autogen_document_id") ||
       is(op, "array_filter") || is(op, "array_transform")) return false;
   const Signature *sig = signature(op);
   if (sig && !femu_policy_constant(sig->policy)) return false;
@@ -2101,7 +2154,11 @@ static Error expand(const Env *env, const Json *args, const Json *options, Row *
     bool missing;
     TRY(eval(env, &(*rows)[i], at(args, 0), 0, &values[i], &missing));
     uint32_t action = femu_group_expand(values[i].kind == FEMU_VAL_ARRAY, index.len != 0U, missing);
-    if (action == 1U) return unobserved(env, "unnest: index for a non-array value is unobserved; this behavior is not observed locally");
+    if (action == 1U) {
+      Value null_index = {.kind = FEMU_VAL_NULL};
+      TRY(env->assign(&(*rows)[i].fields_map, index, &null_index, env->arena));
+      action = missing ? 2U : 3U;
+    }
     if (action == 2U) TRY(env->assign(&(*rows)[i].fields_map, alias, NULL, env->arena));
     else if (action == 3U) TRY(env->assign(&(*rows)[i].fields_map, alias, values + i, env->arena));
     size_t width = values[i].kind == FEMU_VAL_ARRAY ? values[i].u.array_val.count : 1;
@@ -2236,14 +2293,14 @@ static Error nearest(const Env *env, const Json *args, const Json *options, Row 
   size_t limit;
   TRY(literal(env, at(args, 1), &query));
   if (query.kind != FEMU_VAL_VECTOR) return unobserved(env, "this nearest vector form is not observed locally");
-  if (!femu_pipeline_get(options, "limit")) return unobserved(env, "nearest without an observed limit is unsupported locally");
-  TRY(amount(env, femu_pipeline_get(options, "limit"), &limit));
-  if (!femu_pipeline_get(femu_pipeline_get(options, "distance_field"), "fieldReferenceValue"))
-    return unobserved(env, "nearest without an observed distance field is unsupported locally");
-  femu_slice_t alias = str(femu_pipeline_get(options, "distance_field"), "fieldReferenceValue");
+  limit = *n;
+  if (femu_pipeline_get(options, "limit")) TRY(amount(env, femu_pipeline_get(options, "limit"), &limit));
+  const Json *distance = femu_pipeline_get(options, "distance_field");
+  femu_slice_t alias = str(distance, "fieldReferenceValue");
+  if (distance && !alias.len) return INVALID;
   femu_slice_t measure = str(at(args, 2), "stringValue");
   bool dot = is(measure, "dot_product"), cosine = is(measure, "cosine");
-  uint32_t fault = femu_sample_measure(dot, cosine, is(measure, "euclidean"), length(args), alias.len, query.kind == FEMU_VAL_VECTOR);
+  uint32_t fault = femu_sample_measure(dot, cosine, is(measure, "euclidean"), length(args), query.kind == FEMU_VAL_VECTOR);
   if (fault) return fault == 1U ? UNSUPPORTED : INVALID;
   if (!*n) return FEMU_SVC_OK;
   Ranked *ranked = femu_arena_calloc(env->arena, *n, sizeof(*ranked));
@@ -2254,9 +2311,7 @@ static Error nearest(const Env *env, const Json *args, const Json *options, Row 
     bool missing;
     TRY(eval(env, &rows[i], at(args, 0), 0, &v, &missing));
     bool vector = v.kind == FEMU_VAL_VECTOR;
-    uint32_t candidate = femu_sample_candidate(vector, env->strict, vector ? v.u.vector_val.count : 0U, query.u.vector_val.count);
-    if (candidate == 1U) return unobserved(env, "find_nearest: non-vector field; this behavior is not observed locally");
-    if (candidate == 2U) continue;
+    if (!femu_sample_candidate(vector, vector ? v.u.vector_val.count : 0U, query.u.vector_val.count)) continue;
     const double *x = v.u.vector_val.dims, *y = query.u.vector_val.dims;
     double d;
     bool defined = has_direction(&v) && has_direction(&query) &&
@@ -2273,7 +2328,7 @@ static Error nearest(const Env *env, const Json *args, const Json *options, Row 
   for (size_t i = 0; i < *n; ++i) {
     rows[i] = ranked[i].row;
     Value distance = real(dot ? -ranked[i].rank : ranked[i].rank);
-    TRY(env->assign(&rows[i].fields_map, alias, &distance, env->arena));
+    if (alias.len) TRY(env->assign(&rows[i].fields_map, alias, &distance, env->arena));
   }
   return FEMU_SVC_OK;
 }
@@ -2857,8 +2912,6 @@ static Error search(const Env *env, const Json *options, femu_slice_t text, Row 
   return FEMU_SVC_OK;
 }
 
-static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n, unsigned depth);
-
 static Error append_branch(const Env *env, const Json *stages, Row **rows, size_t *n, unsigned depth) {
   if (depth >= FEMU_PIPELINE_UNION_DEPTH) return UNSUPPORTED;
   Row *other = NULL;
@@ -2948,6 +3001,52 @@ static Error search_stage(const Env *env, const Json *step, Row **rows, size_t *
   return FEMU_SVC_OK;
 }
 
+static Error apply_projection(const Env *env, femu_slice_t op, const Json *args, Row *rows, size_t n) {
+  const Json *arg = at(args, 0);
+  bool select = is(op, "select");
+  const Json *fields = aliases(arg);
+  size_t width = fields ? fields->u.object_val.count : 0;
+  if (length(args) != 1 || !width || !femu_group_projection(fields != NULL, width)) return INVALID;
+  /* Evaluate aliases in wire order without changing the parser's sorted lookup table. */
+  Json projection = *fields;
+  femu_json_member_t ordered[64];
+  if (env->source && select && width > 1U && width <= 64U) {
+    memcpy(ordered, fields->u.object_val.members, width * sizeof(*ordered));
+    qsort(ordered, width, sizeof(*ordered), femu_json_parsed_member_source_cmp);
+    projection.u.object_val.members = ordered;
+    fields = &projection;
+  }
+  for (size_t i = 0; i < n; ++i) {
+    Row *r = &rows[i];
+    if (is(op, "let")) {
+      const Binding *head = r->pipeline_vars ? r->pipeline_vars : env->binding;
+      for (size_t j = 0; j < fields->u.object_val.count; ++j) {
+        const femu_json_member_t *entry = &fields->u.object_val.members[j];
+        Binding *binding = femu_arena_calloc(env->arena, 1, sizeof(*binding));
+        if (!binding) return OOM;
+        bool missing;
+        TRY(eval(env, r, entry->value, 0, &binding->value, &missing));
+        if (missing) binding->value.kind = FEMU_VAL_NULL;
+        binding->name = entry->key;
+        binding->outer = head;
+        head = binding;
+      }
+      r->pipeline_vars = head;
+      continue;
+    }
+    Value map = select ? (Value){.kind = FEMU_VAL_MAP} : r->fields_map;
+    TRY(project(env, r, fields, NULL, select, &map));
+    if (select) {
+      femu_slice_t name = {0};
+      for (size_t j = 0; j < fields->u.object_val.count; ++j)
+        if (identity_name(&fields->u.object_val.members[j])) name = r->name;
+      *r = (Row){.name = name, .omit_timestamps = true, .pipeline_vars = r->pipeline_vars};
+    }
+    r->fields_map = map;
+  }
+  return FEMU_SVC_OK;
+}
+
 static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n, unsigned depth) {
   uint64_t seed = 0;
   bool started = false;
@@ -2994,32 +3093,8 @@ static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n
         for (size_t i = 0; i < *n; ++i) if (!env->remove(&(*rows)[i], path, env->arena))
           return env->arena->allocation_failed ? FEMU_SVC_ERR_OOM : INVALID;
       }
-    } else if (is(op, "select") || is(op, "add_fields")) {
-      bool select = is(op, "select");
-      const Json *fields = aliases(arg);
-      size_t width = fields ? fields->u.object_val.count : 0;
-      if (length(args) != 1 || !width || !femu_group_projection(fields != NULL, width)) return INVALID;
-      /* Evaluate aliases in wire order without changing the parser's sorted lookup table. */
-      Json projection = *fields;
-      femu_json_member_t ordered[64];
-      if (env->source && select && width > 1U && width <= 64U) {
-        memcpy(ordered, fields->u.object_val.members, width * sizeof(*ordered));
-        qsort(ordered, width, sizeof(*ordered), femu_json_parsed_member_source_cmp);
-        projection.u.object_val.members = ordered;
-        fields = &projection;
-      }
-      for (size_t i = 0; i < *n; ++i) {
-        Row *r = &(*rows)[i];
-        Value map = select ? (Value){.kind = FEMU_VAL_MAP} : r->fields_map;
-        TRY(project(env, r, fields, NULL, select, &map));
-        if (select) {
-          femu_slice_t name = {0};
-          for (size_t j = 0; j < fields->u.object_val.count; ++j)
-            if (identity_name(&fields->u.object_val.members[j])) name = r->name;
-          *r = (Row){.name = name, .omit_timestamps = true};
-        }
-        r->fields_map = map;
-      }
+    } else if (is(op, "let") || is(op, "select") || is(op, "add_fields")) {
+      TRY(apply_projection(env, op, args, *rows, *n));
     } else if (is(op, "where")) {
       if (length(args) != 1) return INVALID;
       size_t kept = 0;
@@ -3049,8 +3124,9 @@ static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n
         Value map;
         bool missing;
         TRY(eval(env, row, arg, 0, &map, &missing));
+        if (replacement == 1U && (missing || map.kind != FEMU_VAL_MAP)) map = (Value){.kind = FEMU_VAL_MAP};
         if (map.kind != FEMU_VAL_MAP) return unobserved(env, "replace_with: non-map replacement; this behavior is not observed locally");
-        if (replacement == 1U) *row = (Row){.fields_map = map};
+        if (replacement == 1U) *row = (Row){.fields_map = map, .pipeline_vars = row->pipeline_vars};
         else for (size_t j = 0; j < map.u.map_val.count; ++j) {
           const femu_map_entry_t *entry = &map.u.map_val.entries[j];
           if (replacement == 2U && has_key(&row->fields_map, entry->key)) continue;

@@ -190,7 +190,7 @@
         "source": "crates/fireemu-adapter-grpc/src/pipeline_regex/production_rows.json"
       },
       "test/data/firestore/pipeline.tsv": {
-        "sha256": "43c34d9d2eaa59d1d5f08bffc4c0899361b5b67b1ca8f3f5f96aeeb38ce5c54a"
+        "sha256": "13f1a22ffd81bd2bdfa4197933800c9c045eee29fd660b5153535dff6ff6c97f"
       },
       "test/data/pubsub/grpc-oracle.json": {
         "sha256": "22af6e4930248497366360e346fbe6c92c356150814d47cb355a23b3bad0cec1"

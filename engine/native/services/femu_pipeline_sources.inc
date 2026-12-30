@@ -190,7 +190,7 @@ static bool fs_source_registry(fs_check_t *c, const femu_json_val_t *stage, cons
         c->strict && !c->grpc ? "; this text is not observed locally" : NULL, c->status, c->reason, c->ct, c->out);
   }
   if (fs_pipeline_empty_options(stage, fs_jget(stage, "args") ? 2U : 1U)) return false;
-  const femu_json_member_t *bad = fs_pipeline_bad_option(fs_pipeline_member(stage, "options", NULL), false);
+  const femu_json_member_t *bad = fs_pipeline_bad_option(fs_pipeline_member(stage, "options", NULL));
   if (!bad) return fs_check_error(c, FEMU_SVC_ERR_UNIMPLEMENTED);
   if (!collection && !c->strict) return fs_check_unsupported(c, database ? "pipeline stage \"database\" is unsupported locally" :
       fs_stage_is(op->u.str_val, "documents") ? "pipeline stage \"documents\" is unsupported locally" :
