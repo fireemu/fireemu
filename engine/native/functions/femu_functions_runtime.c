@@ -45,6 +45,7 @@
 #include "femu_functions_event_trace.h"
 #include "femu_fn_node_start.h"
 #include "femu_fn_runtime_rules.h"
+#include "femu_fn_profile.h"
 #include "femu_diagnostic_policy.h"
 #include "femu_diagnostic.h"
 #include "femu_fn_runtime_policy.h"
@@ -1332,10 +1333,10 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
   if (femu_appcheck_is_served(rt->srv->services.appcheck)) {
     /* The daemon owns the question and the answer; the runner only asks (reference `functions.rs`, and
      * `tools/runner-node/femu_admin_app_check.mjs`). Without App Check there are no tokens of this daemon to verify. */
+    const char *host = femu_server_connect_host(rt->srv->bind_hosts.auth, host_buf);
+    snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_APP_CHECK_JWKS_URL=http://%s:%u/v1/jwks", host, rt->srv->bound_http_port);
     if (rt->is_python) {
-      const char *host = femu_server_connect_host(rt->srv->bind_hosts.auth, host_buf);
       snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_APP_CHECK_EMULATOR_HOST=%s:%u", host, rt->srv->bound_http_port);
-      snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_APP_CHECK_JWKS_URL=http://%s:%u/v1/jwks", host, rt->srv->bound_http_port);
     } else {
       snprintf(fixed_vars[n_fixed++], 512U, "FIREEMU_APP_CHECK_ADMIN=1");
     }
@@ -2672,8 +2673,13 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
                 const femu_fn_def_t *prev = femu_fn_registry_find(&rt->registry, next_reg.defs[ni].name,
                                                                    next_reg.defs[ni].region);
                 if (prev && prev->kind == FEMU_FN_TRIG_SCHEDULE && prev->has_last_scheduled) {
+                  bool same = strcmp(next_reg.defs[ni].schedule_expr, prev->schedule_expr) == 0;
                   next_reg.defs[ni].has_last_scheduled = true;
-                  next_reg.defs[ni].last_scheduled_ms = prev->last_scheduled_ms;
+                  next_reg.defs[ni].last_scheduled_ms = femu_fn_reload_time(
+                      same, prev->last_scheduled_ms, next_reg.defs[ni].last_scheduled_ms);
+                  next_reg.defs[ni].schedule.interval_phase_secs = femu_fn_reload_time(
+                      same,
+                      prev->schedule.interval_phase_secs, next_reg.defs[ni].schedule.interval_phase_secs);
                 }
               }
             }

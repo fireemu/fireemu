@@ -13,12 +13,13 @@ void proof_fn_runtime_registry(void) {
   femu_server_t srv;
   rt.srv = &srv;
   rt.hello_received = nondet_bool();
+  rt.recovering = nondet_bool();
   rt.shutting_down = nondet_bool();
   srv.stop_requested = nondet_bool();
   assert(femu_fn_runtime_registry(&rt) == &rt.registry);
   assert(femu_fn_test_registry(&rt) == &rt.registry);
   assert(femu_fn_test_outbox(&rt) == &rt.outbox);
-  assert(rt_current_worker_log_input(&rt) == (rt.hello_received ? &rt.worker_logs : &rt.starting_worker_logs));
+  assert(rt_current_worker_log_input(&rt) == ((rt.hello_received || rt.recovering) ? &rt.worker_logs : &rt.starting_worker_logs));
   assert(rt_is_stopping(NULL));
   assert(rt_is_stopping(&rt) == (rt.shutting_down || srv.stop_requested));
   rt.srv = NULL;
@@ -62,21 +63,24 @@ void proof_fn_runtime_registry(void) {
     defs[i].name[1] = 0;
     defs[i].region[0] = region ? 'x' : 'y';
     defs[i].region[1] = 0;
-    defs[i].kind = nondet_bool() ? FEMU_FN_TRIG_DATABASE : (nondet_bool() ? FEMU_FN_TRIG_HTTPS : FEMU_FN_TRIG_CALLABLE);
+    defs[i].kind = nondet_bool() ? FEMU_FN_TRIG_TASKS :
+                   nondet_bool() ? FEMU_FN_TRIG_DATABASE : (nondet_bool() ? FEMU_FN_TRIG_HTTPS : FEMU_FN_TRIG_CALLABLE);
+    defs[i].invoker_restricted = nondet_bool();
     rt.python_ports[i] = nondet_u16();
     if (defs[i].kind == FEMU_FN_TRIG_DATABASE) database = true;
     if (first == NULL && matches) {
       first = &defs[i];
       isolated = rt.python_ports[i];
     }
-    if (http == NULL && matches && region && defs[i].kind != FEMU_FN_TRIG_DATABASE) http = &defs[i];
+    if (http == NULL && matches && region && defs[i].kind != FEMU_FN_TRIG_DATABASE &&
+        (strict || defs[i].kind != FEMU_FN_TRIG_TASKS)) http = &defs[i];
   }
   femu_slice_t name = femu_slice_from_bytes((const uint8_t *)"a", 1U);
   femu_slice_t region = femu_slice_from_bytes((const uint8_t *)"x", 1U);
   assert(!femu_fn_database_enabled(NULL));
   assert(femu_fn_database_enabled(&rt) == (rt.outbox.background_triggers_enabled && database));
   assert(femu_fn_ui_lookup(&rt, name) == first);
-  assert(rt_find_http_def(&rt.registry, region, name) == http);
+  assert(rt_find_http_def(&rt.registry, strict, region, name) == http);
   assert(rt_function_port(&rt, &target) == (rt.is_python && srv.services.profile.functions_isolation_function
                                                ? isolated : rt.worker_http_port));
 }

@@ -593,12 +593,12 @@ static uint16_t rt_function_port(const femu_fn_runtime_t *rt, const femu_fn_def_
   return rt->worker_http_port;
 }
 
-static const femu_fn_def_t *rt_find_http_def(const femu_fn_registry_t *reg,
+static const femu_fn_def_t *rt_find_http_def(const femu_fn_registry_t *reg, bool strict,
                                              femu_slice_t region,
                                              femu_slice_t function) {
   for (uint32_t i = 0U; i < reg->count; i++) {
     const femu_fn_def_t *d = &reg->defs[i];
-    if (femu_fn_rt_is_http(d->kind) &&
+    if (femu_fn_public_mode(d->kind, strict, d->invoker_restricted) != 0U &&
         femu_fn_rt_bytes_eq(region.ptr, region.len, (const uint8_t *)d->region, strlen(d->region)) && femu_fn_rt_bytes_eq(function.ptr, function.len, (const uint8_t *)d->name, strlen(d->name))) {
       return d;
     }
@@ -896,7 +896,7 @@ void femu_fn_runtime_handle_rewrite(femu_fn_runtime_t *rt, femu_conn_t *client_c
     femu_fn_route_missing(rt->srv, client_conn, req, path, send_head, "text/plain; charset=utf-8", "Not Found", 9U);
     return;
   }
-  const femu_fn_def_t *def = rt_find_http_def(&rt->registry, route_region, route_function);
+  const femu_fn_def_t *def = rt_find_http_def(&rt->registry, rt_strict(rt), route_region, route_function);
   bool schedules = !rt->srv->services.profile.production_exact && femu_ps_port_service(rt->srv) == NULL;
   bool scheduled = false;
   if (!def) {
@@ -947,7 +947,8 @@ void femu_fn_runtime_handle_rewrite(femu_fn_runtime_t *rt, femu_conn_t *client_c
 
   bool is_callable = (def->kind == FEMU_FN_TRIG_CALLABLE);
   bool is_preflight = femu_slice_eq(req->method, femu_slice_from_cstr("OPTIONS"));
-  if (rt_strict(rt) && def->invoker_restricted) {
+  bool dispatch_task = false;
+  if (femu_fn_public_mode(def->kind, rt_strict(rt), def->invoker_restricted) == 2U) {
     const char *ctl = rt->srv->control_token;
     size_t ctl_len = strlen(ctl);
     bool owner_ok = false;
@@ -1018,6 +1019,7 @@ void femu_fn_runtime_handle_rewrite(femu_fn_runtime_t *rt, femu_conn_t *client_c
                         sizeof(k_invoker_unauth) - 1U, ka);
       return;
     }
+    dispatch_task = def->kind == FEMU_FN_TRIG_TASKS;
   }
   if (def->kind == FEMU_FN_TRIG_SCHEDULE) {
     femu_arena_destroy(&arena);
@@ -1252,6 +1254,8 @@ void femu_fn_runtime_handle_rewrite(femu_fn_runtime_t *rt, femu_conn_t *client_c
   fn_db_puts(&ureq, "\r\n");
   fn_db_printf(&ureq, "X-Fireemu-Runner-Secret: %s\r\n", rt->runner_secret);
   fn_db_puts(&ureq, "Connection: close\r\n");
+  static const char *const dispatch_headers[] = {"", "X-Fireemu-Task-Dispatch: 1\r\n"};
+  fn_db_puts(&ureq, dispatch_headers[dispatch_task]);
   /* Runners distinguish an absent body from an explicitly empty body. */
   if (req->body.len > 0U || femu_http1_get_header(req, "content-length", NULL) ||
       femu_http1_get_header(req, "transfer-encoding", NULL)) {

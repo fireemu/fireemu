@@ -883,10 +883,16 @@ static bool prepare(const execution *x, femu_slice_t bytes) {
   if (!femu_arena_init(&arena, 65536)) return false;
   bool ok = femu_json_parse(bytes, &arena, &doc) == FEMU_JSON_OK && doc.kind == FEMU_JSON_OBJECT;
   const femu_json_val_t *env = ok ? field(&doc, "environment") : NULL;
+  const char *base = getenv("FIREBASE_REMOTE_CONFIG_URL_BASE");
+  const char *outer = getenv("FIREEMU_CONTROL_URL");
+  bool auto_base = !base || (*base && outer && strncmp(outer, base, strlen(base)) == 0 &&
+                             strcmp(outer + strlen(base), "/v1/") == 0);
   ok = env && env->kind == FEMU_JSON_OBJECT &&
        setenv("METADATA_SERVER_DETECTION", "none", 0) == 0 &&
        install("FIREEMU_CONTROL_TOKEN", field(&doc, "controlToken"), "") &&
        install("FIREEMU_CONTROL_URL", field(&doc, "controlUrl"), "/v1/") &&
+       (!auto_base ||
+        install("FIREBASE_REMOTE_CONFIG_URL_BASE", field(&doc, "controlUrl"), "")) &&
        install("GCLOUD_PROJECT", field(env, "GCLOUD_PROJECT"), "") &&
        install("GOOGLE_CLOUD_PROJECT", field(env, "GOOGLE_CLOUD_PROJECT"), "") && firebase_config(x, &arena);
   if (ok) ok = clear_assertion_env();
