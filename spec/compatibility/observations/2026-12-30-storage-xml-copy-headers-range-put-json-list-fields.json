@@ -1,0 +1,68 @@
+{
+  "schema": "fireemu.production-observation.v1",
+  "recordedAt": "2026-12-30T08:31:42Z",
+  "service": "Cloud Storage XML API & JSON v1",
+  "rounds": 2,
+  "identicalAcrossRounds": true,
+  "project": "<PROJECT_ID>",
+  "cases": {
+    "w3a_04_xml_bearer_put": {
+      "create_status": 200,
+      "create_has_etag": true,
+      "create_has_generation": true,
+      "dup_match0_status": 412,
+      "dup_match0_has_condition_not_met": true
+    },
+    "w3a_02_xml_head_get_headers": {
+      "head": {
+        "status": 200,
+        "hasLastModified": true,
+        "hasEtag": true,
+        "hasXGoogGeneration": true,
+        "hasXGoogMetageneration": true,
+        "hasXGoogMetadataGenerationTypo": false,
+        "hasXGoogStoredContentLength": true,
+        "xGoogMetaOrigin": "arrow",
+        "bodyLen": 0
+      },
+      "get": {
+        "status": 200,
+        "hasLastModified": true,
+        "hasEtag": true,
+        "hasXGoogGeneration": true,
+        "hasXGoogMetageneration": true,
+        "hasXGoogMetadataGenerationTypo": false,
+        "hasXGoogStoredContentLength": true,
+        "xGoogMetaOrigin": "arrow",
+        "bodyLen": 3
+      }
+    },
+    "w3a_03_xml_range": {
+      "bytes_2_5": { "status": 206, "contentRange": "bytes 2-2/3", "body": "c" },
+      "bytes_3_4_oor": { "status": 416, "hasInvalidRange": true },
+      "bytes_4_open_oor": { "status": 416, "hasInvalidRange": true }
+    },
+    "w3a_01_xml_copy": {
+      "copy_status": 200,
+      "copy_xml_has_CopyObjectResult": true,
+      "copied_body": "abc",
+      "copied_meta_origin": "arrow",
+      "copy_dup_match0_status": 412,
+      "copy_missing_src_status": 404
+    },
+    "w3a_09_json_list_fields": {
+      "status": 200,
+      "topKeys": ["items", "nextPageToken"],
+      "item0Keys": ["name", "updated"],
+      "hasNextPageToken": true
+    },
+    "w3a_12_json_batch_delete": {
+      "outerStatus": 200,
+      "hasResponseContentId0": true,
+      "hasResponseContentId1": true,
+      "hasPart204": true,
+      "hasPart404": true,
+      "deletedObjReadbackStatus": 404
+    }
+  }
+}

@@ -1,0 +1,57 @@
+{
+  "schema": "fireemu.production-observation.v1",
+  "recordedAt": "2026-12-30T08:29:09Z",
+  "service": "Firebase Authentication / Identity Platform (v1 REST)",
+  "rounds": 2,
+  "identicalAcrossRounds": true,
+  "project": "<PROJECT_ID>",
+  "cases": {
+    "w1a_01_project_path_body_tenantId": {
+      "request_create": "POST /v1/projects/<PROJECT_ID>/accounts (body: {localId, email, password, tenantId: <TENANT_ID>})",
+      "create_status": 200,
+      "create_landed_in_project": false,
+      "create_landed_in_tenant": true,
+      "request_update": "POST /v1/projects/<PROJECT_ID>/accounts:update (body: {localId, displayName, tenantId: <TENANT_ID>})",
+      "update_status": 200,
+      "project_displayName_after_update": "proj-orig",
+      "tenant_displayName_after_update": "updated-via-body-tid",
+      "request_delete": "POST /v1/projects/<PROJECT_ID>/accounts:delete (body: {localId, tenantId: <TENANT_ID>})",
+      "delete_status": 200,
+      "project_exists_after_delete": true,
+      "tenant_exists_after_delete": false
+    },
+    "w1a_02_batchGet_query_tenantId": {
+      "request_query": "GET /v1/projects/<PROJECT_ID>/accounts:batchGet?maxResults=10&tenantId=<TENANT_ID>",
+      "query_status": 200,
+      "query_has_tenant_user": true,
+      "query_has_project_user": false,
+      "path_status": 200,
+      "path_has_tenant_user": true,
+      "unknown_tenant_status": 400,
+      "unknown_tenant_error": "INVALID_TENANT_ID"
+    },
+    "w1a_04_accounts_query_object_expression": {
+      "request_object": "POST /v1/projects/<PROJECT_ID>/accounts:query (body: {returnUserInfo: true, limit: 5, expression: {email: ...}})",
+      "object_match_status": 200,
+      "object_match_count": 1,
+      "object_miss_status": 200,
+      "object_miss_count": 0,
+      "array_match_status": 200,
+      "array_match_count": 1
+    },
+    "w1a_05_createSessionCookie_slash": {
+      "request_with_slash": "POST /v1/projects/<PROJECT_ID>/:createSessionCookie",
+      "no_slash_status": 200,
+      "no_slash_has_cookie": true,
+      "with_slash_status": 200,
+      "with_slash_has_cookie": true
+    },
+    "w2a_02_form_urlencoded_auth": {
+      "signIn_form_encoded_plus_status": 200,
+      "signIn_form_encoded_plus_has_idToken": true,
+      "signIn_form_literal_plus_status": 400,
+      "signUp_anon_form_status": 200,
+      "signUp_anon_form_has_idToken": true
+    }
+  }
+}

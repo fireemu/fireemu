@@ -1,0 +1,82 @@
+{
+  "schema": "fireemu.production-observation.v1",
+  "recordedAt": "2026-12-30T08:26:58Z",
+  "service": "Firebase Remote Config v1, Realtime Database REST, Cloud Storage JSON/v0",
+  "rounds": 2,
+  "identicalAcrossRounds": true,
+  "project": "<PROJECT_ID>",
+  "cases": {
+    "w1a_03_remote_config_validate_only_nulls": {
+      "null_conditions_and_parameterGroups": {
+        "request": "PUT /v1/projects/<PROJECT_ID>/remoteConfig?validate_only=true (If-Match: *, body: {\"conditions\":null,\"parameters\":{\"p1\":{\"defaultValue\":{\"value\":\"hello\"}}},\"parameterGroups\":null})",
+        "status": 200,
+        "hasParameters": true
+      },
+      "null_description": {
+        "request": "PUT /v1/projects/<PROJECT_ID>/remoteConfig?validate_only=true (body: {\"parameters\":{\"p1\":{\"defaultValue\":{\"value\":\"hello\"},\"description\":null}}})",
+        "status": 200,
+        "hasParameters": true
+      },
+      "null_defaultValue": {
+        "request": "PUT /v1/projects/<PROJECT_ID>/remoteConfig?validate_only=true (body: {\"parameters\":{\"p1\":{\"defaultValue\":null}}})",
+        "status": 200,
+        "hasParameters": true
+      },
+      "control_omitted": {
+        "status": 200,
+        "hasParameters": true
+      },
+      "control_wrong_type_conditions_string": {
+        "status": 400,
+        "errorStatus": "INVALID_ARGUMENT"
+      }
+    },
+    "w1a_08_rtdb_shallow_query_params": {
+      "shallow_only": { "status": 200, "body": { "a": true, "b": true, "c": true } },
+      "shallow_equalTo": { "status": 200, "body": { "a": true, "b": true, "c": true } },
+      "shallow_endBefore": { "status": 200, "body": { "a": true, "b": true, "c": true } },
+      "shallow_startAfter_control": { "status": 200, "body": { "a": true, "b": true, "c": true } },
+      "shallow_endAt_control": {
+        "status": 400,
+        "body": { "error": "endAt not supported for with shallow GET, use limitToFirst" }
+      }
+    },
+    "w2a_08_storage_same_object_rewrite": {
+      "self_empty_body": {
+        "status": 200,
+        "done": true,
+        "generationChanged": true,
+        "metageneration": "1",
+        "contentType": "text/plain"
+      },
+      "self_with_metadata_body": {
+        "status": 200,
+        "done": true,
+        "generationChanged": true,
+        "metageneration": "1",
+        "contentType": "application/octet-stream",
+        "hasCustomMetaK": true
+      },
+      "other_empty_body_control": {
+        "status": 200,
+        "done": true,
+        "metageneration": "1",
+        "contentType": "application/octet-stream"
+      }
+    },
+    "w2b_11_storage_oauth_media_cache_headers": {
+      "gcs_json_media": {
+        "status": 200,
+        "cacheControl": "no-cache, no-store, max-age=0, must-revalidate",
+        "pragma": "no-cache",
+        "bodyLen": 10
+      },
+      "v0_media_oauth": {
+        "status": 200,
+        "cacheControl": "no-cache, no-store, max-age=0, must-revalidate",
+        "pragma": "no-cache",
+        "bodyLen": 10
+      }
+    }
+  }
+}

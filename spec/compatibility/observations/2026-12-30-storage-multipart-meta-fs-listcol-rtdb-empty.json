@@ -1,0 +1,58 @@
+{
+  "schema": "fireemu.production-observation.v1",
+  "recordedAt": "2026-12-30T08:29:34Z",
+  "service": "Cloud Storage JSON v1, Cloud Firestore REST v1, Realtime Database REST",
+  "rounds": 2,
+  "identicalAcrossRounds": true,
+  "project": "<PROJECT_ID>",
+  "database": "<DATABASE_ID>",
+  "cases": {
+    "w1b_01_11_storage_multipart": {
+      "both_ct_control": { "status": 200, "contentType": "text/plain" },
+      "media_no_ct_with_meta_ct": { "status": 200, "contentType": "text/plain" },
+      "media_no_ct_no_meta_ct": { "status": 200, "contentType": null },
+      "meta_no_ct": { "status": 400, "errorMessage": "Parse Error" },
+      "trailing_slash_and_disposition": { "status": 200, "contentType": "text/plain" }
+    },
+    "w1b_03_05_07_09_storage_metadata": {
+      "insert_customTime": "2026-01-02T03:04:05Z",
+      "patch_customTime_status": 200,
+      "patch_customTime_value": "2026-06-07T08:09:10Z",
+      "rewrite_storageClass_only": {
+        "status": 200,
+        "storageClass": "NEARLINE",
+        "contentType": null,
+        "preservedMetaKeep": null
+      },
+      "rewrite_null_body": {
+        "status": 200,
+        "contentType": "text/plain",
+        "preservedMetaKeep": "yes"
+      },
+      "media_contentEncoding_query": {
+        "status": 200,
+        "contentEncoding": "gzip"
+      }
+    },
+    "w1b_10_rtdb_empty_body": {
+      "put": { "status": 400, "body": { "error": "No data supplied." } },
+      "patch": { "status": 400, "body": { "error": "No data supplied." } },
+      "post": { "status": 400, "body": { "error": "No data supplied." } },
+      "valueUnchanged": true
+    },
+    "w1b_04_fs_listCollectionIds_qparam": {
+      "body_pageSize_2_control": { "status": 200, "count": 2, "hasNextPageToken": true },
+      "query_pageSize_2_empty_body": { "status": 200, "count": 2, "hasNextPageToken": true },
+      "query_pageSize_2_empty_json": { "status": 200, "count": 2, "hasNextPageToken": true },
+      "query_unknown_zzz": { "status": 400, "errorStatus": "INVALID_ARGUMENT" }
+    },
+    "w2a_06_fs_dotted_key_updateMask": {
+      "unescaped_mask_status": 200,
+      "after_unescaped_nested_exists": false,
+      "after_unescaped_literal": "literal-orig",
+      "backtick_mask_status": 200,
+      "after_backtick_nested": "nested-orig",
+      "after_backtick_literal": "literal-new"
+    }
+  }
+}
