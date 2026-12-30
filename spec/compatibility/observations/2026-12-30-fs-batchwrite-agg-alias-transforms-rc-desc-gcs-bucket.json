@@ -1,0 +1,121 @@
+{
+  "diffs": [],
+  "diffs_between_rounds": 0,
+  "recorded_at_utc": "2026-12-30T13:39:03Z",
+  "requests_sent": 44,
+  "results": {
+    "doc_e03_rc_group_desc_257": {
+      "body": {
+        "error": {
+          "code": 400,
+          "message": "[VALIDATION_ERROR]: PARAM_GROUP_DESCRIPTION_EXCEEDS_MAXIMUM_SIZE Group [g1] has a description length that is too long. Expected description length should be [0,256]. Found 257.",
+          "status": "INVALID_ARGUMENT"
+        }
+      },
+      "status": 400
+    },
+    "doc_e03_rc_param_desc_257": {
+      "body": {
+        "error": {
+          "code": 400,
+          "message": "[VALIDATION_ERROR]: DESCRIPTION_EXCEEDS_MAXIMUM_SIZE Parameter [p1] has a description length that is too long. Expected description length should be [0,256]. Found 257.",
+          "status": "INVALID_ARGUMENT"
+        }
+      },
+      "status": 400
+    },
+    "doc_e07_batchWrite_ok_plus_precond_fail": {
+      "body": {
+        "status": [
+          {},
+          {
+            "code": 5,
+            "message": "No document to update: projects/<PROJECT_ID>/databases/<DB_ID>/documents/col/missing1"
+          }
+        ],
+        "writeResults": [
+          {
+            "updateTime": "<TIMESTAMP>"
+          },
+          {}
+        ]
+      },
+      "status": 200
+    },
+    "doc_e07_batchWrite_ok_plus_reserved_field": {
+      "body": {
+        "error": {
+          "code": 400,
+          "message": "field name __x__ is reserved",
+          "status": "INVALID_ARGUMENT"
+        }
+      },
+      "status": 400
+    },
+    "doc_e09_agg_alias_1501b": {
+      "body": [
+        {
+          "error": {
+            "code": 400,
+            "message": "The property.name is longer than 1500 bytes.",
+            "status": "INVALID_ARGUMENT"
+          }
+        }
+      ],
+      "status": 400
+    },
+    "doc_e09_agg_alias_reserved": {
+      "body": [
+        {
+          "error": {
+            "code": 400,
+            "message": "The property.name \"__a__\" is reserved.",
+            "status": "INVALID_ARGUMENT"
+          }
+        }
+      ],
+      "status": 400
+    },
+    "doc_e10_transforms_max_min_nan": {
+      "readback_fields": {
+        "max_int_double": {
+          "integerValue": "3"
+        },
+        "max_zero_negzero": {
+          "doubleValue": 0
+        },
+        "min_int_nan": {
+          "doubleValue": "NaN"
+        }
+      },
+      "readback_status": 200,
+      "seed_status": 200,
+      "transform_status": 200
+    },
+    "w1b_02_gcs_bucket_iamConfiguration": {
+      "has_bucketPolicyOnly": true,
+      "has_uniformBucketLevelAccess": true,
+      "iamConfiguration_keys": [
+        "bucketPolicyOnly",
+        "publicAccessPrevention",
+        "uniformBucketLevelAccess"
+      ],
+      "status": 200
+    },
+    "w1b_06_gcs_list_maxResults_2": {
+      "page1_has_nextPageToken": true,
+      "page1_items": [
+        "<PREFIX>/a.txt",
+        "<PREFIX>/b.txt"
+      ],
+      "page1_status": 200,
+      "page2_has_nextPageToken": false,
+      "page2_items": [
+        "<PREFIX>/c.txt"
+      ],
+      "page2_status": 200
+    }
+  },
+  "rounds": 2,
+  "schema_version": 1
+}
