@@ -663,6 +663,13 @@ static bool dec_field(dec_t *d, femu_ps_pb_msg_t *msg, uint32_t index, uint8_t w
     slot->cap = (uint32_t)rust_byte_capacity(slot->cap, (uint32_t)slot->u.one.bytes.len);
   }
   if (field->card == FEMU_PS_PB_CARD_ONEOF) {
+    /* Keep last-member semantics while recording conflicting PushConfig wire fields. */
+    if (msg->desc == FEMU_PS_PB_DESC_PUSH_CONFIG &&
+        (index == FEMU_PS_PB_PUSH_CONFIG__PUBSUB_WRAPPER || index == FEMU_PS_PB_PUSH_CONFIG__NO_WRAPPER)) {
+      uint32_t other = index == FEMU_PS_PB_PUSH_CONFIG__PUBSUB_WRAPPER ? FEMU_PS_PB_PUSH_CONFIG__NO_WRAPPER
+                                                                     : FEMU_PS_PB_PUSH_CONFIG__PUBSUB_WRAPPER;
+      slot->oneof_conflict |= msg->slots[other].set;
+    }
     oneof_select(msg, index);
   } else {
     slot->set = true;

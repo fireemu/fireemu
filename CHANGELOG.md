@@ -16,6 +16,7 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ### Fixed
 
+- **Pub/Sub Push Wrappers, Filters & Topic Retention Seek**: Pub/Sub now supports `pubsubWrapper` and `noWrapper` (raw payload + optional sanitized metadata headers) across REST and gRPC, accepts `PATCH ?updateMask=` / snake_case masks and `UpdateTopic` retention changes, replays retained topic messages on seek-to-time in publish order, and aligns filter syntax (`AND`/`OR` precedence, uppercase keywords, unary `-`, `\u`/`\x` escapes rejecting NUL).
 - **Auth Config `blockingFunctions` & Snake-Case Masks**: Auth accepts nested snake_case update masks (including `sms_region_config` and `blocking_functions.*`), persists `blockingFunctions` read-modify-write updates, clears null blocking triggers, and preserves `updateTime` on unchanged targets in strict reads.
 - **Hosting `cacheControl` & `clientCountry`**: Hosting honors explicit `hosting.cacheControl` and `hosting.clientCountry` settings independently of the `productionExact` preset.
 - **Remote Config 4 MiB Publish & Rollback Query**: Remote Config accepts template `PUT` requests up to 4 MiB (including `validateOnly` and absolute-form HTTP/1.1 requests) and accepts `versionNumber` / `version_number` in the `:rollback` query string.

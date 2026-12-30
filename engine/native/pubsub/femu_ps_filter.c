@@ -65,7 +65,8 @@ typedef enum {
   TOK_NE,
   TOK_LPAREN,
   TOK_RPAREN,
-  TOK_COMMA
+  TOK_COMMA,
+  TOK_MINUS
 } tok_kind_t;
 
 /* The `Debug` names of the tokens `expect` asks for (`expected {want:?} in filter`). */
@@ -96,6 +97,8 @@ femu_slice_t femu_ps_filter_source(const femu_ps_filter_t *f) {
 #include <string.h>
 
 #include "femu_ps_core_rules.h"
+#include "femu_ps_parity.h"
+#include "femu_ps_rest_scan.h"
 
 /* A token: its kind, its first byte in the source, and (identifiers and strings) its text in `out->strings`. */
 typedef struct {
@@ -146,7 +149,7 @@ static size_t put_text(parser_t *p, const uint8_t *bytes, size_t n) {
   return off;
 }
 
-/* `lex_string`: a double-quoted string starting at `start`, with `\"` and `\\` escapes. Returns the index after the
+/* `lex_string`: a double-quoted string starting at `start`, with quoted, hexadecimal and Unicode escapes. Returns the index after the
  * closing quote, or 0 on a refusal. */
 static size_t lex_string(parser_t *p, size_t start) {
   size_t off = p->out->strings_len;
@@ -163,6 +166,26 @@ static size_t lex_string(parser_t *p, size_t start) {
         return 0U;
       }
       uint8_t next = p->src[i + 1U];
+      uint32_t digits = femu_ps_escape_digits(next);
+      if (digits != 0U) {
+        if (p->len - i - 2U < digits) {
+          femu_ps_fail(p->err, FEMU_PS_INVALID_ARGUMENT, "short hexadecimal escape");
+          return 0U;
+        }
+        const uint8_t *end = p->src + i + 2U + digits;
+        int scalar = femu_ps_escape_scalar(digits == 4U ? femu_ps_hex_value(end[-4]) : 0,
+                                           digits == 4U ? femu_ps_hex_value(end[-3]) : 0,
+                                           femu_ps_hex_value(end[-2]), femu_ps_hex_value(end[-1]));
+        if (scalar < 0) {
+          femu_ps_fail(p->err, FEMU_PS_INVALID_ARGUMENT, "invalid hexadecimal escape");
+          return 0U;
+        }
+        uint8_t encoded[4];
+        uint32_t width = femu_ps_utf8_put(encoded, (uint32_t)scalar);
+        put_text(p, encoded, width);
+        i += 2U + digits;
+        continue;
+      }
       if (!femu_ps_filter_escape_ok(next)) {
         /* The reference shows the byte as `*other as char` (a Latin-1 reading). */
         femu_ps_buf_t m;
@@ -191,6 +214,11 @@ static bool lex(parser_t *p) {
   while (i < p->len) {
     uint8_t b = p->src[i];
     bool next_eq = i + 1U < p->len && p->src[i + 1U] == '=';
+    if (femu_ps_minus(b)) {
+      push_tok(p, TOK_MINUS, i, 0U, 0U);
+      i++;
+      continue;
+    }
     switch (femu_ps_filter_lex_action(b, next_eq)) {
       case 0U: i++; break;
       case 1U:
@@ -249,7 +277,7 @@ static bool ident_is(const parser_t *p, const tok_t *t, const char *word, bool i
 }
 
 static bool eat_keyword(parser_t *p, const char *upper) {
-  if (ident_is(p, peek(p), upper, true)) {
+  if (ident_is(p, peek(p), upper, false)) {
     p->pos++;
     return true;
   }
@@ -404,7 +432,9 @@ static int parse_primary(parser_t *p) {
 }
 
 static int parse_not(parser_t *p) {
-  if (eat_keyword(p, "NOT")) {
+  bool minus = peek(p) != NULL && peek(p)->kind == TOK_MINUS;
+  if (minus || eat_keyword(p, "NOT")) {
+    if (minus) p->pos++;
     if (!enter(p)) return -1;
     int inner = parse_not(p);
     if (inner < 0) return -1;
@@ -414,24 +444,19 @@ static int parse_not(parser_t *p) {
   return parse_primary(p);
 }
 
-static int parse_and(parser_t *p) {
+/* Each parenthesized group starts a fresh chain. */
+static int parse_or(parser_t *p) {
   int left = parse_not(p);
-  if (left < 0) return -1;
-  while (eat_keyword(p, "AND")) {
+  bool seen = false, previous_and = false;
+  while (left >= 0) {
+    bool next_and = eat_keyword(p, "AND");
+    if (!next_and && !eat_keyword(p, "OR")) break;
+    if (!femu_ps_boolean_chain(seen, previous_and, next_and)) return fail(p, "mixed AND and OR require parentheses");
+    seen = true;
+    previous_and = next_and;
     int right = parse_not(p);
     if (right < 0) return -1;
-    left = add_node(p, FEMU_PS_FILTER_AND, (uint16_t)left, (uint16_t)right, 0U, 0U);
-  }
-  return left;
-}
-
-static int parse_or(parser_t *p) {
-  int left = parse_and(p);
-  if (left < 0) return -1;
-  while (eat_keyword(p, "OR")) {
-    int right = parse_and(p);
-    if (right < 0) return -1;
-    left = add_node(p, FEMU_PS_FILTER_OR, (uint16_t)left, (uint16_t)right, 0U, 0U);
+    left = add_node(p, next_and ? FEMU_PS_FILTER_AND : FEMU_PS_FILTER_OR, (uint16_t)left, (uint16_t)right, 0U, 0U);
   }
   return left;
 }

@@ -147,7 +147,7 @@ static const char *const *schema_fields(femu_ps_schema_t schema, size_t *count) 
   static const char *const pull[] = {"receivedMessages"};
   static const char *const received[] = {"ackId", "message", "deliveryAttempt"};
   static const char *const message[] = {"data", "attributes", "messageId", "publishTime", "orderingKey"};
-  static const char *const push[] = {"pushEndpoint", "attributes"};
+  static const char *const push[] = {"pushEndpoint", "attributes", "pubsubWrapper", "noWrapper"};
   static const char *const expiration[] = {"ttl"};
   static const char *const dead_letter[] = {"deadLetterTopic", "maxDeliveryAttempts"};
   static const char *const retry[] = {"minimumBackoff", "maximumBackoff"};

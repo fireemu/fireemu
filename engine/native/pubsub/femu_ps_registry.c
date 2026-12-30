@@ -209,6 +209,8 @@ static size_t femu_ps_fraction_digits(uint32_t fraction, _array uint8_t *digits)
 #include "femu_ps_name.h"
 #include "femu_ps_snapshot.h"
 #include "femu_ps_registry_scan.h"
+#include "femu_ps_parity.h"
+#include "femu_ps_flow_rules.h"
 #include "femu_ps_registry_rules.h"
 
 /* --- Allocation (the test hook fails a chosen one) --- */
@@ -837,6 +839,9 @@ typedef struct {
   femu_ps_topic_t view;
   femu_slice_t project;
   policy_state_t policy;
+  femu_ps_stored_t **history;
+  size_t count, capacity;
+  uint64_t history_bytes;
 } topic_entry_t;
 
 typedef _plain struct {
@@ -1181,6 +1186,8 @@ femu_ps_registry_t *femu_ps_registry_new(void) {
 }
 
 static void topic_free(topic_entry_t *t) {
+  for (size_t i = 0U; i < t->count; i++) femu_ps_stored_release(t->history[i]);
+  free(t->history);
   policy_free(&t->policy);
   free(t->block);
   free(t);
@@ -1305,6 +1312,7 @@ bool femu_ps_registry_create_topic(femu_ps_registry_t *reg, const femu_ps_topic_
       break;
   }
   topic_entry_t *entry = femu_ps_alloc(sizeof(*entry));
+  if (entry != NULL) memset(entry, 0, sizeof(*entry));
   void *block = entry != NULL ? blob_build(copy_topic, topic, &entry->view) : NULL;
   if (block == NULL || !vec_reserve(&reg->topics, 1U)) {
     free(block);
@@ -1335,6 +1343,8 @@ bool femu_ps_registry_topic_exists(const femu_ps_registry_t *reg, femu_slice_t n
   return find_topic(reg, name) != NULL;
 }
 
+static void prune_history(topic_entry_t *topic, int64_t now);
+
 bool femu_ps_registry_update_topic(femu_ps_registry_t *reg, femu_slice_t name, const femu_ps_topic_update_t *update,
                                    bool strict, femu_ps_error_t *err) {
   femu_ps_name_t parsed;
@@ -1350,6 +1360,11 @@ bool femu_ps_registry_update_topic(femu_ps_registry_t *reg, femu_slice_t name, c
     candidate.labels = update->labels;
     candidate.label_count = update->label_count;
   }
+  if (update->set_message_retention) {
+    if (update->has_message_retention && !femu_ps_validate_retention(update->message_retention, err)) return false;
+    candidate.has_message_retention = update->has_message_retention;
+    candidate.message_retention = update->message_retention;
+  }
   if (update->set_storage_policy) {
     candidate.has_storage_policy = update->has_storage_policy;
     candidate.allowed_persistence_regions = update->allowed_persistence_regions;
@@ -1364,6 +1379,20 @@ bool femu_ps_registry_update_topic(femu_ps_registry_t *reg, femu_slice_t name, c
   free(entry->block);
   entry->block = block;
   entry->view = stored;
+  if (update->set_message_retention) {
+    if (stored.has_message_retention) prune_history(entry, update->logical_now);
+    for (size_t i = 0; i < reg->subs.count; i++) {
+      sub_entry_t *sub = reg->subs.items[i];
+      if (sub->attached && slice_eq(sub->view.config.topic, stored.name))
+        sub->view.config.topic_retention = stored.has_message_retention ? stored.message_retention : seconds_of(0);
+    }
+  }
+  if (!stored.has_message_retention) {
+    for (size_t i = 0U; i < entry->count; i++) femu_ps_stored_release(entry->history[i]);
+    free(entry->history);
+    entry->history = NULL;
+    entry->count = entry->capacity = entry->history_bytes = 0U;
+  }
   entry->project = femu_slice_from_bytes(stored.name.ptr + project_at, entry->project.len);
   return true;
 }
@@ -1383,6 +1412,7 @@ static void remove_topic_at(femu_ps_registry_t *reg, size_t at) {
   for (size_t i = 0U; i < reg->subs.count; i++) {
     sub_entry_t *sub = reg->subs.items[i];
     if (sub->attached && slice_eq(sub->view.config.topic, key)) {
+      sub->view.config.topic_retention = seconds_of(0);
       sub->attached = false;
       sub->view.config.topic = femu_slice_from_cstr(FEMU_PS_DELETED_TOPIC);
     }
@@ -1455,7 +1485,8 @@ bool femu_ps_registry_create_subscription(femu_ps_registry_t *reg, const femu_ps
   if (!femu_ps_subscription_config_validate(config, err)) return false;
   size_t at;
   bool exists = vec_find(&reg->subs, sub_key, config->name, &at);
-  bool topic_found = !topic.deleted_sentinel && find_topic(reg, config->topic) != NULL;
+  topic_entry_t *parent = topic.deleted_sentinel ? NULL : find_topic(reg, config->topic);
+  bool topic_found = parent != NULL;
   bool dead_letter_found = config->has_dead_letter_policy && find_topic(reg, config->dead_letter_topic) != NULL;
   uint32_t incarnation = femu_ps_policy_next_incarnation(reg->policy_incarnation);
   _Static_assert(FEMU_PS_MAX_SUBSCRIPTIONS == 10000U, "the limit in femu_ps_create_subscription_check");
@@ -1476,6 +1507,7 @@ bool femu_ps_registry_create_subscription(femu_ps_registry_t *reg, const femu_ps
   }
   /* A filter of only whitespace is stored as the empty, always-true filter (filter.rs:69). */
   femu_ps_subscription_config_t stored = *config;
+  stored.topic_retention = parent && parent->view.has_message_retention ? parent->view.message_retention : seconds_of(0);
   stored.filter = femu_ps_filter_source(&filter);
   sub_source_t source = {&stored, filter.node_count != 0U ? &filter : NULL};
   sub_entry_t *entry = femu_ps_alloc(sizeof(*entry));
@@ -1510,6 +1542,41 @@ static sub_entry_t *lookup_sub(const femu_ps_registry_t *reg, femu_slice_t name,
   sub_entry_t *entry = find_sub(reg, name);
   if (entry == NULL) fail_no_sub(err, name);
   return entry;
+}
+
+/* Reclaim expired references on publish and seek. Logical time can move backwards. */
+static void prune_history(topic_entry_t *topic, int64_t now) {
+  femu_ps_duration_t d = topic->view.message_retention;
+  int64_t window = femu_ps_time_add(femu_ps_seconds_to_nanos(d.seconds), d.nanos);
+  size_t kept = 0U;
+  for (size_t i = 0U; i < topic->count; i++) {
+    femu_ps_stored_t *m = topic->history[i];
+    if (femu_ps_retention_lapsed(now, m->publish_nanos, window)) {
+      topic->history_bytes -= m->bytes;
+      femu_ps_stored_release(m);
+    } else {
+      topic->history[kept++] = m;
+    }
+  }
+  size_t drop = 0U;
+  while (femu_ps_history_full(kept - drop, topic->history_bytes)) {
+    femu_ps_stored_t *m = topic->history[drop++];
+    topic->history_bytes -= m->bytes;
+    femu_ps_stored_release(m);
+  }
+  topic->count = kept - drop;
+  if (drop && topic->count) memmove(topic->history, topic->history + drop, topic->count * sizeof(*topic->history));
+}
+
+bool femu_ps_seek_to_time(femu_ps_registry_t *reg, femu_slice_t subscription, int64_t time_nanos,
+                          femu_ps_times_t times, femu_ps_error_t *err) {
+  sub_entry_t *sub = lookup_sub(reg, subscription, err);
+  if (!sub) return false;
+  topic_entry_t *topic = femu_ps_fans_out(sub->attached, sub->function_owned)
+                             ? find_topic(reg, sub->view.config.topic) : NULL;
+  if (topic && topic->count) prune_history(topic, times.logical);
+  return femu_ps_sub_seek_to_time(sub->delivery, time_nanos, times, sub->view.filter,
+                                  topic ? topic->history : NULL, topic ? topic->count : 0U, err);
 }
 
 bool femu_ps_registry_get_subscription(const femu_ps_registry_t *reg, femu_slice_t name,
@@ -1573,6 +1640,7 @@ bool femu_ps_registry_update_push_config(femu_ps_registry_t *reg, femu_slice_t n
   sub_entry_t *entry = lookup_sub(reg, name, err);
   if (entry == NULL) return false;
   femu_ps_subscription_config_t candidate = entry->view.config;
+  candidate.wrapper_mode = 0U;
   candidate.push_endpoint = endpoint;
   candidate.push_attributes = attributes;
   candidate.push_attribute_count = attribute_count;
@@ -1618,6 +1686,7 @@ bool femu_ps_registry_update_subscription(femu_ps_registry_t *reg, femu_slice_t 
     c.max_delivery_attempts = u->max_delivery_attempts;
   }
   if (u->set_push_config) {
+    c.wrapper_mode = u->wrapper_mode;
     c.push_endpoint = u->push_endpoint;
     c.push_attributes = u->push_attributes;
     c.push_attribute_count = u->push_attribute_count;
@@ -1998,6 +2067,18 @@ bool femu_ps_registry_snapshot_publish_total(const femu_ps_registry_t *reg, femu
 
 bool femu_ps_registry_snapshot_reserve(femu_ps_registry_t *reg, femu_slice_t topic, size_t count,
                                        femu_ps_error_t *err) {
+  topic_entry_t *entry = find_topic(reg, topic);
+  if (entry && entry->view.has_message_retention) {
+    uint64_t target = 0U;
+    uint32_t plan = femu_ps_vec_target(entry->count, count, entry->capacity, &target);
+    if (plan == 2U) return femu_ps_fail_oom(err);
+    if (plan == 1U) {
+      femu_ps_stored_t **grown = femu_ps_realloc(entry->history, target * sizeof(*grown));
+      if (!grown) return femu_ps_fail_oom(err);
+      entry->history = grown;
+      entry->capacity = target;
+    }
+  }
   size_t n = topic_snapshots(reg, topic, NULL);
   if (n == 0U) return true;
   snapshot_entry_t **snapshots = femu_ps_alloc(n * sizeof(*snapshots));
@@ -2011,7 +2092,14 @@ bool femu_ps_registry_snapshot_reserve(femu_ps_registry_t *reg, femu_slice_t top
 
 void femu_ps_registry_snapshot_retain(femu_ps_registry_t *reg, femu_slice_t topic, femu_ps_stored_t *const *published,
                                       size_t count, uint64_t total) {
-  const topic_entry_t *topic_entry = find_topic(reg, topic);
+  topic_entry_t *topic_entry = find_topic(reg, topic);
+  if (topic_entry && topic_entry->view.has_message_retention && count > 0U) {
+    for (size_t k = 0U; k < count; k++) {
+      topic_entry->history[topic_entry->count++] = femu_ps_stored_retain(published[k]);
+      topic_entry->history_bytes += published[k]->bytes;
+    }
+    prune_history(topic_entry, published[0]->publish_nanos);
+  }
   size_t n = 0U;
   for (size_t i = 0U; topic_entry != NULL && i < reg->snapshots.count; i++) {
     snapshot_entry_t *snapshot = reg->snapshots.items[i];
@@ -2071,6 +2159,17 @@ static bool clone_policy(const policy_state_t *source, policy_state_t *copy) {
 static topic_entry_t *clone_topic(const topic_entry_t *source) {
   topic_entry_t *copy = femu_ps_alloc(sizeof(*copy));
   if (copy == NULL) return NULL;
+  memset(copy, 0, sizeof(*copy));
+  if (source->count > 0U) {
+    copy->history = femu_ps_alloc(femu_ps_sat_mul(source->count, sizeof(*copy->history)));
+    if (!copy->history) {
+      free(copy);
+      return NULL;
+    }
+    copy->capacity = copy->count = source->count;
+    copy->history_bytes = source->history_bytes;
+    for (size_t i = 0U; i < source->count; i++) copy->history[i] = femu_ps_stored_retain(source->history[i]);
+  }
   copy->block = blob_build(copy_topic, &source->view, &copy->view);
   copy->policy.block = NULL;
   if (copy->block == NULL || !clone_policy(&source->policy, &copy->policy)) {
@@ -2241,6 +2340,11 @@ static bool scope_account_messages(femu_ps_scope_snapshot_t *capture) {
   femu_ps_id_table_init(&seen, false);
   bool ok = scope_account_logs(image, &seen, &capture->retained_bytes) &&
             scope_account_seek_refs(image, &seen, &capture->retained_bytes);
+  for (size_t i = 0; ok && i < image->topics.count; i++) {
+    const topic_entry_t *topic = image->topics.items[i];
+    for (size_t j = 0; ok && j < topic->count; j++)
+      ok = scope_account_message(&seen, &capture->retained_bytes, topic->history[j]);
+  }
   femu_ps_id_table_free(&seen);
   return ok;
 }
@@ -2453,6 +2557,7 @@ static bool scope_validate_attachments(const femu_ps_registry_t *live, const fem
       sub_entry_t *copy = find_sub(next, sub_key(sub));
       if (!copy) return fail_scope_attachment(err, sub, false);
       copy->attached = false;
+      copy->view.config.topic_retention = seconds_of(0);
       copy->view.config.topic = femu_slice_from_cstr(FEMU_PS_DELETED_TOPIC);
     }
   }
@@ -2569,6 +2674,12 @@ void femu_ps_scope_restore_commit(femu_ps_scope_restore_t *restore) {
     sub_entry_t *sub = saved->subs.items[i];
     sub->generation = ++live->sub_generation;
   }
+  /* Only at commit may we update subscriptions shared with the live registry. */
+  for (size_t i = 0U; i < next->subs.count; i++) {
+    sub_entry_t *sub = next->subs.items[i];
+    const topic_entry_t *parent = sub->attached ? find_topic(next, sub->view.config.topic) : NULL;
+    sub->view.config.topic_retention = parent && parent->view.has_message_retention ? parent->view.message_retention : seconds_of(0);
+  }
   release_retired_items(next->topics.items, next->topics.count, restore->retired_topics, topic_release);
   release_retired_items(next->subs.items, next->subs.count, restore->retired_subs, sub_release);
   release_retired_items(next->snapshots.items, next->snapshots.count, restore->retired_snapshots, snapshot_release);
@@ -2625,6 +2736,7 @@ bool femu_ps_registry_clear_projects_where(femu_ps_registry_t *reg, femu_ps_proj
       sub_free(sub);
     } else {
       if (action == 2U) {
+        sub->view.config.topic_retention = seconds_of(0);
         sub->attached = false;
         sub->view.config.topic = femu_slice_from_cstr(FEMU_PS_DELETED_TOPIC);
       }

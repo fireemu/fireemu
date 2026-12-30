@@ -98,6 +98,7 @@ typedef struct {
   uint32_t count; /* repeated and map fields */
   uint32_t cap; /* list storage capacity, or Rust capacity for a decoded scalar string/bytes slot */
   bool set;      /* optional and oneof fields: present */
+  bool oneof_conflict; /* Another member of this oneof was also present on the wire. */
   bool unsorted; /* map fields: entries were appended since the last normalization */
   union {
     femu_ps_pb_value_t one;

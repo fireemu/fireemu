@@ -6,6 +6,7 @@
 #include "femu_arena.h"
 #include "femu_ps_filter.h"
 #include "femu_ps_grpc_rules.h"
+#include "femu_ps_core_words.h"
 #include "femu_ps_name.h"
 #include "femu_ps_pb_delivery.h"
 #include "femu_ps_pb_resource.h"
@@ -262,7 +263,7 @@ static bool topic_mask_supported(const femu_ps_pb_msg_t *mask) {
   uint32_t known = 0U;
   while (known < n) {
     femu_slice_t path = femu_ps_pb_item_str(mask, FEMU_PS_PB_FIELD_MASK__PATHS, known);
-    if (!femu_ps_grpc_topic_path(path.ptr, path.len)) break;
+    if (!femu_ps_grpc_topic_path(path.ptr, path.len) && !femu_ps_word_message_retention_duration(path.ptr, path.len)) break;
     known++;
   }
   return femu_ps_grpc_topic_update_supported(true, n, known, true);
@@ -286,6 +287,7 @@ static bool update_topic(call_t *c, femu_ps_pb_msg_t *request) {
   if (!femu_ps_topic_update_from_mask(&c->arena, c->svc->reg, name, topic, mask, &update, &supported, &err)) {
     return fail_core(c, &err);
   }
+  update.logical_now = c->at.logical;
   if (!femu_ps_registry_update_topic(c->svc->reg, name, &update, c->strict, &err)) return fail_core(c, &err);
   return reply_topic(c, name);
 }
@@ -591,12 +593,11 @@ static bool modify_push_config(call_t *c, femu_ps_pb_msg_t *request) {
   if (!parse_subscription(c, name, &parsed)) return false;
   femu_ps_error_t err;
   femu_ps_error_init(&err);
-  femu_slice_t endpoint;
-  const femu_ps_attr_t *attrs;
-  size_t count;
+  femu_ps_subscription_update_t change = {.set_push_config = true};
   if (!femu_ps_pb_push_config_read(&c->arena, femu_ps_pb_sub(request, FEMU_PS_PB_MODIFY_PUSH_CONFIG_REQUEST__PUSH_CONFIG),
-                                   c->strict, &endpoint, &attrs, &count, &err) ||
-      !femu_ps_registry_update_push_config(c->svc->reg, name, endpoint, attrs, count, &err)) {
+                                   c->strict, &change.push_endpoint, &change.push_attributes, &change.push_attribute_count,
+                                   &change.wrapper_mode, &err) ||
+      !femu_ps_registry_update_subscription(c->svc->reg, name, &change, false, &err)) {
     return fail_core(c, &err);
   }
   femu_ps_service_after_mode_change(c->svc, name, c->at);

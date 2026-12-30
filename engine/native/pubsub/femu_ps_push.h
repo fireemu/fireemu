@@ -55,8 +55,9 @@ void femu_ps_push_body(femu_ps_buf_t *out, femu_slice_t subscription, const femu
                        uint32_t delivery_attempt, bool report_attempt);
 
 /* The whole HTTP/1.1 request (`deliver_async`): POST with Host, Content-Type, Content-Length and Connection: close
- * only, then the body. */
-void femu_ps_push_request(femu_ps_buf_t *out, const femu_ps_push_endpoint_t *endpoint, femu_slice_t body);
+ * and optional metadata, followed by JSON or raw message bytes. */
+void femu_ps_push_request(femu_ps_buf_t *out, const femu_ps_push_endpoint_t *endpoint, femu_slice_t body,
+                          uint32_t mode, femu_slice_t subscription, const femu_ps_stored_t *stored);
 
 typedef enum {
   FEMU_PS_PUSH_RESPONSE_MORE,  /* need more bytes (or the end of the stream) */

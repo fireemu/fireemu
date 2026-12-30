@@ -1033,6 +1033,72 @@ static FEMU_TEST_NOINLINE void test_ps_7_project_boundary(void) {
     femu_slice_t none = femu_slice_from_bytes(NULL, 0U);
 #define PS7_DO(method, path, body) \
   ps7_call(&svc, method, femu_slice_from_cstr(path), NULL, 0U, femu_slice_from_cstr(body), &reply)
+    /* W5A-02/04, W5B-05, DOC-B04/D06, production observations of 2026-12-30. */
+#define PS7_TOPIC "/v1/projects/demo-a/topics/history"
+#define PS7_SUB "/v1/projects/demo-a/subscriptions/history"
+    PS7_DO("PUT", PS7_TOPIC, "{}");
+    CHECK(reply.status == 200U);
+    PS7_DO("PATCH", PS7_TOPIC "?updateMask=labels%2CmessageRetentionDuration",
+           "{\"labels\":{\"env\":\"dev\"},\"messageRetentionDuration\":\"86400s\"}");
+    CHECK(reply.status == 200U && strstr(reply.body.ptr, "dev") && strstr(reply.body.ptr, "86400s"));
+    PS7_DO("PATCH", PS7_TOPIC, "{\"topic\":{\"messageRetentionDuration\":\"599s\"},\"updateMask\":\"messageRetentionDuration\"}");
+    CHECK(reply.status == 400U && strstr(reply.body.ptr, "INVALID_ARGUMENT"));
+    PS7_DO("GET", PS7_TOPIC, "");
+    CHECK(reply.status == 200U && strstr(reply.body.ptr, "86400s"));
+    PS7_DO("PATCH", PS7_TOPIC "?updateMask=messageRetentionDuration",
+           "{\"topic\":{\"messageRetentionDuration\":\"600s\"},\"updateMask\":\"messageRetentionDuration\"}");
+    CHECK(reply.status == 400U);
+    PS7_DO("PATCH", PS7_TOPIC, "{\"messageRetentionDuration\":\"600s\",\"update_mask\":\"messageRetentionDuration\"}");
+    CHECK(reply.status == 200U && strstr(reply.body.ptr, "600s") && strstr(reply.body.ptr, "dev"));
+    PS7_DO("POST", PS7_TOPIC ":publish", "{\"messages\":[{\"data\":\"QQ==\",\"attributes\":{\"a\":\"1\"}},{\"data\":\"Qg==\"}]}");
+    CHECK(reply.status == 200U);
+    for (int filtered = 0; filtered < 2; filtered++) {
+      PS7_DO("PUT", PS7_SUB, filtered ? "{\"topic\":\"projects/demo-a/topics/history\",\"filter\":\"attributes:a\"}"
+                                     : "{\"topic\":\"projects/demo-a/topics/history\"}");
+      CHECK(reply.status == 200U);
+      PS7_DO("PATCH", PS7_SUB "?updateMask=ackDeadlineSeconds,labels", "{\"ackDeadlineSeconds\":30,\"labels\":{\"env\":\"dev\"}}");
+      CHECK(reply.status == 200U && strstr(reply.body.ptr, "dev") && strstr(reply.body.ptr, "30"));
+      for (int repeat = 0; repeat < 2; repeat++) {
+        PS7_DO("POST", PS7_SUB ":seek", "{\"time\":\"2026-01-02T03:04:04Z\"}");
+        CHECK(reply.status == 200U);
+        PS7_DO("POST", PS7_SUB ":pull", "{\"maxMessages\":10,\"returnImmediately\":true}");
+        CHECK(reply.status == 200U && strstr(reply.body.ptr, "QQ=="));
+        CHECK((strstr(reply.body.ptr, "Qg==") == NULL) == filtered);
+        CHECK(!strstr(strstr(reply.body.ptr, "QQ==") + 4, "QQ=="));
+      }
+      PS7_DO("DELETE", PS7_SUB, "");
+      CHECK(reply.status == 200U);
+    }
+    PS7_DO("PATCH", PS7_TOPIC, "{\"topic\":{},\"updateMask\":\"messageRetentionDuration\"}");
+    CHECK(reply.status == 200U && !strstr(reply.body.ptr, "messageRetentionDuration"));
+#define PS7_PUSH "{\"topic\":\"projects/demo-a/topics/history\",\"pushConfig\":{\"pushEndpoint\":\"https://example.com/push\","
+    PS7_DO("PUT", PS7_SUB, PS7_PUSH "\"noWrapper\":{},\"pubsubWrapper\":{}}}");
+    CHECK(reply.status == 400U && strstr(reply.body.ptr, "INVALID_ARGUMENT"));
+    PS7_DO("PUT", PS7_SUB, PS7_PUSH "\"pubsubWrapper\":{}}}");
+    CHECK(reply.status == 200U && strstr(reply.body.ptr, "pubsubWrapper"));
+    PS7_DO("PATCH", PS7_SUB "?update_mask=pushConfig", PS7_PUSH "\"pubsub_wrapper\":null,\"no_wrapper\":{\"write_metadata\":true}}}");
+    CHECK(reply.status == 200U && strstr(reply.body.ptr, "noWrapper"));
+    PS7_DO("PATCH", PS7_SUB "?updateMask=pushConfig&update_mask=pushConfig", "{}");
+    CHECK(reply.status == 400U);
+    PS7_DO("PATCH", PS7_SUB "?updateMask=pushConfig", "{\"update_mask\":\"labels\",\"pushConfig\":{}}");
+    CHECK(reply.status == 400U);
+    PS7_DO("PATCH", PS7_SUB "?updateMask=pushConfig", "{\"pushConfig\":{\"noWrapper\":{}}}");
+    CHECK(reply.status == 400U);
+    for (int metadata = 0; metadata < 2; metadata++) {
+      PS7_DO("PATCH", PS7_SUB "?updateMask=pushConfig", metadata ? PS7_PUSH "\"noWrapper\":{\"writeMetadata\":true}}}"
+                                                               : PS7_PUSH "\"noWrapper\":{\"writeMetadata\":false}}}");
+      CHECK(reply.status == 200U);
+      PS7_DO("GET", PS7_SUB, "");
+      CHECK(reply.status == 200U && strstr(reply.body.ptr, "noWrapper") && !strstr(reply.body.ptr, "pubsubWrapper"));
+      CHECK(strstr(reply.body.ptr, metadata ? "true" : "false"));
+      PS7_DO("PATCH", PS7_SUB "?updateMask=pushConfig", PS7_PUSH "\"pubsubWrapper\":{},\"noWrapper\":{}}}");
+      CHECK(reply.status == 400U && strstr(reply.body.ptr, "INVALID_ARGUMENT"));
+    }
+    PS7_DO("DELETE", PS7_SUB, "");
+    PS7_DO("DELETE", PS7_TOPIC, "");
+#undef PS7_PUSH
+#undef PS7_SUB
+#undef PS7_TOPIC
     PS7_DO("PUT", "/v1/projects/demo-a/topics/owned", "{}");
     CHECK(reply.status == 200U);
     /* A nonempty list needs a names array. Refusing its allocation must report the transport's own error. */
@@ -2797,7 +2863,30 @@ static FEMU_TEST_NOINLINE void test_ps_7_push_request(void) {
   CHECK(femu_ps_push_endpoint_parse(femu_slice_from_cstr("http://localhost:8085/hook?x=1"), &endpoint, &why));
   femu_ps_buf_t request;
   femu_ps_buf_init(&request);
-  femu_ps_push_request(&request, &endpoint, femu_slice_from_cstr("{}"));
+  femu_ps_attr_t headers[] = {{ps2_s("color"), ps2_s("blue")}, {ps2_s("bad\rkey"), ps2_s("bad")},
+                               {ps2_s("bad"), ps2_s("a\nInjected: yes")}, {ps2_s("nul"), femu_slice_from_bytes((const uint8_t *)"x\0y", 3)},
+                               {ps2_s("Content-Length"), ps2_s("123")}};
+  stored.message.attrs = headers;
+  stored.message.attr_count = 5;
+  stored.message.ordering_key = ps2_s("orders");
+  stored.message.data = femu_slice_from_bytes((const uint8_t *)"a\0b", 3);
+  for (uint32_t mode = 2; mode <= 3; mode++) {
+    femu_ps_push_request(&request, &endpoint, stored.message.data, mode, ps2_s(PS7_SUB), &stored);
+    CHECK(!request.failed && request.len >= 7 && !memcmp(request.ptr + request.len - 7, "\r\n\r\na\0b", 7));
+    CHECK(strstr(request.ptr, "Content-Type: application/octet-stream\r\nContent-Length: 3\r\n"));
+    CHECK((strstr(request.ptr, "x-goog-pubsub-subscription-name: " PS7_SUB "\r\n") != NULL) == (mode == 3));
+    CHECK((strstr(request.ptr, "color: blue\r\n") != NULL) == (mode == 3));
+    if (mode == 3) {
+      CHECK(strstr(request.ptr, "x-goog-pubsub-message-id: 8\r\n"));
+      CHECK(strstr(request.ptr, "x-goog-pubsub-publish-time: 2026-01-02T03:04:05Z\r\n"));
+      CHECK(strstr(request.ptr, "x-goog-pubsub-ordering-key: orders\r\n"));
+      CHECK(!strstr(request.ptr, "bad") && !strstr(request.ptr, "nul:") && !strstr(request.ptr, "Injected"));
+      CHECK(!strstr(request.ptr, "Content-Length: 123"));
+    }
+    femu_ps_buf_free(&request);
+    femu_ps_buf_init(&request);
+  }
+  femu_ps_push_request(&request, &endpoint, femu_slice_from_cstr("{}"), 1U, ps2_s(PS7_SUB), &stored);
   const char *want_request = "POST /hook?x=1 HTTP/1.1\r\nHost: localhost:8085\r\nContent-Type: application/json\r\n"
                              "Content-Length: 2\r\nConnection: close\r\n\r\n{}";
   CHECK(request.len == strlen(want_request) && memcmp(request.ptr, want_request, request.len) == 0);

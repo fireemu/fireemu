@@ -19,6 +19,7 @@
 #include "femu_ps_pb_resource.h"
 #include "femu_ps_rest_json.h"
 #include "femu_ps_rest_scan.h"
+#include "femu_ps_parity.h"
 #include "femu_ps_rest_text.h"
 #include "femu_config_scan.h"
 #include "generated/femu_ps_pb_schema.h"
@@ -46,6 +47,7 @@ typedef struct {
   bool failed;
   bool oom;
   bool may_wait;
+  femu_json_val_t query_mask;
   bool route_missed; /* the failure is that no RPC has this method and path */
   femu_ps_schema_t schema;
   femu_ps_jv_t *result;
@@ -496,9 +498,15 @@ static femu_ps_jv_t *subscription_jv(rest_ctx_t *c, const femu_ps_subscription_c
     if ((fields & 32U) != 0U) ok = femu_ps_jv_put(policy, "ttl", duration_jv(c, config->expiration_ttl));
     ok = ok && femu_ps_jv_put(v, "expirationPolicy", policy);
   }
-  if (ok && (fields & 64U) != 0U) {
+  if (ok && ((fields & 64U) != 0U || config->wrapper_mode != 0U)) {
     femu_ps_jv_t *push = femu_ps_jv_obj(a);
-    ok = femu_ps_jv_put(push, "pushEndpoint", femu_ps_jv_str(a, config->push_endpoint));
+    if (config->push_endpoint.len != 0U) ok = femu_ps_jv_put(push, "pushEndpoint", femu_ps_jv_str(a, config->push_endpoint));
+    if (config->wrapper_mode == 1U) ok = ok && femu_ps_jv_put(push, "pubsubWrapper", femu_ps_jv_obj(a));
+    if (config->wrapper_mode >= 2U) {
+      femu_ps_jv_t *raw = femu_ps_jv_obj(a);
+      ok = ok && femu_ps_jv_put(raw, "writeMetadata", femu_ps_jv_bool(a, config->wrapper_mode == 3U)) &&
+           femu_ps_jv_put(push, "noWrapper", raw);
+    }
     femu_ps_jv_t *attrs = femu_ps_jv_obj(a);
     for (size_t i = 0U; i < config->push_attribute_count && ok; i++) {
       const femu_ps_attr_t *attr = &config->push_attributes[i];
@@ -900,7 +908,7 @@ static bool storage_policy_from_json(rest_ctx_t *c, jval_t *object, femu_ps_pb_m
 }
 
 /* `topic_from_json`: a wire `Topic` named by the route. */
-static femu_ps_pb_msg_t *topic_from_json(rest_ctx_t *c, femu_slice_t name, jval_t *body, bool route_precedence) {
+static femu_ps_pb_msg_t *topic_from_json(rest_ctx_t *c, femu_slice_t name, jval_t *body, bool route_precedence, bool flat_patch) {
   if (body->kind != FEMU_JSON_OBJECT) {
     fail_invalid(c, "topic must be an object");
     return NULL;
@@ -908,6 +916,7 @@ static femu_ps_pb_msg_t *topic_from_json(rest_ctx_t *c, femu_slice_t name, jval_
   if (!reject_duplicates(c, "topic", body)) return NULL;
   for (size_t i = 0U; i < body->u.object_val.count; i++) {
     femu_slice_t key = body->u.object_val.members[i].key;
+    if (flat_patch && femu_ps_snake_equals(key.ptr, key.len, (const uint8_t *)"update_mask", 11U)) continue;
     if (femu_ps_pb_is_declared_topic_field(snake_case(&c->arena, key)) && is_proto_json_name(key)) continue;
     fail_unknown_field(c, key);
     return NULL;
@@ -1002,7 +1011,7 @@ static femu_ps_pb_msg_t *topic_from_json(rest_ctx_t *c, femu_slice_t name, jval_
 }
 
 static bool create_topic(rest_ctx_t *c, femu_slice_t name, jval_t *body) {
-  femu_ps_pb_msg_t *topic = topic_from_json(c, name, body, c->strict);
+  femu_ps_pb_msg_t *topic = topic_from_json(c, name, body, c->strict, false);
   if (topic == NULL) return false;
   femu_ps_error_t err;
   femu_ps_error_init(&err);
@@ -1017,12 +1026,28 @@ static bool create_topic(rest_ctx_t *c, femu_slice_t name, jval_t *body) {
   return true;
 }
 
+static bool patch_mask(rest_ctx_t *c, femu_slice_t query, jval_t *body) {
+  if (!body || body->kind != FEMU_JSON_OBJECT) return fail_invalid(c, "update requires an object");
+  if (!reject_duplicates(c, "update", body)) return false;
+  size_t at = 0U;
+  femu_slice_t rk, rv, key;
+  while (next_pair(query, &at, &rk, &rv)) {
+    if (!decode_query(c, rk, &key)) return false;
+    if (!femu_ps_snake_equals(key.ptr, key.len, (const uint8_t *)"update_mask", 11U)) continue;
+    if (c->query_mask.kind == FEMU_JSON_STRING || jfield(c, body, "updateMask"))
+      return fail_invalid(c, "updateMask must be specified only once");
+    if (!decode_query(c, rv, &c->query_mask.u.str_val)) return false;
+    c->query_mask.kind = FEMU_JSON_STRING;
+  }
+  return true;
+}
+
 static bool update_topic(rest_ctx_t *c, femu_slice_t name, jval_t *body) {
   jval_t *topic_body = jfield(c, body, "topic");
   if (topic_body == NULL) topic_body = body;
-  femu_ps_pb_msg_t *topic = topic_from_json(c, name, topic_body, false);
+  femu_ps_pb_msg_t *topic = topic_from_json(c, name, topic_body, false, topic_body == body);
   if (topic == NULL) return false;
-  jval_t *mask = jfield(c, body, "updateMask");
+  jval_t *mask = c->query_mask.kind == FEMU_JSON_STRING ? &c->query_mask : jfield(c, body, "updateMask");
   if (mask == NULL || mask->kind != FEMU_JSON_STRING) {
     return fail_invalid(c, "updateMask must be a comma-separated string");
   }
@@ -1056,6 +1081,7 @@ static bool update_topic(rest_ctx_t *c, femu_slice_t name, jval_t *body) {
     return fail_core(c, &err);
   }
   if (!supported) return fail_unimplemented(c, "UpdateTopic is not supported by the Pub/Sub emulator");
+  update.logical_now = c->at.logical;
   if (!femu_ps_registry_update_topic(c->svc->reg, name, &update, c->strict, &err)) return fail_core(c, &err);
   femu_ps_jv_t *rendered;
   if (!stored_topic(c, name, &rendered, &err)) return fail_core(c, &err);
@@ -1191,7 +1217,7 @@ static bool dispatch_topic(rest_ctx_t *c, femu_slice_t method, const femu_slice_
   c->schema = op == FEMU_PS_OP_PUBLISH ? FEMU_PS_SCHEMA_PUBLISH : FEMU_PS_SCHEMA_TOPIC;
   switch (femu_ps_topic_action(verb, has_operation, op)) {
     case FEMU_PS_ACT_CREATE: return create_topic(c, topic, body);
-    case FEMU_PS_ACT_UPDATE: return update_topic(c, topic, body);
+    case FEMU_PS_ACT_UPDATE: return patch_mask(c, query, body) && update_topic(c, topic, body);
     case FEMU_PS_ACT_GET: {
       femu_ps_jv_t *rendered;
       if (!stored_topic(c, topic, &rendered, &err)) return fail_resource_get(c, &err, id);
@@ -1254,13 +1280,31 @@ static bool validate_subscription_body(rest_ctx_t *c, femu_slice_t name, jval_t 
   return true;
 }
 
+static bool parse_bool_field(rest_ctx_t *c, jval_t *body, const char *name, bool *out);
+
 /* `parse_push_config`: through `push_config_from_proto`. */
 static bool parse_push_config(rest_ctx_t *c, jval_t *value, femu_slice_t *endpoint, const femu_ps_attr_t **attrs,
-                              size_t *attr_count) {
+                              size_t *attr_count, uint32_t *wrapper) {
   if (value->kind != FEMU_JSON_OBJECT) return fail_invalid(c, "pushConfig must be an object");
   if (!reject_duplicates(c, "pushConfig", value)) return false;
+  jval_t *wrapped = jfield(c, value, "pubsubWrapper");
+  jval_t *raw = jfield(c, value, "noWrapper");
+  if (is_null(wrapped)) wrapped = NULL;
+  if (is_null(raw)) raw = NULL;
+  bool metadata = false;
+  if (wrapped && (wrapped->kind != FEMU_JSON_OBJECT || wrapped->u.object_val.count != 0U))
+    return fail_invalid(c, "pubsubWrapper must be an empty object");
+  if (raw) {
+    if (raw->kind != FEMU_JSON_OBJECT) return fail_invalid(c, "noWrapper must be an object");
+    if (!reject_duplicates(c, "noWrapper", raw) || (!is_null(jfield(c, raw, "writeMetadata")) && !parse_bool_field(c, raw, "writeMetadata", &metadata))) return false;
+    if (raw->u.object_val.count > (jfield(c, raw, "writeMetadata") ? 1U : 0U)) return fail_invalid(c, "unknown noWrapper field");
+  }
+  *wrapper = femu_ps_wrapper_mode(wrapped != NULL, raw != NULL, metadata);
+  if (*wrapper == 4U) return fail_invalid(c, "pubsubWrapper and noWrapper are mutually exclusive");
   for (size_t i = 0U; i < value->u.object_val.count; i++) {
     femu_slice_t key = value->u.object_val.members[i].key;
+    if (femu_ps_snake_equals(key.ptr, key.len, (const uint8_t *)"pubsub_wrapper", 14U) ||
+        femu_ps_snake_equals(key.ptr, key.len, (const uint8_t *)"no_wrapper", 10U)) continue;
     if (!femu_ps_snake_equals(key.ptr, key.len, (const uint8_t *)"push_endpoint", 13U) &&
         !femu_ps_snake_equals(key.ptr, key.len, (const uint8_t *)"attributes", 10U) &&
         !femu_ps_snake_equals(key.ptr, key.len, (const uint8_t *)"oidc_token", 10U)) {
@@ -1273,7 +1317,9 @@ static bool parse_push_config(rest_ctx_t *c, jval_t *value, femu_slice_t *endpoi
   femu_ps_pb_msg_t *push = femu_ps_pb_new(&c->arena, &femu_ps_pb_descs[FEMU_PS_PB_T_PUSH_CONFIG]);
   if (push == NULL) return fail_oom(c);
   jval_t *ep = jfield(c, value, "pushEndpoint");
-  if (ep != NULL) {
+  if (*wrapper && (is_null(ep) || ep->kind != FEMU_JSON_STRING || !ep->u.str_val.len))
+    return fail_invalid(c, "pushConfig wrapper requires pushEndpoint");
+  if (!is_null(ep)) {
     if (ep->kind != FEMU_JSON_STRING) return fail_invalid(c, "pushConfig.pushEndpoint must be a string");
     femu_ps_pb_set_str(push, FEMU_PS_PB_PUSH_CONFIG__PUSH_ENDPOINT, ep->u.str_val);
   }
@@ -1296,7 +1342,13 @@ static bool parse_push_config(rest_ctx_t *c, jval_t *value, femu_slice_t *endpoi
   femu_ps_pb_normalize(push);
   femu_ps_error_t err;
   femu_ps_error_init(&err);
-  if (!femu_ps_pb_push_config_read(&c->arena, push, c->strict, endpoint, attrs, attr_count, &err)) {
+  if (*wrapper == 1U && !femu_ps_pb_mut_sub(&c->arena, push, FEMU_PS_PB_PUSH_CONFIG__PUBSUB_WRAPPER)) return fail_oom(c);
+  if (*wrapper >= 2U) {
+    femu_ps_pb_msg_t *no_wrapper = femu_ps_pb_mut_sub(&c->arena, push, FEMU_PS_PB_PUSH_CONFIG__NO_WRAPPER);
+    if (!no_wrapper || !femu_ps_pb_set_i64(no_wrapper, FEMU_PS_PB_PUSH_CONFIG_NO_WRAPPER__WRITE_METADATA, metadata))
+      return fail_oom(c);
+  }
+  if (!femu_ps_pb_push_config_read(&c->arena, push, c->strict, endpoint, attrs, attr_count, wrapper, &err)) {
     return fail_core(c, &err);
   }
   return true;
@@ -1411,8 +1463,8 @@ static bool create_subscription(rest_ctx_t *c, femu_slice_t name, jval_t *body) 
   if (!filter_ok) return fail_core(c, &err);
   if (!parse_bool_field(c, body, "enableMessageOrdering", &config.enable_message_ordering)) return false;
   jval_t *push = jfield(c, body, "pushConfig");
-  if (push != NULL &&
-      !parse_push_config(c, push, &config.push_endpoint, &config.push_attributes, &config.push_attribute_count)) {
+  if (!is_null(push) &&
+      !parse_push_config(c, push, &config.push_endpoint, &config.push_attributes, &config.push_attribute_count, &config.wrapper_mode)) {
     return false;
   }
   jval_t *dead_letter = jfield(c, body, "deadLetterPolicy");
@@ -1470,6 +1522,7 @@ static bool create_subscription(rest_ctx_t *c, femu_slice_t name, jval_t *body) 
 
 static bool update_subscription(rest_ctx_t *c, femu_slice_t name, jval_t *body) {
   jval_t *update = jfield(c, body, "subscription");
+  if (update == NULL && c->query_mask.kind == FEMU_JSON_STRING) update = body;
   if (update == NULL || update->kind != FEMU_JSON_OBJECT) return fail_invalid(c, "update requires a subscription object");
   if (!reject_duplicates(c, "subscription", update)) return false;
   jval_t *body_name = jfield(c, update, "name");
@@ -1477,7 +1530,7 @@ static bool update_subscription(rest_ctx_t *c, femu_slice_t name, jval_t *body) 
     if (body_name->kind != FEMU_JSON_STRING) return fail_invalid(c, "subscription.name must be a string");
     if (!slice_eq(body_name->u.str_val, name)) return fail_invalid(c, "subscription.name must match the request path");
   }
-  jval_t *mask = jfield(c, body, "updateMask");
+  jval_t *mask = c->query_mask.kind == FEMU_JSON_STRING ? &c->query_mask : jfield(c, body, "updateMask");
   if (mask == NULL || mask->kind != FEMU_JSON_STRING) {
     return fail_invalid(c, "updateMask must be a comma-separated string");
   }
@@ -1510,8 +1563,8 @@ static bool update_subscription(rest_ctx_t *c, femu_slice_t name, jval_t *body) 
   if (selected[1]) {
     change.set_push_config = true;
     jval_t *push = jfield(c, update, "pushConfig");
-    if (push != NULL &&
-        !parse_push_config(c, push, &change.push_endpoint, &change.push_attributes, &change.push_attribute_count)) {
+    if (!is_null(push) &&
+        !parse_push_config(c, push, &change.push_endpoint, &change.push_attributes, &change.push_attribute_count, &change.wrapper_mode)) {
       return false;
     }
   }
@@ -1761,12 +1814,16 @@ static bool modify_push_config(rest_ctx_t *c, femu_slice_t subscription, jval_t 
   const femu_ps_attr_t *attrs = NULL;
   size_t attr_count = 0U;
   jval_t *push = jfield(c, body, "pushConfig");
-  if (push != NULL && !parse_push_config(c, push, &endpoint, &attrs, &attr_count)) return false;
+  femu_ps_subscription_update_t change = {.set_push_config = true};
+  if (!is_null(push) && !parse_push_config(c, push, &endpoint, &attrs, &attr_count, &change.wrapper_mode)) return false;
+  change.push_endpoint = endpoint;
+  change.push_attributes = attrs;
+  change.push_attribute_count = attr_count;
   femu_ps_error_t err;
   femu_ps_error_init(&err);
   femu_ps_subscription_config_t config;
   if (!femu_ps_registry_get_subscription(c->svc->reg, subscription, &config, &err)) return fail_core(c, &err);
-  if (!femu_ps_registry_update_push_config(c->svc->reg, subscription, endpoint, attrs, attr_count, &err)) {
+  if (!femu_ps_registry_update_subscription(c->svc->reg, subscription, &change, false, &err)) {
     return fail_core(c, &err);
   }
   femu_ps_service_after_mode_change(c->svc, subscription, c->at);
@@ -1807,7 +1864,7 @@ static bool dispatch_subscription(rest_ctx_t *c, femu_slice_t method, const femu
       c->result = subscription_jv(c, &config);
       return c->result != NULL || fail_oom(c);
     }
-    case FEMU_PS_ACT_UPDATE: return update_subscription(c, name, body);
+    case FEMU_PS_ACT_UPDATE: return patch_mask(c, query, body) && update_subscription(c, name, body);
     case FEMU_PS_ACT_DELETE:
       if (!femu_ps_registry_delete_subscription(c->svc->reg, name, &err)) return fail_core(c, &err);
       femu_ps_service_retry_dead_letters(c->svc, c->at);

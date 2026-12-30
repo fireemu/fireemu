@@ -1,3 +1,4 @@
+#include "femu_ps_parity.h"
 #include "femu_ps_delivery.h"
 #include "femu_ref.h"
 #include "femu_ps_delivery_rules.h"
@@ -147,6 +148,11 @@ int64_t femu_ps_sub_redelivery_backoff(const femu_ps_subscription_config_t *conf
 }
 
 static bool retention_applies(const femu_ps_subscription_config_t *config, int64_t *window) {
+  if (config->topic_retention.seconds > 0) {
+    int64_t sub = duration_nanos(femu_ps_subscription_resolved_retention(config));
+    *window = femu_ps_effective_window(sub, duration_nanos(config->topic_retention));
+    return true;
+  }
   return femu_ps_retention_window(config->enable_message_ordering, is_push(config), config->has_message_retention,
                                   config->message_retention, window);
 }
@@ -299,6 +305,7 @@ typedef _plain struct {
   uint32_t attempt;      /* how many times the message was handed to a subscriber */
   uint8_t state;
   uint8_t ack_len;
+  bool topic_only; /* Rebuild from the current topic window on every time seek. */
   bool exempt; /* restored by a snapshot seek: never expires with the subscription's retention (subscription.rs:357) */
   uint8_t ack_id[FEMU_PS_ACK_ID_LEN]; /* zero-padded; meaningful while outstanding */
 } entry_t;
@@ -817,8 +824,7 @@ bool femu_ps_sub_oldest_unacked_publish_time(const femu_ps_sub_state_t *state, i
 
 /* --- Expiry --- */
 
-/* `is_retention_expired` (subscription.rs:776): only an unordered pull subscription with an explicit window drops
- * unacknowledged messages, and never one a snapshot seek restored. */
+/* A topic window also applies to ordered and push subscriptions. Snapshot exemptions survive time seeks. */
 
 static bool is_retention_expired(const femu_ps_subscription_config_t *config, const entry_t *entry, int64_t now) {
   if (entry->exempt) return false;
@@ -1213,18 +1219,6 @@ static void replay_entry(entry_t *entry, femu_ps_times_t times)
   entry->attempt = 0U;
 }
 
-void femu_ps_sub_seek_to_time(femu_ps_sub_state_t *state, int64_t time_nanos, femu_ps_times_t times) {
-  for (size_t i = 0U; i < state->count; i++) {
-    entry_t *entry = &state->entries[i];
-    if (femu_ps_before_time(entry->stored->publish_nanos, time_nanos)) {
-      entry->state = ST_ACKED;
-    } else {
-      replay_entry(entry, times);
-    }
-  }
-  rebuild_after_seek(state);
-}
-
 static bool admits(const femu_ps_filter_t *filter, const femu_ps_stored_t *stored) {
   return filter == NULL || femu_ps_filter_matches(filter, stored->message.attrs, stored->message.attr_count);
 }
@@ -1234,6 +1228,91 @@ static bool admits(const femu_ps_filter_t *filter, const femu_ps_stored_t *store
 static bool seek_missing(const femu_ps_id_table_t *existing, const femu_ps_filter_t *filter,
                          const femu_ps_stored_t *stored) {
   return femu_ps_id_table_find(existing, stored->message_id) == NULL && admits(filter, stored);
+}
+
+bool femu_ps_sub_seek_to_time(femu_ps_sub_state_t *state, int64_t time_nanos, femu_ps_times_t times,
+                               const femu_ps_filter_t *filter, femu_ps_stored_t *const *history, size_t count,
+                               femu_ps_error_t *err) {
+  /* Stage the merge before touching leases. */
+  femu_ps_id_table_t ids;
+  femu_ps_id_table_init(&ids, false);
+  if (count && !femu_ps_id_table_reserve(&ids, state->count + count)) return femu_ps_fail_oom(err);
+  size_t kept = 0U;
+  uint64_t bytes = 0U;
+  for (size_t i = 0U; i < state->count; i++) {
+    entry_t *entry = &state->entries[i];
+    if (entry->topic_only) continue;
+    if (count) (void)femu_ps_id_table_insert(&ids, entry->stored);
+    kept++;
+    bytes += entry->stored->bytes;
+  }
+  size_t missing = 0U;
+  uint64_t added = 0U;
+  for (size_t i = 0U; i < count; i++) {
+    femu_ps_stored_t *m = history[i];
+    if (!femu_ps_history_admits(m->publish_nanos, time_nanos, false) || !seek_missing(&ids, filter, m)) continue;
+    femu_ps_id_table_insert(&ids, m)->value = i + 1U;
+    missing++;
+    added += m->bytes;
+  }
+  if (!femu_ps_retention_fits(kept, bytes, missing, added)) {
+    femu_ps_id_table_free(&ids);
+    return femu_ps_fail(err, FEMU_PS_RESOURCE_EXHAUSTED, "topic replay exceeds subscription retention bounds");
+  }
+  size_t total = kept + missing;
+  size_t extra = total > state->count ? total - state->count : 0U;
+  entry_t *scratch = missing ? femu_ps_alloc(total * sizeof(entry_t)) : NULL;
+  if ((missing && !scratch) || !femu_ps_sub_reserve(state, extra, err)) {
+    free(scratch);
+    femu_ps_id_table_free(&ids);
+    return femu_ps_fail_oom(err);
+  }
+  size_t put = 0U;
+  for (size_t i = 0U; i < state->count; i++) {
+    entry_t *entry = &state->entries[i];
+    if (entry->topic_only) {
+      femu_ps_stored_release(entry->stored);
+      continue;
+    }
+    if (femu_ps_before_time(entry->stored->publish_nanos, time_nanos)) entry->state = ST_ACKED;
+    else replay_entry(entry, times);
+    state->entries[put++] = *entry;
+  }
+  for (size_t i = 0U; i < count; i++) {
+    femu_ps_stored_t *m = history[i];
+    const femu_ps_id_slot_t *slot = femu_ps_id_table_find(&ids, m->message_id);
+    if (!slot || slot->value != i + 1U) continue;
+    entry_t *entry = &state->entries[put++];
+    *entry = (entry_t){.stored = femu_ps_stored_retain(m), .topic_only = true};
+    replay_entry(entry, times);
+  }
+  femu_ps_id_table_free(&ids);
+  /* Stable merge sort: either log can be out of order after a logical clock rewind.
+   * History precedes ordinary entries on ties (including pre-subscription batches). */
+  if (missing) {
+    memcpy(scratch, state->entries + kept, missing * sizeof(entry_t));
+    memcpy(scratch + missing, state->entries, kept * sizeof(entry_t));
+    entry_t *src = scratch, *dst = state->entries;
+    for (size_t width = 1; width < total; width *= 2) {
+      for (size_t lo = 0; lo < total; lo += 2 * width) {
+        size_t mid = lo + width < total ? lo + width : total;
+        size_t hi = mid + width < total ? mid + width : total;
+        size_t l = lo, r = mid;
+        for (size_t k = lo; k < hi; k++) {
+          bool left = r == hi || (l < mid && src[l].stored->publish_nanos <= src[r].stored->publish_nanos);
+          dst[k] = left ? src[l++] : src[r++];
+        }
+      }
+      entry_t *tmp = src;
+      src = dst;
+      dst = tmp;
+    }
+    if (src != state->entries) memcpy(state->entries, src, total * sizeof(entry_t));
+    free(scratch);
+  }
+  state->count = total;
+  rebuild_after_seek(state);
+  return true;
 }
 
 bool femu_ps_sub_seek_to_snapshot(femu_ps_sub_state_t *state, const femu_ps_subscription_config_t *config,
@@ -1321,7 +1400,10 @@ bool femu_ps_sub_seek_to_snapshot(femu_ps_sub_state_t *state, const femu_ps_subs
     if (femu_ps_seek_replays(unacked, !unacked && femu_ps_snap_capture_retained(capture, id),
                              entry->stored->publish_nanos, created_at_nanos)) {
       replay_entry(entry, times);
-      if (unacked) entry->exempt = true;
+      if (unacked) {
+        entry->exempt = true;
+        entry->topic_only = false;
+      }
     } else {
       entry->state = ST_ACKED;
     }

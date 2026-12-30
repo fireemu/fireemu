@@ -334,6 +334,77 @@ static void test_ps_6_seek_to_time(void) {
   PS3_FAILS(femu_ps_seek_to_time(reg, ps2_s("projects/p/subscriptions/absent"), 0, ps6_at(1), &err), FEMU_PS_NOT_FOUND,
             "subscription projects/p/subscriptions/absent not found");
   femu_ps_registry_free(reg);
+
+  /* The clock can move back between the historical and ordinary publishes. */
+  reg = femu_ps_registry_new();
+  femu_ps_topic_t retained = {.name = ps2_s(PS6_T), .has_message_retention = true, .message_retention = {1200, 0}};
+  PS3_OK(femu_ps_registry_create_topic(reg, &retained, &err));
+  femu_ps_message_t keyed = ps4_message("later");
+  keyed.ordering_key = ps2_s("k");
+  PS3_OK(femu_ps_publish(reg, retained.name, &keyed, 1U, 200 * PS6_SEC, NULL, &err));
+  femu_ps_subscription_config_t short_sub = ps3_config(PS6_SRC, PS6_T);
+  short_sub.has_message_retention = true;
+  short_sub.message_retention.seconds = 600;
+  PS3_OK(femu_ps_registry_create_subscription(reg, &short_sub, &err));
+  PS3_OK(femu_ps_registry_create_subscription(reg, &ordered, &err));
+  keyed.data = ps2_s("earlier");
+  PS3_OK(femu_ps_publish(reg, retained.name, &keyed, 1U, 100 * PS6_SEC, NULL, &err));
+  PS3_OK(femu_ps_seek_to_time(reg, ordered.name, 0, ps6_at(900), &err));
+  CHECK(ps6_pull_bodies(reg, "projects/p/subscriptions/ordered", 1U, ps6_at(900), "earlier"));
+  PS3_OK(femu_ps_seek_to_time(reg, short_sub.name, 0, ps6_at(900), &err));
+  CHECK(ps6_pull_bodies(reg, PS6_SRC, 10U, ps6_at(900), "earlier,later"));
+  PS3_OK(femu_ps_seek_to_time(reg, short_sub.name, 0, ps6_at(901), &err));
+  CHECK(ps6_pull_bodies(reg, PS6_SRC, 10U, ps6_at(1400), ""));
+  femu_ps_topic_update_t shrink = {.set_message_retention = true, .has_message_retention = true,
+                                    .message_retention = {600, 0}, .logical_now = 900 * PS6_SEC};
+  PS3_OK(femu_ps_registry_update_topic(reg, retained.name, &shrink, false, &err));
+  shrink.message_retention.seconds = 1200;
+  PS3_OK(femu_ps_registry_update_topic(reg, retained.name, &shrink, false, &err));
+  PS3_OK(ps3_create_sub(reg, "projects/p/subscriptions/fresh", PS6_T, &err));
+  PS3_OK(femu_ps_seek_to_time(reg, ps2_s("projects/p/subscriptions/fresh"), 0, ps6_at(900), &err));
+  CHECK(ps6_pull_bodies(reg, "projects/p/subscriptions/fresh", 10U, ps6_at(900), ""));
+  femu_ps_registry_free(reg);
+
+  /* DOC-D06: before subscription creation, inclusive seek target, exclusive expiry. */
+  reg = femu_ps_registry_new();
+  CHECK(reg != NULL);
+  femu_ps_topic_t topic = {.name = ps2_s(PS6_T), .has_message_retention = true, .message_retention = {600, 0}};
+  PS3_OK(femu_ps_registry_create_topic(reg, &topic, &err));
+  PS3_OK(ps3_create_sub(reg, PS6_SRC, PS6_T, &err));
+  ps6_publish(reg, PS6_T, "default", NULL, 100);
+  CHECK(ps6_pull_bodies(reg, PS6_SRC, 1U, ps6_at(701), "default"));
+  femu_ps_registry_free(reg);
+
+  reg = femu_ps_registry_new();
+  CHECK(reg != NULL);
+  PS3_OK(femu_ps_registry_create_topic(reg, &topic, &err));
+  ps6_publish(reg, PS6_T, "old", NULL, 100);
+  ps6_publish(reg, PS6_T, "new", NULL, 101);
+  PS3_OK(ps3_create_sub(reg, PS6_SRC, PS6_T, &err));
+  CHECK(ps6_pull_bodies(reg, PS6_SRC, 10U, ps6_at(102), ""));
+  ps6_publish(reg, PS6_T, "live", NULL, 103);
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  femu_ps_error_t oom;
+  femu_ps_error_init(&oom);
+  femu_ps_registry_debug_fail_at(1U);
+  bool restored = femu_ps_seek_to_time(reg, ps2_s(PS6_SRC), 0, ps6_at(104), &oom);
+  femu_ps_registry_debug_fail_at(0U);
+  CHECK(!restored && oom.out_of_memory);
+  femu_ps_error_reset(&oom);
+  CHECK(ps6_pull_bodies(reg, PS6_SRC, 10U, ps6_at(104), "live"));
+#endif
+  PS3_OK(femu_ps_seek_to_time(reg, ps2_s(PS6_SRC), 101 * PS6_SEC, ps6_at(104), &err));
+  CHECK(ps6_pull_bodies(reg, PS6_SRC, 10U, ps6_at(104), "new,live"));
+  PS3_OK(femu_ps_seek_to_time(reg, ps2_s(PS6_SRC), 0, ps6_at(699), &err));
+  CHECK(ps6_pull_bodies(reg, PS6_SRC, 10U, ps6_at(699), "old,new,live"));
+  PS3_OK(femu_ps_seek_to_time(reg, ps2_s(PS6_SRC), 0, ps6_at(700), &err));
+  CHECK(ps6_pull_bodies(reg, PS6_SRC, 10U, ps6_at(700), "new,live"));
+  PS3_OK(femu_ps_registry_delete_topic(reg, ps2_s(PS6_T), &err));
+  PS3_OK(femu_ps_registry_create_topic(reg, &topic, &err));
+  PS3_OK(ps3_create_sub(reg, "projects/p/subscriptions/fresh", PS6_T, &err));
+  PS3_OK(femu_ps_seek_to_time(reg, ps2_s("projects/p/subscriptions/fresh"), 0, ps6_at(700), &err));
+  CHECK(ps6_pull_bodies(reg, "projects/p/subscriptions/fresh", 10U, ps6_at(700), ""));
+  femu_ps_registry_free(reg);
 }
 
 /* --- Seek and dead-letter reservations --- */
