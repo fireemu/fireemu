@@ -61,11 +61,27 @@ static inline bool femu_storage_default_content_type(bool marked_empty, size_t l
   return !marked_empty && length == 0U;
 }
 
-/* An empty Content-Type line counts as a present header in either part. */
-static inline bool femu_storage_multipart_typed(bool metadata, bool data)
-  _ensures(return == (metadata && data))
+/* GCS accepts an untyped media part. Firebase requires both headers, even when empty. */
+static inline bool femu_storage_multipart_typed(bool metadata, bool data, bool optional_media)
+  _ensures(return == (metadata && (data || optional_media)))
 {
-  return metadata && data;
+  return metadata && (data || optional_media);
+}
+
+/* An explicit resource encoding takes precedence over the upload query. */
+static inline bool femu_storage_query_encoding(bool media, bool resumable, bool specified, size_t length)
+  _ensures(return == ((media || resumable) && !specified && length > 0))
+{
+  return (media || resumable) && !specified && length != 0U;
+}
+
+/* A nonempty parsed object contributes the bytes after its opening brace, including the closing brace. */
+static inline size_t femu_storage_session_tail(bool nonempty, size_t length)
+  _ensures(return == (nonempty && length > 1 ? length - 1 : 0))
+  _ensures(return != 0 ==> return < length)
+{
+  if (!nonempty || length <= 1U) return 0U;
+  return length - 1U;
 }
 
 /* JSON and one-shot part types bypass the fixed-width upload header field. Both still need to fit a printf precision. */

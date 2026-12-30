@@ -897,7 +897,7 @@ static bool parse_multipart_two_parts(femu_slice_t body,
                                       femu_slice_t *out_meta_body,
                                       femu_slice_t *out_part1_ct,
                                       femu_slice_t *out_media_body,
-                                      bool *out_typed) {
+                                      bool optional_media, bool *out_typed, bool *out_media_typed) {
   *out_meta_body = femu_slice_from_cstr("");
   *out_part1_ct = femu_slice_from_cstr("");
   *out_media_body = femu_slice_from_bytes((const uint8_t *)"", 0U);
@@ -982,7 +982,8 @@ static bool parse_multipart_two_parts(femu_slice_t body,
     if (pk == 0U) *out_meta_body = femu_slice_from_bytes(rp.ptr + bstart, rp.len - bstart);
     else *out_media_body = femu_slice_from_bytes(rp.ptr + bstart, rp.len - bstart);
   }
-  if (out_typed != NULL) *out_typed = femu_storage_multipart_typed(typed[0], typed[1]);
+  if (out_typed != NULL) *out_typed = femu_storage_multipart_typed(typed[0], typed[1], optional_media);
+  if (out_media_typed != NULL) *out_media_typed = typed[1];
   return true;
 }
 
@@ -1066,7 +1067,7 @@ static storage_parts_t storage_multipart_parts(const femu_http1_req_t *req, uint
   femu_slice_t whole;
   storage_parts_t parts;
   parts.status = storage_request_body(req, object_limit, arena, &whole, &parts.why);
-  if (parts.status == 200U && !parse_multipart_two_parts(whole, boundary, meta, media_type, media, NULL)) {
+  if (parts.status == 200U && !parse_multipart_two_parts(whole, boundary, meta, media_type, media, false, NULL, NULL)) {
     parts.status = 400U;
     parts.why = "Malformed multipart/related payload";
   }

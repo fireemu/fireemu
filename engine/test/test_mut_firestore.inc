@@ -3,6 +3,7 @@
    test/suites/43-mut-firestore.suite, so the main table and the shared files need no edit to add one. */
 
 #include "femu_svc_wire.h"
+#include "femu_fs_listing_policy.h"
 #include "femu_svc_pb.h"
 #include "femu_svc_write.h"
 #include "femu_svc_rules.h"
@@ -2183,6 +2184,11 @@ static FEMU_TEST_NOINLINE void test_mut_firestore_tx_find_nearest(void) {
 
 /* --- ListCollectionIds: name order, a token past every id of another parent --- */
 static FEMU_TEST_NOINLINE void test_mut_firestore_collection_ids(void) {
+  for (size_t i = 0; i < 5U; ++i) {
+    CHECK(femu_fs_listing_query_default(i, false, 0U) == (i <= 1U));
+    CHECK(femu_fs_listing_query_default(i, true, FEMU_JSON_NULL) == (i <= 1U));
+    CHECK(!femu_fs_listing_query_default(i, true, FEMU_JSON_STRING));
+  }
   mf_env_t e;
   mf_env_init(&e);
   /* `a-b/x` sorts before `a/x` as a key ('-' < '/'), but the ids are listed by name: a, a-b. */
@@ -2210,6 +2216,30 @@ static FEMU_TEST_NOINLINE void test_mut_firestore_collection_ids(void) {
   (void)snprintf(body, sizeof(body), "{\"pageSize\":1,\"pageToken\":\"%s\"}", tok);
   CHECK(mf_req(&e, "POST", FSC_DOCS ":listCollectionIds", "", body) == 200U);
   CHECK(mf_has(&e, "{\"collectionIds\":[\"a-b\"],\"nextPageToken\":"));
+  femu_profile_set(&e.svc.profile, FEMU_PROFILE_STRICT);
+  const char *sizes[] = {"pageSize=2", "page_size=2&key=test"};
+  const char *tokens[] = {"pageToken", "page_token"};
+  const char *bodies[] = {"", "{}", "{\"pageSize\":null,\"pageToken\":null}"};
+  for (size_t i = 0U; i < 2U; i++) {
+    for (size_t j = 0U; j < 3U; j++) {
+      CHECK(mf_req(&e, "POST", FSC_DOCS ":listCollectionIds", sizes[i], bodies[j]) == 200U);
+      CHECK(mf_has(&e, "{\"collectionIds\":[\"a\",\"a-b\"],\"nextPageToken\":"));
+      CHECK(fsc_json_str(e.rb, "nextPageToken", tok, sizeof(tok)));
+      snprintf(body, sizeof(body), "%s=%s", tokens[i], tok);
+      CHECK(mf_req(&e, "POST", FSC_DOCS ":listCollectionIds", body, bodies[j]) == 200U);
+      CHECK(mf_is(&e, "{\"collectionIds\":[\"b\"]}"));
+    }
+  }
+  CHECK(mf_req(&e, "POST", FSC_DOCS ":listCollectionIds", "pageSize=bad&pageToken=bad",
+               "{\"page_size\":1,\"page_token\":\"\"}") == 200U);
+  CHECK(mf_has(&e, "{\"collectionIds\":[\"a\"],\"nextPageToken\":"));
+  const char *bad[] = {"zzz=1", "pageSize=2&zzz=1", "pageSize=", "pageSize=-1", "pageSize=2147483648", "pageSize=1x", "pageToken=bad"};
+  for (size_t i = 0U; i < sizeof(bad) / sizeof(*bad); i++) {
+    CHECK(mf_req(&e, "POST", FSC_DOCS ":listCollectionIds", bad[i], "{}") == 400U);
+    CHECK(mf_has(&e, "INVALID_ARGUMENT"));
+  }
+  femu_profile_set(&e.svc.profile, FEMU_PROFILE_EMULATOR);
+  CHECK(mf_req(&e, "POST", FSC_DOCS ":listCollectionIds", "zzz=1", "{}") == 200U);
   mf_env_destroy(&e);
 }
 

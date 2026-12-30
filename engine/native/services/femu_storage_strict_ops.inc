@@ -897,7 +897,7 @@ static bool se_fb_post(se_ctx_t *c, femu_slice_t bucket, bool path_name, femu_sl
     uint16_t expanded = storage_request_body(c->req, femu_storage_object_limit(&c->svc->profile), c->arena, &whole, &why);
     if (expanded == 500U) return se_oom(c);
     if (expanded != 200U) return se_fb_err(c, expanded, femu_slice_from_cstr(why));
-    bool split = parse_multipart_two_parts(whole, boundary, &meta_part, &media_ct, &bytes, &typed);
+    bool split = parse_multipart_two_parts(whole, boundary, &meta_part, &media_ct, &bytes, false, &typed, NULL);
     bool valid = split && typed && meta_part.len > 0U && se_parse_metadata_json(c, meta_part, false, &doc);
     size_t count = !split && c->strict ? se_multipart_part_count(whole, boundary) : 0U;
     uint32_t fault = femu_storage_fb_multipart(split, typed, valid, c->strict, count);
@@ -1844,8 +1844,10 @@ static bool se_gcs_copy(se_ctx_t *c,
   dst.bucket = dst_bucket;
   dst.name = dst_name;
   /* An empty resource preserves the source. A supplied resource replaces all writable metadata. */
-  if (doc != NULL && femu_storage_copy_reset(doc->kind, doc->kind == FEMU_JSON_OBJECT ? doc->u.object_val.count : 0U))
+  if (doc != NULL && femu_storage_copy_reset(doc->kind, doc->kind == FEMU_JSON_OBJECT ? doc->u.object_val.count : 0U)) {
     se_new_meta(&dst, dst_bucket, dst_name);
+    dst.gcs_unset_content_type = c->strict;
+  }
   const char *refusal = se_apply_patch(c, &dst, doc, SE_PATCH_COPY);
   if (refusal != NULL) return se_gcs_err(c, 400U, femu_slice_from_cstr(refusal), "invalid");
   dst.public_read = false;
@@ -2460,6 +2462,43 @@ static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
   return true;
 }
 
+static bool se_gcs_start_resumable(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, femu_slice_t content_type,
+                                   const femu_json_val_t *doc, bool use_encoding, femu_slice_t encoding) {
+  se_hashes_t declared;
+  if (!se_session_declared(c, doc, true, &declared)) return true;
+  femu_slice_t metadata = trim_ascii_ws(c->req->body);
+  if (use_encoding) {
+    /* Save the init parameter in the budgeted session document. The final PUT can have a different query. */
+    femu_sbuf_t b;
+    femu_sbuf_init(&b, c->arena, 128U);
+    (void)femu_sbuf_puts(&b, "{\"contentEncoding\":");
+    (void)femu_sbuf_put_json_str(&b, encoding);
+    bool nonempty = doc->kind == FEMU_JSON_OBJECT && doc->u.object_val.count != 0U;
+    size_t tail = femu_storage_session_tail(nonempty, metadata.len);
+    if (tail) {
+      (void)femu_sbuf_puts(&b, ",");
+      (void)femu_sbuf_put(&b, metadata.ptr + 1U, tail);
+    } else {
+      (void)femu_sbuf_puts(&b, "}");
+    }
+    if (!femu_sbuf_finish_arena(&b, &metadata)) return se_oom(c);
+  }
+  femu_storage_upload_t *u = se_open_session(c, true, bucket, name, content_type, metadata);
+  if (u == NULL) return se_gcs_err(c, 429U, femu_slice_from_cstr("too many uploads in progress"), "rateLimitExceeded");
+  se_session_expect(u, &declared);
+  /* Strict keeps the starter's origin for the session's 499 (reference `set_upload_origin`); one that does not fit
+   * is not kept. */
+  femu_slice_t starter_origin = femu_slice_from_cstr("");
+  if (c->strict && se_hdr(c, "origin", &starter_origin) && femu_storage_header_safe(starter_origin.ptr, starter_origin.len)) {
+    (void)se_slot_set_text(u->origin, sizeof(u->origin), &u->origin_len, starter_origin);
+  }
+  se_hdr_out(c, "location",
+             se_fmt(c, "http://%.*s/upload/storage/v1/b/%.*s/o?%.*s&upload_id=%s", (int)c->host.len,
+                    (const char *)c->host.ptr, (int)bucket.len, (const char *)bucket.ptr,
+                    (int)c->req->query_raw.len, (const char *)c->req->query_raw.ptr, u->upload_id));
+  return se_plain_text(c, 200U, "");
+}
+
 static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
   femu_slice_t method = c->req->method, id = femu_slice_from_cstr("");
   bool supplied_id = femu_svc_get_qparam(c->qp, "upload_id", &id);
@@ -2484,7 +2523,7 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
   femu_slice_t content_type = femu_slice_from_cstr("");
   se_obj_meta_t m;
   femu_slice_t bytes = c->req->body;
-  bool from_data_part = false;
+  bool from_data_part = false, media_typed = false;
   const femu_json_val_t *doc = NULL;
   bool resumable = se_is(upload_type, "resumable");
   if (resumable) {
@@ -2496,8 +2535,11 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
     bool bounded = extract_multipart_boundary(content_type, &boundary);
     bool typed;
     femu_slice_t whole = c->req->body;
-    bool split = bounded && parse_multipart_two_parts(whole, boundary, &meta_part, &media_ct, &bytes, &typed);
-    if (split && !typed) return se_fb_err(c, 400U, femu_slice_from_cstr(k_storage_missing_part_type));
+    bool split = bounded && parse_multipart_two_parts(whole, boundary, &meta_part, &media_ct, &bytes, c->strict, &typed, &media_typed);
+    if (split && !typed) {
+      if (c->strict) return se_gcs_err(c, 400U, femu_slice_from_cstr("Parse Error"), "parseError");
+      return se_fb_err(c, 400U, femu_slice_from_cstr(k_storage_missing_part_type));
+    }
     if (!split || meta_part.len == 0U || !se_parse_metadata_json(c, meta_part, false, &doc)) {
       if (c->strict && bounded && !split) {
         /* Production (recorded, lean-v4; reference `gcs_upload`): a body that is not two parts is
@@ -2547,6 +2589,12 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
   } else {
     (void)se_fwd(c, "content-type", &content_type);
   }
+  femu_slice_t encoding = {0};
+  (void)femu_svc_get_qparam(c->qp, "contentEncoding", &encoding);
+  bool use_encoding = femu_storage_query_encoding(se_is(upload_type, "media"), resumable,
+      femu_json_object_get(doc, femu_slice_from_cstr("contentEncoding")) != NULL, encoding.len);
+  if (use_encoding && (femu_utf8_has_control_char(encoding) || !femu_storage_header_safe(encoding.ptr, encoding.len)))
+    return se_gcs_err(c, 400U, femu_slice_from_cstr("invalid contentEncoding"), "invalid");
   if (resumable && !se_session_metadata_ok(c, doc, true, content_type)) return true;
   se_pre_t pre;
   if (!se_preconditions(c, "if", &pre)) return true;
@@ -2554,28 +2602,16 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
     content_type = femu_slice_from_cstr("");
     from_data_part = false;
   }
-  if (resumable) {
-    se_hashes_t declared;
-    if (!se_session_declared(c, doc, true, &declared)) return true;
-    femu_storage_upload_t *u = se_open_session(c, true, bucket, name, content_type, trim_ascii_ws(c->req->body));
-    if (u == NULL) return se_gcs_err(c, 429U, femu_slice_from_cstr("too many uploads in progress"), "rateLimitExceeded");
-    se_session_expect(u, &declared);
-    /* Strict keeps the starter's origin for the session's 499 (reference `set_upload_origin`); one that does not fit
-     * is not kept. */
-    femu_slice_t starter_origin = femu_slice_from_cstr("");
-    if (c->strict && se_hdr(c, "origin", &starter_origin) && femu_storage_header_safe(starter_origin.ptr, starter_origin.len)) {
-      (void)se_slot_set_text(u->origin, sizeof(u->origin), &u->origin_len, starter_origin);
-    }
-    se_hdr_out(c, "location",
-               se_fmt(c, "http://%.*s/upload/storage/v1/b/%.*s/o?%.*s&upload_id=%s", (int)c->host.len,
-                      (const char *)c->host.ptr, (int)bucket.len, (const char *)bucket.ptr,
-                      (int)c->req->query_raw.len, (const char *)c->req->query_raw.ptr, u->upload_id));
-    return se_plain_text(c, 200U, "");
-  }
+  if (resumable) return se_gcs_start_resumable(c, bucket, name, content_type, doc, use_encoding, encoding);
   se_new_meta(&m, bucket, name);
   const char *refusal = se_apply_patch(c, &m, doc, SE_PATCH_UPLOAD);
   if (refusal != NULL) return se_gcs_err(c, 400U, femu_slice_from_cstr(refusal), "invalid");
-  if (content_type.len > 0U || from_data_part) m.content_type = content_type;
+  m.gcs_unset_content_type = from_data_part && !media_typed;
+  if (content_type.len > 0U || (from_data_part && media_typed)) m.content_type = content_type;
+  if (use_encoding) {
+    m.content_encoding = encoding;
+    m.has_content_encoding = true;
+  }
   if (!se_hashes_verified(c, doc, bytes)) return true;
   se_acl_request(c, &m, "predefinedAcl", false, doc);
   if ((uint64_t)bytes.len > femu_storage_object_limit(&c->svc->profile)) {
@@ -4507,10 +4543,9 @@ static bool se_restore_metadata(se_ctx_t *c, se_obj_meta_t *m, const femu_json_v
   }
   se_patch_text(doc, "timeCreated", false, &m->time_created);
   se_patch_text(doc, "updated", false, &m->updated);
-  /* STANDARD is what an absent class means. Any other text is ignored: the class is answered in a header. */
+  /* A saved class overrides the bucket default. Ignore unsafe legacy values. */
   const femu_json_val_t *class = femu_json_object_get(doc, femu_slice_from_cstr("storageClass"));
-  if (class != NULL && class->kind == FEMU_JSON_STRING && femu_storage_class_token(class->u.str_val.ptr, class->u.str_val.len) &&
-      !se_is(class->u.str_val, "STANDARD")) {
+  if (class != NULL && class->kind == FEMU_JSON_STRING && femu_storage_class_token(class->u.str_val.ptr, class->u.str_val.len)) {
     m->storage_class = class->u.str_val;
   }
   const femu_json_val_t *tokens = femu_json_object_get(doc, femu_slice_from_cstr("downloadTokens"));

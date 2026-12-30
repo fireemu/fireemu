@@ -556,6 +556,7 @@ static bool se_extract_stored_meta(femu_slice_t bucket,
   out->size = femu_storage_saved_number(num.ptr, num.len, 0ULL);
 
   se_load_content_type(jobj, &out->content_type);
+  out->gcs_unset_content_type = se_load_flag(jobj, "gcsUnsetContentType");
   st_str_member(jobj, "contentDisposition", &out->content_disposition);
   out->has_content_encoding = st_str_member(jobj, "contentEncoding", &out->content_encoding);
   out->has_content_language = st_str_member(jobj, "contentLanguage", &out->content_language);
@@ -565,6 +566,7 @@ static bool se_extract_stored_meta(femu_slice_t bucket,
   st_str_member(jobj, "crc32c", &out->crc32c_b64);
   st_str_member(jobj, "multipartTag", &out->mpu_tag);
   st_str_member(jobj, "storageClass", &out->storage_class);
+  st_str_member(jobj, "customTime", &out->custom_time);
   st_str_member(jobj, "md5Hash", &out->md5_b64);
   st_str_member(jobj, "timeCreated", &out->time_created);
   st_str_member(jobj, "updated", &out->updated);
@@ -703,6 +705,7 @@ static bool se_serialize_stored(const se_obj_meta_t *m, femu_arena_t *arena, fem
   se_put_opt_field(&b, "cacheControl", m->cache_control, false);
   /* Keep the historical marker name so old snapshots and newly written records have the same format. */
   if (m->content_type.len == 0U) (void)femu_sbuf_puts(&b, ",\"gcsEmptyContentType\":true");
+  if (m->gcs_unset_content_type) (void)femu_sbuf_puts(&b, ",\"gcsUnsetContentType\":true");
   if (m->empty_content_disposition) (void)femu_sbuf_puts(&b, ",\"gcsEmptyContentDisposition\":true");
   if (m->gcs_empty_cache_control) (void)femu_sbuf_puts(&b, ",\"gcsEmptyCacheControl\":true");
   se_put_field(&b, "timeCreated", m->time_created);
@@ -710,6 +713,7 @@ static bool se_serialize_stored(const se_obj_meta_t *m, femu_arena_t *arena, fem
   se_put_field(&b, "crc32c", m->crc32c_b64);
   se_put_opt_field(&b, "multipartTag", m->mpu_tag, false);
   se_put_opt_field(&b, "storageClass", m->storage_class, false);
+  se_put_opt_field(&b, "customTime", m->custom_time, false);
   se_put_field(&b, "md5Hash", m->md5_b64);
   if (femu_storage_custom_wire(m->custom_count, false, 0U, m->custom_defined) == 3U) {
     (void)femu_sbuf_puts(&b, ",\"metadata\":{}");
@@ -737,6 +741,7 @@ static bool se_firebase_json(const se_obj_meta_t *m, femu_arena_t *arena, femu_s
   se_put_time_field(&b, "timeCreated", m->time_created);
   se_put_time_field(&b, "updated", m->updated);
   se_put_field(&b, "storageClass", se_storage_class(m->storage_class, femu_slice_from_cstr("STANDARD")));
+  se_put_opt_field(&b, "customTime", m->custom_time, false);
   se_put_u64_field(&b, "size", m->size);
   if (!m->mpu_tag.len) se_put_field(&b, "md5Hash", m->md5_b64);
   se_put_field(&b, "crc32c", m->crc32c_b64);
@@ -824,8 +829,9 @@ static bool se_gcs_json(const se_obj_meta_t *m, femu_slice_t host, femu_arena_t 
   se_put_field(&b, "bucket", m->bucket);
   se_put_u64_field(&b, "generation", m->generation);
   se_put_u64_field(&b, "metageneration", m->metageneration);
-  se_put_field(&b, "contentType", m->content_type);
+  if (!m->gcs_unset_content_type) se_put_field(&b, "contentType", m->content_type);
   se_put_field(&b, "storageClass", se_storage_class(m->storage_class, femu_slice_from_cstr("STANDARD")));
+  se_put_opt_field(&b, "customTime", m->custom_time, false);
   se_put_u64_field(&b, "size", m->size);
   if (!m->mpu_tag.len) se_put_field(&b, "md5Hash", m->md5_b64);
   se_put_field(&b, "crc32c", m->crc32c_b64);
@@ -1330,6 +1336,12 @@ static bool se_bucket_conf(se_ctx_t *c, femu_slice_t bucket, femu_st_bucket_conf
 /* Fills the server-assigned fields of a new generation holding `bytes`. */
 static bool se_finish_digested(se_ctx_t *c, se_obj_meta_t *m, femu_slice_t bytes, se_blob_t *blob,
                                const uint8_t digest[16], const uint8_t crc_be[4]) {
+  /* Resolve the bucket default once, when this generation is created. */
+  if (!m->storage_class.len) {
+    femu_st_bucket_conf_t conf;
+    if (!se_bucket_conf(c, m->bucket, &conf)) return false;
+    m->storage_class = conf.storage_class;
+  }
   m->size = (uint64_t)(blob != NULL ? blob->len : bytes.len);
   m->generation = c->svc->next_storage_gen;
   if (c->strict) {
@@ -2098,16 +2110,28 @@ static const char *se_apply_patch(se_ctx_t *c,
   if (doc == NULL || doc->kind != FEMU_JSON_OBJECT) return NULL;
   bool gcs_patch, preserve_empty, preserve_header;
   bool replace = femu_storage_patch_flags(kind, &gcs_patch, &preserve_empty, &preserve_header);
+  /* The class also appears in response headers. Restore has its own handling of legacy classes. */
+  femu_slice_t requested_class = m->storage_class;
+  if (!c->fb_dialect && kind != SE_PATCH_RESTORE && st_str_member(doc, "storageClass", &requested_class) &&
+      !femu_storage_class_token(requested_class.ptr, requested_class.len)) return "invalid storageClass";
+  femu_slice_t custom_time = m->custom_time;
+  femu_i128_t instant, previous;
+  bool supplied = !c->fb_dialect && st_str_member(doc, "customTime", &custom_time);
+  bool compare = femu_storage_check_custom_time(kind) && m->custom_time.len > 0U;
+  if (supplied && (femu_parse_rfc3339(custom_time, &instant, NULL) != FEMU_CLOCK_OK ||
+                   (compare && (femu_parse_rfc3339(m->custom_time, &previous, NULL) != FEMU_CLOCK_OK ||
+                                femu_i128_cmp(instant, previous) < 0)))) return "invalid customTime";
+  m->custom_time = custom_time;
+  m->storage_class = femu_storage_patch_class(kind, m->storage_class, requested_class);
   const femu_json_val_t *ct = femu_json_object_get(doc, femu_slice_from_cstr("contentType"));
   if (ct != NULL) {
+    m->gcs_unset_content_type = false;
     m->content_type = ct->kind == FEMU_JSON_STRING ? ct->u.str_val : femu_slice_from_cstr("application/octet-stream");
   }
   const femu_json_val_t *disposition = se_patch_text(doc, "contentDisposition", replace, &m->content_disposition);
-  if (disposition != NULL || replace) {
-    m->empty_content_disposition = femu_storage_empty_header(
-        kind == SE_PATCH_COPY, preserve_header,
-        disposition != NULL && disposition->kind == FEMU_JSON_STRING, m->content_disposition.len);
-  }
+  m->empty_content_disposition = femu_storage_patch_empty(
+      m->empty_content_disposition, disposition != NULL, replace, kind == SE_PATCH_COPY, preserve_header,
+      disposition != NULL && disposition->kind == FEMU_JSON_STRING, m->content_disposition.len);
   const femu_json_val_t *encoding = se_patch_text(doc, "contentEncoding", replace, &m->content_encoding);
   m->has_content_encoding = femu_storage_optional_text(
       m->has_content_encoding, encoding != NULL, encoding != NULL && encoding->kind == FEMU_JSON_STRING,
@@ -2117,10 +2141,9 @@ static const char *se_apply_patch(se_ctx_t *c,
       m->has_content_language, language != NULL, language != NULL && language->kind == FEMU_JSON_STRING,
       replace, preserve_empty, m->content_language.len);
   const femu_json_val_t *cache = se_patch_text(doc, "cacheControl", replace, &m->cache_control);
-  if (cache != NULL || replace) {
-    m->gcs_empty_cache_control = femu_storage_empty_header(
-        kind == SE_PATCH_COPY, preserve_header, cache != NULL && cache->kind == FEMU_JSON_STRING, m->cache_control.len);
-  }
+  m->gcs_empty_cache_control = femu_storage_patch_empty(
+      m->gcs_empty_cache_control, cache != NULL, replace, kind == SE_PATCH_COPY, preserve_header,
+      cache != NULL && cache->kind == FEMU_JSON_STRING, m->cache_control.len);
   /* The strings this document sets go through the reference's header_safe (char::is_control: tabs and the C1
    * controls too), custom entries first, each refusal naming its field; values kept from before were checked when
    * they were set. Restoring a saved document is not a request and is not checked again. */

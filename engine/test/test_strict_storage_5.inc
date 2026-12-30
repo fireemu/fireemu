@@ -7,6 +7,10 @@
    Each test names the reference test it ports (`crates/fireemu-adapter-http/tests/storage.rs`). No test prints a
    capability or a token. */
 
+#include "femu_storage_upload_type.h"
+#include "femu_storage_copy_empty.h"
+#include "femu_storage_metadata_plan.h"
+
 #define FEMU_TEST_SUITES_STRICT_STORAGE_5(X)          \
   X(test_strict_storage5_capability_encoding)         \
   X(test_strict_storage5_capability_replacement)      \
@@ -27,6 +31,10 @@
   X(test_strict_storage5_metadata_control_characters) \
   X(test_strict_storage5_multipart_boundary) \
   X(test_strict_storage5_fb_multipart_recording) \
+  X(test_strict_storage5_gcs_part_types) \
+  X(test_strict_storage5_gcs_object_class) \
+  X(test_strict_storage5_gcs_custom_time) \
+  X(test_strict_storage5_gcs_query_encoding) \
   X(test_strict_storage5_json_multipart_refusals) \
   X(test_strict_storage5_put_clears_cache_control) \
   X(test_strict_storage5_absent_and_malformed) \
@@ -1103,6 +1111,245 @@ static FEMU_TEST_NOINLINE void test_strict_storage5_fb_multipart_recording(void)
   }
 }
 
+static FEMU_TEST_NOINLINE void test_strict_storage5_gcs_part_types(void) {
+  for (unsigned mask = 0; mask < 8U; ++mask) {
+    CHECK(femu_storage_multipart_typed(mask & 1U, mask & 2U, mask & 4U) == (mask == 3U || mask == 5U || mask == 7U));
+  }
+  s2_env_t s;
+  s5_open(&s, true, SS_ALLOW_ALL);
+  FILE *table = fopen("verification/pict/storage-gcs-part-types.tsv", "r");
+  char line[96], body[256];
+  CHECK(table && fgets(line, sizeof(line), table));
+  unsigned rows = 0U;
+  while (fgets(line, sizeof(line), table)) {
+    unsigned meta, media, json;
+    CHECK(sscanf(line, "%u%u%u", &meta, &media, &json) == 3);
+    const char *metadata[] = {"{}", "{\"contentType\":\"image/png\"}", "{\"contentType\":\"\"}"};
+    CHECK(json < 3U);
+    snprintf(body, sizeof(body), "--b\r\n%s\r\n%s\r\n--b\r\n%s\r\nhello\r\n--b--",
+             meta ? "Content-Type: application/json\r\n" : "", metadata[json],
+             media ? "Content-Type: text/plain\r\n" : "");
+    uint16_t status = s5_req(&s, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=multipart&name=part",
+                             S5_HDRS({"content-type", "multipart/related; boundary=b"}), body);
+    CHECK(status == (meta ? 200U : 400U));
+    if (meta) {
+      const char *want = json == 2U ? "" : json == 1U ? "image/png" : media ? "text/plain" : NULL;
+      CHECK(want ? s3_str_is(&s, "contentType", want) : !s3_has(&s, "contentType"));
+      CHECK(s3_call(&s, "GET", "/storage/v1/b/" SS_BUCKET "/o/part", "") == 200U);
+      CHECK(want ? s3_str_is(&s, "contentType", want) : !s3_has(&s, "contentType"));
+      CHECK(s3_str_is(&s, "size", "5"));
+      if (!want) {
+        CHECK(s3_call(&s, "GET", "/storage/v1/b/" SS_BUCKET "/o/part?alt=media", "") == 200U);
+        CHECK(s5_ct_is("application/octet-stream") && s2_body_is("hello"));
+        CHECK(s3_call(&s, "PATCH", "/storage/v1/b/" SS_BUCKET "/o/part", "{\"cacheControl\":\"private\"}") == 200U);
+        CHECK(!s3_has(&s, "contentType"));
+        CHECK(s3_call(&s, "PATCH", "/storage/v1/b/" SS_BUCKET "/o/part", "{\"contentType\":\"\"}") == 200U);
+        CHECK(s3_str_is(&s, "contentType", ""));
+        CHECK(s3_call(&s, "GET", "/storage/v1/b/" SS_BUCKET "/o/part", "") == 200U);
+        CHECK(s3_str_is(&s, "contentType", ""));
+      }
+    } else {
+      CHECK(s3_str_is(&s, "error.message", "Parse Error"));
+    }
+    rows++;
+  }
+  fclose(table);
+  CHECK(rows >= 7U);
+  CHECK(s5_req(&s, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=multipart&name=part",
+               S5_HDRS({"content-type", "multipart/related; boundary=b"}),
+               "--b\r\nContent-Type: application/json\r\n\r\n{}\r\n--b\r\nContent-Type:\r\n\r\nhello\r\n--b--") == 200U);
+  CHECK(s3_str_is(&s, "contentType", ""));
+  s2_close(&s);
+}
+
+static FEMU_TEST_NOINLINE void test_strict_storage5_gcs_object_class(void) {
+  s2_env_t s;
+  s5_open(&s, true, SS_ALLOW_ALL);
+  CHECK(s3_call(&s, "POST", "/storage/v1/b", "{\"name\":\"cold-zone\",\"storageClass\":\"COLDLINE\"}") == 200U);
+  CHECK(s5_req(&s, "POST", "/upload/storage/v1/b/cold-zone/o?uploadType=media&name=plain", S5_NONE, "abc") == 200U);
+  CHECK(s3_str_is(&s, "storageClass", "COLDLINE"));
+  CHECK(s3_call(&s, "GET", "/storage/v1/b/cold-zone/o/plain", "") == 200U);
+  CHECK(s3_str_is(&s, "storageClass", "COLDLINE"));
+  CHECK(s5_multipart(&s, "/upload/storage/v1/b/cold-zone/o?uploadType=multipart&name=src", NULL, 1U,
+                     "{\"storageClass\":\"ARCHIVE\",\"metadata\":{\"keep\":\"yes\"}}") == 200U);
+  CHECK(s3_str_is(&s, "storageClass", "ARCHIVE"));
+  uint64_t generation = s3_gen_of(s3_body(&s));
+  CHECK(s3_call(&s, "PATCH", "/storage/v1/b/cold-zone/o/src", "{\"storageClass\":\"STANDARD\"}") == 200U);
+  CHECK(s3_str_is(&s, "storageClass", "ARCHIVE") && s3_gen_of(s3_body(&s)) == generation);
+  CHECK(s3_call(&s, "GET", "/storage/v1/b/cold-zone/o/src", "") == 200U);
+  CHECK(s3_str_is(&s, "storageClass", "ARCHIVE"));
+  CHECK(s3_call(&s, "POST", "/storage/v1/b/cold-zone/o/src/rewriteTo/b/cold-zone/o/dst", "null") == 200U);
+  CHECK(s3_str_is(&s, "resource.storageClass", "ARCHIVE"));
+  CHECK(s3_str_is(&s, "resource.contentType", "text/plain"));
+  CHECK(s3_str_is(&s, "resource.metadata.keep", "yes"));
+  CHECK(s3_call(&s, "POST", "/storage/v1/b/cold-zone/o/src/rewriteTo/b/cold-zone/o/dst",
+                "{\"storageClass\":\"NEARLINE\"}") == 200U);
+  CHECK(s3_str_is(&s, "resource.storageClass", "NEARLINE"));
+  CHECK(!s3_has(&s, "resource.metadata.keep") && !s3_has(&s, "resource.contentType"));
+  CHECK(s3_call(&s, "GET", "/storage/v1/b/cold-zone/o/dst", "") == 200U);
+  CHECK(s3_str_is(&s, "storageClass", "NEARLINE") && !s3_has(&s, "contentType"));
+  CHECK(s3_call(&s, "GET", "/storage/v1/b/cold-zone/o/dst?alt=media", "") == 200U);
+  CHECK(s5_ct_is("application/octet-stream") && s2_body_is("hello"));
+  femu_json_val_t saved;
+  static const struct { const char *name, *json, *expected; } restores[] = {
+      {"restored", "{\"storageClass\":\"STANDARD\"}", "STANDARD"},
+      {"omitted", "{}", "COLDLINE"},
+      {"null-class", "{\"storageClass\":null}", "COLDLINE"}};
+  for (size_t i = 0; i < sizeof(restores) / sizeof(restores[0]); ++i) {
+    char path[96];
+    snprintf(path, sizeof(path), "/storage/v1/b/cold-zone/o/%s", restores[i].name);
+    CHECK(femu_json_parse(femu_slice_from_cstr(restores[i].json), &s.e.arena, &saved) == FEMU_JSON_OK);
+    CHECK(femu_storage_restore_object(&s.e.svc, femu_slice_from_cstr("demo-app"), femu_slice_from_cstr("cold-zone"),
+                                      femu_slice_from_cstr(restores[i].name), femu_slice_from_cstr("abc"), &saved,
+                                      femu_i128_from_sec_nanos(S2_START, 0U), &s.e.arena));
+    CHECK(s3_call(&s, "GET", path, "") == 200U);
+    CHECK(s3_str_is(&s, "storageClass", restores[i].expected));
+  }
+  /* A restored legacy class is ignored, not validated as a new GCS request. */
+  char legacy[] = "{\"storageClass\":\"old class\"}";
+  CHECK(femu_json_parse(femu_slice_from_cstr(legacy), &s.e.arena, &saved) == FEMU_JSON_OK);
+  CHECK(femu_storage_restore_object(&s.e.svc, femu_slice_from_cstr("demo-app"), femu_slice_from_cstr(SS_BUCKET),
+                                    femu_slice_from_cstr("legacy"), femu_slice_from_cstr("abc"), &saved,
+                                    femu_i128_from_sec_nanos(S2_START, 0U), &s.e.arena));
+  CHECK(s3_call(&s, "GET", "/storage/v1/b/" SS_BUCKET "/o/legacy", "") == 200U);
+  CHECK(s3_str_is(&s, "storageClass", "STANDARD"));
+  CHECK(femu_btree_upsert(&s.e.svc.storage_store, femu_slice_from_cstr("bkt/" SS_BUCKET),
+                         femu_slice_from_cstr("not-json"), NULL) == FEMU_STORE_OK);
+  CHECK(s5_req(&s, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=media&name=broken", S5_NONE, "abc") == 500U);
+  CHECK(!s5_stored(&s, "broken"));
+  s2_close(&s);
+}
+
+static FEMU_TEST_NOINLINE void test_strict_storage5_gcs_custom_time(void) {
+  for (uint32_t kind = 0U; kind <= 5U; ++kind)
+    CHECK(femu_storage_check_custom_time(kind) == (kind == 1U || kind == 3U));
+  /* Compare the marker after every partial update with the original conditional assignment. */
+  for (unsigned mask = 0U; mask < 128U; ++mask) {
+    bool previous = mask & 1U, present = mask & 2U, replace = mask & 4U, copy = mask & 8U;
+    bool preserve = mask & 16U, text = mask & 32U;
+    size_t length = mask & 64U;
+    bool want = previous;
+    if (present || replace) want = femu_storage_empty_header(copy, preserve, text, length);
+    CHECK(femu_storage_patch_empty(previous, present, replace, copy, preserve, text, length) == want);
+  }
+  s2_env_t s;
+  s5_open(&s, true, SS_ALLOW_ALL);
+  const char *upload = "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=multipart&name=timed";
+  const char *path = "/storage/v1/b/" SS_BUCKET "/o/timed";
+  CHECK(s5_multipart(&s, upload, NULL, 1U, "{}") == 200U);
+  CHECK(!s3_has(&s, "customTime") && s3_str_is(&s, "storageClass", "STANDARD"));
+  CHECK(s3_call(&s, "PATCH", path, "{\"customTime\":\"2026-09-01T00:00:00Z\"}") == 200U);
+  CHECK(s3_str_is(&s, "customTime", "2026-09-01T00:00:00Z"));
+  CHECK(s5_multipart(&s, upload, NULL, 1U, "{\"customTime\":\"2026-01-02T03:04:05Z\"}") == 200U);
+  CHECK(s3_str_is(&s, "customTime", "2026-01-02T03:04:05Z"));
+  CHECK(s3_call(&s, "PATCH", path, "{\"storageClass\":\"ARCHIVE\"}") == 200U);
+  CHECK(s3_str_is(&s, "customTime", "2026-01-02T03:04:05Z"));
+  CHECK(s3_call(&s, "PATCH", path, "{\"customTime\":\"2026-06-07T08:09:10Z\"}") == 200U);
+  CHECK(s3_str_is(&s, "customTime", "2026-06-07T08:09:10Z"));
+  uint64_t generation = s3_gen_of(s3_body(&s));
+  CHECK(s3_call(&s, "PATCH", path, "{\"customTime\":\"2026-06-07T03:09:10-05:00\"}") == 200U);
+  CHECK(s3_str_is(&s, "metageneration", "4"));
+  CHECK(s3_call(&s, "PATCH", path, "{\"customTime\":\"2026-06-07T09:09:09.999999999+01:00\",\"contentType\":\"image/png\"}") == 400U);
+  CHECK(s3_call(&s, "GET", path, "") == 200U);
+  CHECK(s3_gen_of(s3_body(&s)) == generation && s3_str_is(&s, "metageneration", "4"));
+  CHECK(s3_str_is(&s, "customTime", "2026-06-07T03:09:10-05:00") && s3_str_is(&s, "contentType", "text/plain"));
+  CHECK(s3_str_is(&s, "storageClass", "STANDARD"));
+  CHECK(s3_call(&s, "PUT", path, "{\"customTime\":\"2026-06-07T08:09:09.999999999Z\",\"contentType\":\"image/png\"}") == 400U);
+  CHECK(s3_call(&s, "GET", path, "") == 200U);
+  CHECK(s3_gen_of(s3_body(&s)) == generation && s3_str_is(&s, "metageneration", "4"));
+  CHECK(s3_str_is(&s, "customTime", "2026-06-07T03:09:10-05:00") && s3_str_is(&s, "contentType", "text/plain"));
+  const char *empty = "{\"contentDisposition\":\"\",\"cacheControl\":\"\"}";
+  CHECK(s3_call(&s, "PATCH", path, empty) == 200U);
+  CHECK(s3_str_is(&s, "cacheControl", "") && s3_str_is(&s, "contentDisposition", ""));
+  CHECK(s3_call(&s, "PATCH", path, "{\"storageClass\":\"ARCHIVE\"}") == 200U);
+  CHECK(s3_str_is(&s, "cacheControl", "") && s3_str_is(&s, "contentDisposition", ""));
+  CHECK(s3_call(&s, "PATCH", path, "{\"contentDisposition\":null,\"cacheControl\":null}") == 200U);
+  CHECK(!s3_has(&s, "cacheControl") && !s3_has(&s, "contentDisposition"));
+  CHECK(s3_call(&s, "POST", "/storage/v1/b/" SS_BUCKET "/o/timed/copyTo/b/" SS_BUCKET "/o/copy", empty) == 200U);
+  CHECK(s3_str_is(&s, "cacheControl", "") && s3_str_is(&s, "contentDisposition", ""));
+  CHECK(s5_multipart(&s, "/v0/b/" SS_BUCKET "/o?name=fb&uploadType=multipart", "multipart", 8U,
+                     "{\"name\":\"fb\",\"storageClass\":\"NEARLINE\",\"customTime\":\"2026-01-02T03:04:05Z\"}") == 200U);
+  CHECK(!s3_has(&s, "customTime") && s3_str_is(&s, "storageClass", "STANDARD"));
+  CHECK(s3_call(&s, "PATCH", path, "{\"customTime\":\"not-a-date\"}") == 400U);
+  CHECK(s3_call(&s, "PATCH", path, "{\"storageClass\":\"A\\rB\"}") == 400U);
+  CHECK(s3_call(&s, "GET", path, "") == 200U);
+  CHECK(s3_str_is(&s, "customTime", "2026-06-07T03:09:10-05:00") && s3_str_is(&s, "storageClass", "STANDARD"));
+  CHECK(s3_call(&s, "PATCH", path, "{\"customTime\":\"2026-06-07T02:09:10.000000001-06:00\"}") == 200U);
+  CHECK(s3_str_is(&s, "customTime", "2026-06-07T02:09:10.000000001-06:00"));
+  CHECK(s3_call(&s, "PUT", path, "{\"customTime\":\"2026-06-07T09:09:10.000000001+01:00\"}") == 200U);
+  CHECK(s3_str_is(&s, "customTime", "2026-06-07T09:09:10.000000001+01:00"));
+  CHECK(s3_call(&s, "PUT", path, "{\"customTime\":\"2026-06-07T08:09:10.000000002Z\"}") == 200U);
+  CHECK(s3_str_is(&s, "customTime", "2026-06-07T08:09:10.000000002Z"));
+  CHECK(s3_call(&s, "PUT", path, "{\"storageClass\":\"ARCHIVE\"}") == 200U);
+  CHECK(s3_call(&s, "GET", path, "") == 200U);
+  CHECK(s3_gen_of(s3_body(&s)) == generation && s3_str_is(&s, "storageClass", "STANDARD"));
+  CHECK(s3_str_is(&s, "customTime", "2026-06-07T08:09:10.000000002Z"));
+  CHECK(s3_call(&s, "POST", "/storage/v1/b/" SS_BUCKET "/o/timed/rewriteTo/b/" SS_BUCKET "/o/timed",
+                "{\"customTime\":\"2025-01-01T00:00:00Z\"}") == 200U);
+  CHECK(s3_str_is(&s, "resource.customTime", "2025-01-01T00:00:00Z"));
+  CHECK(s3_call(&s, "GET", path, "") == 200U && s3_gen_of(s3_body(&s)) != generation);
+  CHECK(s3_str_is(&s, "customTime", "2025-01-01T00:00:00Z") && s3_str_is(&s, "metageneration", "1"));
+  s2_close(&s);
+}
+
+static FEMU_TEST_NOINLINE void test_strict_storage5_gcs_query_encoding(void) {
+  const size_t lengths[] = {0U, 1U, 2U, 255U, SIZE_MAX};
+  for (size_t i = 0; i < sizeof(lengths) / sizeof(*lengths); ++i) {
+    size_t n = lengths[i];
+    CHECK(femu_storage_session_tail(false, n) == 0U);
+    CHECK(femu_storage_session_tail(true, n) == (n > 1U ? n - 1U : 0U));
+    for (unsigned mask = 0; mask < 8U; ++mask)
+      CHECK(femu_storage_query_encoding(mask & 1U, mask & 2U, mask & 4U, n) == (n && mask >= 1U && mask <= 3U));
+  }
+  s2_env_t s;
+  s5_open(&s, true, SS_ALLOW_ALL);
+  CHECK(s5_req(&s, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=media&name=a.gz&contentEncoding=gzip",
+               S5_NONE, "abc") == 200U);
+  CHECK(s3_str_is(&s, "contentEncoding", "gzip"));
+  CHECK(s3_call(&s, "GET", "/storage/v1/b/" SS_BUCKET "/o/a.gz", "") == 200U);
+  CHECK(s3_str_is(&s, "contentEncoding", "gzip"));
+  CHECK(s5_req(&s, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=media&name=bad&contentEncoding=a%0Ab",
+               S5_NONE, "abc") == 400U);
+  CHECK(s5_req(&s, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=media&name=bad&contentEncoding=a%09b",
+               S5_NONE, "abc") == 400U);
+  const char *start = "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=resumable&name=check&contentEncoding=gzip";
+  CHECK(s5_req(&s, "POST", start, S5_NONE, "{\"md5Hash\":\"bad\"}") == 400U);
+  CHECK(s.e.svc.retained_upload_bytes == 0U);
+  s.e.svc.retained_upload_bytes = FEMU_MAX_STORAGE_UPLOAD_BUDGET_BYTES;
+  CHECK(s5_req(&s, "POST", start, S5_NONE, "{}") == 429U);
+  s.e.svc.retained_upload_bytes = 0U;
+  /* The original document fits, but copying its members into the session can exhaust the arena. */
+  char padded[10000];
+  memset(padded, ' ', sizeof(padded));
+  memcpy(padded, "{\"x\":1", 6U);
+  padded[sizeof(padded) - 2U] = '}';
+  padded[sizeof(padded) - 1U] = '\0';
+  femu_arena_t original = s.e.arena;
+  CHECK(femu_arena_init_bounded(&s.e.arena, 16384U, 16384U));
+  CHECK(s5_req(&s, "POST", start, S5_NONE, padded) == 500U);
+  CHECK(s.e.arena.allocation_failed && s.e.svc.retained_upload_bytes == 0U);
+  femu_arena_destroy(&s.e.arena);
+  s.e.arena = original;
+  CHECK(s5_req(&s, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=resumable&name=check&contentEncoding=a%0Ab",
+               S5_NONE, "{\"contentEncoding\":\"br\"}") == 200U);
+  CHECK(s5_multipart(&s, "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=multipart&name=multi&contentEncoding=gzip",
+                     NULL, 1U, "{}") == 200U);
+  CHECK(!s3_has(&s, "contentEncoding"));
+  const char *bodies[] = {"", "{}", "{\"contentType\":\"text/plain\"}", "{\"contentEncoding\":\"br\"}", "[1]"};
+  for (size_t i = 0; i < sizeof(bodies) / sizeof(*bodies); i++) {
+    CHECK(s5_req(&s, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=resumable&name=b&contentEncoding=gzip",
+                 S5_HDRS({"content-type", "application/json"}), bodies[i]) == 200U);
+    const char *session = s5_session(&s, "location");
+    char *encoding = strstr(session, "contentEncoding=gzip");
+    CHECK(encoding != NULL);
+    memcpy(encoding + strlen("contentEncoding="), "test", 4U);
+    CHECK(s5_json_put(&s, session, "bytes 0-2/3", "abc") == 200U);
+    CHECK(s3_str_is(&s, "contentEncoding", i == 3U ? "br" : "gzip"));
+    if (i == 2U) CHECK(s3_str_is(&s, "contentType", "text/plain"));
+  }
+  s2_close(&s);
+}
+
 /* Ports `json_api_multipart_refusals_differ_between_the_profiles` (storage.rs:10905): the JSON API's refusals of a
  * multipart body. Strict says `invalidPayloadSize` with the part count and answers the one recorded malformed
  * metadata part with the parser's message; the emulator profile answers the official emulator's JSON for both. */
@@ -1231,6 +1478,9 @@ static FEMU_TEST_NOINLINE void test_strict_storage5_session_origin(void) {
     const char *start = "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=resumable&name=cancel.txt";
     CHECK(s5_req(&s, "POST", start, S5_HDRS({"origin", "http://localhost:3000"}), "") == 200U);
     const char *session = s5_session(&s, "location");
+    if (!strict) {
+      for (size_t i = 0; i < s.e.svc.upload_capacity; ++i) CHECK(s.e.svc.uploads[i].origin_len == 0U);
+    }
     CHECK(s5_req(&s, "DELETE", session, S5_HDRS({"content-range", "bytes */*"}), "") == 499U);
     CHECK(s5_cors_is(kept));
     CHECK(s5_req(&s, "PUT", session, S5_HDRS({"content-range", "bytes */*"}), "") == 499U);
@@ -1247,6 +1497,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage5_session_origin(void) {
     CHECK(s5_cors_is(NULL));
     CHECK(s5_req(&s, "PUT", session, S5_HDRS({"content-range", "bytes */*"}), "") == 499U);
     CHECK(s5_cors_is(NULL));
+    CHECK(s5_req(&s, "POST", start, S5_HDRS({"origin", "bad\x7f"}), "") == 403U);
     /* The active session's answers are untouched by the stored origin. */
     CHECK(s5_req(&s, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=resumable&name=live.txt",
                  S5_HDRS({"origin", "http://localhost:3000"}), "") == 200U);

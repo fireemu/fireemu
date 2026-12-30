@@ -357,6 +357,7 @@ schedule_tlc StorageGcsPatchAdmission "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageGcsPatchAdmission accept_blank ReplyAgrees
 schedule_tlc_violation StorageGcsPatchAdmission budget_first ReplyAgrees
 schedule_tlc_violation StorageGcsPatchAdmission publish_refusal RefusalPreserves
+schedule_tlc_violation StorageGcsPatchAdmission rewind NoRewind
 
 schedule_tlc FsWebChannelReplace "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FsWebChannelReplace rewind Fresh
