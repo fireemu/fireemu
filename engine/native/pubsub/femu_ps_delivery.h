@@ -318,8 +318,8 @@ void femu_ps_published_free(femu_ps_published_t *published);
  * distinct); every attached subscription must have room for the messages its filter admits. Nothing is visible until
  * the commit, and the message counter does not move. */
 bool femu_ps_prepare_publish(femu_ps_registry_t *reg, femu_slice_t topic, const femu_ps_message_t *messages,
-                             size_t count, const femu_slice_t *chosen_ids, int64_t now_nanos,
-                             femu_ps_prepared_t **out, femu_ps_error_t *err);
+                             size_t count, const femu_slice_t *chosen_ids, femu_ps_publish_origin_t origin,
+                             int64_t now_nanos, femu_ps_prepared_t **out, femu_ps_error_t *err);
 /* The records a prepared publication will make visible (borrowed). */
 femu_ps_stored_t *const *femu_ps_prepared_messages(const femu_ps_prepared_t *prepared, size_t *count);
 void femu_ps_prepared_free(femu_ps_prepared_t *prepared);

@@ -69,8 +69,10 @@ static bool validate_attribute(bool emulator, femu_slice_t key, femu_slice_t val
   }
 }
 
-bool femu_ps_message_validate(const femu_ps_message_t *msg, bool emulator, femu_ps_error_t *err) {
-  uint32_t shape = femu_ps_message_check((uint64_t)msg->data.len, (uint64_t)msg->attr_count);
+bool femu_ps_message_validate(const femu_ps_message_t *msg, bool emulator, femu_ps_publish_origin_t origin,
+                              femu_ps_error_t *err) {
+  bool forwarding = origin == FEMU_PS_DLQ_FORWARD;
+  uint32_t shape = femu_ps_message_check((uint64_t)msg->data.len, (uint64_t)msg->attr_count, forwarding);
   if (shape == 1U) {
     return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT,
                         "One or more messages in the publish request is empty. Each message must contain either "
@@ -84,12 +86,14 @@ bool femu_ps_message_validate(const femu_ps_message_t *msg, bool emulator, femu_
     femu_ps_buf_init(&b);
     femu_ps_buf_str(&b, "There are too many attributes in the request. The request contains ");
     femu_ps_buf_u64(&b, (uint64_t)msg->attr_count);
-    femu_ps_buf_str(&b, " attributes, but the maximum allowed is 100");
+    femu_ps_buf_str(&b, " attributes, but the maximum allowed is ");
+    femu_ps_buf_u64(&b, femu_ps_attribute_limit(forwarding));
     femu_ps_buf_str(&b, kQuotasRef);
     return femu_ps_fail_buf(err, FEMU_PS_INVALID_ARGUMENT, &b);
   }
-  /* Visit the attributes in key order so the first refusal is the reference's (insertion sort of <= 100 indexes). */
-  uint8_t order[FEMU_PS_MAX_ATTRIBUTES];
+  /* Visit the attributes in key order so the first refusal is the reference's (insertion sort). */
+  _Static_assert(FEMU_PS_MAX_FORWARDED_ATTRIBUTES == 104U, "femu_ps_message_check attribute limit");
+  uint8_t order[FEMU_PS_MAX_FORWARDED_ATTRIBUTES];
   for (size_t i = 0U; i < msg->attr_count; i++) {
     size_t j = i;
     while (j > 0U && key_cmp(msg->attrs[order[j - 1U]].key, msg->attrs[i].key) > 0) {

@@ -219,7 +219,7 @@ static inline ps_stored_box_t *ps_stored_box(femu_ps_stored_t *stored) {
 
 femu_ps_stored_t *femu_ps_stored_new(const femu_ps_message_t *message, femu_slice_t message_id,
                                      int64_t publish_nanos) {
-  /* A validated message is at most 10 MB with at most 100 attributes; the sums saturate all the same. */
+  /* A validated message is at most 10 MB with at most 104 attributes after forwarding; the sums saturate all the same. */
   uint64_t bytes = scope_bytes_add(message->data.len, message->ordering_key.len);
   for (size_t i = 0U; i < message->attr_count; i++) {
     bytes = scope_bytes_add(bytes, scope_bytes_add(message->attrs[i].key.len, message->attrs[i].value.len));

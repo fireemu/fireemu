@@ -401,7 +401,7 @@ static FEMU_TEST_NOINLINE void test_ps_4_publish_lean_corpus(void) {
     m.data = femu_slice_from_bytes(data, data_len);
     femu_ps_error_t err;
     femu_ps_error_init(&err);
-    bool ok = femu_ps_message_validate(&m, false, &err);
+    bool ok = femu_ps_message_validate(&m, false, FEMU_PS_USER_PUBLISH, &err);
     static const struct {
       const char *issue;
       const char *fragment;
@@ -2088,8 +2088,8 @@ static FEMU_TEST_NOINLINE void test_ps_4_prepared_publication(void) {
   femu_ps_message_t m = ps4_message("x");
   femu_ps_prepared_t *first = NULL;
   femu_ps_prepared_t *second = NULL;
-  PS3_OK(femu_ps_prepare_publish(reg, ps2_s(PS3_T), &m, 1U, NULL, ps4_s(100), &first, &err));
-  PS3_OK(femu_ps_prepare_publish(reg, ps2_s(PS3_T), &m, 1U, NULL, ps4_s(100), &second, &err));
+  PS3_OK(femu_ps_prepare_publish(reg, ps2_s(PS3_T), &m, 1U, NULL, FEMU_PS_USER_PUBLISH, ps4_s(100), &first, &err));
+  PS3_OK(femu_ps_prepare_publish(reg, ps2_s(PS3_T), &m, 1U, NULL, FEMU_PS_USER_PUBLISH, ps4_s(100), &second, &err));
   CHECK(first != NULL && second != NULL);
   /* Nothing is visible and the counter has not moved; both hold the same next id. */
   CHECK(ps4_entries(reg, PS3_S) == 0U && femu_ps_debug_message_counter(reg) == 0U);
@@ -2120,7 +2120,7 @@ static FEMU_TEST_NOINLINE void test_ps_4_prepared_publication(void) {
   femu_ps_prepared_free(NULL);
 
   /* A subscription created or deleted in between changes the admission. */
-  PS3_OK(femu_ps_prepare_publish(reg, ps2_s(PS3_T), &m, 1U, NULL, ps4_s(101), &first, &err));
+  PS3_OK(femu_ps_prepare_publish(reg, ps2_s(PS3_T), &m, 1U, NULL, FEMU_PS_USER_PUBLISH, ps4_s(101), &first, &err));
   PS3_OK(ps3_create_sub(reg, PS4_S2, PS3_T, &err));
   PS3_FAILS(femu_ps_commit_prepared(reg, first, ps4_s(101), NULL, &err), FEMU_PS_FAILED_PRECONDITION,
             "the Pub/Sub publication admission changed before commit");
@@ -2130,7 +2130,7 @@ static FEMU_TEST_NOINLINE void test_ps_4_prepared_publication(void) {
   PS3_OK(femu_ps_commit_prepared(reg, first, ps4_s(101), NULL, &err));
   CHECK(ps4_entries(reg, PS3_S) == 2U && femu_ps_debug_message_counter(reg) == 2U);
   femu_ps_prepared_free(first);
-  PS3_OK(femu_ps_prepare_publish(reg, ps2_s(PS3_T), &m, 1U, NULL, ps4_s(102), &first, &err));
+  PS3_OK(femu_ps_prepare_publish(reg, ps2_s(PS3_T), &m, 1U, NULL, FEMU_PS_USER_PUBLISH, ps4_s(102), &first, &err));
   PS3_OK(femu_ps_registry_delete_subscription(reg, ps2_s(PS4_S1), &err));
   PS3_FAILS(femu_ps_commit_prepared(reg, first, ps4_s(102), NULL, &err), FEMU_PS_FAILED_PRECONDITION,
             "the Pub/Sub publication admission changed before commit");
@@ -2138,14 +2138,14 @@ static FEMU_TEST_NOINLINE void test_ps_4_prepared_publication(void) {
   femu_ps_prepared_free(first);
   /* A subscription on another topic does not. */
   PS3_OK(ps3_create_topic(reg, PS4_T1, &err));
-  PS3_OK(femu_ps_prepare_publish(reg, ps2_s(PS3_T), &m, 1U, NULL, ps4_s(102), &first, &err));
+  PS3_OK(femu_ps_prepare_publish(reg, ps2_s(PS3_T), &m, 1U, NULL, FEMU_PS_USER_PUBLISH, ps4_s(102), &first, &err));
   PS3_OK(ps3_create_sub(reg, PS4_S3, PS4_T1, &err));
   PS3_OK(femu_ps_commit_prepared(reg, first, ps4_s(102), NULL, &err));
   CHECK(ps4_entries(reg, PS3_S) == 3U && ps4_entries(reg, PS4_S3) == 0U && femu_ps_debug_message_counter(reg) == 3U);
   femu_ps_prepared_free(first);
 
   /* A snapshot of the topic taken in between changes the admission too. */
-  PS3_OK(femu_ps_prepare_publish(reg, ps2_s(PS3_T), &m, 1U, NULL, ps4_s(103), &first, &err));
+  PS3_OK(femu_ps_prepare_publish(reg, ps2_s(PS3_T), &m, 1U, NULL, FEMU_PS_USER_PUBLISH, ps4_s(103), &first, &err));
   PS3_OK(ps3_create_snapshot(reg, "projects/p/snapshots/snap-0", PS3_S, ps4_s(103), &err));
   PS3_FAILS(femu_ps_commit_prepared(reg, first, ps4_s(103), NULL, &err), FEMU_PS_FAILED_PRECONDITION,
             "the Pub/Sub publication admission changed before commit");
@@ -2153,7 +2153,7 @@ static FEMU_TEST_NOINLINE void test_ps_4_prepared_publication(void) {
   PS3_OK(femu_ps_registry_delete_snapshot(reg, ps2_s("projects/p/snapshots/snap-0"), ps4_s(103), &err));
 
   /* The topic deleted: not found. Deleted and created again: another incarnation. */
-  PS3_OK(femu_ps_prepare_publish(reg, ps2_s(PS4_T1), &m, 1U, NULL, ps4_s(104), &first, &err));
+  PS3_OK(femu_ps_prepare_publish(reg, ps2_s(PS4_T1), &m, 1U, NULL, FEMU_PS_USER_PUBLISH, ps4_s(104), &first, &err));
   PS3_OK(femu_ps_registry_delete_topic(reg, ps2_s(PS4_T1), &err));
   PS3_FAILS(femu_ps_commit_prepared(reg, first, ps4_s(104), NULL, &err), FEMU_PS_NOT_FOUND,
             "topic " PS4_T1 " not found");
@@ -2171,14 +2171,14 @@ static FEMU_TEST_NOINLINE void test_ps_4_prepared_publication(void) {
 
   /* A subscription that filled up in between: the commit is refused whole. */
   PS3_OK(ps3_create_sub(reg, PS4_S1, PS3_T, &err));
-  PS3_OK(femu_ps_prepare_publish(reg, ps2_s(PS3_T), &m, 1U, NULL, ps4_s(105), &first, &err));
+  PS3_OK(femu_ps_prepare_publish(reg, ps2_s(PS3_T), &m, 1U, NULL, FEMU_PS_USER_PUBLISH, ps4_s(105), &first, &err));
   femu_ps_sub_debug_set_retained_bytes(ps4_ref(reg, PS4_S1).state, FEMU_PS_MAX_RETAINED_BYTES_PER_SUB);
   PS3_FAILS(femu_ps_commit_prepared(reg, first, ps4_s(105), NULL, &err), FEMU_PS_RESOURCE_EXHAUSTED,
             "subscription " PS4_S1 " cannot retain the complete publish batch");
   CHECK(ps4_entries(reg, PS3_S) == 4U && ps4_entries(reg, PS4_S1) == 0U && femu_ps_debug_message_counter(reg) == 4U);
   /* And so is the preparation of the next one. */
   second = NULL;
-  PS3_FAILS(femu_ps_prepare_publish(reg, ps2_s(PS3_T), &m, 1U, NULL, ps4_s(105), &second, &err),
+  PS3_FAILS(femu_ps_prepare_publish(reg, ps2_s(PS3_T), &m, 1U, NULL, FEMU_PS_USER_PUBLISH, ps4_s(105), &second, &err),
             FEMU_PS_RESOURCE_EXHAUSTED, "subscription " PS4_S1 " cannot retain the complete publish batch");
   CHECK(second == NULL);
   femu_ps_sub_debug_set_retained_bytes(ps4_ref(reg, PS4_S1).state, 0U);
@@ -2189,8 +2189,8 @@ static FEMU_TEST_NOINLINE void test_ps_4_prepared_publication(void) {
   /* A publication with the caller's ids does not move the counter, but an ordinary publication in between still
      makes it stale. */
   femu_slice_t chosen = ps2_s("chosen");
-  PS3_OK(femu_ps_prepare_publish(reg, ps2_s(PS3_T), &m, 1U, &chosen, ps4_s(106), &first, &err));
-  PS3_OK(femu_ps_prepare_publish(reg, ps2_s(PS3_T), &m, 1U, &chosen, ps4_s(106), &second, &err));
+  PS3_OK(femu_ps_prepare_publish(reg, ps2_s(PS3_T), &m, 1U, &chosen, FEMU_PS_USER_PUBLISH, ps4_s(106), &first, &err));
+  PS3_OK(femu_ps_prepare_publish(reg, ps2_s(PS3_T), &m, 1U, &chosen, FEMU_PS_USER_PUBLISH, ps4_s(106), &second, &err));
   PS3_OK(femu_ps_commit_prepared(reg, first, ps4_s(106), NULL, &err));
   CHECK(femu_ps_debug_message_counter(reg) == 5U);
   /* The first did not move the counter, so the second is still current. */
@@ -2198,14 +2198,14 @@ static FEMU_TEST_NOINLINE void test_ps_4_prepared_publication(void) {
   CHECK(ps4_entries(reg, PS3_S) == 7U);
   femu_ps_prepared_free(first);
   femu_ps_prepared_free(second);
-  PS3_OK(femu_ps_prepare_publish(reg, ps2_s(PS3_T), &m, 1U, &chosen, ps4_s(106), &first, &err));
+  PS3_OK(femu_ps_prepare_publish(reg, ps2_s(PS3_T), &m, 1U, &chosen, FEMU_PS_USER_PUBLISH, ps4_s(106), &first, &err));
   ps4_publish1(reg, PS3_T, "z", 106, NULL);
   PS3_FAILS(femu_ps_commit_prepared(reg, first, ps4_s(106), NULL, &err), FEMU_PS_FAILED_PRECONDITION,
             "the prepared Pub/Sub publication is no longer current");
   femu_ps_prepared_free(first);
 
   /* An empty publication commits to nothing. */
-  PS3_OK(femu_ps_prepare_publish(reg, ps2_s(PS3_T), NULL, 0U, NULL, ps4_s(107), &first, &err));
+  PS3_OK(femu_ps_prepare_publish(reg, ps2_s(PS3_T), NULL, 0U, NULL, FEMU_PS_USER_PUBLISH, ps4_s(107), &first, &err));
   prepared = femu_ps_prepared_messages(first, &count);
   CHECK(count == 0U);
   PS3_OK(femu_ps_commit_prepared(reg, first, ps4_s(107), &published, &err));
@@ -2213,7 +2213,7 @@ static FEMU_TEST_NOINLINE void test_ps_4_prepared_publication(void) {
   femu_ps_published_free(&published);
   femu_ps_prepared_free(first);
   /* A prepared publication outlives the registry it was prepared against. */
-  PS3_OK(femu_ps_prepare_publish(reg, ps2_s(PS3_T), &m, 1U, NULL, ps4_s(108), &first, &err));
+  PS3_OK(femu_ps_prepare_publish(reg, ps2_s(PS3_T), &m, 1U, NULL, FEMU_PS_USER_PUBLISH, ps4_s(108), &first, &err));
   femu_ps_registry_free(reg);
   prepared = femu_ps_prepared_messages(first, &count);
   CHECK(count == 1U && ps2_slice_is(prepared[0]->message.data, "x"));
@@ -3256,7 +3256,7 @@ static bool ps4_op_publish_ids(femu_ps_registry_t *reg, femu_ps_error_t *err) {
 static bool ps4_op_prepare_commit(femu_ps_registry_t *reg, femu_ps_error_t *err) {
   femu_ps_message_t m = ps4_message("n");
   femu_ps_prepared_t *prepared = (femu_ps_prepared_t *)(uintptr_t)1U;
-  if (!femu_ps_prepare_publish(reg, ps2_s(PS3_T), &m, 1U, NULL, ps4_s(101), &prepared, err)) {
+  if (!femu_ps_prepare_publish(reg, ps2_s(PS3_T), &m, 1U, NULL, FEMU_PS_USER_PUBLISH, ps4_s(101), &prepared, err)) {
     CHECK(prepared == NULL);
     return false;
   }

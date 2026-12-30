@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "pal.h"
+#include "femu_rtdb_limits.h"
 
 _include_pulse(RtdbQuerySeparators,
   module S = FStar.Seq
@@ -138,6 +139,13 @@ static inline int req_json_result(uint32_t error)
 {
   if (error == 2U) return -1;
   return error == 0U ? 1 : 0;
+}
+
+/* REST constraint keys use the decoded UTF-8 byte length of one path component. */
+static inline bool req_constraint_key(size_t len, bool valid)
+  _ensures(return == (valid && len <= 768))
+{
+  return valid && len <= FEMU_RTDB_MAX_PATH_BYTES;
 }
 
 /* Report the key-order arity error before the type error. Other orders coerce containers to null. */

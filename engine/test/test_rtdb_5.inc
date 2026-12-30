@@ -22,6 +22,7 @@
   X(test_rtdb_5_request_table)      \
   X(test_rtdb_5_edges_trace)        \
   X(test_rtdb_5_route_edges)        \
+  X(test_rtdb_5_constraint_keys)    \
   X(test_rtdb_5_out_of_memory)
 
 #define RT5_NOW 1792408481564LL
@@ -392,6 +393,41 @@ static void rt5_end(femu_rtdb_db_t *db) {
 /* An unsigned JWT with `{"sub":"u1","iat":1700000000}`; and one without `sub`. */
 #define RT5_JWT "eyJhbGciOiJub25lIn0.eyJzdWIiOiJ1MSIsImlhdCI6MTcwMDAwMDAwMH0."
 #define RT5_JWT_NO_SUB "eyJhbGciOiJub25lIn0.eyJpYXQiOjE3MDAwMDAwMDB9."
+
+static FEMU_TEST_NOINLINE void test_rtdb_5_constraint_keys(void) {
+  static const char *const bounds[] = {"startAt", "startAfter", "endAt", "endBefore", "equalTo"};
+  char over[770];
+  memset(over, 'a', 769U);
+  over[769] = '\0';
+  const char *const keys[] = {"b", over + 1, over, "[MAX_NAME]", "[MIN_NAME]", "", "a.b", "%23", "%24", "a%2Fb",
+                              "[", "]", "b%5Cu0000c", "%5Cu001f", "%5Cu007f"};
+  for (int strict = 0; strict <= 1; strict++) {
+    femu_rtdb_db_t *db = rt5_db(strict != 0, false);
+    femu_rtdb_limits_t limits = femu_rtdb_limits_production();
+    femu_rtdb_path_t path;
+    CHECK(femu_rtdb_path_parse((const uint8_t *)"scores", 6U, &limits, &path) == FEMU_RTDB_OK);
+    CHECK(femu_rtdb_db_declare_index(db, femu_slice_from_cstr("one"), &path, femu_slice_from_cstr(".value")));
+    CHECK(rt5_do(db, "PUT", "/scores.json?ns=one", RT5_OWNER, "{\"a\":2,\"b\":2,\"c\":2}") == 200U);
+    CHECK(rt5_refused(rt5_do(db, "GET", "/scores.json?ns=one&orderBy=%22%24key%22&startAt=%22a%22,%22.%22",
+                             RT5_OWNER, NULL), 400U, "Too many parameters for key index"));
+    for (size_t i = 0U; i < sizeof(bounds) / sizeof(bounds[0]); i++) {
+      for (size_t j = 0U; j < sizeof(keys) / sizeof(keys[0]); j++) {
+        char target[1024];
+        int n = snprintf(target, sizeof(target), "/scores.json?ns=one&format=export&orderBy=%%22%%24value%%22&%s=2,%%22%s%%22",
+                         bounds[i], keys[j]);
+        CHECK(n > 0 && (size_t)n < sizeof(target));
+        unsigned status = rt5_do(db, "GET", target, RT5_OWNER, NULL);
+        if (j < 2U) { /* "b" and the 768-byte key. */
+          CHECK(status == 200U);
+          if (j == 0U && strcmp(bounds[i], "equalTo") == 0) CHECK(rt5_body_is("{\"b\":2}"));
+        } else {
+          CHECK(rt5_refused(status, 400U, "Constraint key field must be a valid key name"));
+        }
+      }
+    }
+    rt5_end(db);
+  }
+}
 
 /* --- Access control without rules: the default access, the owner credential, `auth`, the strict profile --- */
 

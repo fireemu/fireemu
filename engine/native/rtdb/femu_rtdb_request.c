@@ -830,6 +830,9 @@ static bool read_bound(const femu_rtdb_params_t *params, const char *name, bool 
   int result = req_bounds(key_order, out->has_key, out->value->kind);
   if (result == -2) return refuse(refusal, 400U, "Too many parameters for key index");
   if (result == -1) return refuse(refusal, 400U, "Provided key index type is invalid, must be string");
+  if (out->has_key && !req_constraint_key(out->key.len, femu_rtdb_validate_key(out->key.ptr, out->key.len) == FEMU_RTDB_OK)) {
+    return refuse(refusal, 400U, "Constraint key field must be a valid key name");
+  }
   if (result == 1) out->value = &k_json_null;
   return true;
 }

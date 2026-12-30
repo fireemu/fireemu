@@ -195,8 +195,8 @@ static bool record_admission(femu_ps_registry_t *reg, femu_slice_t topic, const 
 }
 
 bool femu_ps_prepare_publish(femu_ps_registry_t *reg, femu_slice_t topic, const femu_ps_message_t *messages,
-                             size_t count, const femu_slice_t *chosen_ids, int64_t now_nanos,
-                             femu_ps_prepared_t **out, femu_ps_error_t *err) {
+                             size_t count, const femu_slice_t *chosen_ids, femu_ps_publish_origin_t origin,
+                             int64_t now_nanos, femu_ps_prepared_t **out, femu_ps_error_t *err) {
   *out = NULL;
   if (chosen_ids != NULL && !chosen_ids_ok(chosen_ids, count, err)) return false;
   femu_ps_topic_t found;
@@ -206,7 +206,7 @@ bool femu_ps_prepare_publish(femu_ps_registry_t *reg, femu_slice_t topic, const 
     return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT, "a publish request carries at most 1000 messages");
   }
   for (size_t i = 0U; i < count; i++) {
-    if (!femu_ps_message_validate(&messages[i], femu_ps_registry_broker(reg)->emulator_attributes, err)) return false;
+    if (!femu_ps_message_validate(&messages[i], femu_ps_registry_broker(reg)->emulator_attributes, origin, err)) return false;
   }
   /* The snapshots of the topic, after those that expired were dropped (state.rs:2157). */
   femu_ps_names_t snapshots;
@@ -371,7 +371,7 @@ static bool publish(femu_ps_registry_t *reg, femu_slice_t topic, const femu_ps_m
                     const femu_slice_t *chosen_ids, int64_t now_nanos, femu_ps_published_t *out,
                     femu_ps_error_t *err) {
   femu_ps_prepared_t *prepared = NULL;
-  if (!femu_ps_prepare_publish(reg, topic, messages, count, chosen_ids, now_nanos, &prepared, err)) return false;
+  if (!femu_ps_prepare_publish(reg, topic, messages, count, chosen_ids, FEMU_PS_USER_PUBLISH, now_nanos, &prepared, err)) return false;
   bool ok = femu_ps_commit_prepared(reg, prepared, now_nanos, out, err);
   femu_ps_prepared_free(prepared);
   return ok;
