@@ -1,0 +1,24 @@
+{
+  "schema": "fireemu.production-observation.v1",
+  "recordedAt": "2026-12-30T11:59:16Z",
+  "service": "Cloud Pub/Sub REST v1, Cloud Firestore REST v1",
+  "rounds": 2,
+  "identicalAcrossRounds": true,
+  "project": "<PROJECT_ID>",
+  "database": "<DATABASE_ID>",
+  "cases": {
+    "w7_06_pubsub_alt_enum_int": {
+      "plain_status": 200,
+      "plain_state": "ACTIVE",
+      "alt_status": 200,
+      "alt_state": 1
+    },
+    "w7_09_fs_batchGet_duplicates": {
+      "status": 200,
+      "totalEntries": 3,
+      "foundCount": 2,
+      "foundSorted": ["a", "b"],
+      "missingCount": 1
+    }
+  }
+}
