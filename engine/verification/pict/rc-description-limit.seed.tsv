@@ -1,0 +1,8 @@
+Owner	Bytes	Length	Namespace	Validate
+parameter	1	256	firebase	true
+parameter	1	257	firebase	true
+parameter	3	256	firebase	true
+group	1	257	firebase	true
+parameter	1	256	firebase	false
+group	3	256	server	false
+grouped	4	257	firebase	false

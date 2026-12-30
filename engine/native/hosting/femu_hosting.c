@@ -347,7 +347,8 @@ int femu_hosting_open(int root, const char *path) {
 
 
 #define GLOB_EXPR_CAP 8192U
-/* The captures of a compiled glob: where each `:name` stands in the pattern (group 0 is not a name). */
+/* The named captures: where the name of each group stands in the glob, or in the collected names of a regex rule. A group
+ * without a name has length 0, and group 0 is not a name. */
 typedef struct {
   uint32_t at[FEMU_RE2_MAX_GROUPS + 1U];
   uint32_t len[FEMU_RE2_MAX_GROUPS + 1U];
@@ -464,6 +465,26 @@ static int match_pattern(const char *pattern, bool regex, const char *path,
     if (err == FEMU_RE2_OK) err = femu_re2_iter_next(it, matches, &ok);
     femu_re2_iter_destroy(it);
   }
+  if (regex && ok && dest) {
+    /* The names outlive the program in `expr`, which only a glob fills. Together they are shorter than the pattern, and
+     * they come in the order of their groups. */
+    _Static_assert(GLOB_EXPR_CAP >= FEMU_RE2_MAX_PATTERN_BYTES, "the names of a regex fit the glob buffer");
+    names = (glob_names){.count = re.num_groups};
+    len = 0U;
+    expr[0] = '\0';
+    for (uint32_t i = 0U; i < re.num_names && re.names[i].group <= names.count; i++) {
+      const femu_re2_group_name_t *name = &re.names[i];
+      if (name->len > sizeof(expr) - len) {
+        ok = false;
+        break;
+      }
+      names.at[name->group] = (uint32_t)len;
+      names.len[name->group] = name->len;
+      memcpy(expr + len, name->text, name->len);
+      len += name->len;
+    }
+    s = (const uint8_t *)expr;
+  }
   femu_re2_destroy(&re);
 #ifdef FEMU_TEST_ALLOC_COUNTERS
   if (femu_test_hosting_fault) femu_test_fail_scratch_alloc = false;
@@ -477,18 +498,18 @@ static int match_pattern(const char *pattern, bool regex, const char *path,
       i += width + 1U;
     }
   }
-  if (negate) ok = !ok;
+  ok = ok != negate;
   if (!ok || !dest) return ok;
   const uint8_t *d = (const uint8_t *)dest;
   size_t dest_len = strlen(dest), used = 0U;
   uint8_t has[FEMU_RE2_MAX_GROUPS + 1U];
   for (size_t i = 0U; i <= FEMU_RE2_MAX_GROUPS; i++) has[i] = matches[i].ptr != NULL;
   for (size_t at = 0U; at < dest_len;) {
-    /* The group of a reference: the last strict capture or first emulator capture of its name (of its digit in a regex rule) that took part in the match. */
+    /* The group of a reference: the last strict capture or first emulator capture of its name that took part in the
+     * match. In a regex rule a digit also counts the groups, and a group of that name comes first. */
     size_t k = hosting_reference_width(d, dest_len, at);
-    uint32_t group = regex && k > 0U ? hosting_digit_group(d[at + 1U], k, has) : 0U;
-    for (uint32_t i = 1U; k > 0U && (production || group == 0U) && i <= names.count; i++)
-      if (has[i] != 0U && names.len[i] == k && hosting_same_at(s, len, names.at[i], d, dest_len, at + 1U, k)) group = i;
+    uint32_t group = hosting_named_group(s, len, names.at, names.len, names.count, has, d, dest_len, at + 1U, k, production);
+    if (regex && group == 0U && k == 1U) group = hosting_digit_group(d[at + 1U], k, has);
     femu_slice_t text = group > 0U ? matches[group] : femu_slice_from_bytes(d + at, 1U);
     if (!hosting_copy_fits(used, text.len, cap)) return 0;
     if (production && group && !regex) {
@@ -517,8 +538,8 @@ bool femu_hosting_match(const char *pattern, bool regex, const char *path,
 }
 
 #ifdef FEMU_TEST_ALLOC_COUNTERS
-int femu_test_hosting_match(bool regex) {
-  return match_pattern("/a", regex, "/a", NULL, NULL, 0, false);
+int femu_test_hosting_match(const char *pattern, bool regex, const char *path, const char *dest, char *out, size_t cap, bool production) {
+  return match_pattern(pattern, regex, path, dest, out, cap, production);
 }
 #endif
 

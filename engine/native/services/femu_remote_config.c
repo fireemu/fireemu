@@ -10,6 +10,7 @@
 #include "femu_rc_lifecycle.h"
 #include "femu_rc_fields.h"
 #include "femu_rc_scan.h"
+#include "femu_rc_template.h"
 #include "femu_rc_percent.h"
 #include "femu_rc_signal.h"
 #include "femu_rtdb_rest_scan.h"
@@ -244,6 +245,10 @@ const char *femu_rc_validate(femu_rc_version_t *v, char *message, size_t size) {
   for (size_t i = 0; i < rc_count(groups); i++) {
     const femu_json_member_t *g = &groups->u.object_val.members[i];
     if (femu_auth_utf8_chars(g->key.ptr, g->key.len) > 256) INVALID("KEY_TOO_LONG Group name %.*s is larger than the maximum name size 256", RC_FMT(g->key));
+    femu_slice_t about = rc_text(rc_get(g->value, "description"));
+    if (!femu_rc_description_fits(about.ptr, about.len, FEMU_RC_DESCRIPTION_MAX))
+      INVALID("PARAM_GROUP_DESCRIPTION_EXCEEDS_MAXIMUM_SIZE Group [%.*s] has a description length that is too long. Expected description length should be [0,%u]. Found %zu.",
+              RC_FMT(g->key), FEMU_RC_DESCRIPTION_MAX, femu_auth_utf8_chars(about.ptr, about.len));
     rc_json_t *map = rc_get(g->value, "parameters");
     size_t count = rc_count(map);
     if (count > SIZE_MAX - total) return "Out of memory";
@@ -280,7 +285,10 @@ const char *femu_rc_validate(femu_rc_version_t *v, char *message, size_t size) {
         if (femu_slice_eq(keys[j], key)) INVALID("DUPLICATE_KEY Duplicate parameter key: %.*s", RC_FMT(key));
       keys[used++] = key;
       rc_json_t *p = entry->value, *refs = rc_get(p, "conditionalValues");
-      femu_slice_t t = rc_text(rc_get(p, "valueType"));
+      femu_slice_t t = rc_text(rc_get(p, "valueType")), about = rc_text(rc_get(p, "description"));
+      if (!femu_rc_description_fits(about.ptr, about.len, FEMU_RC_DESCRIPTION_MAX))
+        INVALID("DESCRIPTION_EXCEEDS_MAXIMUM_SIZE Parameter [%.*s] has a description length that is too long. Expected description length should be [0,%u]. Found %zu.",
+              RC_FMT(key), FEMU_RC_DESCRIPTION_MAX, femu_auth_utf8_chars(about.ptr, about.len));
       for (size_t j = 0; j <= rc_count(refs); j++) {
         const femu_json_member_t *ref = j ? &refs->u.object_val.members[j-1] : NULL;
         if (ref && !known(conditions, rc_count(conditions), ref->key))
@@ -386,9 +394,9 @@ static bool signal_matches(femu_slice_t *s, rc_json_t *signals, femu_arena_t *ar
   uint32_t op = femu_rc_operator(s->len ? s->ptr[0] : 0U, s->len >= 2U ? s->ptr[1] : 0U, &consumed);
   skip(s, consumed);
   take(s, "");
-  size_t digits = femu_fs_digits_end(s->ptr, 0U, s->len);
-  target = femu_slice_from_bytes(s->ptr, digits);
-  skip(s, digits);
+  size_t number = femu_rc_number_end(s->ptr, s->len);
+  target = femu_slice_from_bytes(s->ptr, number);
+  skip(s, number);
   size_t start = femu_rc_trim_start(actual.ptr, actual.len);
   actual.len = femu_rc_trim_end(actual.ptr, start, actual.len);
   skip(&actual, start);

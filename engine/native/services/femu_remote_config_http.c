@@ -29,6 +29,7 @@
 #include "femu_rc_reply.h"
 #include "femu_rc_route.h"
 #include "femu_rc_text.h"
+#include "femu_rc_template.h"
 #include "femu_rc_validation.h"
 #include "femu_unicode.h"
 #include "femu_tzdb_bundle.h"
@@ -835,7 +836,7 @@ static bool atom(femu_sbuf_t *b, const token_t *t, size_t n) {
       if (!TOK(8,")") || t[10].kind != 'q' || !femu_rc_version_target(t[10].text.ptr, t[10].text.len)) return false;
     } else {
       if (t[7].kind != '#') return false;
-      if (femu_fs_digits_end(t[7].text.ptr, 0U, t[7].text.len) != t[7].text.len) return false;
+      if (femu_rc_number_end(t[7].text.ptr, t[7].text.len) != t[7].text.len) return false;
     }
     const char *cmp = TOK(op,"<") ? "LESS_THAN" : TOK(op,"<=") ? "LESS_EQUAL" : TOK(op,"==") ? "EQUAL" :
                       TOK(op,"!=") ? "NOT_EQUAL" : TOK(op,">") ? "GREATER_THAN" : TOK(op,">=") ? "GREATER_EQUAL" : NULL;

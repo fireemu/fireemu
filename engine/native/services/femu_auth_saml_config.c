@@ -356,12 +356,7 @@ static bool saml_collect(femu_slice_t key, femu_slice_t value, void *ctx) {
   return true;
 }
 
-static int saml_compare_sequence(const void *left, const void *right) {
-  uint64_t a = ((const saml_row_t *)left)->sequence;
-  uint64_t b = ((const saml_row_t *)right)->sequence;
-  return femu_auth_serial_order(a, b);
-}
-
+/* The rows keep the store's key order, the byte order of the IDs. */
 static bool saml_list(const femu_services_t *svc, femu_slice_t project, const femu_qparams_t *qp, femu_arena_t *arena,
                       uint16_t *out_status, const char **out_reason, const char **out_content_type, femu_slice_t *out_body) {
   size_t count = femu_btree_range_scan(&svc->auth_store, kSamlStart, kSamlStop, false, 0U, SAML_MAX_CONFIGS + 1U, NULL, NULL);
@@ -372,7 +367,6 @@ static bool saml_list(const femu_services_t *svc, femu_slice_t project, const fe
     if (list.items == NULL) return auth_reply_oom(arena, AUTH_OUT);
     (void)femu_btree_range_scan(&svc->auth_store, kSamlStart, kSamlStop, false, 0U, count, saml_collect, &list);
     if (list.invalid || list.count != count) return auth_reply_oom(arena, AUTH_OUT);
-    qsort(list.items, count, sizeof(*list.items), saml_compare_sequence);
   }
   size_t start = 0U;
   femu_slice_t token;

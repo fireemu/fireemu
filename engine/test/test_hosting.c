@@ -6,6 +6,7 @@
 #include "femu_hosting.h"
 #include "femu_firebase_json.h"
 #include "femu_config.h"
+#include "femu_re2.h"
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <string.h>
@@ -13,6 +14,7 @@
 #include <unistd.h>
 
 static void hosting_requests(int root);
+static void hosting_regex_model(void);
 
 static void hosting_config(int root, const char *tmp) {
   femu_server_t *srv = calloc(1, sizeof(*srv));
@@ -126,6 +128,7 @@ void test_hosting(void) {
   CHECK(!strcmp(femu_hosting_mime("a.png", NULL), "image/png"));
   CHECK(femu_hosting_header_valid("X-Test", "ok"));
   CHECK(!femu_hosting_header_valid("X-Test", "x\r\ny"));
+  hosting_regex_model();
   char tmp[4096];
   const char *base = getenv("TMPDIR");
   CHECK((size_t)snprintf(tmp, sizeof(tmp), "%s/femu-hosting-XXXXXX", base ? base : "/tmp") < sizeof(tmp));
@@ -371,6 +374,145 @@ static void hosting_accept_language(femu_server_t *srv, struct femu_site *site, 
   CHECK(unlinkat(root, "loc", AT_REMOVEDIR) == 0);
 }
 
+/* A regex rule's captures over HTTP: names, positions, groups that took no part, and rewrites, which name a file. */
+static void hosting_regex_requests(femu_server_t *srv, struct femu_site *site) {
+  FILE *cases = fopen("verification/pict/hosting-regex-captures.tsv", "r");
+  char line[128], profile[16], rule[16], reference[16], group[16], other[16], place[16];
+  CHECK(cases && fgets(line, sizeof(line), cases));
+  int saved = srv->services.profile.kind;
+  size_t rows = 0;
+  while (fscanf(cases, "%15s%15s%15s%15s%15s%15s", profile, rule, reference, group, other, place) == 6) {
+    srv->services.profile.kind = !strcmp(profile, "strict") ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR;
+    bool second = !strcmp(place, "second"), text = !strcmp(group, "text"), absent = !strcmp(group, "absent");
+    bool name = !strcmp(reference, "name"), digit = !strcmp(reference, "digit");
+    const char *post = text ? "(?P<post>[a-z]+)" : absent ? "(?P<post>[a-z]+)?" : "(?P<post>[a-z]*)";
+    const char *tail = !strcmp(other, "none") ? "[0-9]+" : !strcmp(other, "named") ? "(?P<tail>[0-9]+)" : "([0-9]+)";
+    bool redirect = !strcmp(rule, "redirect");
+    const char *value = text ? (redirect ? "abc" : "page") : "";
+    const char *ref = name ? ":post" : digit ? (second ? ":2" : ":1") : !strcmp(reference, "missing") ? ":gone" :
+        !strcmp(reference, "longer") ? ":posts" : ":pos";
+    char doc[512], path[64], location[128];
+    snprintf(doc, sizeof(doc), "{\"%ss\":[{\"regex\":\"^/r/%s/%s$\",\"destination\":\"/%s%s%s\",\"type\":301}]}", rule,
+             second ? tail : post, second ? post : tail, redirect ? "new/" : "", ref, redirect ? "/end" : ".html");
+    snprintf(path, sizeof(path), "/r/%s/%s", second ? "42" : value, second ? value : "42");
+    snprintf(location, sizeof(location), "Location: /new/%s/end\r\n", (name || digit) && !absent ? value : ref);
+    femu_json_val_t config;
+    CHECK(femu_json_parse(femu_slice_from_cstr(doc), &srv->hosting->arena, &config) == FEMU_JSON_OK);
+    site->config = &config;
+    exchange_asset(srv, path, NULL, NULL, redirect ? 301 : 404, redirect ? location : NULL, NULL);
+    rows++;
+  }
+  CHECK(feof(cases) && !ferror(cases) && rows >= 15);
+  fclose(cases);
+  for (int strict = 0; strict < 2; strict++) {
+    srv->services.profile.kind = strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR;
+    femu_json_val_t config;
+    /* The documentation's example, and several names with a position between them in an unanchored pattern. */
+    CHECK(femu_json_parse(femu_slice_from_cstr(
+        "{\"redirects\":[{\"regex\":\"/blog/(?P<post>.+)\",\"destination\":\"https://blog.myapp.com/:post\",\"type\":301},"
+        "{\"regex\":\"/(?P<a>[a-z]+)/([0-9]+)/(?P<b>[a-z]+)\",\"destination\":\"/:b/:2/:a/:1/:3\",\"type\":302},"
+        "{\"source\":\"/dup/:id/:id\",\"destination\":\"/new/:id\"}],"
+        "\"rewrites\":[{\"regex\":\"^/w/(?P<post>.+)$\",\"destination\":\"/:post.html\"},{\"regex\":\"^/n/(.+)$\",\"destination\":\"/:1.html\"},"
+        "{\"regex\":\"^/function$\",\"function\":\"probe\"},{\"source\":\"/fixed/:post\",\"destination\":\"/:post.html\"}]}"),
+        &srv->hosting->arena, &config) == FEMU_JSON_OK);
+    site->config = &config;
+    exchange_asset(srv, "/blog/2026/hello", NULL, NULL, 301, "Location: https://blog.myapp.com/2026/hello\r\n", NULL);
+    exchange_asset(srv, "/x/7/y", NULL, NULL, 302, "Location: /y/7/x/x/y\r\n", NULL);
+    exchange_asset(srv, "/dup/first/last", NULL, NULL, 301, strict ? "Location: /new/last\r\n" : "Location: /new/first\r\n", NULL);
+    exchange_asset(srv, "/function", NULL, NULL, 503, NULL, "Hosting rewrite requires a registered local Functions runtime");
+    exchange_asset(srv, "/fixed/page", NULL, NULL, 404, NULL, NULL);
+    exchange_asset(srv, "/w/page", NULL, NULL, 404, NULL, NULL);
+    exchange_asset(srv, "/n/page", NULL, NULL, 404, NULL, NULL);
+
+    /* Expanding 64 references to 256 bytes each plus the slash would overflow the redirect buffer. */
+    char path[sizeof("/large/") + 256] = "/large/";
+    memset(path + strlen("/large/"), 'a', 256);
+    path[strlen("/large/") + 128] = '/';
+    CHECK(femu_json_parse(femu_slice_from_cstr(
+        "{\"rewrites\":[{\"regex\":\"^/large/(a.+)$\",\"destination\":\"/"
+        ":1:1:1:1:1:1:1:1:1:1:1:1:1:1:1:1:1:1:1:1:1:1:1:1:1:1:1:1:1:1:1:1"
+        ":1:1:1:1:1:1:1:1:1:1:1:1:1:1:1:1:1:1:1:1:1:1:1:1:1:1:1:1:1:1:1:1\"},"
+        "{\"regex\":\"^/large/.+$\",\"destination\":\"/page.html\"}]}"),
+        &srv->hosting->arena, &config) == FEMU_JSON_OK);
+    exchange_asset(srv, path, NULL, NULL, 404, NULL, NULL);
+    path[strlen("/large/")] = 'b';
+    exchange_asset(srv, path, NULL, NULL, 200, NULL, "page.html");
+  }
+  srv->services.profile.kind = saved;
+}
+
+static uint32_t capture_random(uint64_t *state, uint32_t bound) {
+  *state = *state * 6364136223846793005ULL + 1442695040888963407ULL;
+  return (uint32_t)(*state >> 33U) % bound;
+}
+
+/* Random groups and destinations against a model that knows each group's name and text. The output buffer has exactly the
+ * random capacity, so ASan sees any write past it. */
+static void hosting_regex_model(void) {
+  static const char *const names[] = {"a", "ab", "abc", "a1", "_x", "post", "A", "2", "p_9"};
+  static const char *const pieces[] = {"/", ":", "$", "-", ":gone", ":abcd", ":0", ":1", ":2", ":3", ":9", ":12", "x", "%2F"};
+  enum { NAMES = sizeof(names) / sizeof(names[0]), PIECES = sizeof(pieces) / sizeof(pieces[0]) };
+  uint64_t rng = 0x5EED0C0FFEEULL;
+  size_t matched = 0, refused = 0;
+  for (int round = 0; round < 6000; round++) {
+    uint32_t groups = 1U + capture_random(&rng, 6U), shift = capture_random(&rng, NAMES);
+    const char *name[7] = {0}, *value[7] = {0};
+    char regex[512] = "^", path[256] = "", dest[256] = "", want[1024];
+    for (uint32_t g = 1U; g <= groups; g++) {
+      static const char *const texts[] = {"q", "rs", "tuv"};
+      uint32_t kind = capture_random(&rng, 4U);
+      if (capture_random(&rng, 3U)) name[g] = names[(g + shift) % NAMES];
+      value[g] = kind == 0U ? NULL : kind == 1U ? "" : texts[capture_random(&rng, 3U)];
+      size_t n = strlen(regex);
+      snprintf(regex + n, sizeof(regex) - n, "/(%s%s%s[q-v]%s)%s", name[g] ? "?P<" : "", name[g] ? name[g] : "",
+               name[g] ? ">" : "", kind == 1U ? "*" : "+", kind == 0U ? "?" : "");
+      n = strlen(path);
+      snprintf(path + n, sizeof(path) - n, "/%s", value[g] ? value[g] : "");
+    }
+    strcat(regex, "$");
+    for (uint32_t i = capture_random(&rng, 9U); i > 0U; i--) {
+      size_t n = strlen(dest);
+      if (capture_random(&rng, 2U)) snprintf(dest + n, sizeof(dest) - n, "%s%s", capture_random(&rng, 4U) ? ":" : "$", names[capture_random(&rng, NAMES)]);
+      else snprintf(dest + n, sizeof(dest) - n, "%s", pieces[capture_random(&rng, PIECES)]);
+    }
+    size_t used = 0;
+    for (const char *p = dest; *p;) {
+      size_t width = *p == ':' || *p == '$' ? strspn(p + 1, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") : 0U;
+      const char *text = NULL;
+      for (uint32_t g = 1U; width && g <= groups; g++)
+        if (name[g] && value[g] && strlen(name[g]) == width && !strncmp(name[g], p + 1, width)) text = value[g];
+      if (!text && width == 1U && p[1] >= '1' && p[1] <= '9' && (uint32_t)(p[1] - '0') <= groups) text = value[p[1] - '0'];
+      if (text) {
+        strcpy(want + used, text);
+        used += strlen(text);
+        p += width + 1U;
+      } else want[used++] = *p++;
+    }
+    want[used] = '\0';
+    size_t cap = capture_random(&rng, 3U) ? used + 1U + capture_random(&rng, 3U) : 1U + capture_random(&rng, (uint32_t)used + 1U);
+    char *out = malloc(cap);
+    CHECK(out);
+    bool ok = femu_test_hosting_match(regex, true, path, dest, out, cap, round % 2 != 0) > 0;
+    if (ok != (used < cap) || (ok && strcmp(out, want)))
+      fprintf(stderr, "round %d: %s on %s to %s: want %s\n", round, regex, path, dest, want);
+    CHECK(ok == (used < cap) && (!ok || !strcmp(out, want)));
+    *(ok ? &matched : &refused) += 1U;
+    free(out);
+  }
+  CHECK(matched > 3000U && refused > 200U);
+  /* A group past the recorded ones keeps its reference, and a name may be as long as a pattern. */
+  char out[64], many[1024] = "^", long_regex[4096], long_dest[4096];
+  for (int i = 1; i <= (int)FEMU_RE2_MAX_GROUPS + 1; i++) snprintf(many + strlen(many), sizeof(many) - strlen(many), "(?P<g%d>.)", i);
+  CHECK(femu_hosting_match("/old/:id", false, "/old/x", "/:1/:id", out, sizeof(out)) && !strcmp(out, "/:1/x"));
+  CHECK(femu_hosting_match(many, true, "abcdefghijklmnopq", ":g1:g16:g17", out, sizeof(out)));
+  CHECK(!strcmp(out, "ap:g17"));
+  memset(long_dest, 'n', sizeof(long_dest));
+  long_dest[0] = ':';
+  long_dest[4001] = '\0';
+  CHECK((size_t)snprintf(long_regex, sizeof(long_regex), "^/(?P<%s>.+)$", long_dest + 1) < sizeof(long_regex));
+  CHECK(femu_hosting_match(long_regex, true, "/v", long_dest, out, sizeof(out)) && !strcmp(out, "v"));
+}
+
 static void hosting_requests(int root) {
   femu_server_t *srv = calloc(1, sizeof(*srv));
   CHECK(srv && femu_event_loop_init(&srv->loop));
@@ -451,6 +593,7 @@ static void hosting_requests(int root) {
   CHECK(feof(cases) && !ferror(cases));
   fclose(cases);
   srv->services.profile.kind = profile;
+  hosting_regex_requests(srv, &site);
   site.config = &config;
   hosting_oom(srv, &site);
   hosting_accept_language(srv, &site, root);

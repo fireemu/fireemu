@@ -212,7 +212,7 @@ static FEMU_TEST_NOINLINE void test_cov_auth_providers_oidc_crud_and_validation(
     CHECK(sac_owner(&e, "POST", sa5_idp_path(&e, NULL, NULL), "oauthIdpConfigId=oidc.badsec",
                     "{\"clientId\":\"c\",\"issuer\":\"https://a.example\",\"clientSecret\":7}") == 400U);
 
-    /* Direct store injection: out-of-order seq numbers and a malformed entry skipped by listing. */
+    /* Direct store injection: the list follows the IDs, not the creation numbers, and skips a malformed entry. */
     CHECK(cov_ap_store_put(&e.svc, "oidc/oidc.malformed", "not-a-valid-record"));
     CHECK(cov_ap_store_put(&e.svc, "oidc/oidc.early0",
                            "00000000000000000000 {\"enabled\":false,\"clientId\":\"ce\",\"issuer\":\"https://e.example\","
@@ -220,7 +220,7 @@ static FEMU_TEST_NOINLINE void test_cov_auth_providers_oidc_crud_and_validation(
     CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, NULL, NULL), "pageSize=+2", "") == 200U);
     CHECK(sac_has(&e, "oidc.early0") && !sac_has(&e, "oidc.malformed"));
     const char *pstr = sa2_cstr(&e.arena, e.c.body);
-    CHECK(strstr(pstr, "oidc.early0") < strstr(pstr, "oidc.def1"));
+    CHECK(strstr(pstr, "oidc.def1") < strstr(pstr, "oidc.early0"));
 
     /* Delete cleans up; second delete returns 404. */
     CHECK(sac_owner(&e, "DELETE", sa5_idp_path(&e, NULL, "oidc.def1"), "", "") == 200U && sac_body_is(&e, "{}"));

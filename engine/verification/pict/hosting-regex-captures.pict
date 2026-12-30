@@ -1,0 +1,10 @@
+# A reference in a redirect destination against the groups of a regex rule. A rewrite names a file and expands nothing.
+Profile: strict, emulator
+Rule: redirect, rewrite
+Reference: name, digit, missing, longer, shorter
+Group: text, empty, absent
+Other: none, named, unnamed
+Place: first, second
+
+IF [Other] = "none" THEN [Place] = "first";
+IF [Rule] = "rewrite" THEN [Group] = "text" AND [Reference] IN {"name", "digit"};

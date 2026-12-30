@@ -667,6 +667,7 @@ verify_kernel "femu_hosting_path_r9_3_lane" "native/hosting/femu_hosting_path.h"
 verify_kernel "femu_hosting_glob_r9_1_lane" "native/hosting/femu_hosting_glob.h" hosting_glob_kind hosting_name_end hosting_byte_or_zero hosting_glob_token_end hosting_glob_fits hosting_glob_fragment_width
 verify_kernel "femu_hosting_glob_r9_2_lane" "native/hosting/femu_hosting_glob.h" hosting_glob_prefix hosting_glob_text_from hosting_same_at hosting_digit_group
 verify_kernel "femu_hosting_glob_r9_3_lane" "native/hosting/femu_hosting_glob.h" hosting_copy_fits hosting_lang_entry hosting_reference_width
+verify_kernel "femu_hosting_glob_names" "native/hosting/femu_hosting_glob.h" hosting_named_group
 verify_kernel "femu_hosting_text_r9_1_lane" "native/hosting/femu_hosting_text.h" hosting_html_run hosting_session_value hosting_vary_token hosting_head_line
 verify_kernel "femu_stream_flow_r9_1_lane" "native/io/femu_stream_flow.h" flow_be32 flow_next_data flow_message_size flow_message_left
 verify_kernel "femu_stream_flow_r9_2_lane" "native/io/femu_stream_flow.h" flow_next_input flow_kept_capacity flow_released flow_earlier_deadline flow_input_end
@@ -1443,6 +1444,7 @@ verify_kernel "femu_misc_rc_stamp" "native/services/femu_rc_output.h" femu_rc_na
 verify_kernel "femu_misc_rc_tokens" "native/services/femu_rc_lex.h" femu_rc_numeric_end femu_rc_token_kind femu_rc_token_span
 verify_kernel "femu_misc_rc_pattern" "native/services/femu_rc_lex.h" femu_rc_pattern femu_rc_version_target
 verify_kernel "femu_misc_rc_groups" "native/services/femu_rc_lex.h" femu_rc_groups femu_rc_can_unwrap
+verify_kernel "femu_misc_rc_number" "native/services/femu_rc_template.h" femu_rc_number_end
 verify_kernel "femu_misc_rc_string" "native/services/femu_rc_payload.h" femu_rc_string_byte femu_rc_escape femu_rc_nest femu_rc_comma
 verify_kernel "femu_misc_rc_native" "native/services/femu_rc_payload.h" femu_rc_payload_token femu_rc_identifier femu_rc_hex_kind
 verify_kernel "femu_misc_rc_mantissa" "native/services/femu_rc_payload.h" femu_rc_mantissa
@@ -1458,6 +1460,7 @@ verify_kernel "femu_misc_rc_encoding" "native/services/femu_rc_encoding.h" femu_
 verify_kernel "femu_misc_rc_decimal_parse" "native/services/femu_rc_validation.h" femu_rc_decimal_micro femu_rc_parse_percentage
 verify_kernel "femu_misc_rc_lists" "native/services/femu_rc_validation.h" femu_rc_percent_range femu_rc_list_count femu_rc_country femu_rc_term
 verify_kernel "femu_misc_rc_strict" "native/services/femu_rc_validation.h" femu_rc_logic femu_rc_server_problem
+verify_kernel "femu_misc_rc_description" "native/services/femu_rc_template.h" femu_rc_description_fits
 verify_kernel "femu_misc_rc_text" "native/services/femu_rc_text.h" femu_rc_reason femu_rc_update_type
 verify_kernel "femu_misc_rc_percent_message" "native/services/femu_rc_text.h" femu_rc_percent_message
 verify_kernel "femu_misc_rc_decimal" "native/services/femu_rc_percent.h" femu_rc_whole femu_rc_fraction femu_rc_scaled
