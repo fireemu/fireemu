@@ -22,6 +22,26 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  functions-python:
+    cache-mode: read
+    name: Python Functions runner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - name: Run the bundled runner tests with Auth event support
+        run: |
+          python3 -m venv "$RUNNER_TEMP/runner-python"
+          . "$RUNNER_TEMP/runner-python/bin/activate"
+          python3 -c 'import sys; assert sys.version_info[:2] == (3, 12), sys.version'
+          python3 -m pip install --require-hashes -r tools/runner-python/requirements-ci.txt
+          python3 -c "from firebase_functions import identity_fn; assert hasattr(identity_fn, 'on_user_created')"
+          make -C engine test-python-runner
+          python3 -m pytest -p no:cacheprovider tools/runner-python/tests/test_closure_replay.py
+          node --test conformance/src/functions-python-closure.test.mjs
+
   lint:
     runs-on: ubuntu-latest
     steps:

@@ -10,6 +10,10 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ### Fixed
 
+- Auth accepts nested snake_case update masks and clears null blocking triggers. Strict reads preserve the update time of unchanged targets.
+- Hosting honors the cache-control and client-country settings independently of the productionExact preset.
+- Remote Config accepts template PUT requests up to 4 MiB, including validation requests, and accepts a rollback version in the query string.
+
 - **Hosting Named Captures in `regex` Redirects**: A `:name` in the `destination` of a `regex` redirect now expands to the RE2 group `(?P<name>...)`. Numeric references such as `:1` keep working. Rewrite destinations remain literal.
 - **Remote Config Decimal `customSignal` Targets**: Numeric custom signal conditions accept decimal targets such as `>= 1.5`, both when a client fetch is evaluated and in the server template. The server template used to carry an empty condition for them.
 - **Remote Config Description Limits**: Parameter and parameter group descriptions longer than 256 code points are refused with `400 INVALID_ARGUMENT`. The error messages match recorded production responses for 257-character descriptions.

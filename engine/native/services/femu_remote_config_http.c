@@ -1074,12 +1074,19 @@ static bool write_version(request_t *r, bool rollback) {
   if (check.ptr && !validate && !rc_eq(check, "false")) return invalid(r, "validateOnly must be a boolean");
   uint64_t source = 0;
   if (rollback) {
-    femu_json_val_t input;
-    if (femu_json_parse(raw, r->arena, &input) || rc_count(&input) != 1) return invalid(r, "Invalid rollback request");
-    rc_json_t *num = alias(&input,"versionNumber","version_number");
-    uint32_t mode = femu_rc_source(num ? num->kind : RC_MISSING, num && num->kind == FEMU_JSON_INT64 ? num->u.int64_val : 0, &source);
-    if (mode == RC_SOURCE_BAD) return invalid(r, "Invalid rollback request");
-    if (mode == RC_SOURCE_STRING && !femu_svc_parse_u64_strict(rc_text(num), &source)) return invalid(r,"Invalid rollback version");
+    femu_slice_t version = query(r, "versionNumber");
+    femu_json_val_t input = {0};
+    if (raw.len && femu_json_parse(raw, r->arena, &input)) return invalid(r, "Invalid rollback request");
+    if (version.ptr) {
+      if ((raw.len && (input.kind != FEMU_JSON_OBJECT || rc_count(&input))) ||
+          !femu_svc_parse_u64_strict(version, &source)) return invalid(r, "Invalid rollback version");
+    } else {
+      if (!raw.len || rc_count(&input) != 1) return invalid(r, "Invalid rollback request");
+      rc_json_t *num = alias(&input,"versionNumber","version_number");
+      uint32_t mode = femu_rc_source(num ? num->kind : RC_MISSING, num && num->kind == FEMU_JSON_INT64 ? num->u.int64_val : 0, &source);
+      if (mode == RC_SOURCE_BAD) return invalid(r, "Invalid rollback request");
+      if (mode == RC_SOURCE_STRING && !femu_svc_parse_u64_strict(rc_text(num), &source)) return invalid(r,"Invalid rollback version");
+    }
     femu_rc_version_t *old = femu_rc_find(r->store, source);
     if (!old) {
       char missing[256];
@@ -1288,7 +1295,7 @@ bool femu_rc_dispatch(femu_server_t *srv, const femu_http1_req_t *req, bool auth
     out->project_mismatch = true;
     return error_reply(&r,404,"NOT_FOUND","Remote Config project not found");
   }
-  uint32_t problem = femu_rc_request_problem(req->body.len, client, ui, !client && !ui ? headers(req, "if-match") : 0U,
+  uint32_t problem = femu_rc_request_problem(req->body.len, mode == RC_QUERY_VALIDATE, client, ui, !client && !ui ? headers(req, "if-match") : 0U,
                                               r.server, rc_eq(ns, "firebase"));
   if (problem == RC_REQUEST_LARGE)
     return error_reply(&r,413,"RESOURCE_EXHAUSTED",client ? "Request payload exceeds the size limit." : "Remote Config request exceeds the local body bound");
