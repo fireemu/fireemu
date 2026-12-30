@@ -548,6 +548,8 @@ verify_kernel "femu_events_config" "native/io/femu_events_config.h" femu_events_
 verify_kernel "femu_host_guard" "native/io/femu_host_guard.h" femu_host_port_ok femu_host_run_end femu_host_octet_ok femu_host_is_ipv4 femu_host_normalize_name
 verify_kernel "femu_fs_managed_export" "native/services/femu_fs_managed_export.h" femu_leveldb_mask_crc femu_fs_managed_collection_limit_ok femu_fs_managed_parse_gcs femu_fs_managed_output_name_local
 
+verify_kernel "femu_text_control" "native/io/femu_text_control.h" text_control_route text_build_allowed text_build_progress text_short_reply text_entry_change text_target text_reset_change text_restore_live text_restore_saved text_generation_floor text_reload_keep text_file_admitted text_reload_refusal text_request_index
+verify_kernel "femu_grpc_policy" "native/wire/femu_grpc_policy.h" grpc_encoding_kind grpc_inflate_result grpc_encoded_frame grpc_decode_status grpc_error_detail grpc_inflate_more grpc_encoding_refusal
 verify_kernel "femu_grpc_diag" "native/wire/femu_grpc_diag.c" grpc_header_bytes femu_grpc_end_class femu_grpc_tonic_escape femu_grpc_encoding_valid
 verify_kernel "femu_pb_binary" "native/codec/femu_pb_binary.c" femu_pb_scalar
 verify_kernel "femu_decimal_scan" "native/base/femu_decimal_scan.h" femu_decimal_end
@@ -670,7 +672,7 @@ verify_kernel "femu_hosting_glob_r9_3_lane" "native/hosting/femu_hosting_glob.h"
 verify_kernel "femu_hosting_glob_names" "native/hosting/femu_hosting_glob.h" hosting_named_group
 verify_kernel "femu_hosting_text_r9_1_lane" "native/hosting/femu_hosting_text.h" hosting_html_run hosting_session_value hosting_vary_token hosting_head_line
 verify_kernel "femu_stream_flow_r9_1_lane" "native/io/femu_stream_flow.h" flow_be32 flow_next_data flow_message_size flow_message_left
-verify_kernel "femu_stream_flow_r9_2_lane" "native/io/femu_stream_flow.h" flow_next_input flow_kept_capacity flow_released flow_earlier_deadline flow_input_end
+verify_kernel "femu_stream_flow_r9_2_lane" "native/io/femu_stream_flow.h" flow_kept_capacity flow_released flow_earlier_deadline flow_input_end
 verify_kernel "femu_stream_flow_r9_3_lane" "native/io/femu_stream_flow.h" flow_output_place flow_may_grow flow_room
 verify_kernel "femu_control_decide_r9_1_lane" "native/io/femu_control_decide.h" femu_ctl_hidden_at femu_ctl_text_ok femu_ctl_name_end
 verify_kernel "femu_hosting_text_r9_2_lane" "native/hosting/femu_hosting_text.h" hosting_decode_byte hosting_decode_path

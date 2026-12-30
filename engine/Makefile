@@ -82,6 +82,7 @@ SERVICES_SRCS += native/services/femu_auth_tenant.c
 SERVICES_SRCS += native/services/femu_auth_session.c
 SERVICES_SRCS += native/services/femu_auth_project.c
 SERVICES_SRCS += native/services/femu_session_scope.c
+SERVICES_SRCS += native/services/femu_text_catalog.c
 SERVICES_SRCS += native/services/femu_auth_default_idps.c
 SERVICES_SRCS += native/services/femu_rules_report.c
 SERVICES_SRCS += native/services/femu_diag_log.c
@@ -246,6 +247,7 @@ COLD_SRCS += native/services/femu_auth_session.c
 COLD_SRCS += native/services/femu_auth_tenant.c
 COLD_SRCS += native/services/femu_auth_view.c
 COLD_SRCS += native/services/femu_session_scope.c
+COLD_SRCS += native/services/femu_text_catalog.c
 COLD_SRCS += native/services/femu_remote_config.c
 COLD_SRCS += native/services/femu_remote_config_http.c
 COLD_SRCS += native/services/femu_firestore_admin.c
@@ -1173,7 +1175,7 @@ conformance-proto-diag: build/conformance/proto_diag
 .PHONY: conformance-grpc-diag
 build/conformance/grpc_diag_driver: test/conformance/grpc_diag_driver.c native/wire/femu_grpc_diag.c native/wire/femu_grpc_diag.h native/wire/femu_wire.c native/wire/generated/FemuWireSpec.c $(BASE_SRCS)
 	@mkdir -p build/conformance
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(filter %.c,$^) $(LDFLAGS) -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(filter %.c,$^) $(LDFLAGS) $(LDLIBS) -o $@
 
 conformance-grpc-diag: build/conformance/grpc_diag_driver
 	python3 -B test/conformance/run_with_oracle.py --grpc build/grpc-oracle python3 -B test/conformance/grpc_diag.py @oracle@

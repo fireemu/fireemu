@@ -32,7 +32,7 @@ A text index entry lists its searchable fields using `TOKENIZED` and `MATCH_GLOB
 }
 ```
 
-Each supported text definition becomes a READY index named `file-text-<entry>` (the zero-based index-file position) for the daemon's project and database. A field can have both `textSpec` and `geoSpec`. Each serves its own search type. Ordinary query planning ignores these definitions. Editing the index file replaces these definitions while the daemon runs; definitions added through the control or Admin API stay. The `*_UNSPECIFIED` enum values read as `TOKENIZED` and `MATCH_GLOBALLY`. An entry that `firebase deploy` accepts but local search cannot serve (such as empty or repeated `indexSpecs`) is skipped with a note; with `productionExact: true` it stops the daemon instead.
+Each supported text definition becomes a READY index named `file-text-<entry>` (the zero-based index-file position) for the daemon's project and database. A field can have both `textSpec` and `geoSpec`. Each serves its own search type. Ordinary query planning ignores these definitions. Editing the index file replaces these definitions while the daemon runs; definitions added through the control or Admin API stay. If one of them already uses a `file-text-<entry>` ID, that file entry is skipped with a note; with `productionExact: true` the edit is refused and the previous definitions stay. The `*_UNSPECIFIED` enum values read as `TOKENIZED` and `MATCH_GLOBALLY`. An entry that `firebase deploy` accepts but local search cannot serve (such as empty or repeated `indexSpecs`) is skipped with a note; with `productionExact: true` it stops the daemon instead.
 
 ## Run a search
 
@@ -66,7 +66,9 @@ Manual lifecycle operations are available on `/v1/sessions/default/firestore/tex
 - `POST :advanceBackfill` accepts `batchSize` from 1 through 10,000 and an optional `generation`. Each advance adds partial postings from the build's frozen initial snapshot; the index remains CREATING.
 - `POST :completeBackfill` accepts an optional `generation`. It reconciles against current data and changes the index to READY.
 
-`GET /v1/sessions/default/firestore/text-indexes/{id}` reports the build generation, processed document count, total document count, indexed document count, and failure when present. Build counts describe the last explicit backfill snapshot; fresh READY query execution does not update these counters. Invalid or stale lifecycle requests leave state unchanged. A session reset clears that session's owned builds. Session snapshots clone and restore owned build state while preserving other sessions' state.
+`GET /v1/sessions/default/firestore/text-indexes/{id}` reports the build generation, processed document count, total document count, indexed document count, and failure when present. Build counts describe the last explicit backfill snapshot; fresh READY query execution does not update these counters. Invalid or stale lifecycle requests leave state unchanged. A session reset removes the indexes that the control API added to that session and clears their builds; an index-file definition stays, and returns to its declared state as a new build if a lifecycle request had changed it. Deleting a named session does the same, so a new session for that project does not inherit its indexes. Session snapshots clone and restore owned definitions and build state while preserving other sessions' state. If the index file was read again after the snapshot was taken, a restore keeps the newer file definitions. Build generations only increase: a reset, a restore or a reload never gives a number out again.
+
+Creating or loading an index reports `warnings` per index: `FS_TEXT_DUPLICATE_INDEX_DEFINITION` means that an earlier index of the same collection has the same fields, scopes and language settings, whatever the order of the fields. A refused `:load` adds nothing and names the entry's position in the request (`indexes[1]: ...`).
 
 ## Query behavior
 

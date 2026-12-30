@@ -114,29 +114,6 @@ static inline size_t flow_message_left(_array const uint8_t *s, size_t len, size
   return open;
 }
 
-#define FLOW_INPUT_PART 0U
-#define FLOW_INPUT_COMPRESSED 1U
-#define FLOW_INPUT_TOO_LARGE 2U
-#define FLOW_INPUT_WHOLE 3U
-/* What the input buffer starts with: part of a gRPC message, a compressed one, one over `limit` bytes, or a whole one,
- * whose body of `body` bytes follows the 5-byte prefix. A bad prefix is refused before the rest arrives. */
-static inline uint8_t flow_next_input(_array const uint8_t *s, size_t len, uint32_t limit, _out uint32_t *body)
-  _requires(len == s._length)
-  _ensures(return <= 3 && (len < 5 ==> return == 0))
-  _ensures(len >= 5 ==> (return == 1) == (s[0] != 0))
-  _ensures((len >= 5 && s[0] == 0) ==> ((_specint)*body == FLOW_PREFIX(s) && (return == 2) == (*body > limit)))
-  _ensures((len >= 5 && s[0] == 0 && *body <= limit) ==> return == (*body <= len - 5 ? 3 : 0))
-{
-  *body = 0U;
-  if (len < 5U) return FLOW_INPUT_PART;
-  if (s[0] != 0U) return FLOW_INPUT_COMPRESSED;
-  uint32_t n = flow_be32(s, len, 1U);
-  *body = n;
-  if (n > limit) return FLOW_INPUT_TOO_LARGE;
-  if (n > len - 5U) return FLOW_INPUT_PART;
-  return FLOW_INPUT_WHOLE;
-}
-
 /* The capacity an input buffer of `cap` bytes keeps for the `rest` bytes left in it: none when it is empty, and when at
  * most half of one over 4096 is used, what is left but at least 4096. */
 static inline size_t flow_kept_capacity(size_t cap, size_t rest)

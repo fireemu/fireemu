@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "femu_arena.h"
+#include "femu_grpc_policy.h"
 #include "femu_host_guard.h"
 #include "femu_slice.h"
 #include "pal.h"
@@ -87,7 +88,8 @@ typedef enum {
   FEMU_WIRE_ERR_HPACK,
   FEMU_WIRE_ERR_GRPC_COMPRESSED_UNIMPL,
   FEMU_WIRE_ERR_GRPC_BAD_FLAG,
-  FEMU_WIRE_ERR_UNSUPPORTED_CODING
+  FEMU_WIRE_ERR_UNSUPPORTED_CODING,
+  FEMU_WIRE_ERR_ENCODING, FEMU_WIRE_ERR_INFLATED_LIMIT, FEMU_WIRE_ERR_GZIP
 } femu_wire_err_t;
 
 /* Map a rejected request head to hyper's empty response after handling service-specific errors. */
@@ -155,6 +157,7 @@ typedef struct {
   femu_slice_t content_type; /* `content-type` */
   femu_slice_t te;           /* `te` */
   femu_slice_t grpc_encoding; /* First grpc-encoding field; also in `extras`. */
+  size_t grpc_encoding_count; /* Number of `grpc-encoding` fields */
   femu_slice_t authorization;/* `authorization` */
   size_t origin_count;       /* Number of `origin` fields, every one counted (an empty value included) */
   femu_slice_t origin;       /* An `origin` value (the only one when `origin_count == 1`) */
@@ -339,6 +342,12 @@ femu_wire_err_t femu_rest_split_and_decode_path(femu_slice_t raw_path,
 
 /* Pulse-backed 9-byte HTTP/2 frame header & 5-byte gRPC message header decoders */
 femu_wire_err_t femu_h2_parse_frame_header(femu_slice_t buf, femu_h2_frame_hdr_t *out_hdr);
+
+femu_wire_err_t femu_grpc_frame(femu_slice_t buf, uint8_t encoding, uint32_t *wire);
+
+/* Returns wire bytes consumed and a borrowed or arena-owned payload. Gzip requires a non-NULL arena. */
+femu_wire_err_t femu_grpc_decode(femu_slice_t buf, uint8_t encoding, femu_arena_t *arena,
+                                 femu_slice_t *out, size_t *consumed);
 
 femu_wire_err_t femu_grpc_parse_message(femu_slice_t buf,
                                         femu_slice_t *out_payload,

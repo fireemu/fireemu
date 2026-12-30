@@ -148,6 +148,19 @@ static int fuzz_one(const uint8_t *data, size_t size) {
   if (femu_grpc_parse_message(in, &payload, &consumed) == FEMU_WIRE_OK) {
     FUZZ_REQUIRE(consumed <= size && payload.len <= consumed);
   }
+  /* The frame check and the decoder agree on when a message is whole, and only gzip may grow or fail after it. */
+  for (uint8_t encoding = 0U; encoding < 4U; encoding++) {
+    uint32_t wire = 0U;
+    femu_wire_err_t head = femu_grpc_frame(in, encoding, &wire);
+    femu_wire_err_t body = femu_grpc_decode(in, encoding, &arena, &payload, &consumed);
+    if (head != FEMU_WIRE_OK) FUZZ_REQUIRE(body == head && consumed == 0U && payload.len == 0U);
+    if (head == FEMU_WIRE_OK && encoding != FEMU_ENCODING_GZIP) FUZZ_REQUIRE(body == FEMU_WIRE_OK && payload.ptr == in.ptr + 5);
+    if (body == FEMU_WIRE_OK) {
+      FUZZ_REQUIRE(consumed == 5U + (size_t)wire && consumed <= size && payload.len <= FEMU_FIRESTORE_MAX_REQUEST_BYTES);
+      for (size_t i = 0U; i < payload.len; i += 4096U) (void)*(volatile const uint8_t *)(payload.ptr + i);
+    }
+    femu_arena_reset_state(&arena);
+  }
 
   femu_hpack_table_t dyn;
   femu_hpack_table_init(&dyn, 4096U);

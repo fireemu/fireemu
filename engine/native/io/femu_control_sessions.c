@@ -67,6 +67,11 @@ static size_t session_bucket_bad_at(_array const uint8_t *s, size_t len)
 
 #ifndef C2PULSE
 #include "femu_control_sessions.h"
+#include "femu_config.h"
+#include "femu_fs_collection_scan.h"
+#include "femu_storage_bytes_order.h"
+#include "femu_text_catalog.h"
+#include "femu_text_control.h"
 #include "femu_control_diagnostics.h"
 
 #include <stdarg.h>
@@ -1778,6 +1783,430 @@ static void put_database_name(femu_sbuf_t *buf, const femu_missing_report_t *r) 
   (void)femu_sbuf_put_json_str(buf, femu_slice_from_cstr(name));
 }
 
+/* One text index of the catalog a request sees, or that it adds. */
+typedef struct {
+  femu_text_item_t item;
+  femu_text_name_t name;
+  femu_slice_t shape; /* What makes two definitions the same index, for a new one and its neighbours */
+  bool owned;
+} text_view_t;
+
+static femu_slice_t text_view_state(const text_view_t *v) {
+  return v->item.state.len ? v->item.state : femu_text_index_state(v->item.entry);
+}
+
+/* `out` is "disabled", "implicit", or the canonical path of an explicit field (`*explicit_field`). */
+static bool text_language_override(const text_view_t *v, femu_arena_t *arena, bool *explicit_field, femu_slice_t *out) {
+  const femu_json_val_t *field = control_field(control_field(femu_text_index_of(v->item.entry), "searchIndexOptions"),
+                                               "textLanguageOverrideFieldPath");
+  *explicit_field = field && field->kind == FEMU_JSON_STRING && field->u.str_val.len;
+  if (*explicit_field) return femu_services_canonical_field_path(field->u.str_val, arena, out);
+  bool disabled = field || slice_is(control_string(control_field(v->item.entry, "xFirebaseTestd"), "languageOverride"), "disabled");
+  *out = femu_slice_from_cstr(disabled ? "disabled" : "implicit");
+  return true;
+}
+
+typedef struct {
+  femu_slice_t collection_scope, api_scope, language;
+} text_options_t;
+
+static text_options_t text_options(const text_view_t *v) {
+  const femu_json_val_t *index = femu_text_index_of(v->item.entry);
+  femu_slice_t query = control_string(index, "queryScope"), api = control_string(index, "apiScope");
+  femu_slice_t language = control_string(control_field(index, "searchIndexOptions"), "textLanguage");
+  return (text_options_t){query.len ? query : femu_slice_from_cstr("COLLECTION"),
+                          api.len ? api : femu_slice_from_cstr("ANY_API"),
+                          language.len ? language : femu_slice_from_cstr("auto")};
+}
+
+typedef struct { femu_slice_t path; char kind[4]; } text_shape_field_t;
+
+/* Everything but the names and the state: two definitions with equal shapes serve the same searches. The order of the
+ * fields does not matter. No text of a valid definition holds the NUL that separates the parts. */
+static bool text_shape(text_view_t *v, femu_arena_t *arena) {
+  const femu_json_val_t *fields = control_field(femu_text_index_of(v->item.entry), "fields");
+  text_shape_field_t sorted[FEMU_TEXT_INDEX_MAX_FIELDS];
+  if (!fields || fields->kind != FEMU_JSON_ARRAY || fields->u.array_val.count > FEMU_TEXT_INDEX_MAX_FIELDS) return false;
+  for (size_t i = 0; i < fields->u.array_val.count; ++i) {
+    const femu_json_val_t *field = &fields->u.array_val.items[i], *config = control_field(field, "searchConfig");
+    const femu_json_val_t *geo = control_field(config, "geoSpec"), *flat = control_field(geo, "geoJsonIndexingDisabled");
+    text_shape_field_t next = {.kind = {control_field(config, "textSpec") ? 'T' : '-', geo ? 'G' : '-',
+                                        flat && flat->u.bool_val ? 'D' : '-', 0}};
+    if (!femu_services_canonical_field_path(control_string(field, "fieldPath"), arena, &next.path)) return false;
+    size_t at = i;
+    for (; at && femu_storage_bytes_cmp(sorted[at - 1U].path.ptr, sorted[at - 1U].path.len, next.path.ptr, next.path.len) > 0; --at)
+      sorted[at] = sorted[at - 1U];
+    sorted[at] = next;
+  }
+  text_options_t o = text_options(v);
+  bool explicit_field;
+  femu_slice_t override;
+  if (!text_language_override(v, arena, &explicit_field, &override)) return false;
+  femu_slice_t parts[] = {v->name.project, v->name.database, v->name.group, o.collection_scope, o.api_scope, o.language,
+                          femu_slice_from_cstr(explicit_field ? "field" : "policy"), override};
+  femu_sbuf_t buf;
+  femu_sbuf_init(&buf, arena, 256U);
+  for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); ++i) {
+    femu_sbuf_put(&buf, parts[i].ptr, parts[i].len);
+    femu_sbuf_put_byte(&buf, '\0');
+  }
+  for (size_t i = 0; i < fields->u.array_val.count; ++i) {
+    femu_sbuf_put(&buf, sorted[i].path.ptr, sorted[i].path.len);
+    femu_sbuf_put_byte(&buf, '\0');
+    femu_sbuf_puts(&buf, sorted[i].kind);
+  }
+  return femu_sbuf_finish_arena(&buf, &v->shape);
+}
+
+static bool text_duplicates_earlier(const text_view_t *views, size_t at) {
+  for (size_t i = 0; i < at; ++i) if (femu_slice_eq(views[i].shape, views[at].shape)) return true;
+  return false;
+}
+
+/* A field names the search types it serves: only a `textSpec` is tokenized, and a `geoSpec` is echoed. */
+static bool text_reply_field(femu_sbuf_t *buf, const femu_json_val_t *field, bool first) {
+  static const char open[] = ",{\"fieldPath\":";
+  const femu_json_val_t *config = control_field(field, "searchConfig"), *geo = control_field(config, "geoSpec");
+  femu_slice_t path, encoded;
+  if (!femu_services_canonical_field_path(control_string(field, "fieldPath"), buf->arena, &path) ||
+      (geo && femu_json_write(geo, buf->arena, &encoded) != FEMU_JSON_OK)) return false;
+  femu_sbuf_puts(buf, open + first);
+  femu_sbuf_put_json_str(buf, path);
+  if (control_field(config, "textSpec")) femu_sbuf_puts(buf, ",\"indexType\":\"TOKENIZED\",\"matchType\":\"MATCH_GLOBALLY\"");
+  if (geo) {
+    femu_sbuf_puts(buf, ",\"geoSpec\":");
+    femu_sbuf_put(buf, encoded.ptr, encoded.len);
+  }
+  return femu_sbuf_put_byte(buf, '}');
+}
+
+static bool text_reply_fields(femu_sbuf_t *buf, const text_view_t *v) {
+  const femu_json_val_t *fields = control_field(femu_text_index_of(v->item.entry), "fields");
+  if (!fields || fields->kind != FEMU_JSON_ARRAY) return false;
+  for (size_t i = 0; i < fields->u.array_val.count; ++i) {
+    if (!text_reply_field(buf, &fields->u.array_val.items[i], i == 0U)) return false;
+  }
+  return true;
+}
+
+static void text_reply_build(femu_sbuf_t *buf, const femu_text_build_t *b) {
+  femu_sbuf_puts(buf, ",\"fidelity\":\"fireemu-lexical-v1\",\"build\":{\"generation\":");
+  put_uint(buf, b->generation);
+  femu_sbuf_puts(buf, ",\"processedDocuments\":");
+  put_uint(buf, b->processed);
+  femu_sbuf_puts(buf, ",\"indexedDocuments\":");
+  put_uint(buf, b->failure.len ? 0U : b->processed);
+  femu_sbuf_puts(buf, ",\"totalDocuments\":");
+  if (b->captured) put_uint(buf, b->total);
+  else femu_sbuf_puts(buf, "null");
+  femu_sbuf_puts(buf, ",\"failure\":");
+  if (b->failure.len) femu_sbuf_put_json_str(buf, b->failure);
+  else femu_sbuf_puts(buf, "null");
+  femu_sbuf_put_byte(buf, '}');
+}
+
+static void text_reply_entry(femu_sbuf_t *buf, const text_view_t *views, size_t at, uint8_t route) {
+  const text_view_t *v = &views[at];
+  femu_sbuf_puts(buf, "{\"id\":");
+  femu_sbuf_put_json_str(buf, v->name.id);
+  femu_sbuf_puts(buf, ",\"project\":");
+  femu_sbuf_put_json_str(buf, v->name.project);
+  femu_sbuf_puts(buf, ",\"database\":");
+  femu_sbuf_put_json_str(buf, v->name.database);
+  if (text_short_reply(route)) {
+    if (route == 5U) femu_sbuf_puts(buf, ",\"deleted\":true}");
+    else femu_sbuf_puts(buf, text_duplicates_earlier(views, at) ? ",\"warnings\":[\"FS_TEXT_DUPLICATE_INDEX_DEFINITION\"]}"
+                                                               : ",\"warnings\":[]}");
+    return;
+  }
+  text_options_t o = text_options(v);
+  femu_sbuf_puts(buf, ",\"name\":");
+  femu_sbuf_put_json_str(buf, control_string(femu_text_index_of(v->item.entry), "name"));
+  femu_sbuf_puts(buf, ",\"collectionGroup\":");
+  femu_sbuf_put_json_str(buf, v->name.group);
+  femu_sbuf_puts(buf, ",\"queryScope\":");
+  femu_sbuf_put_json_str(buf, o.collection_scope);
+  femu_sbuf_puts(buf, ",\"apiScope\":");
+  femu_sbuf_put_json_str(buf, o.api_scope);
+  femu_sbuf_puts(buf, ",\"fields\":[");
+  bool explicit_field;
+  femu_slice_t override;
+  if (!text_reply_fields(buf, v) || !text_language_override(v, buf->arena, &explicit_field, &override)) {
+    buf->oom = true;
+    return;
+  }
+  femu_sbuf_puts(buf, "],\"textLanguage\":");
+  femu_sbuf_put_json_str(buf, o.language);
+  femu_sbuf_puts(buf, explicit_field ? ",\"languageOverride\":{\"field\":" : ",\"languageOverride\":");
+  femu_sbuf_put_json_str(buf, override);
+  femu_sbuf_puts(buf, explicit_field ? "},\"state\":" : ",\"state\":");
+  femu_sbuf_put_json_str(buf, text_view_state(v));
+  text_reply_build(buf, &v->item.build);
+  femu_sbuf_put_byte(buf, '}');
+}
+
+static void text_reply_entries(femu_sbuf_t *buf, const text_view_t *views, size_t start, size_t count, uint8_t route) {
+  bool comma = false;
+  for (size_t i = start; i < count; ++i) {
+    if (!views[i].owned) continue;
+    if (comma) femu_sbuf_put_byte(buf, ',');
+    text_reply_entry(buf, views, i, route);
+    comma = true;
+  }
+}
+
+typedef struct { size_t prefix; femu_slice_t group; uint64_t count; } text_scan_t;
+
+static bool text_count_document(femu_slice_t key, femu_slice_t value, void *ctx) {
+  (void)value;
+  text_scan_t *scan = ctx;
+  size_t lo, hi;
+  if (key.len > scan->prefix && femu_fs_last_collection(key.ptr + scan->prefix, key.len - scan->prefix, &lo, &hi) &&
+      femu_slice_eq(scan->group, femu_slice_from_bytes(key.ptr + scan->prefix + lo, hi - lo))) ++scan->count;
+  return true;
+}
+
+/* The documents an index covers now. `false`: there is no document source. */
+static bool text_count_source(const femu_services_t *svc, const femu_text_name_t *name, uint64_t *total) {
+  char prefix[1024], upper[1024];
+  int len = snprintf(prefix, sizeof(prefix), "projects/%.*s/databases/%.*s/documents/", (int)name->project.len,
+                     (const char *)name->project.ptr, (int)name->database.len, (const char *)name->database.ptr);
+  if (len <= 0 || (size_t)len >= sizeof(prefix) || !svc->firestore_store) return false;
+  memcpy(upper, prefix, (size_t)len);
+  upper[len - 1] = '0';
+  text_scan_t scan = {(size_t)len, name->group, 0U};
+  femu_range_bound_t from = {FEMU_BOUND_INCLUDED, femu_slice_from_bytes((const uint8_t *)prefix, (size_t)len)};
+  femu_range_bound_t to = {FEMU_BOUND_EXCLUDED, femu_slice_from_bytes((const uint8_t *)upper, (size_t)len)};
+  femu_btree_range_scan(svc->firestore_store, from, to, false, 0, 0, text_count_document, &scan);
+  *total = scan.count;
+  return true;
+}
+
+typedef struct { bool fail, repair, advance, complete; } text_action_t;
+
+static text_action_t text_action(femu_slice_t op) {
+  return (text_action_t){slice_is(op, ":failBuild"), slice_is(op, ":repair"), slice_is(op, ":advanceBackfill"),
+                         slice_is(op, ":completeBackfill")};
+}
+
+typedef struct { uint64_t generation, batch; femu_slice_t reason; } text_lifecycle_options_t;
+
+static const char *text_lifecycle_options(const femu_json_val_t *body, text_action_t action, text_lifecycle_options_t *out) {
+  for (size_t i = 0; i < body->u.object_val.count; ++i) {
+    femu_slice_t key = body->u.object_val.members[i].key;
+    if (slice_is(key, "project") || slice_is(key, "database") || slice_is(key, "generation") ||
+        (action.advance && slice_is(key, "batchSize")) || (action.fail && slice_is(key, "reason"))) continue;
+    return "INVALID_ARGUMENT : unknown lifecycle option";
+  }
+  const femu_json_val_t *g = control_field(body, "generation"), *n = control_field(body, "batchSize");
+  if (g && (!control_uint(g, &out->generation) || !out->generation))
+    return "INVALID_ARGUMENT : generation must be a positive integer";
+  if (n && (!control_uint(n, &out->batch) || !out->batch || out->batch > 10000U))
+    return "INVALID_ARGUMENT : batchSize must be an integer between 1 and 10000";
+  if (!control_field(body, "reason")) return NULL;
+  out->reason = control_string(body, "reason");
+  if (!out->reason.len || out->reason.len > 1024U) return "INVALID_ARGUMENT : reason must be a nonempty string of at most 1024 bytes";
+  if (!femu_ctl_text_ok(out->reason.ptr, out->reason.len))
+    return "INVALID_ARGUMENT : reason must not hold control or invisible formatting characters";
+  return NULL;
+}
+
+/* Changes `v` alone. The caller publishes it, or drops it with the refusal. */
+static const char *text_lifecycle(const femu_services_t *svc, text_view_t *v, const femu_json_val_t *body, femu_slice_t op,
+                                  uint64_t *serial, uint16_t *status) {
+  text_action_t action = text_action(op);
+  femu_text_build_t *build = &v->item.build;
+  *status = 404U;
+  if (!action.fail && !action.repair && !action.advance && !action.complete) return "NOT_FOUND";
+  *status = 400U;
+  text_lifecycle_options_t options = {.generation = build->generation, .batch = 100U};
+  const char *why = text_lifecycle_options(body, action, &options);
+  if (why) return why;
+  *status = 409U;
+  if (options.generation != build->generation) return "ABORTED : text index generation has changed";
+  femu_slice_t state = text_view_state(v);
+  bool failed = slice_is(state, "NEEDS_REPAIR"), creating = slice_is(state, "CREATING");
+  if (!text_build_allowed(failed, creating, action.fail, action.repair))
+    return "FAILED_PRECONDITION : text index state does not allow this build operation";
+  /* A reset gives an index file's definition the state it declared. */
+  if (build->file && !build->declared) build->declared = failed ? "NEEDS_REPAIR" : creating ? "CREATING" : "READY";
+  if (action.fail) {
+    v->item.state = femu_slice_from_cstr("NEEDS_REPAIR");
+    build->failure = options.reason.len ? options.reason : femu_slice_from_cstr("injected build failure");
+    return NULL;
+  }
+  if (action.repair) {
+    if (*serial == UINT64_MAX) { *status = 429U; return "RESOURCE_EXHAUSTED"; }
+    v->item.state = femu_slice_from_cstr("CREATING");
+    *build = (femu_text_build_t){.generation = ++*serial, .file = build->file, .declared = build->declared};
+    return NULL;
+  }
+  /* Search reconstructs postings from the query snapshot. Freeze the source count on first advance. */
+  if (!build->captured || action.complete) {
+    *status = 500U;
+    if (!text_count_source(svc, &v->name, &build->total)) return "INTERNAL : no document source";
+    build->captured = true;
+  }
+  build->processed = action.complete ? build->total : text_build_progress(build->processed, build->total, options.batch);
+  v->item.state = femu_slice_from_cstr(action.complete ? "READY" : "CREATING");
+  return NULL;
+}
+
+/* The catalog a request leaves behind: without the entry it deletes. */
+static bool text_publish(femu_services_t *svc, const text_view_t *views, size_t count, size_t target, uint8_t route,
+                         uint64_t serial) {
+  femu_text_item_t *items = calloc(count ? count : 1U, sizeof(*items));
+  if (!items) return false;
+  size_t kept = 0;
+  for (size_t i = 0; i < count; ++i) if (text_entry_change(route, i == target) != 1U) items[kept++] = views[i].item;
+  femu_fs_text_catalog_t *next = femu_text_catalog_make(items, kept, serial, femu_text_catalog_file_loads(svc));
+  free(items);
+  femu_text_catalog_publish(svc, next);
+  return next != NULL;
+}
+
+/* Refuses the entries a request adds, with the index that an entry has in the request. `route` 2 adds only one. */
+static bool text_refuse_entry(femu_server_t *srv, femu_server_route_reply_t *reply, uint8_t route, size_t at, const char *why) {
+  char message[512];
+  if (route == 3U) snprintf(message, sizeof(message), "INVALID_ARGUMENT : indexes[%zu]: %.440s", at, why);
+  else snprintf(message, sizeof(message), "INVALID_ARGUMENT : %.480s", why);
+  return route_error(srv, reply, 400U, message);
+}
+
+/* `project` and `database` select among indexes of one ID. A selector of another type must not select everything. */
+static const char *text_selector_problem(const femu_json_val_t *body) {
+  if (body->kind != FEMU_JSON_OBJECT) return "INVALID_ARGUMENT : body must be an object";
+  static const char *const keys[] = {"project", "database"};
+  for (size_t i = 0; i < 2U; ++i) {
+    const femu_json_val_t *v = control_field(body, keys[i]);
+    if (v && v->kind != FEMU_JSON_STRING) return "INVALID_ARGUMENT : project and database must be strings";
+  }
+  return NULL;
+}
+
+typedef struct {
+  text_view_t *views;
+  size_t before, count, owned, target; /* `target` is `count` when no entry was selected */
+  uint64_t serial;
+} text_request_t;
+
+/* The live entries, with the ones the request selects by ID. */
+static bool text_view_live(femu_services_t *svc, text_request_t *r, const char *project, bool is_default, bool item,
+                           femu_slice_t id, const femu_json_val_t *body, bool *ambiguous) {
+  femu_slice_t p = control_string(body, "project"), db = control_string(body, "database");
+  r->target = r->count;
+  for (size_t i = 0; i < r->before; ++i) {
+    text_view_t *v = &r->views[i];
+    v->item = femu_text_catalog_at(svc, i);
+    if (!femu_text_index_name(v->item.entry, &v->name)) return false;
+    v->owned = is_default ? femu_session_default_owns(svc, v->name.project) : slice_is(v->name.project, project);
+    if (!v->owned) continue;
+    ++r->owned;
+    if (!text_target(item, femu_slice_eq(v->name.id, id), control_field(body, "project") != NULL, femu_slice_eq(p, v->name.project),
+                     control_field(body, "database") != NULL, femu_slice_eq(db, v->name.database))) continue;
+    if (r->target != r->count) *ambiguous = true;
+    r->target = i;
+  }
+  return true;
+}
+
+/* Appends the entries a request adds. `false`: it was answered. */
+static bool text_view_added(femu_server_t *srv, femu_server_route_reply_t *reply, text_request_t *r, const femu_json_val_t *added,
+                            const char *project, bool is_default, uint8_t route) {
+  femu_services_t *svc = &srv->services;
+  femu_arena_t *arena = &srv->scratch_arena;
+  char nul_path[64];
+  if (r->serial > UINT64_MAX - (r->count - r->before)) return route_error(srv, reply, 429U, "RESOURCE_EXHAUSTED"), false;
+  for (size_t i = r->before; i < r->count; ++i) {
+    const femu_json_val_t *entry = &added[text_request_index(i, r->before)];
+    r->views[i].item = (femu_text_item_t){.entry = entry, .build = {.generation = ++r->serial}};
+    if (femu_config_nul_at(entry, nul_path, sizeof(nul_path), 0U))
+      return text_refuse_entry(srv, reply, route, text_request_index(i, r->before), "a text holds U+0000"), false;
+    /* Before the check of duplicates, which would tell about another session's indexes. A bad name is refused there. */
+    text_view_t *v = &r->views[i];
+    if (!femu_text_index_name(entry, &v->name)) continue;
+    v->owned = is_default ? femu_session_default_owns(svc, v->name.project) : slice_is(v->name.project, project);
+    if (!v->owned)
+      return text_refuse_entry(srv, reply, route, text_request_index(i, r->before), "session does not own index project"), false;
+    ++r->owned;
+  }
+  femu_json_val_t *all = femu_arena_calloc(arena, r->count, sizeof(*all));
+  if (r->count && !all) return route_error(srv, reply, 500U, "INTERNAL"), false;
+  for (size_t i = 0; i < r->count; ++i) all[i] = *r->views[i].item.entry;
+  size_t at;
+  const char *why = femu_config_text_entries(all, r->count, r->before, arena, &at);
+  if (why && at == SIZE_MAX) return route_error(srv, reply, 500U, "INTERNAL"), false;
+  if (why) return text_refuse_entry(srv, reply, route, text_request_index(at, r->before), why), false;
+  for (size_t i = 0; i < r->count; ++i)
+    if ((i >= r->before && !r->views[i].owned) || !text_shape(&r->views[i], arena))
+      return route_error(srv, reply, 500U, "INTERNAL"), false;
+  return true;
+}
+
+static bool text_indexes_route(femu_server_t *srv, const femu_http1_req_t *req, femu_server_route_reply_t *reply,
+                               femu_slice_t session, const char *project, bool is_default, femu_slice_t rest) {
+  femu_services_t *svc = &srv->services;
+  femu_arena_t *arena = &srv->scratch_arena;
+  if (!svc->profile.firestore_enterprise)
+    return route_error(srv, reply, 400U, "FAILED_PRECONDITION : text indexes need firestore.edition = enterprise");
+  bool item = rest.len > 1U && rest.ptr[0] == '/';
+  size_t cut = item ? femu_ctl_name_end(rest.ptr + 1U, rest.len - 1U) + 1U : rest.len;
+  femu_slice_t id = item ? femu_slice_from_bytes(rest.ptr + 1U, cut - 1U) : (femu_slice_t){0};
+  femu_slice_t op = femu_slice_from_bytes(rest.ptr + cut, rest.len - cut);
+  uint8_t route = text_control_route(femu_ctl_method(req->method.ptr, req->method.len), !rest.len,
+                                     slice_is(rest, ":load"), id.len != 0U, op.len != 0U);
+  if (!route) return route_error(srv, reply, 404U, "NOT_FOUND");
+  femu_json_val_t body = {.kind = FEMU_JSON_OBJECT};
+  femu_json_err_t parsed = req->body.len ? femu_json_parse(req->body, arena, &body) : FEMU_JSON_OK;
+  if (parsed == FEMU_JSON_ERR_OOM) return route_error(srv, reply, 500U, "INTERNAL");
+  if (parsed != FEMU_JSON_OK) return route_error(srv, reply, 400U, "INVALID_ARGUMENT : invalid JSON");
+  const char *why = item ? text_selector_problem(&body) : NULL;
+  if (why) return route_error(srv, reply, 400U, why);
+
+  const femu_json_val_t *added = &body;
+  size_t add = route == 2U ? 1U : 0U;
+  if (route == 3U) {
+    const femu_json_val_t *array = control_field(&body, "indexes");
+    if (!array || array->kind != FEMU_JSON_ARRAY)
+      return route_error(srv, reply, 400U, "INVALID_ARGUMENT : body.indexes is required");
+    added = array->u.array_val.items;
+    add = array->u.array_val.count;
+  }
+  text_request_t r = {.before = femu_text_catalog_count(svc), .serial = femu_text_catalog_generation(svc)};
+  if (add > SIZE_MAX - r.before) goto failed;
+  r.count = r.before + add;
+  r.views = femu_arena_calloc(arena, r.count, sizeof(*r.views));
+  bool ambiguous = false;
+  if ((r.count && !r.views) || !text_view_live(svc, &r, project, is_default, item, id, &body, &ambiguous)) goto failed;
+  if (ambiguous) return route_error(srv, reply, 409U, "ALREADY_EXISTS : pass body.project and body.database");
+  if (item && r.target == r.count) return route_error(srv, reply, 404U, "NOT_FOUND : no text index");
+  if (add && !text_view_added(srv, reply, &r, added, project, is_default, route)) return true;
+  if (route == 6U) {
+    uint16_t status;
+    why = text_lifecycle(svc, &r.views[r.target], &body, op, &r.serial, &status);
+    if (why) return route_error(srv, reply, status, why);
+  }
+  femu_sbuf_t buf;
+  femu_sbuf_init(&buf, arena, 512U);
+  if (route == 1U || route == 3U) {
+    femu_sbuf_puts(&buf, "{\"session\":");
+    femu_sbuf_put_json_str(&buf, session);
+    femu_sbuf_puts(&buf, route == 1U ? ",\"indexes\":[" : ",\"loaded\":[");
+    text_reply_entries(&buf, r.views, route == 1U ? 0U : r.before, r.count, route);
+    femu_sbuf_put_byte(&buf, ']');
+    if (route == 3U) { femu_sbuf_puts(&buf, ",\"total\":"); put_uint(&buf, r.owned); }
+    femu_sbuf_put_byte(&buf, '}');
+  } else text_reply_entry(&buf, r.views, route == 2U ? r.before : r.target, route);
+  if (!femu_sbuf_finish_arena(&buf, &reply->body)) goto failed;
+  if (route != 1U && route != 4U && !text_publish(svc, r.views, r.count, r.target, route, r.serial)) goto failed;
+  reply->status = 200U;
+  reply->reason = "OK";
+  reply->content_type = "application/json";
+  return true;
+failed:
+  return route_error(srv, reply, 500U, "INTERNAL");
+}
+
 static bool missing_indexes_route(femu_server_t *srv, femu_server_route_reply_t *reply, femu_slice_t method,
                                   const char *project) {
   char text[256];
@@ -1973,6 +2402,12 @@ bool femu_control_sessions_route(femu_server_t *srv,
       }
     }
     if (allow) goto method_error;
+    static const char text_path[] = "/firestore/text-indexes";
+    const size_t base = sizeof(text_path) - 1U;
+    if (femu_svc_prefix(action.ptr, action.len, (const uint8_t *)text_path, base) &&
+        (action.len == base || action.ptr[base] == '/' || action.ptr[base] == ':'))
+      return text_indexes_route(srv, req, reply, session, project, is_default,
+                                femu_slice_from_bytes(action.ptr + base, action.len - base));
     if (slice_is(action, "/firestore/ttl:sweep")) return ttl_sweep_route(srv, reply, m, project, now);
     if (slice_is(action, "/firestore/missingIndexes")) return missing_indexes_route(srv, reply, m, project);
     if (slice_is(action, "/faultPlan")) return fault_plan_route(srv, req, reply, (session_t *)find_session(reg, session));

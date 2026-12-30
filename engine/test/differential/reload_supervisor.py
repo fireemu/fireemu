@@ -349,7 +349,69 @@ def check_ttl_reload():
     print(f"TTL reload: {len(rows)} cases, {known} known differences, 0 unexpected")
 
 
+def control_indexes(binary, profile):
+    """An index of the control API, its build and its number outlive every edit of the index file."""
+    with server(binary, "info", True, profile=profile) as (_, catalog, child):
+        info = json.loads((catalog.parent / "ready").read_text())
+        control = int(info["controlUrl"].rstrip("/").rsplit(":", 1)[1])
+        headers = [("Authorization", "Bearer " + info["controlToken"]), ("Content-Type", "application/json")]
+        base = "/v1/sessions/default/firestore/text-indexes"
+
+        def call(method, path, body=None):
+            code, _, answer = h1_request(control, method, base + path, headers, json.dumps(body or {}).encode())
+            if code != 200:
+                raise AssertionError((method, path, code, answer))
+            return json.loads(answer)
+
+        def add(name, field):
+            path = f"projects/{PROJECT}/databases/(default)/collectionGroups/items/indexes/{name}"
+            config = {"textSpec": {"indexSpecs": [{}]}}
+            call("POST", "", {"index": {"name": path, "fields": [{"fieldPath": field, "searchConfig": config}]}})
+            call("POST", f"/{name}:failBuild", {"reason": "kept " + name})
+            return call("GET", "/" + name)
+
+        def edit(*fields):
+            entries = [json.loads(definition(field))["indexes"][0] for field in fields]
+            catalog.write_text(json.dumps({"indexes": entries, "fieldOverrides": []}))
+
+        def wait(done):
+            deadline = time.monotonic() + 6
+            while not done():
+                if time.monotonic() >= deadline or child.poll() is not None:
+                    raise AssertionError((profile, call("GET", ""), child.stderr.read()))
+                time.sleep(0.03)
+
+        def field(name):
+            return next((e["fields"][0]["fieldPath"] for e in call("GET", "")["indexes"] if e["id"] == name), None)
+
+        kept = add("api", "body")
+        first = call("GET", "/file-text-0")["build"]["generation"]
+        edit("summary")
+        wait(lambda: field("file-text-0") == "summary")
+        if call("GET", "/api") != kept or call("GET", "/file-text-0")["build"]["generation"] <= kept["build"]["generation"]:
+            raise AssertionError((profile, first, kept, call("GET", "")))
+        # The file may not take over a name that the control API holds: exact production behavior refuses the edit.
+        taken = add("file-text-1", "own")
+        before = call("GET", "")
+        child.stderr.read()
+        edit("title", "other")
+        output = bytearray()
+
+        def said():
+            output.extend(child.stderr.read() or b"")
+            return (b"already defined" if profile == "strict" else b"skipped 1 text index") in output
+
+        wait(said)
+        if call("GET", "/file-text-1") != taken or call("GET", "/api") != kept:
+            raise AssertionError((profile, call("GET", "")))
+        if (call("GET", "") == before) != (profile == "strict") or field("file-text-0") != ("summary" if profile == "strict" else "title"):
+            raise AssertionError((profile, before, call("GET", "")))
+
+
 if __name__ == "__main__":
+    for exactness in (None, "strict"):
+        control_indexes(sys.argv[1], exactness)
+    print("Control API text indexes: kept across index file edits in both profiles")
     check_ttl_reload()
     startup_diagnostics()
     fifo(sys.argv[1])

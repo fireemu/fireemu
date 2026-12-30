@@ -312,7 +312,11 @@ static FEMU_TEST_NOINLINE void test_public_grpc_frames(void) {
   CHECK(femu_h2_parse_frame_header(wire, &header) == FEMU_WIRE_OK);
   CHECK(header.stream_id == 3U && header.type == FEMU_H2_FRAME_HEADERS && header.flags == FEMU_H2_FLAG_END_HEADERS);
   /* HPACK static :status 200 and a literal value for the indexed content-type name. */
-  static const char expected[] = "\x88\x0f\x10\x10" "application/grpc";
+  static const char expected[] = "\x88\x0f\x10\x10" "application/grpc"
+#ifndef FEMU_NO_ZLIB
+                                 "\x00\x14grpc-accept-encoding\x0didentity,gzip"
+#endif
+                                 ;
   CHECK(header.length == sizeof(expected) - 1U && wire.len == 9U + header.length);
   CHECK(memcmp(wire.ptr + 9U, expected, sizeof(expected) - 1U) == 0);
   femu_arena_destroy(&arena);

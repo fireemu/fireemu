@@ -176,6 +176,11 @@ const char *femu_config_file_text_indexes(femu_slice_t source, femu_slice_t proj
  * the length it already has (0 for the caller). */
 bool femu_config_nul_at(const femu_json_val_t *v, char *path, size_t cap, size_t at);
 const char *femu_config_text_indexes(femu_slice_t json, femu_arena_t *arena, const femu_json_val_t **out);
+#define FEMU_TEXT_INDEX_MAX_FIELDS 25U
+/* Checks the definitions from `first` on, against the ones before them too, which were checked already. NULL: they are
+ * valid. Otherwise `*at` is the refused one, or SIZE_MAX when memory ran out. */
+const char *femu_config_text_entries(const femu_json_val_t *entries, size_t count, size_t first, femu_arena_t *arena,
+                                     size_t *at);
 
 /* Parse JSON or TOML into the given arena without applying defaults or checking runtime settings. */
 bool femu_config_read_raw_cli(const char *path, femu_arena_t *arena, femu_json_val_t *document);

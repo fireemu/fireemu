@@ -180,6 +180,7 @@ typedef struct {
   size_t hdr_len;
   size_t hdr_cap;
 
+  uint8_t grpc_encoding_kind;
   uint8_t *data_buf;
   size_t data_len;
   size_t data_cap;

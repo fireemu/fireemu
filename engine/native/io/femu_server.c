@@ -3910,6 +3910,19 @@ static bool bidi_stream_input_refused(femu_server_t *srv, femu_conn_t *c, femu_h
   return false;
 }
 
+/* The status and text a stream or a unary call ends with when `femu_grpc_decode` refuses its message. */
+static const char *grpc_decode_refusal(femu_wire_err_t e, uint32_t *code) {
+  static const char *const details[] = {
+      "malformed gRPC message frame", "gRPC decompression limit exceeded",
+      "Request payload size exceeds the limit: 11534336 bytes.",
+      "protocol error: received message with compressed-flag but no grpc-encoding was specified",
+      "out of memory while decompressing a gRPC message", "Unsupported grpc-encoding"};
+  bool oom = e == FEMU_WIRE_ERR_OOM;
+  *code = grpc_decode_status(e == FEMU_WIRE_ERR_INFLATED_LIMIT, oom, e == FEMU_WIRE_ERR_ENCODING,
+                             e == FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE);
+  return details[grpc_error_detail(*code, oom, e == FEMU_WIRE_ERR_GRPC_COMPRESSED_UNIMPL)];
+}
+
 /* Handles the complete gRPC messages a bidi stream has received, in order. A `Write` message whose
  * writes another transaction's locks hold is held (reference `streams.rs` write_stream awaits
  * `retry_on_contention_async` before it reads the next message): it stays at the head of
@@ -3929,27 +3942,29 @@ static void process_bidi_stream_data(femu_server_t *srv, femu_conn_t *c, femu_h2
   if (!resuming_held && bidi_stream_input_refused(srv, c, st)) return;
 
   while (c->active && st->active && !st->bidi_close_after_data) {
-    uint32_t mlen = 0U;
-    uint8_t input = flow_next_input(st->data_buf, st->data_len, FEMU_FIRESTORE_MAX_REQUEST_BYTES, &mlen);
-    if (input == FLOW_INPUT_PART) break; /* Wait for remaining bytes of this gRPC message */
-    if (input == FLOW_INPUT_COMPRESSED) {
-      close_bidi_stream_with_status(
-          srv, c, st, FEMU_GRPC_UNIMPLEMENTED, "compressed gRPC messages are not supported");
+    femu_slice_t input = femu_slice_from_bytes(st->data_buf, st->data_len);
+    femu_slice_t pb_msg = {0};
+    size_t frame_total = 0U;
+    uint32_t declared;
+    /* Only a whole message lets a pending Listen refresh go out before it. A refused one ends the stream at once. */
+    femu_wire_err_t ge = femu_grpc_frame(input, st->grpc_encoding_kind, &declared);
+    if (ge == FEMU_WIRE_NEED_MORE) break; /* Wait for remaining bytes of this gRPC message */
+    if (ge == FEMU_WIRE_OK) {
+      if (!settle_listen_refresh(srv, c, st)) return;
+      femu_arena_reset_state(&srv->scratch_arena);
+      ge = femu_grpc_decode(input, st->grpc_encoding_kind, &srv->scratch_arena, &pb_msg, &frame_total);
+    }
+    if (ge != FEMU_WIRE_OK) {
+      uint32_t code;
+      const char *detail = grpc_decode_refusal(ge, &code);
+      if (code == FEMU_GRPC_INVALID_ARGUMENT)
+        srv->services.strict_divergences.request_limits += srv->services.profile.kind == FEMU_PROFILE_STRICT;
+      close_bidi_stream_with_status(srv, c, st, code, detail);
       return;
     }
-    if (input == FLOW_INPUT_TOO_LARGE) {
-      srv->services.strict_divergences.request_limits += srv->services.profile.kind == FEMU_PROFILE_STRICT;
-      close_bidi_stream_with_status(
-          srv, c, st, FEMU_GRPC_INVALID_ARGUMENT,
-          "Request payload size exceeds the limit: 11534336 bytes.");
-      return;
-    }
-    size_t frame_total = 5U + (size_t)mlen;
-
-    if (!settle_listen_refresh(srv, c, st)) return;
-    femu_arena_reset_state(&srv->scratch_arena);
+    uint32_t mlen = (uint32_t)pb_msg.len;
     femu_slice_t auth_hdr = femu_slice_from_bytes((const uint8_t *)st->auth_hdr, st->auth_hdr_len);
-    femu_slice_t pb_msg = femu_slice_from_bytes(st->data_buf + 5U, (size_t)mlen);
+
     femu_i128_t now = femu_vclock_sample(&srv->clock, os_monotonic_ns());
     uint32_t gstatus = FEMU_GRPC_INTERNAL;
     const char *gmsg = "Internal error";
@@ -3983,7 +3998,7 @@ static void process_bidi_stream_data(femu_server_t *srv, femu_conn_t *c, femu_h2
         close_bidi_stream_with_status(srv, c, st, FEMU_GRPC_UNAUTHENTICATED, "Expired Firestore assertion token");
         return;
       }
-      uint8_t *request = st->data_buf + 5U;
+      uint8_t *request = (uint8_t *)(uintptr_t)pb_msg.ptr;
       uint32_t pos = 0U, field = 0U;
       bool decoded = true;
       while (!st->assertion_write_handshaken && pos < mlen) {
@@ -4311,12 +4326,18 @@ static void dispatch_grpc_unary(femu_server_t *srv, femu_conn_t *c, femu_h2_stre
   femu_slice_t grpc_in = femu_slice_from_bytes(st->data_buf, st->data_len);
   femu_slice_t pb_msg;
   size_t consumed = 0U;
-  femu_wire_err_t ge = femu_grpc_parse_message(grpc_in, &pb_msg, &consumed);
+  femu_wire_err_t ge = femu_grpc_decode(grpc_in, st->grpc_encoding_kind, &srv->scratch_arena, &pb_msg, &consumed);
+  if (ge == FEMU_WIRE_ERR_INFLATED_LIMIT || ge == FEMU_WIRE_ERR_OOM || ge == FEMU_WIRE_ERR_ENCODING) {
+    uint32_t code;
+    const char *detail = grpc_decode_refusal(ge, &code);
+    send_trailers_only_and_close_stream(srv, c, st, code, detail);
+    return;
+  }
   uint8_t frame = srv_grpc_frame_refusal(ge == FEMU_WIRE_ERR_GRPC_COMPRESSED_UNIMPL, ge == FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE,
                                          ge == FEMU_WIRE_OK, consumed == grpc_in.len);
   if (frame == 1U) {
     send_trailers_only_and_close_stream(
-        srv, c, st, FEMU_GRPC_UNIMPLEMENTED, "compressed gRPC messages are not supported");
+        srv, c, st, FEMU_GRPC_INTERNAL, "protocol error: received message with compressed-flag but no grpc-encoding was specified");
     return;
   }
   if (frame == 2U) {
@@ -4562,21 +4583,30 @@ static bool complete_h2_stream_headers(femu_server_t *srv, femu_conn_t *c, femu_
     return c->active;
   }
   /* tonic rejects unsupported encodings before consuming the first DATA frame. */
-  if (c->product_port == 0U && hdrs.grpc_encoding.ptr) {
+  st->grpc_encoding_kind = FEMU_ENCODING_MISSING;
+  if (grpc && (hdrs.grpc_encoding.ptr || hdrs.grpc_encoding_count > 1U)) {
     femu_grpc_status_t raw, status;
     char encoding[sizeof(status.message)];
     femu_slice_t value = hdrs.grpc_encoding;
-    if (!femu_grpc_encoding_valid(value.ptr, value.len, sizeof(encoding))) {
-      send_trailers_only_and_close_stream(srv, c, st, FEMU_GRPC_UNIMPLEMENTED, "");
+    static const char *const refusals[] = {NULL, "Duplicate grpc-encoding headers", "Unsupported grpc-encoding"};
+    const char *refused = refusals[grpc_encoding_refusal(hdrs.grpc_encoding_count,
+                                                         femu_grpc_encoding_valid(value.ptr, value.len, sizeof(encoding)))];
+    if (refused) {
+      send_trailers_only_and_close_stream(srv, c, st, FEMU_GRPC_UNIMPLEMENTED, refused);
       return c->active;
     }
     memcpy(encoding, value.ptr, value.len);
     encoding[value.len] = '\0';
-    femu_grpc_diag_t diag = femu_grpc_diagnose((femu_slice_t){0}, encoding, false);
-    if (diag.cause == FEMU_GRPC_DIAG_ENCODING) {
+    bool gzip = false;
+#ifndef FEMU_NO_ZLIB
+    gzip = !strcmp(encoding, "gzip");
+#endif
+    st->grpc_encoding_kind = grpc_encoding_kind(true, !strcmp(encoding, "identity"), gzip);
+    if (st->grpc_encoding_kind == FEMU_ENCODING_UNKNOWN) {
+      femu_grpc_diag_t diag = femu_grpc_diagnose((femu_slice_t){0}, encoding, false);
       bool rendered = femu_grpc_render(diag, &raw, &status);
       send_trailers_only_and_close_stream(srv, c, st, rendered ? status.code : FEMU_GRPC_UNIMPLEMENTED,
-                                          rendered ? status.message : "");
+                                          rendered ? status.message : "Unsupported grpc-encoding");
       return c->active;
     }
   }

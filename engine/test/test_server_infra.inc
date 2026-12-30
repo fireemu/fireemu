@@ -39,7 +39,10 @@
   X(test_server_infra_h2_clear_full_queue) \
   X(test_server_infra_large_upload_evicted) \
   X(test_server_infra_http1_413_drain)     \
-  X(test_server_infra_http1_pipeline_offset)
+  X(test_server_infra_http1_pipeline_offset) \
+  X(test_text_catalog_model)               \
+  X(test_text_index_control)               \
+  X(test_grpc_gzip_messages)
 
 #define SI_LIMIT (1U << 20U)
 
@@ -1412,6 +1415,58 @@ static void si_control_diagnostics(femu_server_t *srv) {
   si_control(srv, "POST", quiet, allow, "200 OK", "\"allowed\":1");
   memset(upload, 0, sizeof(*upload));
   si_control(srv, "POST", quiet, allow, "409 Conflict", "\"staleAllowances\":[{");
+#define TEXT_BASE "/v1/sessions/default/firestore/text-indexes"
+#define TEXT_DEF "{\"index\":{\"name\":\"projects/demo-test/databases/(default)/collectionGroups/books/indexes/title\",\"fields\":[{\"fieldPath\":\"title\",\"searchConfig\":{\"textSpec\":{\"indexSpecs\":[{}]}}}]}}"
+  srv->services.profile.firestore_enterprise = false;
+  si_control(srv, "GET", TEXT_BASE, "", "400 Bad Request", "FAILED_PRECONDITION");
+  srv->services.profile.firestore_enterprise = true;
+  si_control(srv, "POST", TEXT_BASE, "{}", "400 Bad Request", "INVALID_ARGUMENT");
+  si_control(srv, "POST", TEXT_BASE ":load", "{\"indexes\":[" TEXT_DEF ",{}]}", "400 Bad Request", "INVALID_ARGUMENT");
+  si_control(srv, "GET", TEXT_BASE, "", "200 OK", "\"indexes\":[]");
+  si_control(srv, "POST", TEXT_BASE, TEXT_DEF, "200 OK", "\"id\":\"title\"");
+  si_control(srv, "POST", TEXT_BASE, TEXT_DEF, "400 Bad Request", "INVALID_ARGUMENT");
+  si_control(srv, "GET", TEXT_BASE, "", "200 OK", "\"collectionGroup\":\"books\"");
+  si_control(srv, "GET", TEXT_BASE "/title", "", "200 OK", "\"state\":\"READY\"");
+  si_control(srv, "GET", "/v1/sessions/other/firestore/text-indexes", "", "200 OK", "\"indexes\":[]");
+  si_control(srv, "POST", "/v1/sessions/other/firestore/text-indexes", TEXT_DEF, "400 Bad Request", "does not own");
+  si_control(srv, "POST", TEXT_BASE "/title:repair", "{}", "409 Conflict", "FAILED_PRECONDITION");
+  si_control(srv, "POST", TEXT_BASE "/title:failBuild", "{\"generation\":2}", "409 Conflict", "ABORTED");
+  si_control(srv, "POST", TEXT_BASE "/title:failBuild", "{\"reason\":\"\"}", "400 Bad Request", "INVALID_ARGUMENT");
+  si_control(srv, "POST", TEXT_BASE "/title:failBuild", "{\"generation\":1,\"reason\":\"test\"}", "200 OK", "NEEDS_REPAIR");
+  si_control(srv, "GET", TEXT_BASE "/title", "", "200 OK", "\"failure\":\"test\"");
+  si_control(srv, "POST", TEXT_BASE "/title:failBuild", "{}", "409 Conflict", "FAILED_PRECONDITION");
+  si_control(srv, "POST", TEXT_BASE "/title:repair", "{}", "200 OK", "CREATING");
+  si_control(srv, "POST", TEXT_BASE "/title:advanceBackfill", "{\"batchSize\":0}", "400 Bad Request", "INVALID_ARGUMENT");
+  si_control(srv, "POST", TEXT_BASE "/title:advanceBackfill", "{\"batchSize\":10001}", "400 Bad Request", "INVALID_ARGUMENT");
+  si_control(srv, "POST", TEXT_BASE "/title:advanceBackfill", "{\"generation\":1}", "409 Conflict", "ABORTED");
+  /* Only the final collection counts. Freeze the first batch's source until completion. */
+  const char *keys[] = {"books/a", "shelves/one/books/b", "books/a/pages/c"};
+  femu_slice_t names[3];
+  bool changed_text;
+  char paths[3][128];
+  for (size_t i = 0; i < 3U; ++i) {
+    snprintf(paths[i], sizeof(paths[i]), "projects/demo-test/databases/(default)/documents/%s", keys[i]);
+    names[i] = femu_slice_from_cstr(paths[i]);
+    CHECK(femu_btree_upsert(srv->services.firestore_store, names[i], femu_slice_from_cstr("{}"), &changed_text) == FEMU_STORE_OK && changed_text);
+  }
+  si_control(srv, "POST", TEXT_BASE "/title:advanceBackfill", "{\"generation\":2,\"batchSize\":1}", "200 OK",
+             "\"processedDocuments\":1,\"indexedDocuments\":1,\"totalDocuments\":2");
+  CHECK(femu_btree_remove(srv->services.firestore_store, names[1], &changed_text) == FEMU_STORE_OK && changed_text);
+  si_control(srv, "POST", TEXT_BASE "/title:advanceBackfill", "{\"batchSize\":10000}", "200 OK",
+             "\"processedDocuments\":2,\"indexedDocuments\":2,\"totalDocuments\":2");
+  si_control(srv, "POST", TEXT_BASE "/title:completeBackfill", "{}", "200 OK", "\"indexedDocuments\":1,\"totalDocuments\":1");
+  si_control(srv, "GET", TEXT_BASE "/title", "", "200 OK", "\"state\":\"READY\"");
+  CHECK(femu_btree_remove(srv->services.firestore_store, names[0], &changed_text) == FEMU_STORE_OK && changed_text);
+  CHECK(femu_btree_remove(srv->services.firestore_store, names[2], &changed_text) == FEMU_STORE_OK && changed_text);
+  si_control(srv, "DELETE", TEXT_BASE "/title", "", "200 OK", "\"deleted\":true");
+  si_control(srv, "GET", TEXT_BASE "/title", "", "404 Not Found", "NOT_FOUND");
+  si_control(srv, "POST", TEXT_BASE ":load", "{\"indexes\":[" TEXT_DEF "]}", "200 OK", "\"total\":1");
+  si_control(srv, "GET", TEXT_BASE "/title", "", "200 OK", "\"generation\":3");
+  si_control(srv, "DELETE", TEXT_BASE "/title", "{\"database\":\"other\"}", "404 Not Found", "NOT_FOUND");
+  si_control(srv, "DELETE", TEXT_BASE "/title", "", "200 OK", "\"deleted\":true");
+  srv->services.profile.firestore_enterprise = false;
+#undef TEXT_DEF
+#undef TEXT_BASE
   si_control(srv, "GET", "/v1/firestore/missingIndexes", "", "409 Conflict", "strict profile");
   femu_profile_set(&srv->services.profile, FEMU_PROFILE_STRICT);
   si_control(srv, "GET", "/v1/sessions/default/firestore/missingIndexes", "", "200 OK", "\"indexesJson\":{}");
@@ -2731,7 +2786,63 @@ static FEMU_TEST_NOINLINE void test_server_infra_h2_stream_limit(void) {
 /* A StreamingPull-like stream through a product's route: messages both ways, a notify from outside, the client's
  * half-close and the product's status, refusal at open, the client's reset, the connection's end; a product port
  * reaches no Firestore method and the Firestore port reaches no product route. */
+#ifndef FEMU_NO_ZLIB
+#include <zlib.h>
+#endif
 static FEMU_TEST_NOINLINE void test_server_infra_grpc_stream_route(void) {
+#ifndef FEMU_NO_ZLIB
+  {
+    femu_arena_t pool;
+    CHECK(femu_arena_init(&pool, 65536U));
+    const unsigned limit = FEMU_FIRESTORE_MAX_REQUEST_BYTES;
+    uint8_t *src = calloc(limit + 1U, 1U), frame[32768];
+    CHECK(src != NULL);
+    uint32_t seed = 17U;
+    for (unsigned i = 0; i < 35U; ++i) {
+      unsigned n = i < 32U ? i * 193U : limit - 1U + (i - 32U);
+      if (i == 32U) memset(src, 0, 6200U);
+      if (i < 32U) for (unsigned j = 0; j < n; ++j) {
+        seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+        src[j] = (uint8_t)seed;
+      }
+      z_stream zs = {0};
+      CHECK(deflateInit2(&zs, 6, Z_DEFLATED, 16 + MAX_WBITS, 8, Z_DEFAULT_STRATEGY) == Z_OK);
+      zs.next_in = src; zs.avail_in = n;
+      zs.next_out = frame + 5; zs.avail_out = sizeof(frame) - 5U;
+      CHECK(deflate(&zs, Z_FINISH) == Z_STREAM_END);
+      unsigned size = (unsigned)zs.total_out;
+      CHECK(deflateEnd(&zs) == Z_OK);
+      femu_grpc_write_frame_header(frame, 1U, size);
+      femu_slice_t out, bytes = femu_slice_from_bytes(frame, size + 5U);
+      size_t used;
+      CHECK(femu_grpc_decode(bytes, FEMU_ENCODING_GZIP, &pool, &out, &used) ==
+            (n > limit ? FEMU_WIRE_ERR_INFLATED_LIMIT : FEMU_WIRE_OK));
+      if (n <= limit) CHECK(used == bytes.len && out.len == n && !memcmp(out.ptr, src, n));
+      femu_arena_reset_state(&pool);
+      if (i != 1U) continue;
+      for (unsigned broken = 0; broken < 2; ++broken) {
+        frame[size + 4U] ^= (uint8_t)broken;
+        for (unsigned flag = 0; flag < 2; ++flag) {
+          frame[0] = (uint8_t)flag;
+          for (unsigned enc = 0; enc < 4; ++enc) {
+            femu_wire_err_t e = femu_grpc_decode(bytes, (uint8_t)enc, &pool, &out, &used);
+            CHECK(e == (enc == FEMU_ENCODING_UNKNOWN ? FEMU_WIRE_ERR_ENCODING :
+                        flag && enc != FEMU_ENCODING_GZIP ? FEMU_WIRE_ERR_GRPC_COMPRESSED_UNIMPL :
+                        flag && broken ? FEMU_WIRE_ERR_GZIP : FEMU_WIRE_OK));
+            if (e == FEMU_WIRE_OK && !flag)
+              CHECK(out.ptr == frame + 5 && out.len == size);
+            femu_arena_reset_state(&pool);
+          }
+        }
+      }
+      femu_grpc_write_frame_header(frame, 1U, size - 1U);
+      CHECK(femu_grpc_decode(bytes, FEMU_ENCODING_GZIP, &pool, &out, &used) == FEMU_WIRE_ERR_GZIP);
+      femu_arena_reset_state(&pool);
+    }
+    free(src);
+    femu_arena_destroy(&pool);
+  }
+#endif
   femu_product_ops_t ops;
   si_ops(&ops);
   femu_server_t srv;
@@ -2745,8 +2856,23 @@ static FEMU_TEST_NOINLINE void test_server_infra_grpc_stream_route(void) {
 
   memset(&rx, 0, sizeof(rx));
   size_t op = si_h2_preface(out);
+  size_t headers = op;
   op += si_h2_call(out + op, 1U, kPath, true, "application/grpc+proto", "Bearer owner", false);
+#ifndef FEMU_NO_ZLIB
+  static const uint8_t encoding[] = "\x00\x0dgrpc-encoding\x04gzip";
+  memcpy(out + op, encoding, sizeof(encoding) - 1U);
+  op += sizeof(encoding) - 1U;
+  femu_h2_write_frame_header(out + headers, (uint32_t)(op - headers - 9U), FEMU_H2_FRAME_HEADERS,
+                             FEMU_H2_FLAG_END_HEADERS, 1U);
+  static const uint8_t zipped[] = {31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 75, 52, 4, 0, 35, 72, 225, 108, 2, 0, 0, 0};
+  femu_h2_write_frame_header(out + op, 5U + sizeof(zipped), FEMU_H2_FRAME_DATA, 0U, 1U);
+  femu_grpc_write_frame_header(out + op + 9U, 1U, sizeof(zipped));
+  memcpy(out + op + 14U, zipped, sizeof(zipped));
+  op += 14U + sizeof(zipped);
+#else
+  (void)headers;
   op += si_h2_msg(out + op, 1U, "a1", false);
+#endif
   int fd = si_connect(&srv);
   m7_send_all(&srv, fd, (const char *)out, op);
   fws_pump(&srv, fd, &rx, 1U, 1U, 1000);
@@ -2851,6 +2977,36 @@ static FEMU_TEST_NOINLINE void test_server_infra_grpc_stream_route(void) {
   fws_msgs(&rx, 1U, concat, sizeof(concat), offs, 8U, &ended, &status);
   CHECK(ended && status == 12 && g_si.opened == 3);
   close(fd);
+#ifndef FEMU_NO_ZLIB
+  /* Unary transport failures must precede protobuf dispatch. */
+  for (unsigned variant = 0; variant < 4; ++variant) {
+    memset(&rx, 0, sizeof(rx));
+    op = si_h2_preface(out);
+    headers = op;
+    op += si_h2_call(out + op, 1U, "/google.firestore.v1.Firestore/GetDocument", true, "application/grpc", NULL, false);
+    if (variant) {
+      const char *codec = variant == 1U ? "snappy" : variant == 2U ? "gzip" : "identity";
+      memcpy(out + op, encoding, 15U);
+      op += 15U;
+      out[op++] = (uint8_t)strlen(codec);
+      memcpy(out + op, codec, strlen(codec));
+      op += strlen(codec);
+      femu_h2_write_frame_header(out + headers, (uint32_t)(op - headers - 9U), FEMU_H2_FRAME_HEADERS,
+                                 FEMU_H2_FLAG_END_HEADERS, 1U);
+    }
+    size_t start = op;
+    op += si_h2_msg(out + op, 1U, "broken", true);
+    out[start + 9U] = 1U;
+    fd = m7_connect_loopback(srv.bound_firestore_port);
+    m7_send_all(&srv, fd, (const char *)out, op);
+    fws_pump(&srv, fd, &rx, 1U, 0U, 1000);
+    fws_msgs(&rx, 1U, concat, sizeof(concat), offs, 8U, &ended, &status);
+    CHECK(ended && status == (variant == 1U ? 12 : 13));
+    const char *detail = variant == 1U ? "snappy" : variant == 2U ? "malformed" : "compressed-flag";
+    CHECK(memmem(rx.raw, rx.len, detail, strlen(detail)) != NULL);
+    close(fd);
+  }
+#endif
   /* The server stops with a stream open: cancelled. */
   memset(&rx, 0, sizeof(rx));
   op = si_h2_preface(out);
@@ -3386,3 +3542,5 @@ static FEMU_TEST_NOINLINE void test_server_infra_http1_pipeline_offset(void) {
   close(cfd);
   femu_server_destroy(&csrv);
 }
+
+#include "test_text_catalog.inc"
