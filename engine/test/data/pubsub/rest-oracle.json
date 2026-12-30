@@ -215,14 +215,14 @@
     "answer": "{\"error\":{\"code\":400,\"message\":\"Invalid update_mask provided in the UpdateSubscriptionRequest: '' is not a known Subscription field. Note that field paths must be of the form 'push_config' rather than 'pushConfig'.\",\"status\":\"INVALID_ARGUMENT\"}}"
    },
    {
-    "name": "patch-topic-unsupported",
+    "name": "patch-topic-clear-retention",
     "method": "PATCH",
     "path": "/v1/projects/demo-app/topics/labelled",
     "headers": [],
     "body": "{\"topic\": {}, \"updateMask\": \"messageRetentionDuration\"}",
-    "status": 501,
+    "status": 200,
     "type": "application/json; charset=UTF-8",
-    "answer": "{\"error\":{\"code\":501,\"message\":\"UpdateTopic is not supported by the Pub/Sub emulator\",\"status\":\"UNIMPLEMENTED\"}}"
+    "answer": "{\"labels\":{\"team\":\"b\"},\"name\":\"projects/demo-app/topics/labelled\"}"
    },
    {
     "name": "patch-topic-unknown-path",
@@ -1842,14 +1842,14 @@
     "answer": "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid update_mask provided in the UpdateSubscriptionRequest: '' is not a known Subscription field. Note that field paths must be of the form 'push_config' rather than 'pushConfig'.\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
    },
    {
-    "name": "patch-topic-unsupported",
+    "name": "patch-topic-clear-retention",
     "method": "PATCH",
     "path": "/v1/projects/demo-app/topics/labelled",
     "headers": [],
     "body": "{\"topic\": {}, \"updateMask\": \"messageRetentionDuration\"}",
-    "status": 501,
+    "status": 200,
     "type": "application/json; charset=UTF-8",
-    "answer": "{\n  \"error\": {\n    \"code\": 501,\n    \"message\": \"UpdateTopic is not supported by the Pub/Sub emulator\",\n    \"status\": \"UNIMPLEMENTED\"\n  }\n}\n"
+    "answer": "{\n  \"name\": \"projects/demo-app/topics/labelled\",\n  \"labels\": {\n    \"team\": \"b\"\n  }\n}\n"
    },
    {
     "name": "patch-topic-unknown-path",

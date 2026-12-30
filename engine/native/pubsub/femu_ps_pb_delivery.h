@@ -57,7 +57,7 @@ bool femu_ps_pb_push_endpoint_is_local(femu_slice_t endpoint);
 /* `push_config_from_proto` (convert.rs:551). `push` may be NULL. An empty endpoint drops the attributes. */
 bool femu_ps_pb_push_config_read(femu_arena_t *arena, const femu_ps_pb_msg_t *push, bool strict,
                                  femu_slice_t *endpoint, const femu_ps_attr_t **attributes, size_t *attribute_count,
-                                 femu_ps_error_t *err);
+                                 uint32_t *wrapper, femu_ps_error_t *err);
 
 /* --- Subscription --- */
 

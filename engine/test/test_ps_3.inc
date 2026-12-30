@@ -2834,26 +2834,34 @@ static FEMU_TEST_NOINLINE void test_ps_3_push_endpoint(void) {
   femu_slice_t endpoint;
   const femu_ps_attr_t *attrs;
   size_t attr_count;
-  PS3_OK(femu_ps_pb_push_config_read(&ps2_arena, NULL, true, &endpoint, &attrs, &attr_count, &err));
+  PS3_OK(femu_ps_pb_push_config_read(&ps2_arena, NULL, true, &endpoint, &attrs, &attr_count, &(uint32_t){0}, &err));
   CHECK(endpoint.len == 0U && attrs == NULL && attr_count == 0U);
+  for (unsigned reverse = 0; reverse < 2; reverse++) {
+    const uint8_t wire[] = {0x0a, 9, 'h', 't', 't', 'p', 's', ':', '/', '/', 'x',
+                            reverse ? 0x2a : 0x22, 0, reverse ? 0x22 : 0x2a, 0};
+    femu_ps_pb_msg_t *both = ps2_decode(FEMU_PS_PB_DESC_PUSH_CONFIG, wire, sizeof(wire));
+    CHECK(both != NULL);
+    PS3_FAILS(femu_ps_pb_push_config_read(&ps2_arena, both, true, &endpoint, &attrs, &attr_count, &(uint32_t){0}, &err),
+              FEMU_PS_INVALID_ARGUMENT, "pubsubWrapper and noWrapper are mutually exclusive");
+  }
   femu_ps_pb_msg_t *push = femu_ps_pb_new(&ps2_arena, FEMU_PS_PB_DESC_PUSH_CONFIG);
   CHECK(push != NULL);
   /* An empty endpoint drops the attributes, and its version attribute is not judged. */
   CHECK(femu_ps_pb_map_put_str(&ps2_arena, push, FEMU_PS_PB_PUSH_CONFIG__ATTRIBUTES, ps2_s("x-goog-version"),
                                ps2_s("v9")));
-  PS3_OK(femu_ps_pb_push_config_read(&ps2_arena, push, true, &endpoint, &attrs, &attr_count, &err));
+  PS3_OK(femu_ps_pb_push_config_read(&ps2_arena, push, true, &endpoint, &attrs, &attr_count, &(uint32_t){0}, &err));
   CHECK(endpoint.len == 0U && attr_count == 0U && attrs == NULL);
   femu_ps_pb_set_str(push, FEMU_PS_PB_PUSH_CONFIG__PUSH_ENDPOINT, ps2_s("https://example.com/p"));
-  PS3_FAILS(femu_ps_pb_push_config_read(&ps2_arena, push, true, &endpoint, &attrs, &attr_count, &err),
+  PS3_FAILS(femu_ps_pb_push_config_read(&ps2_arena, push, true, &endpoint, &attrs, &attr_count, &(uint32_t){0}, &err),
             FEMU_PS_INVALID_ARGUMENT, "Invalid push endpoint version given in push config (version=v9).");
   CHECK(endpoint.len == 0U && attr_count == 0U);
-  PS3_OK(femu_ps_pb_push_config_read(&ps2_arena, push, false, &endpoint, &attrs, &attr_count, &err));
+  PS3_OK(femu_ps_pb_push_config_read(&ps2_arena, push, false, &endpoint, &attrs, &attr_count, &(uint32_t){0}, &err));
   CHECK(ps2_slice_is(endpoint, "https://example.com/p") && attr_count == 1U && ps2_slice_is(attrs[0].value, "v9"));
   CHECK(femu_ps_pb_map_put_str(&ps2_arena, push, FEMU_PS_PB_PUSH_CONFIG__ATTRIBUTES, ps2_s("x-goog-version"),
                                ps2_s("v1")));
   CHECK(femu_ps_pb_map_put_str(&ps2_arena, push, FEMU_PS_PB_PUSH_CONFIG__ATTRIBUTES, ps2_s("a"), ps2_s("b")));
   femu_ps_pb_normalize(push);
-  PS3_OK(femu_ps_pb_push_config_read(&ps2_arena, push, true, &endpoint, &attrs, &attr_count, &err));
+  PS3_OK(femu_ps_pb_push_config_read(&ps2_arena, push, true, &endpoint, &attrs, &attr_count, &(uint32_t){0}, &err));
   CHECK(attr_count == 2U);
   CHECK((ps2_slice_is(attrs[0].key, "a") && ps2_slice_is(attrs[1].key, "x-goog-version")) ||
         (ps2_slice_is(attrs[1].key, "a") && ps2_slice_is(attrs[0].key, "x-goog-version")));
@@ -2861,47 +2869,47 @@ static FEMU_TEST_NOINLINE void test_ps_3_push_endpoint(void) {
   CHECK(femu_ps_pb_map_put_str(&ps2_arena, push, FEMU_PS_PB_PUSH_CONFIG__ATTRIBUTES, ps2_s("x-goog-version"),
                                ps2_s("V1")));
   femu_ps_pb_normalize(push);
-  PS3_FAILS(femu_ps_pb_push_config_read(&ps2_arena, push, true, &endpoint, &attrs, &attr_count, &err),
+  PS3_FAILS(femu_ps_pb_push_config_read(&ps2_arena, push, true, &endpoint, &attrs, &attr_count, &(uint32_t){0}, &err),
             FEMU_PS_INVALID_ARGUMENT, "Invalid push endpoint version given in push config (version=V1).");
   CHECK(femu_ps_pb_map_put_str(&ps2_arena, push, FEMU_PS_PB_PUSH_CONFIG__ATTRIBUTES, ps2_s("x-goog-version"),
                                ps2_s("")));
   femu_ps_pb_normalize(push);
-  PS3_FAILS(femu_ps_pb_push_config_read(&ps2_arena, push, true, &endpoint, &attrs, &attr_count, &err),
+  PS3_FAILS(femu_ps_pb_push_config_read(&ps2_arena, push, true, &endpoint, &attrs, &attr_count, &(uint32_t){0}, &err),
             FEMU_PS_INVALID_ARGUMENT, "Invalid push endpoint version given in push config (version=).");
   /* Strict: plain http only to loopback; the emulator takes any http(s) URI. */
   push = femu_ps_pb_new(&ps2_arena, FEMU_PS_PB_DESC_PUSH_CONFIG);
   femu_ps_pb_set_str(push, FEMU_PS_PB_PUSH_CONFIG__PUSH_ENDPOINT, ps2_s("http://example.com/p"));
-  PS3_FAILS(femu_ps_pb_push_config_read(&ps2_arena, push, true, &endpoint, &attrs, &attr_count, &err),
+  PS3_FAILS(femu_ps_pb_push_config_read(&ps2_arena, push, true, &endpoint, &attrs, &attr_count, &(uint32_t){0}, &err),
             FEMU_PS_INVALID_ARGUMENT,
             "Invalid push endpoint given (endpoint=http://example.com/p). Refer to "
             "https://cloud.google.com/pubsub/subscriber#create for more information.");
-  PS3_OK(femu_ps_pb_push_config_read(&ps2_arena, push, false, &endpoint, &attrs, &attr_count, &err));
+  PS3_OK(femu_ps_pb_push_config_read(&ps2_arena, push, false, &endpoint, &attrs, &attr_count, &(uint32_t){0}, &err));
   CHECK(ps2_slice_is(endpoint, "http://example.com/p"));
   femu_ps_pb_set_str(push, FEMU_PS_PB_PUSH_CONFIG__PUSH_ENDPOINT, ps2_s("http://localhost:9/p"));
-  PS3_OK(femu_ps_pb_push_config_read(&ps2_arena, push, true, &endpoint, &attrs, &attr_count, &err));
+  PS3_OK(femu_ps_pb_push_config_read(&ps2_arena, push, true, &endpoint, &attrs, &attr_count, &(uint32_t){0}, &err));
   /* An upper-case scheme is an http URI but not the loopback form strict wants. */
   femu_ps_pb_set_str(push, FEMU_PS_PB_PUSH_CONFIG__PUSH_ENDPOINT, ps2_s("HTTP://localhost:9/p"));
-  PS3_FAILS_LIKE(femu_ps_pb_push_config_read(&ps2_arena, push, true, &endpoint, &attrs, &attr_count, &err),
+  PS3_FAILS_LIKE(femu_ps_pb_push_config_read(&ps2_arena, push, true, &endpoint, &attrs, &attr_count, &(uint32_t){0}, &err),
                  FEMU_PS_INVALID_ARGUMENT, "Invalid push endpoint given (endpoint=HTTP://localhost:9/p).");
-  PS3_OK(femu_ps_pb_push_config_read(&ps2_arena, push, false, &endpoint, &attrs, &attr_count, &err));
+  PS3_OK(femu_ps_pb_push_config_read(&ps2_arena, push, false, &endpoint, &attrs, &attr_count, &(uint32_t){0}, &err));
   femu_ps_pb_set_str(push, FEMU_PS_PB_PUSH_CONFIG__PUSH_ENDPOINT, ps2_s("HTTPS://remote.example/p"));
-  PS3_OK(femu_ps_pb_push_config_read(&ps2_arena, push, true, &endpoint, &attrs, &attr_count, &err));
+  PS3_OK(femu_ps_pb_push_config_read(&ps2_arena, push, true, &endpoint, &attrs, &attr_count, &(uint32_t){0}, &err));
   /* A loopback URL the stricter parser takes but `http::Uri` refuses stays refused. */
   femu_ps_pb_set_str(push, FEMU_PS_PB_PUSH_CONFIG__PUSH_ENDPOINT, ps2_s("http://localhost/<"));
-  PS3_FAILS_LIKE(femu_ps_pb_push_config_read(&ps2_arena, push, true, &endpoint, &attrs, &attr_count, &err),
+  PS3_FAILS_LIKE(femu_ps_pb_push_config_read(&ps2_arena, push, true, &endpoint, &attrs, &attr_count, &(uint32_t){0}, &err),
                  FEMU_PS_INVALID_ARGUMENT, "Invalid push endpoint given (endpoint=http://localhost/<).");
   femu_ps_pb_set_str(push, FEMU_PS_PB_PUSH_CONFIG__PUSH_ENDPOINT, ps2_s("javascript:alert(1)"));
-  PS3_FAILS_LIKE(femu_ps_pb_push_config_read(&ps2_arena, push, false, &endpoint, &attrs, &attr_count, &err),
+  PS3_FAILS_LIKE(femu_ps_pb_push_config_read(&ps2_arena, push, false, &endpoint, &attrs, &attr_count, &(uint32_t){0}, &err),
                  FEMU_PS_INVALID_ARGUMENT, "Invalid push endpoint given (endpoint=javascript:alert(1)).");
-  /* Unsupported push options are refused first. */
-  femu_ps_pb_set_str(push, FEMU_PS_PB_PUSH_CONFIG__PUSH_ENDPOINT, ps2_s("not a uri"));
+  /* A wrapper requires an endpoint. */
+  femu_ps_pb_set_str(push, FEMU_PS_PB_PUSH_CONFIG__PUSH_ENDPOINT, ps2_s(""));
   CHECK(femu_ps_pb_mut_sub(&ps2_arena, push, FEMU_PS_PB_PUSH_CONFIG__NO_WRAPPER) != NULL);
   femu_ps_error_t options;
   femu_ps_error_init(&options);
   CHECK(!femu_ps_pb_validate_push_config_options(push, &options));
   femu_ps_error_t read;
   femu_ps_error_init(&read);
-  CHECK(!femu_ps_pb_push_config_read(&ps2_arena, push, false, &endpoint, &attrs, &attr_count, &read));
+  CHECK(!femu_ps_pb_push_config_read(&ps2_arena, push, false, &endpoint, &attrs, &attr_count, &(uint32_t){0}, &read));
   CHECK(read.message_len == options.message_len && memcmp(read.message, options.message, read.message_len) == 0);
   femu_ps_error_reset(&options);
   femu_ps_error_reset(&read);
@@ -2990,6 +2998,15 @@ static FEMU_TEST_NOINLINE void test_ps_3_subscription_convert(void) {
   CHECK(out != NULL && femu_ps_pb_i64(out, FEMU_PS_PB_SUBSCRIPTION__STATE) == 0);
   p = femu_ps_pb_sub(out, FEMU_PS_PB_SUBSCRIPTION__PUSH_CONFIG);
   CHECK(p != NULL && femu_ps_pb_count(p, FEMU_PS_PB_PUSH_CONFIG__ATTRIBUTES) == 2U);
+
+  for (uint32_t mode = 1; mode <= 3; mode++) {
+    femu_ps_subscription_config_t source = ps3_config(PS3_S, PS3_T), decoded;
+    source.push_endpoint = ps2_s("https://example.com/push");
+    source.wrapper_mode = mode;
+    out = femu_ps_pb_subscription_new(&ps2_arena, &source, source.topic, false);
+    PS3_OK(out && femu_ps_pb_subscription_read(&ps2_arena, out, &decoded, &err));
+    CHECK(decoded.wrapper_mode == mode);
+  }
 
   /* A pull subscription without options: strict reports the resolved defaults and an empty push config. */
   femu_ps_subscription_config_t plain = ps3_config(PS3_S, PS3_T);

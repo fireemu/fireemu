@@ -1726,7 +1726,7 @@ static void psn_push_step(uint8_t selector, femu_slice_t payload) {
     }
     femu_ps_buf_t request;
     femu_ps_buf_init(&request);
-    femu_ps_push_request(&request, &endpoint, psn_s("{}"));
+    femu_ps_push_request(&request, &endpoint, psn_s("{}"), 0U, psn_s(""), NULL);
     if (!request.failed) {
       /* The request line and four headers, then the blank line: nothing in the endpoint adds a header. */
       size_t lines = 0U;

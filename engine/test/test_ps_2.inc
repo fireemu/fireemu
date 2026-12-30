@@ -1096,7 +1096,8 @@ static FEMU_TEST_NOINLINE void test_ps_2_subscription_options(void) {
   femu_ps_pb_msg_t *oidc = femu_ps_pb_mut_sub(a, push, FEMU_PS_PB_PUSH_CONFIG__OIDC_TOKEN);
   CHECK(oidc != NULL && femu_ps_pb_validate_push_config_options(push, &err));
   static const char kAuth[] = "subscription.push_config.authentication_method is not supported by the Pub/Sub emulator";
-  static const char kWrapper[] = "subscription.push_config.wrapper is not supported by the Pub/Sub emulator";
+  CHECK(femu_ps_pb_set_str(push, FEMU_PS_PB_PUSH_CONFIG__PUSH_ENDPOINT, ps2_s("")));
+  static const char kWrapper[] = "pushConfig wrapper requires pushEndpoint";
   CHECK(femu_ps_pb_set_str(oidc, FEMU_PS_PB_PUSH_CONFIG_OIDC_TOKEN__AUDIENCE, ps2_s("aud")));
   CHECK(!femu_ps_pb_validate_push_config_options(push, &err) && ps2_err_is(&err, FEMU_PS_UNIMPLEMENTED, kAuth));
   CHECK(femu_ps_pb_set_str(oidc, FEMU_PS_PB_PUSH_CONFIG_OIDC_TOKEN__AUDIENCE, ps2_s("")));
@@ -1106,15 +1107,15 @@ static FEMU_TEST_NOINLINE void test_ps_2_subscription_options(void) {
   CHECK(femu_ps_pb_mut_sub(a, push, FEMU_PS_PB_PUSH_CONFIG__NO_WRAPPER) != NULL);
   CHECK(!femu_ps_pb_validate_push_config_options(push, &err) && ps2_err_is(&err, FEMU_PS_UNIMPLEMENTED, kAuth));
   CHECK(femu_ps_pb_set_str(oidc, FEMU_PS_PB_PUSH_CONFIG_OIDC_TOKEN__SERVICE_ACCOUNT_EMAIL, ps2_s("")));
-  CHECK(!femu_ps_pb_validate_push_config_options(push, &err) && ps2_err_is(&err, FEMU_PS_UNIMPLEMENTED, kWrapper));
+  CHECK(!femu_ps_pb_validate_push_config_options(push, &err) && ps2_err_is(&err, FEMU_PS_INVALID_ARGUMENT, kWrapper));
   CHECK(femu_ps_pb_mut_sub(a, push, FEMU_PS_PB_PUSH_CONFIG__PUBSUB_WRAPPER) != NULL);
-  CHECK(!femu_ps_pb_validate_push_config_options(push, &err) && ps2_err_is(&err, FEMU_PS_UNIMPLEMENTED, kWrapper));
+  CHECK(!femu_ps_pb_validate_push_config_options(push, &err) && ps2_err_is(&err, FEMU_PS_INVALID_ARGUMENT, kWrapper));
   /* A subscription's push config goes through the same check, after its own fields. */
   femu_ps_pb_msg_t *with_push = femu_ps_pb_new(a, FEMU_PS_PB_DESC_SUBSCRIPTION);
   femu_ps_pb_msg_t *nested = femu_ps_pb_mut_sub(a, with_push, FEMU_PS_PB_SUBSCRIPTION__PUSH_CONFIG);
   CHECK(femu_ps_pb_mut_sub(a, nested, FEMU_PS_PB_PUSH_CONFIG__PUBSUB_WRAPPER) != NULL);
   CHECK(!femu_ps_pb_validate_subscription_options(with_push, &err));
-  CHECK(ps2_err_is(&err, FEMU_PS_UNIMPLEMENTED, kWrapper));
+  CHECK(ps2_err_is(&err, FEMU_PS_INVALID_ARGUMENT, kWrapper));
   CHECK(femu_ps_pb_set_i64(with_push, FEMU_PS_PB_SUBSCRIPTION__DETACHED, 1));
   CHECK(!femu_ps_pb_validate_subscription_options(with_push, &err));
   CHECK(ps2_err_is(&err, FEMU_PS_UNIMPLEMENTED, "subscription.detached is not supported by the Pub/Sub emulator"));

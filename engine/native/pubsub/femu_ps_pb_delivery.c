@@ -1,5 +1,6 @@
 #include "femu_ps_pb_delivery.h"
 #include "femu_ps_numbers.h"
+#include "femu_ps_parity.h"
 #include "femu_ps_pb_delivery_rules.h"
 
 /* --- C-with-PAL kernels (scripts/verify-pal.sh) --- */
@@ -143,12 +144,20 @@ bool femu_ps_pb_message_read(femu_arena_t *arena, const femu_ps_pb_msg_t *msg, f
 
 bool femu_ps_pb_push_config_read(femu_arena_t *arena, const femu_ps_pb_msg_t *push, bool strict,
                                  femu_slice_t *endpoint, const femu_ps_attr_t **attributes, size_t *attribute_count,
-                                 femu_ps_error_t *err) {
+                                 uint32_t *wrapper, femu_ps_error_t *err) {
   *endpoint = lit("");
   *attributes = NULL;
   *attribute_count = 0U;
   if (!femu_ps_pb_validate_push_config_options(push, err)) return false;
+  *wrapper = 0U;
   if (push == NULL) return true;
+  const femu_ps_pb_msg_t *raw = femu_ps_pb_sub(push, FEMU_PS_PB_PUSH_CONFIG__NO_WRAPPER);
+  *wrapper = femu_ps_wrapper_mode(femu_ps_pb_has(push, FEMU_PS_PB_PUSH_CONFIG__PUBSUB_WRAPPER), raw != NULL,
+                                  raw && femu_ps_pb_bool(raw, FEMU_PS_PB_PUSH_CONFIG_NO_WRAPPER__WRITE_METADATA));
+  if (*wrapper == 4U || push->slots[FEMU_PS_PB_PUSH_CONFIG__PUBSUB_WRAPPER].oneof_conflict ||
+      push->slots[FEMU_PS_PB_PUSH_CONFIG__NO_WRAPPER].oneof_conflict) {
+    return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT, "pubsubWrapper and noWrapper are mutually exclusive");
+  }
   femu_slice_t e = femu_ps_pb_str(push, FEMU_PS_PB_PUSH_CONFIG__PUSH_ENDPOINT);
   if (e.len != 0U) {
     /* Strict takes any https endpoint, and plain http only to a loopback address. */
@@ -261,7 +270,7 @@ bool femu_ps_pb_subscription_read(femu_arena_t *arena, const femu_ps_pb_msg_t *s
   if (!read_dead_letter(sub, out, err)) return false;
   if (!read_retry(sub, out, err)) return false;
   if (!femu_ps_pb_push_config_read(arena, femu_ps_pb_sub(sub, FEMU_PS_PB_SUBSCRIPTION__PUSH_CONFIG), false,
-                                   &out->push_endpoint, &out->push_attributes, &out->push_attribute_count, err)) {
+                                   &out->push_endpoint, &out->push_attributes, &out->push_attribute_count, &out->wrapper_mode, err)) {
     return false;
   }
   if (!read_optional_duration(sub, FEMU_PS_PB_SUBSCRIPTION__MESSAGE_RETENTION_DURATION, false,
@@ -281,7 +290,7 @@ bool femu_ps_pb_subscription_read_with_policy(femu_arena_t *arena, const femu_ps
                                               femu_ps_subscription_config_t *out, femu_ps_error_t *err) {
   if (!femu_ps_pb_subscription_read(arena, sub, out, err)) return false;
   if (!femu_ps_pb_push_config_read(arena, femu_ps_pb_sub(sub, FEMU_PS_PB_SUBSCRIPTION__PUSH_CONFIG), strict,
-                                   &out->push_endpoint, &out->push_attributes, &out->push_attribute_count, err)) {
+                                   &out->push_endpoint, &out->push_attributes, &out->push_attribute_count, &out->wrapper_mode, err)) {
     return false;
   }
   if (!strict) return true;
@@ -357,6 +366,12 @@ femu_ps_pb_msg_t *femu_ps_pb_subscription_new(femu_arena_t *arena, const femu_ps
     femu_ps_pb_msg_t *push = femu_ps_pb_mut_sub(arena, sub, FEMU_PS_PB_SUBSCRIPTION__PUSH_CONFIG);
     if (push == NULL) return NULL;
     femu_ps_pb_set_str(push, FEMU_PS_PB_PUSH_CONFIG__PUSH_ENDPOINT, c->push_endpoint);
+    if (c->wrapper_mode == 1U && !femu_ps_pb_mut_sub(arena, push, FEMU_PS_PB_PUSH_CONFIG__PUBSUB_WRAPPER)) return NULL;
+    if (c->wrapper_mode >= 2U) {
+      femu_ps_pb_msg_t *raw = femu_ps_pb_mut_sub(arena, push, FEMU_PS_PB_PUSH_CONFIG__NO_WRAPPER);
+      if (!raw || !femu_ps_pb_set_i64(raw, FEMU_PS_PB_PUSH_CONFIG_NO_WRAPPER__WRITE_METADATA, c->wrapper_mode == 3U))
+        return NULL;
+    }
     for (size_t i = 0U; i < c->push_attribute_count; i++) {
       /* Strict hides the version attribute it adds itself on create and update. */
       if (strict && slice_is(c->push_attributes[i].key, "x-goog-version")) continue;
@@ -414,7 +429,7 @@ bool femu_ps_pb_subscription_update_read(femu_arena_t *arena, const femu_ps_regi
   if (mask_selects(mask, "push_config")) {
     out->set_push_config = true;
     if (!femu_ps_pb_push_config_read(arena, femu_ps_pb_sub(sub, FEMU_PS_PB_SUBSCRIPTION__PUSH_CONFIG), strict,
-                                     &out->push_endpoint, &out->push_attributes, &out->push_attribute_count, err)) {
+                                     &out->push_endpoint, &out->push_attributes, &out->push_attribute_count, &out->wrapper_mode, err)) {
       return false;
     }
   }

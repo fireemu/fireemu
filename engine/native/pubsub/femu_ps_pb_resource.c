@@ -78,9 +78,10 @@ bool femu_ps_pb_validate_push_config_options(const femu_ps_pb_msg_t *push, femu_
                        femu_ps_pb_str(oidc, FEMU_PS_PB_PUSH_CONFIG_OIDC_TOKEN__AUDIENCE).len != 0U)) {
     return unsupported_subscription_field(err, "push_config.authentication_method");
   }
-  if (femu_ps_pb_has(push, FEMU_PS_PB_PUSH_CONFIG__PUBSUB_WRAPPER) ||
-      femu_ps_pb_has(push, FEMU_PS_PB_PUSH_CONFIG__NO_WRAPPER)) {
-    return unsupported_subscription_field(err, "push_config.wrapper");
+  if ((femu_ps_pb_has(push, FEMU_PS_PB_PUSH_CONFIG__PUBSUB_WRAPPER) ||
+      femu_ps_pb_has(push, FEMU_PS_PB_PUSH_CONFIG__NO_WRAPPER)) &&
+      !femu_ps_pb_str(push, FEMU_PS_PB_PUSH_CONFIG__PUSH_ENDPOINT).len) {
+    return femu_ps_fail(err, FEMU_PS_INVALID_ARGUMENT, "pushConfig wrapper requires pushEndpoint");
   }
   return true;
 }

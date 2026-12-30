@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "femu_ps_flow_rules.h"
+#include "femu_ps_core_words.h"
 #include "femu_ps_label.h"
 #include "femu_ps_pb_delivery.h"
 #include "femu_ps_pb_resource.h"
@@ -358,6 +359,10 @@ bool femu_ps_topic_update_from_mask(femu_arena_t *arena, const femu_ps_registry_
   uint32_t bits = 0U;
   for (uint32_t i = 0U; i < n; i++) {
     femu_slice_t path = femu_ps_pb_item_str(field_mask, FEMU_PS_PB_FIELD_MASK__PATHS, i);
+    if (femu_ps_word_message_retention_duration(path.ptr, path.len)) {
+      out->set_message_retention = true;
+      continue;
+    }
     uint32_t bit = femu_ps_topic_mask_bit(path_is(path, "labels"), path_is(path, "kms_key_name"),
                                           path_is(path, "message_storage_policy"),
                                           path_is(path, "message_storage_policy.allowed_persistence_regions"),
@@ -371,6 +376,15 @@ bool femu_ps_topic_update_from_mask(femu_arena_t *arena, const femu_ps_registry_
   if (labels) {
     out->set_labels = true;
     ok = map_pairs(arena, topic, FEMU_PS_PB_TOPIC__LABELS, &out->labels, &out->label_count);
+  }
+  if (out->set_message_retention) {
+    const femu_ps_pb_msg_t *duration = femu_ps_pb_sub(topic, FEMU_PS_PB_TOPIC__MESSAGE_RETENTION_DURATION);
+    if (duration != NULL) {
+      femu_ps_pb_time_t d;
+      if (!femu_ps_pb_duration_read(duration, false, &d, err)) return false;
+      out->has_message_retention = true;
+      out->message_retention = (femu_ps_duration_t){d.seconds, d.nanos};
+    }
   }
   if (kms) {
     out->set_kms_key_name = true;

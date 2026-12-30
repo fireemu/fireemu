@@ -1,4 +1,5 @@
 #include "femu_ps_push.h"
+#include "femu_ps_parity.h"
 #include "femu_ps_push_scan.h"
 #include "femu_ps_flow_rules.h"
 #include "femu_ps_pb_delivery_rules.h"
@@ -182,12 +183,48 @@ void femu_ps_push_body(femu_ps_buf_t *out, femu_slice_t subscription, const femu
   femu_ps_buf_str(out, "}");
 }
 
-void femu_ps_push_request(femu_ps_buf_t *out, const femu_ps_push_endpoint_t *endpoint, femu_slice_t body) {
+static bool name_is(femu_slice_t name, const char *want);
+
+void femu_ps_push_request(femu_ps_buf_t *out, const femu_ps_push_endpoint_t *endpoint, femu_slice_t body,
+                          uint32_t mode, femu_slice_t subscription, const femu_ps_stored_t *stored) {
   femu_ps_buf_str(out, "POST ");
   femu_ps_buf_slice(out, endpoint->path);
   femu_ps_buf_str(out, " HTTP/1.1\r\nHost: ");
   femu_ps_buf_slice(out, endpoint->authority);
-  femu_ps_buf_str(out, "\r\nContent-Type: application/json\r\nContent-Length: ");
+  if (mode == 3U) {
+    char time[FEMU_RFC3339_MAX_BYTES];
+    size_t len = 0;
+    femu_i128_t instant = {femu_ps_i64_high_word(stored->publish_nanos), (uint64_t)stored->publish_nanos};
+    if (femu_format_rfc3339(instant, false, time, &len) != FEMU_CLOCK_OK) {
+      out->failed = true;
+      return;
+    }
+    femu_ps_attr_t fixed[] = {
+        {femu_slice_from_cstr("x-goog-pubsub-subscription-name"), subscription},
+        {femu_slice_from_cstr("x-goog-pubsub-message-id"), stored->message_id},
+        {femu_slice_from_cstr("x-goog-pubsub-publish-time"), femu_slice_from_bytes((const uint8_t *)time, len)},
+        {femu_slice_from_cstr("x-goog-pubsub-ordering-key"), stored->message.ordering_key}};
+    size_t n = stored->message.ordering_key.len ? 4U : 3U;
+    for (size_t i = 0; i < n + stored->message.attr_count; i++) {
+      femu_ps_attr_t h = i < n ? fixed[i] : stored->message.attrs[i - n];
+      femu_slice_t k = h.key;
+      bool safe = k.len != 0;
+      for (size_t j = 0; safe && j < k.len; j++) safe = femu_ps_header_byte(k.ptr[j], true);
+      for (size_t j = 0; safe && j < h.value.len; j++) safe = femu_ps_header_byte(h.value.ptr[j], false);
+      if (!safe) continue;
+      if (i >= n && (name_is(k, "host") || name_is(k, "connection") || name_is(k, "content-length") ||
+                     name_is(k, "transfer-encoding") || name_is(k, "content-type") || name_is(k, "expect") ||
+                     name_is(k, "upgrade") || name_is(k, "authorization") || name_is(k, "cookie") ||
+                     name_is(k, "proxy-authorization") ||
+                     (k.len >= 14U && name_is(femu_slice_from_bytes(k.ptr, 14U), "x-goog-pubsub-")))) continue;
+      femu_ps_buf_str(out, "\r\n");
+      femu_ps_buf_slice(out, k);
+      femu_ps_buf_str(out, ": ");
+      femu_ps_buf_slice(out, h.value);
+    }
+  }
+  femu_ps_buf_str(out, mode >= 2U ? "\r\nContent-Type: application/octet-stream\r\nContent-Length: "
+                                  : "\r\nContent-Type: application/json\r\nContent-Length: ");
   femu_ps_buf_u64(out, body.len);
   femu_ps_buf_str(out, "\r\nConnection: close\r\n\r\n");
   femu_ps_buf_slice(out, body);

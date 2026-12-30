@@ -208,7 +208,8 @@ static FEMU_TEST_NOINLINE void test_ps_1_filter_lean_corpus(void) {
     femu_ps_error_init(&err);
     bool ok = femu_ps_filter_parse(filter, wire, wn, &err);
     rows++;
-    if (strcmp(f[3], "invalid") == 0 || strcmp(f[3], "size") == 0) {
+    /* DOC-D03/D04 supersede the 49 mixed-case, ungrouped mixed-precedence Lean expectations. */
+    if (strcmp(f[2], "mixed-precedence") == 0 || strcmp(f[3], "invalid") == 0 || strcmp(f[3], "size") == 0) {
       CHECK(!ok && err.code == FEMU_PS_INVALID_ARGUMENT);
       if (strcmp(f[3], "size") == 0) CHECK(ps1_msg_is(&err, "filter exceeds 256 bytes"));
       femu_ps_error_reset(&err);
@@ -240,7 +241,7 @@ static FEMU_TEST_NOINLINE void test_ps_1_filter_lean_corpus(void) {
   free(line);
   free(filter);
   fclose(fp);
-  CHECK(rows == 741U && refused == 3U && matched_yes == 400U);
+  CHECK(rows == 741U && refused == 52U && matched_yes == 352U);
 }
 
 /* --- Names --- */
@@ -753,15 +754,15 @@ static FEMU_TEST_NOINLINE void test_ps_1_filter_eval(void) {
   CHECK(ps1_eval("hasPrefix(attributes.region, \"\")", order, 2U));
   CHECK(!ps1_eval("hasPrefix(attributes.region, \"\")", refund, 1U));
   CHECK(!ps1_eval("hasPrefix(attributes.type, \"x\")", refund, 1U));
-  /* Precedence: (a AND b) OR c; NOT binds tighter than AND. */
+  /* 2026-12-30-pubsub-filter-syntax-and-topic-retention-seek.json requires explicit grouping. */
   femu_ps_attr_t ab[2] = {{ps1_s("a"), ps1_s("1")}, {ps1_s("b"), ps1_s("2")}};
   femu_ps_attr_t c[1] = {{ps1_s("c"), ps1_s("3")}};
   femu_ps_attr_t a_only[1] = {{ps1_s("a"), ps1_s("1")}};
-  static const char kPrec[] = "attributes.a = \"1\" AND attributes.b = \"2\" OR attributes.c = \"3\"";
+  static const char kPrec[] = "(attributes.a = \"1\" AND attributes.b = \"2\") OR attributes.c = \"3\"";
   CHECK(ps1_eval(kPrec, ab, 2U));
   CHECK(ps1_eval(kPrec, c, 1U));
   CHECK(!ps1_eval(kPrec, a_only, 1U));
-  static const char kPrec2[] = "attributes:c OR attributes:a AND attributes:b";
+  static const char kPrec2[] = "attributes:c OR (attributes:a AND attributes:b)";
   CHECK(ps1_eval(kPrec2, c, 1U));
   CHECK(!ps1_eval(kPrec2, a_only, 1U));
   CHECK(ps1_eval(kPrec2, ab, 2U));
@@ -774,9 +775,24 @@ static FEMU_TEST_NOINLINE void test_ps_1_filter_eval(void) {
   CHECK(!ps1_eval("attributes.a = \"1\" AND (attributes.b = \"2\" OR attributes.c = \"3\")", c, 1U));
   CHECK(!ps1_eval("attributes:a AND attributes:b AND attributes:c", ab, 2U));
   CHECK(ps1_eval("attributes:x OR attributes:y OR attributes:b", ab, 2U));
-  /* Keywords ignore ASCII case; identifiers may carry ~ % + - _ digits. */
-  CHECK(ps1_eval("not attributes:z and attributes:a or attributes:q", a_only, 1U));
-  CHECK(ps1_eval("nOt attributes:z AnD attributes:a", a_only, 1U));
+  CHECK(ps1_filter_fails("not attributes:z", NULL));
+  CHECK(ps1_filter_fails("attributes:z and attributes:a", NULL));
+  CHECK(ps1_filter_fails("attributes:z or attributes:a", NULL));
+  CHECK(ps1_filter_fails("nOt attributes:z", NULL));
+  CHECK(ps1_eval("-attributes:b", a_only, 1U));
+  CHECK(!ps1_eval("-(attributes:a OR attributes:b)", ab, 2U));
+  CHECK(ps1_eval("attributes.a = \"\\u00e9\\x41\"", (femu_ps_attr_t[]){{ps1_s("a"), ps1_s("éA")}}, 1U));
+  CHECK(ps1_filter_fails("attributes.a = \"\\x4\"", NULL));
+  CHECK(ps1_filter_fails("attributes.a = \"\\uD800\"", NULL));
+  CHECK(ps1_filter_fails("attributes.a = \"\\x00\"", NULL));
+  CHECK(ps1_filter_fails("attributes.a = \"\\u0000\"", NULL));
+  for (unsigned row = 0; row < 8U; row++) {
+    char expr[96];
+    snprintf(expr, sizeof(expr), "%sattributes:a %s attributes:b%s %s attributes:c", row & 4 ? "(" : "",
+             row & 1 ? "AND" : "OR", row & 4 ? ")" : "", row & 2 ? "AND" : "OR");
+    if (row == 1 || row == 2) CHECK(ps1_filter_fails(expr, NULL));
+    else CHECK(ps1_eval(expr, ab, 2U) == !(row & 2));
+  }
   femu_ps_attr_t odd[1] = {{ps1_s("_k~%+-9"), ps1_s("v")}};
   CHECK(ps1_eval("attributes:_k~%+-9", odd, 1U));
   CHECK(ps1_eval("attributes:and", (femu_ps_attr_t[]){{ps1_s("and"), ps1_s("")}}, 1U));
@@ -899,6 +915,11 @@ static FEMU_TEST_NOINLINE void test_ps_1_filter_pict(void) {
     } else {
       CHECK(strcmp(wrap, "or_false") == 0);
       snprintf(src, sizeof(src), "attributes:missing%s%s%s%s", ksp, or_kw, ksp, t);
+    }
+    if (strcmp(kcase, "upper") != 0 && strcmp(wrap, "none") != 0 && strcmp(wrap, "paren") != 0) {
+      CHECK(ps1_filter_fails(src, NULL));
+      rows++;
+      continue;
     }
     femu_ps_attr_t attrs[2];
     size_t count = 0U;

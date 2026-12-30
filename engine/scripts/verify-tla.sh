@@ -931,6 +931,9 @@ schedule_tlc_violation PubsubDeadLetter seek_keeps_pending OnlyExhausted
 schedule_tlc PubsubDeadLetterAttributes "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation PubsubDeadLetterAttributes user_cap NoRetryStall
 # Pub/Sub snapshots and seek (native/pubsub/femu_ps_snapshot.c, femu_ps_delivery.c, femu_ps_publish.c): retained byte accounting and cap, snapshot creation between prepare and commit, invalidation of pre-seek ack IDs and forwards. ~3.3M states.
+schedule_tlc PubsubTopicHistory "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation PubsubTopicHistory keep_deleted NoStaleHistory
+schedule_tlc_violation PubsubTopicHistory wrong_target ReplayCorrect
 schedule_tlc PubsubSeek "$TLC_WORKERS_HEAVY"
 schedule_tlc_violation PubsubSeek seek_keeps_leases NoStaleEffect
 schedule_tlc_violation PubsubSeek seek_keeps_pending OnlyExhausted

@@ -10,7 +10,7 @@
  *   hasPrefix(attributes.key, "prefix") `key` is present and its value starts with `prefix`
  *   NOT <expr>    <expr> AND <expr>    <expr> OR <expr>    ( <expr> )
  *
- * OR binds loosest, then AND, then NOT; keywords ignore ASCII case, `hasPrefix` and `attributes` do not. An empty or
+ * Keywords are uppercase. Group mixed AND/OR expressions with parentheses. NOT and - negate a term. An empty or
  * whitespace-only filter matches every message. A filter is at most 256 bytes, which bounds everything below: every
  * token takes at least one byte and every tree node consumes at least one token, so the token and node arrays are
  * fixed, and the recursive descent nests at most 64 levels (`NOT` and `(`), so a hostile filter cannot exhaust the

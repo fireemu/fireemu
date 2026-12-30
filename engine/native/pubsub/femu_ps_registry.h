@@ -155,6 +155,8 @@ typedef _plain struct {
   femu_slice_t push_endpoint; /* empty: a pull subscription */
   const femu_ps_attr_t *push_attributes;
   size_t push_attribute_count;
+  uint32_t wrapper_mode;
+  femu_ps_duration_t topic_retention; /* Internal, refreshed on topic updates. */
 } femu_ps_subscription_config_t;
 
 /* `SubscriptionConfig::validate` (subscription.rs:139): ack deadline 1..=600, retention, dead-letter attempts, retry
@@ -198,6 +200,7 @@ typedef struct {
   femu_slice_t push_endpoint;
   const femu_ps_attr_t *push_attributes;
   size_t push_attribute_count;
+  uint32_t wrapper_mode;
 } femu_ps_subscription_update_t;
 
 /* A topic (`TopicEntry`, state.rs:120, and `TopicOptions`). */
@@ -222,6 +225,9 @@ typedef struct {
   bool set_labels;
   const femu_ps_attr_t *labels;
   size_t label_count;
+  bool set_message_retention;
+  bool has_message_retention;
+  femu_ps_duration_t message_retention;
   bool set_kms_key_name;
   femu_slice_t kms_key_name;
   bool set_storage_policy;
@@ -229,6 +235,7 @@ typedef struct {
   const femu_slice_t *allowed_persistence_regions;
   size_t region_count;
   bool enforce_in_transit;
+  int64_t logical_now;
 } femu_ps_topic_update_t;
 
 /* A snapshot's registration (`Snapshot`, state.rs:45, without the captured messages). */

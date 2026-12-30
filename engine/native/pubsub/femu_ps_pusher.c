@@ -238,8 +238,12 @@ static step_t start_request(worker_t *w, uint64_t now_ms) {
   const femu_ps_received_t *r = &w->batch.received[w->next];
   femu_ps_buf_t body;
   femu_ps_buf_init(&body);
-  femu_ps_push_body(&body, worker_name(w), r->message, r->delivery_attempt, config.has_dead_letter_policy);
-  femu_ps_push_request(&w->request, &endpoint, femu_slice_from_bytes((const uint8_t *)body.ptr, body.len));
+  femu_slice_t payload = r->message->message.data;
+  if (config.wrapper_mode < 2U) {
+    femu_ps_push_body(&body, worker_name(w), r->message, r->delivery_attempt, config.has_dead_letter_policy);
+    payload = femu_slice_from_bytes((const uint8_t *)body.ptr, body.len);
+  }
+  femu_ps_push_request(&w->request, &endpoint, payload, config.wrapper_mode, worker_name(w), r->message);
   bool built = !body.failed && !w->request.failed;
   femu_ps_buf_free(&body);
   if (!built) return STEP_FAILED;

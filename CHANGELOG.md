@@ -8,6 +8,11 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+### Fixed
+
+- Pub/Sub now honors wrapped and raw push delivery across REST and gRPC, including optional metadata headers and snake_case REST update masks.
+- Pub/Sub time seeks replay retained topic messages in publish order and respect retention changes. Filters reject escaped NUL characters.
+
 ## [1.5.0] - 2026-12-29
 
 ### Added

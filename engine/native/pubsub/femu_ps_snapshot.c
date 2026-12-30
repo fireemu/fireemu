@@ -332,14 +332,6 @@ static bool parsed_sub(const femu_ps_registry_t *reg, femu_slice_t subscription,
   return femu_ps_fail_buf(err, FEMU_PS_NOT_FOUND, &m);
 }
 
-bool femu_ps_seek_to_time(femu_ps_registry_t *reg, femu_slice_t subscription, int64_t time_nanos,
-                          femu_ps_times_t times, femu_ps_error_t *err) {
-  femu_ps_sub_ref_t ref;
-  if (!parsed_sub(reg, subscription, &ref, err)) return false;
-  femu_ps_sub_seek_to_time(ref.state, time_nanos, times);
-  return true;
-}
-
 bool femu_ps_seek_to_snapshot(femu_ps_registry_t *reg, femu_slice_t subscription, femu_slice_t snapshot,
                               femu_ps_times_t times, femu_ps_error_t *err) {
   femu_ps_name_t name;
