@@ -1,0 +1,298 @@
+{
+  "diffs": [],
+  "diffs_between_rounds": 0,
+  "recorded_at_utc": "2026-12-30T16:14:16Z",
+  "requests_sent": 38,
+  "results": {
+    "w14_02_pipe_index_mode": {
+      "body": [
+        {
+          "error": {
+            "code": 400,
+            "message": "Unsupported option: index_mode",
+            "status": "INVALID_ARGUMENT"
+          }
+        }
+      ],
+      "status": 400
+    },
+    "w17_04_pipe_create_update_time": {
+      "body": [
+        {
+          "executionTime": "<TIMESTAMP>",
+          "results": [
+            {
+              "fields": {
+                "ct": {
+                  "timestampValue": "<TIMESTAMP>"
+                },
+                "ut": {
+                  "timestampValue": "<TIMESTAMP>"
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "status": 200
+    },
+    "w17_05_fs_v1beta1_get": {
+      "has_fields": true,
+      "status": 200
+    },
+    "w18_01_find_nearest_limit_only": {
+      "body": [
+        {
+          "executionTime": "<TIMESTAMP>",
+          "results": [
+            {
+              "createTime": "<TIMESTAMP>",
+              "fields": {
+                "arr": {
+                  "arrayValue": {
+                    "values": [
+                      {
+                        "integerValue": "10"
+                      },
+                      {
+                        "integerValue": "20"
+                      }
+                    ]
+                  }
+                },
+                "emb": {
+                  "mapValue": {
+                    "fields": {
+                      "__type__": {
+                        "stringValue": "__vector__"
+                      },
+                      "value": {
+                        "arrayValue": {
+                          "values": [
+                            {
+                              "doubleValue": 1
+                            },
+                            {
+                              "doubleValue": 0
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  }
+                },
+                "loc": {
+                  "mapValue": {
+                    "fields": {
+                      "city": {
+                        "stringValue": "Tokyo"
+                      }
+                    }
+                  }
+                },
+                "s": {
+                  "stringValue": "abc"
+                }
+              },
+              "name": "projects/<PROJECT_ID>/databases/<DB_ID>/documents/items/d1",
+              "updateTime": "<TIMESTAMP>"
+            }
+          ]
+        }
+      ],
+      "status": 200
+    },
+    "w18_01_find_nearest_no_opts": {
+      "body": [
+        {
+          "executionTime": "<TIMESTAMP>",
+          "results": [
+            {
+              "createTime": "<TIMESTAMP>",
+              "fields": {
+                "arr": {
+                  "arrayValue": {
+                    "values": [
+                      {
+                        "integerValue": "10"
+                      },
+                      {
+                        "integerValue": "20"
+                      }
+                    ]
+                  }
+                },
+                "emb": {
+                  "mapValue": {
+                    "fields": {
+                      "__type__": {
+                        "stringValue": "__vector__"
+                      },
+                      "value": {
+                        "arrayValue": {
+                          "values": [
+                            {
+                              "doubleValue": 1
+                            },
+                            {
+                              "doubleValue": 0
+                            }
+                          ]
+                        }
+                      }
+                    }
+                  }
+                },
+                "loc": {
+                  "mapValue": {
+                    "fields": {
+                      "city": {
+                        "stringValue": "Tokyo"
+                      }
+                    }
+                  }
+                },
+                "s": {
+                  "stringValue": "abc"
+                }
+              },
+              "name": "projects/<PROJECT_ID>/databases/<DB_ID>/documents/items/d1",
+              "updateTime": "<TIMESTAMP>"
+            }
+          ]
+        }
+      ],
+      "status": 200
+    },
+    "w18_02_pipe_length_reverse_veclen": {
+      "body": [
+        {
+          "executionTime": "<TIMESTAMP>",
+          "results": [
+            {
+              "fields": {
+                "l": {
+                  "integerValue": "3"
+                },
+                "r": {
+                  "stringValue": "cba"
+                },
+                "vl": {
+                  "integerValue": "2"
+                }
+              }
+            },
+            {
+              "fields": {
+                "l": {
+                  "nullValue": null
+                },
+                "r": {
+                  "nullValue": null
+                },
+                "vl": {
+                  "nullValue": null
+                }
+              }
+            },
+            {
+              "fields": {
+                "l": {
+                  "nullValue": null
+                },
+                "r": {
+                  "nullValue": null
+                },
+                "vl": {
+                  "nullValue": null
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "status": 200
+    },
+    "w18_03_pipe_unnest_index_nonarray": {
+      "body": [
+        {
+          "executionTime": "<TIMESTAMP>",
+          "results": [
+            {
+              "fields": {
+                "elem": {
+                  "integerValue": "10"
+                },
+                "idx": {
+                  "integerValue": "0"
+                }
+              }
+            },
+            {
+              "fields": {
+                "elem": {
+                  "integerValue": "20"
+                },
+                "idx": {
+                  "integerValue": "1"
+                }
+              }
+            },
+            {
+              "fields": {
+                "elem": {
+                  "nullValue": null
+                },
+                "idx": {
+                  "nullValue": null
+                }
+              }
+            },
+            {
+              "fields": {
+                "elem": {
+                  "integerValue": "42"
+                },
+                "idx": {
+                  "nullValue": null
+                }
+              }
+            }
+          ]
+        }
+      ],
+      "status": 200
+    },
+    "w18_04_pipe_replace_with_nonmap": {
+      "body": [
+        {
+          "executionTime": "<TIMESTAMP>",
+          "results": [
+            {
+              "fields": {
+                "city": {
+                  "stringValue": "Tokyo"
+                }
+              }
+            },
+            {},
+            {}
+          ]
+        }
+      ],
+      "status": 200
+    },
+    "w18_05_storage_if_range": {
+      "gcs_match_body": "2345",
+      "gcs_match_status": 206,
+      "gcs_mismatch_body": "2345",
+      "gcs_mismatch_status": 206,
+      "v0_match_body": "2345",
+      "v0_match_status": 206,
+      "v0_mismatch_body": "2345",
+      "v0_mismatch_status": 206
+    }
+  },
+  "rounds": 2,
+  "schema_version": 1
+}
