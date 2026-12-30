@@ -1,0 +1,34 @@
+{
+  "schema": "fireemu.production-observation.v1",
+  "recordedAt": "2026-12-30T10:37:50Z",
+  "service": "Realtime Database REST, Firebase Auth / Identity Platform v1",
+  "rounds": 2,
+  "identicalAcrossRounds": true,
+  "project": "<PROJECT_ID>",
+  "cases": {
+    "doc_a01_rtdb_method_override_query": {
+      "patch_status": 200,
+      "patch_readback": { "x": 1, "y": 2 },
+      "delete_status": 200,
+      "delete_readback": null,
+      "bogus_status": 405
+    },
+    "doc_a07_rtdb_patch_etag_header": {
+      "status": 400,
+      "body": { "error": "The 'X-Firebase-ETag' header is not supported with PATCH requests" },
+      "z_written": false
+    },
+    "doc_a08_rtdb_print_silent": {
+      "delete_status": 204,
+      "delete_body": "",
+      "post_status": 204,
+      "post_body": ""
+    },
+    "doc_a09_auth_resetPassword_oldPassword": {
+      "valid_status": 400,
+      "valid_error": "OPERATION_NOT_ALLOWED",
+      "wrong_old_status": 400,
+      "wrong_old_error": "OPERATION_NOT_ALLOWED"
+    }
+  }
+}
