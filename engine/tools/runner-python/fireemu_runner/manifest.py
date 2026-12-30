@@ -26,6 +26,7 @@ _STORAGE_EVENTS = frozenset(
 _DATABASE_EVENTS = frozenset("google.firebase.database.ref.v1." + kind for kind in ("created", "updated", "deleted", "written"))
 _AUTH_EVENTS = frozenset("google.firebase.auth.user.v2." + kind for kind in ("created", "deleted"))
 _REMOTE_CONFIG_EVENT = "google.firebase.remoteconfig.remoteConfig.v1.updated"
+_ALERT_EVENT = "google.firebase.firebasealerts.alerts.v1.published"
 # Products the official emulator has a trigger service for and fireemu does not serve, matched on a substring of
 # the event type as the Node runner does (`DEFERRED_TRIGGER_PRODUCTS` in `tools/runner-node/index.mjs`).
 _UNSERVED_PRODUCTS = (
@@ -233,6 +234,24 @@ def _event_trigger(event_trigger: dict) -> dict:
         return _auth_trigger(event_trigger, event_type)
     if event_type == _REMOTE_CONFIG_EVENT and channel is None:
         return {"type": "remoteConfig"}
+    if event_type == _ALERT_EVENT and channel in (None, "google"):
+        # Alerts decorators omit the Google channel, but a custom event can name it explicitly.
+        filters = _mapping(event_trigger.get("eventFilters"))
+        alert_filters = {}
+        # Leave room for the terminator in femu_fn_def_t.alert_type and .alert_app.
+        for key, limit in (("alerttype", 128), ("appid", 255)):
+            field = f"eventFilters.{key}"
+            value = _text(filters, key, field, "eventarc", required=key == "alerttype")
+            if value is None:
+                continue
+            try:
+                size = len(value.encode("utf-8"))
+            except UnicodeEncodeError as error:
+                raise Unserved("eventarc", "unsupported", f"{field} is not valid UTF-8") from error
+            if "\x00" in value or size > limit:
+                raise Unserved("eventarc", "unsupported", f"{field} must contain no NUL and fit in {limit} UTF-8 bytes")
+            alert_filters[key] = value
+        return {"type": "eventarc", "eventType": event_type, "channel": "google", "filters": alert_filters}
     if channel is not None:
         return _eventarc_trigger(event_trigger, event_type, channel)
     for fragment, trigger_type, scope, reason in _UNSERVED_PRODUCTS:
