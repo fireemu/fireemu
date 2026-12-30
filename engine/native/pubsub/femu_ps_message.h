@@ -16,9 +16,14 @@
 #define FEMU_PS_MAX_DATA_BYTES 10000000U
 #define FEMU_PS_MAX_TOTAL_BYTES 10000000U
 #define FEMU_PS_MAX_ATTRIBUTES 100U
+#define FEMU_PS_DEAD_LETTER_ATTRIBUTES 4U
+#define FEMU_PS_MAX_FORWARDED_ATTRIBUTES (FEMU_PS_MAX_ATTRIBUTES + FEMU_PS_DEAD_LETTER_ATTRIBUTES)
 #define FEMU_PS_MAX_ATTR_KEY_BYTES 256U
 #define FEMU_PS_MAX_ATTR_VALUE_BYTES 1024U
 #define FEMU_PS_MAX_ORDERING_KEY_BYTES 1024U
+
+/* Only the dead-letter publisher can attach the four source fields. */
+typedef enum { FEMU_PS_USER_PUBLISH, FEMU_PS_DLQ_FORWARD } femu_ps_publish_origin_t;
 
 /* One string attribute (a view into the caller's bytes). */
 typedef struct {
@@ -40,7 +45,8 @@ typedef struct {
  * key size, value size, strict-only goog prefix, NUL in key, NUL in value), total size, then the ordering key (size, NUL).
  * Keys, values and the ordering key that are not UTF-8 (a proto string never is) are refused with local diagnostics
  * that do not echo the bytes. */
-bool femu_ps_message_validate(const femu_ps_message_t *msg, bool emulator, femu_ps_error_t *err);
+bool femu_ps_message_validate(const femu_ps_message_t *msg, bool emulator, femu_ps_publish_origin_t origin,
+                              femu_ps_error_t *err);
 
 /* Finds the attribute `key` (NULL when absent). */
 const femu_ps_attr_t *femu_ps_attr_find(const femu_ps_attr_t *attrs, size_t count, femu_slice_t key);

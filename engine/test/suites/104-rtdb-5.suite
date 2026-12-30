@@ -13,4 +13,5 @@ test_rtdb_5_kernels
 test_rtdb_5_request_table
 test_rtdb_5_edges_trace
 test_rtdb_5_route_edges
+test_rtdb_5_constraint_keys
 test_rtdb_5_out_of_memory

@@ -303,7 +303,7 @@ size_t femu_ps_dead_letter_publish_time(int64_t publish_nanos, char out[FEMU_PS_
 }
 
 /* The four attribute names a strict transfer sets (state.rs:461-476). */
-static const char *const kSourceAttributes[4] = {
+static const char *const kSourceAttributes[FEMU_PS_DEAD_LETTER_ATTRIBUTES] = {
     "CloudPubSubDeadLetterSourceSubscription", "CloudPubSubDeadLetterSourceSubscriptionProject",
     "CloudPubSubDeadLetterSourceDeliveryCount", "CloudPubSubDeadLetterSourceTopicPublishTime"};
 
@@ -325,7 +325,7 @@ bool femu_ps_prepare_dead_letter_publication(femu_ps_registry_t *reg, const femu
   if (femu_ps_dead_letter_iam_enforced(reg)) {
     /* The source's attributes, with the four source fields set (a source attribute of the same name is replaced). */
     size_t count = message.attr_count;
-    attrs = femu_ps_alloc((count + 4U) * sizeof(femu_ps_attr_t));
+    attrs = femu_ps_alloc((count + FEMU_PS_DEAD_LETTER_ATTRIBUTES) * sizeof(femu_ps_attr_t));
     if (attrs == NULL) return femu_ps_fail_oom(err);
     size_t kept = 0U;
     for (size_t i = 0U; i < count; i++) {
@@ -339,21 +339,21 @@ bool femu_ps_prepare_dead_letter_publication(femu_ps_registry_t *reg, const femu
     int n = snprintf(attempts, sizeof(attempts), "%u", (unsigned)attempt);
     char published[FEMU_PS_DEAD_LETTER_TIME_MAX + 1U];
     size_t published_len = femu_ps_dead_letter_publish_time(forward->message->publish_nanos, published);
-    femu_slice_t values[4] = {subscription, project,
+    femu_slice_t values[FEMU_PS_DEAD_LETTER_ATTRIBUTES] = {subscription, project,
                               femu_slice_from_bytes((const uint8_t *)attempts, (size_t)n), /* 1..10 digits */
                               femu_slice_from_bytes((const uint8_t *)published, published_len)};
-    for (size_t i = 0U; i < 4U; i++) {
+    for (size_t i = 0U; i < FEMU_PS_DEAD_LETTER_ATTRIBUTES; i++) {
       attrs[kept].key = femu_slice_from_bytes((const uint8_t *)kSourceAttributes[i], strlen(kSourceAttributes[i]));
       attrs[kept].value = values[i];
       kept++;
     }
     message.attrs = attrs;
     message.attr_count = kept;
-    bool ok = femu_ps_prepare_publish(reg, forward->dead_letter_topic, &message, 1U, NULL, now_nanos, out, err);
+    bool ok = femu_ps_prepare_publish(reg, forward->dead_letter_topic, &message, 1U, NULL, FEMU_PS_DLQ_FORWARD, now_nanos, out, err);
     free(attrs);
     return ok;
   }
-  return femu_ps_prepare_publish(reg, forward->dead_letter_topic, &message, 1U, NULL, now_nanos, out, err);
+  return femu_ps_prepare_publish(reg, forward->dead_letter_topic, &message, 1U, NULL, FEMU_PS_USER_PUBLISH, now_nanos, out, err);
 }
 
 bool femu_ps_commit_dead_letter(femu_ps_registry_t *reg, const femu_ps_forward_t *forward, int64_t now_nanos,

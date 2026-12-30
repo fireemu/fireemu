@@ -167,14 +167,21 @@ static inline uint32_t femu_ps_attribute_check(uint64_t key_len, bool key_utf8, 
   return 0U;
 }
 
+static inline uint32_t femu_ps_attribute_limit(bool forwarding)
+  _ensures(return == (forwarding ? 104 : 100))
+{
+  return forwarding ? 104U : 100U;
+}
+
 /* The refusals of a message before its attributes: 1 neither data nor attributes, 2 data over 10000000 bytes, 3 more than
- * 100 attributes, 0 none. */
-static inline uint32_t femu_ps_message_check(uint64_t data_len, uint64_t attr_count)
-  _ensures(return == (data_len == 0 && attr_count == 0 ? 1 : (data_len > 10000000 ? 2 : (attr_count > 100 ? 3 : 0))))
+ * the attribute limit (including the four source fields on a dead-letter transfer), 0 none. */
+static inline uint32_t femu_ps_message_check(uint64_t data_len, uint64_t attr_count, bool forwarding)
+  _ensures(return == (data_len == 0 && attr_count == 0 ? 1 : (data_len > 10000000 ? 2 :
+                      (attr_count > (forwarding ? 104 : 100) ? 3 : 0))))
 {
   if (data_len == 0U && attr_count == 0U) return 1U;
   if (data_len > 10000000U) return 2U;
-  if (attr_count > 100U) return 3U;
+  if (attr_count > femu_ps_attribute_limit(forwarding)) return 3U;
   return 0U;
 }
 

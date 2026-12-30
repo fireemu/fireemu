@@ -18,6 +18,7 @@
   X(test_ps_5_resume_releases)          \
   X(test_ps_5_strict_ungranted)         \
   X(test_ps_5_strict_metadata)          \
+  X(test_ps_5_attribute_limits)         \
   X(test_ps_5_grants_requirement)       \
   X(test_ps_5_emulator_legacy)          \
   X(test_ps_5_authority_matrix)         \
@@ -437,6 +438,103 @@ static const char *ps5_attr(const femu_ps_stored_t *stored, const char *key) {
 static bool ps5_attr_is(const femu_ps_stored_t *stored, const char *key, const char *expected) {
   const char *v = ps5_attr(stored, key);
   return v != NULL && strcmp(v, expected) == 0;
+}
+
+static bool ps5_unexpected_publish(void *ctx, femu_ps_registry_t *reg, femu_slice_t topic,
+                                   const femu_ps_prepared_t *batch, int64_t now, femu_ps_published_t *out,
+                                   femu_ps_error_t *err) {
+  (void)ctx;
+  (void)reg;
+  (void)topic;
+  (void)batch;
+  (void)now;
+  (void)out;
+  (void)err;
+  CHECK(false); /* Invalid user messages must never reach the Functions bridge. */
+  return false;
+}
+
+static FEMU_TEST_NOINLINE void test_ps_5_attribute_limits(void) {
+  char keys[105][16];
+  femu_ps_attr_t attrs[105];
+  for (unsigned i = 0U; i < 105U; i++) {
+    snprintf(keys[i], sizeof(keys[i]), "key%03u", i);
+    attrs[i] = (femu_ps_attr_t){ps2_s(keys[i]), ps2_s(keys[i])};
+  }
+  femu_ps_message_t excess = ps4_message("excess");
+  excess.attrs = attrs;
+  excess.attr_count = 105U;
+  PS3_FAILS_LIKE(femu_ps_message_validate(&excess, false, FEMU_PS_DLQ_FORWARD, &err), FEMU_PS_INVALID_ARGUMENT,
+                 "There are too many attributes in the request. The request contains 105 attributes, but the maximum allowed is 104");
+  /* A user cannot claim the forwarding allowance, even by supplying a source field. */
+  femu_ps_service_t svc = {.reg = femu_ps_registry_new(), .publish_prepared = ps5_unexpected_publish};
+  CHECK(svc.reg != NULL);
+  PS3_OK(ps3_create_topic(svc.reg, PS5_SOURCE_TOPIC, &err));
+  attrs[100].key = ps2_s("CloudPubSubDeadLetterSourceSubscription");
+  femu_ps_message_t batch[] = {excess, ps4_message("other")};
+  batch[0].attr_count = 101U;
+  batch[1].ordering_key = ps2_s("different");
+  femu_ps_reading_t at = {0};
+  PS3_FAILS_LIKE(femu_ps_service_publish(&svc, ps2_s(PS5_SOURCE_TOPIC), batch, 1U, at, NULL, &err),
+                 FEMU_PS_INVALID_ARGUMENT, "There are too many attributes");
+  svc.strict = true; /* The message error precedes the batch's ordering-key error. */
+  PS3_FAILS_LIKE(femu_ps_service_publish(&svc, ps2_s(PS5_SOURCE_TOPIC), batch, 2U, at, NULL, &err),
+                 FEMU_PS_INVALID_ARGUMENT, "There are too many attributes");
+  femu_ps_registry_free(svc.reg);
+  for (size_t count = 96U; count <= 100U; count++) {
+    for (int iam = 0; iam <= 1; iam++) {
+      for (int expire = 0; expire <= 1; expire++) {
+        femu_ps_registry_t *reg = femu_ps_registry_new();
+        CHECK(reg != NULL);
+        femu_ps_set_dead_letter_iam_enforcement(reg, iam != 0);
+        femu_ps_set_dead_letter_grants_required(reg, false);
+        PS3_OK(ps3_create_topic(reg, PS5_SOURCE_TOPIC, &err));
+        PS3_OK(ps3_create_topic(reg, PS5_DEAD, &err));
+        ps5_create_dl_sub(reg, PS5_SOURCE, PS5_SOURCE_TOPIC, PS5_DEAD, 5U, true);
+        PS3_OK(ps3_create_sub(reg, PS5_SINK, PS5_DEAD, &err));
+        femu_ps_message_t m = ps4_message("head");
+        m.ordering_key = ps2_s("same");
+        m.attrs = attrs;
+        m.attr_count = 101U;
+        PS3_FAILS_LIKE(femu_ps_publish(reg, ps2_s(PS5_SOURCE_TOPIC), &m, 1U, 0, NULL, &err),
+                       FEMU_PS_INVALID_ARGUMENT, "There are too many attributes");
+        m.attr_count = count;
+        PS3_OK(femu_ps_publish(reg, ps2_s(PS5_SOURCE_TOPIC), &m, 1U, 0, NULL, &err));
+        ps5_publish_at(reg, PS5_SOURCE_TOPIC, "next", "same", 0);
+        int64_t now = 0;
+        for (uint32_t attempt = 1U; attempt <= 5U; attempt++) {
+          if (expire) {
+            CHECK(ps5_pull_count(reg, PS5_SOURCE, 1U, ps5_ns(now)) == 1U);
+            now += ps4_s(11);
+            femu_ps_expire_all(reg, ps5_ns(now));
+          } else {
+            CHECK(ps5_pull_nack(reg, PS5_SOURCE, ps5_ns(now)) == attempt);
+          }
+        }
+        size_t forwarded;
+        femu_ps_pull_result_t r = ps5_pull(reg, PS5_SOURCE, 2U, ps5_ns(now), &forwarded);
+        CHECK(r.received_count == 0U && forwarded == 1U && ps5_pending(reg, PS5_SOURCE) == 0U);
+        femu_ps_pull_result_free(&r);
+        r = ps5_pull(reg, PS5_SINK, 2U, ps5_ns(now), NULL);
+        CHECK(r.received_count == 1U);
+        const femu_ps_stored_t *copy = r.received[0].message;
+        CHECK(ps2_slice_is(copy->message.data, "head") && ps2_slice_is(copy->message.ordering_key, "same"));
+        CHECK(copy->message.attr_count == count + (iam ? 4U : 0U));
+        for (size_t i = 0U; i < count; i++) CHECK(ps5_attr_is(copy, keys[i], keys[i]));
+        if (iam) {
+          CHECK(ps5_attr_is(copy, "CloudPubSubDeadLetterSourceDeliveryCount", "5"));
+          CHECK(ps5_attr_is(copy, "CloudPubSubDeadLetterSourceSubscription", "source"));
+          CHECK(ps5_attr_is(copy, "CloudPubSubDeadLetterSourceSubscriptionProject", "demo-model"));
+          CHECK(ps5_attr_is(copy, "CloudPubSubDeadLetterSourceTopicPublishTime", "1970-01-01T00:00:00+00:00"));
+        }
+        femu_ps_pull_result_free(&r);
+        r = ps5_pull(reg, PS5_SOURCE, 2U, ps5_ns(now), NULL);
+        CHECK(r.received_count == 1U && ps2_slice_is(r.received[0].message->message.data, "next"));
+        femu_ps_pull_result_free(&r);
+        femu_ps_registry_free(reg);
+      }
+    }
+  }
 }
 
 /* state.rs:3071 and 3103 */

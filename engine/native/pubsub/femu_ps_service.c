@@ -156,7 +156,7 @@ bool femu_ps_service_publish(femu_ps_service_t *svc, femu_slice_t topic, const f
   if (femu_ps_strict_batch(svc->strict, count) && femu_ps_registry_topic_exists(svc->reg, topic)) {
     /* `publish_locked`: the topic, the count and each message's own error come before the batch rule. */
     for (size_t i = 0U; i < count; i++) {
-      if (!femu_ps_message_validate(&messages[i], false, err)) return false;
+      if (!femu_ps_message_validate(&messages[i], false, FEMU_PS_USER_PUBLISH, err)) return false;
     }
     for (size_t i = 1U; i < count; i++) {
       if (!femu_slice_eq(messages[i].ordering_key, messages[0].ordering_key)) {
@@ -168,7 +168,7 @@ bool femu_ps_service_publish(femu_ps_service_t *svc, femu_slice_t topic, const f
   }
   if (svc->publish_prepared == NULL) return femu_ps_publish(svc->reg, topic, messages, count, at.logical, out, err);
   femu_ps_prepared_t *batch = NULL;
-  if (!femu_ps_prepare_publish(svc->reg, topic, messages, count, NULL, at.logical, &batch, err)) return false;
+  if (!femu_ps_prepare_publish(svc->reg, topic, messages, count, NULL, FEMU_PS_USER_PUBLISH, at.logical, &batch, err)) return false;
   bool committed = svc->publish_prepared(svc->bridge_ctx, svc->reg, topic, batch, at.logical, out, err);
   femu_ps_prepared_free(batch);
   return committed;

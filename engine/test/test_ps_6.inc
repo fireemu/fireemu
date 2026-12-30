@@ -880,21 +880,21 @@ static void test_ps_6_prepared_publication(void) {
   femu_ps_registry_t *reg = ps6_registry();
   femu_ps_message_t m = ps4_message("racing");
   femu_ps_prepared_t *prepared = NULL;
-  PS3_OK(femu_ps_prepare_publish(reg, ps2_s(PS6_T), &m, 1U, NULL, 100 * PS6_SEC, &prepared, &err));
+  PS3_OK(femu_ps_prepare_publish(reg, ps2_s(PS6_T), &m, 1U, NULL, FEMU_PS_USER_PUBLISH, 100 * PS6_SEC, &prepared, &err));
   PS3_OK(ps6_snapshot(reg, PS6_SNAP, PS6_SRC, 100, &err));
   /* The snapshot would miss the message: the commit is refused (state.rs:2227). */
   PS3_FAILS(femu_ps_commit_prepared(reg, prepared, 100 * PS6_SEC, NULL, &err), FEMU_PS_FAILED_PRECONDITION,
             "the Pub/Sub publication admission changed before commit");
   femu_ps_prepared_free(prepared);
   /* Prepared after the snapshot: the commit reaches it. */
-  PS3_OK(femu_ps_prepare_publish(reg, ps2_s(PS6_T), &m, 1U, NULL, 100 * PS6_SEC, &prepared, &err));
+  PS3_OK(femu_ps_prepare_publish(reg, ps2_s(PS6_T), &m, 1U, NULL, FEMU_PS_USER_PUBLISH, 100 * PS6_SEC, &prepared, &err));
   PS3_OK(femu_ps_commit_prepared(reg, prepared, 100 * PS6_SEC, NULL, &err));
   femu_ps_prepared_free(prepared);
   PS3_OK(ps3_create_sub(reg, PS6_RPL, PS6_T, &err));
   PS3_OK(femu_ps_seek_to_snapshot(reg, ps2_s(PS6_RPL), ps2_s(PS6_SNAP), ps6_at(100), &err));
   CHECK(ps6_pull_bodies(reg, PS6_RPL, 10U, ps6_at(100), "racing"));
   /* A label update changes the retained bytes: a publication prepared before it is refused too. */
-  PS3_OK(femu_ps_prepare_publish(reg, ps2_s(PS6_T), &m, 1U, NULL, 100 * PS6_SEC, &prepared, &err));
+  PS3_OK(femu_ps_prepare_publish(reg, ps2_s(PS6_T), &m, 1U, NULL, FEMU_PS_USER_PUBLISH, 100 * PS6_SEC, &prepared, &err));
   femu_ps_attr_t label = {ps2_s("k"), ps2_s("v")};
   PS3_OK(femu_ps_registry_update_snapshot(reg, ps2_s(PS6_SNAP), &label, 1U, 100 * PS6_SEC, NULL, &err));
   PS3_FAILS(femu_ps_commit_prepared(reg, prepared, 100 * PS6_SEC, NULL, &err), FEMU_PS_FAILED_PRECONDITION,

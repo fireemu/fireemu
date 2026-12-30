@@ -5214,7 +5214,7 @@ static bool rt_publish_schedule(femu_fn_runtime_t *rt, const femu_fn_def_t *def,
   femu_slice_t chosen = femu_slice_from_cstr(message_id);
   int64_t at = femu_fn_rt_clamp_instant(schedule.at.hi, schedule.at.lo);
   femu_ps_prepared_t *batch = NULL;
-  if (!femu_ps_prepare_publish(svc->reg, femu_slice_from_cstr(full), &message, 1U, &chosen, at, &batch, err))
+  if (!femu_ps_prepare_publish(svc->reg, femu_slice_from_cstr(full), &message, 1U, &chosen, FEMU_PS_USER_PUBLISH, at, &batch, err))
     return false;
   char time[40];
   femu_i128_t delivered = femu_vclock_sample(&rt->srv->clock, rt_mono_ns());
