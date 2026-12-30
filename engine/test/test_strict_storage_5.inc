@@ -8,6 +8,7 @@
    capability or a token. */
 
 #include "femu_storage_upload_type.h"
+#include "femu_storage_parity.h"
 #include "femu_storage_copy_empty.h"
 #include "femu_storage_metadata_plan.h"
 
@@ -509,6 +510,104 @@ static FEMU_TEST_NOINLINE void test_strict_storage5_terminal_chunks(void) {
  * `x-gupload-uploadid`, empty bodies, a cancel that says `cancelled` and the wrong-offset text; the emulator profile
  * keeps the official emulator's answers. */
 static FEMU_TEST_NOINLINE void test_strict_storage5_fb_recording(void) {
+  CHECK(femu_storage_v0_bad_chunk(true, false, 0U));
+  CHECK(femu_storage_v0_bad_chunk(true, false, 262143U));
+  CHECK(femu_storage_v0_bad_chunk(true, false, 262145U));
+  CHECK(!femu_storage_v0_bad_chunk(true, true, 0U));
+  CHECK(!femu_storage_v0_bad_chunk(false, false, 0U));
+  CHECK(femu_storage_select_generation(false, 0U));
+  CHECK(!femu_storage_select_generation(true, 0U));
+  CHECK(femu_storage_select_generation(true, 1U));
+  CHECK(!femu_storage_skip_key(false, false, 0));
+  CHECK(!femu_storage_skip_key(true, true, -1));
+  CHECK(femu_storage_skip_key(false, true, 0));
+  CHECK(!femu_storage_skip_key(false, true, 1));
+  CHECK(femu_storage_bad_rewrite(false, true, false, true));
+  CHECK(!femu_storage_bad_rewrite(false, false, false, false));
+  CHECK(!femu_storage_tag_matches(true, 3U, 1U, false, true));
+  CHECK(!femu_storage_tag_matches(true, 1U, 3U, false, true));
+  CHECK(femu_storage_tag_matches(false, 1U, 3U, false, true));
+  CHECK(femu_storage_tag_matches(true, 1U, 1U, false, true));
+  CHECK(!femu_storage_tag_matches(true, 1U, 1U, false, false));
+  CHECK(femu_storage_listing_cursor(true, 1U) == 1U);
+  CHECK(femu_storage_listing_cursor(false, 1U) == 0U);
+  FILE *matrix = fopen("verification/pict/StorageParity.tsv", "r");
+  char line[96];
+  CHECK(matrix != NULL);
+  if (matrix == NULL) return;
+  CHECK(fgets(line, sizeof(line), matrix) != NULL);
+  size_t rows = 0U;
+  while (fgets(line, sizeof(line), matrix)) {
+    unsigned strict, final;
+    size_t bytes;
+    CHECK(sscanf(line, "%u%u%zu", &strict, &final, &bytes) == 3 && bytes <= 524288U && bytes > 0U);
+    static char payload[524289];
+    memset(payload, 'a', bytes);
+    payload[bytes] = 0;
+    bool reject = strict && !final && bytes != 262144U && bytes != 524288U;
+    bool short_json = strict && !final && bytes < 262144U;
+    bool partial = strict && !final && (bytes == 262145U || bytes == 300000U);
+    s2_env_t s;
+    s5_open(&s, strict != 0, SS_ALLOW_ALL);
+    CHECK(s5_fb_start(&s, "matrix.bin", "{}") == 200U);
+    const char *fb = s5_session(&s, "x-goog-upload-url");
+    CHECK(s5_fb_command(&s, fb, final ? "upload, finalize" : "upload", "0", payload) == (reject ? 400U : 200U));
+    if (strict && !final && !reject) {
+      CHECK(s5_fb_command(&s, fb, "upload", bytes == 262144U ? "262144" : "524288", "x") == 400U);
+      CHECK(s5_fb_command(&s, fb, "query", NULL, "") == 200U);
+      CHECK(s2_header_is("x-goog-upload-size-received", bytes == 262144U ? "262144" : "524288"));
+    }
+    if (partial) {
+      if (bytes == 262145U)
+        CHECK(s2_body_is("The client sent 262145 bytes, which is not a multiple of the 262144 byte chunk granularity."));
+      CHECK(s5_fb_command(&s, fb, "query", NULL, "") == 200U);
+      CHECK(s2_header_is("x-goog-upload-status", "active"));
+      CHECK(s2_header_is("x-goog-upload-size-received", "262144"));
+      payload[262144] = 0;
+      CHECK(s5_fb_command(&s, fb, "upload", "262144", payload) == 200U);
+      payload[262144] = 'a';
+      CHECK(s5_fb_command(&s, fb, "query", NULL, "") == 200U);
+      CHECK(s2_header_is("x-goog-upload-size-received", "524288"));
+      CHECK(s5_fb_command(&s, fb, "upload, finalize", "524288", "z") == 200U);
+      CHECK(s2_header_is("x-goog-upload-status", "final"));
+    }
+    CHECK(s5_json_start(&s, "json.bin", "{}") == 200U);
+    const char *json = s5_session(&s, "location");
+    char range[64];
+    snprintf(range, sizeof(range), "bytes 0-%zu/%zu", bytes - 1U, partial && bytes == 262145U ? 300000U : bytes + (final ? 0U : 1U));
+    CHECK(s5_json_put(&s, json, range, payload) == (short_json ? 400U : final ? 200U : 308U));
+    if (partial) CHECK(s2_header_is("range", "bytes=0-262143"));
+    if (!final) CHECK(s5_json_put(&s, json, "bytes */*", "") == (short_json ? 400U : 308U));
+    if (partial) CHECK(s2_header_is("range", "bytes=0-262143"));
+    if (strict && !final && !reject) {
+      char cross[512];
+      CHECK(s5_json_start(&s, "invalidate.bin", "{}") == 200U);
+      json = s5_session(&s, "location");
+      snprintf(range, sizeof(range), "bytes 0-%zu/*", bytes - 1U);
+      CHECK(s5_json_put(&s, json, range, payload) == 308U);
+      snprintf(cross, sizeof(cross), "/v0/b/" SS_BUCKET "/o?%s", strstr(json, "upload_id="));
+      snprintf(range, sizeof(range), "bytes %zu-%zu/%zu", bytes, bytes, bytes + 2U);
+      CHECK(s5_json_put(&s, json, range, "x") == 400U);
+      size_t invalidated = 0U;
+      for (size_t i = 0; i < s.e.svc.upload_capacity; ++i) {
+        const femu_storage_upload_t *u = &s.e.svc.uploads[i];
+        if (u->state != FEMU_ST_UPLOAD_INVALIDATED) continue;
+        ++invalidated;
+        CHECK(!u->has_declared_total && u->declared_total == 0U && u->received == 0U);
+        CHECK(u->buf == NULL && u->cap == 0U && u->spill == NULL);
+      }
+      CHECK(invalidated == 1U);
+      CHECK(s5_json_put(&s, json, "bytes */*", "") == 400U);
+      CHECK(s5_fb_command(&s, cross, "query", NULL, "") == 400U);
+      CHECK(s2_header("x-goog-upload-status") == NULL && s2_header("x-goog-upload-size-received") == NULL);
+      CHECK(s5_fb_command(&s, cross, "upload", "0", "x") == 400U);
+      CHECK(s5_fb_command(&s, cross, "finalize", "0", "") == 400U);
+      CHECK(s5_req(&s, "DELETE", json, S5_NONE, "") == 400U && s2_body_is("Bad Request"));
+    }
+    s2_close(&s);
+    rows++;
+  }
+  CHECK(fclose(matrix) == 0 && rows == 24U);
   for (int strict = 1; strict >= 0; strict--) {
     s2_env_t s;
     s5_open(&s, strict != 0, SS_ALLOW_ALL);
@@ -545,10 +644,11 @@ static FEMU_TEST_NOINLINE void test_strict_storage5_fb_recording(void) {
       CHECK(s5_ct_is(S5_PLAIN));
     }
     /* A chunk at the right offset, then the query names what is held. */
-    CHECK(s5_fb_command(&s, session, "upload", "0", "abc") == 200U);
-    CHECK(s2_header_is("x-goog-upload-status", "active"));
+    CHECK(s5_fb_command(&s, session, "upload", "0", "abc") == (strict ? 400U : 200U));
+    if (strict) CHECK(s2_body_is("The client sent 3 bytes, which is not a multiple of the 262144 byte chunk granularity."));
     CHECK(s5_fb_command(&s, session, "query", NULL, "") == 200U);
-    CHECK(s2_header_is("x-goog-upload-size-received", "3"));
+    CHECK(s2_header_is("x-goog-upload-status", "active"));
+    CHECK(s2_header_is("x-goog-upload-size-received", strict ? "0" : "3"));
     CHECK(s5_req(&s, "POST", session, S5_HDRS({"x-goog-upload-protocol", "resumable"}, {"x-goog-upload-command", "cancel"}),
                  "") == 200U);
     CHECK((s2_header("x-goog-upload-status") != NULL) == (strict != 0));
@@ -620,8 +720,14 @@ static FEMU_TEST_NOINLINE void test_strict_storage5_finalized_status_check(void)
                S5_HDRS({"content-type", "application/json"}, {"x-upload-content-type", "application/pdf"}), "{}") ==
         200U);
   const char *session = s5_session(&s, "location");
-  CHECK(s5_json_put(&s, session, "bytes 0-2/6", "abc") == 308U);
-  CHECK(s5_json_put(&s, session, "bytes 3-5/6", "def") == 200U);
+  CHECK(s5_json_put(&s, session, "bytes 0-2/6", "abc") == 400U);
+  CHECK(s.e.svc.retained_upload_bytes == 0U);
+  CHECK(s5_json_put(&s, session, "bytes */*", "") == 400U);
+  CHECK(s2_body_is("Invalid request.  The number of bytes uploaded is required to be equal or greater than 262144, except for the final request (it's recommended to be the exact multiple of 262144).  The received request contained 3 bytes, which does not meet this requirement."));
+  CHECK(s5_req(&s, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=resumable&name=recovered.bin",
+               S5_HDRS({"content-type", "application/json"}, {"x-upload-content-type", "application/pdf"}), "{}") == 200U);
+  session = s5_session(&s, "location");
+  CHECK(s5_json_put(&s, session, "bytes 0-5/6", "abcdef") == 200U);
   char commit[4096];
   snprintf(commit, sizeof(commit), "%.*s", (int)g_s2.body.len, (const char *)g_s2.body.ptr);
   static const char *const k_ranges[] = {"bytes */6", "bytes */*"};
@@ -652,8 +758,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage5_checksum_ends_session(void) 
   /* JSON API: `gcs_resumable_put` answers a status query, a chunk and a cancel of a cancelled session with 499. */
   CHECK(s5_json_start(&s, "j.bin", k_wrong_md5) == 200U);
   const char *session = s5_session(&s, "location");
-  CHECK(s5_json_put(&s, session, "bytes 0-2/5", "hel") == 308U);
-  CHECK(s5_json_put(&s, session, "bytes 3-4/5", "lo") == 400U);
+  CHECK(s5_json_put(&s, session, "bytes 0-4/5", "hello") == 400U);
   CHECK(s2_body_has("checksum mismatch: md5 AAAAAAAAAAAAAAAAAAAAAA== declared, XUFAKrxLKna5cZ2REBfFkg== received"));
   CHECK(s5_json_put(&s, session, "bytes */5", "") == 499U);
   CHECK(s5_is_client_closed());
@@ -675,8 +780,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage5_checksum_ends_session(void) 
    * 400, and a cancel is accepted. */
   CHECK(s5_fb_start(&s, "f.bin", k_wrong_md5) == 200U);
   session = s5_session(&s, "x-goog-upload-url");
-  CHECK(s5_fb_command(&s, session, "upload", "0", "hello") == 200U);
-  CHECK(s5_fb_command(&s, session, "finalize", NULL, "") == 400U);
+  CHECK(s5_fb_command(&s, session, "upload, finalize", "0", "hello") == 400U);
   CHECK(s2_body_has("checksum mismatch: md5 AAAAAAAAAAAAAAAAAAAAAA== declared, XUFAKrxLKna5cZ2REBfFkg== received"));
   CHECK(s5_fb_command(&s, session, "query", NULL, "") == 200U);
   CHECK(s2_header_is("x-goog-upload-status", "cancelled"));
@@ -756,6 +860,15 @@ static bool s5_is_incomplete(size_t len) {
   return ok;
 }
 
+/* Seed sub-block digest boundaries and tiny quota fixtures through the emulator dialect.
+ * Restore the original profile before probing or finalizing the retained session. */
+#define S5_SEED_SHORT(env, expression) do { \
+  femu_profile_kind_t saved_kind = (env)->e.svc.profile.kind; \
+  (env)->e.svc.profile.kind = FEMU_PROFILE_EMULATOR; \
+  CHECK(expression); \
+  (env)->e.svc.profile.kind = saved_kind; \
+} while (0)
+
 /* A JSON API session's 308 carries the checksums of exactly the bytes held, whatever the chunking: cuts before, at
  * and after the MD5 block boundary (64) and its padding boundary (56), a status query between chunks (asked twice)
  * and the final object's checksums. The session keeps the running state, so each case must equal the digest of the
@@ -785,11 +898,14 @@ static FEMU_TEST_NOINLINE void test_strict_storage5_running_hashes(void) {
         size_t end = k_cuts[ci][k];
         char range[64];
         snprintf(range, sizeof(range), "bytes %zu-%zu/1000", at, end - 1U);
+        if (end < 1000U) s.e.svc.profile.kind = FEMU_PROFILE_EMULATOR;
         uint16_t status = s2_send_body(&s, S2_START, "PUT", session, S5_HDRS({"content-range", range}),
                                        (const char *)payload + at, end - at);
         at = end;
         if (end < 1000U) {
+          s.e.svc.profile.kind = FEMU_PROFILE_STRICT;
           CHECK(status == 308U);
+          CHECK(s5_json_put(&s, session, "bytes */*", "") == 308U);
           CHECK(s5_is_incomplete(end));
           /* A status query reports the same, any number of times, and changes nothing. */
           for (int again = 0; again < 2; again++) {
@@ -824,8 +940,9 @@ static FEMU_TEST_NOINLINE void test_strict_storage5_running_hashes(void) {
     CHECK(s2_header("range") == NULL);
     CHECK(s2_header("x-goog-running-hash") == NULL);
     CHECK(s2_header("x-range-md5") == NULL);
-    CHECK(s2_send_body(&s, S2_START, "PUT", session, S5_HDRS({"content-range", "bytes 0-63/1000"}),
+    S5_SEED_SHORT(&s, s2_send_body(&s, S2_START, "PUT", session, S5_HDRS({"content-range", "bytes 0-63/1000"}),
                        (const char *)payload, 64U) == 308U);
+    CHECK(s5_json_put(&s, session, "bytes */*", "") == 308U);
     CHECK(s2_header_is("range", "bytes=0-63"));
     CHECK((s2_header("x-goog-running-hash") != NULL) == (strict != 0));
     CHECK((s2_header("x-range-md5") != NULL) == (strict != 0));
@@ -855,10 +972,13 @@ static FEMU_TEST_NOINLINE void test_strict_storage5_running_hashes_dialects(void
       size_t end = which == 0U ? k_a[k] : k_b[k];
       char range[64];
       snprintf(range, sizeof(range), "bytes %zu-%zu/1000", at[which], end - 1U);
+      if (end < 1000U) s.e.svc.profile.kind = FEMU_PROFILE_EMULATOR;
       uint16_t status = s2_send_body(&s, S2_START, "PUT", sessions[which], S5_HDRS({"content-range", range}),
                                      (const char *)payload + at[which], end - at[which]);
       at[which] = end;
       if (end < 1000U) {
+        s.e.svc.profile.kind = FEMU_PROFILE_STRICT;
+        CHECK(status == 308U && s5_json_put(&s, sessions[which], "bytes */*", "") == 308U);
         CHECK(s5_is_incomplete(end));
       } else {
         CHECK(status == 200U);
@@ -877,8 +997,9 @@ static FEMU_TEST_NOINLINE void test_strict_storage5_running_hashes_dialects(void
       size_t first = round == 0 ? 129U : 65U;
       char range[64];
       snprintf(range, sizeof(range), "bytes 0-%zu/1000", first - 1U);
-      CHECK(s2_send_body(&s, S2_START, "PUT", slots[i], S5_HDRS({"content-range", range}), (const char *)payload,
+      S5_SEED_SHORT(&s, s2_send_body(&s, S2_START, "PUT", slots[i], S5_HDRS({"content-range", range}), (const char *)payload,
                          first) == 308U);
+      CHECK(s5_json_put(&s, slots[i], "bytes */*", "") == 308U);
       CHECK(s5_is_incomplete(first));
     }
     for (size_t i = 0U; i < 65U; i++) CHECK(s5_req(&s, "DELETE", slots[i], S5_NONE, "") == 499U);
@@ -893,13 +1014,15 @@ static FEMU_TEST_NOINLINE void test_strict_storage5_running_hashes_dialects(void
   char *amp = strchr(upload_id, '&');
   if (amp != NULL) *amp = '\0';
   const char *fb = s5_session(&s, "x-goog-upload-url");
-  CHECK(s2_send_body(&s, S2_START, "POST", fb, S5_HDRS({"x-goog-upload-command", "upload"}, {"x-goog-upload-offset", "0"}),
+  S5_SEED_SHORT(&s, s2_send_body(&s, S2_START, "POST", fb, S5_HDRS({"x-goog-upload-command", "upload"}, {"x-goog-upload-offset", "0"}),
                      (const char *)payload, 65U) == 200U);
   snprintf(target, sizeof(target), "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=resumable&upload_id=%s", upload_id);
   CHECK(s5_json_put(&s, target, "bytes */*", "") == 308U);
   CHECK(s5_is_incomplete(65U));
-  CHECK(s2_send_body(&s, S2_START, "PUT", target, S5_HDRS({"content-range", "bytes 65-499/1000"}),
-                     (const char *)payload + 65U, 435U) == 308U);
+  S5_SEED_SHORT(&s, s2_send_body(&s, S2_START, "POST", fb,
+                                  S5_HDRS({"x-goog-upload-command", "upload"}, {"x-goog-upload-offset", "65"}),
+                                  (const char *)payload + 65U, 435U) == 200U);
+  CHECK(s5_json_put(&s, target, "bytes */*", "") == 308U);
   CHECK(s5_is_incomplete(500U));
   s2_close(&s);
 }
@@ -948,7 +1071,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage5_finalizing_wrong_offset(void
     s5_open(&s, strict != 0, SS_ALLOW_ALL);
     CHECK(s5_fb_start(&s, "finalizing-offset.bin", "{}") == 200U);
     const char *session = s5_session(&s, "x-goog-upload-url");
-    CHECK(s5_fb_command(&s, session, "upload", "0", "ab") == 200U);
+    S5_SEED_SHORT(&s, s5_fb_command(&s, session, "upload", "0", "ab") == 200U);
     CHECK(s5_fb_command(&s, session, "upload, finalize", "5", "cd") == 400U);
     if (strict != 0) {
       CHECK(s2_body_is("Client uploaded to the wrong offset (5 instead of 2)."));
@@ -1117,6 +1240,57 @@ static FEMU_TEST_NOINLINE void test_strict_storage5_gcs_part_types(void) {
   }
   s2_env_t s;
   s5_open(&s, true, SS_ALLOW_ALL);
+  const char *route = "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=multipart&name=lf";
+  CHECK(s5_req(&s, "POST", route, S5_HDRS({"content-type", "multipart/related; boundary=b"}),
+               "--b\nContent-Type: application/json\n\n{}\n--b\nContent-Type: text/plain\n\nABC\r\n--b--") == 200U);
+  CHECK(s5_req(&s, "GET", "/storage/v1/b/" SS_BUCKET "/o/lf?alt=media", S5_NONE, "") == 200U && s2_body_is("ABC\r"));
+  CHECK(s5_req(&s, "GET", "/storage/v1/b/" SS_BUCKET "/o/lf", S5_HDRS({"if-match", "\"wrong\""}), "") == 412U);
+  CHECK(s5_req(&s, "GET", "/storage/v1/b/" SS_BUCKET "/o/lf", S5_HDRS({"if-match", "*"}), "") == 200U);
+  const femu_json_val_t *etag = s3_at(s3_body(&s), "etag");
+  CHECK(etag && etag->kind == FEMU_JSON_STRING && etag->u.str_val.len < 40U);
+  char weak[48];
+  snprintf(weak, sizeof(weak), "W/\"%.*s\"", (int)etag->u.str_val.len, (const char *)etag->u.str_val.ptr);
+  CHECK(s5_req(&s, "GET", "/storage/v1/b/" SS_BUCKET "/o/lf", S5_HDRS({"if-match", weak + 2}), "") == 200U);
+  CHECK(s5_req(&s, "GET", "/storage/v1/b/" SS_BUCKET "/o/lf", S5_HDRS({"if-match", weak}), "") == 412U);
+  CHECK(s5_req(&s, "GET", "/storage/v1/b/" SS_BUCKET "/o/lf",
+               S5_HDRS({"if-match", "\"wrong\""}, {"if-none-match", "*"}), "") == 412U);
+  CHECK(s5_req(&s, "GET", "/storage/v1/b/" SS_BUCKET "/o/lf", S5_HDRS({"if-none-match", weak}), "") == 304U);
+  CHECK(s5_req(&s, "GET", "/storage/v1/b/" SS_BUCKET "/o/lf", S5_HDRS({"if-none-match", "\"other\""}), "") == 200U);
+  CHECK(s5_req(&s, "GET", "/storage/v1/b/" SS_BUCKET "/o/lf?alt=media", S5_HDRS({"if-match", "\"wrong\""}), "") == 412U);
+  CHECK(s5_req(&s, "POST", route, S5_HDRS({"content-type", "multipart/related; boundary=b"}),
+               "--b\r\nContent-Type: application/json\r\n\r\n{}\r\n--b\r\nContent-Type: text/plain\r\n\r\nABC\r\r\n--b--") == 200U);
+  CHECK(s5_req(&s, "GET", "/storage/v1/b/" SS_BUCKET "/o/lf?alt=media", S5_NONE, "") == 200U && s2_body_is("ABC\r"));
+  CHECK(s5_req(&s, "POST", route, S5_HDRS({"content-type", "multipart/related; boundary=b"}),
+               "--b\r\nContent-Type: application/json\r\n\r\n{}\r\n--b\nContent-Type: text/plain\n\nABC\r\n--b--") == 200U);
+  CHECK(s5_req(&s, "GET", "/storage/v1/b/" SS_BUCKET "/o/lf?alt=media", S5_NONE, "") == 200U && s2_body_is("ABC\r"));
+  CHECK(s5_req(&s, "POST", route, S5_HDRS({"content-type", "multipart/related; boundary=b"}),
+               "--b\nContent-Type: application/json\n\n{}\n--b\r\nContent-Type: text/plain\r\n\r\nABC\r\n--b--") == 200U);
+  CHECK(s5_req(&s, "GET", "/storage/v1/b/" SS_BUCKET "/o/lf?alt=media", S5_NONE, "") == 200U && s2_body_is("ABC"));
+  s2_close(&s);
+  s5_open(&s, false, SS_ALLOW_ALL);
+  CHECK(s5_req(&s, "POST", route, S5_HDRS({"content-type", "multipart/related; boundary=b"}),
+               "--b\nContent-Type: application/json\n\n{}\n--b\nContent-Type: text/plain\n\nABC\r\n--b--") == 200U);
+  CHECK(s5_req(&s, "GET", "/storage/v1/b/" SS_BUCKET "/o/lf?alt=media", S5_NONE, "") == 200U && s2_body_is("ABC"));
+  CHECK(s5_req(&s, "POST", "/storage/v1/b/" SS_BUCKET "/o/lf/rewriteTo/b/" SS_BUCKET "/o/lenient?rewriteToken=bad", S5_NONE, "{}") == 200U);
+  s2_close(&s);
+  s5_open(&s, true, SS_ALLOW_ALL);
+  (void)s3_upload(&s, "lf", "data");
+  CHECK(s5_req(&s, "POST", "/storage/v1/b/" SS_BUCKET "/o/lf/copyTo/b/" SS_BUCKET "/o/other?rewriteToken=bad", S5_NONE, "{}") == 200U);
+#define S5_REWRITE "/storage/v1/b/" SS_BUCKET "/o/lf/rewriteTo/b/" SS_BUCKET "/o/copy?"
+  CHECK(s5_req(&s, "POST", S5_REWRITE "maxBytesRewrittenPerCall=bad", S5_NONE, "{}") == 400U);
+  CHECK(s5_req(&s, "POST", S5_REWRITE "rewriteToken=bad", S5_NONE, "{}") == 400U);
+  CHECK(s5_req(&s, "POST", S5_REWRITE "maxBytesRewrittenPerCall=0", S5_NONE, "{}") == 400U);
+  CHECK(s5_req(&s, "POST", S5_REWRITE "maxBytesRewrittenPerCall=1048577", S5_NONE, "{}") == 400U);
+  CHECK(s5_req(&s, "GET", "/storage/v1/b/" SS_BUCKET "/o/copy", S5_NONE, "") == 404U);
+  CHECK(s5_req(&s, "POST", S5_REWRITE "maxBytesRewrittenPerCall=1048576", S5_NONE, "{}") == 200U);
+  CHECK(s5_req(&s, "POST", S5_REWRITE "maxBytesRewrittenPerCall=2097152", S5_NONE, "{}") == 200U);
+#define S5_PAD "x&x&x&x&x&x&x&x&x&x&x&x&x&x&x&x&x&x&x&x&x&x&x&x&x&x&x&x&x&x&x&x&"
+  CHECK(s5_req(&s, "POST", S5_REWRITE "maxBytesRewrittenPerCall=9223372036854775808", S5_NONE, "{}") == 400U);
+  CHECK(s5_req(&s, "POST", S5_REWRITE "maxBytesRewrittenPerCall=bad&" S5_PAD "maxBytesRewrittenPerCall=1048576&sourceGeneration=0", S5_NONE, "{}") == 200U);
+  CHECK(s5_req(&s, "POST", S5_REWRITE S5_PAD "rewriteToken=bad", S5_NONE, "{}") == 400U);
+  CHECK(s5_req(&s, "GET", "/storage/v1/b/" SS_BUCKET "/o/lf?softDeleted=true&" S5_PAD "softDeleted=false", S5_NONE, "") == 200U);
+#undef S5_PAD
+#undef S5_REWRITE
   FILE *table = fopen("verification/pict/storage-gcs-part-types.tsv", "r");
   char line[96], body[256];
   CHECK(table && fgets(line, sizeof(line), table));
@@ -1540,7 +1714,7 @@ static const char *s5_session_in(s2_env_t *s, bool json, int phase) {
       CHECK(s5_json_put(s, session, "bytes 0-3/4", "abcd") == 200U);
       return session;
     }
-    CHECK(s5_json_put(s, session, "bytes 0-1/4", "ab") == 308U);
+    S5_SEED_SHORT(s, s5_json_put(s, session, "bytes 0-1/4", "ab") == 308U);
     if (phase == S5_CANCELLED) CHECK(s5_req(s, "DELETE", session, S5_NONE, "") == 499U);
     if (phase == S5_MISMATCHED) CHECK(s5_json_put(s, session, "bytes 2-3/4", "cd") == 400U);
     return session;
@@ -1554,7 +1728,7 @@ static const char *s5_session_in(s2_env_t *s, bool json, int phase) {
   if (phase == S5_FINAL) CHECK(s5_fb_as(s, false, session, "upload, finalize", "0", "abcd") == 200U);
   if (phase == S5_DENIED) CHECK(s5_fb_as(s, true, session, "upload, finalize", "0", "abcd") == 403U);
   if (phase == S5_ACTIVE || phase == S5_CANCELLED || phase == S5_MISMATCHED) {
-    CHECK(s5_fb_as(s, false, session, "upload", "0", "ab") == 200U);
+    S5_SEED_SHORT(s, s5_fb_as(s, false, session, "upload", "0", "ab") == 200U);
   }
   if (phase == S5_CANCELLED) CHECK(s5_fb_as(s, false, session, "cancel", NULL, "") == 200U);
   if (phase == S5_MISMATCHED) CHECK(s5_fb_as(s, false, session, "finalize", NULL, "") == 400U);
@@ -1582,7 +1756,7 @@ static uint16_t s5_session_command(s2_env_t *s, bool json, int phase, const char
 }
 
 static uint16_t s5_session_expected(bool strict, bool json, int phase, int command) {
-  (void)strict; /* Both profiles answer every cell alike. */
+  if (strict && phase == S5_ACTIVE && (command == S5_CHUNK || (json && command == S5_CHUNK_FINALIZE))) return 400U;
   if (phase == S5_MISSING) return 404U;
   if (json) {
     if (phase == S5_CANCELLED || phase == S5_MISMATCHED) return 499U;

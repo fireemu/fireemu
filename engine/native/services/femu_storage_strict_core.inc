@@ -1960,10 +1960,17 @@ static femu_storage_upload_t *se_find_session_anywhere(se_ctx_t *c, bool gcs, fe
   return NULL;
 }
 
-static bool se_ac_may_continue(se_ctx_t *c, const femu_storage_upload_t *u) {
-  if (femu_appcheck_storage_may_continue(&c->ac, u->ac_bound, u->ac_app_id, u->ac_epoch)) return true;
-  (void)femu_appcheck_storage_foreign_session(c->ac_gcs, c->arena, c->status, c->reason, c->ct, c->body);
-  return false;
+static bool se_ac_may_continue(se_ctx_t *c, const femu_storage_upload_t *u, bool json_put) {
+  if (!femu_appcheck_storage_may_continue(&c->ac, u->ac_bound, u->ac_app_id, u->ac_epoch)) {
+    (void)femu_appcheck_storage_foreign_session(c->ac_gcs, c->arena, c->status, c->reason, c->ct, c->body);
+    return false;
+  }
+  /* JSON PUT replays the original chunk error. Other commands cannot use the session. */
+  if (!json_put && u->state == FEMU_ST_UPLOAD_INVALIDATED) {
+    (void)se_plain_status(c, 400U);
+    return false;
+  }
+  return true;
 }
 
 static bool se_principal(se_ctx_t *c, bool gcs) {

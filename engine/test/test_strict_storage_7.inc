@@ -447,7 +447,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage7_quota_fb_resumable(void) {
     CHECK(s7_fb_put(&s, "a.bin", "12345") == 200U);
     CHECK(s5_fb_start(&s, "f.bin", "{}") == 200U);
     const char *session = s5_session(&s, "x-goog-upload-url");
-    CHECK(s5_fb_command(&s, session, "upload", "0", "ab") == 200U);
+    S5_SEED_SHORT(&s, s5_fb_command(&s, session, "upload", "0", "ab") == 200U);
     CHECK(s5_fb_command(&s, session, "upload, finalize", "2", "cd") == 402U);
     CHECK(s7_fb_refused_in(&s));
     CHECK(s5_fb_command(&s, session, "query", "0", "") == 200U);
@@ -478,7 +478,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage7_quota_json_resumable(void) {
     CHECK(s7_fb_put(&s, "a.bin", "12345") == 200U);
     CHECK(s5_json_start(&s, "g.bin", "{}") == 200U);
     const char *session = s5_session(&s, "location");
-    CHECK(s5_json_put(&s, session, "bytes 0-1/*", "ab") == 308U);
+    S5_SEED_SHORT(&s, s5_json_put(&s, session, "bytes 0-1/*", "ab") == 308U);
     CHECK(s5_json_put(&s, session, "bytes 2-3/4", "cd") == 402U);
     CHECK(s7_json_refused(&s));
     CHECK(s5_json_put(&s, session, "bytes */*", "") == 308U);
@@ -495,7 +495,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage7_quota_json_resumable(void) {
     CHECK(s7_total(&s) == 4U);
     CHECK(s5_json_start(&s, "probe.bin", "{}") == 200U);
     session = s5_session(&s, "location");
-    CHECK(s5_json_put(&s, session, "bytes 0-4/*", "hello") == 308U);
+    S5_SEED_SHORT(&s, s5_json_put(&s, session, "bytes 0-4/*", "hello") == 308U);
     CHECK(s5_json_put(&s, session, "bytes */5", "") == 402U);
     CHECK(s7_delete(&s, SS_BUCKET, "g.bin") == 204U);
     CHECK(s5_json_put(&s, session, "bytes */5", "") == 200U);
@@ -517,7 +517,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage7_quota_finalize_only(void) {
     CHECK(s7_fb_put(&s, "a.bin", "12345") == 200U);
     CHECK(s5_fb_start(&s, "f.bin", "{}") == 200U);
     const char *session = s5_session(&s, "x-goog-upload-url");
-    CHECK(s5_fb_command(&s, session, "upload", "0", "ab") == 200U);
+    S5_SEED_SHORT(&s, s5_fb_command(&s, session, "upload", "0", "ab") == 200U);
     CHECK(s5_fb_command(&s, session, "finalize", "0", "") == 402U && s7_fb_refused_in(&s));
     CHECK(s5_fb_command(&s, session, "query", "0", "") == 200U);
     CHECK(strcmp(s2_header("x-goog-upload-size-received"), "2") == 0);
@@ -531,7 +531,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage7_quota_finalize_only(void) {
     /* Refused, then cancelled. */
     CHECK(s5_fb_start(&s, "g.bin", "{}") == 200U);
     session = s5_session(&s, "x-goog-upload-url");
-    CHECK(s5_fb_command(&s, session, "upload", "0", "abcd") == 200U);
+    S5_SEED_SHORT(&s, s5_fb_command(&s, session, "upload", "0", "abcd") == 200U);
     CHECK(s5_fb_command(&s, session, "finalize", "0", "") == 402U);
     CHECK(s5_fb_command(&s, session, "cancel", "0", "") == 200U);
     CHECK(s5_fb_command(&s, session, "query", "0", "") == 200U);
@@ -724,7 +724,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage7_data_port_finalize_memory(vo
       static const char *const k_fb_final[] = {"x-goog-upload-command", "upload, finalize", "x-goog-upload-offset", "2", NULL};
       static const char *const k_json_first[] = {"content-range", "bytes 0-1/*", NULL};
       static const char *const k_json_last[] = {"content-range", "bytes 2-3/4", NULL};
-      CHECK(s7_data(&s, json != 0 ? "PUT" : "POST", session, json != 0 ? k_json_first : k_fb_upload, "ab") ==
+      S5_SEED_SHORT(&s, s7_data(&s, json != 0 ? "PUT" : "POST", session, json != 0 ? k_json_first : k_fb_upload, "ab") ==
             (json != 0 ? 308U : 200U));
       femu_arena_t saved = s.e.arena;
       femu_arena_t small;
@@ -797,7 +797,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage7_cancelled_query(void) {
     s5_open(&s, strict != 0, SS_ALLOW_ALL);
     CHECK(s5_fb_start(&s, "c.bin", "{}") == 200U);
     const char *session = s5_session(&s, "x-goog-upload-url");
-    CHECK(s5_fb_as(&s, false, session, "upload", "0", "abc") == 200U);
+    S5_SEED_SHORT(&s, s5_fb_as(&s, false, session, "upload", "0", "abc") == 200U);
     CHECK(s5_fb_as(&s, false, session, "cancel", NULL, "") == 200U);
     CHECK(s5_fb_as(&s, false, session, "query", NULL, "") == 200U);
     CHECK(s2_header_is("x-goog-upload-status", "cancelled"));
@@ -882,7 +882,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage7_quota_matrix(void) {
         if (size == 3) {
           st = s5_fb_command(&s, session, "upload, finalize", "0", "");
         } else {
-          CHECK(s5_fb_command(&s, session, "upload", "0", "wx") == 200U);
+          S5_SEED_SHORT(&s, s5_fb_command(&s, session, "upload", "0", "wx") == 200U);
           st = s5_fb_command(&s, session, "upload, finalize", "2", "yz");
         }
         break;
@@ -894,7 +894,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage7_quota_matrix(void) {
         if (size == 3) {
           st = s5_json_put(&s, session, "bytes 0-*/*", "");
         } else {
-          CHECK(s5_json_put(&s, session, "bytes 0-1/*", "wx") == 308U);
+          S5_SEED_SHORT(&s, s5_json_put(&s, session, "bytes 0-1/*", "wx") == 308U);
           st = s5_json_put(&s, session, "bytes 2-3/4", "yz");
         }
         break;

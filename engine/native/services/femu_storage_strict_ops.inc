@@ -28,11 +28,12 @@ static bool se_found_push(femu_arena_t *arena, se_found_list_t *l, se_found_t f)
 }
 
 /* The filters of a strict listing: the prefix, the offsets (`startOffset` inclusive, `endOffset` exclusive) and the
- * glob, all on object names. */
+ * glob, which may also match a folded prefix. */
 typedef struct {
   femu_slice_t prefix;
   bool has_start, has_end;
   femu_slice_t start, end;
+  femu_slice_t delimiter;
   femu_st_glob_t *glob;
 } se_list_filter_t;
 
@@ -42,7 +43,9 @@ static bool se_list_filter_accepts(se_list_filter_t *f, femu_slice_t name) {
                                f->has_end ? femu_slice_cmp(name, f->end) : 0)) {
     return false;
   }
-  return f->glob == NULL || femu_st_glob_matches(f->glob, name);
+  if (f->glob == NULL) return true;
+  femu_slice_t folded = se_fold(name, f->prefix, f->delimiter);
+  return femu_st_glob_matches(f->glob, folded.ptr != NULL ? folded : name);
 }
 
 typedef struct {
@@ -134,7 +137,7 @@ static bool se_strict_list_options(se_ctx_t *c, const se_list_query_t *q, femu_s
 }
 
 /* A versions listing in either profile orders entries by name then generation and uses typed cursor tokens.
- * Strict filters names by offsets and glob before folding. A trailing delimiter marker shares the first slot with its prefix. */
+ * Strict checks offsets on names and the glob on names and common prefixes. A trailing delimiter marker shares the first slot with its prefix. */
 static bool se_gcs_list_scan(se_ctx_t *c, femu_slice_t bucket, bool versions, const se_list_query_t *q) {
   femu_slice_t prefix = femu_slice_from_cstr(""), delimiter = femu_slice_from_cstr(""), token = femu_slice_from_cstr(""), pattern;
   (void)se_list_param(q, "prefix", &prefix);
@@ -142,9 +145,15 @@ static bool se_gcs_list_scan(se_ctx_t *c, femu_slice_t bucket, bool versions, co
   bool trailing = false;
   pattern = femu_slice_from_bytes(NULL, 0U);
   if (c->strict && !se_strict_list_options(c, q, delimiter, &trailing, &pattern)) return true;
+  femu_slice_t option;
+  bool folders = se_list_param(q, "includeFoldersAsPrefixes", &option) && ascii_ieq_cstr(option, "true");
+  if (c->strict && femu_storage_bad_folders(folders, se_is(delimiter, "/")))
+    return se_gcs_err(c, 400U, femu_slice_from_cstr("Invalid argument."), "invalid");
+  bool soft = se_list_param(q, "softDeleted", &option) && ascii_ieq_cstr(option, "true");
+  if (c->strict && soft && versions) return se_gcs_err(c, 400U, femu_slice_from_cstr("Invalid argument."), "invalid");
   uint64_t max = se_page_size(q);
   /* Production's `maxResults=0`: the bare kind. */
-  if (max == 0ULL && c->strict) {
+  if ((soft || max == 0ULL) && c->strict) {
     return se_reply(c, 200U, SE_CT_JSON_GOOGLE, femu_slice_from_cstr("{\n  \"kind\": \"storage#objects\"\n}\n"));
   }
   bool has_token = se_list_param(q, "pageToken", &token) && token.len > 0U;
@@ -156,6 +165,7 @@ static bool se_gcs_list_scan(se_ctx_t *c, femu_slice_t bucket, bool versions, co
   se_list_filter_t filter;
   memset(&filter, 0, sizeof(filter));
   filter.prefix = prefix;
+  filter.delimiter = delimiter;
   filter.has_start = c->strict && se_list_param(q, "startOffset", &filter.start) && filter.start.len > 0U;
   filter.has_end = c->strict && se_list_param(q, "endOffset", &filter.end) && filter.end.len > 0U;
   femu_st_glob_t glob;
@@ -179,9 +189,6 @@ static bool se_gcs_list_scan(se_ctx_t *c, femu_slice_t bucket, bool versions, co
       femu_utf8_step(cursor.name.ptr, cursor.name.len, prefix.len) != 0U) {
     last_prefix = se_fold(cursor.name, prefix, delimiter);
   }
-  bool in_prefix = has_token && token.len >= prefix.len && memcmp(token.ptr, prefix.ptr, prefix.len) == 0;
-  bool by_name;
-  bool resume = femu_storage_glob_cursor(versions, has_token, filter.glob != NULL, in_prefix, &by_name);
   while (li < live.count || oi < old.count) {
     se_found_t f;
     int order = oi < old.count && li < live.count ? femu_slice_cmp(old.items[oi].name, live.items[li].name) : 0;
@@ -208,8 +215,7 @@ static bool se_gcs_list_scan(se_ctx_t *c, femu_slice_t bucket, bool versions, co
     bool emit_prefix, marker;
     if (!femu_storage_marker_slot(folded.ptr != NULL, trailing, f.name.len == folded.len, seen, &emit_prefix, &marker)) continue;
     se_gcs_scan_entry_t e = {folded.ptr != NULL ? folded : f.name, emit_prefix, marker, f.generation, f.noncurrent};
-    /* glob_scan starts at the original name. Only accepted entries contribute to last_prefix. */
-    if (resume && femu_slice_cmp(by_name ? f.name : e.key, token) < 0) continue;
+    if (femu_storage_skip_key(versions, has_token, femu_slice_cmp(e.key, token))) continue;
     last_prefix = folded;
     entries[count++] = e;
     if ((uint64_t)count > max) break;
@@ -220,7 +226,7 @@ static bool se_gcs_list_scan(se_ctx_t *c, femu_slice_t bucket, bool versions, co
   (void)femu_sbuf_puts(&b, "{\"kind\":\"storage#objects\"");
   if (count > shown) {
     const se_gcs_scan_entry_t *next = &entries[shown];
-    femu_slice_t t = next->key;
+    femu_slice_t t = entries[femu_storage_listing_cursor(versions, shown)].key;
     femu_st_version_cursor_t nc = {next->is_prefix, next->key, next->generation};
     if (versions && !femu_st_version_cursor_format(&nc, c->arena, &t)) return se_oom(c);
     (void)femu_sbuf_puts(&b, ",\"nextPageToken\":");
@@ -781,7 +787,7 @@ static bool se_fb_resumable(se_ctx_t *c, femu_slice_t bucket, bool has_name, fem
   if (!femu_svc_get_qparam(c->qp, "upload_id", &id)) return se_plain_status(c, 400U);
   femu_storage_upload_t *u = se_find_session(c, false, id, bucket);
   if (u == NULL) return se_plain_status(c, 404U);
-  if (!se_ac_may_continue(c, u)) return true;
+  if (!se_ac_may_continue(c, u, false)) return true;
 
   if (se_has_command(command, "query")) {
     bool granularity, size;
@@ -834,8 +840,13 @@ static bool se_fb_resumable(se_ctx_t *c, femu_slice_t bucket, bool has_name, fem
       }
       return se_fb_err(c, 400U, se_fmt(c, "upload offset mismatch, expected %zu", u->received));
     }
-    upload_append_result_t appended = se_session_append(c, u, c->req->body, &mark);
+    /* Batch 23: even a granularity error acknowledges complete blocks. */
+    femu_slice_t chunk = c->req->body;
+    chunk.len = femu_storage_chunk_prefix(c->strict, finalizing, chunk.len);
+    upload_append_result_t appended = se_session_append(c, u, chunk, &mark);
     if (appended != UPLOAD_APPENDED) return se_append_refusal(c, u, appended);
+    if (femu_storage_v0_bad_chunk(c->strict, finalizing, c->req->body.len))
+      return se_reply(c, 400U, SE_CT_PLAIN, se_fmt(c, "The client sent %zu bytes, which is not a multiple of the 262144 byte chunk granularity.", c->req->body.len));
   }
   if (!finalizing) {
     se_hdr_out(c, "x-goog-upload-status", femu_slice_from_cstr("active"));
@@ -1657,14 +1668,25 @@ static bool se_gcs_object_strict(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
   if (get) {
     if (!se_generation_param(c, &has_gen, &gen)) return true;
     /* A generation by number may be a noncurrent one of a versioned bucket (reference `gcs_object` GET). */
+    has_gen = has_gen && femu_storage_select_generation(c->strict, gen);
     if (has_gen && !se_load(c, true, gen, bucket, name, &m, &found)) return se_oom(c);
+    femu_slice_t soft;
+    if (c->req->query_raw.len != 0U) {
+      femu_st_query_t all;
+      if (!femu_storage_query_occurrences(c->req->query_raw, c->arena, &all)) return se_oom(c);
+      se_list_query_t query = {all.names, all.values, all.count};
+      if (se_list_param(&query, "softDeleted", &soft) && ascii_ieq_cstr(soft, "true")) found = false;
+    }
     uint32_t reply = femu_storage_object_reply(found, get, media, c->strict);
     if (reply == 1U || reply == 2U) return se_gcs_no_such_object(c, bucket, name, reply == 2U);
     if (!se_preconditions(c, "if", &pre)) return true;
     se_pre_outcome_t outcome = se_pre_check(&pre, &m);
     if (outcome != SE_PRE_OK) return se_pre_refuse(c, outcome, media);
     femu_slice_t validators;
-    if (se_hdr(c, "if-none-match", &validators)) {
+    for (unsigned pass = 0U; pass < 2U; pass++) {
+      bool required = pass == 0U;
+      if (!se_hdr(c, required ? "if-match" : "if-none-match", &validators)) continue;
+      bool matched = false;
       char encoded[40];
       size_t n = femu_storage_production_etag(m.generation, m.metageneration, encoded, sizeof(encoded));
       femu_slice_t tag = femu_slice_from_bytes((const uint8_t *)encoded, n);
@@ -1680,12 +1702,15 @@ static bool se_gcs_object_strict(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
         femu_slice_t item = femu_slice_from_bytes(validators.ptr + lo, hi - lo);
         size_t skip = femu_storage_validator_prefix(item.ptr, item.len);
         femu_slice_t value = femu_slice_from_bytes(item.ptr + skip, item.len - skip - (skip != 0U));
-        if (se_is(item, "*") || femu_slice_eq(value, opaque)) {
+        if (femu_storage_tag_matches(required, prefix, skip, se_is(item, "*"), femu_slice_eq(value, opaque))) {
+          matched = true;
+          if (required) break;
           se_hdr_made(c, "etag", femu_svc_arena_dup(c->arena, tag));
           return se_pre_refuse(c, SE_PRE_NOT_MODIFIED, media);
         }
         if (!femu_storage_delimiter_next(end, validators.len, &at)) break;
       }
+      if (required && !matched) return se_pre_refuse(c, SE_PRE_FAILED, media);
     }
     return reply == 5U ? se_send_media_as(c, &m, SE_MEDIA_GCS, false) : se_reply_gcs_object(c, &m);
   }
@@ -1693,6 +1718,7 @@ static bool se_gcs_object_strict(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
   if (!se_generation_param(c, &has_gen, &gen)) return true;
   /* A generation names one version, live or noncurrent (`patch_target`, the DELETE selector); an unknown one is not
    * found. */
+  has_gen = has_gen && femu_storage_select_generation(c->strict, gen);
   if (has_gen && !se_load(c, true, gen, bucket, name, &m, &found)) return se_oom(c);
   if (!found) return se_gcs_no_such_object(c, bucket, name, false);
   se_pre_outcome_t outcome = se_pre_check(&pre, &m);
@@ -1785,12 +1811,9 @@ static const femu_slice_t *se_copy_source_value(const femu_st_query_t *query) {
   return NULL;
 }
 
-static bool se_copy_source_generation(se_ctx_t *c, bool *has, uint64_t *generation) {
+static bool se_copy_source_generation(se_ctx_t *c, const femu_st_query_t *query, bool *has, uint64_t *generation) {
   *has = false;
-  if (c->req->query_raw.len == 0U) return true;
-  femu_st_query_t query;
-  if (!femu_storage_query_occurrences(c->req->query_raw, c->arena, &query)) return se_oom(c) && false;
-  const femu_slice_t *value = se_copy_source_value(&query);
+  const femu_slice_t *value = se_copy_source_value(query);
   if (value == NULL) return true;
   *has = true;
   if (femu_storage_plus_decimal(value->ptr, 0U, value->len, UINT64_MAX, generation)) return true;
@@ -1806,11 +1829,24 @@ static bool se_gcs_copy(se_ctx_t *c,
                         femu_slice_t dst_bucket,
                         femu_slice_t dst_name,
                         bool rewrite) {
+  if (se_copy_crosses_projects_refused(c, src_bucket, dst_bucket)) return true;
+  femu_st_query_t all = {0};
+  if (c->req->query_raw.len && !femu_storage_query_occurrences(c->req->query_raw, c->arena, &all)) return se_oom(c);
+  if (c->strict && rewrite) {
+    se_list_query_t query = {all.names, all.values, all.count};
+    femu_slice_t raw;
+    uint64_t limit = 0U;
+    /* Single-call rewrites never issue continuation tokens. */
+    bool token = se_list_param(&query, "rewriteToken", &raw);
+    bool supplied = se_list_param(&query, "maxBytesRewrittenPerCall", &raw);
+    bool parsed = supplied && femu_svc_parse_u64_strict(raw, &limit);
+    if (femu_storage_bad_rewrite(token, supplied, parsed, femu_storage_rewrite_limit(limit)))
+      return se_gcs_err(c, 400U, femu_slice_from_cstr("Invalid argument."), "invalid");
+  }
   se_obj_meta_t src, dst;
   bool found = false, has_source_gen = false;
   uint64_t source_gen = 0ULL;
   femu_slice_t ct;
-  if (se_copy_crosses_projects_refused(c, src_bucket, dst_bucket)) return true;
   /* Production answers a copyTo with no body and the recorded `text/plain` type 400 `Parse Error` (reference
    * `gcs_copy`, V4-MD-copy); the official emulator copies. */
   if (femu_storage_copy_empty(c->strict, rewrite, c->req->body.len) && se_fwd(c, "content-type", &ct) && se_is_recorded_text_plain(ct)) {
@@ -1820,8 +1856,9 @@ static bool se_gcs_copy(se_ctx_t *c,
    * (reference `gcs_copy`: `precondition_named(.., "ifSource")`, `precondition`); the official emulator reads none. */
   se_pre_t source_pre, dst_pre;
   if (!se_preconditions(c, "ifSource", &source_pre) || !se_preconditions(c, "if", &dst_pre)) return true;
-  if (!se_copy_source_generation(c, &has_source_gen, &source_gen)) return true;
+  if (!se_copy_source_generation(c, &all, &has_source_gen, &source_gen)) return true;
   /* The source may be a noncurrent generation: restoring an old generation is a copy of it over the live name. */
+  has_source_gen = has_source_gen && femu_storage_select_generation(c->strict, source_gen);
   if (!se_load(c, has_source_gen, source_gen, src_bucket, src_name, &src, &found)) {
     return se_oom(c);
   }
@@ -2348,7 +2385,8 @@ static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
   bool own_bucket = u != NULL;
   if (!own_bucket) u = se_find_session_anywhere(c, true, id);
   if (u == NULL) return se_plain_status(c, 404U);
-  if (!se_ac_may_continue(c, u)) return true;
+  if (!se_ac_may_continue(c, u, true)) return true;
+  if (u->state == FEMU_ST_UPLOAD_INVALIDATED) goto bad_chunk;
   femu_slice_t range = femu_slice_from_cstr("");
   bool has_range = se_hdr(c, "content-range", &range);
   bool probe = false, star_zero = false, has_total = false;
@@ -2420,15 +2458,24 @@ static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
     if (refusal == 400U) {
       return se_gcs_err(c, 400U, size_mismatch, "invalid");
     }
+  }
+  bool finalize = probe_finalize || femu_storage_end_upload(has_range, open_ended, has_total, end, total);
+  if (femu_storage_json_bad_chunk(c->strict, finalize, c->req->body.len)) {
+    u->rejected_chunk_bytes = c->req->body.len;
+    se_close_session(c, u, FEMU_ST_UPLOAD_INVALIDATED);
+    u->received = 0U;
+    goto bad_chunk;
+  }
+  if (has_total) {
     u->has_declared_total = true;
     u->declared_total = total;
   }
-  bool finalize = probe_finalize || femu_storage_end_upload(has_range, open_ended, has_total, end, total);
   /* Retries may cover retained bytes. Only the unseen suffix can affect the object or its digests. */
-  size_t overlap = (size_t)femu_storage_replay_prefix((uint64_t)u->received, start, (uint64_t)c->req->body.len);
+  size_t prefix = femu_storage_chunk_prefix(c->strict, finalize, c->req->body.len);
+  size_t overlap = (size_t)femu_storage_replay_prefix((uint64_t)u->received, start, (uint64_t)prefix);
   femu_slice_t chunk = femu_slice_from_bytes(NULL, 0U);
-  if (overlap < c->req->body.len) {
-    chunk = femu_slice_from_bytes(c->req->body.ptr + overlap, c->req->body.len - overlap);
+  if (overlap < prefix) {
+    chunk = femu_slice_from_bytes(c->req->body.ptr + overlap, prefix - overlap);
   }
   uint64_t declared_next;
   if (chunk.len > 0U && u->has_declared_total &&
@@ -2460,6 +2507,12 @@ static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
   }
   se_session_rollback(c, u, &mark);
   return true;
+
+bad_chunk:
+  return se_reply(c, 400U, SE_CT_PLAIN,
+                    se_fmt(c, "Invalid request.  The number of bytes uploaded is required to be equal or greater than 262144, "
+                              "except for the final request (it's recommended to be the exact multiple of 262144).  "
+                              "The received request contained %zu bytes, which does not meet this requirement.", u->rejected_chunk_bytes));
 }
 
 static bool se_gcs_start_resumable(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, femu_slice_t content_type,
@@ -2507,7 +2560,7 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
   if (route == 1U) {
     femu_storage_upload_t *u = se_find_session(c, true, id, bucket);
     if (u == NULL) return se_plain_status(c, 404U);
-    if (!se_ac_may_continue(c, u)) return true;
+    if (!se_ac_may_continue(c, u, false)) return true;
     /* A session that finished is not cancelled (reference `cancel_upload`: `UploadFinalized`); a cancelled one
      * answers the 499 again. */
     uint32_t cancel = femu_storage_cancel_step(u->state);

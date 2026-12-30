@@ -45,6 +45,7 @@
 #include "femu_storage_boundary_scan.h"
 #include "femu_storage_path_scan.h"
 #include "femu_storage_part_split.h"
+#include "femu_storage_parity.h"
 #include "femu_storage_inflate_plan.h"
 #include "femu_storage_bucket_place.h"
 #include "femu_storage_form_scan.h"
@@ -56,7 +57,6 @@
 #include "femu_storage_versions.h"
 #include "femu_storage_glob.h"
 #include "femu_storage_pal.h"
-#include "femu_storage_glob_cursor.h"
 #include "femu_storage_marker_pal.h"
 #include "femu_storage_upload_type.h"
 #include "femu_storage_event.h"
@@ -95,7 +95,7 @@ _Static_assert(FEMU_JSON_NULL == 0 && FEMU_JSON_BOOL == 1 && FEMU_JSON_INT64 == 
                FEMU_JSON_OBJECT == 6, "Storage metadata JSON kinds");
 
 _Static_assert(FEMU_ST_UPLOAD_FREE == 0 && FEMU_ST_UPLOAD_ACTIVE == 1 && FEMU_ST_UPLOAD_FINAL == 2 &&
-               FEMU_ST_UPLOAD_CANCELLED == 3 && FEMU_ST_UPLOAD_DENIED == 4, "Storage upload state codes");
+               FEMU_ST_UPLOAD_CANCELLED == 3 && FEMU_ST_UPLOAD_DENIED == 4 && FEMU_ST_UPLOAD_INVALIDATED == 5, "Storage upload state codes");
 
 struct femu_storage_blob {
   femu_btree_attachment_t attachment;
@@ -909,6 +909,7 @@ static bool parse_multipart_two_parts(femu_slice_t body,
   size_t dlen = 2U + boundary.len;
 
   /* Locate up to 3 boundary lines (Part 0 start, Part 1 start, closing `--boundary--`) in O(N) */
+  bool lf[4];
   size_t bpos[4];
   size_t after_line[4];
   bool is_closing[4];
@@ -931,6 +932,7 @@ static bool parse_multipart_two_parts(femu_slice_t body,
     }
     if (bcnt >= 4U) return false;
     q += line_break == 1U ? 2U : line_break == 2U ? 1U : 0U;
+    lf[bcnt] = optional_media && line_break == 2U;
     bpos[bcnt] = i;
     after_line[bcnt] = q;
     is_closing[bcnt] = close_mark;
@@ -947,6 +949,7 @@ static bool parse_multipart_two_parts(femu_slice_t body,
     if (pe < ps) return false;
     pe = femu_storage_part_content_end(body.ptr, ps, pe, SIZE_MAX);
     if (pe == SIZE_MAX) return false;
+    pe = femu_storage_framed_end(lf[pk], pe, bpos[pk + 1U]);
     raw_parts[pk] = femu_slice_from_bytes(body.ptr + ps, pe - ps);
   }
 

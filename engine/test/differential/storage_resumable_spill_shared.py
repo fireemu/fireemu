@@ -66,7 +66,7 @@ def exercise(binary, reference, directory, case):
         assert start[0] == 200 and location is not None, (start[0], start[2])
         address = urllib.parse.urlsplit(location)
         session = f"{address.path}?{address.query}"
-        accepted = b"a" * 33 + b"b" * 40
+        accepted = b"a" * 131072 + b"b" * 131072
         if fb:
             appended = request(middle, "POST", session, accepted, {
                 "x-goog-upload-command": "upload", "x-goog-upload-offset": "0"},
@@ -74,7 +74,7 @@ def exercise(binary, reference, directory, case):
             query = request(last, "POST", session, b"", {"x-goog-upload-command": "query"})
             progress = query[1].get("x-goog-upload-size-received")
         else:
-            appended = request(middle, "PUT", session, accepted, {"Content-Range": "bytes 0-72/*"},
+            appended = request(middle, "PUT", session, accepted, {"Content-Range": "bytes 0-262143/*"},
                                streamed=case["Framing"] == "chunked")
             query = request(last, "PUT", session, b"", {"Content-Range": "bytes */*"})
             progress = query[1].get("range")
@@ -88,9 +88,10 @@ def exercise(binary, reference, directory, case):
         else:
             if fb:
                 completed = request(last, "POST", session, b"z", {
-                    "x-goog-upload-command": "upload, finalize", "x-goog-upload-offset": "73"})
+                    "x-goog-upload-command": "upload, finalize", "x-goog-upload-offset": str(len(accepted))})
             else:
-                completed = request(last, "PUT", session, b"z", {"Content-Range": "bytes 73-73/74"})
+                completed = request(last, "PUT", session, b"z",
+                                    {"Content-Range": f"bytes {len(accepted)}-{len(accepted)}/{len(accepted) + 1}"})
             if completed[0] == 200:
                 obj = json.loads(completed[2])
                 metadata = [obj["size"], obj.get("md5Hash"), obj.get("crc32c")]

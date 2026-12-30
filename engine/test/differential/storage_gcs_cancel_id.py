@@ -55,7 +55,7 @@ def exercise(binary, reference, directory, case):
         address = urllib.parse.urlsplit(start[1]["Location"])
         active = urllib.parse.parse_qs(address.query)["upload_id"][0]
         session = f"{address.path}?{address.query}"
-        assert request(dedicated, "PUT", session, b"x" * 73, {"Content-Range": "bytes 0-72/*"})[0] == 308
+        assert request(dedicated, "PUT", session, b"x" * 262144, {"Content-Range": "bytes 0-262143/*"})[0] == 308
         query = {"missing": "", "empty": "?upload_id=", "unknown": "?upload_id=unknown",
                  "active": "?upload_id=" + urllib.parse.quote(active)}[case["Id"]]
         path = (upload if case["Target"] == "upload" else coll + "/object") + query

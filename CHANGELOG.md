@@ -8,6 +8,11 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+### Fixed
+
+- **Strict Storage resumable uploads** now retain complete 256 KiB blocks from non-final chunks. For a trailing partial block, JSON returns 308 and reports the retained range, while Firebase `/v0` returns 400 and keeps the session active. JSON invalidates the session if the chunk contains no complete block.
+- **Strict Storage JSON API** now resumes listings from the correct `nextPageToken`, applies `matchGlob` to prefixes grouped by `delimiter`, treats `generation=0` as the live object, rejects weak ETags for `If-Match`, and excludes live objects from `softDeleted=true` reads and listings.
+
 ## [1.5.0] - 2026-12-29
 
 ### Added

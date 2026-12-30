@@ -333,6 +333,9 @@ schedule_tlc UiProxyConnect "$TLC_WORKERS_LIGHT"
 schedule_tlc UiDatabaseDiscovery "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation UiProxyConnect no_readiness RefusalClassified
 schedule_tlc StorageGcsObjectMetadata "$TLC_WORKERS_LIGHT"
+schedule_tlc StorageParity "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation StorageParity keep Correct
+schedule_tlc_violation StorageParity dropv0 Correct
 schedule_tlc StorageMarkerPages "$TLC_WORKERS_LIGHT"
 schedule_tlc SchedulerOrder "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation SchedulerOrder bypass OldestFirst
