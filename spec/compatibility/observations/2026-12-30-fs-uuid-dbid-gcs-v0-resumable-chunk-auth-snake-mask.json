@@ -1,0 +1,50 @@
+{
+  "diffs": [],
+  "diffs_between_rounds": 0,
+  "recorded_at_utc": "2026-12-30T13:49:16Z",
+  "requests_sent": 26,
+  "results": {
+    "doc_f01_gcs_resumable_100k_known_total": {
+      "init_status": 200,
+      "put_body": "Invalid request.  The number of bytes uploaded is required to be equal or greater than 262144, except for the final request (it's recommended to be the exact multiple of 262144).  The received request contained 100000 bytes, which does not meet this requirement.",
+      "put_status": 400,
+      "query_after_body": "Invalid request.  The number of bytes uploaded is required to be equal or greater than 262144, except for the final request (it's recommended to be the exact multiple of 262144).  The received request contained 100000 bytes, which does not meet this requirement.",
+      "query_after_status": 400
+    },
+    "doc_f01_gcs_resumable_100k_star": {
+      "init_status": 200,
+      "put_body": "Invalid request.  The number of bytes uploaded is required to be equal or greater than 262144, except for the final request (it's recommended to be the exact multiple of 262144).  The received request contained 100000 bytes, which does not meet this requirement.",
+      "put_status": 400,
+      "query_after_body": "Invalid request.  The number of bytes uploaded is required to be equal or greater than 262144, except for the final request (it's recommended to be the exact multiple of 262144).  The received request contained 100000 bytes, which does not meet this requirement.",
+      "query_after_status": 400
+    },
+    "doc_f03_fs_databaseId_uuid": {
+      "body": {
+        "error": {
+          "code": 400,
+          "message": "database_id must not be UUID or UUID like string that matches ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$",
+          "status": "INVALID_ARGUMENT"
+        }
+      },
+      "status": 400
+    },
+    "doc_f05_firebase_v0_resumable_100k": {
+      "chunk_granularity": "262144",
+      "init_status": 200,
+      "query_size_received": "0",
+      "query_status": 200,
+      "query_x_goog_status": "active",
+      "upload_body": "The client sent 100000 bytes, which is not a multiple of the 262144 byte chunk granularity.",
+      "upload_status": 400,
+      "upload_x_goog_status": null
+    },
+    "w8_05_auth_config_patch_sms_region_config_snake": {
+      "get_status": 200,
+      "patch_has_smsRegionConfig": true,
+      "patch_ok": true,
+      "patch_status": 200
+    }
+  },
+  "rounds": 2,
+  "schema_version": 1
+}
