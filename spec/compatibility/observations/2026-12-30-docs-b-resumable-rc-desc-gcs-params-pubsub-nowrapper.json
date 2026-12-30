@@ -1,0 +1,41 @@
+{
+  "schema": "fireemu.production-observation.v1",
+  "recordedAt": "2026-12-30T10:41:23Z",
+  "service": "Cloud Storage JSON v1, Firebase Remote Config v1, Cloud Pub/Sub REST v1, Firebase Rules :test",
+  "rounds": 2,
+  "identicalAcrossRounds": true,
+  "project": "<PROJECT_ID>",
+  "cases": {
+    "doc_b01_storage_rules_call_depth": {
+      "depth_10": { "status": 200, "state": "SUCCESS" },
+      "depth_11": { "status": 200, "state": "SUCCESS" },
+      "depth_20": { "status": 200, "state": "SUCCESS" },
+      "depth_21": { "status": 200, "state": "SUCCESS" }
+    },
+    "doc_b02_resumable_100k_chunk": {
+      "put_100k_status": 400,
+      "query_status": 400
+    },
+    "doc_b06_b07_rc_limits": {
+      "total_1000000": { "status": 200 },
+      "total_1000001": { "status": 200 },
+      "param_desc_256_ascii": { "status": 200 },
+      "param_desc_257_ascii": { "status": 400, "errorStatus": "INVALID_ARGUMENT" },
+      "param_desc_256_jp": { "status": 200 },
+      "group_desc_257_ascii": { "status": 400, "errorStatus": "INVALID_ARGUMENT" }
+    },
+    "doc_b10_b11_gcs_params": {
+      "maxBytes_1048576_status": 200,
+      "maxBytes_1048577_status": 400,
+      "maxBytes_0_status": 400,
+      "includeFolders_no_delim_status": 400,
+      "includeFolders_slash_status": 200,
+      "includeFolders_dash_status": 400
+    },
+    "doc_b04_pubsub_noWrapper": {
+      "noWrapper_writeMetadata_status": 200,
+      "noWrapper_writeMetadata_returned": { "writeMetadata": true },
+      "both_wrappers_status": 400
+    }
+  }
+}
