@@ -7,6 +7,16 @@ enum { SEARCH_TEXT = 1, SEARCH_GEO = 2 };
 /* Start at a stage at depth zero. Recursive calls visit function nodes. */
 unsigned femu_pipeline_search_kinds(const femu_json_val_t *node, unsigned depth);
 
+/* One immutable scan and reusable row workspace per checked scalar expression. */
+typedef struct femu_scalar_plan {
+  struct femu_scalar_plan *next;
+  const femu_json_val_t *stages;
+  const struct fs_pipeline_order *orders;
+  femu_fs_doc_t *source, *work;
+  size_t count;
+  bool scanned;
+} femu_scalar_plan_t;
+
 /* Keep acquisition and transaction range tracking in the owning service. */
 typedef struct femu_pipeline_env {
   femu_arena_t *arena;
@@ -16,12 +26,14 @@ typedef struct femu_pipeline_env {
   uint64_t *sample_requests;
   uint64_t *expression_rng;
   const struct pipeline_binding *binding;
+  femu_scalar_plan_t *scalars;
+  size_t *scalar_remaining;
   const char **detail;
   femu_slice_t *wrong_type;
   const struct fs_pipeline_order **sort_cursor;
   const femu_json_val_t *indexes;
   femu_slice_t project, database, collection;
-  bool strict, production_exact, sorting, recorded_array_sum;
+  bool allow_subquery, strict, production_exact, sorting, recorded_array_sum;
   bool *lexical_note_pending;
   femu_svc_err_t (*scan)(void *, const femu_json_val_t *, femu_fs_doc_t **, size_t *);
   const femu_value_t *(*lookup)(const femu_value_t *, femu_slice_t);

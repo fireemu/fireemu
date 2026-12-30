@@ -8,6 +8,10 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+### Added
+
+- Enterprise Firestore pipelines now support `let` bindings and correlated `scalar` subqueries, with Batch 21 compatibility fixes for timestamps, array expansion, vector distances and stage options.
+
 ## [1.5.0] - 2026-12-29
 
 ### Added

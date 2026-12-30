@@ -81,6 +81,7 @@ struct femu_fs_doc {
   femu_timestamp_t create_time;
   femu_timestamp_t update_time;
   bool omit_timestamps;
+  const struct pipeline_binding *pipeline_vars;
 };
 
 /* --- StructuredQuery AST (REST JSON & Protobuf shared representation) --- */

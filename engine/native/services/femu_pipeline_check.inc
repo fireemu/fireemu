@@ -1,5 +1,6 @@
 /* Validation of a list of pipeline stages. The outer request and every union branch take the same path. */
 
+#include "femu_pipeline_group_decisions.h"
 #include "femu_pipeline_alias_decisions.h"
 #include "femu_pipeline_check_decisions.h"
 #include "femu_pipeline_spelling_decisions.h"
@@ -12,18 +13,23 @@ enum { FS_UNION_MAX_STAGES = 256 };
 
 static const char kSortArity[] = "Stage 'sort(ordering: Order*)' takes [1..+∞) argument(s), received 0.";
 
-typedef struct {
+typedef struct fs_check {
   femu_services_t *svc;
   femu_arena_t *arena;
   const femu_json_val_t *root; /* matched against the recorded requests; NULL when no recording can match */
   femu_slice_t project, database;
   bool grpc, strict, selector;
+  femu_scalar_plan_t *scalars;
+  bool in_scalar;
   bool negative; /* the last refusal is a negative count, which an empty map precedes */
   const fs_pipeline_order_t **sorts;
+  const fs_alias_scope_t *variables;
   uint16_t *status;
   const char **reason, **ct;
   femu_slice_t *out;
 } fs_check_t;
+
+static bool fs_check_stages(fs_check_t *c, const femu_json_val_t *stages, unsigned depth);
 
 /* Refusals answered only after the argument checks of every later stage. A name precedes an empty map. */
 typedef struct {
@@ -105,6 +111,54 @@ static const femu_json_val_t *fs_alias_fields(const femu_json_val_t *step, size_
   if (!femu_alias_argument(args != NULL, array, array ? args->u.array_val.count : 0U, arg)) return NULL;
   const femu_json_val_t *fields = fs_jget(fs_value_payload(&args->u.array_val.items[arg], "mapValue"), "fields");
   return fields && fields->kind == FEMU_JSON_OBJECT ? fields : NULL;
+}
+
+/* Compile each scalar independently so repeated evaluations restart the inner sort cursor. */
+static femu_svc_err_t fs_check_scalar(const femu_json_val_t *fn, const femu_json_val_t *args, femu_arena_t *arena,
+    femu_slice_t *message, fs_operand_check_t *check, const fs_alias_scope_t *scope) {
+  const femu_json_val_t *pipeline = args && args->kind == FEMU_JSON_ARRAY && args->u.array_val.count == 1U ?
+      fs_value_payload(args->u.array_val.items, "pipelineValue") : NULL;
+  const femu_json_val_t *stages = fs_jget(pipeline, "stages");
+  if (!check->pipeline || check->pipeline->in_scalar || !fs_pipeline_empty_options(fn, 2U) ||
+      !stages || stages->kind != FEMU_JSON_ARRAY || stages->u.array_val.count < 2U) {
+    *message = femu_slice_from_cstr("scalar requires a non-nested pipeline with a source and a single-field select, without function options");
+    return FEMU_SVC_ERR_UNIMPLEMENTED;
+  }
+  const femu_json_val_t *steps = stages->u.array_val.items;
+  size_t count = stages->u.array_val.count;
+  const femu_json_val_t *source = fs_jget(steps, "name");
+  if (!source || source->kind != FEMU_JSON_STRING ||
+      (!fs_stage_is(source->u.str_val, "collection") && !fs_stage_is(source->u.str_val, "collection_group"))) {
+    *message = femu_slice_from_cstr("scalar requires a collection or collection_group source");
+    return FEMU_SVC_ERR_UNIMPLEMENTED;
+  }
+  for (size_t i = 1; i < count; ++i) {
+    const femu_json_val_t *op = fs_jget(steps + i, "name"), *args = fs_jget(steps + i, "args");
+    femu_slice_t name = op && op->kind == FEMU_JSON_STRING ? op->u.str_val : (femu_slice_t){0};
+    const femu_json_val_t *fields = fs_alias_fields(steps + i, 0);
+    bool filter = fs_stage_is(name, "where") || fs_stage_is(name, "limit") || fs_stage_is(name, "offset");
+    if (!femu_group_scalar_stage(i + 1U == count, fs_stage_is(name, "select"), filter, fs_stage_is(name, "sort"),
+                                 args && args->kind == FEMU_JSON_ARRAY ? args->u.array_val.count : 0U,
+                                 fields ? fields->u.object_val.count : 0U)) {
+      *message = femu_slice_from_cstr("scalar supports where, sort, limit and offset followed by a single-field select");
+      return FEMU_SVC_ERR_UNIMPLEMENTED;
+    }
+  }
+  femu_scalar_plan_t *plan = femu_arena_calloc(arena, 1, sizeof(*plan));
+  if (!plan) return FEMU_SVC_ERR_OOM;
+  fs_check_t inner = *check->pipeline;
+  inner.in_scalar = true;
+  inner.variables = scope;
+  inner.sorts = &plan->orders;
+  inner.root = NULL;
+  if (fs_check_stages(&inner, stages, 0)) {
+    check->answered = true;
+    return FEMU_SVC_ERR_UNIMPLEMENTED;
+  }
+  plan->stages = stages;
+  plan->next = check->pipeline->scalars;
+  check->pipeline->scalars = plan;
+  return FEMU_SVC_OK;
 }
 
 static bool fs_name_selection_recorded(const femu_json_val_t *fields) {
@@ -447,8 +501,10 @@ static bool fs_check_count(fs_check_t *c, const femu_json_val_t *step, femu_slic
 
 static bool fs_check_operands(fs_check_t *c, const femu_json_val_t *step, femu_slice_t op) {
   femu_slice_t message = {0};
-  fs_operand_check_t check = {.strict = c->strict, .grpc = c->grpc, .production_exact = c->svc->profile.production_exact};
+  fs_operand_check_t check = {.pipeline = c, .destination = fs_stage_is(op, "remove_fields"),
+                              .variables = c->variables, .strict = c->strict, .grpc = c->grpc, .production_exact = c->svc->profile.production_exact};
   femu_svc_err_t error = fs_prepare_expressions(step, c->arena, c->strict, &c->sorts, &message, &check);
+  if (check.answered) return true;
   if (fs_stage_is(op, "aggregate") && error == FEMU_SVC_OK) {
     const char *candidate = fs_shape_match(c->root, NULL, c->grpc);
     if (candidate) return fs_check_refuse(c, femu_slice_from_cstr(candidate), (femu_slice_t){0});
@@ -483,7 +539,7 @@ static bool fs_check_operands(fs_check_t *c, const femu_json_val_t *step, femu_s
 /* Only check options after the transform has the expected argument count. */
 static bool fs_check_options(fs_check_t *c, const femu_json_val_t *step, const femu_json_val_t *op, size_t count) {
   if (fs_pipeline_empty_options(step, 2U)) return false;
-  const femu_json_member_t *bad = fs_pipeline_bad_option(fs_pipeline_member(step, "options", NULL), false);
+  const femu_json_member_t *bad = fs_pipeline_bad_option(fs_pipeline_member(step, "options", NULL));
   static const char *const unary[] = {"where", "select", "limit", "offset", "add_fields", "distinct"};
   if (bad) {
     bool variadic = fs_stage_is(op->u.str_val, "sort") || fs_stage_is(op->u.str_val, "remove_fields");
@@ -496,7 +552,6 @@ static bool fs_check_options(fs_check_t *c, const femu_json_val_t *step, const f
   return fs_check_error(c, FEMU_SVC_ERR_UNIMPLEMENTED);
 }
 
-static bool fs_check_stages(fs_check_t *c, const femu_json_val_t *stages, unsigned depth);
 
 /* A branch holds only stages that map one input row, or that apply once to its whole output. */
 static bool fs_check_union(fs_check_t *c, const femu_json_val_t *step, unsigned depth) {
@@ -504,7 +559,10 @@ static bool fs_check_union(fs_check_t *c, const femu_json_val_t *step, unsigned 
   const femu_json_val_t *stages = fs_jget(fs_value_payload(fs_jget(step, "args")->u.array_val.items, "pipelineValue"), "stages");
   size_t count = stages && stages->kind == FEMU_JSON_ARRAY ? stages->u.array_val.count : 0;
   if (!count) return fs_check_refuse(c, femu_slice_from_cstr("The 'union(...)' stage must have at least one stage."), (femu_slice_t){0});
+  const fs_alias_scope_t *outer = c->variables;
+  c->variables = NULL;
   if (fs_check_stages(c, stages, depth + 1)) return true;
+  c->variables = outer;
   for (size_t i = 1; i < count; ++i) {
     const femu_json_val_t *op = fs_jget(&stages->u.array_val.items[i], "name");
     bool found = false;
@@ -544,7 +602,7 @@ static bool fs_check_registry(fs_check_t *c, const femu_json_val_t *step) {
   if (!femu_check_registry_input(step->kind == FEMU_JSON_OBJECT, op != NULL, op && op->kind == FEMU_JSON_NULL, op && op->kind == FEMU_JSON_STRING))
     return fs_check_error(c, FEMU_SVC_ERR_UNIMPLEMENTED);
   femu_slice_t name = op && op->kind == FEMU_JSON_STRING ? op->u.str_val : (femu_slice_t){0};
-  static const char *const official[] = {"let", "insert", "upsert", "literals"};
+  static const char *const official[] = {"insert", "upsert", "literals"};
   bool listed = false;
   for (size_t i = 0; !listed && i < sizeof(official) / sizeof(*official); ++i)
     listed = fs_stage_is(name, official[i]);
@@ -577,7 +635,7 @@ static bool fs_check_distance_field(fs_check_t *c, const femu_json_val_t *step) 
   const femu_json_val_t *field = fs_jget(fs_jget(step, "options"), "distance_field");
   if (!field || !fs_value_payload(field, "fieldReferenceValue")) return false;
   femu_slice_t message = {0};
-  fs_operand_check_t check = {.strict = c->strict, .grpc = c->grpc, .production_exact = c->svc->profile.production_exact};
+  fs_operand_check_t check = {.destination = true, .strict = c->strict, .grpc = c->grpc, .production_exact = c->svc->profile.production_exact};
   femu_svc_err_t err = fs_decode_operand(field, c->arena, &message, &check, NULL, 0, false);
   uint32_t problem = femu_check_distance_error(err == FEMU_SVC_OK, message.len);
   if (!problem) return false;
@@ -602,6 +660,17 @@ static bool fs_check_stage(fs_check_t *c, const femu_json_val_t *stages, size_t 
   if (names && fs_check_alias_stage(c, step, name, &aliases, later)) return true;
   if (fs_stage_is(name, "unnest") && fs_check_unnest(c, step)) return true;
   if (fs_check_operands(c, step, name)) return true;
+  if (fs_stage_is(name, "aggregate") || fs_stage_is(name, "distinct")) c->variables = NULL;
+  if (fs_stage_is(name, "let")) {
+    const femu_json_val_t *fields = fs_alias_fields(step, 0);
+    if (!fields || !fields->u.object_val.count || !femu_group_projection(true, fields->u.object_val.count)) return fs_check_error(c, FEMU_SVC_ERR_INVALID_ARGUMENT);
+    for (size_t j = 0; j < fields->u.object_val.count; ++j) {
+      fs_alias_scope_t *variable = femu_arena_calloc(c->arena, 1, sizeof(*variable));
+      if (!variable) return fs_check_error(c, FEMU_SVC_ERR_OOM);
+      *variable = (fs_alias_scope_t){c->variables, fields->u.object_val.members[j].key};
+      c->variables = variable;
+    }
+  }
   uint32_t group = femu_check_stage_group(select, fs_stage_is(name, "add_fields"), fs_stage_is(name, "remove_fields"),
       fs_stage_is(name, "replace_with") && params->u.array_val.count == 2U, fs_stage_is(name, "limit") || fs_stage_is(name, "offset"),
       fs_stage_is(name, "union"));

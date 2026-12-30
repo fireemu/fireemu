@@ -5,7 +5,7 @@
 #include <stdint.h>
 #include "pal.h"
 
-/* Only a string-valued index_mode passes structured option validation. */
+/* Recognize the observed string-valued index_mode refusal. */
 static inline bool femu_pipeline_index_mode(bool index_mode, bool text)
   _ensures(return == (index_mode && text))
 {

@@ -61,4 +61,20 @@ static inline uint32_t femu_group_expand(bool array, bool index, bool missing)
   return array ? 0U : 3U;
 }
 
+/* A scalar subquery ends in one projected expression. Earlier stages filter, order or slice. */
+static inline bool femu_group_scalar_stage(bool last, bool select, bool filter, bool sort, size_t arguments, size_t fields)
+  _ensures(return == (last ? select && arguments == 1 && fields == 1 : sort ? arguments > 0 : filter && arguments == 1))
+{
+  if (last) return select && arguments == 1U && fields == 1U;
+  if (sort) return arguments > 0U;
+  return filter && arguments == 1U;
+}
+
+/* Charge one unit per invocation, even for empty sources, plus one per copied row. */
+static inline bool femu_group_scalar_fits(size_t remaining, size_t rows)
+  _ensures(return == (rows < remaining))
+{
+  return rows < remaining;
+}
+
 #endif

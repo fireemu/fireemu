@@ -6,10 +6,10 @@
 #include "pal.h"
 
 /* Return this failure, defer the first failure, or preserve a failure already deferred. */
-static inline uint32_t femu_logic_error(bool oom, bool strict, bool exclusive, bool pending)
-  _ensures(return == (oom || !strict || exclusive ? 1 : pending ? 3 : 2))
+static inline uint32_t femu_logic_error(bool oom, bool denied, bool strict, bool exclusive, bool pending)
+  _ensures(return == (oom || denied || !strict || exclusive ? 1 : pending ? 3 : 2))
 {
-  if (oom || !strict || exclusive) return 1U;
+  if (oom || denied || !strict || exclusive) return 1U;
   return pending ? 3U : 2U;
 }
 
