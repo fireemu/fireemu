@@ -164,10 +164,10 @@ def observe(binary, reference, profile, rows, cases, queries, glob_cases):
                     for query, token in glob_cases:
                         label = ("glob cursor", query, token)
                         pages = listing_pages(read_page, query, token)
-                        # Each one-slot continuation starts at the preceding page's advertised name.
+                        # Each one-slot continuation resumes strictly after the preceding page's last emitted name.
                         for previous, (prefixes, items, _) in zip(pages, pages[1:]):
                             names = set(prefixes) | {name for name, _ in items}
-                            assert names == {previous[2]}, (label, previous, names)
+                            assert previous[2] not in names and all(n > previous[2] for n in names), (label, previous, names)
                         results.append((label, pages))
                     changes = (("ab/", "xy", "/"), ("ab/dir/", "xy", "/dir/"), ("ab/", "é", "/"),
                                ("aé/", "xy", "/"), ("é/", "字字", "/"), ("ab/", "xyz", "/"))

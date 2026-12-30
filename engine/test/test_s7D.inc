@@ -119,16 +119,17 @@ static const s7d_range_row_t k_s7d_range_rows[] = {
     {"emulator/many/huge", "emulator", "get", "01234|bytes=18446744073709551616-", "200|-|01234"},
     {"strict/one/known", "strict", "upload", "bytes */4|;bytes 0-3/4|abcd;bytes */4|", "308|-|-;200|-|abcd;200|-|abcd"},
     {"strict/one/unknown", "strict", "upload", "bytes */*|;bytes 0-*/*|abcd;bytes */*|", "308|-|-;200|-|abcd;200|-|abcd"},
-    {"strict/two/known", "strict", "upload", "bytes */4|;bytes 0-1/4|ab;bytes 2-3/4|cd;bytes */4|", "308|-|-;308|bytes=0-1|-;200|-|abcd;200|-|abcd"},
-    {"strict/two/unknown", "strict", "upload", "bytes */*|;bytes 0-1/*|ab;bytes 2-*/*|cd;bytes */*|", "308|-|-;308|bytes=0-1|-;200|-|abcd;200|-|abcd"},
-    {"strict/retries", "strict", "upload", "bytes 0-1/4|ab;bytes 0-1/4|AB;bytes 1-3/4|Xcd;bytes */4|;bytes 0-3/4|abcd", "308|bytes=0-1|-;308|bytes=0-1|-;200|-|abcd;200|-|abcd;400|-|-"},
+    /* DOC-F01: a short intermediate PUT invalidates every subsequent PUT and probe. */
+    {"strict/two/known", "strict", "upload", "bytes */4|;bytes 0-1/4|ab;bytes 2-3/4|cd;bytes */4|", "308|-|-;400|-|-;400|-|-;400|-|-"},
+    {"strict/two/unknown", "strict", "upload", "bytes */*|;bytes 0-1/*|ab;bytes 2-*/*|cd;bytes */*|", "308|-|-;400|-|-;400|-|-;400|-|-"},
+    {"strict/retries", "strict", "upload", "bytes 0-1/4|ab;bytes 0-1/4|AB;bytes 1-3/4|Xcd;bytes */4|;bytes 0-3/4|abcd", "400|-|-;400|-|-;400|-|-;400|-|-;400|-|-"},
     {"strict/gap", "strict", "upload", "bytes 1-2/4|bc;bytes */*|;bytes 0-3/4|abcd", "400|-|upload offset mismatch, expected 0;308|-|-;200|-|abcd"},
     {"strict/body-mismatch", "strict", "upload", "bytes 0-3/4|xy;bytes */*|;bytes 0-3/4|abcd", "400|-|Content-Range spans 4 bytes but the body has 2;308|-|-;200|-|abcd"},
     {"strict/beyond-total", "strict", "upload", "bytes 0-3/3|abcd;bytes */*|", "400|-|Content-Range exceeds the declared total;308|-|-"},
     {"strict/invalid", "strict", "upload", "bytes 3-2/*|;bytes 0-18446744073709551615/*|;items 0-1/2|ab;bytes */*|", "400|-|invalid Content-Range \"bytes 3-2/*\";400|-|invalid Content-Range \"bytes 0-18446744073709551615/*\";400|-|invalid Content-Range \"items 0-1/2\";308|-|-"},
-    {"strict/changed-total", "strict", "upload", "bytes 0-1/4|ab;bytes 2-3/5|cd;bytes */*|", "308|bytes=0-1|-;400|-|upload size mismatch;308|bytes=0-1|-"},
+    {"strict/changed-total", "strict", "upload", "bytes 0-1/4|ab;bytes 2-3/5|cd;bytes */*|", "400|-|-;400|-|-;400|-|-"},
     {"strict/absent-header", "strict", "upload", "-|abcd;bytes */*|", "200|-|abcd;200|-|abcd"},
-    {"strict/short-final", "strict", "upload", "bytes 0-1/4|ab;bytes 2-*/4|c;bytes */*|", "308|bytes=0-1|-;400|-|upload size mismatch;499|-|-"},
+    {"strict/short-final", "strict", "upload", "bytes 0-1/4|ab;bytes 2-*/4|c;bytes */*|", "400|-|-;400|-|-;400|-|-"},
     {"strict/long-final", "strict", "upload", "bytes 0-*/2|abc;bytes */*|", "400|-|upload size mismatch;499|-|-"},
     {"strict/empty", "strict", "upload", "bytes 0-*/*|;bytes */*|", "200|-|;200|-|"},
     {"emulator/one/known", "emulator", "upload", "bytes */4|;bytes 0-3/4|abcd;bytes */4|", "308|-|-;200|-|abcd;200|-|abcd"},
@@ -256,6 +257,33 @@ static FEMU_TEST_NOINLINE void test_s7d_range_corpus(void) {
   for (size_t i = 0U; i < sizeof(k_s7d_range_rows) / sizeof(k_s7d_range_rows[0]); i++) {
     CHECK(s7d_range_row(&k_s7d_range_rows[i]));
   }
+  /* Exercise retries, changed totals and short finals after an accepted strict chunk. */
+  static char block[262145];
+  for (unsigned scenario = 0; scenario < 3; ++scenario) {
+    s2_env_t s;
+    s5_open(&s, true, NULL);
+    CHECK(s5_req(&s, "POST", S7D_UPLOAD "?uploadType=resumable&name=object", S5_HDRS({"content-type", "application/json"}), "{}") == 200U);
+    const char *session = s5_session(&s, "location");
+    memset(block, 'a', sizeof(block) - 1U);
+    CHECK(s5_json_put(&s, session, "bytes 0-262143/262146", block) == 308U);
+    CHECK(s2_header_is("range", "bytes=0-262143"));
+    if (scenario == 0U) {
+      memset(block, 'B', sizeof(block) - 1U);
+      CHECK(s5_json_put(&s, session, "bytes 0-262143/262146", block) == 308U);
+      CHECK(s5_json_put(&s, session, "bytes 262143-262145/262146", "Xcd") == 200U);
+      CHECK(s5_json_put(&s, session, "bytes */262146", "") == 200U);
+      CHECK(s5_req(&s, "GET", S7D_MEDIA "?alt=media", S5_NONE, "") == 200U);
+      memset(block, 'a', sizeof(block) - 1U);
+      CHECK(g_s2.body.len == 262146U && memcmp(g_s2.body.ptr, block, 262144U) == 0 && memcmp(g_s2.body.ptr + 262144U, "cd", 2U) == 0);
+    } else {
+      bool changed = scenario == 1U;
+      CHECK(s5_json_put(&s, session, changed ? "bytes 262144-262145/262147" : "bytes 262144-*/262146", changed ? "cd" : "c") == 400U);
+      CHECK(strcmp(s7d_str(&s, "error.message"), "upload size mismatch") == 0);
+      CHECK(s5_json_put(&s, session, "bytes */*", "") == (changed ? 308U : 499U));
+      if (changed) CHECK(s2_header_is("range", "bytes=0-262143"));
+    }
+    s2_close(&s);
+  }
 }
 
 /* --- storage_object_cap.rs --- */
@@ -311,14 +339,14 @@ static FEMU_TEST_NOINLINE void test_s7d_cap_admit_paths(void) {
     CHECK(s5_json_put(&s, session, "bytes 0-2/3", "abc") == 200U);
     CHECK(s7d_stored_size(&s, "whole-ok.bin", 3U));
     session = s7d_json_session(&s, "chunks-ok.bin");
-    CHECK(s5_json_put(&s, session, "bytes 0-1/*", "ab") == 308U);
-    CHECK(s5_json_put(&s, session, "bytes 2-3/*", "cd") == 413U);
+    S5_SEED_SHORT(&s, s5_json_put(&s, session, "bytes 0-1/*", "ab") == 308U);
+    CHECK(s5_json_put(&s, session, "bytes 2-*/*", "cd") == 413U);
     CHECK(s7_absent(&s, S7D_BUCKET, "chunks-ok.bin"));
     CHECK(s5_json_put(&s, session, "bytes */*", "") == 499U);
     CHECK(s5_json_put(&s, session, "bytes 2-2/3", "c") == 499U);
     CHECK(s7_absent(&s, S7D_BUCKET, "chunks-ok.bin"));
     session = s7d_json_session(&s, "declared-ok.bin");
-    CHECK(s5_json_put(&s, session, "bytes 0-1/3", "ab") == 308U);
+    S5_SEED_SHORT(&s, s5_json_put(&s, session, "bytes 0-1/3", "ab") == 308U);
     CHECK(s5_json_put(&s, session, "bytes 2-2/3", "c") == 200U);
     CHECK(s7d_stored_size(&s, "declared-ok.bin", 3U));
 
@@ -326,15 +354,15 @@ static FEMU_TEST_NOINLINE void test_s7d_cap_admit_paths(void) {
     session = s7d_json_session(&s, "budget-ok.bin");
     size_t before_budget = s.e.svc.retained_upload_bytes;
     s.e.svc.retained_upload_bytes = FEMU_MAX_STORAGE_UPLOAD_BUDGET_BYTES;
-    CHECK(s5_json_put(&s, session, "bytes 0-0/*", "a") == 429U);
+    CHECK(s5_json_put(&s, session, "bytes 0-*/*", "a") == 429U);
     s.e.svc.retained_upload_bytes = before_budget;
     CHECK(s5_json_put(&s, session, "bytes 0-2/3", "abc") == 200U);
     CHECK(s7d_stored_size(&s, "budget-ok.bin", 3U));
 
     /* Firebase resumable: chunks then a separate finalize, and one `upload, finalize` with the whole object. */
     session = s7d_fb_session(&s, "fb-sep-ok.bin");
-    CHECK(s5_fb_command(&s, session, "upload", "0", "ab") == 200U);
-    CHECK(s5_fb_command(&s, session, "upload", "2", "cd") == 413U);
+    S5_SEED_SHORT(&s, s5_fb_command(&s, session, "upload", "0", "ab") == 200U);
+    CHECK(s5_fb_command(&s, session, "upload, finalize", "2", "cd") == 413U);
     CHECK(s7_absent(&s, S7D_BUCKET, "fb-sep-ok.bin"));
     CHECK(s5_fb_command(&s, session, "query", "0", "") == 200U);
     CHECK(strcmp(s2_header("x-goog-upload-status"), "cancelled") == 0);

@@ -204,12 +204,12 @@ static FEMU_TEST_NOINLINE void test_s7a_firebase_protocol_roundtrip(void) {
 /* Ports `firebase_and_json_api_list_pages_share_the_combined_entry_budget` (storage.rs:716): with `maxResults=2` and a
    delimiter, five empty objects (`a`, `b`, `dir/x`, `dir2/x`, `zz`) list as three pages whose combined items and
    prefixes number at most two. The Firebase route's token is the standard base64, padding kept, of the last entry
-   returned (`Yg==`, `ZGlyMi8=`); the JSON API's names the first entry of the next page (`dir/`, `zz`). */
+   returned (`Yg==`, `ZGlyMi8=`); the JSON API returns the last entry verbatim (`b`, `dir2/`). */
 static FEMU_TEST_NOINLINE void test_s7a_list_page_budget(void) {
   static const struct {
     const char *route;
     const char *tokens[2];
-  } k_routes[] = {{S7A_FB "/o", {"Yg==", "ZGlyMi8="}}, {S7A_B "/o", {"dir/", "zz"}}};
+  } k_routes[] = {{S7A_FB "/o", {"Yg==", "ZGlyMi8="}}, {S7A_B "/o", {"b", "dir2/"}}};
   static const char *const k_items[] = {"a,b", "", "zz"};
   static const char *const k_prefixes[] = {"", "dir/,dir2/", ""};
   s2_env_t s;
@@ -319,7 +319,7 @@ static FEMU_TEST_NOINLINE void test_s7a_rules_digests(void) {
                          {"x-goog-upload-command", "start"}),
                  "{}") == 200U);
     const char *session = s5_session(&s, "x-goog-upload-url");
-    CHECK(s5_req(&s, "POST", session,
+    S5_SEED_SHORT(&s, s5_req(&s, "POST", session,
                  S5_HDRS({"authorization", NULL}, {"x-goog-upload-command", "upload"}, {"x-goog-upload-offset", "0"}),
                  "abcde") == 200U);
     /* The reference finalizes at offset 3 with `defgh`, an overlap of the received bytes; this build refuses an
@@ -346,27 +346,30 @@ static FEMU_TEST_NOINLINE void test_s7a_rules_digests(void) {
    `upload, finalize` at the received offset commits the object with the declared content type. Both profiles. */
 static FEMU_TEST_NOINLINE void test_s7a_firebase_resumable(void) {
   for (int strict = 1; strict >= 0; strict--) {
+    memset(s4_aligned, 'a', 262144U);
     g_s7a_strict = strict;
     s2_env_t s;
     s5_open(&s, strict != 0, NULL);
     CHECK(s5_req(&s, "POST", S7A_FB "/o?name=big.bin",
                  S5_HDRS({"x-goog-upload-protocol", "resumable"}, {"x-goog-upload-command", "start"},
                          {"x-goog-upload-header-content-type", "application/zip"},
-                         {"x-goog-upload-header-content-length", "6"},
+                         {"x-goog-upload-header-content-length", "262147"},
                          {"content-type", "application/json; charset=utf-8"}),
                  "{\"contentType\": \"application/zip\"}") == 200U);
     CHECK(s2_header_is("x-goog-upload-status", "active"));
     const char *session = s5_session(&s, "x-goog-upload-url");
     CHECK(s5_req(&s, "POST", session, S5_HDRS({"x-goog-upload-command", "upload"}, {"x-goog-upload-offset", "0"}),
-                 "abc") == 200U);
+                 s4_aligned) == 200U);
     CHECK(s2_header_is("x-goog-upload-status", "active") && s2_header("x-goog-upload-size-received") == NULL);
     CHECK(s5_req(&s, "POST", session, S5_HDRS({"x-goog-upload-command", "query"}), "") == 200U);
-    CHECK(s2_header_is("x-goog-upload-size-received", "3"));
+    CHECK(s2_header_is("x-goog-upload-size-received", "262144"));
     CHECK(s5_req(&s, "POST", session,
-                 S5_HDRS({"x-goog-upload-command", "upload, finalize"}, {"x-goog-upload-offset", "3"}), "def") == 200U);
+                 S5_HDRS({"x-goog-upload-command", "upload, finalize"}, {"x-goog-upload-offset", "262144"}), "def") == 200U);
     CHECK(s2_header_is("x-goog-upload-status", "final"));
-    CHECK(s7a_is(&s, "size", "6") && s7a_is(&s, "contentType", "application/zip"));
-    CHECK(s5_req(&s, "GET", S7A_FB "/o/big.bin?alt=media", S5_NONE, "") == 200U && s2_body_is("abcdef"));
+    CHECK(s7a_is(&s, "size", "262147") && s7a_is(&s, "contentType", "application/zip"));
+    CHECK(s5_req(&s, "GET", S7A_FB "/o/big.bin?alt=media", S5_NONE, "") == 200U);
+    CHECK(g_s2.body.len == 262147U && memcmp(g_s2.body.ptr, s4_aligned, 262144U) == 0);
+    CHECK(memcmp(g_s2.body.ptr + 262144U, "def", 3U) == 0);
     s2_close(&s);
   }
 }
@@ -445,9 +448,10 @@ static FEMU_TEST_NOINLINE void test_s7a_json_api_admin_sdk(void) {
     CHECK(s5_req(&s, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=resumable&name=res.bin",
                  S5_HDRS({"content-type", "application/json"}, {"x-upload-content-type", "application/pdf"}), "{}") == 200U);
     const char *session = s5_session(&s, "location");
-    CHECK(s5_json_put(&s, session, "bytes 0-2/6", "abc") == 308U && s2_header_is("range", "bytes=0-2"));
-    CHECK(s5_json_put(&s, session, "bytes */6", "") == 308U && s2_header_is("range", "bytes=0-2"));
-    CHECK(s5_json_put(&s, session, "bytes 3-5/6", "def") == 200U && s7a_is(&s, "contentType", "application/pdf"));
+    memset(s4_aligned, 'a', 262144U);
+    CHECK(s5_json_put(&s, session, "bytes 0-262143/262147", s4_aligned) == 308U && s2_header_is("range", "bytes=0-262143"));
+    CHECK(s5_json_put(&s, session, "bytes */262147", "") == 308U && s2_header_is("range", "bytes=0-262143"));
+    CHECK(s5_json_put(&s, session, "bytes 262144-262146/262147", "def") == 200U && s7a_is(&s, "contentType", "application/pdf"));
 
     CHECK(s5_req(&s, "GET", "/download/storage/v1/b/" SS_BUCKET "/o/a%2Fb.txt?alt=media", S5_NONE, "") == 200U &&
           s2_body_is("hello"));
@@ -1033,7 +1037,7 @@ static FEMU_TEST_NOINLINE void test_s7a_gap_set_rules_doubled_slash(void) {
 /* The four ways a Firebase-protocol upload commits an object (the reference's `FirebaseUpload`). */
 typedef enum { S7A_MEDIA, S7A_MULTIPART, S7A_RESUMABLE_FINALIZE, S7A_RESUMABLE_FINALIZE_ONLY } s7a_upload_t;
 
-/* An anonymous Firebase upload of `hello` to `name` (percent-encoded), naming `disposition` in the declared metadata
+/* An anonymous Firebase upload to `name` (percent-encoded), naming `disposition` in the declared metadata
    when there is one (a media upload declares none); returns the final answer's status (`firebase_upload`, storage.rs:3096). */
 static uint16_t s7a_firebase_upload(s2_env_t *s, s7a_upload_t kind, const char *name, const char *disposition) {
   char meta[160], target[256];
@@ -1053,8 +1057,9 @@ static uint16_t s7a_firebase_upload(s2_env_t *s, s7a_upload_t kind, const char *
   }
   const char *session = s7a_fb_start(s, name, meta, NULL);
   if (kind == S7A_RESUMABLE_FINALIZE) return s7a_fb_cmd(s, session, NULL, "upload, finalize", "0", "hello");
-  CHECK(s7a_fb_cmd(s, session, NULL, "upload", "0", "hello") == 200U);
-  return s7a_fb_cmd(s, session, NULL, "finalize", "5", "");
+  memset(s4_aligned, 'a', 262144U);
+  CHECK(s7a_fb_cmd(s, session, NULL, "upload", "0", s4_aligned) == 200U);
+  return s7a_fb_cmd(s, session, NULL, "finalize", "262144", "");
 }
 
 /* The events the port announced, with their object JSON (the reference's `CapturingStorageEvents`). */
@@ -1581,6 +1586,8 @@ static FEMU_TEST_NOINLINE void test_s7a_copy_into_another_session(void) {
     s.e.svc.storage_bucket_project = s7a_bucket_project;
     S7A_STATUS(s5_req(&s, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o?name=src.txt&uploadType=media",
                       S5_HDRS({"content-type", "text/plain"}), "hello"), 200U);
+    S7A_STATUS(s5_req(&s, "POST", S7A_B "/o/src.txt/rewriteTo/b/demo-b.appspot.com/o/dst?rewriteToken=bad",
+                      S5_HDRS({"authorization", NULL}), ""), 403U);
     static const char *const k_denied[] = {NULL, "Bearer user", "Basic ZmlyZWVtdTp3cm9uZw==", "Bearer owner\x01",
                                            "Bearer ownerx", "bearer owner"};
     static const char *const k_verbs[] = {"copyTo", "rewriteTo"};

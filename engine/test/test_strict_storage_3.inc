@@ -577,7 +577,13 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_bucket_patch_refusals(void) 
   CHECK(s3_call(&s, "GET", "/storage/v1/b/other-bucket", "") == 200U);
   CHECK(s3_call(&s, "PATCH", "/storage/v1/b/other-bucket", "{\"versioning\":{\"enabled\":true}}") == 200U);
   /* Configured, the bucket outlives its last object. */
-  CHECK(s3_call(&s, "DELETE", "/storage/v1/b/other-bucket/o/a.txt?generation=0", "") == 404U);
+  /* w13_01_gcs_generation_0 */
+  const char *zero = "/storage/v1/b/other-bucket/o/a.txt?generation=0";
+  CHECK(s3_call(&s, "GET", zero, "") == 200U);
+  CHECK(s3_call(&s, "PATCH", zero, "{\"contentType\":\"text/plain\"}") == 200U);
+  CHECK(s3_call(&s, "DELETE", zero, "") == 204U);
+  CHECK(s3_call(&s, "GET", zero, "") == 404U);
+  CHECK(s3_call(&s, "GET", "/storage/v1/b/other-bucket", "") == 200U);
   /* Another bucket's configuration is its own. */
   CHECK(s3_call(&s, "GET", S3_B "?fields=versioning", "") == 200U && s3_body_eq(&s, "{}"));
   s2_close(&s);
@@ -1535,7 +1541,8 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_versions_filters(void) {
       CHECK(s3_walk_is(&s, query, s3_expected(gens, k_rows[i].keep)));
     }
   }
-  /* The delimiter folds the names that passed the filters, and only those. */
+  CHECK(s3_walk_is(&s, "versions=true&delimiter=%2F&matchGlob=dir%2F%3F*", ""));
+  /* A trailing star can match the empty suffix of a folded prefix. */
   CHECK(s3_walk_is(&s, "versions=true&delimiter=%2F&matchGlob=dir%2F*", "|dir/"));
   snprintf(want, sizeof(want), "%s|dir2/", s3_expected(gens, 0x20U));
   CHECK(s3_walk_is(&s, "versions=true&delimiter=%2F&startOffset=dir2%2F", want));
@@ -1552,11 +1559,47 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_versions_filters(void) {
 /* Ports `strict_json_list_filters_follow_the_recorded_rows` (storage.rs:10446) and the `+N` page size (Rust's
  * `usize::from_str`). */
 static FEMU_TEST_NOINLINE void test_strict_storage3_list_filters(void) {
+  {
+    s2_env_t s;
+    s3_open(&s);
+    CHECK(s3_list(&s, "versions=true&softDeleted=true&maxResults=0", "") == 400U);
+    uint64_t root = s3_upload(&s, "root.txt", "x");
+    (void)s3_upload(&s, "sub%2Fa.txt", "a");
+    (void)s3_upload(&s, "other%2Fb.csv", "b");
+    char item[64], query[128];
+    snprintf(item, sizeof(item), "root.txt@%" PRIu64, root);
+    const char *patterns[] = {"**%2F", "**.txt", "**%3F", "*%2F", "sub%2F*"};
+    const char *expected[] = {"|other/,sub/", item, item, "|other/,sub/", "|sub/"};
+    for (unsigned v = 0; v < 2; ++v) {
+      for (size_t i = 0; i < 5; ++i) {
+        snprintf(query, sizeof(query), "delimiter=%%2F&maxResults=1&matchGlob=%s%s", patterns[i], v ? "&versions=true" : "");
+        CHECK(s3_list(&s, query, "") == 200U);
+        CHECK(s3_has(&s, "nextPageToken") == (i == 0U || i == 3U));
+        if (i == 0U || i == 3U) CHECK(s3_names_are(&s, "prefixes", "other/"));
+        CHECK(s3_walk_is(&s, query, expected[i]));
+      }
+    }
+    s2_close(&s);
+  }
   for (int strict = 1; strict >= 0; strict--) {
     s2_env_t s;
     uint64_t gens[6][2];
     s3_open_profile(&s, strict != 0);
     s3_upload_twice(&s, gens);
+    CHECK(s3_list(&s, "versions=true&includeFoldersAsPrefixes=true", "") == (strict ? 400U : 200U));
+    CHECK(s3_list(&s, "versions=true&softDeleted=true", "") == (strict ? 400U : 200U));
+    CHECK(s3_has(&s, "items") == !strict);
+    if (strict) {
+      CHECK(s3_list(&s, "includeFoldersAsPrefixes=false&softDeleted=false", "") == 200U && s3_has(&s, "items"));
+      CHECK(s3_call(&s, "GET", S3_B "/o/a.txt?softDeleted=false", "") == 200U);
+      CHECK(s3_list(&s, "matchGlob=*", "") == 200U && s3_names_are(&s, "items", "a.txt,b.txt,zz.txt"));
+      CHECK(s3_list(&s, "softDeleted=true", "") == 200U && !s3_has(&s, "items"));
+      CHECK(s3_call(&s, "GET", S3_B "/o/a.txt?softDeleted=true", "") == 404U);
+      CHECK(s3_list(&s, "includeFoldersAsPrefixes=true", "") == 400U);
+      CHECK(s3_list(&s, "includeFoldersAsPrefixes=true&delimiter=.", "") == 400U);
+      CHECK(s3_list(&s, "includeFoldersAsPrefixes=true&delimiter=%2F&matchGlob=*%2F", "") == 200U);
+      CHECK(s3_names_are(&s, "prefixes", "dir/,dir2/") && !s3_has(&s, "items"));
+    }
     const char *all = "a.txt,b.txt,dir/c.txt,dir/d.txt,dir2/e.txt,zz.txt";
     CHECK(s3_list(&s, "startOffset=b.txt&endOffset=zz.txt", "") == 200U);
     CHECK(s3_names_are(&s, "items", strict ? "b.txt,dir/c.txt,dir/d.txt,dir2/e.txt" : all));
@@ -1565,7 +1608,9 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_list_filters(void) {
     CHECK(s3_list(&s, "matchGlob=**.txt", "") == 200U && s3_names_are(&s, "items", all));
     CHECK(s3_list(&s, "matchGlob=*.txt", "") == 200U);
     CHECK(s3_names_are(&s, "items", strict ? "a.txt,b.txt,zz.txt" : all));
-    /* A prefix appears only when a matching object lies under it. */
+    CHECK(s3_list(&s, "delimiter=%2F&matchGlob=dir2%2F%3F*", "") == 200U);
+    CHECK(s3_has(&s, "prefixes") == !strict);
+    /* Match the folded prefix itself. */
     CHECK(s3_list(&s, "delimiter=%2F&matchGlob=dir2%2F*", "") == 200U);
     CHECK(s3_names_are(&s, "prefixes", strict ? "dir2/" : "dir/,dir2/"));
     /* The offsets alone: the start is inclusive, the end exclusive. */
@@ -1578,14 +1623,14 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_list_filters(void) {
     CHECK(s3_names_are(&s, "items", strict ? "a.txt" : all));
     /* The page size: `+2` reads as 2 in both profiles; above 1000 is 1000; a size that is no number is the default. */
     CHECK(s3_list(&s, "maxResults=%2B2", "") == 200U);
-    CHECK(s3_names_are(&s, "items", "a.txt,b.txt") && s3_str_is(&s, "nextPageToken", "dir/c.txt"));
+    CHECK(s3_names_are(&s, "items", "a.txt,b.txt") && s3_str_is(&s, "nextPageToken", strict ? "b.txt" : "dir/c.txt"));
     CHECK(s3_list(&s, "maxResults=99999", "") == 200U && s3_names_are(&s, "items", all));
     CHECK(s3_list(&s, "maxResults=x", "") == 200U && s3_names_are(&s, "items", all));
     CHECK(s3_list(&s, "maxResults=%2B0", "") == 200U);
     CHECK(strict ? s2_body_is("{\n  \"kind\": \"storage#objects\"\n}\n") :
                    !s3_has(&s, "items") && s3_str_is(&s, "nextPageToken", "a.txt"));
     CHECK(s3_list(&s, "maxResults=2&prefix=dir", "") == 200U);
-    CHECK(s3_names_are(&s, "items", "dir/c.txt,dir/d.txt") && s3_str_is(&s, "nextPageToken", "dir2/e.txt"));
+    CHECK(s3_names_are(&s, "items", "dir/c.txt,dir/d.txt") && s3_str_is(&s, "nextPageToken", strict ? "dir/d.txt" : "dir2/e.txt"));
     s2_close(&s);
   }
 }
@@ -1709,21 +1754,21 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_trailing_delimiter(void) {
   /* Paged one entry at a time: the placeholder and its prefix are one entry. */
   CHECK(s3_list(&s, "prefix=tl%2F&delimiter=%2F&maxResults=1&includeTrailingDelimiter=true", "") == 200U);
   CHECK(s3_names_are(&s, "items", "tl/d1/") && s3_names_are(&s, "prefixes", "tl/d1/"));
-  CHECK(s3_str_is(&s, "nextPageToken", "tl/d2/"));
+  CHECK(s3_str_is(&s, "nextPageToken", "tl/d1/"));
+  CHECK(s3_list(&s, "prefix=tl%2F&delimiter=%2F&maxResults=1&includeTrailingDelimiter=true", "tl%2Fd1%2F") == 200U);
+  CHECK(!s3_has(&s, "items") && s3_names_are(&s, "prefixes", "tl/d2/") && s3_str_is(&s, "nextPageToken", "tl/d2/"));
   CHECK(s3_list(&s, "prefix=tl%2F&delimiter=%2F&maxResults=1&includeTrailingDelimiter=true", "tl%2Fd2%2F") == 200U);
-  CHECK(!s3_has(&s, "items") && s3_names_are(&s, "prefixes", "tl/d2/") && s3_str_is(&s, "nextPageToken", "tl/f.txt"));
-  CHECK(s3_list(&s, "prefix=tl%2F&delimiter=%2F&maxResults=1&includeTrailingDelimiter=true", "tl%2Ff.txt") == 200U);
   CHECK(s3_names_are(&s, "items", "tl/f.txt") && !s3_has(&s, "prefixes") && !s3_has(&s, "nextPageToken"));
   /* Without the flag the same prefix is one entry holding no item. */
   CHECK(s3_list(&s, "prefix=tl%2F&delimiter=%2F&maxResults=1", "") == 200U);
   CHECK(!s3_has(&s, "items") && s3_names_are(&s, "prefixes", "tl/d1/"));
-  /* With a glob: the pair still lists; a glob that rejects the placeholder leaves its prefix but not its item. */
+  /* With a glob: the pair still lists; a rejected prefix also excludes its marker. */
   CHECK(s3_list(&s, "prefix=tl%2F&delimiter=%2F&matchGlob=tl%2F**&includeTrailingDelimiter=true", "") == 200U);
   CHECK(s3_names_are(&s, "items", "tl/d1/,tl/f.txt") && s3_names_are(&s, "prefixes", "tl/d1/,tl/d2/"));
   CHECK(s3_list(&s, "prefix=tl%2F&delimiter=%2F&matchGlob=tl%2F**", "") == 200U);
   CHECK(s3_names_are(&s, "items", "tl/f.txt"));
   CHECK(s3_list(&s, "prefix=tl%2F&delimiter=%2F&includeTrailingDelimiter=true&matchGlob=tl%2F*%2F%3F*", "") == 200U);
-  CHECK(!s3_has(&s, "items") && s3_names_are(&s, "prefixes", "tl/d1/,tl/d2/"));
+  CHECK(!s3_has(&s, "items") && !s3_has(&s, "prefixes"));
   /* A strict versions listing also includes the marker generation. */
   CHECK(s3_list(&s, "prefix=tl%2F&delimiter=%2F&includeTrailingDelimiter=true&versions=true", "") == 200U);
   CHECK(s3_names_are(&s, "items", "tl/d1/,tl/f.txt"));
@@ -1771,7 +1816,11 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_list_resume(void) {
   const char *q = "prefix=pg%2F&maxResults=2";
   CHECK(s3_list(&s, q, "") == 200U && s3_names_are(&s, "items", "pg/a,pg/b"));
   snprintf(token, sizeof(token), "%s", s3_token(&s));
+  CHECK(strcmp(token, "pg%2Fb") == 0);
   s3_remove(&s, "pg%2Fb");
+  (void)s3_upload(&s, "pg%2Fbb", "inserted");
+  CHECK(s3_list(&s, q, token) == 200U && s3_names_are(&s, "items", "pg/bb,pg/c"));
+  s3_remove(&s, "pg%2Fbb");
   CHECK(s3_list(&s, q, token) == 200U && s3_names_are(&s, "items", "pg/c,pg/d"));
   /* The first entry of the next page is deleted. */
   CHECK(s3_list(&s, q, "") == 200U && s3_names_are(&s, "items", "pg/a,pg/c"));
@@ -1784,19 +1833,19 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_list_resume(void) {
   s3_remove(&s, "pg%2Fc");
   s3_remove(&s, "pg%2Fe");
   CHECK(s3_list(&s, "prefix=pg%2F&maxResults=1", token) == 200U && s3_body_eq(&s, "{\"kind\":\"storage#objects\"}"));
-  /* A token outside the prefix is ignored: the listing starts at the prefix. */
-  CHECK(s3_list(&s, "prefix=pg%2F", "zz") == 200U && s3_names_are(&s, "items", "pg/a"));
-  CHECK(s3_list(&s, "prefix=pg%2F", "zzzz") == 200U && s3_names_are(&s, "items", "pg/a"));
+  /* A cursor beyond the prefix leaves no names. */
+  CHECK(s3_list(&s, "prefix=pg%2F", "zz") == 200U && !s3_has(&s, "items"));
+  CHECK(s3_list(&s, "prefix=pg%2F", "zzzz") == 200U && !s3_has(&s, "items"));
   CHECK(s3_list(&s, "prefix=pg%2F", "pg%2Fb") == 200U && !s3_has(&s, "items"));
   s2_close(&s);
 
   /* A prefix that vanished is skipped, not restarted. */
   s3_open(&s);
   s3_put_names(&s, k_s3_trailing, 4U);
-  /* A glob resumes at the original name before folding. A skipped marker must not appear as an item. */
+  /* A glob resumes after the folded key. A skipped marker must not appear as an item. */
   const char *glob = "prefix=tl%2F&delimiter=%2F&matchGlob=tl%2F**&includeTrailingDelimiter=true&maxResults=1";
   CHECK(s3_list(&s, glob, "tl%2Fd1%2Fa.txt") == 200U);
-  CHECK(s3_names_are(&s, "prefixes", "tl/d1/") && !s3_has(&s, "items") && strcmp(s3_token(&s), "tl%2Fd2%2F") == 0);
+  CHECK(s3_names_are(&s, "prefixes", "tl/d2/") && !s3_has(&s, "items") && strcmp(s3_token(&s), "tl%2Fd2%2F") == 0);
   CHECK(s3_list(&s, glob, "zz") == 200U && s3_body_eq(&s, "{\"kind\":\"storage#objects\"}"));
   CHECK(s3_list(&s, "prefix=tl%2F&delimiter=%2F&matchGlob=", "tl%2Fd1%2Fa.txt") == 200U);
   CHECK(s3_names_are(&s, "prefixes", "tl/d2/") && s3_names_are(&s, "items", "tl/f.txt"));
@@ -2492,7 +2541,6 @@ static const char *s3_model_walk(const s3_listing_row_t *row, uint64_t gens[10][
     if (strncmp(name, row->prefix, plen) != 0) continue;
     if (row->start[0] != '\0' && strcmp(name, row->start) < 0) continue;
     if (row->end[0] != '\0' && strcmp(name, row->end) >= 0) continue;
-    if (!s3_model_glob(row->glob, name)) continue;
     unsigned count = k_s3_pool_gens[i];
     unsigned first = row->versions ? 0U : count - 1U;
     if (!row->versions && !live[i]) continue;
@@ -2500,6 +2548,7 @@ static const char *s3_model_walk(const s3_listing_row_t *row, uint64_t gens[10][
     if (slash != NULL) {
       char folded[64];
       snprintf(folded, sizeof(folded), "%.*s", (int)(slash - name + 1), name);
+      if (!s3_model_glob(row->glob, folded)) continue;
       if (strcmp(folded, last) != 0) {
         pat += (size_t)snprintf(prefixes + pat, sizeof(prefixes) - pat, "%s%s", pat > 0U ? "," : "", folded);
         snprintf(last, sizeof(last), "%s", folded);
@@ -2511,6 +2560,7 @@ static const char *s3_model_walk(const s3_listing_row_t *row, uint64_t gens[10][
       }
       continue;
     }
+    if (!s3_model_glob(row->glob, name)) continue;
     for (unsigned g = first; g < count; g++) {
       at += (size_t)snprintf(out + at, sizeof(out) - at, "%s%s@%" PRIu64, at > 0U ? "," : "", name, gens[i][g]);
     }

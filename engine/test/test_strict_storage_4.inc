@@ -421,7 +421,10 @@ static FEMU_TEST_NOINLINE void test_strict_storage4_ac_privileged_json_api(void)
 /* Ports `a_resumable_continuation_without_app_check_does_not_advance_the_offset` (app_check_storage.rs:509),
  * `a_resumable_continuation_from_another_app_does_not_advance_the_offset` (:591) and
  * `a_resumable_finalization_from_another_app_commits_nothing` (:675). */
+static char s4_aligned[262145];
+
 static FEMU_TEST_NOINLINE void test_strict_storage4_ac_resumable_binding(void) {
+  memset(s4_aligned, 'a', 262144U);
   a4_env_t a;
   a4_open(&a, "enforced");
   const char *token = a4_token(&a);
@@ -435,7 +438,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage4_ac_resumable_binding(void) {
   CHECK(a4_req(&a, "POST", session, A4_HDRS(A4_OWNER, {"x-goog-upload-command", "query"}), token, "") == 200U);
   CHECK(s2_header_is("x-goog-upload-size-received", "0"));
   CHECK(a4_req(&a, "POST", session, A4_HDRS(A4_OWNER, {"x-goog-upload-command", "upload"}, {"x-goog-upload-offset", "0"}),
-               token, "abc") == 200U);
+               token, s4_aligned) == 200U);
 
   /* Another app of the same project: its own admission succeeds, the binding refuses it. */
   CHECK(a4_start_resumable(&a, "bound.bin", token) == 200U);
@@ -458,7 +461,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage4_ac_resumable_binding(void) {
   CHECK(a4_start_resumable(&a, "finalize.bin", token) == 200U);
   session = a4_session_path(&a);
   CHECK(a4_req(&a, "POST", session, A4_HDRS(A4_OWNER, {"x-goog-upload-command", "upload"}, {"x-goog-upload-offset", "0"}),
-               token, "abcdef") == 200U);
+               token, s4_aligned) == 200U);
   CHECK(a4_req(&a, "POST", session, A4_HDRS(A4_OWNER, {"x-goog-upload-command", "finalize"}), intruder, "") == 403U);
   CHECK(a4_req(&a, "GET", "/v0/b/" A4_BUCKET "/o/finalize.bin", A4_HDRS(A4_OWNER), token, "") == 404U);
   CHECK(a4_req(&a, "POST", session, A4_HDRS(A4_OWNER, {"x-goog-upload-command", "finalize"}), token, "") == 200U);
@@ -480,27 +483,28 @@ static FEMU_TEST_NOINLINE void test_strict_storage4_ac_resumable_binding(void) {
 /* Ports `token_expiry_during_a_resumable_upload_preserves_the_resumable_state` (app_check_storage.rs:737) and
  * `an_unenforced_resumable_upload_binds_no_app` (:817). */
 static FEMU_TEST_NOINLINE void test_strict_storage4_ac_resumable_expiry(void) {
+  memset(s4_aligned, 'a', 262144U);
   a4_env_t a;
   a4_open(&a, "enforced");
   const char *token = a4_token(&a);
   CHECK(a4_start_resumable(&a, "expiry.bin", token) == 200U);
   const char *session = a4_session_path(&a);
   CHECK(a4_req(&a, "POST", session, A4_HDRS(A4_OWNER, {"x-goog-upload-command", "upload"}, {"x-goog-upload-offset", "0"}),
-               token, "abc") == 200U);
+               token, s4_aligned) == 200U);
   a.now += 7200;
-  CHECK(a4_req(&a, "POST", session, A4_HDRS(A4_OWNER, {"x-goog-upload-command", "upload"}, {"x-goog-upload-offset", "3"}),
+  CHECK(a4_req(&a, "POST", session, A4_HDRS(A4_OWNER, {"x-goog-upload-command", "upload"}, {"x-goog-upload-offset", "262144"}),
                token, "def") == 403U);
   CHECK(a4_refused(&a, "APP_CHECK_INVALID"));
   const char *fresh = a4_token_at(&a, "demo-app", A4_APP, A4_START + 7200);
   CHECK(a4_req(&a, "POST", session, A4_HDRS(A4_OWNER, {"x-goog-upload-command", "query"}), fresh, "") == 200U);
-  CHECK(s2_header_is("x-goog-upload-size-received", "3"));
+  CHECK(s2_header_is("x-goog-upload-size-received", "262144"));
   CHECK(a4_req(&a, "POST", session,
-               A4_HDRS(A4_OWNER, {"x-goog-upload-command", "upload, finalize"}, {"x-goog-upload-offset", "3"}), fresh,
+               A4_HDRS(A4_OWNER, {"x-goog-upload-command", "upload, finalize"}, {"x-goog-upload-offset", "262144"}), fresh,
                "def") == 200U);
   char size[32];
   femu_slice_t saved = a.e.w.body;
   a.e.w.body = g_s2.body;
-  CHECK(strcmp(ss_field(&a.e.w, "size", size, sizeof(size)), "6") == 0);
+  CHECK(strcmp(ss_field(&a.e.w, "size", size, sizeof(size)), "262147") == 0);
   a.e.w.body = saved;
   a4_close(&a);
 
@@ -727,6 +731,7 @@ static FEMU_TEST_NOINLINE void test_strict_storage4_ac_server_side(void) {
  * (:1450; the C listener accepts loopback peers only) and
  * `a_foreign_or_unknown_upload_id_is_still_not_found_for_a_server_side_request` (:1509). */
 static FEMU_TEST_NOINLINE void test_strict_storage4_ac_server_side_resumable(void) {
+  memset(s4_aligned, 'a', 262144U);
   a4_env_t a;
   a4_open(&a, "enforced");
   CHECK(a4_req(&a, "POST", "/upload/storage/v1/b/" A4_BUCKET "/o?uploadType=resumable&name=admin/resumable.bin",
@@ -735,13 +740,13 @@ static FEMU_TEST_NOINLINE void test_strict_storage4_ac_server_side_resumable(voi
   char path[256];
   snprintf(path, sizeof(path), "/upload/storage/v1/b/" A4_BUCKET "/o?uploadType=resumable&upload_id=%s",
            a4_session_id(&a));
-  CHECK(a4_req(&a, "PUT", path, A4_HDRS({"content-range", "bytes 0-2/6"}), NULL, "abc") == 308U);
-  CHECK(s2_header_is("range", "bytes=0-2"));
-  CHECK(a4_req(&a, "PUT", path, A4_HDRS({"content-range", "bytes */6"}), NULL, "") == 308U);
-  CHECK(a4_req(&a, "PUT", path, A4_HDRS({"content-range", "bytes 3-5/6"}), NULL, "def") == 200U);
+  CHECK(a4_req(&a, "PUT", path, A4_HDRS({"content-range", "bytes 0-262143/262147"}), NULL, s4_aligned) == 308U);
+  CHECK(s2_header_is("range", "bytes=0-262143"));
+  CHECK(a4_req(&a, "PUT", path, A4_HDRS({"content-range", "bytes */262147"}), NULL, "") == 308U);
+  CHECK(a4_req(&a, "PUT", path, A4_HDRS({"content-range", "bytes 262144-262146/262147"}), NULL, "def") == 200U);
   CHECK(a4_req(&a, "GET", "/download/storage/v1/b/" A4_BUCKET "/o/admin%2Fresumable.bin?alt=media", A4_NONE, NULL, "") ==
         200U);
-  CHECK(g_s2.body.len == 6U && memcmp(g_s2.body.ptr, "abcdef", 6U) == 0);
+  CHECK(g_s2.body.len == 262147U && memcmp(g_s2.body.ptr, s4_aligned, 262144U) == 0 && memcmp(g_s2.body.ptr + 262144U, "def", 3U) == 0);
 
   /* A browser-shaped continuation is refused and leaves the session intact. */
   CHECK(a4_req(&a, "POST", "/upload/storage/v1/b/" A4_BUCKET "/o?uploadType=resumable&name=admin/guarded.bin",
@@ -1451,11 +1456,11 @@ static FEMU_TEST_NOINLINE void test_strict_storage4_resumable_checksums(void) {
     CHECK(a4_req(&a, "PUT", location, A4_HDRS(A4_OWNER), NULL, "hello") == want_refused);
     CHECK(a4_exists(&a, "j.bin") == (strict == 0));
     CHECK(a4_json_start(&a, "j.bin", "{\"crc32c\":\"AAA\"}") == want_refused);
-    /* A wrong crc32c in a chunked upload is found at the last chunk, not at the first. */
+    /* A wrong crc32c is checked at finalization, not on a probe. */
     CHECK(a4_json_start(&a, "k.bin", "{\"crc32c\":\"AAAAAA==\"}") == 200U);
     location = a4_location_path(&a);
-    CHECK(a4_req(&a, "PUT", location, A4_HDRS(A4_OWNER, {"content-range", "bytes 0-2/5"}), NULL, "hel") == 308U);
-    CHECK(a4_req(&a, "PUT", location, A4_HDRS(A4_OWNER, {"content-range", "bytes 3-4/5"}), NULL, "lo") ==
+    CHECK(a4_req(&a, "PUT", location, A4_HDRS(A4_OWNER, {"content-range", "bytes */5"}), NULL, "") == 308U);
+    CHECK(a4_req(&a, "PUT", location, A4_HDRS(A4_OWNER, {"content-range", "bytes 0-4/5"}), NULL, "hello") ==
           want_refused);
     CHECK(a4_exists(&a, "k.bin") == (strict == 0));
     if (strict != 0) {
@@ -1467,10 +1472,10 @@ static FEMU_TEST_NOINLINE void test_strict_storage4_resumable_checksums(void) {
      * refused and leaves the session open. */
     CHECK(a4_json_start(&a, "f.bin", "{}") == 200U);
     location = a4_location_path(&a);
-    CHECK(a4_req(&a, "PUT", location, A4_HDRS(A4_OWNER, {"content-range", "bytes 0-2/5"}), NULL, "hel") == 308U);
+    CHECK(a4_req(&a, "PUT", location, A4_HDRS(A4_OWNER, {"content-range", "bytes */5"}), NULL, "") == 308U);
     CHECK(a4_req(&a, "PUT", location,
-                 A4_HDRS(A4_OWNER, {"content-range", "bytes 3-4/5"}, {"x-goog-hash", "md5=abc"}), NULL,
-                 "lo") == want_refused);
+                 A4_HDRS(A4_OWNER, {"content-range", "bytes 0-4/5"}, {"x-goog-hash", "md5=abc"}), NULL,
+                 "hello") == want_refused);
     if (strict != 0) {
       CHECK(s2_body_has("checksum mismatch: Provided value (abc) is not a base64-encoded 128-bit MD5 hash."));
       /* The chunk was appended before the refusal. The status query reports it without publishing the object. */
@@ -1482,11 +1487,11 @@ static FEMU_TEST_NOINLINE void test_strict_storage4_resumable_checksums(void) {
       CHECK(a4_exists(&a, "f.bin"));
       CHECK(a4_json_start(&a, "f.bin", "{}") == 200U);
       location = a4_location_path(&a);
-      CHECK(a4_req(&a, "PUT", location, A4_HDRS(A4_OWNER, {"content-range", "bytes 0-2/5"}), NULL, "hel") == 308U);
+      CHECK(a4_req(&a, "PUT", location, A4_HDRS(A4_OWNER, {"content-range", "bytes */5"}), NULL, "") == 308U);
       CHECK(a4_req(&a, "DELETE", "/storage/v1/b/" A4_BUCKET "/o/f.bin", A4_HDRS(A4_OWNER), NULL, "") == 204U);
       CHECK(a4_req(&a, "PUT", location,
-                   A4_HDRS(A4_OWNER, {"content-range", "bytes 3-4/5"}, {"x-goog-hash", "md5=1B2M2Y8AsgTpgAmY7PhCfg=="}),
-                   NULL, "lo") == 400U);
+                   A4_HDRS(A4_OWNER, {"content-range", "bytes 0-4/5"}, {"x-goog-hash", "md5=1B2M2Y8AsgTpgAmY7PhCfg=="}),
+                   NULL, "hello") == 400U);
       CHECK(s2_body_has("checksum mismatch: md5 1B2M2Y8AsgTpgAmY7PhCfg== declared, XUFAKrxLKna5cZ2REBfFkg== received"));
       CHECK(!a4_exists(&a, "f.bin"));
       CHECK(a4_json_start(&a, "g.bin", "{}") == 200U);
@@ -1582,9 +1587,10 @@ static FEMU_TEST_NOINLINE void test_strict_storage4_checksum_profiles(void) {
     /* JSON API: a status query before any chunk names no range and no checksum; after one, strict sends both. */
     CHECK(a4_json_start(&a, "q.bin", "{}") == 200U);
     const char *location = a4_location_path(&a);
-    CHECK(a4_req(&a, "PUT", location, A4_HDRS(A4_OWNER, {"content-range", "bytes */10"}), NULL, "") == 308U);
+    CHECK(a4_req(&a, "PUT", location, A4_HDRS(A4_OWNER, {"content-range", "bytes */262145"}), NULL, "") == 308U);
     CHECK(s2_header("x-range-md5") == NULL && s2_header("range") == NULL);
-    CHECK(a4_req(&a, "PUT", location, A4_HDRS(A4_OWNER, {"content-range", "bytes 0-4/10"}), NULL, "hello") == 308U);
+    memset(s4_aligned, 'a', 262144U);
+    CHECK(a4_req(&a, "PUT", location, A4_HDRS(A4_OWNER, {"content-range", "bytes 0-262143/262145"}), NULL, s4_aligned) == 308U);
     CHECK((s2_header("x-range-md5") != NULL) == (strict != 0));
     CHECK((s2_header("x-goog-running-hash") != NULL) == (strict != 0));
     a4_close(&a);

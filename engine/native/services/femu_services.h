@@ -292,7 +292,8 @@ typedef enum {
   FEMU_ST_UPLOAD_ACTIVE = 1,
   FEMU_ST_UPLOAD_FINAL = 2,
   FEMU_ST_UPLOAD_CANCELLED = 3,
-  FEMU_ST_UPLOAD_DENIED = 4
+  FEMU_ST_UPLOAD_DENIED = 4,
+  FEMU_ST_UPLOAD_INVALIDATED = 5
 } femu_st_upload_state_t;
 
 typedef struct {
@@ -339,6 +340,7 @@ typedef struct {
   size_t run_md5_len;
   uint32_t run_crc32c;
   size_t run_crc_len;
+  size_t rejected_chunk_bytes; /* JSON API repeats the original error on status probes. */
   /* Strict, JSON API: the `Origin` of the request that started the session (empty: none); the 499 of a cancelled
    * session is answered for it. */
   char origin[256];

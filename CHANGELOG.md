@@ -14,6 +14,8 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 - **Remote Config Decimal `customSignal` Targets**: Numeric custom signal conditions accept decimal targets such as `>= 1.5`, both when a client fetch is evaluated and in the server template. The server template used to carry an empty condition for them.
 - **Remote Config Description Limits**: Parameter and parameter group descriptions longer than 256 code points are refused with `400 INVALID_ARGUMENT`. The error messages match recorded production responses for 257-character descriptions.
 - **Auth OIDC and SAML List Order**: `oauthIdpConfigs` and `inboundSamlConfigs` lists are ordered by configuration ID instead of creation order, across pages, as recorded in production for OIDC.
+- **Strict Storage Resumable Uploads**: Non-final chunks now retain complete 256 KiB blocks. For a trailing partial block, JSON returns 308 and reports the retained range, while Firebase `/v0` returns 400 and keeps the session active. JSON invalidates the session if the chunk contains no complete block.
+- **Strict Storage JSON API**: Listings now resume from the last emitted key (`nextPageToken`), apply `matchGlob` to prefixes grouped by `delimiter`, require `delimiter=/` with `includeFoldersAsPrefixes=true`, treat `generation=0` / `sourceGeneration=0` as the live object, reject weak ETags for `If-Match`, exclude live objects from `softDeleted=true` reads and listings, validate `rewriteToken` / `maxBytesRewrittenPerCall`, and preserve trailing CR bytes in LF-framed multipart uploads.
 
 ## [1.5.0] - 2026-12-29
 

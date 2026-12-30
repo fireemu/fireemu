@@ -831,13 +831,14 @@ static FEMU_TEST_NOINLINE void test_s7b_strict_origin_reflection(void) {
                        {"content-type", "application/json"}, o),
                  "") == 200U);
     S7B_KEEP("v0 query");
+    memset(s4_aligned, 'a', 262144U);
     CHECK(s5_req(&s, "POST", session,
                  S7B_H({"x-goog-upload-protocol", "resumable"}, {"x-goog-upload-command", "upload"}, {"x-goog-upload-offset", "0"}, o),
-                 "ab") == 200U);
+                 s4_aligned) == 200U);
     S7B_KEEP("v0 upload chunk");
     CHECK(s5_req(&s, "POST", session,
                  S7B_H({"x-goog-upload-protocol", "resumable"}, {"x-goog-upload-command", "upload, finalize"},
-                       {"x-goog-upload-offset", "2"}, o),
+                       {"x-goog-upload-offset", "262144"}, o),
                  "") == 200U);
     S7B_KEEP("v0 finalize");
     CHECK(s5_req(&s, "GET", "/v0/b/" S7B_BUCKET "/o/cors.bin?alt=media", S7B_H(o), "") == 200U);
@@ -848,7 +849,7 @@ static FEMU_TEST_NOINLINE void test_s7b_strict_origin_reflection(void) {
                  S7B_H({"content-type", "application/json"}, o), "{}") == 200U);
     S7B_KEEP("JSON API resumable start");
     const char *location = s5_session(&s, "location");
-    CHECK(s5_req(&s, "PUT", location, S7B_H({"content-range", "bytes 0-2/6"}, o), "abc") == 308U);
+    CHECK(s5_req(&s, "PUT", location, S7B_H({"content-range", "bytes 0-262143/262147"}, o), s4_aligned) == 308U);
     S7B_KEEP("JSON API 308");
     CHECK(s5_req(&s, "GET", "/storage/v1/b/" S7B_BUCKET "/o/cors.bin", S7B_H(o), "") == 200U);
     S7B_KEEP("JSON API metadata");
@@ -934,11 +935,11 @@ typedef struct {
    those under `prefix` that `keep` accepts, an entry being the name or, with a `delimiter` in the rest of the name, the
    prefix folded at its first occurrence (each folded prefix once). */
 static size_t s7b_model(char names[][64], size_t count, const char *prefix, const char *delimiter,
-                        bool (*keep)(void *, const char *), void *ctx, s7b_entry_t *out, size_t cap) {
+                        bool (*keep)(void *, const char *, const char *), void *ctx, s7b_entry_t *out, size_t cap) {
   size_t n = 0U, plen = strlen(prefix), dlen = strlen(delimiter);
   for (size_t i = 0U; i < count; i++) {
     const char *name = names[i];
-    if (strncmp(name, prefix, plen) != 0 || !keep(ctx, name)) continue;
+    if (strncmp(name, prefix, plen) != 0) continue;
     const char *cut = dlen > 0U ? strstr(name + plen, delimiter) : NULL;
     s7b_entry_t e;
     memset(&e, 0, sizeof(e));
@@ -948,6 +949,7 @@ static size_t s7b_model(char names[][64], size_t count, const char *prefix, cons
       CHECK((size_t)snprintf(e.key, sizeof(e.key), "%s", name) < sizeof(e.key));
       e.is_item = true;
     }
+    if (!keep(ctx, name, e.key)) continue;
     if (n > 0U && !e.is_item && !out[n - 1U].is_item && strcmp(out[n - 1U].key, e.key) == 0) continue;
     CHECK(n < cap);
     out[n++] = e;
@@ -955,7 +957,8 @@ static size_t s7b_model(char names[][64], size_t count, const char *prefix, cons
   return n;
 }
 
-static bool s7b_keep_all(void *ctx, const char *name) {
+static bool s7b_keep_all(void *ctx, const char *name, const char *key) {
+  (void)key;
   (void)ctx;
   (void)name;
   return true;
@@ -1072,9 +1075,9 @@ typedef struct {
   const char *start, *end;
 } s7b_filter_t;
 
-static bool s7b_keep_filter(void *ctx, const char *name) {
+static bool s7b_keep_filter(void *ctx, const char *name, const char *key) {
   s7b_filter_t *f = (s7b_filter_t *)ctx;
-  return femu_st_glob_matches(&f->glob, femu_slice_from_cstr(name)) && (f->start[0] == '\0' || strcmp(name, f->start) >= 0) &&
+  return femu_st_glob_matches(&f->glob, femu_slice_from_cstr(key)) && (f->start[0] == '\0' || strcmp(name, f->start) >= 0) &&
          (f->end[0] == '\0' || strcmp(name, f->end) < 0);
 }
 
@@ -1153,7 +1156,7 @@ static FEMU_TEST_NOINLINE void test_s7b_glob_listing_equals_filtered_pages(void)
         at += page_len;
         const femu_json_val_t *next = s3_at(body, "nextPageToken");
         if (at < want) {
-          CHECK(next != NULL && femu_slice_eq(next->u.str_val, femu_slice_from_cstr(entries[at].key)));
+          CHECK(next != NULL && femu_slice_eq(next->u.str_val, femu_slice_from_cstr(entries[at - 1U].key)));
           snprintf(token, sizeof(token), "%.*s", (int)next->u.str_val.len, (const char *)next->u.str_val.ptr);
         } else {
           CHECK(next == NULL);
@@ -1250,7 +1253,7 @@ static FEMU_TEST_NOINLINE void test_s7b_glob_prefix_survives_stand_in_deletion(v
   const femu_json_val_t *prefixes = s3_at(s3_body(&s), "prefixes");
   CHECK(prefixes != NULL && prefixes->u.array_val.count == 1U &&
         femu_slice_eq(prefixes->u.array_val.items[0].u.str_val, femu_slice_from_cstr("a/")));
-  CHECK(s3_str_is(&s, "nextPageToken", "z"));
+  CHECK(s3_str_is(&s, "nextPageToken", "a/"));
   s2_close(&s);
 }
 
@@ -1306,11 +1309,11 @@ static FEMU_TEST_NOINLINE void test_s7b_glob_page_of_a_large_bucket(void) {
   CHECK(strcmp(s7b_item_names(&s),
                "a/00000.txt,a/00001.txt,a/00002.txt,a/00003.txt,a/00004.txt,a/00005.txt,a/00006.txt,a/00007.txt,a/00008.txt,"
                "a/00009.txt") == 0);
-  CHECK(s3_str_is(&s, "nextPageToken", "a/00010.txt"));
+  CHECK(s3_str_is(&s, "nextPageToken", "a/00009.txt"));
   CHECK(s5_req(&s, "GET", "/storage/v1/b/" S7B_BUCKET "/o?matchGlob=%2A%2A&maxResults=10&delimiter=%2F", S5_NONE, "") == 200U);
   CHECK(s3_at(s3_body(&s), "items") == NULL && s3_names_are(&s, "prefixes", "a/") && s3_at(s3_body(&s), "nextPageToken") == NULL);
   CHECK(s5_req(&s, "GET", "/storage/v1/b/" S7B_BUCKET "/o?matchGlob=%2A%2A&maxResults=10&pageToken=a%2F10000.txt", S5_NONE, "") == 200U);
-  CHECK(strncmp(s7b_item_names(&s), "a/10000.txt,a/10001.txt", 23U) == 0);
+  CHECK(strncmp(s7b_item_names(&s), "a/10001.txt,a/10002.txt", 23U) == 0);
   CHECK(s3_str_is(&s, "nextPageToken", "a/10010.txt"));
   CHECK(s5_req(&s, "GET", "/storage/v1/b/" S7B_BUCKET "/o?matchGlob=nothing%2A&maxResults=10", S5_NONE, "") == 200U);
   CHECK(s3_at(s3_body(&s), "items") == NULL && s3_at(s3_body(&s), "nextPageToken") == NULL);
