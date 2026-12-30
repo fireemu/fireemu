@@ -1,0 +1,35 @@
+{
+  "schema": "fireemu.production-observation.v1",
+  "recordedAt": "2026-12-30T09:05:56Z",
+  "service": "Cloud Storage JSON v1, Cloud Firestore Admin v1, Firebase Auth v1",
+  "rounds": 2,
+  "identicalAcrossRounds": true,
+  "project": "<PROJECT_ID>",
+  "database": "<DATABASE_ID>",
+  "cases": {
+    "w5a_01_moveTo_sourceGeneration": {
+      "request": "POST /storage/v1/b/<BUCKET>/o/<SRC>/moveTo/o/<DST>?sourceGeneration=999999999",
+      "bad_gen_status": 200,
+      "src_still_exists": false,
+      "dst_exists": true
+    },
+    "w5a_06_idempotency_token_insert": {
+      "first_status": 200,
+      "retry_same_token_status": 200,
+      "retry_diff_token_status": 412
+    },
+    "w5a_05_fs_vector_index_validation": {
+      "flat_null": { "status": 400, "errorStatus": "INVALID_ARGUMENT" },
+      "flat_omitted": { "status": 400, "errorStatus": "INVALID_ARGUMENT" },
+      "dim_0": { "status": 400, "errorStatus": "INVALID_ARGUMENT" },
+      "dim_2049": { "status": 400, "errorStatus": "INVALID_ARGUMENT" },
+      "valid_dim_3_flat_empty": { "status": 200 }
+    },
+    "w1a_09_admin_signUp_targetProjectId": {
+      "status": 200,
+      "hasLocalId": true,
+      "hasIdToken": false,
+      "hasRefreshToken": false
+    }
+  }
+}
