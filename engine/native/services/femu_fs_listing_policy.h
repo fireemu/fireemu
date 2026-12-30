@@ -190,4 +190,11 @@ static inline size_t femu_fs_listing_spellings(bool canonical, bool proto)
   return canonical || proto ? 1U : 0U;
 }
 
+/* Only the first two ListCollectionIds fields (size and token) fall back to query parameters. */
+static inline bool femu_fs_listing_query_default(size_t index, bool present, uint32_t kind)
+  _ensures(return == (index < 2 && (!present || kind == 0)))
+{
+  return index < 2U && (!present || kind == 0U);
+}
+
 #endif

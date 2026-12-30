@@ -16,6 +16,13 @@ static inline uint32_t femu_storage_patch_text_action(bool present, uint32_t kin
   return kind == 4U ? 2U : 1U;
 }
 
+/* Only GCS PUT and PATCH update customTime within the same generation. */
+static inline bool femu_storage_check_custom_time(uint32_t kind)
+  _ensures(return == (kind == 1 || kind == 3))
+{
+  return kind == 1U || kind == 3U;
+}
+
 /* Explicit empty encoding and language survive JSON API PATCH, upload and restore. Disposition and cache
  * control also preserve empty strings on a full replacement. */
 static inline bool femu_storage_patch_flags(uint32_t kind, _out bool *gcs, _out bool *keep, _out bool *header)

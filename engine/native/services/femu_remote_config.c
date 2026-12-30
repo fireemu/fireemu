@@ -139,8 +139,8 @@ static bool literal_ok(femu_arena_t *a, femu_slice_t type, femu_slice_t text) {
 }
 
 static bool wrong_text(rc_json_t *object, const char *field) {
-  rc_json_t *v = rc_get(object,field);
-  return v && v->kind != FEMU_JSON_STRING;
+  rc_json_t *v = rc_get(object, field);
+  return femu_rc_optional_kind(v) != RC_MISSING && v->kind != FEMU_JSON_STRING;
 }
 
 static bool known(rc_json_t *conditions, size_t end, femu_slice_t name) {
@@ -162,8 +162,8 @@ const char *femu_rc_validate_fields(femu_rc_version_t *v, char *message, size_t 
       return femu_google_format(message, size, FEMU_GOOGLE_UNKNOWN, field, NULL, FEMU_GOOGLE_JSON, k);
     }
   }
-  uint32_t shape = femu_rc_template_problem(version ? version->kind : RC_MISSING, conditions ? conditions->kind : RC_MISSING,
-                                             params ? params->kind : RC_MISSING, groups ? groups->kind : RC_MISSING);
+  uint32_t shape = femu_rc_template_problem(femu_rc_optional_kind(version), femu_rc_optional_kind(conditions),
+                                             femu_rc_optional_kind(params), femu_rc_optional_kind(groups));
   if (shape == RC_BAD_VERSION) return "version must be an object";
   if (shape == RC_BAD_CONDITIONS) return "conditions must be an array";
   if (shape == RC_BAD_PARAMETERS || shape == RC_BAD_GROUPS) {
@@ -187,7 +187,7 @@ const char *femu_rc_validate_fields(femu_rc_version_t *v, char *message, size_t 
   for (size_t i = 0; i < rc_count(groups); i++) {
     const femu_json_member_t *g = &groups->u.object_val.members[i];
     rc_json_t *map = rc_get(g->value, "parameters");
-    if (g->value->kind != FEMU_JSON_OBJECT || (map && map->kind != FEMU_JSON_OBJECT)) return "invalid parameter group";
+    if (g->value->kind != FEMU_JSON_OBJECT || (femu_rc_optional_kind(map) != RC_MISSING && map->kind != FEMU_JSON_OBJECT)) return "invalid parameter group";
     if (wrong_text(g->value,"description")) return "parameter group description must be a string";
   }
   for (size_t g = 0; g <= rc_count(groups); g++) {
@@ -196,7 +196,7 @@ const char *femu_rc_validate_fields(femu_rc_version_t *v, char *message, size_t 
       const femu_json_member_t *entry = &map->u.object_val.members[i];
       femu_slice_t key = entry->key;
       rc_json_t *p = entry->value, *refs = rc_get(p, "conditionalValues");
-      uint32_t problem = femu_rc_parameter_problem(p->kind == FEMU_JSON_OBJECT, refs ? refs->kind : RC_MISSING,
+      uint32_t problem = femu_rc_parameter_problem(p->kind == FEMU_JSON_OBJECT, femu_rc_optional_kind(refs),
                                                    wrong_text(p, "description"), wrong_text(p, "valueType"));
       if (problem == RC_BAD_PARAM) return "parameter must be an object";
       if (problem == RC_BAD_REFS) FAIL("parameter \"%.*s\" conditionalValues must be an object", RC_FMT(key));
@@ -204,7 +204,7 @@ const char *femu_rc_validate_fields(femu_rc_version_t *v, char *message, size_t 
       if (problem == RC_BAD_TYPE) return "parameter valueType must be a string";
       rc_json_t *kind = rc_get(p, "valueType");
       femu_slice_t t = rc_text(kind);
-      uint32_t type = femu_rc_parameter_type(kind != NULL, rc_eq(t, "STRING"), rc_eq(t, "PARAMETER_VALUE_TYPE_UNSPECIFIED"),
+      uint32_t type = femu_rc_parameter_type(femu_rc_optional_kind(kind) != RC_MISSING, rc_eq(t, "STRING"), rc_eq(t, "PARAMETER_VALUE_TYPE_UNSPECIFIED"),
                                             rc_eq(t, "BOOLEAN"), rc_eq(t, "NUMBER"), rc_eq(t, "JSON"));
       if (type == RC_TYPE_INVALID) {
         if (g) FAIL("parameter \"%.*s\" has an unknown valueType \"%.*s\"", RC_FMT(key), RC_FMT(t));
@@ -215,8 +215,8 @@ const char *femu_rc_validate_fields(femu_rc_version_t *v, char *message, size_t 
       for (size_t j = 0; j <= rc_count(refs); j++) {
         rc_json_t *item = j ? refs->u.object_val.members[j-1].value : rc_get(p, "defaultValue");
         rc_json_t *value = rc_get(item, "value"), *use = rc_get(item, "useInAppDefault");
-        uint32_t issue = femu_rc_item_problem(item ? item->kind : RC_MISSING, use ? use->kind : RC_MISSING,
-                                             value ? value->kind : RC_MISSING, g != 0, j != 0);
+        uint32_t issue = femu_rc_item_problem(j ? item->kind : femu_rc_optional_kind(item), femu_rc_optional_kind(use),
+                                             femu_rc_optional_kind(value), g != 0, j != 0);
         if (issue == RC_BAD_ITEM) FAIL("parameter \"%.*s\" value must be an object", RC_FMT(key));
         if (issue == RC_BAD_USE) FAIL("parameter \"%.*s\" useInAppDefault must be a boolean", RC_FMT(key));
         if (issue == RC_BAD_SCALAR || issue == RC_BAD_VALUE) {
@@ -287,7 +287,10 @@ const char *femu_rc_validate(femu_rc_version_t *v, char *message, size_t size) {
           INVALID("[%.*s] are not valid condition names. All keys in all conditional value maps must be valid condition names.", RC_FMT(ref->key));
         rc_json_t *item = ref ? ref->value : rc_get(p, "defaultValue");
         rc_json_t *value = rc_get(item, "value"), *use = rc_get(item, "useInAppDefault");
-        uint32_t action = femu_rc_literal_action(use != NULL, value != NULL, ref != NULL, rc_count(item));
+        size_t fields = femu_rc_value_fields(rc_count(item), value && value->kind == FEMU_JSON_NULL,
+                                             use && use->kind == FEMU_JSON_NULL);
+        uint32_t action = femu_rc_literal_action(femu_rc_optional_kind(use) != RC_MISSING,
+                                                 femu_rc_optional_kind(value) != RC_MISSING, ref != NULL, fields);
         if (action == RC_CONFLICT_REF) FAIL("parameter \"%.*s\" has an invalid value for condition \"%.*s\"", RC_FMT(key), RC_FMT(ref->key));
         if (action == RC_CONFLICT_DEFAULT) FAIL("parameter \"%.*s\" has an invalid defaultValue", RC_FMT(key));
         if (action == RC_VALUE_CHECK && !literal_ok(&v->arena, t, rc_text(value)))

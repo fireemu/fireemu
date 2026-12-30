@@ -6,8 +6,18 @@
 #include <stddef.h>
 #include "pal.h"
 
-/* Missing fields differ from explicit JSON null. These decisions run before version preconditions. */
+#include "femu_rc_json.h"
+
+/* Only optional message fields collapse null into omission. Map entries retain their own type. */
 enum { RC_MISSING = 8 };
+static inline uint32_t femu_rc_optional_kind(_nullable rc_json_t *v)
+  _ensures(_inline_pulse(pure (UInt32.v $(return) == (if is_null $(v) || UInt32.v (reveal val_v).fld_kind = 0 then 8 else UInt32.v (reveal val_v).fld_kind))))
+{
+  if (v == NULL) return RC_MISSING;
+  if (v->kind == FEMU_JSON_NULL) return RC_MISSING;
+  return v->kind;
+}
+
 enum { RC_SHAPE_OK, RC_BAD_VERSION, RC_BAD_CONDITIONS, RC_BAD_PARAMETERS, RC_BAD_GROUPS };
 static inline uint32_t femu_rc_template_problem(uint32_t version, uint32_t conditions, uint32_t params, uint32_t groups)
   _ensures(return == (version != 8 && version != 6 ? 1 : conditions != 8 && conditions != 5 ? 2 :
@@ -85,6 +95,18 @@ static inline uint32_t femu_rc_condition_text(size_t bytes, size_t chars, bool b
   if (chars > 256U) return 2U;
   if (blank) return 3U;
   return empty_expression ? 4U : 0U;
+}
+
+/* Ignore null alternatives when deciding whether a value message is empty. */
+static inline size_t femu_rc_value_fields(size_t count, bool null_value, bool null_use)
+  _ensures(return <= count)
+  _ensures(return == (count <= (null_value ? 1 : 0) + (null_use ? 1 : 0) ? 0 :
+                      count - (null_value ? 1 : 0) - (null_use ? 1 : 0)))
+{
+  size_t fields = count;
+  if (null_value && fields != 0U) fields--;
+  if (null_use && fields != 0U) fields--;
+  return fields;
 }
 
 /* A missing default is checked as an empty literal, but an absent conditional value is ignored. */

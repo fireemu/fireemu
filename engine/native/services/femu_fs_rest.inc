@@ -2424,7 +2424,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       if (!sbuf_finish_arena(&pr, &lc_parent)) {
         return reply_svc_err(svc, FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
       }
-      return rest_list_collection_ids(svc, proj, db, lc_parent, &fs_body, admin_bypass, now, arena, out_status,
+      return rest_list_collection_ids(svc, proj, db, lc_parent, &fs_body, params, admin_bypass, now, arena, out_status,
                                       out_reason, out_content_type, out_body);
     }
     if (method == FEMU_FS_METHOD_PARTITION) {

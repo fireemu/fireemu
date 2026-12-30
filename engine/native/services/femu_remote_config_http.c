@@ -58,7 +58,25 @@ static void print(femu_sbuf_t *b, const char *fmt, ...) {
   else femu_sbuf_put(b, buf, (size_t)n);
 }
 
+/* Template messages may contain explicit nulls, including inside condition and value objects. */
 static void json(femu_sbuf_t *b, rc_json_t *value) {
+  if (value->kind == FEMU_JSON_OBJECT || value->kind == FEMU_JSON_ARRAY) {
+    bool object = value->kind == FEMU_JSON_OBJECT, comma = false;
+    femu_sbuf_puts(b, object ? "{" : "[");
+    for (size_t i = 0; i < rc_count(value); ++i) {
+      const femu_json_member_t *m = object ? &value->u.object_val.members[i] : NULL;
+      if (m && femu_rc_optional_kind(m->value) == RC_MISSING) continue;
+      if (comma) femu_sbuf_puts(b, ",");
+      comma = true;
+      if (m) {
+        femu_sbuf_put_json_str(b, m->key);
+        femu_sbuf_puts(b, ":");
+      }
+      json(b, m ? m->value : &value->u.array_val.items[i]);
+    }
+    femu_sbuf_puts(b, object ? "}" : "]");
+    return;
+  }
   femu_slice_t wire;
   if (femu_json_write(value, b->arena, &wire)) b->oom = true;
   else femu_sbuf_put(b, wire.ptr, wire.len);
@@ -203,7 +221,8 @@ static void parameters(femu_sbuf_t *b, rc_json_t *map, bool reading, bool plane)
     femu_sbuf_put_json_str(b, m->key);
     femu_sbuf_puts(b, ":{\"defaultValue\":");
     rc_json_t *d = rc_get(m->value, "defaultValue");
-    if (rc_count(d)) json(b, d);
+    rc_json_t *value = rc_get(d, "value"), *use = rc_get(d, "useInAppDefault");
+    if (femu_rc_value_fields(rc_count(d), value && value->kind == FEMU_JSON_NULL, use && use->kind == FEMU_JSON_NULL)) json(b, d);
     else femu_sbuf_puts(b, "{\"value\":\"\"}");
     bool typed = false;
     for (size_t j = 0; j < rc_count(m->value); j++) {
@@ -211,7 +230,7 @@ static void parameters(femu_sbuf_t *b, rc_json_t *map, bool reading, bool plane)
       bool type = rc_eq(f->key, "valueType");
       uint32_t action = femu_rc_parameter_field(rc_eq(f->key, "defaultValue"), type, plane,
                                                type && !plane && rc_eq(rc_text(f->value), "PARAMETER_VALUE_TYPE_UNSPECIFIED"));
-      if (action == RC_FIELD_OMIT) continue;
+      if (action == RC_FIELD_OMIT || femu_rc_optional_kind(f->value) == RC_MISSING) continue;
       if (action == RC_FIELD_TYPED) typed = true;
       femu_sbuf_puts(b, ",");
       femu_sbuf_put_json_str(b, f->key);
@@ -248,7 +267,7 @@ static bool document(request_t *r, femu_rc_version_t *v, bool reading, bool vali
       parameters(&b, rc_get(g->value, "parameters"), reading, false);
       for (size_t j = 0; j < rc_count(g->value); j++) {
         const femu_json_member_t *m = &g->value->u.object_val.members[j];
-        if (femu_svc_same(m->key.ptr, m->key.len, (const uint8_t *)"parameters", 10U)) continue;
+        if (rc_eq(m->key, "parameters") || femu_rc_optional_kind(m->value) == RC_MISSING) continue;
         femu_sbuf_puts(&b, ",");
         femu_sbuf_put_json_str(&b, m->key);
         femu_sbuf_puts(&b, ":");
@@ -580,8 +599,10 @@ static bool fetch(request_t *r, rc_json_t *doc, femu_slice_t project) {
     for (size_t j = 0; refs && !chosen && j < nm; j++) chosen = femu_json_object_get(refs, matched[j]);
     bool fallback = !chosen;
     if (fallback) chosen = rc_get(p, "defaultValue");
-    rc_json_t *value = rc_get(chosen, "value");
-    if (!femu_rc_emit_value(fallback, value != NULL, rc_count(chosen))) continue;
+    rc_json_t *value = rc_get(chosen, "value"), *use = rc_get(chosen, "useInAppDefault");
+    size_t fields = femu_rc_value_fields(rc_count(chosen), value && value->kind == FEMU_JSON_NULL,
+                                         use && use->kind == FEMU_JSON_NULL);
+    if (!femu_rc_emit_value(fallback, femu_rc_optional_kind(value) != RC_MISSING, fields)) continue;
     if (comma) femu_sbuf_puts(&map, ",");
     comma = true;
     femu_sbuf_put_json_str(&map, rows[i].key);

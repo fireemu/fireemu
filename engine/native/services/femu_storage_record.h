@@ -17,6 +17,7 @@ typedef struct {
   uint64_t metageneration;
   uint64_t size;
   femu_slice_t content_type;
+  bool gcs_unset_content_type; /* Keep the download fallback out of GCS metadata. */
   femu_slice_t content_disposition;
   bool empty_content_disposition;
   femu_slice_t content_encoding;
@@ -28,6 +29,7 @@ typedef struct {
   femu_slice_t md5_b64;
   femu_slice_t mpu_tag;
   femu_slice_t storage_class;
+  femu_slice_t custom_time;
   femu_slice_t time_created;
   femu_slice_t updated;
   femu_slice_t download_tokens; /* Comma-separated */
@@ -42,18 +44,28 @@ typedef struct {
   bool public_read;          /* Strict: an `allUsers` `READER` ACL entry grants anonymous reads of this generation */
 } se_obj_meta_t;
 
+/* Upload and copy (including rewrite) create generations. Restore reads the saved class separately. */
+static inline femu_slice_t femu_storage_patch_class(uint32_t kind, femu_slice_t previous, femu_slice_t requested)
+  _requires(kind <= 5)
+  _ensures((kind == 2 || kind == 4) ==> (return.ptr == requested.ptr && return.len == requested.len))
+  _ensures((kind != 2 && kind != 4) ==> (return.ptr == previous.ptr && return.len == previous.len))
+{
+  return kind == 2U || kind == 4U ? requested : previous;
+}
+
 /* A fresh object borrows the caller's bucket, path and default type. All generation, payload and access fields start empty. */
 static inline void femu_storage_init_record(_out se_obj_meta_t *m, femu_slice_t bucket, femu_slice_t name, femu_slice_t type)
   _ensures(m->bucket.ptr == bucket.ptr && m->bucket.len == bucket.len)
   _ensures(m->name.ptr == name.ptr && m->name.len == name.len)
   _ensures(m->content_type.ptr == type.ptr && m->content_type.len == type.len)
+  _ensures(!m->gcs_unset_content_type)
   _ensures(m->generation == 0 && m->metageneration == 0 && m->size == 0)
   _ensures(m->custom == NULL && m->custom_count == 0 && !m->custom_defined && !m->public_read)
   _ensures(m->blob == NULL && m->data_b64.len == 0 && m->spill_bytes.len == 0 && m->download_tokens.len == 0)
   _ensures(!m->empty_content_disposition && !m->has_content_encoding && !m->has_content_language && !m->gcs_empty_cache_control)
   _ensures(m->content_disposition.len == 0 && m->content_encoding.len == 0 && m->content_language.len == 0 && m->cache_control.len == 0)
   _ensures(m->crc32c_b64.len == 0 && m->md5_b64.len == 0 && m->mpu_tag.len == 0 && m->storage_class.len == 0)
-  _ensures(m->time_created.len == 0 && m->updated.len == 0 && m->time_deleted.len == 0)
+  _ensures(m->custom_time.len == 0 && m->time_created.len == 0 && m->updated.len == 0 && m->time_deleted.len == 0)
 {
   memset(m, 0, sizeof(*m));
   m->bucket = bucket;

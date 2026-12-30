@@ -4271,6 +4271,7 @@ static bool rest_list_collection_ids(femu_services_t *svc,
                                      femu_slice_t db,
                                      femu_slice_t parent_rel,
                                      const femu_json_val_t *parsed_body,
+                                     fs_query_parameters_t params,
                                      bool admin_bypass,
                                      femu_i128_t now,
                                      femu_arena_t *arena,
@@ -4291,6 +4292,18 @@ static bool rest_list_collection_ids(femu_services_t *svc,
                                         out_content_type, out_body)) {
     return true;
   }
+  static const uint8_t names[] = "pageSize\0pageToken\0page_size\0page_token\0readTime\0read_time\0" FS_GOOGLE_SYSTEM_QPARAMS;
+  if (strict) {
+    for (size_t i = 0U; i < params.count; ++i) {
+      femu_slice_t key = params.keys[i];
+      if (key.len && fs_list_known_parameter(key.ptr, key.len, names, sizeof(names))) continue;
+      svc_buf_t message;
+      sbuf_init(&message, arena, 128U);
+      fs_google_problem(&message, FEMU_GOOGLE_QUERY, NULL, NULL, FEMU_GOOGLE_BOUNDED, key);
+      return fs_reply_list_diagnostic(&message, "", out_status, out_reason, out_content_type, out_body);
+    }
+  }
+  femu_json_val_t pagination[2];
   femu_json_member_t normalized[sizeof(kKeys) / sizeof(kKeys[0])];
   if (!strict && !fs_json_keys_within(&jbody, kKeys, sizeof(kKeys) / sizeof(*kKeys)))
     return reply_json_err(arena, 400U, "Bad Request", "INVALID_ARGUMENT", kFsPayloadInvalid,
@@ -4304,6 +4317,12 @@ static bool rest_list_collection_ids(femu_services_t *svc,
     recognized += femu_fs_listing_spellings(canonical != NULL, proto != NULL);
     /* The transcoder skips nulls and visits canonical keys before their proto aliases. */
     const femu_json_val_t *value = proto != NULL && proto->kind != FEMU_JSON_NULL ? proto : canonical;
+    femu_slice_t query;
+    if (femu_fs_listing_query_default(i, value != NULL, value ? value->kind : 0U) &&
+        fs_list_query_scalar(&params, kKeys[i], strict ? kProtoKeys[i] : NULL, &query)) {
+      pagination[i] = (femu_json_val_t){.kind = FEMU_JSON_STRING, .u.str_val = query};
+      value = &pagination[i];
+    }
     if (value != NULL) normalized[field_count++] = (femu_json_member_t){key, value};
   }
   if (recognized != jbody.u.object_val.count) {

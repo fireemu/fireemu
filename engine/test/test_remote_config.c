@@ -1,4 +1,5 @@
 #include "femu_remote_config.h"
+#include "femu_rc_fields.h"
 #include <zlib.h>
 
 static FEMU_TEST_NOINLINE void test_remote_config(void) {
@@ -86,6 +87,78 @@ static FEMU_TEST_NOINLINE void test_remote_config(void) {
   RC_HAS("conditionalValues");
   RC_RUN("PUT", base, "", "{\"parameters\":{\"bad-key\":{}}}", 412);
   req.headers[0] = (femu_http_header_t){femu_slice_from_cstr("if-match"), femu_slice_from_cstr("*")};
+  const char *nulls = "{\"conditions\":null,\"version\":null,\"parameterGroups\":null,"
+                      "\"parameters\":{\"p1\":{\"description\":null,\"conditionalValues\":null,"
+                      "\"valueType\":null,\"defaultValue\":null}}}";
+  RC_RUN("PUT", base, "validate_only=true", nulls, 200);
+  RC_HAS("\"p1\"");
+  CHECK(!strstr((const char *)reply.body.ptr, ": null"));
+  RC_RUN("PUT", base, "validateOnly=true", "{\"parameters\":null}", 200);
+  RC_RUN("PUT", base, "validateOnly=true",
+         "{\"conditions\":[{\"name\":\"yes\",\"expression\":\"percent <= 100\",\"tagColor\":null}],"
+         "\"parameterGroups\":{\"empty\":{\"description\":null,\"parameters\":null},"
+         "\"group\":{\"parameters\":{\"x\":{\"defaultValue\":{\"value\":\"ok\",\"useInAppDefault\":null}}}}}}", 200);
+  RC_HAS("\"ok\"");
+  CHECK(!strstr((const char *)reply.body.ptr, ": null"));
+  /* A value with only null fields is the same empty literal that a typed default must validate. */
+  RC_RUN("PUT", base, "validate_only=true", "{\"parameters\":{\"x\":{\"valueType\":\"NUMBER\",\"defaultValue\":{\"value\":null}}}}", 400);
+  RC_HAS("PARAM_VALUE_TYPE_MISMATCH");
+  RC_RUN("PUT", base, "validate_only=true", "{\"parameters\":{\"x\":{\"valueType\":\"NUMBER\",\"defaultValue\":{\"useInAppDefault\":null}}}}", 400);
+  RC_HAS("PARAM_VALUE_TYPE_MISMATCH");
+  RC_RUN("PUT", base, "validate_only=true",
+         "{\"parameterGroups\":{\"g\":{\"parameters\":{\"x\":{\"valueType\":\"NUMBER\",\"defaultValue\":{\"useInAppDefault\":true}}}}}}", 200);
+  RC_HAS("\"useInAppDefault\": true");
+  RC_HAS("\"valueType\": \"NUMBER\"");
+  RC_RUN("PUT", base, "validate_only=true", "{\"parameterGroups\":{\"g\":{\"parameters\":{\"x\":{\"defaultValue\":null}}}}}", 200);
+  RC_HAS("\"defaultValue\"");
+  RC_HAS("\"value\": \"\"");
+  RC_RUN("PUT", base, "validate_only=true",
+         "{\"parameters\":{\"x\":{\"valueType\":\"PARAMETER_VALUE_TYPE_UNSPECIFIED\",\"defaultValue\":{\"value\":\"ok\"}}}}", 200);
+  RC_HAS("\"value\": \"ok\"");
+  CHECK(!strstr((const char *)reply.body.ptr, "valueType"));
+  /* All subsets of optional nulls have the same wire representation as omission. */
+  femu_slice_t omitted = {0};
+  for (unsigned mask = 0U; mask < 64U; ++mask) {
+    char payload[320];
+    snprintf(payload, sizeof(payload), "{%s%s\"parameters\":{\"p1\":{%s%s%s\"defaultValue\":{%s}}}}",
+             mask & 1U ? "\"conditions\":null," : "", mask & 2U ? "\"parameterGroups\":null," : "",
+             mask & 4U ? "\"description\":null," : "", mask & 8U ? "\"conditionalValues\":null," : "",
+             mask & 16U ? "\"valueType\":null," : "", mask & 32U ? "\"value\":null" : "");
+    RC_RUN("PUT", base, "validate_only=true", payload, 200);
+    if (mask == 0U) omitted = reply.body;
+    CHECK(femu_slice_eq(omitted, reply.body));
+  }
+  CHECK(femu_rc_optional_kind(NULL) == RC_MISSING);
+  for (uint32_t tag = 0; tag < RC_MISSING; ++tag) {
+    femu_json_val_t val = {.kind = (femu_json_kind_t)tag};
+    CHECK(femu_rc_optional_kind(&val) == (tag ? tag : RC_MISSING));
+  }
+  const char *bad_fields[] = {"{\"conditions\":\"not-an-array\"}", "{\"parameters\":{\"x\":null}}",
+                              "{\"parameters\":{\"x\":{\"description\":false}}}", "{\"parameterGroups\":{\"g\":null}}",
+                              "{\"parameters\":{\"x\":{\"defaultValue\":3}}}", "{\"conditions\":[null]}",
+                              "{\"parameters\":{\"x\":{\"conditionalValues\":{\"yes\":null}}}}"};
+  for (size_t i = 0U; i < sizeof(bad_fields) / sizeof(*bad_fields); ++i) {
+    RC_RUN("PUT", base, "validate_only=true", bad_fields[i], 400);
+    RC_HAS("INVALID_ARGUMENT");
+  }
+  RC_RUN("PUT", base, "validate_only=true", "{\"parameterGroups\":{\"g\":{\"parameters\":[]}}}", 400);
+  RC_HAS("invalid parameter group");
+  RC_RUN("PUT", base, "validate_only=true", "{\"parameterGroups\":{\"g\":{\"parameters\":{\"x\":{\"defaultValue\":{\"value\":1}}}}}}", 400);
+  RC_HAS("parameter value must be a string");
+  RC_RUN("PUT", base, "validate_only=true", "{\"parameters\":{\"x\":{\"conditionalValues\":{\"yes\":{\"value\":1}}}}}", 400);
+  RC_HAS("parameter value must be a string");
+  RC_RUN("PUT", base, "validate_only=true", "{\"parameters\":{\"x\":{\"defaultValue\":{\"value\":\"ok\",\"useInAppDefault\":true}}}}", 400);
+  RC_HAS("invalid defaultValue");
+  RC_RUN("PUT", base, "validate_only=true",
+         "{\"conditions\":[{\"name\":\"yes\",\"expression\":\"percent <= 100\"}],"
+         "\"parameters\":{\"x\":{\"conditionalValues\":{\"yes\":{\"value\":\"ok\",\"useInAppDefault\":true}}}}}", 400);
+  RC_HAS("invalid value for condition");
+  for (size_t n = 0U; n <= 4U; n++) {
+    for (unsigned mask = 0U; mask < 4U; mask++) {
+      size_t dropped = (mask & 1U) + (mask >> 1U);
+      CHECK(femu_rc_value_fields(n, mask & 1U, mask & 2U) == (dropped < n ? n - dropped : 0U));
+    }
+  }
   /* Version wrap is a failure before publication even for a forced write. */
   CHECK(srv->remote_config[0]->head == 0U);
   srv->remote_config[0]->head = UINT64_MAX;
@@ -313,6 +386,21 @@ static FEMU_TEST_NOINLINE void test_remote_config(void) {
   femu_rc_clear(saved);
   RC_RUN("GET", base, "versionNumber=1", "", 200);
   RC_HAS("\"versionNumber\": \"1\"");
+  req.header_count = 1;
+  req.headers[0].value = femu_slice_from_cstr("*");
+  RC_RUN("PUT", base, "", nulls, 200);
+  RC_RUN("GET", base, "", "", 200);
+  RC_HAS("\"valueType\": \"STRING\"");
+  RC_HAS("\"p1\"");
+  CHECK(!strstr((const char *)reply.body.ptr, ": null"));
+  RC_RUN("PUT", base, "",
+         "{\"parameters\":{\"empty\":{\"defaultValue\":{\"value\":null}},\"blank\":{\"defaultValue\":{\"useInAppDefault\":null}},"
+         "\"local\":{\"defaultValue\":{\"useInAppDefault\":true}},\"literal\":{\"defaultValue\":{\"value\":\"kept\"}}}}", 200);
+  RC_RUN("POST", "/v1/projects/p/namespaces/firebase:fetch", "", "{}", 200);
+  RC_HAS("\"empty\": \"\"");
+  RC_HAS("\"blank\": \"\"");
+  RC_HAS("\"literal\": \"kept\"");
+  CHECK(!strstr((const char *)reply.body.ptr, "\"local\""));
   femu_rc_destroy(srv);
   femu_arena_destroy(&srv->scratch_arena);
   free(srv);
