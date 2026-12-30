@@ -1,0 +1,65 @@
+{
+  "diffs": [],
+  "diffs_between_rounds": 0,
+  "recorded_at_utc": "2026-12-30T13:50:46Z",
+  "requests_sent": 40,
+  "results": {
+    "w11_01_compose_0_sources": {
+      "body": {
+        "error": {
+          "code": 400,
+          "errors": [
+            {
+              "domain": "global",
+              "message": "You must provide at least one source component.",
+              "reason": "required"
+            }
+          ],
+          "message": "You must provide at least one source component."
+        }
+      },
+      "status": 400
+    },
+    "w11_01_compose_1_source": {
+      "componentCount": 1,
+      "contentType": "text/plain",
+      "crc32c": "fmJ+WA==",
+      "has_md5Hash": false,
+      "size": "6",
+      "status": 200
+    },
+    "w11_01_compose_2_sources_no_ctype": {
+      "componentCount": 2,
+      "contentType": null,
+      "crc32c": "yZRlqg==",
+      "downloaded_body": "hello world",
+      "has_md5Hash": false,
+      "size": "11",
+      "status": 200
+    },
+    "w11_01_compose_missing_source": {
+      "body": {
+        "error": {
+          "code": 404,
+          "errors": [
+            {
+              "domain": "global",
+              "message": "No such object: <PROJECT_ID>.firebasestorage.app/<PREFIX>/does-not-exist.txt",
+              "reason": "notFound"
+            }
+          ],
+          "message": "No such object: <PROJECT_ID>.firebasestorage.app/<PREFIX>/does-not-exist.txt"
+        }
+      },
+      "status": 404
+    },
+    "w13_01_gcs_generation_0": {
+      "delete_gen0_status": 204,
+      "get_after_delete_gen0_status": 404,
+      "get_gen0_status": 200,
+      "patch_gen0_status": 200
+    }
+  },
+  "rounds": 2,
+  "schema_version": 1
+}
