@@ -10,6 +10,12 @@
   X(test_strict_auth_5_client_update_privileges) \
   X(test_strict_auth_5_link_provider) \
   X(test_strict_auth_5_profile_values) \
+  X(test_strict_auth_5_body_tenant_writes) \
+  X(test_strict_auth_5_batch_get_tenant) \
+  X(test_strict_auth_5_batch_get_selectors) \
+  X(test_strict_auth_5_batch_get_refusal) \
+  X(test_strict_auth_5_batch_get_body_oom) \
+  X(test_strict_auth_5_query_singleton) \
   X(test_strict_auth_5_query_sorted) \
   X(test_strict_auth_5_batch_get) \
   X(test_strict_auth_5_batch_get_body_pict) \
@@ -40,6 +46,7 @@
   X(test_strict_auth_5_tenant_second_factors) \
   X(test_strict_auth_5_oidc_provider_configs) \
   X(test_strict_auth_5_session_project) \
+  X(test_strict_auth_5_batch_get_refused_key) \
   X(test_strict_auth_5_import_hash_pict) \
   X(test_strict_auth_5_query_edges) \
   X(test_strict_auth_5_default_idp_configs) \
@@ -408,6 +415,304 @@ static void sa5_query_fixture(sac_env_t *e) {
   }
 }
 
+/* Project and tenant may own the same UID. Check each store independently after each write. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_body_tenant_writes(void) {
+  for (int p = SAC_EMULATOR; p <= SAC_EXACT; p++) {
+    sac_env_t e;
+    sat_open(&e, (sac_profile_t)p);
+    const char *a = sat_create(&e, kSa4Tenant);
+    const char *b = sat_create(&e, kSa4Tenant);
+    const char *del = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:delete";
+    const char *create = sa5_fmt(&e, "{\"localId\":\"same\",\"email\":\"tenant@example.com\",\"tenantId\":\"%s\"}", a);
+    CHECK(sac_owner_post(&e, kSa5Accounts, create) == 200U);
+    CHECK(sa4_account_in(&e, a, "same") && !sa4_account_in(&e, NULL, "same"));
+    CHECK(sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"same\",\"displayName\":\"project-original\"}") == 200U);
+    const char *update = sa5_fmt(&e, "{\"localId\":\"same\",\"tenantId\":\"%s\",\"displayName\":\"tenant-updated\"}", a);
+    const char *remove = sa5_fmt(&e, "{\"localId\":\"same\",\"tenantId\":\"%s\"}", a);
+    CHECK(sa2_refused_with(&e, sac_owner_post(&e, sat_path(&e, kSa3Project, b, "accounts:update"), update), "TENANT_ID_MISMATCH"));
+    CHECK(sac_req(&e, "POST", kSa5Update, "", NULL, update) != 200U);
+    CHECK(sac_req(&e, "POST", del, "", NULL, remove) != 200U);
+    CHECK(sa4_account_in(&e, a, "same") && !sac_has(&e, "tenant-updated"));
+    CHECK(sac_owner_post(&e, kSa5Update, update) == 200U);
+    CHECK(sa4_account_in(&e, a, "same") && sac_has(&e, "tenant-updated"));
+    CHECK(sa4_account_in(&e, NULL, "same") && sac_has(&e, "project-original"));
+    CHECK(sa5_query(&e, sa5_fmt(&e, "{\"tenantId\":\"%s\"}", a)) == 200U && sac_has(&e, "tenant-updated") && !sac_has(&e, "project-original"));
+    CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:sendOobCode",
+                         sa5_fmt(&e, "{\"requestType\":\"PASSWORD_RESET\",\"returnOobLink\":true,\"email\":\"tenant@example.com\",\"tenantId\":\"%s\"}", a)) == 200U);
+    CHECK(sac_has(&e, "tenantId="));
+    CHECK(sac_owner_post(&e, del, remove) == 200U);
+    CHECK(!sa4_account_in(&e, a, "same") && !sa4_account_in(&e, b, "same"));
+    CHECK(sa4_account_in(&e, NULL, "same") && sac_has(&e, "project-original"));
+    CHECK(sac_owner_post(&e, kSa5Accounts, create) == 200U);
+    CHECK(sac_owner_post(&e, "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchDelete",
+                         sa5_fmt(&e, "{\"localIds\":[\"same\"],\"force\":true,\"tenantId\":\"%s\"}", a)) == 200U);
+    CHECK(!sa4_account_in(&e, a, "same") && sa4_account_in(&e, NULL, "same"));
+    if (p != SAC_EMULATOR) {
+      CHECK(sa2_refused_with(&e, sac_owner_post(&e, del, "{\"localId\":\"same\",\"tenantId\":\"ghost-12345\"}"), "INVALID_TENANT_ID"));
+      CHECK(sa4_account_in(&e, NULL, "same"));
+    } else {
+      /* Only strict lets a create name another existing tenant. The emulator refuses it and creates the tenant that both selectors name. */
+      CHECK(sa2_refused_with(&e, sac_owner_post(&e, sat_path(&e, kSa3Project, b, "accounts"), create), "TENANT_ID_MISMATCH"));
+      CHECK(!sa4_account_in(&e, a, "same") && !sa4_account_in(&e, b, "same"));
+      CHECK(sac_owner_post(&e, sat_path(&e, kSa3Project, "ghost-12345", "accounts"), "{\"localId\":\"same\",\"tenantId\":\"ghost-12345\"}") == 200U);
+      CHECK(sa4_account_in(&e, "ghost-12345", "same"));
+    }
+    sac_close(&e);
+  }
+}
+
+static FEMU_TEST_NOINLINE void test_strict_auth_5_batch_get_tenant(void) {
+  for (int p = SAC_EMULATOR; p <= SAC_EXACT; p++) {
+    sac_env_t e;
+    sat_open(&e, (sac_profile_t)p);
+    const char *a = sat_create(&e, kSa4Tenant);
+    const char *b = sat_create(&e, kSa4Tenant);
+    const char *path = sat_path(&e, kSa3Project, a, "accounts:batchGet");
+    const char *project = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchGet";
+    const char *query = sa5_fmt(&e, "maxResults=10&tenantId=%s", a);
+    const char *body = sa5_fmt(&e, "{\"tenantId\":\"%s\"}", a);
+    CHECK(sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"project-user\"}") == 200U);
+    CHECK(sac_owner_post(&e, sat_path(&e, kSa3Project, a, "accounts"), "{\"localId\":\"tenant-user\"}") == 200U);
+    const char *other = sa5_fmt(&e, "{\"tenantId\":\"%s\"}", b);
+    CHECK(sa2_refused_with(&e, sac_owner(&e, "GET", project, query, other), "TENANT_ID_MISMATCH"));
+    CHECK(sa2_refused_with(&e, sac_owner(&e, "GET", path, query, other), "TENANT_ID_MISMATCH"));
+    CHECK(sa2_refused_with(&e, sac_owner(&e, "GET", project, "tenantId=ghost-12345", body), "TENANT_ID_MISMATCH"));
+    const char *token = sat_sign_up(&e, "other@example.com", b, NULL);
+    CHECK(sa2_refused_with(&e, sac_owner(&e, "GET", project, query, sat_token_body(&e, token, NULL)),
+                           "TENANT_ID_MISMATCH : Specified tenant ID mismatches with the ID token."));
+    CHECK(sa2_refused_with(&e, sac_owner(&e, "GET", path, "", sat_token_body(&e, token, NULL)),
+                           "TENANT_ID_MISMATCH : Specified tenant ID mismatches with the ID token."));
+    /* A download names its tenant with tenantId or the path. An ID token alone never selects a store. */
+    CHECK(sac_owner(&e, "GET", project, "", sat_token_body(&e, token, NULL)) == 200U);
+    CHECK(sac_has(&e, "project-user") && !sac_has(&e, "other@example.com"));
+    /* A null or empty body tenantId names the project. Only the strict profiles refuse another type. */
+    CHECK(sac_owner(&e, "GET", project, "", "{\"tenantId\":null}") == 200U && sac_has(&e, "project-user"));
+    uint16_t numeric = sac_owner(&e, "GET", project, "", "{\"tenantId\":7}");
+    CHECK(p == SAC_EMULATOR ? numeric == 200U && sac_has(&e, "project-user") : sa2_refused_with(&e, numeric, "INVALID_TENANT_ID"));
+    CHECK(sac_owner(&e, "GET", project, "", "{\"tenantId\":\"\"}") == 200U && sac_has(&e, "project-user"));
+    /* Without the owner credential the refusal does not depend on the tenant selectors. */
+    uint16_t refused = sac_req(&e, "GET", project, "", NULL, "");
+    const char *refusal = sa2_cstr(&e.arena, e.c.body);
+    CHECK(refused != 200U);
+    CHECK(sac_req(&e, "GET", project, query, NULL, "") == refused && sac_body_is(&e, refusal));
+    CHECK(sac_req(&e, "GET", project, "tenantId=ghost-12345", NULL, "") == refused && sac_body_is(&e, refusal));
+    /* All 24 combinations of profile, path, body and query. */
+    for (unsigned mask = 0U; mask < 8U; mask++) {
+      CHECK(sac_owner(&e, "GET", mask & 1U ? path : project, mask & 2U ? query : "", mask & 4U ? body : "") == 200U);
+      CHECK(sac_has(&e, "tenant-user") == (mask != 0U));
+      CHECK(sac_has(&e, "project-user") == (mask == 0U));
+    }
+    const char *prefix = "a&a&a&a&a&a&a&a&" "a&a&a&a&a&a&a&a&" "a&a&a&a&a&a&a&a&" "a&a&a&a&a&a&a&";
+    const char *last = sa5_fmt(&e, "%stenantId=%s&&", prefix, a);
+    CHECK(sac_owner(&e, "GET", project, last, "") == 200U && sac_has(&e, "tenant-user") && !sac_has(&e, "project-user"));
+    CHECK(sa2_refused_with(&e, sac_owner(&e, "GET", project, sa5_fmt(&e, "a&%s", last), ""), "INVALID_ARGUMENT"));
+    CHECK(!sac_has(&e, "project-user"));
+    const char *unknown = sat_path(&e, kSa3Project, "ghost-12345", "accounts:batchGet");
+    CHECK(sa2_refused_with(&e, sac_owner(&e, "GET", unknown, "", ""), "INVALID_TENANT_ID"));
+    CHECK(sa2_refused_with(&e, sac_owner(&e, "GET", project, "tenantId=ghost-12345", ""), "INVALID_TENANT_ID"));
+    /* A project named "accounts" still needs a collection. The dispatcher leaves the shorter path unhandled. */
+    femu_http1_req_t req = {0};
+    req.method = femu_slice_from_cstr("GET");
+    req.headers[0] = kFixtureOwner;
+    req.header_count = 1U;
+    req.query_raw = femu_slice_from_cstr("tenantId=ghost-12345");
+    req.path_raw = femu_slice_from_cstr("/identitytoolkit.googleapis.com/v1/projects/accounts:batchGet");
+    uint16_t status = 0U;
+    const char *reason = NULL, *type = NULL;
+    CHECK(!femu_services_dispatch_http1(&e.svc, &req, femu_slice_from_cstr("accounts"), e.c.now, &e.arena,
+                                         &status, &reason, &type, e.c.xh, &e.c.xhc, &e.c.body));
+    req.path_raw = femu_slice_from_cstr("/identitytoolkit.googleapis.com/v1/projects/accounts/accounts:batchGet");
+    CHECK(femu_services_dispatch_http1(&e.svc, &req, femu_slice_from_cstr("accounts"), e.c.now, &e.arena,
+                                        &status, &reason, &type, e.c.xh, &e.c.xhc, &e.c.body));
+    CHECK(sa2_refused_with(&e, status, "INVALID_TENANT_ID"));
+    CHECK(sa2_refused_with(&e, sac_owner(&e, "GET", path, sa5_fmt(&e, "tenantId=%s", b), ""), "TENANT_ID_MISMATCH"));
+    CHECK(sa2_refused_with(&e, sac_owner(&e, "GET", path, "tenantId=ghost-12345", ""), "TENANT_ID_MISMATCH"));
+    CHECK(sac_req(&e, "GET", project, query, NULL, "") != 200U && !sac_has(&e, "tenant-user"));
+    if (p == SAC_EMULATOR) {
+      /* The emulator still allows an Admin write to create the named tenant. */
+      CHECK(sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"new-user\",\"tenantId\":\"ghost-12345\"}") == 200U);
+      CHECK(sac_owner(&e, "GET", project, "tenantId=ghost-12345", "") == 200U && sac_has(&e, "new-user"));
+    }
+    sac_close(&e);
+  }
+}
+
+/* A download reads every tenantId of the query. A repeated one is ambiguous, and one that disagrees with the path or
+   the body is refused even when it is empty. No refusal returns an account. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_batch_get_selectors(void) {
+  for (int p = SAC_EMULATOR; p <= SAC_EXACT; p++) {
+    sac_env_t e;
+    sat_open(&e, (sac_profile_t)p);
+    const char *a = sat_create(&e, kSa4Tenant);
+    const char *b = sat_create(&e, kSa4Tenant);
+    const char *project = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchGet";
+    const char *path = sat_path(&e, kSa3Project, a, "accounts:batchGet");
+    CHECK(sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"project-user\"}") == 200U);
+    CHECK(sac_owner_post(&e, sat_path(&e, kSa3Project, a, "accounts"), "{\"localId\":\"a-user\"}") == 200U);
+    CHECK(sac_owner_post(&e, sat_path(&e, kSa3Project, b, "accounts"), "{\"localId\":\"b-user\"}") == 200U);
+    const char *const repeated[] = {
+        sa5_fmt(&e, "tenantId=%s&tenantId=%s", a, b),
+        sa5_fmt(&e, "tenantId=%s&tenantId=%s", a, a),
+        sa5_fmt(&e, "tenantId=&tenantId=%s", b),
+        sa5_fmt(&e, "tenantId=%s&tenantId=", a),
+        sa5_fmt(&e, "tenantId&tenantId=%s", a),
+        "tenantId=&tenantId=",
+        sa5_fmt(&e, "tenantId=%s&maxResults=10&&tenant%%49d=%s", a, b),
+        sa5_fmt(&e, "maxResults=10&%%74enantId=%s&tenantId=%s&x=1", a, b),
+    };
+    for (size_t i = 0U; i < sizeof(repeated) / sizeof(repeated[0]); i++) {
+      CHECK(sa2_refused_with(&e, sac_owner(&e, "GET", project, repeated[i], ""), "INVALID_ARGUMENT"));
+      CHECK(!sac_has(&e, "-user"));
+      CHECK(sa2_refused_with(&e, sac_owner(&e, "GET", path, repeated[i], ""), "INVALID_ARGUMENT"));
+      CHECK(!sac_has(&e, "-user"));
+    }
+    /* An empty value names the project, so it contradicts a tenant path or a tenant in the body. */
+    static const char *const empty[] = {"tenantId=", "tenantId", "maxResults=10&tenantId=", "tenant%49d=&maxResults=10"};
+    for (size_t i = 0U; i < sizeof(empty) / sizeof(empty[0]); i++) {
+      CHECK(sa2_refused_with(&e, sac_owner(&e, "GET", path, empty[i], ""), "TENANT_ID_MISMATCH"));
+      CHECK(!sac_has(&e, "-user"));
+      CHECK(sa2_refused_with(&e, sac_owner(&e, "GET", project, empty[i], sa5_fmt(&e, "{\"tenantId\":\"%s\"}", a)), "TENANT_ID_MISMATCH"));
+      CHECK(!sac_has(&e, "-user"));
+      CHECK(sac_owner(&e, "GET", project, empty[i], "") == 200U);
+      CHECK(sac_has(&e, "project-user") && !sac_has(&e, "a-user") && !sac_has(&e, "b-user"));
+    }
+    /* A body that is not one JSON document names no tenant, even when a complete object precedes the error. */
+    CHECK(sac_owner(&e, "GET", project, "", sa5_fmt(&e, "{\"tenantId\":\"%s\"} x", a)) == 200U);
+    CHECK(sac_has(&e, "project-user") && !sac_has(&e, "a-user"));
+    /* One occurrence still selects its tenant, escaped or not. Similar names and values are not occurrences. */
+    const char *const single[] = {
+        sa5_fmt(&e, "tenantId=%s", a),
+        sa5_fmt(&e, "tenant%%49d=%s&maxResults=10", a),
+        sa5_fmt(&e, "xtenantId=%s&tenantId=%s&tenantIds=%s&tenantid=%s", b, a, b, b),
+        sa5_fmt(&e, "x=tenantId&tenantId=%s&y=tenantId=%s", a, b),
+    };
+    for (size_t i = 0U; i < sizeof(single) / sizeof(single[0]); i++) {
+      for (int scoped = 0; scoped < 2; scoped++) {
+        CHECK(sac_owner(&e, "GET", scoped ? path : project, single[i], "") == 200U);
+        CHECK(sac_has(&e, "a-user") && !sac_has(&e, "b-user") && !sac_has(&e, "project-user"));
+      }
+    }
+    sac_close(&e);
+  }
+}
+
+/* Without the owner credential a download gets one refusal, byte for byte, whatever tenant the path, the query or the
+   body names and whether or not it exists. The request creates no tenant. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_batch_get_refusal(void) {
+  for (int p = SAC_EMULATOR; p <= SAC_EXACT; p++) {
+    sac_env_t e;
+    sat_open(&e, (sac_profile_t)p);
+    const char *a = sat_create(&e, kSa4Tenant);
+    const char *deleted = sat_create(&e, kSa4Tenant);
+    CHECK(sac_owner(&e, "DELETE", sa5_fmt(&e, "%s/%s", kSatTenants, deleted), "", "") == 200U);
+    const char *project = "/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchGet";
+    const char *const paths[] = {project, sat_path(&e, kSa3Project, a, "accounts:batchGet"),
+                                 sat_path(&e, kSa3Project, "ghost-12345", "accounts:batchGet"),
+                                 sat_path(&e, kSa3Project, deleted, "accounts:batchGet")};
+    const char *const queries[] = {"", sa5_fmt(&e, "tenantId=%s", a), "tenantId=ghost-12345", "tenantId=",
+                                   sa5_fmt(&e, "tenantId=%s&tenantId=ghost-12345", a)};
+    const char *const bodies[] = {"", "{\"tenantId\":7}", "{\"tenantId\":\"ghost-12345\"}", "{\"tenantId\":{}}", "{",
+                                  sa5_fmt(&e, "{\"tenantId\":\"%s\"}", a), sa5_fmt(&e, "{\"tenantId\":\"%s\"}", deleted)};
+    /* No credential, one that is no token, and the ID token of an account, which is not the owner credential. */
+    const char *const callers[] = {NULL, "Bearer not-the-owner", sa5_fmt(&e, "Bearer %s", sat_sign_up(&e, "member@example.com", a, NULL))};
+    for (size_t c = 0U; c < sizeof(callers) / sizeof(callers[0]); c++) {
+      uint16_t refused = sac_req(&e, "GET", project, "", callers[c], "");
+      const char *refusal = sa2_cstr(&e.arena, e.c.body);
+      CHECK(refused == 403U || refused == 401U);
+      for (size_t i = 0U; i < sizeof(paths) / sizeof(paths[0]); i++) {
+        for (size_t q = 0U; q < sizeof(queries) / sizeof(queries[0]); q++) {
+          for (size_t b = 0U; b < sizeof(bodies) / sizeof(bodies[0]); b++) {
+            uint16_t status = sac_req(&e, "GET", paths[i], queries[q], callers[c], bodies[b]);
+            if (status != refused || !sac_body_is(&e, refusal)) {
+              fprintf(stderr, "profile %d caller %zu path %zu query %zu body %zu: %u %.*s\n", p, c, i, q, b, (unsigned)status,
+                      (int)e.c.body.len, (const char *)e.c.body.ptr);
+            }
+            CHECK(status == refused && sac_body_is(&e, refusal));
+          }
+        }
+      }
+    }
+    CHECK(sa2_refused_with(&e, sac_owner(&e, "GET", paths[2], "", ""), "INVALID_TENANT_ID"));
+    sac_close(&e);
+  }
+}
+
+/* A body the arena cannot hold is a 500. It must not be read as `{}`, which would drop its tenantId and answer from the
+   project's store. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_batch_get_body_oom(void) {
+  for (int p = SAC_EMULATOR; p <= SAC_EXACT; p++) {
+    sac_env_t e;
+    sat_open(&e, (sac_profile_t)p);
+    const char *a = sat_create(&e, kSa4Tenant);
+    CHECK(sac_owner_post(&e, kSa5Accounts, "{\"localId\":\"project-user\"}") == 200U);
+    CHECK(sac_owner_post(&e, sat_path(&e, kSa3Project, a, "accounts"), "{\"localId\":\"tenant-user\"}") == 200U);
+    /* An escaped string is copied into the arena, so this one needs more room than the rest of the request. */
+    char pad[16385];
+    memset(pad, 'x', sizeof(pad) - 1U);
+    pad[0] = '\\';
+    pad[1] = 'n';
+    pad[sizeof(pad) - 1U] = '\0';
+    size_t body_cap = sizeof(pad) + 256U;
+    char *body = (char *)femu_arena_alloc(&e.arena, body_cap);
+    CHECK(body != NULL);
+    snprintf(body, body_cap, "{\"tenantId\":\"%s\",\"pad\":\"%s\"}", a, pad);
+    size_t failures = 0U, successes = 0U;
+    for (size_t cap = 4096U; cap <= 262144U; cap += cap < 32768U ? 1024U : 32768U) {
+      femu_arena_t tight;
+      CHECK(femu_arena_init_bounded(&tight, cap, cap));
+      femu_http1_req_t req = {0};
+      req.method = femu_slice_from_cstr("GET");
+      req.path_raw = femu_slice_from_cstr("/identitytoolkit.googleapis.com/v1/projects/p1/accounts:batchGet");
+      req.headers[0] = kFixtureOwner;
+      req.header_count = 1U;
+      req.body = femu_slice_from_cstr(body);
+      uint16_t status = 0U;
+      const char *reason = NULL, *type = NULL;
+      CHECK(femu_services_dispatch_http1(&e.svc, &req, femu_slice_from_cstr("p1"), e.c.now, &tight, &status, &reason, &type,
+                                         e.c.xh, &e.c.xhc, &e.c.body));
+      CHECK(!sac_has(&e, "project-user"));
+      if (status == 200U) {
+        CHECK(sac_has(&e, "tenant-user"));
+        successes++;
+      } else {
+        CHECK(status == 500U && tight.allocation_failed);
+        failures++;
+      }
+      femu_arena_destroy(&tight);
+    }
+    CHECK(failures > 0U && successes > 0U);
+    sac_close(&e);
+  }
+}
+
+/* All 24 combinations of profile, shape, match and response mode, including byte-for-byte equivalence. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_query_singleton(void) {
+  for (int p = SAC_EMULATOR; p <= SAC_EXACT; p++) {
+    sac_env_t e;
+    sac_open(&e, (sac_profile_t)p);
+    sa5_query_fixture(&e);
+    for (int hit = 0; hit < 2; hit++) {
+      for (int list = 0; list < 2; list++) {
+        const char *clause = hit ? "{\"email\":\"Q-BOB@example.com\"}" : "{\"email\":\"missing@example.com\"}";
+        const char *info = list ? "\"returnUserInfo\":true,\"limit\":5" : "\"returnUserInfo\":false";
+        CHECK(sa5_query(&e, sa5_fmt(&e, "{%s,\"expression\":%s}", info, clause)) == 200U);
+        CHECK(sac_has(&e, hit ? "\"recordsCount\":\"1\"" : "\"recordsCount\":\"0\""));
+        CHECK(sac_has(&e, "\"localId\":\"q3\"") == (list && hit));
+        CHECK(!sac_has(&e, "\"localId\":\"q1\""));
+        const char *expected = sa2_cstr(&e.arena, e.c.body);
+        CHECK(sa5_query(&e, sa5_fmt(&e, "{%s,\"expression\":[%s]}", info, clause)) == 200U && sac_body_is(&e, expected));
+      }
+    }
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"expression\":{\"phoneNumber\":\"+16505550102\"}}"), "q4"));
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"expression\":{\"userId\":\"q2\"}}"), "q2"));
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"expression\":{}}"), "q1,q2,q3,q4,q5"));
+    CHECK(sa5_query(&e, "{\"expression\":42}") == 400U);
+    CHECK(sa5_query(&e, "{\"expression\":\"bad\"}") == 400U);
+    CHECK(sa5_query(&e, "{\"expression\":{\"email\":42}}") == 400U);
+    sac_close(&e);
+  }
+}
+
 /* The administrator's query under strict (`admin_query` 12354-12414, `production_admin_query_page` 12471-12505,
    `validate_production_admin_query_enums`, `parse_admin_query_expressions`; store.rs `matching_page` 3347-3380;
    recording auth-account/admin/query): a page sorted by the named field, an account without the field first, ties in
@@ -467,7 +772,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_query_sorted(void) {
     CHECK(sa2_refused_with(&e, sa5_query(&e, "{\"expression\":[{\"userId\":\"q\\u00002\"}]}"), "INVALID_ARGUMENT : invalid expression selector"));
     CHECK(sa2_refused_with(&e, sa5_query(&e, "{\"expression\":[{\"uid\":\"q2\"}]}"), "INVALID_ARGUMENT : unknown expression field"));
     CHECK(sa2_refused_with(&e, sa5_query(&e, "{\"expression\":[\"q2\"]}"), "INVALID_ARGUMENT : expression must be an object"));
-    CHECK(sa2_refused_with(&e, sa5_query(&e, "{\"expression\":{}}"), "INVALID_ARGUMENT : invalid expression array"));
+    CHECK(sa5_order(&e, sa5_query(&e, "{\"expression\":{}}"), "q1,q2,q3,q4,q5"));
 
     /* The enums. */
     uint16_t st = sa5_query(&e, "{\"sortBy\":\"NOT_A_FIELD\"}");
@@ -491,7 +796,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_query_sorted(void) {
     CHECK(!sac_has(&e, "q-carol"));
     sac_close(&e);
   }
-  /* The emulator profile ignores sort fields and page selection and rejects any nonempty expression array. */
+  /* The emulator profile ignores sort fields and page selection and rejects multiple expressions. */
   sac_env_t e;
   sac_open(&e, SAC_EMULATOR);
   sa5_query_fixture(&e);
@@ -1949,6 +2254,27 @@ static femu_session_registry_t *sa5_other_session(void) {
   rq.api_key_count = 1U;
   CHECK(femu_sessions_add(reg, &rq, NULL, 0U) == 200U);
   return reg;
+}
+
+/* An API key that no session declared keeps its own refusal, whatever tenant a download without a credential names. Only a
+   tenant path with an empty ID gets that far, because the other project paths leave the key to the project they name. The
+   strict profiles refuse a key in place of a credential before they look at it. */
+static FEMU_TEST_NOINLINE void test_strict_auth_5_batch_get_refused_key(void) {
+  static const char kPath[] = "/identitytoolkit.googleapis.com/v1/projects/p1/tenants//accounts:batchGet";
+  sac_env_t e;
+  sat_open(&e, SAC_EMULATOR);
+  const char *a = sat_create(&e, kSa4Tenant);
+  femu_session_registry_t *reg = sa5_other_session();
+  e.svc.profile.auth_sessions = reg;
+  CHECK(sac_req(&e, "GET", kPath, "key=nobody-key", NULL, "") == 400U && sac_has(&e, "API_KEY_INVALID"));
+  const char *refusal = sa2_cstr(&e.arena, e.c.body);
+  const char *const queries[] = {sa5_fmt(&e, "key=nobody-key&tenantId=%s", a), "key=nobody-key&tenantId=ghost-12345"};
+  for (size_t i = 0U; i < sizeof(queries) / sizeof(queries[0]); i++) {
+    CHECK(sac_req(&e, "GET", kPath, queries[i], NULL, "") == 400U && sac_body_is(&e, refusal));
+  }
+  e.svc.profile.auth_sessions = NULL;
+  femu_sessions_destroy(reg);
+  sac_close(&e);
 }
 
 /* An API key a session declared selects that session's project, whose accounts are its own (identity_toolkit.rs

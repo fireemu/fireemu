@@ -25,7 +25,7 @@ void proof_auth_admin_query(void) {
   if (order.kind == FEMU_JSON_STRING) order.u.str_val = femu_slice_from_bytes(text, len);
   bool has_expr = nondet_bool(), has_info = nondet_bool(), has_order = nondet_bool();
   uint32_t result = femu_auth_query_fields(has_expr ? &expr : NULL, has_info ? &info : NULL, has_order ? &order : NULL);
-  if (has_expr && expr.kind == FEMU_JSON_ARRAY && count > 0U) {
+  if (has_expr && expr.kind == FEMU_JSON_ARRAY && count > 1U) {
     assert(result == FEMU_AUTH_QUERY_UNIMPLEMENTED);
   } else if (has_info && info.kind == FEMU_JSON_BOOL && value == false) {
     assert(result == FEMU_AUTH_QUERY_COUNT);

@@ -1028,6 +1028,14 @@ static FEMU_TEST_NOINLINE void test_strict_auth_tenants_route_edges(void) {
   snprintf(tenant_cookie, sizeof(tenant_cookie), "/identitytoolkit.googleapis.com/v1/projects/p1/tenants/%s:createSessionCookie", a);
   st = sac_owner_post(&e, tenant_cookie, cookie);
   CHECK(sac_is(&e, st, 200U, "\"sessionCookie\":\""));
+  static const char *const roots[] = {"/identitytoolkit.googleapis.com/v1/projects/p1", "/v1/projects/p1"};
+  for (size_t i = 0U; i < 2U; i++) {
+    char path[160];
+    snprintf(path, sizeof(path), "%s/:createSessionCookie", roots[i]);
+    CHECK(sac_is(&e, sac_owner_post(&e, path, cookie), 200U, "\"sessionCookie\":\""));
+    CHECK(sac_is(&e, sac_owner_post(&e, sat_path(&e, roots[i], a, ":createSessionCookie"), cookie), 200U, "\"sessionCookie\":\""));
+  }
+  CHECK(sac_req(&e, "POST", "/identitytoolkit.googleapis.com/v1/projects/p1/:createSessionCookie", "key=k", NULL, cookie) == 401U);
   /* The client's password policy of the tenant, and of a tenant that does not exist (the v2 shape). */
   char q[160];
   snprintf(q, sizeof(q), "key=fake-api-key&tenantId=%s", a);

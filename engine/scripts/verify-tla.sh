@@ -424,6 +424,8 @@ schedule_tlc_violation RtdbIndexedRepeat tailRestart PrefixRanks
 schedule_tlc AuthAdminQuery "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AuthAdminQuery paging Complete
 schedule_tlc_violation AuthAdminQuery expression Rejected
+schedule_tlc AuthBatchGetTenant "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation AuthBatchGetTenant create ReadOnly
 schedule_tlc AuthRefreshProvider "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation AuthRefreshProvider recompute Preserved
 schedule_tlc BucketCors "$TLC_WORKERS_LIGHT"

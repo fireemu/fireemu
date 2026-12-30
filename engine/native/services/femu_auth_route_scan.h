@@ -32,7 +32,8 @@
 #define FEMU_AR_CONFIG 19U
 #define FEMU_AR_RP_FIRST 20U         /* signupNewUser, verifyPassword, getAccountInfo, verifyCustomToken */
 #define FEMU_AR_RP_LAST 23U
-#define FEMU_AR_WORDS 24U
+#define FEMU_AR_TENANTS 24U
+#define FEMU_AR_WORDS 25U
 
 /* Custom method codes. */
 #define FEMU_AR_M_NONE 0U

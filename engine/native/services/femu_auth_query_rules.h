@@ -52,12 +52,17 @@ static inline uint32_t femu_auth_query_scan(bool oom, bool parsed, bool object, 
   return list ? 3U : 2U;
 }
 
-/* An omitted expression is allowed. Present expressions must be arrays of at most 128 clauses. */
-static inline uint32_t femu_auth_query_expression(bool present, bool array, size_t count)
-  _ensures(return == (!present ? 0 : (!array || count > 128 ? 1 : 2)))
+/* A single object is a one-clause expression. Reject scalars and arrays longer than 128 before indexing. */
+static inline bool femu_auth_query_expression(bool present, bool object, bool array, size_t count, _out size_t *clauses)
+  _ensures(return == (!present || object || (array && count <= 128)))
+  _ensures(*clauses == (!present || !return ? 0 : (object ? 1 : count)))
+  _ensures(*clauses <= 128)
 {
-  if (!present) return 0U;
-  return !array || count > 128U ? 1U : 2U;
+  *clauses = 0U;
+  if (!present) return true;
+  if (!object && (!array || count > 128U)) return false;
+  *clauses = object ? 1U : count;
+  return true;
 }
 
 /* Null selectors are ignored. Other selectors have a byte limit and reject control characters. */

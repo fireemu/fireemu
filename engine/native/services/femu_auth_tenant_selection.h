@@ -134,18 +134,34 @@ static inline uint8_t femu_tn_path_check(bool strict, bool body, bool live, bool
   return 0U;
 }
 
-/* A strict administrator scopes lookup by the body and cookie creation by the token. The emulator scopes all official account operations. */
-static inline uint8_t femu_tn_admin_target(bool strict, bool lookup, bool cookie, bool official, bool body, bool token)
-  _ensures(return == (strict ? (lookup && body ? 1 : (cookie && token ? 2 : 0)) :
-                      (!official ? 0 : (body ? 1 : (token ? 2 : 0)))))
+/* Strict import stays project-scoped and session cookies follow the ID token. Other Admin account operations honor the body. */
+static inline uint8_t femu_tn_admin_target(bool strict, bool importing, bool cookie, bool official, bool body, bool token)
+  _ensures(return == (!official ? 0 : (strict && cookie ? (token ? 2 : 0) :
+                      (strict && importing ? 0 : (body ? 1 : (!strict && token ? 2 : 0))))))
 {
-  if (strict) {
-    if (lookup && body) return FEMU_TN_USE_BODY;
-    return cookie && token ? FEMU_TN_USE_TOKEN : FEMU_TN_KEEP_PROJECT;
-  }
   if (!official) return FEMU_TN_KEEP_PROJECT;
+  if (strict && cookie) return token ? FEMU_TN_USE_TOKEN : FEMU_TN_KEEP_PROJECT;
+  if (strict && importing) return FEMU_TN_KEEP_PROJECT;
   if (body) return FEMU_TN_USE_BODY;
-  return token ? FEMU_TN_USE_TOKEN : FEMU_TN_KEEP_PROJECT;
+  return !strict && token ? FEMU_TN_USE_TOKEN : FEMU_TN_KEEP_PROJECT;
+}
+
+#define FEMU_TN_DOWNLOAD_SKIP 0U
+#define FEMU_TN_DOWNLOAD_READ 1U
+#define FEMU_TN_DOWNLOAD_INVALID 2U
+#define FEMU_TN_DOWNLOAD_MISMATCH 3U
+
+/* An authorized account download names at most one tenant. A query with unread pairs or a repeated tenantId is ambiguous.
+ * A single tenantId, even an empty one, must agree with the body and the path when they name a tenant too. */
+static inline uint8_t femu_tn_download_check(bool download, size_t parsed, size_t pairs, bool repeated, bool query,
+                                             bool body, bool body_same, bool path, bool path_same)
+  _ensures(return == (!download ? 0 : (pairs > parsed || repeated ? 2 :
+                      (query && ((body && !body_same) || (path && !path_same)) ? 3 : 1))))
+{
+  if (!download) return FEMU_TN_DOWNLOAD_SKIP;
+  if (pairs > parsed || repeated) return FEMU_TN_DOWNLOAD_INVALID;
+  if (query && ((body && !body_same) || (path && !path_same))) return FEMU_TN_DOWNLOAD_MISMATCH;
+  return FEMU_TN_DOWNLOAD_READ;
 }
 
 #define FEMU_TN_MISSING_CREATE 0U

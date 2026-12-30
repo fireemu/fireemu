@@ -3,6 +3,29 @@
 
 #include "femu_auth_route_scan.h"
 
+/* Identity Toolkit accepts client forms with or without the service host. Secure Token has its own parser. */
+static inline bool femu_auth_client_form(bool user, uint8_t first, uint32_t endpoint, uint8_t method)
+  _ensures(return == (first != 10 && (user || (endpoint == 1 && method == 2))))
+{
+  return first != FEMU_AR_ST_HOST && (user || (endpoint == 1U && method == FEMU_AR_M_V1_ACCOUNT));
+}
+
+/* Collapse exactly one empty final segment before the cookie method, before authorization and tenant selection. */
+#define AR_COOKIE_SLASH(c, n, a) \
+  (AR_V1_PROJECT_AT(c, a) && ((n == a + 4 && c[a + 3] == 0) || \
+   (n == a + 6 && c[a + 3] == 24 && c[a + 4] != 0 && c[a + 5] == 0)))
+static inline bool femu_auth_cookie_slash(_array const uint8_t *c, size_t n, uint8_t m)
+  _requires(c._length == 8)
+  _ensures(return == (m == 7 && (c[0] == 2 ? AR_COOKIE_SLASH(c, n, 1) : AR_COOKIE_SLASH(c, n, 0))))
+  _ensures(return ==> n >= 4 && n <= 7)
+{
+  if (m != FEMU_AR_M_CREATE_SESSION_COOKIE) return false;
+  size_t a = c[0] == FEMU_AR_IT_HOST ? 1U : 0U;
+  if (c[a] != FEMU_AR_V1 || c[a + 1U] != FEMU_AR_PROJECTS || c[a + 2U] == FEMU_AR_EMPTY) return false;
+  if (n == a + 4U) return c[a + 3U] == FEMU_AR_EMPTY;
+  return n == a + 6U && c[a + 3U] == FEMU_AR_TENANTS && c[a + 4U] != FEMU_AR_EMPTY && c[a + 5U] == FEMU_AR_EMPTY;
+}
+
 /* Return 1 for a user account path, 2 for a project collection, 3 for queryAccounts and 4 for createSessionCookie. Only the project routes select a segment. */
 static inline uint32_t femu_auth_account_endpoint(_array const uint8_t *c, size_t n, uint8_t m, _out size_t *project)
   _requires(c._length == 8)
