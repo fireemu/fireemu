@@ -1,0 +1,47 @@
+{
+  "schema": "fireemu.production-observation.v1",
+  "recordedAt": "2026-12-30T10:51:30Z",
+  "service": "Firebase Security Rules (:test, rules_version = '2')",
+  "rounds": 2,
+  "identicalAcrossRounds": true,
+  "project": "<PROJECT_ID>",
+  "cases": {
+    "doc_c01_math_types": {
+      "math_ceil_1_2_is_int": false,
+      "math_ceil_1_2_is_float": true,
+      "math_floor_1_8_is_int": false,
+      "math_floor_1_8_is_float": true,
+      "math_round_1_8_is_int": true,
+      "math_round_1_8_is_float": false,
+      "string_math_ceil_1_2_eq_2_0": true
+    },
+    "doc_c02_negative_duration_components": {
+      "duration_neg1500ms_seconds_eq_neg1": true,
+      "duration_neg1500ms_seconds_eq_neg2": false,
+      "duration_neg1500ms_nanos_eq_neg500000000": true,
+      "duration_neg1500ms_nanos_eq_pos500000000": false,
+      "duration_neg1ns_seconds_eq_0": true,
+      "duration_neg1ns_nanos_eq_neg1": true
+    },
+    "doc_c03_math_isInfinite": {
+      "supported": false,
+      "issue": "Invalid function name: math.isInfinite."
+    },
+    "doc_c04_timestamp_seconds_component": {
+      "timestamp_61500_seconds_eq_1": true,
+      "timestamp_61500_seconds_eq_61": false
+    },
+    "doc_c05_non_ascii_case": {
+      "E_acute_lower_eq_e_acute": false,
+      "e_acute_upper_eq_E_acute": false,
+      "eszett_upper_eq_SS": false,
+      "eszett_upper_eq_eszett": true
+    },
+    "doc_c06_base64_and_crc32": {
+      "ab_toUtf8_toBase64_eq_YWI_padded": true,
+      "ab_toUtf8_toBase64_eq_YWI_unpadded": false,
+      "crc32_abc_toHexString_eq_C2412435_le": true,
+      "crc32_abc_toHexString_eq_352441C2_be": false
+    }
+  }
+}
