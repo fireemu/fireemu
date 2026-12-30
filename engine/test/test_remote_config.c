@@ -1,5 +1,6 @@
 #include "femu_remote_config.h"
 #include "femu_rc_fields.h"
+#include "femu_rc_template.h"
 #include <zlib.h>
 
 static FEMU_TEST_NOINLINE void test_remote_config(void) {
@@ -406,4 +407,148 @@ static FEMU_TEST_NOINLINE void test_remote_config(void) {
   free(srv);
 #undef RC_RUN
 #undef RC_HAS
+}
+
+static void rc_targets_call(femu_server_t *srv, const char *method, const char *path, const char *query, const char *body,
+                            uint16_t status, femu_rc_reply_t *reply) {
+  femu_http1_req_t req = {.header_count = 1};
+  req.headers[0] = (femu_http_header_t){femu_slice_from_cstr("if-match"), femu_slice_from_cstr("*")};
+  req.method = femu_slice_from_cstr(method);
+  req.path_raw = femu_slice_from_cstr(path);
+  req.query_raw = femu_slice_from_cstr(query);
+  req.body = femu_slice_from_cstr(body);
+  femu_arena_destroy(&srv->scratch_arena);
+  CHECK(femu_arena_init(&srv->scratch_arena, 4096));
+  CHECK(femu_rc_dispatch(srv, &req, true, false, reply));
+  if (reply->status != status) fprintf(stderr, "%s %s?%s: %u for %.200s\n", method, path, query, (unsigned)reply->status, body);
+  CHECK(reply->status == status);
+}
+
+static bool rc_targets_has(const femu_rc_reply_t *reply, const char *text) {
+  return strstr((const char *)reply->body.ptr, text) != NULL;
+}
+
+/* Numeric targets with a fraction: the evaluated fetch and the server template both compare doubles. */
+static void rc_decimal_targets(femu_server_t *srv) {
+  static const char *const kOps[][2] = {{"<", "NUMERIC_LESS_THAN"}, {"<=", "NUMERIC_LESS_EQUAL"}, {"==", "NUMERIC_EQUAL"},
+                                        {"!=", "NUMERIC_NOT_EQUAL"}, {">", "NUMERIC_GREATER_THAN"}, {">=", "NUMERIC_GREATER_EQUAL"}};
+  static const char *const kTargets[] = {"0", "0.0", "1.5", "2.25", "1.50", "0.1", "2", "10.0", "001.5", "1.4999999999999999"};
+  static const char *const kSignals[] = {"0", "0.0", "1.49", "1.5", "1.51", "\"1.5\"", "\" 2.25 \"", "0.1", "2", "10", "-1.5", "1", "15e-1"};
+  static const char *const kMalformed[] = {"-1.5", "1.", ".5", "1.5.2", "1..5", "1.x", "1.5 2", "."};
+  const char *server = "/v1/projects/p/namespaces/firebase-server/";
+  char doc[512], path[128], want[128], fetch[128];
+  femu_rc_reply_t reply;
+  snprintf(path, sizeof(path), "%sremoteConfig", server);
+  for (size_t o = 0U; o < sizeof(kOps) / sizeof(kOps[0]); o++) {
+    for (size_t t = 0U; t < sizeof(kTargets) / sizeof(kTargets[0]) + sizeof(kMalformed) / sizeof(kMalformed[0]); t++) {
+      bool good = t < sizeof(kTargets) / sizeof(kTargets[0]);
+      const char *target = good ? kTargets[t] : kMalformed[t - sizeof(kTargets) / sizeof(kTargets[0])];
+      snprintf(doc, sizeof(doc), "{\"conditions\":[{\"name\":\"c\",\"expression\":\"app.customSignal['n'] %s %s\"}],"
+               "\"parameters\":{\"x\":{\"conditionalValues\":{\"c\":{\"value\":\"hit\"}}}}}", kOps[o][0], target);
+      rc_targets_call(srv, "PUT", path, "", doc, 200, &reply);
+      char plane[128];
+      snprintf(plane, sizeof(plane), "%sserverRemoteConfig", server);
+      rc_targets_call(srv, "GET", plane, "", "", 200, &reply);
+      snprintf(want, sizeof(want), "\"%s\"", kOps[o][1]);
+      CHECK(rc_targets_has(&reply, want) == good);
+      const char *field = strstr((const char *)reply.body.ptr, "\"targetCustomSignalValues\"");
+      CHECK((field != NULL) == good && rc_targets_has(&reply, "\"condition\": {}") == !good);
+      if (good) {
+        int end = 0;
+        CHECK(sscanf(field, "\"targetCustomSignalValues\": [ \"%127[0-9.]\" ]%n", want, &end) == 1 && end > 0);
+        CHECK(!strcmp(want, target));
+      }
+      rc_targets_call(srv, "PUT", "/v1/projects/p/remoteConfig", "", doc, 200, &reply);
+      for (size_t i = 0U; i < sizeof(kSignals) / sizeof(kSignals[0]); i++) {
+        double x = strtod(kSignals[i] + strspn(kSignals[i], "\" "), NULL), y = strtod(target, NULL);
+        bool hit = o == 0U ? x < y : o == 1U ? x <= y : o == 2U ? x == y : o == 3U ? x != y : o == 4U ? x > y : x >= y;
+        snprintf(fetch, sizeof(fetch), "{\"customSignals\":{\"n\":%s}}", kSignals[i]);
+        rc_targets_call(srv, "POST", "/v1/projects/p/namespaces/firebase:fetch", "", fetch, 200, &reply);
+        if (rc_targets_has(&reply, "hit") != (good && hit)) fprintf(stderr, "%s %s %s\n", kSignals[i], kOps[o][0], target);
+        CHECK(rc_targets_has(&reply, "hit") == (good && hit));
+      }
+    }
+  }
+  /* A term with a fraction leaves the rest of the chain to be read. */
+  rc_targets_call(srv, "PUT", "/v1/projects/p/remoteConfig", "",
+                  "{\"conditions\":[{\"name\":\"c\",\"expression\":\"app.customSignal['n'] >= 1.5 && app.customSignal['n'] < 2.25\"}],"
+                  "\"parameters\":{\"x\":{\"conditionalValues\":{\"c\":{\"value\":\"hit\"}}}}}", 200, &reply);
+  rc_targets_call(srv, "POST", "/v1/projects/p/namespaces/firebase:fetch", "", "{\"customSignals\":{\"n\":2.2}}", 200, &reply);
+  CHECK(rc_targets_has(&reply, "hit"));
+  rc_targets_call(srv, "POST", "/v1/projects/p/namespaces/firebase:fetch", "", "{\"customSignals\":{\"n\":2.25}}", 200, &reply);
+  CHECK(!rc_targets_has(&reply, "hit"));
+}
+
+/* Descriptions of parameters and groups hold 256 code points, whatever their UTF-8 width. */
+static void rc_description_limits(femu_server_t *srv) {
+  static const char *const kPoints[] = {"d", "\xC3\xA9", "\xE3\x81\x82", "\xF0\x9F\x98\x80"};
+  FILE *table = fopen("verification/pict/rc-description-limit.tsv", "r");
+  char line[128], owner[16], ns[16], validate[8];
+  unsigned bytes, length, rows = 0U;
+  CHECK(table != NULL && fgets(line, sizeof(line), table) != NULL);
+  while (fscanf(table, "%15s%u%u%15s%7s", owner, &bytes, &length, ns, validate) == 5) {
+    CHECK(bytes >= 1U && bytes <= 4U && length <= 257U && strlen(kPoints[bytes - 1U]) == bytes);
+    char text[4U * 257U + 1U] = "", doc[2048], query[32];
+    for (unsigned i = 0U; i < length; i++) memcpy(text + i * bytes, kPoints[bytes - 1U], bytes + 1U);
+    const char *format = !strcmp(owner, "parameter") ? "{\"parameters\":{\"k\":{\"description\":\"%s\",\"defaultValue\":{\"value\":\"v\"}}}}"
+        : !strcmp(owner, "group") ? "{\"parameterGroups\":{\"g\":{\"description\":\"%s\",\"parameters\":{\"k\":{\"defaultValue\":{\"value\":\"v\"}}}}}}"
+        : "{\"parameterGroups\":{\"g\":{\"parameters\":{\"k\":{\"description\":\"%s\",\"defaultValue\":{\"value\":\"v\"}}}}}}";
+    snprintf(doc, sizeof(doc), format, text);
+    snprintf(query, sizeof(query), "validateOnly=%s", validate);
+    const char *path = !strcmp(ns, "server") ? "/v1/projects/p/namespaces/firebase-server/remoteConfig" : "/v1/projects/p/remoteConfig";
+    femu_rc_reply_t reply;
+    rc_targets_call(srv, "PUT", path, query, doc, length > 256U ? 400 : 200, &reply);
+    CHECK(rc_targets_has(&reply, "\"status\": \"INVALID_ARGUMENT\"") == (length > 256U));
+    if (length > 256U) {
+      char expected[256];
+      snprintf(expected, sizeof(expected), "\"message\": \"[VALIDATION_ERROR]: %s has a description length that is too long. Expected description length should be [0,256]. Found %u.\"",
+               !strcmp(owner, "group") ? "PARAM_GROUP_DESCRIPTION_EXCEEDS_MAXIMUM_SIZE Group [g]" : "DESCRIPTION_EXCEEDS_MAXIMUM_SIZE Parameter [k]", length);
+      CHECK(rc_targets_has(&reply, expected));
+    }
+    if (length > 0U && length <= 256U) CHECK(rc_targets_has(&reply, text));
+    rows++;
+  }
+  CHECK(feof(table) && rows >= 16U);
+  fclose(table);
+
+  /* Each escaped surrogate pair decodes to one code point. A rejected publish must preserve the entire version. */
+  const char *path = "/v1/projects/p/remoteConfig";
+  const char pair[] = "\\uD83D\\uDE00";
+  char escaped[257U * (sizeof(pair) - 1U) + 1U], doc[4096], published[4096];
+  femu_rc_reply_t reply;
+  for (unsigned i = 0; i < 257U; i++) {
+    memcpy(escaped + i * (sizeof(pair) - 1U), pair, sizeof(pair));
+    if (i < 255U) continue;
+    snprintf(doc, sizeof(doc), "{\"parameters\":{\"k\":{\"description\":\"%s\",\"defaultValue\":{\"value\":\"v\"}}}}", escaped);
+    rc_targets_call(srv, "PUT", path, "validateOnly=false", doc, i == 255U ? 200 : 400, &reply);
+    if (i == 256U) CHECK(rc_targets_has(&reply, "Parameter [k] has a description length that is too long. Expected description length should be [0,256]. Found 257."));
+    rc_targets_call(srv, "GET", path, "", "", 200, &reply);
+    CHECK(rc_targets_has(&reply, "\"versionNumber\"") && reply.body.len < sizeof(published));
+    if (i == 255U) strcpy(published, (const char *)reply.body.ptr);
+    else CHECK(!strcmp(published, (const char *)reply.body.ptr));
+  }
+}
+
+static FEMU_TEST_NOINLINE void test_remote_config_targets(void) {
+  /* A slice need not end at a NUL. Digits beyond its boundary cannot complete the fraction. */
+  const uint8_t number[] = {'1', '.', '2', '5'};
+  CHECK(femu_rc_number_end(number, 1U) == 1U);
+  CHECK(femu_rc_number_end(number, 2U) == 1U);
+  CHECK(femu_rc_number_end(number, 3U) == 3U);
+  CHECK(femu_rc_number_end(number, 4U) == 4U);
+  CHECK(femu_rc_number_end((const uint8_t *)"1x5", 3U) == 1U);
+  CHECK(femu_rc_number_end((const uint8_t *)"1.x", 3U) == 1U);
+  for (int strict = 0; strict < 2; strict++) {
+    femu_server_t *srv = calloc(1, sizeof(*srv));
+    CHECK(srv != NULL);
+    strcpy(srv->project_id, "p");
+    if (strict) srv->services.profile.kind = FEMU_PROFILE_STRICT;
+    femu_vclock_init_frozen(&srv->clock, femu_i128_zero(), true);
+    CHECK(femu_arena_init(&srv->scratch_arena, 4096));
+    rc_decimal_targets(srv);
+    rc_description_limits(srv);
+    femu_rc_destroy(srv);
+    femu_arena_destroy(&srv->scratch_arena);
+    free(srv);
+  }
 }

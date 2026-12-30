@@ -12,7 +12,8 @@
   X(test_strict_saml_config_management_query)  \
   X(test_strict_saml_config_signed_selector)  \
   X(test_strict_saml_config_admin_caller) \
-  X(test_strict_saml_config_parent_switch)
+  X(test_strict_saml_config_parent_switch) \
+  X(test_strict_provider_config_order)
 
 #define SAMLC_PATH "/identitytoolkit.googleapis.com/v2/projects/p1/inboundSamlConfigs"
 #define SAMLC_IDP "\"idpEntityId\":\"tenant-independent-id\",\"ssoUrl\":\"https://idp.example.test/sso\""
@@ -113,10 +114,11 @@ static FEMU_TEST_NOINLINE void test_strict_saml_config_lifecycle(void) {
   CHECK(samlc_create(&e, SAMLC_PATH, "saml.z-first", kSamlcInvalidUrl) == 400U);
   CHECK(samlc_create(&e, SAMLC_PATH, "saml.a-second", kSamlcValid) == 200U);
   CHECK(sac_owner(&e, "GET", SAMLC_PATH, "pageSize=1", "") == 200U);
-  CHECK(strcmp(sa2_member(&e, "nextPageToken"), "saml.z-first") == 0);
-  CHECK(sac_has(&e, "/saml.z-first") && !sac_has(&e, "/saml.a-second"));
-  CHECK(sac_owner(&e, "GET", SAMLC_PATH, "pageSize=1&pageToken=saml.z-first", "") == 200U);
-  CHECK(sac_has(&e, "/saml.a-second") && !sac_has(&e, "\"nextPageToken\""));
+  /* The order of the IDs, not of the creations. */
+  CHECK(strcmp(sa2_member(&e, "nextPageToken"), "saml.a-second") == 0);
+  CHECK(sac_has(&e, "/saml.a-second") && !sac_has(&e, "/saml.z-first"));
+  CHECK(sac_owner(&e, "GET", SAMLC_PATH, "pageSize=1&pageToken=saml.a-second", "") == 200U);
+  CHECK(sac_has(&e, "/saml.z-first") && !sac_has(&e, "\"nextPageToken\""));
   CHECK(sac_owner(&e, "GET", SAMLC_PATH, "pageToken=saml.absent", "") == 400U);
   CHECK(sac_body_is(&e, "{\"error\":\"INVALID_ARGUMENT\"}"));
 
@@ -293,8 +295,10 @@ static void samlc_transition_row(const char *operation, const char *change, bool
   if (updated) CHECK(!sac_has(e, "\"enabled\""));
   CHECK(sac_owner(e, "GET", replacement, "", "") == (replaced ? 200U : 404U));
   CHECK(samlc_create(e, collection, "saml.a-new", kSamlcValid) == 200U);
-  CHECK(sac_owner(e, "GET", collection, "pageSize=1&pageToken=saml.z-anchor", "") == 200U);
-  CHECK(sac_has(e, "/saml.a-new") && !sac_has(e, "\"nextPageToken\""));
+  CHECK(sac_owner(e, "GET", collection, "pageSize=1", "") == 200U);
+  CHECK(sac_has(e, "/saml.a-new") && sac_has(e, "\"nextPageToken\":\"saml.a-new\""));
+  CHECK(sac_owner(e, "GET", collection, "pageToken=saml.a-new", "") == 200U);
+  CHECK(sac_has(e, "/saml.z-anchor") && !sac_has(e, "\"nextPageToken\""));
   CHECK(sac_owner_post(e, a7_accounts(&a, project, NULL, "accounts:lookup"), "{\"localId\":[\"u1\",\"u2\"]}") == 200U);
   CHECK(sac_has(e, "u1@example.com") == (restore && saved_account));
   CHECK(!sac_has(e, "u2@example.com"));
@@ -542,8 +546,10 @@ static void samlc_tenant_snapshot_row(bool named, const char *membership, const 
   CHECK(sac_owner(e, "GET", replacement, "", "") == (replaced ? 200U : 404U));
   if (retained) {
     CHECK(samlc_create(e, collection, "saml.a-new", kSamlcValid) == 200U);
-    CHECK(sac_owner(e, "GET", collection, "pageSize=1&pageToken=saml.z-anchor", "") == 200U);
-    CHECK(sac_has(e, "/saml.a-new") && !sac_has(e, "\"nextPageToken\""));
+    CHECK(sac_owner(e, "GET", collection, "pageSize=1", "") == 200U);
+    CHECK(sac_has(e, "/saml.a-new") && sac_has(e, "\"nextPageToken\":\"saml.a-new\""));
+    CHECK(sac_owner(e, "GET", collection, "pageToken=saml.a-new", "") == 200U);
+    CHECK(sac_has(e, "/saml.z-anchor") && !sac_has(e, "\"nextPageToken\""));
   }
   if (!discarded) {
     CHECK(sac_owner_post(e, a7_accounts(&a, project, tenant, "accounts:lookup"), "{\"localId\":[\"u1\"]}") == 200U);
@@ -777,4 +783,69 @@ static FEMU_TEST_NOINLINE void test_strict_saml_config_parent_switch(void) {
   }
   CHECK(feof(table) && rows >= 10U);
   CHECK(fclose(table) == 0);
+}
+
+static int provider_order_compare(const void *left, const void *right) {
+  return strcmp(*(const char *const *)left, *(const char *const *)right);
+}
+
+/* OIDC and SAML lists follow the bytes of the IDs for any creation order, deletion and page size, and the pages join
+   without a repeat or a gap. */
+static FEMU_TEST_NOINLINE void test_strict_provider_config_order(void) {
+  static const char *const kTails[] = {"zeta", "alpha", "a", "ab", "a-b", "a.b", "a_b", "A1", "m10", "m2", "Zz", "0a"};
+  enum { TAILS = sizeof(kTails) / sizeof(kTails[0]) };
+  uint64_t rng = 0x0DDC0FFEEULL;
+  for (int round = 0; round < 24; round++) {
+    bool saml = round % 2 != 0, tenant = round % 4 >= 2;
+    sac_env_t e;
+    sat_open(&e, round % 3 == 0 ? SAC_EMULATOR : round % 3 == 1 ? SAC_STRICT : SAC_EXACT);
+    const char *scope = tenant ? sat_create(&e, "{\"displayName\":\"Tenant\"}") : NULL;
+    const char *collection = !saml ? sa5_idp_path(&e, scope, NULL)
+        : tenant ? sat_path(&e, "/identitytoolkit.googleapis.com/v2/projects/p1", scope, "inboundSamlConfigs") : SAMLC_PATH;
+    const char *ids[TAILS];
+    for (size_t i = 0U; i < TAILS; i++) ids[i] = sa5_fmt(&e, "%s.%s", saml ? "saml" : "oidc", kTails[i]);
+    for (size_t i = TAILS - 1U; i > 0U; i--) {
+      rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+      size_t j = (size_t)(rng >> 33U) % (i + 1U);
+      const char *swap = ids[i];
+      ids[i] = ids[j];
+      ids[j] = swap;
+    }
+    for (size_t i = 0U; i < TAILS; i++)
+      CHECK(sac_owner(&e, "POST", collection, sa5_fmt(&e, "%s=%s", saml ? "inboundSamlConfigId" : "oauthIdpConfigId", ids[i]),
+                      saml ? kSamlcValid : kSa5Oidc) == 200U);
+    if (round == 0) {
+      /* The list cannot allocate its initial block of sixteen rows. */
+      femu_arena_t tight;
+      CHECK(femu_arena_init_bounded(&tight, 1024U, 1024U));
+      femu_http_header_t auth = {femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
+      uint16_t status = m6_dispatch_req(&e.svc, &tight, e.c.now, "GET", collection, "", &auth, 1U, femu_slice_from_cstr(""),
+                                        e.c.xh, &e.c.xhc, &e.c.body);
+      CHECK(tight.allocation_failed && status == 500U);
+      femu_arena_destroy(&tight);
+    }
+    size_t kept = TAILS - 2U;
+    for (size_t i = kept; i < TAILS; i++) CHECK(sac_owner(&e, "DELETE", sa5_fmt(&e, "%s/%s", collection, ids[i]), "", "") == 200U);
+    qsort(ids, kept, sizeof(ids[0]), provider_order_compare);
+    size_t page = 1U + (size_t)round % (kept + 1U), at = 0U;
+    const char *token = "";
+    while (at < kept) {
+      CHECK(sac_owner(&e, "GET", collection, sa5_fmt(&e, "pageSize=%zu%s%s", page, *token ? "&pageToken=" : "", token), "") == 200U);
+      const char *body = sa2_cstr(&e.arena, e.c.body);
+      size_t shown = 0U;
+      for (const char *p = body; (p = strstr(p, "\"name\":")) != NULL; p++, shown++) {
+        CHECK(shown < kept - at);
+        const char *want = sa5_fmt(&e, "/%s/%s\"", saml ? "inboundSamlConfigs" : "oauthIdpConfigs", ids[at + shown]);
+        const char *found = strstr(p, want);
+        const char *end = strchr(p, ',');
+        CHECK(found && end && found < end);
+      }
+      CHECK(shown == (kept - at < page ? kept - at : page));
+      at += shown;
+      token = ids[at - 1U];
+      CHECK(sac_has(&e, sa5_fmt(&e, "\"nextPageToken\":\"%s\"", token)) == (at < kept));
+      CHECK(sac_has(&e, "nextPageToken") == (at < kept));
+    }
+    sac_close(&e);
+  }
 }

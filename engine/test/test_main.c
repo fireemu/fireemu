@@ -23,6 +23,7 @@
 #include <unistd.h>
 
 #include "femu_process_group.h"
+#include "femu_hosting.h"
 #include "femu_count_power.h"
 #include "femu_vector_distance.h"
 #include "../native/toml/femu_toml.h"
@@ -5016,13 +5017,13 @@ static void check_regex_http(const char *condition, const char *fault, uint16_t 
 static FEMU_TEST_NOINLINE void test_regex_oom(void) {
   extern _Thread_local bool femu_test_fail_scratch_alloc, femu_test_fail_compile_alloc;
   extern femu_svc_err_t femu_test_pipeline_match(femu_arena_t *, femu_value_t *);
-  extern int femu_test_hosting_match(bool);
   femu_arena_t arena;
   femu_value_t result;
   CHECK(femu_arena_init(&arena, 65536U));
   femu_test_fail_scratch_alloc = true;
   femu_svc_err_t rc = femu_test_pipeline_match(&arena, &result);
-  int glob = femu_test_hosting_match(false), regex = femu_test_hosting_match(true);
+  int glob = femu_test_hosting_match("/a", false, "/a", NULL, NULL, 0, false);
+  int regex = femu_test_hosting_match("/a", true, "/a", NULL, NULL, 0, false);
   femu_test_fail_scratch_alloc = false;
   femu_test_fail_compile_alloc = true;
   femu_cel_ruleset_t *rs = NULL;
@@ -5058,7 +5059,7 @@ static FEMU_TEST_NOINLINE void test_regex_oom(void) {
   CHECK(rc == FEMU_SVC_ERR_OOM);
   CHECK(glob == -1 && regex == -1);
   CHECK(literal == FEMU_CEL_ERR_OOM);
-  CHECK(femu_test_hosting_match(false) == 1 && femu_test_hosting_match(true) == 1);
+  CHECK(femu_test_hosting_match("/a", false, "/a", NULL, NULL, 0, false) == 1 && femu_test_hosting_match("/a", true, "/a", NULL, NULL, 0, false) == 1);
   CHECK(femu_test_pipeline_match(&arena, &result) == FEMU_SVC_OK && result.kind == FEMU_VAL_BOOL && result.u.bool_val);
   femu_arena_destroy(&arena);
 }
@@ -33365,6 +33366,7 @@ void test_google_json(void);
   FEMU_TEST_SUITES_STRICT_AUTH_6(X) \
   FEMU_TEST_SUITES_STRICT_AUTH_7(X) \
   X(test_remote_config) \
+  X(test_remote_config_targets) \
   X(test_eventarc) \
   FEMU_TEST_SUITES_STRICT_SAML_CONFIG(X) \
   FEMU_TEST_SUITES_STRICT_AUTH_8(X) \

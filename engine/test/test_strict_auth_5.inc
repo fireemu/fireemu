@@ -2191,7 +2191,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_oidc_provider_configs(void) {
     CHECK(sac_owner(&e, "POST", sa5_idp_path(&e, NULL, NULL), "oauthIdpConfigId=oidc.big",
                     sa5_fmt(&e, "{\"clientId\":\"%s\",\"issuer\":\"https://a.example\"}", long_id)) == 400U);
 
-    /* The project's own: a code-flow configuration keeps its secret; the list pages in creation order. */
+    /* The project's own: a code-flow configuration keeps its secret; the list pages in the order of the IDs. */
     CHECK(sa5_ok(&e, sac_owner(&e, "POST", sa5_idp_path(&e, NULL, NULL), "oauthIdpConfigId=oidc.zz",
                                "{\"clientId\":\"c1\",\"issuer\":\"https://a.example\",\"clientSecret\":\"s1\",\"responseType\":{\"code\":true}}")));
     CHECK(sac_body_is(&e, "{\"name\":\"projects/123456789012/oauthIdpConfigs/oidc.zz\",\"clientId\":\"c1\",\"issuer\":\"https://a.example\","
@@ -2202,13 +2202,13 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_oidc_provider_configs(void) {
                          "CONFIGURATION_EXISTS : The OAuthIdpConfig already exists with config_id: oidc.mm", "ALREADY_EXISTS"));
     CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, NULL, NULL), "pageSize=2", "") == 200U);
     const char *page = sa2_cstr(&e.arena, e.c.body);
-    CHECK(strstr(page, "oidc.zz") != NULL && strstr(page, "oidc.aa") != NULL && strstr(page, "oidc.mm") == NULL &&
-          strstr(page, "oidc.zz") < strstr(page, "oidc.aa") && sac_has(&e, "\"nextPageToken\":\"oidc.aa\""));
-    CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, NULL, NULL), "pageSize=2&pageToken=oidc.aa", "") == 200U);
-    CHECK(sac_has(&e, "oidc.mm") && !sac_has(&e, "oidc.zz") && !sac_has(&e, "nextPageToken"));
+    CHECK(strstr(page, "oidc.aa") != NULL && strstr(page, "oidc.mm") != NULL && strstr(page, "oidc.zz") == NULL &&
+          strstr(page, "oidc.aa") < strstr(page, "oidc.mm") && sac_has(&e, "\"nextPageToken\":\"oidc.mm\""));
+    CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, NULL, NULL), "pageSize=2&pageToken=oidc.mm", "") == 200U);
+    CHECK(sac_has(&e, "oidc.zz") && !sac_has(&e, "oidc.aa") && !sac_has(&e, "nextPageToken"));
     CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, NULL, NULL), "pageToken=oidc.none", "") == 400U);
-    CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, NULL, NULL), "pageSize=0", "") == 200U && sac_has(&e, "oidc.zz") &&
-          !sac_has(&e, "oidc.aa") && sac_has(&e, "\"nextPageToken\":\"oidc.zz\""));
+    CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, NULL, NULL), "pageSize=0", "") == 200U && sac_has(&e, "oidc.aa") &&
+          !sac_has(&e, "oidc.zz") && sac_has(&e, "\"nextPageToken\":\"oidc.aa\""));
     /* An update by mask: a false `enabled` is left out; an unknown path, or a type a response cannot have, changes
        nothing. */
     CHECK(sa5_ok(&e, sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.aa"), "updateMask=displayName,enabled",
@@ -2916,9 +2916,11 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_oidc_edges(void) {
         sac_has(&e, "\"displayName\":\"a b\""));
   /* `responseType.token` of the wrong type. */
   CHECK(sa5_oidc_invalid(&e, sa5_oidc_create(&e, "oidc.tok", "{\"clientId\":\"c\",\"issuer\":\"https://a\",\"responseType\":{\"idToken\":true,\"token\":\"x\"}}")));
-  /* Pages: two on a page, a token naming the last. */
-  CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, NULL, NULL), "pageSize=2", "") == 200U && sac_has(&e, "},{\"name\":\"projects/123456789012/oauthIdpConfigs/oidc.AZaz09._-\"") &&
-        sac_has(&e, "\"nextPageToken\":\"oidc.AZaz09._-\""));
+  /* Pages: two on a page in the byte order of the IDs, a token naming the last. */
+  CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, NULL, NULL), "pageSize=2", "") == 200U && sac_has(&e, "[{\"name\":\"projects/123456789012/oauthIdpConfigs/oidc.0\"") &&
+        sac_has(&e, "},{\"name\":\"projects/123456789012/oauthIdpConfigs/oidc.9\"") && sac_has(&e, "\"nextPageToken\":\"oidc.9\""));
+  CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, NULL, NULL), "pageSize=2&pageToken=oidc.9", "") == 200U && sac_has(&e, "[{\"name\":\"projects/123456789012/oauthIdpConfigs/oidc.AZaz09._-\"") &&
+        sac_has(&e, "},{\"name\":\"projects/123456789012/oauthIdpConfigs/oidc.Z\"") && sac_has(&e, "\"nextPageToken\":\"oidc.Z\""));
   CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, NULL, NULL), "pageToken=oidc.iss", "") == 200U && sac_body_is(&e, "{}"));
   /* Up to 1000: the page size's clamp and digits. */
   for (int i = 0; i < 993; i++) CHECK(sa5_oidc_create(&e, sa5_fmt(&e, "oidc.m%04d", i), kSa5Oidc) == 200U);

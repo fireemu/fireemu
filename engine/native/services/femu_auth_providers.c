@@ -23,7 +23,7 @@
  * answers, `management_answer` 3277-3380):
  *
  *   POST   v2/projects/{p}[/tenants/{t}]/oauthIdpConfigs?oauthIdpConfigId={id}   create
- *   GET    v2/projects/{p}[/tenants/{t}]/oauthIdpConfigs[?pageSize&pageToken]    list, in creation order
+ *   GET    v2/projects/{p}[/tenants/{t}]/oauthIdpConfigs[?pageSize&pageToken]    list, in the byte order of the IDs
  *   GET    v2/projects/{p}[/tenants/{t}]/oauthIdpConfigs/{id}                     read
  *   PATCH  v2/projects/{p}[/tenants/{t}]/oauthIdpConfigs/{id}?updateMask=...      update the masked members
  *   DELETE v2/projects/{p}[/tenants/{t}]/oauthIdpConfigs/{id}                     delete
@@ -343,11 +343,10 @@ static bool idp_reply_config(const femu_services_t *svc,
   return femu_auth_management_ok(out_status, out_reason, out_content_type);
 }
 
-/* Every configuration of the running scope, in creation order. */
+/* Every configuration of the running scope, in the byte order of the IDs, which is the store's key order. */
 typedef struct {
   femu_arena_t *arena;
   idp_oidc_t *items;
-  uint64_t *seqs;
   size_t count;
   size_t cap;
   bool failed;
@@ -356,24 +355,18 @@ typedef struct {
 static bool idp_list_cb(femu_slice_t key, femu_slice_t val, void *ctx) {
   idp_list_t *l = (idp_list_t *)ctx;
   if (l->count == l->cap) {
-    _Static_assert(sizeof(idp_oidc_t) >= sizeof(uint64_t), "The item allocation bounds the sequence allocation");
     size_t cap = femu_idp_grow(l->cap, SIZE_MAX / sizeof(idp_oidc_t));
     if (cap == 0U) {
       l->failed = true;
       return false;
     }
     idp_oidc_t *items = (idp_oidc_t *)femu_arena_alloc(l->arena, cap * sizeof(idp_oidc_t));
-    uint64_t *seqs = (uint64_t *)femu_arena_alloc(l->arena, cap * sizeof(uint64_t));
-    if (items == NULL || seqs == NULL) {
+    if (items == NULL) {
       l->failed = true;
       return false;
     }
-    if (l->count > 0U) {
-      memcpy(items, l->items, l->count * sizeof(idp_oidc_t));
-      memcpy(seqs, l->seqs, l->count * sizeof(uint64_t));
-    }
+    if (l->count > 0U) memcpy(items, l->items, l->count * sizeof(idp_oidc_t));
     l->items = items;
-    l->seqs = seqs;
     l->cap = cap;
   }
   size_t p = sizeof(kKeyPrefix) - 1U;
@@ -389,7 +382,8 @@ static bool idp_list_cb(femu_slice_t key, femu_slice_t val, void *ctx) {
     return false;
   }
   /* A value this file did not write is skipped, never shown. */
-  if (idp_read_stored(id, copy, l->arena, &l->seqs[l->count], &l->items[l->count])) l->count = next_count;
+  uint64_t seq;
+  if (idp_read_stored(id, copy, l->arena, &seq, &l->items[l->count])) l->count = next_count;
   return true;
 }
 
@@ -399,20 +393,7 @@ static bool idp_list_all(const femu_services_t *svc, femu_arena_t *arena, idp_li
   femu_range_bound_t from = {FEMU_BOUND_INCLUDED, femu_slice_from_cstr(kKeyPrefix)};
   femu_range_bound_t to = {FEMU_BOUND_EXCLUDED, femu_slice_from_cstr(kKeyEnd)};
   (void)femu_btree_range_scan(&svc->auth_store, from, to, false, 0U, 0U, idp_list_cb, out);
-  if (out->failed) return false;
-  /* Insertion sort by creation number: the scope holds at most AUTH_IDP_MAX_CONFIGS. */
-  for (size_t i = 1U; i < out->count; i++) {
-    size_t at = femu_idp_insert_at(out->seqs, i);
-    size_t target, rows;
-    if (!femu_idp_move_rows(at, i, out->count, SIZE_MAX / sizeof(*out->items), &target, &rows)) continue;
-    uint64_t seq = out->seqs[i];
-    idp_oidc_t item = out->items[i];
-    memmove(out->seqs + target, out->seqs + at, rows * sizeof(*out->seqs));
-    memmove(out->items + target, out->items + at, rows * sizeof(*out->items));
-    out->seqs[at] = seq;
-    out->items[at] = item;
-  }
-  return true;
+  return !out->failed;
 }
 
 /* `pageSize` as the reference reads it (`paged_provider_list`). */

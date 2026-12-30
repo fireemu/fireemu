@@ -191,6 +191,44 @@ static inline uint32_t hosting_digit_group(uint8_t c, size_t width, _array const
   return (uint32_t)c - 48U;
 }
 
+/* Whether group `g` has the name of the `k` bytes of `d` from `from` and took part in the match. */
+#define HG_NAMED(g) \
+  (k > 0 && has[g] != 0 && width[g] == k && \
+   (_Bool)_inline_pulse(FemuHostingGlob.same (reveal val_text) (UInt32.v $(at[g])) (reveal val_d) (SizeT.v $(from)) (SizeT.v $(k))))
+
+/* The group that a reference names, among the groups 1 to `count` whose names stand at `at` in `text`: the last one that
+ * took part in the match, or the first one. 0 when there is none. A group without a name has width 0. */
+static inline uint32_t hosting_named_group(_array const uint8_t *text, size_t text_len, _array const uint32_t *at,
+                                           _array const uint32_t *width, uint32_t count, _array const uint8_t *has,
+                                           _array const uint8_t *d, size_t dest_len, size_t from, size_t k, bool last)
+  _requires(text_len == text._length && dest_len == d._length && at._length == 17 && width._length == 17 && has._length == 17)
+  _requires(count <= 16 && from <= dest_len && k <= dest_len - from)
+  _requires(_forall(uint32_t g, (g >= 1 && g <= count) ==> (at[g] <= text_len && width[g] <= text_len - at[g])))
+  _ensures(return <= count && (return > 0 ==> HG_NAMED(return)))
+  _ensures(_forall(uint32_t g, (g >= 1 && g <= count && (return == 0 || (last ? g > return : g < return))) ==> !HG_NAMED(g)))
+{
+  uint32_t found = 0U;
+  uint32_t i = 1U;
+  while (i <= count)
+    _invariant(i >= 1 && i <= count + 1 && count <= 16 && found < i)
+    _invariant(text_len == text._length && dest_len == d._length && at._length == 17 && width._length == 17 && has._length == 17)
+    _invariant(from <= dest_len && k <= dest_len - from)
+    _invariant(_forall(uint32_t g, (g >= 1 && g <= count) ==> (at[g] <= text_len && width[g] <= text_len - at[g])))
+    _invariant((found > 0 ==> HG_NAMED(found)) && (!last ==> found == 0))
+    _invariant(_forall(uint32_t g, (g >= 1 && g < i && g > found) ==> !HG_NAMED(g)))
+    _decreases(count + 1 - i)
+  {
+    if (k > 0U && has[i] != 0U && width[i] == k) {
+      if (hosting_same_at(text, text_len, at[i], d, dest_len, from, k)) {
+        if (!last) return i;
+        found = i;
+      }
+    }
+    i = i + 1U;
+  }
+  return found;
+}
+
 /* The length of the name of the reference at `at` of a destination (`:name` or `$1`): 0 when no reference starts there.
  * Names are letters, digits and `_`. */
 static inline size_t hosting_reference_width(_array const uint8_t *s, size_t len, size_t at)

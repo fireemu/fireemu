@@ -1,0 +1,8 @@
+Profile	Rule	Reference	Group	Other	Place
+strict	redirect	name	text	none	first
+emulator	redirect	name	text	none	first
+strict	redirect	digit	text	none	first
+strict	redirect	name	text	unnamed	second
+emulator	redirect	name	absent	named	second
+strict	redirect	name	empty	none	first
+strict	rewrite	name	text	none	first

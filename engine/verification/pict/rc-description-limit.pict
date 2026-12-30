@@ -1,0 +1,6 @@
+# A Remote Config description against its limit of 256 code points. Bytes is the UTF-8 width of each code point.
+Owner: parameter, grouped, group
+Bytes: 1, 2, 3, 4
+Length: 0, 255, 256, 257
+Namespace: firebase, server
+Validate: true, false
