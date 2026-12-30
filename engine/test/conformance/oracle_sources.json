@@ -306,13 +306,13 @@
         "sha256": "d8c7daee6487a3617b920f80002861e08bdeee8c7bbc6946ef0d33c1e18836fb"
       },
       "test/data/rtdb/rest-patch.trace": {
-        "sha256": "9580bc4ad4afaebf3b528eb2f02415dbc583f22f4c05067c5a8aacae5f2d2568"
+        "sha256": "d5be12859b1d2104a546cbb49a2944be9dada0f12b95d6df4c3531a6a1e5a279"
       },
       "test/data/rtdb/rest-pict.trace": {
         "sha256": "275b43e31a5e4e9cc5d76981d2f23e6943c04210a8092f1027cbe02479f52f7f"
       },
       "test/data/rtdb/rest-reference.trace": {
-        "sha256": "65c78fd0316211879a53dc45fab7e7c1e305b85e7cc435056180fef313a56714"
+        "sha256": "0331ba0726a28146476994c0b47174572d65f9b743763c6e2a81c2b9bb8d47e6"
       },
       "test/data/rtdb/rules-eval-records.tsv": {
         "sha256": "81ce67ced6a16390130fd3c7bf21f222f09dc878a5677ca93c5736291d6f59c8"

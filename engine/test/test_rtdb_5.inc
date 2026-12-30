@@ -608,6 +608,12 @@ static FEMU_TEST_NOINLINE void test_rtdb_5_access_routes(void) {
   /* Loading rules (RTDB-13, test_rtdb_13_rest_*): for an administrator only; the namespace is not made by it. */
   CHECK(rt5_do(db, "PUT", "/.settings/rules.json?ns=loaded", RT5_OWNER, "{\"rules\":{}}") == 200U &&
         rt5_body_is("{\"status\":\"ok\"}") && g_rt5_resp.pending == FEMU_RTDB_PENDING_NONE);
+  CHECK(rt5_do(db, "PUT", "/.settings/rules.json?ns=loaded&dryRun=true", RT5_OWNER, k_open) == 200U && rt5_body_is("{\"status\":\"ok\"}"));
+  CHECK(rt5_do(db, "GET", "/.settings/rules.json?ns=loaded", RT5_OWNER, NULL) == 200U && rt5_body_is("{\"rules\":{}}"));
+  CHECK(rt5_do(db, "PUT", "/.settings/rules.json?ns=loaded&dryRun=true", RT5_OWNER, "{\"rules\":{\".read\":\"a++\"}}") == 400U);
+  CHECK(rt5_do(db, "GET", "/.settings/rules.json?ns=loaded", RT5_OWNER, NULL) == 200U && rt5_body_is("{\"rules\":{}}"));
+  CHECK(rt5_do(db, "PATCH", "/p.json?ns=loaded", NULL, "null") == 401U);
+  CHECK(femu_rtdb_db_tree(db, femu_slice_from_cstr("loaded")) == NULL);
   /* The rules route answers loopback peers only, whoever asks and however the name is escaped. */
   static const char k_remote[] = "this route answers loopback peers only: network.allowNonLoopbackHosts exposes the "
                                  "emulators, not the control API, rule loading, data clearing or App Check debug-token "
@@ -632,6 +638,12 @@ static FEMU_TEST_NOINLINE void test_rtdb_5_access_routes(void) {
   CHECK(rt5_do(db, "GET", "/.inspect/coverage", NULL, NULL) == 200U);
   /* `/.inspectx` is a data path (and not a `.json` one). */
   CHECK(rt5_do(db, "GET", "/.inspectx", NULL, NULL) == 400U && rt5_body_is("Append .json to your URL to use the REST API."));
+  rt5_end(db);
+
+  db = rt5_db(true, true);
+  CHECK(rt5_do(db, "PUT", "/p.json", RT5_OWNER, "1") == 200U);
+  CHECK(rt5_do(db, "PATCH", "/p.json", NULL, "null") == 401U);
+  CHECK(rt5_do(db, "GET", "/p.json", RT5_OWNER, NULL) == 200U && rt5_body_is("1"));
   rt5_end(db);
 
   /* Locked, or strict: the rules text is the locked one for the owner alone; the namespace list needs the owner. */

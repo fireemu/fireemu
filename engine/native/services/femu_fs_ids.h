@@ -96,19 +96,48 @@ static inline bool femu_fs_database_id(_array const uint8_t *s, size_t n)
   return FEMU_FS_DEFAULT_DB(s, n) || femu_fs_lowercase_id(s, n);
 }
 
+/* UUID shape is independent of the general database name grammar. */
+#define FEMU_FS_UUID_BYTE(i,c) (((i) == 8 || (i) == 13 || (i) == 18 || (i) == 23) ? (c) == 45 : (((c) >= 48 && (c) <= 57) || ((c) >= 97 && (c) <= 102)))
+static inline bool femu_fs_uuid_id(_array const uint8_t *s, size_t n)
+  _requires(n <= s._length)
+  _ensures(return == (n == 36 && _forall(size_t j, j < n ==> FEMU_FS_UUID_BYTE(j,s[j]))))
+{
+  if (n != 36U) return false;
+  size_t i = 0U;
+  while (i < n)
+    _invariant(i <= n && n == 36 && n <= s._length)
+    _invariant(_forall(size_t j, j < i ==> FEMU_FS_UUID_BYTE(j,s[j])))
+    _decreases(n - i)
+  {
+    uint8_t c = s[i];
+    if (!FEMU_FS_UUID_BYTE(i,c)) return false;
+    i++;
+  }
+  return true;
+}
+
+static inline int femu_fs_alias_error(_array const uint8_t *s, size_t n)
+  _requires(n <= s._length)
+  _ensures(return == (n > 1500 ? 1 : FEMU_FS_RESERVED(s,n) ? 2 : 0))
+{
+  if (n > 1500U) return 1;
+  return femu_fs_reserved_name(s, n) ? 2 : 0;
+}
+
 /* A database id that a request may create: `(default)`, or 4..63 of `[a-z0-9-]` that start with a letter and do not end
- * with a hyphen. */
+ * with a hyphen and exclude UUIDs. */
 static inline bool femu_fs_creatable_database_id(_array const uint8_t *s, size_t n)
   _requires(n <= s._length)
   _ensures(return ==> (FEMU_FS_DEFAULT_DB(s, n) || (n >= 4 && n <= 63 && s[0] >= 97 && s[0] <= 122 && s[n - 1] != 45)))
   _ensures(return ==> (FEMU_FS_DEFAULT_DB(s, n) || _forall(size_t j, j < n ==> FEMU_FS_LOWER_ID_BYTE(s[j]))))
   _ensures(FEMU_FS_DEFAULT_DB(s, n) ==> return)
-  _ensures((n >= 4 && n <= 63 && s[0] >= 97 && s[0] <= 122 && s[n - 1] != 45 && _forall(size_t j, j < n ==> FEMU_FS_LOWER_ID_BYTE(s[j]))) ==> return)
+  _ensures(return ==> !(n == 36 && _forall(size_t j, j < n ==> FEMU_FS_UUID_BYTE(j,s[j]))))
+  _ensures((!(n == 36 && _forall(size_t j, j < n ==> FEMU_FS_UUID_BYTE(j,s[j]))) && n >= 4 && n <= 63 && s[0] >= 97 && s[0] <= 122 && s[n - 1] != 45 && _forall(size_t j, j < n ==> FEMU_FS_LOWER_ID_BYTE(s[j]))) ==> return)
 {
   if (femu_fs_default_database(s, n)) return true;
   if (n < 4U || n > 63U) return false;
   if (s[0] < 97U || s[0] > 122U || s[n - 1U] == 45U) return false;
-  return femu_fs_lower_id_bytes(s, n);
+  return !femu_fs_uuid_id(s, n) && femu_fs_lower_id_bytes(s, n);
 }
 
 /* The first `/` in `s[0..n)`, or `n`. */

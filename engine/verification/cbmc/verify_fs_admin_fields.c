@@ -7,11 +7,13 @@ extern uint8_t nondet_byte(void);
 void proof_fsadmin_fields_order(void) {
   uint8_t x = nondet_byte(), y = nondet_byte();
   const char left[] = {'a', (char)x, 0}, right[] = {'a', (char)y, 0};
-  const char *a = left, *b = right;
+  uint8_t g = nondet_byte(), h = nondet_byte();
+  const char first[] = {'g', (char)g, 0}, second[] = {'g', (char)h, 0};
+  fsa_field_name_t a = {first, left}, b = {second, right};
   int order = fsa_name_cmp(&a, &b);
-  assert((order < 0) == (x < y));
-  assert((order > 0) == (x > y));
-  assert((order == 0) == (x == y));
+  assert((order < 0) == (g == h ? x < y : g < h));
+  assert((order > 0) == (g == h ? x > y : g > h));
+  assert((order == 0) == (g == h ? x == y : g == h));
 }
 
 /* A mode differs if either its scope or its vector dimension differs. Reaching six modes still permits duplicates. */

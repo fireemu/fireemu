@@ -1378,6 +1378,9 @@ static void rt7_anonymous_rules_case(const char *profile_kind, const char *trigg
     CHECK(femu_vclock_advance(&srv.clock, femu_i128_from_sec_nanos(2LL, 0U), femu_i128_zero()) == FEMU_CLOCK_OK);
     bool closed = false;
     CHECK(si_quiet(&srv, fd, 2, &closed) == 0U && !closed);
+    /* The live read grant has expired. Even rechecking unchanged rules would cancel the listener. */
+    rt7_notify_write(&srv, "PUT", "/.settings/rules.json?ns=demo-test&dryRun=true", owner, closed_rules, 200U);
+    CHECK(si_quiet(&srv, fd, 2, &closed) == 0U && !closed);
     if (empty) rt7_notify_write(&srv, "PATCH", location, owner_empty ? owner : "", "{}", 200U);
     else rt7_notify_write(&srv, "PUT", settings, owner, rules, 200U);
   }

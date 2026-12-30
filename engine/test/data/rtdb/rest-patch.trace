@@ -1,4 +1,5 @@
 # REST requests and answers of the reference (fireemu-adapter-database), recorded from its own tests.
+# PATCH null and X-Firebase-ETag expectations follow production observations W8-08 and DOC-A07 (2026-12-30).
 # D label seed default-ns rules strict verifier inspect shapes depth path string | I ns path spec |
 # Q now peer method target n (name value)* body | A status n (name value)* body | S stream | B too big |
 # X an untracked change | R the open rules were loaded (same as none without an evaluator)
@@ -215,7 +216,7 @@ I	fake-server	/p	x
 Q	1792408481564	L	PUT	/p.json	1	Authorization	Bearer owner	{"a":{"x":3,"y":"two",".priority":2},"b":{"x":1,".priority":1},"c":{"x":2,"y":"one"},"d":5,"arr":{"0":"a","1":"b","2":"c"},"n":{"Aa":1,"BB":2},"f":1.5,"s":"str","t":true}
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 Q	1792408481564	L	PATCH	/p/a/.priority.json?print=silent&auth=eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJ1MSIsImlhdCI6MTc5MjQwODQwMCwiYXVkIjoiZGVtbyJ9.	1	X-Firebase-ETag	true	{"x":1,"x/y":2}
-A	401	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "Permission denied"\x0a}\x0a
+A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "The 'X-Firebase-ETag' header is not supported with PATCH requests"\x0a}\x0a
 Q	1792408481564	L	GET	/p.json?format=export	1	Authorization	Bearer owner	
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 D	patch_rest::patch_rest_cases	42	fake-server	D	1	0	1	1	32	768	10485760
@@ -239,15 +240,15 @@ I	fake-server	/p	x
 Q	1792408481564	L	PUT	/p.json	1	Authorization	Bearer owner	{"a":{"x":3,"y":"two",".priority":2},"b":{"x":1,".priority":1},"c":{"x":2,"y":"one"},"d":5,"arr":{"0":"a","1":"b","2":"c"},"n":{"Aa":1,"BB":2},"f":1.5,"s":"str","t":true}
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 Q	1792408481564	L	PATCH	/p.json	1	Authorization	Bearer owner	null
-A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "Invalid data; couldn't parse JSON object. Are you sending a JSON object with valid key names?"\x0a}\x0a
+A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	null
 Q	1792408481564	L	GET	/p.json?format=export	1	Authorization	Bearer owner	
-A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
+A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	null
 D	patch_rest::patch_rest_pict_rows	42	fake-server	A	0	0	0	0	32	768	10485760
 I	fake-server	/p	x
 Q	1792408481564	L	PUT	/p.json	1	Authorization	Bearer owner	{"a":{"x":3,"y":"two",".priority":2},"b":{"x":1,".priority":1},"c":{"x":2,"y":"one"},"d":5,"arr":{"0":"a","1":"b","2":"c"},"n":{"Aa":1,"BB":2},"f":1.5,"s":"str","t":true}
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 Q	1792408481564	L	PATCH	/p/a/.priority.json?print=pretty&auth=random	1	X-Firebase-ETag	true	{".info/x":1}
-A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "Invalid data; couldn't parse JSON object. Are you sending a JSON object with valid key names?"\x0a}\x0a
+A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "The 'X-Firebase-ETag' header is not supported with PATCH requests"\x0a}\x0a
 Q	1792408481564	L	GET	/p.json?format=export	1	Authorization	Bearer owner	
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 D	patch_rest::patch_rest_cases	42	fake-server	A	1	0	1	1	32	768	10485760
@@ -255,9 +256,9 @@ I	fake-server	/p	x
 Q	1792408481564	L	PUT	/p.json	1	Authorization	Bearer owner	{"a":{"x":3,"y":"two",".priority":2},"b":{"x":1,".priority":1},"c":{"x":2,"y":"one"},"d":5,"arr":{"0":"a","1":"b","2":"c"},"n":{"Aa":1,"BB":2},"f":1.5,"s":"str","t":true}
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 Q	1792408481564	L	PATCH	/p.json	1	Authorization	Bearer owner	null
-A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "Invalid data; couldn't parse JSON object. Are you sending a JSON object with valid key names?"\x0a}\x0a
+A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	null
 Q	1792408481564	L	GET	/p.json?format=export	1	Authorization	Bearer owner	
-A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
+A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	null
 D	patch_rest::patch_rest_pict_rows	42	fake-server	A	1	0	1	1	32	768	10485760
 I	fake-server	/p	x
 Q	1792408481564	L	PUT	/p.json	1	Authorization	Bearer owner	{"a":{"x":3,"y":"two",".priority":2},"b":{"x":1,".priority":1},"c":{"x":2,"y":"one"},"d":5,"arr":{"0":"a","1":"b","2":"c"},"n":{"Aa":1,"BB":2},"f":1.5,"s":"str","t":true}
@@ -271,9 +272,9 @@ I	fake-server	/p	x
 Q	1792408481564	L	PUT	/p.json	1	Authorization	Bearer owner	{"a":{"x":3,"y":"two",".priority":2},"b":{"x":1,".priority":1},"c":{"x":2,"y":"one"},"d":5,"arr":{"0":"a","1":"b","2":"c"},"n":{"Aa":1,"BB":2},"f":1.5,"s":"str","t":true}
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 Q	1792408481564	L	PATCH	/p.json	1	Authorization	Bearer owner	null
-A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "Invalid data; couldn't parse JSON object. Are you sending a JSON object with valid key names?"\x0a}\x0a
+A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	null
 Q	1792408481564	L	GET	/p.json?format=export	1	Authorization	Bearer owner	
-A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
+A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	null
 D	patch_rest::patch_rest_pict_rows	42	fake-server	D	1	0	1	1	32	768	10485760
 I	fake-server	/p	x
 Q	1792408481564	L	PUT	/p.json	1	Authorization	Bearer owner	{"a":{"x":3,"y":"two",".priority":2},"b":{"x":1,".priority":1},"c":{"x":2,"y":"one"},"d":5,"arr":{"0":"a","1":"b","2":"c"},"n":{"Aa":1,"BB":2},"f":1.5,"s":"str","t":true}
@@ -319,9 +320,9 @@ I	fake-server	/p	x
 Q	1792408481564	L	PUT	/p.json	1	Authorization	Bearer owner	{"a":{"x":3,"y":"two",".priority":2},"b":{"x":1,".priority":1},"c":{"x":2,"y":"one"},"d":5,"arr":{"0":"a","1":"b","2":"c"},"n":{"Aa":1,"BB":2},"f":1.5,"s":"str","t":true}
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 Q	1792408481564	L	PATCH	/p.json?format=export&auth=eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJ1MSIsImlhdCI6MTc5MjQwODQwMCwiYXVkIjoiZGVtbyJ9.	1	X-Firebase-ETag	true	{"x":1,"x":2}
-A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"x":2}
+A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "The 'X-Firebase-ETag' header is not supported with PATCH requests"\x0a}\x0a
 Q	1792408481564	L	GET	/p.json?format=export	1	Authorization	Bearer owner	
-A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true,"x":2}
+A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 D	patch_rest::patch_rest_cases	42	fake-server	A	0	0	0	0	32	768	10485760
 I	fake-server	/p	x
 Q	1792408481564	L	PUT	/p.json	1	Authorization	Bearer owner	{"a":{"x":3,"y":"two",".priority":2},"b":{"x":1,".priority":1},"c":{"x":2,"y":"one"},"d":5,"arr":{"0":"a","1":"b","2":"c"},"n":{"Aa":1,"BB":2},"f":1.5,"s":"str","t":true}
@@ -351,7 +352,7 @@ I	fake-server	/p	x
 Q	1792408481564	L	PUT	/p.json	1	Authorization	Bearer owner	{"a":{"x":3,"y":"two",".priority":2},"b":{"x":1,".priority":1},"c":{"x":2,"y":"one"},"d":5,"arr":{"0":"a","1":"b","2":"c"},"n":{"Aa":1,"BB":2},"f":1.5,"s":"str","t":true}
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 Q	1792408481564	L	PATCH	/p/d.json?print=silent	1	X-Firebase-ETag	true	{"zz/.priority":7}
-A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "could not set priority on non-existent node"\x0a}\x0a
+A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "The 'X-Firebase-ETag' header is not supported with PATCH requests"\x0a}\x0a
 Q	1792408481564	L	GET	/p.json?format=export	1	Authorization	Bearer owner	
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 D	patch_rest::patch_rest_cases	42	fake-server	D	1	0	1	1	32	768	10485760
@@ -375,7 +376,7 @@ I	fake-server	/p	x
 Q	1792408481564	L	PUT	/p.json	1	Authorization	Bearer owner	{"a":{"x":3,"y":"two",".priority":2},"b":{"x":1,".priority":1},"c":{"x":2,"y":"one"},"d":5,"arr":{"0":"a","1":"b","2":"c"},"n":{"Aa":1,"BB":2},"f":1.5,"s":"str","t":true}
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 Q	1792408481564	L	PATCH	/.json?print=silent	2	X-Firebase-ETag	true	Authorization	Bearer random123	{"a$":1}
-A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "Invalid data; couldn't parse JSON object. Are you sending a JSON object with valid key names?"\x0a}\x0a
+A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "The 'X-Firebase-ETag' header is not supported with PATCH requests"\x0a}\x0a
 Q	1792408481564	L	GET	/p.json?format=export	1	Authorization	Bearer owner	
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 D	patch_rest::patch_rest_cases	42	fake-server	A	1	0	1	1	32	768	10485760
@@ -551,7 +552,7 @@ I	fake-server	/p	x
 Q	1792408481564	L	PUT	/p.json	1	Authorization	Bearer owner	{"a":{"x":3,"y":"two",".priority":2},"b":{"x":1,".priority":1},"c":{"x":2,"y":"one"},"d":5,"arr":{"0":"a","1":"b","2":"c"},"n":{"Aa":1,"BB":2},"f":1.5,"s":"str","t":true}
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 Q	1792408481564	L	PATCH	/p/a.json?print=silent	2	X-Firebase-ETag	true	Authorization	Bearer owner	5
-A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "Invalid data; couldn't parse JSON object. Are you sending a JSON object with valid key names?"\x0a}\x0a
+A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "The 'X-Firebase-ETag' header is not supported with PATCH requests"\x0a}\x0a
 Q	1792408481564	L	GET	/p.json?format=export	1	Authorization	Bearer owner	
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 D	patch_rest::patch_rest_cases	42	fake-server	A	0	0	0	0	32	768	10485760
@@ -663,7 +664,7 @@ I	fake-server	/p	x
 Q	1792408481564	L	PUT	/p.json	1	Authorization	Bearer owner	{"a":{"x":3,"y":"two",".priority":2},"b":{"x":1,".priority":1},"c":{"x":2,"y":"one"},"d":5,"arr":{"0":"a","1":"b","2":"c"},"n":{"Aa":1,"BB":2},"f":1.5,"s":"str","t":true}
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 Q	1792408481564	L	PATCH	/p/d.json?print=silent	1	X-Firebase-ETag	true	{"a/x":null,"a/y":null}
-A	401	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "Permission denied"\x0a}\x0a
+A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "The 'X-Firebase-ETag' header is not supported with PATCH requests"\x0a}\x0a
 Q	1792408481564	L	GET	/p.json?format=export	1	Authorization	Bearer owner	
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 D	patch_rest::patch_rest_cases	42	fake-server	A	1	0	1	1	32	768	10485760
@@ -695,9 +696,9 @@ I	fake-server	/p	x
 Q	1792408481564	L	PUT	/p.json	1	Authorization	Bearer owner	{"a":{"x":3,"y":"two",".priority":2},"b":{"x":1,".priority":1},"c":{"x":2,"y":"one"},"d":5,"arr":{"0":"a","1":"b","2":"c"},"n":{"Aa":1,"BB":2},"f":1.5,"s":"str","t":true}
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 Q	1792408481564	L	PATCH	/p/d.json?print=silent&auth=eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJ1MSIsImlhdCI6MTc5MjQwODQwMCwiYXVkIjoiZGVtbyJ9.	1	X-Firebase-ETag	true	{"x":1}
-A	204	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	
+A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "The 'X-Firebase-ETag' header is not supported with PATCH requests"\x0a}\x0a
 Q	1792408481564	L	GET	/p.json?format=export	1	Authorization	Bearer owner	
-A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":{"x":1},"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
+A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 D	patch_rest::patch_rest_cases	42	fake-server	A	0	0	0	0	32	768	10485760
 I	fake-server	/p	x
 Q	1792408481564	L	PUT	/p.json	1	Authorization	Bearer owner	{"a":{"x":3,"y":"two",".priority":2},"b":{"x":1,".priority":1},"c":{"x":2,"y":"one"},"d":5,"arr":{"0":"a","1":"b","2":"c"},"n":{"Aa":1,"BB":2},"f":1.5,"s":"str","t":true}
@@ -711,7 +712,7 @@ I	fake-server	/p	x
 Q	1792408481564	L	PUT	/p.json	1	Authorization	Bearer owner	{"a":{"x":3,"y":"two",".priority":2},"b":{"x":1,".priority":1},"c":{"x":2,"y":"one"},"d":5,"arr":{"0":"a","1":"b","2":"c"},"n":{"Aa":1,"BB":2},"f":1.5,"s":"str","t":true}
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 Q	1792408481564	L	PATCH	/p/a/.priority.json?format=export&auth=eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJ1MSIsImlhdCI6MTc5MjQwODQwMCwiYXVkIjoiZGVtbyJ9.	1	X-Firebase-ETag	true	{"a/.priority":7}
-A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "Invalid data; couldn't parse JSON object. Are you sending a JSON object with valid key names?"\x0a}\x0a
+A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "The 'X-Firebase-ETag' header is not supported with PATCH requests"\x0a}\x0a
 Q	1792408481564	L	GET	/p.json?format=export	1	Authorization	Bearer owner	
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 D	patch_rest::patch_rest_cases	42	fake-server	A	1	0	1	1	32	768	10485760
@@ -727,9 +728,9 @@ I	fake-server	/p	x
 Q	1792408481564	L	PUT	/p.json	1	Authorization	Bearer owner	{"a":{"x":3,"y":"two",".priority":2},"b":{"x":1,".priority":1},"c":{"x":2,"y":"one"},"d":5,"arr":{"0":"a","1":"b","2":"c"},"n":{"Aa":1,"BB":2},"f":1.5,"s":"str","t":true}
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 Q	1792408481564	L	PATCH	/p/d.json?print=pretty&auth=eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJ1MSIsImlhdCI6MTc5MjQwODQwMCwiYXVkIjoiZGVtbyJ9.	1	X-Firebase-ETag	true	{"d":{".sv":{"increment":2}},"x":{".sv":{"increment":1}}}
-A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "d" : 2,\x0a  "x" : 1\x0a}\x0a
+A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "The 'X-Firebase-ETag' header is not supported with PATCH requests"\x0a}\x0a
 Q	1792408481564	L	GET	/p.json?format=export	1	Authorization	Bearer owner	
-A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":{"d":2,"x":1},"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
+A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 D	patch_rest::patch_rest_cases	42	fake-server	D	1	0	1	1	32	768	10485760
 I	fake-server	/p	x
 Q	1792408481564	L	PUT	/p.json	1	Authorization	Bearer owner	{"a":{"x":3,"y":"two",".priority":2},"b":{"x":1,".priority":1},"c":{"x":2,"y":"one"},"d":5,"arr":{"0":"a","1":"b","2":"c"},"n":{"Aa":1,"BB":2},"f":1.5,"s":"str","t":true}
@@ -831,7 +832,7 @@ I	fake-server	/p	x
 Q	1792408481564	L	PUT	/p.json	1	Authorization	Bearer owner	{"a":{"x":3,"y":"two",".priority":2},"b":{"x":1,".priority":1},"c":{"x":2,"y":"one"},"d":5,"arr":{"0":"a","1":"b","2":"c"},"n":{"Aa":1,"BB":2},"f":1.5,"s":"str","t":true}
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 Q	1792408481564	L	PATCH	/p/a/.priority.json?print=silent&auth=eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJ1MSIsImlhdCI6MTc5MjQwODQwMCwiYXVkIjoiZGVtbyJ9.	1	X-Firebase-ETag	true	{"m/b":1,"m/a":2,"l":3,"m/c/d":4}
-A	401	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "Permission denied"\x0a}\x0a
+A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "The 'X-Firebase-ETag' header is not supported with PATCH requests"\x0a}\x0a
 Q	1792408481564	L	GET	/p.json?format=export	1	Authorization	Bearer owner	
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 D	patch_rest::patch_rest_cases	42	fake-server	A	0	0	0	0	32	768	10485760
@@ -895,9 +896,9 @@ I	fake-server	/p	x
 Q	1792408481564	L	PUT	/p.json	1	Authorization	Bearer owner	{"a":{"x":3,"y":"two",".priority":2},"b":{"x":1,".priority":1},"c":{"x":2,"y":"one"},"d":5,"arr":{"0":"a","1":"b","2":"c"},"n":{"Aa":1,"BB":2},"f":1.5,"s":"str","t":true}
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 Q	1792408481564	L	PATCH	/p/d.json?print=silent	2	X-Firebase-ETag	true	Authorization	Bearer owner	{"x":1,"y/z":2}
-A	204	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	
+A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "The 'X-Firebase-ETag' header is not supported with PATCH requests"\x0a}\x0a
 Q	1792408481564	L	GET	/p.json?format=export	1	Authorization	Bearer owner	
-A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":{"x":1,"y":{"z":2}},"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
+A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 D	patch_rest::patch_rest_cases	42	fake-server	A	1	0	1	1	32	768	10485760
 I	fake-server	/p	x
 Q	1792408481564	L	PUT	/p.json	1	Authorization	Bearer owner	{"a":{"x":3,"y":"two",".priority":2},"b":{"x":1,".priority":1},"c":{"x":2,"y":"one"},"d":5,"arr":{"0":"a","1":"b","2":"c"},"n":{"Aa":1,"BB":2},"f":1.5,"s":"str","t":true}
@@ -959,7 +960,7 @@ I	fake-server	/p	x
 Q	1792408481564	L	PUT	/p.json	1	Authorization	Bearer owner	{"a":{"x":3,"y":"two",".priority":2},"b":{"x":1,".priority":1},"c":{"x":2,"y":"one"},"d":5,"arr":{"0":"a","1":"b","2":"c"},"n":{"Aa":1,"BB":2},"f":1.5,"s":"str","t":true}
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 Q	1792408481564	L	PATCH	/p/missing.json?print=silent&auth=eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJ1MSIsImlhdCI6MTc5MjQwODQwMCwiYXVkIjoiZGVtbyJ9.	1	X-Firebase-ETag	true	{"x":null,"a":null}
-A	204	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	
+A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "The 'X-Firebase-ETag' header is not supported with PATCH requests"\x0a}\x0a
 Q	1792408481564	L	GET	/p.json?format=export	1	Authorization	Bearer owner	
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 D	patch_rest::patch_rest_cases	42	fake-server	D	1	0	1	1	32	768	10485760
@@ -1079,9 +1080,9 @@ I	fake-server	/p	x
 Q	1792408481564	L	PUT	/p.json	1	Authorization	Bearer owner	{"a":{"x":3,"y":"two",".priority":2},"b":{"x":1,".priority":1},"c":{"x":2,"y":"one"},"d":5,"arr":{"0":"a","1":"b","2":"c"},"n":{"Aa":1,"BB":2},"f":1.5,"s":"str","t":true}
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 Q	1792408481564	L	PATCH	/p/missing.json?format=export&auth=random	1	X-Firebase-ETag	true	{"x":1,"x":2}
-A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"x":2}
+A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "The 'X-Firebase-ETag' header is not supported with PATCH requests"\x0a}\x0a
 Q	1792408481564	L	GET	/p.json?format=export	1	Authorization	Bearer owner	
-A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"missing":{"x":2},"n":{"Aa":1,"BB":2},"s":"str","t":true}
+A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 D	patch_rest::patch_rest_cases	42	fake-server	A	1	0	1	1	32	768	10485760
 I	fake-server	/p	x
 Q	1792408481564	L	PUT	/p.json	1	Authorization	Bearer owner	{"a":{"x":3,"y":"two",".priority":2},"b":{"x":1,".priority":1},"c":{"x":2,"y":"one"},"d":5,"arr":{"0":"a","1":"b","2":"c"},"n":{"Aa":1,"BB":2},"f":1.5,"s":"str","t":true}
@@ -1199,9 +1200,9 @@ I	fake-server	/p	x
 Q	1792408481564	L	PUT	/p.json	1	Authorization	Bearer owner	{"a":{"x":3,"y":"two",".priority":2},"b":{"x":1,".priority":1},"c":{"x":2,"y":"one"},"d":5,"arr":{"0":"a","1":"b","2":"c"},"n":{"Aa":1,"BB":2},"f":1.5,"s":"str","t":true}
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 Q	1792408481564	L	PATCH	/p/a.json?format=export	1	X-Firebase-ETag	true	{"ts":{".sv":"timestamp"}}
-A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"ts":1792408481564}
+A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "The 'X-Firebase-ETag' header is not supported with PATCH requests"\x0a}\x0a
 Q	1792408481564	L	GET	/p.json?format=export	1	Authorization	Bearer owner	
-A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"ts":1792408481564,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
+A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 D	patch_rest::patch_rest_cases	42	fake-server	D	1	0	1	1	32	768	10485760
 I	fake-server	/p	x
 Q	1792408481564	L	PUT	/p.json	1	Authorization	Bearer owner	{"a":{"x":3,"y":"two",".priority":2},"b":{"x":1,".priority":1},"c":{"x":2,"y":"one"},"d":5,"arr":{"0":"a","1":"b","2":"c"},"n":{"Aa":1,"BB":2},"f":1.5,"s":"str","t":true}
@@ -1295,7 +1296,7 @@ I	fake-server	/p	x
 Q	1792408481564	L	PUT	/p.json	1	Authorization	Bearer owner	{"a":{"x":3,"y":"two",".priority":2},"b":{"x":1,".priority":1},"c":{"x":2,"y":"one"},"d":5,"arr":{"0":"a","1":"b","2":"c"},"n":{"Aa":1,"BB":2},"f":1.5,"s":"str","t":true}
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 Q	1792408481564	L	PATCH	/p/d.json	1	X-Firebase-ETag	true	{"x":null,"a":null}
-A	401	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "Permission denied"\x0a}\x0a
+A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "The 'X-Firebase-ETag' header is not supported with PATCH requests"\x0a}\x0a
 Q	1792408481564	L	GET	/p.json?format=export	1	Authorization	Bearer owner	
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 D	patch_rest::patch_rest_cases	42	fake-server	D	1	0	1	1	32	768	10485760
@@ -1311,7 +1312,7 @@ I	fake-server	/p	x
 Q	1792408481564	L	PUT	/p.json	1	Authorization	Bearer owner	{"a":{"x":3,"y":"two",".priority":2},"b":{"x":1,".priority":1},"c":{"x":2,"y":"one"},"d":5,"arr":{"0":"a","1":"b","2":"c"},"n":{"Aa":1,"BB":2},"f":1.5,"s":"str","t":true}
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 Q	1792408481564	L	PATCH	/.json?format=export	1	X-Firebase-ETag	true	{"a/.priority":7}
-A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "could not set priority on non-existent node"\x0a}\x0a
+A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "The 'X-Firebase-ETag' header is not supported with PATCH requests"\x0a}\x0a
 Q	1792408481564	L	GET	/p.json?format=export	1	Authorization	Bearer owner	
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 D	patch_rest::patch_rest_cases	42	fake-server	A	0	0	0	0	32	768	10485760
@@ -1375,7 +1376,7 @@ I	fake-server	/p	x
 Q	1792408481564	L	PUT	/p.json	1	Authorization	Bearer owner	{"a":{"x":3,"y":"two",".priority":2},"b":{"x":1,".priority":1},"c":{"x":2,"y":"one"},"d":5,"arr":{"0":"a","1":"b","2":"c"},"n":{"Aa":1,"BB":2},"f":1.5,"s":"str","t":true}
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 Q	1792408481564	L	PATCH	/p/a.json?format=export	2	X-Firebase-ETag	true	Authorization	Bearer owner	{}
-A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{}
+A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "The 'X-Firebase-ETag' header is not supported with PATCH requests"\x0a}\x0a
 Q	1792408481564	L	GET	/p.json?format=export	1	Authorization	Bearer owner	
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 D	patch_rest::patch_rest_cases	42	fake-server	A	1	0	1	1	32	768	10485760
@@ -1455,7 +1456,7 @@ I	fake-server	/p	x
 Q	1792408481564	L	PUT	/p.json	1	Authorization	Bearer owner	{"a":{"x":3,"y":"two",".priority":2},"b":{"x":1,".priority":1},"c":{"x":2,"y":"one"},"d":5,"arr":{"0":"a","1":"b","2":"c"},"n":{"Aa":1,"BB":2},"f":1.5,"s":"str","t":true}
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 Q	1792408481564	L	PATCH	/p/missing.json?format=export	1	X-Firebase-ETag	true	{"a/x":null,"a/y":null}
-A	401	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "Permission denied"\x0a}\x0a
+A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "The 'X-Firebase-ETag' header is not supported with PATCH requests"\x0a}\x0a
 Q	1792408481564	L	GET	/p.json?format=export	1	Authorization	Bearer owner	
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 D	patch_rest::patch_rest_cases	42	fake-server	A	0	0	0	0	32	768	10485760
@@ -1567,7 +1568,7 @@ I	fake-server	/p	x
 Q	1792408481564	L	PUT	/p.json	1	Authorization	Bearer owner	{"a":{"x":3,"y":"two",".priority":2},"b":{"x":1,".priority":1},"c":{"x":2,"y":"one"},"d":5,"arr":{"0":"a","1":"b","2":"c"},"n":{"Aa":1,"BB":2},"f":1.5,"s":"str","t":true}
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 Q	1792408481564	L	PATCH	/p/a/.priority.json?format=export&auth=eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJ1MSIsImlhdCI6MTc5MjQwODQwMCwiYXVkIjoiZGVtbyJ9.	1	X-Firebase-ETag	true	{"v":{".value":1,".priority":2}}
-A	401	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "Permission denied"\x0a}\x0a
+A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "The 'X-Firebase-ETag' header is not supported with PATCH requests"\x0a}\x0a
 Q	1792408481564	L	GET	/p.json?format=export	1	Authorization	Bearer owner	
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 D	patch_rest::patch_rest_cases	42	fake-server	A	1	0	1	1	32	768	10485760
@@ -1615,9 +1616,9 @@ I	fake-server	/p	x
 Q	1792408481564	L	PUT	/p.json	1	Authorization	Bearer owner	{"a":{"x":3,"y":"two",".priority":2},"b":{"x":1,".priority":1},"c":{"x":2,"y":"one"},"d":5,"arr":{"0":"a","1":"b","2":"c"},"n":{"Aa":1,"BB":2},"f":1.5,"s":"str","t":true}
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 Q	1792408481564	L	PATCH	/p/missing.json	2	X-Firebase-ETag	true	Authorization	Bearer owner	{"x":1}
-A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"x":1}
+A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "The 'X-Firebase-ETag' header is not supported with PATCH requests"\x0a}\x0a
 Q	1792408481564	L	GET	/p.json?format=export	1	Authorization	Bearer owner	
-A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"missing":{"x":1},"n":{"Aa":1,"BB":2},"s":"str","t":true}
+A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 D	patch_rest::patch_rest_cases	42	fake-server	A	1	0	1	1	32	768	10485760
 I	fake-server	/p	x
 Q	1792408481564	L	PUT	/p.json	1	Authorization	Bearer owner	{"a":{"x":3,"y":"two",".priority":2},"b":{"x":1,".priority":1},"c":{"x":2,"y":"one"},"d":5,"arr":{"0":"a","1":"b","2":"c"},"n":{"Aa":1,"BB":2},"f":1.5,"s":"str","t":true}
@@ -6375,25 +6376,25 @@ I	fake-server	/p	x
 Q	1792408481564	L	PUT	/p.json	1	Authorization	Bearer owner	{"a":{"x":3,"y":"two",".priority":2},"b":{"x":1,".priority":1},"c":{"x":2,"y":"one"},"d":5,"arr":{"0":"a","1":"b","2":"c"},"n":{"Aa":1,"BB":2},"f":1.5,"s":"str","t":true}
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 Q	1792408481564	L	PATCH	/p.json	2	Authorization	Bearer owner	X-Firebase-ETag	true	{"a/x":8,"y":{".sv":"timestamp"},"z":null}
-A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{"x":8},"y":1792408481564,"z":null}
+A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "The 'X-Firebase-ETag' header is not supported with PATCH requests"\x0a}\x0a
 Q	1792408481564	L	GET	/p.json?format=export	1	Authorization	Bearer owner	
-A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":8,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true,"y":1792408481564}
+A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 D	patch_rest::patch_rest_cases	42	fake-server	A	1	0	1	1	32	768	10485760
 I	fake-server	/p	x
 Q	1792408481564	L	PUT	/p.json	1	Authorization	Bearer owner	{"a":{"x":3,"y":"two",".priority":2},"b":{"x":1,".priority":1},"c":{"x":2,"y":"one"},"d":5,"arr":{"0":"a","1":"b","2":"c"},"n":{"Aa":1,"BB":2},"f":1.5,"s":"str","t":true}
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 Q	1792408481564	L	PATCH	/p.json	2	Authorization	Bearer owner	X-Firebase-ETag	true	{"a/x":8,"y":{".sv":"timestamp"},"z":null}
-A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{"x":8},"y":1792408481564,"z":null}
+A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "The 'X-Firebase-ETag' header is not supported with PATCH requests"\x0a}\x0a
 Q	1792408481564	L	GET	/p.json?format=export	1	Authorization	Bearer owner	
-A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":8,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true,"y":1792408481564}
+A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 D	patch_rest::patch_rest_cases	42	fake-server	D	1	0	1	1	32	768	10485760
 I	fake-server	/p	x
 Q	1792408481564	L	PUT	/p.json	1	Authorization	Bearer owner	{"a":{"x":3,"y":"two",".priority":2},"b":{"x":1,".priority":1},"c":{"x":2,"y":"one"},"d":5,"arr":{"0":"a","1":"b","2":"c"},"n":{"Aa":1,"BB":2},"f":1.5,"s":"str","t":true}
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 Q	1792408481564	L	PATCH	/p.json	2	Authorization	Bearer owner	X-Firebase-ETag	true	{"a/x":8,"y":{".sv":"timestamp"},"z":null}
-A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{"x":8},"y":1792408481564,"z":null}
+A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "The 'X-Firebase-ETag' header is not supported with PATCH requests"\x0a}\x0a
 Q	1792408481564	L	GET	/p.json?format=export	1	Authorization	Bearer owner	
-A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":8,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true,"y":1792408481564}
+A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 D	patch_rest::patch_rest_cases	42	fake-server	A	0	0	0	0	32	768	10485760
 I	fake-server	/p	x
 Q	1792408481564	L	PUT	/p.json	1	Authorization	Bearer owner	{"a":{"x":3,"y":"two",".priority":2},"b":{"x":1,".priority":1},"c":{"x":2,"y":"one"},"d":5,"arr":{"0":"a","1":"b","2":"c"},"n":{"Aa":1,"BB":2},"f":1.5,"s":"str","t":true}
@@ -6447,25 +6448,25 @@ I	fake-server	/p	x
 Q	1792408481564	L	PUT	/p.json	1	Authorization	Bearer owner	{"a":{"x":3,"y":"two",".priority":2},"b":{"x":1,".priority":1},"c":{"x":2,"y":"one"},"d":5,"arr":{"0":"a","1":"b","2":"c"},"n":{"Aa":1,"BB":2},"f":1.5,"s":"str","t":true}
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 Q	1792408481564	L	PATCH	/p.json?print=silent	2	Authorization	Bearer owner	X-Firebase-ETag	true	{"a/x":8,"y":{".sv":"timestamp"},"z":null}
-A	204	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	
+A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "The 'X-Firebase-ETag' header is not supported with PATCH requests"\x0a}\x0a
 Q	1792408481564	L	GET	/p.json?format=export	1	Authorization	Bearer owner	
-A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":8,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true,"y":1792408481564}
+A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 D	patch_rest::patch_rest_cases	42	fake-server	A	1	0	1	1	32	768	10485760
 I	fake-server	/p	x
 Q	1792408481564	L	PUT	/p.json	1	Authorization	Bearer owner	{"a":{"x":3,"y":"two",".priority":2},"b":{"x":1,".priority":1},"c":{"x":2,"y":"one"},"d":5,"arr":{"0":"a","1":"b","2":"c"},"n":{"Aa":1,"BB":2},"f":1.5,"s":"str","t":true}
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 Q	1792408481564	L	PATCH	/p.json?print=silent	2	Authorization	Bearer owner	X-Firebase-ETag	true	{"a/x":8,"y":{".sv":"timestamp"},"z":null}
-A	204	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	
+A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "The 'X-Firebase-ETag' header is not supported with PATCH requests"\x0a}\x0a
 Q	1792408481564	L	GET	/p.json?format=export	1	Authorization	Bearer owner	
-A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":8,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true,"y":1792408481564}
+A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 D	patch_rest::patch_rest_cases	42	fake-server	D	1	0	1	1	32	768	10485760
 I	fake-server	/p	x
 Q	1792408481564	L	PUT	/p.json	1	Authorization	Bearer owner	{"a":{"x":3,"y":"two",".priority":2},"b":{"x":1,".priority":1},"c":{"x":2,"y":"one"},"d":5,"arr":{"0":"a","1":"b","2":"c"},"n":{"Aa":1,"BB":2},"f":1.5,"s":"str","t":true}
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 Q	1792408481564	L	PATCH	/p.json?print=silent	2	Authorization	Bearer owner	X-Firebase-ETag	true	{"a/x":8,"y":{".sv":"timestamp"},"z":null}
-A	204	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	
+A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "The 'X-Firebase-ETag' header is not supported with PATCH requests"\x0a}\x0a
 Q	1792408481564	L	GET	/p.json?format=export	1	Authorization	Bearer owner	
-A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":8,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true,"y":1792408481564}
+A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":{".priority":2.0,"x":3,"y":"two"},"arr":["a","b","c"],"b":{".priority":1.0,"x":1},"c":{"x":2,"y":"one"},"d":5,"f":1.5,"n":{"Aa":1,"BB":2},"s":"str","t":true}
 D	patch_rest::patch_rest_cases	42	fake-server	A	0	0	0	0	32	768	10485760
 I	fake-server	/p	x
 Q	1792408481564	L	PUT	/p.json	1	Authorization	Bearer owner	{"a":{"x":3,"y":"two",".priority":2},"b":{"x":1,".priority":1},"c":{"x":2,"y":"one"},"d":5,"arr":{"0":"a","1":"b","2":"c"},"n":{"Aa":1,"BB":2},"f":1.5,"s":"str","t":true}
