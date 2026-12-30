@@ -1872,6 +1872,8 @@ typedef struct {
   femu_sbuf_t *body;
   bool list;
   size_t count;
+  int selector;
+  femu_slice_t selected;
 } auth_query_output_t;
 
 /* Only stored account objects count. The UID range already supplies the requested order. */
@@ -1890,9 +1892,11 @@ static bool auth_query_emit(femu_slice_t key, femu_slice_t value, void *opaque) 
     return false;
   }
   if (action == 1U) return true;
+  auth_user_rec_t rec;
+  parse_stored_user(&stored, &rec);
+  if (out->selector != 0 && !auth_query_matches(out->selector, rec.email.len, femu_auth_email_equal(rec.email, out->selected),
+      rec.phone_number.len, femu_slice_eq(rec.phone_number, out->selected), femu_slice_eq(rec.uid, out->selected))) return true;
   if (action == 3U) {
-    auth_user_rec_t rec;
-    parse_stored_user(&stored, &rec);
     if (out->count != 0U) (void)femu_sbuf_put_byte(body, ',');
     if (!auth_put_account_info(body, &rec, body->arena, FEMU_PROFILE_EMULATOR, false)) body->oom = true;
   }
@@ -1901,15 +1905,12 @@ static bool auth_query_emit(femu_slice_t key, femu_slice_t value, void *opaque) 
 }
 
 static bool auth_admin_query_emulator(const femu_services_t *svc,
-                                      const femu_json_val_t *jb,
+                                      uint32_t mode, int selector, femu_slice_t selected,
                                       femu_arena_t *arena,
                                       uint16_t *out_status,
                                       const char **out_reason,
                                       const char **out_content_type,
                                       femu_slice_t *out_body) {
-  uint32_t mode = femu_auth_query_fields(femu_json_object_get(jb, femu_slice_from_cstr("expression")),
-                                         femu_json_object_get(jb, femu_slice_from_cstr("returnUserInfo")),
-                                         femu_json_object_get(jb, femu_slice_from_cstr("order")));
   if (mode == FEMU_AUTH_QUERY_UNIMPLEMENTED) {
     *out_status = 501U;
     *out_reason = "Not Implemented";
@@ -1923,7 +1924,7 @@ static bool auth_admin_query_emulator(const femu_services_t *svc,
   femu_sbuf_t body;
   femu_sbuf_init(&body, arena, 256U);
   (void)femu_sbuf_puts(&body, list ? "{\"userInfo\":[" : "{");
-  auth_query_output_t out = {.body = &body, .list = list};
+  auth_query_output_t out = {.body = &body, .list = list, .selector = selector, .selected = selected};
   (void)femu_btree_range_scan(&svc->auth_store,
                               (femu_range_bound_t){FEMU_BOUND_INCLUDED, femu_slice_from_cstr("uid/")},
                               (femu_range_bound_t){FEMU_BOUND_EXCLUDED, femu_slice_from_cstr("uid0")},
@@ -1935,28 +1936,34 @@ static bool auth_admin_query_emulator(const femu_services_t *svc,
   return auth_reply_json_ok(&body, arena, AUTH_OUT);
 }
 
-/* Strict `accounts:query` (`admin_query`, identity_toolkit.rs 12354-12414; `parse_admin_query_expressions`,
+/* `accounts:query` (`admin_query`, identity_toolkit.rs 12354-12414; `parse_admin_query_expressions`,
  * `validate_production_admin_query_enums`, `production_admin_query_page`): typed expressions of which the first is
  * evaluated (email over phoneNumber over userId; an item without a non-empty selector is no constraint), the count
- * alone, or a page sorted by the named field whose `recordsCount` is its own size and whose `userInfo` is absent
+ * alone, or in strict mode a page sorted by the named field whose `recordsCount` is its own size and whose `userInfo` is absent
  * when it is empty. */
-static bool auth_admin_query_strict(const femu_services_t *svc,
-                                    const femu_json_val_t *jb,
-                                    femu_arena_t *arena,
-                                    uint16_t *out_status,
-                                    const char **out_reason,
-                                    const char **out_content_type,
-                                    femu_slice_t *out_body) {
+static bool auth_admin_query(const femu_services_t *svc,
+                             const femu_json_val_t *jb,
+                             femu_arena_t *arena,
+                             uint16_t *out_status,
+                             const char **out_reason,
+                             const char **out_content_type,
+                             femu_slice_t *out_body) {
   int selector = 0;
   femu_slice_t selected = femu_slice_from_cstr("");
   const femu_json_val_t *jexpr = femu_json_object_get(jb, femu_slice_from_cstr("expression"));
+  bool strict = svc->profile.kind == FEMU_PROFILE_STRICT;
+  uint32_t mode = strict ? 0U : femu_auth_query_fields(jexpr, femu_json_object_get(jb, femu_slice_from_cstr("returnUserInfo")),
+                                                       femu_json_object_get(jb, femu_slice_from_cstr("order")));
+  if (!strict && mode == FEMU_AUTH_QUERY_UNIMPLEMENTED) return auth_admin_query_emulator(svc, mode, selector, selected, arena, AUTH_OUT);
   bool array = jexpr != NULL && jexpr->kind == FEMU_JSON_ARRAY;
-  uint32_t expression = femu_auth_query_expression(auth_json_has_non_null(jexpr), array, array ? jexpr->u.array_val.count : 0U);
-  if (expression == 1U) return auth_reply_invalid(arena, "INVALID_ARGUMENT : invalid expression array", AUTH_OUT);
-  if (expression == 2U) {
+  bool object = jexpr != NULL && jexpr->kind == FEMU_JSON_OBJECT;
+  size_t clauses;
+  if (!femu_auth_query_expression(auth_json_has_non_null(jexpr), object, array, array ? jexpr->u.array_val.count : 0U, &clauses))
+    return auth_reply_invalid(arena, "INVALID_ARGUMENT : invalid expression array", AUTH_OUT);
+  {
     static const char *const kSelectors[] = {"email", "phoneNumber", "userId"};
-    for (size_t e = 0U; e < jexpr->u.array_val.count; e++) {
-      const femu_json_val_t *item = &jexpr->u.array_val.items[e];
+    for (size_t e = 0U; e < clauses; e++) {
+      const femu_json_val_t *item = object ? jexpr : &jexpr->u.array_val.items[e];
       if (item->kind != FEMU_JSON_OBJECT) return auth_reply_invalid(arena, "INVALID_ARGUMENT : expression must be an object", AUTH_OUT);
       if (!auth_json_only_members(item, kSelectors, sizeof(kSelectors) / sizeof(kSelectors[0]))) {
         return auth_reply_invalid(arena, "INVALID_ARGUMENT : unknown expression field", AUTH_OUT);
@@ -1981,6 +1988,7 @@ static bool auth_admin_query_strict(const femu_services_t *svc,
       }
     }
   }
+  if (!strict) return auth_admin_query_emulator(svc, mode, selector, selected, arena, AUTH_OUT);
   bool return_user_info = true;
   if (!auth_opt_bool(jb, "returnUserInfo", true, &return_user_info)) {
     return auth_reply_invalid(arena, "INVALID_ARGUMENT : returnUserInfo must be a boolean", AUTH_OUT);
@@ -2220,7 +2228,7 @@ bool femu_auth_is_admin_route(const femu_rest_path_t *rp) {
   uint8_t codes[8] = {0};
   uint8_t method = 0U;
   auth_route_codes(rp, codes, &method);
-  return femu_auth_route_admin(codes, rp->segment_count, method);
+  return femu_auth_cookie_slash(codes, rp->segment_count, method) || femu_auth_route_admin(codes, rp->segment_count, method);
 }
 
 /* --- Second Factors (`identity_toolkit.rs`: `mfa_enrollment_*`, `mfa_sign_in_*`, `finish_sign_in`; `store.rs`) ---

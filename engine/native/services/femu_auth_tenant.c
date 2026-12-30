@@ -24,6 +24,7 @@ void femu_auth_tenant_debug_fail_history_write(size_t nth)
 #include "femu_auth_tenant_routes.h"
 #include "femu_auth_tenant_policy.h"
 #include "femu_auth_tenant_selection.h"
+#include "femu_auth_route_match.h"
 #include "femu_auth_tenant_state.h"
 #include "femu_auth_tenant_access.h"
 #include "femu_auth_tenant_selector.h"
@@ -1337,6 +1338,7 @@ bool auth_tenant_enter(femu_services_t *svc,
   }
 
   femu_slice_t target = femu_slice_from_bytes(NULL, 0U);
+  bool download = false;
   femu_json_val_t body;
   memset(&body, 0, sizeof(body));
   body.kind = FEMU_JSON_OBJECT;
@@ -1365,55 +1367,70 @@ bool auth_tenant_enter(femu_services_t *svc,
     /* Never the project's codes or accounts: an unknown tenant is made empty (emulator) or not found (strict). */
     target = path_tenant;
   } else {
-    /* A body that is no JSON object names no tenant; the route refuses it itself. */
-    if (req->body.len > 0U && (femu_json_parse(req->body, arena, &body) != FEMU_JSON_OK || body.kind != FEMU_JSON_OBJECT)) {
+    /* Match the same normalized collection as the handler, even when the project itself is named "accounts". */
+    uint8_t codes[8], method;
+    size_t project_at;
+    auth_route_codes(&scope->rp, codes, &method);
+    download = femu_auth_account_endpoint(codes, scope->rp.segment_count, method, &project_at) == 2U &&
+               femu_slice_eq(req->method, femu_slice_from_cstr("GET")) && femu_slice_eq(rp->custom_method, femu_slice_from_cstr("batchGet"));
+    /* Refuse other callers before reading any tenant selector, so that the answer never tells whether a tenant exists.
+     * The caller of this function answers a refused API key. */
+    if (download && !admin_bypass) return !key_refused && femu_services_reply_svc_err(FEMU_SVC_ERR_PERMISSION_DENIED, arena, AUTH_OUT);
+    /* A body that is no JSON object names no tenant; the route refuses it itself. One that did not fit in the arena may name one. */
+    femu_json_err_t parsed = femu_json_parse(req->body, arena, &body);
+    if (parsed == FEMU_JSON_ERR_OOM) return auth_reply_oom(arena, AUTH_OUT);
+    if (parsed != FEMU_JSON_OK || body.kind != FEMU_JSON_OBJECT) {
       memset(&body, 0, sizeof(body));
       body.kind = FEMU_JSON_OBJECT;
     }
     /* `strict_named_tenant`: a tenantId that is not a string is INVALID_TENANT_ID, an empty one names the project. */
     const femu_json_val_t *jt = femu_json_object_get(&body, femu_slice_from_cstr("tenantId"));
     bool text = jt != NULL && jt->kind == FEMU_JSON_STRING;
-    uint32_t claim = femu_auth_scope_claim(jt == NULL || jt->kind == FEMU_JSON_NULL, text, text ? jt->u.str_val.len : 0U, !strict);
+    femu_slice_t body_tenant = text ? jt->u.str_val : femu_slice_from_bytes(NULL, 0U);
+    uint32_t claim = femu_auth_scope_claim(jt == NULL || jt->kind == FEMU_JSON_NULL, text, body_tenant.len, !strict);
     if (claim == FEMU_AUTH_CLAIM_INVALID) return auth_reply_invalid(arena, "INVALID_TENANT_ID", AUTH_OUT);
-    femu_slice_t body_tenant = claim == FEMU_AUTH_CLAIM_TENANT ? jt->u.str_val : femu_slice_from_bytes(NULL, 0U);
+
+    /* The parsed query answers only its first tenantId. Look in the raw query for one before the last. */
+    static const uint8_t selector[] = "tenantId";
+    static const char *const refusals[] = {[FEMU_TN_DOWNLOAD_INVALID] = "INVALID_ARGUMENT", [FEMU_TN_DOWNLOAD_MISMATCH] = "TENANT_ID_MISMATCH"};
+    femu_slice_t query_tenant = {0};
+    bool query = download && femu_svc_get_qparam(qp, "tenantId", &query_tenant);
+    size_t from, to;
+    size_t last = femu_auth_query_last(req->query_raw.ptr, req->query_raw.len, selector, sizeof(selector) - 1U, &from, &to);
+    bool repeated = query && femu_auth_query_last(req->query_raw.ptr, last, selector, sizeof(selector) - 1U, &from, &to) < last;
+    uint8_t verdict = femu_tn_download_check(download, qp->count, femu_svc_count_qparams(req->query_raw), repeated, query,
+                                             text, femu_slice_eq(query_tenant, body_tenant),
+                                             path_tenant.ptr != NULL, femu_slice_eq(query_tenant, path_tenant));
+    if (verdict > FEMU_TN_DOWNLOAD_READ) return auth_reply_invalid(arena, refusals[verdict], AUTH_OUT);
+    femu_slice_t requested = query_tenant.len != 0U ? query_tenant : body_tenant;
     femu_slice_t token_tenant = tn_token_tenant(svc, &body, arena);
-    bool from_body = body_tenant.ptr != NULL, from_token = token_tenant.ptr != NULL;
-    uint8_t named = femu_tn_named_target(from_body, path_tenant.ptr != NULL, from_token,
-                                         from_body && from_token && femu_slice_eq(body_tenant, token_tenant),
-                                         !from_body && path_tenant.ptr != NULL && from_token && femu_slice_eq(path_tenant, token_tenant));
-    if (named == FEMU_TN_TOKEN_MISMATCH) {
+    bool explicit_id = requested.len != 0U, from_token = token_tenant.ptr != NULL;
+    uint8_t selected = femu_tn_named_target(explicit_id, path_tenant.ptr != NULL, from_token,
+                                            explicit_id && from_token && femu_slice_eq(requested, token_tenant),
+                                            !explicit_id && path_tenant.ptr != NULL && from_token && femu_slice_eq(path_tenant, token_tenant));
+    if (selected == FEMU_TN_TOKEN_MISMATCH) {
       return auth_reply_invalid(arena, kMismatchIdToken, AUTH_OUT);
     }
-    bool admin_create = route == TN_ROUTE_TENANT_PATH && rp->custom_method.len == 0U;
     if (route == TN_ROUTE_TENANT_PATH) {
-      /* The named tenant must exist (`strict_named_tenant`) before the path's is compared (`select_store`). */
+      /* Downloads compare all selectors before loading the store. Strict writes check existence first. */
+      bool check_live = strict && !download;
       uint64_t inc;
-      bool live = strict && from_body && tn_load(&svc->auth_store, body_tenant, arena, &inc, NULL);
-      uint8_t check = femu_tn_path_check(strict, from_body, live, from_body && femu_slice_eq(body_tenant, path_tenant), admin_create);
-      if (check == FEMU_TN_NAMED_MISSING) return tn_reply_missing(svc, body_tenant, route, strict, arena, AUTH_OUT);
-      if (check == FEMU_TN_PATH_MISMATCH) {
-        return auth_reply_invalid(arena, "TENANT_ID_MISMATCH", AUTH_OUT);
-      }
-      target = path_tenant;
-    } else if (route == TN_ROUTE_END_USER) {
-      if (named == FEMU_TN_USE_BODY) target = body_tenant;
-      if (named == FEMU_TN_USE_TOKEN) target = token_tenant;
-      if (named == FEMU_TN_USE_PATH) target = path_tenant;
-    } else {
-      /* On the project's path the body's tenant scopes the Admin lookup, and the ID token's the session cookie
-       * (`select_store`, strict); another route stays in the project once the named tenant is known to exist. The
-       * emulator profile scopes every official Admin account operation by the body's tenant, else the token's
-       * (`official_admin_account_handler`). */
-      bool lookup = femu_auth_text_is(rp->custom_method.ptr, rp->custom_method.len, (const uint8_t *)"lookup", sizeof("lookup") - 1U);
+      bool live = check_live && explicit_id && tn_load(&svc->auth_store, requested, arena, &inc, NULL);
+      uint8_t check = femu_tn_path_check(check_live, explicit_id, live, femu_slice_eq(requested, path_tenant), rp->custom_method.len == 0U);
+      if (check == FEMU_TN_NAMED_MISSING) return tn_reply_missing(svc, requested, route, strict, arena, AUTH_OUT);
+      if (check == FEMU_TN_PATH_MISMATCH) return auth_reply_invalid(arena, "TENANT_ID_MISMATCH", AUTH_OUT);
+      selected = FEMU_TN_USE_PATH;
+    } else if (route == TN_ROUTE_PROJECT_ADMIN) {
+      bool importing = femu_slice_eq(rp->custom_method, femu_slice_from_cstr("batchCreate"));
       bool cookie = femu_auth_text_is(rp->custom_method.ptr, rp->custom_method.len, (const uint8_t *)"createSessionCookie", sizeof("createSessionCookie") - 1U);
-      if (strict && body_tenant.ptr != NULL) {
-        uint64_t inc;
-        if (!tn_load(&svc->auth_store, body_tenant, arena, &inc, NULL)) return tn_reply_missing(svc, body_tenant, route, strict, arena, AUTH_OUT);
-      }
-      uint8_t selected = femu_tn_admin_target(strict, lookup, cookie, !strict && tn_official_admin_method(req, rp), from_body, from_token);
-      if (selected == FEMU_TN_USE_BODY) target = body_tenant;
-      if (selected == FEMU_TN_USE_TOKEN) target = token_tenant;
+      uint64_t inc;
+      if (strict && !download && explicit_id && !tn_load(&svc->auth_store, requested, arena, &inc, NULL))
+        return tn_reply_missing(svc, requested, route, strict, arena, AUTH_OUT);
+      selected = femu_tn_admin_target(strict, importing, cookie, download || tn_official_admin_method(req, rp), explicit_id, !download && from_token);
     }
+    if (selected == FEMU_TN_USE_BODY) target = requested;
+    if (selected == FEMU_TN_USE_TOKEN) target = token_tenant;
+    if (selected == FEMU_TN_USE_PATH) target = path_tenant;
   }
   if (target.ptr == NULL) return false;
   uint64_t inc;
@@ -1423,7 +1440,7 @@ bool auth_tenant_enter(femu_services_t *svc,
     bool valid = femu_auth_tenant_id_ok(target.ptr, target.len);
     bool deleted = valid && tn_has(&svc->auth_store, kGonePrefix, target);
     bool token = auth_json_has_non_null(femu_json_object_get(&body, femu_slice_from_cstr("idToken")));
-    uint8_t action = femu_tn_missing(strict, (uint8_t)route, deleted, valid, admin_bypass,
+    uint8_t action = femu_tn_missing(strict || download, (uint8_t)route, deleted, valid, admin_bypass,
                                     has_key || auth_header_present(req, "authorization"), key_refused, token);
     if (action == FEMU_TN_MISSING_BAD_KEY) return false; /* 呼び出し元のAPIキー拒否へ */
     if (action == FEMU_TN_MISSING_BAD_TOKEN) return auth_reply_invalid(arena, "INVALID_ID_TOKEN", AUTH_OUT);

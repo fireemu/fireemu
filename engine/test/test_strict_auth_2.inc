@@ -324,14 +324,25 @@ static FEMU_TEST_NOINLINE void test_strict_auth_2_session_rsa(void) {
         femu_http_header_t form = {femu_slice_from_cstr("Content-Type"),
                                    femu_slice_from_cstr(signed_mode ? "Application/X-Www-Form-Urlencoded; charset=UTF-8"
                                                                   : "application/x-www-form-urlencoded")};
-        uint16_t status = m6_dispatch_req(&e.svc, &e.arena, e.c.now, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signUp",
-                              "key=k", &form, 1U, femu_slice_from_cstr("email=a%40b.co&password=123456%2B+a&returnSecureToken=true"),
-                              e.c.xh, &e.c.xhc, &e.c.body);
-        CHECK(status == (p == SAC_EXACT ? 400U : 200U));
-      }
-      if (p != SAC_EXACT) {
-        CHECK(strcmp(sa2_member(&e, "email"), "a@b.co") == 0);
-        CHECK(sa2_member(&e, "idToken")[0] != '\0');
+        static const struct { const char *method, *body; uint16_t status; } forms[] = {
+            {"signUp", "email=a%40b.co&password=123456%2B+a&returnSecureToken=true", 200U},
+            {"signInWithPassword", "email=a%40b.co&password=123456%2B+a&returnSecureToken=true", 200U},
+            {"signInWithPassword", "email=a%40b.co&password=123456++a&returnSecureToken=true", 400U},
+            {"signUp", "returnSecureToken=true", 200U},
+            {"signUp", "email=%GG", 400U}, {"signUp", "password", 400U}, {"signUp", "returnSecureToken=true&", 400U},
+            {"signUp", "{", 400U}};
+        for (size_t i = 0U; i < sizeof(forms) / sizeof(forms[0]); i++) {
+          char path[128];
+          snprintf(path, sizeof(path), "%s/v1/accounts:%s", signed_mode ? "" : "/identitytoolkit.googleapis.com", forms[i].method);
+          uint16_t status = m6_dispatch_req(&e.svc, &e.arena, e.c.now, "POST", path, "key=k", &form, 1U,
+                                            femu_slice_from_cstr(forms[i].body), e.c.xh, &e.c.xhc, &e.c.body);
+          if (status != forms[i].status) fprintf(stderr, "form %zu profile %d: HTTP %u\n", i, p, (unsigned)status);
+          CHECK(status == forms[i].status);
+          if (status == 200U) {
+            CHECK(sa2_member(&e, "idToken")[0] != '\0');
+            if (i < 2U) CHECK(strcmp(sa2_member(&e, "email"), "a@b.co") == 0);
+          } else CHECK(!sac_has(&e, "\"idToken\""));
+        }
         CHECK(sac_client(&e, "signInWithPassword", "{\"email\":\"a@b.co\",\"password\":\"123456+ a\",\"returnSecureToken\":true}") == 200U);
       }
       CHECK(sac_client(&e, "signUp",

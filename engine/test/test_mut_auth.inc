@@ -123,8 +123,44 @@ static bool mauth_field(const mauth_t *m, const char *key, char *out, size_t cap
 }
 
 #include "femu_auth_action_rules.h"
+#include "femu_auth_tenant_selection.h"
+#include "femu_auth_query_rules.h"
+#include "femu_auth_route_match.h"
 
 static FEMU_TEST_NOINLINE void test_mut_auth_boundaries(void) {
+  /* Exhaust all selector presence and precedence combinations, including non-Admin routes. */
+  for (unsigned bits = 0U; bits < 64U; bits++) {
+    bool strict = bits & 1U, importing = bits & 2U, cookie = bits & 4U;
+    bool official = bits & 8U, body = bits & 16U, token = bits & 32U;
+    uint8_t want = FEMU_TN_KEEP_PROJECT;
+    if (official && body && !(strict && (importing || cookie))) want = FEMU_TN_USE_BODY;
+    if (official && token && (strict ? cookie : !body)) want = FEMU_TN_USE_TOKEN;
+    CHECK(femu_tn_admin_target(strict, importing, cookie, official, body, token) == want);
+  }
+  for (unsigned bits = 0U; bits < 256U; bits++) {
+    bool download = bits & 1U, extra = bits & 2U, repeated = bits & 4U, query = bits & 8U;
+    bool body = bits & 16U, body_same = bits & 32U, path = bits & 64U, path_same = bits & 128U;
+    uint8_t want = FEMU_TN_DOWNLOAD_READ;
+    if (query && body && !body_same) want = FEMU_TN_DOWNLOAD_MISMATCH;
+    if (query && path && !path_same) want = FEMU_TN_DOWNLOAD_MISMATCH;
+    if (extra || repeated) want = FEMU_TN_DOWNLOAD_INVALID;
+    if (!download) want = FEMU_TN_DOWNLOAD_SKIP;
+    CHECK(femu_tn_download_check(download, 32U, extra ? 33U : 32U, repeated, query, body, body_same, path, path_same) == want);
+  }
+  for (unsigned bits = 0U; bits < 16U; bits++) {
+    bool user = bits & 1U, refresh = bits & 2U, account = bits & 4U, client = bits & 8U;
+    CHECK(femu_auth_client_form(user, refresh ? FEMU_AR_ST_HOST : FEMU_AR_V1, account ? 1U : 2U,
+                                client ? FEMU_AR_M_V1_ACCOUNT : FEMU_AR_M_CREATE_SESSION_COOKIE) ==
+          (!refresh && (user || (account && client))));
+  }
+  for (size_t count = 0U; count <= 129U; count++) {
+    size_t n = SIZE_MAX;
+    CHECK(femu_auth_query_expression(true, true, false, count, &n) && n == 1U);
+    CHECK(femu_auth_query_expression(true, false, true, count, &n) == (count <= 128U));
+    CHECK(n == (count <= 128U ? count : 0U));
+    CHECK(!femu_auth_query_expression(true, false, false, count, &n) && n == 0U);
+    CHECK(femu_auth_query_expression(false, false, false, count, &n) && n == 0U);
+  }
   CHECK(!femu_auth_challenge_due(1, 300000, 300000));
   CHECK(femu_auth_challenge_due(1, 300001, 300000));
   CHECK(femu_auth_challenge_due(-1000, 601000, 602000));
@@ -184,6 +220,18 @@ static FEMU_TEST_NOINLINE void test_mut_auth_admin_routes(void) {
       /* `v1/projects/{p}:queryAccounts` and `:createSessionCookie`. */
       {"/v1/projects/p:queryAccounts", true},
       {"/v1/projects/p:createSessionCookie", true},
+      {"/v1/projects//:createSessionCookie", false},
+      {"/v2/projects/p/:createSessionCookie", false},
+      {"/v1/project/p/:createSessionCookie", false},
+      {"/v1/projects/p/x:createSessionCookie", false},
+      {"/v1/projects/p/tenants/t/x:createSessionCookie", false},
+      {"/v1/projects/p/tenants/t//:createSessionCookie", false},
+      {"/v1/projects/p/:createSessionCookie", true},
+      {"/v1/projects/p/tenants/t/:createSessionCookie", true},
+      {"/v1/projects/p//:createSessionCookie", false},
+      {"/v1/projects/p/tenants//:createSessionCookie", false},
+      {"/v1/projects/p/databases/t/:createSessionCookie", false},
+      {"/v1/projects/p/:queryAccounts", false},
       {"/identitytoolkit.googleapis.com/v1/projects/p:createSessionCookie", true},
       {"/v1/projects/p:signUp", false},
   };
@@ -200,6 +248,36 @@ static FEMU_TEST_NOINLINE void test_mut_auth_admin_routes(void) {
   /* The project configuration answers the administrator only from a loopback page; the `Origin` header is
      matched case-insensitively and only by its exact name. */
   mauth_t *m = mauth_open();
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p//:createSessionCookie", "{}") == 0U);
+  CHECK(mauth_req(m, true, "POST", "/v1/projects/p/:queryAccounts", "{}") == 0U);
+  /* A query parameter cannot turn an unrelated route into an Admin tenant download. */
+  static const char *const unrelated[] = {"/v1/projects/p1/accounts:lookup", "/v1/projects/p1:batchGet", "/v1/accounts:batchGet"};
+  for (size_t i = 0U; i < sizeof(unrelated) / sizeof(unrelated[0]); i++) {
+    uint16_t status = mauth_req(m, true, "GET", unrelated[i], "");
+    CHECK(mauth_req_h(m, "GET", unrelated[i], "tenantId=ghost-12345", &kFixtureOwner, 1U, "") == status);
+    CHECK(!mauth_has(m, "INVALID_TENANT_ID"));
+  }
+  /* Only GET is a download. */
+  CHECK(mauth_req_h(m, "POST", "/v1/projects/p1/accounts:batchGet", "tenantId=ghost-12345", &kFixtureOwner, 1U, "{}") ==
+        mauth_req(m, true, "POST", "/v1/projects/p1/accounts:batchGet", "{}"));
+  CHECK(!mauth_has(m, "INVALID_TENANT_ID"));
+  /* The form decoder accepts only client requests, with a bounded body and the form media type. */
+  {
+    const char *signup = "/v1/accounts:signUp";
+    femu_http_header_t headers[] = {{femu_slice_from_cstr("Content-Type"), femu_slice_from_cstr("application/x-www-form-urlencoded")}, kFixtureOwner};
+    CHECK(mauth_req_h(m, "POST", "/v1/projects/p1/accounts", "", headers, 2U, "&") == 400U && !mauth_has(m, "Malformed form"));
+    CHECK(mauth_req_h(m, "POST", signup, "key=k", headers, 1U, "&") == 400U && mauth_has(m, "Malformed form"));
+    char *payload = malloc(FEMU_AUTH_MAX_BODY_BYTES + 2U);
+    CHECK(payload != NULL);
+    memset(payload, '&', FEMU_AUTH_MAX_BODY_BYTES + 1U);
+    payload[FEMU_AUTH_MAX_BODY_BYTES + 1U] = '\0';
+    CHECK(mauth_req_h(m, "POST", signup, "key=k", headers, 1U, payload) == 400U && !mauth_has(m, "Malformed form"));
+    payload[FEMU_AUTH_MAX_BODY_BYTES] = '\0';
+    CHECK(mauth_req_h(m, "POST", signup, "key=k", headers, 1U, payload) == 400U && mauth_has(m, "Malformed form"));
+    free(payload);
+    headers[0].value = femu_slice_from_cstr("application/json");
+    CHECK(mauth_req_h(m, "POST", signup, "key=k", headers, 1U, "returnSecureToken=true") == 400U);
+  }
   /* Service allocation failures use HTTP 500 with the standard JSON error envelope. */
   {
     uint16_t error_status = 0U;
@@ -447,7 +525,7 @@ static FEMU_TEST_NOINLINE void test_mut_auth_admin_listing(void) {
     CHECK(a != NULL && c != NULL && a < c);
   }
   CHECK(mauth_req(m, true, "POST", "/v1/projects/p1:queryAccounts",
-                  "{\"expression\":[{}],\"returnUserInfo\":false,\"limit\":-1}") == 501U);
+                  "{\"expression\":[{},{}],\"returnUserInfo\":false,\"limit\":-1}") == 501U);
   CHECK(mauth_has(m, "\"status\":\"NOT_IMPLEMENTED\"") && mauth_has(m, "\"reason\":\"unimplemented\""));
   CHECK(!mauth_has(m, "recordsCount") && !mauth_has(m, "userInfo"));
 

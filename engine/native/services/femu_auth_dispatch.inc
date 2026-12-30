@@ -278,7 +278,7 @@ static const char *const kAuthRouteWords[FEMU_AR_WORDS] = {
     "", "", "identitytoolkit.googleapis.com", "v1", "v2", "projects", "accounts", "admin", "mfaEnrollment",
     "mfaSignIn", "securetoken.googleapis.com", "token", "www.googleapis.com", "identitytoolkit", "v3", "relyingparty",
     "recaptchaParams", "passwordPolicy", "recaptchaConfig", "config", "signupNewUser", "verifyPassword",
-    "getAccountInfo", "verifyCustomToken"};
+    "getAccountInfo", "verifyCustomToken", "tenants"};
 
 /* The end-user `v1/accounts:<m>` methods (`routes.rs`). */
 static const char kAuthRouteV1AccountMethods[] =
@@ -1014,12 +1014,22 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
     *out_body = femu_slice_from_cstr("{\"error\":{\"code\":413,\"message\":\"PAYLOAD_TOO_LARGE\"}}");
     return true;
   }
+  uint8_t codes[8] = {0}, method = 0U;
+  auth_route_codes(rp, codes, &method);
+  femu_rest_path_t cookie_path;
+  if (femu_auth_cookie_slash(codes, rp->segment_count, method)) {
+    cookie_path = *rp;
+    cookie_path.segment_count--;
+    rp = &cookie_path;
+  }
+  size_t project_at;
+  uint32_t endpoint = femu_auth_account_endpoint(codes, rp->segment_count, method, &project_at);
   /* Normalize client forms before project and tenant selection so every handler sees the same fields. */
   femu_http1_req_t normalized;
   femu_slice_t media;
   static const uint8_t form_type[] = "application/x-www-form-urlencoded";
-  if (!svc->profile.production_exact && req->body.len > 0U && req->body.len <= FEMU_AUTH_MAX_BODY_BYTES &&
-      auth_is_end_user_route(rp) && !femu_slice_eq(rp->segments[0], femu_slice_from_cstr("securetoken.googleapis.com")) &&
+  if (req->body.len > 0U && req->body.len <= FEMU_AUTH_MAX_BODY_BYTES &&
+      femu_auth_client_form(femu_auth_route_end_user(codes, rp->segment_count, method), codes[0], endpoint, method) &&
       auth_header_value(req, "content-type", &media) &&
       femu_svc_ieq(media.ptr, femu_svc_find(media.ptr, 0U, media.len, ';'), form_type, sizeof(form_type) - 1U)) {
     size_t first = femu_json_skip_ws(req->body.ptr, req->body.len, 0U);
@@ -1077,11 +1087,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
   /* Resolve an explicit account target before selecting the store, so the account, issuer and audience agree. */
   femu_slice_t target = femu_slice_from_bytes(NULL, 0U);
   {
-    uint8_t codes[8] = {0}, method = 0U;
-    size_t at;
-    auth_route_codes(rp, codes, &method);
-    uint32_t endpoint = femu_auth_account_endpoint(codes, rp->segment_count, method, &at);
-    if (at != 0U) target = rp->segments[at];
+    if (project_at != 0U) target = rp->segments[project_at];
     bool refresh = rp->custom_method.len == 0U &&
         (rp->segment_count == 2U || (rp->segment_count == 3U &&
          femu_slice_eq(rp->segments[0], femu_slice_from_cstr("securetoken.googleapis.com")))) &&
@@ -1732,8 +1738,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       return femu_services_reply_svc_err(
           FEMU_SVC_ERR_PERMISSION_DENIED, arena, out_status, out_reason, out_content_type, out_body);
     }
-    if (svc->profile.kind == FEMU_PROFILE_STRICT) return auth_admin_query_strict(svc, &jb, arena, AUTH_OUT);
-    return auth_admin_query_emulator(svc, &jb, arena, AUTH_OUT);
+    return auth_admin_query(svc, &jb, arena, AUTH_OUT);
   }
 
   /* Project-scoped `/projects/{project}/accounts:*` calls require `Bearer owner` */

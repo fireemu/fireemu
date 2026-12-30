@@ -11865,14 +11865,15 @@ static FEMU_TEST_NOINLINE void test_m6_r1_review_and_mutation_regressions(void) 
                         femu_slice_from_cstr(rt_req), xh, &xhc, &rbody) == 400U &&
         strstr((const char *)rbody.ptr, "USER_DISABLED") != NULL);
 
-  /* 6. Emulator admin queries ignore paging and reject any nonempty expression. */
+  /* 6. Emulator admin queries ignore paging, validate a single filter and reject multiple clauses. */
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/projects/demo-test/accounts:query", "", &admin_h, 1U,
                         femu_slice_from_cstr("{\"returnUserInfo\":false,\"limit\":1}"),
                         xh, &xhc, &rbody) == 200U);
   CHECK(strstr((const char *)rbody.ptr, "recordsCount") != NULL && strstr((const char *)rbody.ptr, "userInfo") == NULL);
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/projects/demo-test/accounts:query", "", &admin_h, 1U,
                         femu_slice_from_cstr("{\"expression\":[{\"unknownField\":\"x\"}]}"),
-                        xh, &xhc, &rbody) == 501U);
+                        xh, &xhc, &rbody) == 400U);
+  CHECK(strstr((const char *)rbody.ptr, "unknown expression field") != NULL);
   CHECK(m6_dispatch_req(&svc, &arena, now, "POST", "/v1/projects/demo-test/accounts:query", "", &admin_h, 1U,
                         femu_slice_from_cstr("{\"expression\":[{\"email\":\"custom1@example.com\",\"userId\":\"no-such-user-999\"},{\"phoneNumber\":\"+819011112222\"}]}"),
                         xh, &xhc, &rbody) == 501U);
