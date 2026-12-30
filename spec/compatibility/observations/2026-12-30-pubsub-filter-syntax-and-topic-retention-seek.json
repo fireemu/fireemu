@@ -1,0 +1,24 @@
+{
+  "schema": "fireemu.production-observation.v1",
+  "recordedAt": "2026-12-30T12:36:09Z",
+  "service": "Cloud Pub/Sub REST v1",
+  "rounds": 2,
+  "identicalAcrossRounds": true,
+  "project": "<PROJECT_ID>",
+  "cases": {
+    "doc_d03_d04_pubsub_filters": {
+      "mixed_and_or_no_parens": { "status": 400, "errorStatus": "INVALID_ARGUMENT" },
+      "lowercase_not": { "status": 400, "errorStatus": "INVALID_ARGUMENT" },
+      "lowercase_and": { "status": 400, "errorStatus": "INVALID_ARGUMENT" },
+      "unary_minus": { "status": 200 },
+      "unicode_escape": { "status": 200 },
+      "hex_escape": { "status": 200 },
+      "valid_parenthesized_control": { "status": 200 }
+    },
+    "doc_d06_topic_retention_seek": {
+      "publish_status": 200,
+      "seek_status": 200,
+      "replayed_pre_sub_message": true
+    }
+  }
+}
