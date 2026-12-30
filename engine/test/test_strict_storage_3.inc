@@ -519,11 +519,9 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_bucket_versioning(void) {
       {"nothing", "{}"},
       {"versioning,versioning/nothing", "{\"versioning\":{\"enabled\":true}}"},
       {"versioning/nothing,versioning", "{\"versioning\":{\"enabled\":true}}"},
-      {"versioning/", "{\"versioning\":{}}"},
       {"iamConfiguration/uniformBucketLevelAccess/enabled",
        "{\"iamConfiguration\":{\"uniformBucketLevelAccess\":{\"enabled\":false}}}"},
       {"versioning/*", "{\"versioning\":{\"enabled\":true}}"},
-      {"versioning(enabled", "{\"versioning\":{\"enabled\":true}}"},
       {"%20name%20,%20kind%20", "{\"name\":\"" S3_BUCKET "\",\"kind\":\"storage#bucket\"}"},
   };
   for (size_t i = 0U; i < sizeof(k_fields) / sizeof(k_fields[0]); i++) {
@@ -532,6 +530,129 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_bucket_versioning(void) {
     CHECK(s3_call(&s, "GET", target, "") == 200U);
     CHECK(s3_body_eq(&s, k_fields[i].want));
   }
+  CHECK(s3_call(&s, "PATCH", S3_B, "{\"iamConfiguration\":{\"publicAccessPrevention\":\"Enforced\"}}") == 400U);
+  CHECK(s3_call(&s, "PATCH", S3_B "?fields=bad()", "{\"iamConfiguration\":{\"publicAccessPrevention\":\"enforced\"}}") == 400U);
+  CHECK(s3_call(&s, "GET", S3_B "?fields=name&fields=", "") == 200U);
+  CHECK(s3_str_is(&s, "iamConfiguration.publicAccessPrevention", "inherited"));
+  s2_hdr_t invalid[] = {{"Authorization", "Bearer invalid"}};
+  CHECK(s2_send(&s, "PATCH", S3_B "?fields=bad()", invalid, 1U) == 401U);
+  CHECK(s3_call(&s, "PUT", S3_B "?fields=bad()", "{}") == 501U);
+  static const char *const controls[] = {"%00", "%01", "%0B", "%0C", "%7F", "%20"};
+  for (size_t i = 0; i < sizeof(controls) / sizeof(controls[0]); i++) {
+    char target[128];
+    snprintf(target, sizeof(target), S3_B "?fields=%s", controls[i]);
+    CHECK(s3_call(&s, "GET", target, "") == 400U);
+  }
+  /* W19-02 pairwise matrix (method, value, response mask). */
+  static const struct {
+    const char *method, *value;
+    bool nested;
+  } cases[] = {
+      {"POST", "enforced", false}, {"PATCH", "inherited", true}, {"PUT", "bad", false},
+      {"PUT", "inherited", false}, {"POST", "inherited", true}, {"POST", "bad", true},
+      {"PATCH", "bad", false}, {"PATCH", "enforced", true}, {"PUT", "enforced", true},
+  };
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    char path[160], target[256], body[256];
+    bool create = strcmp(cases[i].method, "POST") == 0;
+    bool bad = strcmp(cases[i].value, "bad") == 0;
+    snprintf(path, sizeof(path), "/storage/v1/b/pap-%zu", i);
+    snprintf(body, sizeof(body), "{\"name\":\"pap-%zu\",\"iamConfiguration\":{\"publicAccessPrevention\":\"%s\"}}", i, cases[i].value);
+    if (!create) {
+      char initial[160];
+      snprintf(initial, sizeof(initial), "{\"name\":\"pap-%zu\",\"iamConfiguration\":{\"publicAccessPrevention\":\"enforced\"}}", i);
+      CHECK(s3_call(&s, "POST", "/storage/v1/b", initial) == 200U);
+    }
+    snprintf(target, sizeof(target), "%s%s", create ? "/storage/v1/b" : path,
+             cases[i].nested ? "?fields=iamConfiguration(publicAccessPrevention)" : "");
+    if (strcmp(cases[i].method, "PUT") == 0) {
+      CHECK(s3_call(&s, "PUT", target, body) == 501U);
+      CHECK(s3_call(&s, "GET", path, "") == 200U && s3_str_is(&s, "iamConfiguration.publicAccessPrevention", "enforced"));
+      continue;
+    }
+    CHECK(s3_call(&s, cases[i].method, target, body) == (bad ? 400U : 200U));
+    if (!bad) {
+      CHECK(s3_str_is(&s, "iamConfiguration.publicAccessPrevention", cases[i].value));
+      CHECK(s3_has(&s, "name") != cases[i].nested);
+    }
+    CHECK(s3_call(&s, "GET", path, "") == (bad && create ? 404U : 200U));
+    if (!bad || !create) CHECK(s3_str_is(&s, "iamConfiguration.publicAccessPrevention", bad ? "enforced" : cases[i].value));
+  }
+  CHECK(s3_call(&s, "PATCH", S3_B, "{\"iamConfiguration\":{\"publicAccessPrevention\":true}}") == 400U);
+  CHECK(s3_call(&s, "POST", "/upload/storage/v1/b/" S3_BUCKET "/o?uploadType=media&name=abc&fields=name", "abc") == 200U);
+  CHECK(s3_body_eq(&s, "{\"name\":\"abc\"}"));
+  CHECK(s3_call(&s, "PATCH", S3_B "/o/abc?fields=metadata/foo", "{\"metadata\":{\"foo\":\"a\",\"bar\":\"b\"}}") == 200U);
+  CHECK(s3_body_eq(&s, "{\"metadata\":{\"foo\":\"a\"}}"));
+  CHECK(s3_call(&s, "GET", S3_B "/o/abc", "") == 200U);
+  char expected[64];
+  CHECK(s2_header("etag") != NULL);
+  snprintf(expected, sizeof(expected), "%s", s2_header("etag"));
+  CHECK(s3_str_is(&s, "etag", expected));
+  static const char *const masks[] = {S3_B "/o/abc?fields=etag", S3_B "/o/abc?fields=name,etag", S3_B "/o?fields=items(name,etag)"};
+  for (size_t i = 0; i < 3; i++) {
+    CHECK(s3_call(&s, "GET", masks[i], "") == 200U);
+    const femu_json_val_t *tag = s3_at(s3_body(&s), i == 2 ? "items.0.etag" : "etag");
+    CHECK(tag && tag->kind == FEMU_JSON_STRING && femu_slice_eq(tag->u.str_val, femu_slice_from_cstr(expected)));
+    if (i != 2) CHECK(s2_header_is("etag", expected));
+    char quoted[68];
+    snprintf(quoted, sizeof(quoted), "\"%.*s\"", (int)tag->u.str_val.len, (const char *)tag->u.str_val.ptr);
+    const s2_hdr_t match[] = {{"If-Match", quoted}};
+    CHECK(s2_send(&s, "GET", S3_B "/o/abc", match, 1U) == 200U);
+  }
+  CHECK(s3_call(&s, "GET", S3_B "/o/abc?fields=missing", "") == 200U && s3_body_eq(&s, "{}"));
+  CHECK(s3_call(&s, "GET", S3_B "/o/abc?fields=*&x&x&x&x&x&x&x&x&x&x&x&x&x&x&x&x&x&x&x&x&x&x&x&x&x&x&x&x&x&x&x&x&fields=name", "") == 200U);
+  CHECK(s3_body_eq(&s, "{\"name\":\"abc\"}"));
+  CHECK(s3_call(&s, "GET", S3_B "/o/abc?fields=*", "") == 200U && s3_has(&s, "generation") && s3_has(&s, "name"));
+  CHECK(s3_call(&s, "GET", S3_B "/o/abc?alt=media&fields=name", "") == 200U && s2_body_is("abc"));
+  (void)s3_upload(&s, "xyz", "xyz");
+  CHECK(s3_call(&s, "GET", S3_B "/o?maxResults=1&fields=items(name),nextPageToken", "") == 200U);
+  CHECK(s3_has(&s, "nextPageToken") && s3_has(&s, "items.0.name") && !s3_has(&s, "items.0.size") && !s3_has(&s, "kind"));
+  CHECK(s3_call(&s, "GET", S3_B "/o?fields=items(name,size,metadata/foo)", "") == 200U);
+  CHECK(s3_str_is(&s, "items.0.metadata.foo", "a") && !s3_has(&s, "items.0.metadata.bar"));
+  CHECK(s3_call(&s, "GET", "/storage/v1/b", "") == 200U);
+  CHECK(s3_str_is(&s, "items.2.name", "pap-0") && s3_str_is(&s, "items.2.iamConfiguration.publicAccessPrevention", "enforced"));
+  CHECK(s3_call(&s, "GET", S3_B "/o?maxResults=0&fields=kind", "") == 200U);
+  CHECK(s3_body_eq(&s, "{\"kind\":\"storage#objects\"}"));
+  char wide[2048] = S3_B "/o?fields=items(name";
+  size_t used = strlen(wide);
+  for (unsigned j = 0; j <= 70; j++) used += (size_t)snprintf(wide + used, sizeof(wide) - used, ",metadata/k%u", j);
+  strcpy(wide + used, ")");
+  CHECK(s3_call(&s, "GET", wide, "") == 200U && s3_has(&s, "items.0.name"));
+  for (unsigned n = 64; n <= 65; n++) {
+    char mixed[256] = S3_B "?fields=a/b(x,";
+    for (unsigned j = 2; j < n; j++) strcat(mixed, "a/");
+    strcat(mixed, "b)");
+    CHECK(s3_call(&s, "GET", mixed, "") == (n == 64 ? 200U : 400U));
+  }
+  for (size_t n = 1; n <= 80; n++) {
+    char target[512] = S3_B "?fields=";
+    size_t pos = strlen(target);
+    for (size_t j = 0; j < n; j++) { target[pos++] = 'x'; target[pos++] = '('; }
+    target[pos++] = '*';
+    memset(target + pos, ')', n);
+    target[pos + n] = 0;
+    CHECK(s3_call(&s, "GET", target, "") == (n <= 64 ? 200U : 400U));
+    target[pos + n - 1] = 0;
+    CHECK(s3_call(&s, "GET", target, "") == 400U);
+  }
+  CHECK(s3_call(&s, "GET", S3_B "?fields=versioning/", "") == 400U);
+  CHECK(s3_call(&s, "GET", S3_B "?fields=name,,kind", "") == 400U);
+  s2_close(&s);
+  s3_open_profile(&s, false);
+  CHECK(s3_call(&s, "GET", "/b/sample/missing?fields=bad()", "") == 404U);
+  CHECK(s3_call(&s, "PATCH", S3_B, "{\"iamConfiguration\":{\"publicAccessPrevention\":\"enforced\",\"uniformBucketLevelAccess\":{\"enabled\":true}}}") == 400U);
+  const char *typo = "{\"iamConfiguration\":{\"publicAccessPrevention\":\"enforced\",\"uniformBucketLevelAcces\":{\"enabled\":true}}}";
+  CHECK(s3_call(&s, "PATCH", S3_B, typo) == 400U);
+  femu_profile_set(&s.e.svc.profile, FEMU_PROFILE_STRICT);
+  CHECK(s3_call(&s, "PATCH", S3_B, typo) == 400U);
+  CHECK(s3_call(&s, "PATCH", S3_B, "{\"iamConfiguration\":{\"uniformBucketLevelAccess\":{\"enabled\":true},\"extra\":1}}") == 400U);
+  CHECK(s3_call(&s, "GET", S3_B "?fields=iamConfiguration(publicAccessPrevention,uniformBucketLevelAccess)", "") == 200U);
+  CHECK(s3_body_eq(&s, "{\"iamConfiguration\":{\"publicAccessPrevention\":\"inherited\",\"uniformBucketLevelAccess\":{\"enabled\":false}}}"));
+  femu_profile_set(&s.e.svc.profile, FEMU_PROFILE_EMULATOR);
+  CHECK(s3_call(&s, "PATCH", S3_B, "{\"iamConfiguration\":{\"publicAccessPrevention\":\"enforced\"}}") == 200U);
+  femu_profile_set(&s.e.svc.profile, FEMU_PROFILE_STRICT);
+  CHECK(s3_call(&s, "GET", S3_B "?fields=iamConfiguration(publicAccessPrevention,uniformBucketLevelAccess)", "") == 200U);
+  CHECK(s3_body_eq(&s, "{\"iamConfiguration\":{\"publicAccessPrevention\":\"enforced\",\"uniformBucketLevelAccess\":{\"enabled\":false}}}"));
   s2_close(&s);
 }
 
@@ -615,8 +736,37 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_versioned_overwrite(void) {
   for (unsigned i = 0; i < 3; i++) {
     s2_env_t env;
     s3_open(&env);
+    if (i == 0U) {
+      femu_http1_req_t shared = {0};
+      shared.method = femu_slice_from_cstr("POST");
+      shared.path_raw = femu_slice_from_cstr("/upload" S3_B "/o");
+      shared.query_raw = femu_slice_from_cstr("uploadType=media&name=x&fields=name");
+      env.e.svc.profile.storage_spill_object_bytes = 0U;
+      CHECK(femu_storage_request_needs_storage_handler(&env.e.svc, &shared, &env.e.arena));
+      shared.method = femu_slice_from_cstr("GET");
+      CHECK(!femu_storage_request_needs_storage_handler(&env.e.svc, &shared, &env.e.arena));
+      shared.path_raw = femu_slice_from_cstr("/download" S3_B "/o/x");
+      shared.method = femu_slice_from_cstr("POST");
+      CHECK(!femu_storage_request_needs_storage_handler(&env.e.svc, &shared, &env.e.arena));
+    }
     s3_set_versioning(&env, true);
     uint64_t old = s3_upload(&env, "x", "before");
+    if (i == 0U) {
+      femu_http1_req_t req = {0};
+      req.method = femu_slice_from_cstr("GET");
+      req.path_raw = femu_slice_from_cstr("/download" S3_B "/o/x");
+      for (unsigned j = 0; j < 3; j++) {
+        req.query_raw = femu_slice_from_cstr(j == 1 ? "fields=name" : "fields=bad()");
+        req.header_count = j == 0 ? 0U : 1U;
+        req.headers[0] = (femu_http_header_t){femu_slice_from_cstr("Authorization"), femu_slice_from_cstr("Bearer owner")};
+        CHECK(femu_storage_request_needs_storage_handler(&env.e.svc, &req, &env.e.arena));
+        const char *reason = NULL;
+        CHECK(femu_test_storage_serve(&env.e.svc, &req, femu_slice_from_cstr("demo-app"), femu_i128_from_sec_nanos(S2_START, 0U),
+                                      &env.e.arena, &g_s2.status, &reason, &g_s2.ct, g_s2.h, S2_MAX_HEADERS, &g_s2.n, &g_s2.body, false));
+        CHECK(g_s2.status == (j == 0 ? 403U : j == 1 ? 200U : 400U));
+        if (j == 1) CHECK(s3_body_eq(&env, "{\"name\":\"x\"}"));
+      }
+    }
     const char *del = i == 2 ? "/v0/b/" S3_BUCKET "/o/x" : S3_B "/o/x";
     const char *paths[] = {uploads[i], del, S3_B "/o?versions=true", S3_B, "/storage/v1/b",
                            "/upload/storage/v1/b/primary%2Ebucket/o"};
@@ -4304,6 +4454,9 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_bucket_conf_units(void) {
   /* Settings never named are left out; an explicit `false` is written and makes the bucket known. */
   femu_st_bucket_conf_init(&conf);
   CHECK(!femu_st_bucket_conf_known(&conf));
+  conf.public_access_prevention = femu_slice_from_cstr("enforced");
+  CHECK(femu_st_bucket_conf_known(&conf));
+  femu_st_bucket_conf_init(&conf);
   CHECK(femu_st_bucket_conf_write(&conf, &arena, &out) && s3_slice_is(out, "{\"metageneration\":1,\"labels\":{}}"));
   conf.versioning = 0;
   CHECK(femu_st_bucket_conf_known(&conf));

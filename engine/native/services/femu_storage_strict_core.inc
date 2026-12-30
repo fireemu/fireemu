@@ -21,6 +21,8 @@ typedef struct {
   bool head;
   const femu_http1_req_t *req;
   const femu_qparams_t *qp;
+  femu_slice_t fields; /* GCS JSON routes only. */
+  bool project_json;
   femu_slice_t project;
   femu_slice_t host;
   femu_i128_t now;
@@ -1023,6 +1025,7 @@ bool femu_storage_read_disposition(femu_arena_t *arena, bool has_stored, femu_sl
 }
 
 static bool se_reply_json(se_ctx_t *c, uint16_t status, femu_slice_t json) {
+  c->project_json = c->fields.len && status < 300U;
   return se_reply(c, status, SE_CT_JSON, json);
 }
 

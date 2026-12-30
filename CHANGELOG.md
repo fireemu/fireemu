@@ -10,9 +10,11 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ### Fixed
 
-- Auth accepts nested snake_case update masks and clears null blocking triggers. Strict reads preserve the update time of unchanged targets.
-- Hosting honors the cache-control and client-country settings independently of the productionExact preset.
-- Remote Config accepts template PUT requests up to 4 MiB, including validation requests, and accepts a rollback version in the query string.
+- **Auth Config `blockingFunctions` & Snake-Case Masks**: Auth accepts nested snake_case update masks (including `sms_region_config` and `blocking_functions.*`), persists `blockingFunctions` read-modify-write updates, clears null blocking triggers, and preserves `updateTime` on unchanged targets in strict reads.
+- **Hosting `cacheControl` & `clientCountry`**: Hosting honors explicit `hosting.cacheControl` and `hosting.clientCountry` settings independently of the `productionExact` preset.
+- **Remote Config 4 MiB Publish & Rollback Query**: Remote Config accepts template `PUT` requests up to 4 MiB (including `validateOnly` and absolute-form HTTP/1.1 requests) and accepts `versionNumber` / `version_number` in the `:rollback` query string.
+- **Storage Bucket IAM**: Bucket creation and `PATCH` now persist `iamConfiguration.publicAccessPrevention` as bucket metadata for `GET` and list responses (enforcement against ACLs and anonymous reads is not yet modeled; bucket `PUT` remains unsupported with 501).
+- **Storage JSON Partial Responses (`fields=`)**: The JSON API now validates `fields` after authentication and before writes, projects shared-listener downloads while preserving production ETags, and applies the depth limit of 64 independently to each selector branch.
 
 - **Hosting Named Captures in `regex` Redirects**: A `:name` in the `destination` of a `regex` redirect now expands to the RE2 group `(?P<name>...)`. Numeric references such as `:1` keep working. Rewrite destinations remain literal.
 - **Remote Config Decimal `customSignal` Targets**: Numeric custom signal conditions accept decimal targets such as `>= 1.5`, both when a client fetch is evaluated and in the server template. The server template used to carry an empty condition for them.
