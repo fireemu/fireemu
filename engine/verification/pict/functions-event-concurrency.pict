@@ -1,0 +1,4 @@
+mode: configured, production, serial
+limit: unset, one, six
+cpu: full, fractional
+IF [cpu] = "fractional" THEN [limit] <> "six";

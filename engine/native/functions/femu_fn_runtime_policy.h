@@ -35,15 +35,6 @@ static inline uint64_t rt_resource_bytes(uint64_t retained, uint64_t payload, ui
   return payload + metadata;
 }
 
-/* The global limit also counts late results, while per-owner accounting measures only this function. */
-static inline bool femu_fn_rt_owner_room(bool parallel, bool known, uint32_t late, uint32_t occupied, uint32_t maximum)
-  _ensures(return == ((!parallel && (late == 0 || !known)) || (known && occupied < maximum)))
-{
-  if (!parallel && late == 0U) return true;
-  if (!known) return !parallel;
-  return occupied < maximum;
-}
-
 /* The two overlapping projections may both receive an invocation, in history-first order. */
 static inline uint64_t femu_fn_rt_history_sequence(uint64_t prior, bool history, bool dead_letter, _out uint64_t *first)
   _ensures((_specint)*first == ((_specint)prior + (history ? 1 : 0)) % 18446744073709551616)

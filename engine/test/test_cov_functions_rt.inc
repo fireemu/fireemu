@@ -694,10 +694,42 @@ static FEMU_TEST_NOINLINE void test_cov_fn_rt_rules_worker_and_dispatch(void) {
   CHECK(femu_fn_rt_overlap_refusal(4U, true) == 2U);
   CHECK(femu_fn_rt_overlap_refusal(1U, true) == 0U);
 
+  FILE *modes = fopen("verification/pict/functions-event-concurrency.tsv", "r");
+  char line[128], mode[16], declared[16], cpu[16];
+  CHECK(modes && fgets(line, sizeof(line), modes));
+  unsigned combinations = 0;
+  while (fgets(line, sizeof(line), modes)) {
+    CHECK(sscanf(line, "%15s %15s %15s", mode, declared, cpu) == 3);
+    uint32_t setting = !strcmp(mode, "serial") ? 2U : !strcmp(mode, "production");
+    uint32_t configured = !strcmp(declared, "six") ? 6U : !strcmp(declared, "one");
+    uint32_t maximum = configured ? configured : !strcmp(cpu, "full") ? 80U : 1U;
+    bool parallel = strcmp(mode, "serial") && (configured || !strcmp(mode, "production"));
+    CHECK(femu_fn_rt_live_limit(false, false, setting, configured, maximum) == (parallel ? maximum : 1U));
+    CHECK(femu_fn_rt_live_limit(true, true, setting, configured, maximum) == maximum);
+    CHECK(femu_fn_rt_live_limit(true, false, setting, configured, maximum) == 1U);
+    combinations++;
+  }
+  CHECK(fclose(modes) == 0 && combinations == 9U);
+  for (unsigned mask = 0; mask < 16; mask++) {
+    bool a = mask & 1U, b = mask & 2U, c = mask & 4U, d = mask & 8U;
+    CHECK(femu_fn_rt_key_ready(a, b, c, d) == (!a || mask == 3U));
+    CHECK(femu_fn_rt_exclusive_room(a, b, c, d) == (mask == 0U || mask == 1U || mask == 4U));
+  }
+  const uint64_t caps[] = {0, 1, 1, 2, 3, 4, 5, 6, 6};
+  for (uint32_t n = 0; n <= 8; n++) CHECK(femu_fn_rt_event_cap(n) == caps[n]);
+  CHECK(femu_fn_rt_event_cap(80U) == 60U);
+  CHECK(sizeof(femu_fn_ordering_t) <= 2U * sizeof(void *));
+  CHECK(femu_fn_rt_event_room(5U, 0U, 6U, 6U));
+  CHECK(!femu_fn_rt_event_room(5U, 1U, 6U, 6U));
+  CHECK(!femu_fn_rt_event_room(5U, 0U, 6U, 4U));
+  CHECK(!femu_fn_rt_event_room(5U, 0U, 6U, 5U));
+  CHECK(!femu_fn_rt_event_room(1U, UINT32_MAX, 6U, 6U));
+  CHECK(femu_fn_rt_event_room(0U, 1U, 1U, 80U));
+  CHECK(!femu_fn_rt_event_room(1U, 0U, 1U, 80U));
   CHECK(femu_fn_rt_dispatch_gate(4U, 4U, false, 0U, 2U, false, false) == 0U);
   CHECK(femu_fn_rt_dispatch_gate(1U, 4U, true, 2U, 2U, false, true) == 3U);
   CHECK(femu_fn_rt_dispatch_gate(1U, 4U, false, 2U, 2U, false, false) == 0U);
-  CHECK(femu_fn_rt_dispatch_gate(1U, 4U, false, 0U, 2U, true, true) == 1U);
+  CHECK(femu_fn_rt_dispatch_gate(1U, 4U, false, 0U, 2U, true, false) == 1U);
   CHECK(femu_fn_rt_dispatch_gate(1U, 4U, false, 0U, 2U, false, true) == 0U);
   CHECK(femu_fn_rt_dispatch_gate(1U, 4U, false, 0U, 2U, false, false) == 2U);
   CHECK(femu_fn_rt_task_slot(1U, 10U, 2U, 10U, 2U));

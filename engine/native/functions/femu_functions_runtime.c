@@ -241,6 +241,7 @@ typedef struct {
   char client_origin[256];
   size_t client_origin_len;
   char function_name[128];
+  bool has_secrets;
   char history_method[32];
   uint64_t history_event;
   uint32_t timeout_ms;
@@ -327,9 +328,13 @@ typedef struct {
 
 typedef struct {
   char invocation_id[FEMU_FN_REC_ID_CAP];
-  uint32_t function_index;
+  char name[FEMU_FN_REC_NAME_CAP];
+  char region[64];
+  femu_fn_ordering_t ordering;
   uint64_t sequence;
   uint32_t attempt;
+  bool task;
+  bool secret_task;
 } rt_late_event_t;
 
 #define RT_CAUSAL_RETENTION 512U
@@ -380,6 +385,7 @@ struct femu_fn_runtime {
     uint8_t rejection[1024];
     size_t rejection_len;
     bool has_rejection;
+    bool has_local_secrets;
     femu_fn_env_t dotenv_keys;
     uint32_t dotenv_timeout_ms;
     uint64_t revision;
@@ -543,9 +549,13 @@ struct femu_fn_runtime {
   uint64_t auth_dropped_total;
 
   /* Non-blocking upstream HTTP/Callable proxy slots & active Blocking Auth depth */
+  uint32_t active_secret_calls;
   uint32_t active_http_count;
   uint32_t active_blocking_count;
   uint64_t trigger_generation;
+  uint64_t registry_generation;
+  uint32_t event_next;
+  bool prefer_task_next;
   femu_fn_http_proxy_t **proxies;
   size_t proxy_count, proxy_capacity;
 };
@@ -921,6 +931,7 @@ static void rt_proxy_close_slot(femu_fn_runtime_t *rt, femu_fn_http_proxy_t *px)
   free(px->req_buf);
   free(px->rewrite_path);
   free(px->resp_buf);
+  rt->active_secret_calls -= px->has_secrets;
   memset(px, 0, sizeof(*px));
   px->fd = -1;
   if (rt->active_http_count > 0U) rt->active_http_count--;
@@ -1003,7 +1014,7 @@ static void rt_stop_worker(femu_fn_runtime_t *rt) {
   rt->hello_received = false;
   rt->planned_current_worker = false;
   rt->worker_http_port = 0U;
-  rt->late_event_count = 0U;
+  while (rt->late_event_count) free(rt->late_events[--rt->late_event_count].ordering.bytes);
   rt->waiting_clock_ran = false;
 
   char ending[96] = "Functions runner stopped";
@@ -1376,12 +1387,14 @@ static bool rt_spawn_worker(femu_fn_runtime_t *rt, char *err_buf, size_t err_cap
     }
   }
   fn_db_puts(&sec_json, "}");
+  rt->sources[0].has_local_secrets = false;
   if (!first_sec && !sec_json.oom) {
     size_t slen = strlen("FIREEMU_LOCAL_SECRETS_JSON=") + sec_json.len + 1U;
     char *skv = (char *)malloc(slen);
     if (skv) {
       snprintf(skv, slen, "FIREEMU_LOCAL_SECRETS_JSON=%s", sec_json.buf);
       envp[ecnt++] = skv;
+      rt->sources[0].has_local_secrets = true;
     }
   }
   fn_db_free(&sec_json);
@@ -1695,6 +1708,8 @@ static bool rt_load_worker_manifest(femu_fn_runtime_t *rt,
       if (femu_fn_rt_owner_index(is_int, is_int ? id->u.int64_val : 0, rt->source_count)) {
         rt->pending_owner[i] = (uint8_t)id->u.int64_val;
       }
+      /* Match the runner's empty localSecrets fast path before Tasks copies the definition. */
+      def->has_secrets = def->has_secrets && rt->sources[rt->pending_owner[i]].has_local_secrets;
       uint32_t local_ms = rt->sources[rt->pending_owner[i]].dotenv_timeout_ms;
       def->timeout_ms = femu_fn_timeout_override_ms(def->base_timeout_ms, femu_fn_timeout_override_ms(local_ms, host_ms));
       if (femu_fn_rt_attempts_override(rt->srv->events_max_attempts, next->defs[i].retry_enabled,
@@ -1811,6 +1826,7 @@ static femu_fn_event_record_t *rt_result_record(femu_fn_runtime_t *rt, const fem
   for (uint32_t i = 0U; i < rt->late_event_count; i++) {
     if (!femu_slice_eq(id, femu_slice_from_cstr(rt->late_events[i].invocation_id))) continue;
     uint32_t last = 0U;
+    free(rt->late_events[i].ordering.bytes);
     if (femu_fn_rt_swap_remove(i, rt->late_event_count, &last)) rt->late_events[i] = rt->late_events[last];
     rt->late_event_count = last;
     return NULL;
@@ -1908,21 +1924,35 @@ static void rt_causal_mark_staged(femu_fn_outbox_tx_t *tx, const char *type, fem
 
 static void rt_commit_trigger_batch(femu_fn_runtime_t *rt, femu_fn_outbox_tx_t *tx) {
   /* Staging a copy may move the batch. Keep source metadata by value and let the outbox own each payload. */
-  uint32_t originals = tx->count;
-  for (uint32_t i = 0; i < originals; i++) {
+  for (uint32_t i = 0; i < tx->count; i++) {
     const femu_fn_event_record_t source = tx->items[i];
     femu_fault_t fault = femu_fault_decide(&rt->srv->services, rt->srv->services.project_id, "functions.deliver",
                                           source.function_name, source.causal_event_type);
     if (!fault.copies) continue;
     const femu_fn_def_t *def = femu_fn_registry_find(&rt->registry, source.function_name, source.region);
     for (unsigned j = 0; j < fault.copies; j++) {
+      uint8_t *bytes = NULL;
+      if (source.ordering.len) {
+        bytes = malloc(source.ordering.len);
+        if (!bytes) break;
+        memcpy(bytes, source.ordering.bytes, source.ordering.len);
+      }
       uint32_t before = tx->count;
       bool added = femu_fn_outbox_stage_add(&rt->outbox, tx, def, source.trigger_type, source.event_id,
                                             source.event_json, source.event_json_len, source.params_json,
                                             source.params_json_len, source.created_ms);
-      if (!femu_fn_rt_copy_staged(added, before, tx->count)) break;
+      if (!femu_fn_rt_copy_staged(added, before, tx->count)) {
+        free(bytes);
+        break;
+      }
       rt_causal_mark_staged(tx, source.causal_event_type, source.causal_at);
-      tx->items[before].eventarc_retained_bytes = source.eventarc_retained_bytes;
+      femu_fn_event_record_t copy = tx->items[before];
+      copy.ordering = (femu_fn_ordering_t){source.ordering.len, bytes};
+      copy.eventarc_retained_bytes = source.eventarc_retained_bytes;
+      /* Commit assigns sequence numbers in staging order. Skip injected copies on the next iteration. */
+      i++;
+      if (before > i) memmove(&tx->items[i + 1U], &tx->items[i], (before - i) * sizeof(copy));
+      tx->items[i] = copy;
     }
   }
   uint32_t first = rt->outbox.active_count;
@@ -2220,6 +2250,7 @@ static void rt_append_environment(femu_fn_runtime_t *rt, fn_dynbuf_t *frame, con
   rt->sources[source].dotenv_timeout_ms = femu_fn_rt_emulator_timeout_ms(timeout.ptr, timeout.len, &timeout_start, &timeout_end);
   femu_fn_env_t *keys = &rt->sources[source].dotenv_keys;
   femu_fn_env_destroy(keys);
+  rt->sources[source].has_local_secrets = false;
   for (int secret = 0; secret <= 1; ++secret) {
     fn_db_puts(frame, secret ? ",\"secrets\":{" : ",\"variables\":{");
     bool first = true;
@@ -2229,6 +2260,7 @@ static void rt_append_environment(femu_fn_runtime_t *rt, fn_dynbuf_t *frame, con
       if (e->is_secret != secret || !strcmp(e->key, "FUNCTIONS_DISCOVERY_TIMEOUT") || rt_daemon_route(e->key, key_len) ||
           femu_fn_rt_bytes_eq((const uint8_t *)e->key, key_len, RT_LIT("PYTHONPATH")) ||
           femu_fn_rt_bytes_eq((const uint8_t *)e->key, key_len, RT_LIT("VIRTUAL_ENV"))) continue;
+      if (secret) rt->sources[source].has_local_secrets = true;
       /* Discovery runs after this environment is released. Retain only ordinary key names. */
       if (!secret && !rt->ever_discovered) (void)femu_fn_env_set(keys, e->key, key_len, "", 0U, false);
       /* Keep previous values too while a log from an earlier worker may still be present. */
@@ -2648,6 +2680,9 @@ static void rt_handle_worker_frame(femu_fn_runtime_t *rt, const uint8_t *payload
           }
           femu_fn_registry_destroy(&rt->registry);
           rt->registry = next_reg;
+          rt->registry_generation++;
+          rt->event_next = 0U;
+          rt->prefer_task_next = false;
           femu_eventarc_sync_manifest(rt->srv, &rt->registry);
           memset(rt->worker_paused, 0, sizeof(rt->worker_paused));
           memset(rt->started, 0, sizeof(rt->started));

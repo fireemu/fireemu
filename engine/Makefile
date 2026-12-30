@@ -528,6 +528,7 @@ test-re2-tables:
 .PHONY: test-python-runner
 test-python-runner:
 	python3 -B test/test_python_runner.py
+	python3 -B test/test_event_concurrency.py
 
 test: test-fs-grpc-wire test-report-script test-re2-tables test-python-runner check-proved-c check-cbmc-sources check-regression-guards test-random-sources test-ps-fast-paths test-win32-poll test-event-loop-poll test-spawn test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
 	sh test/port-lock.sh
@@ -810,6 +811,7 @@ public-rest-functions: public-rest-ready
 	run_pr functions_isolation_cold_clock.py python3 -B test/differential/functions_isolation_cold_clock.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	run_pr functions_task_run_now.py python3 -B test/differential/functions_task_run_now.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	run_pr functions_task_manual_state.py python3 -B test/differential/functions_task_manual_state.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
+	run_pr functions_event_concurrency.py python3 -B test/differential/functions_event_concurrency.py build/femu_cli; \
 	run_pr functions_retry_idle.py python3 -B test/differential/functions_retry_idle.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	run_pr functions_json_publish.py python3 -B test/differential/functions_json_publish.py build/femu_cli "$$rust" "$$repo/conformance/node_modules"; \
 	run_pr functions_provision.py python3 -B test/differential/functions_provision.py build/femu_cli "$$rust"; \

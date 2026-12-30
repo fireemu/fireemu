@@ -1394,6 +1394,8 @@ void femu_fn_runtime_handle_rewrite(femu_fn_runtime_t *rt, femu_conn_t *client_c
   size_t method_length = femu_fn_rt_clip(req->method.len, sizeof(px->history_method) - 1U);
   if (method_length != 0U) memcpy(px->history_method, req->method.ptr, method_length);
   rt_python_acquire(rt, &px->lease);
+  px->has_secrets = def->has_secrets;
+  rt->active_secret_calls += px->has_secrets;
   rt->active_http_count++;
   client_conn->paused_fn_proxy = true;
   femu_server_sync_conn_events(rt->srv, client_conn);
@@ -1966,6 +1968,8 @@ static bool rt_cb_auth_blocking(void *ctx,
   /* The control view reports at most the first 64 roots. */
   if (rt->active_blocking_count < sizeof(rt->blocking_ids) / sizeof(rt->blocking_ids[0]))
     rt->blocking_ids[rt->active_blocking_count] = blocking_req_id;
+  const bool secret_call = def->has_secrets;
+  rt->active_secret_calls += secret_call;
   rt->active_blocking_count++;
 
   while (!rt_is_stopping(rt) && !eof_seen && !io_err) {
@@ -2027,6 +2031,7 @@ static bool rt_cb_auth_blocking(void *ctx,
   }
 
   rt_python_release(rt, &lease);
+  rt->active_secret_calls -= secret_call;
   if (rt->active_blocking_count > 0U) rt->active_blocking_count--;
   fn_db_free(&req_wire);
   close(bfd);

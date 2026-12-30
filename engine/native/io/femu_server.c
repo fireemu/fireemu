@@ -6544,6 +6544,7 @@ bool femu_server_init_with_suite_import(femu_server_t *srv, const femu_server_co
   srv->require_control_auth = cfg->require_control_auth;
   srv->functions_tasks_virtual = cfg->functions_tasks_virtual;
   srv->scheduler = cfg->scheduler;
+  srv->functions_event_mode = cfg->functions_event_mode;
   srv->functions_max_running = cfg->functions_max_running == 0U ? FEMU_SERVER_DEFAULT_FUNCTIONS_CONCURRENCY : cfg->functions_max_running;
   srv->functions_date_configured = cfg->functions_date_configured;
   srv->clock_start_pinned = cfg->has_clock_start;
@@ -7070,6 +7071,7 @@ static void inherit_functions(femu_server_t *child, const femu_server_t *parent)
   child->functions_tasks_virtual = parent->functions_tasks_virtual;
   child->scheduler = parent->scheduler;
   child->functions_max_outbox_records = parent->functions_max_outbox_records;
+  child->functions_event_mode = parent->functions_event_mode;
   child->functions_max_running = parent->functions_max_running;
   child->functions_date_configured = parent->functions_date_configured;
   child->functions_date_virtual = parent->functions_date_virtual;

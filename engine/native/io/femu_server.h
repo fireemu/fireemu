@@ -100,6 +100,7 @@ typedef struct {
   bool functions_tasks_virtual;
   femu_scheduler_config_t scheduler;
   uint32_t functions_max_outbox_records;
+  uint8_t functions_event_mode; /* 0 default, 1 production, 2 serial, 3 configured */
   uint64_t functions_max_running;
   bool functions_date_virtual;
   bool functions_timers_virtual;
@@ -500,6 +501,7 @@ typedef struct femu_server {
   bool functions_tasks_virtual;
   femu_scheduler_config_t scheduler;
   uint32_t functions_max_outbox_records;
+  uint8_t functions_event_mode; /* 0 default, 1 production, 2 serial, 3 configured */
   uint64_t functions_max_running;
   bool functions_date_virtual;
   bool functions_clock_note_pending; /* The next advance explains that Date.now() in the functions stays real. */

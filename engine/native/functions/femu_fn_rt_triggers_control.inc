@@ -1074,9 +1074,8 @@ static bool rt_schedule_handler_busy(const femu_fn_runtime_t *rt, const femu_fn_
       return true;
     }
   }
-  uint32_t function_index = (uint32_t)(def - rt->registry.defs);
   for (uint32_t i = 0U; i < rt->late_event_count; i++) {
-    if (rt->late_events[i].function_index == function_index) return true;
+    if (!strcmp(rt->late_events[i].name, def->name) && !strcmp(rt->late_events[i].region, def->region)) return true;
   }
   return false;
 }
@@ -1460,8 +1459,16 @@ typedef struct {
   uint32_t allocated_total;
   uint32_t running_total;
   uint32_t preferred_queue;
-  bool ordinary_running;
-  bool ordinary_pass;
+  uint32_t live[FEMU_FN_MAX_FUNCTIONS + 1U];
+  uint32_t late[FEMU_FN_MAX_FUNCTIONS + 1U];
+  uint32_t events;
+  uint32_t late_events;
+  bool external_busy;
+  bool pending_secret;
+  bool exclusive;
+  uint64_t selected;
+  bool selected_pass;
+  bool uniform_pending;
 } rt_dispatch_capacity_t;
 
 static bool rt_dispatch_eligible(const femu_fn_event_record_t *rec, void *context) {
@@ -1470,33 +1477,23 @@ static bool rt_dispatch_eligible(const femu_fn_event_record_t *rec, void *contex
   bool schedule = strcmp(rec->trigger_type, "schedule") == 0;
   if (!femu_fn_trigger_enabled(rt->outbox.background_triggers_enabled, rec->task_dispatch, schedule)) return false;
   bool parallel = rt->srv->scheduler.overlap == FEMU_SCHED_OVERLAP_ALLOW && schedule;
+  uint32_t mode = rt->srv->functions_event_mode;
+  if (!mode && rt->srv->services.profile.production_exact) mode = 1U;
+  bool blocked = capacity->events + capacity->late_events >= femu_fn_rt_event_cap(rt->srv->functions_max_running) ||
+                 (!parallel && mode == 2U && capacity->events + capacity->late_events != 0U);
   uint32_t gate = femu_fn_rt_dispatch_gate(capacity->running_total, rt->srv->functions_max_running, rec->task_dispatch,
-                                           rt->late_event_count, RT_MAX_LATE_EVENTS, parallel,
-                                           capacity->ordinary_running);
-  if (gate == 0U) return false;
-  if (gate == 1U || gate == 2U) {
-    /* Ordinary work competes only with late invocations of its owner. Parallel schedules also count live attempts. */
-    const char *name = rec->function_name;
-    const femu_fn_def_t *def = gate == 2U && !rt->late_event_count ? NULL
-                                                                        : femu_fn_registry_find(&rt->registry, name, rec->region);
-    uint32_t occupied = 0U;
-    if (def != NULL) {
-      if (gate == 1U) {
-        for (uint32_t i = 0U; i < rt->outbox.active_count; i++) {
-          const femu_fn_event_record_t *active = &rt->outbox.active[i];
-          occupied += active->state == FEMU_FN_EV_RUNNING && strcmp(active->function_name, name) == 0 &&
-                      strcmp(active->region, rec->region) == 0;
-        }
-      }
-      uint32_t index = (uint32_t)(def - rt->registry.defs);
-      for (uint32_t i = 0U; i < rt->late_event_count; i++) {
-        occupied += rt->late_events[i].function_index == index;
-      }
-    }
-    return femu_fn_rt_owner_room(gate == 1U, def != NULL, rt->late_event_count, occupied,
-                                 def != NULL ? def->event_concurrency : 0U);
+                                           rt->late_event_count, RT_MAX_LATE_EVENTS, parallel, blocked);
+  if (!gate) return false;
+  if (!rec->task_dispatch) {
+    uint32_t owner = rec->event_owner;
+    const femu_fn_def_t *def = owner < rt->registry.count ? &rt->registry.defs[owner] : NULL;
+    if (capacity->external_busy && def && def->has_secrets) return false;
+    uint32_t maximum = def ? def->event_concurrency : 1U;
+    uint32_t limit = femu_fn_rt_live_limit(schedule, parallel, mode, def ? def->configured_concurrency : 0U, maximum);
+    return rec->key_ready && femu_fn_rt_event_room(capacity->live[owner], capacity->late[owner], limit, maximum);
   }
   if (rec->task_queue_index >= rt->task_definition_count ||
+      (capacity->external_busy && rt->task_definitions[rec->task_queue_index].has_secrets) ||
       !femu_fn_task_rate_ready(&rt->task_rates[rec->task_queue_index], rt_strict(rt))) return false;
   return femu_fn_rt_task_slot(rec->attempt, capacity->allocated_total, rt->srv->functions_max_running,
                               capacity->allocated[rec->task_queue_index],
@@ -1505,7 +1502,9 @@ static bool rt_dispatch_eligible(const femu_fn_event_record_t *rec, void *contex
 
 static bool rt_dispatch_selected(const femu_fn_event_record_t *rec, void *context) {
   const rt_dispatch_capacity_t *capacity = context;
-  return femu_fn_dispatch_turn(capacity->ordinary_pass, rec->task_dispatch, rec->attempt,
+  if (capacity->selected_pass) return capacity->selected == rec->seq_id;
+  if (!rec->task_dispatch) return false;
+  return femu_fn_dispatch_turn(capacity->selected_pass, rec->task_dispatch, rec->attempt,
                                rec->task_queue_index, capacity->preferred_queue) &&
          rt_dispatch_eligible(rec, context);
 }
@@ -1539,22 +1538,34 @@ static void rt_expire_attempts(femu_fn_runtime_t *rt, uint64_t now_m_ms, uint64_
     }
     uint64_t sequence = rec->seq_id;
     bool task = rec->task_dispatch;
-    if (!task) {
-      if (rt->late_event_count >= RT_MAX_LATE_EVENTS) {
+    if (rt->late_event_count >= RT_MAX_LATE_EVENTS) {
+      i = FEMU_FN_FIFO_NEXT(&rt->outbox, i);
+      continue;
+    }
+    rt_late_event_t *late = &rt->late_events[rt->late_event_count++];
+    late->task = task;
+    late->secret_task = task && rec->task_queue_index < rt->task_definition_count &&
+                        rt->task_definitions[rec->task_queue_index].has_secrets;
+    memcpy(late->name, rec->function_name, sizeof(late->name));
+    memcpy(late->region, rec->region, sizeof(late->region));
+    late->ordering = (femu_fn_ordering_t){0};
+    if (rec->ordering.len) {
+      late->ordering.bytes = malloc(rec->ordering.len);
+      if (!late->ordering.bytes) {
+        rt->late_event_count--;
         i = FEMU_FN_FIFO_NEXT(&rt->outbox, i);
         continue;
       }
-      rt_late_event_t *late = &rt->late_events[rt->late_event_count++];
-      const femu_fn_def_t *def = femu_fn_registry_find(&rt->registry, rec->function_name, rec->region);
-      late->function_index = def ? (uint32_t)(def - rt->registry.defs) : UINT32_MAX;
-      late->sequence = rec->seq_id;
-      late->attempt = rec->attempt;
-      rt_attempt_id(rec, late->invocation_id);
+      memcpy(late->ordering.bytes, rec->ordering.bytes, rec->ordering.len);
+      late->ordering.len = rec->ordering.len;
     }
+    late->sequence = rec->seq_id;
+    late->attempt = rec->attempt;
+    rt_attempt_id(rec, late->invocation_id);
     const char *failure = task ? "task dispatch deadline exceeded" : "background function execution timed out";
     bool settled = rt_complete_attempt(rt, rec, false, failure, now_v_ms,
         task && rt_strict(rt) ? 504U : 0U, false, true, NULL);
-    if (!task && !settled) rt->late_event_count--;
+    if (!settled) free(rt->late_events[--rt->late_event_count].ordering.bytes);
     uint64_t current = i < rt->outbox.active_count ? rt->outbox.active[i].seq_id : 0U;
     /* Completion can also admit new work, so reacquire the successor after a removal. */
     if (current == sequence) {
@@ -1674,6 +1685,169 @@ static void rt_resume_worker(femu_fn_runtime_t *rt, uint64_t now_m_ms) {
   }
 }
 
+static bool rt_event_snapshot(femu_fn_runtime_t *rt, rt_dispatch_capacity_t *capacity, bool shared) {
+  memset(capacity, 0, sizeof(*capacity));
+  capacity->rt = rt;
+  capacity->external_busy = shared && (rt->active_http_count || rt->active_blocking_count);
+  capacity->exclusive = shared && rt->active_secret_calls != 0U;
+  capacity->running_total = rt_running_worker_count(rt->outbox.running_count, rt->active_http_count,
+                                                   rt->active_blocking_count, rt->late_event_count);
+  /* Insert late attempts first, then active records in sequence order, including retries.
+   * Slots borrow key storage only until the first lease (which may move records). */
+  typedef struct { const femu_fn_ordering_t *key; uint32_t owner; bool late; } key_slot_t;
+  size_t keyed_count = 0U;
+  for (uint32_t n = 0; n < rt->late_event_count; n++) keyed_count += rt->late_events[n].ordering.len != 0U;
+  for (uint32_t n = 0; n < rt->outbox.active_count; n++) keyed_count += rt->outbox.active[n].ordering.len != 0U;
+  size_t slots = 2U * keyed_count + 1U;
+  key_slot_t *keys = NULL;
+  uint32_t first_owner = UINT32_MAX;
+  capacity->uniform_pending = true;
+  uint32_t i = rt->outbox.active_head;
+  for (uint32_t j = 0U; j < rt->late_event_count || i < rt->outbox.active_count; j++) {
+    const rt_late_event_t *late = j < rt->late_event_count ? &rt->late_events[j] : NULL;
+    femu_fn_event_record_t *active = late ? NULL : &rt->outbox.active[i];
+    if (late && late->task) {
+      if (shared && late->secret_task) capacity->exclusive = true;
+      continue;
+    }
+    if (late) capacity->late_events++;
+    if (active) {
+      i = FEMU_FN_FIFO_NEXT(&rt->outbox, i);
+      if (active->task_dispatch) {
+        if (shared && active->task_queue_index < rt->task_definition_count &&
+            rt->task_definitions[active->task_queue_index].has_secrets) {
+          if (active->state == FEMU_FN_EV_RUNNING) capacity->exclusive = true;
+          if (active->state == FEMU_FN_EV_PENDING) capacity->pending_secret = true;
+        }
+        if (femu_fn_rt_capacity_use(true, active->state, active->attempt, active->task_queue_index,
+                                    rt->task_definition_count) == 3U) {
+          capacity->allocated[active->task_queue_index]++;
+          capacity->allocated_total++;
+        }
+        continue;
+      }
+    }
+    uint32_t owner;
+    if (active && active->owner_generation == rt->registry_generation + 1U) {
+      owner = active->event_owner;
+    } else {
+      const femu_fn_def_t *def = femu_fn_registry_find(&rt->registry, late ? late->name : active->function_name,
+                                                      late ? late->region : active->region);
+      owner = def ? (uint32_t)(def - rt->registry.defs) : FEMU_FN_MAX_FUNCTIONS;
+      if (active) {
+        active->owner_generation = rt->registry_generation + 1U;
+        active->event_owner = owner;
+      }
+    }
+    if (shared && (late || active->state == FEMU_FN_EV_RUNNING) &&
+        owner < rt->registry.count && rt->registry.defs[owner].has_secrets) capacity->exclusive = true;
+    if (shared && active && active->state == FEMU_FN_EV_PENDING &&
+        owner < rt->registry.count && rt->registry.defs[owner].has_secrets) capacity->pending_secret = true;
+    if (late) capacity->late[owner]++;
+    else if (active->state == FEMU_FN_EV_RUNNING) {
+      capacity->live[owner]++;
+      capacity->events++;
+    }
+    /* For a burst of unordered events of one function, the first pending record
+     * determines admission for the entire burst. No round-robin search is needed. */
+    if (active && active->state == FEMU_FN_EV_PENDING && capacity->uniform_pending) {
+      if (first_owner == UINT32_MAX) first_owner = owner;
+      capacity->uniform_pending = owner == first_owner && owner < rt->registry.count &&
+          !active->ordering.len && !active->task_has_schedule && rt->registry.defs[owner].kind != FEMU_FN_TRIG_SCHEDULE;
+    }
+    const femu_fn_ordering_t *key = late ? &late->ordering : &active->ordering;
+    if (!key->len) {
+      if (active) active->key_ready = true;
+      continue;
+    }
+    if (!keys) keys = calloc(slots, sizeof(*keys));
+    if (!keys) return false;
+    size_t k = femu_fn_fnv(key->bytes, key->len, owner) % slots;
+    while (keys[k].key && (keys[k].owner != owner || keys[k].key->len != key->len ||
+           memcmp(keys[k].key->bytes, key->bytes, key->len))) k = (k + 1U) % slots;
+    if (active) active->key_ready = femu_fn_rt_key_ready(true, !keys[k].key,
+                                                         active->state == FEMU_FN_EV_RUNNING, keys[k].late);
+    if (!keys[k].key) keys[k] = (key_slot_t){key, owner, late != NULL};
+  }
+  free(keys);
+  return true;
+}
+
+static femu_fn_event_record_t *rt_next_delivery(femu_fn_runtime_t *rt, rt_dispatch_capacity_t *capacity,
+                                                 bool shared, femu_i128_t schedule_clock, uint64_t now_v_ms, uint64_t task_now) {
+  femu_fn_event_record_t *rec = NULL;
+  capacity->selected = 0U;
+  capacity->selected_pass = false;
+  if (capacity->exclusive) return NULL;
+  /* External requests may stay open indefinitely. Only drain readers once those requests finish. */
+  for (uint32_t i = rt->outbox.active_head; !capacity->external_busy && capacity->pending_secret && i < rt->outbox.active_count;
+       i = FEMU_FN_FIFO_NEXT(&rt->outbox, i)) {
+    const femu_fn_event_record_t *candidate = &rt->outbox.active[i];
+    if (candidate->state != FEMU_FN_EV_PENDING || candidate->next_due_ms > now_v_ms) continue;
+    uint32_t index = candidate->task_dispatch ? candidate->task_queue_index : candidate->event_owner;
+    bool secret = candidate->task_dispatch
+        ? index < rt->task_definition_count && rt->task_definitions[index].has_secrets
+        : index < rt->registry.count && rt->registry.defs[index].has_secrets;
+    if (!secret || femu_fn_event_waiting_for_schedule(candidate, schedule_clock) ||
+        femu_fn_task_expired(candidate->task_dispatch, candidate->attempt, candidate->task_attempt_limit,
+                             task_now, candidate->task_retry_expiry_ms) || !rt_dispatch_eligible(candidate, capacity)) continue;
+    if (!femu_fn_rt_exclusive_room(true, false, capacity->running_total != 0U, false)) return NULL;
+    capacity->selected = candidate->seq_id;
+    capacity->selected_pass = true;
+    break;
+  }
+  bool writer = capacity->selected_pass;
+  uint32_t best = FEMU_FN_MAX_FUNCTIONS + 1U;
+  for (uint32_t i = rt->outbox.active_head; !writer && i < rt->outbox.active_count; i = FEMU_FN_FIFO_NEXT(&rt->outbox, i)) {
+    const femu_fn_event_record_t *candidate = &rt->outbox.active[i];
+    if (candidate->task_dispatch || candidate->state != FEMU_FN_EV_PENDING) continue;
+    if (femu_fn_event_waiting_for_schedule(candidate, schedule_clock) || !rt_dispatch_eligible(candidate, capacity)) {
+      if (capacity->uniform_pending) break;
+      continue;
+    }
+    uint32_t owner = candidate->event_owner;
+    uint32_t distance = owner < rt->registry.count
+        ? femu_fn_rt_turn_distance(owner, rt->event_next % rt->registry.count, rt->registry.count)
+        : FEMU_FN_MAX_FUNCTIONS;
+    if (distance < best) {
+      best = distance;
+      capacity->selected = candidate->seq_id;
+      capacity->selected_pass = true;
+    }
+    if (rt->srv->functions_event_mode == 2U || !distance || capacity->uniform_pending) break;
+  }
+  bool selected = capacity->selected_pass;
+  bool try_task = !writer && rt->task_definition_count && (!selected || rt->prefer_task_next);
+  if (try_task) {
+    capacity->selected_pass = false;
+    capacity->preferred_queue = rt_next_ready_task_queue(capacity, schedule_clock);
+    rec = femu_fn_outbox_lease_selected(&rt->outbox, now_v_ms, schedule_clock, task_now, rt_dispatch_selected, capacity);
+  }
+  if (!rec && selected) {
+    capacity->selected_pass = true;
+    rec = femu_fn_outbox_lease_selected(&rt->outbox, now_v_ms, schedule_clock, task_now, rt_dispatch_selected, capacity);
+  }
+  if (!rec) return NULL;
+  rt->prefer_task_next = !rec->task_dispatch;
+  capacity->running_total++;
+  if (rec->task_dispatch) {
+    capacity->exclusive = shared && rt->task_definitions[rec->task_queue_index].has_secrets;
+    if (rec->attempt == 1U) {
+      capacity->allocated[rec->task_queue_index]++;
+      capacity->allocated_total++;
+    }
+  } else {
+    uint32_t owner = rec->event_owner;
+    capacity->live[owner]++;
+    capacity->events++;
+    if (owner < rt->registry.count) {
+      rt->event_next = (owner + 1U) % rt->registry.count;
+      capacity->exclusive = shared && rt->registry.defs[owner].has_secrets;
+    }
+  }
+  return rec;
+}
+
 void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
   if (!rt) return;
 
@@ -1687,7 +1861,9 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
 
   /* 1. Fire due Cron/Groc schedules when following real time & promote due retries */
   rt_advance_due_schedules(rt, now_ms_i64, now_v_ms, true, NULL, NULL);
-  (void)femu_fn_outbox_promote_due_retries_at(&rt->outbox, now_v_ms, rt_task_now_ms(rt));
+  /* Freeze the retry clock through snapshot and lease so queue allocations stay valid. */
+  uint64_t task_now = rt_task_now_ms(rt);
+  (void)femu_fn_outbox_promote_due_retries_at(&rt->outbox, now_v_ms, task_now);
 
   /* 2. Settle expired attempts without restarting the worker. */
   rt_expire_attempts(rt, now_m_ms, now_v_ms);
@@ -1715,12 +1891,16 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
           rt->task_definitions[i].task_queue.max_dispatches_per_second, rt_strict(rt), rate_now);
     }
   }
-  /* Allocate queue slots across retries and worker slots across active attempts. */
+  /* A synchronous fault can retire or replace records. Rebuild the snapshot only after such a mutation. */
+  rt_dispatch_capacity_t capacity;
+  bool rebuild = true;
+  bool scan_faults = rt->outbox.running_count != 0U;
+  bool shared = !rt->srv->services.profile.functions_isolation_function;
   while (rt->hello_received) {
     femu_i128_t schedule_clock = rt_task_schedule_clock(rt, now_inst);
     femu_fn_event_record_t *rec = NULL;
     femu_fault_t fault = {0};
-    for (uint32_t i = rt->outbox.active_head; i < rt->outbox.active_count; i = FEMU_FN_FIFO_NEXT(&rt->outbox, i)) {
+    for (uint32_t i = rt->outbox.active_head; scan_faults && i < rt->outbox.active_count; i = FEMU_FN_FIFO_NEXT(&rt->outbox, i)) {
       femu_fn_event_record_t *held = &rt->outbox.active[i];
       if (!femu_fn_rt_fault_due(held->state, held->fault_due_ms, now_v_ms)) continue;
       rec = held;
@@ -1732,31 +1912,12 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
       break;
     }
     if (!rec) {
+      /* The virtual instant is fixed for this tick. Newly delayed faults are due later. */
+      scan_faults = false;
       if (!rt->outbox.pending_count) break;
-      rt_dispatch_capacity_t capacity = {
-          .rt = rt,
-          .running_total = rt_running_worker_count(rt->outbox.running_count, rt->active_http_count,
-                                                   rt->active_blocking_count, rt->late_event_count),
-      };
-      for (uint32_t i = 0U; i < rt->outbox.active_count; i++) {
-        const femu_fn_event_record_t *active = &rt->outbox.active[i];
-        uint32_t use = femu_fn_rt_capacity_use(active->task_dispatch, active->state, active->attempt,
-                                               active->task_queue_index, rt->task_definition_count);
-        if (use == 1U) capacity.ordinary_running = true;
-        if (use == 2U) capacity.ordinary_pass = true;
-        if (use != 3U) continue;
-        capacity.allocated[active->task_queue_index]++;
-        capacity.allocated_total++;
-      }
-      uint64_t task_now = rt_task_now_ms(rt);
-      if (capacity.ordinary_pass) {
-        rec = femu_fn_outbox_lease_selected(&rt->outbox, now_v_ms, schedule_clock, task_now, rt_dispatch_selected, &capacity);
-      }
-      if (!rec && rt->task_definition_count != 0U) {
-        capacity.ordinary_pass = false;
-        capacity.preferred_queue = rt_next_ready_task_queue(&capacity, schedule_clock);
-        rec = femu_fn_outbox_lease_selected(&rt->outbox, now_v_ms, schedule_clock, task_now, rt_dispatch_selected, &capacity);
-      }
+      if (rebuild && !rt_event_snapshot(rt, &capacity, shared)) break;
+      rebuild = false;
+      rec = rt_next_delivery(rt, &capacity, shared, schedule_clock, now_v_ms, task_now);
       if (!rec) break;
       fault = femu_fault_decide(&rt->srv->services, rt->srv->services.project_id,
                                 "functions.invoke", rec->function_name, rec->causal_event_type);
@@ -1775,6 +1936,7 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
       break;
     }
     if (fault.http) {
+      rebuild = true;
       if (fault.dead_letter) {
         rec->retry.max_attempts = rec->attempt;
         rec->schedule_retry_window_ms = 0;
@@ -1846,6 +2008,7 @@ void femu_fn_runtime_tick(femu_fn_runtime_t *rt) {
       rec->watchdog_mono_ms = task ? femu_fn_task_watchdog_deadline_ms(rt_mono_ms(), budget_ms)
                                   : now_m_ms + (uint64_t)rec->timeout_ms;
     } else {
+      rebuild = true;
       (void)rt_complete_attempt(rt, rec, false, "IPC write failed", now_v_ms, 0U, false, false, NULL);
     }
     fn_db_free(&inv);
@@ -5191,6 +5354,14 @@ static bool rt_stage_topic(femu_fn_runtime_t *rt, femu_fn_outbox_tx_t *tx, femu_
     if (!ok || !femu_fn_outbox_can_enqueue(&rt->outbox, tx->count, tx->bytes + metadata))
       return false;
     tx->bytes += metadata;
+    if (ordering && ordering->len) {
+      femu_fn_ordering_t *key = &tx->items[tx->count - 1U].ordering;
+      if (ordering->len > 1024U) return false;
+      key->bytes = malloc(ordering->len);
+      if (!key->bytes) return false;
+      memcpy(key->bytes, ordering->ptr, ordering->len);
+      key->len = (uint32_t)ordering->len;
+    }
     tx->items[tx->count - 1U].retained_metadata_bytes = metadata;
     rt_causal_mark_staged(tx, type, now_ns);
   }

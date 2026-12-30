@@ -258,6 +258,7 @@ typedef struct {
   uint8_t generation;    /* 1 or 2 */
   uint32_t base_timeout_ms; /* Manifest timeout before environment overrides. */
   uint32_t timeout_ms;
+  bool has_secrets;
   uint32_t event_concurrency;
   uint32_t configured_concurrency; /* Zero if the worker reports the managed default. */
   bool retry_enabled;
@@ -395,9 +396,18 @@ const femu_fn_def_t *femu_fn_registry_find_blocking(const femu_fn_registry_t *re
 #define FEMU_FN_REC_ERR_CAP 256U
 #endif
 
+typedef struct {
+  uint32_t len;
+  uint8_t *bytes; /* Owned by the active record or late attempt. */
+} femu_fn_ordering_t;
+
 /* 6. EventOutbox, Retained History Ring, Dead-Letter Ring, & Worker Log Ring */
 typedef struct {
   uint64_t seq_id;
+  femu_fn_ordering_t ordering;
+  uint64_t owner_generation;
+  uint32_t event_owner;
+  bool key_ready;
   uint64_t ui_event_id; /* Background event registration or the current task delivery. */
   uint64_t epoch;
   char invocation_id[FEMU_FN_REC_ID_CAP];

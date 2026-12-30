@@ -603,6 +603,10 @@ static void show_priority(show_document_t view, const femu_config_t *cfg) {
   show_priority_number(view, "functions.maxOutboxRecords",
                        cfg->functions_max_outbox_records_env ? "explicit (FIREEMU_FN_MAX_OUTBOX_RECORDS)" : NULL,
                        cfg->functions_max_outbox_records);
+  show_priority_text(view, "functions.eventConcurrency", NULL,
+                     cfg->functions_event_mode == 2U ? "serial" :
+                     cfg->functions_event_mode == 1U || (!cfg->functions_event_mode && p->production_exact)
+                         ? "production" : "configured");
   show_priority_number(view, "functions.maxGlobalConcurrency", NULL,
                        cli_default_number(true, cfg->functions_max_running, true, FEMU_SERVER_DEFAULT_FUNCTIONS_CONCURRENCY));
   show_priority_number(view, "functions.taskDispatchDeadlineSeconds",

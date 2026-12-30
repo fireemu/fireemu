@@ -11,6 +11,7 @@ under `ignored[]`, never dropped.
 
 import enum
 import math
+import re
 from typing import Any
 
 from firebase_functions.params import Expression
@@ -119,8 +120,10 @@ def _platform_options(endpoint) -> dict | None:
     if isinstance(endpoint.labels, dict) and endpoint.labels:
         options["labels"] = endpoint.labels
     cpu = _resolved(endpoint.cpu, "cpu")
+    if isinstance(cpu, bool):
+        raise Unserved("unknown", "unsupported", "cpu cannot be boolean")
     if cpu is not None:
-        options["cpu"] = str(cpu)
+        options["cpu"] = cpu
     if isinstance(endpoint.secretEnvironmentVariables, list):
         secrets = [secret["key"] for secret in endpoint.secretEnvironmentVariables if secret.get("key")]
         if secrets:
@@ -353,6 +356,29 @@ def _describe_endpoint(name: str, endpoint, app_check_verified: bool, regions: l
     if concurrency is not None:
         described["concurrency"] = concurrency
     options = _platform_options(endpoint)
+    cpu = (options or {}).get("cpu")
+    if cpu == "gcf_gen1":
+        full_cpu = (options.get("availableMemoryMb") or 256) >= 2048
+    elif cpu is None:
+        full_cpu = True
+    else:
+        if isinstance(cpu, str) and not re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", cpu):
+            raise Unserved("unknown", "unsupported", "cpu must be numeric or gcf_gen1")
+        try:
+            value = float(cpu)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise Unserved("unknown", "unsupported", "cpu must be numeric or gcf_gen1") from error
+        if not math.isfinite(value) or value <= 0:
+            raise Unserved("unknown", "unsupported", "cpu must be finite and positive")
+        options["cpu"] = str(cpu)
+        full_cpu = value >= 1
+    if concurrency is not None and concurrency > 1 and not full_cpu:
+        raise Unserved("unknown", "unsupported", "concurrency above one requires at least one CPU")
+    if concurrency is not None and 1 <= concurrency <= 1000:
+        described["configuredConcurrency"] = concurrency
+        described["eventConcurrency"] = concurrency
+    else:
+        described["eventConcurrency"] = 80 if full_cpu else 1
     if options:
         described["platformOptions"] = options
     if endpoint.taskQueueTrigger is not None:
