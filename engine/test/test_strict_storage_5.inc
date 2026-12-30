@@ -1514,10 +1514,14 @@ static FEMU_TEST_NOINLINE void test_strict_storage5_gcs_query_encoding(void) {
     CHECK(s5_req(&s, "POST", "/upload/storage/v1/b/" SS_BUCKET "/o?uploadType=resumable&name=b&contentEncoding=gzip",
                  S5_HDRS({"content-type", "application/json"}), bodies[i]) == 200U);
     const char *session = s5_session(&s, "location");
-    char *encoding = strstr(session, "contentEncoding=gzip");
+    size_t session_len = strlen(session);
+    char session_buf[512];
+    CHECK(session_len < sizeof(session_buf));
+    memcpy(session_buf, session, session_len + 1U);
+    char *encoding = strstr(session_buf, "contentEncoding=gzip");
     CHECK(encoding != NULL);
     memcpy(encoding + strlen("contentEncoding="), "test", 4U);
-    CHECK(s5_json_put(&s, session, "bytes 0-2/3", "abc") == 200U);
+    CHECK(s5_json_put(&s, session_buf, "bytes 0-2/3", "abc") == 200U);
     CHECK(s3_str_is(&s, "contentEncoding", i == 3U ? "br" : "gzip"));
     if (i == 2U) CHECK(s3_str_is(&s, "contentType", "text/plain"));
   }

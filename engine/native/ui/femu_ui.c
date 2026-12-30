@@ -2393,6 +2393,7 @@ static int db_compare(const void *a, const void *b) {
 }
 
 static const char db_headers[] = "Content-Type: application/json\r\nX-Firebase-ETag: true\r\n";
+static const char db_patch_headers[] = "Content-Type: application/json\r\n";
 
 /* Discovery has finished. The page connection remains held while the second request replaces the first. */
 static void db_continue(femu_server_t *srv, ui_ctx_t *ctx, ui_fwd_t *f, const ui_answer_t *answer) {
@@ -2450,9 +2451,10 @@ static void db_continue(femu_server_t *srv, ui_ctx_t *ctx, ui_fwd_t *f, const ui
   else {
     uint16_t port = product_port(srv, FEMU_PRODUCT_DATABASE);
     const char *loopback = ui_loopback(srv->bind_hosts.database);
+    const char *headers = strcmp(db->method, "PATCH") == 0 ? db_patch_headers : db_headers;
     ui_fwd_plan_t plan = {UI_FWD_DB, port, port, loopback, loopback,
                           femu_slice_from_cstr(db->method), femu_slice_from_cstr(db->target), {0},
-                          db->admin ? k_owner : NULL, db_headers, db->body};
+                          db->admin ? k_owner : NULL, headers, db->body};
     femu_http1_req_t req = {.keep_alive = f->keep_alive};
     ui_fwd_t *next = NULL;
     (void)fwd_start(srv, ctx, f->conn, &req, &plan, &next);
