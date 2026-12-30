@@ -77,6 +77,7 @@
 #include "femu_cli_startup.h"
 #include "femu_cli_index_policy.h"
 #include "femu_cli_launch.h"
+#include "femu_text_control.h"
 
 static uint64_t monotonic_ns(void) {
   struct timespec ts = {0};
@@ -1058,11 +1059,6 @@ char *read_compiled_rules(const char *path, size_t *out_len, bool production, fe
   return text;
 }
 
-typedef struct {
-  femu_arena_t arena;
-  femu_json_val_t entries;
-} up_text_file_t;
-
 /* What `up` keeps alive for the server's lifetime. */
 typedef struct {
   femu_config_t config;
@@ -1093,8 +1089,6 @@ typedef struct {
   femu_ps_project_number_t *pubsub_numbers;
   femu_arena_t text_arena;
   const femu_json_val_t *text_indexes;
-  up_text_file_t text_files[FEMU_FIREBASE_JSON_MAX_DATABASES + 1U];
-  femu_json_val_t catalog;
 } up_owned_t;
 
 _Static_assert(sizeof(((up_owned_t *)0)->rtdb_rules_text) / sizeof(char *) == FEMU_RTDB_RULE_BINDINGS,
@@ -1116,8 +1110,6 @@ static char *up_index_reason(femu_slice_t source, const char *path, char fallbac
 #include "femu_cli_reload.inc"
 
 static void up_owned_free(up_owned_t *o) {
-  for (size_t i = 0; i <= FEMU_FIREBASE_JSON_MAX_DATABASES; ++i)
-    femu_arena_destroy(&o->text_files[i].arena);
   femu_arena_destroy(&o->text_arena);
   if (o->has_config) femu_config_destroy(&o->config);
   free(o->firebase_json.databases);
@@ -1524,7 +1516,7 @@ static void up_resume_key(femu_services_t *svc, bool persistent, bool quiet) {
 #endif
 
 /* Declares the databases `firebase.json` names in the services before anything is served. */
-static int up_load_index_file(femu_server_t *srv, up_owned_t *owner, size_t slot, uint8_t digest[32], const char *database, const char *path) {
+static int up_load_index_file(femu_server_t *srv, size_t slot, uint8_t digest[32], const char *database, const char *path) {
   char fallback[UP_REASON_CAP];
   char *text = read_regular_config(path, NULL, FEMU_CONFIG_MAX_BYTES);
   if (text == NULL) {
@@ -1536,7 +1528,7 @@ static int up_load_index_file(femu_server_t *srv, up_owned_t *owner, size_t slot
   femu_slice_t source = femu_slice_from_cstr(text);
   size_t cap;
   char *err = up_index_reason(source, path, fallback, &cap);
-  int status = up_configure_indexes(&srv->services, owner, slot, database, source, path, err, cap);
+  int status = up_configure_indexes(&srv->services, database, source, path, err, cap);
   if (status) {
     fputs("error: ", stderr);
     size_t prefix = strlen(path);
@@ -1632,7 +1624,7 @@ static int up_declare_firebase_json(femu_server_t *srv, up_owned_t *o, const cha
   bool has_default_file = def != NULL && def->indexes[0] != '\0';
   bool configured = o->has_config && o->config.firestore_index_file[0] != '\0';
   if (femu_ui_use_config_index(configured, has_default_file)) {
-    int status = up_load_index_file(srv, o, FEMU_FIREBASE_JSON_MAX_DATABASES, o->config_index_digest, "(default)", o->config.firestore_index_file);
+    int status = up_load_index_file(srv, FEMU_FIREBASE_JSON_MAX_DATABASES, o->config_index_digest, "(default)", o->config.firestore_index_file);
     if (status) return status;
     srv->firestore_index_file = o->config.firestore_index_file;
   } else if (has_default_file) {
@@ -1674,7 +1666,7 @@ static int up_declare_firebase_json(femu_server_t *srv, up_owned_t *o, const cha
   for (size_t i = 0U; i < o->firebase_json.database_count; i++) {
     const femu_firebase_json_database_t *db = &o->firebase_json.databases[i];
     if (db->indexes[0] == '\0') continue;
-    int status = up_load_index_file(srv, o, i, o->index_digest[i], db->database, db->indexes);
+    int status = up_load_index_file(srv, i, o->index_digest[i], db->database, db->indexes);
     if (status == -1) {
       if (srv->services.profile.kind == FEMU_PROFILE_STRICT && !*output) {
         femu_diagnostic_line("error: %s: cannot read the index file; create {\"indexes\":[],\"fieldOverrides\":[]} or pass --write-missing-indexes", db->indexes);

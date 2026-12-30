@@ -506,6 +506,7 @@ typedef struct {
   struct femu_rules_snapshot *snap_rules[FEMU_BTREE_MAX_SNAPSHOTS];
   femu_fs_timeline_t *snap_fs_timelines[FEMU_BTREE_MAX_SNAPSHOTS];
   struct femu_fs_admin *snap_fs_admin[FEMU_BTREE_MAX_SNAPSHOTS]; /* the Admin catalog but for the named sessions' projects */
+  struct femu_fs_text_catalog *snap_fs_text[FEMU_BTREE_MAX_SNAPSHOTS]; /* text indexes, likewise */
   uint8_t jwt_secret_buf[32];
   uint8_t wc_resume_key[32];
   femu_slice_t jwt_secret;           /* Per-session 32-byte CSPRNG HS256 signing secret */
@@ -629,6 +630,9 @@ typedef struct femu_fs_text_catalog {
   femu_ref_t refs;
   femu_arena_t arena;
   femu_json_val_t catalog;
+  struct femu_text_build *builds; /* One per entry (`femu_text_catalog.h`) */
+  uint64_t generation;            /* The last build generation given out */
+  uint64_t file_loads;            /* How many times an index file was read into the catalog */
 } femu_fs_text_catalog_t;
 
 femu_fs_text_catalog_t *femu_fs_text_catalog_retain(femu_fs_text_catalog_t *cat);

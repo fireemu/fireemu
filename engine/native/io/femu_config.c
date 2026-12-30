@@ -404,7 +404,7 @@ static const char *text_definition(const femu_json_val_t *entry, femu_arena_t *a
   if (!text_choice(member(idx, "queryScope"), TEXT_ARGS("COLLECTION", "COLLECTION_GROUP"))) return "unsupported queryScope";
   if (!text_choice(member(idx, "apiScope"), TEXT_ARGS("ANY_API", "DATASTORE_MODE_API", "MONGODB_COMPATIBLE_API"))) return "unsupported apiScope";
   const femu_json_val_t *fields = member(idx, "fields");
-  femu_slice_t paths[25];
+  femu_slice_t paths[FEMU_TEXT_INDEX_MAX_FIELDS];
   if (!fields || fields->kind != FEMU_JSON_ARRAY || !femu_config_u64_within(fields->u.array_val.count, 1U, COUNT_OF(paths)))
     return "index.fields must contain 1 to 25 fields";
   for (size_t i = 0; i < fields->u.array_val.count; i++) {
@@ -537,38 +537,59 @@ const char *femu_config_file_text_indexes(femu_slice_t source, femu_slice_t proj
   return NULL;
 }
 
+const char *femu_config_text_entries(const femu_json_val_t *entries, size_t count, size_t first, femu_arena_t *arena,
+                                     size_t *at) {
+  *at = SIZE_MAX;
+  bool failed_before = arena->allocation_failed;
+  arena->allocation_failed = false;
+  const char *why = NULL;
+  text_identity_t *ids = femu_arena_calloc(arena, count, sizeof(*ids));
+  for (size_t i = 0; ids && i < count && !why; i++) {
+    const femu_json_val_t *index = member(&entries[i], "index");
+    if (i < first) {
+      if (!text_identity(member(index ? index : &entries[i], "name"), &ids[i])) why = "invalid index.name";
+      continue;
+    }
+    *at = i;
+    why = text_definition(&entries[i], arena, &ids[i]);
+    size_t in_database = 1;
+    for (size_t j = 0; j < i && !why; j++) {
+      if (!femu_config_same(ids[i].scope.ptr, ids[i].scope.len, ids[j].scope.ptr, ids[j].scope.len)) continue;
+      if (femu_config_same(ids[i].id.ptr, ids[i].id.len, ids[j].id.ptr, ids[j].id.len)) why = "duplicate text index id";
+      else if (!femu_config_u64_within(++in_database, 1U, FEMU_FS_MAX_COMPOSITE_INDEXES)) why = "more than 8192 text indexes";
+    }
+  }
+  bool out_of_memory = arena->allocation_failed;
+  arena->allocation_failed = failed_before || out_of_memory;
+  if (out_of_memory) {
+    *at = SIZE_MAX;
+    return "out of memory";
+  }
+  return why;
+}
+
 const char *femu_config_text_indexes(femu_slice_t json, femu_arena_t *arena, const femu_json_val_t **out) {
   femu_json_val_t root;
   *out = NULL;
-  if (femu_json_parse(json, arena, &root) != FEMU_JSON_OK) return "invalid JSON";
+  femu_json_err_t parsed = femu_json_parse(json, arena, &root);
+  if (parsed != FEMU_JSON_OK) return parsed == FEMU_JSON_ERR_OOM ? "out of memory" : "invalid JSON";
   char nul_path[64];
   if (femu_config_nul_at(&root, nul_path, sizeof(nul_path), 0U)) return "the file has a text with U+0000";
   const femu_json_val_t *version = member(&root, "schemaVersion"), *entries = member(&root, "indexes");
-  if (!version || version->kind != FEMU_JSON_INT64 || version->u.int64_val != 1) return "schemaVersion 1 is required";
+  if (!version || version->kind != FEMU_JSON_INT64 || !femu_config_i64_within(version->u.int64_val, 1, 1)) return "schemaVersion 1 is required";
   if (!entries || entries->kind != FEMU_JSON_ARRAY) return "indexes must be an array";
-  size_t count = entries->u.array_val.count;
-  text_identity_t *ids = femu_arena_calloc(arena, count, sizeof(*ids));
-  if (count && !ids) return "out of memory";
-  for (size_t i = 0; i < count; i++) {
-    const char *why = text_definition(&entries->u.array_val.items[i], arena, &ids[i]);
-    if (why) {
-      int need = snprintf(NULL, 0, "indexes[%zu]: %s", i, why);
-      char *msg = need > 0 ? femu_arena_alloc(arena, (size_t)need + 1U) : NULL;
-      if (msg) {
-        snprintf(msg, (size_t)need + 1U, "indexes[%zu]: %s", i, why);
-        return msg;
-      }
-      return why;
-    }
-    size_t in_database = 1;
-    for (size_t j = 0; j < i; j++) {
-      if (!femu_config_same(ids[i].scope.ptr, ids[i].scope.len, ids[j].scope.ptr, ids[j].scope.len)) continue;
-      if (femu_config_same(ids[i].id.ptr, ids[i].id.len, ids[j].id.ptr, ids[j].id.len)) return "duplicate text index id";
-      if (!femu_config_u64_within(++in_database, 1U, FEMU_FS_MAX_COMPOSITE_INDEXES)) return "more than 8192 text indexes";
-    }
+  size_t at;
+  const char *why = femu_config_text_entries(entries->u.array_val.items, entries->u.array_val.count, 0U, arena, &at);
+  if (!why) {
+    *out = entries;
+    return NULL;
   }
-  *out = entries;
-  return NULL;
+  if (at == SIZE_MAX) return why;
+  int need = snprintf(NULL, 0, "indexes[%zu]: %s", at, why);
+  char *msg = need > 0 ? femu_arena_alloc(arena, (size_t)need + 1U) : NULL;
+  if (!msg) return why;
+  snprintf(msg, (size_t)need + 1U, "indexes[%zu]: %s", at, why);
+  return msg;
 }
 
 const char *femu_config_load_text_indexes(const femu_config_t *cfg, femu_arena_t *arena, const femu_json_val_t **out,

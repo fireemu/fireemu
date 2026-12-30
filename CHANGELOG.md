@@ -8,6 +8,11 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+### Added
+
+- **Compressed gRPC Requests**: Accepted `grpc-encoding: gzip` request messages on unary and streaming calls, with the decompressed size held to the 11 MiB Firestore request limit. Unsupported or repeated `grpc-encoding` headers are refused with `UNIMPLEMENTED`, and running out of memory is reported apart from exceeding the limit.
+- **Session Control API for Text Indexes**: Added `/v1/sessions/{session}/firestore/text-indexes` to create, load, list, read and delete Enterprise text indexes and to drive their builds (`:failBuild`, `:repair`, `:advanceBackfill`, `:completeBackfill`). Definitions and build state follow the session's reset, snapshots and deletion and outlive edits of `firestore.indexFile`, and a duplicate definition is reported in `warnings`.
+
 ## [1.5.0] - 2026-12-29
 
 ### Added

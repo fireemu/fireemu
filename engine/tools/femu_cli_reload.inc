@@ -2,6 +2,7 @@
 #include "femu_cli_reload.h"
 #include "femu_cli_watch_policy.h"
 #include "femu_serde_json.h"
+#include "femu_text_catalog.h"
 
 static bool up_install_indexes(femu_services_t *svc, femu_slice_t db, femu_slice_t source, const char *path,
                                char *reason, size_t cap) {
@@ -18,81 +19,48 @@ static bool up_install_indexes(femu_services_t *svc, femu_slice_t db, femu_slice
   return true;
 }
 
-/* Prepare the complete text catalog before touching the admin state. The publication below
- * cannot fail and runs between requests. Other databases retain their own generation arenas. */
-static int up_configure_indexes(femu_services_t *svc, up_owned_t *owner, size_t slot, const char *database,
-                                 femu_slice_t source, const char *path, char *reason, size_t cap) {
+/* Prepare the complete text catalog before touching the admin state. The publication cannot fail and runs between
+ * requests. Definitions of the control API and of the other files keep their builds. A live Test World keeps the catalog
+ * it started with. */
+static int up_configure_indexes(femu_services_t *svc, const char *database, femu_slice_t source, const char *path,
+                                char *reason, size_t cap) {
   femu_slice_t db = femu_slice_from_cstr(database);
   if (!svc->profile.firestore_enterprise)
     return up_install_indexes(svc, db, source, path, reason, cap) ? 0 : 1;
-  up_text_file_t next = {0};
+  femu_arena_t arena = {0};
+  femu_json_val_t entries;
+  femu_fs_text_catalog_t *next = NULL;
+  size_t skipped = 0;
   char diagnostic[128] = {0};
   const char *why = "out of memory";
-  if (femu_arena_init(&next.arena, 65536U))
+  if (femu_arena_init(&arena, 65536U)) {
     why = femu_config_file_text_indexes(source, svc->project_id, database, svc->profile.production_exact,
-                                        &next.arena, &next.entries, diagnostic);
-  const femu_json_val_t *parts[FEMU_FIREBASE_JSON_MAX_DATABASES + 2U] = {owner->text_indexes};
-  size_t count = owner->text_indexes ? owner->text_indexes->u.array_val.count : 0;
-  for (size_t i = 0; i <= FEMU_FIREBASE_JSON_MAX_DATABASES; ++i) {
-    parts[i + 1U] = i == slot ? &next.entries : &owner->text_files[i].entries;
-    size_t total;
-    if (!cli_catalog_total(count, parts[i + 1U]->u.array_val.count, SIZE_MAX / sizeof(femu_json_val_t), &total)) {
-      if (!why) why = "out of memory";
-      break;
+                                        &arena, &entries, diagnostic);
+    static const char *const refusals[] = {NULL, "out of memory",
+                                           "a text index ID is already defined, or the database holds too many text indexes"};
+    if (!why) {
+      bool prepared = femu_text_catalog_prepare_reload(svc, svc->project_id, db, &entries, &next, &skipped);
+      why = refusals[text_reload_refusal(prepared, skipped != 0U, svc->profile.production_exact)];
     }
-    count = total;
   }
-  femu_json_val_t *items = !why && count ? femu_arena_calloc(&next.arena, count, sizeof(*items)) : NULL;
-  if (!why && count && !items) why = "out of memory";
+  int status = 0;
   if (why) {
     if (diagnostic[0]) snprintf(reason, cap, "%s", why);
     else snprintf(reason, cap, "%s: %s", path, why);
-    femu_arena_destroy(&next.arena);
-    return diagnostic[0] ? 1 : 2;
+    status = diagnostic[0] ? 1 : 2;
+  } else if (!up_install_indexes(svc, db, source, path, reason, cap)) status = 1;
+  femu_arena_destroy(&arena);
+  if (status) {
+    femu_fs_text_catalog_release(next);
+    return status;
   }
-  size_t offset = 0;
-  for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); ++i) {
-    if (!parts[i] || !parts[i]->u.array_val.count) continue;
-    memcpy(items + offset, parts[i]->u.array_val.items, parts[i]->u.array_val.count * sizeof(*items));
-    offset += parts[i]->u.array_val.count;
+  femu_text_catalog_publish(svc, next);
+  if (skipped) {
+    fputs("note: ", stderr);
+    femu_diagnostic_text(stderr, path);
+    fprintf(stderr, ": skipped %zu text %s whose ID the control API already defined, or beyond the database's limit\n", skipped,
+            skipped == 1 ? "index" : "indexes");
   }
-  /* Publish an immutable, self-contained reference-counted catalog snapshot so live Test Worlds
-   * retain their own generation without UAF when the parent reloads an index file. */
-  femu_json_val_t tmp_catalog = {.kind = FEMU_JSON_ARRAY, .u.array_val = {items, count}};
-  femu_fs_text_catalog_t *cat = calloc(1U, sizeof(*cat));
-  bool cat_ok = false;
-  if (cat != NULL && femu_arena_init(&cat->arena, 65536U)) {
-    femu_ref_init(&cat->refs, 1U);
-    if (count == 0U) {
-      cat->catalog = (femu_json_val_t){.kind = FEMU_JSON_ARRAY, .u.array_val = {NULL, 0U}};
-      cat_ok = true;
-    } else {
-      femu_slice_t serialized = {0};
-      cat_ok = femu_json_write(&tmp_catalog, &cat->arena, &serialized) == FEMU_JSON_OK &&
-               femu_json_parse(serialized, &cat->arena, &cat->catalog) == FEMU_JSON_OK;
-    }
-  }
-  if (!cat_ok) {
-    if (cat != NULL) {
-      femu_arena_destroy(&cat->arena);
-      free(cat);
-    }
-    snprintf(reason, cap, "%s: out of memory", path);
-    femu_arena_destroy(&next.arena);
-    return 2;
-  }
-  if (!up_install_indexes(svc, db, source, path, reason, cap)) {
-    femu_fs_text_catalog_release(cat);
-    femu_arena_destroy(&next.arena);
-    return 1;
-  }
-  femu_arena_destroy(&owner->text_files[slot].arena);
-  owner->text_files[slot] = next;
-  owner->catalog = cat->catalog;
-  femu_fs_text_catalog_t *prev_cat = svc->fs_text_catalog;
-  svc->fs_text_catalog = cat;
-  svc->fs_text_indexes = &cat->catalog;
-  femu_fs_text_catalog_release(prev_cat);
   return 0;
 }
 
@@ -103,8 +71,6 @@ typedef struct {
   const char *database;
   femu_cel_ruleset_t **target;
   watch_kind_t kind;
-  up_owned_t *owner;
-  size_t slot;
   bool confirming;
   struct timespec candidate_time;
   off_t candidate_length;
@@ -137,7 +103,7 @@ static bool up_apply_watch(femu_server_t *srv, up_watch_t *watch, femu_slice_t s
       snprintf(reason, cap, "%s: %s", watch->path, detail);
       return false;
     }
-    return up_configure_indexes(svc, watch->owner, watch->slot, watch->database, source, watch->path, reason, cap) == 0;
+    return up_configure_indexes(svc, watch->database, source, watch->path, reason, cap) == 0;
   }
   uint32_t line = 0, column = 0;
   bool production = svc->profile.lone_surrogates == FEMU_LONE_SURROGATES_PRODUCTION;
@@ -260,13 +226,12 @@ static int up_run_watched(femu_server_t *srv, const femu_server_config_t *cfg, u
     }
   }
   if (!cfg->firestore_disabled) {
-    size_t default_slot = FEMU_FIREBASE_JSON_MAX_DATABASES;
     const uint8_t *index_digest = owned->config_index_digest;
     const char *rules = owned->config.rules_source;
     for (size_t i = 0; i < fb->database_count; ++i) {
       const femu_firebase_json_database_t *db = &fb->databases[i];
       if (strcmp(db->database, "(default)") == 0) {
-        if (*db->indexes) { default_slot = i; index_digest = owned->index_digest[i]; }
+        if (*db->indexes) index_digest = owned->index_digest[i];
         if (*db->rules) rules = db->rules;
         continue;
       }
@@ -275,7 +240,7 @@ static int up_run_watched(femu_server_t *srv, const femu_server_config_t *cfg, u
         memcpy(files[count++].digest, owned->database_digest[i], 32U);
       }
       if (*db->indexes) {
-        files[count] = (up_watch_t){.path = db->indexes, .database = db->database, .kind = WATCH_INDEX, .owner = owned, .slot = i};
+        files[count] = (up_watch_t){.path = db->indexes, .database = db->database, .kind = WATCH_INDEX};
         memcpy(files[count++].digest, owned->index_digest[i], 32U);
       }
     }
@@ -284,7 +249,7 @@ static int up_run_watched(femu_server_t *srv, const femu_server_config_t *cfg, u
       femu_sha256(cfg->firestore_rules, files[count++].digest);
     }
     if (srv->firestore_index_file) {
-      files[count] = (up_watch_t){.path = srv->firestore_index_file, .database = "(default)", .kind = WATCH_INDEX, .owner = owned, .slot = default_slot};
+      files[count] = (up_watch_t){.path = srv->firestore_index_file, .database = "(default)", .kind = WATCH_INDEX};
       memcpy(files[count++].digest, index_digest, 32U);
     }
   }

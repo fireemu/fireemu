@@ -3,6 +3,10 @@
 #include "femu_wire.h"
 #include "femu_wire_emit.h"
 
+#if !defined(C2PULSE) && !defined(FEMU_NO_ZLIB)
+#include <zlib.h>
+#endif
+
 /* --- C-with-PAL Verified Input Canonicalization & Wire Header Kernels --- */
 
 /* RFC 9112 section 3.2.2. Slot zero is Host, slot one is the absolute URI authority. */
@@ -3017,6 +3021,82 @@ femu_wire_err_t femu_grpc_parse_message(femu_slice_t buf,
   return FEMU_WIRE_OK;
 }
 
+/* Judges the message at the head of `buf` without inflating it, so a stream can wait for the rest of it, or refuse it,
+ * before it acts on the message. `*wire` is the payload's length on the wire. */
+femu_wire_err_t femu_grpc_frame(femu_slice_t buf, uint8_t encoding, uint32_t *wire) {
+  if (!wire || (buf.len && !buf.ptr)) return FEMU_WIRE_ERR_INVALID_INPUT;
+  *wire = 0U;
+  if (encoding >= FEMU_ENCODING_UNKNOWN) return FEMU_WIRE_ERR_ENCODING;
+  if (!grpc_encoded_frame(buf.len, buf.len ? buf.ptr[0] : 0U, encoding)) {
+    femu_slice_t payload;
+    size_t consumed;
+    femu_wire_err_t e = femu_grpc_parse_message(buf, &payload, &consumed);
+    *wire = (uint32_t)payload.len;
+    return e;
+  }
+  /* Reuse the verified length decoder without modifying the stream (a held write can retry). */
+  uint8_t header[5] = {0};
+  memcpy(header + 1, buf.ptr + 1, 4U);
+  uint32_t next = 0U;
+  if (FemuWireSpec_grpc_read_frame_header(header, 5U, 0U, 5U, wire, &next) != 0U) return FEMU_WIRE_ERR_PAYLOAD_TOO_LARGE;
+  return *wire > buf.len - 5U ? FEMU_WIRE_NEED_MORE : FEMU_WIRE_OK;
+}
+
+femu_wire_err_t femu_grpc_decode(femu_slice_t buf, uint8_t encoding, femu_arena_t *arena,
+                                 femu_slice_t *out, size_t *consumed) {
+  if (!out || !consumed) return FEMU_WIRE_ERR_INVALID_INPUT;
+  *out = (femu_slice_t){0};
+  *consumed = 0U;
+  uint32_t len;
+  femu_wire_err_t head = femu_grpc_frame(buf, encoding, &len);
+  if (head != FEMU_WIRE_OK) return head;
+  if (!grpc_encoded_frame(buf.len, buf.ptr[0], encoding)) {
+    *out = femu_slice_from_bytes(buf.ptr + 5U, len);
+    *consumed = 5U + (size_t)len;
+    return FEMU_WIRE_OK;
+  }
+  if (!arena) return FEMU_WIRE_ERR_INVALID_INPUT;
+#ifdef FEMU_NO_ZLIB
+  return FEMU_WIRE_ERR_ENCODING;
+#else
+  _Static_assert(Z_BUF_ERROR == -5 && Z_OK == 0, "grpc_inflate_more reads zlib's codes.");
+  z_stream zs = {0};
+  zs.next_in = (Bytef *)(uintptr_t)(buf.ptr + 5U);
+  zs.avail_in = len;
+  if (inflateInit2(&zs, 16 + MAX_WBITS) != Z_OK) return FEMU_WIRE_ERR_OOM;
+  /* A probe byte distinguishes exact fits from overflow. Never allocate based on ISIZE. */
+  const unsigned cap = FEMU_FIRESTORE_MAX_REQUEST_BYTES + 1U;
+  unsigned room = 8192U;
+  uint8_t *dst = femu_arena_alloc(arena, room);
+  int rc = Z_MEM_ERROR;
+  if (dst) {
+    zs.next_out = dst;
+    zs.avail_out = room;
+    rc = inflate(&zs, Z_FINISH);
+    if (grpc_inflate_more(rc, zs.avail_out)) {
+      uint8_t *large = femu_arena_alloc(arena, cap);
+      rc = Z_MEM_ERROR;
+      if (large) {
+        memcpy(large, dst, room);
+        dst = large;
+        zs.next_out = large + room;
+        zs.avail_out = cap - room;
+        rc = inflate(&zs, Z_FINISH);
+      }
+    }
+  }
+  uint8_t result = grpc_inflate_result(zs.total_out, cap - 1U, rc == Z_STREAM_END, zs.avail_in);
+  size_t size = zs.total_out;
+  inflateEnd(&zs);
+  if (rc == Z_MEM_ERROR) return FEMU_WIRE_ERR_OOM;
+  if (result == 8U) return FEMU_WIRE_ERR_INFLATED_LIMIT;
+  if (result != 0U) return FEMU_WIRE_ERR_GZIP;
+  *out = femu_slice_from_bytes(dst, size);
+  *consumed = 5U + (size_t)len;
+  return FEMU_WIRE_OK;
+#endif
+}
+
 static bool grpc_encode_message(femu_slice_t msg, bool tonic,
                                       femu_arena_t *arena,
                                       femu_slice_t *out_encoded) {
@@ -3336,8 +3416,9 @@ static femu_wire_err_t record_h2_header(femu_h2_req_headers_t *out,
     }
     return FEMU_WIRE_OK;
   }
-  if (!out->grpc_encoding.ptr && kind == 12U) {
-    out->grpc_encoding = val;
+  if (kind == 12U) {
+    if (!out->grpc_encoding.ptr) out->grpc_encoding = val;
+    out->grpc_encoding_count += 1U;
   }
   if (kind == 13U) {
     out->content_type = val;
@@ -3519,7 +3600,12 @@ static size_t hpack_write_literal_without_index(uint8_t *dst, femu_slice_t name,
 /* The field block every gRPC response starts with: `:status: 200` (static index 8) and `content-type: application/grpc`
  * as a literal without indexing (static index 31). */
 static const uint8_t kGrpcInitialBlock[] = {0x88U, 0x0FU, 0x10U, 16U,  'a', 'p', 'p', 'l', 'i', 'c',
-                                            'a',   't',   'i',   'o', 'n', '/', 'g', 'r', 'p', 'c'};
+                                            'a',   't',   'i',   'o', 'n', '/', 'g', 'r', 'p', 'c',
+#ifndef FEMU_NO_ZLIB
+    0U, 20U, 'g','r','p','c','-','a','c','c','e','p','t','-','e','n','c','o','d','i','n','g',
+    13U, 'i','d','e','n','t','i','t','y',',','g','z','i','p',
+#endif
+};
 
 static bool grpc_encode_unary_response(femu_arena_t *arena,
                                      uint32_t stream_id,
@@ -3641,7 +3727,7 @@ bool femu_grpc_encode_response_headers_with_metadata(femu_arena_t *arena,
   if (arena == NULL || out_frame == NULL || !wire_reply_stream_ok(stream_id)) {
     return false;
   }
-  size_t cap = 64U;
+  size_t cap = 9U + sizeof(kGrpcInitialBlock);
   for (size_t i = 0U; i < header_count; i++) {
     if (!femu_bytes_budget_fits(headers[i].name.len, headers[i].value.len, cap, SIZE_MAX / 2U)) return false;
     cap += 24U + headers[i].name.len + headers[i].value.len;

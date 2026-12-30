@@ -22,6 +22,7 @@
 #include "femu_session_registry.h"
 #include "femu_fault_plan.h"
 #include "femu_rtdb_rest.h"
+#include "femu_text_catalog.h"
 #endif
 
 typedef struct femu_session_snap {
@@ -38,6 +39,7 @@ typedef struct femu_session_snap {
   struct femu_ps_scope_snapshot *pubsub;
   struct femu_rtdb_snapshot *rtdb;
   struct femu_fs_admin *fs_admin; /* databases, indexes, field configuration and TTL policies */
+  struct femu_fs_text_catalog *fs_text;
 } femu_session_snap_t;
 
 femu_slice_t femu_session_snap_name(const femu_session_snap_t *snap)
@@ -100,6 +102,7 @@ static void snap_free(femu_session_snap_t *snap) {
   femu_ps_scope_snapshot_free(snap->pubsub);
   femu_rtdb_snapshot_destroy(snap->rtdb);
   femu_fs_admin_destroy(snap->fs_admin);
+  femu_fs_text_catalog_release(snap->fs_text);
   free(snap);
 }
 
@@ -420,12 +423,16 @@ uint16_t femu_session_scope_reset(femu_services_t *svc, femu_session_registry_t 
   femu_slice_t project;
   uint16_t st = scope_project(reg, session, &project);
   if (st != 200U) return st;
-  femu_appcheck_project_restore_t *appcheck;
-  if (!femu_appcheck_prepare_session_transition(svc->appcheck, project, &appcheck)) return 500U;
-  if (!scope_put_back(svc, reg, project, SCOPE_RESET, NULL)) {
+  femu_fs_text_catalog_t *text;
+  if (!femu_text_catalog_prepare_reset(svc, scope_owns_project, &project, &text)) return 500U;
+  femu_appcheck_project_restore_t *appcheck = NULL;
+  if (!femu_appcheck_prepare_session_transition(svc->appcheck, project, &appcheck) ||
+      !scope_put_back(svc, reg, project, SCOPE_RESET, NULL)) {
     femu_appcheck_project_restore_destroy(appcheck);
+    femu_fs_text_catalog_release(text);
     return 500U;
   }
+  femu_text_catalog_publish(svc, text);
   femu_fs_admin_reset(svc->fs_admin, scope_owns_project, &project);
   femu_fs_timeline_replace(svc, &project, NULL, true);
   femu_appcheck_commit_session_refresh(svc->appcheck, appcheck);
@@ -526,6 +533,8 @@ uint16_t femu_session_scope_capture_with_pubsub(femu_services_t *svc, femu_sessi
     ok = snap->fs_admin != NULL;
     if (ok) snap->bytes = scope_bytes_add(snap->bytes, femu_fs_admin_captured_bytes(snap->fs_admin));
   }
+  ok = ok && femu_text_catalog_capture(svc, scope_owns_project, &project, &snap->fs_text);
+  if (ok) snap->bytes = scope_bytes_add(snap->bytes, femu_text_catalog_bytes(snap->fs_text));
   ok = ok && femu_appcheck_capture_project(svc->appcheck, project, &snap->appcheck);
   if (ok) snap->bytes = scope_bytes_add(snap->bytes, femu_appcheck_project_snapshot_bytes(snap->appcheck));
   if (ok && pubsub != NULL) {
@@ -588,13 +597,16 @@ uint16_t femu_session_scope_restore_with_pubsub(femu_services_t *svc, femu_sessi
   }
   femu_fault_plan_t *faults = NULL;
   femu_fs_admin_t *fs_admin = NULL;
+  femu_fs_text_catalog_t *text = NULL;
   rules_snapshot_t *rules = rules_snapshot_prepare(svc, snap->rules, &project);
   if (!rules || (action != SCOPE_NO_PUBSUB && prepared == NULL) || !femu_fault_clone(snap->faults, &faults) ||
       !femu_fs_admin_prepare_restore(svc, snap->fs_admin, project, &fs_admin) ||
+      !femu_text_catalog_prepare_restore(svc, snap->fs_text, scope_owns_project, &project, &text) ||
       !scope_put_back(svc, reg, project, SCOPE_RESTORE, snap->trees)) {
     rules_snapshot_free(rules);
     femu_fault_destroy(faults);
     femu_fs_admin_destroy(fs_admin);
+    femu_fs_text_catalog_release(text);
     femu_fs_timeline_list_destroy(clock);
     femu_appcheck_project_restore_destroy(appcheck);
     femu_ps_scope_restore_free(prepared);
@@ -605,6 +617,7 @@ uint16_t femu_session_scope_restore_with_pubsub(femu_services_t *svc, femu_sessi
   if (prepared != NULL) femu_ps_scope_restore_commit(prepared);
   femu_fault_replace(reg, session, faults);
   femu_fs_admin_commit_restore(svc, project, fs_admin);
+  femu_text_catalog_publish(svc, text);
   femu_fs_timeline_replace(svc, &project, clock, true);
   femu_appcheck_commit_project_restore(svc->appcheck, appcheck);
   /* The prepared table borrows the unaffected entries until this ownership transfer. */
@@ -649,12 +662,17 @@ uint16_t femu_session_scope_remove(femu_services_t *svc, femu_session_registry_t
   femu_slice_t project;
   uint16_t st = scope_project(reg, session, &project);
   if (st != 200U) return st;
-  femu_appcheck_project_restore_t *appcheck;
-  if (!femu_appcheck_prepare_session_transition(svc->appcheck, project, &appcheck)) return 500U;
-  if (!scope_put_back(svc, reg, project, SCOPE_REMOVE, NULL)) {
+  /* An index file still defines its entries for whoever owns the project next. */
+  femu_fs_text_catalog_t *text;
+  if (!femu_text_catalog_prepare_reset(svc, scope_owns_project, &project, &text)) return 500U;
+  femu_appcheck_project_restore_t *appcheck = NULL;
+  if (!femu_appcheck_prepare_session_transition(svc->appcheck, project, &appcheck) ||
+      !scope_put_back(svc, reg, project, SCOPE_REMOVE, NULL)) {
     femu_appcheck_project_restore_destroy(appcheck);
+    femu_fs_text_catalog_release(text);
     return 500U;
   }
+  femu_text_catalog_publish(svc, text);
   femu_fs_admin_reset(svc->fs_admin, scope_owns_project, &project);
   femu_fs_timeline_replace(svc, &project, NULL, false);
   femu_appcheck_commit_project_restore(svc->appcheck, appcheck);

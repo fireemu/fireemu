@@ -40,6 +40,7 @@ femu_timestamp_t femu_services_i128_to_ts(femu_i128_t now)
 #include "femu_services_internal.h"
 #include "femu_svc_history.h"
 #include "femu_svc_snapshot.h"
+#include "femu_text_catalog.h"
 #include "femu_svc_bytes.h"
 #include "femu_svc_json.h"
 #include "femu_svc_scalar.h"
@@ -1281,6 +1282,8 @@ void femu_services_destroy(femu_services_t *svc) {
     svc->snap_rules[i] = NULL;
     femu_fs_admin_destroy(svc->snap_fs_admin[i]);
     svc->snap_fs_admin[i] = NULL;
+    femu_fs_text_catalog_release(svc->snap_fs_text[i]);
+    svc->snap_fs_text[i] = NULL;
   }
   femu_btree_destroy(&svc->auth_store);
   femu_btree_destroy(&svc->fs_noted_databases);
@@ -1346,9 +1349,12 @@ femu_store_err_t femu_services_checkpoint(femu_services_t *svc, femu_slice_t nam
   bool has_storage = has_timeline && femu_session_scope_stage_default(svc, FEMU_SESSION_TREE_STORAGE, &svc->storage_store, &storage);
   rules_snapshot_t *rules = has_storage ? rules_snapshot_prepare(svc, NULL, NULL) : NULL;
   femu_fs_admin_t *admin = rules ? femu_fs_admin_capture_where(svc->fs_admin, femu_session_default_owns, svc) : NULL;
-  bool has_tokens = admin && femu_appcheck_capture_dynamic_tokens(svc->appcheck, (size_t)slot);
+  femu_fs_text_catalog_t *text = NULL;
+  bool has_text = admin && femu_text_catalog_capture(svc, femu_session_default_owns, svc, &text);
+  bool has_tokens = has_text && femu_appcheck_capture_dynamic_tokens(svc->appcheck, (size_t)slot);
   uint32_t release;
   if (!femu_svc_capture_ready(has_timeline, has_storage, has_tokens, &release)) {
+    femu_fs_text_catalog_release(text);
     femu_fs_admin_destroy(admin);
     rules_snapshot_free(rules);
     if (release == 2U) femu_btree_destroy(&storage);
@@ -1372,6 +1378,8 @@ femu_store_err_t femu_services_checkpoint(femu_services_t *svc, femu_slice_t nam
   svc->snap_rules[slot] = rules;
   femu_fs_admin_destroy(svc->snap_fs_admin[slot]);
   svc->snap_fs_admin[slot] = admin;
+  femu_fs_text_catalog_release(svc->snap_fs_text[slot]);
+  svc->snap_fs_text[slot] = text;
   return FEMU_STORE_OK;
 }
 
@@ -1438,9 +1446,11 @@ femu_store_err_t femu_services_restore(femu_services_t *svc, femu_slice_t name, 
   femu_fs_timeline_t *restored = NULL;
   rules_snapshot_t *rules = has_named && !fs_fail_allocation(19) ? rules_snapshot_prepare(svc, svc->snap_rules[slot], NULL) : NULL;
   femu_fs_admin_t *admin = NULL;
+  femu_fs_text_catalog_t *text = NULL;
   /* Named sessions keep their Admin rows. App Check allocates before swapping and is the last fallible step. */
   bool has_history = rules && fs_timeline_copy_list(svc, NULL, svc->snap_fs_timelines[slot], &restored) &&
-                     femu_fs_admin_prepare_restore_where(svc, svc->snap_fs_admin[slot], femu_session_default_owns, svc, &admin);
+                     femu_fs_admin_prepare_restore_where(svc, svc->snap_fs_admin[slot], femu_session_default_owns, svc, &admin) &&
+                     femu_text_catalog_prepare_restore(svc, svc->snap_fs_text[slot], femu_session_default_owns, svc, &text);
   femu_cow_btree_t *staged = clock ? clock->staged : NULL;
   if (has_history && staged) {
     for (femu_fs_timeline_t *db = restored; db; db = db->next) {
@@ -1461,6 +1471,7 @@ femu_store_err_t femu_services_restore(femu_services_t *svc, femu_slice_t name, 
   uint32_t release;
   femu_store_err_t status = femu_svc_restore_status(has_auth, has_storage, has_named, ready, &release);
   if (status != FEMU_STORE_OK) {
+    femu_fs_text_catalog_release(text);
     femu_fs_admin_destroy(admin);
     femu_fs_timeline_list_destroy(restored);
     rules_snapshot_free(rules);
@@ -1512,6 +1523,7 @@ femu_store_err_t femu_services_restore(femu_services_t *svc, femu_slice_t name, 
     }
   }
   femu_fs_admin_commit_restore_where(svc, femu_session_default_owns, svc, admin);
+  femu_text_catalog_publish(svc, text);
   femu_services_bump_incarnation(svc);
   femu_appcheck_rotate_epochs(svc->appcheck); /* Tokens issued before a restore stop verifying */
   femu_oidc_used_forget_daemon(svc->oidc_used); /* As for a reset (`restore_into` binds the live generation) */
@@ -1530,6 +1542,8 @@ femu_store_err_t femu_services_delete_checkpoint(femu_services_t *svc, femu_slic
     svc->snap_rules[slot] = NULL;
     femu_fs_admin_destroy(svc->snap_fs_admin[slot]);
     svc->snap_fs_admin[slot] = NULL;
+    femu_fs_text_catalog_release(svc->snap_fs_text[slot]);
+    svc->snap_fs_text[slot] = NULL;
     femu_appcheck_drop_dynamic_tokens_capture(svc->appcheck, (size_t)slot);
   }
   (void)femu_btree_delete_checkpoint(&svc->auth_store, name);
@@ -1572,15 +1586,19 @@ bool femu_services_reset_all(femu_services_t *svc) {
   /* Their Auth stores are their rows' (`femu_sessions_auth_store`) and are not in the daemon's tree. */
   bool has_named = femu_session_scope_carry_named(svc, FEMU_SESSION_TREE_STORAGE, &svc->storage_store, &storage_next);
   femu_appcheck_pending_epoch_t *appcheck = NULL;
-  bool has_epoch = has_named && femu_appcheck_prepare_scoped_reset(svc->appcheck, appcheck_default_reset_includes, svc, &appcheck);
+  femu_fs_text_catalog_t *text = NULL;
+  bool has_epoch = has_named && femu_text_catalog_prepare_reset(svc, femu_session_default_owns, svc, &text) &&
+                   femu_appcheck_prepare_scoped_reset(svc->appcheck, appcheck_default_reset_includes, svc, &appcheck);
   uint32_t release;
   if (femu_svc_restore_status(true, true, has_named, has_epoch, &release) != FEMU_STORE_OK) {
+    femu_fs_text_catalog_release(text);
     if (release) femu_btree_destroy(&auth_next);
     if (release == 2U) femu_btree_destroy(&storage_next);
     return false;
   }
   /* The reference's session reset forgets the Admin catalog's databases, indexes and operations (`catalog.rs` `reset`). */
   femu_fs_admin_reset(svc->fs_admin, femu_session_default_owns, svc);
+  femu_text_catalog_publish(svc, text);
   for (size_t i = 0U; i < FEMU_BTREE_MAX_SNAPSHOTS; i++) {
     svc->snap_valid[i] = false;
     svc->snap_name_len[i] = 0U;
@@ -1590,6 +1608,8 @@ bool femu_services_reset_all(femu_services_t *svc) {
     svc->snap_rules[i] = NULL;
     femu_fs_admin_destroy(svc->snap_fs_admin[i]);
     svc->snap_fs_admin[i] = NULL;
+    femu_fs_text_catalog_release(svc->snap_fs_text[i]);
+    svc->snap_fs_text[i] = NULL;
     femu_appcheck_drop_dynamic_tokens_capture(svc->appcheck, i); /* The dynamic tokens themselves survive a reset */
     uint32_t targets = femu_svc_reset_targets(svc->auth_store.snapshots[i].valid, svc->storage_store.snapshots[i].valid);
     if (targets & 1U) {

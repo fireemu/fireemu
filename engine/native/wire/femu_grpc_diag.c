@@ -77,6 +77,8 @@ femu_grpc_diag_t femu_grpc_diagnose(femu_slice_t body, const char *encoding, boo
     d.flag = body.len ? body.ptr[0] : 0U;
     d.declared = body.len >= 5U ? FemuWireSpec_pack_be32(body.ptr[1], body.ptr[2], body.ptr[3], body.ptr[4]) : 0U;
     d.received = body.len - d.header_bytes;
+    /* This diagnostic reproduces the baseline tonic server without negotiated compression.
+     * The live transport negotiates its codecs before requesting a rejection diagnostic. */
     if (encoding && strcmp(encoding, "identity") != 0) {
       d.cause = FEMU_GRPC_DIAG_ENCODING;
       return d;
