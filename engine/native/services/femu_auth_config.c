@@ -2585,6 +2585,63 @@ typedef struct {
   auth_mfa_config_t mfa;
 } cfg_sources_t;
 
+static const femu_json_val_t *cfg_strict_blocking(const femu_services_t *svc, femu_arena_t *arena,
+                                                   const femu_json_val_t *doc, femu_slice_t project) {
+  const femu_json_val_t *stored = cj_get(doc, "blockingFunctions");
+  const femu_json_val_t *blocking = cj_obj(arena);
+  if (stored || (svc->on_auth_blocking_policy && !svc->auth_named_project_active)) {
+    static const char *const events[] = {"beforeCreate", "beforeSignIn", "beforeSendEmail", "beforeSendSms"};
+    const femu_json_val_t *triggers = cj_obj(arena);
+    for (uint8_t event = 0; event < CFG_N(events); ++event) {
+      femu_slice_t region, name;
+      if (stored) {
+        const femu_json_val_t *uri = cj_get(cj_get(cj_get(stored, "triggers"), events[event]), "functionUri");
+        if (!uri || uri->kind != FEMU_JSON_STRING) continue;
+        femu_slice_t local = uri->u.str_val;
+        if (project.len > SIZE_MAX - sizeof("fireemu://functions/")) return NULL;
+        size_t start = sizeof("fireemu://functions/") + project.len;
+        if (start >= local.len || !femu_svc_prefix(local.ptr, local.len, (const uint8_t *)"fireemu://functions/",
+                                                   sizeof("fireemu://functions/") - 1U) ||
+            !femu_slice_eq(femu_slice_from_bytes(local.ptr + sizeof("fireemu://functions/") - 1U, project.len), project) ||
+            local.ptr[start - 1U] != '/') continue;
+        size_t slash = femu_svc_find(local.ptr, start, local.len, '/');
+        if (slash == start || slash == local.len || slash + 1U >= local.len) continue;
+        region = femu_slice_from_bytes(local.ptr + start, slash - start);
+        name = femu_slice_from_bytes(local.ptr + slash + 1U, local.len - slash - 1U);
+      } else {
+        const char *r = NULL, *f = NULL;
+        (void)svc->on_auth_blocking_policy(svc->trigger_ctx, event, &r, &f);
+        if (!r || !f) continue;
+        region = CFG_S(r);
+        name = CFG_S(f);
+      }
+      femu_slice_t parts[] = {CFG_S("https://"), region, CFG_S("-"), project, CFG_S(".cloudfunctions.net/"), name};
+      const femu_json_val_t *entry = cj_setc(arena, cj_obj(arena), "functionUri", cj_str(arena, cfg_concat(arena, parts, CFG_N(parts))));
+      char stamp[FEMU_RFC3339_MAX_BYTES];
+      size_t len;
+      const femu_json_val_t *time = cj_get(cj_get(cj_get(stored, "triggers"), events[event]), "updateTime");
+      if (time && time->kind == FEMU_JSON_STRING) entry = cj_setc(arena, entry, "updateTime", time);
+      else if (femu_format_rfc3339(svc->auth_seed_clock_ns, false, stamp, &len) == FEMU_CLOCK_OK)
+        entry = cj_setc(arena, entry, "updateTime", cj_str(arena, femu_svc_arena_dup(arena, femu_slice_from_bytes((const uint8_t *)stamp, len))));
+      triggers = cj_setc(arena, triggers, events[event], entry);
+    }
+    if (!triggers) return NULL;
+    if (triggers->u.object_val.count) blocking = cj_setc(arena, blocking, "triggers", triggers);
+    if (stored) {
+      const femu_json_val_t *forward = cj_get(stored, "forwardInboundCredentials");
+      if (triggers->u.object_val.count || cj_is_obj(forward))
+        blocking = cj_setc(arena, blocking, "forwardInboundCredentials", cj_is_obj(forward) ? cj_without_false(arena, forward) : cj_obj(arena));
+    } else if (triggers->u.object_val.count || svc->profile.auth_blocking_forward_present) {
+      const femu_json_val_t *forward = cj_obj(arena);
+      if (svc->profile.auth_blocking_forward_id_token) forward = cj_setc(arena, forward, "idToken", cj_bool(arena, true));
+      if (svc->profile.auth_blocking_forward_access_token) forward = cj_setc(arena, forward, "accessToken", cj_bool(arena, true));
+      if (svc->profile.auth_blocking_forward_refresh_token) forward = cj_setc(arena, forward, "refreshToken", cj_bool(arena, true));
+      blocking = cj_setc(arena, blocking, "forwardInboundCredentials", forward);
+    }
+  }
+  return arena->allocation_failed ? NULL : blocking;
+}
+
 static const femu_json_val_t *cfg_strict_document(const femu_services_t *svc, femu_arena_t *arena, const cfg_sources_t *src) {
   femu_slice_t project = src->project;
   const femu_json_val_t *doc = src->doc;
@@ -2618,32 +2675,8 @@ static const femu_json_val_t *cfg_strict_document(const femu_services_t *svc, fe
   out = cj_setc(arena, out, "subtype", cj_cstr(arena, "IDENTITY_PLATFORM"));
   out = cj_setc(arena, out, "client", client);
   out = cj_setc(arena, out, "mfa", cfg_mfa_json(arena, &src->mfa));
-  const femu_json_val_t *blocking = cj_obj(arena);
-  if (svc->on_auth_blocking_policy && !svc->auth_named_project_active) {
-    static const char *const events[] = {"beforeCreate", "beforeSignIn", "beforeSendEmail", "beforeSendSms"};
-    const femu_json_val_t *triggers = cj_obj(arena);
-    for (uint8_t event = 0; event < CFG_N(events); ++event) {
-      const char *region = NULL, *name = NULL;
-      (void)svc->on_auth_blocking_policy(svc->trigger_ctx, event, &region, &name);
-      if (!region || !name) continue;
-      femu_slice_t parts[] = {CFG_S("https://"), CFG_S(region), CFG_S("-"), project, CFG_S(".cloudfunctions.net/"), CFG_S(name)};
-      const femu_json_val_t *entry = cj_setc(arena, cj_obj(arena), "functionUri", cj_str(arena, cfg_concat(arena, parts, CFG_N(parts))));
-      char stamp[FEMU_RFC3339_MAX_BYTES];
-      size_t len;
-      if (femu_format_rfc3339(svc->auth_seed_clock_ns, false, stamp, &len) == FEMU_CLOCK_OK)
-        entry = cj_setc(arena, entry, "updateTime", cj_str(arena, femu_svc_arena_dup(arena, femu_slice_from_bytes((const uint8_t *)stamp, len))));
-      triggers = cj_setc(arena, triggers, events[event], entry);
-    }
-    if (!triggers) return NULL;
-    if (triggers->u.object_val.count) blocking = cj_setc(arena, blocking, "triggers", triggers);
-    if (triggers->u.object_val.count || svc->profile.auth_blocking_forward_present) {
-      const femu_json_val_t *forward = cj_obj(arena);
-      if (svc->profile.auth_blocking_forward_id_token) forward = cj_setc(arena, forward, "idToken", cj_bool(arena, true));
-      if (svc->profile.auth_blocking_forward_access_token) forward = cj_setc(arena, forward, "accessToken", cj_bool(arena, true));
-      if (svc->profile.auth_blocking_forward_refresh_token) forward = cj_setc(arena, forward, "refreshToken", cj_bool(arena, true));
-      blocking = cj_setc(arena, blocking, "forwardInboundCredentials", forward);
-    }
-  }
+  const femu_json_val_t *blocking = cfg_strict_blocking(svc, arena, doc, project);
+  if (!blocking) return NULL;
   out = cj_setc(arena, out, "blockingFunctions", blocking);
   out = cj_setc(arena, out, "emailPrivacyConfig",
                 cj_setc(arena, cj_obj(arena), "enableImprovedEmailPrivacy", cj_bool(arena, src->config.improved_email_privacy)));
@@ -2720,7 +2753,8 @@ static const femu_json_val_t *cfg_emulator_document(femu_arena_t *arena, const c
   const femu_json_val_t *sign_in = show.signin ? cfg_sign_in_providers(arena, &s, false, false) : cj_obj(arena);
   sign_in = cj_setc(arena, sign_in, "allowDuplicateEmails", cj_bool(arena, src->config.allow_duplicate_emails));
   const femu_json_val_t *out = cj_setc(arena, cj_obj(arena), "signIn", sign_in);
-  out = cj_setc(arena, out, "blockingFunctions", cj_obj(arena));
+  const femu_json_val_t *blocking = cj_get(doc, "blockingFunctions");
+  out = cj_setc(arena, out, "blockingFunctions", blocking ? blocking : cj_obj(arena));
   out = cj_setc(arena, out, "emailPrivacyConfig",
                 cj_setc(arena, cj_obj(arena), "enableImprovedEmailPrivacy", cj_bool(arena, src->config.improved_email_privacy)));
   if (show.mfa) out = cj_setc(arena, out, "mfa", cfg_mfa_json(arena, &src->mfa));
@@ -2773,6 +2807,7 @@ static bool cfg_reply_value(femu_arena_t *arena,
                             const char **out_reason,
                             const char **out_content_type,
                             femu_slice_t *out_body) {
+  if (!value || arena->allocation_failed) return auth_reply_oom(arena, AUTH_OUT);
   femu_slice_t text = cj_text(arena, value);
   if (text.ptr == NULL) return auth_reply_oom(arena, AUTH_OUT);
   *out_body = text;
@@ -2787,9 +2822,31 @@ static bool cfg_reply_value(femu_arena_t *arena,
 /* The most update mask paths one request may name; past it the request is refused as INVALID_ARGUMENT. */
 #define CFG_MAX_MASK_FIELDS 64U
 
+/* Mask-only schema. Body validation has separate profile rules for triggers and output-only fields. */
+static const cfg_field_t kMaskEvents[] = {
+    {"beforeCreate", "before_create", &kKOpaque, false, NULL},
+    {"beforeSignIn", "before_sign_in", &kKOpaque, false, NULL},
+    {"beforeSendEmail", "before_email_sent", &kKOpaque, false, NULL},
+    {"beforeSendSms", "before_sms_sent", &kKOpaque, false, NULL},
+    {"beforeSendEmail", "before_send_email", &kKOpaque, false, NULL},
+    {"beforeSendSms", "before_send_sms", &kKOpaque, false, NULL},
+};
+static const cfg_kind_t kKMaskEvents = CFG_MSG(kMaskEvents);
+static const cfg_field_t kMaskForward[] = {
+    {"idToken", "id_token", &kKBool, false, NULL},
+    {"accessToken", "access_token", &kKBool, false, NULL},
+    {"refreshToken", "refresh_token", &kKBool, false, NULL},
+};
+static const cfg_kind_t kKMaskForward = CFG_MSG(kMaskForward);
+static const cfg_field_t kMaskBlocking[] = {
+    {"triggers", "triggers", &kKMaskEvents, false, NULL},
+    {"forwardInboundCredentials", "forward_inbound_credentials", &kKMaskForward, false, NULL},
+};
+static const cfg_kind_t kKMaskBlocking = CFG_MSG(kMaskBlocking);
+
 /* `update_mask_with`: the `updateMask` query parameter's fields (named once; each a dotted path of identifiers; a
  * repeated field counted once). `*out_masked` false when the request has none. */
-static bool cfg_update_mask(const femu_qparams_t *qp, femu_slice_t *fields, size_t cap, size_t *out_count, bool *out_masked) {
+static bool cfg_update_mask(femu_arena_t *arena, const cfg_kind_t *schema, const femu_qparams_t *qp, femu_slice_t *fields, size_t cap, size_t *out_count, bool *out_masked) {
   *out_count = 0U;
   *out_masked = false;
   femu_slice_t value = femu_slice_from_cstr("");
@@ -2804,6 +2861,32 @@ static bool cfg_update_mask(const femu_qparams_t *qp, femu_slice_t *fields, size
     size_t end = femu_svc_find(value.ptr, start, value.len, ',');
     femu_slice_t field = femu_slice_from_bytes(value.ptr + start, end - start);
     if (!femu_authcfg_mask_path(field.ptr, field.len)) return false;
+    /* Resolve proto aliases before deduplication and early MFA validation. Never rewrite map keys. */
+    cfg_path_t path;
+    if (cfg_split(field, &path)) {
+      const cfg_kind_t *kind = schema;
+      femu_slice_t parts[2U * FEMU_AUTH_CFG_MAX_SEGMENTS];
+      size_t n = 0U;
+      bool changed = false;
+      for (size_t j = 0U; j < path.count; ++j) {
+        if (j) parts[n++] = CFG_S(".");
+        femu_slice_t name = path.seg[j];
+        const cfg_kind_t *child = NULL;
+        for (size_t k = 0U; kind && k < kind->field_count; ++k) {
+          const cfg_field_t *f = &kind->fields[k];
+          if (femu_slice_eq(name, CFG_S(f->json)) || femu_slice_eq(name, CFG_S(f->proto))) {
+            changed |= !femu_slice_eq(name, CFG_S(f->json));
+            name = CFG_S(f->json);
+            child = kind == &kKConfig && femu_slice_eq(name, CFG_S("blockingFunctions")) ? &kKMaskBlocking : f->kind;
+            break;
+          }
+        }
+        parts[n++] = name;
+        kind = child;
+      }
+      if (changed) field = cfg_concat(arena, parts, n);
+      if (!field.ptr || arena->allocation_failed) return false;
+    }
     bool seen = false;
     for (size_t k = 0U; k < *out_count; k++) {
       if (femu_slice_eq(fields[k], field)) seen = true;
@@ -3339,6 +3422,85 @@ bool auth_config_reply_invalid_project(femu_arena_t *arena,
             : auth_reply_invalid(arena, (const char *)message.ptr, AUTH_OUT);
 }
 
+static const femu_json_val_t *cfg_patch_blocking(const femu_services_t *svc, femu_arena_t *arena, femu_slice_t project,
+                                                  const femu_json_val_t *next, const femu_json_val_t *body,
+                                                  const femu_slice_t *fields, size_t count, bool strict, femu_i128_t now) {
+  if (cfg_masked(fields, count, "blockingFunctions")) {
+    const femu_json_val_t *prev_blocking = cj_get(next, "blockingFunctions");
+    if (!prev_blocking && strict) prev_blocking = cfg_strict_blocking(svc, arena, next, project);
+    const femu_json_val_t *settings = cj_get(body, "blockingFunctions");
+    if (cfg_any_field(fields, count, "blockingFunctions")) {
+      if (cj_is_null(settings)) settings = cj_obj(arena);
+    } else {
+      settings = prev_blocking ? prev_blocking : cj_obj(arena);
+      for (size_t i = 0U; i < count; ++i) {
+        cfg_path_t path;
+        if (!cfg_split(fields[i], &path) || path.count < 2U || !femu_slice_eq(path.seg[0], CFG_S("blockingFunctions"))) continue;
+        bool ok;
+        settings = cj_put(arena, settings, path.seg + 1U, path.count - 1U, cj_lookup(body, path.seg, path.count), &ok);
+        if (!ok || !settings) return NULL;
+      }
+    }
+    /* Compare canonical targets and ignore any client-supplied updateTime. */
+    const femu_json_val_t *triggers = cj_get(settings, "triggers");
+    if (cj_is_null(triggers)) {
+      settings = cj_setc(arena, settings, "triggers", NULL);
+    } else if (cj_is_obj(triggers)) {
+      const femu_json_val_t *local = cj_obj(arena);
+      femu_slice_t prefix[] = {CFG_S("fireemu://functions/"), project, CFG_S("/")};
+      femu_slice_t suffix[] = {CFG_S("-"), project, CFG_S(".cloudfunctions.net/")};
+      femu_slice_t bridge = cfg_concat(arena, prefix, CFG_N(prefix));
+      femu_slice_t host = cfg_concat(arena, suffix, CFG_N(suffix));
+      if (!bridge.ptr || !host.ptr) return NULL;
+      for (size_t i = 0; i < triggers->u.object_val.count; ++i) {
+        const femu_json_member_t *m = &triggers->u.object_val.members[i];
+        if (cj_is_null(m->value)) continue;
+        const femu_json_val_t *uri = cj_get(m->value, "functionUri");
+        if (!uri || uri->kind != FEMU_JSON_STRING) return NULL;
+        femu_slice_t text = uri->u.str_val;
+        bool cloud = strict && femu_svc_prefix(text.ptr, text.len, (const uint8_t *)"https://", 8U);
+        if (!cloud && !femu_svc_prefix(text.ptr, text.len, bridge.ptr, bridge.len))
+          return NULL;
+        size_t start = cloud ? 8U : bridge.len;
+        size_t slash = femu_svc_find(text.ptr, start, text.len, '/');
+        size_t width = cloud ? host.len : 1U;
+        size_t end = femu_authcfg_region_end(start, slash, width, text.len);
+        if (end == start || (cloud && !femu_slice_eq(femu_slice_from_bytes(text.ptr + end, width), host)))
+          return NULL;
+        femu_slice_t region = femu_slice_from_bytes(text.ptr + start, end - start);
+        femu_slice_t name = femu_slice_from_bytes(text.ptr + slash + 1U, text.len - slash - 1U);
+        if (!femu_authcfg_target_part(region.ptr, region.len, true) || !femu_authcfg_target_part(name.ptr, name.len, false))
+          return NULL;
+        femu_slice_t parts[] = {bridge, region, CFG_S("/"), name};
+        femu_slice_t target = cfg_concat(arena, parts, CFG_N(parts));
+        if (!target.ptr) return NULL;
+        const femu_json_val_t *entry = cj_setc(arena, cj_obj(arena), "functionUri", cj_str(arena, target));
+        if (strict) {
+          const femu_json_val_t *old = femu_json_object_get(cj_get(prev_blocking, "triggers"), m->key);
+          const femu_json_val_t *previous = cj_get(old, "functionUri");
+          femu_slice_t cloud_parts[] = {CFG_S("https://"), region, host, name};
+          femu_slice_t cloud_target = cfg_concat(arena, cloud_parts, CFG_N(cloud_parts));
+          bool same = previous && previous->kind == FEMU_JSON_STRING &&
+                      (femu_slice_eq(previous->u.str_val, target) || (cloud_target.ptr && femu_slice_eq(previous->u.str_val, cloud_target)));
+          const femu_json_val_t *time = same ? cj_get(old, "updateTime") : NULL;
+          if (!time) {
+            char stamp[FEMU_RFC3339_MAX_BYTES];
+            size_t len;
+            if (femu_format_rfc3339(same ? svc->auth_seed_clock_ns : now, false, stamp, &len) != FEMU_CLOCK_OK) return NULL;
+            time = cj_str(arena, femu_svc_arena_dup(arena, femu_slice_from_bytes((const uint8_t *)stamp, len)));
+          }
+          entry = cj_setc(arena, entry, "updateTime", time);
+        }
+        local = cj_set(arena, local, m->key, entry);
+      }
+      settings = cj_setc(arena, settings, "triggers", local);
+    }
+    next = cj_setc(arena, next, "blockingFunctions", settings);
+    if (!next || arena->allocation_failed) return NULL;
+  }
+  return next;
+}
+
 /* The PATCH proper: every refusal is decided before the one store write. */
 static bool cfg_admin_patch(femu_services_t *svc,
                             const femu_http1_req_t *req,
@@ -3360,7 +3522,8 @@ static bool cfg_admin_patch(femu_services_t *svc,
   femu_slice_t fields[CFG_MAX_MASK_FIELDS];
   size_t count = 0U;
   bool masked = false;
-  bool mask_ok = cfg_update_mask(qp, fields, CFG_MAX_MASK_FIELDS, &count, &masked);
+  bool mask_ok = cfg_update_mask(arena, &kKConfig, qp, fields, CFG_MAX_MASK_FIELDS, &count, &masked);
+  if (arena->allocation_failed) return auth_reply_oom(arena, AUTH_OUT);
   cfg_mfa_refusal_t mfa_refusal;
   memset(&mfa_refusal, 0, sizeof(mfa_refusal));
   /* Strict: production names a masked `mfa` member's fault before another member's. */
@@ -3395,10 +3558,20 @@ static bool cfg_admin_patch(femu_services_t *svc,
                    "Implicit project mask must fit");
     for (size_t i = 0U; i < CFG_N(dedicated) + CFG_STORED_MEMBER_COUNT; i++) {
       bool stored = i >= CFG_N(dedicated);
-      const char *name = stored ? femu_authcfg_stored_member(i - CFG_N(dedicated)) : femu_authcfg_implicit_name(i);
-      const femu_json_val_t *value = stored ? cj_get(body, name) : dedicated[i];
-      femu_authcfg_mask_action_t action = femu_authcfg_implicit_path(i, !cj_is_null(value), i < 7U && cj_has_non_null(value),
-                                                                    count, CFG_MAX_MASK_FIELDS);
+      const char *name;
+      const femu_json_val_t *value;
+      if (stored) {
+        name = femu_authcfg_stored_member(i - CFG_N(dedicated));
+        value = cj_get(body, name);
+      } else {
+        name = femu_authcfg_implicit_name(i);
+        value = dedicated[i];
+      }
+      /* The proto reader drops null, but an explicit blockingFunctions clear still selects the field. */
+      bool blocking = i == 6U && (cj_get(&raw, "blockingFunctions") || cj_get(&raw, "blocking_functions")) &&
+                      (cj_is_null(value) || (cj_is_obj(value) && !value->u.object_val.count));
+      femu_authcfg_mask_action_t action = femu_authcfg_implicit_path(i, blocking || !cj_is_null(value),
+          blocking || (i < 7U && cj_has_non_null(value)), count, CFG_MAX_MASK_FIELDS);
       if (action == FEMU_AUTHCFG_MASK_FULL) return auth_reply_invalid(arena, "INVALID_ARGUMENT", AUTH_OUT);
       if (action == FEMU_AUTHCFG_ADD_PATH) fields[count++] = CFG_S(name);
     }
@@ -3412,13 +3585,9 @@ static bool cfg_admin_patch(femu_services_t *svc,
   if (!cfg_validate_values(body, fields, count, strict, arena, &e) || !cfg_validate_payload(body, strict, &e)) {
     return cfg_reply_err(&e, arena, AUTH_OUT);
   }
-  femu_authcfg_patch_error_t refusal = FEMU_AUTHCFG_PATCH_OK;
   for (size_t i = 0U; i < count; i++) {
-    bool blocking = femu_auth_path_under(fields[i].ptr, fields[i].len, (const uint8_t *)"blockingFunctions", sizeof("blockingFunctions") - 1U);
-    refusal = femu_authcfg_patch_refusal(refusal, cfg_modelled_field(fields[i]), blocking);
-    if (refusal == FEMU_AUTHCFG_PATCH_UNKNOWN) return auth_reply_invalid(arena, "INVALID_ARGUMENT", AUTH_OUT);
+    if (!cfg_modelled_field(fields[i])) return auth_reply_invalid(arena, "INVALID_ARGUMENT", AUTH_OUT);
   }
-  if (refusal == FEMU_AUTHCFG_PATCH_BLOCKING) return auth_reply_invalid(arena, "FAILED_PRECONDITION", AUTH_OUT);
 
   /* Only the parent and its exact switch leaf can change these stored flags. */
   auth_project_config_t config = auth_load_project_config(svc);
@@ -3482,7 +3651,8 @@ static bool cfg_admin_patch(femu_services_t *svc,
   members = cfg_with_derived_members(arena, members, body, fields, count, policy.configured, now);
   if (members == NULL) return auth_reply_oom(arena, AUTH_OUT);
 
-  const femu_json_val_t *next = doc;
+  const femu_json_val_t *next = cfg_patch_blocking(svc, arena, project, doc, body, fields, count, strict, now);
+  if (!next) return arena->allocation_failed ? auth_reply_oom(arena, AUTH_OUT) : auth_reply_invalid(arena, "FAILED_PRECONDITION", AUTH_OUT);
   if (sign_in_changed) next = cj_setc(arena, next, "signIn", cfg_sign_in_providers(arena, &sign_in, true, false));
   if (next != NULL && domains != NULL) next = cj_setc(arena, next, "authorizedDomains", domains);
   if (next != NULL && permissions.write) {
@@ -3532,7 +3702,6 @@ static bool cfg_admin_patch(femu_services_t *svc,
   femu_btree_adopt_fork(&svc->auth_store, &staged);
   const femu_json_val_t *document = cfg_document(svc, project, arena);
   if (document != NULL && strict) document = cfg_patch_answer(arena, document);
-  if (document == NULL) return auth_reply_oom(arena, AUTH_OUT);
   return cfg_reply_value(arena, document, AUTH_OUT);
 }
 
@@ -3614,7 +3783,7 @@ static bool cfg_admin_config(femu_services_t *svc,
   if (action == FEMU_AUTHCFG_BAD_PROJECT) return auth_config_reply_invalid_project(arena, default_project_id, false, AUTH_OUT);
   if (action == FEMU_AUTHCFG_WRITE_PROJECT) return cfg_admin_patch(svc, req, qp, project, now, arena, AUTH_OUT);
   const femu_json_val_t *document = cfg_document(svc, project, arena);
-  if (document == NULL) return auth_reply_oom(arena, AUTH_OUT);
+  if (document == NULL || arena->allocation_failed) return auth_reply_oom(arena, AUTH_OUT);
   return cfg_reply_value(arena, document, AUTH_OUT);
 }
 
@@ -3774,7 +3943,8 @@ bool auth_config_tenant_write(const femu_json_val_t *current,
   femu_slice_t fields[CFG_MAX_MASK_FIELDS];
   size_t count = 0U;
   bool masked = false;
-  if (!create && !cfg_update_mask(qp, fields, CFG_MAX_MASK_FIELDS, &count, &masked)) {
+  if (!create && !cfg_update_mask(arena, &kKTenant, qp, fields, CFG_MAX_MASK_FIELDS, &count, &masked)) {
+    if (arena->allocation_failed) return auth_reply_oom(arena, AUTH_OUT);
     return cfg_reply_refusal(arena, CFG_S("INVALID_ARGUMENT"), AUTH_OUT);
   }
   _Static_assert(CFG_N(kTenant) <= CFG_MAX_MASK_FIELDS, "The implicit tenant mask must fit in fields");

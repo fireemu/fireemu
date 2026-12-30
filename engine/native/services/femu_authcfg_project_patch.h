@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include "pal.h"
 
 typedef enum { FEMU_AUTHCFG_KEEP_MFA, FEMU_AUTHCFG_REPLACE_MFA, FEMU_AUTHCFG_REPLACE_STATE } femu_authcfg_mfa_write_t;
@@ -16,16 +17,34 @@ static inline femu_authcfg_mfa_write_t femu_authcfg_mfa_target(bool active, bool
   return state ? FEMU_AUTHCFG_REPLACE_STATE : FEMU_AUTHCFG_KEEP_MFA;
 }
 
-typedef enum { FEMU_AUTHCFG_PATCH_OK, FEMU_AUTHCFG_PATCH_BLOCKING, FEMU_AUTHCFG_PATCH_UNKNOWN } femu_authcfg_patch_error_t;
-
-/* Any unsupported writable field outranks a missing blocking hook, in either order. */
-static inline femu_authcfg_patch_error_t femu_authcfg_patch_refusal(femu_authcfg_patch_error_t prior, bool supported, bool blocking)
-  _ensures(return == (!supported || prior == 2 ? 2 : (prior == 1 || blocking ? 1 : 0)))
+/* Position of the region end, or start if the region or function is missing. */
+static inline size_t femu_authcfg_region_end(size_t start, size_t slash, size_t width, size_t len)
+  _requires(start <= slash && slash <= len && width > 0)
+  _ensures(return >= start && return <= slash)
+  _ensures(return == (slash < len && len - slash > 1 && width <= slash - start ? slash - (width - 1) : start))
 {
-  if (!supported || prior == FEMU_AUTHCFG_PATCH_UNKNOWN) return FEMU_AUTHCFG_PATCH_UNKNOWN;
-  if (blocking || prior == FEMU_AUTHCFG_PATCH_BLOCKING) return FEMU_AUTHCFG_PATCH_BLOCKING;
-  return FEMU_AUTHCFG_PATCH_OK;
+  if (slash == len || len - slash <= 1U || width > slash - start) return start;
+  return slash - (width - 1U);
 }
+
+/* A configured target must name one local region and one function, without URL syntax. */
+#define CFG_TARGET_CHAR(c, region) (((c) >= 97 && (c) <= 122) || ((c) >= 48 && (c) <= 57) || (c) == 45 || (!(region) && (((c) >= 65 && (c) <= 90) || (c) == 95)))
+static inline bool femu_authcfg_target_part(_array const uint8_t *s, size_t n, bool region)
+  _requires(n <= s._length)
+  _ensures(return == (n > 0 && _forall(size_t k, k < n ==> CFG_TARGET_CHAR(s[k], region))))
+{
+  size_t i = 0U;
+  while (i < n)
+    _invariant(i <= n && n <= s._length)
+    _invariant(_forall(size_t k, k < i ==> CFG_TARGET_CHAR(s[k], region)))
+    _decreases(n - i)
+  {
+    if (!CFG_TARGET_CHAR(s[i], region)) return false;
+    i++;
+  }
+  return n != 0U;
+}
+#undef CFG_TARGET_CHAR
 
 typedef struct {
   bool write;

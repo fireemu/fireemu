@@ -941,7 +941,7 @@ static void file_response(request *r, int fd, const char *path, int status, bool
   if (hosting_not_modified(strict(r), status, has_match, has_match && etag_matches(match, tag), parsed,
                            (int64_t)st.st_mtime, (int64_t)date)) {
     close(fd);
-    if (r->srv->services.profile.production_exact) set(&f, "Cache-Control", "max-age=3600");
+    if (r->srv->services.profile.hosting_cache_control_production) set(&f, "Cache-Control", "max-age=3600");
     return respond(r, 304, &f, "", 0, false);
   }
   if (hosting_lenient_not_modified(strict(r), rewritten, *tag != 0, !strcmp(tag, match), parsed, (int64_t)st.st_mtime,
@@ -966,7 +966,7 @@ static void file_response(request *r, int fd, const char *path, int status, bool
     else if (choice == 2U) type = "image/x-icon";
     else if (choice == 3U) type = base;
     else if (choice == 4U) type = "text/plain; charset=utf-8";
-    if (r->srv->services.profile.production_exact) set(&f, "Cache-Control", "max-age=3600");
+    if (r->srv->services.profile.hosting_cache_control_production) set(&f, "Cache-Control", "max-age=3600");
     if (gzip && gzip_asset(r, &data, &len)) {
       set(&f, "Content-Encoding", "gzip");
       if (choice == 4U) type = "text/html; charset=UTF-8";
@@ -1128,7 +1128,7 @@ static int localized(request *r, const char *path) {
   if (!override) languages = header(r->arena, r->req, "accept-language");
   const char *country = cookie(r, "firebase-country-override");
   if (!*country) country = header(r->arena, r->req, "x-country-code");
-  if (strict(r) && r->srv->services.profile.production_exact) country = "";
+  if (strict(r) && r->srv->services.profile.hosting_client_country_ignored) country = "";
   const char *const regions[] = {country, "ALL", ""};
   char candidate[8192];
   hosting_lang_t sorted[64];
@@ -1332,7 +1332,7 @@ static void forward(request *r, const json *rule) {
 }
 
 static void generated(request *r, const char *type, const char *body) {
-  uint8_t policy = hosting_generated_policy(strict(r), r->srv->services.profile.production_exact);
+  uint8_t policy = hosting_generated_policy(strict(r), r->srv->services.profile.hosting_cache_control_production);
   if (policy == 0U) return message(r, 200, type, body);
   fields f = {0};
   char tag[67], modified[64];
@@ -1395,7 +1395,7 @@ static void missing(request *r) {
     static const char page[] = "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>404 Not Found</title>\n</head>\n<body>\n<h1>404 Not Found</h1>\n<p>No file or rule of this local site answers the requested path.</p>\n</body>\n</html>\n";
     fields f = {0};
     set(&f, "Content-Type", "text/html; charset=utf-8");
-    if (r->srv->services.profile.production_exact) set(&f, "Cache-Control", "max-age=3600");
+    if (r->srv->services.profile.hosting_cache_control_production) set(&f, "Cache-Control", "max-age=3600");
     return respond(r, 404, &f, page, sizeof(page)-1, false);
   }
   size_t cap = 6 * strlen(r->path) + 256 + r->req->method.len;

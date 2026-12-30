@@ -703,6 +703,44 @@ static FEMU_TEST_NOINLINE void test_cov_auth_config_admin_patch_and_validation(v
                   "\"forwardInboundCredentials\":{\"idToken\":true}}}") == 400U &&
         sac_has(&e, "FAILED_PRECONDITION"));
 
+  /* a_strict_update_takes_back_what_a_read_answered */
+  CHECK(sac_owner(&e, "PATCH", kCfg, "updateMask=blockingFunctions",
+                  "{\"blockingFunctions\":{\"triggers\":{\"beforeCreate\":{"
+                  "\"functionUri\":\"https://us-central1-p1.cloudfunctions.net/create\"}}}}") == 200U);
+  CHECK(sac_owner(&e, "GET", kCfg, "", "") == 200U && sac_has(&e, "us-central1-p1.cloudfunctions.net/create"));
+  femu_json_val_t read_config;
+  CHECK(femu_json_parse(e.c.body, &e.arena, &read_config) == FEMU_JSON_OK);
+  femu_slice_t saved;
+  CHECK(femu_json_write(femu_json_object_get(&read_config, femu_slice_from_cstr("blockingFunctions")), &e.arena, &saved) == FEMU_JSON_OK);
+  char patch[1024];
+  CHECK(saved.len < 950U);
+  snprintf(patch, sizeof(patch), "{\"blockingFunctions\":%.*s}", (int)saved.len, (const char *)saved.ptr);
+  CHECK(sac_owner(&e, "PATCH", kCfg, "updateMask=blockingFunctions", patch) == 200U);
+  e.c.now = femu_i128_from_sec_nanos(1700004001LL, 0U);
+  CHECK(sac_owner(&e, "PATCH", kCfg, "updateMask=blocking_functions.triggers.before_sign_in",
+                  "{\"blockingFunctions\":{\"triggers\":{\"beforeSignIn\":{\"functionUri\":\"https://asia-northeast1-p1.cloudfunctions.net/login\","
+                  "\"updateTime\":\"2026-09-28T00:00:00Z\"}}}}") == 200U);
+  CHECK(sac_has(&e, "net/login") && sac_has(&e, "net/create") && !sac_has(&e, "2026-09-28"));
+  CHECK(sac_has(&e, "2023-11-14T23:20:00Z") && sac_has(&e, "2023-11-14T23:20:01Z"));
+  CHECK(sac_owner(&e, "PATCH", kCfg, "updateMask=blocking_functions.forward_inbound_credentials.id_token",
+                  "{\"blockingFunctions\":{\"forwardInboundCredentials\":{\"idToken\":true}}}") == 200U && sac_has(&e, "\"idToken\":true"));
+  e.c.now = femu_i128_from_sec_nanos(1700004002LL, 0U);
+  CHECK(sac_owner(&e, "PATCH", kCfg, "updateMask=blocking_functions.triggers.before_create",
+                  "{\"blockingFunctions\":{\"triggers\":{\"beforeCreate\":{\"functionUri\":\"https://us-central1-p1.cloudfunctions.net/replaced\"}}}}") == 200U);
+  CHECK(sac_has(&e, "net/replaced") && sac_has(&e, "2023-11-14T23:20:02Z") &&
+        sac_has(&e, "2023-11-14T23:20:01Z") && !sac_has(&e, "2023-11-14T23:20:00Z"));
+  CHECK(sac_owner(&e, "PATCH", kCfg, "updateMask=blocking_functions.triggers.before_create",
+                  "{\"blockingFunctions\":{\"triggers\":{\"beforeCreate\":null}}}") == 200U);
+  CHECK(sac_owner(&e, "GET", kCfg, "", "") == 200U && !sac_has(&e, "beforeCreate") && sac_has(&e, "net/login"));
+  CHECK(sac_owner(&e, "PATCH", kCfg, "updateMask=sms_region_config,smsRegionConfig",
+                  "{\"smsRegionConfig\":{\"allowByDefault\":{\"disallowedRegions\":[\"JP\"]}}}") == 200U && sac_has(&e, "\"JP\""));
+  CHECK(sac_owner(&e, "PATCH", kCfg, "updateMask=sms_region_config.allow_by_default.disallowed_regions",
+                  "{\"smsRegionConfig\":{\"allowByDefault\":{\"disallowedRegions\":[\"CA\"]}}}") == 200U && sac_has(&e, "\"CA\""));
+  CHECK(sac_owner(&e, "PATCH", kCfg, "updateMask=sms_region_config",
+                  "{\"smsRegionConfig\":{\"allowlistOnly\":{\"allowedRegions\":[\"JP\"]}}}") == 200U && sac_has(&e, "\"JP\""));
+  CHECK(sac_owner(&e, "PATCH", kCfg, "updateMask=sms_region_config.allowlist_only.allowed_regions",
+                  "{\"smsRegionConfig\":{\"allowlistOnly\":{\"allowedRegions\":[\"GB\"]}}}") == 200U && sac_has(&e, "\"GB\""));
+
   /* Password policy: enforce with strength options, clear options, and inspect client v2/passwordPolicy. */
   CHECK(sac_owner(&e, "PATCH", kCfg, "updateMask=passwordPolicyConfig",
                   "{\"passwordPolicyConfig\":{\"passwordPolicyEnforcementState\":\"ENFORCE\","
@@ -749,6 +787,32 @@ static FEMU_TEST_NOINLINE void test_cov_auth_config_admin_patch_and_validation(v
   CHECK(sac_req(&e, "DELETE", kEmuCfg, "", NULL, "") == 405U);
   CHECK(sac_req(&e, "GET", "/emulator/v1/projects/wrong/config", "", NULL, "") == 400U);
 
+  static const char *const bad_targets[] = {
+      "https://us-central1-other.cloudfunctions.net/f", "https://user@us-central1-p1.cloudfunctions.net/f",
+      "https://-p1.cloudfunctions.net/f", "https://us-central1-p1.cloudfunctions.net/a/b",
+      "https://us-central1-p1.cloudfunctions.net/f?x=1", "fireemu://functions/other/us-central1/f"};
+  for (size_t i = 0; i < sizeof(bad_targets) / sizeof(bad_targets[0]); ++i) {
+    snprintf(patch, sizeof(patch), "{\"blockingFunctions\":{\"triggers\":{\"beforeCreate\":{\"functionUri\":\"%s\"}}}}", bad_targets[i]);
+    CHECK(sac_owner(&e, "PATCH", kCfg, "updateMask=blockingFunctions", patch) == 400U && sac_has(&e, "FAILED_PRECONDITION"));
+  }
+  CHECK(sac_owner(&e, "GET", kCfg, "", "") == 200U && sac_has(&e, "net/login"));
+  CHECK(sac_owner(&e, "PATCH", kCfg, "updateMask=blockingFunctions", "{\"blockingFunctions\":null}") == 200U);
+  CHECK(sac_owner(&e, "GET", kCfg, "", "") == 200U && sac_has(&e, "\"blockingFunctions\":{}"));
+  sac_close(&e);
+
+  sac_open(&e, SAC_EMULATOR);
+  CHECK(sac_owner(&e, "PATCH", kCfg, "updateMask=blockingFunctions",
+                  "{\"blockingFunctions\":{\"triggers\":{\"beforeCreate\":{\"functionUri\":\"fireemu://functions/p1/us-central1/f\"}}}}") == 200U);
+  CHECK(sac_owner(&e, "GET", kCfg, "", "") == 200U && sac_has(&e, "fireemu://functions/p1/us-central1/f"));
+  CHECK(sac_owner(&e, "PATCH", kCfg, "updateMask=blockingFunctions",
+                  "{\"blockingFunctions\":{\"triggers\":{\"beforeCreate\":null}}}") == 200U);
+  CHECK(sac_owner(&e, "GET", kCfg, "", "") == 200U && !sac_has(&e, "beforeCreate"));
+  CHECK(sac_owner(&e, "PATCH", kCfg, "updateMask=blockingFunctions", "{}") == 200U);
+  CHECK(sac_owner(&e, "GET", kCfg, "", "") == 200U && sac_has(&e, "\"blockingFunctions\":{}"));
+  CHECK(sac_owner(&e, "PATCH", kCfg, "updateMask=blockingFunctions",
+                  "{\"blockingFunctions\":{\"forwardInboundCredentials\":{\"idToken\":true}}}") == 200U);
+  CHECK(sac_owner(&e, "PATCH", kCfg, "", "{\"blockingFunctions\":null}") == 200U);
+  CHECK(sac_owner(&e, "GET", kCfg, "", "") == 200U && sac_has(&e, "\"blockingFunctions\":{}"));
   sac_close(&e);
 }
 

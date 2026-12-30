@@ -76,7 +76,7 @@ module ActionsSecurityContract
     end
     if name == "ci.yml"
       # The Python and Go Admin SDK jobs run third-party SDK code under `fireemu exec`, like sdk-latest.
-      %w[sdk-smoke-python sdk-smoke-go].each do |smoke|
+      %w[sdk-smoke-python sdk-smoke-go functions-python].each do |smoke|
         job = jobs.fetch(smoke)
         effective = job.fetch("cache-mode", workflow["cache-mode"])
         errors << "#{smoke} must have effective read-only cache access" unless %w[read none].include?(effective)

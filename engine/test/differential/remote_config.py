@@ -102,7 +102,37 @@ def exercise(state, port):
     return results
 
 
-def sample(binary, reference):
+def framing(state, _port):
+    from http.client import HTTPResponse
+    from itertools import product
+    from socket import create_connection
+    from urllib.parse import urlsplit
+
+    url = urlsplit(state["controlUrl"])
+    body = b"{}".ljust(4 * 1024 * 1024)
+    namespaces = ("", "namespaces/firebase/", "namespaces/firebase-server/")
+    for absolute, namespace, over, validate in product((False, True), namespaces, (0, 1), (False, True)):
+        target = BASE + namespace + ADMIN
+        if absolute:
+            target = f"http://{url.netloc}" + target
+        if validate:
+            target += "?validateOnly=true"
+        leading = "\r\n\r\n" if validate else ""
+        head = (f"{leading}PUT {target} HTTP/1.1\r\nHost: {url.netloc}\r\n"
+                f"Authorization: Bearer {state['controlToken']}\r\nIf-Match: *\r\n"
+                f"Content-Length: {len(body) + over}\r\nConnection: close\r\n\r\n")
+        with create_connection((url.hostname, url.port), timeout=10) as sock:
+            sock.sendall(head.encode("ascii"))
+            # An over-limit Content-Length must be refused before the body arrives.
+            if not over:
+                sock.sendall(body)
+            with HTTPResponse(sock) as response:
+                response.begin()
+                assert response.status == (413 if over else 200), (target, over, response.status, response.read(512))
+    print("24 Remote Config HTTP/1.1 framing cases passed")
+
+
+def sample(binary, reference, run=exercise):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         ready, log, config = root / "ready", root / "log", root / "config.json"
@@ -118,7 +148,7 @@ def sample(binary, reference):
         with log.open("wb") as output:
             child = subprocess.Popen(args, cwd=root, stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT)
             try:
-                return exercise(*wait_ready(child, ready, log))
+                return run(*wait_ready(child, ready, log))
             except Exception:
                 print(log.read_text(), file=sys.stderr)
                 raise
@@ -132,6 +162,9 @@ def sample(binary, reference):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--framing"]:
+        sample(Path(sys.argv[2]).resolve(), False, framing)
+        sys.exit(0)
     reference = sys.argv[2] if len(sys.argv) > 2 else os.environ.get("FIREEMU_REFERENCE")
     if not reference:
         sys.exit("Pass the reference executable as the second argument, or set FIREEMU_REFERENCE")

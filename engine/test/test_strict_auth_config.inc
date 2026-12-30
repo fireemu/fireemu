@@ -181,6 +181,16 @@ static void sac_replay(sac_profile_t profile, const sac_golden_t *rows, size_t c
     femu_sha256(text, digest);
     char hex[65];
     sac_hex(digest, hex);
+    /* The old reference rejected null. A masked clear now has the same canonical response as an empty object. */
+    if (!strcmp(rows[i].query, "updateMask=blockingFunctions") && !strcmp(rows[i].body, "{\"blockingFunctions\": null}")) {
+      CHECK(st == 200U && sac_has(&e, "\"blockingFunctions\":{}"));
+      CHECK(sac_owner(&e, "PATCH", rows[i].path, rows[i].query, "{\"blockingFunctions\":{}}") == 200U);
+      femu_sha256(sac_canonical_text(&e.arena, e.c.body), digest);
+      char cleared[65];
+      sac_hex(digest, cleared);
+      CHECK(!strcmp(hex, cleared));
+      continue;
+    }
     /* The reference answered 405 to a method without an RPC. Production's front end answers its 404 page, and so does strict. */
     if (rows[i].status == 405U && profile != SAC_EMULATOR) {
       CHECK(st == 404U && sac_has(&e, "<title>Error 404 (Not Found)</title>"));

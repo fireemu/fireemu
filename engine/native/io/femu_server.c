@@ -9,6 +9,7 @@
 #include "femu_ui.h"
 #include "femu_hosting.h"
 #include "femu_remote_config.h"
+#include "femu_rc_route.h"
 #include "femu_logging_emulator.h"
 #include "femu_restore_reply.h"
 #include "femu_auth_artifact_import.h"
@@ -5311,6 +5312,24 @@ static size_t http1_body_limit(const femu_server_t *srv, const femu_conn_t *c, c
                      FEMU_CONTROL_MAX_BODY_BYTES == 262144U && FEMU_FIRESTORE_MAX_REQUEST_BYTES == 11534336U &&
                      FEMU_FIRESTORE_ENTERPRISE_MAX_REQUEST_BYTES == 18874368U,
                  "the limits srv_body_limit answers");
+  /* Apply the publish limit while receiving the body, before dispatch. */
+  if (c->is_control) {
+    static const uint8_t put[] = "PUT ", projects[] = "/v1/projects/";
+    static const uint8_t client[] = "/remoteConfig", standard[] = "/namespaces/firebase/remoteConfig";
+    static const uint8_t server[] = "/namespaces/firebase-server/remoteConfig";
+    size_t target, project;
+    if (femu_rc_take_at(buf, len, femu_rc_line_start(buf, len), put, sizeof(put) - 1U, &target)) {
+      size_t authority = target + femu_rc_authority(buf + target, len - target);
+      size_t path = authority == target ? target : femu_rc_segment_end(buf, len, authority);
+      if (femu_rc_take_at(buf, len, path, projects, sizeof(projects) - 1U, &project)) {
+        size_t tail = femu_rc_segment_end(buf, len, project);
+        return femu_rc_body_limit(tail > project &&
+            (femu_rc_publish_tail(buf, len, tail, client, sizeof(client) - 1U) ||
+             femu_rc_publish_tail(buf, len, tail, standard, sizeof(standard) - 1U) ||
+             femu_rc_publish_tail(buf, len, tail, server, sizeof(server) - 1U)));
+      }
+    }
+  }
   return srv_body_limit(c->is_functions_port, !c->is_storage_port && !c->hosting_slot && is_auth_http1_head(buf, len),
                         c->is_control, storage, storage_http_body_cap(srv), srv->services.profile.firestore_enterprise);
 }

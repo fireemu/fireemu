@@ -697,7 +697,7 @@ static FEMU_TEST_NOINLINE void test_cov_hosting_rc_hosting_routes_and_headers(vo
     CHECK(cov_hr_hosting_status(resp) == 404);
 
     srv->services.profile.kind = FEMU_PROFILE_STRICT;
-    srv->services.profile.production_exact = true;
+    femu_profile_set_production_exact(&srv->services.profile, true);
     cov_hr_hosting_exchange_ex(srv, "GET", "/__/firebase/init.json", NULL, 0U, true, resp, sizeof(resp));
     CHECK(cov_hr_hosting_status(resp) == 200 && strstr(resp, "Cache-Control: max-age=3600"));
     cov_hr_hosting_exchange_ex(srv, "GET", "/__/firebase/init.js", NULL, 0U, true, resp, sizeof(resp));
@@ -708,7 +708,7 @@ static FEMU_TEST_NOINLINE void test_cov_hosting_rc_hosting_routes_and_headers(vo
     CHECK(cov_hr_hosting_status(resp) == 200 && !strcmp(cov_hr_hosting_body(resp), "[]"));
     cov_hr_hosting_exchange_ex(srv, "GET", "/.well-known/apple-app-site-association", NULL, 0U, true, resp, sizeof(resp));
     CHECK(cov_hr_hosting_status(resp) == 200 && strstr(cov_hr_hosting_body(resp), "applinks"));
-    srv->services.profile.production_exact = false;
+    femu_profile_set_production_exact(&srv->services.profile, false);
     srv->services.profile.kind = FEMU_PROFILE_EMULATOR;
   }
 
@@ -804,7 +804,7 @@ static FEMU_TEST_NOINLINE void test_cov_hosting_rc_hosting_files_and_i18n(void) 
    * incompressible gzip skip, empty file 416, default 404, dot-segment redirects, invalid UTF-8, OPTIONS miss. */
   {
     srv->services.profile.kind = FEMU_PROFILE_STRICT;
-    srv->services.profile.production_exact = true;
+    femu_profile_set_production_exact(&srv->services.profile, true);
 
     cov_hr_hosting_exchange_ex(srv, "GET", "/app.js", NULL, 0U, true, resp, sizeof(resp));
     CHECK(cov_hr_hosting_status(resp) == 200 && strstr(resp, "text/javascript; charset=utf-8"));
@@ -899,7 +899,7 @@ static FEMU_TEST_NOINLINE void test_cov_hosting_rc_hosting_files_and_i18n(void) 
     cov_hr_hosting_exchange_ex(srv, "GET", "/%ff%fe", NULL, 0U, true, resp, sizeof(resp));
     CHECK(cov_hr_hosting_status(resp) == 400);
 
-    srv->services.profile.production_exact = false;
+    femu_profile_set_production_exact(&srv->services.profile, false);
     srv->services.profile.kind = FEMU_PROFILE_EMULATOR;
   }
 
@@ -910,6 +910,27 @@ static FEMU_TEST_NOINLINE void test_cov_hosting_rc_hosting_files_and_i18n(void) 
     hdrs[1] = (femu_http_header_t){femu_slice_from_cstr("x-country-code"), femu_slice_from_cstr("CA")};
     cov_hr_hosting_exchange_ex(srv, "GET", "/g.txt", hdrs, 2U, true, resp, sizeof(resp));
     CHECK(cov_hr_hosting_status(resp) == 200 && !strcmp(cov_hr_hosting_body(resp), "fr-ca"));
+
+    /* Exhaustive PICT rows for the two independently resolved settings. */
+    srv->services.profile.kind = FEMU_PROFILE_STRICT;
+    for (unsigned i = 0; i < 8; ++i) {
+      femu_profile_set_production_exact(&srv->services.profile, (i & 4U) != 0);
+      srv->services.profile.hosting_cache_control_production = (i & 2U) != 0;
+      srv->services.profile.hosting_client_country_ignored = (i & 1U) != 0;
+      cov_hr_hosting_exchange_ex(srv, "GET", "/g.txt", hdrs, 2U, true, resp, sizeof(resp));
+      CHECK(!strcmp(cov_hr_hosting_body(resp), (i & 1U) ? "fr-all" : "fr-ca"));
+      CHECK((strstr(resp, "Cache-Control: max-age=3600") != NULL) == ((i & 2U) != 0));
+      femu_http_header_t conditional = {femu_slice_from_cstr("if-none-match"), femu_slice_from_cstr("*")};
+      const char *paths[] = {"/ok.txt", "/__/firebase/init.json", "/missing-r2"};
+      const int statuses[] = {304, 200, 404};
+      for (size_t k = 0; k < 3U; ++k) {
+        cov_hr_hosting_exchange_ex(srv, "GET", paths[k], &conditional, k == 0U, true, resp, sizeof(resp));
+        CHECK(cov_hr_hosting_status(resp) == statuses[k]);
+        CHECK((strstr(resp, "Cache-Control: max-age=3600") != NULL) == ((i & 2U) != 0));
+      }
+    }
+    femu_profile_set_production_exact(&srv->services.profile, false);
+    srv->services.profile.kind = FEMU_PROFILE_EMULATOR;
 
     hdrs[1].value = femu_slice_from_cstr("ZZ");
     cov_hr_hosting_exchange_ex(srv, "GET", "/g.txt", hdrs, 2U, true, resp, sizeof(resp));
@@ -1001,12 +1022,17 @@ static FEMU_TEST_NOINLINE void test_cov_hosting_rc_rc_dispatch_and_admin(void) {
   CHECK(reply.status == 404 && reply.project_mismatch);
 
   /* Body too large (413) for admin and client, duplicate If-Match (400), invalid namespace (400). */
-  uint8_t *big = (uint8_t *)calloc(1U, 262145U);
+  uint8_t *big = (uint8_t *)calloc(1U, 4194305U);
   CHECK(big != NULL);
-  CHECK(cov_hr_rc_call(srv, "PUT", base, "", big, 262145U, NULL, 0U, true, false, &reply));
+  CHECK(cov_hr_rc_call(srv, "PUT", base, "", big, 4194305U, NULL, 0U, true, false, &reply));
   CHECK(reply.status == 413 && cov_hr_rc_has(&reply, "local body bound"));
   CHECK(cov_hr_rc_call(srv, "POST", "/v1/projects/rc-cov/namespaces/firebase:fetch", "", big, 262145U, NULL, 0U, false, false, &reply));
   CHECK(reply.status == 413 && cov_hr_rc_has(&reply, "exceeds the size limit"));
+  memset(big, ' ', 4194304U);
+  memcpy(big, "{}", 2U);
+  femu_http_header_t force = {femu_slice_from_cstr("if-match"), femu_slice_from_cstr("*")};
+  CHECK(cov_hr_rc_call(srv, "PUT", base, "validateOnly=true", big, 4194304U, &force, 1U, true, false, &reply));
+  CHECK(reply.status == 200);
   free(big);
 
   femu_http_header_t dup_im[2] = {
@@ -1102,8 +1128,19 @@ static FEMU_TEST_NOINLINE void test_cov_hosting_rc_rc_dispatch_and_admin(void) {
   CHECK(cov_hr_rc_call(srv, "GET", "/v1/projects/rc-cov/namespaces/firebase-server/remoteConfig:downloadDefaults", "format=JSON", NULL, 0U, NULL, 0U, true, false, &reply));
   CHECK(reply.status == 200 && reply.body.len == 0U);
 
+  CHECK(cov_hr_rc_call(srv, "POST", "/v1/projects/rc-cov/remoteConfig:rollback", "versionNumber=1", NULL, 0U, NULL, 0U, true, false, &reply));
+  CHECK(reply.status == 200 && cov_hr_rc_has(&reply, "Rollback to version 1"));
   /* Rollback error paths and string version_number. */
   const char *rb_path = "/v1/projects/rc-cov/remoteConfig:rollback";
+  CHECK(cov_hr_rc_call(srv, "POST", rb_path, "version_number=1", (const uint8_t *)"{}", 2U, NULL, 0U, true, false, &reply));
+  CHECK(reply.status == 200 && cov_hr_rc_has(&reply, "Rollback to version 1"));
+  CHECK(cov_hr_rc_call(srv, "POST", rb_path, "versionNumber=1", (const uint8_t *)"{\"versionNumber\":2}", 19U, NULL, 0U, true, false, &reply));
+  CHECK(reply.status == 400);
+  const char *invalid_versions[] = {"versionNumber=", "versionNumber=bad", "versionNumber=0"};
+  for (size_t i = 0; i < 3U; ++i) {
+    CHECK(cov_hr_rc_call(srv, "POST", rb_path, invalid_versions[i], NULL, 0U, NULL, 0U, true, false, &reply));
+    CHECK(reply.status == (i == 2U ? 404 : 400));
+  }
   CHECK(cov_hr_rc_call(srv, "POST", rb_path, "", (const uint8_t *)"{bad", 4U, NULL, 0U, true, false, &reply));
   CHECK(reply.status == 400);
   CHECK(cov_hr_rc_call(srv, "POST", rb_path, "", (const uint8_t *)"{}", 2U, NULL, 0U, true, false, &reply));
@@ -1444,6 +1481,15 @@ static FEMU_TEST_NOINLINE void test_cov_hosting_rc_rc_history_server_and_strict(
       "]}";
   CHECK(cov_hr_rc_call(srv, "PUT", base, "validateOnly=true", (const uint8_t *)ok_strict, strlen(ok_strict), &im_star, 1U, true, false, &reply));
   CHECK(reply.status == 200);
+
+  /* A stale tag at admission is still a 412 even when the condition counts match. */
+  CHECK(cov_hr_rc_call(srv, "PUT", base, "", (const uint8_t *)ok_strict, strlen(ok_strict), &im_star, 1U, true, false, &reply));
+  CHECK(reply.status == 200 && reply.tag.len > 0U);
+  femu_http_header_t prior = {femu_slice_from_cstr("if-match"), reply.tag};
+  CHECK(cov_hr_rc_call(srv, "PUT", base, "", (const uint8_t *)ok_strict, strlen(ok_strict), &prior, 1U, true, false, &reply));
+  CHECK(reply.status == 200);
+  CHECK(cov_hr_rc_call(srv, "PUT", base, "", (const uint8_t *)ok_strict, strlen(ok_strict), &prior, 1U, true, false, &reply));
+  CHECK(reply.status == 412);
 
   srv->services.profile.kind = FEMU_PROFILE_EMULATOR;
   cov_hr_rc_server_free(srv);
