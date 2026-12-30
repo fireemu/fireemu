@@ -2865,9 +2865,16 @@ static FEMU_TEST_NOINLINE void test_ps_7_push_request(void) {
   femu_ps_buf_init(&request);
   femu_ps_attr_t headers[] = {{ps2_s("color"), ps2_s("blue")}, {ps2_s("bad\rkey"), ps2_s("bad")},
                                {ps2_s("bad"), ps2_s("a\nInjected: yes")}, {ps2_s("nul"), femu_slice_from_bytes((const uint8_t *)"x\0y", 3)},
-                               {ps2_s("Content-Length"), ps2_s("123")}};
+                               {ps2_s("Content-Length"), ps2_s("123")},
+                               {ps2_s("TE"), ps2_s("forbidden")},
+                               {ps2_s("Trailer"), ps2_s("forbidden")},
+                               {ps2_s("Keep-Alive"), ps2_s("forbidden")},
+                               {ps2_s("Proxy-Authenticate"), ps2_s("forbidden")},
+                               {ps2_s("X-Forwarded-For"), ps2_s("forbidden")},
+                               {ps2_s("X-Forwarded-Proto"), ps2_s("forbidden")},
+                               {ps2_s("X-FireEmu-Test"), ps2_s("forbidden")}};
   stored.message.attrs = headers;
-  stored.message.attr_count = 5;
+  stored.message.attr_count = sizeof(headers) / sizeof(headers[0]);
   stored.message.ordering_key = ps2_s("orders");
   stored.message.data = femu_slice_from_bytes((const uint8_t *)"a\0b", 3);
   for (uint32_t mode = 2; mode <= 3; mode++) {
@@ -2882,6 +2889,7 @@ static FEMU_TEST_NOINLINE void test_ps_7_push_request(void) {
       CHECK(strstr(request.ptr, "x-goog-pubsub-ordering-key: orders\r\n"));
       CHECK(!strstr(request.ptr, "bad") && !strstr(request.ptr, "nul:") && !strstr(request.ptr, "Injected"));
       CHECK(!strstr(request.ptr, "Content-Length: 123"));
+      CHECK(!strstr(request.ptr, "forbidden"));
     }
     femu_ps_buf_free(&request);
     femu_ps_buf_init(&request);

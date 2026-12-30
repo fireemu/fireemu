@@ -1138,6 +1138,9 @@ schedule_tlc WcRestart "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation WcRestart stale SafeResume
 schedule_tlc AppCheckBanner "$TLC_WORKERS_LIGHT"
 schedule_tlc GrpcDiag "$TLC_WORKERS_LIGHT"
+schedule_tlc FunctionsSerialDispatch "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FunctionsSerialDispatch starve_event EventTurn
+schedule_tlc_violation FunctionsSerialDispatch jump FIFO
 schedule_tlc FunctionsEventConcurrency "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FunctionsEventConcurrency global_serial Independent
 schedule_tlc_violation FunctionsEventConcurrency over_limit Bound

@@ -115,7 +115,7 @@ def exercise(info, root, rows, *, check_message=False):
     return results
 
 
-def sample(binary, reference, sdk, root, profile, rows, fixture=FIXTURE, observe=exercise, seed=None, *, exact=False, backoff=None, clock=None, products="functions", isolation=None, event_options=None, local_secrets=None):
+def sample(binary, reference, sdk, root, profile, rows, fixture=FIXTURE, observe=exercise, seed=None, *, exact=False, backoff=None, clock=None, products="functions", isolation=None, event_options=None, local_secrets=None, runner=None):
     source = root / "functions"
     source.mkdir(parents=True)
     if local_secrets is not None:
@@ -141,7 +141,7 @@ def sample(binary, reference, sdk, root, profile, rows, fixture=FIXTURE, observe
     if reference:
         args += ["--eventarc-port", "0", "--hub-port", "auto", "--logging-port", "0"]
     else:
-        args += ["--runner-script", ROOT / "tools/runner-node/femu_runner.mjs"]
+        args += ["--runner-script", runner or ROOT / "tools/runner-node/femu_runner.mjs"]
     environment = {"PATH": os.environ.get("PATH", os.defpath), "HOME": str(root / "home"), "TMPDIR": str(root)}
     if reference and (sdk.parent.parent / "tools/runner-node/index.mjs").is_file():
         environment["FIREEMU_RUNNER_NODE"] = str(sdk.parent.parent / "tools/runner-node/index.mjs")

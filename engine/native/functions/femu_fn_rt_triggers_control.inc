@@ -1487,7 +1487,8 @@ static bool rt_dispatch_eligible(const femu_fn_event_record_t *rec, void *contex
   if (!rec->task_dispatch) {
     uint32_t owner = rec->event_owner;
     const femu_fn_def_t *def = owner < rt->registry.count ? &rt->registry.defs[owner] : NULL;
-    if (capacity->external_busy && def && def->has_secrets) return false;
+    /* Serial selection checks exclusivity after finding the first otherwise runnable event. */
+    if (mode != 2U && capacity->external_busy && def && def->has_secrets) return false;
     uint32_t maximum = def ? def->event_concurrency : 1U;
     uint32_t limit = femu_fn_rt_live_limit(schedule, parallel, mode, def ? def->configured_concurrency : 0U, maximum);
     return rec->key_ready && femu_fn_rt_event_room(capacity->live[owner], capacity->late[owner], limit, maximum);
@@ -1504,6 +1505,10 @@ static bool rt_dispatch_selected(const femu_fn_event_record_t *rec, void *contex
   const rt_dispatch_capacity_t *capacity = context;
   if (capacity->selected_pass) return capacity->selected == rec->seq_id;
   if (!rec->task_dispatch) return false;
+  const femu_fn_runtime_t *rt = capacity->rt;
+  if (capacity->running_total && !rt->srv->services.profile.functions_isolation_function &&
+      rec->task_queue_index < rt->task_definition_count && rt->task_definitions[rec->task_queue_index].has_secrets)
+    return false;
   return femu_fn_dispatch_turn(capacity->selected_pass, rec->task_dispatch, rec->attempt,
                                rec->task_queue_index, capacity->preferred_queue) &&
          rt_dispatch_eligible(rec, context);
@@ -1544,8 +1549,7 @@ static void rt_expire_attempts(femu_fn_runtime_t *rt, uint64_t now_m_ms, uint64_
     }
     rt_late_event_t *late = &rt->late_events[rt->late_event_count++];
     late->task = task;
-    late->secret_task = task && rec->task_queue_index < rt->task_definition_count &&
-                        rt->task_definitions[rec->task_queue_index].has_secrets;
+    late->has_secrets = rec->running_has_secrets;
     memcpy(late->name, rec->function_name, sizeof(late->name));
     memcpy(late->region, rec->region, sizeof(late->region));
     late->ordering = (femu_fn_ordering_t){0};
@@ -1706,17 +1710,15 @@ static bool rt_event_snapshot(femu_fn_runtime_t *rt, rt_dispatch_capacity_t *cap
   for (uint32_t j = 0U; j < rt->late_event_count || i < rt->outbox.active_count; j++) {
     const rt_late_event_t *late = j < rt->late_event_count ? &rt->late_events[j] : NULL;
     femu_fn_event_record_t *active = late ? NULL : &rt->outbox.active[i];
-    if (late && late->task) {
-      if (shared && late->secret_task) capacity->exclusive = true;
-      continue;
-    }
+    if (shared && (late ? late->has_secrets : active->state == FEMU_FN_EV_RUNNING && active->running_has_secrets))
+      capacity->exclusive = true;
+    if (late && late->task) continue;
     if (late) capacity->late_events++;
     if (active) {
       i = FEMU_FN_FIFO_NEXT(&rt->outbox, i);
       if (active->task_dispatch) {
         if (shared && active->task_queue_index < rt->task_definition_count &&
             rt->task_definitions[active->task_queue_index].has_secrets) {
-          if (active->state == FEMU_FN_EV_RUNNING) capacity->exclusive = true;
           if (active->state == FEMU_FN_EV_PENDING) capacity->pending_secret = true;
         }
         if (femu_fn_rt_capacity_use(true, active->state, active->attempt, active->task_queue_index,
@@ -1739,8 +1741,6 @@ static bool rt_event_snapshot(femu_fn_runtime_t *rt, rt_dispatch_capacity_t *cap
         active->event_owner = owner;
       }
     }
-    if (shared && (late || active->state == FEMU_FN_EV_RUNNING) &&
-        owner < rt->registry.count && rt->registry.defs[owner].has_secrets) capacity->exclusive = true;
     if (shared && active && active->state == FEMU_FN_EV_PENDING &&
         owner < rt->registry.count && rt->registry.defs[owner].has_secrets) capacity->pending_secret = true;
     if (late) capacity->late[owner]++;
@@ -1779,11 +1779,14 @@ static femu_fn_event_record_t *rt_next_delivery(femu_fn_runtime_t *rt, rt_dispat
   capacity->selected = 0U;
   capacity->selected_pass = false;
   if (capacity->exclusive) return NULL;
+  bool serial = rt->srv->functions_event_mode == 2U;
+  bool writer_task = false;
   /* External requests may stay open indefinitely. Only drain readers once those requests finish. */
   for (uint32_t i = rt->outbox.active_head; !capacity->external_busy && capacity->pending_secret && i < rt->outbox.active_count;
        i = FEMU_FN_FIFO_NEXT(&rt->outbox, i)) {
     const femu_fn_event_record_t *candidate = &rt->outbox.active[i];
-    if (candidate->state != FEMU_FN_EV_PENDING || candidate->next_due_ms > now_v_ms) continue;
+    /* Retry promotion already checked the appropriate clock. Initial leases have no retry deadline. */
+    if (candidate->state != FEMU_FN_EV_PENDING || (serial && !candidate->task_dispatch)) continue;
     uint32_t index = candidate->task_dispatch ? candidate->task_queue_index : candidate->event_owner;
     bool secret = candidate->task_dispatch
         ? index < rt->task_definition_count && rt->task_definitions[index].has_secrets
@@ -1792,11 +1795,13 @@ static femu_fn_event_record_t *rt_next_delivery(femu_fn_runtime_t *rt, rt_dispat
         femu_fn_task_expired(candidate->task_dispatch, candidate->attempt, candidate->task_attempt_limit,
                              task_now, candidate->task_retry_expiry_ms) || !rt_dispatch_eligible(candidate, capacity)) continue;
     if (!femu_fn_rt_exclusive_room(true, false, capacity->running_total != 0U, false)) return NULL;
+    writer_task = candidate->task_dispatch;
     capacity->selected = candidate->seq_id;
     capacity->selected_pass = true;
     break;
   }
-  bool writer = capacity->selected_pass;
+  /* On the serial event turn, keep the secret task as fallback if no event can run. */
+  bool writer = capacity->selected_pass && (!serial || rt->prefer_task_next);
   uint32_t best = FEMU_FN_MAX_FUNCTIONS + 1U;
   for (uint32_t i = rt->outbox.active_head; !writer && i < rt->outbox.active_count; i = FEMU_FN_FIFO_NEXT(&rt->outbox, i)) {
     const femu_fn_event_record_t *candidate = &rt->outbox.active[i];
@@ -1806,6 +1811,12 @@ static femu_fn_event_record_t *rt_next_delivery(femu_fn_runtime_t *rt, rt_dispat
       continue;
     }
     uint32_t owner = candidate->event_owner;
+    /* In serial mode only the first runnable event may request exclusive access. */
+    if (serial && shared && owner < rt->registry.count && rt->registry.defs[owner].has_secrets &&
+        capacity->running_total) {
+      if (capacity->external_busy) break; /* Keep FIFO, but let non-secret tasks run. */
+      return NULL;
+    }
     uint32_t distance = owner < rt->registry.count
         ? femu_fn_rt_turn_distance(owner, rt->event_next % rt->registry.count, rt->registry.count)
         : FEMU_FN_MAX_FUNCTIONS;
@@ -1814,10 +1825,10 @@ static femu_fn_event_record_t *rt_next_delivery(femu_fn_runtime_t *rt, rt_dispat
       capacity->selected = candidate->seq_id;
       capacity->selected_pass = true;
     }
-    if (rt->srv->functions_event_mode == 2U || !distance || capacity->uniform_pending) break;
+    if (serial || !distance || capacity->uniform_pending) break;
   }
   bool selected = capacity->selected_pass;
-  bool try_task = !writer && rt->task_definition_count && (!selected || rt->prefer_task_next);
+  bool try_task = !writer_task && rt->task_definition_count && (!selected || rt->prefer_task_next);
   if (try_task) {
     capacity->selected_pass = false;
     capacity->preferred_queue = rt_next_ready_task_queue(capacity, schedule_clock);
@@ -1845,6 +1856,7 @@ static femu_fn_event_record_t *rt_next_delivery(femu_fn_runtime_t *rt, rt_dispat
       capacity->exclusive = shared && rt->registry.defs[owner].has_secrets;
     }
   }
+  rec->running_has_secrets = capacity->exclusive;
   return rec;
 }
 

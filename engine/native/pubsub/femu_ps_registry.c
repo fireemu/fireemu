@@ -1375,6 +1375,8 @@ bool femu_ps_registry_update_topic(femu_ps_registry_t *reg, femu_slice_t name, c
   femu_ps_topic_t stored;
   void *block = blob_build(copy_topic, &candidate, &stored);
   if (block == NULL) return femu_ps_fail_oom(err);
+  /* Expire under the previous policy before an extension can make old messages visible again. */
+  if (update->set_message_retention && entry->view.has_message_retention) prune_history(entry, update->logical_now);
   size_t project_at = (size_t)(entry->project.ptr - entry->view.name.ptr);
   free(entry->block);
   entry->block = block;

@@ -409,6 +409,7 @@ typedef struct {
   femu_fn_ordering_t ordering;
   uint64_t owner_generation;
   uint32_t event_owner;
+  bool running_has_secrets; /* Pinned at lease time across manifest changes. */
   bool key_ready;
   uint64_t ui_event_id; /* Background event registration or the current task delivery. */
   uint64_t epoch;

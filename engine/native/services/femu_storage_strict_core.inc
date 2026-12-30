@@ -1982,6 +1982,13 @@ static bool se_principal(se_ctx_t *c, bool gcs) {
   bool has_auth = se_hdr(c, "authorization", &presented);
   bool owner_credential = has_auth && se_is(presented, "Bearer owner");
   bool refused = gcs && c->emu && se_strict_bearer_refused(c, owner_credential, has_auth, presented);
+  /* XML copy must resolve an ID token as a user before checking source ownership. */
+  femu_slice_t source;
+  if (refused && c->gate_surface == SE_SURFACE_XML && se_is(c->req->method, "PUT") &&
+      se_hdr(c, "x-goog-copy-source", &source)) {
+    gcs = false;
+    refused = false;
+  }
   bool app = !refused && se_ac_gate(c);
   if (gcs && !c->emu && app && !owner_credential) {
     (void)femu_services_reply_svc_err(FEMU_SVC_ERR_PERMISSION_DENIED, c->arena, c->status, c->reason, c->ct, c->body);
