@@ -1,0 +1,45 @@
+{
+  "schema": "fireemu.production-observation.v1",
+  "recordedAt": "2026-12-30T08:34:29Z",
+  "service": "Realtime Database REST, Firebase Remote Config v1, Firebase Auth Identity Platform v2 OIDC",
+  "rounds": 2,
+  "identicalAcrossRounds": true,
+  "normalizationNote": "Per-round RTDB path prefix normalized to <PREFIX> in index error message",
+  "project": "<PROJECT_ID>",
+  "cases": {
+    "w3b_02_rtdb_sentinel_bounds": {
+      "startAfter_2_MAX_NAME": { "status": 400, "body": { "error": "Constraint key field must be a valid key name" } },
+      "endBefore_2_MIN_NAME": { "status": 400, "body": { "error": "Constraint key field must be a valid key name" } },
+      "startAfter_2_plain_unindexed": { "status": 400, "body": { "error": "Index not defined, add \".indexOn\": \".value\", for path \"/<PREFIX>/scores\", to the rules" } }
+    },
+    "w3b_11_rtdb_priority_sv_increment": {
+      "with_existing_priority_status": 200,
+      "with_existing_priority_resp": 5.0,
+      "without_priority_status": 200,
+      "without_priority_resp": 2,
+      "readback_export": {
+        "no_p": { ".value": "y", ".priority": 2.0 },
+        "with_p": { ".value": "x", ".priority": 5.0 }
+      }
+    },
+    "w3b_03_rc_decimal_customSignal": {
+      "decimal_ge_1_5_status": 200,
+      "int_ge_2_control_status": 200
+    },
+    "w3b_09_oidc_flow_switch": {
+      "patch_status": 200,
+      "patch_responseType": { "code": true },
+      "get_responseType": { "code": true },
+      "get_has_clientSecret": true
+    },
+    "w3b_10_oidc_pagination": {
+      "page1_status": 200,
+      "page1_count": 1,
+      "page1_has_next": true,
+      "page2_status": 200,
+      "page2_count": 1,
+      "first_is_lexicographical_a": true,
+      "distinct_across_pages": true
+    }
+  }
+}
