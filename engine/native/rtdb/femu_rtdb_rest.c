@@ -1657,7 +1657,7 @@ static bool answer_written(rest_call_t *call, const femu_rtdb_tree_t *tree, cons
 
 /* `put`: a `PUT`, or a `DELETE` (`body` NULL: a null). The comparison of a conditional write and the write happen
  * here in one step. */
-static void handle_put(rest_call_t *call, const femu_rtdb_body_t *body) {
+static void handle_put(rest_call_t *call, const femu_rtdb_body_t *body, bool patch_null) {
   const femu_rtdb_json_t *value = body != NULL ? body->json : &k_null;
   bool conditional = call->has_if_match || call->has_if_none_match;
   bool include_tag = call->want_etag;
@@ -1668,6 +1668,12 @@ static void handle_put(rest_call_t *call, const femu_rtdb_body_t *body) {
     bool readable = verdict == WRITE_ALLOWED && may_read(call, NULL, FEMU_RTDB_READ_CHECK);
     verdict = (write_verdict_t)rest_conditional_verdict(verdict, readable);
     if (refuse_write(call, verdict)) return;
+  }
+  if (patch_null) {
+    /* A null patch replaces the entire node. Authorize and prepare its echo before allocating or committing. */
+    if (refuse_write(call, may_write(call, &call->path, &k_null))) return;
+    answer_json(call, &k_null, NULL);
+    if (!rest_patch_ready(call->response->status, response_within_limit(call))) return;
   }
   femu_rtdb_tree_t *tree = namespace_tree(call->db, call->ns);
   if (tree == NULL) {
@@ -1692,7 +1698,7 @@ static void handle_put(rest_call_t *call, const femu_rtdb_body_t *body) {
     answer_error(call->response, 400U, PARSE_ERROR);
     return;
   }
-  if (refuse_write(call, may_write(call, &call->path, value))) return;
+  if (!patch_null && refuse_write(call, may_write(call, &call->path, value))) return;
   /* Only direct keys of an HTTP root PUT count the leading slash. Imports and URL keys retain the full limit. */
   if (femu_rtdb_path_is_root(&call->path) && value->kind == FEMU_RTDB_JSON_OBJECT) {
     for (size_t i = 0; i < value->count; ++i) {
@@ -1729,7 +1735,7 @@ static void handle_put(rest_call_t *call, const femu_rtdb_body_t *body) {
   }
   if (err != FEMU_RTDB_OK) {
     answer_write_refusal(call, err, body);
-  } else if (!answer_written(call, tree, value, &written, include_tag)) {
+  } else if (!patch_null && !answer_written(call, tree, value, &written, include_tag)) {
     /* The write is made; only its echo could not be built. */
     answer_out_of_memory(call->response);
   }
@@ -1839,6 +1845,10 @@ static void ws_commit_patch(rest_call_t *call, const femu_rtdb_path_t *paths, si
 /* `patch`: a multi-path update at the request's path. The response resolves server values against the original
  * tree, and each loaded rule sees all the proposed changes together. */
 static void handle_patch(rest_call_t *call, const femu_rtdb_body_t *body) {
+  if (body->json && body->json->kind == FEMU_RTDB_JSON_NULL) {
+    handle_put(call, NULL, true);
+    return;
+  }
   const femu_rtdb_limits_t *limits = &call->db->options.core.limits;
   femu_rtdb_patch_entry_t *entries = NULL;
   size_t count = 0U;
@@ -1974,6 +1984,10 @@ static void handle_patch(rest_call_t *call, const femu_rtdb_body_t *body) {
 
 /* The body of a write (`body`): false when the answer is already made. */
 static bool read_body(rest_call_t *call, femu_rtdb_body_method_t method, femu_rtdb_body_t *body) {
+  if (rest_patch_etag(method, call->want_etag)) {
+    answer_error(call->response, 400U, "The 'X-Firebase-ETag' header is not supported with PATCH requests");
+    return false;
+  }
   femu_rtdb_body_err_t error = femu_rtdb_body_read(call->request->body.ptr, call->request->body.len, method,
                                                    call->db->options.core.production_shapes, call->arena, body);
   /* A body whose parse does not fit the request's memory is refused as too large. */
@@ -1996,7 +2010,7 @@ static femu_slice_t default_rules(const rest_call_t *call) {
 
 /* `settings`: `/.settings/rules.json`, for an administrator: a read answers the rules text of the namespace (what was
  * loaded, else the default of the rules mode), a `PUT` loads its body as the namespace's rules. */
-static void handle_settings(rest_call_t *call, femu_slice_t raw_path, femu_slice_t method) {
+static void handle_settings(rest_call_t *call, femu_slice_t raw_path, femu_slice_t method, bool dry_run) {
   bool allow_all = call->db->options.rules == FEMU_RTDB_RULES_ALLOW_ALL;
   size_t start = femu_rtdb_path_slashes_end(raw_path.ptr, raw_path.len, 0U);
   size_t end = rest_trim_slashes(raw_path.ptr, raw_path.len, start);
@@ -2021,11 +2035,17 @@ static void handle_settings(rest_call_t *call, femu_slice_t raw_path, femu_slice
     char *detail = NULL;
     size_t detail_len = 0U;
     bool recheck;
-    uint32_t result = femu_rtdb_rules_store_set(call->db->loaded, call->ns, call->request->body.ptr,
+    femu_rtdb_rules_store_t *store = dry_run ? femu_rtdb_rules_store_create() : call->db->loaded;
+    if (!store) {
+      answer_out_of_memory(call->response);
+      return;
+    }
+    uint32_t result = femu_rtdb_rules_store_set(store, call->ns, call->request->body.ptr,
                                                  call->request->body.len, &detail, &detail_len);
+    if (dry_run) femu_rtdb_rules_store_destroy(store);
     uint16_t status = rest_rules_result(result, &recheck);
+    if (rest_publish_rules(dry_run, recheck)) observe_read_permissions(call);
     if (recheck) {
-      observe_read_permissions(call);
       reset_answer(call->response);
       call->response->status = status;
       json_headers(call->response);
@@ -2320,21 +2340,23 @@ static void dispatch(rest_call_t *call) {
   }
   /* The method, `X-HTTP-Method-Override` first, in upper case. */
   femu_slice_t raw_method = request->method, host, value, authorization;
-  (void)request_header(request, "x-http-method-override", &raw_method);
-  size_t method_size = rest_selection_slots(raw_method.len, 0U, SIZE_MAX);
-  uint8_t *upper = method_size == 0U ? NULL : (uint8_t *)femu_arena_alloc(call->arena, method_size);
   femu_rtdb_params_t *params = (femu_rtdb_params_t *)femu_arena_alloc(call->arena, sizeof(*params));
   femu_slice_t raw_path;
-  if (upper == NULL || params == NULL) {
+  if (!params || !femu_rtdb_split_target(request->target, call->arena, &raw_path, params)) {
+    answer_out_of_memory(call->response);
+    return;
+  }
+  bool header = request_header(request, "x-http-method-override", &raw_method);
+  bool query_override = rest_query_override(header_is_lit(request->method, "post"), header) &&
+                        femu_rtdb_param(params, "x-http-method-override", &raw_method);
+  size_t method_size = rest_selection_slots(raw_method.len, 0U, SIZE_MAX);
+  uint8_t *upper = method_size == 0U ? NULL : (uint8_t *)femu_arena_alloc(call->arena, method_size);
+  if (!upper) {
     answer_out_of_memory(call->response);
     return;
   }
   rest_method_upper(raw_method.ptr, raw_method.len, upper);
   femu_slice_t method = femu_slice_from_bytes(upper, raw_method.len);
-  if (!femu_rtdb_split_target(request->target, call->arena, &raw_path, params)) {
-    answer_out_of_memory(call->response);
-    return;
-  }
   uint8_t *ns = (uint8_t *)femu_arena_alloc(call->arena, FEMU_RTDB_NAMESPACE_MAX_BYTES);
   size_t ns_len = 0U;
   if (ns == NULL) {
@@ -2350,7 +2372,7 @@ static void dispatch(rest_call_t *call) {
   }
   call->ns = femu_slice_from_bytes(ns, ns_len);
   warn_namespace_once(db, call->ns);
-  int operation = rest_method(method.ptr, method.len);
+  int operation = rest_effective_method(query_override, rest_method(method.ptr, method.len));
   if (operation == 6) {
     reset_answer(call->response);
     call->response->status = 200U;
@@ -2392,7 +2414,7 @@ static void dispatch(rest_call_t *call) {
   }
   if (!rest_check_app(call, params, method, streaming)) return;
   if (location->kind == FEMU_RTDB_LOCATION_SETTINGS) {
-    handle_settings(call, raw_path, method);
+    handle_settings(call, raw_path, method, femu_rtdb_param(params, "dryRun", &value) && slice_is(value, "true"));
     return;
   }
   if (location->kind == FEMU_RTDB_LOCATION_INSPECT) {
@@ -2475,9 +2497,9 @@ static void dispatch(rest_call_t *call) {
   if (is_get) {
     handle_get(call, has_query, query, &page);
   } else if (is_put) {
-    if (read_body(call, FEMU_RTDB_BODY_PUT, &body)) handle_put(call, &body);
+    if (read_body(call, FEMU_RTDB_BODY_PUT, &body)) handle_put(call, &body, false);
   } else if (is_delete) {
-    handle_put(call, NULL);
+    handle_put(call, NULL, false);
   } else if (is_post) {
     /* The official emulator refuses a push below `.priority` before it validates the body (even an empty one) or
      * reads the rules, and so does production (RTDB-PRIORITY-20261207-01, rows `pp-*`). */

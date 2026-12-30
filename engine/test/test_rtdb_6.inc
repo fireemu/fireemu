@@ -254,6 +254,24 @@ static FEMU_TEST_NOINLINE void test_rtdb_6_atomicity(void) {
   };
   for (int strict = 0; strict < 2; strict++) {
     femu_rtdb_db_t *db = rt5_db(strict != 0, false);
+    CHECK(rt5_do(db, "POST", "/p.json?x-http-method-override=put", RT5_OWNER, "{\"x\":1}") == 200U);
+    CHECK(rt5_do(db, "POST", "/p.json?x-http-method-override=PATCH", RT5_OWNER, "{\"y\":2}") == 200U);
+    CHECK(rt5_refused(rt5_do(db, "PATCH", "/p.json?access_token=owner", "X-Firebase-ETag: true", "{\"z\":3}"), 400U,
+                      "The 'X-Firebase-ETag' header is not supported with PATCH requests"));
+    CHECK(rt5_do(db, "POST", "/p.json?x-http-method-override=GET", RT5_OWNER, NULL) == 405U);
+    CHECK(rt5_do(db, "POST", "/p.json?x-http-method-override=DELETE&access_token=owner", "X-HTTP-Method-Override: GET", NULL) == 200U && rt5_body_is("{\"x\":1,\"y\":2}"));
+    CHECK(rt5_do(db, "POST", "/p.json?x-http-method-override=bogus", RT5_OWNER, "{}") == 405U);
+    CHECK(rt5_do(db, "GET", "/p.json", RT5_OWNER, NULL) == 200U && rt5_body_is("{\"x\":1,\"y\":2}"));
+    CHECK(rt5_do(db, "POST", "/p.json?x-http-method-override=DELETE", RT5_OWNER, NULL) == 200U);
+    CHECK(rt5_do(db, "GET", "/p.json", RT5_OWNER, NULL) == 200U && rt5_body_is("null"));
+    for (unsigned row = 0; row < 8; ++row) {
+      if (row & 4U) CHECK(rt5_do(db, "PUT", "/p.json", RT5_OWNER, "1") == 200U);
+      const char *target = row & 1U ? (row & 2U ? "/p.json?x-http-method-override=PATCH&print=silent" : "/p.json?x-http-method-override=PATCH")
+                                   : (row & 2U ? "/p.json?print=silent" : "/p.json");
+      CHECK(rt5_do(db, row & 1U ? "POST" : "PATCH", target, RT5_OWNER, "null") == (row & 2U ? 204U : 200U));
+      CHECK(row & 2U ? g_rt5_resp.body.len == 0U : rt5_body_is("null"));
+      CHECK(rt5_do(db, "GET", "/p.json", RT5_OWNER, NULL) == 200U && rt5_body_is("null"));
+    }
     CHECK(rt5_do(db, "PUT", "/.json", RT5_OWNER, RT6_SEED) == 200U);
     char before[2048], after[2048];
     rt6_snapshot(db, before, sizeof(before));

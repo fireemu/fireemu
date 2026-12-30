@@ -8,6 +8,11 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+### Fixed
+
+- RTDB validates rules with `dryRun=true` without publishing or notifying listeners, deletes nodes on `PATCH null`, honors `?x-http-method-override=`, and returns HTTP 400 for `PATCH` with `X-Firebase-ETag`.
+- Firestore Admin supports `=` and `OR` filters on `collectionGroups/-/fields`, includes the default index field, and rejects UUID `databaseId` values with HTTP 400. Firestore validates aggregation aliases before index and consistency checks.
+
 ## [1.5.0] - 2026-12-29
 
 ### Added

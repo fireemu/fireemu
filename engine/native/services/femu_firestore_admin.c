@@ -1765,6 +1765,8 @@ static bool fsa_create_database(fsa_ctx_t *c, femu_slice_t project) {
   femu_slice_t database = femu_slice_from_bytes(NULL, 0U);
   (void)femu_svc_get_qparam(&c->qp, "databaseId", &database);
   if (!femu_fs_database_id_creatable(database)) {
+    if (femu_fs_uuid_id(database.ptr, database.len))
+      return fsa_error(&c->r, "INVALID_ARGUMENT", "database_id must not be UUID or UUID like string that matches ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$");
     return fsa_error(&c->r, "INVALID_ARGUMENT", FEMU_FS_DATABASE_ID_RULE);
   }
   int type = -1, edition = -1, concurrency = -1, protection = -1;
@@ -3527,15 +3529,26 @@ static void fsa_field_json(fsa_ctx_t *c, femu_sbuf_t *b, const fsa_fields_t *f, 
   femu_sbuf_puts(b, "}");
 }
 
+typedef struct {
+  const char *group, *path;
+} fsa_field_name_t;
+
 static int fsa_name_cmp(const void *a, const void *b) {
-  return strcmp(*(const char *const *)a, *(const char *const *)b);
+  const fsa_field_name_t *left = a, *right = b;
+  int order = strcmp(left->group, right->group);
+  return order ? order : strcmp(left->path, right->path);
 }
 
 static bool fsa_list_fields(fsa_ctx_t *c, const fsa_fields_t *f) {
-  femu_slice_t filter, raw;
-  bool present = femu_svc_get_qparam(&c->qp, "filter", &filter);
-  uint32_t source = femu_fs_field_filter(present, present && fsa_eq("ttlConfig:*", filter),
-                                         present && fsa_eq("indexConfig.usesAncestorConfig:false", filter));
+  femu_slice_t filter = {0}, raw;
+  (void)femu_svc_get_qparam(&c->qp, "filter", &filter);
+#define FSA_TTL "ttlConfig:*"
+#define FSA_INDEX "indexConfig.usesAncestorConfig"
+  uint32_t source = femu_fs_field_filter(fsa_eq(FSA_TTL, filter), fsa_eq(FSA_INDEX ":false", filter), fsa_eq(FSA_INDEX "=false", filter),
+      fsa_eq(FSA_TTL " OR " FSA_INDEX ":false", filter), fsa_eq(FSA_TTL " OR " FSA_INDEX "=false", filter),
+      fsa_eq(FSA_INDEX ":false OR " FSA_TTL, filter), fsa_eq(FSA_INDEX "=false OR " FSA_TTL, filter));
+#undef FSA_INDEX
+#undef FSA_TTL
   if (!source)
     return fsa_error(&c->r, "INVALID_ARGUMENT", "ListFieldsRequest.filter must include at least fields that do not use their ancestor configuration, or fields with TTLs.");
   uint64_t size = 100;
@@ -3561,23 +3574,33 @@ static bool fsa_list_fields(fsa_ctx_t *c, const fsa_fields_t *f) {
     }
     if (!valid) return fsa_error(&c->r, "INVALID_ARGUMENT", "pageToken is not a page of this listing");
   }
-  size_t slots = femu_fs_admin_view_capacity(f->set.override_count, 0U, SIZE_MAX / sizeof(const char *));
-  const char **names = slots ? femu_arena_alloc(c->arena, slots * sizeof(*names)) : NULL;
+  const femu_fs_ttl_catalog_t *catalog = fsa_policies(c->a, f->project, f->database);
+  size_t policies = catalog ? catalog->count : 0U;
+  /* view_capacity reserves one extra slot for the implicit default field. */
+  size_t slots = femu_fs_admin_view_capacity(f->set.override_count, policies, SIZE_MAX / sizeof(fsa_field_name_t));
+  fsa_field_name_t *names = slots ? femu_arena_alloc(c->arena, slots * sizeof(*names)) : NULL;
   if (!names) return fsa_error(&c->r, "INTERNAL", "Out of memory");
+  bool all = fsa_eq("-", f->group);
   size_t n = 0;
-  if (source == 1U) {
-    if (f->ttl) names[n++] = f->ttl->field;
-  } else {
+  if (source & 1U) {
+    for (size_t i = 0; i < policies; ++i) {
+      const femu_fs_ttl_field_t *v = &catalog->fields[i];
+      if (all || fsa_eq(v->group, f->group)) names[n++] = (fsa_field_name_t){v->group, v->field};
+    }
+  }
+  if (source & 2U) {
+    if (all) names[n++] = (fsa_field_name_t){"__default__", "*"};
     for (size_t i = 0; i < f->set.override_count; ++i) {
       const femu_fs_field_override_t *v = &f->set.overrides[i];
-      if (fsa_eq(v->collection_group, f->group)) names[n++] = *v->field ? v->field : "*";
+      if (all || fsa_eq(v->collection_group, f->group))
+        names[n++] = (fsa_field_name_t){v->collection_group, *v->field ? v->field : "*"};
     }
-    qsort(names, n, sizeof(*names), fsa_name_cmp);
-    size_t unique = 0;
-    for (size_t i = 0; i < n; ++i)
-      if (!unique || strcmp(names[i], names[unique - 1])) names[unique++] = names[i];
-    n = unique;
   }
+  qsort(names, n, sizeof(*names), fsa_name_cmp);
+  size_t unique = 0;
+  for (size_t i = 0; i < n; ++i)
+    if (!unique || fsa_name_cmp(&names[i], &names[unique - 1])) names[unique++] = names[i];
+  n = unique;
   femu_sbuf_t b;
   femu_sbuf_init(&b, c->arena, 512);
   femu_sbuf_puts(&b, "{\"fields\":[");
@@ -3585,7 +3608,12 @@ static bool fsa_list_fields(fsa_ctx_t *c, const fsa_fields_t *f) {
   size_t end = femu_fs_field_page_end(n, i, size);
   for (; i < end; ++i) {
     if (i != offset) femu_sbuf_puts(&b, ",");
-    fsa_field_json(c, &b, f, names[i]);
+    fsa_fields_t row = *f;
+    row.group = femu_slice_from_cstr(names[i].group);
+    row.ttl = NULL;
+    for (size_t j = 0; j < policies; ++j)
+      if (fsa_eq(catalog->fields[j].group, row.group)) row.ttl = &catalog->fields[j];
+    fsa_field_json(c, &b, &row, names[i].path);
   }
   femu_sbuf_puts(&b, "]");
   if (i < n) {

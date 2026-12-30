@@ -2687,6 +2687,13 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_grpc_admin(void) {
     CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "GetIndex", "owner", req, n, &msg, NULL) == 5U);
   }
   {
+#define TTL_GROUPS SF2_DBS "/grpc-a/collectionGroups/"
+    const char *filters[] = {"filter=indexConfig.usesAncestorConfig=false", "filter=indexConfig.usesAncestorConfig=false%20OR%20ttlConfig:*",
+                             "filter=ttlConfig:*%20OR%20indexConfig.usesAncestorConfig=false", "filter=indexConfig.usesAncestorConfig:false%20OR%20ttlConfig:*"};
+    for (size_t k = 0; k < 4; ++k) {
+      CHECK(sf2_admin(&c, "GET", TTL_GROUPS "-/fields", filters[k], "owner", NULL, &rb) == 200U);
+      CHECK(fsc_has(rb, "/collectionGroups/__default__/fields/*"));
+    }
     const char *group = "projects/p1/databases/grpc-a/collectionGroups/logs";
     const char *field = "projects/p1/databases/grpc-a/collectionGroups/logs/fields/end";
     size_t fn = fsc_pb_str(db, 0U, 1U, field);
@@ -2702,7 +2709,6 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_grpc_admin(void) {
     n = fsc_pb_str(req, n, 2U, "ttlConfig:*");
     CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "ListFields", "owner", req, n, &msg, &out) == 0U);
     CHECK(sf3_slice_is(sf3_pb_get(sf3_pb_get(out, 1U), 1U), field));
-#define TTL_GROUPS SF2_DBS "/grpc-a/collectionGroups/"
     CHECK(sf2_admin(&c, "PATCH", TTL_GROUPS "logs/fields/end", "updateMask=ttlConfig&updateMask=indexConfig", "owner", "{}", &rb) == 400U);
     CHECK(sf2_admin(&c, "GET", TTL_GROUPS "logs/fields", "filter=ttlConfig:*&filter=ttlConfig:*", "owner", NULL, &rb) == 400U);
     CHECK(sf2_admin(&c, "PATCH", TTL_GROUPS "logs/fields/other", NULL, "owner", "{\"ttlConfig\":{}}", &rb) == 429U);
@@ -2713,6 +2719,13 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_grpc_admin(void) {
     CHECK(sf2_admin(&c, "PATCH", TTL_GROUPS "logs/fields/alpha", "updateMask=indexConfig", "owner",
                     "{\"indexConfig\":{\"indexes\":[{\"queryScope\":\"COLLECTION_GROUP\",\"fields\":[{\"order\":\"ASCENDING\"}]}]}}", &rb) == 200U);
     CHECK(fsc_has(rb, "\"changeType\":\"ADD\""));
+    for (size_t k = 0; k < 4; ++k) {
+      CHECK(sf2_admin(&c, "GET", TTL_GROUPS "-/fields", filters[k], "owner", NULL, &rb) == 200U);
+      CHECK(fsc_has(rb, field) && fsc_has(rb, "/logs/fields/alpha"));
+    }
+    CHECK(sf2_admin(&c, "GET", TTL_GROUPS "logs/fields", "filter=ttlConfig:*%20OR%20indexConfig.usesAncestorConfig:false&pageSize=2", "owner", NULL, &rb) == 200U);
+    CHECK(fsc_has(rb, field) && fsc_has(rb, "/logs/fields/alpha") && !fsc_has(rb, "nextPageToken"));
+    CHECK(sf2_admin(&c, "GET", TTL_GROUPS "-/fields", "filter=ttlConfig:*%20OR%20unknown", "owner", NULL, &rb) == 400U);
     char token[32], page[192];
     CHECK(sf2_admin(&c, "GET", TTL_GROUPS "logs/fields", "filter=indexConfig.usesAncestorConfig:false&pageSize=1", "owner", NULL, &rb) == 200U);
     CHECK(fsc_has(rb, "/fields/alpha") && !fsc_has(rb, "/fields/end") && fsc_has(rb, "CREATING"));
@@ -2724,6 +2737,23 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_grpc_admin(void) {
     CHECK(sf2_admin(&c, "PATCH", TTL_GROUPS "logs/fields/end", "updateMask=indexConfig", "owner", "{}", &rb) == 200U);
     CHECK(sf2_admin(&c, "GET", TTL_GROUPS "logs/fields/end", NULL, "owner", NULL, &rb) == 200U);
     CHECK(fsc_has(rb, "usesAncestorConfig") && fsc_has(rb, "ASCENDING"));
+    CHECK(sf2_admin(&c, "GET", TTL_GROUPS "-/fields", filters[1], "owner", NULL, &rb) == 200U);
+    CHECK(fsc_has(rb, field) && fsc_has(rb, "/logs/fields/alpha"));
+    CHECK(sf2_admin(&c, "GET", TTL_GROUPS "-/fields", filters[0], "owner", NULL, &rb) == 200U);
+    CHECK(!fsc_has(rb, field) && fsc_has(rb, "/logs/fields/alpha"));
+    CHECK(sf2_admin(&c, "PATCH", TTL_GROUPS "users/fields/a", "updateMask=indexConfig", "owner",
+                    "{\"indexConfig\":{\"indexes\":[]}}", &rb) == 200U);
+    const char *expected[] = {"/__default__/fields/*", "/logs/fields/alpha", "/logs/fields/end", "/users/fields/a"};
+    snprintf(page, sizeof(page), "%s&pageSize=1", filters[1]);
+    for (size_t k = 0; k < 4; ++k) {
+      CHECK(sf2_admin(&c, "GET", TTL_GROUPS "-/fields", page, "owner", NULL, &rb) == 200U);
+      CHECK(fsc_has(rb, expected[k]));
+      if (k == 3) CHECK(!fsc_has(rb, "nextPageToken"));
+      else {
+        CHECK(sf2_json_str(rb, NULL, "nextPageToken", &c.arena, token, sizeof(token)));
+        snprintf(page, sizeof(page), "%s&pageSize=1&pageToken=%s", filters[1], token);
+      }
+    }
     CHECK(sf2_admin(&c, "PATCH", TTL_GROUPS "logs/fields/end", NULL, "owner", "{\"ttlConfig\":{\"expirationOffset\":\"1.5s\"}}", &rb) == 400U);
     CHECK(sf2_admin(&c, "PATCH", TTL_GROUPS "logs/fields/end", NULL, "owner", "{\"ttlConfig\":{\"expirationOffset\":\"2s\"}}", &rb) == 200U);
     char operation[320];
@@ -3292,6 +3322,18 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_decode_texts(void) {
       CHECK(strstr((const char *)rb.ptr, desc ? "qn/d3\"" : "qn/d2\"") != NULL);
       CHECK(strstr((const char *)rb.ptr, desc ? "qn/d5\"" : "qn/d0\"") == NULL);
     }
+    sf_close(&c);
+  }
+  for (size_t len = 1499; len <= 1501; ++len) {
+    char alias[1502], body[1800];
+    memset(alias, 'a', len);
+    alias[len] = 0;
+    if (len == 1499) strcpy(alias, "__a__");
+    snprintf(body, sizeof(body), "{\"structuredAggregationQuery\":{\"structuredQuery\":{\"from\":[{\"collectionId\":\"qn\"}]},\"aggregations\":[{\"alias\":\"%s\",\"count\":{}}]}}", alias);
+    sf_ctx_t c;
+    sf_open(&c, FEMU_PROFILE_EMULATOR);
+    CHECK(sf3_post(&c, "runAggregationQuery", body, &rb) == (len == 1500 ? 200U : 400U));
+    if (len != 1500) CHECK(sf3_error_message(rb, msg, sizeof(msg)) && !strcmp(msg, len == 1499 ? "The property.name \"__a__\" is reserved." : "The property.name is longer than 1500 bytes."));
     sf_close(&c);
   }
   /* The duplicate alias, named or implied (`field_1`). */

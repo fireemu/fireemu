@@ -1,4 +1,5 @@
 # REST requests and answers of the reference (fireemu-adapter-database), recorded from its own tests.
+# PATCH null and X-Firebase-ETag expectations follow production observations W8-08 and DOC-A07 (2026-12-30).
 # D label seed default-ns rules strict verifier inspect shapes depth path string | I ns path spec |
 # Q now peer method target n (name value)* body | A status n (name value)* body | S stream | B too big |
 # X an untracked change | R the open rules were loaded (same as none without an evaluator)
@@ -21243,9 +21244,9 @@ Q	1792408481564	L	PUT	/t.json?ns=t1	0	"a\x5cud83d"
 A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "Invalid data; couldn't parse JSON object, array, or value."\x0a}\x0a
 D	rest::patch_profile_generated_cases_preserve_output_guards_and_storage	42	fake-server	A	1	0	0	0	32	768	10485760
 Q	1792408481564	L	PATCH	/a.json?ns=t1	1	X-Firebase-ETag	true	{"y/z":"t","w":3}
-A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"y":{"z":"t"},"w":3}
+A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "The 'X-Firebase-ETag' header is not supported with PATCH requests"\x0a}\x0a
 Q	1792408481564	L	GET	/a.json?ns=t1	0	
-A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"w":3,"y":{"z":"t"}}
+A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	null
 D	rest::percent_encoded_paths_are_decoded	42	fake-server	A	0	0	0	0	32	768	10485760
 Q	1792408481564	L	PUT	/a%20b.json?ns=v1	0	1
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	1
@@ -21269,9 +21270,9 @@ Q	1792408481564	L	GET	/list.json?ns=t1	0
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"-P4IriwRj9GL1rCnKbCU":"v","-P4IriwRj9GL1rCnKbCV":"w"}
 D	rest::patch_profile_generated_cases_preserve_output_guards_and_storage	42	fake-server	A	0	0	0	0	32	768	10485760
 Q	1792408481564	L	PATCH	/a.json?ns=t1	1	X-Firebase-ETag	true	{"y/z":"t","w":3}
-A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"y":{"z":"t"},"w":3}
+A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "The 'X-Firebase-ETag' header is not supported with PATCH requests"\x0a}\x0a
 Q	1792408481564	L	GET	/a.json?ns=t1	0	
-A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"w":3,"y":{"z":"t"}}
+A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	null
 D	rest::ordinary_patch_echo_preserves_root_entry_permutation	42	fake-server	A	0	0	0	0	32	768	10485760
 Q	1792408481564	L	PATCH	/a.json?ns=t1	0	{"a743":1,"z743":2}
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a743":1,"z743":2}
@@ -21512,9 +21513,9 @@ Q	1792408481564	L	PUT	/t.json?ns=t1	0	"\x5cud83dx"
 A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "Invalid data; couldn't parse JSON object, array, or value."\x0a}\x0a
 D	rest::patch_profile_generated_cases_preserve_output_guards_and_storage	42	fake-server	A	0	0	0	0	32	768	10485760
 Q	1792408481564	L	PATCH	/a.json?ns=t1&print=silent	1	X-Firebase-ETag	true	{"y":1,"w":3}
-A	204	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	
+A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "The 'X-Firebase-ETag' header is not supported with PATCH requests"\x0a}\x0a
 Q	1792408481564	L	GET	/a.json?ns=t1	0	
-A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"w":3,"y":1}
+A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	null
 D	rest::a_lone_surrogate_in_a_body_value_is_a_question_mark_on_the_emulator_profile_only	42	fake-server	A	0	0	0	1	32	768	10485760
 Q	1792408481564	L	PUT	/t.json?ns=t1	0	"\x5cud83dA"
 A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "Invalid data; couldn't parse JSON object, array, or value."\x0a}\x0a
@@ -21563,9 +21564,9 @@ Q	1792408481564	L	PATCH	/a.json?ns=t1	0	{"z206":1,"a206":2}
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"z206":1,"a206":2}
 D	rest::patch_profile_generated_cases_preserve_output_guards_and_storage	42	fake-server	A	0	0	0	0	32	768	10485760
 Q	1792408481564	L	PATCH	/a.json?ns=t1&print=pretty	1	X-Firebase-ETag	true	{"y/z":"t","w":3}
-A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "y" : {\x0a    "z" : "t"\x0a  },\x0a  "w" : 3\x0a}\x0a
+A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "The 'X-Firebase-ETag' header is not supported with PATCH requests"\x0a}\x0a
 Q	1792408481564	L	GET	/a.json?ns=t1	0	
-A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"w":3,"y":{"z":"t"}}
+A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	null
 D	rest::ordinary_patch_echo_preserves_root_entry_permutation	42	fake-server	A	0	0	0	0	32	768	10485760
 Q	1792408481564	L	PATCH	/a.json?ns=t1	0	{"a765":1,"z765":2}
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a765":1,"z765":2}
@@ -21635,7 +21636,7 @@ Q	1792408481564	L	GET	/a/x.json?ns=t1&download=f.json	0
 A	200	4	Content-Type	application/octet-stream; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	Content-Disposition	attachment; filename="f.json"	1
 D	rest::patch_profile_generated_cases_preserve_output_guards_and_storage	42	fake-server	A	0	0	0	0	32	768	10485760
 Q	1792408481564	L	PATCH	/a.json?ns=t1	1	X-Firebase-ETag	true	{"x":1,"x/y":2}
-A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "Invalid data; couldn't parse JSON object. Are you sending a JSON object with valid key names?"\x0a}\x0a
+A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "The 'X-Firebase-ETag' header is not supported with PATCH requests"\x0a}\x0a
 Q	1792408481564	L	GET	/a.json?ns=t1	0	
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	null
 D	rest::patch_echo_pict_combinations_preserve_the_write_and_output_options	42	fake-server	A	1	0	0	0	32	768	10485760
@@ -21695,9 +21696,9 @@ Q	1792408481564	L	POST	/l.json?ns=b1	0	1
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"name":"-P4IriwRj9GL1rCnKbCV"}
 D	rest::patch_profile_generated_cases_preserve_output_guards_and_storage	42	fake-server	A	0	0	0	0	32	768	10485760
 Q	1792408481564	L	PATCH	/a.json?ns=t1&callback=cb	1	X-Firebase-ETag	true	{"y/z":"t","w":3}
-A	200	4	Content-Type	application/javascript; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	X-Content-Type-Options	nosniff	/**/ cb({"y":{"z":"t"},"w":3});
+A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "The 'X-Firebase-ETag' header is not supported with PATCH requests"\x0a}\x0a
 Q	1792408481564	L	GET	/a.json?ns=t1	0	
-A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"w":3,"y":{"z":"t"}}
+A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	null
 D	rest::patch_echo_pict_combinations_preserve_the_write_and_output_options	42	fake-server	A	1	0	0	0	32	768	10485760
 Q	1792408481564	L	PATCH	/a.json?ns=t1&print=silent	0	{"y/z":"t","w":3}
 A	204	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	
@@ -21749,9 +21750,9 @@ Q	1792408481564	L	GET	/a.json?ns=t1	0
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"w":3,"y":1}
 D	rest::patch_profile_generated_cases_preserve_output_guards_and_storage	42	fake-server	A	0	0	0	0	32	768	10485760
 Q	1792408481564	L	PATCH	/a.json?ns=t1&print=pretty	1	X-Firebase-ETag	true	{"y":1,"w":3}
-A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "y" : 1,\x0a  "w" : 3\x0a}\x0a
+A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "The 'X-Firebase-ETag' header is not supported with PATCH requests"\x0a}\x0a
 Q	1792408481564	L	GET	/a.json?ns=t1	0	
-A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"w":3,"y":1}
+A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	null
 D	rest::a_lone_surrogate_in_a_body_value_is_a_question_mark_on_the_emulator_profile_only	42	fake-server	A	0	0	0	1	32	768	10485760
 Q	1792408481564	L	PUT	/t.json?ns=t1	0	{".value":1,".priority":"p\x5cud83d"}
 A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "Invalid data; couldn't parse JSON object, array, or value."\x0a}\x0a
@@ -21799,9 +21800,9 @@ Q	1792408481564	L	PATCH	/a.json?ns=t1	0	{"a226":1,"z226":2}
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a226":1,"z226":2}
 D	rest::patch_profile_generated_cases_preserve_output_guards_and_storage	42	fake-server	A	1	0	0	0	32	768	10485760
 Q	1792408481564	L	PATCH	/a.json?ns=t1	1	X-Firebase-ETag	true	{"y":1,"w":3}
-A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"y":1,"w":3}
+A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "The 'X-Firebase-ETag' header is not supported with PATCH requests"\x0a}\x0a
 Q	1792408481564	L	GET	/a.json?ns=t1	0	
-A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"w":3,"y":1}
+A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	null
 D	rest::put_get_patch_delete_round_trip	42	fake-server	A	0	0	0	0	32	768	10485760
 Q	1792408481564	L	PUT	/a.json?ns=t1	0	{"x":1,"y":{"z":"s"}}
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"x":1,"y":{"z":"s"}}
@@ -21876,9 +21877,9 @@ Q	1792408481564	L	PUT	/t.json?ns=t1	0	{"a":["x\x5cud83d"]}
 A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "Invalid data; couldn't parse JSON object, array, or value."\x0a}\x0a
 D	rest::patch_profile_generated_cases_preserve_output_guards_and_storage	42	fake-server	A	1	0	0	0	32	768	10485760
 Q	1792408481564	L	PATCH	/a.json?ns=t1&print=silent	1	X-Firebase-ETag	true	{"y/z":"t","w":3}
-A	204	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	
+A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "The 'X-Firebase-ETag' header is not supported with PATCH requests"\x0a}\x0a
 Q	1792408481564	L	GET	/a.json?ns=t1	0	
-A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"w":3,"y":{"z":"t"}}
+A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	null
 D	rest::ordinary_patch_echo_preserves_root_entry_permutation	42	fake-server	A	0	0	0	0	32	768	10485760
 Q	1792408481564	L	PATCH	/a.json?ns=t1	0	{"a182":1,"z182":2}
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a182":1,"z182":2}
@@ -21892,7 +21893,7 @@ Q	1792408481564	L	POST	/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "Invalid data; couldn't parse JSON object, array, or value."\x0a}\x0a
 D	rest::patch_profile_generated_cases_preserve_output_guards_and_storage	42	fake-server	A	1	0	0	0	32	768	10485760
 Q	1792408481564	L	PATCH	/a.json?ns=t1&callback=cb	1	X-Firebase-ETag	true	{"x":1,"x/y":2}
-A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "Invalid data; couldn't parse JSON object. Are you sending a JSON object with valid key names?"\x0a}\x0a
+A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "The 'X-Firebase-ETag' header is not supported with PATCH requests"\x0a}\x0a
 Q	1792408481564	L	GET	/a.json?ns=t1	0	
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	null
 D	rest::ordinary_patch_echo_preserves_root_entry_permutation	42	fake-server	A	0	0	0	0	32	768	10485760
@@ -21954,7 +21955,7 @@ Q	1792408481564	L	GET	/a.json?ns=t1	0
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"a":3,"z":{"a":1792408481564,"b":2}}
 D	rest::patch_profile_generated_cases_preserve_output_guards_and_storage	42	fake-server	A	1	0	0	0	32	768	10485760
 Q	1792408481564	L	PATCH	/a.json?ns=t1&print=silent	1	X-Firebase-ETag	true	{"x":1,"x/y":2}
-A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "Invalid data; couldn't parse JSON object. Are you sending a JSON object with valid key names?"\x0a}\x0a
+A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "The 'X-Firebase-ETag' header is not supported with PATCH requests"\x0a}\x0a
 Q	1792408481564	L	GET	/a.json?ns=t1	0	
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	null
 D	rest::post_generated_cases_refuse_in_the_official_emulator_order	42	fake-server	A	0	0	0	0	32	768	10485760
@@ -21964,7 +21965,7 @@ Q	1792408481564	L	POST	/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"name":"-P4IriwRj9GL1rCnKbCU"}
 D	rest::patch_profile_generated_cases_preserve_output_guards_and_storage	42	fake-server	A	1	0	0	0	32	768	10485760
 Q	1792408481564	L	PATCH	/a.json?ns=t1&print=pretty	1	X-Firebase-ETag	true	{"x":1,"x/y":2}
-A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "Invalid data; couldn't parse JSON object. Are you sending a JSON object with valid key names?"\x0a}\x0a
+A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "The 'X-Firebase-ETag' header is not supported with PATCH requests"\x0a}\x0a
 Q	1792408481564	L	GET	/a.json?ns=t1	0	
 A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	null
 D	rest::strict_patch_echo_preserves_root_entry_permutation	42	fake-server	A	1	0	0	0	32	768	10485760
@@ -22050,9 +22051,9 @@ Q	1792408481564	L	POST	/.priority.json?ns=t1	1	Authorization	Bearer owner	null
 A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "Invalid path"\x0a}\x0a
 D	rest::patch_profile_generated_cases_preserve_output_guards_and_storage	42	fake-server	A	1	0	0	0	32	768	10485760
 Q	1792408481564	L	PATCH	/a.json?ns=t1&callback=cb	1	X-Firebase-ETag	true	{"y":1,"w":3}
-A	200	4	Content-Type	application/javascript; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	X-Content-Type-Options	nosniff	/**/ cb({"y":1,"w":3});
+A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "The 'X-Firebase-ETag' header is not supported with PATCH requests"\x0a}\x0a
 Q	1792408481564	L	GET	/a.json?ns=t1	0	
-A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{"w":3,"y":1}
+A	200	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	null
 D	rest::write_bodies_are_checked	42	fake-server	A	0	0	0	0	32	768	10485760
 Q	1792408481564	L	PUT	/bad.json?ns=t1	0	{"a.b":1}
 A	400	3	Content-Type	application/json; charset=utf-8	Access-Control-Allow-Origin	*	Cache-Control	no-cache	{\x0a  "error" : "Invalid data; couldn't parse key beginning at 1:2. Key value can't be empty or contain $ # [ ] / or ."\x0a}\x0a

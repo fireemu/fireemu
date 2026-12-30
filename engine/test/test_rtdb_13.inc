@@ -1556,6 +1556,15 @@ static FEMU_TEST_NOINLINE void test_rtdb_13_pict_patch_response_cap(void) {
     femu_rtdb_options_init(&options.core, true);
     options.credentials_strict = true;
     options.rules = FEMU_RTDB_RULES_DENY_ALL;
+    if (seeded && below_echo && !silent) {
+      options.response_max_bytes = 3U;
+      femu_rtdb_db_t *limited = femu_rtdb_db_create(&options, 7U);
+      CHECK(limited != NULL);
+      CHECK(rt5_do(limited, "PUT", "/p.json", RT5_OWNER, "1") == 200U);
+      CHECK(rt5_do(limited, "PATCH", "/p.json", RT5_OWNER, "null") == 500U);
+      CHECK(rt5_do(limited, "GET", "/p.json", RT5_OWNER, NULL) == 200U && rt5_body_is("1"));
+      rt5_end(limited);
+    }
     options.response_max_bytes = strlen(k_body) + (above_echo ? 1U : 0U) - (below_echo ? 1U : 0U);
     femu_rtdb_db_t *db = femu_rtdb_db_create(&options, 7U);
     CHECK(db != NULL);

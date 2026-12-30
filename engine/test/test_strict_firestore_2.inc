@@ -475,6 +475,9 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_admin_database_create(voi
       CHECK(sf2_is_error(rb, 400U, "INVALID_ARGUMENT", k_rule));
     }
     /* `(default)` passes the id rule and already exists. */
+    CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=abcdef01-2345-6789-abcd-ef0123456789", "owner", SF2_NATIVE, &rb) == 400U);
+    CHECK(fsc_has(rb, "database_id must not be UUID"));
+    CHECK(femu_fs_database_id_creatable(femu_slice_from_cstr("abcdef01-2345-6789-abcd-ef012345678g")));
     CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=(default)", "owner", SF2_NATIVE, &rb) == 409U);
     CHECK(sf2_is_error(rb, 409U, "ALREADY_EXISTS", "Database already exists. Please use another database_id"));
     CHECK(sf2_admin(&c, "POST", SF2_DBS, "databaseId=abcd", "owner", "{\"type\":\"FIRESTORE_NATIVE\"}", &rb) == 400U);

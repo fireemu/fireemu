@@ -3132,15 +3132,13 @@ static femu_svc_err_t prepare_aggregation_query_plan(femu_services_t *svc,
                                                      femu_slice_t out_req_fields[5],
                                                      size_t *out_req_field_cnt) {
   if (query == NULL || aggs == NULL || arena == NULL || out_norm_q == NULL ||
-      out_req_field_cnt == NULL) {
-    return FEMU_SVC_ERR_INVALID_ARGUMENT;
-  }
-  if (agg_count == 0U || agg_count > 5U) {
+      out_req_field_cnt == NULL || agg_count == 0U || agg_count > 5U) {
     return FEMU_SVC_ERR_INVALID_ARGUMENT;
   }
 
   size_t req_field_cnt = 0U;
   size_t unnamed_idx = 0U;
+  femu_slice_t seen_aliases[5];
   for (size_t i = 0U; i < agg_count; i++) {
     bool count = aggs[i].op == FEMU_AGG_COUNT;
     bool field = aggs[i].op == FEMU_AGG_SUM || aggs[i].op == FEMU_AGG_AVG;
@@ -3165,20 +3163,25 @@ static femu_svc_err_t prepare_aggregation_query_plan(femu_services_t *svc,
       }
     }
 
+    static const char *const generated[] = {"field_1", "field_2", "field_3", "field_4", "field_5"};
+    femu_slice_t alias = aggs[i].alias;
+    unnamed_idx = femu_fs_query_alias_ordinal(unnamed_idx, alias.len);
+    if (alias.len == 0U) alias = femu_slice_from_cstr(generated[unnamed_idx - 1U]);
+    int error = femu_fs_alias_error(alias.ptr, alias.len);
+    if (error == 1) return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "The property.name is longer than 1500 bytes.");
+    if (error == 2) return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
+        fs_fmt(arena, "The property.name \"%.*s\" is reserved.", (int)alias.len, (const char *)alias.ptr));
+    seen_aliases[i] = alias;
+    for (size_t prev = 0U; prev < i; prev++) {
+      if (femu_slice_eq(seen_aliases[prev], alias)) {
+        return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
+                               fs_fmt(arena, "Aggregation aliases contain duplicate alias: %.*s.", (int)alias.len,
+                                      (const char *)alias.ptr));
+      }
+    }
     if (out_aliases != NULL) {
-      static const char *const generated[] = {"field_1", "field_2", "field_3", "field_4", "field_5"};
-      femu_slice_t alias = aggs[i].alias;
-      unnamed_idx = femu_fs_query_alias_ordinal(unnamed_idx, alias.len);
-      if (alias.len == 0U) alias = femu_slice_from_cstr(generated[unnamed_idx - 1U]);
       out_aliases[i] = femu_svc_arena_dup(arena, alias);
       if (out_aliases[i].ptr == NULL) return FEMU_SVC_ERR_OOM;
-      for (size_t prev = 0U; prev < i; prev++) {
-        if (femu_slice_eq(out_aliases[prev], out_aliases[i])) {
-          return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT,
-                                         fs_fmt(arena, "Aggregation aliases contain duplicate alias: %.*s.", (int)out_aliases[i].len,
-                                        (const char *)out_aliases[i].ptr));
-        }
-      }
     }
   }
 
@@ -3205,7 +3208,7 @@ static femu_svc_err_t prepare_aggregation_query_plan(femu_services_t *svc,
     for (size_t i = 0U; i < query->order_count; i++) {
       norm_orders[n_ord++] = query->order_by[i];
     }
-    bool last_desc = (n_ord > 0U) ? norm_orders[n_ord - 1U].descending : false;
+    bool last_desc = n_ord > 0U && norm_orders[n_ord - 1U].descending;
     for (size_t i = 0U; i < ineq_cnt; i++) {
       if (femu_slice_eq(ineq_fps[i], femu_slice_from_cstr("__name__"))) continue;
       bool present = false;

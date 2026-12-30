@@ -7,6 +7,31 @@
 
 #include "pal.h"
 
+static inline bool rest_publish_rules(bool dry_run, bool accepted)
+  _ensures(return == (accepted && !dry_run))
+{
+  return accepted && !dry_run;
+}
+
+static inline bool rest_query_override(bool post, bool header)
+  _ensures(return == (post && !header))
+{
+  return post && !header;
+}
+
+static inline int rest_effective_method(bool override, int operation)
+  _ensures(return == (override && operation != 2 && operation != 4 && operation != 5 ? 0 : operation))
+{
+  if (override && operation != 2 && operation != 4 && operation != 5) return 0;
+  return operation;
+}
+
+static inline bool rest_patch_etag(int method, bool etag)
+  _ensures(return == (method == 2 && etag))
+{
+  return method == 2 && etag;
+}
+
 /* Normalize just the ASCII letters of the method, including an override supplied by a header. */
 #define FEMU_RTDB_METHOD_BYTE(c) ((c) >= 97 && (c) <= 122 ? (c) - 32 : (c))
 static inline void rest_method_upper(_array const uint8_t *input, size_t len, _array uint8_t *out)

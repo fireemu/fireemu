@@ -76,13 +76,15 @@ static inline uint32_t femu_fs_field_value(bool present, bool null_value, bool o
 
 /* PAL group: femu_fs_admin_page */
 
-/* Either supported filter is mandatory. The result selects exactly one listing source. */
-static inline uint32_t femu_fs_field_filter(bool present, bool ttl, bool override)
-  _ensures(return == (!present ? 0 : ttl ? 1 : override ? 2 : 0))
+/* Match whole filter expressions. Bit 0 selects TTL, bit 1 selects index overrides. */
+static inline uint32_t femu_fs_field_filter(bool ttl, bool colon, bool equal, bool ttl_first_colon,
+                                           bool ttl_first_equal, bool index_first_colon, bool index_first_equal)
+  _ensures(return == (ttl ? 1 : (colon || equal) ? 2 :
+           (ttl_first_colon || ttl_first_equal || index_first_colon || index_first_equal) ? 3 : 0))
 {
-  if (!present) return 0U;
   if (ttl) return 1U;
-  return override ? 2U : 0U;
+  if (colon || equal) return 2U;
+  return ttl_first_colon || ttl_first_equal || index_first_colon || index_first_equal ? 3U : 0U;
 }
 
 /* The first twelve hexadecimal digits identify this listing. The last eight encode the next offset in big-endian order. */
