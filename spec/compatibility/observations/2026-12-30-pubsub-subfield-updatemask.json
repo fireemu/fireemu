@@ -1,0 +1,57 @@
+{
+  "diffs": [],
+  "diffs_between_rounds": 0,
+  "recorded_at_utc": "2026-12-30T13:55:13Z",
+  "requests_sent": 28,
+  "results": {
+    "w12_03_sub_mask_dlp_max_attempts": {
+      "deadLetterPolicy": {
+        "deadLetterTopic": "projects/<PROJECT_ID>/topics/<TAG>-dlq",
+        "maxDeliveryAttempts": 7
+      },
+      "status": 200
+    },
+    "w12_03_sub_mask_labels_dot_a": {
+      "body": {
+        "error": {
+          "code": 400,
+          "message": "Invalid update_mask provided in the UpdateSubscriptionRequest: 'labels.a' is not a known Subscription field. Note that field paths must be of the form 'push_config' rather than 'pushConfig'.",
+          "status": "INVALID_ARGUMENT"
+        }
+      },
+      "status": 400
+    },
+    "w12_03_sub_mask_push_config_attributes": {
+      "body": {
+        "pushConfig": {
+          "attributes": {
+            "x-goog-version": "v1"
+          }
+        }
+      },
+      "status": 200
+    },
+    "w12_03_sub_mask_unknown_subfield": {
+      "body": {
+        "error": {
+          "code": 400,
+          "message": "Invalid update_mask provided in the UpdateSubscriptionRequest: 'push_config.bogus_field' is not a known Subscription field. Note that field paths must be of the form 'push_config' rather than 'pushConfig'.",
+          "status": "INVALID_ARGUMENT"
+        }
+      },
+      "status": 400
+    },
+    "w12_06_topic_mask_labels_dot_foo": {
+      "body": {
+        "error": {
+          "code": 400,
+          "message": "Invalid update_mask provided in the UpdateTopicRequest: 'labels.foo' is not a known Topic field. Note that field paths must be of the form 'push_config' rather than 'pushConfig'.",
+          "status": "INVALID_ARGUMENT"
+        }
+      },
+      "status": 400
+    }
+  },
+  "rounds": 2,
+  "schema_version": 1
+}
