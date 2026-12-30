@@ -154,6 +154,7 @@ static bool se_gcs_list_scan(se_ctx_t *c, femu_slice_t bucket, bool versions, co
   uint64_t max = se_page_size(q);
   /* Production's `maxResults=0`: the bare kind. */
   if ((soft || max == 0ULL) && c->strict) {
+    if (c->fields.len) return se_reply_json(c, 200U, femu_slice_from_cstr("{\"kind\":\"storage#objects\"}"));
     return se_reply(c, 200U, SE_CT_JSON_GOOGLE, femu_slice_from_cstr("{\n  \"kind\": \"storage#objects\"\n}\n"));
   }
   bool has_token = se_list_param(q, "pageToken", &token) && token.len > 0U;
@@ -1965,18 +1966,21 @@ static bool se_gcs_move(se_ctx_t *c, femu_slice_t bucket, femu_slice_t from, fem
 }
 
 /* The members of a single bucket's resource that only strict answers (`add_recorded_bucket_members`). */
-static void se_put_bucket_members(se_ctx_t *c, femu_sbuf_t *b, bool uniform, uint64_t retention, const char *now_ms) {
+static void se_put_bucket_members(se_ctx_t *c, femu_sbuf_t *b, bool uniform, const femu_st_bucket_conf_t *conf, const char *now_ms) {
   char num[32];
   const char *ubla = uniform ? "true" : "false";
   (void)femu_sbuf_puts(b, ",\"iamConfiguration\":{\"uniformBucketLevelAccess\":{\"enabled\":");
   (void)femu_sbuf_puts(b, ubla);
   (void)femu_sbuf_puts(b, "},\"bucketPolicyOnly\":{\"enabled\":");
   (void)femu_sbuf_puts(b, ubla);
-  (void)femu_sbuf_puts(b, "},\"publicAccessPrevention\":\"inherited\"}");
+  (void)femu_sbuf_put_byte(b, '}');
+  se_put_field(b, "publicAccessPrevention", conf->public_access_prevention.len ? conf->public_access_prevention
+                                                                            : femu_slice_from_cstr("inherited"));
+  (void)femu_sbuf_put_byte(b, '}');
   uint64_t generation = femu_storage_bucket_generation(c->now.hi, c->now.lo);
   (void)snprintf(num, sizeof(num), "%" PRIu64, generation);
   se_put_field(b, "generation", femu_slice_from_cstr(num));
-  (void)snprintf(num, sizeof(num), "%" PRIu64, retention);
+  (void)snprintf(num, sizeof(num), "%" PRIu64, conf->retention_seconds);
   (void)femu_sbuf_puts(b, ",\"softDeletePolicy\":{\"retentionDurationSeconds\":");
   (void)femu_sbuf_put_json_str(b, femu_slice_from_cstr(num));
   (void)femu_sbuf_puts(b, ",\"effectiveTime\":");
@@ -2034,7 +2038,13 @@ static bool se_put_bucket_resource(se_ctx_t *c, femu_sbuf_t *b, femu_slice_t buc
   if (version > 0U) {
     (void)femu_sbuf_puts(b, version == 2U ? ",\"versioning\":{\"enabled\":true}" : ",\"versioning\":{\"enabled\":false}");
   }
-  if (detailed) se_put_bucket_members(c, b, uniform, conf->retention_seconds, now_ms);
+  if (detailed) {
+    se_put_bucket_members(c, b, uniform, conf, now_ms);
+  } else if (conf->public_access_prevention.len) {
+    (void)femu_sbuf_puts(b, ",\"iamConfiguration\":{\"publicAccessPrevention\":");
+    (void)femu_sbuf_put_json_str(b, conf->public_access_prevention);
+    (void)femu_sbuf_put_byte(b, '}');
+  }
   if (labels == 1U) {
     (void)femu_sbuf_puts(b, ",\"labels\":{");
     for (size_t i = 0U; i < conf->label_count; i++) {
@@ -2093,7 +2103,8 @@ static bool se_bucket_config_cb(femu_slice_t key, femu_slice_t val, void *raw) {
     return false;
   }
   /* The `bkt/` range supplies the name. Both true and false establish bucket presence. */
-  return conf.uniform_access < 0 || se_collect_bucket(scan, femu_slice_from_bytes(key.ptr + 4U, key.len - 4U));
+  return (conf.uniform_access < 0 && !conf.public_access_prevention.len) ||
+         se_collect_bucket(scan, femu_slice_from_bytes(key.ptr + 4U, key.len - 4U));
 }
 
 static int se_cmp_bucket_names(const void *lhs, const void *rhs) {
@@ -2101,7 +2112,7 @@ static int se_cmp_bucket_names(const void *lhs, const void *rhs) {
 }
 
 /* `gcs_list_buckets`: the default bucket, followed by the name-sorted union of live-object buckets and buckets
- * with uniform bucket-level access configured. Under strict, configured declarations follow those store names. */
+ * with an IAM setting configured. Under strict, configured declarations follow those store names. */
 static bool se_gcs_buckets(se_ctx_t *c) {
   const femu_storage_settings_t *settings = c->svc->storage_settings;
   femu_slice_t def = se_fmt(c, "%.*s.%s", (int)c->project.len, (const char *)c->project.ptr,
@@ -2233,7 +2244,7 @@ static bool se_bucket_placement(se_ctx_t *c, femu_slice_t key, const femu_json_v
 
 /* `GET`, `PATCH` and `DELETE /storage/v1/b/{bucket}` and `POST /storage/v1/b` (a creation, `create` true; a 409 for a
  * bucket that exists). `PATCH`
- * accepts `cors`, `versioning.enabled`, `labels`, `iamConfiguration.uniformBucketLevelAccess.enabled` and the bucket's own
+ * accepts `cors`, `versioning.enabled`, `labels`, the IAM uniform access and public access prevention settings and the bucket's own
  * `name`, a creation also `location`, `locationType` and `storageClass`; any other field is
  * refused rather than ignored, so a caller never believes it configured something this store does not model.
  * `fields` narrows the answer. */
@@ -2276,6 +2287,13 @@ static bool se_gcs_bucket(se_ctx_t *c, femu_slice_t bucket, bool create) {
     if (doc->kind != FEMU_JSON_OBJECT) {
       return se_gcs_err(c, 400U, femu_slice_from_cstr("Invalid JSON payload"), "invalid");
     }
+    const femu_json_val_t *iam = femu_json_object_get(doc, femu_slice_from_cstr("iamConfiguration"));
+    const femu_json_val_t *pap = femu_json_object_get(iam, femu_slice_from_cstr("publicAccessPrevention"));
+    if (pap) {
+      if (pap->kind != FEMU_JSON_STRING || !femu_storage_pap_valid(pap->u.str_val.ptr, pap->u.str_val.len))
+        return se_gcs_err(c, 400U, femu_slice_from_cstr("Invalid publicAccessPrevention"), "invalid");
+      conf.public_access_prevention = pap->u.str_val;
+    }
     int versioning = -1, uniform = create ? 0 : -1;
     for (size_t i = 0U; i < doc->u.object_val.count; i++) {
       femu_slice_t key = doc->u.object_val.members[i].key;
@@ -2303,13 +2321,15 @@ static bool se_gcs_bucket(se_ctx_t *c, femu_slice_t bucket, bool create) {
         }
         continue;
       }
+      if (pap && value == iam && field != 2U && value->u.object_val.count == 1U) continue;
       if (field == 2U) {
-        const femu_json_val_t *u = value->kind == FEMU_JSON_OBJECT
-                                       ? femu_json_object_get(value, femu_slice_from_cstr("uniformBucketLevelAccess"))
-                                       : NULL;
-        const femu_json_val_t *e = u != NULL && u->kind == FEMU_JSON_OBJECT
-                                       ? femu_json_object_get(u, femu_slice_from_cstr("enabled"))
-                                       : NULL;
+        const femu_json_val_t *u = femu_json_object_get(value, femu_slice_from_cstr("uniformBucketLevelAccess"));
+        const femu_json_val_t *bpo = femu_json_object_get(value, femu_slice_from_cstr("bucketPolicyOnly"));
+        size_t known = (size_t)(pap != NULL) + (size_t)(u != NULL) + (size_t)(bpo != NULL);
+        if (value->kind == FEMU_JSON_OBJECT && value->u.object_val.count != known)
+          return se_gcs_err(c, 400U, femu_slice_from_cstr("Unsupported iamConfiguration field"), "invalid");
+        if (pap && u == NULL) continue;
+        const femu_json_val_t *e = femu_json_object_get(u, femu_slice_from_cstr("enabled"));
         bool boolean = e != NULL && e->kind == FEMU_JSON_BOOL;
         uniform = femu_storage_bucket_enabled(false, boolean, boolean && e->u.bool_val, 0U);
         if (uniform < 0) {
@@ -2346,9 +2366,8 @@ static bool se_gcs_bucket(se_ctx_t *c, femu_slice_t bucket, bool create) {
     if (!femu_st_bucket_conf_key(bucket, c->arena, &key) || !femu_st_bucket_conf_write(&conf, c->arena, &stored) ||
         femu_btree_upsert(&c->svc->storage_store, key, stored, NULL) != FEMU_STORE_OK) return se_oom(c);
   }
-  femu_slice_t json, fields;
+  femu_slice_t json;
   if (!se_bucket_resource_json(c, bucket, &conf, &json)) return se_oom(c);
-  if (femu_svc_get_qparam(c->qp, "fields", &fields) && !femu_st_fields_project(json, fields, c->arena, &json)) return se_oom(c);
   return se_reply_json(c, 200U, json);
 }
 
@@ -3660,6 +3679,23 @@ static void se_shape(se_ctx_t *c, femu_st_wire_t wire, bool list, bool object_re
                                               has_token, user_header, &c->shape.end_user_read);
 }
 
+/* Resolve the complete query before a write. On failure the response is already set. */
+static bool se_gcs_fields(se_ctx_t *c) {
+  if (!c->req->query_raw.len) return true;
+  se_list_query_t query;
+  if (!se_list_query(c, &query)) {
+    (void)se_oom(c);
+    return false;
+  }
+  if (!se_list_param(&query, "fields", &c->fields) || !c->fields.len) return true;
+  uint8_t parents[64] = {0};
+  size_t stop, open;
+  uint32_t token;
+  if (femu_storage_fields_valid(c->fields.ptr, c->fields.len, parents, &stop, &open, &token)) return true;
+  (void)se_gcs_err(c, 400U, femu_slice_from_cstr("Invalid fields selector"), "invalid");
+  return false;
+}
+
 static bool se_route_object(se_ctx_t *c, const se_path_t *p, size_t base) {
   /* `base` indexes the `b` segment: b / {bucket} / o / {object} [/ ...] */
   femu_slice_t method = c->req->method, bucket = p->seg[base + 1U], name = p->seg[base + 3U];
@@ -3672,15 +3708,15 @@ static bool se_route_object(se_ctx_t *c, const se_path_t *p, size_t base) {
   uint32_t action = femu_storage_object_route(verb, extra, copying, moving, acl);
   bool object_route = action == 1U, copy_route = action == 2U;
   if (action == 3U || action == 4U) {
-    if (verb == 1U) se_shape(c, FEMU_ST_WIRE_GCS, false, false);
+    se_shape(c, verb == 1U ? FEMU_ST_WIRE_GCS : FEMU_ST_WIRE_NONE, false, false);
     se_gate(c, SE_SURFACE_JSON, bucket, femu_slice_from_cstr(""), false);
-    if (!se_principal(c, true) || !se_gcs_expand(c)) return true;
+    if (!se_principal(c, true) || !se_gcs_fields(c) || !se_gcs_expand(c)) return true;
     return se_gcs_acl(c, bucket, name, action == 3U ? NULL : &p->seg[base + 5U]);
   }
   if (action == 5U) {
     se_shape(c, FEMU_ST_WIRE_GCS, false, false);
     se_gate(c, SE_SURFACE_JSON, bucket, femu_slice_from_cstr(""), true);
-    if (!se_principal(c, true)) return true;
+    if (!se_principal(c, true) || !se_gcs_fields(c)) return true;
     return se_gcs_move(c, bucket, name, p->seg[base + 6U]);
   }
   if (object_route || copy_route) se_shape(c, FEMU_ST_WIRE_GCS, false, object_route && verb == 1U);
@@ -3688,7 +3724,7 @@ static bool se_route_object(se_ctx_t *c, const se_path_t *p, size_t base) {
   if (copy_route) se_gate(c, SE_SURFACE_JSON, bucket, p->seg[base + 6U], true);
   if (!se_principal(c, true)) return true;
   if (object_route && (se_is(method, "GET") || se_is(method, "DELETE")) && !se_no_control_name(c, bucket, name)) return true;
-  if ((object_route || copy_route) && !se_gcs_expand(c)) return true;
+  if ((object_route || copy_route) && (!se_gcs_fields(c) || !se_gcs_expand(c))) return true;
   if (object_route) return se_gcs_object(c, bucket, name);
   if (copy_route) {
     return se_gcs_copy(c, bucket, name, p->seg[base + 6U], p->seg[base + 8U], se_seg_is(p, base + 4U, "rewriteTo"));
@@ -4099,18 +4135,20 @@ static bool se_route(se_ctx_t *c) {
     /* Both profiles list, create, read, patch and delete on the canonical spelling. Strict serves the whole resource on both. */
     uint32_t asked = femu_storage_bucket_request(c->strict, base == 2U, verb, n);
     if (asked == 1U) {
-      if (!se_principal(c, true)) return true;
+      /* Bucket collections retain their compact JSON framing. */
+      se_shape(c, FEMU_ST_WIRE_NONE, false, false);
+      if (!se_principal(c, true) || !se_gcs_fields(c)) return true;
       return se_gcs_buckets(c);
     }
     if (asked != 0U) {
       se_shape(c, FEMU_ST_WIRE_GCS, false, get);
-      if (!se_principal(c, true) || !se_gcs_expand(c)) return true;
+      if (!se_principal(c, true) || !se_gcs_fields(c) || !se_gcs_expand(c)) return true;
       return se_gcs_bucket(c, asked == 3U ? femu_slice_from_cstr("") : p.seg[base + 1U], asked == 3U);
     }
     if (n == 3U && get && se_seg_is(&p, base + 2U, "o")) {
       se_shape(c, FEMU_ST_WIRE_GCS, true, false);
       se_gate(c, SE_SURFACE_JSON, p.seg[base + 1U], femu_slice_from_cstr(""), false);
-      if (!se_principal(c, true)) return true;
+      if (!se_principal(c, true) || !se_gcs_fields(c)) return true;
       if (!se_names_ok(c, p.seg[base + 1U], NULL)) return true;
       return se_gcs_list(c, p.seg[base + 1U]);
     }
@@ -4122,7 +4160,7 @@ static bool se_route(se_ctx_t *c) {
   if (transfer == 1U) {
     se_shape(c, FEMU_ST_WIRE_GCS, false, true);
     se_gate(c, SE_SURFACE_JSON, p.seg[4], femu_slice_from_cstr(""), false);
-    if (!se_principal(c, true)) return true;
+    if (!se_principal(c, true) || !se_gcs_fields(c)) return true;
     if (!se_no_control_name(c, p.seg[4], p.seg[6])) return true;
     return se_gcs_object(c, p.seg[4], p.seg[6]);
   }
@@ -4133,7 +4171,7 @@ static bool se_route(se_ctx_t *c) {
     c->gate_continuation =
         femu_storage_continuation(verb, true, false, false, false, false) &&
         femu_svc_get_qparam(c->qp, "upload_id", &id) && se_find_session(c, true, id, p.seg[4]) != NULL;
-    if (!se_principal(c, true)) return true;
+    if (!se_principal(c, true) || !se_gcs_fields(c)) return true;
     if (!se_names_ok(c, p.seg[4], NULL)) return true;
     return se_gcs_upload(c, p.seg[4]);
   }
@@ -4386,10 +4424,17 @@ bool femu_storage_request_needs_storage_handler(const femu_services_t *svc, cons
   st_path_kind_t path = classify_storage_path(req->path_raw, arena, &bucket, &name);
   if (head) return femu_storage_shared_head((uint32_t)path, name.len);
   bool selected = false;
-  if (name.len != 0U && path == ST_PATH_GCS_DOWNLOAD && req->query_raw.len != 0U) {
+  if (req->query_raw.len && (path == ST_PATH_GCS_UPLOAD || (name.len && path == ST_PATH_GCS_DOWNLOAD))) {
     femu_st_query_t query;
     if (!femu_storage_query_occurrences(req->query_raw, arena, &query)) return true;
-    selected = femu_storage_list_last(query.names, query.count, femu_slice_from_cstr("generation")) != query.count;
+    size_t at = femu_storage_list_last(query.names, query.count, femu_slice_from_cstr("fields"));
+    bool dl_alt_media = path == ST_PATH_GCS_DOWNLOAD &&
+                        femu_storage_list_last(query.names, query.count, femu_slice_from_cstr("alt")) < query.count;
+    bool transfer = path == ST_PATH_GCS_DOWNLOAD ? (method == 1U && !dl_alt_media) : !name.len && method >= 3U && method <= 5U;
+    if (transfer && at < query.count && query.values[at].len) return true;
+    if (path == ST_PATH_GCS_DOWNLOAD) {
+      selected = femu_storage_list_last(query.names, query.count, femu_slice_from_cstr("generation")) != query.count;
+    }
   }
   uint32_t kind = femu_storage_handler_kind(method, (uint32_t)path, name.len == 0U, selected);
   if (kind == 3U) {
@@ -4532,6 +4577,9 @@ bool femu_storage_serve_http1(femu_services_t *svc,
     if (frame == 2U) femu_storage_production_charset(!c.fb_dialect, &answer, arena);
     framed = femu_storage_production_frame(&c.shape, &answer, arena);
   }
+  /* Production ETags need the full object, including generation and metageneration. */
+  if (c.project_json && *out_status < 300U && !femu_st_fields_project(*out_body, c.fields, arena, out_body))
+    (void)se_oom(&c);
   /* The server's stamps on an answer not framed with production's header set (reference `storage_server::serve`,
    * `cors`). Strict stamps every such answer, `Origin` or not, with `nosniff` too; the emulator profile keeps its
    * stamps on a browser request only. */

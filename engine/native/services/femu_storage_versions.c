@@ -3,6 +3,7 @@
  * `femu_storage_versions.h`; the handlers are in `femu_storage.c`. */
 
 #include "femu_storage_versions.h"
+#include "femu_storage_fields.h"
 
 #include "femu_services_internal.h"
 #include "femu_storage_scan.h"
@@ -49,6 +50,11 @@ bool femu_st_bucket_conf_parse(femu_slice_t stored, femu_arena_t *arena, femu_st
   bool has_uniform = uniform != NULL && uniform->kind == FEMU_JSON_BOOL;
   conf->versioning = vs_tri(has_versioning, has_versioning && versioning->u.bool_val);
   conf->uniform_access = vs_tri(has_uniform, has_uniform && uniform->u.bool_val);
+  const femu_json_val_t *pap = femu_json_object_get(&root, femu_slice_from_cstr("publicAccessPrevention"));
+  if (pap != NULL) {
+    if (pap->kind != FEMU_JSON_STRING || !femu_storage_pap_valid(pap->u.str_val.ptr, pap->u.str_val.len)) return false;
+    conf->public_access_prevention = pap->u.str_val;
+  }
   const femu_json_val_t *retention = femu_json_object_get(&root, femu_slice_from_cstr("retentionDurationSeconds"));
   if (retention && retention->kind == FEMU_JSON_INT64 && retention->u.int64_val >= 0)
     conf->retention_seconds = (uint64_t)retention->u.int64_val;
@@ -90,6 +96,10 @@ bool femu_st_bucket_conf_write(const femu_st_bucket_conf_t *conf, femu_arena_t *
   if (uniform_access >= 0) {
     (void)femu_sbuf_puts(&b, uniform_access > 0 ? ",\"uniformAccess\":true" : ",\"uniformAccess\":false");
   }
+  if (conf->public_access_prevention.len > 0U) {
+    (void)femu_sbuf_puts(&b, ",\"publicAccessPrevention\":");
+    (void)femu_sbuf_put_json_str(&b, conf->public_access_prevention);
+  }
   if (conf->location.len > 0U) {
     (void)femu_sbuf_puts(&b, ",\"location\":");
     (void)femu_sbuf_put_json_str(&b, conf->location);
@@ -116,7 +126,7 @@ bool femu_st_bucket_conf_write(const femu_st_bucket_conf_t *conf, femu_arena_t *
 }
 
 bool femu_st_bucket_conf_known(const femu_st_bucket_conf_t *conf) {
-  return vs_bucket_known(conf->versioning, conf->uniform_access);
+  return conf->public_access_prevention.len > 0U || vs_bucket_known(conf->versioning, conf->uniform_access);
 }
 
 bool femu_st_bucket_conf_label(femu_st_bucket_conf_t *conf, femu_slice_t key, femu_slice_t value, bool remove,

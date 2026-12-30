@@ -55,6 +55,7 @@
 #include "femu_storage_xml.h"
 #include "femu_storage_disposition.h"
 #include "femu_storage_versions.h"
+#include "femu_storage_fields.h"
 #include "femu_storage_glob.h"
 #include "femu_storage_pal.h"
 #include "femu_storage_marker_pal.h"

@@ -10,6 +10,9 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ### Fixed
 
+- **Storage bucket IAM** – Bucket creation and PATCH now persist `iamConfiguration.publicAccessPrevention` as bucket metadata for GET and list responses. Enforcement against ACLs and anonymous reads is not yet modeled. Bucket PUT remains unsupported (501).
+- **Storage JSON partial responses** – The JSON API now validates `fields` after authentication and before writes, projects shared-listener downloads, and applies the depth limit of 64 independently to each selector branch.
+
 - **Hosting Named Captures in `regex` Redirects**: A `:name` in the `destination` of a `regex` redirect now expands to the RE2 group `(?P<name>...)`. Numeric references such as `:1` keep working. Rewrite destinations remain literal.
 - **Remote Config Decimal `customSignal` Targets**: Numeric custom signal conditions accept decimal targets such as `>= 1.5`, both when a client fetch is evaluated and in the server template. The server template used to carry an empty condition for them.
 - **Remote Config Description Limits**: Parameter and parameter group descriptions longer than 256 code points are refused with `400 INVALID_ARGUMENT`. The error messages match recorded production responses for 257-character descriptions.
