@@ -1,0 +1,43 @@
+{
+  "schema": "fireemu.production-observation.v1",
+  "recordedAt": "2026-12-30T08:46:26Z",
+  "service": "Cloud Storage XML/JSON v1, Firebase Auth Identity Platform v2 OIDC",
+  "rounds": 2,
+  "identicalAcrossRounds": true,
+  "project": "<PROJECT_ID>",
+  "cases": {
+    "w4a_01_xml_put_metadata": {
+      "put_status": 200,
+      "contentType": "text/plain",
+      "cacheControl": "public, max-age=120",
+      "contentDisposition": "attachment; filename=\"a.txt\"",
+      "contentLanguage": "en",
+      "storageClass": "NEARLINE",
+      "customMetaK": "v1"
+    },
+    "w4a_04_json_if_match": {
+      "meta_match_status": 200,
+      "meta_mismatch_status": 412,
+      "meta_star_status": 200,
+      "media_mismatch_status": 412
+    },
+    "w4a_05_xml_conditional_headers": {
+      "if_none_match_matching_status": 304,
+      "if_match_mismatch_status": 412
+    },
+    "w4a_07_list_softDeleted": {
+      "status": 200,
+      "itemsCount": 0
+    },
+    "w4a_09_xml_response_cache_control": {
+      "status": 200,
+      "cacheControl": "no-cache, no-store, max-age=0, must-revalidate"
+    },
+    "w4a_03_oidc_nextPageToken_param": {
+      "pageToken_status": 200,
+      "pageToken_advanced_to_page2": true,
+      "nextPageToken_status": 400,
+      "nextPageToken_error": "Invalid JSON payload received. Unknown name \"nextPageToken\": Cannot bind query parameter. Field 'nextPageToken' could not be found in request message."
+    }
+  }
+}
