@@ -78,6 +78,7 @@ bool femu_ps_ct_equal(_array const uint8_t *a, _array const uint8_t *b, size_t l
  * attributes are in key byte order. */
 typedef _plain struct femu_ps_stored {
   size_t refs;
+  bool schema_attributes; /* Added by the publisher, independent of subsequent topic updates. */
   femu_slice_t message_id;
   int64_t publish_nanos;
   femu_ps_message_t message;

@@ -1,4 +1,5 @@
 /* The rules header defines a spec module, so it comes before every header that defines another (c-with-pal). */
+#include "femu_ps_schema.h"
 #include "femu_triage_rules.h"
 #include "femu_ps_rest_rules.h"
 #include "femu_ps_rest.h"
@@ -123,6 +124,29 @@ static bool fail_core(rest_ctx_t *c, femu_ps_error_t *err) {
   femu_ps_buf_init(&c->error.message);
   femu_ps_pb_wire_error_message(err, &c->error.message);
   c->error.details = NULL;
+  if (err->schema_reason) {
+    femu_arena_t *a = &c->arena;
+    femu_ps_jv_t *details = femu_ps_jv_arr(a), *detail = femu_ps_jv_obj(a);
+    bool ok = femu_ps_jv_put(detail, "@type", femu_ps_jv_cstr(a, "type.googleapis.com/google.rpc.ErrorInfo")) &&
+              femu_ps_jv_put(detail, "domain", femu_ps_jv_cstr(a, "pubsub.googleapis.com")) &&
+              femu_ps_jv_put(detail, "reason", femu_ps_jv_cstr(a, err->schema_reason));
+    if (err->position || err->revision_info) {
+      femu_ps_jv_t *metadata = femu_ps_jv_obj(a);
+      if (err->position) {
+        char tag[32], pos[32];
+        snprintf(tag, sizeof tag, "%zu", err->tag_position);
+        snprintf(pos, sizeof pos, "%zu", err->position);
+        ok = ok && femu_ps_jv_put(metadata, "error_type", femu_ps_jv_cstr(a, "UNKNOWN_FIELD")) &&
+             femu_ps_jv_put(metadata, "position", femu_ps_jv_str(a, femu_ps_jv_copy(a, femu_slice_from_cstr(pos)))) &&
+             femu_ps_jv_put(metadata, "tag_position", femu_ps_jv_str(a, femu_ps_jv_copy(a, femu_slice_from_cstr(tag))));
+      }
+      if (err->revision_info)
+        ok = ok && femu_ps_jv_put(metadata, "message", femu_ps_jv_cstr(a, "Message failed schema validation")) &&
+             femu_ps_jv_put(metadata, "revisionInfo", femu_ps_jv_str(a, femu_ps_jv_copy(a, femu_slice_from_cstr(err->revision_info))));
+      ok = ok && femu_ps_jv_put(detail, "metadata", metadata);
+    }
+    if (ok && femu_ps_jv_push(details, detail)) c->error.details = details;
+  }
   femu_ps_error_reset(err);
   return false;
 }
@@ -443,6 +467,14 @@ static femu_ps_jv_t *topic_jv(rest_ctx_t *c, const femu_ps_topic_t *t) {
   uint8_t fields = femu_ps_topic_fields(t->kms_key_name.len, t->tag_count, t->label_count, t->has_storage_policy,
                                         t->region_count, t->enforce_in_transit, t->has_message_retention);
   bool ok = femu_ps_jv_put(v, "name", femu_ps_jv_str(&c->arena, t->name));
+  if (ok && t->schema.name.len) {
+    femu_ps_jv_t *m = femu_ps_jv_obj(&c->arena);
+    ok = femu_ps_jv_put(v, "schemaSettings", m) &&
+         femu_ps_jv_put(m, "schema", femu_ps_jv_str(&c->arena, t->schema.name)) &&
+         femu_ps_jv_put(m, "encoding", femu_ps_jv_cstr(&c->arena, t->schema.encoding == 2 ? "BINARY" : "JSON"));
+    if (ok && t->schema.first.len) ok = femu_ps_jv_put(m, "firstRevisionId", femu_ps_jv_str(&c->arena, t->schema.first));
+    if (ok && t->schema.last.len) ok = femu_ps_jv_put(m, "lastRevisionId", femu_ps_jv_str(&c->arena, t->schema.last));
+  }
   if (ok && (fields & 1U) != 0U) ok = femu_ps_jv_put(v, "kmsKeyName", femu_ps_jv_str(&c->arena, t->kms_key_name));
   if (ok && (fields & 2U) != 0U) ok = femu_ps_jv_put(v, "tags", map_jv(c, t->tags, t->tag_count));
   if (ok && (fields & 4U) != 0U) ok = femu_ps_jv_put(v, "labels", map_jv(c, t->labels, t->label_count));
@@ -952,10 +984,24 @@ static femu_ps_pb_msg_t *topic_from_json(rest_ctx_t *c, femu_slice_t name, jval_
       return NULL;
     }
   }
-  if (!is_null(jfield(c, body, "schemaSettings")) &&
-      femu_ps_pb_mut_sub(&c->arena, topic, FEMU_PS_PB_TOPIC__SCHEMA_SETTINGS) == NULL) {
-    fail_oom(c);
-    return NULL;
+  jval_t *settings = jfield(c, body, "schemaSettings");
+  if (!is_null(settings)) {
+    if (settings->kind != FEMU_JSON_OBJECT) {
+      fail_invalid(c, "schemaSettings must be an object");
+      return NULL;
+    }
+    femu_ps_pb_msg_t *m = femu_ps_pb_mut_sub(&c->arena, topic, FEMU_PS_PB_TOPIC__SCHEMA_SETTINGS);
+    if (!m) { fail_oom(c); return NULL; }
+    const char *keys[] = {"schema", "encoding", "firstRevisionId", "lastRevisionId"};
+    for (unsigned i = 0; i < 4; i++) {
+      jval_t *value = jfield(c, settings, keys[i]);
+      if (is_null(value)) continue;
+      if (value->kind != FEMU_JSON_STRING) { fail_invalid(c, "Invalid schemaSettings"); return NULL; }
+      femu_slice_t s = value->u.str_val;
+      if (i != 1) femu_ps_pb_set_str(m, i, s);
+      else if (cstr_eq(s, "JSON") || cstr_eq(s, "BINARY")) femu_ps_pb_set_i64(m, i, cstr_eq(s, "JSON") ? 1 : 2);
+      else { fail_invalid(c, "Invalid encoding"); return NULL; }
+    }
   }
   jval_t *retention = jfield(c, body, "messageRetentionDuration");
   if (!is_null(retention)) {
@@ -1993,6 +2039,85 @@ static bool dispatch_snapshot(rest_ctx_t *c, femu_slice_t method, const femu_sli
 
 #define MAX_PARTS 16U
 
+static bool schema_rest(rest_ctx_t *c, femu_slice_t method, femu_slice_t path, femu_slice_t project,
+                        femu_slice_t collection, bool single, femu_slice_t query, jval_t *body) {
+  ps_request q = {.project = project};
+  if (single) {
+    if (!cstr_eq(collection, "schemas")) return fail_route(c, "Invalid schema path");
+    q.name = femu_slice_from_bytes(path.ptr + 4, path.len - 4);
+    if (cstr_eq(method, "GET")) q.action = SC_GET;
+    else if (cstr_eq(method, "DELETE")) q.action = SC_DELETE;
+    else return fail_route(c, "Invalid schema method");
+  } else if (cstr_eq(method, "POST")) {
+    q.action = cstr_eq(collection, "schemas") ? SC_CREATE :
+               cstr_eq(collection, "schemas:validate") ? SC_VALIDATE : SC_MESSAGE;
+  } else if (cstr_eq(method, "GET") && cstr_eq(collection, "schemas")) {
+    q.action = SC_LIST;
+    if (!page_parameters(c, query, &q.size, &q.token)) return false;
+  } else return fail_route(c, "Invalid schema method");
+  q.full = q.action == SC_GET;
+  size_t at = 0;
+  femu_slice_t key, value;
+  while (next_pair(query, &at, &key, &value)) {
+    if (cstr_eq(key, "schemaId") || cstr_eq(key, "schema_id")) {
+      if (!decode_query(c, value, &q.id)) return false;
+    } else if (cstr_eq(key, "view")) {
+      if (cstr_eq(value, "SCHEMA_VIEW_UNSPECIFIED") || cstr_eq(value, "0")) {
+        q.full = q.action == SC_GET;
+        continue;
+      }
+      q.full = cstr_eq(value, "FULL");
+      if (!q.full && !cstr_eq(value, "BASIC")) return fail_invalid(c, "Invalid schema view");
+    }
+  }
+  if (q.action == SC_MESSAGE) {
+    femu_slice_t data, enc;
+    if (!string_field(c, body, "encoding", &enc)) return false;
+    q.encoding = cstr_eq(enc, "JSON") ? 1 : cstr_eq(enc, "BINARY") ? 2 : 0;
+    jval_t *m = jfield(c, body, "message");
+    if (!m || m->kind != FEMU_JSON_STRING) return fail_invalid(c, "Invalid message");
+    data = m->u.str_val;
+    femu_ps_buf_t why;
+    femu_ps_buf_init(&why);
+    bool ok = femu_ps_base64_std_decode(&c->arena, data, &q.message, &why);
+    femu_ps_buf_free(&why);
+    if (!ok) return fail_invalid(c, "Invalid base64 message");
+    if (jfield(c, body, "name") && !string_field(c, body, "name", &q.name)) return false;
+    if (q.name.len && jfield(c, body, "schema")) return fail_invalid(c, "Specify only one schema");
+  }
+  if (q.action == SC_CREATE || q.action == SC_VALIDATE || (q.action == SC_MESSAGE && !q.name.len)) {
+    jval_t *schema = q.action == SC_CREATE ? body : jfield(c, body, "schema");
+    femu_slice_t type;
+    if (!string_field(c, schema, "type", &type) || !string_field(c, schema, "definition", &q.definition)) return false;
+    q.type = cstr_eq(type, "PROTOCOL_BUFFER") ? 1 : cstr_eq(type, "AVRO") ? 2 : 0;
+  }
+  femu_ps_error_t err;
+  femu_ps_error_init(&err);
+  ps_result r;
+  if (!femu_ps_schema_call(c->svc->reg, q, c->at.logical, &r, &err)) return fail_core(c, &err);
+  femu_arena_t *a = &c->arena;
+  c->result = femu_ps_jv_obj(a);
+  if (!c->result) return fail_oom(c);
+  femu_ps_jv_t *list = NULL;
+  if (q.action == SC_LIST) {
+    list = femu_ps_jv_arr(a);
+    if (!femu_ps_jv_put(c->result, "schemas", list) ||
+        (r.token.len && !femu_ps_jv_put(c->result, "nextPageToken", femu_ps_jv_str(a, r.token)))) return fail_oom(c);
+  }
+  ps_schema *s = r.first;
+  for (size_t i = 0; i < r.count; i++, s = s->next) {
+    femu_ps_jv_t *m = list ? femu_ps_jv_obj(a) : c->result;
+    if ((list && !femu_ps_jv_push(list, m)) ||
+        !femu_ps_jv_put(m, "name", femu_ps_jv_str(a, s->name)) ||
+        !femu_ps_jv_put(m, "type", femu_ps_jv_cstr(a, s->type == 1 ? "PROTOCOL_BUFFER" : "AVRO")) ||
+        !femu_ps_jv_put(m, "revisionId", femu_ps_jv_str(a, s->revision)) ||
+        !femu_ps_jv_put(m, "revisionCreateTime", timestamp_jv(c, s->created)) ||
+        ((q.full || q.action == SC_CREATE) && !femu_ps_jv_put(m, "definition", femu_ps_jv_str(a, s->definition))))
+      return fail_oom(c);
+  }
+  return true;
+}
+
 static bool dispatch(rest_ctx_t *c, femu_slice_t method, femu_slice_t path, femu_slice_t query, jval_t *body,
                      femu_slice_t raw) {
   if (!femu_ps_starts_with(path.ptr, path.len, (const uint8_t *)"/v1/", 4U)) {
@@ -2012,6 +2137,9 @@ static bool dispatch(rest_ctx_t *c, femu_slice_t method, femu_slice_t path, femu
     if (end == path.len) break;
     start = end + 1U;
   }
+  if ((n == 3 || n == 4) && cstr_eq(parts[0], "projects") &&
+      (cstr_eq(parts[2], "schemas") || cstr_eq(parts[2], "schemas:validate") || cstr_eq(parts[2], "schemas:validateMessage")))
+    return schema_rest(c, method, path, parts[1], parts[2], n == 4, query, body);
   uint8_t collection = 0U;
   if (n >= 3U && cstr_eq(parts[2], "topics")) collection = FEMU_PS_COLLECTION_TOPICS;
   if (n >= 3U && cstr_eq(parts[2], "subscriptions")) collection = FEMU_PS_COLLECTION_SUBSCRIPTIONS;

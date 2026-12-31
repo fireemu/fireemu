@@ -1,3 +1,4 @@
+#include "femu_ps_schema.h"
 #include "femu_ps_numbers.h"
 #include "femu_ps_delivery.h"
 #include "femu_ps_dead_letter.h"
@@ -194,6 +195,25 @@ static bool record_admission(femu_ps_registry_t *reg, femu_slice_t topic, const 
   return true;
 }
 
+/* Add server-owned attributes after request validation. stored_new makes an owned, sorted copy. */
+static femu_ps_stored_t *store_with_schema(const femu_ps_message_t *message, femu_slice_t id, int64_t now,
+                                           femu_ps_schema_settings_t settings, femu_slice_t revision) {
+  femu_ps_attr_t attrs[FEMU_PS_MAX_FORWARDED_ATTRIBUTES + 3U];
+  attrs[0] = (femu_ps_attr_t){femu_slice_from_cstr("googclient_schemaname"), settings.name};
+  attrs[1] = (femu_ps_attr_t){femu_slice_from_cstr("googclient_schemarevisionid"), revision};
+  attrs[2] = (femu_ps_attr_t){femu_slice_from_cstr("googclient_schemaencoding"),
+                              femu_slice_from_cstr(settings.encoding == 2 ? "BINARY" : "JSON")};
+  femu_ps_message_t copy = *message;
+  copy.attrs = attrs;
+  copy.attr_count = 3U;
+  for (size_t i = 0; i < message->attr_count; i++) {
+    femu_slice_t key = message->attrs[i].key;
+    if (!slice_eq(key, attrs[0].key) && !slice_eq(key, attrs[1].key) && !slice_eq(key, attrs[2].key))
+      attrs[copy.attr_count++] = message->attrs[i];
+  }
+  return femu_ps_stored_new(&copy, id, now);
+}
+
 bool femu_ps_prepare_publish(femu_ps_registry_t *reg, femu_slice_t topic, const femu_ps_message_t *messages,
                              size_t count, const femu_slice_t *chosen_ids, femu_ps_publish_origin_t origin,
                              int64_t now_nanos, femu_ps_prepared_t **out, femu_ps_error_t *err) {
@@ -208,6 +228,10 @@ bool femu_ps_prepare_publish(femu_ps_registry_t *reg, femu_slice_t topic, const 
   for (size_t i = 0U; i < count; i++) {
     if (!femu_ps_message_validate(&messages[i], femu_ps_registry_broker(reg)->emulator_attributes, origin, err)) return false;
   }
+  femu_slice_t revision = {0};
+  if (found.schema.name.len &&
+      !femu_ps_schema_publish(reg, found.schema, messages, count, &revision, err))
+    return false;
   /* The snapshots of the topic, after those that expired were dropped (state.rs:2157). */
   femu_ps_names_t snapshots;
   if (!femu_ps_registry_list_topic_snapshots(reg, topic, now_nanos, &snapshots, err)) return false;
@@ -245,11 +269,13 @@ bool femu_ps_prepare_publish(femu_ps_registry_t *reg, femu_slice_t topic, const 
       femu_ps_message_id(prepared->next_counter, numbered);
       id = femu_slice_from_bytes((const uint8_t *)numbered, FEMU_PS_MESSAGE_ID_LEN);
     }
-    femu_ps_stored_t *stored = femu_ps_stored_new(&messages[i], id, now_nanos);
+    femu_ps_stored_t *stored = revision.len ? store_with_schema(&messages[i], id, now_nanos, found.schema, revision)
+                                            : femu_ps_stored_new(&messages[i], id, now_nanos);
     if (stored == NULL) {
       femu_ps_fail_oom(err);
       goto done;
     }
+    stored->schema_attributes = revision.len != 0;
     prepared->messages[prepared->count++] = stored;
   }
   if (!admit_capacity(reg, topic, prepared->messages, prepared->count, err)) goto done;

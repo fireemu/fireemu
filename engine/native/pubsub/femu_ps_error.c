@@ -33,6 +33,10 @@ const char *femu_ps_code_name(femu_ps_code_t code) {
 }
 
 void femu_ps_error_init(femu_ps_error_t *err) {
+  err->schema_reason = NULL;
+  err->revision_info = NULL;
+  err->tag_position = 0;
+  err->position = 0;
   err->code = FEMU_PS_OK;
   err->message = NULL;
   err->message_len = 0U;
@@ -41,6 +45,7 @@ void femu_ps_error_init(femu_ps_error_t *err) {
 
 void femu_ps_error_reset(femu_ps_error_t *err) {
   free(err->message);
+  free(err->revision_info);
   femu_ps_error_init(err);
 }
 
@@ -158,7 +163,7 @@ bool femu_ps_fail_buf(femu_ps_error_t *err, femu_ps_code_t code, femu_ps_buf_t *
     femu_ps_buf_free(b);
     return false;
   }
-  free(err->message);
+  femu_ps_error_reset(err);
   err->code = code;
   if (b->failed || b->ptr == NULL) {
     err->message = NULL;

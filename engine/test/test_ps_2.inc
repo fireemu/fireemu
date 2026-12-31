@@ -1193,7 +1193,6 @@ static FEMU_TEST_NOINLINE void test_ps_2_topic_options(void) {
     bool strict_only;
     const char *message;
   } kCases[] = {
-      {FEMU_PS_PB_TOPIC__SCHEMA_SETTINGS, 0, false, "topic.schema_settings is not supported by the Pub/Sub emulator"},
       {FEMU_PS_PB_TOPIC__KMS_KEY_NAME, 4, true, kKms},
       {FEMU_PS_PB_TOPIC__MESSAGE_STORAGE_POLICY, 0, true, kPolicy},
       {FEMU_PS_PB_TOPIC__INGESTION_DATA_SOURCE_SETTINGS, 0, false,
@@ -1333,8 +1332,7 @@ static FEMU_TEST_NOINLINE void test_ps_2_update_masks(void) {
   CHECK(femu_ps_pb_validate_topic_update_options(request, true, &err));
   femu_ps_pb_msg_t *topic = femu_ps_pb_sub(request, FEMU_PS_PB_UPDATE_TOPIC_REQUEST__TOPIC);
   CHECK(femu_ps_pb_mut_sub(a, topic, FEMU_PS_PB_TOPIC__SCHEMA_SETTINGS) != NULL);
-  CHECK(!femu_ps_pb_validate_topic_update_options(request, false, &err));
-  CHECK(ps2_err_is(&err, FEMU_PS_UNIMPLEMENTED, "topic.schema_settings is not supported by the Pub/Sub emulator"));
+  CHECK(femu_ps_pb_validate_topic_update_options(request, false, &err));
   /* With a mask only the named paths matter, even when the topic carries an unsupported value (convert.rs:1075). */
   request = ps2_topic_update("labels", true);
   topic = femu_ps_pb_sub(request, FEMU_PS_PB_UPDATE_TOPIC_REQUEST__TOPIC);
@@ -1348,16 +1346,17 @@ static FEMU_TEST_NOINLINE void test_ps_2_update_masks(void) {
   CHECK(femu_ps_pb_validate_topic_update_options(request, true, &err));
 
   static const char *const kBothOk[] = {"labels", "name", "state", "satisfies_pzs", "message_retention_duration",
-                                        "labels.env", "name.x.y"};
-  for (size_t i = 0U; i < 7U; i++) {
+                                        "labels.env", "name.x.y", "schema_settings.schema", "schema_settings.encoding",
+                                        "schema_settings.first_revision_id", "schema_settings.last_revision_id"};
+  for (size_t i = 0U; i < sizeof kBothOk / sizeof kBothOk[0]; i++) {
     CHECK(femu_ps_pb_validate_topic_update_options(ps2_topic_update(kBothOk[i], true), true, &err));
     CHECK(femu_ps_pb_validate_topic_update_options(ps2_topic_update(kBothOk[i], false), false, &err));
   }
-  static const char *const kNever[] = {"schema_settings", "ingestion_data_source_settings", "message_transforms",
-                                       "schema_settings.schema", "message_transforms.x"};
-  static const char *const kNeverHead[] = {"schema_settings", "ingestion_data_source_settings", "message_transforms",
+  static const char *const kNever[] = { "ingestion_data_source_settings", "message_transforms",
+                                       "schema_settings.unknown", "message_transforms.x"};
+  static const char *const kNeverHead[] = { "ingestion_data_source_settings", "message_transforms",
                                            "schema_settings", "message_transforms"};
-  for (size_t i = 0U; i < 5U; i++) {
+  for (size_t i = 0U; i < 4U; i++) {
     char expected[128];
     snprintf(expected, sizeof(expected), "topic.%s is not supported by the Pub/Sub emulator", kNeverHead[i]);
     for (int strict = 0; strict < 2; strict++) {

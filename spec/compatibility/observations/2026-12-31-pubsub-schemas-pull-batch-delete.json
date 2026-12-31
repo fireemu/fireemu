@@ -1,0 +1,125 @@
+{
+  "schema_version": 1,
+  "recorded_at_utc": "2026-12-31T12:11:56Z",
+  "rounds": 2,
+  "requests_sent": 40,
+  "diffs_between_rounds_after_normalization": 0,
+  "diffs": [],
+  "results": {
+    "cleanup_404": true,
+    "ps1_ps2_mixed_batch_and_pull": {
+      "control_status": 200,
+      "mixed_body": {
+        "error": {
+          "code": 400,
+          "details": [
+            {
+              "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+              "domain": "pubsub.googleapis.com",
+              "metadata": {
+                "message": "Message failed schema validation",
+                "revisionInfo": "Could not validate message with any schema revision for schema: projects/<PROJECT_NUMBER>/schemas/obs-b26e2-TAG-avro, last checked revision: revision_id=<REV_ID> failed with status: Invalid data in message: Field was not found in JSON object: age."
+              },
+              "reason": "INVALID_JSON_AVRO_MESSAGE"
+            }
+          ],
+          "message": "Invalid data in message: Message failed schema validation.",
+          "status": "INVALID_ARGUMENT"
+        }
+      },
+      "mixed_status": 400,
+      "pull_status": 200,
+      "pulled": [
+        {
+          "attributes": {
+            "googclient_schemaencoding": "JSON",
+            "googclient_schemaname": "projects/<PROJECT_ID>/schemas/obs-b26e2-TAG-avro",
+            "googclient_schemarevisionid": "<REV_ID>"
+          },
+          "data": "{\"name\":\"controlD\",\"age\":{\"int\":5}}",
+          "rev_matches_created": true
+        }
+      ]
+    },
+    "ps3_delete_attached_schema": {
+      "delete_status": 200,
+      "publish_after_delete_body": {
+        "error": {
+          "code": 404,
+          "message": "The schema associated with the topic has been deleted.",
+          "status": "NOT_FOUND"
+        }
+      },
+      "publish_after_delete_status": 404,
+      "topic_get_schema": "_deleted-schema_"
+    },
+    "ps4_avro_extra_field": {
+      "body": {
+        "error": {
+          "code": 400,
+          "details": [
+            {
+              "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+              "domain": "pubsub.googleapis.com",
+              "reason": "INVALID_JSON_AVRO_MESSAGE"
+            }
+          ],
+          "message": "Invalid data in message: Field was not found in JSON object: age.",
+          "status": "INVALID_ARGUMENT"
+        }
+      },
+      "status": 400
+    },
+    "ps4_avro_union_bare": {
+      "body": {
+        "error": {
+          "code": 400,
+          "details": [
+            {
+              "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+              "domain": "pubsub.googleapis.com",
+              "reason": "INVALID_JSON_AVRO_MESSAGE"
+            }
+          ],
+          "message": "Invalid data in message: JSON object with type number_unsigned does not match schema which expected object.",
+          "status": "INVALID_ARGUMENT"
+        }
+      },
+      "status": 400
+    },
+    "ps4_avro_union_wrapped": {
+      "body": {},
+      "status": 200
+    },
+    "ps4_proto_camel": {
+      "body": {},
+      "status": 200
+    },
+    "ps4_proto_snake": {
+      "body": {},
+      "status": 200
+    },
+    "ps4_proto_unknown_wire_field": {
+      "body": {
+        "error": {
+          "code": 400,
+          "details": [
+            {
+              "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+              "domain": "pubsub.googleapis.com",
+              "metadata": {
+                "error_type": "UNKNOWN_FIELD",
+                "position": "4",
+                "tag_position": "3"
+              },
+              "reason": "INVALID_BINARY_PROTO_MESSAGE"
+            }
+          ],
+          "message": "Invalid data in message: Could not parse binary message.",
+          "status": "INVALID_ARGUMENT"
+        }
+      },
+      "status": 400
+    }
+  }
+}

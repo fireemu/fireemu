@@ -1,3 +1,4 @@
+#include "femu_ps_schema.h"
 #include "femu_ps_registry.h"
 #include "femu_ps_numbers.h"
 #include "femu_snapshot_bytes.h"
@@ -752,6 +753,11 @@ static void copy_topic(blob_t *b, const void *src_, void *view_) {
       src->has_storage_policy ? blob_slices(b, src->allowed_persistence_regions, src->region_count) : NULL;
   v.region_count = src->has_storage_policy ? src->region_count : 0U;
   v.enforce_in_transit = src->has_storage_policy && src->enforce_in_transit;
+  if (src->schema.name.len) {
+    v.schema.name = blob_str(b, src->schema.name);
+    v.schema.first = blob_str(b, src->schema.first);
+    v.schema.last = blob_str(b, src->schema.last);
+  }
   v.kms_key_name = blob_str(b, src->kms_key_name);
   v.tags = blob_attrs(b, src->tags, src->tag_count);
   *(femu_ps_topic_t *)view_ = v;
@@ -837,6 +843,7 @@ typedef struct {
 typedef struct {
   void *block; /* owns the strings of `view` */
   femu_ps_topic_t view;
+  uint64_t schema_generation;
   femu_slice_t project;
   policy_state_t policy;
   femu_ps_stored_t **history;
@@ -885,6 +892,7 @@ typedef _plain struct {
 } vec_t;
 
 struct _plain femu_ps_registry {
+  ps_schema *schemas;
   vec_t topics;    /* topic_entry_t, by full name */
   vec_t subs;      /* sub_entry_t, by full name */
   vec_t snapshots; /* snapshot_entry_t, by full name */
@@ -1175,6 +1183,17 @@ bool femu_ps_registry_paginate(femu_ps_registry_t *reg, femu_slice_t context, co
 
 /* --- Lifecycle --- */
 
+/* A deleted binding stays detached even if the same name is created again. */
+void femu_ps_schema_detach(femu_ps_registry_t *reg, femu_slice_t name) {
+  for (size_t i = 0; i < reg->topics.count; i++) {
+    topic_entry_t *topic = reg->topics.items[i];
+    if (slice_eq(topic->view.schema.name, name))
+      topic->view.schema.name = femu_slice_from_cstr("_deleted-schema_");
+  }
+}
+
+ps_schema **femu_ps_schemas(femu_ps_registry_t *reg) { return &reg->schemas; }
+
 femu_ps_registry_t *femu_ps_registry_new(void) {
   femu_ps_registry_t *reg = femu_ps_alloc(sizeof(*reg));
   if (reg != NULL) {
@@ -1223,6 +1242,7 @@ static void release_items(void *const *items, size_t count, void (*release)(void
 }
 
 void femu_ps_registry_clear(femu_ps_registry_t *reg) {
+  femu_ps_schema_clear(reg, NULL, NULL);
   release_items(reg->topics.items, reg->topics.count, topic_release);
   release_items(reg->subs.items, reg->subs.count, sub_release);
   release_items(reg->snapshots.items, reg->snapshots.count, snapshot_release);
@@ -1294,6 +1314,8 @@ static bool fail_no_topic(femu_ps_error_t *err, femu_slice_t key) {
 bool femu_ps_registry_create_topic(femu_ps_registry_t *reg, const femu_ps_topic_t *topic, femu_ps_error_t *err) {
   femu_ps_name_t name;
   if (!femu_ps_topic_name_parse(topic->name, &name, err)) return false;
+  uint64_t generation = 0;
+  if (!femu_ps_schema_reference(reg, topic->schema, &generation, err)) return false;
   if (topic->has_message_retention && !femu_ps_validate_retention(topic->message_retention, err)) return false;
   size_t at;
   bool exists = vec_find(&reg->topics, topic_key, topic->name, &at);
@@ -1320,6 +1342,7 @@ bool femu_ps_registry_create_topic(femu_ps_registry_t *reg, const femu_ps_topic_
     return femu_ps_fail_oom(err);
   }
   entry->block = block;
+  entry->schema_generation = generation;
   entry->view.incarnation = reg->topic_counter + 1U;
   entry->project = femu_slice_from_bytes(entry->view.name.ptr + (name.project.ptr - topic->name.ptr), name.project.len);
   policy_init(&entry->policy, incarnation);
@@ -1356,6 +1379,11 @@ bool femu_ps_registry_update_topic(femu_ps_registry_t *reg, femu_slice_t name, c
   topic_entry_t *entry = find_topic(reg, name);
   if (entry == NULL) return fail_no_topic(err, name);
   femu_ps_topic_t candidate = entry->view;
+  uint64_t generation = entry->schema_generation;
+  if (update->set_schema) {
+    if (!femu_ps_schema_reference(reg, update->schema, &generation, err)) return false;
+    candidate.schema = update->schema;
+  }
   if (update->set_labels) {
     candidate.labels = update->labels;
     candidate.label_count = update->label_count;
@@ -1381,6 +1409,7 @@ bool femu_ps_registry_update_topic(femu_ps_registry_t *reg, femu_slice_t name, c
   free(entry->block);
   entry->block = block;
   entry->view = stored;
+  entry->schema_generation = generation;
   if (update->set_message_retention) {
     if (stored.has_message_retention) prune_history(entry, update->logical_now);
     for (size_t i = 0; i < reg->subs.count; i++) {
@@ -2172,6 +2201,7 @@ static topic_entry_t *clone_topic(const topic_entry_t *source) {
     copy->history_bytes = source->history_bytes;
     for (size_t i = 0U; i < source->count; i++) copy->history[i] = femu_ps_stored_retain(source->history[i]);
   }
+  copy->schema_generation = source->schema_generation;
   copy->block = blob_build(copy_topic, &source->view, &copy->view);
   copy->policy.block = NULL;
   if (copy->block == NULL || !clone_policy(&source->policy, &copy->policy)) {
@@ -2279,6 +2309,9 @@ static uint64_t scope_topic_bytes(const topic_entry_t *entry) {
   uint64_t total = scope_bytes_add(femu_ps_snapshot_string_bytes(topic->name.len), RUST_TOPIC_ENTRY_BYTES);
   total = scope_bytes_add(total, femu_ps_name_parts(topic->name.len, sizeof("projects//topics/") - 1U));
   total = scope_bytes_add(total, topic->kms_key_name.len);
+  total = scope_bytes_add(total, topic->schema.name.len);
+  total = scope_bytes_add(total, topic->schema.first.len);
+  total = scope_bytes_add(total, topic->schema.last.len);
   total = scope_bytes_add(total, femu_ps_snapshot_label_bytes(topic->labels, topic->label_count));
   return scope_bytes_add(total, femu_ps_snapshot_label_bytes(topic->tags, topic->tag_count));
 }
@@ -2361,6 +2394,21 @@ void femu_ps_scope_snapshot_free(femu_ps_scope_snapshot_t *capture) {
   free(capture);
 }
 
+/* Recompile into independent arenas before committing a clone or scope restore. */
+static bool copy_schemas(femu_ps_registry_t *dst, const ps_schema *src, femu_ps_project_pred_t owns, void *ctx,
+                         bool selected, femu_ps_error_t *err) {
+  for (; src; src = src->next) {
+    if (owns(ctx, src->project) != selected) continue;
+    ps_request q = {.action = SC_CREATE, .project = src->project, .definition = src->definition, .type = src->type};
+    femu_slice_t project;
+    ps_result result;
+    if (!femu_ps_name_split(src->name, "schemas", &project, &q.id) ||
+        !femu_ps_schema_call(dst, q, src->created, &result, err)) return false;
+    result.first->generation = src->generation;
+  }
+  return true;
+}
+
 static femu_ps_scope_snapshot_t *capture_scope(const femu_ps_registry_t *reg, femu_ps_project_pred_t owns,
                                               void *ctx, bool account, femu_ps_error_t *err) {
   size_t subscriptions = 0U;
@@ -2375,6 +2423,11 @@ static femu_ps_scope_snapshot_t *capture_scope(const femu_ps_registry_t *reg, fe
   capture->retained_bytes = 0U;
   if (image == NULL) goto out_of_memory;
   if (!vec_reserve(&image->subs, subscriptions)) goto out_of_memory;
+  if (!copy_schemas(image, reg->schemas, owns, ctx, true, err)) goto out_of_memory;
+  for (const ps_schema *s = image->schemas; account && s; s = s->next) {
+    capture->retained_bytes = scope_bytes_add(capture->retained_bytes, s->name.len);
+    capture->retained_bytes = scope_bytes_add(capture->retained_bytes, s->definition.len);
+  }
 
   uint8_t external_seen[(FEMU_PS_MAX_TOPICS + 7U) / 8U] = {0};
   for (size_t i = 0U; i < reg->topics.count; i++) {
@@ -2634,6 +2687,7 @@ femu_ps_scope_restore_t *femu_ps_registry_prepare_scope_restore(femu_ps_registry
   femu_ps_snap_store_init(&restore->next.snap_store);
   restore->owned = capture_scope(capture->registry, owns, ctx, false, err);
   if (restore->owned == NULL) goto failed;
+  if (!copy_schemas(restore->owned->registry, reg->schemas, owns, ctx, false, err)) goto failed;
 
   femu_ps_registry_t *next = &restore->next;
   const femu_ps_registry_t *saved = restore->owned->registry;
@@ -2687,6 +2741,21 @@ void femu_ps_scope_restore_commit(femu_ps_scope_restore_t *restore) {
   release_retired_items(next->snapshots.items, next->snapshots.count, restore->retired_snapshots, snapshot_release);
   release_retired_items(next->issued.items, next->issued.count, restore->retired_issued, issued_release);
 
+  femu_ps_schema_clear(live, NULL, NULL);
+  live->schemas = saved->schemas;
+  /* Both restored and retained topics can point across the scope boundary. */
+  for (size_t i = 0; i < next->topics.count; i++) {
+    topic_entry_t *topic = next->topics.items[i];
+    femu_ps_schema_settings_t *binding = &topic->view.schema;
+    if (!binding->name.len) continue;
+    const ps_schema *s = live->schemas;
+    while (s && s->generation != topic->schema_generation) s = s->next;
+    if (!s || !slice_eq(s->name, binding->name) ||
+        (binding->first.len && !slice_eq(s->revision, binding->first)) ||
+        (binding->last.len && !slice_eq(s->revision, binding->last)))
+      binding->name = femu_slice_from_cstr("_deleted-schema_");
+  }
+  saved->schemas = NULL;
   scope_release_index(live);
   live->topics = next->topics;
   live->subs = next->subs;
@@ -2714,6 +2783,7 @@ void femu_ps_registry_clear_project(femu_ps_registry_t *reg, femu_slice_t projec
 }
 
 bool femu_ps_registry_clear_projects_where(femu_ps_registry_t *reg, femu_ps_project_pred_t matches, void *ctx) {
+  femu_ps_schema_clear(reg, matches, ctx);
   /* Compact each sorted vector in place. No project names need copying and no allocation can fail after a deletion. */
   scope_selection_t selection = {matches, ctx};
   size_t kept = 0U;

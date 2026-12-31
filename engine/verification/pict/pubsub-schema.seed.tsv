@@ -1,0 +1,5 @@
+Type	Encoding	Valid
+Avro	JSON	yes
+Proto	JSON	yes
+Avro	Binary	no
+Proto	Binary	no

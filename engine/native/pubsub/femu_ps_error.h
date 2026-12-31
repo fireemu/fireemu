@@ -31,6 +31,9 @@ typedef _plain struct {
   femu_ps_code_t code;
   _nullable char *message; /* NUL-terminated; NULL while code is FEMU_PS_OK or after an allocation failure */
   size_t message_len; /* bytes before the terminator */
+  _nullable const char *schema_reason; /* Static ErrorInfo reason. */
+  _nullable char *revision_info; /* Owned publish diagnostic. */
+  size_t tag_position, position; /* Unknown wire field when position is nonzero. */
   bool out_of_memory; /* the message could not be allocated (the code is still set) */
 } femu_ps_error_t;
 

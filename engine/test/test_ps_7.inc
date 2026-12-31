@@ -21,6 +21,7 @@
 #include "femu_ps_pb_delivery.h"
 
 #define FEMU_TEST_SUITES_PS_7(X)  \
+  X(test_ps_schema) \
   X(test_ps_7_rest_oracle)        \
   X(test_ps_7_rest_unsigned)      \
   X(test_ps_7_serde_utf8_column)  \
@@ -439,7 +440,13 @@ static FEMU_TEST_NOINLINE void test_ps_7_grpc_oracle(void) {
       femu_slice_t got_text = femu_slice_from_bytes((const uint8_t *)reply.message.ptr, reply.message.len);
       ps7_percent_decode(got_text, got_message, sizeof(got_message));
       total++;
-      bool same = handled && code->u.int64_val == (int64_t)reply.status && strcmp(want_message, got_message) == 0 &&
+      int64_t expected_code = code->u.int64_val;
+      /* The recorded emulator predates schema lookup. Production reports the missing reference. */
+      if (femu_slice_eq(ps7_field(c, "name"), femu_slice_from_cstr("createTopicSchema"))) {
+        expected_code = 5;
+        strcpy(want_message, "Resource not found (resource=projects/demo-app/schemas/s).");
+      }
+      bool same = handled && expected_code == (int64_t)reply.status && strcmp(want_message, got_message) == 0 &&
                   (want == NULL ? reply.status != 0U
                                 : reply.status == 0U && reply.response.len == want_len &&
                                       (want_len == 0U || memcmp(reply.response.ptr, want, want_len) == 0));
@@ -448,7 +455,7 @@ static FEMU_TEST_NOINLINE void test_ps_7_grpc_oracle(void) {
         femu_slice_t name = ps7_field(c, "name");
         fprintf(stderr, "ps7 grpc %.*s/%.*s: want %ld %s, got %u %s (%zu response bytes, want %zu)\n",
                 (int)set_name.len, (const char *)set_name.ptr, (int)name.len, (const char *)name.ptr,
-                (long)code->u.int64_val, want_message, reply.status, got_message, reply.response.len, want_len);
+                (long)expected_code, want_message, reply.status, got_message, reply.response.len, want_len);
       }
       free(want);
       femu_ps_grpc_reply_free(&reply);
@@ -1690,6 +1697,68 @@ static FEMU_TEST_NOINLINE void test_ps_7_grpc_port(void) {
   ps7_grpc_send(&srv, fd, 23U, "/google.pubsub.v1.Subscriber/Pull", auth, pull, pull_len);
   fws_pump(&srv, fd, &rx, 23U, 0U, 2000);
   CHECK(ps7_grpc_ended(&rx, 23U, &status, &count, &first) && status == 0 && count == 1U && first > 0U);
+
+  /* Check the trailers at the HTTP/2 boundary, including HPACK's extended string length. */
+  static const char *const bad[] = {
+      "\012\021projects/demo-app\032\011\020\002\032\005\"int\"\042\002{}(\001",
+      "\012\021projects/demo-app\032\020\020\001\032\014message M {}\042\002\020\001(\002"};
+  for (unsigned i = 0; i < 2; i++) {
+    uint32_t sid = 25 + 2 * i;
+    size_t start = rx.len;
+    ps7_grpc_send(&srv, fd, sid, "/google.pubsub.v1.SchemaService/ValidateMessage", auth,
+                  (const uint8_t *)bad[i], strlen(bad[i]));
+    fws_pump(&srv, fd, &rx, sid, 0, 2000);
+    CHECK(ps7_grpc_ended(&rx, sid, &status, &count, NULL) && status == 3);
+    const char header[] = "grpc-status-details-bin";
+    const uint8_t *value = memmem(rx.raw + start, rx.len - start, header, sizeof header - 1);
+    CHECK(value && value + sizeof header <= rx.raw + rx.len);
+    size_t at = (size_t)(value - rx.raw) + sizeof header - 1;
+    size_t size = rx.raw[at++];
+    if (size == 127) size += ps7_varint(rx.raw, rx.len, &at);
+    CHECK(size <= rx.len - at);
+    femu_arena_t arena;
+    CHECK(femu_arena_init(&arena, 2048));
+    femu_ps_buf_t error;
+    femu_ps_buf_init(&error);
+    femu_slice_t raw;
+    CHECK(femu_ps_base64_std_decode(&arena, femu_slice_from_bytes(rx.raw + at, size), &raw, &error));
+    const char *reason = i ? "INVALID_BINARY_PROTO_MESSAGE" : "INVALID_JSON_AVRO_MESSAGE";
+    CHECK(memmem(raw.ptr, raw.len, reason, strlen(reason)));
+    if (i) CHECK(memmem(raw.ptr, raw.len, "UNKNOWN_FIELD", 13));
+    femu_ps_buf_free(&error);
+    femu_arena_destroy(&arena);
+  }
+  /* A missing 800-byte field alone exceeds the binary metadata budget after encoding. */
+  char field[801], definition[960];
+  memset(field, 'a', 800);
+  field[800] = 0;
+  snprintf(definition, sizeof definition, "{\"type\":\"record\",\"name\":\"M\",\"fields\":[{\"name\":\"%s\",\"type\":\"int\"}]}", field);
+  uint8_t request[1100];
+  n = 0;
+  ps7_pb_bytes(request, &n, 10, "projects/demo-app");
+  size_t len = strlen(definition);
+  request[n++] = 26;
+  request[n++] = (uint8_t)((len + 5) | 128);
+  request[n++] = (uint8_t)((len + 5) >> 7);
+  request[n++] = 16;
+  request[n++] = 2;
+  request[n++] = 26;
+  request[n++] = (uint8_t)(len | 128);
+  request[n++] = (uint8_t)(len >> 7);
+  memcpy(request + n, definition, len);
+  n += len;
+  ps7_pb_bytes(request, &n, 34, "{}");
+  request[n++] = 40;
+  request[n++] = 1;
+  size_t before = rx.len;
+  ps7_grpc_send(&srv, fd, 29, "/google.pubsub.v1.SchemaService/ValidateMessage", auth, request, n);
+  fws_pump(&srv, fd, &rx, 29, 0, 2000);
+  CHECK(ps7_grpc_ended(&rx, 29, &status, &count, NULL) && status == 3);
+  CHECK(memmem(rx.raw + before, rx.len - before, field, 800));
+  CHECK(!memmem(rx.raw + before, rx.len - before, "grpc-status-details-bin", 23));
+  ps7_grpc_send(&srv, fd, 31, "/google.pubsub.v1.Publisher/Publish", auth, publish, publish_len);
+  fws_pump(&srv, fd, &rx, 31, 0, 2000);
+  CHECK(ps7_grpc_ended(&rx, 31, &status, &count, NULL) && status == 0);
   close(fd);
   femu_server_destroy(&srv);
   femu_product_port_set_clock(NULL);
@@ -3969,4 +4038,579 @@ static FEMU_TEST_NOINLINE void test_ps_7_push_workers(void) {
   close(fd);
   femu_server_destroy(&srv);
   femu_product_port_set_clock(NULL);
+}
+
+static bool ps7_schema_project(void *ctx, femu_slice_t project) {
+  return femu_slice_eq(project, femu_slice_from_cstr(ctx ? ctx : "demo-app"));
+}
+
+#include "femu_ps_schema_rules.h"
+static FEMU_TEST_NOINLINE void test_ps_schema(void) {
+  CHECK(femu_ps_schema_details_fit(768) && !femu_ps_schema_details_fit(769));
+  {
+    for (unsigned i = 0; i < 300; i++)
+      for (int b = 0; b < 2; b++) {
+        CHECK(femu_ps_schema_reserved(i, 4, 8) == (i > 3 && i < 9));
+        CHECK(femu_ps_schema_id_size(i, b) == (!b && i > 2 && i < 256));
+        if (i < 256)
+          CHECK(femu_ps_schema_id_byte(i, b) ==
+                (i && strchr(b ? "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                               : "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~%+",
+                             i)));
+        for (unsigned j = 0; j < 8; j++)
+          CHECK(femu_ps_schema_wire(i, j, b) == (i == j || (j == 2 && b)));
+        CHECK(femu_ps_schema_zigzag(i) == ((i & 1) ? ~(int64_t)(i >> 1) : (int64_t)(i >> 1)));
+      }
+    CHECK(femu_ps_schema_local((const uint8_t *)".Item", 5) == 1);
+    CHECK(femu_ps_schema_local((const uint8_t *)"Item", 4) == 0);
+    CHECK(femu_ps_schema_local((const uint8_t *)"a.b.Item", 8) == 4);
+    CHECK(femu_ps_schema_zigzag(UINT64_MAX) == INT64_MIN);
+    int64_t v[] = {
+        INT64_MIN,       INT32_MIN - 1LL, INT32_MIN,  INT32_MIN + 1LL,  -1,       0, 1, INT32_MAX - 1, INT32_MAX,
+        INT32_MAX + 1LL, UINT32_MAX - 1,  UINT32_MAX, UINT32_MAX + 1LL, INT64_MAX};
+    for (unsigned i = 0; i < sizeof(v) / sizeof(*v); i++) {
+      CHECK(femu_ps_schema_int(v[i], 0, 0));
+      CHECK(femu_ps_schema_int(v[i], 1, 0) == ((int32_t)v[i] == v[i]));
+      CHECK(femu_ps_schema_int(v[i], 0, 1) == (v[i] >= 0));
+      CHECK(femu_ps_schema_int(v[i], 1, 1) == ((uint32_t)v[i] == v[i]));
+    }
+  }
+  femu_ps_service_t svc;
+  ps7_service(&svc, false, NULL);
+  femu_ps_rest_reply_t r;
+  femu_ps_rest_reply_init(&r);
+#define SC_CALL(method, path, payload, code)                                                                           \
+  do {                                                                                                                 \
+    ps7_call(&svc, method, femu_slice_from_cstr("/v1/projects/demo-app/" path), NULL, 0,                               \
+             femu_slice_from_cstr(payload), &r);                                                                       \
+    if (r.status != code)                                                                                              \
+      fprintf(stderr, "%s %s: %u %.*s\n", method, path, (unsigned)r.status, (int)r.body.len, r.body.ptr);              \
+    CHECK(r.status == code);                                                                                           \
+  } while (0)
+#define SC_HAS(str) (r.body.len && memmem(r.body.ptr, r.body.len, str, sizeof(str) - 1) != NULL)
+  SC_CALL("POST", "schemas:validateMessage",
+          "{\"schema\":{\"type\":\"PROTOCOL_BUFFER\",\"definition\":\""
+          "syntax=\\\"proto3\\\";message M{reserved 4 to 8; int32 x=5;}"
+          "\"},\"encoding\":\"JSON\",\"message\":\"e30=\"}", 400);
+  SC_CALL("POST", "schemas:validateMessage",
+          "{\"schema\":{\"type\":\"PROTOCOL_BUFFER\",\"definition\":\""
+          "syntax=\\\"proto3\\\";message M{int32 old_name=1; reserved \\\"old_name\\\";}"
+          "\"},\"encoding\":\"JSON\",\"message\":\"e30=\"}", 400);
+  SC_CALL("POST", "schemas:validateMessage",
+          "{\"schema\":{\"type\":\"PROTOCOL_BUFFER\",\"definition\":\""
+          "syntax=\\\"proto3\\\";message M{reserved 4; int32 x=4;}"
+          "\"},\"encoding\":\"JSON\",\"message\":\"e30=\"}", 400);
+  SC_CALL("POST", "schemas:validateMessage",
+          "{\"schema\":{\"type\":\"PROTOCOL_BUFFER\",\"definition\":\""
+          "message M{optional int32 id=1 [deprecated=true,default=5,json_name=\\\"user\\\"];}"
+          "\"},\"encoding\":\"JSON\",\"message\":\"eyJ1c2VyIjo3fQ==\"}", 200);
+  SC_CALL("POST", "schemas:validateMessage",
+          "{\"schema\":{\"type\":\"PROTOCOL_BUFFER\",\"definition\":\""
+          "syntax=\\\"proto3\\\";message A{message Item{string x=1;}} message B{message Item{int32 x=1;} enum E{option allow_alias=true; ZERO=0; NIL=0;} A.Item a=1; Item b=2; E e=3;}"
+          "\"},\"encoding\":\"JSON\",\"message\":\"eyJhIjp7IngiOiJ4In0sImIiOnsieCI6MX0sImUiOiJOSUwifQ==\"}", 200);
+  SC_CALL("POST", "schemas?schemaId=UnionFixed",
+          "{\"type\":\"AVRO\",\"definition\":\""
+          "{\\\"type\\\":\\\"record\\\",\\\"namespace\\\":\\\"a.b\\\",\\\"name\\\":\\\"R\\\",\\\"fields\\\":[{\\\"name\\\":\\\"id\\\",\\\"type\\\":[\\\"null\\\",{\\\"type\\\":\\\"fixed\\\",\\\"name\\\":\\\"ID\\\",\\\"size\\\":2}],\\\"default\\\":5},{\\\"name\\\":\\\"other\\\",\\\"type\\\":\\\"a.b.ID\\\"}]}" "\"}", 200);
+  SC_CALL("POST", "schemas:validateMessage",
+          "{\"name\":\"projects/demo-app/schemas/UnionFixed\",\"encoding\":\"JSON\","
+          "\"message\":\"eyJpZCI6eyJhLmIuSUQiOiJhYiJ9LCJvdGhlciI6ImNkIn0=\"}", 200);
+  SC_CALL("POST", "schemas:validateMessage",
+          "{\"name\":\"projects/demo-app/schemas/UnionFixed\",\"encoding\":\"JSON\","
+          "\"message\":\"eyJpZCI6eyJJRCI6ImFiIn0sIm90aGVyIjoiY2QifQ==\"}", 200);
+  SC_CALL("POST", "schemas:validateMessage",
+          "{\"name\":\"projects/demo-app/schemas/UnionFixed\",\"encoding\":\"JSON\","
+          "\"message\":\"eyJpZCI6eyJJRCI6ImEifSwib3RoZXIiOiJjZCJ9\"}", 400);
+  SC_CALL("DELETE", "schemas/UnionFixed", "", 200);
+  SC_CALL("POST", "schemas?schemaId=Fixed",
+          "{\"type\":\"AVRO\",\"definition\":\"{\\\"type\\\":\\\"fixed\\\",\\\"name\\\":\\\"a.b.ID\\\",\\\"size\\\":2}\"}", 200);
+  SC_CALL("POST", "schemas:validateMessage",
+          "{\"name\":\"projects/demo-app/schemas/Fixed\",\"encoding\":\"BINARY\",\"message\":\"YWI=\"}", 200);
+  SC_CALL("POST", "schemas:validateMessage",
+          "{\"name\":\"projects/demo-app/schemas/Fixed\",\"encoding\":\"BINARY\",\"message\":\"YQ==\"}", 400);
+  SC_CALL("DELETE", "schemas/Fixed", "", 200);
+  const char *invalid[] = {
+      "enum E{reserved 4; X=4;}", "enum E{X=5; reserved 4 to 6;}", "enum E{reserved -2; X=-2;}",
+      "enum E{reserved 0; X=0;}", "enum E{reserved -3 to 1; X=-1;}", "enum E{reserved 1 to max; X=2147483647;}",
+      "enum E{reserved \\\"X\\\"; X=2;}", "enum E{reserved 4, \\\"old_name\\\"; X=2;}",
+      "message M{reserved 4, \\\"old_name\\\";}", "message M{optional int32 x=1; optional int32 y=2 [json_name=\\\"x\\\"];}"};
+  for (size_t i = 0; i < sizeof invalid / sizeof *invalid; i++) {
+    char payload[512];
+    snprintf(payload, sizeof payload, "{\"schema\":{\"type\":\"PROTOCOL_BUFFER\",\"definition\":\"%s message Payload {}\"}}", invalid[i]);
+    SC_CALL("POST", "schemas:validate", payload, 400);
+  }
+  SC_CALL("POST", "schemas?schemaId=Floats",
+          "{\"type\":\"PROTOCOL_BUFFER\",\"definition\":\"message M{optional float x=1; optional double y=2; enum E{reserved -2147483648 to -1, 2 to max; X=0;}}\"}", 200);
+  SC_CALL("PUT", "topics/Floats", "{\"schemaSettings\":{\"schema\":\"projects/demo-app/schemas/Floats\",\"encoding\":\"JSON\"}}", 200);
+  /* Both fields carry the same quoted NaN, Infinity, -Infinity or 1.25. */
+  const char *numbers[] = {"eyJ4IjoiTmFOIiwieSI6Ik5hTiJ9", "eyJ4IjoiSW5maW5pdHkiLCJ5IjoiSW5maW5pdHkifQ==", "eyJ4IjoiLUluZmluaXR5IiwieSI6Ii1JbmZpbml0eSJ9", "eyJ4IjoiMS4yNSIsInkiOiIxLjI1In0="};
+  for (size_t i = 0; i < sizeof numbers / sizeof *numbers; i++) {
+    char payload[256];
+    snprintf(payload, sizeof payload, "{\"name\":\"projects/demo-app/schemas/Floats\",\"encoding\":\"JSON\",\"message\":\"%s\"}", numbers[i]);
+    SC_CALL("POST", "schemas:validateMessage", payload, 200);
+    snprintf(payload, sizeof payload, "{\"messages\":[{\"data\":\"%s\"}]}", numbers[i]);
+    SC_CALL("POST", "topics/Floats:publish", payload, 200);
+  }
+  SC_CALL("POST", "schemas:validateMessage",
+          "{\"name\":\"projects/demo-app/schemas/Floats\",\"encoding\":\"JSON\",\"message\":\"eyJ4IjoiMS4yNXgifQ==\"}", 400);
+  SC_CALL("DELETE", "topics/Floats", "", 200);
+  SC_CALL("DELETE", "schemas/Floats", "", 200);
+  /* Delete, clear, restore absent, restore replaced, restore unchanged. */
+  for (int clear = 0; clear < 5; clear++) {
+    femu_ps_scope_snapshot_t *saved = clear == 2 ? femu_ps_registry_capture_scope(svc.reg, ps7_schema_project, "proj-b", NULL) : NULL;
+#define CROSS(method, path, body, expected) do { \
+    ps7_call(&svc, method, ps2_s("/v1/projects/" path), NULL, 0, ps2_s(body), &r); \
+    CHECK(r.status == expected); \
+  } while (0)
+    CROSS("POST", "proj-b/schemas?schemaId=Msg", "{\"type\":\"PROTOCOL_BUFFER\",\"definition\":\"message M {}\"}", 200);
+    if (clear >= 3) saved = femu_ps_registry_capture_scope(svc.reg, ps7_schema_project, "proj-b", NULL);
+    if (clear == 3) {
+      CROSS("DELETE", "proj-b/schemas/Msg", "", 200);
+      CROSS("POST", "proj-b/schemas?schemaId=Msg", "{\"type\":\"PROTOCOL_BUFFER\",\"definition\":\"message M {}\"}", 200);
+    }
+    CROSS("PUT", "proj-a/topics/cross", "{\"schemaSettings\":{\"schema\":\"projects/proj-b/schemas/Msg\",\"encoding\":\"JSON\"}}", 200);
+    CROSS("POST", "proj-a/topics/cross:publish", "{\"messages\":[{\"data\":\"e30=\"}]}", 200);
+    CROSS("POST", "proj-a/topics/cross:publish", "{\"messages\":[{\"data\":\"eA==\"}]}", 400);
+    if (clear >= 2) {
+      CHECK(saved);
+      femu_ps_scope_restore_t *plan = femu_ps_registry_prepare_scope_restore(svc.reg, saved, ps7_schema_project, "proj-b", NULL);
+      CHECK(plan);
+      femu_ps_scope_restore_commit(plan);
+      femu_ps_scope_snapshot_free(saved);
+      if (clear == 2)
+        CROSS("POST", "proj-b/schemas?schemaId=Msg", "{\"type\":\"PROTOCOL_BUFFER\",\"definition\":\"message M {}\"}", 200);
+      CROSS("GET", "proj-a/topics/cross", "", 200);
+      CHECK(SC_HAS("_deleted-schema_") == (clear != 4));
+      CROSS("POST", "proj-a/topics/cross:publish", "{\"messages\":[{\"data\":\"e30=\"}]}", (clear == 4 ? 200 : 404));
+      CROSS("DELETE", "proj-b/schemas/Msg", "", 200);
+    } else if (clear) femu_ps_registry_clear_project(svc.reg, ps2_s("proj-b"));
+    else CROSS("DELETE", "proj-b/schemas/Msg", "", 200);
+    CROSS("GET", "proj-a/topics/cross", "", 200);
+    CHECK(SC_HAS("_deleted-schema_"));
+    CROSS("POST", "proj-a/topics/cross:publish", "{\"messages\":[{\"data\":\"e30=\"}]}", 404);
+    CROSS("DELETE", "proj-a/topics/cross", "", 200);
+#undef CROSS
+  }
+  SC_CALL("POST", "schemas?schemaId=Avro", "{\"type\":\"AVRO\",\"definition\":\"bad\"}", 400);
+  SC_CALL("POST", "schemas?schemaId=Avro",
+          "{\"type\":\"AVRO\",\"definition\":\"{\\\"type\\\":\\\"record\\\",\\\"name\\\":\\\"Person\\\",\\\"fields\\\":"
+          "[{\\\"name\\\":\\\"age\\\",\\\"type\\\":\\\"int\\\"}]}\"}",
+          200);
+  CHECK(SC_HAS("revisionId"));
+  SC_CALL("POST", "schemas?schemaId=Avro",
+          "{\"type\":\"AVRO\",\"definition\":\"{\\\"type\\\":\\\"record\\\",\\\"name\\\":\\\"Person\\\",\\\"fields\\\":"
+          "[{\\\"name\\\":\\\"age\\\",\\\"type\\\":\\\"int\\\"}]}\"}",
+          409);
+  CHECK(SC_HAS("Resource already exists"));
+  SC_CALL("GET", "schemas/Avro", "", 200);
+  CHECK(SC_HAS("definition"));
+  SC_CALL("GET", "schemas", "", 200);
+  CHECK(!SC_HAS("definition"));
+  SC_CALL("GET", "schemas/Avro?view=SCHEMA_VIEW_UNSPECIFIED", "", 200);
+  CHECK(SC_HAS("definition"));
+  SC_CALL("GET", "schemas/Avro?view=BASIC", "", 200);
+  CHECK(!SC_HAS("definition"));
+  SC_CALL("GET", "schemas/Avro?view=FULL", "", 200);
+  CHECK(SC_HAS("definition"));
+  SC_CALL("POST", "schemas?schemaId=Proto", "{\"type\":\"PROTOCOL_BUFFER\",\"definition\":\"bad\"}", 400);
+  SC_CALL(
+      "POST", "schemas?schemaId=Proto",
+      "{\"type\":\"PROTOCOL_BUFFER\",\"definition\":\"syntax = \\\"proto3\\\"; message Person { int32 age = 1; }\"}",
+      200);
+  CHECK(SC_HAS("revisionId"));
+  SC_CALL(
+      "POST", "schemas?schemaId=Proto",
+      "{\"type\":\"PROTOCOL_BUFFER\",\"definition\":\"syntax = \\\"proto3\\\"; message Person { int32 age = 1; }\"}",
+      409);
+  CHECK(SC_HAS("Resource already exists"));
+  SC_CALL("GET", "schemas/Proto", "", 200);
+  CHECK(SC_HAS("definition"));
+  SC_CALL("GET", "schemas", "", 200);
+  CHECK(!SC_HAS("definition"));
+  SC_CALL("GET", "schemas/Proto?view=FULL", "", 200);
+  CHECK(SC_HAS("definition"));
+  SC_CALL("GET", "schemas?pageSize=1&view=FULL", "", 200);
+  CHECK(SC_HAS("nextPageToken") && SC_HAS("schemas/Avro") && !SC_HAS("schemas/Proto"));
+  const char *token = memmem(r.body.ptr, r.body.len, "\"nextPageToken\":\"", 17);
+  CHECK(token != NULL);
+  token += 17;
+  const char *end = memchr(token, '"', (size_t)(r.body.ptr + r.body.len - token));
+  CHECK(end && end > token && end - token < 64);
+  char target[128];
+  snprintf(target, sizeof(target), "/v1/projects/demo-app/schemas?pageToken=%.*s", (int)(end - token), token);
+  ps7_call(&svc, "GET", femu_slice_from_cstr(target), NULL, 0, femu_slice_from_cstr(""), &r);
+  CHECK(r.status == 200 && SC_HAS("schemas/Proto") && !SC_HAS("schemas/Avro") && !SC_HAS("definition"));
+  SC_CALL("POST", "schemas:validate",
+          "{\"schema\":{\"type\":\"AVRO\",\"definition\":\"{\\\"type\\\":\\\"record\\\",\\\"name\\\":\\\"Person\\\","
+          "\\\"fields\\\":[{\\\"name\\\":\\\"age\\\",\\\"type\\\":\\\"int\\\"}]}\"}}",
+          200);
+  SC_CALL("POST", "schemas:validate", "{\"schema\":{\"type\":\"AVRO\",\"definition\":\"{}\"}}", 400);
+  CHECK(SC_HAS("Empty string provided"));
+  SC_CALL("POST", "schemas:validateMessage",
+          "{\"schema\":{\"type\":\"AVRO\",\"definition\":\"{\\\"type\\\":\\\"record\\\",\\\"name\\\":\\\"Person\\\","
+          "\\\"fields\\\":[{\\\"name\\\":\\\"age\\\",\\\"type\\\":\\\"int\\\"}]}\"},\"message\":\"e30=\",\"encoding\":"
+          "\"JSON\"}",
+          400);
+  CHECK(SC_HAS("Field was not found in JSON object: age."));
+  SC_CALL("POST", "schemas:validateMessage",
+          "{\"name\":\"projects/demo-app/schemas/Avro\",\"message\":\"eyJhZ2UiOjN9\",\"encoding\":\"JSON\"}", 200);
+  SC_CALL("PUT", "topics/missing",
+          "{\"schemaSettings\":{\"schema\":\"projects/demo-app/schemas/missing\",\"encoding\":\"JSON\"}}", 404);
+  CHECK(SC_HAS("Resource not found (resource=projects/demo-app/schemas/missing)."));
+  SC_CALL("PUT", "topics/AvroJSON",
+          "{\"schemaSettings\":{\"schema\":\"projects/demo-app/schemas/Avro\",\"encoding\":\"JSON\"}}", 200);
+  SC_CALL("GET", "topics/AvroJSON", "", 200);
+  CHECK(SC_HAS("schemaSettings"));
+  SC_CALL("POST", "topics/AvroJSON:publish", "{\"messages\":[{\"data\":\"eyJhZ2UiOjJ9\"}]}", 200);
+  SC_CALL("POST", "topics/AvroJSON:publish", "{\"messages\":[{\"data\":\"e30=\"}]}", 400);
+  CHECK(SC_HAS("Invalid data in message: Message failed schema validation."));
+  SC_CALL("PUT", "topics/ProtoJSON",
+          "{\"schemaSettings\":{\"schema\":\"projects/demo-app/schemas/Proto\",\"encoding\":\"JSON\"}}", 200);
+  SC_CALL("GET", "topics/ProtoJSON", "", 200);
+  CHECK(SC_HAS("schemaSettings"));
+  SC_CALL("POST", "topics/ProtoJSON:publish", "{\"messages\":[{\"data\":\"eyJhZ2UiOjJ9\"}]}", 200);
+  SC_CALL("POST", "topics/ProtoJSON:publish", "{\"messages\":[{\"data\":\"e30=\"}]}", 200);
+  SC_CALL("PUT", "topics/AvroBinary",
+          "{\"schemaSettings\":{\"schema\":\"projects/demo-app/schemas/Avro\",\"encoding\":\"BINARY\"}}", 200);
+  SC_CALL("GET", "topics/AvroBinary", "", 200);
+  CHECK(SC_HAS("schemaSettings"));
+  SC_CALL("POST", "topics/AvroBinary:publish", "{\"messages\":[{\"data\":\"gA==\"}]}", 400);
+  CHECK(SC_HAS("Invalid data in message: Message failed schema validation."));
+  SC_CALL("PUT", "topics/ProtoBinary",
+          "{\"schemaSettings\":{\"schema\":\"projects/demo-app/schemas/Proto\",\"encoding\":\"BINARY\"}}", 200);
+  SC_CALL("GET", "topics/ProtoBinary", "", 200);
+  CHECK(SC_HAS("schemaSettings"));
+  SC_CALL("POST", "topics/ProtoBinary:publish", "{\"messages\":[{\"data\":\"gA==\"}]}", 400);
+  CHECK(SC_HAS("Invalid data in message: Message failed schema validation."));
+  SC_CALL("POST", "topics/AvroJSON:publish", "{\"messages\":[{\"data\":\"YmFk\"}]}", 400);
+  CHECK(SC_HAS("Invalid data in message: Message failed schema validation."));
+  SC_CALL("POST", "topics/AvroJSON:publish", "{\"messages\":[{\"data\":\"eyJhZ2UiOnRydWV9\"}]}", 400);
+  CHECK(SC_HAS("Invalid data in message: Message failed schema validation."));
+  SC_CALL("POST", "topics/AvroJSON:publish", "{\"messages\":[{\"data\":\"eyJ1bmtub3duIjozfQ==\"}]}", 400);
+  CHECK(SC_HAS("Invalid data in message: Message failed schema validation."));
+  SC_CALL("POST", "topics/AvroBinary:publish", "{\"messages\":[{\"data\":\"BA==\"}]}", 200);
+  SC_CALL("POST", "topics/ProtoJSON:publish", "{\"messages\":[{\"data\":\"YmFk\"}]}", 400);
+  CHECK(SC_HAS("Invalid data in message: Message failed schema validation."));
+  SC_CALL("POST", "topics/ProtoJSON:publish", "{\"messages\":[{\"data\":\"eyJhZ2UiOnRydWV9\"}]}", 400);
+  CHECK(SC_HAS("Invalid data in message: Message failed schema validation."));
+  SC_CALL("POST", "topics/ProtoJSON:publish", "{\"messages\":[{\"data\":\"eyJ1bmtub3duIjozfQ==\"}]}", 400);
+  CHECK(SC_HAS("Invalid data in message: Message failed schema validation."));
+  SC_CALL("POST", "topics/ProtoBinary:publish", "{\"messages\":[{\"data\":\"CAI=\"}]}", 200);
+  SC_CALL("POST", "topics/AvroJSON:publish", "{\"messages\":[{\"data\":\"eyJhZ2UiOjEsImV4dHJhIjoyfQ==\"}]}", 400);
+  CHECK(SC_HAS("INVALID_JSON_AVRO_MESSAGE"));
+  SC_CALL("POST", "schemas:validateMessage",
+          "{\"name\":\"projects/demo-app/schemas/Proto\",\"encoding\":\"BINARY\",\"message\":\"CAEQAg==\"}", 400);
+  CHECK(SC_HAS("INVALID_BINARY_PROTO_MESSAGE") && SC_HAS("UNKNOWN_FIELD") && SC_HAS("\"tag_position\":\"2\"") &&
+        SC_HAS("\"position\":\"3\""));
+  SC_CALL("POST", "schemas?schemaId=Complex",
+          "{\"type\":\"PROTOCOL_BUFFER\",\"definition\":\"syntax=\\\"proto3\\\"; option java_package=\\\"x\\\"; "
+          "message Address {int32 x=1;} message Person {reserved 4 to 8; oneof choice {Address a=1; uint32 b=2;} "
+          "map<int32,bytes> m=3;}\"}",
+          200);
+  const struct {
+    const char *json;
+    unsigned status;
+  } proto_cases[] = {{"{\"a\":{\"x\":\"1\"},\"m\":{\"1\":\"YQ==\"},\"b\":null}", 200},
+                     {"{\"m\":{\"1\":\"!\"}}", 400},
+                     {"{\"a\":{},\"b\":1}", 400},
+                     {"{\"a\":{\"x\":\"2147483648\"}}", 400},
+                     {"{\"m\":{\"bad\":\"YQ==\"}}", 400},
+                     {"{\"b\":\"4294967295\"}", 200},
+                     {"{\"b\":\"4294967296\"}", 400},
+                     {"{\"a\":{\"x\":\"-2147483648\"}}", 200},
+                     {"{\"a\":{\"x\":\"-2147483649\"}}", 400}};
+  for (size_t i = 0; i < sizeof proto_cases / sizeof *proto_cases; i++) {
+    char encoded[128], body[256];
+    size_t len =
+        femu_ps_base64_nopad((const uint8_t *)proto_cases[i].json, strlen(proto_cases[i].json), false, encoded);
+    while (len % 4)
+      encoded[len++] = '=';
+    snprintf(body, sizeof body,
+             "{\"name\":\"projects/demo-app/schemas/Complex\",\"encoding\":\"JSON\",\"message\":\"%.*s\"}", (int)len,
+             encoded);
+    SC_CALL("POST", "schemas:validateMessage", body, proto_cases[i].status);
+  }
+  SC_CALL("DELETE", "schemas/Complex", "", 200);
+  SC_CALL("PUT", "subscriptions/atomic", "{\"topic\":\"projects/demo-app/topics/AvroJSON\"}", 200);
+  SC_CALL("POST", "topics/AvroJSON:publish",
+          "{\"messages\":[{\"data\":\"eyJhZ2UiOjJ9\"},{\"data\":\"e30=\"},{\"data\":\"eyJhZ2UiOjJ9\"}]}", 400);
+  CHECK(SC_HAS("revisionInfo") && SC_HAS("Field was not found in JSON object: age."));
+  SC_CALL("POST", "subscriptions/atomic:pull", "{\"maxMessages\":1,\"returnImmediately\":true}", 200);
+  CHECK(!SC_HAS("ackId"));
+  SC_CALL("POST", "topics/AvroJSON:publish", "{\"messages\":[{\"data\":\"eyJhZ2UiOjJ9\"}]}", 200);
+  SC_CALL("POST", "subscriptions/atomic:pull", "{\"maxMessages\":1,\"returnImmediately\":true}", 200);
+  CHECK(SC_HAS("\"googclient_schemaencoding\":\"JSON\"") && SC_HAS("\"googclient_schemaname\":\"projects/demo-app/schemas/Avro\"") &&
+        SC_HAS("googclient_schemarevisionid"));
+  femu_ps_scope_snapshot_t *snapshot = femu_ps_registry_capture_scope(svc.reg, ps7_schema_project, NULL, NULL);
+  CHECK(snapshot);
+  femu_ps_registry_clear_project(svc.reg, femu_slice_from_cstr("demo-app"));
+  SC_CALL("GET", "schemas/Avro", "", 404);
+  femu_ps_scope_restore_t *restore =
+      femu_ps_registry_prepare_scope_restore(svc.reg, snapshot, ps7_schema_project, NULL, NULL);
+  CHECK(restore);
+  femu_ps_scope_restore_commit(restore);
+  femu_ps_scope_snapshot_free(snapshot);
+  SC_CALL("GET", "schemas/Avro", "", 200);
+  SC_CALL("POST", "topics/AvroJSON:publish", "{\"messages\":[{\"data\":\"e30=\"}]}", 400);
+  SC_CALL("PATCH", "topics/AvroJSON?updateMask=schemaSettings",
+          "{\"schemaSettings\":{\"schema\":\"projects/demo-app/schemas/absent\",\"encoding\":\"JSON\"}}", 404);
+  SC_CALL("GET", "topics/AvroJSON", "", 200);
+  CHECK(SC_HAS("schemas/Avro"));
+  SC_CALL("PATCH", "topics/AvroJSON?updateMask=schemaSettings",
+          "{\"schemaSettings\":{\"schema\":\"projects/demo-app/schemas/Proto\",\"encoding\":\"JSON\"}}", 200);
+  CHECK(SC_HAS("schemas/Proto"));
+  SC_CALL("PUT", "topics/forged", "{\"schemaSettings\":{\"schema\":\"_deleted-schema_\"}}", 400);
+  SC_CALL("PUT", "topics/empty", "{\"schemaSettings\":{\"encoding\":\"JSON\"}}", 400);
+  SC_CALL("PATCH", "topics/AvroJSON?updateMask=schemaSettings",
+          "{\"schemaSettings\":{\"schema\":\"projects/demo-app/schemas/Proto\",\"lastRevisionId\":\"missing\"}}", 400);
+  SC_CALL("PUT", "topics/wrong",
+          "{\"schemaSettings\":{\"schema\":\"projects/demo-app/schemas/Proto\",\"firstRevisionId\":\"missing\"}}", 400);
+  SC_CALL("GET", "schemas/Proto", "", 200);
+  const char *rev = memmem(r.body.ptr, r.body.len, "\"revisionId\":\"", 14);
+  CHECK(rev && r.body.ptr + r.body.len - rev >= 22);
+  char patch[256];
+  snprintf(patch, sizeof patch,
+           "{\"schemaSettings\":{\"schema\":\"projects/demo-app/schemas/"
+           "Proto\",\"encoding\":\"JSON\",\"firstRevisionId\":\"%.8s\",\"lastRevisionId\":\"%.8s\"}}",
+           rev + 14, rev + 14);
+  SC_CALL("PATCH", "topics/AvroJSON?updateMask=schemaSettings.schema",
+          "{\"schemaSettings\":{\"schema\":\"projects/demo-app/schemas/Avro\"}}", 200);
+  SC_CALL("PATCH", "topics/AvroJSON?updateMask=schemaSettings.encoding", "{\"schemaSettings\":{\"encoding\":\"BINARY\"}}", 200);
+  CHECK(SC_HAS("BINARY") && SC_HAS("schemas/Avro"));
+  SC_CALL("PATCH", "topics/AvroJSON?updateMask=schemaSettings.schema", patch, 200);
+  CHECK(SC_HAS("BINARY") && SC_HAS("schemas/Proto") && !SC_HAS("firstRevisionId"));
+  SC_CALL("PATCH", "topics/AvroJSON?updateMask=schemaSettings.firstRevisionId", patch, 200);
+  CHECK(SC_HAS("firstRevisionId") && !SC_HAS("lastRevisionId"));
+  SC_CALL("PATCH", "topics/AvroJSON?updateMask=schemaSettings.lastRevisionId", patch, 200);
+  CHECK(SC_HAS("firstRevisionId") && SC_HAS("lastRevisionId") && SC_HAS("BINARY"));
+  SC_CALL("PATCH", "topics/AvroJSON?updateMask=schemaSettings.firstRevisionId", "{\"schemaSettings\":{\"firstRevisionId\":\"bogus\"}}", 400);
+  SC_CALL("PATCH", "topics/AvroJSON?updateMask=schemaSettings", patch, 200);
+  SC_CALL("GET", "topics/AvroJSON", "", 200);
+  CHECK(SC_HAS("firstRevisionId") && SC_HAS("lastRevisionId"));
+  SC_CALL("POST", "topics/AvroJSON:publish", "{\"messages\":[{\"data\":\"e30=\"}]}", 200);
+  SC_CALL("PATCH", "topics/AvroJSON?updateMask=schemaSettings", "{}", 200);
+  CHECK(!SC_HAS("schemaSettings"));
+  SC_CALL("DELETE", "schemas/Avro", "", 200);
+  SC_CALL("GET", "topics/AvroBinary", "", 200);
+  CHECK(SC_HAS("_deleted-schema_"));
+  SC_CALL("POST", "topics/AvroBinary:publish", "{\"messages\":[{\"data\":\"BA==\"}]}", 404);
+  CHECK(SC_HAS("The schema associated with the topic has been deleted."));
+  SC_CALL("DELETE", "schemas/Avro", "", 404);
+  SC_CALL("GET", "schemas/Avro", "", 404);
+  SC_CALL("POST", "schemas?schemaId=Avro", "{\"type\":\"PROTOCOL_BUFFER\",\"definition\":\"message Replacement {}\"}", 200);
+  SC_CALL("POST", "topics/AvroBinary:publish", "{\"messages\":[{\"data\":\"BA==\"}]}", 404);
+  SC_CALL("DELETE", "schemas/Avro", "", 200);
+  SC_CALL("DELETE", "schemas/Proto", "", 200);
+  SC_CALL("POST", "schemas?schemaId=Zulu", "{\"type\":\"PROTOCOL_BUFFER\",\"definition\":\"message Z {}\"}", 200);
+  ps7_call(&svc, "GET", femu_slice_from_cstr(target), NULL, 0, femu_slice_from_cstr(""), &r);
+  CHECK(r.status == 200 && SC_HAS("schemas/Zulu"));
+  SC_CALL("DELETE", "schemas/Zulu", "", 200);
+  SC_CALL("DELETE", "schemas/Proto", "", 404);
+  SC_CALL("GET", "schemas/Proto", "", 404);
+  uint8_t response[512];
+  size_t length;
+#define SC_RPC(method, bytes, status)                                                                                  \
+  CHECK(ps7_grpc_call(&svc, "/google.pubsub.v1." method, (const uint8_t *)bytes, sizeof(bytes) - 1, response,          \
+                      sizeof response, &length) == status)
+  SC_RPC("SchemaService/ValidateSchema",
+         "\012\021projects/demo-app\022:\020\001\0326syntax=\042proto3\042; message Msg { string user_name = 1; }", 0);
+  SC_RPC("SchemaService/CreateSchema",
+         "\012\021projects/demo-app\022:\020\001\0326syntax=\042proto3\042; message Msg { string user_name = 1; "
+         "}\032\004Grpc",
+         0);
+  CHECK(length && memmem(response, length, "user_name", 9));
+  SC_CALL("GET", "schemas/Grpc", "", 200);
+  SC_RPC("SchemaService/GetSchema", "\012\036projects/demo-app/schemas/Grpc", 0);
+  CHECK(length && memmem(response, length, "user_name", 9));
+  SC_RPC("SchemaService/ListSchemas", "\012\021projects/demo-app", 0);
+  CHECK(length && !memmem(response, length, "user_name", 9));
+  SC_RPC("SchemaService/ListSchemas", "\012\021projects/demo-app\020\002", 0);
+  CHECK(length && memmem(response, length, "user_name", 9));
+  SC_RPC("SchemaService/ValidateMessage",
+         "\012\021projects/demo-app\022\036projects/demo-app/schemas/Grpc\042\002{}(\001", 0);
+  SC_RPC("Publisher/CreateTopic",
+         "\012\036projects/demo-app/topics/grpc2\062\042\012\036projects/demo-app/schemas/Grpc\020\001", 0);
+  CHECK(memmem(response, length, "\062\042\012\036projects/demo-app/schemas/Grpc", 34));
+  SC_RPC("Publisher/Publish", "\012\036projects/demo-app/topics/grpc2\022\022\012\020{\042userName\042:\042a\042}", 0);
+  SC_RPC("Publisher/Publish", "\012\036projects/demo-app/topics/grpc2\022\004\012\002{}\022\013\012\011{\042bad\042:1}",
+         3);
+  SC_CALL("POST", "schemas?schemaId=BadJson", "{\"type\":\"AVRO\",\"definition\":\"\\\"int\\\"\"}", 200);
+  SC_CALL("PATCH", "topics/grpc2?updateMask=schemaSettings.schema",
+          "{\"schemaSettings\":{\"schema\":\"projects/demo-app/schemas/BadJson\"}}", 200);
+  SC_CALL("GET", "schemas/Grpc", "", 200);
+  rev = memmem(r.body.ptr, r.body.len, "\"revisionId\":\"", 14);
+  CHECK(rev && r.body.ptr + r.body.len - rev >= 22);
+  const char *paths[] = {"schema_settings.encoding", "schema_settings.schema",
+                         "schema_settings.first_revision_id", "schema_settings.last_revision_id"};
+  for (unsigned i = 0; i < 4; i++) {
+    uint8_t request[160] = {10, 0};
+    size_t n = 2;
+    ps7_pb_bytes(request, &n, 10, "projects/demo-app/topics/grpc2");
+    request[n++] = 50;
+    size_t start = n++;
+    if (!i) {
+      request[n++] = 16;
+      request[n++] = 2;
+    } else if (i == 1) ps7_pb_bytes(request, &n, 10, "projects/demo-app/schemas/Grpc");
+    else {
+      request[n++] = i == 2 ? 26 : 34;
+      request[n++] = 8;
+      memcpy(request + n, rev + 14, 8);
+      n += 8;
+    }
+    request[start] = (uint8_t)(n - start - 1);
+    request[1] = (uint8_t)(n - 2);
+    request[n++] = 18;
+    request[n++] = (uint8_t)(strlen(paths[i]) + 2);
+    ps7_pb_bytes(request, &n, 10, paths[i]);
+    CHECK(ps7_grpc_call(&svc, "/google.pubsub.v1.Publisher/UpdateTopic", request, n, response,
+                        sizeof response, &length) == 0);
+    if (!i) CHECK(memmem(response, length, "schemas/BadJson\020\002", 17));
+    else CHECK(memmem(response, length, "schemas/Grpc\020\002", 14));
+    if (i >= 2) CHECK(memmem(response, length, rev + 14, 8));
+    if (i == 3) CHECK(memmem(response, length, "\042\010", 2));
+  }
+
+  for (unsigned i = 0; i < 3; i++) {
+    const char *wire[] = {"\012\021projects/demo-app\022\041projects/demo-app/schemas/BadJson\042\002{}(\001",
+                          "\012\021projects/demo-app\022\036projects/demo-app/schemas/Grpc\042\002\020\001(\002",
+                          "\012\036projects/demo-app/topics/grpc2\022\004\012\002\020\001"};
+    femu_ps_grpc_reply_t reply;
+    femu_ps_grpc_reply_init(&reply);
+    CHECK(femu_ps_grpc_unary(&svc, ps2_s(i == 2 ? "/google.pubsub.v1.Publisher/Publish" :
+                         "/google.pubsub.v1.SchemaService/ValidateMessage"), NULL, 0, false, ps2_s(wire[i]),
+                         ps7_reading(), &reply));
+    CHECK(reply.status == 3 && reply.details.len);
+    femu_arena_t arena;
+    CHECK(femu_arena_init(&arena, 2048));
+    femu_slice_t raw;
+    CHECK(femu_ps_base64_std_decode(&arena, femu_slice_from_bytes((uint8_t *)reply.details.ptr, reply.details.len),
+                                    &raw, &reply.message));
+    CHECK(raw.len > 3 && raw.ptr[0] == 8 && raw.ptr[1] == 3 && raw.ptr[2] == 18);
+    size_t at = 3;
+    size_t bytes = ps7_varint(raw.ptr, raw.len, &at);
+    CHECK(bytes == reply.message.len && at + bytes < raw.len && !memcmp(raw.ptr + at, reply.message.ptr, bytes));
+    at += bytes;
+    CHECK(raw.ptr[at++] == 26);
+    bytes = ps7_varint(raw.ptr, raw.len, &at);
+    CHECK(at + bytes == raw.len);
+    const char *expected[] = {"type.googleapis.com/google.rpc.ErrorInfo", NULL,
+                              i ? "INVALID_BINARY_PROTO_MESSAGE" : "INVALID_JSON_AVRO_MESSAGE", "pubsub.googleapis.com"};
+    for (unsigned j = 0; j < 4; j++) {
+      CHECK(at < raw.len && raw.ptr[at++] == (j % 2 ? 18 : 10));
+      bytes = ps7_varint(raw.ptr, raw.len, &at);
+      CHECK(at + bytes <= raw.len);
+      if (j == 1) { CHECK(at + bytes == raw.len); continue; }
+      CHECK(bytes == strlen(expected[j]) && !memcmp(raw.ptr + at, expected[j], bytes));
+      at += bytes;
+    }
+    if (i) CHECK(memmem(raw.ptr + at, raw.len - at, "\012\012error_type\022\015UNKNOWN_FIELD", 27));
+    if (i == 2) CHECK(memmem(raw.ptr + at, raw.len - at, "revisionInfo", 12));
+    femu_arena_destroy(&arena);
+    femu_ps_grpc_reply_free(&reply);
+  }
+  SC_CALL("DELETE", "schemas/BadJson", "", 200);
+  SC_RPC("SchemaService/DeleteSchema", "\012\036projects/demo-app/schemas/Grpc", 0);
+  SC_RPC("SchemaService/GetSchema", "\012\036projects/demo-app/schemas/Grpc", 5);
+#undef SC_RPC
+  SC_CALL("POST", "schemas:validateMessage",
+          "{\"schema\":{\"type\":\"PROTOCOL_BUFFER\",\"definition\":\"syntax=\\\"proto3\\\";message M { enum E { A=0; "
+          "B=1; } message N {optional string user_name=1;} repeated N users=1; E value=2; "
+          "}\"},\"encoding\":\"JSON\",\"message\":"
+          "\"eyJ1c2VycyI6IFt7InVzZXJOYW1lIjogImFiYyJ9LCB7InVzZXJfbmFtZSI6ICJkIn1dLCAidmFsdWUiOiAiQSJ9\"}",
+          200);
+  SC_CALL("POST", "schemas:validateMessage",
+          "{\"schema\":{\"type\":\"PROTOCOL_BUFFER\",\"definition\":\"syntax=\\\"proto3\\\";message M { enum E { A=0; "
+          "B=1; } message N {optional string user_name=1;} repeated N users=1; E value=2; "
+          "}\"},\"encoding\":\"JSON\",\"message\":\"eyJ1c2VycyI6IFt7InVzZXJOYW1lIjogMn1dfQ==\"}",
+          400);
+  SC_CALL("POST", "schemas:validateMessage",
+          "{\"schema\":{\"type\":\"PROTOCOL_BUFFER\",\"definition\":\"syntax=\\\"proto3\\\";message M { enum E { A=0; "
+          "B=1; } message N {optional string user_name=1;} repeated N users=1; E value=2; "
+          "}\"},\"encoding\":\"BINARY\",\"message\":\"CgMKAXg=\"}",
+          200);
+  SC_CALL("POST", "schemas:validateMessage",
+          "{\"schema\":{\"type\":\"PROTOCOL_BUFFER\",\"definition\":\"syntax=\\\"proto3\\\";message M { enum E { A=0; "
+          "B=1; } message N {optional string user_name=1;} repeated N users=1; E value=2; "
+          "}\"},\"encoding\":\"BINARY\",\"message\":\"CgMKAng=\"}",
+          400);
+  SC_CALL("POST", "schemas:validateMessage",
+          "{\"schema\":{\"type\":\"PROTOCOL_BUFFER\",\"definition\":\"syntax=\\\"proto3\\\";message M { enum E { A=0; "
+          "B=1; } message N {optional string user_name=1;} repeated N users=1; E value=2; "
+          "}\"},\"encoding\":\"BINARY\",\"message\":\"CAE=\"}",
+          400);
+  SC_CALL("POST", "schemas:validateMessage",
+          "{\"schema\":{\"type\":\"PROTOCOL_BUFFER\",\"definition\":\"syntax=\\\"proto2\\\";message M {required int32 "
+          "a=1; optional string b=2;}\"},\"encoding\":\"JSON\",\"message\":\"e30=\"}",
+          400);
+  SC_CALL("POST", "schemas:validateMessage",
+          "{\"schema\":{\"type\":\"PROTOCOL_BUFFER\",\"definition\":\"syntax=\\\"proto2\\\";message M {required int32 "
+          "a=1; optional string b=2;}\"},\"encoding\":\"JSON\",\"message\":\"eyJhIjogMX0=\"}",
+          200);
+  SC_CALL(
+      "POST", "schemas:validateMessage",
+      "{\"schema\":{\"type\":\"AVRO\",\"definition\":\"{\\\"type\\\":\\\"record\\\",\\\"name\\\":\\\"R\\\","
+      "\\\"fields\\\":[{\\\"name\\\":\\\"s\\\",\\\"type\\\":[\\\"null\\\",\\\"string\\\"]},{\\\"name\\\":\\\"a\\\","
+      "\\\"type\\\":{\\\"type\\\":\\\"array\\\",\\\"items\\\":\\\"int\\\"}},{\\\"name\\\":\\\"m\\\",\\\"type\\\":{"
+      "\\\"type\\\":\\\"map\\\",\\\"values\\\":\\\"boolean\\\"}},{\\\"name\\\":\\\"v\\\",\\\"type\\\":{\\\"type\\\":"
+      "\\\"enum\\\",\\\"name\\\":\\\"E\\\",\\\"symbols\\\":[\\\"X\\\",\\\"Y\\\"]},\\\"default\\\":\\\"X\\\"}]}\"},"
+      "\"encoding\":\"JSON\",\"message\":\"eyJzIjogbnVsbCwgImEiOiBbMSwgMl0sICJtIjogeyJhIjogdHJ1ZX19\"}",
+      400);
+  SC_CALL(
+      "POST", "schemas:validateMessage",
+      "{\"schema\":{\"type\":\"AVRO\",\"definition\":\"{\\\"type\\\":\\\"record\\\",\\\"name\\\":\\\"R\\\","
+      "\\\"fields\\\":[{\\\"name\\\":\\\"s\\\",\\\"type\\\":[\\\"null\\\",\\\"string\\\"]},{\\\"name\\\":\\\"a\\\","
+      "\\\"type\\\":{\\\"type\\\":\\\"array\\\",\\\"items\\\":\\\"int\\\"}},{\\\"name\\\":\\\"m\\\",\\\"type\\\":{"
+      "\\\"type\\\":\\\"map\\\",\\\"values\\\":\\\"boolean\\\"}},{\\\"name\\\":\\\"v\\\",\\\"type\\\":{\\\"type\\\":"
+      "\\\"enum\\\",\\\"name\\\":\\\"E\\\",\\\"symbols\\\":[\\\"X\\\",\\\"Y\\\"]},\\\"default\\\":\\\"X\\\"}]}\"},"
+      "\"encoding\":\"JSON\",\"message\":\"eyJzIjogIm9rIiwgImEiOiBbMV0sICJtIjoge30sICJ2IjogIloifQ==\"}",
+      400);
+  SC_CALL("POST", "schemas:validateMessage",
+          "{\"schema\":{\"type\":\"AVRO\",\"definition\":\"{\\\"type\\\":\\\"record\\\",\\\"name\\\":\\\"R\\\","
+          "\\\"fields\\\":[{\\\"name\\\":\\\"s\\\",\\\"type\\\":[\\\"null\\\",\\\"string\\\"]},{\\\"name\\\":\\\"a\\\","
+          "\\\"type\\\":{\\\"type\\\":\\\"array\\\",\\\"items\\\":\\\"int\\\"}},{\\\"name\\\":\\\"m\\\",\\\"type\\\":{"
+          "\\\"type\\\":\\\"map\\\",\\\"values\\\":\\\"boolean\\\"}},{\\\"name\\\":\\\"v\\\",\\\"type\\\":{"
+          "\\\"type\\\":\\\"enum\\\",\\\"name\\\":\\\"E\\\",\\\"symbols\\\":[\\\"X\\\",\\\"Y\\\"]},\\\"default\\\":"
+          "\\\"X\\\"}]}\"},\"encoding\":\"BINARY\",\"message\":\"AgJ4AgQAAAA=\"}",
+          200);
+  SC_CALL("POST", "schemas:validateMessage",
+          "{\"schema\":{\"type\":\"AVRO\",\"definition\":\"{\\\"type\\\":\\\"record\\\",\\\"name\\\":\\\"R\\\","
+          "\\\"fields\\\":[{\\\"name\\\":\\\"s\\\",\\\"type\\\":[\\\"null\\\",\\\"string\\\"]},{\\\"name\\\":\\\"a\\\","
+          "\\\"type\\\":{\\\"type\\\":\\\"array\\\",\\\"items\\\":\\\"int\\\"}},{\\\"name\\\":\\\"m\\\",\\\"type\\\":{"
+          "\\\"type\\\":\\\"map\\\",\\\"values\\\":\\\"boolean\\\"}},{\\\"name\\\":\\\"v\\\",\\\"type\\\":{"
+          "\\\"type\\\":\\\"enum\\\",\\\"name\\\":\\\"E\\\",\\\"symbols\\\":[\\\"X\\\",\\\"Y\\\"]},\\\"default\\\":"
+          "\\\"X\\\"}]}\"},\"encoding\":\"BINARY\",\"message\":\"AgR4\"}",
+          400);
+  SC_CALL("POST", "schemas:validateMessage",
+          "{\"schema\":{\"type\":\"AVRO\",\"definition\":\"{\\\"type\\\":\\\"record\\\",\\\"name\\\":\\\"R\\\","
+          "\\\"fields\\\":[{\\\"name\\\":\\\"s\\\",\\\"type\\\":[\\\"null\\\",\\\"string\\\"]},{\\\"name\\\":\\\"a\\\","
+          "\\\"type\\\":{\\\"type\\\":\\\"array\\\",\\\"items\\\":\\\"int\\\"}},{\\\"name\\\":\\\"m\\\",\\\"type\\\":{"
+          "\\\"type\\\":\\\"map\\\",\\\"values\\\":\\\"boolean\\\"}},{\\\"name\\\":\\\"v\\\",\\\"type\\\":{"
+          "\\\"type\\\":\\\"enum\\\",\\\"name\\\":\\\"E\\\",\\\"symbols\\\":[\\\"X\\\",\\\"Y\\\"]},\\\"default\\\":"
+          "\\\"X\\\"}]}\"},\"encoding\":\"BINARY\",\"message\":\"AAAAAAA=\"}",
+          400);
+  SC_CALL("POST", "schemas:validateMessage",
+          "{\"schema\":{\"type\":\"AVRO\",\"definition\":\"{\\\"type\\\":\\\"record\\\",\\\"name\\\":\\\"Root\\\","
+          "\\\"fields\\\":[{\\\"name\\\":\\\"nested\\\",\\\"type\\\":[\\\"null\\\",{\\\"type\\\":\\\"record\\\","
+          "\\\"name\\\":\\\"Child\\\",\\\"fields\\\":[{\\\"name\\\":\\\"id\\\",\\\"type\\\":\\\"long\\\"}]}]}]}\"},"
+          "\"encoding\":\"JSON\",\"message\":\"eyJuZXN0ZWQiOiB7IkNoaWxkIjogeyJpZCI6IDF9fX0=\"}",
+          200);
+  SC_CALL("POST", "schemas:validateMessage",
+          "{\"schema\":{\"type\":\"AVRO\",\"definition\":\"{\\\"type\\\":\\\"record\\\",\\\"name\\\":\\\"Root\\\","
+          "\\\"fields\\\":[{\\\"name\\\":\\\"nested\\\",\\\"type\\\":[\\\"null\\\",{\\\"type\\\":\\\"record\\\","
+          "\\\"name\\\":\\\"Child\\\",\\\"fields\\\":[{\\\"name\\\":\\\"id\\\",\\\"type\\\":\\\"long\\\"}]}]}]}\"},"
+          "\"encoding\":\"JSON\",\"message\":\"eyJuZXN0ZWQiOiB7IkNoaWxkIjogeyJpZCI6ICJiYWQifX19\"}",
+          400);
+  SC_CALL("POST", "schemas:validateMessage",
+          "{\"schema\":{\"type\":\"AVRO\",\"definition\":\"{\\\"type\\\":\\\"record\\\",\\\"name\\\":\\\"Example\\\","
+          "\\\"fields\\\":[{\\\"name\\\":\\\"s\\\",\\\"type\\\":\\\"string\\\",\\\"default\\\":12}]}\"},\"encoding\":"
+          "\"JSON\",\"message\":\"e30=\"}",
+          400);
+  SC_CALL("POST","schemas:validateMessage","{\"schema\":{\"type\":\"AVRO\",\"definition\":\"{\\\"type\\\":\\\"record\\\",\\\"name\\\":\\\"R\\\",\\\"fields\\\":[{\\\"name\\\":\\\"age\\\",\\\"type\\\":[\\\"null\\\",\\\"int\\\"]}]}\"},\"encoding\":\"JSON\",\"message\":\"eyJhZ2UiOiA1fQ==\"}",400);
+  CHECK(SC_HAS("type number_unsigned does not match schema which expected object."));
+  SC_CALL("POST","schemas:validateMessage","{\"schema\":{\"type\":\"AVRO\",\"definition\":\"{\\\"type\\\":\\\"record\\\",\\\"name\\\":\\\"R\\\",\\\"fields\\\":[{\\\"name\\\":\\\"age\\\",\\\"type\\\":[\\\"null\\\",\\\"int\\\"]}]}\"},\"encoding\":\"JSON\",\"message\":\"eyJhZ2UiOiB7ImludCI6IDV9fQ==\"}",200);
+  SC_CALL("POST","schemas:validateMessage","{\"schema\":{\"type\":\"AVRO\",\"definition\":\"{\\\"type\\\":\\\"record\\\",\\\"name\\\":\\\"R\\\",\\\"fields\\\":[{\\\"name\\\":\\\"age\\\",\\\"type\\\":[\\\"null\\\",\\\"int\\\"]}]}\"},\"encoding\":\"JSON\",\"message\":\"eyJhZ2UiOiBudWxsfQ==\"}",200);
+#undef SC_CALL
+#undef SC_HAS
+  femu_ps_rest_reply_free(&r);
+  femu_ps_service_destroy(&svc);
 }

@@ -3554,6 +3554,10 @@ static void send_trailers_only_and_close_stream(femu_server_t *srv,
   }
   femu_http_header_t headers[2];
   size_t header_count = grpc_appcheck_denial_header(st, grpc_status, headers);
+  if (srv->unary_details.len) {
+    headers[header_count++] = (femu_http_header_t){femu_slice_from_cstr("grpc-status-details-bin"), srv->unary_details};
+    srv->unary_details = (femu_slice_t){0};
+  }
   if (header_count == 0U) header_count = femu_services_grpc_error_headers(st->path, grpc_status, msg, headers);
   femu_arena_reset_state(&srv->scratch_arena);
   femu_slice_t frames;
@@ -4385,6 +4389,7 @@ static void dispatch_grpc_unary(femu_server_t *srv, femu_conn_t *c, femu_h2_stre
       send_trailers_only_and_close_stream(srv, c, st, FEMU_GRPC_UNIMPLEMENTED, "");
     } else {
       answer_grpc_unary(srv, c, st, gstatus, gmsg, framed, framed_len, false);
+      srv->unary_details = (femu_slice_t){0};
     }
     return;
   }

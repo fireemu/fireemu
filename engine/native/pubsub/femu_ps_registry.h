@@ -205,6 +205,11 @@ typedef struct {
 
 /* A topic (`TopicEntry`, state.rs:120, and `TopicOptions`). */
 typedef struct {
+  femu_slice_t name, first, last;
+  int encoding;
+} femu_ps_schema_settings_t;
+
+typedef struct {
   femu_slice_t name; /* projects/{p}/topics/{t} */
   const femu_ps_attr_t *labels;
   size_t label_count;
@@ -218,6 +223,7 @@ typedef struct {
   femu_slice_t kms_key_name;
   const femu_ps_attr_t *tags;
   size_t tag_count;
+  femu_ps_schema_settings_t schema;
 } femu_ps_topic_t;
 
 /* The topic fields one `UpdateTopic` replaces (`TopicUpdate`, configuration.rs:60). */
@@ -236,6 +242,8 @@ typedef struct {
   size_t region_count;
   bool enforce_in_transit;
   int64_t logical_now;
+  bool set_schema;
+  femu_ps_schema_settings_t schema;
 } femu_ps_topic_update_t;
 
 /* A snapshot's registration (`Snapshot`, state.rs:45, without the captured messages). */

@@ -33,6 +33,7 @@
 typedef struct {
   uint32_t status;
   femu_ps_buf_t message;  /* the status message (empty for OK) */
+  femu_ps_buf_t details;  /* Base64 google.rpc.Status for grpc-status-details-bin */
   femu_ps_buf_t response; /* the encoded response message (OK only) */
   bool keepalive;         /* Send an empty StreamingPullResponse. */
   bool may_wait;          /* a strict Pull without `return_immediately` found nothing: poll it again (`pull_unary`) */
@@ -48,7 +49,7 @@ void femu_ps_grpc_fail(femu_ps_grpc_reply_t *reply, femu_ps_error_t *err);
  * `which` is "encoded" or "decoded". */
 void femu_ps_grpc_too_large(femu_ps_grpc_reply_t *reply, const char *which, uint64_t found, uint64_t limit);
 
-/* Whether `path` is one of the two services (`native_request`, authentication.rs). */
+/* Whether `path` is one of the Pub/Sub services (`native_request`, authentication.rs). */
 bool femu_ps_grpc_is_service_path(femu_slice_t path);
 
 /* One unary call. `authorization` holds the values of the `authorization` metadata entries; `api_key` is whether an

@@ -243,6 +243,7 @@ femu_ps_stored_t *femu_ps_stored_new(const femu_ps_message_t *message, femu_slic
   femu_ps_attr_t *attrs = (femu_ps_attr_t *)(void *)(box + 1);
   uint8_t *cursor = (uint8_t *)(box + 1) + attrs_size;
   stored->refs = 1U;
+  stored->schema_attributes = false;
   stored->publish_nanos = publish_nanos;
   stored->bytes = (size_t)bytes;
   stored->message_id = blob_put(&cursor, message_id);

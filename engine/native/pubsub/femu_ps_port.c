@@ -54,6 +54,7 @@ typedef struct {
   uint64_t tick_ms; /* the port layer's clock at the last tick (`on_tick`), which also times the holds */
   grpc_pull_t **pulls; /* gRPC Pulls waiting (strict, nothing to deliver yet) */
   size_t pull_count, pull_cap;
+  femu_ps_buf_t unary_details;
   char *unary_message; /* the last unary status message, alive until the next call */
   bool delivery_stale; /* a request may have changed what the streams and push subscriptions can deliver */
   uint64_t next_delivery_poll_ms;
@@ -146,6 +147,7 @@ static void ps_destroy(void *ctx) {
   for (size_t i = 0U; i < port->neg_count; i++) free(port->neg[i].key);
   free(port->neg);
   free(port->unary_message);
+  femu_ps_buf_free(&port->unary_details);
   femu_ps_pusher_free(port->pusher);
   femu_ps_service_destroy(&port->svc);
   free(port);
@@ -361,6 +363,11 @@ static bool ps_grpc_unary(femu_server_t *srv, femu_slice_t path, femu_slice_t au
   *out_framed_len = 0U;
   *out_status = reply.status;
   *out_message = keep_message(port, &reply.message);
+  femu_ps_buf_free(&port->unary_details);
+  port->unary_details = reply.details;
+  femu_ps_buf_init(&reply.details);
+  if (!port->unary_details.failed)
+    srv->unary_details = femu_slice_from_bytes((uint8_t *)port->unary_details.ptr, port->unary_details.len);
   if (reply.status == FEMU_PS_GRPC_OK) {
     uint8_t *framed = (uint8_t *)malloc(5U + reply.response.len);
     if (framed == NULL) {

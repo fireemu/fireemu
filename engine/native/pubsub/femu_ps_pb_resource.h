@@ -51,6 +51,8 @@ bool femu_ps_pb_validate_subscription_update_path(femu_slice_t path, femu_ps_err
 bool femu_ps_pb_validate_subscription_update_mask(const femu_ps_pb_msg_t *field_mask, femu_ps_error_t *err);
 /* `validate_topic_options` (convert.rs:380) on a `Topic`. */
 bool femu_ps_pb_validate_topic_options(const femu_ps_pb_msg_t *topic, bool strict, femu_ps_error_t *err);
+/* One bit per SchemaSettings field in wire order. Zero denotes an unrelated or unsupported path. */
+uint32_t femu_ps_schema_mask(femu_slice_t path);
 /* `validate_topic_update_options` (convert.rs:390) on an `UpdateTopicRequest`. */
 bool femu_ps_pb_validate_topic_update_options(const femu_ps_pb_msg_t *request, bool strict, femu_ps_error_t *err);
 /* `validate_strict_ack_deadline` with the reference's message. */
