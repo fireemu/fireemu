@@ -254,6 +254,11 @@ static FEMU_TEST_NOINLINE void test_diag_bundle_route(void) {
   const char *empty = diag_ask(&srv, "GET", true, 200U);
   CHECK(strstr(empty, "\"rulesDenials\":[],\"missingIndexes\":[],\"functionErrors\":[],\"warnings\":[],\"strictDivergences\":[]}\n") != NULL);
 
+  CHECK(femu_triage_record(0) == 1 && femu_triage_record(1) == 2);
+  CHECK(femu_triage_record(UINT64_MAX) == UINT64_MAX);
+  femu_strict_divergences_t muted = {.quiet = true};
+  femu_triage_note(true, &muted, &muted.auth_sms_region, FEMU_NOTE_SMS, "unexpected");
+  CHECK(muted.auth_sms_region == 1 && !muted.noted);
   CHECK(femu_triage_total(1, 2, 3, 4, 5) == 15);
   CHECK(femu_triage_total(0, 0, 0, 0, 0) == 0);
   CHECK(femu_triage_total(UINT64_MAX - 4, 1, 1, 1, 0) == UINT64_MAX - 1);
@@ -284,7 +289,8 @@ static FEMU_TEST_NOINLINE void test_diag_bundle_route(void) {
                          femu_slice_from_cstr("demo.appspot.com"), NULL, "no allow rule matched");
   svc->unruled_denials.database = 7U;
   svc->rejected_missing_indexes = 2U;
-  svc->strict_divergences = (femu_strict_divergences_t){3, 4, 5, 6};
+  svc->strict_divergences = (femu_strict_divergences_t){
+      .request_limits = 3, .auth_idp_assertion = 4, .auth_expired_token = 5, .assertion_port_write = 6};
   srv.browser_token_warned = true;
   /* A missing index whose fields are named after secrets, and one record that stands for queries left out. */
   static char fragment[] = "{\"fields\":[{\"fieldPath\":\"password\",\"order\":\"ASCENDING\"},{\"apiKey\":{\"a\":1},\"n\":[true,null,-2]}]}";

@@ -120,6 +120,7 @@ static void *ps_create(femu_server_t *srv) {
     free(port);
     return NULL;
   }
+  port->svc.divergences = &srv->services.strict_divergences;
   port->pusher = femu_ps_pusher_new(&port->svc, &srv->loop);
   if (port->pusher == NULL) {
     femu_ps_service_destroy(&port->svc);

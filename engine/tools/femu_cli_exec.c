@@ -2156,7 +2156,7 @@ static int execute(execution *x, bool validate_only) {
   return supervise(x);
 }
 
-int femu_cli_exec(int argc, char **argv, bool validate_only, femu_init_warnings_t *init) {
+int femu_cli_exec(int argc, char **argv, femu_migration_notes_t *notes, femu_init_warnings_t *init) {
   bool manifest = !strcmp(argv[1], "capabilities");
   execution x = {.init = init};
   size_t capacity = femu_cli_reserve_size((size_t)argc, 8U, SIZE_MAX);
@@ -2181,7 +2181,31 @@ int femu_cli_exec(int argc, char **argv, bool validate_only, femu_init_warnings_
       x.up[x.count++] = (char *)inspection[j].value;
     }
     rc = femu_cli_config_show(x.count, x.up);
-  } else if (!rc) rc = execute(&x, validate_only);
+  } else if (!rc) rc = execute(&x, notes != NULL || init != NULL);
+  if (!rc && notes && x.fb) {
+    const femu_firebase_json_t *fb = x.fb;
+    const femu_config_t *cfg = &x.cfg;
+    bool firestore = fb->firestore_emulator || cfg->firestore_section || cfg->has_firestore_port ||
+                     *cfg->rules_source || *cfg->firestore_index_file;
+    bool missing_rules = firestore && !fb->database_count && !*cfg->rules_source;
+    bool missing_indexes = firestore && !fb->database_count && !*cfg->firestore_index_file;
+    for (size_t i = 0; i < fb->database_count; ++i) {
+      const femu_firebase_json_database_t *db = &fb->databases[i];
+      bool named = strcmp(db->database, "(default)") != 0;
+      missing_rules |= !*db->rules && (named || !*cfg->rules_source);
+      missing_indexes |= !*db->indexes && (named || !*cfg->firestore_index_file);
+    }
+    *notes = (femu_migration_notes_t){
+        .firestore_array = fb->firestore_array,
+        .firestore_rules = missing_rules,
+        .firestore_indexes = missing_indexes,
+        .storage_rules = (fb->has_storage || cfg->storage_section || cfg->has_storage_port) &&
+                         !fb->storage_count && !*cfg->storage_rules,
+        .canonical_only = x.canonical && !x.firebase_path,
+        .functions = cfg->functions_event_mode != 2U && (fb->has_functions || fb->functions_emulator || cfg->functions_section || cfg->has_functions_port),
+        .pubsub = (fb->has_pubsub || cfg->has_pubsub_port) &&
+                  (!cfg->pubsub_local_bearer_token || strcmp(cfg->pubsub_local_bearer_token, "owner") != 0)};
+  }
   femu_config_cli_profile = NULL;
   for (size_t i = 0; i < ROUTES; ++i) {
     free(x.values[i]);

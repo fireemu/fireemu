@@ -806,8 +806,22 @@ int femu_cli_doctor(int argc, char **argv) {
     return 2;
   }
   char *plan[] = {argv[0], "up", "--plan", NULL};
-  if (femu_cli_exec(3, plan, true, NULL)) return 1;
+  femu_migration_notes_t notes = {0};
+  if (femu_cli_exec(3, plan, &notes, NULL)) return 1;
   puts("ok configuration               up --plan passed");
+  if (notes.firestore_rules)
+    puts(notes.canonical_only ? "note: firestore.rules          Set rules.source in the active Fireemu configuration or link firebase.json with firebaseJson." :
+         notes.firestore_array ? "note: firestore.rules          strict refuses unauthenticated and client SDK requests without rules (Admin SDK unaffected). Add \"rules\": \"firestore.rules\" to the database entry in the \"firestore\" array in firebase.json." :
+         "note: firestore.rules          strict refuses unauthenticated and client SDK requests without rules (Admin SDK unaffected). Add \"firestore\": {\"rules\": \"firestore.rules\"} to firebase.json.");
+  if (notes.storage_rules)
+    puts(notes.canonical_only ? "note: storage.rules          Set storage.rules in the active Fireemu configuration or link firebase.json with firebaseJson." :
+         "note: storage.rules            strict refuses end-user requests without rules (400). Add \"storage\": {\"rules\": \"storage.rules\"} to firebase.json.");
+  if (notes.firestore_indexes)
+    puts("note: firestore.indexes        Use --write-missing-indexes on the first strict run to generate missing composite indexes as queries run.");
+  if (notes.functions)
+    puts("note: functions                Background handlers can run concurrently across functions and up to each declared concurrency. To isolate races in tests assuming serial execution, set functions.eventConcurrency = \"serial\".");
+  if (notes.pubsub)
+    puts("note: pubsub                   For Terraform or other Bearer owner clients in strict, set pubsub.authentication.localBearerToken = \"owner\".");
   bool ok = report();
   if (mode == FEMU_DOCTOR_CONNECT) {
     export_path = NULL;

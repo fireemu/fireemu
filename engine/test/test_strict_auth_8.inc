@@ -9,6 +9,8 @@
    test/test_main.c includes this file after test_strict_auth_7.inc, whose helpers (and theirs) it shares; each suite
    is listed in FEMU_TEST_SUITES_STRICT_AUTH_8 and in test/suites/69-strict-auth-8.suite. */
 
+#include "femu_auth_dispatch_rules.h"
+
 #define FEMU_TEST_SUITES_STRICT_AUTH_8(X)         \
   X(test_strict_auth_8_signed_sign_in)            \
   X(test_strict_auth_8_token_refusals)            \
@@ -406,6 +408,10 @@ static FEMU_TEST_NOINLINE void test_strict_auth_8_provider_refusals(void) {
   CHECK(a8_patch_enabled(&x, false) == 200U);
   CHECK(a8_refused(&x, a8_body(&x, A8_PROVIDER, good, "", ""), kA8Disabled));
   CHECK(a8_refused(&x, a8_body(&x, A8_PROVIDER, "fireemu-garbage", "", ""), kA8Disabled));
+  CHECK(!(x.e.svc.strict_divergences.noted & FEMU_NOTE_IDP));
+  CHECK(!femu_auth_idp_note(false, true, FEMU_NOTE_IDP));
+  CHECK(!femu_auth_idp_note(true, false, FEMU_NOTE_IDP));
+  CHECK(femu_auth_idp_note(true, true, FEMU_NOTE_IDP) == FEMU_NOTE_IDP);
   CHECK(a8_patch_enabled(&x, true) == 200U);
   CHECK(a8_provider(&x, NULL, "oidc.unlisted", "https://unlisted.example.test", true) == 200U);
   CHECK(a8_refused(&x, a8_body(&x, "oidc.unlisted", a8_token(&x, "{\"sub\":\"s\",\"iss\":\"https://unlisted.example.test\"}"), "", ""),
@@ -474,6 +480,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_8_nonce(void) {
   CHECK(a8_signed_in(&x, a8_body(&x, A8_PROVIDER, nonce_token, "&nonce=nonce-a", "")));
   CHECK(a8_refused(&x, a8_body(&x, A8_PROVIDER, nonce_token, "&nonce=nonce-a", ""), kA8Duplicate));
   CHECK(a8_refused(&x, a8_body(&x, A8_PROVIDER, nonce_token, "&nonce=nonce-b", ""), kA8Duplicate));
+  CHECK(!(x.e.svc.strict_divergences.noted & FEMU_NOTE_IDP));
   /* A new token with the same nonce for the same subject is the same credential. */
   const char *reissued = a8_token(&x, sa5_fmt(&x.e, "{\"sub\":\"strict-subject\",\"iss\":\"" A8_ISSUER "\",\"aud\":\"" A8_CLIENT
                                                    "\",\"iat\":%lld,\"exp\":%lld,\"nonce\":\"%s\"}", A8_NOW - 1LL, A8_NOW + 30LL,

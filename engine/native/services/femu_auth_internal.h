@@ -174,6 +174,7 @@ typedef struct {
   femu_json_val_t claims;
   femu_slice_t subject;
   femu_slice_t saml_config;
+  bool unverified_assertion;
   bool has_nonce;
   femu_slice_t nonce;
   int64_t expires;

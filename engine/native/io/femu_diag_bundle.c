@@ -333,14 +333,14 @@ static void function_errors(bundle_t *b, const femu_fn_runtime_t *rt) {
   end(b, "]");
 }
 
-static void warnings(bundle_t *b, const femu_server_t *srv, uint64_t denials_left, uint64_t indexes_left) {
+static void warnings(bundle_t *b, const femu_server_t *srv, uint64_t denials_left, uint64_t indexes_left, uint64_t missing) {
   const femu_services_t *svc = &srv->services;
   static const char k_unruled[] = "request(s) refused because no Security Rules are loaded";
   begin(b, "warnings", "[");
   warn_count(b, "firestore", svc->unruled_denials.firestore, k_unruled);
   warn_count(b, "storage", svc->unruled_denials.storage, k_unruled);
   warn_count(b, "database", svc->unruled_denials.database, k_unruled);
-  warn_count(b, "firestore", svc->rejected_missing_indexes, "query(ies) refused for a missing composite index");
+  warn_count(b, "firestore", missing, "query(ies) refused for a missing composite index");
   warn_count(b, "bundle", denials_left, "older Security Rules denial(s) are not listed");
   warn_count(b, "bundle", indexes_left, "missing index(es) are not listed");
   if (srv->browser_token_warned) warn(b, "control", "a browser request to the control API was refused without its capability");
@@ -408,10 +408,11 @@ static bool bundle_json(const femu_server_t *srv, femu_arena_t *arena, femu_slic
   uint64_t denials = rules_denials(&b, &srv->services.denials);
   uint64_t indexes = missing_indexes(&b, srv->services.missing_reports);
   function_errors(&b, srv->fn_rt);
-  warnings(&b, srv, denials, indexes);
   const femu_strict_divergences_t *d = &srv->services.strict_divergences;
+  uint64_t missing = femu_triage_total(srv->services.rejected_missing_indexes, d->world_missing_indexes, 0, 0, 0);
+  warnings(&b, srv, denials, indexes, missing);
   const uint64_t counts[FEMU_TRIAGE_COUNT] = {
-      srv->services.rejected_missing_indexes, d->request_limits, d->auth_idp_assertion, d->auth_expired_token, d->assertion_port_write};
+      missing, d->request_limits, d->auth_idp_assertion, d->auth_expired_token, d->assertion_port_write};
   static const struct {
     const char *code, *service, *summary, *reference, *remediation;
   } categories[FEMU_TRIAGE_COUNT] = {

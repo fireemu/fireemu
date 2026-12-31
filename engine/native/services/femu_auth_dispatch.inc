@@ -1007,7 +1007,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
   bool strict_body = svc->profile.kind == FEMU_PROFILE_STRICT;
   bool firestore = strict_body && req->body.len > FEMU_AUTH_MAX_BODY_BYTES && auth_path_is_firestore_documents(rp);
   if (femu_auth_dispatch_size(strict_body, req->body.len, FEMU_AUTH_MAX_BODY_BYTES, firestore)) {
-    ++svc->strict_divergences.request_limits;
+    FEMU_TRIAGE_COUNT_IF(svc, request_limits, true);
     *out_status = 413U;
     *out_reason = "Payload Too Large";
     *out_content_type = "application/json";
@@ -1127,7 +1127,7 @@ bool femu_auth_dispatch_http1(femu_services_t *svc,
         "{\"error\":{\"code\":400,\"message\":\"EXPIRED_OOB_CODE\""};
     for (size_t i = 0; i < sizeof expired / sizeof *expired; ++i) {
       if (femu_svc_prefix(out_body->ptr, out_body->len, (const uint8_t *)expired[i], strlen(expired[i]))) {
-        ++svc->strict_divergences.auth_expired_token;
+        FEMU_TRIAGE_COUNT_IF(svc, auth_expired_token, true);
         break;
       }
     }
@@ -2622,7 +2622,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
                                        &jb, now, arena, svc->oidc_request, &refusal);
       if (resumed == AUTH_OIDC_OOM) return auth_reply_oom(arena, out_status, out_reason, out_content_type, out_body);
       if (resumed == AUTH_OIDC_REFUSED) {
-        svc->strict_divergences.auth_idp_assertion += svc->profile.kind == FEMU_PROFILE_STRICT;
+        FEMU_TRIAGE_COUNT_IF(svc, auth_idp_assertion, svc->profile.kind == FEMU_PROFILE_STRICT);
         return auth_oidc_reply_refusal(arena, refusal, out_status, out_reason, out_content_type, out_body);
       }
       resuming = resumed == AUTH_OIDC_VERIFIED;
@@ -2644,11 +2644,13 @@ static bool auth_dispatch_routes(femu_services_t *svc,
     if (strict_signed) {
       femu_slice_t refusal;
       auth_oidc_outcome_t verdict = auth_oidc_strict_check(svc, default_project_id, &jb, resuming, now, arena, &oidc, &refusal);
+      unsigned hint = femu_auth_idp_note(verdict == AUTH_OIDC_REFUSED, oidc.unverified_assertion, FEMU_NOTE_IDP);
       uint64_t reservation = 0U;
       if (verdict == AUTH_OIDC_VERIFIED) verdict = auth_oidc_reserve(svc, &oidc, now, arena, &refusal, &reservation);
       if (verdict == AUTH_OIDC_OOM) return auth_reply_oom(arena, out_status, out_reason, out_content_type, out_body);
       if (verdict == AUTH_OIDC_REFUSED) {
-        ++svc->strict_divergences.auth_idp_assertion;
+        FEMU_TRIAGE_NOTE(true, &svc->strict_divergences, auth_idp_assertion, hint,
+                         "note: auth: signed IdP assertion required. Supply matching signer JWKs or remove auth.idpSigners before setting auth.idpAssertions = \"fixture\".\n");
         return auth_oidc_reply_refusal(arena, refusal, out_status, out_reason, out_content_type, out_body);
       }
       if (verdict == AUTH_OIDC_VERIFIED) {
@@ -2660,7 +2662,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       auth_oidc_outcome_t verdict = auth_oidc_fixture_check(svc, &jb, arena, &fixture, &refusal);
       if (verdict == AUTH_OIDC_OOM) return auth_reply_oom(arena, out_status, out_reason, out_content_type, out_body);
       if (verdict == AUTH_OIDC_REFUSED) {
-        ++svc->strict_divergences.auth_idp_assertion;
+        FEMU_TRIAGE_COUNT_IF(svc, auth_idp_assertion, true);
         return auth_oidc_reply_refusal(arena, refusal, out_status, out_reason, out_content_type, out_body);
       }
     }
@@ -2741,7 +2743,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
                                                   &a_email, &a_ev, &a_dname, &a_photo, &fixture_claims,
                                                   &sign_in_attributes, &fixture_raw, &fixture_attributes, inbound_id_tok, inbound_acc_tok, fixture.expires_in);
       if (parsed == FEMU_SVC_ERR_OOM) return auth_reply_oom(arena, AUTH_OUT);
-      svc->strict_divergences.auth_idp_assertion += strict_fixture && parsed != FEMU_SVC_OK;
+      FEMU_TRIAGE_COUNT_IF(svc, auth_idp_assertion, strict_fixture && parsed != FEMU_SVC_OK);
       if (parsed != FEMU_SVC_OK) return auth_reply_invalid(arena, parsed == FEMU_SVC_ERR_INVALID_ARGUMENT ?
                                                           "INVALID_IDP_RESPONSE" : "INVALID_CREDENTIAL", AUTH_OUT);
     }
@@ -4375,8 +4377,11 @@ static bool auth_dispatch_routes(femu_services_t *svc,
           listed |= region && femu_slice_eq(item->u.str_val, femu_slice_from_cstr(region));
           us |= femu_slice_eq(item->u.str_val, femu_slice_from_cstr("US"));
         }
-        if (femu_authcfg_sms_denied(region != NULL, nanp, allow != NULL, region_count != 0U, listed, us))
+        if (femu_authcfg_sms_denied(region != NULL, nanp, allow != NULL, region_count != 0U, listed, us)) {
+          FEMU_TRIAGE_NOTE(true, &svc->strict_divergences, auth_sms_region, FEMU_NOTE_SMS,
+                           "note: auth: SMS blocked by smsRegionConfig. Check the destination region in the project's allowlist or denylist.\n");
           return auth_reply_invalid(arena, "OPERATION_NOT_ALLOWED : SMS unable to be sent until this region enabled by the app developer.", AUTH_OUT);
+        }
       }
     }
     /* The reference lists beforeSendSms but does not dispatch it for verification codes. */

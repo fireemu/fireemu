@@ -1,3 +1,4 @@
+#include "femu_triage_rules.h"
 #include "femu_diagnostic.h"
 #include "femu_auth_custom_attributes.h"
 #include "femu_auth_account_fields.h"
@@ -2657,7 +2658,7 @@ static bool verify_id_token_uid(femu_services_t *svc,
   double now_secs = (double)femu_services_i128_to_ts(now).seconds;
   if (auth_js_number(femu_json_object_get(&claims, femu_slice_from_cstr("exp")), &exp_at) &&
       now_secs >= exp_at + (double)AUTH_ID_TOKEN_EXPIRY_LEEWAY_SECONDS) {
-    if (svc->profile.kind == FEMU_PROFILE_STRICT) ++svc->strict_divergences.auth_expired_token;
+    if (svc->profile.kind == FEMU_PROFILE_STRICT) FEMU_TRIAGE_COUNT_IF(svc, auth_expired_token, true);
     return false;
   }
   const femu_json_val_t *jsub = femu_json_object_get(&claims, femu_slice_from_cstr("sub"));
@@ -3165,7 +3166,7 @@ static femu_svc_err_t parse_idp_assertion(femu_slice_t raw_tok, femu_slice_t sam
 /* An unsigned JWT: exactly three segments, a header with a string `alg`, an empty signature, and an object payload
  * (`femu_auth_unsigned_jwt`). The Admin SDK for Java names RS256 there although it signs nothing against an emulator.
  * A token that carries a signature is not one: its claims are never read without the signature being checked. */
-static bool auth_decode_unsigned_jwt(femu_slice_t token, bool signers, bool allow_unsigned, femu_arena_t *arena, femu_json_val_t *out_payload) {
+static bool auth_decode_unsigned_jwt(femu_slice_t token, bool signers, bool allow_unsigned, femu_arena_t *arena, femu_json_val_t *out_payload, bool *empty_rs256) {
   size_t dots[2] = {0U, 0U};
   if (!femu_auth_jwt_dots(token.ptr, token.len, &dots[0], &dots[1])) return false;
   femu_slice_t header_b64 = femu_slice_from_bytes(token.ptr, dots[0]);
@@ -3181,6 +3182,7 @@ static bool auth_decode_unsigned_jwt(femu_slice_t token, bool signers, bool allo
   bool alg_string = alg != NULL && alg->kind == FEMU_JSON_STRING;
   bool alg_none = alg_string && femu_slice_eq(alg->u.str_val, femu_slice_from_cstr("none"));
   bool rs256 = alg_string && femu_slice_eq(alg->u.str_val, femu_slice_from_cstr("RS256"));
+  *empty_rs256 = rs256 && !signature_len;
   if (!femu_auth_unsigned_jwt(alg_string, alg_none, rs256, signers, allow_unsigned, signature_len)) return false;
   return femu_base64url_decode_ex(payload_b64, false, arena, &payload_text) == FEMU_CRYPTO_OK && payload_text.len > 0U &&
          femu_json_parse(payload_text, arena, out_payload) == FEMU_JSON_OK && out_payload->kind == FEMU_JSON_OBJECT;
@@ -3269,10 +3271,12 @@ static const char *auth_custom_token_payload(const femu_services_t *svc,
   bool allow_unsigned = probe || svc->profile.auth_allow_unsigned_custom_tokens;
   bool signers = !probe && svc->profile.auth_custom_token_signer_count > 0U;
   *out_jwt = false;
-  bool decoded = auth_decode_unsigned_jwt(token, svc->profile.auth_custom_token_signer_count > 0U, allow_unsigned && !probe, arena, out_payload);
+  bool empty_rs256 = false;
+  bool decoded = auth_decode_unsigned_jwt(token, svc->profile.auth_custom_token_signer_count > 0U, allow_unsigned && !probe, arena, out_payload, &empty_rs256);
   size_t start = !decoded && !signers && token.len > 0U ? femu_auth_token_start(token.ptr, token.len) : token.len;
   uint32_t route = femu_auth_custom_route(decoded, allow_unsigned, production, signers,
                                           token.len > 0U && femu_auth_json_prefix(token.ptr, token.len, start));
+  if (decoded && !allow_unsigned) *out_jwt = true;
   if (route == 1U) {
     if (!production) {
       const femu_json_val_t *aud = femu_json_object_get(out_payload, femu_slice_from_cstr("aud"));
@@ -3286,7 +3290,7 @@ static const char *auth_custom_token_payload(const femu_services_t *svc,
   }
   if (route == 2U) {
     const char *refusal = auth_verify_signed_custom_token(svc, token, project, arena, out_payload);
-    *out_jwt = refusal == NULL;
+    *out_jwt = refusal == NULL || empty_rs256;
     return refusal;
   }
   if (route == 3U) {
@@ -3423,11 +3427,13 @@ static bool auth_sign_in_with_custom_token(femu_services_t *svc,
   if (input == 1U) refusal = "MISSING_CUSTOM_TOKEN";
   else if (input == 2U) refusal = kAuthAssertionFormat;
   else refusal = auth_custom_token_payload(svc, jtoken->u.str_val, project_id, production, false, arena, &payload, &jwt);
-  if (refusal != NULL && text && svc->profile.kind == FEMU_PROFILE_STRICT && !svc->auth_raw_token_noted) {
+  FEMU_TRIAGE_NOTE(refusal && jwt && svc->profile.kind == FEMU_PROFILE_STRICT && !svc->profile.auth_allow_unsigned_custom_tokens, &svc->strict_divergences, auth_unsigned_custom_token, FEMU_NOTE_CUSTOM,
+                   "note: auth: unsigned custom token refused. For local tests set auth.allowUnsignedCustomTokens = true.\n");
+  if (refusal != NULL && text && svc->profile.kind == FEMU_PROFILE_STRICT && !FEMU_DIVERGENCES(svc)->quiet) {
     femu_slice_t token = jtoken->u.str_val;
     size_t start = token.len ? femu_auth_token_start(token.ptr, token.len) : 0U;
-    if (token.len > 0U && femu_auth_json_prefix(token.ptr, token.len, start)) {
-      svc->auth_raw_token_noted = true;
+    if (token.len > 0U && femu_auth_json_prefix(token.ptr, token.len, start) &&
+        !(atomic_fetch_or(&FEMU_DIVERGENCES(svc)->noted, FEMU_NOTE_RAW) & FEMU_NOTE_RAW)) {
       fprintf(stderr, "note: auth: raw JSON custom tokens are an emulator convenience. Use a JWT (unsigned if enabled) or --profile emulator.\n");
     }
   }

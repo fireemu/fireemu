@@ -1254,6 +1254,9 @@ schedule_tlc_violation AppCheckReplay skiprecord ReplayReported
 schedule_tlc WorldEventRegistration "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation WorldEventRegistration raw_fd_token EventNamesLiveRegistration
 schedule_tlc_violation WorldEventRegistration keep_ready_on_del ReadyListIsLive
+schedule_tlc TriageNotes "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation TriageNotes Split Once
+schedule_tlc_violation TriageNotes lost_update Rollup
 schedule_tlc WorldShardReentry "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation WorldShardReentry EarlyPublish PublishedAfterAttach
 schedule_tlc_violation WorldShardReentry SkipSibling SiblingCanRun

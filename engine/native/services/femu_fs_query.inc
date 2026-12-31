@@ -3441,7 +3441,7 @@ static femu_svc_err_t fs_index_gate(femu_services_t *svc,
                                                explain != FS_EXPLAIN_NONE, strict,
                                                svc->profile.missing_indexes == FEMU_MISSING_INDEXES_REFUSE);
   if (assertion == 3U) {
-    ++svc->strict_divergences.assertion_port_write;
+    FEMU_TRIAGE_COUNT_IF(svc, assertion_port_write, true);
     return fs_fail(svc, FEMU_SVC_ERR_FAILED_PRECONDITION, FEMU_FS_ASSERTION_ERROR);
   }
   if (choice == 3U && !assertion) return FEMU_SVC_OK;
@@ -3489,7 +3489,10 @@ static femu_svc_err_t fs_index_gate(femu_services_t *svc,
     fs_report_missing(svc, proj, db, p, arena);
   uint32_t refusal = femu_fs_query_index_refusal(p->kind, explain);
   if (refusal == 0U) return FEMU_SVC_OK;
-  if (svc->rejected_missing_indexes++ == 0)
+  ++svc->rejected_missing_indexes;
+  femu_strict_divergences_t *div = FEMU_DIVERGENCES(svc);
+  if (svc->strict_divergences.daemon) femu_triage_note(true, div, &div->world_missing_indexes, 0U, NULL);
+  if (!(atomic_fetch_or(&div->noted, FEMU_NOTE_INDEX) & FEMU_NOTE_INDEX))
     fprintf(stderr, "note: FAILED_PRECONDITION: missing Firestore index; re-run with --write-missing-indexes to record missing indexes.%s%s For standalone fireemu exec use --firestore-assertion-port --firestore-assertion-env.\n",
             svc->profile.firestore_assertion_port
                 ? " Add application indexes to firestore.indexes.json. For test-only queries use the assertion port (world.firestore.assertAddress)."
@@ -4457,7 +4460,7 @@ static bool fs_extract_bearer_verified(femu_services_t *svc,
                                    NULL, out_signed_result)) {
       claims = out_signed_result->decoded ? &out_signed_result->claims : NULL;
       if (verdict == FEMU_BEARER_EXPIRED) {
-        if (!probe && svc->profile.kind == FEMU_PROFILE_STRICT) ++svc->strict_divergences.auth_expired_token;
+        if (!probe && svc->profile.kind == FEMU_PROFILE_STRICT) FEMU_TRIAGE_COUNT_IF(svc, auth_expired_token, true);
         *out_err = fs_fail(svc, FEMU_SVC_ERR_UNAUTHENTICATED, kFsExpiredCredentials);
       }
       goto refused;
@@ -4543,7 +4546,7 @@ static bool fs_extract_bearer_verified(femu_services_t *svc,
                       femu_slice_eq(raw, femu_slice_from_cstr("{\"alg\":\"none\",\"type\":\"JWT\"}"));
     if (!femu_fs_mock_allowed(permitted, shape, sdk_header, aud_ok, sub_ok)) {
       if (expired) {
-        if (!probe && svc->profile.kind == FEMU_PROFILE_STRICT) ++svc->strict_divergences.auth_expired_token;
+        if (!probe && svc->profile.kind == FEMU_PROFILE_STRICT) FEMU_TRIAGE_COUNT_IF(svc, auth_expired_token, true);
         *out_err = fs_fail(svc, FEMU_SVC_ERR_UNAUTHENTICATED, kFsExpiredCredentials);
       }
       return false;

@@ -8,6 +8,7 @@
  * strict profile refuses a credential that names no one instead of treating it as anonymous. A namespace is chosen by its validated name alone and every read and
  * write goes to that namespace's own tree. */
 
+#include "femu_triage_rules.h"
 #include "femu_appcheck.h"
 #include "femu_rtdb_bytes.h"
 #include "femu_rtdb_root.h"
@@ -1985,6 +1986,9 @@ static void handle_patch(rest_call_t *call, const femu_rtdb_body_t *body) {
 /* The body of a write (`body`): false when the answer is already made. */
 static bool read_body(rest_call_t *call, femu_rtdb_body_method_t method, femu_rtdb_body_t *body) {
   if (rest_patch_etag(method, call->want_etag)) {
+    FEMU_TRIAGE_NOTE(true, call->db->options.divergences,
+                     rtdb_patch_etag, FEMU_NOTE_ETAG,
+                     "note: rtdb: production refuses X-Firebase-ETag on PATCH (400). Use PUT with If-Match for conditional writes.\n");
     answer_error(call->response, 400U, "The 'X-Firebase-ETag' header is not supported with PATCH requests");
     return false;
   }

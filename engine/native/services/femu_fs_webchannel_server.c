@@ -441,7 +441,7 @@ static bool wc_listen_deliver(void *ctx, femu_wc_hub_t *hub, femu_wc_session_t *
         (void)femu_wc_session_push(hub, s, femu_slice_from_cstr("[{\"streamToken\":\"Cg==\",\"streamId\":\"assertion-ro\"}]"),
                                    now_ms);
       } else {
-        ++st->srv->services.strict_divergences.assertion_port_write;
+        FEMU_TRIAGE_COUNT_IF(&st->srv->services, assertion_port_write, true);
         femu_wc_session_fail(hub, s, FEMU_GRPC_FAILED_PRECONDITION, FEMU_FS_ASSERTION_ERROR, now_ms);
       }
       femu_arena_destroy(&arena);
@@ -651,7 +651,7 @@ static void send_rest_discard(femu_server_t *srv, femu_conn_t *c, bool timeout, 
   femu_slice_t body_slice = femu_slice_from_cstr(reply->body);
   if (femu_http1_format_response_head(&arena, reply->code, reply->reason,
                                       "application/json", NULL, 0U, body_slice.len, false, &wire)) {
-    srv->services.strict_divergences.request_limits += !timeout && srv->services.profile.kind == FEMU_PROFILE_STRICT;
+    FEMU_TRIAGE_COUNT_IF(&srv->services, request_limits, !timeout && srv->services.profile.kind == FEMU_PROFILE_STRICT);
     c->close_after_write = (bool)(c->close_after_write | close_after);
     femu_slice_t wire_body = {body_slice.ptr, (size_t)!c->http1_is_head * body_slice.len};
     (void)femu_server_queue_response(srv, c, wire, wire_body);

@@ -2334,7 +2334,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
   bool admin_bypass = false;
   femu_svc_err_t auth_err = FEMU_SVC_OK;
   if (femu_grpc_invalid_string(grpc_path, pb_req, svc->assertion_firestore, arena, out_grpc_status, out_grpc_msg)) {
-    svc->strict_divergences.assertion_port_write += svc->assertion_firestore && *out_grpc_status == FEMU_GRPC_FAILED_PRECONDITION;
+    FEMU_TRIAGE_COUNT_IF(svc, assertion_port_write, svc->assertion_firestore && *out_grpc_status == FEMU_GRPC_FAILED_PRECONDITION);
     if (*out_grpc_status == FEMU_GRPC_INVALID_ARGUMENT && svc->profile.kind == FEMU_PROFILE_STRICT &&
         femu_slice_eq(rpc, femu_slice_from_cstr("ExecutePipeline")))
       *out_grpc_msg = "Request contains an invalid argument.";

@@ -6,6 +6,13 @@
 #include <stdint.h>
 #include "pal.h"
 
+/* Reservation and claim failures after verification cannot be fixed with fixture mode. */
+static inline uint32_t femu_auth_idp_note(bool refused_before_reservation, bool unverified, uint32_t bit)
+  _ensures(return == (refused_before_reservation && unverified ? bit : 0))
+{
+  return refused_before_reservation && unverified ? bit : 0U;
+}
+
 /* A Firestore request can share the port but has its own body limit. */
 static inline bool femu_auth_dispatch_size(bool strict, size_t length, size_t limit, bool firestore)
   _ensures(return == (strict && length > limit && !firestore))

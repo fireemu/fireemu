@@ -10,6 +10,7 @@
 #include "femu_auth_management_reply.h"
 #include "femu_auth_tenant_numbers.h"
 #include "femu_auth_provider_scan.h"
+#include "femu_auth_provider_records.h"
 #include "femu_tx_pal.h"
 #include "femu_appcheck_text_out.h"
 #include "femu_auth_time_scan.h"
@@ -666,6 +667,12 @@ auth_oidc_outcome_t auth_oidc_strict_check(femu_services_t *svc,
     femu_auth_key_text((const uint8_t *)"didp/", plen, provider_id.ptr, provider_id.len, k, key_len);
     configured = femu_btree_get(&svc->auth_store, femu_slice_from_bytes(k, key_len), &didp);
     uint32_t action = femu_oidc_default_action(configured, femu_slice_eq(provider_id, OIDC_S("google.com")), has_token);
+    /* didp_put writes enabled first. Inspect the stored flag without allocating in the request arena. */
+    size_t start, bytes;
+    bool enabled = configured && femu_idp_document_range(didp.len, false, &start, &bytes) &&
+                   femu_svc_prefix(didp.ptr + start, bytes, (const uint8_t *)"{\"enabled\":true", sizeof("{\"enabled\":true") - 1U);
+    bool fixture = !configured && femu_slice_eq(provider_id, OIDC_S("google.com")) && has_token && id_token.len && id_token.ptr[0] == '{';
+    out->unverified_assertion = fixture || (enabled && has_token);
     if (action == FEMU_OIDC_DEFAULT_PARSE) {
       femu_slice_t parts3[3];
       femu_json_val_t header;
@@ -680,6 +687,7 @@ auth_oidc_outcome_t auth_oidc_strict_check(femu_services_t *svc,
   bool reachable = config.enabled && auth_oidc_issuer(svc, config.issuer) != NULL;
   uint32_t issuer_state = femu_oidc_issuer_state(config.enabled, reachable, has_token);
   if (issuer_state == FEMU_OIDC_DISABLED) return oidc_refuse(arena, kDisabled, out_message);
+  out->unverified_assertion = has_token;
   if (issuer_state == FEMU_OIDC_UNREACHABLE) return oidc_refuse(arena, kUnreachable, out_message);
   if (issuer_state == FEMU_OIDC_NO_TOKEN) {
     femu_slice_t parts[4] = {OIDC_S("INVALID_CREDENTIAL_OR_PROVIDER_ID : Invalid IdP response/credential: "), request_uri,
@@ -696,11 +704,13 @@ auth_oidc_outcome_t auth_oidc_strict_check(femu_services_t *svc,
   if (kid.ptr == NULL) return oidc_refuse(arena, kSignature, out_message);
   const femu_profile_idp_key_t *key = oidc_key(&svc->profile, config.issuer, kid);
   if (key == NULL) return oidc_refuse(arena, kSignature, out_message);
+  out->unverified_assertion = false;
   /* `LocalOidcTrust::check`. */
   femu_slice_t access = {0}, refresh = {0};
   (void)oidc_param(&params, "access_token", &access);
   (void)oidc_param(&params, "refresh_token", &refresh);
   if (!femu_oidc_id_token_only(config.client_id.len, access.len, refresh.len)) return oidc_refuse(arena, kUnobserved, out_message);
+  out->unverified_assertion = true;
   /* `verify`: a compact RS256 JWS under the selected key. */
   femu_slice_t alg = oidc_text(&header, "alg");
   if (!femu_oidc_header_ok(femu_slice_eq(alg, OIDC_S("RS256")), femu_json_object_get(&header, OIDC_S("crit")) != NULL,
@@ -714,6 +724,7 @@ auth_oidc_outcome_t auth_oidc_strict_check(femu_services_t *svc,
       !femu_rsa_verify_pkcs1_sha256(key->n_be, key->e_be, femu_slice_from_bytes(id_token.ptr, signed_length), signature)) {
     return oidc_refuse(arena, kSignature, out_message);
   }
+  out->unverified_assertion = false;
   femu_json_val_t claims;
   if (!oidc_decode_json(segments[1], arena, &claims) || claims.kind != FEMU_JSON_OBJECT) {
     return oidc_refuse(arena, kUnparsable, out_message);

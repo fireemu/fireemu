@@ -1455,7 +1455,9 @@ static FEMU_TEST_NOINLINE void test_strict_auth_2_token_shapes(void) {
     /* Require signatures even outside productionExact. */
     e.svc.profile.auth_allow_unsigned_custom_tokens = false;
     const char *unsigned_token = sa2_make_jwt(&e.arena, kSa2Rs256, sa2_ct_claims(&e, issuer, "\"shape-2\"", t0 - 10, 3600, ""), NULL);
+    uint64_t before = e.svc.strict_divergences.auth_unsigned_custom_token;
     CHECK(sa2_refused_with(&e, sa2_custom_sign_in(&e, unsigned_token), "INVALID_CUSTOM_TOKEN : Missing signature."));
+    CHECK(e.svc.strict_divergences.auth_unsigned_custom_token == before + 1U);
     static const char *const kShapes[] = {"abc", "abc.def", "a.b.c.d"};
     for (size_t i = 0U; i < sizeof(kShapes) / sizeof(kShapes[0]); i++) {
       CHECK(sa2_refused_with(&e, sa2_custom_sign_in(&e, kShapes[i]),

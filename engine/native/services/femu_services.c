@@ -1193,7 +1193,6 @@ static void fork_scalars(femu_services_t *child, const femu_services_t *parent) 
   child->auth_log_action_codes_active = parent->auth_log_action_codes_active;
   child->rules_denial_log_active = parent->rules_denial_log_active;
   /* The parent has printed its one-time notices, or still will. */
-  child->auth_raw_token_noted = true;
   child->fs_cross_project_noted = true;
   child->fs_notes_suppressed = parent->fs_notes_suppressed;
   child->storage_noted_count = parent->storage_noted_count;
@@ -4369,7 +4368,7 @@ static bool fs_fields_refused(femu_services_t *svc, femu_arena_t *arena, femu_sl
       text_key = key;
     }
   }
-  if (production && value_limit) ++svc->strict_divergences.request_limits;
+  if (production && value_limit) FEMU_TRIAGE_COUNT_IF(svc, request_limits, true);
   uint32_t phase = femu_svc_limit_phase(production, whole_document, text != NULL);
   if (phase == 2U && validate_fields_map_write(fields, svc->profile.firestore_enterprise)) {
     uint64_t doc_limit = svc->profile.firestore_enterprise
@@ -4378,7 +4377,7 @@ static bool fs_fields_refused(femu_services_t *svc, femu_arena_t *arena, femu_sl
     uint64_t size = 0U;
     if (femu_tail_doc_size_exceeded(femu_fs_document_name_size(doc_name), fs_value_size(fields, 0U),
                                     doc_limit, UINT64_MAX, &size)) {
-      ++svc->strict_divergences.request_limits;
+      FEMU_TRIAGE_COUNT_IF(svc, request_limits, true);
       uint8_t current[32], maximum[32];
       fs_format_grouped(size, current);
       fs_format_grouped(doc_limit, maximum);
@@ -4394,7 +4393,7 @@ static bool fs_fields_refused(femu_services_t *svc, femu_arena_t *arena, femu_sl
       fs_prop_path_t root = {NULL, key, key.len, key};
       const char *found = fs_implied_path_refusal(arena, fields->u.map_val.entries[i].value, &root, 0U, production);
       if (found != NULL) {
-        if (text == NULL && production) ++svc->strict_divergences.request_limits;
+        if (text == NULL && production) FEMU_TRIAGE_COUNT_IF(svc, request_limits, true);
         text = found;
         text_key = key;
       }
