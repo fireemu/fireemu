@@ -9,6 +9,11 @@ static void test_cli_gcp(void) {
   assert(!femu_init_absolute('C', ':', 'x'));
   assert(!femu_init_absolute('1', ':', '/'));
   assert(!femu_init_absolute('a', '\\', 'b'));
+  /* Bundle section matching must include bytes after an embedded NUL. */
+  static const uint8_t section[] = "pubsubTopics\0NEVER_COPY_THIS_VALUE";
+  femu_slice_t topic = femu_slice_from_cstr("pubsubTopics");
+  assert(femu_slice_eq(femu_slice_from_bytes(section, topic.len), topic));
+  assert(!femu_slice_eq(femu_slice_from_bytes(section, sizeof section - 1), topic));
   for (unsigned c = 0; c <= 255; ++c) {
     assert(femu_gcp_safe_byte(0, 0, c) == (c >= 32 && c != 127));
     assert(femu_gcp_safe_byte(0, 194, c) == (c >= 32 && c != 127 && (c < 128 || c > 159)));
