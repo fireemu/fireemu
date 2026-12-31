@@ -27,6 +27,7 @@ const sharedRunner = existsSync(new URL("./params.mjs", import.meta.url))
   ? new URL("./", import.meta.url) : new URL("../../../tools/runner-node/", import.meta.url);
 const { validateCodebaseParams, resolveWhenDeclared } = await import(new URL("params.mjs", sharedRunner));
 const { blockingEvent, loadIdentityParsers, portedIdentityParsers } = await import(new URL("blocking-event.mjs", sharedRunner));
+const { InvocationBudget, InvocationCapacityError } = await import(new URL("protocol.mjs", sharedRunner));
 let identityParsers;
 
 
@@ -1170,16 +1171,17 @@ function configuredFunctionConcurrency(options) {
 }
 
 function functionEventConcurrency(options, generation, configured) {
-  if (configured !== undefined) return configured;
-  if (generation === 1) return 1;
+  if (generation === 1) return configured ?? 1;
+  if (configured === 1) return 1;
   const rawCpu = options.cpu;
   const cpu = isEndpointResetValue(rawCpu) ? undefined : resolveVal(rawCpu);
   const memory = resolveVal(options.availableMemoryMb) ?? 256;
   const asyncCpu = observeAsyncTaskOption(cpu);
   const asyncMemory = observeAsyncTaskOption(memory);
-  if (asyncCpu || asyncMemory) return undefined;
+  if (asyncCpu || (cpu === "gcf_gen1" && asyncMemory)) return configured;
   const hasCpu = cpu === undefined || cpu === null || (cpu === "gcf_gen1" ? memory >= 2048 : Number(cpu) >= 1);
-  return hasCpu ? 80 : 1;
+  if (!hasCpu && configured > 1) throw new Error("concurrency requires at least one CPU");
+  return configured ?? (hasCpu ? 80 : 1);
 }
 
 // Every region an export is deployed to, in declaration order and once each.
@@ -1197,6 +1199,12 @@ const REGIONAL_TRIGGERS = new Set(["http", "tasks"]);
 function regionalSpecs({ regions, ...spec }) {
   if (!REGIONAL_TRIGGERS.has(spec.trigger?.type)) return [spec];
   return regions.map((region) => ({ ...spec, region }));
+}
+
+// JSON would turn non-finite numbers into null. Keep them outside every deployment limit.
+function manifestTimeout(seconds) {
+  if (seconds === 0) return {};
+  return { timeoutSeconds: Number.isFinite(seconds) ? seconds : seconds > 0 ? Number.MAX_VALUE : -1 };
 }
 
 // `region` is the first declared region. `regions` lists all of them for `regionalSpecs` and never reaches the manifest.
@@ -1227,7 +1235,8 @@ function describeFunction(name, entryPoint, fn) {
     const platform = ep.platform;
     const generation = platform === "gcfv2" ? 2 : 1;
     const regions = declaredRegions(resolveVal(ep.region));
-    const timeoutSec = Number(resolveVal(ep.timeoutSeconds) || 0);
+    const timeout = resolveVal(ep.timeoutSeconds);
+    const timeoutSec = isEndpointResetValue(timeout) ? 0 : Number(timeout ?? 0);
     const secrets = Array.isArray(ep.secretEnvironmentVariables)
       ? ep.secretEnvironmentVariables.map((s) => s?.key).filter(Boolean)
       : undefined;
@@ -1241,7 +1250,7 @@ function describeFunction(name, entryPoint, fn) {
       platformOptions: instanceOptions(ep.maxInstances),
       eventConcurrency: functionEventConcurrency(ep, generation, configuredConcurrency),
       configuredConcurrency,
-      ...(timeoutSec > 0 ? { timeoutSeconds: timeoutSec } : {}),
+      ...manifestTimeout(timeoutSec),
       ...(secrets && secrets.length > 0 ? { secrets } : {}),
     };
 
@@ -1380,7 +1389,7 @@ function describeFunction(name, entryPoint, fn) {
   const tr = fn.__trigger;
   if (tr && typeof tr === "object") {
     const regions = declaredRegions(tr.regions);
-    const timeoutSec = tr.timeout ? Number(String(tr.timeout).replace(/s$/, "")) || 0 : 0;
+    const timeoutSec = Number(String(tr.timeout ?? tr.timeoutSeconds ?? 0).replace(/s$/, ""));
     const base = {
       name,
       entryPoint,
@@ -1389,7 +1398,7 @@ function describeFunction(name, entryPoint, fn) {
       regions,
       platformOptions: instanceOptions(tr.maxInstances),
       eventConcurrency: functionEventConcurrency(tr, 1, configuredFunctionConcurrency(tr)),
-      ...(timeoutSec > 0 ? { timeoutSeconds: timeoutSec } : {}),
+      ...manifestTimeout(timeoutSec),
     };
     if (tr.taskQueueTrigger) return describeTaskQueue(base, tr.taskQueueTrigger);
     if (tr.httpsTrigger) {
@@ -3059,7 +3068,7 @@ class StdinFrameReader {
     this.length = 0;
     this.digits = 0;
     const raw = this.decoder.decode(buf);
-    this.onMessage(JSON.parse(raw), raw);
+    this.onMessage(JSON.parse(raw), raw, buf.length);
   }
 }
 
@@ -3170,7 +3179,8 @@ async function main() {
     nativeSetTimeout(() => process.exit(0), 20).unref?.();
   };
 
-  const reader = new StdinFrameReader((msg) => {
+  const activeInvocations = new InvocationBudget();
+  const reader = new StdinFrameReader((msg, _raw, payloadBytes) => {
     if (!msg || typeof msg !== "object") return;
     if (msg.type === "appCheck:verdict") {
       adminChannel.deliver(msg);
@@ -3199,6 +3209,14 @@ async function main() {
         writeSync(2, "[femu_runner] invocation received before runner hello\n");
         process.exit(2);
       }
+      let release;
+      try {
+        release = activeInvocations.reserve(msg.invocationId, payloadBytes);
+      } catch (error) {
+        if (!(error instanceof InvocationCapacityError)) throw error;
+        sendFrame({ type: "result", invocationId: msg.invocationId, ok: false, error: error.message });
+        return;
+      }
       void invokeBackground(functionsMap, manifest, msg, httpServer)
         .then((status) => {
           sendFrame({ type: "result", invocationId: msg.invocationId, ok: true, taskStatus: status });
@@ -3218,7 +3236,7 @@ async function main() {
             taskStatus: msg.trigger === "tasks" ? err?.taskStatus : undefined,
             taskTimedOut: msg.trigger === "tasks" && err?.taskTimedOut === true ? true : undefined,
           });
-        });
+        }).finally(release);
     }
   });
 
