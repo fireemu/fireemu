@@ -133,7 +133,7 @@ static const s7c_prov_t k_s7c_prov[] = {
     {false, "POST", "softDeletePolicy", true}, {true, "PATCH", "other", true},
 };
 
-/* The status of a row, the same in both profiles: the emulator profile creates and patches buckets as strict does. */
+/* Only strict supports updating an existing soft-delete policy. */
 static uint16_t s7c_prov_expected(const s7c_prov_t *r) {
   bool post = strcmp(r->method, "POST") == 0;
   if (post &&
@@ -141,6 +141,7 @@ static uint16_t s7c_prov_expected(const s7c_prov_t *r) {
        (r->valid && (strcmp(r->field, "location") == 0 || strcmp(r->field, "softDeletePolicy") == 0)))) {
     return 200U;
   }
+  if (!post && r->strict && r->valid && strcmp(r->field, "softDeletePolicy") == 0) return 200U;
   /* A PATCH may repeat the bucket's own name, as the Java client's always does; no other. */
   if (!post && r->valid && strcmp(r->field, "name") == 0) return 200U;
   return 400U;

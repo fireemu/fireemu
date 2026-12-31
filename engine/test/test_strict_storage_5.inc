@@ -2181,10 +2181,11 @@ static FEMU_TEST_NOINLINE void test_strict_storage5_bucket_placement(void) {
   }
   CHECK(s3_call(&s, "POST", "/storage/v1/b", "{\"name\":\"place-none\"}") == 200U);
   CHECK(s3_str_is(&s, "location", "US") && s3_str_is(&s, "locationType", "multi-region") && s3_str_is(&s, "storageClass", "STANDARD"));
-  /* Java google-cloud-storage serializes `"retentionPolicy": null` on bucket creation; null means unset, non-null is refused. */
+  /* Java google-cloud-storage serializes `"retentionPolicy": null` on bucket creation; null means unset. */
   CHECK(s3_call(&s, "POST", "/storage/v1/b", "{\"name\":\"place-null-rp\",\"location\":\"US\",\"retentionPolicy\":null}") == 200U);
   CHECK(s3_str_is(&s, "location", "US"));
-  CHECK(s3_call(&s, "POST", "/storage/v1/b", "{\"name\":\"place-bad-rp\",\"retentionPolicy\":{\"retentionPeriod\":60}}") == 400U);
+  CHECK(s3_call(&s, "POST", "/storage/v1/b", "{\"name\":\"place-rp\",\"retentionPolicy\":{\"retentionPeriod\":60}}") == 200U);
+  CHECK(s3_str_is(&s, "retentionPolicy.retentionPeriod", "60"));
   for (size_t i = 0U; i < sizeof(k_bad) / sizeof(k_bad[0]); i++) {
     snprintf(body, sizeof(body), "{\"name\":\"place-bad\",%s}", k_bad[i]);
     uint16_t status = s3_call(&s, "POST", "/storage/v1/b", body);

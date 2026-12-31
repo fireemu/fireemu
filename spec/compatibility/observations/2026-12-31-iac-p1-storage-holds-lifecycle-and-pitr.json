@@ -1,0 +1,156 @@
+{
+  "observationId": "2026-12-31-iac-p1-storage-holds-lifecycle-and-pitr",
+  "date": "2026-12-31",
+  "rounds": 2,
+  "roundStatusDiffs": 0,
+  "sanitized": true,
+  "cases": [
+    {
+      "id": "storage-bucket-create-iac-fields",
+      "service": "storage",
+      "method": "POST",
+      "path": "/storage/v1/b?project=<PROJECT_ID>",
+      "request": {
+        "name": "<BUCKET>",
+        "location": "US-CENTRAL1",
+        "storageClass": "STANDARD",
+        "defaultEventBasedHold": true,
+        "softDeletePolicy": { "retentionDurationSeconds": "604800" },
+        "retentionPolicy": { "retentionPeriod": "10" },
+        "lifecycle": {
+          "rule": [{ "action": { "type": "Delete" }, "condition": { "age": 30 } }]
+        },
+        "website": {
+          "mainPageSuffix": "index.html",
+          "notFoundPage": "404.html"
+        }
+      },
+      "status": 200,
+      "observed": {
+        "storageClass": "STANDARD",
+        "metageneration": "1",
+        "timeCreatedEqualsUpdated": true,
+        "defaultEventBasedHold": true,
+        "softDeletePolicy": { "retentionDurationSeconds": "604800", "effectiveTimePresent": true },
+        "retentionPolicy": { "retentionPeriod": "10", "effectiveTimePresent": true },
+        "lifecycle": { "rule": [{ "action": { "type": "Delete" }, "condition": { "age": 30 } }] },
+        "website": { "mainPageSuffix": "index.html", "notFoundPage": "404.html" }
+      }
+    },
+    {
+      "id": "storage-bucket-get-timestamp-stability",
+      "service": "storage",
+      "method": "GET",
+      "path": "/storage/v1/b/<BUCKET>",
+      "status": 200,
+      "observed": {
+        "twoGets1_1sApart": "timeCreated and updated remain identical across repeated GETs"
+      }
+    },
+    {
+      "id": "storage-bucket-patch-storageClass-softDelete-retention-lifecycle",
+      "service": "storage",
+      "method": "PATCH",
+      "path": "/storage/v1/b/<BUCKET>",
+      "request": {
+        "storageClass": "NEARLINE",
+        "softDeletePolicy": { "retentionDurationSeconds": "0" },
+        "retentionPolicy": null,
+        "defaultEventBasedHold": false,
+        "lifecycle": {
+          "rule": [
+            {
+              "action": { "type": "SetStorageClass", "storageClass": "COLDLINE" },
+              "condition": { "age": 90 }
+            }
+          ]
+        }
+      },
+      "status": 200,
+      "observed": {
+        "storageClass": "NEARLINE",
+        "metageneration": "2",
+        "timeCreatedUnchanged": true,
+        "updatedAdvanced": true,
+        "defaultEventBasedHold": false,
+        "softDeletePolicy": { "retentionDurationSeconds": "0", "effectiveTimePresent": false },
+        "retentionPolicyPresent": false,
+        "lifecycle": {
+          "rule": [
+            {
+              "action": { "type": "SetStorageClass", "storageClass": "COLDLINE" },
+              "condition": { "age": 90 }
+            }
+          ]
+        },
+        "subsequentObjectUploadStorageClass": "NEARLINE"
+      }
+    },
+    {
+      "id": "storage-object-temporary-hold-blocks-delete",
+      "service": "storage",
+      "method": "DELETE",
+      "path": "/storage/v1/b/<BUCKET>/o/<OBJECT>",
+      "precondition": "PATCH object with {\"temporaryHold\": true} -> 200 (metageneration increments)",
+      "status": 403,
+      "observed": {
+        "code": 403,
+        "reason": "forbidden",
+        "domain": "global",
+        "message": "Object '<BUCKET>/<OBJECT>' is under active Temporary hold and cannot be deleted, overwritten or archived until hold is removed."
+      }
+    },
+    {
+      "id": "storage-object-event-based-hold-blocks-delete",
+      "service": "storage",
+      "method": "DELETE",
+      "path": "/storage/v1/b/<BUCKET>/o/<OBJECT>",
+      "precondition": "PATCH object with {\"temporaryHold\": false, \"eventBasedHold\": true} -> 200",
+      "status": 403,
+      "observed": {
+        "code": 403,
+        "reason": "forbidden",
+        "domain": "global",
+        "message": "Object '<BUCKET>/<OBJECT>' is under active Event-Based hold and cannot be deleted, overwritten or archived until hold is removed."
+      }
+    },
+    {
+      "id": "storage-object-delete-after-holds-cleared",
+      "service": "storage",
+      "method": "DELETE",
+      "path": "/storage/v1/b/<BUCKET>/o/<OBJECT>",
+      "precondition": "PATCH object with {\"eventBasedHold\": false} -> 200",
+      "status": 204
+    },
+    {
+      "id": "firestore-admin-pitr-create-bogus",
+      "service": "firestore-admin",
+      "method": "POST",
+      "path": "/v1/projects/<PROJECT_ID>/databases?databaseId=<DB_ID>",
+      "request": {
+        "locationId": "us-central1",
+        "type": "FIRESTORE_NATIVE",
+        "pointInTimeRecoveryEnablement": "BOGUS"
+      },
+      "status": 400,
+      "observed": {
+        "status": "INVALID_ARGUMENT",
+        "message": "Invalid value at 'database.point_in_time_recovery_enablement' (type.googleapis.com/google.firestore.admin.v1.Database.PointInTimeRecoveryEnablement), \"BOGUS\""
+      }
+    },
+    {
+      "id": "firestore-admin-pitr-patch-disabled-noop",
+      "service": "firestore-admin",
+      "method": "PATCH",
+      "path": "/v1/projects/<PROJECT_ID>/databases/<DB_ID>?updateMask=pointInTimeRecoveryEnablement",
+      "request": {
+        "pointInTimeRecoveryEnablement": "POINT_IN_TIME_RECOVERY_DISABLED"
+      },
+      "status": 200,
+      "observed": {
+        "done": true,
+        "pointInTimeRecoveryEnablement": "POINT_IN_TIME_RECOVERY_DISABLED"
+      }
+    }
+  ]
+}

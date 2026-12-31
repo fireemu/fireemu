@@ -310,6 +310,7 @@ typedef struct {
   femu_slice_t crc32c_b64;
   uint32_t crc32c_u32;
   femu_slice_t etag;
+  uint32_t temporary_hold, event_hold;
   femu_slice_t time_created;
   femu_slice_t updated;
   femu_slice_t download_tokens;
@@ -368,6 +369,10 @@ static void extract_stored_obj_meta(femu_slice_t bucket,
   out->event_cache_present = se_load_flag(jobj, "gcsEmptyCacheControl");
   st_str_member(jobj, "crc32c", &out->crc32c_b64);
   st_str_member(jobj, "etag", &out->etag);
+  if (femu_json_object_get(jobj, femu_slice_from_cstr("temporaryHold")))
+    out->temporary_hold = se_load_flag(jobj, "temporaryHold") ? 2U : 1U;
+  if (femu_json_object_get(jobj, femu_slice_from_cstr("eventBasedHold")))
+    out->event_hold = se_load_flag(jobj, "eventBasedHold") ? 2U : 1U;
   st_str_member(jobj, "timeCreated", &out->time_created);
   st_str_member(jobj, "updated", &out->updated);
   st_str_member(jobj, "downloadTokens", &out->download_tokens);
@@ -499,6 +504,10 @@ static bool serialize_storage_obj_json(const st_obj_meta_t *m,
   if (femu_storage_event_text(m->event_cache_present, m->cache_control.len)) {
     (void)femu_sbuf_puts(&b, ",\"cacheControl\":");
     (void)femu_sbuf_put_json_str(&b, m->cache_control);
+  }
+  if (include_data_b64 || is_gcs_kind) {
+    if (m->temporary_hold) (void)femu_sbuf_puts(&b, m->temporary_hold == 2U ? ",\"temporaryHold\":true" : ",\"temporaryHold\":false");
+    if (m->event_hold) (void)femu_sbuf_puts(&b, m->event_hold == 2U ? ",\"eventBasedHold\":true" : ",\"eventBasedHold\":false");
   }
   if (m->time_created.len > 0U) {
     (void)femu_sbuf_puts(&b, ",\"timeCreated\":");
@@ -1247,6 +1256,9 @@ static bool commit_storage_object(femu_services_t *svc,
     }
   }
 
+  if (femu_storage_hold(ex_meta.temporary_hold, ex_meta.event_hold))
+    return reply_storage_err(is_gcs, arena, 403U, "Forbidden", "forbidden", "Object is under active hold.",
+                             out_status, out_reason, out_ct, out_body);
   if (!is_gcs && femu_storage_event_default_disposition(next_m.empty_content_disposition, next_m.content_disposition.len)) {
     next_m.content_disposition = femu_storage_default_disposition(arena, obj_name);
     if (next_m.content_disposition.len == 0U) {
@@ -2827,6 +2839,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
     }
   }
 
+  const femu_cel_val_t *existing_resource = ex_found ? &ex_cel : NULL;
   /* 5b. Metadata `PATCH` (`/v0` -> `403` on missing; GCS -> `404` on missing + `412`/`304` preconditions) */
   if (femu_slice_eq(req->method, femu_slice_from_cstr("PATCH"))) {
     femu_json_val_t jpatch;
@@ -3028,7 +3041,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
       bool evaluated = femu_services_eval_storage_rules(svc, femu_services_storage_ruleset(svc, bucket), femu_services_bucket_project(svc, bucket),
                                                         FEMU_CEL_METHOD_GET,
                                                         segs, scnt, false, auth, now, ex_found,
-                                                        ex_found ? &ex_cel : NULL, false, false, NULL, arena, &allowed);
+                                                        existing_resource, false, false, NULL, arena, &allowed);
       uint32_t approval = femu_storage_compat_approval(evaluated, allowed);
       if (approval == 500U) {
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
@@ -3114,7 +3127,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
       bool evaluated = femu_services_eval_storage_rules(svc, femu_services_storage_ruleset(svc, bucket), femu_services_bucket_project(svc, bucket),
                                                         FEMU_CEL_METHOD_DELETE,
                                                         segs, scnt, false, auth, now, ex_found,
-                                                        ex_found ? &ex_cel : NULL, false, false, NULL, arena, &allowed);
+                                                        existing_resource, false, false, NULL, arena, &allowed);
       uint32_t approval = femu_storage_compat_approval(evaluated, allowed);
       if (approval == 500U) {
         return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_content_type, out_body);
@@ -3145,6 +3158,9 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
       *out_body = femu_slice_from_bytes(NULL, 0U);
       return true;
     }
+    if (femu_storage_hold(ex_meta.temporary_hold, ex_meta.event_hold))
+      return reply_storage_err(is_gcs, arena, 403U, "Forbidden", "forbidden", "Object is under active hold.",
+                               out_status, out_reason, out_content_type, out_body);
     femu_slice_t del_ev_json = femu_slice_from_bytes(NULL, 0U);
     if (svc->on_st_stage_event != NULL) {
       if (!serialize_storage_event_obj_json(&ex_meta, femu_slice_from_bytes(NULL, 0U), arena, &del_ev_json)) {

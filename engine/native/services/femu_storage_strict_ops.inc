@@ -1884,6 +1884,8 @@ static bool se_gcs_copy(se_ctx_t *c,
   dst = src;
   dst.bucket = dst_bucket;
   dst.name = dst_name;
+  dst.temporary_hold = 0U;
+  dst.event_hold = 0U;
   /* An empty resource preserves the source. A supplied resource replaces all writable metadata. */
   if (doc != NULL && femu_storage_copy_reset(doc->kind, doc->kind == FEMU_JSON_OBJECT ? doc->u.object_val.count : 0U)) {
     se_new_meta(&dst, dst_bucket, dst_name);
@@ -1966,7 +1968,8 @@ static bool se_gcs_move(se_ctx_t *c, femu_slice_t bucket, femu_slice_t from, fem
 }
 
 /* The members of a single bucket's resource that only strict answers (`add_recorded_bucket_members`). */
-static void se_put_bucket_members(se_ctx_t *c, femu_sbuf_t *b, bool uniform, const femu_st_bucket_conf_t *conf, const char *now_ms) {
+static void se_put_bucket_members(se_ctx_t *c, femu_sbuf_t *b, bool uniform, const femu_st_bucket_conf_t *conf,
+                                  femu_slice_t created) {
   char num[32];
   const char *ubla = uniform ? "true" : "false";
   (void)femu_sbuf_puts(b, ",\"iamConfiguration\":{\"uniformBucketLevelAccess\":{\"enabled\":");
@@ -1983,10 +1986,12 @@ static void se_put_bucket_members(se_ctx_t *c, femu_sbuf_t *b, bool uniform, con
   (void)snprintf(num, sizeof(num), "%" PRIu64, conf->retention_seconds);
   (void)femu_sbuf_puts(b, ",\"softDeletePolicy\":{\"retentionDurationSeconds\":");
   (void)femu_sbuf_put_json_str(b, femu_slice_from_cstr(num));
-  (void)femu_sbuf_puts(b, ",\"effectiveTime\":");
-  (void)femu_sbuf_put_json_str(b, femu_slice_from_cstr(now_ms));
+  if (conf->retention_seconds)
+    se_put_field(b, "effectiveTime", conf->soft_time.len ? conf->soft_time : created);
   (void)femu_sbuf_puts(b, "},\"satisfiesPZI\":true");
 }
+
+static const char k_bucket_epoch[] = "1970-01-01T00:00:00.000Z";
 
 /* The list stub and the detailed JSON API response have a common member order. A list entry reads its
  * configuration from the store. A single-bucket response uses the configuration already loaded by the request. */
@@ -2005,17 +2010,32 @@ static bool se_put_bucket_resource(se_ctx_t *c, femu_sbuf_t *b, femu_slice_t buc
   uint32_t labels = femu_storage_bucket_labels(single, conf->label_count, conf->label_cap, conf->label_keys != NULL,
                                               conf->label_values != NULL);
   if (labels == 2U) return false;
-  char now_ms[40], etag[24], num[32];
-  femu_slice_t now = se_now_rfc3339(c);
-  se_time_ms(now, now_ms);
+  char etag[24], num[32];
   if (detailed) (void)femu_st_bucket_etag(revision, etag, sizeof(etag));
   (void)femu_sbuf_puts(b, "{\"kind\":\"storage#bucket\",\"name\":");
   (void)femu_sbuf_put_json_str(b, bucket);
   se_put_field(b, "id", bucket);
   se_put_field(b, "selfLink", se_fmt(c, "http://%.*s/v1/b/%.*s", (int)c->host.len, (const char *)c->host.ptr,
                                       (int)bucket.len, (const char *)bucket.ptr));
-  se_put_field(b, "timeCreated", femu_slice_from_cstr(now_ms));
-  se_put_field(b, "updated", femu_slice_from_cstr(now_ms));
+  femu_slice_t created = conf->created.len ? conf->created : femu_slice_from_cstr(k_bucket_epoch);
+  se_put_field(b, "timeCreated", created);
+  se_put_field(b, "updated", conf->updated.len ? conf->updated : created);
+  if (conf->created.len)
+    (void)femu_sbuf_puts(b, conf->default_hold ? ",\"defaultEventBasedHold\":true" : ",\"defaultEventBasedHold\":false");
+  if (conf->retention_period.len) {
+    (void)femu_sbuf_puts(b, ",\"retentionPolicy\":{\"retentionPeriod\":");
+    (void)femu_sbuf_put_json_str(b, conf->retention_period);
+    se_put_field(b, "effectiveTime", conf->retention_time);
+    (void)femu_sbuf_put_byte(b, '}');
+  }
+  const femu_json_val_t *objects[] = {conf->lifecycle, conf->website};
+  for (size_t i = 0; i < 2; ++i) {
+    if (!objects[i]) continue;
+    femu_slice_t json;
+    if (femu_json_write(objects[i], c->arena, &json) != FEMU_JSON_OK) return false;
+    (void)femu_sbuf_puts(b, i ? ",\"website\":" : ",\"lifecycle\":");
+    (void)femu_sbuf_put(b, json.ptr, json.len);
+  }
   se_put_field(b, "projectNumber", femu_slice_from_cstr("000000000000"));
   if (detailed) {
     (void)snprintf(num, sizeof(num), "%" PRIu64, revision);
@@ -2039,7 +2059,7 @@ static bool se_put_bucket_resource(se_ctx_t *c, femu_sbuf_t *b, femu_slice_t buc
     (void)femu_sbuf_puts(b, version == 2U ? ",\"versioning\":{\"enabled\":true}" : ",\"versioning\":{\"enabled\":false}");
   }
   if (detailed) {
-    se_put_bucket_members(c, b, uniform, conf, now_ms);
+    se_put_bucket_members(c, b, uniform, conf, created);
   } else if (conf->public_access_prevention.len) {
     (void)femu_sbuf_puts(b, ",\"iamConfiguration\":{\"publicAccessPrevention\":");
     (void)femu_sbuf_put_json_str(b, conf->public_access_prevention);
@@ -2056,7 +2076,7 @@ static bool se_put_bucket_resource(se_ctx_t *c, femu_sbuf_t *b, femu_slice_t buc
     (void)femu_sbuf_put_byte(b, '}');
   }
   (void)femu_sbuf_put_byte(b, '}');
-  return now.ptr != NULL;
+  return true;
 }
 
 typedef struct {
@@ -2206,7 +2226,8 @@ static bool se_label_changes(se_ctx_t *c, const femu_json_val_t *v, bool patch, 
 }
 
 /* Zero disables soft deletion. Otherwise keep the requested duration in seconds. */
-static bool se_soft_delete(const femu_json_val_t *v, uint64_t *seconds) {
+static bool se_soft_delete(femu_slice_t key, const femu_json_val_t *v, femu_st_bucket_conf_t *conf) {
+  if (!se_is(key, "softDeletePolicy")) return false;
   if (v->kind != FEMU_JSON_OBJECT || v->u.object_val.count != 1U) return false;
   const femu_json_val_t *r = femu_json_object_get(v, femu_slice_from_cstr("retentionDurationSeconds"));
   if (r == NULL) return false;
@@ -2217,18 +2238,82 @@ static bool se_soft_delete(const femu_json_val_t *v, uint64_t *seconds) {
     else if (!femu_svc_parse_u64_strict(text, &n)) return false;
     if (!femu_storage_retention_period(n)) return false;
   }
-  *seconds = n;
+  conf->retention_seconds = n;
+  conf->soft_time = conf->updated;
   return true;
 }
 
-/* A creation's `location` and `storageClass`, kept in upper case as production answers them. `locationType` follows from
- * the location, so one that is given is accepted and not kept. Also accept Go's empty lifecycle on creation. */
-static bool se_bucket_placement(se_ctx_t *c, femu_slice_t key, const femu_json_val_t *value, femu_st_bucket_conf_t *conf) {
+/* Preserve millisecond ordering even when the virtual clock is frozen. */
+static bool se_bucket_timestamp(se_ctx_t *c, femu_st_bucket_conf_t *conf, bool create) {
+  if (!create && !conf->created.len) conf->created = femu_slice_from_cstr(k_bucket_epoch);
+  if (!conf->updated.len) conf->updated = conf->created;
+  char stamp[40];
+  se_time_ms(se_now_rfc3339(c), stamp);
+  femu_i128_t previous, next;
+  if (conf->updated.len && femu_parse_rfc3339(conf->updated, &previous, NULL) == FEMU_CLOCK_OK &&
+      femu_i128_checked_add(previous, femu_i128_from_sec_nanos(0, 1000000U), &next) && femu_i128_cmp(next, c->now) > 0) {
+    char full[FEMU_RFC3339_MAX_BYTES];
+    if (femu_format_rfc3339(next, true, full, NULL) != FEMU_CLOCK_OK) return false;
+    se_time_ms(femu_slice_from_cstr(full), stamp);
+  }
+  conf->updated = femu_svc_arena_dup(c->arena, femu_slice_from_cstr(stamp));
+  if (!conf->updated.ptr) return false;
+  if (!conf->created.len) conf->created = conf->updated;
+  if (!conf->soft_time.len) conf->soft_time = conf->created;
+  return true;
+}
+
+static bool se_bucket_placement(se_ctx_t *c, femu_slice_t key, const femu_json_val_t *value,
+                                femu_st_bucket_conf_t *conf, bool create) {
+  if (se_is(key, "defaultEventBasedHold")) {
+    if (value->kind != FEMU_JSON_BOOL) return false;
+    conf->default_hold = value->u.bool_val;
+    return true;
+  }
+  if (se_is(key, "website")) {
+    if (value->kind != FEMU_JSON_NULL && value->kind != FEMU_JSON_OBJECT)
+      return false;
+    conf->website = value->kind == FEMU_JSON_NULL ? NULL : value;
+    return true;
+  }
+  if (se_is(key, "lifecycle") && value->kind == FEMU_JSON_NULL) {
+    conf->lifecycle = NULL;
+    return true;
+  }
+  if (se_is(key, "retentionPolicy")) {
+    if (value->kind == FEMU_JSON_NULL) {
+      conf->retention_time = conf->retention_period = (femu_slice_t){0};
+      return true;
+    }
+    const femu_json_val_t *period = femu_json_object_get(value, femu_slice_from_cstr("retentionPeriod"));
+    uint64_t seconds;
+    if (period && period->kind == FEMU_JSON_INT64 && period->u.int64_val >= 0) seconds = (uint64_t)period->u.int64_val;
+    else if (!period || period->kind != FEMU_JSON_STRING || !femu_svc_parse_u64_strict(period->u.str_val, &seconds))
+      return false;
+    conf->retention_period = se_fmt(c, "%" PRIu64, seconds);
+    if (!conf->retention_period.len) return false;
+    conf->retention_time = conf->updated;
+    return true;
+  }
   if (se_is(key, "lifecycle") && value->kind == FEMU_JSON_OBJECT) {
     const femu_json_val_t *rules = femu_json_object_get(value, femu_slice_from_cstr("rule"));
     bool array = rules != NULL && rules->kind == FEMU_JSON_ARRAY;
-    return femu_storage_empty_lifecycle(value->u.object_val.count, array, array ? rules->u.array_val.count : 0U);
+    bool empty = femu_storage_empty_lifecycle(value->u.object_val.count, array, array ? rules->u.array_val.count : 0U);
+    if (!empty) {
+      if (!array || !rules->u.array_val.count) return false;
+      for (size_t i = 0; i < rules->u.array_val.count; ++i) {
+        const femu_json_val_t *rule = &rules->u.array_val.items[i];
+        const femu_json_val_t *action = femu_json_object_get(rule, femu_slice_from_cstr("action"));
+        const femu_json_val_t *type = femu_json_object_get(action, femu_slice_from_cstr("type"));
+        const femu_json_val_t *condition = femu_json_object_get(rule, femu_slice_from_cstr("condition"));
+        if (!femu_storage_lifecycle_rule(value->u.object_val.count, array, type && type->kind == FEMU_JSON_STRING,
+                                         condition && condition->kind == FEMU_JSON_OBJECT)) return false;
+      }
+    }
+    conf->lifecycle = empty ? NULL : value;
+    return true;
   }
+  if (!create && !se_is(key, "storageClass")) return false;
   if (value->kind != FEMU_JSON_STRING || !femu_storage_place_word(value->u.str_val.ptr, value->u.str_val.len)) return false;
   if (se_is(key, "locationType")) return true;
   femu_slice_t *slot = se_is(key, "location") ? &conf->location : se_is(key, "storageClass") ? &conf->storage_class : NULL;
@@ -2239,15 +2324,14 @@ static bool se_bucket_placement(se_ctx_t *c, femu_slice_t key, const femu_json_v
   if (slot == &conf->location && femu_storage_location_type(copy, value->u.str_val.len) == 0U &&
       !femu_storage_region_form(copy, value->u.str_val.len)) return false;
   *slot = femu_slice_from_bytes(copy, value->u.str_val.len);
+  if (slot == &conf->storage_class &&
+      !femu_storage_bucket_class(se_is(*slot, "STANDARD"), se_is(*slot, "NEARLINE"), se_is(*slot, "COLDLINE"),
+                                 se_is(*slot, "ARCHIVE"), se_is(*slot, "MULTI_REGIONAL"), se_is(*slot, "REGIONAL"),
+                                 se_is(*slot, "DURABLE_REDUCED_AVAILABILITY"))) return false;
   return true;
 }
 
-/* `GET`, `PATCH` and `DELETE /storage/v1/b/{bucket}` and `POST /storage/v1/b` (a creation, `create` true; a 409 for a
- * bucket that exists). `PATCH`
- * accepts `cors`, `versioning.enabled`, `labels`, the IAM uniform access and public access prevention settings and the bucket's own
- * `name`, a creation also `location`, `locationType` and `storageClass`; any other field is
- * refused rather than ignored, so a caller never believes it configured something this store does not model.
- * `fields` narrows the answer. */
+/* Bucket collection POST and single-resource GET, PATCH, PUT and DELETE. */
 static bool se_gcs_bucket(se_ctx_t *c, femu_slice_t bucket, bool create) {
   if (create) {
     const femu_json_val_t *doc = NULL;
@@ -2280,7 +2364,7 @@ static bool se_gcs_bucket(se_ctx_t *c, femu_slice_t bucket, bool create) {
     return se_reply(c, 204U, NULL, femu_slice_from_bytes(NULL, 0U));
   }
   femu_st_bucket_conf_t conf;
-  if (!se_bucket_conf(c, bucket, &conf)) return se_oom(c);
+  if (!se_bucket_conf(c, bucket, &conf) || (operation == 2U && !se_bucket_timestamp(c, &conf, create))) return se_oom(c);
   if (operation == 2U) {
     const femu_json_val_t *doc = NULL;
     if (!se_parse_body_json(c, c->req->body, &doc)) return se_gcs_parse_error(c, true);
@@ -2309,10 +2393,10 @@ static bool se_gcs_bucket(se_ctx_t *c, femu_slice_t bucket, bool create) {
         }
         continue;
       }
-      bool placement = create && se_bucket_placement(c, key, value, &conf);
+      bool placement = se_bucket_placement(c, key, value, &conf, create);
       if (c->arena->allocation_failed) return se_oom(c);
       bool same = value->kind == FEMU_JSON_STRING && femu_slice_eq(value->u.str_val, bucket);
-      bool retention = create && se_is(key, "softDeletePolicy") && se_soft_delete(value, &conf.retention_seconds);
+      bool retention = (create || c->strict) && se_soft_delete(key, value, &conf);
       uint32_t field = femu_storage_bucket_field(c->strict, create, se_is(key, "labels"), se_is(key, "iamConfiguration"),
                                                 placement, retention, se_is(key, "name"), same, se_is(key, "versioning"));
       if (field == 1U) {
@@ -3217,6 +3301,8 @@ static bool se_xml_upload(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
     if (!se_object_bytes(c, &m, &bytes)) return se_oom(c);
     m.bucket = bucket;
     m.name = name;
+    m.temporary_hold = 0U;
+    m.event_hold = 0U;
     m.public_read = false;
     m.mpu_tag = femu_slice_from_cstr("");
     m.download_tokens = femu_slice_from_cstr("");
@@ -3632,6 +3718,7 @@ static bool se_fallthrough(se_ctx_t *c, const se_path_t *p) {
   femu_slice_t method = c->req->method;
   uint32_t verb = femu_storage_method_code(method.ptr, method.len);
   bool reserved = (verb == 5U || verb == 3U) && se_raw_reserved(c->req->path_raw, verb == 3U);
+  if (c->strict && verb == 5U && p->count == 2U && se_seg_is(p, 0U, "b")) reserved = true;
   uint32_t phase = femu_storage_fallback_kind(verb, p->count, c->req->query_raw.len, reserved);
   if (phase == 1U) {
     if (!se_ac_gate(c)) return true;
@@ -4809,7 +4896,7 @@ static bool se_put_batch(femu_services_t *svc, femu_slice_t project, femu_slice_
     femu_slice_t version_key = {0}, version_record = {0};
     femu_slice_t ref;
     femu_btree_attachment_t *attachment = NULL;
-    if (conf.versioning > 0 && femu_btree_get_attached(&staged, key, &ref, &attachment)) {
+    if (femu_btree_get_attached(&staged, key, &ref, &attachment)) {
       femu_slice_t copy = femu_svc_arena_dup(arena, ref);
       femu_json_val_t *root = (femu_json_val_t *)femu_arena_alloc(arena, sizeof(femu_json_val_t));
       se_obj_meta_t prev;
@@ -4818,7 +4905,8 @@ static bool se_put_batch(femu_services_t *svc, femu_slice_t project, femu_slice_
         break;
       }
       prev.blob = (se_blob_t *)attachment;
-      if (prev.generation != m.generation) {
+      if (femu_storage_hold(prev.temporary_hold, prev.event_hold)) break;
+      if (conf.versioning > 0 && prev.generation != m.generation) {
         if (!se_prepare_archive(&c, &prev, &archived, &version_key, &version_record)) {
           break;
         }

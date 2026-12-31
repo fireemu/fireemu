@@ -28,6 +28,7 @@ typedef struct {
   femu_slice_t crc32c_b64;
   femu_slice_t md5_b64;
   femu_slice_t mpu_tag;
+  uint32_t temporary_hold, event_hold; /* 0 absent, 1 cleared, 2 active */
   femu_slice_t storage_class;
   femu_slice_t custom_time;
   femu_slice_t time_created;
@@ -58,6 +59,7 @@ static inline void femu_storage_init_record(_out se_obj_meta_t *m, femu_slice_t 
   _ensures(m->bucket.ptr == bucket.ptr && m->bucket.len == bucket.len)
   _ensures(m->name.ptr == name.ptr && m->name.len == name.len)
   _ensures(m->content_type.ptr == type.ptr && m->content_type.len == type.len)
+  _ensures(m->temporary_hold == 0 && m->event_hold == 0)
   _ensures(!m->gcs_unset_content_type)
   _ensures(m->generation == 0 && m->metageneration == 0 && m->size == 0)
   _ensures(m->custom == NULL && m->custom_count == 0 && !m->custom_defined && !m->public_read)

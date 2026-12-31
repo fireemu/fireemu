@@ -133,10 +133,10 @@ static inline bool mpu_response_ready(bool body, size_t tag, size_t checksum, si
 
 /* Only a successful publication consumes the upload. */
 static inline uint16_t mpu_publish_result(bool published, uint16_t status)
-  _ensures(return == (published ? 200 : status == 503 ? 503 : status == 402 ? 402 : 500))
+  _ensures(return == (published ? 200 : status == 503 ? 503 : status == 402 ? 402 : status == 403 ? 403 : 500))
 {
   if (published) return 200U;
-  if (status == 503U || status == 402U) return status;
+  if (status == 503U || status == 402U || status == 403U) return status;
   return 500U;
 }
 

@@ -403,6 +403,7 @@ static bool mpu_complete(se_ctx_t *c, femu_storage_upload_t *u) {
   se_blob_release(&assembled.spill->attachment);
   assembled.spill = NULL;
   uint16_t status = mpu_publish_result(published, published ? 200U : *c->status);
+  if (status == 403U) return true; /* se_hold_refused already wrote the XML error. */
   if (status == 503U)
     return se_xml_error_text(c, 503, "SlowDown", "Spill storage unavailable.", NULL);
   if (status == 402U)
