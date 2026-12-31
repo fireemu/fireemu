@@ -1524,13 +1524,33 @@ static inline uint64_t femu_fn_rate_significand(uint64_t bits)
 
 /* --- Manifest limits (femu_functions.c) --- */
 
-/* The milliseconds of a `timeoutSeconds` of 1 to 3600, or of the default 60 for anything else. */
-static inline uint32_t femu_fn_timeout_ms(bool given, int64_t seconds)
-  _ensures((given && seconds >= 1 && seconds <= 3600) ==> return == seconds * 1000)
-  _ensures(!(given && seconds >= 1 && seconds <= 3600) ==> return == 60000)
+/* Explicit deployment limits. A missing or zero timeout retains the 60-second default. */
+static inline uint32_t femu_fn_timeout_limit(uint32_t generation, bool http, bool scheduled_or_task, bool blocking)
+  _ensures(return == (generation == 1 ? 540 : ((http || blocking) ? 3600 : (scheduled_or_task ? 1800 : 540))))
 {
-  if (given && seconds > 0 && seconds <= 3600) return (uint32_t)seconds * 1000U;
-  return 60000U;
+  if (generation == 1U) return 540U;
+  if (http || blocking) return 3600U;
+  if (scheduled_or_task) return 1800U;
+  return 540U;
+}
+
+static inline bool femu_fn_timeout_invalid(int64_t seconds, uint32_t limit, bool fractional)
+  _ensures(return == (fractional || seconds < 0 || seconds > limit))
+{
+  return fractional || seconds < 0 || seconds > (int64_t)limit;
+}
+
+static inline uint32_t femu_fn_timeout_ms(int64_t seconds, uint32_t limit)
+  _requires(limit >= 1 && limit <= 3600)
+  _ensures(seconds == 0 ==> return == 60000)
+  _ensures(seconds < 0 ==> return == 1000)
+  _ensures(seconds > limit ==> return == limit * 1000)
+  _ensures((seconds >= 1 && seconds <= limit) ==> return == seconds * 1000)
+{
+  if (seconds == 0) return 60000U;
+  if (seconds < 0) return 1000U;
+  if (seconds > (int64_t)limit) return limit * 1000U;
+  return (uint32_t)seconds * 1000U;
 }
 
 /* A concurrency of 1 to 1000, or 0 for anything else. */

@@ -87,6 +87,78 @@ static FEMU_TEST_NOINLINE void test_public_server_clock(void) {
 }
 
 static FEMU_TEST_NOINLINE void test_public_functions_manifest(void) {
+  const struct { const char *trigger; int limit; } timeouts[] = {
+    {"\"type\":\"http\"", 3600},
+    {"\"type\":\"http\",\"callable\":true", 3600},
+    {"\"type\":\"schedule\",\"schedule\":\"every 5 minutes\"", 1800},
+    {"\"type\":\"tasks\"", 1800},
+    {"\"type\":\"pubsub\",\"topic\":\"t\"", 540},
+    {"\"type\":\"blockingAuth\",\"eventType\":\"beforeCreate\"", 3600},
+    {"\"type\":\"eventarc\",\"eventType\":\"custom\",\"channel\":\"custom\",\"filters\":{\"key\":\"value\"}", 540},
+  };
+  for (int generation = 1; generation <= 2; ++generation) {
+    for (size_t i = 0; i < sizeof timeouts / sizeof *timeouts; ++i) {
+      int limit = generation == 1 ? 540 : timeouts[i].limit;
+      int values[] = {0, 1, 60, limit, limit + 1, 9999, -1};
+      for (size_t j = 0; j < sizeof values / sizeof *values; ++j) {
+        int seconds = values[j];
+        char doc[512], why[512], maximum[32];
+        snprintf(maximum, sizeof maximum, "1..%d", limit);
+        snprintf(doc, sizeof doc, "{\"functions\":[{\"name\":\"timed\",\"generation\":%d,\"timeoutSeconds\":%d,\"trigger\":{%s}}]}",
+                 generation, seconds, timeouts[i].trigger);
+        for (int mode = 0; mode < 2; ++mode) {
+          femu_fn_registry_t jobs;
+          femu_fn_registry_init(&jobs);
+          bool refused = mode && (seconds < 0 || seconds > limit);
+          bool loaded = femu_fn_registry_load_worker(&jobs, false, false, mode != 0, NULL, doc, strlen(doc), NULL, 0, why, sizeof why);
+          CHECK(loaded == !refused);
+          if (loaded) {
+            int expected = seconds == 0 ? 60 : seconds < 0 ? 1 : seconds > limit ? limit : seconds;
+            CHECK(jobs.count == 1 && jobs.defs[0].timeout_ms == (uint32_t)expected * 1000U);
+            CHECK(jobs.defs[0].base_timeout_ms == jobs.defs[0].timeout_ms);
+          } else {
+            CHECK(strstr(why, "timed") && strstr(why, "timeoutSeconds") && strstr(why, maximum));
+          }
+          femu_fn_registry_destroy(&jobs);
+        }
+      }
+    }
+  }
+  const struct { const char *number; uint32_t expected; } numbers[] = {
+    {"540.5", 540}, {"3601.0", 540}, {"4e3", 540}, {"1e30", 540}, {"18446744073709551615", 540},
+    {"-1", 1}, {"0.5", 1}, {"12.5", 12}, {"0.0", 60}, {"5e1", 50}
+  };
+  for (size_t i = 0; i < sizeof numbers / sizeof *numbers; ++i) {
+    char doc[256], why[256];
+    snprintf(doc, sizeof doc, "{\"functions\":[{\"name\":\"numeric\",\"trigger\":{\"type\":\"http\"},\"timeoutSeconds\":%s}]}",
+             numbers[i].number);
+    femu_fn_registry_t jobs;
+    femu_fn_registry_init(&jobs);
+    bool valid = numbers[i].expected == 60 || numbers[i].expected == 50;
+    CHECK(femu_fn_registry_load_worker(&jobs, false, false, true, NULL, doc, strlen(doc), NULL, 0, why, sizeof why) == valid);
+    if (!valid) CHECK(strstr(why, "timeoutSeconds"));
+    CHECK(femu_fn_registry_load_manifest_json(&jobs, doc, strlen(doc), NULL, 0, why, sizeof why));
+    CHECK(jobs.count == 1 && jobs.defs[0].timeout_ms == numbers[i].expected * 1000U);
+    femu_fn_registry_destroy(&jobs);
+  }
+  {
+    const char doc[] = "{\"functions\":[{\"name\":\"slow\",\"generation\":2,\"trigger\":{\"type\":\"tasks\"},\"timeoutSeconds\":9999},"
+                       "{\"name\":\"unset\",\"trigger\":{\"type\":\"http\"},\"timeoutSeconds\":true}]}";
+    femu_fn_registry_t jobs;
+    femu_fn_registry_init(&jobs);
+    char why[256], warning[512] = {0};
+    FILE *log = tmpfile();
+    int saved = dup(STDERR_FILENO);
+    CHECK(log && saved >= 0 && fflush(stderr) == 0 && dup2(fileno(log), STDERR_FILENO) >= 0);
+    bool loaded = femu_fn_registry_load_manifest_json(&jobs, doc, sizeof doc - 1U, NULL, 0, why, sizeof why);
+    CHECK(fflush(stderr) == 0 && dup2(saved, STDERR_FILENO) >= 0 && close(saved) == 0);
+    rewind(log);
+    CHECK(fread(warning, 1, sizeof warning - 1U, log) > 0);
+    CHECK(fclose(log) == 0);
+    CHECK(loaded && jobs.count == 2 && jobs.defs[1].timeout_ms == 60000U);
+    CHECK(strcmp(warning, "warning: function slow (tasks) timeoutSeconds=9999 outside 1..1800, clamped to 1800 seconds\n") == 0);
+    femu_fn_registry_destroy(&jobs);
+  }
   static const char valid[] =
       "{\"functions\":[{\"name\":\"edge\",\"generation\":2,\"concurrency\":1000,\"trigger\":{\"type\":\"http\"}}]}";
   static const char invalid[] =

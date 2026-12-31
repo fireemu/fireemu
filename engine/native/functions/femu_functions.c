@@ -1984,6 +1984,51 @@ static bool fn_manifest_capacity(const femu_json_val_t *options, bool configured
   return false;
 }
 
+static bool fn_manifest_timeout(const femu_json_val_t *item, femu_fn_def_t *def, const char *ttype,
+                                bool strict, char *err_buf, size_t err_cap) {
+  const femu_json_val_t *to_v = fn_jget(item, "timeoutSeconds");
+  const uint32_t limit = femu_fn_timeout_limit(
+      def->generation,
+      def->kind == FEMU_FN_TRIG_HTTPS || def->kind == FEMU_FN_TRIG_CALLABLE,
+      def->kind == FEMU_FN_TRIG_SCHEDULE || def->kind == FEMU_FN_TRIG_TASKS,
+      def->kind == FEMU_FN_TRIG_AUTH_BLOCKING);
+  int64_t seconds = 0;
+  bool fractional = false;
+  char supplied[48];
+  if (to_v && to_v->kind == FEMU_JSON_INT64) {
+    seconds = to_v->u.int64_val;
+    snprintf(supplied, sizeof supplied, "%lld", (long long)seconds);
+  } else if (to_v && to_v->kind == FEMU_JSON_UINT64) {
+    uint64_t value = to_v->u.uint64_val;
+    seconds = value > limit ? (int64_t)limit + 1 : (int64_t)value;
+    snprintf(supplied, sizeof supplied, "%llu", (unsigned long long)value);
+  } else if (to_v && to_v->kind == FEMU_JSON_DOUBLE) {
+    double value = to_v->u.double_val;
+    snprintf(supplied, sizeof supplied, "%.17g", value);
+    /* Narrow only bounded finite values. A positive fraction must never select the zero default. */
+    if (value > limit) seconds = (int64_t)limit + 1;
+    else if (!isfinite(value) || value < 0) seconds = -1;
+    else {
+      seconds = (int64_t)value;
+      fractional = value != (double)seconds;
+      if (fractional && seconds == 0) seconds = 1;
+    }
+  }
+  def->base_timeout_ms = femu_fn_timeout_ms(seconds, limit);
+  def->timeout_ms = def->base_timeout_ms;
+  if (femu_fn_timeout_invalid(seconds, limit, fractional)) {
+    const char *reason = fractional ? "not an integer in" : "outside";
+    if (strict) {
+      fn_set_err(err_buf, err_cap, "function %s (%s) timeoutSeconds=%s %s 1..%u",
+                 def->name, ttype, supplied, reason, limit);
+      return false;
+    }
+    fprintf(stderr, "warning: function %s (%s) timeoutSeconds=%s %s 1..%u, clamped to %u seconds\n",
+            def->name, ttype, supplied, reason, limit, def->timeout_ms / 1000U);
+  }
+  return true;
+}
+
 bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
                                   bool configured_manifest, bool production_defaults, bool strict,
                                   const char *default_zone,
@@ -2096,11 +2141,6 @@ bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
       def->configured_concurrency =
           configured ? femu_fn_concurrency(configured->kind == FEMU_JSON_INT64, configured->u.int64_val) : 0U;
     }
-    const femu_json_val_t *to_v = fn_jget(item, "timeoutSeconds");
-    bool timed = to_v && to_v->kind == FEMU_JSON_INT64;
-    def->base_timeout_ms = femu_fn_timeout_ms(timed, timed ? to_v->u.int64_val : 0);
-    def->timeout_ms = def->base_timeout_ms;
-
     const femu_json_val_t *ret_v = fn_jget(item, "retry");
     def->retry_enabled = (ret_v && ret_v->kind == FEMU_JSON_BOOL && ret_v->u.bool_val);
     def->retry_policy =
@@ -2442,7 +2482,9 @@ bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
       continue;
     }
 
+    /* Include owned Eventarc filters in registry cleanup on strict timeout rejection. */
     reg->count++;
+    if (!fn_manifest_timeout(item, def, ttype, strict, err_buf, err_cap)) goto fail;
   }
 
   current = "";

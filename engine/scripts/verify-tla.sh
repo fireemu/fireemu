@@ -1215,6 +1215,8 @@ schedule_tlc_violation RtdbPendingIndex low_count HalfFull
 schedule_tlc SharedExportParent "$TLC_WORKERS_LIGHT"
 schedule_tlc UiFunctionsConsole "$TLC_WORKERS_LIGHT"
 schedule_tlc Wave1bPlans "$TLC_WORKERS_LIGHT"
+schedule_tlc RunnerBudget "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation RunnerBudget leak Accounting
 schedule_tlc RunnerDrain "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation RunnerDrain reject NoBusyFailure
 schedule_tlc_violation RunnerDrain failure NoBusyFailure

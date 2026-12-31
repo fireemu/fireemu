@@ -13,12 +13,12 @@ const PROJECT = "demo-runner";
 const SECRET = "runner-test-secret";
 
 // Load `source` in a real runner and pass its manifest and a caller for its loopback port to `body`.
-async function withRunner(source, body, env = {}, modules, entry = "index.cjs") {
+async function withRunner(source, body, env = {}, modules, entry = "index.cjs", runner = RUNNER) {
   const root = await mkdtemp(join(tmpdir(), "femu-runner-"));
   await writeFile(join(root, "package.json"), JSON.stringify({ main: entry }));
   await writeFile(join(root, entry), source);
   if (modules) await symlink(modules, join(root, "node_modules"));
-  const child = spawn(process.execPath, [RUNNER, "--source", root], {
+  const child = spawn(process.execPath, [runner, "--source", root], {
     env: { ...process.env, ...env, GCLOUD_PROJECT: PROJECT, FIREEMU_RUNNER_SECRET: SECRET, FIREBASE_CONFIG: `{"projectId":"${PROJECT}"}` },
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -26,6 +26,9 @@ async function withRunner(source, body, env = {}, modules, entry = "index.cjs") 
   try {
     let diagnostics = "";
     const results = new Map();
+    child.once("close", code => {
+      for (const resolve of results.values()) resolve({ exitCode: code, diagnostics });
+    });
     const hello = await new Promise((resolve, reject) => {
       let buf = Buffer.alloc(0);
       child.stderr.on("data", (chunk) => { diagnostics += chunk; });
@@ -61,8 +64,8 @@ async function withRunner(source, body, env = {}, modules, entry = "index.cjs") 
     const batch = (messages) => {
       const replies = [];
       const frames = messages.map((msg) => {
-        const invocationId = 'clock-' + results.size;
-        replies.push(new Promise((resolve) => results.set(invocationId, resolve)));
+        const invocationId = msg.invocationId ?? 'clock-' + results.size;
+        if (!results.has(invocationId)) replies.push(new Promise((resolve) => results.set(invocationId, resolve)));
         const frame = JSON.stringify({ ...msg, invocationId });
         return Buffer.byteLength(frame) + "\n" + frame;
       });
@@ -727,5 +730,115 @@ test("maxInstances resolves once per descriptor and ignores unsupported values",
     const byName = Object.fromEntries(manifest.functions.map(f=>[f.name,f.platformOptions?.maxInstances]));
     for (const name of ["endpoint","trigger","femuTrigger"]) assert.equal(byName[name],3);
     for (let i=0;i<7;i++) assert.equal(byName["skip"+i],i===6 ? 0 : undefined);
+  });
+});
+
+test("both runners ignore fractional CPU concurrency and keep siblings", async () => {
+  for (const runner of [RUNNER, fileURLToPath(new URL("../../../tools/runner-node/index.mjs", import.meta.url))]) {
+    await withRunner(`
+      for (const [name, cpu, availableMemoryMb, concurrency] of [
+        ["small", 0.5, 256, 5], ["legacy", "gcf_gen1", 1024, 5],
+        ["large", "gcf_gen1", 2048, 5], ["serial", 0.5, 256, 1], ["full", 1, 256, 5]
+      ]) {
+        exports[name] = (req, res) => res.end("ok");
+        exports[name].__endpoint = { platform: "gcfv2", httpsTrigger: {}, cpu, availableMemoryMb, concurrency };
+      }
+    `, async (manifest, call) => {
+      assert.deepEqual(manifest.functions.map(f => f.name).sort(), ["full", "large", "serial"]);
+      assert.deepEqual(manifest.ignored.map(f => f.name).sort(), ["legacy", "small"]);
+      for (const f of manifest.ignored) assert.match(f.reason, /concurrency requires at least one CPU/);
+      if (runner === RUNNER) assert.equal((await call("us-central1", "full")).body, "ok");
+    }, {}, undefined, "index.cjs", runner);
+  }
+});
+
+for (const dimension of ["count", "bytes"]) {
+  test("active invocation " + dimension + " rejection is recoverable", async () => {
+    // Scale the shared budget down inside this child so two frames exercise the real admission path.
+    const protocol = new URL("../../../tools/runner-node/protocol.mjs", import.meta.url);
+    await withRunner(`
+      import { InvocationBudget } from "${protocol.href}";
+      const budget = new InvocationBudget(${dimension === "count" ? "{maxCount: 1}" : "{maxBytes: 300}"});
+      InvocationBudget.prototype.reserve = InvocationBudget.prototype.reserve.bind(budget);
+      export async function tick(data) {
+        if (data.fail) throw Error("handler failed");
+      }
+      tick.__endpoint = { platform: "gcfv2", scheduleTrigger: { schedule: "* * * * *" } };
+    `, async (_, call, port, diagnostics, invoke, batch) => {
+      const msg = { type: "invoke", function: "tick", entryPoint: "tick", trigger: "schedule",
+        event: { data: { jobName: "界".repeat(20) } } };
+      const [first, rejected] = await batch([msg, msg]);
+      assert.equal(first.ok, true);
+      assert.deepEqual(rejected, { type: "result", invocationId: "clock-1", ok: false, error: "active invocation " + dimension });
+      assert.match((await invoke("tick", "schedule", { data: { fail: true } })).error, /handler failed/);
+      assert.equal((await invoke("tick", "schedule", msg.event)).ok, true);
+    }, {}, undefined, "index.mjs");
+  });
+}
+
+test("duplicate active invocation IDs close the protocol", async () => {
+  await withRunner(`
+    exports.tick = () => new Promise(() => {});
+    exports.tick.__endpoint = { platform: "gcfv2", scheduleTrigger: { schedule: "* * * * *" } };
+  `, async (_, call, port, diagnostics, invoke, batch) => {
+    const msg = { type: "invoke", invocationId: "same", function: "tick", entryPoint: "tick",
+      trigger: "schedule", event: { data: {} } };
+    const [exit] = await batch([msg, msg]);
+    assert.equal(exit.exitCode, 2);
+    assert.match(exit.diagnostics, /duplicate active invocation/);
+  });
+});
+
+test("CPU validation preserves default, serial and first-generation concurrency", async () => {
+  await withRunner(`
+    for (const [name, options] of Object.entries({
+      legacy: { platform: "gcfv1" }, explicit: { platform: "gcfv1", concurrency: 3, cpu: 0.5 },
+      small: { cpu: 0.5 }, full: {}, serial: { concurrency: 1, get cpu() { throw Error("unused"); } },
+      asyncCpu: { cpu: Promise.resolve(1) }, asyncMemory: { availableMemoryMb: Promise.resolve(256) }
+    })) {
+      exports[name] = () => {};
+      exports[name].__endpoint = { platform: "gcfv2", httpsTrigger: {} };
+      Object.defineProperties(exports[name].__endpoint, Object.getOwnPropertyDescriptors(options));
+    }
+  `, manifest => {
+    assert.deepEqual(Object.fromEntries(manifest.functions.map(f => [f.name, f.eventConcurrency])),
+      { legacy: 1, explicit: 3, small: 1, full: 80, serial: 1, asyncCpu: undefined, asyncMemory: 80 });
+  });
+});
+
+test("both metadata formats preserve invalid numeric timeouts for manifest validation", async () => {
+  await withRunner(`
+    class ResetValue { toJSON() { return null; } }
+    for (const [name, timeoutSeconds] of Object.entries({ reset: new ResetValue(), nan: NaN, inf: Infinity })) {
+      exports[name] = () => {};
+      exports[name].__endpoint = { platform: "gcfv2", httpsTrigger: {}, timeoutSeconds };
+    }
+    for (const [i, seconds] of [-1, 540.5, 3601.0, 4e3, 1e30].entries()) {
+      exports["ep" + i] = () => {};
+      exports["ep" + i].__endpoint = { platform: "gcfv2", httpsTrigger: {}, timeoutSeconds: seconds };
+      exports["tr" + i] = () => {};
+      exports["tr" + i].__trigger = { httpsTrigger: {}, timeout: seconds + "s" };
+    }
+  `, manifest => {
+    const values = Object.fromEntries(manifest.functions.map(f => [f.name, f.timeoutSeconds]));
+    assert.equal(values.reset, undefined);
+    assert.ok(values.nan < 0 && values.inf > 3600);
+    for (const [i, seconds] of [-1, 540.5, 3601.0, 4e3, 1e30].entries()) {
+      assert.equal(values["ep" + i], seconds);
+      assert.equal(values["tr" + i], seconds);
+    }
+  });
+});
+
+test("async memory only defers memory-derived CPU validation", async () => {
+  await withRunner(`
+    for (const [name, cpu] of Object.entries({ bad: 0.5, good: 1, derived: "gcf_gen1" })) {
+      exports[name] = () => {};
+      exports[name].__endpoint = { platform: "gcfv2", httpsTrigger: {}, cpu, concurrency: 5,
+        availableMemoryMb: Promise.resolve(256) };
+    }
+  `, manifest => {
+    assert.deepEqual(manifest.functions.map(f => f.name).sort(), ["derived", "good"]);
+    assert.deepEqual(manifest.ignored.map(f => f.name), ["bad"]);
   });
 });
