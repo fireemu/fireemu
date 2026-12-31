@@ -246,6 +246,12 @@ NodeとPythonのコードベースは、ソースの変更を自動的にリロ�
 
 Windowsでは、リロード用スナップショットは、ソースやローカルのシークレットファイルがコピーされる前に、保護されたDACLで作成されます。Fireemuはスナップショットディレクトリ、一時的な親ディレクトリ、祖先に安全でない権限やリパースポイントがないかを確認し、30秒以内に確認できない場合はスナップショットを拒否します。これにはWindows PowerShellが必要です。[トラブルシューティング](../../guides/troubleshooting/)を参照してください。
 
+## バックグラウンドイベントの並列数
+
+`functions.eventConcurrency`を`"configured"`に設定すると、各関数で宣言された並列数（`concurrency`）が尊重され、未宣言の関数は1イベントずつ実行されます。これがデフォルトです。`"production"`（`productionExact`でのデフォルト）では、未宣言の関数は1 CPU以上で最大80並列、1未満のCPUでは1並列で実行されます。`"serial"`を指定すると、通常のイベントは関数をまたいでFIFO順に1件ずつ配信されます。重複実行が有効なスケジュール関数は独自のポリシーに従います。
+
+`functions.maxGlobalConcurrency`が2以上の場合、エミュレータはスロットの4分の1（切り捨て、最低1）をHTTPおよびタスクキュー用に予約します。空でない`orderingKey`を持つPub/Subメッセージは、リトライやタイムアウト後も実行中の先行試行を含め、同一関数の先行メッセージが完了するまで待機します。
+
 ## プロセス分離(`functions.isolation`)
 
 本番ではすべての関数が専用のインスタンスで実行されます。
@@ -367,6 +373,7 @@ App Checkがオフの場合、上記のcallableチェックは実行されず、
 - **Remote Config。** ローカルのテンプレート管理でクライアントテンプレートを公開またはロールバックすると、2026-11-21に本番で記録した形のイベントがv1とv2のハンドラーに届きます。検証のみの要求と拒否された要求では何も届きません。サーバーテンプレートの公開ではイベントを配信しません（本番でも3回の記録で5分以内に配信されませんでした）。ローカルのインジェクションアクションは、引き続き呼び出し側が渡したメタデータを届けます。
 - **Storageアーカイブイベント。** バージョニングが有効になったバケット(`PATCH /storage/v1/b/{bucket}`に`{"versioning":{"enabled":true}}`)でのみ発火し、その形は記録されていません。
 - **`beforeEmailSent`。** `strict`でのみ実行されます。
+- **`beforeSmsSent`。** 検出はされますが、どちらのプロファイルでもまだローカル実行されません。
 - **SSRとFetch APIベースのWebフレームワーク（`req.rawBody`リプレイ）。** Cloud Functionsの`functions-framework`と同様に、Node Functionsランナーは`onRequest`を呼ぶ前に受信HTTPボディストリームを読み切って`req.rawBody`と`req.body`を埋めます。`req`ストリームを直接読むフレームワークやFetch `Request`アダプター（Next.js App RouterのServer Actions、Hono、SvelteKit、Astro、React Routerなど）は、`req.rawBody`からリクエストボディを構成してください。Hostingリライト経由での`X-Forwarded-Host`、`X-Forwarded-Proto`（`productionExact`での`http`/`https`の違い）、`__session` Cookieの転送については[モダンSSRとFetch APIベースのWebフレームワーク](../hosting/#modern-ssr-and-fetch-api-web-frameworks)を参照してください。
 
 ### 実行されないエクスポート

@@ -8,6 +8,8 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-31
+
 ### Added
 
 - **Per-Function Background Event Concurrency ([#249](https://github.com/fireemu/fireemu/issues/249))**: Background event triggers (Pub/Sub, Firestore, RTDB, Auth, Storage, Eventarc, Alerts) now respect per-function `concurrency` settings across Node.js and Python runners, with `orderingKey` serialization, HTTP/Task queue worker slot reservation, codebase `.secret.local` exclusive reload barriers, and configurable `functions.eventConcurrency` (`configured` / `production` / `serial`).
@@ -2607,7 +2609,8 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - The `strict` and `firebase` compatibility profiles, the Capability Manifest, and the Compatibility Contract pinned to firebase-tools 15.28.2.
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
-[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.5.0...HEAD
+[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.6.0...HEAD
+[1.6.0]: https://github.com/fireemu/fireemu/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/fireemu/fireemu/compare/v1.4.1...v1.5.0
 [1.4.1]: https://github.com/fireemu/fireemu/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/fireemu/fireemu/compare/v1.3.2...v1.4.0

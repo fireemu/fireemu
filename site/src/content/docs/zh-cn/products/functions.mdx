@@ -246,6 +246,12 @@ Node 和 Python 代码库会自动重新加载源代码变更。
 
 在 Windows 上，重新加载快照会在复制源文件或本地密钥文件之前以受保护的 DACL 创建。Fireemu 会检查快照目录、临时父目录及其祖先是否有不安全的权限或重解析点，如果无法在 30 秒内验证，则拒绝该快照。这需要 Windows PowerShell；参见[故障排除](../../guides/troubleshooting/)。
 
+## 后台事件并发
+
+将 `functions.eventConcurrency` 设为 `"configured"` 可遵循每个函数声明的并发度（`concurrency`），未声明并发度的函数一次只运行一个事件；这是默认行为。设为 `"production"`（`productionExact` 下的默认值）时，未声明的函数在完整 CPU 上最多允许 80 个并发事件，在小数 CPU 上为 1 个。设为 `"serial"` 时，普通事件会跨函数按 FIFO 顺序依次分发。启用了重叠执行的定时任务遵循各自策略。
+
+当 `functions.maxGlobalConcurrency` 至少为 2 时，模拟器会保留四分之一的槽位（向下取整，至少 1 个）供 HTTP 和任务队列使用。带有相同非空 `orderingKey` 的 Pub/Sub 消息会等待同一函数的较早尝试完成（包括重试以及超时后仍在运行的尝试）。
+
 ## 进程隔离（`functions.isolation`）
 
 生产环境在各自的实例中运行每个函数：
@@ -367,6 +373,7 @@ Fireemu 仍会加载并发现你的代码库，因此运行器会启动，代码
 - **Remote Config。** 通过本地模板管理发布或回滚客户端模板时，会向 v1 和 v2 处理程序投递 2026-11-21 在生产环境记录的事件形式；仅验证的请求和被拒绝的请求不投递任何事件。服务器模板的发布不投递事件（生产环境在三次记录中五分钟内也未投递）。本地注入操作仍会投递调用方提供的元数据。
 - **Storage 归档事件。** 它们只对启用了版本控制的存储桶触发（带 `{"versioning":{"enabled":true}}` 的 `PATCH /storage/v1/b/{bucket}`），其形式未经录制。
 - **`beforeEmailSent`。** 仅在 `strict` 下运行。
+- **`beforeSmsSent`。** 会被发现，但目前在两种配置文件下均不会在本地调用。
 - **SSR 与 Fetch API Web 框架（`req.rawBody` 回放）。** 与 Cloud Functions 的 `functions-framework` 相同，Node Functions 运行器会在调用 `onRequest` 之前读完传入的 HTTP 正文流以填充 `req.rawBody` 和 `req.body`。直接读取 `req` 流的框架与 Fetch `Request` 适配器（Next.js App Router / Server Actions、Hono、SvelteKit、Astro、React Router）应从 `req.rawBody` 构造请求正文。关于 Hosting 重写背后的 `X-Forwarded-Host`、`X-Forwarded-Proto`（`productionExact` 下 `http` 与 `https` 的差异）以及 `__session` cookie 转发，请参见[现代 SSR 与 Fetch API Web 框架](../hosting/#modern-ssr-and-fetch-api-web-frameworks)。
 
 ### 永远不会运行的导出

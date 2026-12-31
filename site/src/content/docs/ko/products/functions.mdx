@@ -246,6 +246,12 @@ Node 및 Python 코드베이스는 소스 변경을 자동으로 다시 불러�
 
 Windows에서는 소스 또는 로컬 시크릿 파일을 복사하기 전에 보호된 DACL로 리로드 스냅샷이 만들어집니다. Fireemu는 스냅샷 디렉터리, 임시 상위 디렉터리, 조상 디렉터리에 안전하지 않은 권한이나 재분석 지점(reparse point)이 있는지 확인하며, 30초 안에 검증할 수 없으면 스냅샷을 거부합니다. 이를 위해 Windows PowerShell이 필요합니다. [문제 해결](../../guides/troubleshooting/)을 참고하십시오.
 
+## 백그라운드 이벤트 동시성
+
+`functions.eventConcurrency`를 `"configured"`로 설정하면 각 함수에 선언된 동시성(`concurrency`)을 따르고, 선언되지 않은 함수는 한 번에 하나의 이벤트만 실행합니다. 이것이 기본값입니다. `"production"`(`productionExact`의 기본값)에서는 선언되지 않은 함수가 전체 CPU에서 최대 80개의 동시 이벤트를, 소수 CPU에서는 1개를 허용합니다. `"serial"`을 사용하면 일반 이벤트가 함수 전반에 걸쳐 FIFO 순서로 전달됩니다. 겹침 실행이 켜진 예약 함수는 자체 정책을 따릅니다.
+
+`functions.maxGlobalConcurrency`가 2 이상이면 에뮬레이터는 슬롯의 4분의 1(내림, 최소 1개)을 HTTP와 태스크 큐용으로 예약합니다. 비어 있지 않은 동일한 `orderingKey`를 가진 Pub/Sub 메시지는 재시도와 타임아웃 후에도 실행 중인 이전 시도를 포함해 같은 함수의 앞선 시도가 끝날 때까지 대기합니다.
+
 ## 프로세스 격리 (`functions.isolation`)
 
 프로덕션은 모든 함수를 각자의 인스턴스에서 실행합니다.
@@ -367,6 +373,7 @@ App Check가 꺼져 있으면 위의 callable 검사는 실행되지 않고 Bloc
 - **Remote Config.** 로컬 템플릿 관리로 클라이언트 템플릿을 게시하거나 롤백하면 2026-11-21에 프로덕션에서 기록한 형태의 이벤트가 v1 및 v2 핸들러에 전달됩니다. 검증 전용 요청과 거부된 요청은 아무것도 전달하지 않습니다. 서버 템플릿 게시는 이벤트를 전달하지 않습니다(프로덕션도 세 번의 기록에서 5분 안에 전달하지 않았습니다). 로컬 주입 액션은 계속 호출자가 제공한 메타데이터를 전달합니다.
 - **Storage 아카이브 이벤트.** 버전 관리를 켠 버킷(`PATCH /storage/v1/b/{bucket}`에 `{"versioning":{"enabled":true}}`)에 대해서만 발생하며, 그 형태는 기록되지 않았습니다.
 - **`beforeEmailSent`.** `strict`에서만 실행됩니다.
+- **`beforeSmsSent`.** 디스커버리는 되지만 두 프로필 모두에서 아직 로컬 호출되지 않습니다.
 - **SSR 및 Fetch API 웹 프레임워크(`req.rawBody` 재생).** Cloud Functions의 `functions-framework`와 마찬가지로 Node Functions 러너는 `onRequest`를 호출하기 전에 들어오는 HTTP 본문 스트림을 읽어 `req.rawBody`와 `req.body`를 채웁니다. `req` 스트림을 직접 읽는 프레임워크나 Fetch `Request` 어댑터(Next.js App Router / Server Actions, Hono, SvelteKit, Astro, React Router)는 `req.rawBody`로 요청 본문을 구성하십시오. Hosting rewrite 뒤의 `X-Forwarded-Host`, `X-Forwarded-Proto`(`productionExact`에서의 `http`/`https` 차이), `__session` 쿠키 전달은 [최신 SSR 및 Fetch API 웹 프레임워크](../hosting/#modern-ssr-and-fetch-api-web-frameworks)를 참고하십시오.
 
 ### 실행되지 않는 export
