@@ -1,6 +1,8 @@
+#define _XOPEN_SOURCE 700
 #define _POSIX_C_SOURCE 200809L
 #include "femu_version.h"
 #include "femu_cli_init.h"
+#include "femu_cli_gcp_import.h"
 #include "femu_cli_exec.h"
 #include "femu_firebase_json.h"
 #include "femu_firebase_json_decide.h"
@@ -1844,7 +1846,8 @@ static const char reference_jsonc[] =
   "}\n";
 
 typedef struct {
-  const char *profile, *firebase;
+  const char *profile, *firebase, *project, *bundle, *quota, *output;
+  bool write;
   bool force, reference;
   int interaction;
 } init_options;
@@ -1882,14 +1885,22 @@ static int argument_error(const char *arg, bool profile) {
 static int parse(init_options *o, int argc, char **argv) {
   for (int i = 2; i < argc; i++) {
     const char *arg = argv[i];
-    if (!strcmp(arg, "--profile") || !strcmp(arg, "--firebase-json")) {
-      const char **field = !strcmp(arg, "--profile") ? &o->profile : &o->firebase;
+    const char **field = !strcmp(arg, "--profile") ? &o->profile :
+                         !strcmp(arg, "--firebase-json") ? &o->firebase :
+                         !strcmp(arg, "--from-project") ? &o->project :
+                         !strcmp(arg, "--from-bundle") ? &o->bundle :
+                         !strcmp(arg, "--quota-project") ? &o->quota :
+                         !strcmp(arg, "--output") ? &o->output : NULL;
+    if (field) {
       uint32_t action = femu_init_assignment(*field != NULL, true, i + 1 < argc);
       if (action == FEMU_INIT_DUPLICATE) return error(2, "%s may be supplied only once", arg);
       if (action == FEMU_INIT_MISSING) return error(2, "%s needs a value", arg);
       *field = argv[++i];
       if (field == &o->profile && !femu_init_profile(false, !**field, !strcmp(*field, "strict"), !strcmp(*field, "emulator")))
         return argument_error(*field, true);
+    } else if (!strcmp(arg, "--write")) {
+      if (o->write) return error(2, "--write may be supplied only once");
+      o->write = true;
     } else if (!strcmp(arg, "--force") || !strcmp(arg, "--reference")) {
       bool *flag = !strcmp(arg, "--force") ? &o->force : &o->reference;
       if (femu_init_assignment(*flag, false, false) == FEMU_INIT_DUPLICATE) return error(2, "%s may be supplied only once", arg);
@@ -1901,6 +1912,8 @@ static int parse(init_options *o, int argc, char **argv) {
       return argument_error(arg, false);
     }
   }
+  if (!femu_init_import_options(o->project != NULL, o->bundle != NULL, o->quota != NULL, o->write, o->output != NULL, o->reference || o->interaction > 0))
+    return error(2, "use --from-project [--quota-project ID] or --from-bundle with at most one of --write and --output");
   return 0;
 }
 
@@ -2061,16 +2074,17 @@ static char *quoted_path(const char *s) {
   return out;
 }
 
-static int exists_error(const char *path, const char *quoted) {
+static int exists_error(const char *path, const char *quoted, bool partial) {
+  if (partial) return error(1, "partial import prevents overwriting existing file %s, even with --force", path);
   if (!quoted) return error(1, "cannot create %s: already exists", path);
   return error(1, "cannot create %s: already exists; to link it without overwriting custom settings, set top-level `firebaseJson = %s` before any [table] header (or replace an existing `firebaseJson` entry) in %s and verify with `fireemu up --plan` (or pass --force to overwrite)", path, quoted, path);
 }
 
-static int check(const char *path, bool force, const char *quoted, mode_t *mode) {
+static int check(const char *path, bool force, const char *quoted, bool partial, mode_t *mode) {
   struct stat st;
   if (lstat(path, &st)) return errno == ENOENT ? 0 : io_error("inspect", path);
   uint32_t target = femu_init_target(force, S_ISLNK(st.st_mode), S_ISREG(st.st_mode));
-  if (target == FEMU_INIT_EXISTS) return exists_error(path, quoted);
+  if (target == FEMU_INIT_EXISTS) return exists_error(path, quoted, partial);
   if (target == FEMU_INIT_LINK) return error(1, "%s is a symbolic link and will not be replaced", path);
   if (target == FEMU_INIT_NOT_FILE) return error(1, "%s is not a regular file", path);
   if (mode) *mode = st.st_mode & 07777;
@@ -2078,15 +2092,25 @@ static int check(const char *path, bool force, const char *quoted, mode_t *mode)
 }
 
 /* Publish a completed sibling with link for exclusive creation or rename for replacement. */
-static int publish(const char *path, const char *data, bool force, const char *quoted) {
+static int publish(const char *path, const char *data, bool force, const char *quoted, bool partial) {
+  if (partial) force = false;
   mode_t mode = (mode_t)-1;
-  if (check(path, force, quoted, &mode)) return 1;
+  if (check(path, force, quoted, partial, &mode)) return 1;
   static unsigned sequence;
-  const char *name = strrchr(path, '/') + 1;
-  char tmp[96];
-  snprintf(tmp, sizeof tmp, ".%s.%ld.%u.tmp", name, (long)getpid(), sequence++);
+  const char *slash = strrchr(path, '/');
+#ifdef _WIN32
+  const char *backslash = strrchr(path, '\\');
+  if (backslash && (!slash || backslash > slash)) slash = backslash;
+#endif
+  const char *name = slash ? slash + 1 : path;
+  size_t cap = femu_cli_reserve_size(strlen(path), 96U, SIZE_MAX);
+  char *tmp = cap ? malloc(cap) : NULL;
+  if (!tmp) return error(1, "out of memory");
+  size_t dir = (size_t)(name - path);
+  memcpy(tmp, path, dir);
+  snprintf(tmp + dir, cap - dir, ".fireemu.%ld.%u.tmp", (long)getpid(), sequence++);
   int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0666);
-  if (fd < 0) return io_error("create", tmp);
+  if (fd < 0) { int failure = io_error("create", tmp); free(tmp); return failure; }
   int rc = 0;
   size_t left = strlen(data);
   while (left) {
@@ -2103,18 +2127,87 @@ static int publish(const char *path, const char *data, bool force, const char *q
   uint32_t operation = femu_init_publication(rc != 0, force);
   if (operation == FEMU_INIT_RENAME && rename(tmp, path)) rc = io_error("replace", path);
   if (operation == FEMU_INIT_EXCLUSIVE && link(tmp, path))
-    rc = errno == EEXIST ? exists_error(path, quoted) : io_error("create", path);
-  if ((rc || operation == FEMU_INIT_EXCLUSIVE) && unlink(tmp)) return io_error("remove", tmp);
+    rc = errno == EEXIST ? exists_error(path, quoted, partial) : io_error("create", path);
+  if ((rc || operation == FEMU_INIT_EXCLUSIVE) && unlink(tmp)) rc = io_error("remove", tmp);
+  free(tmp);
   return rc;
 }
 
 static char *join(const char *cwd, const char *name) {
-  if (*name == '/') return strdup(name);
+  if (femu_init_absolute(name[0], name[0] ? name[1] : 0, name[0] && name[1] ? name[2] : 0))
+    return strdup(name);
   size_t size = femu_cli_join_capacity(strlen(cwd), strlen(name), SIZE_MAX);
   if (!size) return NULL;
   char *path = malloc(size);
-  if (path) snprintf(path, size, "%s%s%s", cwd, strcmp(cwd, "/") ? "/" : "", name);
+  size_t n = strlen(cwd);
+#ifdef _WIN32
+  const char *seps = "/\\";
+#else
+  const char *seps = "/";
+#endif
+  if (path) snprintf(path, size, "%s%s%s", cwd, n && strchr(seps, cwd[n - 1]) ? "" : "/", name);
   return path;
+}
+
+static int suggest(const init_options *o) {
+  if (o->output) {
+    const char *suffix = strrchr(o->output, '.');
+    if (!suffix || strcmp(suffix, ".toml")) return error(2, "--output must end with .toml");
+  }
+  char *quoted = NULL;
+  if ((o->output && !femu_gcp_text((const uint8_t *)o->output, strlen(o->output))) ||
+      (o->firebase && !femu_gcp_text((const uint8_t *)o->firebase, strlen(o->firebase))))
+    return error(1, "invalid control character or UTF-8 in path");
+  const char *target = o->write ? "fireemu.toml" : o->output;
+#ifdef _WIN32
+  const char *seps = "/\\";
+#else
+  const char *seps = "/";
+#endif
+  if (target) {
+    const char *base = target;
+    for (const char *sep; (sep = strpbrk(base, seps)); ) base = sep + 1;
+    if (!strcmp(base, "fireemu.toml")) {
+      char *json = strdup(target);
+      if (!json) return error(1, "out of memory");
+      memcpy(json + (base - target), "fireemu.json", sizeof "fireemu.json");
+      struct stat st;
+      int rc = 0;
+      if (!lstat(json, &st))
+        rc = error(1, "fireemu.json already exists; keep using it or remove it before creating fireemu.toml");
+      else if (errno != ENOENT) rc = io_error("inspect", json);
+      free(json);
+      if (rc) return rc;
+    }
+  }
+  if (o->firebase) {
+    if (validate(o->firebase)) return 1;
+    /* A relative firebaseJson is resolved beside the target, not beside the invoking shell. */
+    char *absolute = o->output && strpbrk(o->output, seps) ? realpath(o->firebase, NULL) : NULL;
+    if (absolute && !femu_gcp_text((const uint8_t *)absolute, strlen(absolute))) {
+      free(absolute);
+      return error(1, "invalid resolved firebase.json path");
+    }
+    quoted = quoted_path(absolute ? absolute : o->firebase);
+    free(absolute);
+    if (!quoted) return error(1, "out of memory");
+  }
+  bool partial = false;
+  char *document = femu_cli_gcp_import(o->project, o->bundle, o->quota, o->profile ? o->profile : "strict", quoted, o->firebase ? o->firebase : o->output, &partial);
+  int rc = 1;
+  if (document && (o->write || o->output)) {
+    char *cwd = getcwd(NULL, 0);
+    char *dest = cwd ? join(cwd, o->output ? o->output : "fireemu.toml") : NULL;
+    if (dest && femu_gcp_text((const uint8_t *)dest, strlen(dest))) rc = publish(dest, document, o->force, quoted, partial);
+    else error(1, "cannot resolve destination");
+    free(dest);
+    free(cwd);
+  } else if (document) {
+    rc = fputs(document, stdout) == EOF || fflush(stdout) ? io_error("write", "stdout") : 0;
+  }
+  free(document);
+  free(quoted);
+  return rc;
 }
 
 int femu_cli_init(int argc, char **argv) {
@@ -2122,6 +2215,7 @@ int femu_cli_init(int argc, char **argv) {
   init_options o = {0};
   int rc = parse(&o, argc, argv);
   if (rc) return rc;
+  if (o.project || o.bundle) return suggest(&o);
   char *cwd = getcwd(NULL, 0);
   if (!cwd) return io_error("resolve", "the working directory");
   bool json = regular("fireemu.json");
@@ -2164,16 +2258,16 @@ int femu_cli_init(int argc, char **argv) {
       quoted = quoted_path(o.firebase);
       if (!quoted) goto oom;
     }
-    if (check(dest, o.force, quoted, NULL) || (o.reference && check(ref, o.force, NULL, NULL))) goto done;
+    if (check(dest, o.force, quoted, false, NULL) || (o.reference && check(ref, o.force, NULL, false, NULL))) goto done;
     size_t size = femu_cli_reserve_size(quoted ? strlen(quoted) : 0U, 512U + sizeof(FEMU_SCHEMA_REF), SIZE_MAX);
     if (!size) goto oom;
     document = malloc(size);
     if (!document) goto oom;
     snprintf(document, size, "#:schema " FEMU_INIT_SCHEMA_URL "\nschemaVersion = 1\nprofile = \"%s\"\n%s%s%sfirestore.apiMode = \"native\"\nfirestore.edition = \"standard\"\n",
              o.profile ? o.profile : "strict", quoted ? "firebaseJson = " : "", quoted ? quoted : "", quoted ? "\n" : "");
-    if (publish(dest, document, o.force, quoted)) goto done;
+    if (publish(dest, document, o.force, quoted, false)) goto done;
     if (o.reference) {
-      if (publish(ref, json ? reference_jsonc : reference_toml, o.force, NULL)) goto done;
+      if (publish(ref, json ? reference_jsonc : reference_toml, o.force, NULL, false)) goto done;
       printf("created %s\n", ref);
     }
     printf("created %s\n", dest);
@@ -2185,7 +2279,7 @@ int femu_cli_init(int argc, char **argv) {
       goto done;
     }
   } else if (o.reference) {
-    if (publish(ref, json ? reference_jsonc : reference_toml, o.force, NULL)) goto done;
+    if (publish(ref, json ? reference_jsonc : reference_toml, o.force, NULL, false)) goto done;
     printf("created %s\n", ref);
   }
   char *plan[] = {argv[0], "up", "--plan", NULL};

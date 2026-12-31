@@ -50,6 +50,12 @@ static const char init_page[] =
   "        Ask for the missing choices. Default: only when stdin and stdout are terminals.\n"
   "  --yes, --no-interactive\n"
   "        Never ask; use the defaults for what is not given.\n"
+  "  --from-project <project-id> [--quota-project <project-id>]\n"
+  "        Suggest TOML on stdout using read-only HTTPS GETs. Quota defaults to GOOGLE_CLOUD_QUOTA_PROJECT or the source project. Use FIREEMU_GCP_ACCESS_TOKEN, gcloud auth application-default login (or GOOGLE_APPLICATION_CREDENTIALS), or gcloud auth login.\n"
+  "  --from-bundle <path>\n"
+  "        Suggest TOML on stdout from a local JSON bundle without authentication or network access.\n"
+  "  --write | --output <path>\n"
+  "        Save the suggestion to fireemu.toml or a chosen path instead. Partial failures prevent replacement even with --force. Review skipped settings and supply secrets locally.\n"
   "  --force\n"
   "        Replace existing output files. Default: an existing file is an error.\n"
   "  -h, --help\n"
@@ -404,7 +410,7 @@ typedef struct {
 } topic_t;
 
 static const topic_t topics[] = {
-  {"init", init_page, {"--profile", "--firebase-json", NULL}},
+  {"init", init_page, {"--profile", "--firebase-json", "--from-project", "--from-bundle", "--output", "--quota-project", NULL}},
   {"up", up_page, {"-c", "--token", "--account", "--profile", "--config", "--firebase-json", "-P", "--project", "--only", "--firestore-port", "--http-port", "--auth-port", "--storage-port", "--functions-port", "--hosting-port", "--eventarc-port", "--tasks-port", "--pubsub-port", "--database-port", "--functions", "--ui-port", "--hub-port", "--logging-port", "--log-verbosity", "--import", "--allow-inherited-emulator-env", "--ready-file", "--seed", "--seed-ready-file", "--clock-start", NULL}},
   {"exec", exec_page, {"-c", "--token", "--account", "--profile", "--config", "--firebase-json", "-P", "--project", "--only", "--firestore-port", "--http-port", "--auth-port", "--storage-port", "--functions-port", "--hosting-port", "--eventarc-port", "--tasks-port", "--pubsub-port", "--database-port", "--functions", "--ui-port", "--hub-port", "--logging-port", "--log-verbosity", "--import", "--allow-inherited-emulator-env", "--ready-file", "--seed", "--seed-ready-file", "--clock-start", "--dump-on-failure", NULL}},
   {"env", env_page, {"-P", "--project", NULL}},

@@ -33221,7 +33221,9 @@ void test_google_json(void);
    those. `FEMU_TEST_LIST_SUITES=1` prints the names (scripts/check-test-suites.sh checks the files cover each once). */
 #include "test_logging_emulator.c"
 #include "test_public_entrypoints.inc"
+#include "test_cli_gcp.inc"
 #define FEMU_TEST_SUITES(X) \
+  X(test_cli_gcp) \
   X(test_public_grpc_frames) \
   X(test_public_storage_bindings) \
   X(test_public_await_projects) \

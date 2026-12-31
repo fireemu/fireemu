@@ -43,3 +43,4 @@ test_public_await_projects
 test_public_firestore_values
 test_public_remote_event_ids
 test_public_task_release
+test_cli_gcp
