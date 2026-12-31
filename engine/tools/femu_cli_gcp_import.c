@@ -41,7 +41,7 @@ static const struct { const char *key, *url; } endpoints[COUNT] = {
 enum { BODY_LIMIT = 16 * 1024 * 1024, TOKEN_LIMIT = 8192 };
 typedef struct {
   femu_arena_t arena;
-  const Json *data[COUNT];
+  const Json *bundle, *data[COUNT];
   unsigned status[COUNT];
   const char *id, *local_path;
   const Json *pages[COUNT][10];
@@ -101,6 +101,7 @@ static bool read_bundle(Import *ctx, const char *path) {
   fclose(in);
   const Json *root = ok ? parse_object(ctx, buf, n) : NULL;
   if (!root) return false;
+  ctx->bundle = root;
   ctx->id = str(ctx, get(root, "projectId"));
   const Json *statuses = get(root, "statuses");
   for (size_t i = 0; i < COUNT; i++) {
@@ -421,16 +422,13 @@ static void auth_settings(Import *ctx, FILE *out) {
     }
   }
   const Json *blocking = get(a, "blockingFunctions"), *triggers = get(blocking, "triggers");
-  if (blocking) {
+  if (blocking && blocking->kind == FEMU_JSON_OBJECT && blocking->u.object_val.count) {
     fputs("# Configure a local Functions runtime before enabling auth.blockingFunctions.\n", out);
     const char *events[] = {"beforeCreate", "beforeSignIn"};
-    for (unsigned i = 0; i < 2; i++) {
+    for (size_t i = 0; i < sizeof events / sizeof *events; i++) {
       const Json *trigger = get(triggers, events[i]);
-      if (!trigger) continue;
-      const char *fn = str(ctx, get(trigger, "function")), *uri = str(ctx, get(trigger, "functionUri"));
-      if (!*fn && strstr(uri, ".cloudfunctions.net/")) fn = strrchr(uri, '/') + 1;
-      if (!*fn || fn[strspn(fn, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")]) fn = "localFunction";
-      fprintf(out, "# auth.blockingFunctions.triggers.%s.function = \"%s\"\n", events[i], fn);
+      if (!trigger || trigger->kind != FEMU_JSON_OBJECT || !trigger->u.object_val.count) continue;
+      fprintf(out, "# auth.blockingFunctions.triggers.%s.function = \"localFunction\"\n", events[i]);
     }
   }
 }
@@ -764,6 +762,78 @@ static char *render(Import *ctx, const char *profile, const char *firebase) {
   if (femu_gcp_secret_key(ctx->data[OIDC] || get(auth, "apiKey") || get(auth, "clientSecret"),
                           ctx->data[SAML] != NULL, get(get(get(auth,"signIn"),"phoneNumber"),"testPhoneNumbers") != NULL))
     fputs("# clientSecret, certificates and test phone numbers omitted for security. Configure locally if needed.\n", out);
+  if (ctx->bundle) {
+    unsigned shown = 0;
+    for (size_t i = 0; i < ctx->bundle->u.object_val.count; ++i) {
+      femu_slice_t key = ctx->bundle->u.object_val.members[i].key;
+      if (femu_slice_eq(key, femu_slice_from_cstr("projectId")) ||
+          femu_slice_eq(key, femu_slice_from_cstr("statuses"))) continue;
+      size_t j = 0;
+      while (j < COUNT && !femu_slice_eq(key, femu_slice_from_cstr(endpoints[j].key))) ++j;
+      if (j < COUNT) continue;
+      if (shown == 16) {
+        fputs("# note: additional unsupported bundle sections omitted\n", out);
+        fputs("note: additional unsupported bundle sections omitted\n", stderr);
+        break;
+      }
+      ++shown;
+      static const char *const public_sections[] = {
+        "pubsubTopics", "pubsubSubscriptions", "pubsubSchemas", "firestoreIndexes", "remoteConfig",
+        "rtdbRules", "storageRules", "hostingSites", "functions", "eventarcChannels",
+        "cloudTasksQueues", "firestoreRules", "rtdbInstances", "extensions"
+      };
+      const char *name = "[redacted]";
+      for (size_t k = 0; k < sizeof public_sections / sizeof *public_sections; ++k) {
+        if (femu_slice_eq(key, femu_slice_from_cstr(public_sections[k]))) {
+          name = public_sections[k];
+          break;
+        }
+      }
+      fprintf(out, "# note: unsupported bundle section omitted: %s\n", name);
+      fprintf(stderr, "note: omitted unsupported bundle section: %s\n", name);
+    }
+  }
+
+  static const struct { const char *name, *hint; } auth_fields[] = {
+    {"smsRegionConfig", ""},
+    {"blockingFunctions", " Configure the Functions source in firebase.json and auth.blockingFunctions in fireemu.toml."},
+    {"quota", " Configure auth.quota.signUpQuotaConfig in fireemu.toml."}
+  };
+  for (size_t i = 0; i < sizeof auth_fields / sizeof *auth_fields; ++i) {
+    const Json *value = get(auth, auth_fields[i].name);
+    if (!value || value->kind != FEMU_JSON_OBJECT || !value->u.object_val.count) continue;
+    fprintf(out, "# note: authConfig.%s is not automatically written to fireemu.toml.%s\n", auth_fields[i].name, auth_fields[i].hint);
+    fprintf(stderr, "note: authConfig.%s is not automatically written to fireemu.toml.%s\n", auth_fields[i].name, auth_fields[i].hint);
+  }
+
+  static const char *const storage_fields[] = {
+    "defaultEventBasedHold", "iamConfiguration.uniformBucketLevelAccess", "retentionPolicy",
+    "versioning", "autoclass", "lifecycle.rule"
+  };
+  bool present[sizeof storage_fields / sizeof *storage_fields] = {false};
+  PAGES(STORAGE) EACH(bucket, get(ctx->pages[STORAGE][page], "items")) {
+    const Json *iam = get(bucket, "iamConfiguration");
+    const struct { const Json *value; bool *seen; } flags[] = {
+      {get(bucket, "defaultEventBasedHold"), &present[0]},
+      {get(get(iam, "uniformBucketLevelAccess"), "enabled"), &present[1]},
+      {get(get(iam, "bucketPolicyOnly"), "enabled"), &present[1]},
+      {get(get(bucket, "versioning"), "enabled"), &present[3]},
+      {get(get(bucket, "autoclass"), "enabled"), &present[4]}
+    };
+    for (size_t i = 0; i < sizeof flags / sizeof *flags; ++i) {
+      const Json *flag = flags[i].value;
+      if (flag && flag->kind == FEMU_JSON_BOOL && flag->u.bool_val) *flags[i].seen = true;
+    }
+    const Json *policy = get(bucket, "retentionPolicy"), *rules = get(get(bucket, "lifecycle"), "rule");
+    present[2] |= policy && policy->kind == FEMU_JSON_OBJECT && policy->u.object_val.count;
+    present[5] |= rules && rules->kind == FEMU_JSON_ARRAY && rules->u.array_val.count;
+  }
+  for (size_t i = 0; i < sizeof storage_fields / sizeof *storage_fields; ++i) {
+    if (!present[i]) continue;
+    const char *hint = !strcmp(storage_fields[i], "autoclass") ? "" : " Configure via the Storage API.";
+    fprintf(out, "# note: storageBuckets.%s is not automatically written to fireemu.toml.%s\n", storage_fields[i], hint);
+    fprintf(stderr, "note: storageBuckets.%s is not automatically written to fireemu.toml.%s\n", storage_fields[i], hint);
+  }
   unsigned loaded = 0, unauthorized = 0, attempted = 0;
   for (int i = 0; i < COUNT; i++) {
     unsigned code = ctx->status[i];

@@ -56,6 +56,7 @@ class Suggest(unittest.TestCase):
         p = subprocess.run([CLI, *args], cwd=self.root, env=self.env, capture_output=True, text=True, timeout=10)
         self.assertEqual(p.returncode == 0, ok, (p.stdout, p.stderr))
         self.assertNotIn(SECRET, p.stdout + p.stderr)
+        self.assertNotIn("firebase.toml", p.stdout + p.stderr)
         return p
 
     def bundle(self, obj, *args, ok=True):
@@ -67,13 +68,124 @@ class Suggest(unittest.TestCase):
         (self.root / "generated.toml").write_text(text)
         self.cli("up", "--plan", "--config", "generated.toml")
 
+    def test_section_names(self):
+        public = ["pubsubTopics", "pubsubSubscriptions", "pubsubSchemas", "firestoreIndexes", "remoteConfig",
+                  "rtdbRules", "storageRules", "hostingSites", "functions", "eventarcChannels",
+                  "cloudTasksQueues", "firestoreRules", "rtdbInstances", "extensions"]
+        private = [SECRET, "AIzaSyFakeKeyName12345678901234567890", "pubsubTopics\0" + SECRET]
+        data = dict.fromkeys(public, SECRET)
+        data["projectId"] = PROJECT
+        data["authConfig"] = {}
+        preview = self.bundle(data)
+        for output in (preview.stdout, preview.stderr):
+            self.assertNotIn(SECRET, output)
+            for key in public:
+                self.assertIn(": " + key + "\n", output)
+        redacted_data = dict.fromkeys(private, SECRET)
+        redacted_data["projectId"] = PROJECT
+        redacted_data["authConfig"] = {}
+        preview_r = self.bundle(redacted_data)
+        written = self.bundle(redacted_data, "--write")
+        self.assertEqual(written.stdout, "")
+        for output in (preview_r.stdout, preview_r.stderr, written.stderr, self.dest.read_text()):
+            for key in private:
+                self.assertNotIn(key, output)
+            self.assertEqual(output.count("[redacted]"), 3)
+
+    def test_trigger_examples(self):
+        configurable = ["beforeCreate", "beforeSignIn"]
+        unsupported = ["beforeSendEmail", "beforeSendSms"]
+        for value in (None, False, SECRET, [], {}, {"functionUri": SECRET}):
+            triggers = dict.fromkeys(configurable + unsupported, value)
+            p = self.bundle(dict(projectId=PROJECT, authConfig=dict(blockingFunctions=dict(triggers=triggers))))
+            for event in configurable:
+                example = f'# auth.blockingFunctions.triggers.{event}.function = "localFunction"'
+                self.assertEqual(p.stdout.count(example), int(bool(value) and isinstance(value, dict)), value)
+            for event in unsupported:
+                self.assertNotIn(f"auth.blockingFunctions.triggers.{event}.function", p.stdout)
+            if bool(value) and isinstance(value, dict):
+                uncommented = p.stdout.replace("# auth.blockingFunctions.triggers.", "auth.blockingFunctions.triggers.")
+                self.plan(uncommented)
+
+    def test_storage_hints(self):
+        enabled = dict(enabled=True)
+        for field, value in [("defaultEventBasedHold", True), ("iamConfiguration", dict(uniformBucketLevelAccess=enabled)),
+                             ("retentionPolicy", dict(retentionPeriod="60")), ("versioning", enabled),
+                             ("autoclass", enabled), ("lifecycle", dict(rule=[{}]))]:
+            bucket = {"name": "bucket-one", field: value}
+            p = self.bundle(dict(projectId=PROJECT, storageBuckets=dict(items=[bucket])))
+            for output in (p.stdout, p.stderr):
+                self.assertIn("storageBuckets." + field, output)
+                self.assertEqual(output.count("Configure via the Storage API."), int(field != "autoclass"), field)
+
+    def test_omissions(self):
+        sections = ["pubsubTopics", "pubsubSchemas", "firestoreIndexes", "remoteConfig"]
+        auth_fields = ["smsRegionConfig", "blockingFunctions", "quota"]
+        storage_fields = ["defaultEventBasedHold", "uniformBucketLevelAccess", "retentionPolicy",
+                          "versioning", "autoclass", "lifecycle.rule"]
+        for safe, auth, storage in [(True, True, True), (False, False, False), (True, False, False),
+                                    (False, True, False), (False, False, True)]:
+            data = dict(projectId=PROJECT, statuses={}, appCheckServices=dict(services=[]), authConfig={k: {"value": SECRET} if auth else {} for k in auth_fields})
+            if auth:
+                data["authConfig"]["blockingFunctions"] = dict(triggers=dict(beforeCreate=dict(function=SECRET)))
+            keys = sections if safe else ["bad\n" + SECRET, "bad\0key", "a" * 65, "token=" + SECRET, ""]
+            data.update({key: SECRET for key in keys})
+            enabled = dict(enabled=storage)
+            bucket = dict(defaultEventBasedHold=storage, iamConfiguration=dict(uniformBucketLevelAccess=enabled),
+                          retentionPolicy={"value": SECRET} if storage else {}, versioning=enabled,
+                          autoclass=enabled, lifecycle=dict(rule=[SECRET] if storage else []))
+            data["storageBuckets"] = dict(items=[dict(bucket, name=name) for name in ("bucket-one", "bucket-two")])
+            p = self.bundle(data)
+            self.plan(p.stdout)
+            for output in (p.stderr, p.stdout):
+                notes = "\n".join(line for line in output.splitlines() if line.startswith("# note:" if output == p.stdout else "note:"))
+                self.assertEqual(notes.count("unsupported bundle section"), len(keys))
+                self.assertEqual(notes.count("[redacted]"), 0 if safe else len(keys))
+                self.assertEqual(notes.count("Storage API"), 5 if storage else 0)
+                self.assertEqual(notes.count("Configure the Functions source in firebase.json and auth.blockingFunctions in fireemu.toml."), int(auth))
+                self.assertEqual(output.count("Configure a local Functions runtime"), int(auth and output == p.stdout))
+                for key in sections if safe else ["[redacted]"]:
+                    self.assertIn(key, notes)
+                self.assertNotIn("bad", output)
+                self.assertNotIn("a" * 65, output)
+                for fields, active in ((auth_fields, auth), (storage_fields, storage)):
+                    for field in fields:
+                        self.assertEqual(notes.count(field + " is not automatically"), int(active), notes)
+        malformed = dict(name="bucket-one", retentionPolicy=[SECRET], lifecycle=dict(rule={"value": SECRET}),
+                         versioning=dict(enabled="true"), defaultEventBasedHold=1)
+        p = self.bundle(dict(projectId=PROJECT, authConfig=dict(blockingFunctions=[SECRET], quota=[SECRET]),
+                             storageBuckets=dict(items=[malformed])))
+        for output in (p.stderr, p.stdout):
+            self.assertNotIn("note:", output)
+            self.assertNotIn("Configure a local Functions runtime", output)
+        p = self.bundle(dict(projectId=PROJECT, authConfig=dict(quota={"value": SECRET})))
+        for output in (p.stderr, p.stdout):
+            self.assertIn("authConfig.quota", output)
+            self.assertIn("Configure auth.quota.signUpQuotaConfig in fireemu.toml.", output)
+            self.assertNotIn("blockingFunctions", output)
+        alias = dict(name="bucket-two", iamConfiguration=dict(bucketPolicyOnly=dict(enabled=True)))
+        data = dict(projectId=PROJECT, storageBuckets=dict(items=[dict(name="bucket-one"), alias]))
+        data.update({f"extra{i:02d}": SECRET for i in range(18)})
+        p = self.bundle(data)
+        for output in (p.stderr, p.stdout):
+            self.assertIn("uniformBucketLevelAccess", output)
+            self.assertEqual(output.count("Storage API"), 1)
+            self.assertEqual(output.count("[redacted]"), 16)
+            self.assertNotIn("extra15", output)
+            self.assertNotIn("extra16", output)
+            self.assertEqual(output.count("additional"), 1)
+
     def test_full(self):
         text = self.bundle(full()).stdout
         self.assertFalse(self.dest.exists())
+        self.assertEqual(text.count("unsupported bundle section"), 1)
+        self.assertNotIn("projectMeta", text)
+        self.assertIn("[redacted]", text)
+        self.assertNotIn("checkUser", text)
         self.plan(text)
         for part in ('auth.authorizedDomains', 'email.enabled = true', 'anonymous.enabled = true', 'phoneNumber.enabled = true',
                      'allowDuplicateEmails = false', 'disabledUserSignup = true', 'allowTenants = true', 'adjacentIntervals = 3',
-                     'PHONE_SMS', 'minLength = 9', 'requireNumeric = true', 'requireUppercase = true', '# auth.blockingFunctions.triggers.beforeCreate.function = "checkUser"',
+                     'PHONE_SMS', 'minLength = 9', 'requireNumeric = true', 'requireUppercase = true', '# auth.blockingFunctions.triggers.beforeCreate.function = "localFunction"',
                      '[[auth.providers.oidc]]', 'oidc.local', '# [[auth.providers.saml]]', 'saml.local', 'tenant-one',
                      '"enterprise"', '"native"', '"us-central1"', 'defaultBucket = "both"', '[[storage.cors.',
                      'maxAgeSeconds = 60', 'appCheck.enabled = true', 'services.auth = "enforced"', 'services.storage = "unenforced"',
@@ -280,7 +392,7 @@ while read -r line; do echo "$line" >> headers; done
 for url do :; done
 echo "$url" >> urls
 case "$url" in
-  *pageToken=a%26%23%5B) echo '{"items":[{"name":"second-bucket"}],"nextPageToken":"a&#["}' ;;
+  *pageToken=a%26%23%5B) echo '{"items":[{"name":"second-bucket","versioning":{"enabled":true}}],"nextPageToken":"a&#["}' ;;
   *storage/v1/b*) echo '{"items":[{"name":"first-bucket"}],"nextPageToken":"a&#["}' ;;
   *) echo '{}' ;;
 esac
@@ -288,6 +400,8 @@ printf 200''')
         p = self.cli("init", "--from-project", PROJECT)
         for value in ("first-bucket", "second-bucket", "pagination cycle"):
             self.assertIn(value, p.stdout)
+        for output in (p.stdout, p.stderr):
+            self.assertIn("storageBuckets.versioning", output)
         self.assertIn("quota-project", (self.root / "headers").read_text())
         self.assertEqual(len((self.root / "urls").read_text().splitlines()), 8)
         self.assertFalse((self.root / "shim").exists())
@@ -462,6 +576,7 @@ printf 200''')
     def test_live_matches_bundle(self):
         data = full()
         data["statuses"] = {"storageBuckets": 403, "projectMeta": 404}
+        data.pop("projectMeta")
         offline = self.bundle(data)
         lines = ["#!/bin/sh", 'while read -r line; do :; done', 'for url do :; done', 'case "$url" in']
         for suffix, key in zip(("config", "oauthIdpConfigs", "inboundSamlConfigs", "tenants", "databases",
@@ -473,7 +588,9 @@ printf 200''')
         curl.write_text("\n".join(lines) + "\n")
         curl.chmod(0o700)
         self.env["FIREEMU_GCP_ACCESS_TOKEN"] = "fake"
-        self.assertEqual(self.cli("init", "--from-project", PROJECT).stdout, offline.stdout)
+        live = self.cli("init", "--from-project", PROJECT)
+        self.assertIn("authConfig.blockingFunctions", live.stderr)
+        self.assertEqual(live.stdout, offline.stdout)
         curl.write_text("#!/bin/sh\necho '{}'; printf 401\n")
         self.assertIn("401", self.cli("init", "--from-project", PROJECT, ok=False).stderr)
         curl.unlink()
