@@ -8,6 +8,19 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+### Added
+
+- **Read-Only GCP/Firebase Config Suggestion (`fireemu init --from-project <project-id>`)**: Added `fireemu init --from-project <project-id>` (plus `--from-bundle <json>`, `--write`, `--output <path>`, and `--quota-project`) to inspect a live GCP/Firebase project over Read-Only HTTPS GET APIs using existing `gcloud` ADC/`gcloud auth login`/`GOOGLE_APPLICATION_CREDENTIALS`/`FIREEMU_GCP_ACCESS_TOKEN` credentials and suggest a validated, secret-redacted `fireemu.toml`. Defaults to dry-run stdout output without modifying existing files, handles partial/permission failures safely, and emits explicit disabled flags for ProtoJSON-omitted Auth settings.
+- **Remote Config `remoteconfig.template` Autoload & Client `:fetch` Conditions**: Automatically loads `remoteconfig.template` from `firebase.json` as initial version 1 without firing Functions triggers (restored on reset, independent of `--only firestore`), and evaluates client `:fetch` condition expressions (`true`/`false`, `device.country`, `device.language`, `app.id`, `app.version`, `app.build` including Apple dotted builds, `dateTime`/virtual clock, dot methods including `.matches` via RE2, and logical operators) with one-time stderr diagnostics for unsupported expressions.
+- **Cross-Service Strict Migration Diagnostics & 6-Locale Troubleshooting Guide**: Added one-time stderr `note:` migration hints across Pub/Sub, Auth, Storage, and RTDB (with zero HTTP/gRPC response changes), cross-service refusal summaries in `fireemu exec` (with C11 atomic Test World rollup), official-Emulator migration advisories in `fireemu doctor`, and a reverse-lookup migration troubleshooting guide across all 6 site locales.
+- **Functions `timeoutSeconds` Per-Trigger-Type Limits**: Enforces Gen1 (540s) and Gen2 (HTTP/callable/blocking 3600s, schedule/tasks 1800s, background/eventarc 540s) `timeoutSeconds` bounds (rejecting out-of-range values under `strict`, warning and clamping under `emulator`), while keeping Blocking Auth's 7s runtime wait deadline separate from config validation.
+
+### Fixed
+
+- **Node Runner Parity (`femu_runner.mjs`)**: Unified `tools/runner-node/femu_runner.mjs` with `index.mjs` by sharing `InvocationBudget` (256 MiB / 4096 in-flight with recovery after capacity rejection) and validating Gen2 fractional `cpu < 1 && concurrency > 1` exports.
+- **Auth `defaultSupportedIdpConfigs` & Runtime `blockingFunctions` Wiring**: Rejects explicitly disabled (`enabled: false`) `defaultSupportedIdpConfigs` entries with `400 OPERATION_NOT_ALLOWED` while keeping omitted/unset/deleted providers allowed and tenant-isolated, and wires Admin API `PATCH .../config` `blockingFunctions.triggers` and `forwardInboundCredentials` directly into runtime execution and GET round-trip parity.
+- **Storage IaC & Object Holds Export/Import Round-Trip**: Preserves bucket IaC metadata (`lifecycle`, `website`, `retentionPolicy`, `defaultEventBasedHold`, `softDeletePolicy`, `storageClass`) and object holds (`temporaryHold`, `eventBasedHold`) across `--export-on-exit` and `--import`, and adds the `FS-CONFIG-LIFECYCLE` strict production parity check to `main` CI.
+
 ## [1.7.1] - 2026-12-31
 
 ### Fixed
