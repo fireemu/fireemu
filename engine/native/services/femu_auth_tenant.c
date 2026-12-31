@@ -91,6 +91,11 @@ void femu_auth_tenant_resume(const femu_auth_tenant_context_t *saved) {
   g_active_tenant_scope = (auth_tenant_scope_t *)saved->scope;
 }
 
+/* Policy lookup precedes tenant suspension. Invocation follows it. */
+const femu_cow_btree_t *auth_project_config_store(const femu_services_t *svc) {
+  return g_active_tenant_scope ? &g_active_tenant_scope->project_store : &svc->auth_store;
+}
+
 femu_slice_t auth_tenant_current(void) {
   uint64_t incarnation;
   bool visible = femu_tn_current(g_tenant.active, g_tenant.saml_tenant_from_query, false, g_tenant.incarnation, &incarnation);

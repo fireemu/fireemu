@@ -2694,6 +2694,31 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_default_idp_configs(void) {
     /* Deleted. */
     CHECK(sac_owner(&e, "DELETE", sa5_didp_path(&e, NULL, "facebook.com"), "", "") == 200U && sac_body_is(&e, "{}"));
     CHECK(sa5_not_found(&e, sac_owner(&e, "GET", sa5_didp_path(&e, NULL, "facebook.com"), "", "")));
+    if (profile == SAC_STRICT) {
+      const char *login = "{\"requestUri\":\"http://localhost\",\"postBody\":\"providerId=facebook.com&id_token=eyJhbGciOiJub25lIn0.eyJzdWIiOiJpZHAxIn0.\"}";
+      const char *tenant_login = sa5_fmt(&e, "{\"tenantId\":\"%s\",%s", t, login + 1);
+      const char *facebook = sa5_didp_path(&e, NULL, "facebook.com");
+      CHECK(sac_client(&e, "signInWithIdp", login) == 200U);
+      CHECK(sac_owner(&e, "POST", sa5_didp_path(&e, NULL, NULL), "idpId=facebook.com", "{\"clientId\":\"c\",\"clientSecret\":\"s\"}") == 200U);
+      CHECK(sac_client(&e, "signInWithIdp", login) == 200U);
+      CHECK(sac_owner(&e, "PATCH", facebook, "updateMask=enabled", "{\"enabled\":false}") == 200U);
+      CHECK(sac_client(&e, "signInWithIdp", login) == 400U && sac_has(&e, "OPERATION_NOT_ALLOWED"));
+      CHECK(sac_client(&e, "createAuthUri", "{\"providerId\":\"facebook.com\"}") == 400U && sac_has(&e, "\"message\":\"OPERATION_NOT_ALLOWED\""));
+      CHECK(sac_client(&e, "signInWithIdp", tenant_login) == 200U);
+      CHECK(sac_owner(&e, "PATCH", facebook, "updateMask=enabled", "{\"enabled\":true}") == 200U);
+      CHECK(sac_client(&e, "signInWithIdp", login) == 200U);
+      CHECK(sac_client(&e, "createAuthUri", "{\"providerId\":\"facebook.com\"}") == 400U && sac_has(&e, "identity provider configuration is not found"));
+      CHECK(sac_owner(&e, "PATCH", facebook, "updateMask=enabled", "{\"enabled\":false}") == 200U);
+      CHECK(sac_client(&e, "signInWithIdp", login) == 400U && sac_has(&e, "OPERATION_NOT_ALLOWED"));
+      CHECK(sac_owner(&e, "PATCH", facebook, "updateMask=enabled", "{}") == 200U);
+      CHECK(sac_client(&e, "signInWithIdp", login) == 200U);
+      CHECK(sac_owner(&e, "PATCH", facebook, "updateMask=enabled", "{\"enabled\":false}") == 200U);
+      CHECK(sac_owner(&e, "DELETE", facebook, "", "") == 200U);
+      CHECK(sac_client(&e, "signInWithIdp", login) == 200U);
+      CHECK(sac_owner(&e, "POST", sa5_didp_path(&e, t, NULL), "idpId=facebook.com", kBody) == 200U);
+      CHECK(sac_client(&e, "signInWithIdp", tenant_login) == 400U && sac_has(&e, "OPERATION_NOT_ALLOWED"));
+      CHECK(sac_client(&e, "signInWithIdp", login) == 200U);
+    }
     /* The OIDC collection under the `admin/` prefix. */
     CHECK(sa5_ok(&e, sac_owner(&e, "POST", "/identitytoolkit.googleapis.com/admin/v2/projects/p1/oauthIdpConfigs", "oauthIdpConfigId=oidc.adm-a", kSa5Oidc)));
     CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, NULL, "oidc.adm-a"), "", "") == 200U && sac_has(&e, "oauthIdpConfigs/oidc.adm-a\""));

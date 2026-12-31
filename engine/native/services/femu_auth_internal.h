@@ -101,6 +101,9 @@ void auth_idp_put_name(const femu_services_t *svc, femu_sbuf_t *b, femu_slice_t 
 size_t auth_idp_page_size(const femu_qparams_t *qp);
 /* Whether a member is one this build keeps: `femu_auth_plain_text_ok` with AUTH_IDP_MAX_TEXT. */
 #define AUTH_IDP_MAX_TEXT 4096U
+bool auth_default_idp_check(const femu_services_t *svc, femu_slice_t id, femu_arena_t *arena, bool *disabled);
+const femu_cow_btree_t *auth_project_config_store(const femu_services_t *svc);
+
 /* `defaultSupportedIdpConfigs` (`femu_auth_default_idps.c`): the route's project and ID are parsed by
  * `femu_auth_providers_route`, which has checked the owner's credential. */
 bool auth_default_idp_handle(femu_services_t *svc,

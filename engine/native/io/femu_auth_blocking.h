@@ -2,6 +2,7 @@
 #define FEMU_AUTH_BLOCKING_H
 
 #include <stdint.h>
+#include <stdbool.h>
 
 #include "pal.h"
 
@@ -31,6 +32,44 @@ static inline uint8_t femu_auth_blocking_token_allowed(uint8_t global_forward,
   if (global_forward == 0U || fn_wants == 0U) return 0U;
   if (has_restrict != 0U && restrict_allows == 0U) return 0U;
   return 1U;
+}
+
+static inline bool femu_auth_default_idp_denied(bool stored, bool enabled_present, bool enabled)
+  _ensures(return == (stored && enabled_present && !enabled))
+{
+  return stored && enabled_present && !enabled;
+}
+
+/* The function must opt in even when the API replaces the profile's forwarding policy. */
+static inline bool femu_auth_api_token(bool configured, bool allowed, bool wants, bool fallback)
+  _ensures(return == (configured ? (allowed && wants) : fallback))
+{
+  if (configured) return allowed && wants;
+  return fallback;
+}
+
+static inline bool femu_auth_validate_profile_handler(bool present, bool overridden)
+  _ensures(return == (present && !overridden))
+{
+  return present && !overridden;
+}
+
+static inline bool femu_auth_api_target(bool blocking, bool event, bool region, bool name)
+  _ensures(return == (blocking && event && region && name))
+{
+  return blocking && event && region && name;
+}
+
+static inline bool femu_auth_token_selected(uint8_t mask, uint8_t bit)
+  _ensures(return == ((mask & bit) != 0U))
+{
+  return (mask & bit) != 0U;
+}
+
+static inline bool femu_auth_sms_hook_available(bool strict, bool attached, bool named)
+  _ensures(return == (strict && attached && !named))
+{
+  return strict && attached && !named;
 }
 
 #endif

@@ -1,5 +1,6 @@
 #include "femu_session_registry.h"
 #include "femu_auth_domain.h"
+#include "femu_auth_blocking.h"
 #include "femu_authcfg_store_keys.h"
 #include "femu_authcfg_policy.h"
 #include "femu_authcfg_policy_rules.h"
@@ -2591,18 +2592,62 @@ typedef struct {
   auth_mfa_config_t mfa;
 } cfg_sources_t;
 
+/* Read only saved settings. The GET representation also synthesizes manifest defaults. */
+bool femu_auth_blocking_config(const femu_services_t *svc, uint8_t event, femu_arena_t *arena,
+                               femu_auth_blocking_config_t *out) {
+  static const char *const events[] = {"beforeCreate", "beforeSignIn", "beforeSendEmail", "beforeSendSms"};
+  femu_slice_t stored;
+  *out = (femu_auth_blocking_config_t){0};
+  if (event >= CFG_N(events)) return false;
+  if (!femu_btree_get(auth_project_config_store(svc), CFG_S(kAuthDocKey), &stored)) return true;
+  const femu_json_val_t *doc = auth_config_parse_stored(arena, stored);
+  if (!doc || arena->allocation_failed) return false;
+  const femu_json_val_t *blocking = cj_get(doc, "blockingFunctions");
+  const femu_json_val_t *forward = cj_get(blocking, "forwardInboundCredentials");
+  out->forward_present = cj_is_obj(forward);
+  out->id_token = cfg_doc_bool(forward, "idToken");
+  out->access_token = cfg_doc_bool(forward, "accessToken");
+  out->refresh_token = cfg_doc_bool(forward, "refreshToken");
+  const femu_json_val_t *uri = cj_get(cj_get(cj_get(blocking, "triggers"), events[event]), "functionUri");
+  if (!uri) return true;
+  if (uri->kind != FEMU_JSON_STRING) return false;
+  /* PATCH canonicalizes both URL forms to fireemu://functions/project/region/name. */
+  femu_slice_t local = uri->u.str_val;
+  size_t prefix = sizeof("fireemu://functions/") - 1U;
+  if (!femu_svc_prefix(local.ptr, local.len, (const uint8_t *)"fireemu://functions/", prefix)) return false;
+  size_t project_end = femu_svc_find(local.ptr, prefix, local.len, '/');
+  if (project_end == local.len) return false;
+  size_t start = project_end + 1U;
+  size_t slash = femu_svc_find(local.ptr, start, local.len, '/');
+  if (femu_authcfg_region_end(start, slash, 1U, local.len) == start) return false;
+  out->region = femu_slice_from_bytes(local.ptr + start, slash - start);
+  out->name = femu_slice_from_bytes(local.ptr + slash + 1U, local.len - slash - 1U);
+  return true;
+}
+
 static const femu_json_val_t *cfg_strict_blocking(const femu_services_t *svc, femu_arena_t *arena,
                                                    const femu_json_val_t *doc, femu_slice_t project) {
   const femu_json_val_t *stored = cj_get(doc, "blockingFunctions");
   const femu_json_val_t *blocking = cj_obj(arena);
-  if (stored || (svc->on_auth_blocking_policy && !svc->auth_named_project_active)) {
+  bool live = svc->on_auth_blocking_policy && !svc->auth_named_project_active;
+  if (stored || live) {
+    uint8_t mask = 0U;
+    bool resolved = false, unresolved_api = false;
     static const char *const events[] = {"beforeCreate", "beforeSignIn", "beforeSendEmail", "beforeSendSms"};
     const femu_json_val_t *triggers = cj_obj(arena);
     for (uint8_t event = 0; event < CFG_N(events); ++event) {
       femu_slice_t region, name;
-      if (stored) {
-        const femu_json_val_t *uri = cj_get(cj_get(cj_get(stored, "triggers"), events[event]), "functionUri");
-        if (!uri || uri->kind != FEMU_JSON_STRING) continue;
+      const char *r = NULL, *f = NULL;
+      const femu_json_val_t *uri = cj_get(cj_get(cj_get(stored, "triggers"), events[event]), "functionUri");
+      /* SMS dispatch requires an explicit API trigger, even after a GET/PATCH round trip. */
+      if (!uri && event == 3U) continue;
+      if (live) {
+        mask |= svc->on_auth_blocking_policy(svc->trigger_ctx, event, &r, &f);
+        resolved |= r && f;
+        if (uri && !(r && f)) unresolved_api = true;
+      }
+      if (uri) {
+        if (uri->kind != FEMU_JSON_STRING) continue;
         femu_slice_t local = uri->u.str_val;
         if (project.len > SIZE_MAX - sizeof("fireemu://functions/")) return NULL;
         size_t start = sizeof("fireemu://functions/") + project.len;
@@ -2615,8 +2660,6 @@ static const femu_json_val_t *cfg_strict_blocking(const femu_services_t *svc, fe
         region = femu_slice_from_bytes(local.ptr + start, slash - start);
         name = femu_slice_from_bytes(local.ptr + slash + 1U, local.len - slash - 1U);
       } else {
-        const char *r = NULL, *f = NULL;
-        (void)svc->on_auth_blocking_policy(svc->trigger_ctx, event, &r, &f);
         if (!r || !f) continue;
         region = CFG_S(r);
         name = CFG_S(f);
@@ -2633,15 +2676,22 @@ static const femu_json_val_t *cfg_strict_blocking(const femu_services_t *svc, fe
     }
     if (!triggers) return NULL;
     if (triggers->u.object_val.count) blocking = cj_setc(arena, blocking, "triggers", triggers);
-    if (stored) {
-      const femu_json_val_t *forward = cj_get(stored, "forwardInboundCredentials");
-      if (triggers->u.object_val.count || cj_is_obj(forward))
-        blocking = cj_setc(arena, blocking, "forwardInboundCredentials", cj_is_obj(forward) ? cj_without_false(arena, forward) : cj_obj(arena));
-    } else if (triggers->u.object_val.count || svc->profile.auth_blocking_forward_present) {
-      const femu_json_val_t *forward = cj_obj(arena);
-      if (svc->profile.auth_blocking_forward_id_token) forward = cj_setc(arena, forward, "idToken", cj_bool(arena, true));
-      if (svc->profile.auth_blocking_forward_access_token) forward = cj_setc(arena, forward, "accessToken", cj_bool(arena, true));
-      if (svc->profile.auth_blocking_forward_refresh_token) forward = cj_setc(arena, forward, "refreshToken", cj_bool(arena, true));
+    const femu_json_val_t *forward = cj_get(stored, "forwardInboundCredentials");
+    if (cj_is_obj(forward)) {
+      blocking = cj_setc(arena, blocking, "forwardInboundCredentials", cj_without_false(arena, forward));
+    } else if (triggers->u.object_val.count || (live && svc->profile.auth_blocking_forward_present)) {
+      /* The shared flags are the union of effective masks. Each handler still checks its own opt-in. */
+      if (live && (unresolved_api || !resolved)) {
+        const femu_profile_t *p = &svc->profile;
+        bool global = p->auth_forward_inbound_credentials, restricted = p->auth_blocking_forward_present;
+        if (femu_auth_blocking_token_allowed(global, true, restricted, p->auth_blocking_forward_id_token)) mask |= 1U;
+        if (femu_auth_blocking_token_allowed(global, true, restricted, p->auth_blocking_forward_access_token)) mask |= 2U;
+        if (femu_auth_blocking_token_allowed(global, true, restricted, p->auth_blocking_forward_refresh_token)) mask |= 4U;
+      }
+      forward = cj_obj(arena);
+      if (mask & 1U) forward = cj_setc(arena, forward, "idToken", cj_bool(arena, true));
+      if (mask & 2U) forward = cj_setc(arena, forward, "accessToken", cj_bool(arena, true));
+      if (mask & 4U) forward = cj_setc(arena, forward, "refreshToken", cj_bool(arena, true));
       blocking = cj_setc(arena, blocking, "forwardInboundCredentials", forward);
     }
   }
@@ -3438,13 +3488,40 @@ static const femu_json_val_t *cfg_patch_blocking(const femu_services_t *svc, fem
     if (cfg_any_field(fields, count, "blockingFunctions")) {
       if (cj_is_null(settings)) settings = cj_obj(arena);
     } else {
-      settings = prev_blocking ? prev_blocking : cj_obj(arena);
+      /* A masked PATCH must not pin unrelated manifest defaults as API overrides. */
+      settings = cj_get(next, "blockingFunctions");
+      if (!settings) settings = cj_obj(arena);
+      /* Seed once so a masked deletion cannot be undone by a later boolean update. */
+      if (strict && !cj_get(settings, "forwardInboundCredentials")) {
+        for (size_t i = 0U; i < count; ++i) {
+          cfg_path_t path;
+          if (!cfg_split(fields[i], &path) || path.count != 3U ||
+              !femu_slice_eq(path.seg[0], CFG_S("blockingFunctions")) ||
+              !femu_slice_eq(path.seg[1], CFG_S("forwardInboundCredentials"))) continue;
+          const femu_json_val_t *value = cj_lookup(body, path.seg, path.count);
+          if (!value || value->kind != FEMU_JSON_BOOL) continue;
+          const femu_json_val_t *effective = cj_get(next, "blockingFunctions")
+              ? cfg_strict_blocking(svc, arena, next, project) : prev_blocking;
+          if (!effective) return NULL;
+          settings = cj_setc(arena, settings, "forwardInboundCredentials", cj_get(effective, "forwardInboundCredentials"));
+          if (!settings) return NULL;
+          break;
+        }
+      }
       for (size_t i = 0U; i < count; ++i) {
         cfg_path_t path;
         if (!cfg_split(fields[i], &path) || path.count < 2U || !femu_slice_eq(path.seg[0], CFG_S("blockingFunctions"))) continue;
         bool ok;
-        settings = cj_put(arena, settings, path.seg + 1U, path.count - 1U, cj_lookup(body, path.seg, path.count), &ok);
+        const femu_json_val_t *value = cj_lookup(body, path.seg, path.count);
+        bool token = path.count == 3U && femu_slice_eq(path.seg[1], CFG_S("forwardInboundCredentials"));
+        settings = cj_put(arena, settings, path.seg + 1U, path.count - 1U, cj_is_null(value) ? NULL : value, &ok);
         if (!ok || !settings) return NULL;
+        if (token && cj_is_null(value)) {
+          const femu_json_val_t *forward = cj_get(settings, "forwardInboundCredentials");
+          if (cj_is_obj(forward) && !forward->u.object_val.count)
+            settings = cj_setc(arena, settings, "forwardInboundCredentials", NULL);
+          if (!settings) return NULL;
+        }
       }
     }
     /* Compare canonical targets and ignore any client-supplied updateTime. */

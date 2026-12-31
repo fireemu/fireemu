@@ -11,6 +11,7 @@
 #include "femu_spawn.h"
 #include "femu_functions_pal.h"
 #include "femu_auth_blocking.h"
+#include "femu_key_index.h"
 #include "femu_functions.h"
 #include "femu_eventarc_port.h"
 #include "femu_functions_discovery.h"
@@ -464,6 +465,7 @@ struct femu_fn_runtime {
   /* Detached groups come from worker:pid frames. The wire range is 2 through INT32_MAX even on hosts with a wider pid_t. */
   int32_t detached_pgids[FEMU_FN_MAX_FUNCTIONS * 2U];
   size_t detached_pgid_count;
+  uint64_t warned_missing_blocking[4];
   uint64_t next_blocking_req_id;
   uint64_t blocking_ids[64];
   bool shutting_down;
@@ -1639,8 +1641,27 @@ static bool rt_validate_blocking_selections(const femu_fn_runtime_t *rt,
   const femu_profile_t *p = &rt->srv->services.profile;
   if (!p->auth_blocking_functions_configured || !p->auth_blocking_triggers_present) return true;
   const femu_fn_def_t *ignored = NULL;
-  return rt_resolve_blocking_def(reg, p, FEMU_FN_BLOCK_BEFORE_CREATE, &ignored, err, err_cap) &&
-         rt_resolve_blocking_def(reg, p, FEMU_FN_BLOCK_BEFORE_SIGN_IN, &ignored, err, err_cap);
+  for (uint8_t event = FEMU_FN_BLOCK_BEFORE_CREATE; event <= FEMU_FN_BLOCK_BEFORE_SIGN_IN; ++event) {
+    bool present = event == FEMU_FN_BLOCK_BEFORE_CREATE ? p->auth_blocking_before_create_present
+                                                        : p->auth_blocking_before_sign_in_present;
+    femu_arena_t arena;
+    if (!femu_arena_init(&arena, 4096U)) {
+      if (err && err_cap) snprintf(err, err_cap, "auth.blockingFunctions: out of memory");
+      return false;
+    }
+    femu_auth_blocking_config_t api;
+    bool ok = femu_auth_blocking_config(&rt->srv->services, event, &arena, &api);
+    bool overridden = ok && api.name.len != 0U;
+    femu_arena_destroy(&arena);
+    if (!ok) {
+      if (err && err_cap) snprintf(err, err_cap, "auth.blockingFunctions: failed to read Admin API configuration");
+      return false;
+    }
+    if (femu_auth_validate_profile_handler(present, overridden) &&
+        !rt_resolve_blocking_def(reg, p, (femu_fn_blocking_event_t)event, &ignored, err, err_cap))
+      return false;
+  }
+  return true;
 }
 
 /* The daemon enforces invocation timeouts. Do not inject a duplicate host key into runner envp. */
