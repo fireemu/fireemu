@@ -66,11 +66,11 @@ static inline bool femu_auth_token_selected(uint8_t mask, uint8_t bit)
   return (mask & bit) != 0U;
 }
 
-/* Selection 1 means no handler. Only SMS requires an explicit target at dispatch. */
-static inline uint16_t femu_auth_selection_error(uint8_t kind, uint32_t selection)
-  _ensures(return == (selection == 2U ? 503U : (kind == 3U && selection == 1U ? 400U : 0U)))
+/* Selection 1 means no handler. Only an explicit SMS target is mandatory. */
+static inline uint16_t femu_auth_selection_error(uint8_t kind, uint32_t selection, bool has_api)
+  _ensures(return == (selection == 2U ? 503U : (kind == 3U && has_api && selection == 1U ? 400U : 0U)))
 {
-  return selection == 2U ? 503U : (kind == 3U && selection == 1U ? 400U : 0U);
+  return selection == 2U ? 503U : (kind == 3U && has_api && selection == 1U ? 400U : 0U);
 }
 
 static inline bool femu_auth_sms_denied(uint8_t kind, bool block)
@@ -83,6 +83,14 @@ static inline bool femu_auth_sms_hook_available(bool strict, bool test_phone)
   _ensures(return == (strict && !test_phone))
 {
   return strict && !test_phone;
+}
+
+/* 0 = bypass, 1 = explicit target unavailable, 2 = invoke the runtime resolver. */
+static inline uint8_t femu_auth_sms_action(bool has_api, bool callback_ready)
+  _ensures(return == (callback_ready ? 2U : (has_api ? 1U : 0U)))
+{
+  if (callback_ready) return 2U;
+  return has_api ? 1U : 0U;
 }
 
 /* 0 = phone sign-in/sign-up, 1 = MFA enrollment, 2 = MFA sign-in. */

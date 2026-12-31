@@ -1964,7 +1964,9 @@ static uint16_t sa5_sign_in(sac_env_t *e, const char *email, const char *tenant)
    (identity_toolkit.rs 10800-10812, mfa#second-factor-m1). The emulator profile keeps the official emulator's rules. */
 static FEMU_TEST_NOINLINE void test_strict_auth_5_tenant_second_factors(void) {
   static const char kV1[] = "/identitytoolkit.googleapis.com/v1/projects/p1";
-  for (int profile = SAC_STRICT; profile <= SAC_EXACT; profile++) {
+  const sac_profile_t profiles[] = {SAC_STRICT, SAC_STRICT, SAC_EXACT};
+  for (size_t i = 0; i < sizeof(profiles) / sizeof(profiles[0]); ++i) {
+    sac_profile_t profile = profiles[i];
     sac_env_t e;
     sat_open(&e, (sac_profile_t)profile);
     e.c.now = femu_i128_from_sec_nanos(1700004000LL, 123456789U);
@@ -1993,8 +1995,12 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_tenant_second_factors(void) {
     e.svc.on_auth_blocking = r3_blocking_stub;
     const char *tenant_field = sa5_fmt(&e, "\"tenantId\":\"%s\"", m);
     if (profile == SAC_STRICT) {
-      CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=blockingFunctions.triggers.beforeSendSms",
-                      "{\"blockingFunctions\":{\"triggers\":{\"beforeSendSms\":{\"functionUri\":\"fireemu://functions/p1/us-central1/sms\"}}}}") == 200U);
+      if (i == 0U) {
+        CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=blockingFunctions.triggers.beforeSendSms",
+                        "{\"blockingFunctions\":{\"triggers\":{\"beforeSendSms\":{\"functionUri\":\"fireemu://functions/p1/us-central1/sms\"}}}}") == 200U);
+      } else {
+        e.svc.on_auth_blocking_policy = sac_sms_policy;
+      }
       CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=signIn.phoneNumber.enabled",
                       "{\"signIn\":{\"phoneNumber\":{\"enabled\":true}}}") == 200U);
       const char *phone = sa5_fmt(&e, "{\"phoneNumber\":\"+16505550101\",\"tenantId\":\"%s\"}", n);
@@ -2076,6 +2082,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_tenant_second_factors(void) {
     CHECK(sa5_ok(&e, sa5_v2(&e, kSa5MfaSignInStart, start_signin)));
     CHECK(sms.calls[3] == (profile == SAC_STRICT ? 5U : 0U));
     e.svc.on_auth_blocking = NULL;
+    e.svc.on_auth_blocking_policy = NULL;
     e.svc.trigger_ctx = NULL;
     const char *sign_in_session = sa5_field(&e, "sessionInfo");
     const char *finalize = "{\"mfaPendingCredential\":\"%s\",\"mfaEnrollmentId\":\"%s\",\"phoneVerificationInfo\":{\"sessionInfo\":\"%s\","

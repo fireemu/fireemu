@@ -1411,9 +1411,10 @@ void femu_fn_runtime_handle_rewrite(femu_fn_runtime_t *rt, femu_conn_t *client_c
 
 
 static bool rt_live_blocking(femu_fn_runtime_t *rt, uint8_t event, const femu_fn_def_t **def,
-                             uint8_t *mask, char *err, size_t cap) {
+                             uint8_t *mask, bool *has_api, char *err, size_t cap) {
   const femu_services_t *svc = &rt->srv->services;
   const femu_profile_t *p = &svc->profile;
+  if (has_api) *has_api = false;
   *mask = 0U;
   *def = NULL;
   femu_arena_t arena;
@@ -1429,6 +1430,7 @@ static bool rt_live_blocking(femu_fn_runtime_t *rt, uint8_t event, const femu_fn
   }
   bool ok = true;
   if (api.name.len) {
+    if (has_api) *has_api = true;
     for (uint32_t i = 0; i < rt->registry.count; ++i) {
       const femu_fn_def_t *d = &rt->registry.defs[i];
       if (femu_auth_api_target(d->kind == FEMU_FN_TRIG_AUTH_BLOCKING, d->blocking_event == event,
@@ -1555,7 +1557,7 @@ static uint8_t rt_cb_auth_blocking_policy(void *ctx, uint8_t blocking_kind, cons
   femu_fn_runtime_t *rt = (femu_fn_runtime_t *)ctx;
   const femu_fn_def_t *def;
   uint8_t mask;
-  if (!rt || rt_is_stopping(rt) || !rt_live_blocking(rt, blocking_kind, &def, &mask, NULL, 0U) || !def) return 0U;
+  if (!rt || rt_is_stopping(rt) || !rt_live_blocking(rt, blocking_kind, &def, &mask, NULL, NULL, 0U) || !def) return 0U;
   if (region) *region = def->region;
   if (name) *name = def->name;
   return mask;
@@ -1710,7 +1712,8 @@ static bool rt_cb_auth_blocking(void *ctx,
   const femu_fn_def_t *def = NULL;
   char sel_err[256] = {0};
   uint8_t token_mask;
-  bool sel_ok = rt_live_blocking(rt, blocking_kind, &def, &token_mask, sel_err, sizeof(sel_err));
+  bool has_api;
+  bool sel_ok = rt_live_blocking(rt, blocking_kind, &def, &token_mask, &has_api, sel_err, sizeof(sel_err));
   uint32_t ready = femu_fn_rt_blocking_ready(rt->ever_discovered, rt->hello_received, rt->worker_http_port, sel_ok, def != NULL);
   if (ready == 4U) {
     if (rt->active_blocking_count >= 32U) {
@@ -1733,7 +1736,7 @@ static bool rt_cb_auth_blocking(void *ctx,
       }
     }
     sel_err[0] = '\0';
-    sel_ok = rt_live_blocking(rt, blocking_kind, &def, &token_mask, sel_err, sizeof(sel_err));
+    sel_ok = rt_live_blocking(rt, blocking_kind, &def, &token_mask, &has_api, sel_err, sizeof(sel_err));
     ready = femu_fn_rt_blocking_woken(rt_is_stopping(rt), rt->ever_discovered, rt->hello_received, rt->worker_http_port, sel_ok,
                                       def != NULL);
     if (ready == 3U) {
@@ -1743,7 +1746,7 @@ static bool rt_cb_auth_blocking(void *ctx,
       return false;
     }
   }
-  uint16_t selection_error = femu_auth_selection_error(blocking_kind, ready);
+  uint16_t selection_error = femu_auth_selection_error(blocking_kind, ready, has_api);
   if (selection_error) {
     if (out_http_status) *out_http_status = selection_error;
     if (out_err_status) snprintf(out_err_status, err_status_cap, "UNAVAILABLE");

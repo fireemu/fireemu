@@ -17837,6 +17837,7 @@ typedef struct {
   femu_arena_t *reentrant_arena;
   femu_i128_t now;
   uint32_t calls[4];
+  uint32_t sms_policy_calls;
   char sms_context[512], sms_user[2048];
   int reject_kind;              /* -1 = allow everything */
   uint16_t reject_http;

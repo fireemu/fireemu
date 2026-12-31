@@ -43,8 +43,11 @@ def verify(token):
     assert block == b"\x00\x01" + b"\xff" * (253-len(tail)) + b"\x00" + tail
     claims = json.loads(decode(body))
     assert claims.pop("exp") - claims.pop("iat") == 300
-    if claims["event_type"] == "beforeSendEmail":
+    if claims["event_type"] in ("beforeSendEmail", "beforeSendSms"):
         assert "sub" not in claims and "user_record" not in claims
+        if claims["event_type"] == "beforeSendSms":
+            assert claims["phone_number"] == "+15550101234"
+            assert claims["sms_type"] == "SIGN_IN_OR_SIGN_UP"
     else:
         user = claims["user_record"]
         assert claims.pop("sub") == user.pop("uid")
@@ -55,7 +58,7 @@ def verify(token):
         if isinstance(value, list):
             return list(map(summary, value))
         return type(value).__name__ + "-" + hashlib.sha256(str(value).encode()).hexdigest()[:16]
-    return [kid, summary(claims)]
+    return [kid, claims["event_type"], summary(claims)]
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -150,7 +153,7 @@ def startup_failure(driver, diagnostic):
     return f"stage={stage}, error={reason}, loopback bind(0)={availability}"
 
 
-def probe(binary, root, row, framing=False):
+def probe(binary, root, row, framing=False, *, native=False):
     seed = int(row["Seed"])
     fixture = row["Fixture"] == "yes"
     python = root / "functions/venv/bin/python"
@@ -207,14 +210,14 @@ exec "{sys.executable}" -B "$@"
                                   {"requestType": "EMAIL_SIGNIN", "email": "mail@example.com",
                                    "continueUrl": "http://localhost/finish"})
             assert status == 200, (binary.name, status)
-            status, _ = http_json(port, "POST", "/identitytoolkit.googleapis.com/v1/accounts:sendVerificationCode?key=k",
-                                  {"phoneNumber": "+15550101234"})
-            assert status == 200, (binary.name, status)
             if fixture:
                 post = urlencode({"providerId": "google.com", "id_token": json.dumps({"sub": "fixture"})})
                 status, _ = http_json(port, "POST", "/identitytoolkit.googleapis.com/v1/accounts:signInWithIdp?key=k",
                                       {"requestUri": "http://localhost", "postBody": post})
                 assert status == 200, (binary.name, status)
+            status, _ = http_json(port, "POST", "/identitytoolkit.googleapis.com/v1/accounts:sendVerificationCode?key=k",
+                                  {"phoneNumber": "+15550101234"})
+            assert status == 200, (binary.name, status)
         finally:
             try:
                 output, diagnostic = child.communicate(timeout=10)
@@ -226,8 +229,16 @@ exec "{sys.executable}" -B "$@"
                 raise RuntimeError(f"{startup_error}, {startup_failure(driver, diagnostic)}") from None
     kid, = re.findall(r"blocking tokens:  production \(RS256 kid ([0-9a-f]{16})\)", output)
     results = [json.loads(line) for line in driver.with_suffix(".results").read_text().splitlines()]
-    assert len(results) == (7 if fixture else 5) and all(row[0] == kid for row in results)
-    return results
+    signup = ["beforeCreate", "beforeSignIn"]
+    events = signup * 2 + ["beforeSendEmail"]
+    if fixture:
+        events.extend(signup)
+    # The Rust reference does not dispatch manifest-only SMS events; run SMS last so shared event_id hashes stay aligned.
+    if native:
+        events.append("beforeSendSms")
+    assert [event for _, event, _ in results] == events, (binary.name, events)
+    assert all(key == kid for key, _, _ in results)
+    return [result for result in results if result[1] != "beforeSendSms"]
 
 
 table = ROOT / "verification/pict/blocking_signer.tsv"
@@ -245,9 +256,10 @@ print(f"{len(FRAMING)} blocking response cases, {len(known)} known differences, 
 count = 0
 for row in rows:
     with tempfile.TemporaryDirectory() as tmp:
-        expected, actual = [probe(Path(binary).resolve(), Path(tmp) / label, row)
+        expected, actual = [probe(Path(binary).resolve(), Path(tmp) / label, row, native=label == "native")
                             for binary, label in zip((sys.argv[2], sys.argv[1]), ("rust", "native"))]
+        assert len(expected) == len(actual)
         for reference, native in zip(expected, actual):
             assert reference == native, (row, reference, native)
             count += 1
-print(f"{len(rows)} PICT rows, {count} verified blocking tokens per daemon implementation, 0 differences")
+print(f"{len(rows)} PICT rows, {count} shared blocking tokens, {len(rows)} native SMS tokens, 0 unexpected differences")

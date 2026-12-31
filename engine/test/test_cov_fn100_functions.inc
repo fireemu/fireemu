@@ -448,6 +448,17 @@ static void fn100_fn_cover_remote_pubsub_await(void) {
     return;
   }
   CHECK(srv.fn_rt != NULL);
+  /* With no SMS target, only a running runtime can confirm that dispatch is optional. */
+  char sms_status[64], sms_message[256], sms_response[256];
+  uint16_t sms_http;
+  for (unsigned stop = 0; stop < 2U; ++stop) {
+    srv.stop_requested = stop != 0U;
+    bool ok = srv.services.on_auth_blocking(srv.services.trigger_ctx, 3U, femu_slice_from_cstr("{}"),
+                  femu_slice_from_cstr("{}"), &sms_http, sms_status, sizeof(sms_status), sms_message,
+                  sizeof(sms_message), sms_response, sizeof(sms_response));
+    CHECK(stop ? (!ok && sms_http == 503U) : ok);
+  }
+  srv.stop_requested = false;
 
   char auth_hdr[192];
   snprintf(auth_hdr, sizeof(auth_hdr), "Authorization: Bearer %s\r\nContent-Type: application/json\r\n", srv.control_token);
@@ -747,6 +758,12 @@ static void fn100_fn_cover_strict_manifest_sched(void) {
   femu_svc_auth_blocking_policy_fn_t policy = srv.services.on_auth_blocking_policy;
   CHECK(policy && policy(srv.services.trigger_ctx, 1U, NULL, &selected) == 0U);
   CHECK(selected && !strcmp(selected, "beforeSignIn"));
+  char marker[1050];
+  snprintf(marker, sizeof(marker), "%s.sms", manifest_path);
+  const char *send_sms = "/identitytoolkit.googleapis.com/v1/accounts:sendVerificationCode?key=demo";
+  fn100_fn_http(&srv, srv.bound_http_port, "POST", send_sms, headers, "{\"phoneNumber\":\"+16505550104\"}",
+                fn100_fn_resp, sizeof(fn100_fn_resp));
+  CHECK(strstr(fn100_fn_resp, "200 OK") && unlink(marker) == 0);
   const char *patches[] = {
       ("{\"blockingFunctions\":{\"triggers\":{\"beforeSignIn\":{\"functionUri\":\"https://us-central1-demo-fn100s.cloudfunctions.net/beforeSignIn\"}},"
       "\"forwardInboundCredentials\":{\"accessToken\":true,\"refreshToken\":true,\"idToken\":false}}}"),
@@ -804,8 +821,6 @@ static void fn100_fn_cover_strict_manifest_sched(void) {
   const char *enable = "{\"blockingFunctions\":{\"forwardInboundCredentials\":{\"idToken\":true}}}";
   const char *disable = "{\"blockingFunctions\":{\"forwardInboundCredentials\":{\"idToken\":false}}}";
   const char *sms = "{\"blockingFunctions\":{\"triggers\":{\"beforeSendSms\":{\"functionUri\":\"https://us-central1-demo-fn100s.cloudfunctions.net/smsHook\"}}}}";
-  char marker[1050];
-  snprintf(marker, sizeof(marker), "%s.sms", manifest_path);
   const uint8_t expected_masks[] = {7U, 6U, 6U, 7U, 0U, 7U};
   const char *expected[] = {"\"ID/ACCESS/REFRESH\"", "\"/ACCESS/REFRESH\"", "\"/ACCESS/REFRESH\"",
                             "\"ID/ACCESS/REFRESH\"", "\"//\"", "\"ID/ACCESS/REFRESH\""};
@@ -830,7 +845,7 @@ static void fn100_fn_cover_strict_manifest_sched(void) {
                     headers, step == 3U ? "{\"phoneNumber\":\"+16505550101\"}" : "{\"phoneNumber\":\"+16505550102\"}",
                     fn100_fn_resp, sizeof(fn100_fn_resp));
       CHECK(strstr(fn100_fn_resp, "200 OK"));
-      CHECK(access(marker, F_OK) == 0);
+      CHECK(unlink(marker) == 0);
     }
     CHECK(policy(srv.services.trigger_ctx, 1U, NULL, NULL) == expected_masks[step]);
     char status[64], message[256], response[256];
@@ -852,6 +867,15 @@ static void fn100_fn_cover_strict_manifest_sched(void) {
                 headers, "{\"phoneNumber\":\"+16505550103\"}", fn100_fn_resp, sizeof(fn100_fn_resp));
   CHECK(strstr(fn100_fn_resp, "400 Bad Request") && strstr(fn100_fn_resp, "BLOCKING_FUNCTION_ERROR_RESPONSE"));
   CHECK(!strstr(fn100_fn_resp, "sessionInfo") && srv.services.next_oob_seq == sms_seq);
+
+  CHECK(access(marker, F_OK) == -1 && errno == ENOENT);
+  fn100_fn_http(&srv, srv.bound_http_port, "PATCH",
+                "/identitytoolkit.googleapis.com/admin/v2/projects/demo-fn100s/config?updateMask=blockingFunctions.triggers.beforeSendSms",
+                headers, "{\"blockingFunctions\":{\"triggers\":{\"beforeSendSms\":null}}}", fn100_fn_resp, sizeof(fn100_fn_resp));
+  CHECK(strstr(fn100_fn_resp, "200 OK"));
+  fn100_fn_http(&srv, srv.bound_http_port, "POST", send_sms, headers, "{\"phoneNumber\":\"+16505550105\"}",
+                fn100_fn_resp, sizeof(fn100_fn_resp));
+  CHECK(strstr(fn100_fn_resp, "200 OK") && access(marker, F_OK) == 0);
 
   /* Freeze and advance virtual clock past multiple minutes ->
    * femu_fn_schedule_before, rt_schedule_latest, rt_publish_schedule. */
