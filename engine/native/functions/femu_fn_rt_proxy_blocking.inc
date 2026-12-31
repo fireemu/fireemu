@@ -1410,10 +1410,65 @@ void femu_fn_runtime_handle_rewrite(femu_fn_runtime_t *rt, femu_conn_t *client_c
 /* --- Synchronous Blocking Auth Bridge (with Non-Blocking Re-Entrant Reactor Pump!) --- */
 
 
-static bool rt_append_filtered_blocking_context(fn_dynbuf_t *body,
-                                                femu_slice_t event_context_json,
-                                                const femu_profile_t *p,
-                                                const femu_fn_def_t *def) {
+static bool rt_live_blocking(femu_fn_runtime_t *rt, uint8_t event, const femu_fn_def_t **def,
+                             uint8_t *mask, char *err, size_t cap) {
+  const femu_services_t *svc = &rt->srv->services;
+  const femu_profile_t *p = &svc->profile;
+  *mask = 0U;
+  *def = NULL;
+  femu_arena_t arena;
+  if (!femu_arena_init(&arena, 4096U)) {
+    if (err && cap) snprintf(err, cap, "auth.blockingFunctions: out of memory");
+    return false;
+  }
+  femu_auth_blocking_config_t api;
+  if (!femu_auth_blocking_config(svc, event, &arena, &api)) {
+    femu_arena_destroy(&arena);
+    if (err && cap) snprintf(err, cap, "auth.blockingFunctions: failed to read Admin API configuration");
+    return false;
+  }
+  bool ok = true;
+  if (api.name.len) {
+    for (uint32_t i = 0; i < rt->registry.count; ++i) {
+      const femu_fn_def_t *d = &rt->registry.defs[i];
+      if (femu_auth_api_target(d->kind == FEMU_FN_TRIG_AUTH_BLOCKING, d->blocking_event == event,
+                               femu_slice_eq(api.region, femu_slice_from_cstr(d->region)),
+                               femu_slice_eq(api.name, femu_slice_from_cstr(d->name)))) {
+        *def = d;
+        break;
+      }
+    }
+    uint64_t hash = femu_key_index_hash(0xcbf29ce484222325ULL, api.region.ptr, api.region.len);
+    hash = femu_key_index_hash(hash, (const uint8_t *)"/", 1U);
+    hash = femu_key_index_hash(hash, api.name.ptr, api.name.len);
+    if (!hash) hash = 1U;
+    if (!*def && rt->ever_discovered && rt->warned_missing_blocking[event] != hash) {
+      rt->warned_missing_blocking[event] = hash;
+      fprintf(stderr, "warning: auth.blockingFunctions: no local blocking handler for functionUri %.*s/%.*s, skipping trigger\n",
+              (int)femu_fn_rt_clip(api.region.len, 60U), (const char *)api.region.ptr,
+              (int)femu_fn_rt_clip(api.name.len, 120U), (const char *)api.name.ptr);
+    }
+  } else {
+    ok = rt_resolve_blocking_def(&rt->registry, p, (femu_fn_blocking_event_t)event, def, err, cap);
+  }
+  if (ok && (*def || !api.name.len)) rt->warned_missing_blocking[event] = 0U;
+  femu_arena_destroy(&arena);
+  if (!ok || !*def) return ok;
+  const femu_fn_def_t *d = *def;
+  bool global = p->auth_forward_inbound_credentials, restrict_tokens = p->auth_blocking_forward_present;
+  if (femu_auth_api_token(api.forward_present, api.id_token, d->blocking_id_token,
+                          femu_auth_blocking_token_allowed(global, d->blocking_id_token, restrict_tokens,
+                                                           p->auth_blocking_forward_id_token))) *mask |= 1U;
+  if (femu_auth_api_token(api.forward_present, api.access_token, d->blocking_access_token,
+                          femu_auth_blocking_token_allowed(global, d->blocking_access_token, restrict_tokens,
+                                                           p->auth_blocking_forward_access_token))) *mask |= 2U;
+  if (femu_auth_api_token(api.forward_present, api.refresh_token, d->blocking_refresh_token,
+                          femu_auth_blocking_token_allowed(global, d->blocking_refresh_token, restrict_tokens,
+                                                           p->auth_blocking_forward_refresh_token))) *mask |= 4U;
+  return true;
+}
+
+static bool rt_append_filtered_blocking_context(fn_dynbuf_t *body, femu_slice_t event_context_json, uint8_t mask) {
   if (event_context_json.len == 0U) {
     fn_db_puts(body, "{}");
     return !body->oom;
@@ -1433,15 +1488,9 @@ static bool rt_append_filtered_blocking_context(fn_dynbuf_t *body,
     fn_db_append(body, (const char *)event_context_json.ptr, event_context_json.len);
     return !body->oom;
   }
-  bool allow_id = femu_auth_blocking_token_allowed(
-      p->auth_forward_inbound_credentials ? 1U : 0U, def->blocking_id_token ? 1U : 0U,
-      p->auth_blocking_forward_present ? 1U : 0U, p->auth_blocking_forward_id_token ? 1U : 0U) != 0U;
-  bool allow_acc = femu_auth_blocking_token_allowed(
-      p->auth_forward_inbound_credentials ? 1U : 0U, def->blocking_access_token ? 1U : 0U,
-      p->auth_blocking_forward_present ? 1U : 0U, p->auth_blocking_forward_access_token ? 1U : 0U) != 0U;
-  bool allow_ref = femu_auth_blocking_token_allowed(
-      p->auth_forward_inbound_credentials ? 1U : 0U, def->blocking_refresh_token ? 1U : 0U,
-      p->auth_blocking_forward_present ? 1U : 0U, p->auth_blocking_forward_refresh_token ? 1U : 0U) != 0U;
+  bool allow_id = femu_auth_token_selected(mask, 1U);
+  bool allow_acc = femu_auth_token_selected(mask, 2U);
+  bool allow_ref = femu_auth_token_selected(mask, 4U);
   const femu_json_val_t *ev_type = femu_json_object_get(&ctx, femu_slice_from_cstr("eventType"));
   const femu_json_val_t *prov = femu_json_object_get(cred, femu_slice_from_cstr("providerId"));
   const femu_json_val_t *jid = allow_id ? femu_json_object_get(cred, femu_slice_from_cstr("idToken")) : NULL;
@@ -1504,31 +1553,11 @@ static bool rt_append_filtered_blocking_context(fn_dynbuf_t *body,
 
 static uint8_t rt_cb_auth_blocking_policy(void *ctx, uint8_t blocking_kind, const char **region, const char **name) {
   femu_fn_runtime_t *rt = (femu_fn_runtime_t *)ctx;
-  if (!rt || rt_is_stopping(rt)) return 0U;
-  const femu_profile_t *p = &rt->srv->services.profile;
-  const femu_fn_def_t *def = NULL;
-  if (!rt_resolve_blocking_def(&rt->registry, p, (femu_fn_blocking_event_t)blocking_kind, &def, NULL, 0U) || !def) {
-    return 0U;
-  }
+  const femu_fn_def_t *def;
+  uint8_t mask;
+  if (!rt || rt_is_stopping(rt) || !rt_live_blocking(rt, blocking_kind, &def, &mask, NULL, 0U) || !def) return 0U;
   if (region) *region = def->region;
   if (name) *name = def->name;
-  if (!p->auth_forward_inbound_credentials) return 0U;
-  uint8_t mask = 0U;
-  if (femu_auth_blocking_token_allowed(1U, def->blocking_id_token ? 1U : 0U,
-                                       p->auth_blocking_forward_present ? 1U : 0U,
-                                       p->auth_blocking_forward_id_token ? 1U : 0U) != 0U) {
-    mask |= 1U;
-  }
-  if (femu_auth_blocking_token_allowed(1U, def->blocking_access_token ? 1U : 0U,
-                                       p->auth_blocking_forward_present ? 1U : 0U,
-                                       p->auth_blocking_forward_access_token ? 1U : 0U) != 0U) {
-    mask |= 2U;
-  }
-  if (femu_auth_blocking_token_allowed(1U, def->blocking_refresh_token ? 1U : 0U,
-                                       p->auth_blocking_forward_present ? 1U : 0U,
-                                       p->auth_blocking_forward_refresh_token ? 1U : 0U) != 0U) {
-    mask |= 4U;
-  }
   return mask;
 }
 
@@ -1680,8 +1709,8 @@ static bool rt_cb_auth_blocking(void *ctx,
   }
   const femu_fn_def_t *def = NULL;
   char sel_err[256] = {0};
-  bool sel_ok = rt_resolve_blocking_def(&rt->registry, &rt->srv->services.profile,
-                                        (femu_fn_blocking_event_t)blocking_kind, &def, sel_err, sizeof(sel_err));
+  uint8_t token_mask;
+  bool sel_ok = rt_live_blocking(rt, blocking_kind, &def, &token_mask, sel_err, sizeof(sel_err));
   uint32_t ready = femu_fn_rt_blocking_ready(rt->ever_discovered, rt->hello_received, rt->worker_http_port, sel_ok, def != NULL);
   if (ready == 4U) {
     if (rt->active_blocking_count >= 32U) {
@@ -1704,8 +1733,7 @@ static bool rt_cb_auth_blocking(void *ctx,
       }
     }
     sel_err[0] = '\0';
-    sel_ok = rt_resolve_blocking_def(&rt->registry, &rt->srv->services.profile,
-                                     (femu_fn_blocking_event_t)blocking_kind, &def, sel_err, sizeof(sel_err));
+    sel_ok = rt_live_blocking(rt, blocking_kind, &def, &token_mask, sel_err, sizeof(sel_err));
     ready = femu_fn_rt_blocking_woken(rt_is_stopping(rt), rt->ever_discovered, rt->hello_received, rt->worker_http_port, sel_ok,
                                       def != NULL);
     if (ready == 3U) {
@@ -1769,7 +1797,7 @@ static bool rt_cb_auth_blocking(void *ctx,
     fn_dynbuf_t ctx_buf;
     fn_db_init(&ctx_buf, femu_fn_rt_allocation_hint(event_context_json.len, 0U, 64U, SIZE_MAX));
     if (ctx_buf.oom ||
-        !rt_append_filtered_blocking_context(&ctx_buf, event_context_json, &rt->srv->services.profile, def) ||
+        !rt_append_filtered_blocking_context(&ctx_buf, event_context_json, token_mask) ||
         ctx_buf.oom) {
       fn_db_free(&ctx_buf);
       fn_db_free(&body);
@@ -1838,6 +1866,7 @@ static bool rt_cb_auth_blocking(void *ctx,
       } else {
         bool dummy = false;
         rt_append_json_str_member(&claims, "email", femu_json_object_get(&cval, femu_slice_from_cstr("email")), &dummy);
+        rt_append_json_str_member(&claims, "phone_number", femu_json_object_get(&cval, femu_slice_from_cstr("phoneNumber")), &dummy);
         rt_append_json_str_member(&claims, "email_type", femu_json_object_get(&cval, femu_slice_from_cstr("emailType")), &dummy);
         rt_append_json_str_member(&claims, "sign_in_method", femu_json_object_get(&cval, femu_slice_from_cstr("signInMethod")), &dummy);
         rt_append_json_str_member(&claims, "tenant_id", femu_json_object_get(&cval, femu_slice_from_cstr("tenantId")), &dummy);
@@ -1919,7 +1948,7 @@ static bool rt_cb_auth_blocking(void *ctx,
       fn_db_puts(&body, "{}");
     }
     fn_db_puts(&body, ",\"context\":");
-    if (!rt_append_filtered_blocking_context(&body, event_context_json, &rt->srv->services.profile, def)) {
+    if (!rt_append_filtered_blocking_context(&body, event_context_json, token_mask)) {
       fn_db_free(&body);
       close(bfd);
       if (out_http_status) *out_http_status = 503U;

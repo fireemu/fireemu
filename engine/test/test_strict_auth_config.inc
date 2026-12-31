@@ -322,6 +322,21 @@ static bool sac_body_has_raw_control(const sac_env_t *e) {
  * test code is not checked by either profile. A body that is not JSON is refused before any field is read. Each
  * answer here is the reference binary's (test/strict_auth_config_probe/gen.py, gen_verify.py). */
 static FEMU_TEST_NOINLINE void test_strict_auth_config_hostile_input(void) {
+  {
+    sac_env_t e;
+    sac_open(&e, SAC_STRICT);
+    femu_auth_blocking_config_t config;
+    CHECK(!femu_auth_blocking_config(&e.svc, 4U, &e.arena, &config));
+    const char *bad[] = {"42", "\"fireemu://functions/\"", "\"fireemu://functions/p1\"",
+                         "\"fireemu://functions/p1//a\"", "\"fireemu://functions/p1/r\"",
+                         "\"fireemu://functions/p1/r/\"", "\"invalid://functions/p1/r/a\""};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+      const char *doc = mf_fmt("{\"blockingFunctions\":{\"triggers\":{\"beforeCreate\":{\"functionUri\":%s}}}}", bad[i]);
+      CHECK(femu_btree_upsert(&e.svc.auth_store, femu_slice_from_cstr("cfg/doc"), femu_slice_from_cstr(doc), NULL) == FEMU_STORE_OK);
+      CHECK(!femu_auth_blocking_config(&e.svc, 0U, &e.arena, &config));
+    }
+    sac_close(&e);
+  }
   for (int p = SAC_EMULATOR; p <= SAC_EXACT; p++) {
     sac_env_t e;
     sac_open(&e, (sac_profile_t)p);
@@ -390,6 +405,22 @@ static FEMU_TEST_NOINLINE void test_strict_auth_config_sign_in_effects(void) {
     CHECK(sac_client(&e, "signUp", kNewAccount) == 200U);
     CHECK(sac_client(&e, "signUp", "{}") == 200U);
 
+    if (p == SAC_STRICT) {
+      r3_blocking_stub_t stub = {.reject_kind = 3};
+      e.svc.trigger_ctx = &stub;
+      e.svc.on_auth_blocking = r3_blocking_stub;
+      const char *sms = "{\"phoneNumber\":\"+16505550101\"}";
+      CHECK(sac_client(&e, "sendVerificationCode", sms) == 200U && stub.calls[3] == 0U);
+      CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=blockingFunctions.triggers.beforeSendSms",
+                      "{\"blockingFunctions\":{\"triggers\":{\"beforeSendSms\":{\"functionUri\":\"fireemu://functions/p1/us-central1/sms\"}}}}") == 200U);
+      uint64_t seq = e.svc.next_oob_seq;
+      CHECK(sac_client(&e, "sendVerificationCode", sms) == 400U && stub.calls[3] == 1U && e.svc.next_oob_seq == seq);
+      CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=blockingFunctions.triggers.beforeSendSms",
+                      "{\"blockingFunctions\":{\"triggers\":{\"beforeSendSms\":null}}}") == 200U);
+      CHECK(sac_client(&e, "sendVerificationCode", sms) == 200U && stub.calls[3] == 1U);
+      e.svc.on_auth_blocking = NULL;
+      e.svc.trigger_ctx = NULL;
+    }
     /* A configured test number: its code, whichever code would have been drawn. */
     CHECK(sac_client(&e, "sendVerificationCode", "{\"phoneNumber\":\"+16505550101\"}") == 200U);
     char session[96];

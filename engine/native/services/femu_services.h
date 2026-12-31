@@ -627,6 +627,14 @@ typedef struct {
   char auth_link_host[64];
 } femu_services_t;
 
+typedef struct {
+  femu_slice_t region, name;
+  bool forward_present, id_token, access_token, refresh_token;
+} femu_auth_blocking_config_t;
+
+bool femu_auth_blocking_config(const femu_services_t *svc, uint8_t event, femu_arena_t *arena,
+                               femu_auth_blocking_config_t *out);
+
 typedef struct femu_fs_text_catalog {
   femu_ref_t refs;
   femu_arena_t arena;

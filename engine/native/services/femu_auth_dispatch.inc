@@ -1,4 +1,41 @@
 /* --- Public Auth HTTP/1.1 Dispatcher --- */
+#include "femu_auth_blocking.h"
+
+static uint8_t auth_sign_in_token_mask(const femu_services_t *svc) {
+  if (svc->on_auth_blocking_policy)
+    return svc->on_auth_blocking_policy(svc->trigger_ctx, 1U /* beforeSignIn */, NULL, NULL);
+  const femu_profile_t *p = &svc->profile;
+  bool restrict_tokens = p->auth_blocking_forward_present;
+  uint8_t id = femu_auth_blocking_token_allowed(1U, 1U, restrict_tokens, p->auth_blocking_forward_id_token);
+  uint8_t access = femu_auth_blocking_token_allowed(1U, 1U, restrict_tokens, p->auth_blocking_forward_access_token);
+  uint8_t refresh = femu_auth_blocking_token_allowed(1U, 1U, restrict_tokens, p->auth_blocking_forward_refresh_token);
+  return id | (access << 1U) | (refresh << 2U);
+}
+
+/* Verification codes bypass manifest-only SMS hooks. An explicit Admin trigger opts in. */
+static bool auth_before_sms(femu_services_t *svc, femu_slice_t phone, femu_i128_t now, femu_arena_t *arena,
+                            uint16_t *out_status, const char **out_reason, const char **out_content_type,
+                            femu_slice_t *out_body) {
+  if (!femu_auth_sms_hook_available(svc->profile.kind == FEMU_PROFILE_STRICT, svc->on_auth_blocking != NULL,
+                                    svc->auth_named_project_active)) return true;
+  femu_auth_blocking_config_t api;
+  if (!femu_auth_blocking_config(svc, 3U, arena, &api)) {
+    (void)auth_reply_oom(arena, AUTH_OUT);
+    return false;
+  }
+  if (!api.name.len) return true;
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, arena, 192U);
+  (void)femu_sbuf_puts(&b, "{\"eventType\":\"providers/cloud.auth/eventTypes/user.beforeSendSms\",\"phoneNumber\":");
+  (void)femu_sbuf_put_json_str(&b, phone);
+  (void)femu_sbuf_put_byte(&b, '}');
+  femu_slice_t ctx;
+  if (!femu_sbuf_finish_arena(&b, &ctx)) {
+    (void)auth_reply_oom(arena, AUTH_OUT);
+    return false;
+  }
+  return auth_run_blocking_hook_classified(svc, 3U, NULL, ctx, now, arena, NULL, NULL, NULL, NULL, AUTH_OUT);
+}
 
 /* --- Extra Routes (`femu_auth_internal.h`) ---
  * Each file that adds Auth routes owns one entry; an entry declines what it does not serve, so the routes below
@@ -2483,6 +2520,9 @@ static bool auth_dispatch_routes(femu_services_t *svc,
   if (femu_slice_eq(cm, femu_slice_from_cstr("createAuthUri"))) {
     /* Strict reads a `providerId` first, as production answers it (record-oidc 39209e). */
     const femu_json_val_t *jprov = femu_json_object_get(&jb, femu_slice_from_cstr("providerId"));
+    bool disabled;
+    if (!auth_default_idp_check(svc, auth_json_str_member(&jb, "providerId"), arena, &disabled)) return auth_reply_oom(arena, AUTH_OUT);
+    if (disabled) return auth_reply_invalid(arena, "OPERATION_NOT_ALLOWED", AUTH_OUT);
     if (svc->profile.kind == FEMU_PROFILE_STRICT && jprov != NULL && jprov->kind != FEMU_JSON_NULL) {
       femu_slice_t answer, refusal;
       auth_oidc_outcome_t uri = auth_oidc_create_auth_uri(svc, now, &jb, arena, &answer, &refusal);
@@ -2730,6 +2770,9 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       inbound_ref_tok = idp_ref_tok;
       cred_tok = auth_id_tok.len > 0U ? auth_id_tok : auth_acc_tok;
     }
+    bool disabled;
+    if (!auth_default_idp_check(svc, provider_id, arena, &disabled)) return auth_reply_oom(arena, AUTH_OUT);
+    if (disabled) return auth_reply_invalid(arena, "OPERATION_NOT_ALLOWED", AUTH_OUT);
     femu_slice_t raw_sub, a_email, a_dname, a_photo, fixture_raw = {0};
     femu_json_val_t fixture_claims = {.kind = FEMU_JSON_OBJECT};
     femu_json_val_t sign_in_attributes = {.kind = FEMU_JSON_OBJECT};
@@ -3092,25 +3135,16 @@ static bool auth_dispatch_routes(femu_services_t *svc,
         femu_btree_destroy(&gate_staged);
         return auth_reply_oom(arena, AUTH_OUT);
       }
-      if (blocking_enabled && svc->profile.auth_forward_inbound_credentials) {
-        uint8_t allow_mask = 0U;
-        if (svc->on_auth_blocking_policy != NULL) {
-          allow_mask = svc->on_auth_blocking_policy(svc->trigger_ctx, 1U /* beforeSignIn */, NULL, NULL);
-        } else {
-          const femu_profile_t *bp = &svc->profile;
-          if (!bp->auth_blocking_forward_present || bp->auth_blocking_forward_id_token) allow_mask |= 1U;
-          if (!bp->auth_blocking_forward_present || bp->auth_blocking_forward_access_token) allow_mask |= 2U;
-          if (!bp->auth_blocking_forward_present || bp->auth_blocking_forward_refresh_token) allow_mask |= 4U;
-        }
+      if (blocking_enabled && (svc->on_auth_blocking_policy || svc->profile.auth_forward_inbound_credentials)) {
+        uint8_t allow_mask = auth_sign_in_token_mask(svc);
         femu_slice_t kept_id = (allow_mask & 1U) != 0U ? inbound_id_tok : femu_slice_from_bytes(NULL, 0U);
         femu_slice_t kept_acc = (allow_mask & 2U) != 0U ? inbound_acc_tok : femu_slice_from_bytes(NULL, 0U);
         femu_slice_t kept_ref = (allow_mask & 4U) != 0U ? inbound_ref_tok : femu_slice_from_bytes(NULL, 0U);
-        if (kept_id.len > 0U || kept_acc.len > 0U || kept_ref.len > 0U) {
-          if (!auth_build_idp_blocking_ctx(arena, "providers/cloud.auth/eventTypes/user.beforeSignIn", provider_id,
-                                           kept_id, kept_acc, kept_ref, gate_profile, &gate_blocking_ctx)) {
-            femu_btree_destroy(&gate_staged);
-            return auth_reply_oom(arena, AUTH_OUT);
-          }
+        if (femu_auth_hook_credential(kept_id.len, kept_acc.len, kept_ref.len) &&
+            !auth_build_idp_blocking_ctx(arena, "providers/cloud.auth/eventTypes/user.beforeSignIn", provider_id,
+                                         kept_id, kept_acc, kept_ref, gate_profile, &gate_blocking_ctx)) {
+          femu_btree_destroy(&gate_staged);
+          return auth_reply_oom(arena, AUTH_OUT);
         }
       }
       if (gate_profile.len && !gate_blocking_ctx.len) {
@@ -4384,7 +4418,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
         }
       }
     }
-    /* The reference lists beforeSendSms but does not dispatch it for verification codes. */
+    if (!auth_before_sms(svc, jph->u.str_val, now, arena, AUTH_OUT)) return true;
     uint64_t seq = svc->next_oob_seq;
     femu_slice_t sinfo, vkey, vrec_sl, vcode;
     if (!auth_draw_phone_code(svc, jph->u.str_val, NULL, now, arena, &sinfo, &vkey, &vrec_sl, &vcode)) {

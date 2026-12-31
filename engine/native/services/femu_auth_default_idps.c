@@ -26,6 +26,7 @@ bool auth_default_idp_reply_supported(femu_arena_t *arena,
 
 /* The management routes below need the service store and JSON builder. Their checked decisions live in the provider headers. */
 #ifndef C2PULSE
+#include "femu_auth_blocking.h"
 #include "femu_auth_internal.h"
 #include "femu_auth_extra_scan.h"
 #include "femu_auth_provider_decimal.h"
@@ -64,7 +65,7 @@ static const char kDidpSeqKey[] = "didpseq";
 
 typedef struct {
   femu_slice_t id;
-  bool enabled;
+  bool enabled_present, enabled;
   bool has_client_id;
   femu_slice_t client_id;
   bool has_client_secret;
@@ -73,10 +74,11 @@ typedef struct {
 } didp_t;
 
 /* `optional_bool`: absent is false; anything but a boolean is refused. */
-static bool didp_bool(const femu_json_val_t *body, const char *name, bool *out) {
+static bool didp_bool(const femu_json_val_t *body, const char *name, bool *present, bool *out) {
   const femu_json_val_t *v = femu_json_object_get(body, femu_slice_from_cstr(name));
   bool boolean = v != NULL && v->kind == FEMU_JSON_BOOL;
   uint32_t flag = femu_idp_boolean(v != NULL, v != NULL && v->kind == FEMU_JSON_NULL, false, boolean, boolean && v->u.bool_val, false);
+  *present = boolean;
   *out = flag == FEMU_IDP_TRUE;
   return flag != FEMU_IDP_INVALID;
 }
@@ -108,7 +110,7 @@ static bool didp_apple(const femu_json_val_t *body, femu_arena_t *arena, femu_sl
   return true;
 }
 
-/* The document: stored with `withSeq` (`<seq> {...}` with `enabled` always), answered as production answers it (a
+/* The document: stored with `withSeq` (`<seq> {...}` preserving omitted `enabled`), answered as production answers it (a
  * false `enabled` left out). */
 static void didp_put(femu_sbuf_t *b, const didp_t *c, bool stored) {
   uint32_t flag = femu_idp_render_flag(c->enabled, stored);
@@ -169,7 +171,7 @@ static bool didp_read(femu_slice_t id, femu_slice_t value, femu_arena_t *arena, 
   }
   out->id = id;
   *out_seq = seq;
-  return didp_bool(&doc, "enabled", &out->enabled) && didp_string(&doc, "clientId", &out->has_client_id, &out->client_id) &&
+  return didp_bool(&doc, "enabled", &out->enabled_present, &out->enabled) && didp_string(&doc, "clientId", &out->has_client_id, &out->client_id) &&
          didp_string(&doc, "clientSecret", &out->has_client_secret, &out->client_secret) && didp_apple(&doc, arena, &out->apple);
 }
 
@@ -195,6 +197,17 @@ static bool didp_load(const femu_services_t *svc, femu_slice_t id, femu_arena_t 
   return true;
 }
 
+bool auth_default_idp_check(const femu_services_t *svc, femu_slice_t id, femu_arena_t *arena, bool *disabled) {
+  *disabled = false;
+  if (!id.len) return true;
+  didp_t config = {0};
+  uint64_t seq;
+  bool found;
+  if (!didp_load(svc, id, arena, &found, &seq, &config) || arena->allocation_failed) return false;
+  *disabled = femu_auth_default_idp_denied(found, config.enabled_present, config.enabled);
+  return true;
+}
+
 /* Writes configuration `c` (and the next creation number when `bump` is set) in one fork of the store. */
 static bool didp_store(femu_services_t *svc, const didp_t *c, uint64_t seq, bool bump, femu_arena_t *arena) {
   femu_slice_t key = didp_key(arena, c->id);
@@ -211,7 +224,7 @@ static bool didp_store(femu_services_t *svc, const didp_t *c, uint64_t seq, bool
     return false;
   }
   (void)femu_sbuf_put(&b, head, head_len);
-  didp_put(&b, c, true);
+  didp_put(&b, c, c->enabled_present);
   (void)femu_sbuf_put_byte(&b, '}');
   femu_slice_t value;
   if (!femu_sbuf_finish_arena(&b, &value)) return false;
@@ -372,7 +385,7 @@ static bool didp_patch(const femu_json_val_t *body, femu_slice_t mask, femu_aren
     bool apple = femu_auth_path_under(f.ptr, f.len, (const uint8_t *)kApple, al);
     bool ok;
     if (femu_auth_text_is(f.ptr, f.len, (const uint8_t *)"enabled", sizeof("enabled") - 1U)) {
-      ok = didp_bool(body, "enabled", &c->enabled);
+      ok = didp_bool(body, "enabled", &c->enabled_present, &c->enabled);
     } else if (femu_auth_text_is(f.ptr, f.len, (const uint8_t *)"clientId", sizeof("clientId") - 1U)) {
       ok = didp_string(body, "clientId", &c->has_client_id, &c->client_id);
     } else if (femu_auth_text_is(f.ptr, f.len, (const uint8_t *)"clientSecret", sizeof("clientSecret") - 1U)) {
@@ -406,7 +419,7 @@ static bool didp_create(femu_services_t *svc,
   didp_t c;
   memset(&c, 0, sizeof(c));
   c.id = id;
-  if (!didp_bool(&body, "enabled", &c.enabled) || !didp_string(&body, "clientId", &c.has_client_id, &c.client_id) ||
+  if (!didp_bool(&body, "enabled", &c.enabled_present, &c.enabled) || !didp_string(&body, "clientId", &c.has_client_id, &c.client_id) ||
       !didp_string(&body, "clientSecret", &c.has_client_secret, &c.client_secret) || !didp_apple(&body, arena, &c.apple)) {
     return auth_idp_reply_error(svc, arena, 400U, "INVALID_ARGUMENT", AUTH_OUT);
   }

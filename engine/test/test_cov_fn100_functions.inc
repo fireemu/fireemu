@@ -583,6 +583,25 @@ static void fn100_fn_cover_remote_pubsub_await(void) {
 
 /* --- Part 3: Strict mode manifest, isolation:plan, blocking auth, schedules, tasks timestamp --- */
 
+static void fn100_fn_replay_blocking(femu_server_t *srv, const char *get_config, const char *config, const char *headers) {
+  fn100_fn_http(srv, srv->bound_http_port, "GET", get_config, headers, "", fn100_fn_resp, sizeof(fn100_fn_resp));
+  CHECK(strstr(fn100_fn_resp, "200 OK"));
+  const char *start = strstr(fn100_fn_resp, "\"blockingFunctions\":{");
+  CHECK(start);
+  const char *end = strchr(start, '{');
+  int depth = 0;
+  do {
+    if (*end == '{') ++depth;
+    if (*end == '}') --depth;
+    ++end;
+  } while (*end && depth);
+  char replay[4096];
+  CHECK(!depth && (size_t)(end - start) < sizeof(replay) - 3U);
+  snprintf(replay, sizeof(replay), "{%.*s}", (int)(end - start), start);
+  fn100_fn_http(srv, srv->bound_http_port, "PATCH", config, headers, replay, fn100_fn_resp, sizeof(fn100_fn_resp));
+  CHECK(strstr(fn100_fn_resp, "200 OK"));
+}
+
 static void fn100_fn_cover_strict_manifest_sched(void) {
   char dir_tmpl[] = "/tmp/femu-fn100-st-XXXXXX";
   char *fn_dir = mkdtemp(dir_tmpl);
@@ -596,7 +615,9 @@ static void fn100_fn_cover_strict_manifest_sched(void) {
       "\"platformOptions\":{\"secrets\":[\"DEMO_SECRET\"]},"
       "\"trigger\":{\"type\":\"blockingAuth\",\"eventType\":\"beforeCreate\"}},"
       "{\"name\":\"beforeSignIn\",\"entryPoint\":\"beforeSignIn\",\"region\":\"us-central1\",\"generation\":2,"
-      "\"trigger\":{\"type\":\"blockingAuth\",\"eventType\":\"beforeSignIn\"}},"
+      "\"trigger\":{\"type\":\"blockingAuth\",\"eventType\":\"beforeSignIn\",\"idToken\":true,\"accessToken\":true,\"refreshToken\":true}},"
+      "{\"name\":\"smsHook\",\"entryPoint\":\"smsHook\",\"region\":\"us-central1\",\"generation\":2,"
+      "\"trigger\":{\"type\":\"blockingAuth\",\"eventType\":\"beforeSendSms\"}},"
       "{\"name\":\"schedA\",\"entryPoint\":\"schedA\",\"region\":\"us-central1\",\"generation\":2,"
       "\"trigger\":{\"type\":\"schedule\",\"schedule\":\"every 1 minutes\"}},"
       "{\"name\":\"schedB\",\"entryPoint\":\"schedB\",\"region\":\"us-central1\",\"generation\":2,"
@@ -614,17 +635,25 @@ static void fn100_fn_cover_strict_manifest_sched(void) {
 
   /* Minimal Node mock runner speaking the IPC framing protocol so isolation:discovery,
    * blocking auth, schedules, and strict tasks all execute deterministically. */
-  char mock_src[2048];
+  char mock_src[4096];
   int ms = snprintf(mock_src, sizeof(mock_src),
            "import http from 'node:http';\n"
            "import fs from 'node:fs';\n"
-           "const manifest = JSON.parse(fs.readFileSync(%c%s%c, 'utf8'));\n"
+           "const path = %c%s%c;\n"
+           "const manifest = JSON.parse(fs.readFileSync(path, 'utf8'));\n"
            "const send = (obj) => { const s = JSON.stringify(obj); process.stdout.write(Buffer.byteLength(s) + '\\n' + s); };\n"
            "const srv = http.createServer((req, res) => {\n"
-           "  req.resume();\n"
+           "  let raw = ''; req.on('data', chunk => raw += chunk);\n"
            "  req.on('end', () => {\n"
            "    res.writeHead(200, { 'Content-Type': 'application/json' });\n"
-           "    res.end(JSON.stringify({ result: {} }));\n"
+           "    if (req.url.endsWith('/smsHook')) fs.writeFileSync(path+'.sms','called');\n"
+           "    let result = {};\n"
+           "    if (req.url.endsWith('/beforeSignIn')) {\n"
+           "      const jwt = JSON.parse(raw).data.jwt;\n"
+           "      const c = JSON.parse(Buffer.from(jwt.split('.')[1], 'base64url'));\n"
+           "      result.displayName = [c.oauth_id_token,c.oauth_access_token,c.oauth_refresh_token].join('/');\n"
+           "    }\n"
+           "    res.end(JSON.stringify({ result }));\n"
            "  });\n"
            "});\n"
            "srv.listen(0, '127.0.0.1', () => {\n"
@@ -632,7 +661,17 @@ static void fn100_fn_cover_strict_manifest_sched(void) {
            "  const full = { ...manifest, ignored: [] };\n"
            "  send({ type: 'isolation:discovery', httpPort: port, manifest: full });\n"
            "  send({ type: 'hello', httpPort: port, manifest: full });\n"
+           "  let last = '';\n"
+           "  setInterval(() => {\n"
+           "    if (!fs.existsSync(path+'.handler')) return;\n"
+           "    const name = fs.readFileSync(path+'.handler','utf8');\n"
+           "    if (!name || name === last) return;\n"
+           "    last = name;\n"
+           "    const functions = full.functions.map(f => f.name === 'beforeSignIn' ? {...f,name,entryPoint:name} : f);\n"
+           "    send({type:'hello',httpPort:port,manifest:{...full,functions}});\n"
+           "  },10);\n"
            "});\n"
+           "process.stdin.on('end', () => process.exit(0));\n"
            "let buf = '';\n"
            "process.stdin.setEncoding('utf8');\n"
            "process.stdin.on('data', (chunk) => {\n"
@@ -666,7 +705,7 @@ static void fn100_fn_cover_strict_manifest_sched(void) {
   cfg.profile = &prod_prof;
   cfg.functions_port = 0U;
   cfg.functions_dir = fn_dir;
-  cfg.functions_manifest = manifest_path;
+  /* Let worker discovery replace the registry on subsequent hello frames. */
   cfg.functions_runner_script = runner_path;
   cfg.functions_timers_virtual = true;
   cfg.functions_tasks_virtual = true;
@@ -702,6 +741,106 @@ static void fn100_fn_cover_strict_manifest_sched(void) {
                 fn100_fn_resp, sizeof(fn100_fn_resp));
   fn100_fn_step_ms(&srv, 30U);
 
+  const char *config = "/identitytoolkit.googleapis.com/admin/v2/projects/demo-fn100s/config?updateMask=blockingFunctions";
+  const char *headers = "Authorization: Bearer owner\r\nContent-Type: application/json\r\n";
+  const char *selected = NULL;
+  femu_svc_auth_blocking_policy_fn_t policy = srv.services.on_auth_blocking_policy;
+  CHECK(policy && policy(srv.services.trigger_ctx, 1U, NULL, &selected) == 0U);
+  CHECK(selected && !strcmp(selected, "beforeSignIn"));
+  const char *patches[] = {
+      ("{\"blockingFunctions\":{\"triggers\":{\"beforeSignIn\":{\"functionUri\":\"https://us-central1-demo-fn100s.cloudfunctions.net/beforeSignIn\"}},"
+      "\"forwardInboundCredentials\":{\"accessToken\":true,\"refreshToken\":true,\"idToken\":false}}}"),
+      "{\"blockingFunctions\":{\"triggers\":{\"beforeSignIn\":{\"functionUri\":\"fireemu://functions/demo-fn100s/us-central1/missingA\"}}}}",
+      "{\"blockingFunctions\":{\"triggers\":{\"beforeSignIn\":{\"functionUri\":\"fireemu://functions/demo-fn100s/us-central1/missingB\"}}}}",
+      "{\"blockingFunctions\":{\"triggers\":{\"beforeSignIn\":null},\"forwardInboundCredentials\":{\"idToken\":true}}}",
+      "{\"blockingFunctions\":null}"};
+  const uint8_t masks[] = {6U, 0U, 0U, 1U, 0U};
+  FILE *warnings = tmpfile();
+  int saved_stderr = dup(STDERR_FILENO);
+  CHECK(warnings && saved_stderr >= 0);
+  for (size_t i = 0; i < sizeof(masks); ++i) {
+    /* Explicit profile selection with no handlers suppresses auto-registration. */
+    srv.services.profile.auth_blocking_functions_configured = i == 0U;
+    srv.services.profile.auth_blocking_triggers_present = i == 0U;
+    bool missing = i == 1U || i == 2U;
+    if (missing) CHECK(dup2(fileno(warnings), STDERR_FILENO) >= 0);
+    fn100_fn_http(&srv, srv.bound_http_port, "PATCH", config, headers, patches[i], fn100_fn_resp, sizeof(fn100_fn_resp));
+    CHECK(strstr(fn100_fn_resp, "200 OK"));
+    if (missing) CHECK(strstr(fn100_fn_resp, ".cloudfunctions.net/beforeCreate"));
+    for (int repeat = 0; repeat < 2; ++repeat) {
+      selected = NULL;
+      CHECK(policy(srv.services.trigger_ctx, 1U, NULL, &selected) == masks[i]);
+      CHECK(missing ? !selected : selected && !strcmp(selected, "beforeSignIn"));
+    }
+    char status[64], message[256], response[256];
+    uint16_t http;
+    CHECK(srv.services.on_auth_blocking(srv.services.trigger_ctx, 1U, femu_slice_from_cstr("{}"),
+          femu_slice_from_cstr("{\"credential\":{\"idToken\":\"ID\",\"accessToken\":\"ACCESS\",\"refreshToken\":\"REFRESH\"}}"),
+          &http, status, sizeof(status), message, sizeof(message), response, sizeof(response)));
+    const char *expected[] = {"\"/ACCESS/REFRESH\"", "{}", "{}", "\"ID//\"", "\"//\""};
+    CHECK(http == 200U && strstr(response, expected[i]));
+    if (missing) {
+      fflush(stderr);
+      CHECK(dup2(saved_stderr, STDERR_FILENO) >= 0);
+    }
+  }
+  close(saved_stderr);
+  rewind(warnings);
+  char line[512];
+  unsigned missing_a = 0U, missing_b = 0U;
+  while (fgets(line, sizeof(line), warnings)) {
+    if (!strstr(line, "auth.blockingFunctions")) continue;
+    if (strstr(line, "us-central1/missingA")) ++missing_a;
+    if (strstr(line, "us-central1/missingB")) ++missing_b;
+  }
+  fclose(warnings);
+  CHECK(missing_a == 1U && missing_b == 1U);
+
+  srv.services.profile.auth_forward_inbound_credentials = true;
+  const char *get_config = "/identitytoolkit.googleapis.com/admin/v2/projects/demo-fn100s/config";
+  char field[256], parent[256];
+  snprintf(parent, sizeof(parent), "%s.forwardInboundCredentials", config);
+  snprintf(field, sizeof(field), "%s.forwardInboundCredentials.idToken", config);
+  const char *enable = "{\"blockingFunctions\":{\"forwardInboundCredentials\":{\"idToken\":true}}}";
+  const char *disable = "{\"blockingFunctions\":{\"forwardInboundCredentials\":{\"idToken\":false}}}";
+  const char *sms = "{\"blockingFunctions\":{\"triggers\":{\"beforeSendSms\":{\"functionUri\":\"https://us-central1-demo-fn100s.cloudfunctions.net/smsHook\"}}}}";
+  char marker[1050];
+  snprintf(marker, sizeof(marker), "%s.sms", manifest_path);
+  const uint8_t expected_masks[] = {7U, 6U, 6U, 7U, 0U, 7U};
+  const char *expected[] = {"\"ID/ACCESS/REFRESH\"", "\"/ACCESS/REFRESH\"", "\"/ACCESS/REFRESH\"",
+                            "\"ID/ACCESS/REFRESH\"", "\"//\"", "\"ID/ACCESS/REFRESH\""};
+  for (unsigned step = 0; step < sizeof(expected_masks); ++step) {
+    const char *body = step == 0U ? enable : step == 1U ? disable :
+                       step == 4U ? "{\"blockingFunctions\":{\"forwardInboundCredentials\":{}}}" : "{}";
+    if (step == 1U || step == 3U || step == 5U) {
+      fn100_fn_http(&srv, srv.bound_http_port, "PATCH", config, headers, step == 5U ? sms : "{}",
+                    fn100_fn_resp, sizeof(fn100_fn_resp));
+      CHECK(strstr(fn100_fn_resp, "200 OK"));
+    }
+    bool save = step == 3U || step == 5U;
+    if (save) fn100_fn_replay_blocking(&srv, get_config, config, headers);
+    else fn100_fn_http(&srv, srv.bound_http_port, "PATCH", step == 4U ? parent : field,
+                       headers, body, fn100_fn_resp, sizeof(fn100_fn_resp));
+    CHECK(strstr(fn100_fn_resp, "200 OK"));
+    fn100_fn_http(&srv, srv.bound_http_port, "GET", get_config, headers, "", fn100_fn_resp, sizeof(fn100_fn_resp));
+    CHECK(strstr(fn100_fn_resp, ".cloudfunctions.net/beforeSignIn") && strstr(fn100_fn_resp, ".cloudfunctions.net/beforeCreate"));
+    if (save) {
+      CHECK((strstr(fn100_fn_resp, "smsHook") != NULL) == (step == 5U));
+      fn100_fn_http(&srv, srv.bound_http_port, "POST", "/identitytoolkit.googleapis.com/v1/accounts:sendVerificationCode?key=demo",
+                    headers, step == 3U ? "{\"phoneNumber\":\"+16505550101\"}" : "{\"phoneNumber\":\"+16505550102\"}",
+                    fn100_fn_resp, sizeof(fn100_fn_resp));
+      CHECK(strstr(fn100_fn_resp, "200 OK"));
+      CHECK((access(marker, F_OK) == 0) == (step == 5U));
+    }
+    CHECK(policy(srv.services.trigger_ctx, 1U, NULL, NULL) == expected_masks[step]);
+    char status[64], message[256], response[256];
+    uint16_t http;
+    CHECK(srv.services.on_auth_blocking(srv.services.trigger_ctx, 1U, femu_slice_from_cstr("{}"),
+          femu_slice_from_cstr("{\"credential\":{\"idToken\":\"ID\",\"accessToken\":\"ACCESS\",\"refreshToken\":\"REFRESH\"}}"),
+          &http, status, sizeof(status), message, sizeof(message), response, sizeof(response)));
+    CHECK(http == 200U && strstr(response, expected[step]));
+  }
+
   /* Freeze and advance virtual clock past multiple minutes ->
    * femu_fn_schedule_before, rt_schedule_latest, rt_publish_schedule. */
   char auth_hdr[192];
@@ -726,6 +865,59 @@ static void fn100_fn_cover_strict_manifest_sched(void) {
                   "/v2/projects/demo-fn100s/locations/us-central1/queues/taskQ/tasks/t1?responseView=FULL",
                   NULL, NULL, fn100_fn_resp, sizeof(fn100_fn_resp));
   }
+
+  for (unsigned order = 0; order < 2U; ++order) {
+    fn100_fn_http(&srv, srv.bound_http_port, "PATCH", config, headers, "{}", fn100_fn_resp, sizeof(fn100_fn_resp));
+    CHECK(strstr(fn100_fn_resp, "200 OK"));
+    char multi[384];
+    snprintf(multi, sizeof(multi), "%s.%s,blockingFunctions.forwardInboundCredentials.%s", parent,
+             order ? "idToken" : "accessToken", order ? "accessToken" : "idToken");
+    fn100_fn_http(&srv, srv.bound_http_port, "PATCH", multi, headers, disable, fn100_fn_resp, sizeof(fn100_fn_resp));
+    CHECK(strstr(fn100_fn_resp, "200 OK"));
+    CHECK(policy(srv.services.trigger_ctx, 1U, NULL, NULL) == 4U);
+  }
+
+  femu_profile_t *profile = &srv.services.profile;
+  profile->auth_blocking_before_create_present = true;
+  profile->auth_blocking_before_create_function = femu_slice_from_cstr("beforeCreate");
+  profile->auth_blocking_before_create_region = femu_slice_from_cstr("us-central1");
+  profile->auth_blocking_functions_configured = profile->auth_blocking_triggers_present = true;
+  profile->auth_blocking_before_sign_in_present = true;
+  profile->auth_blocking_before_sign_in_function = femu_slice_from_cstr("beforeSignIn");
+  profile->auth_blocking_before_sign_in_region = femu_slice_from_cstr("us-central1");
+  warnings = tmpfile();
+  saved_stderr = dup(STDERR_FILENO);
+  CHECK(warnings && saved_stderr >= 0 && dup2(fileno(warnings), STDERR_FILENO) >= 0);
+  fn100_fn_http(&srv, srv.bound_http_port, "PATCH", config, headers, patches[1], fn100_fn_resp, sizeof(fn100_fn_resp));
+  CHECK(strstr(fn100_fn_resp, "200 OK"));
+  selected = NULL;
+  CHECK(policy(srv.services.trigger_ctx, 0U, NULL, &selected) == 0U && selected && !strcmp(selected, "beforeCreate"));
+  fn100_fn_replay_blocking(&srv, get_config, config, headers);
+  for (unsigned i = 0; i < 2U; ++i) {
+    const char *name = i ? "beforeSignIn" : "missingA";
+    fn100_fn_write_file(fn_dir, "manifest.json.handler", name);
+    for (unsigned n = 0; n < 200U && !femu_fn_registry_find(femu_fn_runtime_registry(srv.fn_rt), name, NULL); ++n)
+      fn100_fn_step_ms(&srv, 10U);
+    CHECK(femu_fn_registry_find(femu_fn_runtime_registry(srv.fn_rt), name, NULL));
+    selected = NULL;
+    CHECK(policy(srv.services.trigger_ctx, 1U, NULL, &selected) == (i ? 0U : 7U));
+    CHECK(i ? !selected : selected && !strcmp(selected, name));
+  }
+  fflush(stderr);
+  CHECK(dup2(saved_stderr, STDERR_FILENO) >= 0);
+  close(saved_stderr);
+  rewind(warnings);
+  missing_a = 0U;
+  while (fgets(line, sizeof(line), warnings))
+    if (strstr(line, "auth.blockingFunctions") && strstr(line, "us-central1/missingA")) ++missing_a;
+  fclose(warnings);
+  CHECK(missing_a == 2U);
+  fn100_fn_http(&srv, srv.bound_http_port, "PATCH", config, headers, "{}", fn100_fn_resp, sizeof(fn100_fn_resp));
+  CHECK(strstr(fn100_fn_resp, "200 OK"));
+  fn100_fn_write_file(fn_dir, "manifest.json.handler", "missingA");
+  for (unsigned n = 0; n < 200U && !femu_fn_runtime_startup_error(srv.fn_rt); ++n) fn100_fn_step_ms(&srv, 10U);
+  const char *error = femu_fn_runtime_startup_error(srv.fn_rt);
+  CHECK(error && strstr(error, "beforeSignIn was not found"));
 
   femu_server_destroy(&srv);
   fn100_fn_rm_rf(fn_dir);
