@@ -2975,6 +2975,195 @@ static FEMU_TEST_NOINLINE void test_storage_gcs_bucket_get(void) {
 static FEMU_TEST_NOINLINE void test_strict_storage3_bucket_lifecycle(void) {
   s2_env_t s;
   s3_open(&s);
+  CHECK(s3_call(&s, "GET", S3_B, "") == 200U);
+  char initial[48];
+  femu_slice_t first = s3_at(s3_body(&s), "timeCreated")->u.str_val;
+  CHECK(first.len < sizeof(initial));
+  memcpy(initial, first.ptr, first.len);
+  initial[first.len] = 0;
+  CHECK(s3_str_is(&s, "updated", initial) && s3_str_is(&s, "softDeletePolicy.effectiveTime", initial));
+  CHECK(s2_send_at(&s, S2_START + 10, "GET", S3_B, NULL, 0) == 200U);
+  CHECK(s3_str_is(&s, "timeCreated", initial) && s3_str_is(&s, "updated", initial) &&
+        s3_str_is(&s, "softDeletePolicy.effectiveTime", initial));
+  CHECK(s3_call(&s, "PUT", "/b/" S3_BUCKET, "{}") == 501U);
+  CHECK(s2_send_body(&s, S2_START + 20, "PATCH", S3_B, NULL, 0, "{}", 2) == 200U);
+  CHECK(s3_str_is(&s, "timeCreated", initial) && s3_str_is(&s, "updated", "2026-08-29T12:01:20.000Z") &&
+        s3_str_is(&s, "softDeletePolicy.effectiveTime", initial));
+  /* Emulator profile with no event subscriber and no versioning must still enforce holds on overwrite & batch. */
+  {
+    s2_env_t emu;
+    s3_open_profile(&emu, false);
+    emu.e.svc.on_st_stage_event = NULL;
+    CHECK(s3_upload(&emu, "eheld", "v1") > 0U);
+    CHECK(s3_call(&emu, "PATCH", S3_B "/o/eheld", "{\"temporaryHold\":true}") == 200U);
+    CHECK(s3_call(&emu, "POST", "/upload/storage/v1/b/" S3_BUCKET "/o?uploadType=media&name=eheld", "v2") == 403U);
+    CHECK(s3_object(&emu, "DELETE", "eheld", "", "") == 403U);
+    femu_slice_t enames[] = {femu_slice_from_cstr("eother"), femu_slice_from_cstr("eheld")};
+    femu_slice_t edata[] = {femu_slice_from_cstr("v3"), femu_slice_from_cstr("v4")};
+    femu_i128_t enow = femu_i128_from_sec_nanos(S2_START, 0);
+    CHECK(!femu_storage_managed_put_batch(&emu.e.svc, femu_slice_from_cstr("demo-app"),
+                                          femu_slice_from_cstr(S3_BUCKET), enames, edata, 2U, enow, &emu.e.arena));
+    CHECK(s3_object(&emu, "GET", "eother", "", "") == 404U);
+    CHECK(s3_call(&emu, "PATCH", S3_B "/o/eheld", "{\"temporaryHold\":false}") == 200U);
+    CHECK(s3_object(&emu, "DELETE", "eheld", "", "") == 204U);
+    s2_close(&emu);
+  }
+
+  uint64_t original = s3_upload(&s, "held", "old");
+  const char *xml = "/" S3_BUCKET "/held";
+  CHECK(s3_call(&s, "PATCH", S3_B "/o/held", "{\"temporaryHold\":true}") == 200U);
+  CHECK(s3_call(&s, "POST", S3_B "/o/held/copyTo/b/" S3_BUCKET "/o/free", "") == 200U);
+  CHECK(s3_object(&s, "DELETE", "free", "", "") == 204U);
+  const s2_hdr_t source[] = {{"x-goog-copy-source", "/" S3_BUCKET "/held"}};
+  CHECK(s2_send(&s, "PUT", "/" S3_BUCKET "/free", source, 1) == 200U);
+  CHECK(s3_object(&s, "DELETE", "free", "", "") == 204U);
+  for (unsigned i = 0; i < 2; ++i) {
+    CHECK(s3_call(&s, i ? "DELETE" : "PUT", xml, i ? "" : "new") == 403U);
+    CHECK(strncmp(g_s2.ct, "application/xml", 15) == 0 && s2_body_has("<Error><Code>AccessDenied</Code>"));
+    CHECK(s3_call(&s, i ? "DELETE" : "POST", i ? "/v0/b/" S3_BUCKET "/o/held" : "/v0/b/" S3_BUCKET "/o?name=held&uploadType=media", i ? "" : "new") == 403U);
+    CHECK(s3_has(&s, "error.code") && s2_body_has("Temporary hold") && !s3_has(&s, "error.errors"));
+  }
+  CHECK(s3_call(&s, "POST", "/" S3_BUCKET "/held?uploads", "") == 200U);
+  char complete[256], part[280];
+  snprintf(complete, sizeof(complete), "%s?uploadId=%s", xml, s.e.svc.uploads[0].upload_id);
+  snprintf(part, sizeof(part), "%s&partNumber=1", complete);
+  CHECK(s3_call(&s, "PUT", part, "abc") == 200U);
+  const char *manifest = "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>&quot;900150983cd24fb0d6963f7d28e17f72&quot;</ETag></Part></CompleteMultipartUpload>";
+  CHECK(s3_call(&s, "POST", complete, manifest) == 403U);
+  CHECK(strncmp(g_s2.ct, "application/xml", 15) == 0 && s2_body_has("<Error><Code>AccessDenied</Code>"));
+  CHECK(s3_object(&s, "GET", "held", "", "") == 200U && s3_gen_of(s3_body(&s)) == original);
+  CHECK(s3_media_is(&s, "held", "", "old"));
+  CHECK(s3_object(&s, "PATCH", "held", "", "{\"temporaryHold\":false}") == 200U);
+  CHECK(s3_call(&s, "POST", complete, manifest) == 200U);
+  CHECK(s3_media_is(&s, "held", "", "abc"));
+
+  femu_slice_t project = femu_slice_from_cstr("demo-app");
+  femu_i128_t now = femu_i128_from_sec_nanos(S2_START, 0);
+  for (unsigned v = 0; v < 2; ++v) {
+    s3_set_versioning(&s, v != 0);
+    for (unsigned h = 0; h < 2; ++h) {
+      CHECK(s3_object(&s, "PATCH", "held", "", h ? "{\"eventBasedHold\":true,\"temporaryHold\":false}" : "{\"temporaryHold\":true,\"eventBasedHold\":false}") == 200U);
+      femu_slice_t names[] = {femu_slice_from_cstr("other"), femu_slice_from_cstr("held")};
+      femu_slice_t data[] = {femu_slice_from_cstr("one"), femu_slice_from_cstr("two")};
+      uint64_t gen = s.e.svc.next_storage_gen;
+      CHECK(!femu_storage_managed_put_batch(&s.e.svc, project, femu_slice_from_cstr(S3_BUCKET), names, data, 2, now, &s.e.arena));
+      CHECK(s.e.svc.next_storage_gen == gen && s3_object(&s, "GET", "other", "", "") == 404U);
+      CHECK(s3_media_is(&s, "held", "", "abc"));
+      const char *verbs[] = {"PATCH", "PUT", "DELETE"};
+      for (unsigned j = 0; j < 3; ++j) {
+        femu_http1_req_t req = {0};
+        req.method = femu_slice_from_cstr(verbs[j]);
+        req.path_raw = femu_slice_from_cstr(S3_B "/o/held");
+        req.body = femu_slice_from_cstr(j == 0 ? "{\"contentType\":\"text/plain\"}" : j == 1 ? "new" : "");
+        femu_qparams_t qp = {0};
+        const char *reason, *ct;
+        uint16_t status;
+        femu_http_header_t hdrs[16];
+        size_t n = 0;
+        femu_slice_t response;
+        CHECK(femu_storage_dispatch_http1(&s.e.svc, &req, &qp, project, NULL, true, (femu_slice_t){0}, now,
+                                          &s.e.arena, &status, &reason, &ct, hdrs, &n, &response));
+        CHECK(status == (j ? 403U : 200U));
+      }
+      CHECK(s3_object(&s, "GET", "held", "", "") == 200U && s3_str_is(&s, "contentType", "text/plain"));
+      CHECK(s3_has(&s, "temporaryHold") && s3_at(s3_body(&s), "temporaryHold")->u.bool_val == !h);
+      CHECK(s3_has(&s, "eventBasedHold") && s3_at(s3_body(&s), "eventBasedHold")->u.bool_val == !!h);
+      CHECK(s3_media_is(&s, "held", "", "abc"));
+    }
+  }
+  s2_close(&s);
+  s3_open(&s);
+  const char *bucket = "/storage/v1/b/iac-test";
+  const char *object = "/storage/v1/b/iac-test/o/key";
+  const char *upload = "/upload/storage/v1/b/iac-test/o?uploadType=media&name=key";
+  CHECK(s3_call(&s, "POST", "/storage/v1/b", "{\"name\":\"iac-test\",\"defaultEventBasedHold\":true,"
+                "\"retentionPolicy\":{\"retentionPeriod\":10},\"website\":{\"mainPageSuffix\":\"index.html\"},"
+                "\"lifecycle\":{\"rule\":[{\"action\":{\"type\":\"Delete\"},\"condition\":{\"age\":30}}]}}") == 200U);
+  CHECK(s3_str_is(&s, "metageneration", "1"));
+  char created[48];
+  femu_slice_t stamp = s3_at(s3_body(&s), "timeCreated")->u.str_val;
+  CHECK(stamp.len < sizeof(created));
+  memcpy(created, stamp.ptr, stamp.len);
+  created[stamp.len] = 0;
+  CHECK(s3_str_is(&s, "updated", created));
+  CHECK(s2_send_at(&s, S2_START + 3600, "GET", bucket, NULL, 0) == 200U);
+  CHECK(s3_str_is(&s, "timeCreated", created) && s3_str_is(&s, "updated", created));
+  CHECK(s3_call(&s, "PATCH", bucket, "{\"storageClass\":\"COLDLINE\",\"softDeletePolicy\":{\"retentionDurationSeconds\":\"0\"}}") == 200U);
+  CHECK(s3_call(&s, "GET", bucket, "") == 200U);
+  CHECK(s3_str_is(&s, "timeCreated", created) && !femu_slice_eq(s3_at(s3_body(&s), "updated")->u.str_val, femu_slice_from_cstr(created)) && s3_str_is(&s, "metageneration", "2"));
+  CHECK(s3_str_is(&s, "retentionPolicy.retentionPeriod", "10") && s3_str_is(&s, "retentionPolicy.effectiveTime", created));
+  CHECK(s3_str_is(&s, "website.mainPageSuffix", "index.html") && s3_str_is(&s, "lifecycle.rule.0.action.type", "Delete"));
+  CHECK(!s3_has(&s, "softDeletePolicy.effectiveTime"));
+  CHECK(s3_call(&s, "PATCH", bucket, "{\"storageClass\":\"BOGUS\"}") == 400U);
+  CHECK(s3_call(&s, "PATCH", bucket, "{\"retentionPolicy\":{\"retentionPeriod\":-1}}") == 400U);
+  CHECK(s3_call(&s, "PATCH", bucket, "{\"softDeletePolicy\":{\"retentionDurationSeconds\":604799}}") == 400U);
+  CHECK(s3_call(&s, "POST", upload, "data") == 200U);
+  CHECK(s3_str_is(&s, "storageClass", "COLDLINE") && s3_has(&s, "eventBasedHold"));
+  CHECK(s3_call(&s, "DELETE", object, "") == 403U);
+  CHECK(s3_str_is(&s, "error.message", "Object 'iac-test/key' is under active Event-Based hold and cannot be deleted, overwritten or archived until hold is removed."));
+  CHECK(s3_call(&s, "PATCH", bucket, "{\"retentionPolicy\":null,\"website\":null,\"lifecycle\":{},\"defaultEventBasedHold\":false,"
+                "\"softDeletePolicy\":{\"retentionDurationSeconds\":7776000}}") == 200U);
+  CHECK(!s3_has(&s, "retentionPolicy") && !s3_has(&s, "website") && !s3_has(&s, "lifecycle"));
+  CHECK(s3_has(&s, "softDeletePolicy.effectiveTime") && s3_str_is(&s, "metageneration", "3"));
+  CHECK(s3_call(&s, "PATCH", bucket, "{\"lifecycle\":{\"rule\":[{\"action\":{\"type\":\"SetStorageClass\",\"storageClass\":\"COLDLINE\"},\"condition\":{\"age\":90}}]},"
+                "\"website\":{\"notFoundPage\":\"404.html\"},\"retentionPolicy\":{\"retentionPeriod\":\"0\"}}") == 200U);
+  CHECK(s3_call(&s, "GET", bucket, "") == 200U);
+  CHECK(s3_str_is(&s, "lifecycle.rule.0.action.type", "SetStorageClass") && s3_str_is(&s, "website.notFoundPage", "404.html"));
+  CHECK(s3_str_is(&s, "retentionPolicy.retentionPeriod", "0"));
+  CHECK(s3_call(&s, "PATCH", bucket, "{\"lifecycle\":null}") == 200U && !s3_has(&s, "lifecycle"));
+  CHECK(s3_call(&s, "PATCH", object, "{\"temporaryHold\":1}") == 400U);
+  CHECK(s3_call(&s, "PATCH", object, "{\"eventBasedHold\":\"false\"}") == 400U);
+  const unsigned holds[][3] = {{0,0,0}, {1,0,1}, {0,1,0}, {1,0,0}, {1,1,1}, {0,1,1}, {1,1,0}, {0,0,1}};
+  for (size_t i = 0; i < sizeof(holds)/sizeof(holds[0]); ++i) {
+    char patch[96];
+    snprintf(patch, sizeof(patch), "{\"temporaryHold\":%s,\"eventBasedHold\":%s}", holds[i][0] ? "true" : "false", holds[i][1] ? "true" : "false");
+    CHECK(s3_call(&s, "PATCH", object, patch) == 200U);
+    CHECK(s3_str_is(&s, "metageneration", "2"));
+    CHECK(s3_call(&s, "GET", object, "") == 200U);
+    CHECK(s3_has(&s, "temporaryHold") && s3_at(s3_body(&s), "temporaryHold")->u.bool_val == holds[i][0]);
+    CHECK(s3_has(&s, "eventBasedHold") && s3_at(s3_body(&s), "eventBasedHold")->u.bool_val == holds[i][1]);
+    bool blocked = holds[i][0] || holds[i][1];
+    CHECK((holds[i][2] ? s3_call(&s, "DELETE", object, "") : s3_call(&s, "POST", upload, "new")) == (blocked ? 403 : holds[i][2] ? 204 : 200));
+    if (blocked) {
+      CHECK(s3_str_is(&s, "error.errors.0.reason", "forbidden"));
+      if (holds[i][0] && !holds[i][1]) CHECK(s3_str_is(&s, "error.message", "Object 'iac-test/key' is under active Temporary hold and cannot be deleted, overwritten or archived until hold is removed."));
+      CHECK(s3_call(&s, "PATCH", object, "{\"temporaryHold\":false,\"eventBasedHold\":false}") == 200U);
+      CHECK(s3_call(&s, "DELETE", object, "") == 204U);
+    }
+    CHECK(s3_call(&s, "POST", upload, "data") == 200U);
+  }
+  CHECK(s3_call(&s, "DELETE", object, "") == 204U);
+  const char *classes[] = {"STANDARD", "NEARLINE", "COLDLINE", "ARCHIVE", "MULTI_REGIONAL", "REGIONAL", "DURABLE_REDUCED_AVAILABILITY"};
+  for (size_t i = 0; i < sizeof(classes) / sizeof(classes[0]); ++i) {
+    char body[96];
+    snprintf(body, sizeof(body), "{\"storageClass\":\"%s\"}", classes[i]);
+    CHECK(s3_call(&s, "PATCH", bucket, body) == 200U);
+    CHECK(s3_call(&s, "POST", upload, "class") == 200U && s3_str_is(&s, "storageClass", classes[i]));
+    CHECK(s3_call(&s, "DELETE", object, "") == 204U);
+  }
+  CHECK(s3_call(&s, "PATCH", S3_B, "{\"defaultEventBasedHold\":true,\"storageClass\":\"NEARLINE\"}") == 200U);
+  CHECK(s3_multipart(&s, "&name=explicit", "{\"eventBasedHold\":false}", "abc") == 200U);
+  CHECK(s3_str_is(&s, "storageClass", "NEARLINE"));
+  CHECK(s3_call(&s, "POST", S3_B "/o/explicit/copyTo/b/" S3_BUCKET "/o/defaulted", "") == 200U);
+  CHECK(s3_object(&s, "DELETE", "defaulted", "", "") == 403U);
+  const s2_hdr_t explicit_source[] = {{"x-goog-copy-source", "/" S3_BUCKET "/explicit"}};
+  CHECK(s2_send(&s, "PUT", "/" S3_BUCKET "/xml-defaulted", explicit_source, 1) == 200U);
+  CHECK(s3_object(&s, "DELETE", "xml-defaulted", "", "") == 403U);
+  CHECK(s3_object(&s, "DELETE", "explicit", "", "") == 204U);
+  CHECK(s3_multipart(&s, "&name=implicit", "{\"storageClass\":\"ARCHIVE\"}", "abc") == 200U);
+  CHECK(s3_str_is(&s, "storageClass", "ARCHIVE"));
+  CHECK(s3_object(&s, "DELETE", "implicit", "", "") == 403U);
+  CHECK(s3_object(&s, "PATCH", "implicit", "", "{\"eventBasedHold\":false}") == 200U);
+  CHECK(s3_object(&s, "DELETE", "implicit", "", "") == 204U);
+  CHECK(s3_multipart(&s, "&name=override", "{\"eventBasedHold\":false,\"temporaryHold\":true,\"storageClass\":\"ARCHIVE\"}", "abc") == 200U);
+  CHECK(s3_str_is(&s, "storageClass", "ARCHIVE") && s3_has(&s, "eventBasedHold") && !s3_at(s3_body(&s), "eventBasedHold")->u.bool_val);
+  CHECK(s3_object(&s, "DELETE", "override", "", "") == 403U);
+  CHECK(s3_object(&s, "PATCH", "override", "", "{\"temporaryHold\":false}") == 200U);
+  CHECK(s3_object(&s, "DELETE", "override", "", "") == 204U);
+  CHECK(s3_call(&s, "PATCH", S3_B, "{\"defaultEventBasedHold\":false,\"storageClass\":\"STANDARD\"}") == 200U);
+  CHECK(s3_call(&s, "DELETE", bucket, "") == 204U);
+  s2_close(&s);
+  s3_open(&s);
   CHECK(s3_call(&s, "POST", "/storage/v1/b?project=demo-app", "{\"name\":\"new-one.appspot.com\",\"labels\":{\"k\":null}}") ==
         400U);
   CHECK(s3_str_is(&s, "error.message", "labels must be an object of strings"));
@@ -4444,6 +4633,13 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_bucket_conf_units(void) {
   CHECK(femu_arena_init(&arena, 16384U));
   femu_st_bucket_conf_t conf;
   femu_slice_t out;
+  CHECK(femu_st_bucket_conf_parse(femu_slice_from_cstr("{\"timeCreated\":1,\"defaultEventBasedHold\":1}"), &arena, &conf));
+  CHECK(conf.created.ptr == NULL && !conf.default_hold);
+  CHECK(femu_st_bucket_conf_parse(femu_slice_from_cstr("{\"defaultEventBasedHold\":false}"), &arena, &conf));
+  CHECK(!conf.default_hold);
+  const femu_json_val_t invalid_json = {.kind = FEMU_JSON_DOUBLE, .u.double_val = NAN};
+  conf.website = &invalid_json;
+  CHECK(!femu_st_bucket_conf_write(&conf, &arena, &out));
   /* Only a positive stored metageneration is taken. */
   CHECK(femu_st_bucket_conf_parse(femu_slice_from_cstr("{\"metageneration\":0}"), &arena, &conf) &&
         conf.metageneration == 1U);

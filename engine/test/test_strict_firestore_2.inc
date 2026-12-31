@@ -587,7 +587,46 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_admin_database_lifecycle(
     CHECK(sf2_is_error(rb, 400U, "INVALID_ARGUMENT", "Changing the edition of a database is not supported."));
     CHECK(sf2_admin(&c, "PATCH", SF2_DBS "/life", "updateMask=foo", "owner", "{}", &rb) == 400U);
     CHECK(sf2_is_error(rb, 400U, "INVALID_ARGUMENT", "Invalid updateMask for database proto."));
-    CHECK(sf2_admin(&c, "PATCH", SF2_DBS "/life", "updateMask=pointInTimeRecoveryEnablement", "owner", "{}", &rb) == 501U);
+    sf_ctx_t pc;
+    sf_open(&pc, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    const char *pitr[] = {"BOGUS", "POINT_IN_TIME_RECOVERY_ENABLED", "POINT_IN_TIME_RECOVERY_DISABLED",
+                          "POINT_IN_TIME_RECOVERY_ENABLEMENT_UNSPECIFIED"};
+    for (unsigned i = 0; i < 4; ++i) {
+      char body[256];
+      snprintf(body, sizeof(body), "{\"locationId\":\"us-central1\",\"type\":\"FIRESTORE_NATIVE\",\"pointInTimeRecoveryEnablement\":\"%s\"}", pitr[i]);
+      unsigned expected = i == 0 ? 400 : i == 1 ? 501 : 200;
+      CHECK(sf2_admin(&pc, "POST", SF2_DBS, i == 3 ? "databaseId=pitru" : "databaseId=pitr", "owner", body, &rb) == expected);
+      CHECK(fsc_has(rb, i == 0 ? "database.point_in_time_recovery_enablement" : i == 1 ? "UNIMPLEMENTED" : "\"done\":true"));
+      CHECK(sf2_admin(&pc, "PATCH", SF2_DBS "/(default)", "updateMask=pointInTimeRecoveryEnablement", "owner", body, &rb) == expected);
+      CHECK(fsc_has(rb, i == 0 ? "INVALID_ARGUMENT" : i == 1 ? "UNIMPLEMENTED" : "\"done\":true"));
+    }
+    CHECK(sf2_admin(&pc, "PATCH", SF2_DBS "/(default)", "updateMask=pointInTimeRecoveryEnablement", "owner", "{}", &rb) == 200U);
+    CHECK(fsc_has(rb, "\"done\":true"));
+    char prior[64], updated[64];
+    CHECK(sf2_admin(&pc, "GET", SF2_DBS "/pitr", NULL, "owner", NULL, &rb) == 200U);
+    CHECK(sf2_json_str(rb, NULL, "updateTime", &pc.arena, prior, sizeof(prior)));
+    sf2_advance(&pc, 1000000000LL);
+    const char *enabled = "{\"pointInTimeRecoveryEnablement\":\"POINT_IN_TIME_RECOVERY_ENABLED\"}";
+    CHECK(sf2_admin(&pc, "PATCH", SF2_DBS "/pitr", NULL, "owner", enabled, &rb) == 501U);
+    CHECK(sf2_admin(&pc, "PATCH", SF2_DBS "/pitr", "updateMask=pointInTimeRecoveryEnablement,type", "owner", enabled, &rb) == 501U);
+    CHECK(sf2_admin(&pc, "PATCH", SF2_DBS "/pitr", "updateMask=point_in_time_recovery_enablement", "owner",
+                    "{\"pointInTimeRecoveryEnablement\":\"POINT_IN_TIME_RECOVERY_DISABLED\"}", &rb) == 200U);
+    CHECK(sf2_json_str(rb, "response", "updateTime", &pc.arena, updated, sizeof(updated)) && strcmp(prior, updated) == 0);
+    CHECK(fsc_has(rb, "\"pointInTimeRecoveryEnablement\":\"POINT_IN_TIME_RECOVERY_DISABLED\""));
+    const char *masks[] = {"updateMask=pointInTimeRecoveryEnablement,type",
+                           "updateMask=pointInTimeRecoveryEnablement,deleteProtectionState",
+                           "updateMask=pointInTimeRecoveryEnablement,concurrencyMode",
+                           "updateMask=pointInTimeRecoveryEnablement,realtimeUpdatesMode", "updateMask=type"};
+    for (size_t j = 0; j < sizeof(masks) / sizeof(masks[0]); ++j) {
+      sf2_advance(&pc, 1000000000LL);
+      CHECK(sf2_admin(&pc, "PATCH", SF2_DBS "/pitr", masks[j], "owner", j == 4 ? enabled : "{}", &rb) == 200U);
+      CHECK(sf2_json_str(rb, "response", "updateTime", &pc.arena, updated, sizeof(updated)) && strcmp(prior, updated) != 0);
+      strcpy(prior, updated);
+    }
+    sf2_advance(&pc, 1000000000LL);
+    CHECK(sf2_admin(&pc, "PATCH", SF2_DBS "/pitr", NULL, "owner", "{\"concurrencyMode\":\"OPTIMISTIC\"}", &rb) == 200U);
+    CHECK(sf2_json_str(rb, "response", "updateTime", &pc.arena, updated, sizeof(updated)) && strcmp(prior, updated) != 0);
+    sf_close(&pc);
     CHECK(sf2_admin(&c, "PATCH", SF2_DBS "/zzzz", "updateMask=deleteProtectionState", "owner",
                     "{\"deleteProtectionState\":\"DELETE_PROTECTION_DISABLED\"}", &rb) == 404U);
     CHECK(sf2_is_error(rb, 404U, "NOT_FOUND", "Requested database was not found."));

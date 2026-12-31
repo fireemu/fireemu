@@ -1668,6 +1668,9 @@ static const fsa_enum_t k_concurrency[] = {{"CONCURRENCY_MODE_UNSPECIFIED", -1},
                                            {"PESSIMISTIC", FSA_PESSIMISTIC},
                                            {"OPTIMISTIC", FSA_OPTIMISTIC},
                                            {"OPTIMISTIC_WITH_ENTITY_GROUPS", FSA_OPTIMISTIC_EG}};
+static const fsa_enum_t k_pitr[] = {
+    {"POINT_IN_TIME_RECOVERY_ENABLEMENT_UNSPECIFIED", -1},
+    {"POINT_IN_TIME_RECOVERY_DISABLED", 0}, {"POINT_IN_TIME_RECOVERY_ENABLED", 1}};
 static const fsa_enum_t k_protection[] = {
     {"DELETE_PROTECTION_STATE_UNSPECIFIED", -1}, {"DELETE_PROTECTION_DISABLED", 0}, {"DELETE_PROTECTION_ENABLED", 1}};
 
@@ -1771,6 +1774,12 @@ static bool fsa_create_database(fsa_ctx_t *c, femu_slice_t project) {
   }
   int type = -1, edition = -1, concurrency = -1, protection = -1;
   bool refused = false;
+  int pitr;
+  if (!FSA_ENUM(c, "pointInTimeRecoveryEnablement", "database.point_in_time_recovery_enablement",
+                "Database.PointInTimeRecoveryEnablement", k_pitr, &pitr, &refused) || refused) return true;
+  if (femu_fs_pitr_unsupported(true, pitr))
+    return fsa_error(&c->r, "UNIMPLEMENTED", "Point-in-time recovery is not supported.");
+
   if (!FSA_ENUM(c, "type", "database.type", "Database.DatabaseType", k_types, &type, &refused) || refused) return true;
   if (!FSA_ENUM(c, "databaseEdition", "database.database_edition", "Database.DatabaseEdition", k_editions, &edition,
                 &refused) ||
@@ -1900,6 +1909,7 @@ static bool fsa_patch_database(fsa_ctx_t *c, femu_slice_t project, femu_slice_t 
   femu_slice_t raw = femu_slice_from_bytes(NULL, 0U);
   (void)femu_svc_get_qparam(&c->qp, "updateMask", &raw);
   /* The paths named (all of them when the mask names none). */
+  bool want_pitr = false;
   bool any_path = false, want_protection = false, want_concurrency = false, want_type = false, want_realtime = false;
   size_t i = 0U;
   while (i < raw.len) {
@@ -1914,11 +1924,7 @@ static bool fsa_patch_database(fsa_ctx_t *c, femu_slice_t project, femu_slice_t 
         fsa_eq("pointInTimeRecoveryEnablement", p) || fsa_eq("point_in_time_recovery_enablement", p),
         fsa_eq("locationId", p) || fsa_eq("location_id", p), fsa_eq("databaseEdition", p) || fsa_eq("database_edition", p),
         fsa_eq("realtimeUpdatesMode", p) || fsa_eq("realtime_updates_mode", p));
-    if (path == 4U) {
-      return fsa_error(&c->r, "UNIMPLEMENTED",
-                       "fireemu does not serve backups, backup schedules, restore, clone or point-in-time recovery "
-                       "(FS-CONFIG-LIFECYCLE scope decision C1)");
-    }
+    want_pitr = want_pitr || path == 4U;
     if (path == 5U) return fsa_error(&c->r, "INVALID_ARGUMENT", "Changing database location is not supported.");
     if (path == 6U) return fsa_error(&c->r, "INVALID_ARGUMENT", "Changing the edition of a database is not supported.");
     if (path == 8U) return fsa_error(&c->r, "INVALID_ARGUMENT", "Invalid updateMask for database proto.");
@@ -1930,6 +1936,12 @@ static bool fsa_patch_database(fsa_ctx_t *c, femu_slice_t project, femu_slice_t 
   }
   int concurrency = -1, protection = -1, type = -1;
   bool refused = false;
+  int pitr;
+  if (!FSA_ENUM(c, "pointInTimeRecoveryEnablement", "database.point_in_time_recovery_enablement",
+                "Database.PointInTimeRecoveryEnablement", k_pitr, &pitr, &refused) || refused) return true;
+  if (femu_fs_pitr_unsupported(want_pitr || !any_path, pitr))
+    return fsa_error(&c->r, "UNIMPLEMENTED", "Point-in-time recovery is not supported.");
+
   if (!FSA_ENUM(c, "concurrencyMode", "database.concurrency_mode", "Database.ConcurrencyMode", k_concurrency, &concurrency,
                 &refused) ||
       refused) {
@@ -1965,7 +1977,7 @@ static bool fsa_patch_database(fsa_ctx_t *c, femu_slice_t project, femu_slice_t 
   } else {
     d->realtime_updates_mode = (fsa_realtime_mode_t)femu_fs_catalog_patch(any_path, want_realtime, realtime, d->realtime_updates_mode);
   }
-  d->update_time = c->now;
+  if (!want_pitr || want_type || want_protection || want_concurrency || want_realtime) d->update_time = c->now;
   femu_sbuf_t b;
   femu_sbuf_init(&b, c->arena, 1024U);
   (void)fsa_database_json(&b, d, c->now, false, true);

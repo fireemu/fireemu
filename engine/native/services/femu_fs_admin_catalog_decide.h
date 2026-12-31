@@ -245,4 +245,11 @@ static inline uint32_t femu_fs_catalog_delete(bool exists, bool has_etag, bool v
   return protected_db ? 4U : 0U;
 }
 
+static inline bool femu_fs_pitr_unsupported(bool selected, int32_t value)
+  _requires(value >= -1 && value <= 1)
+  _ensures(return == (selected && value == 1))
+{
+  return selected && value == 1;
+}
+
 #endif

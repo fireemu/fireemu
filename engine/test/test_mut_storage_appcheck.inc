@@ -465,6 +465,8 @@ static FEMU_TEST_NOINLINE void test_mut_appcheck_config_bounds(void) {
 #include "femu_appcheck_labels.h"
 #include "femu_authcfg_ac_selection.h"
 #include "femu_storage_routes.h"
+#include "femu_storage_store_plan.h"
+#include "femu_fs_admin_catalog_decide.h"
 static FEMU_TEST_NOINLINE void test_mut_appcheck_observations(void) {
   femu_arena_t arena;
   CHECK(femu_arena_init(&arena, 1U << 20U));
@@ -494,6 +496,25 @@ static FEMU_TEST_NOINLINE void test_mut_appcheck_observations(void) {
   CHECK(selection.appcheck_targets == FEMU_APPCHECK_TARGET_DATABASE);
   CHECK(femu_product_selection_parse("pubsub", &selection, NULL, 0U));
   CHECK(selection.appcheck_targets == 0U);
+  for (unsigned state = 0; state <= 2; ++state) {
+    for (unsigned other = 0; other <= 2; ++other) {
+      CHECK(femu_storage_hold(state, other) == (state == 2 ? 1U : other == 2 ? 2U : 0U));
+    }
+    CHECK(femu_storage_initial_hold(state, true) == (state ? state : 2U));
+    CHECK(femu_storage_initial_hold(state, false) == state);
+    CHECK(femu_storage_patch_hold(state, false, false, false) == state);
+    CHECK(femu_storage_patch_hold(state, true, false, false) == 3U);
+    CHECK(femu_storage_patch_hold(state, true, true, false) == 1U);
+    CHECK(femu_storage_patch_hold(state, true, true, true) == 2U);
+    CHECK(femu_fs_pitr_unsupported(true, (int)state - 1) == (state == 2));
+    CHECK(!femu_fs_pitr_unsupported(false, (int)state - 1));
+  }
+  CHECK(femu_storage_bucket_field(true, true, false, false, false, false, true, false, false) == 3U);
+  for (unsigned mask = 0; mask < 128; ++mask)
+    CHECK(femu_storage_bucket_class(mask & 1, mask & 2, mask & 4, mask & 8, mask & 16, mask & 32, mask & 64) == (mask != 0));
+  for (unsigned mask = 0; mask < 8; ++mask)
+    for (unsigned fields = 0; fields <= 2; ++fields)
+      CHECK(femu_storage_lifecycle_rule(fields, mask & 1, mask & 2, mask & 4) == (fields == 1 && mask == 7));
   for (unsigned profile = 0; profile < 4; ++profile) {
     for (unsigned method = 0; method <= 6; ++method) {
       const unsigned resource[] = {0, 2, 2, 2, 0, 0, 0};

@@ -157,14 +157,14 @@ static inline uint32_t femu_storage_bucket_operation(bool create, bool exists, b
  * names another bucket (5), or the unsupported-field refusal (0). `same` says that `name` is the bucket's own. The
  * emulator profile sets uniform access only at a creation. */
 static inline uint32_t femu_storage_bucket_field(bool strict, bool create, bool labels, bool iam, bool placement,
-                                              bool zero_retention, bool name, bool same, bool versioning)
+                                              bool soft_policy, bool name, bool same, bool versioning)
   _ensures(return == (labels ? 1 : (strict || create) && iam ? 2 :
-                      create && (placement || zero_retention || name) ? 3 :
+                      (placement || soft_policy || (create && name)) ? 3 :
                       name ? (same ? 3 : 5) : versioning ? 4 : 0))
 {
   if (labels) return 1U;
   if ((strict || create) && iam) return 2U;
-  if (create && (placement || zero_retention || name)) return 3U;
+  if (placement || soft_policy || (create && name)) return 3U;
   if (name) return same ? 3U : 5U;
   return versioning ? 4U : 0U;
 }
@@ -210,6 +210,43 @@ static inline void femu_storage_restore_copy(_array uint8_t *dst, size_t at, _ar
     dst[at + i] = src[i];
     i++;
   }
+}
+
+/* Hold states: absent, explicitly cleared, active. */
+static inline uint32_t femu_storage_hold(uint32_t temporary, uint32_t event)
+  _requires(temporary <= 2 && event <= 2)
+  _ensures(return == (temporary == 2 ? 1 : event == 2 ? 2 : 0))
+{
+  return temporary == 2U ? 1U : event == 2U ? 2U : 0U;
+}
+
+static inline uint32_t femu_storage_patch_hold(uint32_t previous, bool present, bool boolean, bool active)
+  _requires(previous <= 2)
+  _ensures(return == (!present ? previous : !boolean ? 3 : active ? 2 : 1))
+{
+  if (!present) return previous;
+  if (!boolean) return 3U;
+  return active ? 2U : 1U;
+}
+
+static inline uint32_t femu_storage_initial_hold(uint32_t supplied, bool enabled)
+  _requires(supplied <= 2)
+  _ensures(return == (supplied == 0 && enabled ? 2 : supplied))
+{
+  return supplied == 0U && enabled ? 2U : supplied;
+}
+
+static inline bool femu_storage_bucket_class(bool standard, bool nearline, bool coldline, bool archive,
+                                              bool multi, bool regional, bool reduced)
+  _ensures(return == (standard || nearline || coldline || archive || multi || regional || reduced))
+{
+  return standard || nearline || coldline || archive || multi || regional || reduced;
+}
+
+static inline bool femu_storage_lifecycle_rule(size_t fields, bool array, bool action, bool condition)
+  _ensures(return == (fields == 1 && array && action && condition))
+{
+  return fields == 1U && array && action && condition;
 }
 
 #endif

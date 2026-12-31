@@ -64,6 +64,16 @@ bool femu_st_bucket_conf_parse(femu_slice_t stored, femu_arena_t *arena, femu_st
   const femu_json_val_t *storage_class = femu_json_object_get(&root, femu_slice_from_cstr("storageClass"));
   if (location != NULL && location->kind == FEMU_JSON_STRING) conf->location = location->u.str_val;
   if (storage_class != NULL && storage_class->kind == FEMU_JSON_STRING) conf->storage_class = storage_class->u.str_val;
+  femu_slice_t *fields[] = {&conf->created, &conf->updated, &conf->soft_time, &conf->retention_time, &conf->retention_period};
+  static const char *const names[] = {"timeCreated", "updated", "softTime", "retentionTime", "retentionPeriod"};
+  for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i) {
+    const femu_json_val_t *v = femu_json_object_get(&root, femu_slice_from_cstr(names[i]));
+    if (v && v->kind == FEMU_JSON_STRING) *fields[i] = v->u.str_val;
+  }
+  const femu_json_val_t *hold = femu_json_object_get(&root, femu_slice_from_cstr("defaultEventBasedHold"));
+  conf->default_hold = hold && hold->kind == FEMU_JSON_BOOL && hold->u.bool_val;
+  conf->lifecycle = femu_json_object_get(&root, femu_slice_from_cstr("lifecycle"));
+  conf->website = femu_json_object_get(&root, femu_slice_from_cstr("website"));
   conf->cors = femu_json_object_get(&root, femu_slice_from_cstr("cors"));
   const femu_json_val_t *labels = femu_json_object_get(&root, femu_slice_from_cstr("labels"));
   if (labels != NULL && labels->kind == FEMU_JSON_OBJECT) {
@@ -83,6 +93,24 @@ bool femu_st_bucket_conf_write(const femu_st_bucket_conf_t *conf, femu_arena_t *
   (void)snprintf(num, sizeof(num), "%" PRIu64, conf->metageneration);
   (void)femu_sbuf_puts(&b, "{\"metageneration\":");
   (void)femu_sbuf_puts(&b, num);
+  const femu_slice_t fields[] = {conf->created, conf->updated, conf->soft_time, conf->retention_time, conf->retention_period};
+  static const char *const names[] = {"timeCreated", "updated", "softTime", "retentionTime", "retentionPeriod"};
+  for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); ++i) {
+    if (!fields[i].len) continue;
+    (void)femu_sbuf_put_byte(&b, ',');
+    (void)femu_sbuf_put_json_str(&b, femu_slice_from_cstr(names[i]));
+    (void)femu_sbuf_put_byte(&b, ':');
+    (void)femu_sbuf_put_json_str(&b, fields[i]);
+  }
+  if (conf->default_hold) (void)femu_sbuf_puts(&b, ",\"defaultEventBasedHold\":true");
+  const femu_json_val_t *objects[] = {conf->lifecycle, conf->website};
+  for (size_t i = 0; i < 2; ++i) {
+    if (!objects[i]) continue;
+    femu_slice_t json;
+    if (femu_json_write(objects[i], arena, &json) != FEMU_JSON_OK) return false;
+    (void)femu_sbuf_puts(&b, i ? ",\"website\":" : ",\"lifecycle\":");
+    (void)femu_sbuf_put(&b, json.ptr, json.len);
+  }
   if (conf->retention_seconds != 604800ULL) {
     (void)snprintf(num, sizeof(num), "%" PRIu64, conf->retention_seconds);
     (void)femu_sbuf_puts(&b, ",\"retentionDurationSeconds\":");

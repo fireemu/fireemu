@@ -575,6 +575,10 @@ static bool se_extract_stored_meta(femu_slice_t bucket,
   st_str_member(jobj, "downloadTokens", &out->download_tokens);
   st_str_member(jobj, "dataB64", &out->data_b64);
   st_str_member(jobj, "timeDeleted", &out->time_deleted);
+  if (femu_json_object_get(jobj, femu_slice_from_cstr("temporaryHold")))
+    out->temporary_hold = se_load_flag(jobj, "temporaryHold") ? 2U : 1U;
+  if (femu_json_object_get(jobj, femu_slice_from_cstr("eventBasedHold")))
+    out->event_hold = se_load_flag(jobj, "eventBasedHold") ? 2U : 1U;
   out->public_read = se_load_flag(jobj, "publicRead");
 
   const femu_json_val_t *jm = femu_json_object_get(jobj, femu_slice_from_cstr("metadata"));
@@ -714,6 +718,8 @@ static bool se_serialize_stored(const se_obj_meta_t *m, femu_arena_t *arena, fem
   se_put_field(&b, "updated", m->updated);
   se_put_field(&b, "crc32c", m->crc32c_b64);
   se_put_opt_field(&b, "multipartTag", m->mpu_tag, false);
+  if (m->temporary_hold) (void)femu_sbuf_puts(&b, m->temporary_hold == 2U ? ",\"temporaryHold\":true" : ",\"temporaryHold\":false");
+  if (m->event_hold) (void)femu_sbuf_puts(&b, m->event_hold == 2U ? ",\"eventBasedHold\":true" : ",\"eventBasedHold\":false");
   se_put_opt_field(&b, "storageClass", m->storage_class, false);
   se_put_opt_field(&b, "customTime", m->custom_time, false);
   se_put_field(&b, "md5Hash", m->md5_b64);
@@ -830,6 +836,8 @@ static bool se_gcs_json(const se_obj_meta_t *m, femu_slice_t host, femu_arena_t 
   se_put_field(&b, "name", m->name);
   se_put_field(&b, "bucket", m->bucket);
   se_put_u64_field(&b, "generation", m->generation);
+  if (m->temporary_hold) (void)femu_sbuf_puts(&b, m->temporary_hold == 2U ? ",\"temporaryHold\":true" : ",\"temporaryHold\":false");
+  if (m->event_hold) (void)femu_sbuf_puts(&b, m->event_hold == 2U ? ",\"eventBasedHold\":true" : ",\"eventBasedHold\":false");
   se_put_u64_field(&b, "metageneration", m->metageneration);
   if (!m->gcs_unset_content_type) se_put_field(&b, "contentType", m->content_type);
   se_put_field(&b, "storageClass", se_storage_class(m->storage_class, femu_slice_from_cstr("STANDARD")));
@@ -1196,6 +1204,25 @@ static bool se_put_with_archive(femu_cow_btree_t *store, femu_slice_t key, femu_
   return true;
 }
 
+enum { SE_SURFACE_NONE = 0, SE_SURFACE_FIREBASE, SE_SURFACE_JSON, SE_SURFACE_XML };
+static bool se_xml_error(se_ctx_t *c, uint16_t status, const char *code, const char *message, femu_slice_t details,
+                         bool has_details);
+
+static bool se_hold_refused(se_ctx_t *c, const se_obj_meta_t *m) {
+  uint32_t hold = femu_storage_hold(m->temporary_hold, m->event_hold);
+  if (!hold) return false;
+  femu_slice_t msg = se_fmt(c, "Object '%.*s/%.*s' is under active %s hold and cannot be deleted, overwritten or archived until hold is removed.",
+                            (int)m->bucket.len, (const char *)m->bucket.ptr, (int)m->name.len, (const char *)m->name.ptr,
+                            hold == 1U ? "Temporary" : "Event-Based");
+  if (c->gate_surface == SE_SURFACE_XML)
+    (void)se_xml_error(c, 403U, "AccessDenied", "Access denied.", msg, true);
+  else if (c->fb_dialect)
+    (void)se_fb_err(c, 403U, msg);
+  else
+    (void)se_gcs_err(c, 403U, msg, "forbidden");
+  return true;
+}
+
 /* Firebase has already loaded the previous generation for authorization. Reuse it for the event batch. */
 static bool se_put_materialized(se_ctx_t *c, const se_obj_meta_t *m, se_event_t kind, const se_obj_meta_t *previous) {
   femu_services_t *svc = c->svc;
@@ -1228,20 +1255,20 @@ static bool se_put_materialized(se_ctx_t *c, const se_obj_meta_t *m, se_event_t 
       return false;
     }
     action = femu_storage_event_previous(conf.versioning > 0, svc->on_st_stage_event != NULL);
-    if (action != 0U) {
-      if (previous == NULL) {
-        femu_slice_t copy = femu_svc_arena_dup(c->arena, ref);
-        femu_json_val_t *root = (femu_json_val_t *)femu_arena_alloc(c->arena, sizeof(femu_json_val_t));
-        if (copy.ptr == NULL || root == NULL || femu_json_parse(copy, c->arena, root) != FEMU_JSON_OK ||
-            !se_extract_stored_meta(m->bucket, m->name, root, c->arena, &loaded)) {
-          (void)se_oom(c);
-          return false;
-        }
-        loaded.blob = (se_blob_t *)attachment;
-        previous = &loaded;
+    if (previous == NULL) {
+      femu_slice_t copy = femu_svc_arena_dup(c->arena, ref);
+      femu_json_val_t *root = (femu_json_val_t *)femu_arena_alloc(c->arena, sizeof(femu_json_val_t));
+      if (copy.ptr == NULL || root == NULL || femu_json_parse(copy, c->arena, root) != FEMU_JSON_OK ||
+          !se_extract_stored_meta(m->bucket, m->name, root, c->arena, &loaded)) {
+        (void)se_oom(c);
+        return false;
       }
-      action = femu_storage_replaced_action(action, previous->generation, m->generation, &archive);
+      loaded.blob = (se_blob_t *)attachment;
+      previous = &loaded;
     }
+    if (se_hold_refused(c, previous)) return false;
+    if (action != 0U)
+      action = femu_storage_replaced_action(action, previous->generation, m->generation, &archive);
   }
   /* A new generation is held to the bound before anything is announced or written. */
   if (!se_stored_bytes_admit(c, key, m->size, archive, kind == SE_EV_FINALIZE)) return false;
@@ -1294,6 +1321,7 @@ static bool se_put(se_ctx_t *c, const se_obj_meta_t *m, se_event_t kind, const s
 static bool se_remove(se_ctx_t *c, const se_obj_meta_t *m, bool archived, bool selected, bool supports_versions) {
   femu_services_t *svc = c->svc;
   femu_st_bucket_conf_t conf;
+  if (se_hold_refused(c, m)) return false;
   bool versioned = !archived && !selected && supports_versions && se_bucket_conf(c, m->bucket, &conf) && conf.versioning > 0;
   uint32_t action = femu_storage_delete_target(archived, selected, supports_versions, versioned);
   femu_slice_t key, stored = {0};
@@ -1340,10 +1368,11 @@ static bool se_bucket_conf(se_ctx_t *c, femu_slice_t bucket, femu_st_bucket_conf
 static bool se_finish_digested(se_ctx_t *c, se_obj_meta_t *m, femu_slice_t bytes, se_blob_t *blob,
                                const uint8_t digest[16], const uint8_t crc_be[4]) {
   /* Resolve the bucket default once, when this generation is created. */
-  if (!m->storage_class.len) {
+  if (!m->storage_class.len || !m->event_hold) {
     femu_st_bucket_conf_t conf;
     if (!se_bucket_conf(c, m->bucket, &conf)) return false;
-    m->storage_class = conf.storage_class;
+    if (!m->storage_class.len) m->storage_class = conf.storage_class;
+    m->event_hold = femu_storage_initial_hold(m->event_hold, conf.default_hold);
   }
   m->size = (uint64_t)(blob != NULL ? blob->len : bytes.len);
   m->generation = c->svc->next_storage_gen;
@@ -1723,7 +1752,6 @@ static bool se_strict_bearer_refused(se_ctx_t *c, bool owner_credential, bool ha
 
 /* --- Strict Bucket Checks --- */
 
-enum { SE_SURFACE_NONE = 0, SE_SURFACE_FIREBASE, SE_SURFACE_JSON, SE_SURFACE_XML };
 _Static_assert(SE_SURFACE_FIREBASE == 1 && SE_SURFACE_JSON == 2 && SE_SURFACE_XML == 3, "Storage error surfaces");
 
 /* Records the buckets a route names for `se_bucket_gate`. */
@@ -2119,6 +2147,22 @@ typedef enum {
 _Static_assert(SE_PATCH_MERGE == 0 && SE_PATCH_REPLACE == 1 && SE_PATCH_COPY == 2 && SE_PATCH_GCS == 3 &&
                SE_PATCH_UPLOAD == 4 && SE_PATCH_RESTORE == 5, "Storage metadata update kinds");
 
+static const char *se_patch_holds(se_ctx_t *c, se_obj_meta_t *m, const femu_json_val_t *doc) {
+  if (!c->fb_dialect) {
+    const femu_json_val_t *temporary = femu_json_object_get(doc, femu_slice_from_cstr("temporaryHold"));
+    const femu_json_val_t *event = femu_json_object_get(doc, femu_slice_from_cstr("eventBasedHold"));
+    bool t = temporary && temporary->kind == FEMU_JSON_BOOL;
+    bool e = event && event->kind == FEMU_JSON_BOOL;
+    uint32_t th = femu_storage_patch_hold(m->temporary_hold, temporary != NULL, t, t && temporary->u.bool_val);
+    uint32_t eh = femu_storage_patch_hold(m->event_hold, event != NULL, e, e && event->u.bool_val);
+    if (th == 3U) return "invalid temporaryHold";
+    if (eh == 3U) return "invalid eventBasedHold";
+    m->temporary_hold = th;
+    m->event_hold = eh;
+  }
+  return NULL;
+}
+
 /* Applies metadata to `m`. A PUT clears omitted optional headers, and a copy swaps the custom map when it names one. */
 static const char *se_apply_patch(se_ctx_t *c,
                                   se_obj_meta_t *m,
@@ -2264,7 +2308,7 @@ static const char *se_apply_patch(se_ctx_t *c,
   }
   if (!se_extract_download_tokens(c->arena, m)) return "out of memory";
   if (!gcs_patch && se_metadata_budget_size(m) > SE_MAX_CUSTOM_METADATA_BYTES) return "custom metadata exceeds 8 KiB";
-  return NULL;
+  return se_patch_holds(c, m, doc);
 }
 
 /* Parses an optional metadata document; an empty body is `{}`. */
