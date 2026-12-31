@@ -1,4 +1,5 @@
 /* The rules header defines a spec module, so it comes before every header that defines another (c-with-pal). */
+#include "femu_triage_rules.h"
 #include "femu_ps_rest_rules.h"
 #include "femu_ps_rest.h"
 #include "femu_ps_core_rules.h"
@@ -2260,6 +2261,10 @@ void femu_ps_rest_handle(femu_ps_service_t *svc, const femu_ps_rest_request_t *r
     goto done;
   }
   if (auth == FEMU_PS_AUTH_INVALID) {
+    FEMU_TRIAGE_NOTE(svc->strict && !api_key && !query_credential(request->query) && authorization_count == 1U &&
+                     femu_ps_bearer_matches(authorization[0].ptr, authorization[0].len, (const uint8_t *)"owner", 5U), svc->divergences,
+                     pubsub_owner_401, FEMU_NOTE_OWNER,
+                     "note: pubsub: strict refused Bearer owner (401). Set pubsub.authentication.localBearerToken = \"owner\" for local IaC/Admin clients, or use --profile emulator.\n");
     fail_status(c, 401U, "UNAUTHENTICATED", FEMU_PS_INVALID_CREDENTIAL_MESSAGE);
     const char *method = recorded_auth_method(request->method, request->path);
     if (method != NULL) {

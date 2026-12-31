@@ -37,7 +37,6 @@ static inline bool femu_diag_repeats(uint64_t total, bool same, uint32_t count)
   return total != 0U && same && count < 4294967295U;
 }
 
-#ifndef C2PULSE
 #include "femu_slice.h"
 
 typedef struct {
@@ -65,5 +64,4 @@ void femu_diag_log_denial(femu_diag_log_t *log, const char *service, const char 
 const femu_diag_denial_t *femu_diag_log_at(const femu_diag_log_t *log, size_t back);
 
 void femu_diag_log_destroy(femu_diag_log_t *log);
-#endif
 #endif

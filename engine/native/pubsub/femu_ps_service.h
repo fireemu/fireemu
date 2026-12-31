@@ -42,6 +42,7 @@ typedef struct {
 typedef _plain struct {
   femu_ps_registry_t *reg;
   bool strict;
+  struct femu_strict_divergences *divergences;
   char *local_bearer_token; /* NULL: none */
   femu_ps_delivery_clock_t delivery;
   /* The bridge borrows a prepared publication and commits it only after staging all deliveries. */

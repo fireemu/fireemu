@@ -45,7 +45,7 @@
 #include "femu_cli_hub_clients.h"
 #include "femu_config_show.h"
 #include "femu_storage_config.h"
-#include "femu_world_clone_rules.h"
+#include "femu_world_clone.h"
 #include "femu_firebase_json.h"
 #include "femu_firebase_json_decide.h"
 #include "femu_product_registry.h"
@@ -2091,21 +2091,41 @@ static bool diagnostic_redirect(int fd, struct diagnostic_sink *sink) {
 }
 #endif
 
-static void triage_reminder(const femu_services_t *svc, bool daemon, bool log_quiet, bool write_indexes) {
+static void triage_reminder(const femu_services_t *svc, bool daemon, bool log_quiet, bool write_indexes, bool functions) {
   const femu_strict_divergences_t *div = &svc->strict_divergences;
+  uint64_t missing = femu_triage_total(svc->rejected_missing_indexes, div->world_missing_indexes, 0, 0, 0);
+  if (daemon && missing && !write_indexes)
+    femu_diagnostic_line(svc->rejected_missing_indexes
+                             ? "note: %" PRIu64 " %s rejected for missing indexes; re-run with --write-missing-indexes to record them."
+                             : "note: %" PRIu64 " %s rejected for missing indexes in Test Worlds; see the error message links or run against the root server with --write-missing-indexes to record them.",
+                         missing, missing == 1 ? "query" : "queries");
   if (daemon && !log_quiet && div->assertion_port_write)
     femu_diagnostic_line("note: Firestore assertion port/token refused %" PRIu64 " write/transaction/Explain request(s); use the regular FIRESTORE_EMULATOR_HOST client (for example, db.doc(ref.path)).", div->assertion_port_write);
-  bool other = div->request_limits || div->auth_idp_assertion || div->auth_expired_token;
-  if (femu_triage_should_emit_summary(daemon, log_quiet, other, svc->rejected_missing_indexes != 0,
+  const struct { const char *name; uint64_t count; const char *fix; } categories[] = {
+    {"HTTP_OR_FIRESTORE_LIMIT", div->request_limits, NULL},
+    {"AUTH_IDP_ASSERTION", div->auth_idp_assertion, (div->noted & FEMU_NOTE_IDP) ? "Supply matching signer JWKs or remove auth.idpSigners before setting auth.idpAssertions = \"fixture\"." : NULL},
+    {"AUTH_EXPIRED_TOKEN", div->auth_expired_token, NULL},
+    {"FIRESTORE_MISSING_INDEX", write_indexes ? 0U : missing, NULL},
+    {"PUBSUB_OWNER_401", div->pubsub_owner_401, "Set pubsub.authentication.localBearerToken = \"owner\" locally."},
+    {"AUTH_UNSIGNED_CUSTOM_TOKEN", div->auth_unsigned_custom_token, "Sign the token or set auth.allowUnsignedCustomTokens = true locally."},
+    {"AUTH_SMS_REGION", div->auth_sms_region, "Check smsRegionConfig for the destination region."},
+    {"STORAGE_RULES_MISSING", div->storage_rules_missing, "Set storage.rules."},
+    {"STORAGE_UNDECLARED_BUCKET", div->storage_undeclared_bucket, "Declare the bucket in storage.buckets."},
+    {"RTDB_PATCH_ETAG", div->rtdb_patch_etag, "Use PUT with If-Match."}
+  };
+  size_t count = sizeof categories / sizeof *categories;
+  bool other = false;
+  for (size_t i = 0; i < count; ++i) other |= categories[i].count != 0U;
+  if (femu_triage_should_emit_summary(daemon, log_quiet, other, missing != 0,
                                       write_indexes, svc->profile.kind == FEMU_PROFILE_STRICT)) {
-    char limits[64] = "", idp[64] = "", expired[64] = "", indexes[64] = "";
-    if (div->request_limits) snprintf(limits, sizeof limits, " HTTP_OR_FIRESTORE_LIMIT=%" PRIu64, div->request_limits);
-    if (div->auth_idp_assertion) snprintf(idp, sizeof idp, " AUTH_IDP_ASSERTION=%" PRIu64, div->auth_idp_assertion);
-    if (div->auth_expired_token) snprintf(expired, sizeof expired, " AUTH_EXPIRED_TOKEN=%" PRIu64, div->auth_expired_token);
-    if (!write_indexes && svc->rejected_missing_indexes)
-      snprintf(indexes, sizeof indexes, " FIRESTORE_MISSING_INDEX=%" PRIu64, (uint64_t)svc->rejected_missing_indexes);
-    femu_diagnostic_line("note: strict production-parity refusals:%s%s%s%s", limits, idp, expired, indexes);
+    fputs("note: strict production-parity refusals:", stderr);
+    for (size_t i = 0; i < count; ++i)
+      if (categories[i].count) fprintf(stderr, " %s=%" PRIu64, categories[i].name, categories[i].count);
+    fputc('\n', stderr);
+    for (size_t i = 0; i < count; ++i)
+      if (categories[i].count && categories[i].fix) fprintf(stderr, "  %s: %s\n", categories[i].name, categories[i].fix);
     femu_diagnostic_line("note: to separate strict production-parity checks from Fireemu bugs, re-run with --profile emulator or inspect --dump-on-failure.");
+    if (functions) femu_diagnostic_line("note: to isolate background trigger races, set functions.eventConcurrency = \"serial\".");
   }
 }
 
@@ -2879,6 +2899,7 @@ static int cmd_up(int argc, char **argv) {
   srv.services.history_bytes = owned->config.history_bytes;
   srv.services.fs_text_indexes = owned->text_indexes;
   srv.services.fs_lexical_note_pending = true;
+  srv.services.strict_divergences.quiet = log_quiet;
   srv.services.fs_edition_note_pending = !log_quiet;
   srv.services.auth_privacy_note_pending = !log_quiet;
   srv.functions_clock_note_pending = !log_quiet;
@@ -2919,7 +2940,7 @@ static int cmd_up(int argc, char **argv) {
   }
 #endif
   /* The relay is running, so a reader that is not draining stderr cannot hold up the start. */
-  if (srv.fn_rt && srv.services.profile.kind == FEMU_PROFILE_STRICT && !srv.services.profile.functions_passthrough_env[0])
+  if (!log_quiet && srv.fn_rt && srv.services.profile.kind == FEMU_PROFILE_STRICT && !srv.services.profile.functions_passthrough_env[0])
     fprintf(stderr, "note: strict profile does not inherit host environment variables into Functions; set functions.passthroughEnv = [\"VAR_NAME\"] or FIREEMU_FN_PASSTHROUGH_ENV to forward specific variables.\n");
   if (!log_quiet) {
     up_banner(&srv, &cfg, owned, &selection, config_path, firebase_json_flag, hub_port, write_indexes,
@@ -2946,10 +2967,8 @@ static int cmd_up(int argc, char **argv) {
       }
     }
   }
-  if (!strcmp(argv[1], "__exec-daemon") && srv.services.rejected_missing_indexes && !write_indexes)
-    femu_diagnostic_line("note: %" PRIu64 " %s rejected for missing indexes; re-run with --write-missing-indexes to record them.",
-                         srv.services.rejected_missing_indexes, srv.services.rejected_missing_indexes == 1 ? "query" : "queries");
-  triage_reminder(&srv.services, !strcmp(argv[1], "__exec-daemon"), log_quiet, write_indexes != NULL);
+  femu_worlds_destroy(&srv); /* Join all writers before taking the final refusal counts. */
+  triage_reminder(&srv.services, !strcmp(argv[1], "__exec-daemon"), log_quiet, write_indexes != NULL, srv.bound_functions_port != 0 && srv.functions_event_mode != 2U);
   bool indexes_ok = !write_indexes || write_missing_indexes(&srv, owned, write_indexes, explicit_index_path, log_quiet);
   bool export_ok = true;
   if (rc == 0 && export_dir != NULL) {
@@ -3102,7 +3121,7 @@ static int launch_emulators(int argc, char **argv, bool up) {
       count = start;
   }
   if (ignored) fputs("note: fireemu ignores firebase-tools --debug, --non-interactive, --token and --account\n", stderr);
-  int result = !up || femu_cli_supervised_up(count, args) ? femu_cli_exec(count, args, false, NULL) : cmd_up(count, args);
+  int result = !up || femu_cli_supervised_up(count, args) ? femu_cli_exec(count, args, NULL, NULL) : cmd_up(count, args);
   free(args);
   return result;
 }

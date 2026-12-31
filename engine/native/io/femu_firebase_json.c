@@ -172,6 +172,7 @@ static bool fbj_firestore(fbj_ctx_t *c, const femu_json_val_t *section) {
   if (shape == 0U) return true;
   if (shape == 1U) return fbj_firestore_entry(c, section, "firestore");
   if (shape == 3U) return fbj_fail(c, "firebase.json: firestore must be an object or an array");
+  c->out->firestore_array = true;
   /* The reference checks every element's shape before it reads any entry. */
   for (size_t i = 0U; i < section->u.array_val.count; i++) {
     if (section->u.array_val.items[i].kind != FEMU_JSON_OBJECT) {
@@ -777,9 +778,11 @@ static bool fbj_emulators(fbj_ctx_t *c, const femu_json_val_t *section, bool all
     if (which == AUTH) {
       if (!fbj_emulator_port(c, entry, "auth", &c->out->has_http_port, &c->out->http_port)) return false;
     } else if (which == FIRESTORE) {
+      c->out->firestore_emulator = true;
       if (entry->kind == FEMU_JSON_OBJECT) FBJ_EDITION("emulators.firestore", true);
       if (!fbj_emulator_port(c, entry, "firestore", &c->out->has_firestore_port, &c->out->firestore_port)) return false;
     } else if (which == FUNCTIONS) {
+      c->out->functions_emulator = true;
       if (!fbj_emulator_port(c, entry, "functions", &c->out->has_functions_port, &c->out->functions_port)) return false;
     } else if (which == DATABASE) {
       if (!fbj_emulator_port(c, entry, "database", &c->out->has_database_port,

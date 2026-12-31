@@ -93,6 +93,10 @@ typedef struct {
   bool missing_entry;
 } femu_init_warnings_t;
 
-int femu_cli_exec(int argc, char **argv, bool validate_only, femu_init_warnings_t *init);
+typedef struct {
+  bool firestore_array, firestore_rules, firestore_indexes, storage_rules, functions, pubsub, canonical_only;
+} femu_migration_notes_t;
+
+int femu_cli_exec(int argc, char **argv, femu_migration_notes_t *notes, femu_init_warnings_t *init);
 #endif
 #endif

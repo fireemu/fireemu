@@ -1122,6 +1122,7 @@ static bool read_firestore(cfg_ctx_t *c, const femu_json_val_t *root) {
   femu_profile_t *p = &cfg->profile;
   const femu_json_val_t *fs = member(root, "firestore");
   if (fs == NULL) return true;
+  c->cfg->firestore_section = true;
   if (fs->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "firestore must be an object, found %s", kind_phrase(fs));
   if (!check_known(c, "firestore", fs, k_firestore_keys, COUNT_OF(k_firestore_keys))) return false;
   const femu_json_val_t *edition = member(fs, "edition");
@@ -1522,6 +1523,7 @@ static bool read_storage(cfg_ctx_t *c, const femu_json_val_t *root) {
   femu_profile_t *p = &c->cfg->profile;
   const femu_json_val_t *s = member(root, "storage"), *keys;
   if (s == NULL) return true;
+  c->cfg->storage_section = true;
   if (s->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "storage must be an object, found %s", kind_phrase(s));
   uint8_t defaults = CFG_ABSENT, undeclared = CFG_ABSENT;
   /* inspect_json checks byte limits before buckets and their policies, regardless of document order. */
@@ -1632,6 +1634,7 @@ static bool read_functions(cfg_ctx_t *c, const femu_json_val_t *root) {
   femu_profile_t *p = &cfg->profile;
   const femu_json_val_t *f = member(root, "functions"), *clock;
   if (f == NULL) return true;
+  c->cfg->functions_section = true;
   if (f->kind != FEMU_JSON_OBJECT) return cfg_fail(c, "functions must be an object, found %s", kind_phrase(f));
   if (!check_known(c, "functions", f, k_functions_keys, COUNT_OF(k_functions_keys))) return false;
   const femu_json_val_t *names = member(f, "passthroughEnv");

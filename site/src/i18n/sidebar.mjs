@@ -49,6 +49,7 @@ export const sidebarLabels = {
 	'Export and import data': { es: 'Exportar e importar datos', de: 'Daten exportieren und importieren', ja: 'データのエクスポートとインポート', 'zh-CN': '导出和导入数据', ko: '데이터 내보내기 및 가져오기' },
 	'Emulator UI': { es: 'Emulator UI', de: 'Emulator UI', ja: 'Emulator UI', 'zh-CN': 'Emulator UI', ko: 'Emulator UI' },
 	'CI and containers': { es: 'CI y contenedores', de: 'CI und Container', ja: 'CIとコンテナ', 'zh-CN': 'CI 和容器', ko: 'CI와 컨테이너' },
+	'Migration troubleshooting': { es: 'Problemas de migración', de: 'Fehler beim Umstieg', ja: '移行時のトラブルシューティング', 'zh-CN': '迁移问题排查', ko: '이전 문제 해결' },
 	Troubleshooting: { es: 'Solución de problemas', de: 'Fehlerbehebung', ja: 'トラブルシューティング', 'zh-CN': '问题排查', ko: '문제 해결' },
 	Compatibility: { es: 'Compatibilidad', de: 'Kompatibilität', ja: '互換性', 'zh-CN': '兼容性', ko: '호환성' },
 	'Compatibility tables': { es: 'Tablas de compatibilidad', de: 'Kompatibilitätstabellen', ja: '互換性の表', 'zh-CN': '兼容性表', ko: '호환성 표' },

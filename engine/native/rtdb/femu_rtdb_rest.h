@@ -261,6 +261,7 @@ typedef struct {
   femu_rtdb_rules_mode_t rules;
   /* Counts the requests refused only because their namespace has no rules; NULL: not counted. */
   uint64_t *unruled_denials;
+  struct femu_strict_divergences *divergences;
   /* Keeps the refused requests for the diagnostic bundle; NULL: not kept. */
   femu_diag_log_t *denials;
   /* `Credentials::strict`: only `owner` is an administrator, and a credential that names no one is refused. */

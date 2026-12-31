@@ -4,6 +4,7 @@
  * `sendStatus` plain text, `text/html` for bare strings, the minimal Firebase error envelope, the
  * JSON API envelope with its `errors` array, and the Google-fronted pretty-printed errors. */
 
+#include "femu_triage_rules.h"
 #define SE_CT_JSON "application/json; charset=utf-8"
 #define SE_CT_JSON_GOOGLE "application/json; charset=UTF-8"
 #define SE_CT_PLAIN "text/plain; charset=utf-8"
@@ -1868,6 +1869,8 @@ static bool se_bucket_gate(se_ctx_t *c) {
                                                 mode == FEMU_UNDECLARED_BUCKETS_WARN, c->gate_writes && i + 1U == count);
     if (action == 0U || se_bucket_exists(c, named[i])) continue;
     if (action == 2U) {
+      FEMU_TRIAGE_NOTE(true, &c->svc->strict_divergences, storage_undeclared_bucket, FEMU_NOTE_BUCKET,
+                       "note: storage: undeclared bucket refused. Declare it in storage.buckets or create it first.\n");
       (void)se_missing_bucket_answer(c, c->gate_surface);
       return false;
     }
@@ -2060,6 +2063,8 @@ static bool se_authorize(se_ctx_t *c,
       femu_rules_note_denial(c->svc, "storage", method, path, bucket, &c->auth, FEMU_DIAG_NO_RULES);
     }
     if (refusal == 400U) {
+      FEMU_TRIAGE_NOTE(true, &c->svc->strict_divergences, storage_rules_missing, FEMU_NOTE_RULES,
+                       "note: storage: strict refused an end-user request (400). Set storage.rules in firebase.json or fireemu.toml.\n");
       femu_slice_t msg = se_fmt(c,
                                 "Your bucket has not been set up properly for Firebase Storage. Please visit "
                                 "'https://console.firebase.google.com/project/%.*s/storage/rules' to set up security "

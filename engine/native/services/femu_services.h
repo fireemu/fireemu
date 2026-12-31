@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "femu_triage_rules.h"
 #include "femu_arena.h"
 #include "femu_cel.h"
 #include "femu_storage_targets.h"
@@ -418,12 +419,10 @@ typedef struct {
   uint64_t firestore, storage, database;
 } femu_unruled_denials_t;
 
-typedef struct {
-  uint64_t request_limits;
-  uint64_t auth_idp_assertion;
-  uint64_t auth_expired_token;
-  uint64_t assertion_port_write;
-} femu_strict_divergences_t;
+/* The root outlives its worlds. Standalone services use their own counters. */
+#define FEMU_DIVERGENCES(s) ((s)->strict_divergences.daemon ? (s)->strict_divergences.daemon : &(s)->strict_divergences)
+#define FEMU_TRIAGE_COUNT_IF(s, field, condition) FEMU_TRIAGE_NOTE(condition, &(s)->strict_divergences, field, 0U, NULL)
+
 
 typedef struct {
   uint64_t rejected_missing_indexes;
@@ -588,7 +587,6 @@ typedef struct {
   /* The named Firestore databases that exist without a request having created them (reference `local.rs`
    * `declared_databases`): the configuration's, or ones a create path brought into being. `(default)` always
    * exists; under the strict profile every other database answers NOT_FOUND until it is declared here. */
-  bool auth_raw_token_noted;
   femu_cow_btree_t fs_noted_databases;
   bool fs_notes_suppressed;
   size_t fs_declared_db_count;

@@ -86,6 +86,7 @@ typedef struct {
   size_t storage_count;
   femu_firebase_storage_entry_t storage[FEMU_STORAGE_RULE_TARGETS];
   bool has_edition, enterprise, strict_keys;
+  bool firestore_array;
   size_t database_count;
   /* 解析成功時の所有権は呼び出し側に移る。再利用前と終了時にfreeする。 */
   femu_firebase_json_database_t *databases;
@@ -109,6 +110,7 @@ typedef struct {
   bool has_logging, has_logging_port;
   uint16_t logging_port;
   bool has_hub, has_ui, has_hub_port, has_ui_port, has_ui_enabled, ui_enabled;
+  bool firestore_emulator, functions_emulator;
   bool has_http_port, has_firestore_port, has_functions_port, has_hosting_port;
   uint16_t http_port, firestore_port, functions_port, hosting_port;
   uint16_t database_port, pubsub_port, tasks_port, eventarc_port, storage_port, hub_port, ui_port;

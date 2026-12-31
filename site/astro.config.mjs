@@ -124,6 +124,7 @@ export default defineConfig({
 						{ label: 'Export and import data', slug: 'guides/data' },
 						{ label: 'Emulator UI', slug: 'guides/ui' },
 						{ label: 'CI and containers', slug: 'guides/ci-and-containers' },
+						{ label: 'Migration troubleshooting', slug: 'guides/migration-troubleshooting' },
 						{ label: 'Troubleshooting', slug: 'guides/troubleshooting' },
 					],
 				},

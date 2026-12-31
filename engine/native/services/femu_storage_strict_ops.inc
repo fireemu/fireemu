@@ -2431,6 +2431,8 @@ static bool se_gcs_bucket(se_ctx_t *c, femu_slice_t bucket, bool create) {
             !se_is(key, "storageClass") && !se_is(key, "softDeletePolicy")) {
           continue;
         }
+        FEMU_TRIAGE_NOTE(!c->strict && patch && se_is(key, "softDeletePolicy"), &c->svc->strict_divergences, storage_soft_delete, FEMU_NOTE_DELETE,
+                         "note: storage: emulator refused PATCH softDeletePolicy (400). Use --profile strict.\n");
         return se_gcs_err(c, 400U, se_fmt(c, "unsupported bucket field: %.*s", (int)key.len, (const char *)key.ptr),
                           "invalid");
       }

@@ -333,6 +333,232 @@ else:
             self.assertNotIn("strict production-parity", run.stderr)
             self.assertNotIn("--profile emulator", run.stderr)
 
+    def test_migration_doctor(self):
+        def doctor():
+            result = subprocess.run([CLI, "doctor"], cwd=self.root, env=self.env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout
+
+        configured = doctor()
+        self.assertIn('functions.eventConcurrency = "serial"', configured)
+        self.assertNotIn("--write-missing-indexes", configured)
+        self.assertNotIn("without rules", configured)
+        config = json.loads(FILES["fireemu.json"])
+        config["functions"]["eventConcurrency"] = "serial"
+        (self.root / "fireemu.json").write_text(json.dumps(config))
+        self.assertNotIn("note: functions", doctor())
+        (self.root / "fireemu.json").unlink()
+        (self.root / "firebase.json").write_text('{"firestore":[{"database":"(default)","rules":"firestore.rules"},{"database":"orders"}]}')
+        named = doctor()
+        self.assertIn('the database entry in the "firestore" array', named)
+        self.assertNotIn('"firestore": {"rules"', named)
+        for filename, config in (
+            ("firebase.json", '{"firestore":{},"emulators":{"storage":{},"pubsub":{}}}'),
+            ("fireemu.json", '{"schemaVersion":1,"firestore":{},"storage":{},"daemon":{"pubsubPort":0}}'),
+            ("fireemu.toml", 'schemaVersion = 1\n[firestore]\n[storage]\n[daemon]\npubsubPort = 0'),
+        ):
+            path = self.root / filename
+            path.write_text(config)
+            result = doctor()
+            path.unlink()
+            if filename != "firebase.json":
+                self.assertIn("rules.source", result)
+                self.assertNotIn("to firebase.json.", result)
+            else:
+                self.assertIn('"rules": "firestore.rules"', result)
+            for hint in ('storage.rules', '--write-missing-indexes',
+                         'pubsub.authentication.localBearerToken = "owner"'):
+                self.assertIn(hint, result)
+            self.assertNotIn("eventConcurrency", result)
+
+    def test_world_diagnostic_counts(self):
+        self.env["FIREEMU_WORLD_THREADS"] = "2"
+        script = """
+import json, os
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError
+from urllib.parse import urljoin
+
+def control(env, path, method="GET", body=None):
+    headers = {"Authorization": "Bearer " + env["FIREEMU_CONTROL_TOKEN"], "Content-Type": "application/json"}
+    with urlopen(Request(urljoin(env["FIREEMU_CONTROL_URL"], path), body, headers, method=method), timeout=10) as reply:
+        return json.load(reply)
+
+def reject(env, path, body=None):
+    url = "http://" + env["FIRESTORE_EMULATOR_HOST"] + "/v1/projects/demo-diag/databases/(default)/documents" + path
+    try:
+        urlopen(Request(url, body, {"Authorization": "Bearer owner", "Content-Type": "application/json"}), timeout=10)
+    except HTTPError:
+        return
+    raise AssertionError(path)
+
+world = control(os.environ, "/v1/worlds", "POST", b'{"functions":"none"}')
+child = world["environment"]
+query = {"structuredQuery": {"from": [{"collectionId": "orders"}], "orderBy": [
+    {"field": {"fieldPath": "total"}, "direction": "ASCENDING"}, {"field": {"fieldPath": "password"}, "direction": "DESCENDING"}]}}
+reject(child, ":runQuery", json.dumps(query).encode())
+for env in (os.environ, child):
+    reject(env, "/orders/" + "x" * 20000)
+print(json.dumps(control(child, "/v1/sessions/default/diagnostics/bundle")))
+control(os.environ, "/v1/worlds/" + world["id"], "DELETE")
+print(json.dumps(control(os.environ, "/v1/sessions/default/diagnostics/bundle")))
+"""
+        run = self.exec(only="firestore", command=[sys.executable, "-c", script])
+        self.assertEqual(run.returncode, 0, run.stderr)
+        child, parent = [json.loads(line) for line in run.stdout.splitlines() if line.startswith("{")]
+        for bundle, limits in ((child, 1), (parent, 2)):
+            self.assertEqual({item["code"]: item["count"] for item in bundle["strictDivergences"]},
+                             {"HTTP_OR_FIRESTORE_LIMIT": limits, "FIRESTORE_MISSING_INDEX": 1})
+            self.assertIn("1 query(ies) refused for a missing composite index", json.dumps(bundle["warnings"]))
+        self.assertIn("HTTP_OR_FIRESTORE_LIMIT=2 FIRESTORE_MISSING_INDEX=1", run.stderr)
+        self.assertIn("1 query rejected for missing indexes", run.stderr)
+
+    def test_migration_worlds(self):
+        self.env["FIREEMU_WORLD_THREADS"] = "2"
+        script = """
+import concurrent.futures, json, os
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError
+from urllib.parse import urljoin
+hosts = [os.environ["PUBSUB_EMULATOR_HOST"]]
+for _ in range(2):
+    req = Request(urljoin(os.environ["FIREEMU_CONTROL_URL"], "/v1/worlds"), b'{"functions":"none"}',
+                  {"Authorization":"Bearer " + os.environ["FIREEMU_CONTROL_TOKEN"], "Content-Type":"application/json"})
+    hosts.append(json.load(urlopen(req))["environment"]["PUBSUB_EMULATOR_HOST"])
+def refuse(host):
+    url = "http://" + host + "/v1/projects/demo-diag/topics"
+    try:
+        urlopen(Request(url, headers={"Authorization":"Bearer owner"}))
+    except HTTPError as e:
+        assert e.code == 401
+    else:
+        raise AssertionError(host)
+with concurrent.futures.ThreadPoolExecutor(3) as pool:
+    list(pool.map(refuse, hosts * 2))
+"""
+        config = json.loads(FILES["fireemu.json"])
+        config["functions"]["eventConcurrency"] = "serial"
+        (self.root / "fireemu.json").write_text(json.dumps(config))
+        run = self.exec(only="pubsub,functions", command=[sys.executable, "-c", script])
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("PUBSUB_OWNER_401=6", run.stderr)
+        self.assertEqual(run.stderr.count("note: pubsub:"), 1)
+        self.assertNotIn("eventConcurrency", run.stderr)
+
+    def test_migration_alternate_credentials(self):
+        (self.root / "fireemu.json").write_text('{"schemaVersion":1,"pubsub":{"authentication":{"localBearerToken":"owner"}}}')
+        script = """
+import os
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError
+url = "http://" + os.environ["PUBSUB_EMULATOR_HOST"] + "/v1/projects/demo-diag/topics"
+for suffix, extra in [("?key=test", {}), ("", {"X-Goog-Api-Key":"test"})]:
+    try:
+        urlopen(Request(url + suffix, headers={"Authorization":"Bearer owner", **extra}))
+    except HTTPError as e:
+        assert e.code == 401
+    else:
+        raise AssertionError(suffix)
+"""
+        run = self.exec(only="pubsub", command=[sys.executable, "-c", script])
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertNotIn("PUBSUB_OWNER_401", run.stderr)
+        self.assertNotIn("note: pubsub:", run.stderr)
+
+    def test_migration_refusals(self):
+        (self.root / "firebase.json").write_text('{}')
+        script = """
+import os
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError
+for host, path, method, code in [
+    ('PUBSUB_EMULATOR_HOST', '/v1/projects/demo-diag/topics', 'GET', 401),
+    ('FIREBASE_DATABASE_EMULATOR_HOST', '/a.json?ns=demo-diag-default-rtdb', 'PATCH', 400),
+    ('FIREBASE_STORAGE_EMULATOR_HOST', '/v0/b/demo-diag.appspot.com/o/item', 'GET', 400),
+]:
+    headers = {} if 'STORAGE' in host else {'Authorization': 'Bearer owner', 'X-Firebase-ETag': 'true'}
+    for i in range(2):
+        try:
+            urlopen(Request('http://' + os.environ[host] + path, b'{}' if method == 'PATCH' else None, headers, method=method))
+        except HTTPError as error:
+            body = error.read()
+            assert error.code == code and b'note:' not in body, (host, error.code, body)
+        else:
+            raise AssertionError(host)
+"""
+        run = self.exec(only="pubsub,storage,database", command=[sys.executable, "-c", script])
+        self.assertEqual(run.returncode, 0, run.stderr)
+        for key, note in (("PUBSUB_OWNER_401", "pubsub: strict refused Bearer owner"),
+                          ("RTDB_PATCH_ETAG", "rtdb: production"),
+                          ("STORAGE_RULES_MISSING", "storage: strict")):
+            self.assertEqual(run.stderr.count("note: " + note), 1, run.stderr)
+            self.assertIn(key + "=2", run.stderr)
+        self.assertEqual(run.stderr.count("strict production-parity refusals:"), 1)
+        self.assertNotIn("eventConcurrency", run.stderr)
+        for level in ("quiet", "silent"):
+            run = self.exec("--log-verbosity", level, only="pubsub,storage,database,functions", command=[sys.executable, "-c", script])
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertNotIn("passthroughEnv", run.stderr)
+            for product in ("pubsub", "storage", "rtdb"):
+                self.assertNotIn("note: " + product, run.stderr)
+
+    def test_migration_auth_and_buckets(self):
+        (self.root / "fireemu.json").write_text('{"schemaVersion":1,"productionExact":true,"storage":{"undeclaredBuckets":"refuse"}}')
+        script = """
+import json, os
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError
+auth = 'http://' + os.environ['FIREBASE_AUTH_EMULATOR_HOST'] + '/identitytoolkit.googleapis.com/'
+accounts = auth + 'v1/accounts:'
+storage = 'http://' + os.environ['FIREBASE_STORAGE_EMULATOR_HOST'] + '/storage/v1/b/'
+owner = {'Authorization':'Bearer owner', 'Content-Type':'application/json'}
+urlopen(Request(auth + 'admin/v2/projects/demo-diag/config?updateMask=smsRegionConfig',
+                b'{"smsRegionConfig":{"allowlistOnly":{"allowedRegions":["JP"]}}}', owner, method='PATCH')).close()
+for url, data in [
+    (accounts + 'signInWithCustomToken?key=k', {'token':'eyJhbGciOiJub25lIn0.eyJ1aWQiOiJ1In0.'}),
+    (accounts + 'signInWithIdp?key=k', {'pendingToken':'invalid'}),
+    (accounts + 'signInWithIdp?key=k', {'requestUri':'http://localhost', 'postBody':'providerId=google.com&id_token=%7B%22sub%22%3A%22u%22%7D'}),
+    (accounts + 'sendVerificationCode?key=k', {'phoneNumber':'+16505550102'}),
+    (storage + 'unlisted-demo-bucket/o', None),
+]:
+    for i in range(2):
+        try:
+            urlopen(Request(url, json.dumps(data).encode() if data else None, {'Content-Type':'application/json'} if data else owner))
+        except HTTPError as error:
+            body = error.read()
+            assert error.code == (400 if data else 404) and b'note:' not in body, (url, error.code, body)
+        else:
+            raise AssertionError(url)
+"""
+        run = self.exec(only="auth,storage", command=[sys.executable, "-c", script])
+        self.assertEqual(run.returncode, 0, run.stderr)
+        for key, note in (("AUTH_UNSIGNED_CUSTOM_TOKEN", "auth: unsigned custom token"),
+                          ("AUTH_IDP_ASSERTION", "auth: signed IdP"),
+                          ("AUTH_SMS_REGION", "auth: SMS blocked"),
+                          ("STORAGE_UNDECLARED_BUCKET", "storage: undeclared bucket")):
+            self.assertEqual(run.stderr.count("note: " + note), 1, run.stderr)
+            self.assertIn(key + ("=4" if key == "AUTH_IDP_ASSERTION" else "=2"), run.stderr)
+        self.assertGreaterEqual(run.stderr.count("auth.idpSigners"), 2)
+
+    def test_migration_soft_delete(self):
+        script = """
+import os
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError
+url = 'http://' + os.environ['FIREBASE_STORAGE_EMULATOR_HOST'] + '/storage/v1/b/demo-diag.appspot.com'
+for i in range(2):
+    try:
+        urlopen(Request(url, b'{"softDeletePolicy":{"retentionDurationSeconds":"0"}}', {'Authorization':'Bearer owner'}, method='PATCH'))
+    except HTTPError as error:
+        assert error.code == 400 and b'unsupported bucket field' in error.read()
+    else:
+        raise AssertionError(url)
+"""
+        run = self.exec(only="storage", profile="emulator", command=[sys.executable, "-c", script])
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stderr.count("note: storage: emulator refused PATCH softDeletePolicy"), 1, run.stderr)
+        self.assertNotIn("strict production-parity", run.stderr)
+
     def test_dump_on_failure(self):
         dump = self.root / "bundle.json"
         for end, code in (("3", 3), ("signal", 128 + signal.SIGTERM)):
@@ -346,6 +572,7 @@ else:
                 self.assertEqual(run.stderr.count("diagnostic bundle"), 1)
                 self.assertEqual(run.stderr.count("note: strict production-parity refusals: HTTP_OR_FIRESTORE_LIMIT=1 FIRESTORE_MISSING_INDEX=1\n"), 1)
                 self.assertEqual(run.stderr.count("re-run with --profile emulator or inspect --dump-on-failure."), 1)
+                self.assertIn('functions.eventConcurrency = "serial"', run.stderr)
                 self.assertEqual(stat.S_IMODE(dump.stat().st_mode), 0o600)
                 refused = json.loads(next(line for line in run.stdout.splitlines() if line.startswith("[")))
                 self.assertTrue(all(code >= 400 for code in refused), refused)
