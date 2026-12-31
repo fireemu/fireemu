@@ -124,3 +124,9 @@ test("the custom claims travel with their JSON.stringify text, which the runner 
     userRecord: { displayName: "n", updateMask: "displayName" },
   });
 });
+
+test("beforeSendSms preserves a reCAPTCHA denial", () => {
+  const denial = { recaptchaActionOverride: "BLOCK" };
+  assert.deepEqual(blockingResult(denial, "beforeSendSms", HttpsError), denial);
+  assert.deepEqual(blockingResult(denial, "beforeSignIn", HttpsError), {});
+});

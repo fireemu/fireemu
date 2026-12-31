@@ -26,7 +26,7 @@ import { localTaskAuthorization } from "./femu_task_identity.mjs";
 const sharedRunner = existsSync(new URL("./params.mjs", import.meta.url))
   ? new URL("./", import.meta.url) : new URL("../../../tools/runner-node/", import.meta.url);
 const { validateCodebaseParams, resolveWhenDeclared } = await import(new URL("params.mjs", sharedRunner));
-const { blockingEvent, loadIdentityParsers, portedIdentityParsers } = await import(new URL("blocking-event.mjs", sharedRunner));
+const { blockingEvent, loadIdentityParsers, plainSmsContext, portedIdentityParsers } = await import(new URL("blocking-event.mjs", sharedRunner));
 const { InvocationBudget, InvocationCapacityError } = await import(new URL("protocol.mjs", sharedRunner));
 let identityParsers;
 
@@ -439,7 +439,9 @@ function buildBlockingResponse(value, eventType) {
     throw new BuiltinHttpsError("invalid-argument", "The userRecord response must be an object.");
   }
   let candidate;
-  if (Object.prototype.hasOwnProperty.call(value, "userRecord")) {
+  if (String(eventType).endsWith("beforeSendSms") && Object.hasOwn(value, "recaptchaActionOverride") && value.recaptchaActionOverride === "BLOCK") {
+    return Object.freeze({ recaptchaActionOverride: "BLOCK" });
+  } else if (Object.prototype.hasOwnProperty.call(value, "userRecord")) {
     candidate = value;
   } else {
     const userRecord = {};
@@ -2668,18 +2670,22 @@ function startLoopbackHttpServer(functionsMap, manifest, httpsErrorCtors, runBlo
         try {
           let user = req.body?.data?.user;
           let context = req.body?.data?.context || {};
-          if (typeof req.body?.data?.jwt === "string") {
+          const hasToken = typeof req.body?.data?.jwt === "string";
+          const plainSms = !hasToken && spec.trigger.eventType.endsWith("beforeSendSms");
+          if (hasToken) {
             ({ user, context } = blockingEvent(req.body, identityParsers, process.env.GCLOUD_PROJECT || ""));
+          } else if (plainSms) {
+            context = plainSmsContext(context, process.env.GCLOUD_PROJECT || "");
           } else {
             context = { ...context, ...blockingEventDetails(spec.trigger.eventType, context) };
           }
-          // An email or SMS event carries no user, and a first generation handler gets its context alone.
-          const userless = /beforeSend(Email|Sms)/.test(spec.trigger.eventType);
-          if (userless) user = undefined;
+          // First generation email and SMS handlers take one argument, including for MFA.
+          const contextOnly = /beforeSend(Email|Sms)/.test(spec.trigger.eventType);
+          if (contextOnly) user = undefined;
           const target = typeof fn.run === "function" ? fn.run : fn;
           const val = await (spec.generation === 1
-            ? (userless ? target(context) : target(user, context))
-            : runBlocking(fn, target, { ...context, data: user }));
+            ? (contextOnly ? target(context) : target(user, context))
+            : runBlocking(fn, target, plainSms ? context : { ...context, data: user }));
           const payload = buildBlockingResponse(val, spec.trigger.eventType);
           if (!res.writableEnded && !res.destroyed) {
             res.status(200).json(payload);

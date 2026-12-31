@@ -199,6 +199,8 @@ test("2nd gen Auth user events keep their tenant filter and reach the handler as
 
 const BLOCKING = `
   const events = "providers/cloud.auth/eventTypes/user.";
+  exports.blockSms = Object.assign(() => ({ recaptchaActionOverride: "BLOCK" }), {
+    __endpoint: { platform: "gcfv2", blockingTrigger: { eventType: events + "beforeSendSms" } } });
   // A rejected call is the only way a handler can hand its arguments back.
   const echo = (...args) => { throw Object.assign(new Error(JSON.stringify({ count: args.length, args })),
     { code: "invalid-argument", httpErrorCode: { canonicalName: "INVALID_ARGUMENT", status: 400 } }); };
@@ -259,8 +261,11 @@ test("blocking events carry additionalUserInfo and the sign-in method", async ()
   });
 });
 
-test("email and SMS events carry the address and no user", async () => {
+test("email and SMS handlers receive only the SDK event context", async () => {
   await withRunner(BLOCKING, async (_manifest, call) => {
+    const blocked = await call("us-central1", "blockSms", { jwt: jwt({ event_type: "beforeSendSms" }) });
+    assert.equal(blocked.status, 200);
+    assert.deepEqual(JSON.parse(blocked.body), { recaptchaActionOverride: "BLOCK" });
     const prefix = "providers/cloud.auth/eventTypes/user.";
     for (const generation of [1, 2]) {
       const token = { jwt: jwt({ event_id: "e", event_type: "beforeSendEmail", email: "a@example.com", email_type: "PASSWORD_RESET" }) };
@@ -273,11 +278,28 @@ test("email and SMS events carry the address and no user", async () => {
         assert.equal(event.data, undefined);
         assert.deepEqual(event.additionalUserInfo, { isNewUser: false, email: "a@example.com" });
       }
-      const sms = await received(call, `beforeSendSms${generation}`,
-        { jwt: jwt({ event_id: "e", event_type: "beforeSendSms", sign_in_method: "phone", phone_number: "+15550100" }) });
-      assert.equal(sms.count, 1);
-      assert.equal(sms.event.eventType, `${prefix}beforeSendSms:phone`);
-      assert.deepEqual(sms.event.additionalUserInfo, { providerId: "phone", isNewUser: false, phoneNumber: "+15550100" });
+      const plainSms = await received(call, `beforeSendSms${generation}`, {
+        user: { uid: "m1" }, context: { tenantId: "t", phoneNumber: "+16505550109", smsType: "MULTI_FACTOR_ENROLLMENT" },
+      });
+      assert.deepEqual(plainSms.event.additionalUserInfo, { phoneNumber: "+16505550109" });
+      assert.equal(Object.hasOwn(plainSms.event, "phoneNumber"), false);
+      assert.equal(plainSms.event.data, undefined);
+      assert.equal(Object.hasOwn(plainSms.event, "tenantId"), false);
+      assert.equal(plainSms.event.resource.name, `projects/${PROJECT}/tenants/t`);
+      for (const tenant_id of [undefined, "tenant-a"]) {
+        for (const sms_type of ["SIGN_IN_OR_SIGN_UP", "MULTI_FACTOR_ENROLLMENT", "MULTI_FACTOR_SIGN_IN"]) {
+          const sms = await received(call, `beforeSendSms${generation}`,
+            { jwt: jwt({ event_type: "beforeSendSms", sign_in_method: "phone", phone_number: "+15550100",
+              sms_type, tenant_id, user_record: { uid: "m1", provider_data: [] } }) });
+          assert.equal(sms.count, 1);
+          assert.equal(sms.event.smsType, sms_type);
+          assert.equal(Object.hasOwn(sms.event, "tenantId"), false);
+          assert.equal(sms.event.resource.name, `projects/${PROJECT}${tenant_id ? "/tenants/tenant-a" : ""}`);
+          assert.equal(sms.event.data, undefined);
+          assert.equal(sms.event.eventType, `${prefix}beforeSendSms:phone`);
+          assert.deepEqual(sms.event.additionalUserInfo, { providerId: "phone", isNewUser: false, phoneNumber: "+15550100" });
+        }
+      }
     }
   });
 });

@@ -287,7 +287,10 @@ test("without the SDK's parsers a blocking token is parsed by their port", { tim
 const sendSource = `
 function email(){}; email.run=(event)=>({ displayName: String(event.data === undefined) });
 email.__endpoint={platform:'gcfv2',blockingTrigger:{eventType:'providers/cloud.auth/eventTypes/user.beforeSendEmail'}};
-function sms(){}; sms.run=()=>({});
+function sms(){}; sms.run=(event)=>{
+  if ("data" in event || "phoneNumber" in event || event.additionalUserInfo.phoneNumber !== "+16505550109" || "tenantId" in event || event.resource.name !== "projects/demo-blocking-boundary/tenants/t") return {};
+  return { recaptchaActionOverride: "BLOCK" };
+};
 sms.__endpoint={platform:'gcfv2',blockingTrigger:{eventType:'providers/cloud.auth/eventTypes/user.beforeSendSms'}};
 function emailV1(){}; emailV1.run=(...args)=>({ displayName: args.length + ':' + args[0]?.eventType });
 emailV1.__endpoint={platform:'gcfv1',blockingTrigger:{eventType:'providers/cloud.auth/eventTypes/user.beforeSendEmail'}};
@@ -303,6 +306,11 @@ test("email and SMS blocking functions are discovered as blocking triggers", { t
     assert.equal(triggers.sms?.type, "blockingAuth");
     assert.match(triggers.sms.eventType, /beforeSendSms$/);
     assert.deepEqual(started.manifest.ignored ?? [], []);
+    const sms = await call(port, "sms", undefined, secret, {
+      data: { user: { uid: "m1" }, context: { tenantId: "t", phoneNumber: "+16505550109", smsType: "MULTI_FACTOR_SIGN_IN" } },
+    });
+    assert.equal(sms.status, 200);
+    assert.deepEqual(sms.body, { recaptchaActionOverride: "BLOCK" });
     const reply = await call(port, "email", undefined, secret, {
       data: { jwt: token({ event_type: "beforeSendEmail", email_type: "EMAIL_SIGN_IN", email: "a@example.com" }) },
     });

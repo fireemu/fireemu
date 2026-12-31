@@ -3455,9 +3455,50 @@ static const char *auth_phone_enrollment_refusal(femu_slice_t provider,
   return NULL;
 }
 
+/* Verification codes bypass manifest-only SMS hooks. An explicit Admin trigger opts in. */
+static bool auth_before_sms(femu_services_t *svc, femu_slice_t phone, auth_user_rec_t *user, bool enrollment,
+                            femu_i128_t now, femu_arena_t *arena,
+                            uint16_t *out_status, const char **out_reason, const char **out_content_type,
+                            femu_slice_t *out_body) {
+  femu_slice_t test_code;
+  bool strict = svc->profile.kind == FEMU_PROFILE_STRICT;
+  bool test_phone = strict && auth_test_phone_code(svc, phone, arena, &test_code);
+  if (!femu_auth_sms_hook_available(strict, test_phone)) return true;
+  femu_auth_blocking_config_t api;
+  if (!femu_auth_blocking_config(svc, 3U, arena, &api)) {
+    (void)auth_reply_oom(arena, AUTH_OUT);
+    return false;
+  }
+  if (!api.name.len) return true;
+  if (svc->auth_named_project_active || !svc->on_auth_blocking) {
+    (void)auth_reply_invalid(arena, "BLOCKING_FUNCTION_ERROR_RESPONSE : SMS handler unavailable", AUTH_OUT);
+    return false;
+  }
+  femu_sbuf_t b;
+  femu_sbuf_init(&b, arena, 192U);
+  (void)femu_sbuf_puts(&b, "{\"eventType\":\"providers/cloud.auth/eventTypes/user.beforeSendSms\",\"phoneNumber\":");
+  (void)femu_sbuf_put_json_str(&b, phone);
+  static const char *const types[] = {"SIGN_IN_OR_SIGN_UP", "MULTI_FACTOR_ENROLLMENT", "MULTI_FACTOR_SIGN_IN"};
+  (void)femu_sbuf_puts(&b, ",\"smsType\":");
+  (void)femu_sbuf_put_json_str(&b, femu_slice_from_cstr(types[femu_auth_sms_type_code(user != NULL, enrollment)]));
+  femu_slice_t tenant = auth_tenant_current();
+  if (tenant.len) {
+    (void)femu_sbuf_puts(&b, ",\"tenantId\":");
+    (void)femu_sbuf_put_json_str(&b, tenant);
+  }
+  (void)femu_sbuf_put_byte(&b, '}');
+  femu_slice_t ctx;
+  if (!femu_sbuf_finish_arena(&b, &ctx)) {
+    (void)auth_reply_oom(arena, AUTH_OUT);
+    return false;
+  }
+  return auth_run_blocking_hook_classified(svc, 3U, user, ctx, now, arena, NULL, NULL, NULL, NULL, AUTH_OUT);
+}
+
 /* Stores a new phone code and answers its session as `{"<member>":{"sessionInfo":...}}`; the code itself is
  * read from the emulator's list, never from the answer. */
 static bool auth_send_mfa_code(femu_services_t *svc,
+                               auth_user_rec_t *user,
                                femu_slice_t phone,
                                const auth_code_purpose_t *purpose,
                                const char *member,
@@ -3467,6 +3508,8 @@ static bool auth_send_mfa_code(femu_services_t *svc,
                                const char **out_reason,
                                const char **out_content_type,
                                femu_slice_t *out_body) {
+  bool enrollment = strcmp(purpose->purpose, "enroll") == 0;
+  if (!auth_before_sms(svc, phone, user, enrollment, now, arena, AUTH_OUT)) return true;
   femu_slice_t session, key, val, phone_code;
   if (!auth_draw_phone_code(svc, phone, purpose, now, arena, &session, &key, &val, &phone_code)) {
     return auth_reply_oom(arena, AUTH_OUT);
@@ -3481,7 +3524,7 @@ static bool auth_send_mfa_code(femu_services_t *svc,
   femu_cow_btree_t staged;
   femu_btree_fork_view(&svc->auth_store, &staged);
   /* Under production's rules an enrollment session has no lifetime, so its account is held to a number of them. */
-  bool lasting = purpose != NULL && purpose->purpose != NULL && strcmp(purpose->purpose, "enroll") == 0 &&
+  bool lasting = enrollment &&
                  svc->profile.kind == FEMU_PROFILE_STRICT && !auth_tenant_current().len;
   auth_room_t room = auth_make_code_room(svc, &staged, AUTH_CODES_PHONE, lasting ? purpose->uid : (femu_slice_t){0}, now, arena);
   if (room == AUTH_ROOM_FULL) {
@@ -3738,7 +3781,7 @@ static bool auth_mfa_enrollment_start(femu_services_t *svc,
     refusal = auth_phone_enrollment_refusal(provider, &u, &number, true);
     if (refusal != NULL) return auth_reply_invalid(arena, refusal, AUTH_OUT);
     auth_code_purpose_t purpose = {"enroll", u.uid, femu_slice_from_bytes(NULL, 0U), femu_slice_from_bytes(NULL, 0U)};
-    return auth_send_mfa_code(svc, number, &purpose, "phoneSessionInfo", now, arena, AUTH_OUT);
+    return auth_send_mfa_code(svc, &u, number, &purpose, "phoneSessionInfo", now, arena, AUTH_OUT);
   }
   if (femu_json_object_get(jb, femu_slice_from_cstr("totpEnrollmentInfo")) == NULL) {
     return auth_reply_invalid(arena, svc->profile.kind == FEMU_PROFILE_STRICT ? "Request contains an invalid argument." : "INVALID_ARGUMENT : totpEnrollmentInfo or phoneEnrollmentInfo is required", AUTH_OUT);
@@ -4123,7 +4166,10 @@ static bool auth_mfa_sign_in_start(femu_services_t *svc,
   if (production && found && femu_auth_challenge_due(started, auth_instant_millis(now), 602000))
     return auth_reply_invalid(arena, "INVALID_MFA_PENDING_CREDENTIAL : MFA pending credential is expired.", AUTH_OUT);
   /* A disabled account may still receive a code. Finalization checks its current status. */
-  bool phone = found && femu_json_object_get(jb, femu_slice_from_cstr("phoneSignInInfo")) != NULL;
+  const femu_json_val_t *info = femu_json_object_get(jb, femu_slice_from_cstr("phoneSignInInfo"));
+  if (info && info->kind != FEMU_JSON_OBJECT)
+    return auth_reply_invalid(arena, "INVALID_ARGUMENT : phoneSignInInfo must be an object", AUTH_OUT);
+  bool phone = found && info != NULL;
   const femu_json_val_t *factor = phone ? auth_find_phone_factor(&u, enrollment_id) : NULL;
   uint32_t challenge = femu_auth_mfa_challenge(found, !phone, factor != NULL);
   if (challenge == 1U) return auth_reply_invalid(arena, "INVALID_MFA_PENDING_CREDENTIAL", AUTH_OUT);
@@ -4134,7 +4180,7 @@ static bool auth_mfa_sign_in_start(femu_services_t *svc,
     return auth_reply_invalid(arena, "INVALID_PHONE_NUMBER : Invalid format.", AUTH_OUT);
   if (challenge == 3U) return auth_reply_invalid(arena, "MFA_ENROLLMENT_NOT_FOUND", AUTH_OUT);
   auth_code_purpose_t purpose = {"mfaSignIn", u.uid, pending, enrollment_id};
-  return auth_send_mfa_code(svc, auth_json_str_member(factor, "phoneInfo"), &purpose, "phoneResponseInfo", now, arena, AUTH_OUT);
+  return auth_send_mfa_code(svc, &u, auth_json_str_member(factor, "phoneInfo"), &purpose, "phoneResponseInfo", now, arena, AUTH_OUT);
 }
 
 /* The phone step's finalize (`finalize_phone_sign_in`, `finalize_phone_mfa_sign_in`): the code, then that it was

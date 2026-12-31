@@ -66,10 +66,33 @@ static inline bool femu_auth_token_selected(uint8_t mask, uint8_t bit)
   return (mask & bit) != 0U;
 }
 
-static inline bool femu_auth_sms_hook_available(bool strict, bool attached, bool named)
-  _ensures(return == (strict && attached && !named))
+/* Selection 1 means no handler. Only SMS requires an explicit target at dispatch. */
+static inline uint16_t femu_auth_selection_error(uint8_t kind, uint32_t selection)
+  _ensures(return == (selection == 2U ? 503U : (kind == 3U && selection == 1U ? 400U : 0U)))
 {
-  return strict && attached && !named;
+  return selection == 2U ? 503U : (kind == 3U && selection == 1U ? 400U : 0U);
+}
+
+static inline bool femu_auth_sms_denied(uint8_t kind, bool block)
+  _ensures(return == (kind == 3U && block))
+{
+  return kind == 3U && block;
+}
+
+static inline bool femu_auth_sms_hook_available(bool strict, bool test_phone)
+  _ensures(return == (strict && !test_phone))
+{
+  return strict && !test_phone;
+}
+
+/* 0 = phone sign-in/sign-up, 1 = MFA enrollment, 2 = MFA sign-in. */
+static inline uint8_t femu_auth_sms_type_code(bool mfa, bool enrollment)
+  _requires(!enrollment || mfa)
+  _ensures(return == (enrollment ? 1U : (mfa ? 2U : 0U)))
+{
+  if (!mfa) return 0U;
+  if (enrollment) return 1U;
+  return 2U;
 }
 
 #endif

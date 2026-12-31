@@ -1988,8 +1988,44 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_tenant_second_factors(void) {
     /* Tenant M enables them: the factor's ID is a UUID and its time is in microseconds. */
     CHECK(sa5_ok(&e, sa5_sign_in(&e, "m1@example.com", m)));
     const char *m_tok = sa2_member(&e, "idToken");
-    CHECK(sa5_ok(&e, sa5_v2(&e, kSa5MfaEnrollStart, sa5_fmt(&e, "{\"idToken\":\"%s\",\"phoneEnrollmentInfo\":{\"phoneNumber\":"
-                                                                 "\"+16505550100\"},\"tenantId\":\"%s\"}", m_tok, m))));
+    r3_blocking_stub_t sms = {.reject_kind = 3};
+    e.svc.trigger_ctx = &sms;
+    e.svc.on_auth_blocking = r3_blocking_stub;
+    const char *tenant_field = sa5_fmt(&e, "\"tenantId\":\"%s\"", m);
+    if (profile == SAC_STRICT) {
+      CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=blockingFunctions.triggers.beforeSendSms",
+                      "{\"blockingFunctions\":{\"triggers\":{\"beforeSendSms\":{\"functionUri\":\"fireemu://functions/p1/us-central1/sms\"}}}}") == 200U);
+      CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=signIn.phoneNumber.enabled",
+                      "{\"signIn\":{\"phoneNumber\":{\"enabled\":true}}}") == 200U);
+      const char *phone = sa5_fmt(&e, "{\"phoneNumber\":\"+16505550101\",\"tenantId\":\"%s\"}", n);
+      CHECK(sac_is(&e, sac_client(&e, "sendVerificationCode", phone), 400U, "UNSUPPORTED_TENANT_OPERATION"));
+      CHECK(sms.calls[3] == 0U);
+      CHECK(sac_is(&e, sac_client(&e, "sendVerificationCode", "{\"phoneNumber\":\"+16505550101\"}"), 400U, "refused by policy"));
+      CHECK(strstr(sms.sms_context, "\"smsType\":\"SIGN_IN_OR_SIGN_UP\"") && strstr(sms.sms_context, "\"phoneNumber\":\"+16505550101\""));
+      CHECK(!strstr(sms.sms_context, "tenantId") && !strcmp(sms.sms_user, "{}"));
+    }
+    const char *start_enroll = sa5_fmt(&e, "{\"idToken\":\"%s\",\"phoneEnrollmentInfo\":{\"phoneNumber\":"
+                                                                 "\"+16505550100\"},\"tenantId\":\"%s\"}", m_tok, m);
+    if (profile == SAC_STRICT) {
+      const char *tenant = sat_path(&e, "/identitytoolkit.googleapis.com/v2/projects/p1", m, "");
+      sms.reject_kind = 3;
+      CHECK(sa5_v2(&e, kSa5MfaEnrollStart, start_enroll) == 200U && sac_has(&e, "sessionInfo"));
+      CHECK(sms.calls[3] == 1U);
+      CHECK(sac_owner(&e, "PATCH", tenant, "updateMask=testPhoneNumbers", "{}") == 200U);
+      uint64_t seq = e.svc.next_oob_seq;
+      CHECK(sa5_v2(&e, kSa5MfaEnrollStart, start_enroll) == 400U && sac_has(&e, "refused by policy"));
+      CHECK(e.svc.next_oob_seq == seq && !sac_has(&e, "sessionInfo"));
+      CHECK(strstr(sms.sms_context, "\"smsType\":\"MULTI_FACTOR_ENROLLMENT\"") && strstr(sms.sms_context, tenant_field));
+      CHECK(strstr(sms.sms_context, "\"phoneNumber\":\"+16505550100\"") && strstr(sms.sms_user, "\"uid\":\"m1\""));
+      CHECK(strstr(sms.sms_user, tenant_field));
+      sms.reject_kind = -1;
+      CHECK(sa5_v2(&e, kSa5MfaEnrollStart, start_enroll) == 200U && sms.calls[3] == 3U);
+      CHECK(sac_owner(&e, "PATCH", tenant, "updateMask=testPhoneNumbers",
+                      "{\"testPhoneNumbers\":{\"+16505550100\":\"123456\"}}") == 200U);
+    }
+    sms.reject_kind = -1;
+    CHECK(sa5_ok(&e, sa5_v2(&e, kSa5MfaEnrollStart, start_enroll)));
+    CHECK(sms.calls[3] == (profile == SAC_STRICT ? 3U : 0U));
     const char *session = sa5_field(&e, "sessionInfo");
     CHECK(sa5_ok(&e, sa5_v2(&e, kSa5MfaEnrollFinalize, sa5_fmt(&e, "{\"idToken\":\"%s\",\"phoneVerificationInfo\":{\"sessionInfo\":\"%s\","
                                                                     "\"code\":\"123456\"},\"displayName\":\"Phone\",\"tenantId\":\"%s\"}",
@@ -2010,8 +2046,37 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_tenant_second_factors(void) {
     CHECK(sa5_ok(&e, sa5_sign_in(&e, "m1@example.com", m)));
     CHECK(sac_has(&e, "\"mfaPendingCredential\"") && sac_has(&e, "\"displayName\":\"\"") && !sac_has(&e, "idToken"));
     const char *pending = sa2_member(&e, "mfaPendingCredential");
-    CHECK(sa5_ok(&e, sa5_v2(&e, kSa5MfaSignInStart, sa5_fmt(&e, "{\"mfaPendingCredential\":\"%s\",\"mfaEnrollmentId\":\"%s\","
-                                                                 "\"phoneSignInInfo\":{},\"tenantId\":\"%s\"}", pending, phone_id, m))));
+    const char *start_signin = sa5_fmt(&e, "{\"mfaPendingCredential\":\"%s\",\"mfaEnrollmentId\":\"%s\","
+                                                                 "\"phoneSignInInfo\":{},\"tenantId\":\"%s\"}", pending, phone_id, m);
+    if (profile == SAC_STRICT) {
+      const char *tenant = sat_path(&e, "/identitytoolkit.googleapis.com/v2/projects/p1", m, "");
+      sms.reject_kind = 3;
+      CHECK(sa5_v2(&e, kSa5MfaSignInStart, start_signin) == 200U && sac_has(&e, "sessionInfo"));
+      CHECK(sms.calls[3] == 3U);
+      CHECK(sac_owner(&e, "PATCH", tenant, "updateMask=testPhoneNumbers", "{}") == 200U);
+      uint64_t seq = e.svc.next_oob_seq;
+      const char *invalid[] = {"null", "\"text\"", "[]", "42", "false"};
+      for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        const char *bad = sa5_fmt(&e, "{\"mfaPendingCredential\":\"%s\",\"mfaEnrollmentId\":\"%s\","
+                                     "\"phoneSignInInfo\":%s,\"tenantId\":\"%s\"}", pending, phone_id, invalid[i], m);
+        CHECK(sa5_v2(&e, kSa5MfaSignInStart, bad) == 400U && sac_has(&e, "INVALID_ARGUMENT"));
+        CHECK(sms.calls[3] == 3U && e.svc.next_oob_seq == seq);
+      }
+      CHECK(sa5_v2(&e, kSa5MfaSignInStart, start_signin) == 400U && sac_has(&e, "refused by policy"));
+      CHECK(e.svc.next_oob_seq == seq && !sac_has(&e, "sessionInfo"));
+      CHECK(strstr(sms.sms_context, "\"smsType\":\"MULTI_FACTOR_SIGN_IN\"") && strstr(sms.sms_context, tenant_field));
+      CHECK(strstr(sms.sms_context, "\"phoneNumber\":\"+16505550100\"") && strstr(sms.sms_user, "\"uid\":\"m1\""));
+      CHECK(strstr(sms.sms_user, tenant_field));
+      sms.reject_kind = -1;
+      CHECK(sa5_v2(&e, kSa5MfaSignInStart, start_signin) == 200U && sms.calls[3] == 5U);
+      CHECK(sac_owner(&e, "PATCH", tenant, "updateMask=testPhoneNumbers",
+                      "{\"testPhoneNumbers\":{\"+16505550100\":\"123456\"}}") == 200U);
+    }
+    sms.reject_kind = -1;
+    CHECK(sa5_ok(&e, sa5_v2(&e, kSa5MfaSignInStart, start_signin)));
+    CHECK(sms.calls[3] == (profile == SAC_STRICT ? 5U : 0U));
+    e.svc.on_auth_blocking = NULL;
+    e.svc.trigger_ctx = NULL;
     const char *sign_in_session = sa5_field(&e, "sessionInfo");
     const char *finalize = "{\"mfaPendingCredential\":\"%s\",\"mfaEnrollmentId\":\"%s\",\"phoneVerificationInfo\":{\"sessionInfo\":\"%s\","
                            "\"code\":\"123456\"},\"tenantId\":\"%s\"}";

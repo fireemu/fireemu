@@ -15,8 +15,18 @@ import {
   blockingEvent,
   decodeBlockingToken,
   loadIdentityParsers,
+  plainSmsContext,
   portedIdentityParsers,
 } from "./blocking-event.mjs";
+
+test("plain SMS places the phone number in additionalUserInfo and the tenant in resource", () => {
+  const phoneNumber = "+16505550109";
+  const context = plainSmsContext({ tenantId: "t1", phoneNumber, data: {} }, "p1");
+  assert.deepEqual(context.additionalUserInfo, { phoneNumber });
+  assert.equal(context.resource.name, "projects/p1/tenants/t1");
+  for (const key of ["phoneNumber", "tenantId", "data"]) assert.equal(Object.hasOwn(context, key), false);
+});
+
 
 const token = (payload, header = { alg: "none", typ: "JWT" }) =>
   [header, payload].map((part) => Buffer.from(JSON.stringify(part)).toString("base64url")).join(".") +
@@ -52,13 +62,25 @@ test("a user event gets the parsed record and the parsed context", () => {
       context: { parsedEvent: event, projectId: "demo-p", uid: "u1" },
     });
   }
-  // An event without a user (the email and SMS events) has no user record.
+  for (const sms_type of ["SIGN_IN_OR_SIGN_UP", "MULTI_FACTOR_ENROLLMENT", "MULTI_FACTOR_SIGN_IN"]) {
+    const sms = { event_type: "beforeSendSms", sms_type, tenant_id: "t1", user_record: { uid: "u1" } };
+    const built = blockingEvent({ data: { jwt: token(sms) } }, portedIdentityParsers, "p");
+    assert.equal(built.user, undefined);
+    assert.equal(Object.hasOwn(built.context, "tenantId"), false);
+    assert.equal(built.context.resource.name, "projects/p/tenants/t1");
+    assert.equal(built.context.smsType, sms_type);
+  }
+  const phone = blockingEvent({ data: { jwt: token({ event_type: "beforeSendSms", sms_type: "SIGN_IN_OR_SIGN_UP" }) } }, parsers, "p");
+  assert.equal(phone.user, undefined);
+  assert.equal(phone.context.smsType, "SIGN_IN_OR_SIGN_UP");
+  assert.equal(Object.hasOwn(phone.context, "tenantId"), false);
   const sendEmail = blockingEvent(
-    { data: { jwt: token({ event_type: "beforeSendEmail" }) } },
+    { data: { jwt: token({ event_type: "beforeSendEmail", user_record: { uid: "ignored" } }) } },
     parsers,
     "demo-p",
   );
   assert.equal(sendEmail.user, undefined);
+  assert.equal(Object.hasOwn(sendEmail.context, "smsType"), false);
 });
 
 test("a body without a token is not a token event", () => {

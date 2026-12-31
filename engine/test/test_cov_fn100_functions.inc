@@ -841,6 +841,18 @@ static void fn100_fn_cover_strict_manifest_sched(void) {
     CHECK(http == 200U && strstr(response, expected[step]));
   }
 
+  /* A missing explicit SMS target must not fall back to the manifest's smsHook. */
+  fn100_fn_http(&srv, srv.bound_http_port, "PATCH", config, headers,
+                "{\"blockingFunctions\":{\"triggers\":{\"beforeSendSms\":{\"functionUri\":"
+                "\"https://us-central1-demo-fn100s.cloudfunctions.net/missingSms\"}}}}",
+                fn100_fn_resp, sizeof(fn100_fn_resp));
+  CHECK(strstr(fn100_fn_resp, "200 OK"));
+  uint64_t sms_seq = srv.services.next_oob_seq;
+  fn100_fn_http(&srv, srv.bound_http_port, "POST", "/identitytoolkit.googleapis.com/v1/accounts:sendVerificationCode?key=demo",
+                headers, "{\"phoneNumber\":\"+16505550103\"}", fn100_fn_resp, sizeof(fn100_fn_resp));
+  CHECK(strstr(fn100_fn_resp, "400 Bad Request") && strstr(fn100_fn_resp, "BLOCKING_FUNCTION_ERROR_RESPONSE"));
+  CHECK(!strstr(fn100_fn_resp, "sessionInfo") && srv.services.next_oob_seq == sms_seq);
+
   /* Freeze and advance virtual clock past multiple minutes ->
    * femu_fn_schedule_before, rt_schedule_latest, rt_publish_schedule. */
   char auth_hdr[192];

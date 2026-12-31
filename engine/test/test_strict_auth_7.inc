@@ -368,6 +368,26 @@ static FEMU_TEST_NOINLINE void test_strict_auth_7_cross_session(void) {
     bool strict = (cfg & 1) != 0, signing = (cfg & 2) != 0;
     a7_env_t a;
     a7_open(&a, strict, signing, true);
+    if (strict) {
+      sac_env_t *e = &a.x.e;
+      const char *config = "/identitytoolkit.googleapis.com/admin/v2/projects/" A7_P "/config";
+      const char *send = "/identitytoolkit.googleapis.com/v1/accounts:sendVerificationCode";
+      const char *sms = "{\"phoneNumber\":\"+16505550109\"}";
+      r3_blocking_stub_t stub = {.reject_kind = -1};
+      e->svc.trigger_ctx = &stub;
+      e->svc.on_auth_blocking = r3_blocking_stub;
+      CHECK(sac_owner(e, "PATCH", config, "updateMask=signIn.phoneNumber.enabled",
+                      "{\"signIn\":{\"phoneNumber\":{\"enabled\":true}}}") == 200U);
+      CHECK(sac_is(e, sac_req(e, "POST", send, A7_KEY, NULL, sms), 200U, "sessionInfo"));
+      CHECK(sac_owner(e, "PATCH", config, "updateMask=blockingFunctions.triggers.beforeSendSms",
+                      "{\"blockingFunctions\":{\"triggers\":{\"beforeSendSms\":{\"functionUri\":\"fireemu://functions/" A7_P "/us-central1/sms\"}}}}") == 200U);
+      uint64_t seq = e->svc.next_oob_seq;
+      CHECK(sac_is(e, sac_req(e, "POST", send, A7_KEY, NULL, sms), 400U,
+                   "BLOCKING_FUNCTION_ERROR_RESPONSE : SMS handler unavailable"));
+      CHECK(!sac_has(e, "sessionInfo") && stub.calls[3] == 0U && e->svc.next_oob_seq == seq);
+      e->svc.on_auth_blocking = NULL;
+      e->svc.trigger_ctx = NULL;
+    }
     static const char *const k_projects[] = {"p1", A7_P, A7_Q};
     const char *toks[3];
     for (size_t i = 0U; i < 3U; i++) {

@@ -1,5 +1,4 @@
 /* --- Public Auth HTTP/1.1 Dispatcher --- */
-#include "femu_auth_blocking.h"
 
 static uint8_t auth_sign_in_token_mask(const femu_services_t *svc) {
   if (svc->on_auth_blocking_policy)
@@ -10,31 +9,6 @@ static uint8_t auth_sign_in_token_mask(const femu_services_t *svc) {
   uint8_t access = femu_auth_blocking_token_allowed(1U, 1U, restrict_tokens, p->auth_blocking_forward_access_token);
   uint8_t refresh = femu_auth_blocking_token_allowed(1U, 1U, restrict_tokens, p->auth_blocking_forward_refresh_token);
   return id | (access << 1U) | (refresh << 2U);
-}
-
-/* Verification codes bypass manifest-only SMS hooks. An explicit Admin trigger opts in. */
-static bool auth_before_sms(femu_services_t *svc, femu_slice_t phone, femu_i128_t now, femu_arena_t *arena,
-                            uint16_t *out_status, const char **out_reason, const char **out_content_type,
-                            femu_slice_t *out_body) {
-  if (!femu_auth_sms_hook_available(svc->profile.kind == FEMU_PROFILE_STRICT, svc->on_auth_blocking != NULL,
-                                    svc->auth_named_project_active)) return true;
-  femu_auth_blocking_config_t api;
-  if (!femu_auth_blocking_config(svc, 3U, arena, &api)) {
-    (void)auth_reply_oom(arena, AUTH_OUT);
-    return false;
-  }
-  if (!api.name.len) return true;
-  femu_sbuf_t b;
-  femu_sbuf_init(&b, arena, 192U);
-  (void)femu_sbuf_puts(&b, "{\"eventType\":\"providers/cloud.auth/eventTypes/user.beforeSendSms\",\"phoneNumber\":");
-  (void)femu_sbuf_put_json_str(&b, phone);
-  (void)femu_sbuf_put_byte(&b, '}');
-  femu_slice_t ctx;
-  if (!femu_sbuf_finish_arena(&b, &ctx)) {
-    (void)auth_reply_oom(arena, AUTH_OUT);
-    return false;
-  }
-  return auth_run_blocking_hook_classified(svc, 3U, NULL, ctx, now, arena, NULL, NULL, NULL, NULL, AUTH_OUT);
 }
 
 /* --- Extra Routes (`femu_auth_internal.h`) ---
@@ -4418,7 +4392,7 @@ static bool auth_dispatch_routes(femu_services_t *svc,
         }
       }
     }
-    if (!auth_before_sms(svc, jph->u.str_val, now, arena, AUTH_OUT)) return true;
+    if (!auth_before_sms(svc, jph->u.str_val, NULL, false, now, arena, AUTH_OUT)) return true;
     uint64_t seq = svc->next_oob_seq;
     femu_slice_t sinfo, vkey, vrec_sl, vcode;
     if (!auth_draw_phone_code(svc, jph->u.str_val, NULL, now, arena, &sinfo, &vkey, &vrec_sl, &vcode)) {

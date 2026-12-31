@@ -24,7 +24,7 @@ import { createAdminChannel, instrumentAdminAppCheck } from "./admin-app-check.m
 import { removeAppCheckToken, withholdsAppCheckToken } from "./app-check-token.mjs";
 import { markNonCallableRequest } from "./nested-callable.mjs";
 import { blockingFailure } from "./blocking-error.mjs";
-import { blockingEvent, loadIdentityParsers, portedIdentityParsers } from "./blocking-event.mjs";
+import { blockingEvent, loadIdentityParsers, plainSmsContext, portedIdentityParsers } from "./blocking-event.mjs";
 import { blockingResult } from "./blocking-response.mjs";
 import { boundLogMessage, createInvocationLogger } from "./log-context.mjs";
 import { invokeTask } from "./task-dispatch.mjs";
@@ -1616,13 +1616,18 @@ async function makeHttpServer(functions, manifest) {
                 process.env.GCLOUD_PROJECT || "",
               )
             : undefined;
-          const user = parsed ? parsed.user : req.body?.data?.user;
-          const context = parsed ? parsed.context : req.body?.data?.context || {};
-          // An email or SMS event carries no user, and a first generation handler gets its context alone.
-          const userless = /beforeSend(Email|Sms)/.test(spec.trigger.eventType);
+          let user = parsed ? parsed.user : req.body?.data?.user;
+          let context = parsed ? parsed.context : req.body?.data?.context || {};
+          const plainSms = !parsed && spec.trigger.eventType.endsWith("beforeSendSms");
+          if (plainSms) {
+            context = plainSmsContext(context, process.env.GCLOUD_PROJECT || "");
+          }
+          // First generation email and SMS handlers take one argument, including for MFA.
+          const contextOnly = /beforeSend(Email|Sms)/.test(spec.trigger.eventType);
+          if (contextOnly) user = undefined;
           const value = await (spec.generation !== 1
-            ? fn.run({ ...context, data: user })
-            : userless ? fn.run(context) : fn.run(user, context));
+            ? fn.run(plainSms ? context : { ...context, data: user })
+            : contextOnly ? fn.run(context) : fn.run(user, context));
           if (lifetime.canStart()) {
             // Materialization can call user getters/toJSON. Keep it inside this
             // function's secret/logger environment, not the next queue entry's.
