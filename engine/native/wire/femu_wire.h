@@ -401,9 +401,9 @@ uint32_t femu_grpc_unary_metadata_cap(uint64_t message_len, uint64_t header_coun
   _ensures(message_len <= 16000 && header_count <= 2 && (!has_body || header_count == 0) ==> return != 0);
 
 uint32_t femu_grpc_unary_add_metadata(uint32_t cap, uint64_t name_len, uint64_t value_len)
-  _ensures(return != 0 ==> name_len <= 64 && value_len <= 1024)
+  _ensures(return != 0 ==> name_len <= 64 && value_len <= 8192)
   _ensures(return != 0 ==> return == cap + 7 + name_len + value_len && return <= 16384)
-  _ensures(cap > 0 && name_len <= 64 && value_len <= 1024 && cap + 7 + name_len + value_len <= 16384 ==> return != 0);
+  _ensures(cap > 0 && name_len <= 64 && value_len <= 8192 && cap + 7 + name_len + value_len <= 16384 ==> return != 0);
 
 /* Direct Firestore read_time nanoseconds: 0 is valid, 1 out of range, 2 sub-microsecond. */
 uint32_t femu_grpc_read_nanos_class(uint32_t nanos)

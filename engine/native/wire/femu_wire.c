@@ -157,11 +157,11 @@ uint32_t femu_grpc_unary_metadata_cap(uint64_t message_len, uint64_t header_coun
 }
 
 uint32_t femu_grpc_unary_add_metadata(uint32_t cap, uint64_t name_len, uint64_t value_len)
-  _ensures(return != 0 ==> name_len <= 64 && value_len <= 1024)
+  _ensures(return != 0 ==> name_len <= 64 && value_len <= 8192)
   _ensures(return != 0 ==> return == cap + 7 + name_len + value_len && return <= 16384)
-  _ensures(cap > 0 && name_len <= 64 && value_len <= 1024 && cap + 7 + name_len + value_len <= 16384 ==> return != 0)
+  _ensures(cap > 0 && name_len <= 64 && value_len <= 8192 && cap + 7 + name_len + value_len <= 16384 ==> return != 0)
 {
-  if (cap == 0U || cap > 16384U || name_len > 64U || value_len > 1024U) return 0U;
+  if (cap == 0U || cap > 16384U || name_len > 64U || value_len > 8192U) return 0U;
   uint32_t next = cap + 7U + (uint32_t)name_len + (uint32_t)value_len;
   if (next > 16384U) return 0U;
   return next;
