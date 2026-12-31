@@ -257,8 +257,10 @@ static bool fs_source_plan(fs_check_t *c, const femu_json_val_t *stages, unsigne
   /* The walk of the stages has refused a search in any other place. */
   bool search = stages->u.array_val.count > 1 && fs_stage_is(fs_jget(stage + 1, "name")->u.str_val, "search");
   bool group = fs_stage_is(name, "collection_group");
+  /* Both collection branches record their reads in the same delete transaction. */
+  bool delete_union = c->transaction && c->deleting && unions && !search && fs_stage_is(name, "collection");
   uint32_t problem = femu_src_plan(fs_stage_is(name, "database"), fs_stage_is(name, "documents"), group,
-                                   depth != 0, search, unions, c->selector);
+                                   depth != 0, search, unions, c->selector && !delete_union);
   if (problem == 1U)
     return fs_check_unsupported(c, "database input with search or union is unsupported locally");
   if (problem == 2U)

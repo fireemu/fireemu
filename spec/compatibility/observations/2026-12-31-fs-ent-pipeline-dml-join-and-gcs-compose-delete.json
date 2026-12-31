@@ -1,0 +1,198 @@
+{
+  "schema_version": 1,
+  "recorded_at_utc": "2026-12-31T11:59:48Z",
+  "rounds": 2,
+  "requests_sent": 184,
+  "diffs_between_rounds": 0,
+  "diffs": [],
+  "batch26c_results": {
+    "array_subquery_unnest_join": {
+      "status": 200,
+      "docs": [
+        {
+          "name_tail": null,
+          "fields": {
+            "name": {
+              "stringValue": "Alice"
+            },
+            "ord": {
+              "stringValue": "pen"
+            }
+          }
+        },
+        {
+          "name_tail": null,
+          "fields": {
+            "name": {
+              "stringValue": "Alice"
+            },
+            "ord": {
+              "stringValue": "book"
+            }
+          }
+        }
+      ]
+    },
+    "literal_join_stage": {
+      "status": 400,
+      "error": {
+        "code": 400,
+        "status": "INVALID_ARGUMENT",
+        "message": "Unsupported stage: join"
+      }
+    },
+    "dml_update_stage": {
+      "status": 400,
+      "result": {
+        "code": 400,
+        "status": "INVALID_ARGUMENT",
+        "message": "Stage 'update(transforms: Map[FieldPath, Expr])' takes [1..1] argument(s), received 0."
+      },
+      "u1_after_score": {
+        "integerValue": "10"
+      }
+    },
+    "dml_update_non_terminal": {
+      "status": 400,
+      "error": {
+        "code": 400,
+        "status": "INVALID_ARGUMENT",
+        "message": "Stage 'update(transforms: Map[FieldPath, Expr])' takes [1..1] argument(s), received 0."
+      }
+    },
+    "dml_delete_stage": {
+      "status": 200,
+      "result": [
+        {
+          "name_tail": null,
+          "fields": {
+            "documents_modified": {
+              "integerValue": "2"
+            }
+          }
+        }
+      ],
+      "u2_after_status": 404,
+      "u1_after_status": 200
+    },
+    "dml_delete_non_terminal": {
+      "status": 400,
+      "error": {
+        "code": 400,
+        "status": "INVALID_ARGUMENT",
+        "message": "Only transforms are allowed in the middle of a pipeline."
+      }
+    },
+    "dml_delete_without_name": {
+      "status": 400,
+      "error": {
+        "code": 400,
+        "status": "INVALID_ARGUMENT",
+        "message": "The 'select' stage must have a '__name__' field in a non-transactional DML context."
+      }
+    },
+    "cleanup_db_404": true
+  },
+  "batch26d_results": {
+    "gcs_compose_body_delete_sources": {
+      "status": 200,
+      "src_a_after": 404,
+      "src_b_after": 404,
+      "error": null
+    },
+    "correlated_array_subquery_join": {
+      "status": 200,
+      "docs": [
+        {
+          "name_tail": null,
+          "fields": {
+            "ord": {
+              "mapValue": {
+                "fields": {
+                  "qty": {
+                    "integerValue": "2"
+                  },
+                  "item": {
+                    "stringValue": "book"
+                  }
+                }
+              }
+            },
+            "name": {
+              "stringValue": "Alice"
+            }
+          }
+        },
+        {
+          "name_tail": null,
+          "fields": {
+            "ord": {
+              "mapValue": {
+                "fields": {
+                  "qty": {
+                    "integerValue": "5"
+                  },
+                  "item": {
+                    "stringValue": "pen"
+                  }
+                }
+              }
+            },
+            "name": {
+              "stringValue": "Alice"
+            }
+          }
+        }
+      ]
+    },
+    "dml_update_transforms": {
+      "status": 200,
+      "result": [
+        {
+          "name_tail": null,
+          "fields": {
+            "documents_modified": {
+              "integerValue": "1"
+            }
+          }
+        }
+      ],
+      "u1_score": {
+        "integerValue": "15"
+      },
+      "u1_updated": {
+        "booleanValue": true
+      }
+    },
+    "dml_update_non_terminal": {
+      "status": 400,
+      "error": {
+        "code": 400,
+        "status": "INVALID_ARGUMENT",
+        "message": "Only transforms are allowed in the middle of a pipeline."
+      }
+    },
+    "dml_update_without_name": {
+      "status": 400,
+      "error": {
+        "code": 400,
+        "status": "INVALID_ARGUMENT",
+        "message": "The 'select' stage must have a '__name__' field in a non-transactional DML context."
+      }
+    },
+    "dml_update_zero_match": {
+      "status": 200,
+      "result": [
+        {
+          "name_tail": null,
+          "fields": {
+            "documents_modified": {
+              "integerValue": "0"
+            }
+          }
+        }
+      ]
+    },
+    "cleanup_db_404": true
+  }
+}

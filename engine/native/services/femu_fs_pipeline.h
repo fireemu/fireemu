@@ -33,7 +33,7 @@ typedef struct femu_pipeline_env {
   const struct fs_pipeline_order **sort_cursor;
   const femu_json_val_t *indexes;
   femu_slice_t project, database, collection;
-  bool allow_subquery, strict, production_exact, sorting, recorded_array_sum;
+  bool preserve_replace_name, allow_subquery, strict, production_exact, sorting, recorded_array_sum;
   bool *lexical_note_pending;
   femu_svc_err_t (*scan)(void *, const femu_json_val_t *, femu_fs_doc_t **, size_t *);
   const femu_value_t *(*lookup)(const femu_value_t *, femu_slice_t);

@@ -1215,6 +1215,8 @@ schedule_tlc PipelineDml "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation PipelineDml partial Isolation
 schedule_tlc_violation PipelineDml first Outcome
 schedule_tlc_violation PipelineDml retry NoReplay
+schedule_tlc_violation PipelineDml read ReadSafety
+schedule_tlc_violation PipelineDml duplicate Outcome
 schedule_tlc PipelineSample "$TLC_WORKERS_LIGHT"
 schedule_tlc RtdbRulesDryRun "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation RtdbRulesDryRun leak OnlyPublished

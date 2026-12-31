@@ -1,3 +1,4 @@
+#include "femu_fs_pipeline_dml_rules.h"
 #include "femu_fs_scalar.h"
 #include "femu_fs_language_tag.h"
 #include "femu_fs_aggregation_order.h"
@@ -1468,7 +1469,7 @@ static Error eval_reference(const Env *env, const Row *row, const Json *variable
   return INVALID;
 }
 
-static Error eval_scalar(const Env *env, const Row *row, const Json *args, Value *out) {
+static Error eval_scalar(const Env *env, const Row *row, const Json *args, bool array, Value *out) {
   if (!env->allow_subquery) return FEMU_SVC_ERR_PERMISSION_DENIED;
   const Json *steps = femu_pipeline_get(femu_pipeline_get(at(args, 0), "pipelineValue"), "stages");
   femu_scalar_plan_t *plan = env->scalars;
@@ -1495,6 +1496,36 @@ static Error eval_scalar(const Env *env, const Row *row, const Json *args, Value
   const struct fs_pipeline_order *cursor = plan->orders;
   nested.sort_cursor = &cursor;
   TRY(transform(&nested, steps, &results, &count, 1));
+  if (array) {
+    Value *items = count ? femu_arena_calloc(env->arena, count, sizeof(*items)) : NULL;
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+    extern bool (*const femu_pipeline_test_allocation)(unsigned);
+    if (count && femu_pipeline_test_allocation(20)) items = NULL;
+#endif
+    if (count && !items) return OOM;
+    const Json *last = at(steps, length(steps) - 1U);
+    const Json *fields = aliases(at(femu_pipeline_get(last, "args"), 0));
+    bool unwrap = femu_array_unwrap(fields->u.object_val.count);
+    for (size_t i = 0; i < count; ++i) {
+      const Row *r = &results[i];
+      if (!unwrap) {
+        items[i] = r->fields_map;
+        if (r->name.len) {
+          Value ref = {.kind = FEMU_VAL_REFERENCE, .u.slice_val = r->name};
+          if (!femu_pipeline_set_key(&items[i], femu_slice_from_cstr("__name__"), &ref, env->arena)) return OOM;
+        }
+      }
+      else if (r->name.len) items[i] = (Value){.kind = FEMU_VAL_REFERENCE, .u.slice_val = r->name};
+      else {
+        const Value *value = env->lookup(&r->fields_map, fields->u.object_val.members[0].key);
+        items[i] = value ? *value : (Value){.kind = FEMU_VAL_NULL};
+      }
+    }
+    out->kind = FEMU_VAL_ARRAY;
+    out->u.array_val.items = items;
+    out->u.array_val.count = count;
+    return FEMU_SVC_OK;
+  }
   if (count > 1) return invalid(env, "Subpipeline returned multiple results.");
   if (count && results->fields_map.u.map_val.count) *out = *results->fields_map.u.map_val.entries[0].value;
   else if (count && results->name.len) *out = (Value){.kind = FEMU_VAL_REFERENCE, .u.slice_val = results->name};
@@ -1518,7 +1549,8 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
   const Json *args = femu_pipeline_get(fn, "args");
   femu_slice_t op = str(fn, "name");
   size_t n = length(args);
-  if (is(op, "scalar")) return eval_scalar(env, row, args, out);
+  bool array_query = is(op, "array") && n == 1U && femu_pipeline_get(at(args, 0), "pipelineValue");
+  if (array_query || is(op, "scalar")) return eval_scalar(env, row, args, array_query, out);
   if (is(op, "score")) return invalid(env, "The 'score' function can only be used in the search(...) stage.");
   if (!n && is(op, "current_timestamp")) {
     *out = (Value){.kind = FEMU_VAL_TIMESTAMP, .u.timestamp_val = env->now};
@@ -1912,7 +1944,7 @@ static Error eval(const Env *env, const Row *row, const Json *expr, unsigned dep
 /* A scalar call anywhere in the tree makes the outer call a per-row operation.
  * A field or binding also prevents preflight, even in a branch that will not run. */
 static bool constant_operand(const Json *expr, unsigned depth) {
-  if (depth > 32 || femu_pipeline_get(expr, "fieldReferenceValue") || femu_pipeline_get(expr, "variableReferenceValue")) return false;
+  if (depth > 32 || femu_pipeline_get(expr, "pipelineValue") || femu_pipeline_get(expr, "fieldReferenceValue") || femu_pipeline_get(expr, "variableReferenceValue")) return false;
   const Json *fn = femu_pipeline_get(expr, "functionValue");
   if (!fn) return true;
   femu_slice_t op = str(fn, "name");
@@ -1925,6 +1957,10 @@ static bool constant_operand(const Json *expr, unsigned depth) {
     if (!constant_operand(at(args, i), depth + 1)) return false;
   return true;
 }
+
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+bool (*const femu_test_constant_operand)(const Json *, unsigned) = constant_operand;
+#endif
 
 Error femu_pipeline_constant_error(const Env *env, const Json *expr) {
   if (!constant_operand(expr, 0)) return FEMU_SVC_OK;
@@ -3072,7 +3108,7 @@ static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n
     } else if (is(op, "aggregate") || is(op, "distinct")) {
       bool aggregate = is(op, "aggregate");
       if (length(args) != (aggregate ? 2U : 1U) || !aliases(arg)) return INVALID;
-      TRY(group_rows(env, aliases(at(args, aggregate ? 1 : 0)), aggregate ? aliases(arg) : NULL, rows, n));
+      TRY(group_rows(env, aliases(at(args, (size_t)aggregate)), aggregate ? aliases(arg) : NULL, rows, n));
     } else if (is(op, "union")) {
       if (length(args) != 1) return INVALID;
       TRY(append_branch(env, femu_pipeline_get(femu_pipeline_get(arg, "pipelineValue"), "stages"), rows, n, depth));
@@ -3126,7 +3162,10 @@ static Error transform(const Env *env, const Json *stages, Row **rows, size_t *n
         TRY(eval(env, row, arg, 0, &map, &missing));
         if (replacement == 1U && (missing || map.kind != FEMU_VAL_MAP)) map = (Value){.kind = FEMU_VAL_MAP};
         if (map.kind != FEMU_VAL_MAP) return unobserved(env, "replace_with: non-map replacement; this behavior is not observed locally");
-        if (replacement == 1U) *row = (Row){.fields_map = map, .pipeline_vars = row->pipeline_vars};
+        if (replacement == 1U) {
+          if (!env->preserve_replace_name) *row = (Row){.pipeline_vars = row->pipeline_vars};
+          row->fields_map = map;
+        }
         else for (size_t j = 0; j < map.u.map_val.count; ++j) {
           const femu_map_entry_t *entry = &map.u.map_val.entries[j];
           if (replacement == 2U && has_key(&row->fields_map, entry->key)) continue;

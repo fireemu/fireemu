@@ -1,3 +1,8 @@
+#include "femu_fs_pipeline_dml_rules.h"
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+bool (*const femu_test_pipeline_literal)(const femu_json_val_t *, femu_arena_t *, femu_value_t *, bool *) = fs_pipeline_literal;
+bool (*const femu_pipeline_test_allocation)(unsigned) = fs_fail_allocation;
+#endif
 #include "femu_fs_scalar.h"
 #include "femu_svc_ascii.h"
 
@@ -191,6 +196,21 @@ static bool fs_pipeline_width_recorded(const femu_json_val_t *fields, const femu
   return true;
 }
 
+static const char kDmlNonlinear[] =
+    "The non-transactional DML operation was rejected because it was impossible to guarantee document-level atomicity.\n"
+    "\n"
+    "Firestore guarantees that all non-transactional writes to a document are applied atomically by requiring that all field transforms (e.g. add_fields(...)) & filters (e.g. where(...)) reference only a single document at a time. For example the following is supported outside of a transaction:\n"
+    "\n"
+    "  collection_group('users')\n"
+    "    | where(x = 1)\n"
+    "    | where(y != 2)\n"
+    "    | add_fields(add(z, 1) as z)\n"
+    "    | update(add(a, 1) as a)\n"
+    "\n"
+    "Even though there are multiple different field transformations and filters, they all can be applied to a single document at one time. Conversely, DML operations that have preconditions across multiple documents cannot be supported outside of a transaction while ensuring this document-level atomicity. The most common way this happens is when attempting to perform an aggregation, unnest, union, search, or subquery as part of the non-transactional DML operation.\n"
+    "\n"
+    "To work around this, either refactor the DML operation to not require these stages, perform the entire DML operation within a transaction, or use the 'atomic' setting provided by the SDKs.";
+
 static bool fs_pipeline_error_detail(femu_services_t *svc, femu_arena_t *arena, femu_slice_t message, femu_slice_t function,
     femu_slice_t overlap, bool strict_refusal, const char *suffix, bool nontransactional_insert, uint16_t *status, const char **reason, const char **ct, femu_slice_t *out) {
   svc_buf_t text, b;
@@ -213,6 +233,9 @@ static bool fs_pipeline_error_detail(femu_services_t *svc, femu_arena_t *arena, 
   bool timestamp = !strict_refusal &&
       femu_fs_json_syntax_ends_with(message.ptr, message.len, out_of_range, sizeof(out_of_range) - 1U);
   uint32_t details = femu_envelope_details(strict_refusal, function.len != 0U, timestamp, overlap.len != 0U);
+  if (message.ptr == (const uint8_t *)kDmlNonlinear)
+    (void)sbuf_puts(&b, ",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\",\"reason\":"
+                        "\"NON_TRANSACTIONAL_DML_NOT_LINEARIZABLE\",\"domain\":\"firestore.googleapis.com\"}]");
   if (nontransactional_insert)
     (void)sbuf_puts(&b, ",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\",\"reason\":"
                         "\"NON_TRANSACTIONAL_INSERT_NOT_LINEARIZABLE\",\"domain\":\"firestore.googleapis.com\"}]");
@@ -710,6 +733,8 @@ const char *femu_test_pipeline_depth(const femu_json_val_t *value, unsigned dept
 }
 #endif
 
+static const femu_json_val_t *fs_alias_fields(const femu_json_val_t *step, size_t arg);
+
 /* The transcoder leaves the shape of each Value map entry to the expression decoder.
  * A map field name is user data, even when it happens to spell a Value discriminator. */
 static const char *fs_pipeline_value_problem(const femu_json_val_t *value, bool aliases, bool direct, bool where, femu_arena_t *arena, bool *oom, bool strict) {
@@ -724,18 +749,28 @@ static const char *fs_pipeline_value_problem(const femu_json_val_t *value, bool 
   if (stamp) return fs_json_timestamp_value_problem(arena, NULL, stamp, oom);
   const femu_json_val_t *fn_val = fs_pipeline_member(value, "functionValue", "function_value");
   if (fn_val && fn_val->kind == FEMU_JSON_OBJECT) {
-    /* The array expression checks its subcollection source before decoding any nested aliases. A union has its own stage validator. */
+    /* Validate the source and projection before decoding nested aliases. */
     const femu_json_val_t *name = fs_jget(fn_val, "name"), *args = fs_jget(fn_val, "args");
     bool named = name && name->kind == FEMU_JSON_STRING, list = args && args->kind == FEMU_JSON_ARRAY;
     if (femu_operand_nested(named, named && fs_stage_is(name->u.str_val, "array"), list, list ? args->u.array_val.count : 0U)) {
       const femu_json_val_t *pipeline = femu_pipeline_get(args->u.array_val.items, "pipelineValue");
       const femu_json_val_t *stages = fs_jget(pipeline, "stages");
       if (stages && stages->kind == FEMU_JSON_ARRAY) {
-        if (stages->u.array_val.count != 2U) return "unsupported nested pipeline";
+        if (stages->u.array_val.count < 2U) return "unsupported nested pipeline";
         const femu_json_val_t *source = fs_jget(stages->u.array_val.items, "name");
-        const femu_json_val_t *output = fs_jget(stages->u.array_val.items + 1, "name");
+        const femu_json_val_t *last = stages->u.array_val.items + stages->u.array_val.count - 1U;
+        const femu_json_val_t *output = fs_jget(last, "name");
         bool input_name = source && source->kind == FEMU_JSON_STRING, output_name = output && output->kind == FEMU_JSON_STRING;
-        if (!femu_operand_pair(input_name, input_name && fs_stage_is(source->u.str_val, "subcollection"),
+        bool collection = input_name && (fs_stage_is(source->u.str_val, "collection") ||
+                                         fs_stage_is(source->u.str_val, "collection_group"));
+        /* Keep standalone constant projections outside the observed join forms. */
+        const femu_json_val_t *fields = fs_alias_fields(last, 0U);
+        bool projects_field = stages->u.array_val.count > 2U;
+        for (size_t i = 0; fields && !projects_field && i < fields->u.object_val.count; ++i)
+          projects_field = fs_value_payload(fields->u.object_val.members[i].value, "fieldReferenceValue") != NULL;
+        collection = collection && projects_field;
+        if (!femu_operand_pair(input_name, collection || (input_name && stages->u.array_val.count == 2U &&
+                                                          fs_stage_is(source->u.str_val, "subcollection")),
                                output_name, output_name && fs_stage_is(output->u.str_val, "select")))
           return "unsupported nested pipeline";
       }
@@ -1487,7 +1522,9 @@ static femu_svc_err_t fs_decode_operand(const femu_json_val_t *expr, femu_arena_
   if (!fn) return FEMU_SVC_OK;
   const femu_json_val_t *name = fs_jget(fn, "name"), *args = fs_jget(fn, "args");
   femu_slice_t op = name && name->kind == FEMU_JSON_STRING ? name->u.str_val : femu_slice_from_cstr("");
-  if (fs_stage_is(op, "scalar")) return fs_check_scalar(fn, args, arena, message, check, scope);
+  bool array_query = fs_stage_is(op, "array") && args && args->kind == FEMU_JSON_ARRAY &&
+                     args->u.array_val.count == 1U && fs_value_payload(args->u.array_val.items, "pipelineValue");
+  if (array_query || fs_stage_is(op, "scalar")) return fs_check_scalar(fn, args, arena, message, check, scope);
   size_t n = fs_function_index(op);
   if (!n) {
     if (!check->predicate) return fs_function_refusal(arena, op, false, message);
@@ -1713,7 +1750,7 @@ static femu_svc_err_t fs_prepare_expressions(const femu_json_val_t *step, femu_a
     return FEMU_SVC_OK;
   }
   uint32_t kind = femu_plan_alias_kind(count, fs_stage_is(op, "aggregate"), fs_stage_is(op, "distinct"),
-                                        fs_stage_is(op, "select") || fs_stage_is(op, "add_fields") || fs_stage_is(op, "let"));
+                                        fs_stage_is(op, "select") || fs_stage_is(op, "add_fields") || fs_stage_is(op, "let") || fs_stage_is(op, "update"));
   if (!kind) return FEMU_SVC_OK;
   bool aggregate = kind == 1U;
   for (size_t i = 0; i < count; ++i) {
@@ -1905,19 +1942,36 @@ static bool fs_pipeline_internal(uint16_t *status, const char **reason, const ch
   return true;
 }
 
+static const char kDmlMissingName[] =
+    "The 'select' stage must have a '__name__' field in a non-transactional DML context.";
+
 #include "femu_pipeline_check.inc"
 
 typedef struct {
-  bool insert, writing;
+  bool insert, writing, update, deleting, terminal_position;
   const femu_json_val_t *terminal;
   femu_slice_t collection;
   const femu_json_val_t *id, *fields;
 } fs_dml_t;
 
+static bool fs_dml_update_conflicts(fs_check_t *c, bool update, const femu_json_val_t *fields) {
+  size_t count = update && fields ? fields->u.object_val.count : 0U;
+  if (count <= 1U) return false;
+  fs_alias_t *aliases = femu_arena_calloc(c->arena, count, sizeof(*aliases));
+  if (!aliases) return fs_check_error(c, FEMU_SVC_ERR_OOM);
+  for (size_t i = 0; i < count; ++i) {
+    const femu_json_member_t *m = fields->u.object_val.members + i;
+    if (fs_read_alias(c, m->key, m->value, &aliases[i])) return true;
+  }
+  qsort(aliases, count, sizeof(*aliases), fs_alias_path_cmp);
+  for (size_t i = 1U; i < count; ++i)
+    if (femu_alias_overlap(fs_alias_overlaps(&aliases[i - 1U], &aliases[i]), aliases[i - 1U].depth, aliases[i].depth))
+      return fs_check_error(c, FEMU_SVC_ERR_INVALID_ARGUMENT);
+  return false;
+}
+
 static bool fs_dml_decode(fs_check_t *c, femu_json_val_t *prefix, fs_dml_t *dml, bool timed) {
-  if (!dml->writing) return false;
-  if (!dml->terminal)
-    return fs_check_error(c, FEMU_SVC_ERR_INVALID_ARGUMENT);
+  if (!dml->terminal) return dml->writing && fs_check_error(c, FEMU_SVC_ERR_INVALID_ARGUMENT);
   const femu_json_val_t *step = dml->terminal;
   prefix->u.array_val.count--;
   const femu_json_val_t *args = fs_jget(step, "args"), *opts = fs_jget(step, "options");
@@ -1930,7 +1984,24 @@ static bool fs_dml_decode(fs_check_t *c, femu_json_val_t *prefix, fs_dml_t *dml,
   dml->id = c->strict ? fs_jget(opts, "document_id") : fs_pipeline_member(opts, "documentId", "document_id");
   const femu_json_val_t *map = fs_value_payload(n ? args->u.array_val.items : changes, "mapValue");
   dml->fields = fs_jget(map, "fields");
-  uint32_t signature = femu_dml_signature(c->strict, dml->insert, n, map != NULL, changes != NULL);
+  bool existing = dml->update || dml->deleting;
+  c->existing_dml = existing;
+  fs_operand_check_t check = {.strict = c->strict, .grpc = c->grpc};
+  if (existing) {
+    c->deleting = dml->deleting;
+    c->terminal = step;
+    uint32_t problem = femu_dml_problem(dml->update, n, n && map && map->kind == FEMU_JSON_OBJECT, dml->terminal_position);
+    if (problem) {
+      const char *error = problem == 2U ? "Only transforms are allowed in the middle of a pipeline." :
+          fs_fmt(c->arena, "Stage '%s' takes %s argument(s), received %zu.",
+                 dml->update ? "update(transforms: Map[FieldPath, Expr])" : "delete()", dml->update ? "[1..1]" : "[0..0]", n);
+      if (!error) return fs_check_error(c, FEMU_SVC_ERR_OOM);
+      return fs_pipeline_invalid(c->svc, c->arena, femu_slice_from_cstr(error), (femu_slice_t){0}, false,
+                                 c->status, c->reason, c->ct, c->out);
+    }
+    if (timed || (opts && opts->u.object_val.count)) return fs_check_error(c, FEMU_SVC_ERR_INVALID_ARGUMENT);
+  }
+  uint32_t signature = existing ? 0U : femu_dml_signature(c->strict, dml->insert, n, map != NULL, changes != NULL);
   if (signature) {
     const char *stage = dml->insert ? "insert(collection: Collection?, document_id: Expr?)" :
         "upsert(transforms: Map[FieldPath, Expr], collection: Collection?, document_id: Expr?)";
@@ -1951,7 +2022,7 @@ static bool fs_dml_decode(fs_check_t *c, femu_json_val_t *prefix, fs_dml_t *dml,
   const femu_json_val_t *first_name = prefix->u.array_val.count ? fs_jget(&prefix->u.array_val.items[0], "name") : NULL;
   bool known_source = first_name && first_name->kind == FEMU_JSON_STRING &&
                       fs_is_source(first_name->u.str_val.ptr, first_name->u.str_val.len);
-  if (known_source && femu_dml_needs_transaction(c->strict, c->selector, timed)) {
+  if (!existing && known_source && femu_dml_needs_transaction(c->strict, c->selector, timed)) {
     const char *operation = dml->insert ? "Insert" : "Upsert";
     const char *error = fs_fail_allocation(17) ? NULL : fs_fmt(c->arena,
         "The non-transactional %s operation was rejected. Only the literals(...) input stage is allowed in a non-transactional context to guarantee atomicity.\n"
@@ -1978,17 +2049,20 @@ static bool fs_dml_decode(fs_check_t *c, femu_json_val_t *prefix, fs_dml_t *dml,
     if (fs_source_path(c, dml->collection, true) || fs_source_ids(c, dml->collection)) return true;
   }
   size_t count = dml->fields ? dml->fields->u.object_val.count : 0;
-  fs_operand_check_t check = {.strict = c->strict, .grpc = c->grpc};
   for (size_t i = 0; i < count + (dml->id != NULL); ++i) {
     const femu_json_member_t *member = i < count ? dml->fields->u.object_val.members + i : NULL;
     if (member && (!fs_assignable_path(member->key) || femu_fs_reserved_name(member->key.ptr, member->key.len)))
       return fs_check_error(c, FEMU_SVC_ERR_INVALID_ARGUMENT);
+    if (dml->update) continue; /* Resolve let bindings after the prefix has been checked. */
     femu_slice_t message = {0};
     femu_svc_err_t err = fs_decode_keyed_operand(member ? member->value : dml->id, c->arena, &message, &check);
-    if (err != FEMU_SVC_OK) return fs_check_error(c, err);
+    if (err != FEMU_SVC_OK) return check.answered || fs_check_error(c, err);
   }
-  return false;
+  return fs_dml_update_conflicts(c, dml->update, dml->fields);
 }
+
+#define FS_DML_STAGE(op) (fs_stage_is((op), "insert") || fs_stage_is((op), "upsert") || \
+                          fs_stage_is((op), "update") || fs_stage_is((op), "delete"))
 
 /* Inspect only top-level names before applying the owner-only read gate. */
 static size_t fs_dml_plan(const femu_json_val_t *stages, fs_dml_t *dml) {
@@ -1996,11 +2070,13 @@ static size_t fs_dml_plan(const femu_json_val_t *stages, fs_dml_t *dml) {
   for (size_t i = 0; i < count; ++i) {
     const femu_json_val_t *name = fs_jget(stages->u.array_val.items + i, "name");
     if (!name || name->kind != FEMU_JSON_STRING) continue;
-    bool insert = fs_stage_is(name->u.str_val, "insert");
-    if (!insert && !fs_stage_is(name->u.str_val, "upsert")) continue;
+    if (!FS_DML_STAGE(name->u.str_val)) continue;
+    dml->update = fs_stage_is(name->u.str_val, "update");
+    dml->deleting = fs_stage_is(name->u.str_val, "delete");
     dml->writing = true;
-    dml->insert = insert;
-    if (femu_dml_terminal(i, count, 0)) dml->terminal = stages->u.array_val.items + i;
+    dml->insert = fs_stage_is(name->u.str_val, "insert");
+    dml->terminal_position = femu_dml_terminal(i, count, 0);
+    if (dml->terminal_position || dml->update || dml->deleting) dml->terminal = stages->u.array_val.items + i;
     break;
   }
   return count;
@@ -2011,15 +2087,47 @@ static femu_svc_err_t fs_dml_rows(const femu_pipeline_env_t *env, const fs_dml_t
   femu_arena_t *arena = env->arena;
   if (tx->entry && tx->entry->state == FEMU_TX_SLOT_ACTIVE_RO) return FEMU_SVC_ERR_INVALID_ARGUMENT;
   fs_pipeline_source_t *src = env->source;
+  /* Validate every target before the first nontransactional publication. */
+  if (dml->update || dml->deleting) {
+    for (size_t i = 0; i < *count; ++i) {
+      if (femu_dml_named((*docs)[i].name.len)) continue;
+      *env->detail = kDmlMissingName;
+      return FEMU_SVC_ERR_INVALID_ARGUMENT;
+    }
+  }
+  size_t width = dml->update && dml->fields ? dml->fields->u.object_val.count : 0U;
+  femu_slice_t *paths = width ? femu_arena_calloc(arena, width, sizeof(*paths)) : NULL;
+  if (width && !paths) return FEMU_SVC_ERR_OOM;
+  for (size_t j = 0; j < width; ++j) paths[j] = dml->fields->u.object_val.members[j].key;
   tx->ops = femu_arena_calloc(arena, tx->entry && *count ? *count : 1U, sizeof(*tx->ops));
   if (!tx->ops) return FEMU_SVC_ERR_OOM;
-  tx->count = tx->entry ? *count : 0;
+  /* Index staged deletes by full document name, preserving first-seen order and its exists precondition. */
+  size_t slots = 0;
+  size_t *seen = NULL;
+  if (tx->entry && dml->deleting && *count > 1U) {
+    if (*count > SIZE_MAX / 2U) return FEMU_SVC_ERR_OOM;
+    slots = 2U * *count;
+    seen = femu_arena_calloc(arena, slots, sizeof(*seen));
+    if (!seen) return FEMU_SVC_ERR_OOM;
+  }
+  tx->count = 0;
   for (size_t i = 0; i < *count; ++i) {
     const femu_fs_doc_t *row = *docs + i;
-    fs_write_op_t *op = tx->ops + (tx->entry ? i : 0);
+    if (seen) {
+      size_t slot = fs_partition_key_hash((const uint8_t *)"delete", 6U, row->name.ptr, row->name.len) % slots;
+      while (seen[slot] && !femu_slice_eq(tx->ops[seen[slot] - 1U].doc_name, row->name))
+        slot = slot + 1U == slots ? 0U : slot + 1U;
+      if (seen[slot]) continue;
+      seen[slot] = tx->count + 1U;
+    }
+    fs_write_op_t *op = tx->ops + tx->count;
+    if (tx->entry) ++tx->count;
     *op = (fs_write_op_t){0};
-    op->kind = FEMU_WOP_UPDATE;
+    op->kind = dml->deleting ? FEMU_WOP_DELETE : FEMU_WOP_UPDATE;
+    op->has_update_mask = femu_dml_masked(dml->update, width);
+    op->update_mask = (femu_fs_mask_t){.field_paths = paths, .count = width};
     op->has_precond = femu_dml_create_only(dml->insert, !dml->insert);
+    if (dml->update || dml->deleting) op->has_precond = op->precond.exists = true;
     op->precond.has_exists = op->has_precond;
     uint32_t target = femu_dml_target(dml->insert, dml->collection.len != 0, dml->id != NULL, row->name.len != 0);
     if (!target) return FEMU_SVC_ERR_INVALID_ARGUMENT;
@@ -2068,7 +2176,7 @@ static femu_svc_err_t fs_dml_rows(const femu_pipeline_env_t *env, const fs_dml_t
   if (!result) return FEMU_SVC_ERR_OOM;
   result->omit_timestamps = true;
   result->fields_map.kind = FEMU_VAL_MAP;
-  femu_value_t modified = {.kind = FEMU_VAL_INT64, .u.int64_val = (int64_t)*count};
+  femu_value_t modified = {.kind = FEMU_VAL_INT64, .u.int64_val = (int64_t)(tx->entry ? tx->count : *count)};
   if (!femu_pipeline_set_key(&result->fields_map, femu_slice_from_cstr("documents_modified"), &modified, arena))
     return FEMU_SVC_ERR_OOM;
   *docs = result;
@@ -2089,6 +2197,18 @@ static femu_svc_err_t fs_dml_buffer(fs_pipeline_tx_t *tx) {
   if (!ops) return FEMU_SVC_ERR_OOM;
   for (size_t i = 0; i < tx->count; ++i) {
     ops[i] = tx->ops[i];
+    if (ops[i].update_mask.count) {
+      /* All rows in this pipeline share a single transform mask. */
+      if (!i) {
+        femu_slice_t *paths = femu_arena_calloc(dst, ops[i].update_mask.count, sizeof(*paths));
+        if (!paths) return FEMU_SVC_ERR_OOM;
+        for (size_t j = 0; j < ops[i].update_mask.count; ++j) {
+          paths[j] = femu_svc_arena_dup(dst, ops[i].update_mask.field_paths[j]);
+          if (!paths[j].ptr) return FEMU_SVC_ERR_OOM;
+        }
+        ops[i].update_mask.field_paths = paths;
+      } else ops[i].update_mask = ops[0].update_mask;
+    }
     ops[i].doc_name = femu_svc_arena_dup(dst, tx->ops[i].doc_name);
     if (!ops[i].doc_name.ptr || !clone_value_to_arena(&tx->ops[i].update_fields, dst, &ops[i].update_fields))
       return FEMU_SVC_ERR_OOM;
@@ -2270,9 +2390,11 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
   const fs_pipeline_order_t *sort_cursor = NULL;
   fs_check_t check = {.svc = svc, .arena = arena, .project = proj, .database = db, .root = shape_root, .grpc = producer != NULL, .strict = strict_profile,
                       .sorts = &sort_cursor, .status = status, .reason = reason, .ct = ct, .out = out};
-  check.selector = existing || options_tx || read_time || (producer && producer->input->kind != FS_READ_LATEST);
+  check.transaction = existing || options_tx || (producer && (producer->input->kind == FS_READ_TRANSACTION ||
+                                                        producer->input->kind == FS_READ_NEW_TRANSACTION));
   femu_json_val_t prefix = *stages;
   bool timed = read_time || (producer && producer->input->kind == FS_READ_TIME);
+  check.selector = check.transaction || timed;
   if (fs_dml_decode(&check, &prefix, &dml, timed)) return true;
   stages = &prefix;
   bool writing = dml.writing;
@@ -2348,7 +2470,7 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
       /* Sample the server virtual clock once for all expressions, independently of the read snapshot. */
       .now = femu_services_i128_to_ts(svc->auth_now_fn ? svc->auth_now_fn(svc->auth_now_ctx) : now), .daemon_seed = daemon_seed,
       .expression_rng = &expression_rng, .sample_requests = &svc->fs_sample_requests, .detail = &detail,
-      .allow_subquery = admin, .arena = arena, .source = &source, .indexes = svc->fs_text_indexes,
+      .preserve_replace_name = dml.update, .allow_subquery = admin, .arena = arena, .source = &source, .indexes = svc->fs_text_indexes,
       .lexical_note_pending = &svc->fs_lexical_note_pending,
       .project = proj, .database = db, .collection = input_query.collection_id, .production_exact = svc->profile.production_exact,
       .strict = svc->profile.kind == FEMU_PROFILE_STRICT,
@@ -2381,7 +2503,7 @@ static bool fs_pipeline_evaluate(femu_services_t *svc, femu_slice_t proj, femu_s
       if (typed == 2U)
         return fs_pipeline_error_detail(svc, arena, femu_slice_from_cstr(detail), wrong_type, (femu_slice_t){0}, false, NULL, false, status, reason, ct, out);
       bool unobserved = !strncmp(detail, "FS_TEXT_QUERY: ", 15);
-      if (strict_profile && !unobserved && strcmp(detail, "Subpipeline returned multiple results.") && strncmp(detail, "FS_GEO_QUERY:", 13))
+      if (strict_profile && !unobserved && detail != kDmlMissingName && strcmp(detail, "Subpipeline returned multiple results.") && strncmp(detail, "FS_GEO_QUERY:", 13))
         unobserved = !fs_shape_recorded(shape_root, detail, producer != NULL);
       return fs_pipeline_invalid(svc, arena, femu_slice_from_cstr(detail), femu_slice_from_cstr(""), !producer && unobserved, status, reason, ct, out);
     }

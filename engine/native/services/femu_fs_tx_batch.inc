@@ -1,6 +1,8 @@
 #include "femu_capacity.h"
 #include "femu_pipeline_dml.h"
 
+static const char kReadAfterWrite[] = "Cannot have reads after the first write in a Firestore transaction.";
+
 /* --- HTTP/1.1 Response Formatting Helpers --- */
 
 static bool reply_json_err_fmt(femu_arena_t *arena,
@@ -178,6 +180,13 @@ static bool reply_svc_err_fmt(const femu_services_t *svc,
                                 "Operation is not implemented",
                                 message_first, out_status, out_reason, out_ct, out_body);
     case FEMU_SVC_ERR_FAILED_PRECONDITION:
+      if (fs_err_text(svc, err, NULL) == kReadAfterWrite) {
+        *out_status = code;
+        *out_reason = "Bad Request";
+        *out_ct = "application/json";
+        *out_body = femu_slice_from_cstr("{\"error\":{\"code\":400,\"message\":\"Cannot have reads after the first write in a Firestore transaction.\",\"status\":\"FAILED_PRECONDITION\",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.ErrorInfo\",\"reason\":\"READS_AFTER_WRITE_NOT_ALLOWED\",\"domain\":\"firestore.googleapis.com\"}]}}");
+        return true;
+      }
       if (fs_err_text(svc, err, NULL) == kCosineZero) {
         *out_status = code;
         *out_reason = "Bad Request";
@@ -1654,7 +1663,7 @@ static femu_svc_err_t tx_touch_for_read(femu_services_t *svc,
     return fs_record_error(svc, FEMU_SVC_ERR_ABORTED, kFsTxGone);
   }
   if (tx->pipeline_writes)
-    return fs_record_error(svc, FEMU_SVC_ERR_FAILED_PRECONDITION, "Cannot have reads after the first write in a Firestore transaction.");
+    return fs_record_error(svc, FEMU_SVC_ERR_FAILED_PRECONDITION, kReadAfterWrite);
   if (!tx->snapshot_pinned) {
     /* Pin the B-tree snapshot at the first read without raising the database's commit floor. */
     tx->pinned_read_ns = eff_firestore_now(svc, proj, db, now);

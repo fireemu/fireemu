@@ -18,7 +18,8 @@ typedef struct fs_check {
   femu_arena_t *arena;
   const femu_json_val_t *root; /* matched against the recorded requests; NULL when no recording can match */
   femu_slice_t project, database;
-  bool grpc, strict, selector;
+  bool grpc, strict, selector, transaction, existing_dml, deleting, dropped_name, in_array;
+  const femu_json_val_t *terminal;
   femu_scalar_plan_t *scalars;
   bool in_scalar;
   bool negative; /* the last refusal is a negative count, which an empty map precedes */
@@ -116,12 +117,14 @@ static const femu_json_val_t *fs_alias_fields(const femu_json_val_t *step, size_
 /* Compile each scalar independently so repeated evaluations restart the inner sort cursor. */
 static femu_svc_err_t fs_check_scalar(const femu_json_val_t *fn, const femu_json_val_t *args, femu_arena_t *arena,
     femu_slice_t *message, fs_operand_check_t *check, const fs_alias_scope_t *scope) {
+  bool array = fs_stage_is(fs_jget(fn, "name")->u.str_val, "array");
   const femu_json_val_t *pipeline = args && args->kind == FEMU_JSON_ARRAY && args->u.array_val.count == 1U ?
       fs_value_payload(args->u.array_val.items, "pipelineValue") : NULL;
   const femu_json_val_t *stages = fs_jget(pipeline, "stages");
   if (!check->pipeline || check->pipeline->in_scalar || !fs_pipeline_empty_options(fn, 2U) ||
       !stages || stages->kind != FEMU_JSON_ARRAY || stages->u.array_val.count < 2U) {
-    *message = femu_slice_from_cstr("scalar requires a non-nested pipeline with a source and a single-field select, without function options");
+    *message = femu_slice_from_cstr(array ? "array requires a non-nested pipeline with a source and a select, without function options" :
+        "scalar requires a non-nested pipeline with a source and a single-field select, without function options");
     return FEMU_SVC_ERR_UNIMPLEMENTED;
   }
   const femu_json_val_t *steps = stages->u.array_val.items;
@@ -129,7 +132,8 @@ static femu_svc_err_t fs_check_scalar(const femu_json_val_t *fn, const femu_json
   const femu_json_val_t *source = fs_jget(steps, "name");
   if (!source || source->kind != FEMU_JSON_STRING ||
       (!fs_stage_is(source->u.str_val, "collection") && !fs_stage_is(source->u.str_val, "collection_group"))) {
-    *message = femu_slice_from_cstr("scalar requires a collection or collection_group source");
+    *message = femu_slice_from_cstr(array ? "array requires a collection or collection_group source" :
+        "scalar requires a collection or collection_group source");
     return FEMU_SVC_ERR_UNIMPLEMENTED;
   }
   for (size_t i = 1; i < count; ++i) {
@@ -137,10 +141,12 @@ static femu_svc_err_t fs_check_scalar(const femu_json_val_t *fn, const femu_json
     femu_slice_t name = op && op->kind == FEMU_JSON_STRING ? op->u.str_val : (femu_slice_t){0};
     const femu_json_val_t *fields = fs_alias_fields(steps + i, 0);
     bool filter = fs_stage_is(name, "where") || fs_stage_is(name, "limit") || fs_stage_is(name, "offset");
+    size_t width = fields ? fields->u.object_val.count : 0U;
     if (!femu_group_scalar_stage(i + 1U == count, fs_stage_is(name, "select"), filter, fs_stage_is(name, "sort"),
                                  args && args->kind == FEMU_JSON_ARRAY ? args->u.array_val.count : 0U,
-                                 fields ? fields->u.object_val.count : 0U)) {
-      *message = femu_slice_from_cstr("scalar supports where, sort, limit and offset followed by a single-field select");
+                                 array && width ? 1U : width)) {
+      *message = femu_slice_from_cstr(array ? "array supports where, sort, limit and offset followed by a select" :
+        "scalar supports where, sort, limit and offset followed by a single-field select");
       return FEMU_SVC_ERR_UNIMPLEMENTED;
     }
   }
@@ -148,6 +154,7 @@ static femu_svc_err_t fs_check_scalar(const femu_json_val_t *fn, const femu_json
   if (!plan) return FEMU_SVC_ERR_OOM;
   fs_check_t inner = *check->pipeline;
   inner.in_scalar = true;
+  inner.in_array = array;
   inner.variables = scope;
   inner.sorts = &plan->orders;
   inner.root = NULL;
@@ -350,7 +357,17 @@ static bool fs_check_select(fs_check_t *c, const femu_json_val_t *stages, const 
     return fs_pipeline_invalid(c->svc, c->arena, femu_slice_from_cstr(message), (femu_slice_t){0},
                                !c->grpc && (!c->root || !fs_pipeline_width_recorded(fields, stages)), c->status, c->reason, c->ct, c->out);
   }
-  if (c->strict && !fs_name_selection_recorded(fields))
+  if (c->existing_dml && !c->in_scalar) {
+    bool named = false;
+    for (size_t i = 0; i < fields->u.object_val.count; ++i) {
+      const femu_json_member_t *item = &fields->u.object_val.members[i];
+      const femu_json_val_t *ref = fs_value_payload(item->value, "fieldReferenceValue");
+      if (femu_alias_name_kind(item->key.ptr, item->key.len) && ref && ref->kind == FEMU_JSON_STRING &&
+          femu_alias_name_kind(ref->u.str_val.ptr, ref->u.str_val.len)) named = true;
+    }
+    if (!named) c->dropped_name = true;
+  }
+  if (c->strict && !c->in_array && !fs_name_selection_recorded(fields))
     return fs_check_unsupported(c, "selecting __name__ as itself, other than alone, is not observed locally");
   return fs_read_aliases(c, step, true, aliases);
 }
@@ -585,6 +602,12 @@ static bool fs_check_late_source(fs_check_t *c, const femu_json_val_t *step) {
 
 static bool fs_check_signature(fs_check_t *c, const femu_json_val_t *step, size_t stage_count) {
   const femu_json_val_t *op = fs_jget(step, "name"), *args = fs_jget(step, "args");
+  femu_slice_t name = op && op->kind == FEMU_JSON_STRING ? op->u.str_val : (femu_slice_t){0};
+  if (femu_dml_reject(c->existing_dml, c->transaction,
+      fs_stage_is(name, "unnest") || fs_stage_is(name, "aggregate") || fs_stage_is(name, "union") ||
+      fs_stage_is(name, "distinct") || fs_stage_is(name, "search") || fs_stage_is(name, "subquery")))
+    return fs_pipeline_invalid(c->svc, c->arena, femu_slice_from_cstr(kDmlNonlinear), (femu_slice_t){0},
+                               false, c->status, c->reason, c->ct, c->out);
   bool array = args && args->kind == FEMU_JSON_ARRAY;
   if (femu_check_sort_arity(op && op->kind == FEMU_JSON_STRING && fs_stage_is(op->u.str_val, "sort"),
                             args != NULL, args && args->kind == FEMU_JSON_NULL, array, array ? args->u.array_val.count : 0U))
@@ -602,6 +625,9 @@ static bool fs_check_registry(fs_check_t *c, const femu_json_val_t *step) {
   if (!femu_check_registry_input(step->kind == FEMU_JSON_OBJECT, op != NULL, op && op->kind == FEMU_JSON_NULL, op && op->kind == FEMU_JSON_STRING))
     return fs_check_error(c, FEMU_SVC_ERR_UNIMPLEMENTED);
   femu_slice_t name = op && op->kind == FEMU_JSON_STRING ? op->u.str_val : (femu_slice_t){0};
+  if (fs_stage_is(name, "join"))
+    return fs_pipeline_invalid(c->svc, c->arena, femu_slice_from_cstr("Unsupported stage: join"), (femu_slice_t){0},
+                               false, c->status, c->reason, c->ct, c->out);
   static const char *const official[] = {"insert", "upsert", "literals"};
   bool listed = false;
   for (size_t i = 0; !listed && i < sizeof(official) / sizeof(*official); ++i)
@@ -660,7 +686,10 @@ static bool fs_check_stage(fs_check_t *c, const femu_json_val_t *stages, size_t 
   if (names && fs_check_alias_stage(c, step, name, &aliases, later)) return true;
   if (fs_stage_is(name, "unnest") && fs_check_unnest(c, step)) return true;
   if (fs_check_operands(c, step, name)) return true;
-  if (fs_stage_is(name, "aggregate") || fs_stage_is(name, "distinct")) c->variables = NULL;
+  if (fs_stage_is(name, "aggregate") || fs_stage_is(name, "distinct")) {
+    c->variables = NULL;
+    if (c->existing_dml && !c->in_scalar) c->dropped_name = true;
+  }
   if (fs_stage_is(name, "let")) {
     const femu_json_val_t *fields = fs_alias_fields(step, 0);
     if (!fields || !fields->u.object_val.count || !femu_group_projection(true, fields->u.object_val.count)) return fs_check_error(c, FEMU_SVC_ERR_INVALID_ARGUMENT);
@@ -676,8 +705,20 @@ static bool fs_check_stage(fs_check_t *c, const femu_json_val_t *stages, size_t 
       fs_stage_is(name, "union"));
   if (group == 1U) return fs_check_select_names(c, &aliases, later);
   if (group == 2U) return fs_check_added_names(c, &aliases);
-  if (group == 3U)
-    return !fs_pipeline_remove_valid(params) && fs_check_error(c, FEMU_SVC_ERR_UNIMPLEMENTED);
+  if (group == 3U) {
+    if (!fs_pipeline_remove_valid(params)) return fs_check_error(c, FEMU_SVC_ERR_UNIMPLEMENTED);
+    if (c->existing_dml && !c->in_scalar) {
+      for (size_t i = 0; i < params->u.array_val.count; ++i) {
+        const femu_json_val_t *field = femu_pipeline_get(params->u.array_val.items + i, "fieldReferenceValue");
+        if (femu_alias_name_kind(field->u.str_val.ptr, field->u.str_val.len)) c->dropped_name = true;
+      }
+    }
+    return false;
+  }
+  if (c->deleting && fs_stage_is(name, "replace_with")) {
+    const femu_json_val_t *mode = group == 4U ? fs_value_payload(&params->u.array_val.items[1], "stringValue") : NULL;
+    if (!mode || (mode->kind == FEMU_JSON_STRING && fs_stage_is(mode->u.str_val, "full_replace"))) c->dropped_name = true;
+  }
   if (group == 4U) {
     const femu_json_val_t *mode = fs_value_payload(&params->u.array_val.items[1], "stringValue");
     bool string = mode && mode->kind == FEMU_JSON_STRING;
@@ -761,6 +802,15 @@ static bool fs_check_stages(fs_check_t *c, const femu_json_val_t *stages, unsign
                                       message.len && refused && !c->negative && !c->strict ? *c->status : 0U);
   if (replaced) c->negative = false; /* an outer pipeline sees only the refusal that is answered */
   if (replaced) return fs_check_refuse(c, message, (femu_slice_t){0});
+  if (!refused && !depth && !c->in_scalar && c->terminal) {
+    if (c->dropped_name)
+      return fs_pipeline_invalid(c->svc, c->arena, femu_slice_from_cstr(kDmlMissingName), (femu_slice_t){0},
+                                 false, c->status, c->reason, c->ct, c->out);
+    if (!c->deleting && fs_check_operands(c, c->terminal, femu_slice_from_cstr("update"))) return true;
+  }
+  if (!refused && femu_dml_reject(c->existing_dml, c->transaction, c->scalars != NULL))
+    return fs_pipeline_invalid(c->svc, c->arena, femu_slice_from_cstr(kDmlNonlinear), (femu_slice_t){0},
+                               false, c->status, c->reason, c->ct, c->out);
   return refused || fs_source_plan(c, stages, depth);
 }
 
