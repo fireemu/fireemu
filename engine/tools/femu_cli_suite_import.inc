@@ -1,5 +1,7 @@
 /* The root remains pinned from Auth preparation until all selected products have been restored. */
 #include "femu_storage_targets.h"
+#include "femu_storage_store_plan.h"
+#include "femu_storage_answers.h"
 #include "femu_fs_ids.h"
 #include "femu_svc_ascii.h"
 #include "femu_import_limits.h"
@@ -415,7 +417,11 @@ static bool suite_files(suite_import_t *s, int dir, int blobs) {
 
 static bool suite_storage(suite_import_t *s, int dir) {
   femu_json_val_t doc;
-  if (!suite_json(s, dir, "buckets.json", &doc)) return false;
+  femu_slice_t text;
+  /* The manifest object and buckets array enclose each depth-limited bucket. */
+  femu_json_parse_opts_t opts = {FEMU_JSON_DEFAULT_MAX_DEPTH + 2U, false};
+  if (!suite_read(s, dir, femu_slice_from_cstr("buckets.json"), &text) ||
+      femu_json_parse_ex(text, &s->arena, opts, &doc, NULL) != FEMU_JSON_OK || doc.kind != FEMU_JSON_OBJECT) return false;
   const femu_json_val_t *buckets = suite_get(&doc, "buckets");
   if (!buckets || buckets->kind != FEMU_JSON_ARRAY) return false;
   for (size_t i = 0; i < buckets->u.array_val.count; ++i) {
@@ -428,6 +434,37 @@ static bool suite_storage(suite_import_t *s, int dir) {
                                      uniform != NULL, boolean, boolean && uniform->u.bool_val);
     if (mode < 0) return false;
     conf.uniform_access = mode;
+    conf.created = suite_string(item, "timeCreated");
+    conf.updated = suite_string(item, "updated");
+    conf.storage_class = suite_string(item, "storageClass");
+    if (suite_get(item, "storageClass") &&
+        !femu_storage_bucket_class(femu_slice_eq(conf.storage_class, femu_slice_from_cstr("STANDARD")),
+                                   femu_slice_eq(conf.storage_class, femu_slice_from_cstr("NEARLINE")),
+                                   femu_slice_eq(conf.storage_class, femu_slice_from_cstr("COLDLINE")),
+                                   femu_slice_eq(conf.storage_class, femu_slice_from_cstr("ARCHIVE")),
+                                   femu_slice_eq(conf.storage_class, femu_slice_from_cstr("MULTI_REGIONAL")),
+                                   femu_slice_eq(conf.storage_class, femu_slice_from_cstr("REGIONAL")),
+                                   femu_slice_eq(conf.storage_class, femu_slice_from_cstr("DURABLE_REDUCED_AVAILABILITY")))) return false;
+    const femu_json_val_t *hold = suite_get(item, "defaultEventBasedHold");
+    if (hold && hold->kind != FEMU_JSON_BOOL) return false;
+    conf.default_hold = hold && hold->u.bool_val;
+    conf.lifecycle = suite_get(item, "lifecycle");
+    conf.website = suite_get(item, "website");
+    if ((conf.lifecycle && conf.lifecycle->kind != FEMU_JSON_OBJECT) ||
+        (conf.website && conf.website->kind != FEMU_JSON_OBJECT)) return false;
+    const femu_json_val_t *retention = suite_get(item, "retentionPolicy");
+    if (retention) {
+      uint64_t seconds;
+      conf.retention_period = suite_string(retention, "retentionPeriod");
+      if (!femu_svc_parse_u64_strict(conf.retention_period, &seconds)) return false;
+      conf.retention_time = suite_string(retention, "effectiveTime");
+    }
+    const femu_json_val_t *soft = suite_get(item, "softDeletePolicy");
+    if (soft) {
+      if (!femu_svc_parse_u64_strict(suite_string(soft, "retentionDurationSeconds"), &conf.retention_seconds) ||
+          (conf.retention_seconds && !femu_storage_retention_period(conf.retention_seconds))) return false;
+      conf.soft_time = suite_string(soft, "effectiveTime");
+    }
     if (!femu_st_bucket_conf_key(bucket, &s->arena, &key) || !femu_st_bucket_conf_write(&conf, &s->arena, &value) ||
         femu_btree_upsert(&s->srv->services.storage_store, key, value, NULL) != FEMU_STORE_OK) return false;
   }

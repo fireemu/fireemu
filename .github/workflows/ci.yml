@@ -336,6 +336,12 @@ jobs:
           expected="$(node -e 'const c=JSON.parse(require("fs").readFileSync("spec/compatibility/closure/evidence/integration-v0.8.0/FUNCTIONS-HTTP-comparison.json","utf8")); console.log(c.runs.find(r=>r.profile==="strict").recordingSha256)')"
           echo "FUNCTIONS-HTTP strict recording sha256: actual=$actual expected=$expected"
           test "$actual" = "$expected"
+      - name: Check FS-CONFIG-LIFECYCLE strict production parity with the installed daemon
+        env:
+          FIREEMU_BIN: ${{ steps.verify-install.outputs.dir }}/node_modules/@fireemu/linux-x64/bin/fireemu
+        run: |
+          node conformance/src/fs-config-lifecycle/run.mjs check
+          node -e 'const {summary} = require("./conformance/.runs/fs-config-lifecycle/comparison.json"); if (summary.MATCH !== 264 || (summary.MISMATCH ?? 0) !== 0) process.exit(1)'
 
   ui:
     needs: [build-daemon]

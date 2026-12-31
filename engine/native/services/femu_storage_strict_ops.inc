@@ -4808,6 +4808,8 @@ bool femu_storage_managed_bucket_exists(femu_services_t *svc, femu_slice_t proje
  * and adopts the forked B-tree only if every object succeeds so a mid-export failure never corrupts an existing
  * backup. */
 static bool se_restore_metadata(se_ctx_t *c, se_obj_meta_t *m, const femu_json_val_t *doc) {
+  /* An existing generation predates any later change to the bucket default. */
+  m->event_hold = 0U;
   if (se_apply_patch(c, m, doc, SE_PATCH_RESTORE)) return false;
   const char *keys[] = {"generation", "metageneration", "size"};
   uint64_t *numbers[] = {&m->generation, &m->metageneration, &m->size};
