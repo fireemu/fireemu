@@ -50,6 +50,11 @@ bool femu_st_bucket_conf_parse(femu_slice_t stored, femu_arena_t *arena, femu_st
   bool has_uniform = uniform != NULL && uniform->kind == FEMU_JSON_BOOL;
   conf->versioning = vs_tri(has_versioning, has_versioning && versioning->u.bool_val);
   conf->uniform_access = vs_tri(has_uniform, has_uniform && uniform->u.bool_val);
+  const femu_json_val_t *enabled = femu_json_object_get(&root, femu_slice_from_cstr("ublaEnabledAtMs"));
+  if (conf->uniform_access > 0 && enabled && enabled->kind == FEMU_JSON_INT64) {
+    conf->has_ubla_enabled_at_ms = true;
+    conf->ubla_enabled_at_ms = enabled->u.int64_val;
+  }
   const femu_json_val_t *pap = femu_json_object_get(&root, femu_slice_from_cstr("publicAccessPrevention"));
   if (pap != NULL) {
     if (pap->kind != FEMU_JSON_STRING || !femu_storage_pap_valid(pap->u.str_val.ptr, pap->u.str_val.len)) return false;
@@ -121,6 +126,11 @@ bool femu_st_bucket_conf_write(const femu_st_bucket_conf_t *conf, femu_arena_t *
     (void)femu_sbuf_puts(&b, versioning > 0 ? ",\"versioning\":true" : ",\"versioning\":false");
   }
   int uniform_access = vs_tri(conf->uniform_access >= 0, conf->uniform_access > 0);
+  if (uniform_access > 0 && conf->has_ubla_enabled_at_ms) {
+    (void)snprintf(num, sizeof(num), "%" PRId64, conf->ubla_enabled_at_ms);
+    (void)femu_sbuf_puts(&b, ",\"ublaEnabledAtMs\":");
+    (void)femu_sbuf_puts(&b, num);
+  }
   if (uniform_access >= 0) {
     (void)femu_sbuf_puts(&b, uniform_access > 0 ? ",\"uniformAccess\":true" : ",\"uniformAccess\":false");
   }

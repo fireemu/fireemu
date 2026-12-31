@@ -941,11 +941,12 @@ static bool se_fb_post(se_ctx_t *c, femu_slice_t bucket, bool path_name, femu_sl
 
 /* --- JSON API Dialect --- */
 
-static bool se_gcs_commit(se_ctx_t *c, se_obj_meta_t *m, femu_slice_t bytes, femu_storage_upload_t *u) {
+static bool se_gcs_commit(se_ctx_t *c, se_obj_meta_t *m, femu_slice_t bytes, femu_storage_upload_t *u, femu_slice_t token) {
   femu_slice_t reply = {0};
   bool finished = u == NULL ? se_finish_new(c, m, bytes) : se_finish_session(c, m, u);
   uint32_t next = femu_storage_commit_finish(finished, false, 0U, finished ? 0U : *c->status);
   if (next < 2U) return next == 1U || se_oom(c);
+  m->idempotency_token = token;
   if (!se_gcs_json(m, c->host, c->arena, &reply)) return se_oom(c);
   c->gcs_upload_event = true;
   if (!se_put(c, m, SE_EV_FINALIZE, NULL)) return true;
@@ -1732,12 +1733,27 @@ static bool se_gcs_object_strict(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
   return se_save_gcs_metadata(c, &m, doc, patch, outcome);
 }
 
-/* An upload's guards against the live object it would replace; `false` after writing the refusal. */
-static bool se_upload_guard(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, const se_pre_t *pre) {
+/* An upload's guards against the live object it would replace; `false` after writing the refusal or replay. */
+static bool se_upload_guard(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, const se_pre_t *pre, femu_slice_t *token) {
   se_obj_meta_t live;
   bool found = false;
   if (!se_load(c, false, 0ULL, bucket, name, &live, &found)) {
     (void)se_oom(c);
+    return false;
+  }
+  bool create_only = token && pre->has_gen_match && pre->gen_match == 0U;
+  if (create_only) (void)se_hdr(c, "x-goog-gcs-idempotency-token", token);
+  if (found && token && femu_storage_token_retry(create_only, token->len, femu_slice_eq(*token, live.idempotency_token))) {
+    se_pre_t remaining = *pre;
+    remaining.has_gen_match = false;
+    se_pre_outcome_t check = se_pre_check(&remaining, &live);
+    if (check != SE_PRE_OK) {
+      (void)se_pre_refuse(c, check, false);
+      return false;
+    }
+    femu_slice_t reply;
+    if (se_gcs_json(&live, c->host, c->arena, &reply)) (void)se_reply_json(c, 200U, reply);
+    else (void)se_oom(c);
     return false;
   }
   se_pre_outcome_t outcome = se_pre_check(pre, found ? &live : NULL);
@@ -2046,7 +2062,7 @@ static bool se_gcs_copy(se_ctx_t *c,
   se_acl_request(c, &dst, "destinationPredefinedAcl", true, doc);
   femu_slice_t bytes;
   if (!se_object_bytes(c, &src, &bytes)) return se_oom(c);
-  if (!se_upload_guard(c, dst_bucket, dst.name, &dst_pre)) return true;
+  if (!se_upload_guard(c, dst_bucket, dst.name, &dst_pre, NULL)) return true;
   if (!se_finish_new(c, &dst, bytes)) return se_oom(c);
   if (!se_put(c, &dst, SE_EV_FINALIZE, NULL)) return true;
   femu_slice_t json;
@@ -2105,7 +2121,7 @@ static bool se_gcs_move(se_ctx_t *c, femu_slice_t bucket, femu_slice_t from, fem
   if (!found) return se_gcs_no_such_object(c, bucket, from, false);
   se_pre_outcome_t outcome = se_pre_check(&source_pre, &src);
   if (outcome != SE_PRE_OK) return se_pre_refuse(c, outcome, false);
-  if (!se_upload_guard(c, bucket, to, &pre)) return true;
+  if (!se_upload_guard(c, bucket, to, &pre, NULL)) return true;
   femu_slice_t bytes, json;
   if (!se_object_bytes(c, &src, &bytes)) return se_oom(c);
   se_obj_meta_t moved = src;
@@ -2120,11 +2136,20 @@ static bool se_gcs_move(se_ctx_t *c, femu_slice_t bucket, femu_slice_t from, fem
 static void se_put_bucket_members(se_ctx_t *c, femu_sbuf_t *b, bool uniform, const femu_st_bucket_conf_t *conf,
                                   femu_slice_t created) {
   char num[32];
+  femu_i128_t base, lock;
+  char stamp[FEMU_RFC3339_MAX_BYTES];
+  bool locked = uniform && (conf->has_ubla_enabled_at_ms
+                              ? femu_i128_from_millis_checked(conf->ubla_enabled_at_ms, &base)
+                              : femu_parse_rfc3339(created, &base, NULL) == FEMU_CLOCK_OK) &&
+                femu_i128_checked_add(base, femu_i128_from_sec_nanos(90 * 86400, 0U), &lock) &&
+                femu_format_rfc3339(lock, true, stamp, NULL) == FEMU_CLOCK_OK;
   const char *ubla = uniform ? "true" : "false";
   (void)femu_sbuf_puts(b, ",\"iamConfiguration\":{\"uniformBucketLevelAccess\":{\"enabled\":");
   (void)femu_sbuf_puts(b, ubla);
+  if (locked) se_put_time_field(b, "lockedTime", femu_slice_from_cstr(stamp));
   (void)femu_sbuf_puts(b, "},\"bucketPolicyOnly\":{\"enabled\":");
   (void)femu_sbuf_puts(b, ubla);
+  if (locked) se_put_time_field(b, "lockedTime", femu_slice_from_cstr(stamp));
   (void)femu_sbuf_put_byte(b, '}');
   se_put_field(b, "publicAccessPrevention", conf->public_access_prevention.len ? conf->public_access_prevention
                                                                             : femu_slice_from_cstr("inherited"));
@@ -2595,8 +2620,12 @@ static bool se_gcs_bucket(se_ctx_t *c, femu_slice_t bucket, bool create) {
                           "invalid");
       }
     }
+    bool was_uniform = conf.uniform_access > 0;
     conf.metageneration = femu_storage_bucket_patch(c->strict, patch, conf.metageneration, conf.versioning, conf.uniform_access,
                                                   versioning, uniform, &conf.versioning, &conf.uniform_access);
+    conf.ubla_enabled_at_ms = femu_storage_ubla_time(was_uniform, conf.uniform_access > 0, conf.has_ubla_enabled_at_ms,
+                                                    conf.ubla_enabled_at_ms, (int64_t)(femu_i128_to_native(c->now) / 1000000),
+                                                    &conf.has_ubla_enabled_at_ms);
     femu_slice_t key, stored;
     if (!femu_st_bucket_conf_key(bucket, c->arena, &key) || !femu_st_bucket_conf_write(&conf, c->arena, &stored) ||
         femu_btree_upsert(&c->svc->storage_store, key, stored, NULL) != FEMU_STORE_OK) return se_oom(c);
@@ -2752,12 +2781,19 @@ static bool se_gcs_resumable_put(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
   }
   se_obj_meta_t m;
   if (!se_session_meta(c, u, &m)) return se_oom(c);
-  /* The session URL carries the start's query, so its guards are read again at finalization. */
+  /* XML guards belong to the session. JSON guards travel in the session URL. */
   se_pre_t pre;
-  if (!se_preconditions(c, "if", &pre) || !se_upload_guard(c, m.bucket, m.name, &pre)) return true;
+  se_pre_t initial = {.has_gen_match = u->xml_has_gen_match, .gen_match = u->xml_gen_match,
+                      .has_meta_match = u->xml_has_meta_match, .meta_match = u->xml_meta_match};
+  if (!se_preconditions(c, "if", &pre) ||
+      ((initial.has_gen_match || initial.has_meta_match) && !se_upload_guard(c, m.bucket, m.name, &initial, NULL)) ||
+      !se_upload_guard(c, m.bucket, m.name, &pre, NULL)) {
+    se_session_rollback(c, u, &mark);
+    return true;
+  }
   se_acl_request(c, &m, "predefinedAcl", false, NULL);
   if (!se_session_hashes_hold(c, u, true)) return true;
-  (void)se_gcs_commit(c, &m, femu_slice_from_bytes(NULL, 0U), u);
+  (void)se_gcs_commit(c, &m, femu_slice_from_bytes(NULL, 0U), u, (femu_slice_t){0});
   if (*c->status == 200U) {
     u->final_generation = m.generation;
     se_close_session(c, u, FEMU_ST_UPLOAD_FINAL);
@@ -2773,10 +2809,11 @@ bad_chunk:
 }
 
 static bool se_gcs_start_resumable(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, femu_slice_t content_type,
-                                   const femu_json_val_t *doc, bool use_encoding, femu_slice_t encoding) {
+                                   const femu_json_val_t *doc, bool use_encoding, femu_slice_t encoding,
+                                   const se_pre_t *xml, femu_slice_t metadata) {
   se_hashes_t declared;
   if (!se_session_declared(c, doc, true, &declared)) return true;
-  femu_slice_t metadata = trim_ascii_ws(c->req->body);
+
   if (use_encoding) {
     /* Save the init parameter in the budgeted session document. The final PUT can have a different query. */
     femu_sbuf_t b;
@@ -2795,6 +2832,12 @@ static bool se_gcs_start_resumable(se_ctx_t *c, femu_slice_t bucket, femu_slice_
   }
   femu_storage_upload_t *u = se_open_session(c, true, bucket, name, content_type, metadata);
   if (u == NULL) return se_gcs_err(c, 429U, femu_slice_from_cstr("too many uploads in progress"), "rateLimitExceeded");
+  if (xml) {
+    u->xml_has_gen_match = xml->has_gen_match;
+    u->xml_gen_match = xml->gen_match;
+    u->xml_has_meta_match = xml->has_meta_match;
+    u->xml_meta_match = xml->meta_match;
+  }
   se_session_expect(u, &declared);
   /* Strict keeps the starter's origin for the session's 499 (reference `set_upload_origin`); one that does not fit
    * is not kept. */
@@ -2802,11 +2845,12 @@ static bool se_gcs_start_resumable(se_ctx_t *c, femu_slice_t bucket, femu_slice_
   if (c->strict && se_hdr(c, "origin", &starter_origin) && femu_storage_header_safe(starter_origin.ptr, starter_origin.len)) {
     (void)se_slot_set_text(u->origin, sizeof(u->origin), &u->origin_len, starter_origin);
   }
+  femu_slice_t query = xml ? femu_slice_from_cstr("uploadType=resumable") : c->req->query_raw;
   se_hdr_out(c, "location",
              se_fmt(c, "http://%.*s/upload/storage/v1/b/%.*s/o?%.*s&upload_id=%s", (int)c->host.len,
                     (const char *)c->host.ptr, (int)bucket.len, (const char *)bucket.ptr,
-                    (int)c->req->query_raw.len, (const char *)c->req->query_raw.ptr, u->upload_id));
-  return se_plain_text(c, 200U, "");
+                    (int)query.len, (const char *)query.ptr, u->upload_id));
+  return se_plain_text(c, xml ? 201U : 200U, "");
 }
 
 static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
@@ -2912,7 +2956,7 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
     content_type = femu_slice_from_cstr("");
     from_data_part = false;
   }
-  if (resumable) return se_gcs_start_resumable(c, bucket, name, content_type, doc, use_encoding, encoding);
+  if (resumable) return se_gcs_start_resumable(c, bucket, name, content_type, doc, use_encoding, encoding, NULL, trim_ascii_ws(c->req->body));
   se_new_meta(&m, bucket, name);
   const char *refusal = se_apply_patch(c, &m, doc, SE_PATCH_UPLOAD);
   if (refusal != NULL) return se_gcs_err(c, 400U, femu_slice_from_cstr(refusal), "invalid");
@@ -2927,8 +2971,9 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
   if ((uint64_t)bytes.len > femu_storage_object_limit(&c->svc->profile)) {
     return se_gcs_err(c, 413U, femu_slice_from_cstr("object too large"), "uploadTooLarge");
   }
-  if (!se_upload_guard(c, bucket, name, &pre)) return true;
-  return se_gcs_commit(c, &m, bytes, NULL);
+  femu_slice_t token = {0};
+  if (!se_upload_guard(c, bucket, name, &pre, &token)) return true;
+  return se_gcs_commit(c, &m, bytes, NULL, token);
 }
 
 /* --- XML API: signed URLs and the anonymous read (strict) ---
@@ -2939,7 +2984,7 @@ static bool se_gcs_upload(se_ctx_t *c, femu_slice_t bucket) {
 /* The headers the reference's storage server forwards to the handler (`storage_server.rs` `FORWARDED_HEADERS`, the
  * App Check header aside), plus the V4 payload hash. A header outside the list is absent to the handler. */
 static const char *const k_se_forwarded[] = {
-    "x-goog-copy-source", "x-goog-metadata-directive",
+    "x-goog-resumable", "x-goog-copy-source", "x-goog-metadata-directive",
     "cache-control", "content-disposition", "content-encoding", "content-language",
     "authorization",       "content-type",           "content-range",
     "x-goog-if-generation-match", "x-goog-if-metageneration-match",
@@ -3265,7 +3310,7 @@ static bool se_signed_headers_present(se_ctx_t *c, const femu_st_query_t *q, fem
     (void)se_malformed_header(c, "Header must be signed.", femu_slice_from_cstr("x-goog-copy-source"));
     return false;
   }
-  if (c->strict && range_unsigned && se_fwd(c, "x-goog-content-length-range", &unused)) {
+  if (c->strict && range_unsigned && se_is(c->req->method, "PUT") && se_fwd(c, "x-goog-content-length-range", &unused)) {
     (void)se_malformed_header(c, "Header must be signed.", femu_slice_from_cstr("x-goog-content-length-range"));
     return false;
   }
@@ -3426,7 +3471,7 @@ static bool se_xml_upload(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
   femu_slice_t src_bucket = {0}, src_name = {0};
   bool replace = false;
   if (!se_signed_headers_present(c, &q, &src_bucket, &src_name, &replace) ||
-      !se_signature_verifies(c) || !se_content_length_in_range(c)) return true;
+      !se_signature_verifies(c) || (se_is(c->req->method, "PUT") && !se_content_length_in_range(c))) return true;
   bool copy = src_bucket.len != 0U;
   se_list_query_t params = {q.names, q.values, q.count};
   femu_slice_t ignored;
@@ -3890,7 +3935,9 @@ static bool se_fallthrough(se_ctx_t *c, const se_path_t *p) {
   if (verb == 4U) {
     while (segments > 0U && segments <= SE_MAX_ROUTE_SEGMENTS && p->seg[segments - 1U].len == 0U) segments--;
   }
-  uint32_t target = femu_storage_xml_target(verb, c->strict, p->count, p->rest_after_first.len, segments);
+  femu_slice_t resumable;
+  bool start = !reserved && se_hdr(c, "x-goog-resumable", &resumable) && ascii_ieq_cstr(resumable, "start");
+  uint32_t target = femu_storage_xml_target(verb, c->strict, p->count, p->rest_after_first.len, segments, start);
   if (target != 0U) {
     if (target == 3U) se_shape(c, FEMU_ST_WIRE_XML, false, false);
     se_gate(c, SE_SURFACE_XML, p->seg[0], femu_slice_from_cstr(""), target == 2U || target == 4U);

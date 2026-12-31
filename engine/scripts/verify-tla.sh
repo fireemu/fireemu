@@ -895,6 +895,11 @@ schedule_tlc StorageIacHolds 1
 schedule_tlc_violation StorageIacHolds ignore Protected
 schedule_tlc StorageOptionalText 2
 schedule_tlc_violation StorageOptionalText collapse ReadsMatch
+schedule_tlc StorageTokenRetry "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation StorageTokenRetry duplicate SingleGeneration
+schedule_tlc_violation StorageTokenRetry different Refusal
+schedule_tlc StorageChunkRetry "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation StorageChunkRetry retain FreshBody
 schedule_tlc StorageProbeRetry "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageProbeRetry stale RetryCommits
 schedule_tlc StorageStoredBytes "$TLC_WORKERS_LIGHT"

@@ -2761,7 +2761,14 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_grpc_admin(void) {
     const char *group = "projects/p1/databases/grpc-a/collectionGroups/logs";
     const char *field = "projects/p1/databases/grpc-a/collectionGroups/logs/fields/end";
     size_t fn = fsc_pb_str(db, 0U, 1U, field);
-    fn = fsc_pb_bytes(db, fn, 3U, req, 0U);
+    n = fsc_pb_bytes(req, 0U, 1U, db, fsc_pb_bytes(db, fn, 3U, req, 0U));
+    CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "UpdateField", "owner", req, n, &msg, &out) == 0U);
+    CHECK(sf3_find(out, "FieldOperationMetadata") != SIZE_MAX);
+    const uint8_t fractional[] = {0x1a, 4, 8, 60, 16, 1};
+    n = fsc_pb_bytes(req, 0U, 1U, db, fsc_pb_bytes(db, fn, 3U, fractional, sizeof(fractional)));
+    CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "UpdateField", "owner", req, n, &msg, &out) == 3U);
+    const uint8_t ttl[] = {0x1a, 2, 8, 60};
+    fn = fsc_pb_bytes(db, fn, 3U, ttl, sizeof(ttl));
     n = fsc_pb_bytes(req, 0U, 1U, db, fn);
     CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "UpdateField", "owner", req, n, &msg, &out) == 0U);
     CHECK(sf3_find(out, "FieldOperationMetadata") != SIZE_MAX);
@@ -2769,6 +2776,8 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_grpc_admin(void) {
     n = fsc_pb_str(req, 0U, 1U, field);
     CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "GetField", "owner", req, n, &msg, &out) == 0U);
     CHECK(sf3_pb_get(out, 3U).len && sf3_pb_get(out, 2U).len);
+    femu_slice_t duration = sf3_pb_get(sf3_pb_get(out, 3U), 3U);
+    CHECK(duration.len == 2 && duration.ptr[0] == 8 && duration.ptr[1] == 60);
     n = fsc_pb_str(req, 0U, 1U, group);
     n = fsc_pb_str(req, n, 2U, "ttlConfig:*");
     CHECK(sf3_admin_grpc(&c, SF3_ADMIN, "ListFields", "owner", req, n, &msg, &out) == 0U);

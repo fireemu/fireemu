@@ -32,6 +32,7 @@ typedef struct {
   uint32_t temporary_hold, event_hold; /* 0 absent, 1 cleared, 2 active */
   femu_slice_t storage_class;
   femu_slice_t custom_time;
+  femu_slice_t idempotency_token;
   femu_slice_t time_created;
   femu_slice_t event_hold_released;
   femu_slice_t updated;
@@ -69,7 +70,7 @@ static inline void femu_storage_init_record(_out se_obj_meta_t *m, femu_slice_t 
   _ensures(!m->empty_content_disposition && !m->has_content_encoding && !m->has_content_language && !m->gcs_empty_cache_control)
   _ensures(m->content_disposition.len == 0 && m->content_encoding.len == 0 && m->content_language.len == 0 && m->cache_control.len == 0)
   _ensures(m->crc32c_b64.len == 0 && m->md5_b64.len == 0 && m->mpu_tag.len == 0 && m->storage_class.len == 0)
-  _ensures(m->custom_time.len == 0 && m->time_created.len == 0 && m->event_hold_released.len == 0 && m->updated.len == 0 && m->time_deleted.len == 0)
+  _ensures(m->idempotency_token.len == 0 && m->custom_time.len == 0 && m->time_created.len == 0 && m->event_hold_released.len == 0 && m->updated.len == 0 && m->time_deleted.len == 0)
 {
   memset(m, 0, sizeof(*m));
   m->bucket = bucket;

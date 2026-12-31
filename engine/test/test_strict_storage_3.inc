@@ -2414,6 +2414,89 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_upload_event_disposition(voi
  * `make_private_and_a_deleted_all_users_entry_end_the_public_bit` (1740). */
 static FEMU_TEST_NOINLINE void test_strict_storage3_acl_requests(void) {
   s2_env_t s;
+  /* Token, destination and generation guard, including the three observed retries. */
+  static const struct { const char *token, *name, *guard; unsigned status; } retries[] = {
+      {"a", "one", "&ifGenerationMatch=0", 200}, {"b", "one", "&ifGenerationMatch=0", 412},
+      {NULL, "one", "&ifGenerationMatch=0", 412}, {NULL, "two", "", 200}, {"b", "two", "", 200},
+      {"a", "one", "", 200}, {"a", "two", "&ifGenerationMatch=0", 200}};
+  for (size_t i = 0; i < sizeof(retries) / sizeof(retries[0]); ++i) {
+    s3_open(&s);
+    const char *base = "/upload/storage/v1/b/" S3_BUCKET "/o?uploadType=media&name=";
+    char target[256];
+    snprintf(target, sizeof(target), "%sone&ifGenerationMatch=0", base);
+    s2_hdr_t token = {"X-Goog-GCS-Idempotency-Token", "a"};
+    CHECK(s2_send_body(&s, S2_START, "POST", target, &token, 1, "data", 4) == 200U);
+    uint64_t gen = s3_gen_of(s3_body(&s));
+    token.value = retries[i].token;
+    snprintf(target, sizeof(target), "%s%s%s", base, retries[i].name, retries[i].guard);
+    CHECK(s2_send_body(&s, S2_START + 1, "POST", target, &token, 1, "data", 4) == retries[i].status);
+    if (i == 0) {
+      CHECK(gen && s3_gen_of(s3_body(&s)) == gen);
+      strcat(target, "&ifMetagenerationMatch=99");
+      CHECK(s2_send_body(&s, S2_START + 2, "POST", target, &token, 1, "data", 4) == 412U);
+    }
+    CHECK(g_s3_event_count == (i < 3 ? 1U : i == 5 ? 3U : 2U));
+    s2_close(&s);
+  }
+  s3_open(&s);
+  const s2_hdr_t start[] = {{"x-goog-resumable", "start"}, {"x-goog-if-generation-match", "0"},
+                            {"x-goog-meta-note", "saved"}, {"Cache-Control", "no-cache"}, {"x-goog-storage-class", "NEARLINE"}};
+  char path[1024];
+  for (unsigned i = 0; i < 2; ++i) {
+    CHECK(s2_send(&s, "POST", "/" S3_BUCKET "/folder/xml", start, 5U) == 201U);
+    const char *url = s2_header("location");
+    CHECK(url && strncmp(url, "http://127.0.0.1:9199/", 22) == 0);
+    snprintf(path, sizeof(path), "%s", url + 21);
+    CHECK(s3_call(&s, "PUT", path, i ? "overwrite" : "xmlresdata") == (i ? 412U : 200U));
+  }
+  CHECK(s3_call(&s, "GET", S3_B "/o/folder%2Fxml", "") == 200U);
+  CHECK(s3_str_is(&s, "metadata.note", "saved") && s3_str_is(&s, "cacheControl", "no-cache"));
+  CHECK(s3_str_is(&s, "storageClass", "NEARLINE"));
+  CHECK(s3_call(&s, "GET", S3_B "/o/folder%2Fxml?alt=media", "") == 200U && s2_body_is("xmlresdata"));
+  s2_close(&s);
+  const struct { bool range, standard, conflict; } cases[] = {
+      {0, 0, 1}, {0, 0, 0}, {1, 1, 0}, {0, 1, 1}, {1, 0, 1}};
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+    s3_open(&s);
+    CHECK(s3_call(&s, "PATCH", S3_B, "{\"storageClass\":\"NEARLINE\"}") == 200U);
+    s2_hdr_t headers[4] = {start[0], start[1]};
+    size_t count = 2U;
+    if (cases[i].range) headers[count++] = (s2_hdr_t){"x-goog-content-length-range", "1,1000"};
+    if (cases[i].standard) headers[count++] = (s2_hdr_t){"x-goog-storage-class", "STANDARD"};
+    CHECK(s2_send(&s, "POST", "/" S3_BUCKET "/race", headers, count) == 201U);
+    CHECK(s2_header("location") != NULL);
+    snprintf(path, sizeof(path), "%s", s2_header("location") + 21);
+    if (cases[i].conflict) {
+      CHECK(s3_upload(&s, "race", "first"));
+      CHECK(s3_call(&s, "PUT", path, "AAAA") == 412U);
+      CHECK(s3_call(&s, "DELETE", S3_B "/o/race", "") == 204U);
+    }
+    CHECK(s3_call(&s, "PUT", path, "BBBB") == 200U);
+    CHECK(s3_call(&s, "GET", S3_B "/o/race?alt=media", "") == 200U && s2_body_is("BBBB"));
+    CHECK(s3_call(&s, "GET", S3_B "/o/race", "") == 200U);
+    CHECK(s3_str_is(&s, "storageClass", cases[i].standard ? "STANDARD" : "NEARLINE"));
+    s2_close(&s);
+  }
+  s3_open(&s);
+  char large[257];
+  memset(large, 'a', 256);
+  large[256] = 0;
+  const s2_hdr_t oversized[] = {start[0], {"Content-Type", large}};
+  CHECK(s2_send(&s, "POST", "/" S3_BUCKET "/large", oversized, 2U) == 400U);
+  s2_close(&s);
+
+  s2_make_keys();
+  s2_open_with_key(&s);
+  s2_url_t signed_url;
+  const s2_hdr_t signed_start[] = {{"host", S2_HOST}, start[0]};
+  const s2_hdr_t sent[] = {{"authorization", NULL}, start[0], {"x-goog-content-length-range", "1,1000"}};
+  s2_sign(&signed_url, &g_s2_key, S2_EMAIL, "POST", "signed", S2_DATE, "3600", signed_start, 2U);
+  CHECK(s2_send(&s, "POST", signed_url.target, sent, 3U) == 201U);
+  CHECK(s2_header("location") && !strncmp(s2_header("location"), "http://" S2_HOST "/", 22));
+  snprintf(path, sizeof(path), "%s", s2_header("location") + 21);
+  CHECK(s2_put(&s, path, NULL, 0U, "signed") == 200U);
+  s2_close(&s);
+
   s3_open(&s);
   CHECK(s3_call(&s, "POST", "/upload/storage/v1/b/" S3_BUCKET "/o?uploadType=media&name=media.txt&predefinedAcl=publicRead",
                 "hello") == 200U);
