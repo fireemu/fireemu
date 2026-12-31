@@ -1188,6 +1188,8 @@ schedule_tlc_violation WorldCloneLifecycle shared_rules SettingsIsolated
 schedule_tlc CelCallGraph "$TLC_WORKERS_LIGHT"
 schedule_tlc CelConstantIndex "$TLC_WORKERS_LIGHT"
 schedule_tlc CliInit "$TLC_WORKERS_LIGHT"
+schedule_tlc GcpCapture "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation GcpCapture leak Safe
 schedule_tlc CliOutputAll "$TLC_WORKERS_LIGHT"
 schedule_tlc DaemonHub "$TLC_WORKERS_LIGHT"
 schedule_tlc DatabaseAdmission "$TLC_WORKERS_LIGHT"

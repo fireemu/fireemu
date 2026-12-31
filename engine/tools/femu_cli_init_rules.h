@@ -6,6 +6,14 @@
 #include <stdint.h>
 #include "pal.h"
 
+static inline bool femu_init_absolute(uint8_t a, uint8_t b, uint8_t c)
+  _ensures(return == (a == 47 || (a == 92 && b == 92) ||
+      (((a >= 65 && a <= 90) || (a >= 97 && a <= 122)) && b == 58 && (c == 47 || c == 92))))
+{
+  return a == '/' || (a == 92 && b == 92) ||
+         (((a >= 'A' && a <= 'Z') || (a >= 'a' && a <= 'z')) && b == ':' && (c == '/' || c == 92));
+}
+
 /* Repeated value options report duplication even when no following argument exists. */
 enum { FEMU_INIT_ASSIGN, FEMU_INIT_DUPLICATE, FEMU_INIT_MISSING };
 static inline uint32_t femu_init_assignment(bool seen, bool takes_value, bool following)
@@ -143,6 +151,16 @@ static inline size_t femu_init_ident_end(_array const uint8_t *text, size_t n, s
     i++;
   }
   return i;
+}
+
+static inline bool femu_init_import_options(bool project, bool bundle, bool quota, bool write_file, bool output, bool wizard)
+  _ensures(return == (!(project && bundle) && (!quota || project) && !(write_file && output) && ((project || bundle) ? !wizard : (!write_file && !output))))
+{
+  if (project && bundle) return false;
+  if (quota && !project) return false;
+  if (write_file && output) return false;
+  if (project || bundle) return !wizard;
+  return !write_file && !output;
 }
 
 #endif

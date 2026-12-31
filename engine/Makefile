@@ -1,4 +1,5 @@
 unexport PYTHONOPTIMIZE
+PYTHON ?= python3 -B
 
 # Acquire before prerequisites, including the reference comparisons. Each verify-all
 # layer invokes make separately, so concurrent sanitizer and differential jobs queue here.
@@ -198,7 +199,7 @@ build:
 # recompiles only the mutated file. Header dependencies come from -MMD.
 OBJ_ROOT := build/obj/$(notdir $(firstword $(CC)))
 TEST_OBJS := $(patsubst %.c,$(OBJ_ROOT)/test/%.o,$(LIB_SRCS) test/test_main.c test/test_tu_pubsub.c test/test_tu_rtdb.c test/test_tu_cov.c test/test_hosting.c test/test_functions_python.c test/test_eventarc.c)
-CLI_SRCS := $(LIB_SRCS) tools/femu_cli.c tools/femu_cli_exec.c tools/femu_cli_hub_clients.c tools/femu_config_show.c tools/femu_cli_help.c tools/femu_cli_init.c tools/femu_cli_doctor.c
+CLI_SRCS := $(LIB_SRCS) tools/femu_cli.c tools/femu_cli_exec.c tools/femu_cli_hub_clients.c tools/femu_config_show.c tools/femu_cli_help.c tools/femu_cli_init.c tools/femu_cli_gcp_import.c tools/femu_cli_doctor.c
 CLI_OBJS := $(patsubst %.c,$(OBJ_ROOT)/cli/%.o,$(CLI_SRCS))
 
 # Files that run at start-up, on administrative and configuration requests or while reporting an error are compiled for
@@ -210,7 +211,7 @@ COLD_SRCS += tools/femu_cli_exec.c
 COLD_SRCS += tools/femu_cli_hub_clients.c
 COLD_SRCS += tools/femu_config_show.c
 COLD_SRCS += tools/femu_cli_help.c
-COLD_SRCS += tools/femu_cli_init.c
+COLD_SRCS += tools/femu_cli_init.c tools/femu_cli_gcp_import.c
 COLD_SRCS += tools/femu_cli_doctor.c
 COLD_SRCS += native/toml/femu_toml.c
 COLD_SRCS += native/codec/femu_pb_diag.c
@@ -552,6 +553,7 @@ test: test-fs-grpc-wire test-report-script test-re2-tables test-python-runner ch
 	python3 -B test/test_diag_bundle.py build/femu_cli
 	python3 -B test/test_diag_redact_mutants.py
 	python3 -B test/test_cli_import_limits.py build/femu_cli
+	$(PYTHON) test/test_cli_init_from_project.py build/femu_cli
 	sh scripts/run-suites.sh ./build/test_main
 
 test-serial: test-fs-grpc-wire test-win32-poll test-event-loop-poll test-spawn test-auth-attribute-numbers test-auth-updated-settings test-fn-remote-config
