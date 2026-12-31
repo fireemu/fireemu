@@ -1,4 +1,6 @@
-mode: configured, production, serial
+mode: configured, production, serial, scaled
 limit: unset, one, six
 cpu: full, fractional
+instances: unset, zero, one, three
+
 IF [cpu] = "fractional" THEN [limit] <> "six";

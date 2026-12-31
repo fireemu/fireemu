@@ -1934,14 +1934,19 @@ static bool fn_read_task_queue(const femu_json_val_t *trigger, bool production, 
          out->max_dispatches_per_second <= 500.0;
 }
 
-static bool fn_manifest_cpu_capacity(const femu_json_val_t *item,
-                                     const femu_fn_def_t *def,
-                                     bool *at_least_one,
-                                     char *err,
-                                     size_t err_cap) {
+static bool fn_manifest_capacity(const femu_json_val_t *options, bool configured_manifest,
+                                 femu_fn_def_t *def, bool *at_least_one, char *err, size_t err_cap) {
   *at_least_one = true;
-  const femu_json_val_t *options = fn_jget(item, "platformOptions");
   if (options == NULL) return true;
+  const femu_json_val_t *instances = fn_jget(options, "maxInstances");
+  bool integer = instances && instances->kind == FEMU_JSON_INT64;
+  int64_t declared = integer ? instances->u.int64_val : 0;
+  if (femu_fn_max_instances_refused(configured_manifest, instances && instances->kind != FEMU_JSON_NULL, integer, declared)) {
+    fn_set_err(err, err_cap, "function %s platformOptions.maxInstances must be a non-negative integer", def->name);
+    return false;
+  }
+  def->max_instances = femu_fn_max_instances(integer, declared);
+  if (!configured_manifest) return true;
   if (options->kind != FEMU_JSON_OBJECT) {
     fn_set_err(err, err_cap, "function %s platformOptions must be an object", def->name);
     return false;
@@ -2059,14 +2064,14 @@ bool femu_fn_registry_load_worker(femu_fn_registry_t *reg,
     def->generation = femu_fn_generation(gen_int, gen_int ? gen_v->u.int64_val : 0);
 
     const femu_json_val_t *secrets = fn_jget(item, "secrets");
-    const femu_json_val_t *bindings = fn_jget(fn_jget(item, "platformOptions"), "secrets");
+    const femu_json_val_t *deployment = fn_jget(item, "platformOptions");
+    const femu_json_val_t *bindings = fn_jget(deployment, "secrets");
     def->has_secrets = (secrets && secrets->kind == FEMU_JSON_ARRAY && secrets->u.array_val.count != 0U) ||
                        (bindings && bindings->kind == FEMU_JSON_ARRAY && bindings->u.array_val.count != 0U);
-    def->event_concurrency = femu_fn_default_concurrency(def->generation, true);
+    bool full_cpu;
+    if (!fn_manifest_capacity(deployment, configured_manifest, def, &full_cpu, err_buf, err_cap)) goto fail;
+    def->event_concurrency = femu_fn_default_concurrency(def->generation, full_cpu);
     if (configured_manifest) {
-      bool full_cpu;
-      if (!fn_manifest_cpu_capacity(item, def, &full_cpu, err_buf, err_cap)) goto fail;
-      def->event_concurrency = femu_fn_default_concurrency(def->generation, full_cpu);
       const femu_json_val_t *configured = fn_jget(item, "concurrency");
       if (configured && configured->kind != FEMU_JSON_NULL) {
         uint32_t wanted = femu_fn_concurrency(configured->kind == FEMU_JSON_INT64, configured->u.int64_val);

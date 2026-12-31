@@ -8,9 +8,16 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+### Added
+
+- Added opt-in `functions.eventConcurrency = "scaled"` for background events. The dispatcher multiplies per-instance concurrency by `maxInstances` within the global event budget, while schedule overlap and task queue limits stay independent. Existing modes keep their limits.
+- Raised the Node IPC invocation budget to 256 MiB. Capacity errors fail only the excess invocation instead of terminating the worker process.
+
 ### Fixed
 
-- Preserve Identity Platform initialization across account deletion, restore SMS access when region policies are cleared, and report consistent index and TTL states for combined Firestore field updates.
+- Fixed missing effective and declared event concurrency (and legacy `__trigger.maxInstances`) in Node runner discovery.
+- Preserve Identity Platform initialization across account deletion, accept `identityPlatform:initializeAuth` and `updateMask=client` (ignoring output-only `apiKey`/`firebaseSubdomain`), restore SMS access when region policies are cleared while denying all regions for explicit empty `allowlistOnly: {}`, and apply combined Firestore field index and TTL updates consistently.
+- Accept `null` optional fields, default no-op options, unset-sink `updateMask` entries, and common query parameters (`?alt=json`) on Pub/Sub REST/gRPC subscription and IAM endpoints.
 
 ## [1.6.1] - 2026-12-31
 

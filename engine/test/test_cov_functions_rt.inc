@@ -4,6 +4,8 @@
  * Included by test/test_main.c and registered via FEMU_TEST_SUITES_COV_FUNCTIONS_RT(X).
  */
 
+#include "femu_fn_core_rules.h"
+#include "femu_config_setting_decide.h"
 #include "femu_eventarc.h"
 #include "femu_eventarc_channels.h"
 #include "femu_eventarc_port.h"
@@ -696,21 +698,65 @@ static FEMU_TEST_NOINLINE void test_cov_fn_rt_rules_worker_and_dispatch(void) {
   CHECK(femu_fn_rt_overlap_refusal(1U, true) == 0U);
 
   FILE *modes = fopen("verification/pict/functions-event-concurrency.tsv", "r");
-  char line[128], mode[16], declared[16], cpu[16];
+  char line[128], mode[16], declared[16], cpu[16], instances[16], extra;
   CHECK(modes && fgets(line, sizeof(line), modes));
   unsigned combinations = 0;
   while (fgets(line, sizeof(line), modes)) {
-    CHECK(sscanf(line, "%15s %15s %15s", mode, declared, cpu) == 3);
-    uint32_t setting = !strcmp(mode, "serial") ? 2U : !strcmp(mode, "production");
+    CHECK(sscanf(line, "%15s %15s %15s %15s %c", mode, declared, cpu, instances, &extra) == 4);
+    CHECK(!strcmp(mode,"serial") || !strcmp(mode,"configured") || !strcmp(mode,"production") || !strcmp(mode,"scaled"));
+    CHECK(!strcmp(declared,"unset") || !strcmp(declared,"one") || !strcmp(declared,"six"));
+    CHECK(!strcmp(cpu,"full") || !strcmp(cpu,"fractional"));
+    CHECK(!strcmp(instances,"unset") || !strcmp(instances,"one") || !strcmp(instances,"zero") || !strcmp(instances,"three"));
+    uint32_t setting = !strcmp(mode,"scaled") ? 4U : !strcmp(mode,"configured") ? 3U : !strcmp(mode,"serial") ? 2U : 1U;
+    uint32_t count = !strcmp(instances,"three") ? 3U : !strcmp(instances,"one");
     uint32_t configured = !strcmp(declared, "six") ? 6U : !strcmp(declared, "one");
-    uint32_t maximum = configured ? configured : !strcmp(cpu, "full") ? 80U : 1U;
-    bool parallel = strcmp(mode, "serial") && (configured || !strcmp(mode, "production"));
+    uint32_t base_max = configured ? configured : !strcmp(cpu, "full") ? 80U : 1U;
+    uint32_t maximum = base_max;
+    uint32_t slots = femu_fn_rt_slots(maximum, femu_fn_rt_instances(setting == 4U, 2U, count));
+    if (setting == 4U) maximum *= count ? count : 20U;
+    CHECK(slots == maximum);
+    uint32_t sched_max = femu_fn_rt_slots(base_max, femu_fn_rt_instances(setting == 4U && !true, 2U, count));
+    CHECK(sched_max == base_max);
+    bool parallel = setting == 4U || (strcmp(mode, "serial") && (configured || !strcmp(mode, "production")));
     CHECK(femu_fn_rt_live_limit(false, false, setting, configured, maximum) == (parallel ? maximum : 1U));
-    CHECK(femu_fn_rt_live_limit(true, true, setting, configured, maximum) == maximum);
-    CHECK(femu_fn_rt_live_limit(true, false, setting, configured, maximum) == 1U);
+    CHECK(femu_fn_rt_live_limit(true, true, setting, configured, sched_max) == base_max);
+    CHECK(femu_fn_rt_live_limit(true, false, setting, configured, sched_max) == 1U);
     combinations++;
   }
-  CHECK(fclose(modes) == 0 && combinations == 9U);
+  CHECK(fclose(modes) == 0 && combinations == 21U);
+  CHECK(femu_fn_rt_event_cap(134) == 101U);
+  CHECK(femu_fn_rt_slots(65536U, 65536U) == UINT32_MAX);
+  CHECK(femu_fn_max_instances(true, 4294967296LL) == UINT32_MAX);
+  for (unsigned w = 0; w < 6; ++w) {
+    const unsigned expected[] = {3,1,2,255,255,255};
+    CHECK(femu_config_event_mode(false,w,true) == 0);
+    CHECK(femu_config_event_mode(true,w,false) == expected[w]);
+    CHECK(femu_config_event_mode(true,w,true) == (w == 3 ? 4 : expected[w]));
+  }
+  const uint32_t edge[] = {0,1,2,3,19,20,21,79,80,81,99,100,101,1000,3000,UINT32_MAX-1,UINT32_MAX};
+  uint32_t seed = 982451653U;
+  for (unsigned i = 0; i < 1000000U; ++i) {
+    uint32_t values[5];
+    for (unsigned k = 0; k < 5; ++k) {
+      seed = seed * 1664525U + 1013904223U;
+      values[k] = seed & 128U ? edge[(seed >> 8) % 17] : seed;
+    }
+    uint32_t m = i % 5, gen = i / 5 % 2 + 1, c = values[0], n = values[1], d = values[2];
+    uint32_t live = values[3], late = values[4];
+    uint32_t expected = m != 4 ? 1 : n ? n : gen == 1 ? 3000 : 20;
+    CHECK(femu_fn_rt_instances(m == 4, gen, n) == expected);
+    unsigned __int128 product = (unsigned __int128)c * expected;
+    uint32_t cap = product > UINT32_MAX ? UINT32_MAX : (uint32_t)product;
+    CHECK(femu_fn_rt_slots(c, expected) == cap);
+    bool schedule = i & 16U, overlap = i & 32U;
+    uint32_t limit = schedule ? (overlap ? cap : 1) : m == 4 ? cap : m == 2 ? 1 : d ? d : m == 1 ? c : 1;
+    CHECK(femu_fn_rt_live_limit(schedule, overlap, m, d, cap) == limit);
+    CHECK(femu_fn_rt_event_room(live, late, limit, cap) == (live < limit && (unsigned __int128)live + late < cap));
+    int64_t raw = i % 4 == 0 ? INT64_MAX : i % 4 == 1 ? -(int64_t)n : (int64_t)n;
+    bool integer = i & 64U, manual = i & 128U, present = i & 256U;
+    CHECK(femu_fn_max_instances(integer, raw) == (!integer || raw <= 0 ? 0U : raw > UINT32_MAX ? UINT32_MAX : (uint32_t)raw));
+    CHECK(femu_fn_max_instances_refused(manual,present,integer,raw) == (manual && present && (!integer || raw < 0)));
+  }
   for (unsigned mask = 0; mask < 16; mask++) {
     bool a = mask & 1U, b = mask & 2U, c = mask & 4U, d = mask & 8U;
     CHECK(femu_fn_rt_key_ready(a, b, c, d) == (!a || mask == 3U));

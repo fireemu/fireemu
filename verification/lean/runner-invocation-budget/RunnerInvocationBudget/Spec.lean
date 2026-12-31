@@ -46,7 +46,7 @@ def refusal (cap : Cap) (state : State) (id : String) (payload : Nat) : Option R
 def reserve (cap : Cap) (state : State) (id : String) (payload : Nat) :
     State × Except Reason Nat :=
   match refusal cap state id payload with
-  | some reason => ({ state with failed := true }, .error reason)
+  | some reason => (if reason = .count ∨ reason = .bytes then state else { state with failed := true }, .error reason)
   | none =>
     ({ state with active := ⟨id, payload, state.next⟩ :: state.active, next := state.next + 1 },
      .ok state.next)

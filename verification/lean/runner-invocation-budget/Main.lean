@@ -11,7 +11,8 @@ def Operation.encode : Operation → String
   | .release label => s!"release,{label}"
 
 def traces : List (String × List Operation) :=
-  [("count", [.reserve "p" "a" 1, .reserve "q" "b" 1, .reserve "r" "c" 1, .release "p"]),
+  [("recover", [.reserve "p" "a" 3, .reserve "q" "b" 1, .release "p", .reserve "r" "c" 1]),
+   ("count", [.reserve "p" "a" 1, .reserve "q" "b" 1, .reserve "r" "c" 1, .release "p"]),
    ("bytes", [.reserve "p" "a" 3, .reserve "q" "b" 3, .reserve "r" "c" 1, .release "p", .release "q"]),
    ("duplicate", [.reserve "p" "a" 3, .reserve "q" "a" 12, .reserve "r" "c" 1, .release "p"]),
    ("reuse", [.reserve "p" "a" 3, .release "p", .reserve "q" "a" 2, .release "p", .release "q", .release "q"]),

@@ -262,6 +262,7 @@ typedef struct {
   uint32_t timeout_ms;
   bool has_secrets;
   uint32_t event_concurrency;
+  uint32_t max_instances; /* Zero selects the generation default in scaled mode. */
   uint32_t configured_concurrency; /* Zero if the worker reports the managed default. */
   bool retry_enabled;
   femu_fn_retry_policy_t retry_policy;

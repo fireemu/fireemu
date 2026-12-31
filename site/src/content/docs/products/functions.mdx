@@ -252,6 +252,10 @@ On Windows, reload snapshots are created with a protected DACL before source or 
 
 Set `functions.eventConcurrency` to `"configured"` to honor each function’s declared concurrency and run undeclared functions one event at a time. This is the default. With `"production"` (the default under `productionExact`), undeclared functions allow up to 80 concurrent events on a full CPU and one on a fractional CPU. Use `"serial"` to dispatch ordinary events in FIFO order across functions. Schedules with overlap enabled follow their own policy.
 
+Use `"scaled"` to simulate multiple instances in one process. The event limit is per-instance concurrency times `maxInstances`. Zero or omission selects fireemu’s simulation defaults of 20 for Gen2 and 3000 for Gen1. With `functions.maxGlobalConcurrency = 80`, 60 slots are available for ordinary events. With `concurrency: 1` and `maxInstances: 100`, `"production"` allows one event and `"scaled"` allows up to 60. HTTP and Cloud Tasks keep their own limits.
+
+Even with `isolation = "function"`, simulated instances of a function share module globals, the Node event loop, CPU, memory and process failures. Separate workers per instance would require a different design. Restart after changing the manifest. If a handler waits synchronously for another event, it can occupy the last slot that event needs. Reduce the caller’s `maxInstances`, raise `functions.maxGlobalConcurrency` or avoid waiting inside the handler.
+
 When `functions.maxGlobalConcurrency` is at least two, the emulator reserves a quarter of the slots (rounded down, at least one) for HTTP and task queues. Pub/Sub messages with the same nonempty ordering key wait for earlier attempts of the same function, including retries and timed-out attempts still running.
 
 ## Process isolation (`functions.isolation`)

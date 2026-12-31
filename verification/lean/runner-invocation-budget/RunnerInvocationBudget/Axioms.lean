@@ -20,3 +20,9 @@ import RunnerInvocationBudget.Theorems
 
 /-- info: 'RunnerInvocationBudget.duplicate_precedes_both_caps' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs in #print axioms RunnerInvocationBudget.duplicate_precedes_both_caps
+
+/-- info: 'RunnerInvocationBudget.capacity_unchanged' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms RunnerInvocationBudget.capacity_unchanged
+
+/-- info: 'RunnerInvocationBudget.protocol_closes' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms RunnerInvocationBudget.protocol_closes

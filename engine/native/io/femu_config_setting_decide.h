@@ -221,4 +221,21 @@ static inline uint8_t femu_config_daemon_clock(uint32_t word, bool pinned)
   return 0U;
 }
 
+static inline uint8_t femu_config_event_mode(
+    bool present, uint32_t word, bool scaled)
+  _ensures(return ==
+    (!present ? 0 :
+     word == 0 ? 3 :
+     word == 1 ? 1 :
+     word == 2 ? 2 :
+     word == 3 && scaled ? 4 : 255))
+{
+  if (!present) return 0U;
+  if (word == 0U) return 3U;
+  if (word == 1U) return 1U;
+  if (word == 2U) return 2U;
+  if (word == 3U && scaled) return 4U;
+  return 255U;
+}
+
 #endif

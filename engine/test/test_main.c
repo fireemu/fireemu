@@ -51,6 +51,7 @@
 #include "femu_re2.h"
 #include "femu_cel.h"
 #include "femu_product_registry.h"
+#include "femu_config.h"
 #include "femu_functions.h"
 #include "femu_fn_core_text.h"
 #include "femu_fn_core_paths.h"
@@ -16008,6 +16009,23 @@ static FEMU_TEST_NOINLINE void test_m7_functions_domain_and_live_worker_e2e(void
 }
 
 static FEMU_TEST_NOINLINE void test_m7_mutation_boundary_edges(void) {
+  {
+    femu_config_t config;
+    char err[256];
+    const char *values[] = {"\"configured\"", "\"production\"", "\"serial\"", "\"scaled\"", "\"scale\"", "4", "null"};
+    const uint8_t expected[] = {3, 1, 2, 4, 255, 255, 255};
+    for (unsigned i = 0; i < sizeof(expected); ++i) {
+      char json[160];
+      int len = snprintf(json, sizeof(json), "{\"schemaVersion\":1,\"functions\":{\"eventConcurrency\":%s}}", values[i]);
+      CHECK(len > 0 && (size_t)len < sizeof(json));
+      bool ok = femu_config_parse(femu_slice_from_cstr(json), false, "", &config, NULL, NULL, err, sizeof(err));
+      CHECK(ok == (expected[i] != 255U));
+      if (ok) {
+        CHECK(config.functions_event_mode == expected[i]);
+        femu_config_destroy(&config);
+      }
+    }
+  }
   /* Check every byte of the destination, including the frame outside the requested capacity. */
   {
     FILE *table = fopen("verification/pict/functions-core-text.tsv", "r");
@@ -16085,6 +16103,22 @@ static FEMU_TEST_NOINLINE void test_m7_mutation_boundary_edges(void) {
     CHECK(reg.count == 1U && reg.defs[0].event_concurrency == 3U && reg.defs[0].configured_concurrency == 3U);
     CHECK(!femu_fn_registry_load_configured_manifest_json(&reg, rejected, sizeof(rejected) - 1U, NULL, 0, err, sizeof(err)));
     CHECK(strstr(err, "concurrency must be 1 to 1000") != NULL);
+    static const char invalid_cpu[] =
+        "{\"functions\":[{\"name\":\"f\",\"generation\":2,\"platformOptions\":{\"cpu\":false},\"trigger\":{\"type\":\"http\"}}]}";
+    CHECK(femu_fn_registry_load_manifest_json(&reg, invalid_cpu, sizeof(invalid_cpu)-1U, NULL, 0, err, sizeof(err)));
+    CHECK(reg.defs[0].max_instances == 0U);
+    CHECK(!femu_fn_registry_load_configured_manifest_json(&reg, invalid_cpu, sizeof(invalid_cpu)-1U, NULL, 0, err, sizeof(err)));
+    CHECK(strstr(err, "platformOptions.cpu") != NULL);
+    const char *inputs[] = {"null","0","3","4294967295","9223372036854775807","4294967296","-1","1.5","\"3\"","true","[]","{}"};
+    for (unsigned i = 0; i < sizeof(inputs)/sizeof(inputs[0]); ++i) {
+      char json[256];
+      int len = snprintf(json, sizeof(json), "{\"functions\":[{\"name\":\"f\",\"platformOptions\":{\"maxInstances\":%s},\"trigger\":{\"type\":\"http\"}}]}", inputs[i]);
+      CHECK(len > 0 && (size_t)len < sizeof(json));
+      CHECK(femu_fn_registry_load_manifest_json(&reg, json, (size_t)len, NULL, 0, err, sizeof(err)));
+      CHECK(reg.defs[0].max_instances == (i == 2 ? 3U : i >= 3 && i <= 5 ? UINT32_MAX : 0U));
+      CHECK(femu_fn_registry_load_configured_manifest_json(&reg, json, (size_t)len, NULL, 0, err, sizeof(err)) == (i < 6));
+      if (i >= 6) CHECK(strstr(err, "function f platformOptions.maxInstances must be a non-negative integer"));
+    }
     femu_fn_registry_destroy(&reg);
   }
 

@@ -27,13 +27,14 @@ CASES = [
 class EventConcurrency(unittest.TestCase):
     def describe(self, limit, cpu, memory=256):
         endpoint = ManifestEndpoint(entryPoint="work", platform="gcfv2", concurrency=limit,
-                                    cpu=cpu, availableMemoryMb=memory, httpsTrigger={})
+                                    maxInstances=3, cpu=cpu, availableMemoryMb=memory, httpsTrigger={})
         return describe_endpoint("work", endpoint)
 
     def test_event_limits(self):
         for limit, cpu, memory, want in CASES:
             with self.subTest(limit=limit, cpu=cpu, memory=memory):
                 entry = self.describe(limit, cpu, memory)
+                self.assertEqual(entry["platformOptions"]["maxInstances"], 3)
                 self.assertEqual(entry["eventConcurrency"], want)
                 if cpu is not None:
                     self.assertEqual(entry["platformOptions"]["cpu"], str(cpu))

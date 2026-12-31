@@ -74,7 +74,7 @@ isolation between arbitrary user code sharing one Node process.
 
 ## Active IPC input budget
 
-The receiver admits at most **4,096** unfinished IPC invocations and **64 MiB**
+The receiver admits at most **4,096** unfinished IPC invocations and **256 MiB**
 of their actual encoded JSON payload bytes. Header bytes are excluded, while
 JSON whitespace, metadata and UTF-8 byte widths are included. The decoder passes
 the original length; a sender's `payloadBytes` field or a reserialization does
@@ -85,10 +85,7 @@ A slot covers execution **and** waiting in the existing secret/debugger
 environment queue. Reserve happens before callback entry. Completion or rejection
 releases its lease once; completed IDs may be reused, and an old lease cannot
 release a new invocation with the same ID. The callback's output is bounded by
-the separate output queue after it finishes. A count/byte overflow retires the
-runner with exit 2 rather than launching the excess callback, dropping results,
-or claiming the older in-flight operations did not run. Failure is terminal:
-releasing old slots cannot reopen a failed admission budget.
+the separate output queue after it finishes. Count or byte overflow returns one failed result with `active invocation count` or `active invocation bytes` before callback entry. Existing leases and admission state remain intact. Duplicate active IDs and malformed frames still terminate the runner with exit 2. The native outbox counts a different set of bytes, so admission may fail even when that queue has room.
 
 These are receiver-local defensive caps, not a new Firestore quota, semantic
 concurrency setting or proof of native admission equivalence. Normal parallel

@@ -250,6 +250,10 @@ En Windows, las instantáneas de recarga se crean con una DACL protegida antes d
 
 Establece `functions.eventConcurrency` en `"configured"` para respetar la concurrencia declarada de cada función y ejecutar las funciones sin concurrencia declarada de un evento a la vez; este es el valor predeterminado. Con `"production"` (valor predeterminado bajo `productionExact`), las funciones sin concurrencia declarada permiten hasta 80 eventos concurrentes en una CPU completa y uno en una CPU fraccionaria. Usa `"serial"` para despachar los eventos ordinarios en orden FIFO entre funciones. Las programaciones con solapamiento habilitado siguen su propia política.
 
+Con `"scaled"`, un proceso simula varias instancias. El límite de eventos es la concurrencia por instancia multiplicada por `maxInstances`. Si se omite o vale cero, fireemu simula 20 instancias en Gen2 y 3000 en Gen1. Con `functions.maxGlobalConcurrency = 80` quedan 60 plazas para eventos ordinarios. Con `concurrency: 1` y `maxInstances: 100`, `"production"` admite un evento y `"scaled"` hasta 60. HTTP y Cloud Tasks conservan sus límites.
+
+Incluso con `isolation = "function"`, las instancias de la misma función comparten las variables globales del módulo, el bucle de eventos de Node, la CPU y la memoria. Una caída del proceso afecta a todas. Separar los workers por instancia requiere otro diseño. Reinicia después de modificar el manifiesto. Si un controlador espera de forma síncrona a otro evento, puede ocupar la última plaza que necesita ese evento. Reduce `maxInstances` del llamador, aumenta `functions.maxGlobalConcurrency` o evita la espera síncrona.
+
 Cuando `functions.maxGlobalConcurrency` es al menos 2, el emulador reserva una cuarta parte de las ranuras (redondeada hacia abajo, mínimo una) para HTTP y colas de tareas. Los mensajes de Pub/Sub con la misma `orderingKey` no vacía esperan a los intentos anteriores de la misma función, incluidos los reintentos y los intentos que siguen ejecutándose tras agotar el tiempo de espera.
 
 ## Aislamiento de procesos (`functions.isolation`)

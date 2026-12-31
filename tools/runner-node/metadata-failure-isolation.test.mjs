@@ -161,3 +161,22 @@ for (const platform of ['gcfv1','gcfv2','legacy']) {
     assert.equal((await f.invoke('healthy')).ok,true);
   });
 }
+
+test("event capacity follows resolved CPU and generation", async t => {
+  const f = await start(t, `
+    define('small','gcfv2',{cpu:'gcf_gen1',availableMemoryMb:2047,httpsTrigger:{}});
+    define('large','gcfv2',{cpu:'gcf_gen1',availableMemoryMb:2048,concurrency:0,httpsTrigger:{}});
+    define('first','gcfv1',{httpsTrigger:{}});
+    define('fraction','gcfv2',{cpu:param('cpu',0.5),httpsTrigger:{}});
+    define('invalid','gcfv2',{cpu:0.5,concurrency:2,httpsTrigger:{}});
+    define('upper','gcfv2',{concurrency:1000,httpsTrigger:{}});
+    define('over','gcfv2',{concurrency:1001,httpsTrigger:{}});
+  `);
+  assert.equal(f.spec('invalid'),undefined);
+  assert.equal(f.spec('upper').configuredConcurrency,1000);
+  assert.equal(f.spec('upper').eventConcurrency,1000);
+  for (const [name, expected] of [['small',1],['large',80],['first',1],['fraction',1],['over',80]]) {
+    assert.equal(f.spec(name).eventConcurrency, expected);
+    assert.equal(f.spec(name).configuredConcurrency, undefined);
+  }
+});
