@@ -348,6 +348,8 @@ typedef struct {
   char origin[256];
   size_t origin_len;
   uint64_t final_generation;
+  bool xml_has_gen_match, xml_has_meta_match;
+  uint64_t xml_gen_match, xml_meta_match;
   femu_i128_t created_at_ns; /* virtual time of the start: the session expires seven days later */
 } femu_storage_upload_t;
 

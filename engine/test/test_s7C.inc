@@ -98,6 +98,15 @@ static FEMU_TEST_NOINLINE void test_s7c_survivors(void) {
   CHECK(strcmp(s7c_json_at(&s, "iamConfiguration.uniformBucketLevelAccess.enabled"), "true") == 0);
   CHECK(s3_call(&s, "GET", S3_B, "") == 200U);
   CHECK(strcmp(s7c_json_at(&s, "iamConfiguration.uniformBucketLevelAccess.enabled"), "true") == 0);
+  CHECK(s3_str_is(&s, "iamConfiguration.uniformBucketLevelAccess.lockedTime", "2026-11-27T12:01:00.000Z"));
+  CHECK(s3_str_is(&s, "iamConfiguration.bucketPolicyOnly.lockedTime", "2026-11-27T12:01:00.000Z"));
+  const s2_hdr_t json = {"Content-Type", "application/json"};
+  CHECK(s2_send_body(&s, S2_START + 1, "PATCH", S3_B, &json, 1, "{}", 2) == 200U);
+  CHECK(s3_str_is(&s, "iamConfiguration.uniformBucketLevelAccess.lockedTime", "2026-11-27T12:01:00.000Z"));
+  const char off[] = "{\"iamConfiguration\":{\"uniformBucketLevelAccess\":{\"enabled\":false}}}";
+  CHECK(s2_send_body(&s, S2_START + 2, "PATCH", S3_B, &json, 1, off, strlen(off)) == 200U);
+  CHECK(s2_send_body(&s, S2_START + 3, "PATCH", S3_B, &json, 1, k_ubla, strlen(k_ubla)) == 200U);
+  CHECK(s3_str_is(&s, "iamConfiguration.bucketPolicyOnly.lockedTime", "2026-11-27T12:01:03.000Z"));
   s2_close(&s);
 
   /* A media read refused at 400 exposes neither `Content-Disposition` nor `Last-Modified`. */

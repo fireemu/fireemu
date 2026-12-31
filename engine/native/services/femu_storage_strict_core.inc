@@ -568,6 +568,7 @@ static bool se_extract_stored_meta(femu_slice_t bucket,
   st_str_member(jobj, "storageClass", &out->storage_class);
   st_str_member(jobj, "customTime", &out->custom_time);
   st_str_member(jobj, "md5Hash", &out->md5_b64);
+  st_str_member(jobj, "gcsIdempotencyToken", &out->idempotency_token);
   st_str_member(jobj, "timeCreated", &out->time_created);
   st_str_member(jobj, "eventHoldReleased", &out->event_hold_released);
   st_str_member(jobj, "updated", &out->updated);
@@ -713,6 +714,7 @@ static bool se_serialize_stored(const se_obj_meta_t *m, femu_arena_t *arena, fem
   if (m->gcs_unset_content_type) (void)femu_sbuf_puts(&b, ",\"gcsUnsetContentType\":true");
   if (m->empty_content_disposition) (void)femu_sbuf_puts(&b, ",\"gcsEmptyContentDisposition\":true");
   if (m->gcs_empty_cache_control) (void)femu_sbuf_puts(&b, ",\"gcsEmptyCacheControl\":true");
+  se_put_opt_field(&b, "gcsIdempotencyToken", m->idempotency_token, false);
   se_put_field(&b, "timeCreated", m->time_created);
   if (m->event_hold_released.len) se_put_field(&b, "eventHoldReleased", m->event_hold_released);
   se_put_field(&b, "updated", m->updated);
@@ -1129,7 +1131,7 @@ static se_session_mark_t se_session_mark(const femu_storage_upload_t *u) {
   return mark;
 }
 
-/* A quota refusal rolls back the finalizing chunk and its digests. */
+/* A quota or precondition refusal rolls back the finalizing chunk and its digests. */
 static void se_session_rollback(se_ctx_t *c, femu_storage_upload_t *u, const se_session_mark_t *mark) {
   bool changed = mark->has_declared_total != u->has_declared_total || mark->declared_total != u->declared_total;
   if (!femu_storage_rollback_due(*c->status, u->state == FEMU_ST_UPLOAD_ACTIVE, mark->received, u->received, changed)) return;
@@ -1378,6 +1380,8 @@ static bool se_finish_digested(se_ctx_t *c, se_obj_meta_t *m, femu_slice_t bytes
     m->event_hold = femu_storage_initial_hold(m->event_hold, conf.default_hold);
   }
   m->size = (uint64_t)(blob != NULL ? blob->len : bytes.len);
+  /* Copies and moves must not inherit a previous generation's retry identity. */
+  m->idempotency_token = (femu_slice_t){0};
   m->generation = c->svc->next_storage_gen;
   if (c->strict) {
     /* Production draws a microsecond timestamp that never repeats or runs backwards (reference

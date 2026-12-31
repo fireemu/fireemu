@@ -177,6 +177,16 @@ static inline int femu_storage_bucket_enabled(bool versioning, bool boolean, boo
   return enabled ? 1 : 0;
 }
 
+static inline int64_t femu_storage_ubla_time(bool was_enabled, bool enabled, bool known, int64_t previous, int64_t now,
+                                             _out bool *present)
+  _ensures(*present == (enabled && (!was_enabled || known)))
+  _ensures(return == (!enabled ? 0 : was_enabled ? previous : now))
+{
+  *present = enabled && (!was_enabled || known);
+  if (!enabled) return 0;
+  return was_enabled ? previous : now;
+}
+
 /* Unspecified settings retain their previous values. Only a strict PATCH advances the metageneration. */
 static inline uint64_t femu_storage_bucket_patch(bool strict, bool patch, uint64_t generation, int old_versions, int old_uniform,
                                                 int versions, int uniform, _out int *new_versions, _out int *new_uniform)

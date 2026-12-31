@@ -31,6 +31,8 @@ typedef struct {
   const femu_json_val_t *lifecycle, *website;
   bool default_hold;
   femu_slice_t public_access_prevention; /* Empty until explicitly set. */
+  int64_t ubla_enabled_at_ms;
+  bool has_ubla_enabled_at_ms;
   int uniform_access;      /* -1: never configured, 0 or 1 */
   uint64_t metageneration; /* 1 until a patch */
   femu_slice_t location, storage_class; /* As the creation named them, in upper case; empty for the defaults */

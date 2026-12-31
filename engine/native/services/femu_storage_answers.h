@@ -78,11 +78,11 @@ static inline size_t femu_storage_xml_byte(uint8_t c, _array uint8_t *out)
   return 4U;
 }
 
-/* A refusal for the project's quota (402) takes back the bytes that an active session took since the mark. */
+/* A precondition (304/412) or quota (402) refusal takes back the bytes that an active session took since the mark. */
 static inline bool femu_storage_rollback_due(uint32_t status, bool active, size_t mark, size_t received, bool declaration_changed)
-  _ensures(return == (status == 402 && active && (mark != received || declaration_changed)))
+  _ensures(return == ((status == 304 || status == 402 || status == 412) && active && (mark != received || declaration_changed)))
 {
-  if (status != 402U || !active) return false;
+  if ((status != 304U && status != 402U && status != 412U) || !active) return false;
   return mark != received || declaration_changed;
 }
 

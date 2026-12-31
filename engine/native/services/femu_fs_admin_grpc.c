@@ -250,9 +250,11 @@ static const ga_field_t k_ga_field_f[] = {GA_F("name", 1U, GA_STR), GA_M("indexC
                                           GA_M("ttlConfig", 3U, k_ga_ttl_config)};
 GA_MSG_DEF(k_ga_field, GA_URL "Field", k_ga_field_f);
 
-/* The reference field_body forwards TTL presence only, even when the wire message carries an offset. */
+/* State is output-only. Forward the duration to the REST validator. */
+static const ga_field_t k_ga_ttl_patch_f[] = {GA_F("expirationOffset", 3U, GA_DUR)};
+GA_MSG_DEF(k_ga_ttl_patch, GA_URL "Field.TtlConfig", k_ga_ttl_patch_f);
 static const ga_field_t k_ga_field_patch_f[] = {GA_F("name", 1U, GA_STR), GA_M("indexConfig", 2U, k_ga_index_config),
-                                                GA_M("ttlConfig", 3U, k_ga_empty)};
+                                                GA_M("ttlConfig", 3U, k_ga_ttl_patch)};
 GA_MSG_DEF(k_ga_field_patch, GA_URL "Field", k_ga_field_patch_f);
 
 static const ga_field_t k_ga_index_delta_f[] = {GA_E("changeType", 1U, k_ga_change_type), GA_M("index", 2U, k_ga_index)};

@@ -26,14 +26,20 @@ static inline uint32_t femu_storage_fallback_kind(uint32_t method, size_t count,
   return 2U;
 }
 
-/* GET (1), PUT (2), strict DELETE (3) require a nonempty remainder. Only form POST (4) ignores trailing empty components. */
-static inline uint32_t femu_storage_xml_target(uint32_t method, bool strict, size_t count, size_t tail, size_t trimmed)
+static inline bool femu_storage_token_retry(bool create_only, size_t length, bool equal)
+  _ensures(return == (create_only && length > 0 && equal))
+{
+  return create_only && length != 0U && equal;
+}
+
+/* GET (1), PUT or resumable POST (2), strict DELETE (3) require a nonempty remainder. Only form POST (4) ignores trailing empty components. */
+static inline uint32_t femu_storage_xml_target(uint32_t method, bool strict, size_t count, size_t tail, size_t trimmed, bool start)
   _ensures(return == (method == 4 && trimmed == 1 ? 4 : count < 2 || tail == 0 ? 0 :
-                      method == 1 ? 1 : method == 5 ? 2 : method == 3 && strict ? 3 : 0))
+                      method == 1 ? 1 : method == 5 || (method == 4 && strict && start) ? 2 : method == 3 && strict ? 3 : 0))
 {
   if (count >= 2U && tail != 0U) {
     if (method == 1U) return 1U;
-    if (method == 5U) return 2U;
+    if (method == 5U || (method == 4U && trimmed != 1U && strict && start)) return 2U;
     if (method == 3U && strict) return 3U;
   }
   return method == 4U && trimmed == 1U ? 4U : 0U;

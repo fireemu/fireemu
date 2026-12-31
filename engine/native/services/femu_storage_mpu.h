@@ -125,7 +125,7 @@ static bool se_xml_metadata(se_ctx_t *c, se_obj_meta_t *m) {
   return true;
 }
 
-static bool mpu_start(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
+static bool mpu_start(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, const se_pre_t *resumable) {
   femu_sbuf_t b;
   const char *storage_class = mpu_storage_class(c);
   if (!storage_class) return mpu_bad(c, "InvalidArgument");
@@ -142,6 +142,9 @@ static bool mpu_start(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
     femu_sbuf_put_json_str(&b, tmp.custom[i].val);
   }
   femu_sbuf_puts(&b, "}");
+  femu_slice_t supplied_class;
+  if (resumable && se_hdr(c, "x-goog-storage-class", &supplied_class))
+    se_put_field(&b, "storageClass", femu_slice_from_cstr(storage_class));
   if (tmp.content_disposition.ptr) se_put_field(&b, "contentDisposition", tmp.content_disposition);
   if (tmp.cache_control.ptr) se_put_field(&b, "cacheControl", tmp.cache_control);
   if (tmp.content_encoding.ptr) se_put_field(&b, "contentEncoding", tmp.content_encoding);
@@ -151,6 +154,8 @@ static bool mpu_start(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
   if (!femu_sbuf_finish_arena(&b, &meta))
     return se_oom(c);
   bool supplied = se_hdr(c, "content-type", &ct);
+  if (resumable && (!femu_storage_content_type_fits(false, ct.len) || !femu_storage_header_safe(ct.ptr, ct.len)))
+    return mpu_bad(c, "InvalidArgument");
   int result = mpu_header_result(supplied, supplied && mpu_text(ct), ct.len, meta.len, FEMU_MAX_STORAGE_META_JSON_BYTES);
   if (result == MPU_TYPE_ERROR)
     return mpu_bad(c, "InvalidArgument");
@@ -163,6 +168,8 @@ static bool mpu_start(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
     return mpu_bad(c, "InvalidArgument");
   if (se_apply_patch(c, &check, doc, SE_PATCH_UPLOAD))
     return mpu_bad(c, se_metadata_budget_size(&check) > SE_MAX_CUSTOM_METADATA_BYTES ? "MetadataTooLarge" : "InvalidArgument");
+  if (resumable)
+    return se_gcs_start_resumable(c, bucket, name, ct, doc, false, (femu_slice_t){0}, resumable, meta);
   femu_storage_upload_t *u = se_open_session(c, true, bucket, name, ct, meta);
   const size_t initial = sizeof(se_mpu_t) + sizeof(se_mpu_part_t);
   if (!u || !mpu_has_room(c->svc->retained_upload_bytes, initial, FEMU_MAX_STORAGE_UPLOAD_BUDGET_BYTES) ||
@@ -554,7 +561,14 @@ static bool mpu_list_uploads(se_ctx_t *c, femu_slice_t bucket, const se_list_que
 
 static bool mpu_dispatch(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, se_list_query_t *q,
                          uint32_t transfer, bool copy) {
-  if (transfer == 0U) return mpu_bad(c, "InvalidArgument");
+  if (transfer == 0U) {
+    /* Only a strict object POST with x-goog-resumable: start reaches this non-multipart route. */
+    if (!se_is(c->req->method, "POST") || copy) return mpu_bad(c, "InvalidArgument");
+    if (!se_upload_name_ok(c, bucket, name, false)) return true;
+    se_pre_t pre;
+    if (!se_read_preconditions(c, NULL, &pre)) return true;
+    return mpu_start(c, bucket, name, &pre);
+  }
   if (copy && transfer == 1U)
     return se_xml_error_text(c, 501U, "NotImplemented", "Multipart copy is not supported.", NULL);
   femu_slice_t id = {0}, number = {0}, ignored, method = c->req->method;
@@ -569,7 +583,7 @@ static bool mpu_dispatch(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name, se
   if (route == MPU_LIST)
     return mpu_list_uploads(c, bucket, q);
   if (route == MPU_START)
-    return mpu_start(c, bucket, name);
+    return mpu_start(c, bucket, name, NULL);
   for (size_t i = 0; i < c->svc->upload_capacity; i++) {
     femu_storage_upload_t *u = &c->svc->uploads[i];
     if (!mpu_active(u, bucket) || !femu_ct_slice_eq(id, femu_slice_from_cstr(u->upload_id)) ||
