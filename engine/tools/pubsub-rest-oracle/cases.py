@@ -47,7 +47,7 @@ main = [
         "expirationPolicy": {"ttl": "86400s"}, "filter": "attributes.kind = \"a\"",
         "retryPolicy": {"minimumBackoff": "10s", "maximumBackoff": "600s"}}),
     c("create-sub-bad-filter", "PUT", f"{P}/subscriptions/badf", {"topic": f"{T}/orders", "filter": "attributes.kind ="}),
-    c("create-sub-unsupported", "PUT", f"{P}/subscriptions/bqsub", {"topic": f"{T}/orders", "bigqueryConfig": {}}),
+    c("create-sub-unsupported", "PUT", f"{P}/subscriptions/bqsub", {"topic": f"{T}/orders", "bigqueryConfig": {"table": "demo-app.dataset.orders"}}),
     c("create-sub-unknown", "PUT", f"{P}/subscriptions/unk", {"topic": f"{T}/orders", "whatever": 1}),
     c("create-sub-ack-601", "PUT", f"{P}/subscriptions/ack601", {"topic": f"{T}/orders", "ackDeadlineSeconds": 601}),
     c("create-sub-ack-5", "PUT", f"{P}/subscriptions/ack5", {"topic": f"{T}/orders", "ackDeadlineSeconds": 5}),

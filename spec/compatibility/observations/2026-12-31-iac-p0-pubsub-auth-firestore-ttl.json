@@ -1,0 +1,112 @@
+{
+  "date": "2026-12-31",
+  "batch": "iac-obs-batch24-p0",
+  "requests": 44,
+  "rounds": 2,
+  "pubsub": {
+    "createSubscriptionWithNullOptionalFields": {
+      "round1Status": 200,
+      "round2Status": 200,
+      "accepted": true,
+      "request": {
+        "method": "PUT",
+        "path": "/v1/projects/{project}/subscriptions/{subscription}",
+        "updateMask": null,
+        "body": {
+          "topic": "projects/{project}/topics/{topic}",
+          "deadLetterPolicy": null,
+          "retryPolicy": null,
+          "expirationPolicy": null,
+          "filter": null,
+          "labels": null
+        }
+      }
+    },
+    "patchSubscriptionUpdateMaskWithUnsetBigqueryConfig": {
+      "round1Status": 200,
+      "round2Status": 200,
+      "labelsApplied": {
+        "env": "test"
+      },
+      "accepted": true,
+      "request": {
+        "method": "PATCH",
+        "path": "/v1/projects/{project}/subscriptions/{subscription}",
+        "updateMask": "labels,bigqueryConfig",
+        "body": {
+          "subscription": {
+            "labels": {
+              "env": "test"
+            }
+          }
+        }
+      }
+    }
+  },
+  "identityPlatform": {
+    "initializeAuthAlreadyEnabled": {
+      "round1Status": 400,
+      "round2Status": 400,
+      "errorBody": {
+        "error": {
+          "code": 400,
+          "message": "INVALID_PROJECT_ID : Identity Platform has already been enabled for this project.",
+          "status": "INVALID_ARGUMENT"
+        }
+      },
+      "request": {
+        "method": "POST",
+        "path": "/v2/projects/{project}/identityPlatform:initializeAuth",
+        "updateMask": null,
+        "body": {}
+      }
+    },
+    "patchConfigUpdateMaskClient": {
+      "round1Status": 200,
+      "round2Status": 200,
+      "withOutputOnlyApiKeyStatus": 200,
+      "outputOnlyApiKeyUnchanged": true,
+      "permissionsSource": "{permissions} represents the client.permissions object from GET config in the same round, defaulting to {}. Its contents were not recorded.",
+      "request": {
+        "method": "PATCH",
+        "path": "/v2/projects/{project}/config",
+        "updateMask": "client",
+        "body": {
+          "client": {
+            "permissions": "{permissions}"
+          }
+        }
+      },
+      "withOutputOnlyApiKeyRequest": {
+        "method": "PATCH",
+        "path": "/v2/projects/{project}/config",
+        "updateMask": "client",
+        "body": {
+          "client": {
+            "apiKey": "fake-key-should-ignore",
+            "permissions": "{permissions}"
+          }
+        }
+      }
+    }
+  },
+  "firestoreAdmin": {
+    "patchFieldNullIndexConfigAndTtlConfigNoMask": {
+      "round1Status": 200,
+      "round2Status": 200,
+      "readbackTtlConfig": {
+        "state": "CREATING"
+      },
+      "request": {
+        "method": "PATCH",
+        "path": "/v1/projects/{project}/databases/(default)/collectionGroups/{collectionGroup}/fields/ts",
+        "updateMask": null,
+        "body": {
+          "indexConfig": null,
+          "ttlConfig": {}
+        }
+      }
+    }
+  },
+  "cleanupVerified": true
+}

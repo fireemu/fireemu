@@ -578,6 +578,20 @@ static inline uint32_t femu_ps_topic_unstored(uint32_t present, bool strict)
   return 6U;
 }
 
+/* Protobuf JSON defaults for unsupported subscription options. */
+static inline bool femu_ps_option_default(bool absent, bool toggle, bool off, bool object, bool empty_object,
+                                          bool transforms, bool empty_array)
+  _ensures(return == (absent || (toggle && off) || (object && empty_object) || (transforms && empty_array)))
+{
+  return absent || (toggle && off) || (object && empty_object) || (transforms && empty_array);
+}
+
+static inline bool femu_ps_sink_path(bool bigquery, bool storage, bool bigtable, bool transforms)
+  _ensures(return == (bigquery || storage || bigtable || transforms))
+{
+  return bigquery || storage || bigtable || transforms;
+}
+
 /* What an update path of a Subscription does, given its kind (femu_ps_subscription_field_kind): 0 admit it (mutable),
  * 1 refuse it as immutable, 2 refuse it as unsupported by the emulator, 3 refuse it as unknown. */
 static inline uint32_t femu_ps_subscription_path_verdict(uint32_t kind)

@@ -91,9 +91,12 @@ bool femu_ps_pb_validate_subscription_options(const femu_ps_pb_msg_t *sub, femu_
   static const char *const kUnsupported[9] = {
       "bigquery_config", "cloud_storage_config", "bigtable_config", "detached", "enable_exactly_once_delivery",
       "topic_message_retention_duration", "analytics_hub_subscription_info", "message_transforms", "tags"};
-  uint32_t present = (uint32_t)femu_ps_pb_has(sub, FEMU_PS_PB_SUBSCRIPTION__BIGQUERY_CONFIG) |
-                     (uint32_t)femu_ps_pb_has(sub, FEMU_PS_PB_SUBSCRIPTION__CLOUD_STORAGE_CONFIG) << 1 |
-                     (uint32_t)femu_ps_pb_has(sub, FEMU_PS_PB_SUBSCRIPTION__BIGTABLE_CONFIG) << 2 |
+  const femu_ps_pb_msg_t *bigquery = femu_ps_pb_sub(sub, FEMU_PS_PB_SUBSCRIPTION__BIGQUERY_CONFIG);
+  const femu_ps_pb_msg_t *storage = femu_ps_pb_sub(sub, FEMU_PS_PB_SUBSCRIPTION__CLOUD_STORAGE_CONFIG);
+  const femu_ps_pb_msg_t *bigtable = femu_ps_pb_sub(sub, FEMU_PS_PB_SUBSCRIPTION__BIGTABLE_CONFIG);
+  uint32_t present = (uint32_t)(bigquery && femu_ps_pb_encoded_len(bigquery) != 0U) |
+                     (uint32_t)(storage && femu_ps_pb_encoded_len(storage) != 0U) << 1 |
+                     (uint32_t)(bigtable && femu_ps_pb_encoded_len(bigtable) != 0U) << 2 |
                      (uint32_t)femu_ps_pb_bool(sub, FEMU_PS_PB_SUBSCRIPTION__DETACHED) << 3 |
                      (uint32_t)femu_ps_pb_bool(sub, FEMU_PS_PB_SUBSCRIPTION__ENABLE_EXACTLY_ONCE_DELIVERY) << 4 |
                      (uint32_t)femu_ps_pb_has(sub, FEMU_PS_PB_SUBSCRIPTION__TOPIC_MESSAGE_RETENTION_DURATION) << 5 |
@@ -114,6 +117,11 @@ bool femu_ps_pb_validate_subscription_update_path(femu_slice_t path, femu_ps_err
                       "' field in the Subscription is not mutable.");
   }
   if (verdict == 2U) {
+    /* The transport checks the value. An absent sink in a mask is a no-op. */
+    if (femu_ps_sink_path(femu_ps_word_bigquery_config(path.ptr, path.len),
+                          femu_ps_word_cloud_storage_config(path.ptr, path.len),
+                          femu_ps_word_bigtable_config(path.ptr, path.len),
+                          femu_ps_word_message_transforms(path.ptr, path.len))) return true;
     return fail_about(err, FEMU_PS_UNIMPLEMENTED, "updating ", path, " is not supported by the Pub/Sub emulator");
   }
   return fail_about(err, FEMU_PS_INVALID_ARGUMENT, "Invalid update_mask provided in the UpdateSubscriptionRequest: '",
