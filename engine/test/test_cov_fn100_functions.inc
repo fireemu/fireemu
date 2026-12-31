@@ -825,12 +825,12 @@ static void fn100_fn_cover_strict_manifest_sched(void) {
     fn100_fn_http(&srv, srv.bound_http_port, "GET", get_config, headers, "", fn100_fn_resp, sizeof(fn100_fn_resp));
     CHECK(strstr(fn100_fn_resp, ".cloudfunctions.net/beforeSignIn") && strstr(fn100_fn_resp, ".cloudfunctions.net/beforeCreate"));
     if (save) {
-      CHECK((strstr(fn100_fn_resp, "smsHook") != NULL) == (step == 5U));
+      CHECK(strstr(fn100_fn_resp, "smsHook") != NULL);
       fn100_fn_http(&srv, srv.bound_http_port, "POST", "/identitytoolkit.googleapis.com/v1/accounts:sendVerificationCode?key=demo",
                     headers, step == 3U ? "{\"phoneNumber\":\"+16505550101\"}" : "{\"phoneNumber\":\"+16505550102\"}",
                     fn100_fn_resp, sizeof(fn100_fn_resp));
       CHECK(strstr(fn100_fn_resp, "200 OK"));
-      CHECK((access(marker, F_OK) == 0) == (step == 5U));
+      CHECK(access(marker, F_OK) == 0);
     }
     CHECK(policy(srv.services.trigger_ctx, 1U, NULL, NULL) == expected_masks[step]);
     char status[64], message[256], response[256];

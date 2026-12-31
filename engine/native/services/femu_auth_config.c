@@ -2639,8 +2639,6 @@ static const femu_json_val_t *cfg_strict_blocking(const femu_services_t *svc, fe
       femu_slice_t region, name;
       const char *r = NULL, *f = NULL;
       const femu_json_val_t *uri = cj_get(cj_get(cj_get(stored, "triggers"), events[event]), "functionUri");
-      /* SMS dispatch requires an explicit API trigger, even after a GET/PATCH round trip. */
-      if (!uri && event == 3U) continue;
       if (live) {
         mask |= svc->on_auth_blocking_policy(svc->trigger_ctx, event, &r, &f);
         resolved |= r && f;
