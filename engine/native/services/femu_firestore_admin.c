@@ -3828,7 +3828,6 @@ static bool fsa_patch_field(fsa_ctx_t *c, const fsa_fields_t *f, const char *pat
   fsa_override_t **slot = fsa_override_slot(c->a, f, path), *patch = NULL;
   char duration[16] = "";
   uint64_t mono = fsa_mono_ns();
-  bool after_ancestor = false;
   if (enable_ttl) {
     if (fsa_eq("__name__", field)) return fsa_error(&c->r, "INVALID_ARGUMENT", "__name__ is the document name and can never hold a timestamp");
     for (size_t i = 0; i < tc->u.object_val.count; ++i) {
@@ -3885,7 +3884,7 @@ static bool fsa_patch_field(fsa_ctx_t *c, const fsa_fields_t *f, const char *pat
       }
       base.set.overrides = kept;
       base.set.override_count = kept_count;
-      after = fsa_modes(&base, path, &after_ancestor);
+      after = fsa_modes(&base, path, &ancestor);
     }
   }
   char seed[256], id[96], name[320];
@@ -3913,7 +3912,8 @@ static bool fsa_patch_field(fsa_ctx_t *c, const fsa_fields_t *f, const char *pat
       op.progress_at = b.len;
       femu_sbuf_puts(&b, "},\"done\":true,\"response\":{\"@type\":\"type.googleapis.com/google.firestore.admin.v1.Field\",\"name\":");
       fsa_field_name(&b, f, path, false);
-      if (index) fsa_index_config(&b, f, path, after, after_ancestor, NULL);
+      /* Production's settled LRO response omits usesAncestorConfig even on revert (recorded in FS-CONFIG-LIFECYCLE). */
+      if (index) fsa_index_config(&b, f, path, after, false, NULL);
       if (enable_ttl) fsa_ttl_json(&b, duration, true);
     } else femu_sbuf_puts(&b, ",\"state\":\"INITIALIZING\"");
     femu_sbuf_puts(&b, "}}");

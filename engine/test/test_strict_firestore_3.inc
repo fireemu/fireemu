@@ -2402,7 +2402,7 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_ttl_sweep(void) {
       snprintf(url, sizeof(url), "/v1/%s", operation);
       sf2_advance(&c, 1500000000LL);
       CHECK(sf2_admin(&c, "GET", url, "", "owner", "", &rb) == 200U);
-      CHECK(fsc_has(rb, "SUCCESSFUL") && fsc_has(rb, "usesAncestorConfig"));
+      CHECK(fsc_has(rb, "SUCCESSFUL") && !fsc_has(rb, "usesAncestorConfig"));
     }
     if (active && override && !both) {
       CHECK(sf2_admin(&c, "PATCH", path, "updateMask=ttlConfig", "owner", "{\"indexConfig\":null}", &rb) == 200U);
