@@ -2193,6 +2193,34 @@ static const char kPipelineStandardStrict[] =
     "Please switch to an Enterprise edition database to take advantage of such functionality.";
 
 size_t femu_services_grpc_error_headers(const char *path, uint32_t status, const char *message, femu_http_header_t headers[2]) {
+  /* Static google.rpc.Status trailers survive the transport's scratch-arena reset. */
+  if (message == kDmlNonlinear && status == FEMU_GRPC_INVALID_ARGUMENT) {
+    headers[0] = (femu_http_header_t){femu_slice_from_cstr("grpc-status-details-bin"), femu_slice_from_cstr(
+        "CAMSpglUaGUgbm9uLXRyYW5zYWN0aW9uYWwgRE1MIG9wZXJhdGlvbiB3YXMgcmVqZWN0ZWQgYmVjYXVzZSBpdCB3YXMgaW1wb3NzaWJsZSB0byBn"
+        "dWFyYW50ZWUgZG9jdW1lbnQtbGV2ZWwgYXRvbWljaXR5LgoKRmlyZXN0b3JlIGd1YXJhbnRlZXMgdGhhdCBhbGwgbm9uLXRyYW5zYWN0aW9uYWwg"
+        "d3JpdGVzIHRvIGEgZG9jdW1lbnQgYXJlIGFwcGxpZWQgYXRvbWljYWxseSBieSByZXF1aXJpbmcgdGhhdCBhbGwgZmllbGQgdHJhbnNmb3JtcyAo"
+        "ZS5nLiBhZGRfZmllbGRzKC4uLikpICYgZmlsdGVycyAoZS5nLiB3aGVyZSguLi4pKSByZWZlcmVuY2Ugb25seSBhIHNpbmdsZSBkb2N1bWVudCBh"
+        "dCBhIHRpbWUuIEZvciBleGFtcGxlIHRoZSBmb2xsb3dpbmcgaXMgc3VwcG9ydGVkIG91dHNpZGUgb2YgYSB0cmFuc2FjdGlvbjoKCiAgY29sbGVj"
+        "dGlvbl9ncm91cCgndXNlcnMnKQogICAgfCB3aGVyZSh4ID0gMSkKICAgIHwgd2hlcmUoeSAhPSAyKQogICAgfCBhZGRfZmllbGRzKGFkZCh6LCAx"
+        "KSBhcyB6KQogICAgfCB1cGRhdGUoYWRkKGEsIDEpIGFzIGEpCgpFdmVuIHRob3VnaCB0aGVyZSBhcmUgbXVsdGlwbGUgZGlmZmVyZW50IGZpZWxk"
+        "IHRyYW5zZm9ybWF0aW9ucyBhbmQgZmlsdGVycywgdGhleSBhbGwgY2FuIGJlIGFwcGxpZWQgdG8gYSBzaW5nbGUgZG9jdW1lbnQgYXQgb25lIHRp"
+        "bWUuIENvbnZlcnNlbHksIERNTCBvcGVyYXRpb25zIHRoYXQgaGF2ZSBwcmVjb25kaXRpb25zIGFjcm9zcyBtdWx0aXBsZSBkb2N1bWVudHMgY2Fu"
+        "bm90IGJlIHN1cHBvcnRlZCBvdXRzaWRlIG9mIGEgdHJhbnNhY3Rpb24gd2hpbGUgZW5zdXJpbmcgdGhpcyBkb2N1bWVudC1sZXZlbCBhdG9taWNp"
+        "dHkuIFRoZSBtb3N0IGNvbW1vbiB3YXkgdGhpcyBoYXBwZW5zIGlzIHdoZW4gYXR0ZW1wdGluZyB0byBwZXJmb3JtIGFuIGFnZ3JlZ2F0aW9uLCB1"
+        "bm5lc3QsIHVuaW9uLCBzZWFyY2gsIG9yIHN1YnF1ZXJ5IGFzIHBhcnQgb2YgdGhlIG5vbi10cmFuc2FjdGlvbmFsIERNTCBvcGVyYXRpb24uCgpU"
+        "byB3b3JrIGFyb3VuZCB0aGlzLCBlaXRoZXIgcmVmYWN0b3IgdGhlIERNTCBvcGVyYXRpb24gdG8gbm90IHJlcXVpcmUgdGhlc2Ugc3RhZ2VzLCBw"
+        "ZXJmb3JtIHRoZSBlbnRpcmUgRE1MIG9wZXJhdGlvbiB3aXRoaW4gYSB0cmFuc2FjdGlvbiwgb3IgdXNlIHRoZSAnYXRvbWljJyBzZXR0aW5nIHBy"
+        "b3ZpZGVkIGJ5IHRoZSBTREtzLhpuCih0eXBlLmdvb2dsZWFwaXMuY29tL2dvb2dsZS5ycGMuRXJyb3JJbmZvEkIKJk5PTl9UUkFOU0FDVElPTkFM"
+        "X0RNTF9OT1RfTElORUFSSVpBQkxFEhhmaXJlc3RvcmUuZ29vZ2xlYXBpcy5jb20")};
+    return 1U;
+  }
+  if (message == kReadAfterWrite && status == FEMU_GRPC_FAILED_PRECONDITION) {
+    headers[0] = (femu_http_header_t){femu_slice_from_cstr("grpc-status-details-bin"), femu_slice_from_cstr(
+        "CAkSQ0Nhbm5vdCBoYXZlIHJlYWRzIGFmdGVyIHRoZSBmaXJzdCB3cml0ZSBpbiBhIEZpcmVzdG9yZSB0cmFuc2FjdGlvbi4aZQoodHlwZS5nb29n"
+        "bGVhcGlzLmNvbS9nb29nbGUucnBjLkVycm9ySW5mbxI5Ch1SRUFEU19BRlRFUl9XUklURV9OT1RfQUxMT1dFRBIYZmlyZXN0b3JlLmdvb2dsZWFw"
+        "aXMuY29t")};
+    return 1U;
+  }
   bool cosine = message == kCosineZero;
   bool standard = message == kPipelineStandardEmulator;
   bool strict = message == kPipelineStandardStrict;

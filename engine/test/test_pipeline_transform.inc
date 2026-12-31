@@ -1,3 +1,4 @@
+#include "femu_fs_pipeline_dml_rules.h"
 #include "femu_fs_pipeline.h"
 #include "femu_config.h"
 
@@ -1835,7 +1836,22 @@ static bool fsc_pb_get(const uint8_t *, size_t, unsigned, size_t, const uint8_t 
 #define DML_SOURCE "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/src\"}]},"
 #define DML_TARGET "{\"name\":\"insert\",\"options\":{\"collection\":{\"referenceValue\":\"/dst\"}}}"
 #define DML_END "]}}}"
+static void sf3_qs_tx(char *out, size_t cap, const char *b64);
+
 static FEMU_TEST_NOINLINE void test_fs_pipeline_dml_profiles(void) {
+  for (unsigned flags = 0; flags < 8; ++flags) {
+    bool update = flags & 1, map = flags & 2, terminal = flags & 4;
+    for (size_t n = 0; n <= 2; ++n) {
+      bool valid = update ? n == 1 && map : n == 0;
+      CHECK(femu_dml_problem(update, n, map, terminal) == (!valid ? 1U : terminal ? 0U : 2U));
+      CHECK(femu_dml_diagnostic(update,map) == (update ? 1U : map ? 2U : 0U));
+      CHECK(femu_dml_masked(update,n) == (update && n > 0));
+      CHECK(femu_dml_reject(update,map,terminal) == (flags == 5));
+      CHECK(femu_dml_named(n) == (n != 0));
+      CHECK(femu_array_unwrap(n) == (n == 1));
+    }
+  }
+
   femu_cow_btree_t tree;
   femu_btree_init(&tree);
   femu_services_t svc;
@@ -1847,6 +1863,449 @@ static FEMU_TEST_NOINLINE void test_fs_pipeline_dml_profiles(void) {
   femu_slice_t body;
 #define DML_REQ(method,path,data) fsc_req(&svc, &arena, now, method, FSC_DOCS path, "", "owner", data, &body)
 #define DML_RUN(data) DML_REQ("POST",":executePipeline",data)
+#define V_FIELD(k) "{\"fieldReferenceValue\":\"" k "\"}"
+#define V_STAGE(op,arg) "{\"name\":\"" op "\",\"args\":[" arg "]}"
+#define V_MAP(fields) "{\"mapValue\":{\"fields\":{" fields "}}}"
+#define V_FN(op,args) "{\"functionValue\":" V_STAGE(op,args) "}"
+#define V_FILTER V_STAGE("where",V_FN("equal",V_FIELD("v") ",{\"stringValue\":\"a\"}")) ","
+#define V_UPDATE V_STAGE("update",V_MAP("\"updated\":{\"booleanValue\":true},\"score\":" V_FN("add",V_FIELD("score") ",{\"integerValue\":\"5\"}")))
+#define V_DELETE V_STAGE("delete","")
+#define V_SELECT V_STAGE("select",V_MAP("\"v\":" V_FIELD("v"))) ","
+#define V_JOIN(extra) V_STAGE("let",V_MAP("\"key\":" V_FIELD("v"))) "," \
+    V_STAGE("add_fields",V_MAP("\"orders\":" V_FN("array","{\"pipelineValue\":{\"stages\":[" \
+      V_STAGE("collection","{\"referenceValue\":\"/orders\"}") "," \
+      V_STAGE("where",V_FN("equal",V_FIELD("buyer") ",{\"variableReferenceValue\":\"key\"}")) "," \
+      V_STAGE("select",V_MAP("\"item\":" V_FIELD("item") extra)) "]}}")))
+#define V_UNNEST "," V_STAGE("unnest",V_FIELD("orders") "," V_FIELD("ord"))
+  CHECK(DML_REQ("PATCH","/src/a","{\"fields\":{\"score\":{\"integerValue\":\"10\"},\"v\":{\"stringValue\":\"a\"}}}") == 200);
+  CHECK(DML_REQ("PATCH","/src/b","{\"fields\":{\"v\":{\"stringValue\":\"b\"}}}") == 200);
+  CHECK(DML_REQ("PATCH","/orders/1","{\"fields\":{\"buyer\":{\"stringValue\":\"a\"},\"item\":{\"stringValue\":\"book\"},\"qty\":{\"integerValue\":\"2\"}}}") == 200);
+  CHECK(DML_REQ("PATCH","/orders/2","{\"fields\":{\"buyer\":{\"stringValue\":\"a\"},\"item\":{\"stringValue\":\"pen\"},\"qty\":{\"integerValue\":\"5\"}}}") == 200);
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  extern bool (*const femu_test_constant_operand)(const femu_json_val_t *, unsigned);
+  extern void femu_test_fail_pipeline_allocation(unsigned site);
+  const char *operands[] = {"{\"integerValue\":\"1\"}", "{\"pipelineValue\":{}}", V_FIELD("v"), "{\"variableReferenceValue\":\"key\"}"};
+  for (size_t i = 0; i < sizeof(operands)/sizeof(*operands); ++i) {
+    femu_json_val_t expr;
+    CHECK(femu_json_parse(femu_slice_from_cstr(operands[i]),&arena,&expr) == FEMU_JSON_OK);
+    CHECK(femu_test_constant_operand(&expr,32) == (i == 0));
+    CHECK(!femu_test_constant_operand(&expr,33));
+  }
+  /* A malformed two-argument array is never a subquery, even before validation. */
+  extern bool (*const femu_test_pipeline_literal)(const femu_json_val_t *, femu_arena_t *, femu_value_t *, bool *);
+  femu_json_val_t bad_array;
+  CHECK(femu_json_parse(femu_slice_from_cstr(V_FN("array","{\"pipelineValue\":{}},{\"integerValue\":\"1\"}")),&arena,&bad_array) == FEMU_JSON_OK);
+  femu_pipeline_env_t preflight = {.arena = &arena, .literal = femu_test_pipeline_literal};
+  femu_value_t result;
+  femu_slice_t key;
+  CHECK(femu_pipeline_write_row(&preflight,&(femu_fs_doc_t){0},&bad_array,NULL,&key,&result) == FEMU_SVC_ERR_INVALID_ARGUMENT);
+  femu_test_fail_pipeline_allocation(20);
+  CHECK(DML_RUN(DML_SOURCE V_JOIN("") DML_END) == 500);
+#endif
+  CHECK(DML_RUN(DML_SOURCE V_FILTER V_STAGE("add_fields",V_MAP(
+      "\"one\":" V_FN("array",V_FIELD("v")) ",\"single\":" V_FN("scalar","{\"pipelineValue\":{\"stages\":["
+      V_STAGE("collection","{\"referenceValue\":\"/orders\"}") "," V_STAGE("limit","{\"integerValue\":\"1\"}") ","
+      V_STAGE("select",V_MAP("\"buyer\":" V_FIELD("buyer"))) "]}}"))) DML_END) == 200);
+  CHECK(fsc_has(body,"\"one\":{\"arrayValue\":{\"values\":[{\"stringValue\":\"a\"}]}") &&
+        fsc_has(body,"\"single\":{\"stringValue\":\"a\"}"));
+  CHECK(DML_RUN(DML_SOURCE V_JOIN("") DML_END) == 200);
+  CHECK(fsc_has(body,"\"orders\":{\"arrayValue\":{}}") || fsc_has(body,"\"orders\":{\"arrayValue\":{\"values\":[]}}"));
+  CHECK(DML_RUN(DML_SOURCE V_JOIN("") V_UNNEST DML_END) == 200);
+  CHECK(fsc_has(body,"\"ord\":{\"stringValue\":\"book\"}") && fsc_has(body,"\"ord\":{\"stringValue\":\"pen\"}") && !fsc_has(body,"/src/b"));
+  CHECK(DML_RUN(DML_SOURCE V_JOIN(",\"qty\":" V_FIELD("qty")) V_UNNEST DML_END) == 200);
+  CHECK(fsc_has(body,"\"ord\":{\"mapValue\":{\"fields\":") && fsc_has(body,"\"qty\":{\"integerValue\":\"2\"}"));
+  static const struct { const char *request, *detail; } errors[] = {
+    {DML_SOURCE V_STAGE("join","") DML_END, "Unsupported stage: join"},
+    {DML_SOURCE V_STAGE("update","") DML_END, "takes [1..1] argument(s), received 0."},
+    {DML_SOURCE V_STAGE("update",V_MAP("") "," V_MAP("")) DML_END, "takes [1..1] argument(s), received 2."},
+    {DML_SOURCE V_STAGE("update",V_FIELD("v")) DML_END, "takes [1..1] argument(s), received 1."},
+    {DML_SOURCE V_STAGE("delete",V_FIELD("v")) DML_END, "INVALID_ARGUMENT"},
+    {DML_SOURCE V_UPDATE "," V_DELETE DML_END, "Only transforms are allowed in the middle of a pipeline."},
+    {DML_SOURCE V_DELETE "," V_UPDATE DML_END, "Only transforms are allowed in the middle of a pipeline."},
+    {DML_SOURCE V_SELECT V_UPDATE DML_END, "The 'select' stage must have a '__name__' field in a non-transactional DML context."},
+    {DML_SOURCE V_SELECT V_DELETE DML_END, "The 'select' stage must have a '__name__' field in a non-transactional DML context."}
+  };
+  for (size_t j = 0; j < sizeof(errors)/sizeof(*errors); ++j) {
+    CHECK(DML_RUN(errors[j].request) == 400);
+    CHECK(fsc_has(body,errors[j].detail));
+  }
+#define V_MODIFIED(n) fsc_has(body,"\"documents_modified\":{\"integerValue\":\"" n "\"}")
+  CHECK(DML_RUN(DML_SOURCE V_JOIN(",\"__name__\":" V_FIELD("__name__")) DML_END) == 200);
+  CHECK(fsc_has(body,"\"__name__\":{\"referenceValue\":\"projects/p1/databases/(default)/documents/orders/1\"}") &&
+        fsc_has(body,"\"__name__\":{\"referenceValue\":\"projects/p1/databases/(default)/documents/orders/2\"}") &&
+        fsc_has(body,"\"item\":{\"stringValue\":\"book\"}") && fsc_has(body,"\"item\":{\"stringValue\":\"pen\"}"));
+#define V_NONE V_STAGE("where","{\"booleanValue\":false}") ","
+  CHECK(DML_RUN(DML_SOURCE V_NONE V_SELECT V_DELETE DML_END) == 400 && fsc_has(body,"__name__"));
+  CHECK(DML_RUN(DML_SOURCE V_NONE V_SELECT V_UPDATE DML_END) == 400 && fsc_has(body,"__name__"));
+  CHECK(DML_RUN(DML_SOURCE V_NONE V_DELETE DML_END) == 200 && V_MODIFIED("0"));
+  CHECK(DML_RUN(DML_SOURCE V_NONE V_UPDATE DML_END) == 200 && V_MODIFIED("0"));
+  CHECK(DML_RUN(DML_SOURCE V_NONE V_STAGE("replace_with",V_FIELD("v")) "," V_DELETE DML_END) == 400);
+  CHECK(DML_RUN(DML_SOURCE V_STAGE("limit","{\"integerValue\":\"0\"}") "," V_SELECT V_UPDATE DML_END) == 400);
+  CHECK(DML_RUN("{\"structuredPipeline\":{\"pipeline\":{\"stages\":[" V_STAGE("collection","{\"referenceValue\":\"/empty\"}") "," V_SELECT V_DELETE DML_END) == 400 && fsc_has(body,"__name__"));
+  CHECK(DML_REQ("PATCH","/conflict/doc","{\"fields\":{\"v\":{\"integerValue\":\"1\"}}}") == 200);
+  CHECK(DML_REQ("GET","/conflict/doc","") == 200);
+  uint8_t before_conflict[512];
+  size_t before_conflict_len = body.len;
+  CHECK(before_conflict_len <= sizeof(before_conflict));
+  memcpy(before_conflict,body.ptr,before_conflict_len);
+  for (unsigned variant = 0; variant < 8; ++variant) {
+    const char *source = variant & 1U ? "/empty" : "/conflict";
+    const char *key = variant & 2U ? "`a`" : "a.b";
+    if (variant & 4U) {
+      uint8_t val[64], entry[32], map[48], stage[96], pipeline[160], wrapped[180], pb[256], *frame = NULL;
+      size_t sn = m5_pb_cstr(stage,1,"collection"), vn = m5_pb_cstr(val,5,source);
+      sn += m5_pb_bytes(stage+sn,2,val,vn);
+      size_t pn = m5_pb_bytes(pipeline,1,stage,sn), mn = 0;
+      for (unsigned j = 0; j < 2; ++j) {
+        size_t en = m5_pb_cstr(entry,1,j ? key : "a");
+        vn = m5_pb_varint_field(val,2,j ? 7 : 5);
+        en += m5_pb_bytes(entry+en,2,val,vn);
+        mn += m5_pb_bytes(map+mn,1,entry,en);
+      }
+      sn = m5_pb_cstr(stage,1,"update");
+      vn = m5_pb_bytes(val,6,map,mn);
+      sn += m5_pb_bytes(stage+sn,2,val,vn);
+      pn += m5_pb_bytes(pipeline+pn,1,stage,sn);
+      size_t wn = m5_pb_bytes(wrapped,1,pipeline,pn), rn = m5_pb_cstr(pb,1,"projects/p1/databases/(default)");
+      rn += m5_pb_bytes(pb+rn,2,wrapped,wn);
+      const char *message = NULL;
+      uint32_t status = 99;
+      size_t len = 0;
+      bool mutated = false;
+      CHECK(femu_services_dispatch_grpc_framed(&svc,femu_slice_from_cstr("/google.firestore.v1.Firestore/ExecutePipeline"),
+          femu_slice_from_cstr("Bearer owner"),femu_slice_from_bytes(pb,rn),now,&arena,&status,&message,&frame,&len,&mutated));
+      CHECK(status == FEMU_GRPC_INVALID_ARGUMENT && !mutated && !frame);
+      free(frame);
+    } else {
+      char request[512];
+      snprintf(request,sizeof(request),"{\"structuredPipeline\":{\"pipeline\":{\"stages\":["
+          V_STAGE("collection","{\"referenceValue\":\"%s\"}") ","
+          V_STAGE("update",V_MAP("\"a\":{\"integerValue\":\"5\"},\"%s\":{\"integerValue\":\"7\"}")) DML_END,source,key);
+      CHECK(DML_RUN(request) == 400 && fsc_has(body,"INVALID_ARGUMENT"));
+    }
+    CHECK(DML_REQ("GET","/conflict/doc","") == 200 && body.len == before_conflict_len && !memcmp(body.ptr,before_conflict,before_conflict_len));
+  }
+  for (unsigned variant = 0; variant < 12; ++variant) {
+    bool update = variant & 1U, limit = variant & 2U, lost = variant < 8;
+    const char *field = variant < 4 ? "__name__" : lost ? "`__name__`" : "v";
+    char request[768];
+    snprintf(request,sizeof(request),"%s" V_STAGE("remove_fields",V_FIELD("score") "," V_FIELD("%s")) ",%s" DML_END,
+        limit ? "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[" V_STAGE("collection","{\"referenceValue\":\"/empty\"}") "," V_STAGE("limit","{\"integerValue\":\"0\"}") "," :
+        DML_SOURCE V_NONE,field,update ? V_STAGE("update",V_MAP("")) : V_DELETE);
+    CHECK(DML_RUN(request) == (lost ? 400 : 200));
+    CHECK(lost ? fsc_has(body,"__name__") : V_MODIFIED("0"));
+    uint8_t val[64], stage[128], pipeline[384], wrapped[400], pb[512], *frame = NULL;
+    size_t sn = m5_pb_cstr(stage,1,"collection"), vn = m5_pb_cstr(val,5,limit ? "/empty" : "/src");
+    sn += m5_pb_bytes(stage+sn,2,val,vn);
+    size_t pn = m5_pb_bytes(pipeline,1,stage,sn);
+    sn = m5_pb_cstr(stage,1,limit ? "limit" : "where");
+    vn = m5_pb_varint_field(val,limit ? 2 : 1,0);
+    sn += m5_pb_bytes(stage+sn,2,val,vn);
+    pn += m5_pb_bytes(pipeline+pn,1,stage,sn);
+    sn = m5_pb_cstr(stage,1,"remove_fields");
+    vn = m5_pb_cstr(val,19,field);
+    sn += m5_pb_bytes(stage+sn,2,val,vn);
+    pn += m5_pb_bytes(pipeline+pn,1,stage,sn);
+    sn = m5_pb_cstr(stage,1,update ? "update" : "delete");
+    if (update) {
+      vn = m5_pb_bytes(val,6,stage,0);
+      sn += m5_pb_bytes(stage+sn,2,val,vn);
+    }
+    pn += m5_pb_bytes(pipeline+pn,1,stage,sn);
+    size_t wn = m5_pb_bytes(wrapped,1,pipeline,pn), rn = m5_pb_cstr(pb,1,"projects/p1/databases/(default)");
+    rn += m5_pb_bytes(pb+rn,2,wrapped,wn);
+    const char *message = NULL;
+    uint32_t status = 99;
+    size_t len = 0;
+    bool mutated = false;
+    CHECK(femu_services_dispatch_grpc_framed(&svc,femu_slice_from_cstr("/google.firestore.v1.Firestore/ExecutePipeline"),
+        femu_slice_from_cstr("Bearer owner"),femu_slice_from_bytes(pb,rn),now,&arena,&status,&message,&frame,&len,&mutated));
+    CHECK(status == (lost ? FEMU_GRPC_INVALID_ARGUMENT : 0U));
+    if (lost) CHECK(!frame && message && strstr(message,"__name__"));
+    else {
+      const char zero[] = "documents_modified\x12\x02\x10\x00";
+      size_t j = 0;
+      while (j + sizeof(zero)-1 <= len && memcmp(frame+j,zero,sizeof(zero)-1)) ++j;
+      CHECK(j + sizeof(zero)-1 <= len);
+    }
+    free(frame);
+  }
+#undef V_NONE
+#define V_LET_UPDATE V_STAGE("let",V_MAP("\"x\":" V_FIELD("score"))) "," \
+    V_STAGE("update",V_MAP("\"copy\":{\"variableReferenceValue\":\"x\"}"))
+  CHECK(DML_RUN(DML_SOURCE V_FILTER V_LET_UPDATE DML_END) == 200 && V_MODIFIED("1"));
+  CHECK(DML_REQ("GET","/src/a","") == 200 && fsc_has(body,"\"copy\":{\"integerValue\":\"10\"}"));
+  CHECK(DML_RUN(DML_SOURCE V_FILTER V_UPDATE DML_END) == 200 && V_MODIFIED("1"));
+  CHECK(DML_REQ("GET","/src/a","") == 200 && fsc_has(body,"\"integerValue\":\"15\"") && fsc_has(body,"\"booleanValue\":true") && fsc_has(body,"\"stringValue\":\"a\""));
+  CHECK(DML_REQ("GET","/src/b","") == 200 && !fsc_has(body,"updated"));
+  CHECK(DML_REQ("PATCH","/src/c","{\"fields\":{\"v\":{\"stringValue\":\"a\"}}}") == 200);
+  CHECK(DML_RUN(DML_SOURCE V_FILTER V_DELETE DML_END) == 200 && V_MODIFIED("2"));
+  CHECK(DML_REQ("GET","/src/a","") == 404 && DML_REQ("GET","/src/c","") == 404);
+  CHECK(DML_REQ("GET","/src/b","") == 200 && fsc_has(body,"\"stringValue\":\"b\""));
+  CHECK(DML_RUN(DML_SOURCE V_FILTER V_DELETE DML_END) == 200 && V_MODIFIED("0"));
+  CHECK(DML_RUN(DML_SOURCE V_FILTER V_UPDATE DML_END) == 200 && V_MODIFIED("0"));
+  CHECK(DML_REQ("PATCH","/src/a","{\"fields\":{\"v\":{\"stringValue\":\"a\"}}}") == 200);
+  svc.profile.kind = FEMU_PROFILE_STRICT;
+#define E_SOURCE "{\"structuredPipeline\":{\"pipeline\":{\"stages\":[{\"name\":\"collection\",\"args\":[{\"referenceValue\":\"/followup\"}]},"
+#define E_EMPTY V_STAGE("update",V_MAP(""))
+#define E_EXPAND V_STAGE("unnest",V_FIELD("items") "," V_FIELD("item")) ","
+#define E_UPDATE V_STAGE("update",V_MAP("\"v\":{\"integerValue\":\"99\"}"))
+  CHECK(DML_REQ("PATCH","/followup/d2","{\"fields\":{\"score\":{\"integerValue\":\"42\"},\"v\":{\"integerValue\":\"10\"},\"keep\":{\"stringValue\":\"ok\"},\"drop\":{\"booleanValue\":true},\"items\":{\"arrayValue\":{\"values\":[{\"integerValue\":\"1\"}]}},\"nested\":" V_MAP("\"b\":{\"integerValue\":\"1\"},\"c\":{\"integerValue\":\"2\"}") "}}") == 200);
+  CHECK(DML_RUN(E_SOURCE V_STAGE("where",V_FN("equal",V_FIELD("v") ",{\"integerValue\":\"10\"}")) ","
+      V_STAGE("add_fields",V_MAP("\"newNull\":{\"nullValue\":null}")) "," V_STAGE("remove_fields",V_FIELD("drop")) "," E_EMPTY DML_END) == 200);
+  CHECK(DML_REQ("GET","/followup/d2","") == 200 && fsc_has(body,"\"newNull\":{\"nullValue\":null}") && !fsc_has(body,"\"drop\""));
+  CHECK(DML_RUN(E_SOURCE V_STAGE("update",V_MAP("\"nested.b\":{\"integerValue\":\"99\"},\"a.b.c\":{\"integerValue\":\"7\"}")) DML_END) == 200);
+  CHECK(DML_REQ("GET","/followup/d2","") == 200 && fsc_has(body,"\"b\":{\"integerValue\":\"99\"}") && fsc_has(body,"\"c\":{\"integerValue\":\"2\"}") &&
+        fsc_has(body,"\"c\":{\"integerValue\":\"7\"}") && !fsc_has(body,"nested.b") && fsc_has(body,"\"keep\":{\"stringValue\":\"ok\"}"));
+  CHECK(DML_RUN(E_SOURCE V_STAGE("select",V_MAP("\"__name__\":" V_FIELD("__name__"))) ","
+      V_STAGE("update",V_MAP("\"mark\":{\"booleanValue\":true}")) DML_END) == 200);
+  CHECK(DML_REQ("GET","/followup/d2","") == 200 && fsc_has(body,"\"keep\":{\"stringValue\":\"ok\"}") && fsc_has(body,"\"mark\""));
+  CHECK(DML_RUN(E_SOURCE V_JOIN("") "," V_STAGE("limit","{\"integerValue\":\"-1\"}") "," V_DELETE DML_END) >= 400 &&
+        fsc_has(body,"cannot have a negative value") && !fsc_has(body,"NON_TRANSACTIONAL_DML_NOT_LINEARIZABLE"));
+  const char *timed[] = {E_SOURCE E_EXPAND E_UPDATE DML_END, E_SOURCE E_EXPAND V_DELETE DML_END,
+                         E_SOURCE E_UPDATE DML_END, E_SOURCE V_DELETE DML_END};
+  for (size_t i = 0; i < sizeof(timed)/sizeof(*timed); ++i) {
+    char request[1024];
+    snprintf(request,sizeof(request),"{\"readTime\":\"2026-08-29T12:01:00Z\",%s",timed[i]+1);
+    CHECK(DML_RUN(request) == 400 && fsc_has(body,"INVALID_ARGUMENT"));
+  }
+  const char *blocked[] = {
+      E_SOURCE V_STAGE("update",V_MAP("\"copy\":" V_FN("array","{\"pipelineValue\":{\"stages\":["
+          V_STAGE("collection","{\"referenceValue\":\"/orders\"}") "," V_STAGE("select",V_MAP("\"item\":" V_FIELD("item"))) "]}}"))) DML_END,
+      E_SOURCE V_STAGE("search","") "," V_DELETE DML_END,
+      E_SOURCE V_STAGE("subquery","") "," E_EMPTY DML_END,E_SOURCE E_EXPAND E_UPDATE DML_END,E_SOURCE E_EXPAND V_DELETE DML_END,
+      E_SOURCE V_JOIN("") "," E_EMPTY DML_END,E_SOURCE V_STAGE("aggregate","") "," V_DELETE DML_END,
+      E_SOURCE V_STAGE("union","") "," E_EMPTY DML_END,E_SOURCE V_STAGE("distinct","") "," V_DELETE DML_END};
+  for (size_t i = 0; i < sizeof(blocked)/sizeof(*blocked); ++i) {
+    CHECK(DML_RUN(blocked[i]) == 400 && fsc_has(body,"NON_TRANSACTIONAL_DML_NOT_LINEARIZABLE") && fsc_has(body,"INVALID_ARGUMENT"));
+  }
+  for (unsigned mode = 0; mode < 4; ++mode) {
+    CHECK(DML_REQ("POST",":beginTransaction","{}") == 200);
+    femu_json_val_t begun;
+    CHECK(femu_json_parse(body,&arena,&begun) == FEMU_JSON_OK);
+    const femu_json_val_t *id = femu_json_object_get(&begun,femu_slice_from_cstr("transaction"));
+    CHECK(id && id->kind == FEMU_JSON_STRING && id->u.str_val.len < 128);
+    char token[160], request[1024];
+    snprintf(token,sizeof(token),"\"transaction\":\"%.*s\"",(int)id->u.str_val.len,(const char *)id->u.str_val.ptr);
+    char query[512], raw[128];
+    snprintf(raw,sizeof(raw),"%.*s",(int)id->u.str_val.len,(const char *)id->u.str_val.ptr);
+    sf3_qs_tx(query,sizeof(query),raw);
+    femu_slice_t tx_bytes;
+    CHECK(femu_base64_std_decode(id->u.str_val,&arena,&tx_bytes) == FEMU_CRYPTO_OK);
+    const char *write = mode == 0 ? E_SOURCE V_LET_UPDATE DML_END : mode == 2 ?
+        E_SOURCE E_EXPAND V_STAGE("let",V_MAP("\"x\":" V_FIELD("score"))) ","
+        V_STAGE("update",V_MAP("\"copy\":{\"variableReferenceValue\":\"x\"},\"v\":{\"integerValue\":\"99\"}")) DML_END : E_SOURCE V_DELETE DML_END;
+    snprintf(request,sizeof(request),"{%s,%s",token,write+1);
+    CHECK(DML_RUN(request) == 200 && V_MODIFIED("1"));
+    if (!mode) {
+      const char *rpc = "/google.firestore.v1.Firestore/ExecutePipeline";
+      for (unsigned scenario = 0; scenario < 4; ++scenario) {
+        uint8_t value[64], stage[128], pipeline[256], wrapped[300], pb[400], *frame = NULL;
+        size_t sn = m5_pb_cstr(stage,1,"collection"), vn = m5_pb_cstr(value,5,"/followup");
+        sn += m5_pb_bytes(stage+sn,2,value,vn);
+        size_t pn = m5_pb_bytes(pipeline,1,stage,sn);
+        if (scenario) {
+          sn = m5_pb_cstr(stage,1,"unnest");
+          vn = m5_pb_cstr(value,19,"items");
+          sn += m5_pb_bytes(stage+sn,2,value,vn);
+          vn = m5_pb_cstr(value,19,"item");
+          sn += m5_pb_bytes(stage+sn,2,value,vn);
+          pn += m5_pb_bytes(pipeline+pn,1,stage,sn);
+          sn = m5_pb_cstr(stage,1,scenario == 3 ? "delete" : "update");
+          if (scenario != 3) {
+            vn = m5_pb_bytes(value,6,stage,0);
+            sn += m5_pb_bytes(stage+sn,2,value,vn);
+          }
+          pn += m5_pb_bytes(pipeline+pn,1,stage,sn);
+        }
+        size_t wn = m5_pb_bytes(wrapped,1,pipeline,pn), rn = m5_pb_cstr(pb,1,"projects/p1/databases/(default)");
+        rn += m5_pb_bytes(pb+rn,2,wrapped,wn);
+        if (!scenario) rn += m5_pb_bytes(pb+rn,5,tx_bytes.ptr,tx_bytes.len);
+        if (scenario >= 2) {
+          vn = m5_pb_varint_field(value,1,FEMU_DEFAULT_CLOCK_START_UNIX_SECS);
+          rn += m5_pb_bytes(pb+rn,7,value,vn);
+        }
+        const char *message = NULL;
+        uint32_t status = 0;
+        size_t len = 0;
+        bool mutated = false;
+        CHECK(femu_services_dispatch_grpc_framed(&svc,femu_slice_from_cstr(rpc),femu_slice_from_cstr("Bearer owner"),
+            femu_slice_from_bytes(pb,rn),now,&arena,&status,&message,&frame,&len,&mutated));
+        CHECK(!frame && status == (scenario ? FEMU_GRPC_INVALID_ARGUMENT : FEMU_GRPC_FAILED_PRECONDITION));
+        if (scenario < 2) {
+          femu_http_header_t headers[2];
+          CHECK(femu_services_grpc_error_headers(rpc,status,message,headers) >= 1);
+          CHECK(fsc_is(headers[0].name,"grpc-status-details-bin"));
+          uint8_t b64[4096];
+          size_t n = headers[0].value.len;
+          CHECK(n <= sizeof(b64)-3);
+          memcpy(b64,headers[0].value.ptr,n);
+          while (n % 4) b64[n++] = '=';
+          femu_slice_t decoded;
+          CHECK(femu_base64_std_decode(femu_slice_from_bytes(b64,n),&arena,&decoded) == FEMU_CRYPTO_OK);
+          CHECK(fsc_has(decoded,"type.googleapis.com/google.rpc.ErrorInfo") && fsc_has(decoded,message));
+          CHECK(fsc_has(decoded,scenario ? "NON_TRANSACTIONAL_DML_NOT_LINEARIZABLE" : "READS_AFTER_WRITE_NOT_ALLOWED"));
+        }
+      }
+    }
+    femu_arena_reset_state(&arena);
+    CHECK(DML_REQ("GET","/followup/d2","") == 200 && fsc_has(body,"\"v\":{\"integerValue\":\"10\"}"));
+    snprintf(request,sizeof(request),"{%s,%s",token,&(E_SOURCE V_SELECT V_STAGE("limit","{\"integerValue\":\"1\"}") DML_END)[1]);
+    CHECK(DML_RUN(request) == 400 && fsc_has(body,"READS_AFTER_WRITE_NOT_ALLOWED") && fsc_has(body,"FAILED_PRECONDITION"));
+    CHECK(fsc_req(&svc,&arena,now,"GET",FSC_DOCS "/followup/d2",query,"owner",NULL,&body) == 400 && fsc_has(body,"READS_AFTER_WRITE_NOT_ALLOWED"));
+    snprintf(request,sizeof(request),"{%s,\"documents\":[\"projects/p1/databases/(default)/documents/followup/d2\"]}",token);
+    CHECK(DML_REQ("POST",":batchGet",request) == 400 && fsc_has(body,"READS_AFTER_WRITE_NOT_ALLOWED"));
+    snprintf(request,sizeof(request),"{%s,\"structuredQuery\":{\"from\":[{\"collectionId\":\"followup\"}]}}",token);
+    CHECK(DML_REQ("POST",":runQuery",request) == 400 && fsc_has(body,"READS_AFTER_WRITE_NOT_ALLOWED"));
+    snprintf(request,sizeof(request),"{%s}",token);
+    CHECK((mode < 2 ? DML_REQ("POST",":rollback",request) : DML_REQ("POST",":commit",request)) == 200);
+    CHECK(DML_REQ("GET","/followup/d2","") == (mode == 3 ? 404 : 200));
+    if (mode < 3) CHECK(fsc_has(body,mode == 2 ? "\"v\":{\"integerValue\":\"99\"}" : "\"v\":{\"integerValue\":\"10\"}"));
+    if (mode == 2) CHECK(fsc_has(body,"\"copy\":{\"integerValue\":\"42\"}"));
+    if (mode == 2) CHECK(DML_REQ("PATCH","/followup/d2","{\"fields\":{\"v\":{\"integerValue\":\"10\"}}}") == 200);
+  }
+  CHECK(DML_REQ("PATCH","/followup/d2","{\"fields\":{\"discard\":{\"booleanValue\":true},\"nested\":" V_MAP("\"x\":{\"integerValue\":\"7\"}") "}}") == 200);
+  femu_json_val_t original, replaced;
+  CHECK(femu_json_parse(body,&arena,&original) == FEMU_JSON_OK);
+  CHECK(DML_RUN(E_SOURCE V_STAGE("replace_with",V_FIELD("nested")) ","
+      V_STAGE("update",V_MAP("\"created\":" V_FIELD("__create_time__") ",\"changed\":" V_FIELD("__update_time__"))) DML_END) == 200);
+  CHECK(DML_REQ("GET","/followup/d2","") == 200 && femu_json_parse(body,&arena,&replaced) == FEMU_JSON_OK);
+  const femu_json_val_t *copied = femu_json_object_get(&replaced,femu_slice_from_cstr("fields"));
+  for (unsigned i = 0; i < 2; ++i) {
+    const femu_json_val_t *stamp = femu_json_object_get(&original,femu_slice_from_cstr(i ? "updateTime" : "createTime"));
+    const femu_json_val_t *field = femu_json_object_get(copied,femu_slice_from_cstr(i ? "changed" : "created"));
+    const femu_json_val_t *value = femu_json_object_get(field,femu_slice_from_cstr("timestampValue"));
+    CHECK(stamp && value && stamp->kind == FEMU_JSON_STRING && value->kind == FEMU_JSON_STRING &&
+          femu_slice_eq(stamp->u.str_val,value->u.str_val));
+  }
+  CHECK(DML_RUN(E_SOURCE V_STAGE("replace_with",V_FIELD("nested")) "," E_EMPTY DML_END) == 200 && V_MODIFIED("1"));
+  CHECK(DML_REQ("GET","/followup/d2","") == 200 && fsc_has(body,"\"x\":{\"integerValue\":\"7\"}") && !fsc_has(body,"\"nested\"") && !fsc_has(body,"\"discard\""));
+  CHECK(DML_REQ("DELETE","/followup/d2","") == 200);
+  for (unsigned branch = 0; branch < 2; ++branch) {
+    CHECK(DML_REQ("PATCH","/followup/a","{\"fields\":{\"items\":{\"arrayValue\":{\"values\":[{\"integerValue\":\"1\"},{\"integerValue\":\"2\"}]}}}}") == 200);
+    if (branch) CHECK(DML_REQ("PATCH","/followup/b","{\"fields\":{}}") == 200);
+    CHECK(DML_REQ("POST",":beginTransaction","{}") == 200);
+    femu_json_val_t begun;
+    CHECK(femu_json_parse(body,&arena,&begun) == FEMU_JSON_OK);
+    const femu_json_val_t *id = femu_json_object_get(&begun,femu_slice_from_cstr("transaction"));
+    CHECK(id && id->kind == FEMU_JSON_STRING && id->u.str_val.len < 128);
+    char token[160], request[1024];
+    snprintf(token,sizeof(token),"\"transaction\":\"%.*s\"",(int)id->u.str_val.len,(const char *)id->u.str_val.ptr);
+    const char *grouped = branch ? E_SOURCE V_STAGE("distinct",V_MAP("\"v\":" V_FIELD("v"))) "," V_STAGE("limit","{\"integerValue\":\"0\"}") "," E_EMPTY DML_END :
+        E_SOURCE V_STAGE("aggregate",V_MAP("\"n\":" V_FN("count","")) "," V_MAP("")) "," V_STAGE("limit","{\"integerValue\":\"0\"}") "," V_DELETE DML_END;
+    snprintf(request,sizeof(request),"{%s,%s",token,grouped+1);
+    CHECK(DML_RUN(request) == 400 && fsc_has(body,"__name__"));
+    const char *write = branch ? E_SOURCE V_STAGE("union","{\"pipelineValue\":{\"stages\":[" V_STAGE("collection","{\"referenceValue\":\"/followup\"}") "]}}") "," V_DELETE DML_END :
+        E_SOURCE E_EXPAND V_DELETE DML_END;
+    snprintf(request,sizeof(request),"{%s,%s",token,write+1);
+    CHECK(DML_RUN(request) == 200 && (branch ? V_MODIFIED("2") : V_MODIFIED("1")));
+    CHECK(DML_REQ("GET","/followup/a","") == 200);
+    snprintf(request,sizeof(request),"{%s}",token);
+    CHECK(DML_REQ("POST",":commit",request) == 200);
+    CHECK(DML_REQ("GET","/followup/a","") == 404);
+    if (branch) CHECK(DML_REQ("GET","/followup/b","") == 404);
+  }
+#undef V_LET_UPDATE
+#undef E_SOURCE
+#undef E_UPDATE
+#undef E_EMPTY
+#undef E_EXPAND
+  /* Drop the request arena before commit to exercise transaction-owned mask paths. */
+  {
+    CHECK(DML_REQ("POST",":beginTransaction","{}") == 200);
+    femu_json_val_t begun;
+    CHECK(femu_json_parse(body,&arena,&begun) == FEMU_JSON_OK);
+    const femu_json_val_t *id = femu_json_object_get(&begun,femu_slice_from_cstr("transaction"));
+    CHECK(id && id->kind == FEMU_JSON_STRING && id->u.str_val.len < 128);
+    char token[160], request[512];
+    snprintf(token,sizeof(token),"\"transaction\":\"%.*s\"",(int)id->u.str_val.len,(const char *)id->u.str_val.ptr);
+    snprintf(request,sizeof(request),"{%s,%s",token,&(DML_SOURCE V_STAGE("update",V_MAP("\"mark\":{\"booleanValue\":true}")) DML_END)[1]);
+    CHECK(DML_RUN(request) == 200 && V_MODIFIED("2"));
+    femu_arena_reset_state(&arena);
+    CHECK(DML_REQ("GET","/src/a","") == 200 && !fsc_has(body,"\"mark\""));
+    snprintf(request,sizeof(request),"{%s}",token);
+    CHECK(DML_REQ("POST",":commit",request) == 200);
+    CHECK(DML_REQ("GET","/src/b","") == 200 && fsc_has(body,"\"mark\"") && fsc_has(body,"\"stringValue\":\"b\""));
+  }
+  /* Encode the same correlation and both writes on the ExecutePipeline wire. */
+  for (unsigned operation = 0; operation < 3; ++operation) {
+    uint8_t val[512], entry[512], map[512], stage[512], fn[512], inner[512], pipeline[1024], wrapped[1100], pb[1200];
+    size_t sn = m5_pb_cstr(stage,1,"collection"), vn = m5_pb_cstr(val,5,"/src");
+    sn += m5_pb_bytes(stage+sn,2,val,vn);
+    size_t pn = m5_pb_bytes(pipeline,1,stage,sn);
+#define V_PB_MAP(name,key) do { \
+      size_t en = m5_pb_cstr(entry,1,key); \
+      en += m5_pb_bytes(entry+en,2,val,vn); \
+      size_t mn = m5_pb_bytes(map,1,entry,en); \
+      vn = m5_pb_bytes(val,6,map,mn); \
+      sn = m5_pb_cstr(stage,1,name); \
+      sn += m5_pb_bytes(stage+sn,2,val,vn); \
+    } while (0)
+    if (!operation) {
+      vn = m5_pb_cstr(val,19,"v");
+      V_PB_MAP("let","key");
+      pn += m5_pb_bytes(pipeline+pn,1,stage,sn);
+      sn = m5_pb_cstr(stage,1,"collection");
+      vn = m5_pb_cstr(val,5,"/orders");
+      sn += m5_pb_bytes(stage+sn,2,val,vn);
+      size_t in = m5_pb_bytes(inner,1,stage,sn);
+      size_t fnn = m5_pb_cstr(fn,1,"equal");
+      vn = m5_pb_cstr(val,19,"buyer");
+      fnn += m5_pb_bytes(fn+fnn,2,val,vn);
+      vn = m5_pb_cstr(val,22,"key");
+      fnn += m5_pb_bytes(fn+fnn,2,val,vn);
+      vn = m5_pb_bytes(val,20,fn,fnn);
+      sn = m5_pb_cstr(stage,1,"where");
+      sn += m5_pb_bytes(stage+sn,2,val,vn);
+      in += m5_pb_bytes(inner+in,1,stage,sn);
+      vn = m5_pb_cstr(val,19,"item");
+      V_PB_MAP("select","item");
+      in += m5_pb_bytes(inner+in,1,stage,sn);
+      vn = m5_pb_bytes(val,21,inner,in);
+      fnn = m5_pb_cstr(fn,1,"array");
+      fnn += m5_pb_bytes(fn+fnn,2,val,vn);
+      vn = m5_pb_bytes(val,20,fn,fnn);
+      V_PB_MAP("select","orders");
+      pn += m5_pb_bytes(pipeline+pn,1,stage,sn);
+      sn = m5_pb_cstr(stage,1,"unnest");
+      vn = m5_pb_cstr(val,19,"orders");
+      sn += m5_pb_bytes(stage+sn,2,val,vn);
+      vn = m5_pb_cstr(val,19,"ord");
+      sn += m5_pb_bytes(stage+sn,2,val,vn);
+    } else if (operation == 1) {
+      vn = m5_pb_cstr(val,19,"v");
+      V_PB_MAP("update","copy");
+    } else sn = m5_pb_cstr(stage,1,"delete");
+#undef V_PB_MAP
+    pn += m5_pb_bytes(pipeline+pn,1,stage,sn);
+    size_t wn = m5_pb_bytes(wrapped,1,pipeline,pn), rn = m5_pb_cstr(pb,1,"projects/p1/databases/(default)");
+    rn += m5_pb_bytes(pb+rn,2,wrapped,wn);
+    const char *message = NULL;
+    uint32_t status = 99;
+    size_t len = 0;
+    bool mutated = false;
+    uint8_t *frame = NULL;
+    CHECK(femu_services_dispatch_grpc_framed(&svc,femu_slice_from_cstr("/google.firestore.v1.Firestore/ExecutePipeline"),
+        femu_slice_from_cstr("Bearer owner"),femu_slice_from_bytes(pb,rn),now,&arena,&status,&message,&frame,&len,&mutated));
+    CHECK(!status && len > 5);
+    femu_slice_t reply = femu_slice_from_bytes(frame,len);
+    if (!operation) CHECK(fsc_has(reply,"book") && fsc_has(reply,"pen") && fsc_has(reply,"ord"));
+    else CHECK(fsc_has(reply,"documents_modified\x12\x02\x10\x02"));
+    free(frame);
+    if (operation == 1) CHECK(DML_REQ("GET","/src/b","") == 200 && fsc_has(body,"\"copy\":{\"stringValue\":\"b\"}"));
+    if (operation == 2) CHECK(DML_REQ("GET","/src/b","") == 404);
+  }
+#undef V_MODIFIED
+#undef V_UNNEST
+#undef V_JOIN
+#undef V_SELECT
+#undef V_DELETE
+#undef V_UPDATE
+#undef V_FILTER
+#undef V_FN
+#undef V_MAP
+#undef V_STAGE
+#undef V_FIELD
   CHECK(DML_REQ("PATCH","/src/a","{\"fields\":{\"v\":{\"stringValue\":\"a\"}}}") == 200);
   CHECK(DML_REQ("PATCH","/src/b","{\"fields\":{\"v\":{\"stringValue\":\"b\"}}}") == 200);
   char req[1024];
@@ -2245,6 +2704,35 @@ static FEMU_TEST_NOINLINE void test_fs_pipeline_dml(void) {
         CHECK(!status && framed && len > 5);
         free(framed);
       }
+      for (unsigned del = 0; del < 2; ++del) {
+        const char *write = del ? DML_SOURCE "{\"name\":\"delete\"}" DML_END :
+            DML_SOURCE "{\"name\":\"update\",\"args\":[{\"mapValue\":{}}]}" DML_END;
+        for (unsigned allow = 0; allow < 2; ++allow) {
+          char rules[256];
+          snprintf(rules,sizeof(rules),"rules_version = '2'; service cloud.firestore { match /databases/{db}/documents {"
+              " match /src/{id} { allow read: if true; allow %s: if %s; } } }",del ? "delete" : "update",allow ? "true" : "false");
+          CHECK(femu_services_set_rules(&svc,femu_slice_from_cstr(rules),NULL,NULL) == FEMU_CEL_OK);
+          CHECK(DML_CLIENT(write) == (allow ? 200 : 403));
+          if (del && allow) CHECK(DML_REQ("PATCH","/src/a","{\"fields\":{\"v\":{\"stringValue\":\"a\"}}}") == 200);
+          sn = m5_pb_cstr(stage,1,del ? "delete" : "update");
+          if (!del) {
+            vn = m5_pb_bytes(val,6,option,0);
+            sn += m5_pb_bytes(stage+sn,2,val,vn);
+          }
+          pn = source_len + m5_pb_bytes(pipeline+source_len,1,stage,sn);
+          wn = m5_pb_bytes(wrapped,1,pipeline,pn);
+          rn = m5_pb_cstr(pb,1,"projects/p1/databases/(default)");
+          rn += m5_pb_bytes(pb+rn,2,wrapped,wn);
+          framed = NULL;
+          CHECK(femu_services_dispatch_grpc_framed(&svc,femu_slice_from_cstr("/google.firestore.v1.Firestore/ExecutePipeline"),
+              femu_slice_from_cstr(""),femu_slice_from_bytes(pb,rn),now,&arena,&status,&message,&framed,&len,&mutated));
+          CHECK(status == (allow ? FEMU_GRPC_OK : FEMU_GRPC_PERMISSION_DENIED));
+          free(framed);
+        }
+      }
+      CHECK(DML_REQ("GET","/src/a","") == 404);
+      CHECK(DML_REQ("PATCH","/src/a","{\"fields\":{\"v\":{\"stringValue\":\"a\"}}}") == 200);
+      CHECK(DML_REQ("PATCH","/src/b","{\"fields\":{\"v\":{\"stringValue\":\"b\"}}}") == 200);
       CHECK(DML_REQ("DELETE","/allowed/a","") == 200 && DML_REQ("DELETE","/allowed/b","") == 200);
       DML_RULES("true","write: if id == 'a'");
       const char *ordered = DML_SOURCE

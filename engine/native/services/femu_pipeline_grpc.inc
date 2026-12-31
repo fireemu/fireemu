@@ -182,7 +182,7 @@ static bool fs_pg_has_dml(femu_slice_t structured) {
       if (!grpc_pb_next_field(field.bytes, &at, &member)) return false;
       if (femu_pg_subfield(member.number, member.wire_type, 1U)) name = member.bytes;
     }
-    if (name.ptr && (fs_stage_is(name, "insert") || fs_stage_is(name, "upsert"))) return true;
+    if (name.ptr && FS_DML_STAGE(name)) return true;
   }
   return false;
 }
@@ -358,9 +358,8 @@ static void grpc_execute_pipeline(femu_services_t *svc, femu_slice_t pb, const f
     if (!producer->project.ptr || !producer->database.ptr) goto oom;
   }
   if (!fs_pipeline_collection(svc, proj, db, json, NULL, auth, admin, now, &producer->arena, &http_status,
-                              &reason, &ct, &reply, producer)) goto oom;
+                              &reason, &ct, &reply, producer) || producer->arena.allocation_failed) goto oom;
   producer->input = NULL;
-  if (producer->arena.allocation_failed) goto oom;
   if (http_status == 200U) {
     *out_producer = producer;
     *status = FEMU_GRPC_OK;
@@ -389,7 +388,14 @@ static void grpc_execute_pipeline(femu_services_t *svc, femu_slice_t pb, const f
     const char *unused;
     *status = svc_err_to_grpc_code(svc, producer->admission, &unused);
   }
-  *message = visible;
+  const femu_json_val_t *details = fs_jget(error, "details"), *why;
+  femu_slice_t diagnostic = {0};
+  if (details && details->kind == FEMU_JSON_ARRAY && details->u.array_val.count &&
+      (why = fs_jget(details->u.array_val.items, "reason")) && why->kind == FEMU_JSON_STRING)
+    diagnostic = why->u.str_val;
+  const char *messages[] = {visible, kReadAfterWrite, kDmlNonlinear};
+  *message = messages[femu_dml_diagnostic(fs_stage_is(diagnostic, "READS_AFTER_WRITE_NOT_ALLOWED"),
+                                          fs_stage_is(diagnostic, "NON_TRANSACTIONAL_DML_NOT_LINEARIZABLE"))];
   femu_grpc_producer_free(producer);
   return;
 invalid:

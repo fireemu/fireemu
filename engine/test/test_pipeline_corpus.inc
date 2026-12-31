@@ -215,6 +215,21 @@ static FEMU_TEST_NOINLINE void test_pipeline_corpus(void) {
     femu_i128_t now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS, ++rows);
     char *path = corpus_expand(&arena, c[4]), *request = corpus_expand(&arena, c[5]);
     char *expected = corpus_expand(&arena, c[7]);
+    /* Batch 26-C supersedes the original write-stage refusals. */
+    bool values = !strcmp(c[1], "pipeline-values");
+    bool deleting = values && (!strcmp(c[2], "delete") || !strcmp(c[2], "grpc delete"));
+    if (deleting) {
+      bool grpc = !strcmp(c[3], "GRPC");
+      c[6] = grpc ? "0" : "200";
+      expected = grpc ? "\"12180a12646f63756d656e74735f6d6f64696669656412021001\"" :
+          "[{\"results\":[{\"fields\":{\"documents_modified\":{\"integerValue\":\"1\"}}}],\"executionTime\":\"@time\"}]";
+    }
+    if (values && (!strcmp(c[2], "update") || !strcmp(c[2], "grpc update"))) {
+      bool grpc = !strcmp(c[3], "GRPC");
+      c[6] = grpc ? "3" : "400";
+      expected = grpc ? "\"Stage 'update(transforms: Map[FieldPath, Expr])' takes [1..1] argument(s), received 0.\"" :
+          "[{\"error\":{\"code\":400,\"message\":\"Stage 'update(transforms: Map[FieldPath, Expr])' takes [1..1] argument(s), received 0.\",\"status\":\"INVALID_ARGUMENT\"}}]";
+    }
     /* The 0.80.2 recording predates DML. Strict uses the full 2026-12-26 production diagnostic.
      * The emulator executes the insert and collides with the source document. */
     if (!strcmp(c[1], "pipeline-values") && (!strcmp(c[2], "insert") || !strcmp(c[2], "grpc insert"))) {
@@ -282,6 +297,12 @@ static FEMU_TEST_NOINLINE void test_pipeline_corpus(void) {
         right = femu_json_parse_ex(corpus_fold(&arena, actual), &arena, opts, &b, NULL);
       }
       equal = left == FEMU_JSON_OK && right == FEMU_JSON_OK && corpus_equal(&a, &b);
+    }
+    if (deleting) {
+      /* Later replay rows depend on the original seed. */
+      femu_slice_t restored;
+      CHECK(fsc_req(&svc, &arena, now, "PATCH", "/v1/projects/demo-n/databases/(default)/documents/pipe/a",
+                    "", "owner", "{\"fields\":{\"v\":{\"integerValue\":\"42\"}}}", &restored) == 200U);
     }
     if (!equal || status != strtoul(c[6], NULL, 10)) {
       fprintf(stderr, "%s %s\nexpected %s %s\nactual %u %.*s\n", group, c[2], c[6], expected, status, (int)actual.len, actual.ptr);
