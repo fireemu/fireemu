@@ -4246,8 +4246,9 @@ static bool auth_reply_delete_attribute_value(femu_arena_t *arena,
 static bool auth_wipe_accounts(femu_services_t *svc, femu_arena_t *arena) {
   femu_cow_btree_t empty_auth;
   femu_btree_init(&empty_auth);
-  for (size_t i = 0U; i < auth_config_store_key_count(); i++) {
-    femu_slice_t key = femu_slice_from_cstr(auth_config_store_key_at(i));
+  const size_t count = auth_config_store_key_count();
+  for (size_t i = 0U; i <= count; i++) {
+    femu_slice_t key = femu_slice_from_cstr(i == count ? "identityPlatform:initialized" : auth_config_store_key_at(i));
     femu_slice_t stored;
     bool present = femu_btree_get(&svc->auth_store, key, &stored);
     femu_slice_t kept = present ? femu_svc_arena_dup(arena, stored) : (femu_slice_t){0};

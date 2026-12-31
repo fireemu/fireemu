@@ -4329,7 +4329,8 @@ static bool auth_dispatch_routes(femu_services_t *svc,
       const femu_json_val_t *allow = femu_json_object_get(sms, femu_slice_from_cstr("allowlistOnly"));
       const femu_json_val_t *regions = allow ? femu_json_object_get(allow, femu_slice_from_cstr("allowedRegions"))
           : femu_json_object_get(femu_json_object_get(sms, femu_slice_from_cstr("allowByDefault")), femu_slice_from_cstr("disallowedRegions"));
-      if (regions && regions->kind == FEMU_JSON_ARRAY && regions->u.array_val.count) {
+      {
+        size_t region_count = regions && regions->kind == FEMU_JSON_ARRAY ? regions->u.array_val.count : 0U;
         /* Calling codes and NANP areas from identity_toolkit/phone_region.rs. */
         static const struct { const char *prefix, *region; } codes[] = {
           {"+1204", "CA"}, {"+1226", "CA"}, {"+1236", "CA"}, {"+1249", "CA"}, {"+1250", "CA"}, {"+1257", "CA"},
@@ -4368,13 +4369,13 @@ static bool auth_dispatch_routes(femu_services_t *svc,
           }
         }
         bool listed = false, us = false;
-        for (size_t i = 0; i < regions->u.array_val.count; ++i) {
+        for (size_t i = 0; i < region_count; ++i) {
           const femu_json_val_t *item = &regions->u.array_val.items[i];
           if (item->kind != FEMU_JSON_STRING) continue;
           listed |= region && femu_slice_eq(item->u.str_val, femu_slice_from_cstr(region));
           us |= femu_slice_eq(item->u.str_val, femu_slice_from_cstr("US"));
         }
-        if (femu_authcfg_sms_denied(region != NULL, nanp, allow != NULL, true, listed, us))
+        if (femu_authcfg_sms_denied(region != NULL, nanp, allow != NULL, region_count != 0U, listed, us))
           return auth_reply_invalid(arena, "OPERATION_NOT_ALLOWED : SMS unable to be sent until this region enabled by the app developer.", AUTH_OUT);
       }
     }

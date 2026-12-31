@@ -1,3 +1,4 @@
+#include "femu_session_registry.h"
 #include "femu_auth_domain.h"
 #include "femu_authcfg_store_keys.h"
 #include "femu_authcfg_policy.h"
@@ -1698,7 +1699,8 @@ static const femu_json_val_t *cfg_apply_stored_members(femu_arena_t *arena,
     const femu_json_val_t *value = whole ? cj_lookup(body, &mseg, 1U) : NULL;
     femu_authcfg_source_t source = femu_authcfg_member_source(whole, recaptcha, value != NULL);
     if (source != FEMU_AUTHCFG_REQUEST) {
-      value = cfg_member_value(arena, members, member, project, NULL);
+      /* SMS GET defaults are presentation only. Never seed a leaf update with a synthetic allowlist. */
+      value = region ? cj_get(members, member) : cfg_member_value(arena, members, member, project, NULL);
       if (source == FEMU_AUTHCFG_PHONE_ONLY && value != NULL) value = cfg_recaptcha_phone_side(arena, value);
     }
     for (size_t i = 0U; i < field_count; i++) {
@@ -1706,7 +1708,7 @@ static const femu_json_val_t *cfg_apply_stored_members(femu_arena_t *arena,
       cfg_path_t full;
       if (!cfg_split(fields[i], &full) || full.count < 2U) continue;
       const femu_json_val_t *written = cj_lookup(body, full.seg, full.count);
-      const femu_json_val_t *fallback = initial != NULL ? cj_lookup(initial, full.seg + 1, full.count - 1U) : NULL;
+      const femu_json_val_t *fallback = !region && initial != NULL ? cj_lookup(initial, full.seg + 1, full.count - 1U) : NULL;
       if (value == NULL) value = cj_obj(arena);
       if (value == NULL) return NULL;
       femu_slice_t leaf = full.seg[1];
@@ -1720,6 +1722,8 @@ static const femu_json_val_t *cfg_apply_stored_members(femu_arena_t *arena,
       if (action == FEMU_AUTHCFG_CLEAR_DEFAULT) value = cj_setc(arena, value, "allowByDefault", NULL);
       if (value == NULL) return NULL;
       const femu_json_val_t *replacement = action == FEMU_AUTHCFG_INITIAL ? fallback : (action == FEMU_AUTHCFG_UNSET ? NULL : written);
+      /* Clearing a nested SMS leaf whose parent branch does not exist must not materialize an empty branch. */
+      if (region && replacement == NULL && cj_lookup(value, full.seg + 1, 1U) == NULL) continue;
       bool ok = true;
       const femu_json_val_t *next = cj_put(arena, value, full.seg + 1, full.count - 1U, replacement, &ok);
       if (next == NULL) return NULL;
@@ -1728,7 +1732,9 @@ static const femu_json_val_t *cfg_apply_stored_members(femu_arena_t *arena,
       if (ok) value = next;
     }
     if (recaptcha && value != NULL) value = cfg_with_recaptcha_phone_defaults(arena, value);
-    bool unwritten = value == NULL || (initial != NULL && femu_json_value_eq(value, initial));
+    /* The explicit empty SMS allowlist denies every region even though GET synthesizes it by default. */
+    bool unwritten = value == NULL || (region && cj_is_obj(value) && value->u.object_val.count == 0U) ||
+                     (!region && initial != NULL && femu_json_value_eq(value, initial));
     members = cj_setc(arena, members, member, unwritten ? NULL : value);
   }
   return members;
@@ -2919,7 +2925,7 @@ static const char kSignInProviderFields[] =
 
 static const char kModelledFields[] =
     "mfa\0" "mfa.state\0" "mfa.providerConfigs\0" "mfa.enabledProviders\0" "signIn\0" "signIn.allowDuplicateEmails\0" "emailPrivacyConfig\0"
-    "emailPrivacyConfig.enableImprovedEmailPrivacy\0" "client.permissions\0"
+    "emailPrivacyConfig.enableImprovedEmailPrivacy\0" "client\0" "client.permissions\0"
     "client.permissions.disabledUserSignup\0" "client.permissions.disabledUserDeletion\0" "passwordPolicyConfig\0"
     "passwordPolicyConfig.passwordPolicyEnforcementState\0" "passwordPolicyConfig.forceUpgradeOnSignin\0"
     "passwordPolicyConfig.passwordPolicyVersions\0" "quota\0" "quota.signUpQuotaConfig\0" "quota.quotaSimulation\0"
@@ -3606,7 +3612,7 @@ static bool cfg_admin_patch(femu_services_t *svc,
   bool config_changed = duplicates.write || improved.write;
   femu_authcfg_client_write_t permissions = femu_authcfg_client_permissions(
       cfg_doc_bool(perm, "disabledUserSignup"), cfg_doc_bool(perm, "disabledUserDeletion"),
-      cfg_any_field(fields, count, "client.permissions"), cfg_any_field(fields, count, "client.permissions.disabledUserSignup"),
+      cfg_any_field(fields, count, "client") || cfg_any_field(fields, count, "client.permissions"), cfg_any_field(fields, count, "client.permissions.disabledUserSignup"),
       cfg_any_field(fields, count, "client.permissions.disabledUserDeletion"),
       cfg_body_bool(body, "client", "permissions", "disabledUserSignup"), cfg_body_bool(body, "client", "permissions", "disabledUserDeletion"));
   /* The masked `mfa` member replaces the whole multi-factor configuration; `mfa.state` only its state. */
@@ -3766,14 +3772,14 @@ static bool cfg_admin_config(femu_services_t *svc,
                              const femu_qparams_t *qp,
                              femu_slice_t project,
                              femu_slice_t default_project_id,
-                             bool admin_bypass,
+                             bool admin_bypass, bool initialize,
                              femu_i128_t now,
                              femu_arena_t *arena,
                              uint16_t *out_status,
                              const char **out_reason,
                              const char **out_content_type,
                              femu_slice_t *out_body) {
-  femu_authcfg_method_t method = femu_authcfg_method(req->method.ptr, req->method.len);
+  femu_authcfg_method_t method = initialize ? FEMU_AUTHCFG_PATCH : femu_authcfg_method(req->method.ptr, req->method.len);
   bool local = admin_bypass && cfg_origin_is_local(req);
   bool same = local && method != FEMU_AUTHCFG_METHOD_UNSUPPORTED && default_project_id.len != 0U && femu_slice_eq(project, default_project_id);
   femu_authcfg_admin_action_t action = femu_authcfg_admin_action(admin_bypass, local, method, default_project_id.len, same);
@@ -3781,6 +3787,24 @@ static bool cfg_admin_config(femu_services_t *svc,
   if (action == FEMU_AUTHCFG_FOREIGN_ORIGIN) return auth_reply_identity_error(arena, 403U, "Forbidden", "FORBIDDEN_ORIGIN", AUTH_OUT);
   if (action == FEMU_AUTHCFG_BAD_METHOD) return auth_reply_identity_error(arena, 405U, "Method Not Allowed", "METHOD_NOT_ALLOWED", AUTH_OUT);
   if (action == FEMU_AUTHCFG_BAD_PROJECT) return auth_config_reply_invalid_project(arena, default_project_id, false, AUTH_OUT);
+  if (initialize) {
+    /* The active tree belongs to this project. A restored checkpoint carries the previous generation. */
+    if (svc->profile.production_exact) {
+      femu_slice_t key = CFG_S("identityPlatform:initialized"), saved;
+      uint64_t serial = svc->oidc_daemon_generation;
+      if (svc->profile.auth_sessions)
+        (void)femu_sessions_named_serial(svc->profile.auth_sessions, project, &serial, NULL);
+      femu_slice_t generation = femu_slice_from_bytes((const uint8_t *)&serial, sizeof(serial));
+      if (femu_btree_get(&svc->auth_store, key, &saved) && femu_slice_eq(saved, generation))
+        return cfg_reply_refusal(arena, CFG_S("INVALID_PROJECT_ID : Identity Platform has already been enabled for this project."), AUTH_OUT);
+      if (femu_btree_upsert(&svc->auth_store, key, generation, NULL) != FEMU_STORE_OK) return auth_reply_oom(arena, AUTH_OUT);
+    }
+    *out_status = 200U;
+    *out_reason = "OK";
+    *out_content_type = "application/json";
+    *out_body = CFG_S("{}");
+    return true;
+  }
   if (action == FEMU_AUTHCFG_WRITE_PROJECT) return cfg_admin_patch(svc, req, qp, project, now, arena, AUTH_OUT);
   const femu_json_val_t *document = cfg_document(svc, project, arena);
   if (document == NULL || arena->allocation_failed) return auth_reply_oom(arena, AUTH_OUT);
@@ -4705,8 +4729,17 @@ bool femu_auth_config_route(femu_services_t *svc,
                             const char **out_content_type,
                             femu_slice_t *out_body) {
   femu_slice_t project = {0};
-  if (auth_is_admin_project_config(rp, &project)) {
-    return cfg_admin_config(svc, req, qp, project, default_project_id, admin_bypass, now, arena, AUTH_OUT);
+  femu_rest_path_t config_path;
+  bool initialize = rp->segment_count >= 4U && femu_slice_eq(req->method, CFG_S("POST")) &&
+      femu_slice_eq(rp->custom_method, CFG_S("initializeAuth")) &&
+      femu_slice_eq(rp->segments[rp->segment_count - 1U], CFG_S("identityPlatform"));
+  if (initialize) {
+    config_path = *rp;
+    config_path.custom_method = (femu_slice_t){0};
+    config_path.segments[rp->segment_count - 1U] = CFG_S("config");
+  }
+  if (auth_is_admin_project_config(initialize ? &config_path : rp, &project)) {
+    return cfg_admin_config(svc, req, qp, project, default_project_id, admin_bypass, initialize, now, arena, AUTH_OUT);
   }
   if (rp->segment_count == 5U) {
     const femu_slice_t *s = rp->segments;

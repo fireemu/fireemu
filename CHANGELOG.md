@@ -8,6 +8,10 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+### Fixed
+
+- Preserve Identity Platform initialization across account deletion, restore SMS access when region policies are cleared, and report consistent index and TTL states for combined Firestore field updates.
+
 ## [1.6.1] - 2026-12-31
 
 ### Fixed

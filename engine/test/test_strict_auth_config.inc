@@ -454,6 +454,81 @@ static FEMU_TEST_NOINLINE void test_strict_auth_config_client_permissions(void) 
     sac_env_t e;
     sac_open(&e, (sac_profile_t)p);
     bool strict = p != SAC_EMULATOR;
+    const char *init = "/identitytoolkit.googleapis.com/v2/projects/p1/identityPlatform:initializeAuth";
+    CHECK(sac_req(&e, "POST", init, "", NULL, "{}") == 403U);
+    CHECK(sac_owner_post(&e, init, "{}") == 200U && sac_body_is(&e, "{}"));
+    CHECK(sac_owner_post(&e, "/v2/projects/p1/identityPlatform:initializeAuth", "{}") == (p == SAC_EXACT ? 400U : 200U));
+    CHECK(sac_owner_post(&e, init, "{}") == (p == SAC_EXACT ? 400U : 200U));
+    if (p == SAC_EXACT) {
+      CHECK(sac_body_is(&e, "{\"error\":{\"code\":400,\"message\":\"INVALID_PROJECT_ID : Identity Platform has already been enabled for this project.\",\"status\":\"INVALID_ARGUMENT\"}}"));
+      CHECK(sac_owner(&e, "DELETE", "/emulator/v1/projects/p1/accounts", "", "") == 200U);
+      CHECK(sac_owner_post(&e, init, "{}") == 400U);
+      femu_session_registry_t *reg = femu_sessions_create("p1", false);
+      femu_session_request_t named = {.has_project = true, .project = femu_slice_from_cstr("demo-other")};
+      CHECK(reg && femu_sessions_add(reg, &named, NULL, 0U) == 200U);
+      e.svc.profile.auth_sessions = reg;
+      const char *other = "/identitytoolkit.googleapis.com/v2/projects/demo-other/identityPlatform:initializeAuth";
+      CHECK(sac_owner_post(&e, other, "{}") == 200U);
+      CHECK(sac_owner_post(&e, other, "{}") == 400U);
+      CHECK(femu_sessions_advance(reg, named.project, 0U));
+      CHECK(sac_owner_post(&e, other, "{}") == 200U);
+      CHECK(sac_owner_post(&e, init, "{}") == 400U);
+      e.svc.profile.auth_sessions = NULL;
+      femu_sessions_destroy(reg);
+      femu_slice_t snap = femu_slice_from_cstr("enabled");
+      CHECK(femu_services_checkpoint(&e.svc, snap) == FEMU_STORE_OK);
+      CHECK(femu_services_restore(&e.svc, snap, NULL) == FEMU_STORE_OK);
+      CHECK(sac_owner_post(&e, init, "{}") == 200U);
+      CHECK(femu_services_reset_all(&e.svc));
+      CHECK(sac_owner_post(&e, init, "{}") == 200U);
+    }
+    femu_slice_t api_key = femu_slice_from_cstr("fake-api-key");
+    e.svc.project_id = femu_slice_from_cstr("p1");
+    e.svc.profile.auth_api_keys = &api_key;
+    e.svc.profile.auth_api_key_count = 1U;
+    CHECK(sac_is(&e, sac_owner(&e, "PATCH", kSacConfig, "updateMask=client",
+        "{\"client\":{\"apiKey\":\"ignore-me\",\"firebaseSubdomain\":\"ignore-me\",\"permissions\":{\"disabledUserSignup\":true}}}"), 200U, "\"disabledUserSignup\":true"));
+    CHECK(!sac_has(&e, "ignore-me"));
+    if (strict) CHECK(sac_has(&e, "\"apiKey\":\"fake-api-key\"") && sac_has(&e, "\"firebaseSubdomain\":\"p1\""));
+    CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=client,emailPrivacyConfig", "{\"client\":{}}") == 200U);
+    CHECK(!sac_has(&e, "\"disabledUserSignup\":true"));
+    if (!strict) {
+      /* Unlike SMS, other members still omit an explicit default. */
+      CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=mobileLinksConfig", "{\"mobileLinksConfig\":{\"domain\":\"HOSTING_DOMAIN\"}}") == 200U);
+      CHECK(!sac_has(&e, "\"mobileLinksConfig\""));
+    }
+    if (strict) {
+      const char *phone = "{\"phoneNumber\":\"+16505550105\"}";
+      CHECK(sac_client(&e, "sendVerificationCode", phone) == 200U);
+      CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=smsRegionConfig", "{\"smsRegionConfig\":{\"allowlistOnly\":{\"allowedRegions\":[\"US\"]}}}") == 200U);
+      CHECK(sac_client(&e, "sendVerificationCode", phone) == 200U);
+      CHECK(sac_is(&e, sac_client(&e, "sendVerificationCode", "{\"phoneNumber\":\"+819012345678\"}"), 400U, "OPERATION_NOT_ALLOWED"));
+      CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=smsRegionConfig", "{\"smsRegionConfig\":{\"allowlistOnly\":{}}}") == 200U);
+      CHECK(sac_is(&e, sac_client(&e, "sendVerificationCode", phone), 400U, "OPERATION_NOT_ALLOWED"));
+      CHECK(sac_is(&e, sac_client(&e, "sendVerificationCode", "{\"phoneNumber\":\"+99912345678\"}"), 400U, "OPERATION_NOT_ALLOWED"));
+      CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=smsRegionConfig", "{\"smsRegionConfig\":{\"allowByDefault\":{}}}") == 200U);
+      CHECK(sac_client(&e, "sendVerificationCode", phone) == 200U);
+      CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=smsRegionConfig.allowByDefault", "{}") == 200U);
+      CHECK(!sac_has(&e, "\"allowByDefault\""));
+      CHECK(sac_client(&e, "sendVerificationCode", phone) == 200U);
+      CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=smsRegionConfig.allowlistOnly", "{\"smsRegionConfig\":{\"allowlistOnly\":{}}}") == 200U);
+      CHECK(sac_is(&e, sac_client(&e, "sendVerificationCode", phone), 400U, "OPERATION_NOT_ALLOWED"));
+      CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=smsRegionConfig.allowlistOnly", "{}") == 200U);
+      CHECK(sac_client(&e, "sendVerificationCode", phone) == 200U);
+      /* Clearing a nonexistent nested SMS leaf must not materialize an empty allowlistOnly (deny-all). */
+      CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=smsRegionConfig.allowlistOnly.allowedRegions", "{}") == 200U);
+      CHECK(sac_client(&e, "sendVerificationCode", phone) == 200U);
+      /* Clearing allowedRegions on an existing allowlistOnly leaves an explicit empty allowlist (deny-all). */
+      CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=smsRegionConfig", "{\"smsRegionConfig\":{\"allowlistOnly\":{\"allowedRegions\":[\"US\"]}}}") == 200U);
+      CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=smsRegionConfig.allowlistOnly.allowedRegions", "{}") == 200U);
+      CHECK(sac_is(&e, sac_client(&e, "sendVerificationCode", phone), 400U, "OPERATION_NOT_ALLOWED"));
+      /* Clearing a nonexistent sibling branch must not create allowByDefault alongside allowlistOnly. */
+      CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=smsRegionConfig.allowByDefault.disallowedRegions", "{}") == 200U);
+      CHECK(!sac_has(&e, "\"allowByDefault\""));
+      CHECK(sac_is(&e, sac_client(&e, "sendVerificationCode", phone), 400U, "OPERATION_NOT_ALLOWED"));
+      CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=smsRegionConfig.allowlistOnly", "{}") == 200U);
+      CHECK(sac_client(&e, "sendVerificationCode", phone) == 200U);
+    }
     CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=signIn.phoneNumber.testPhoneNumbers",
                     "{\"signIn\":{\"phoneNumber\":{\"testPhoneNumbers\":{\"+16505550101\":\"123456\","
                     "\"+16505550102\":\"123456\"}}}}") == 200U);

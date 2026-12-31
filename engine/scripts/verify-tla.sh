@@ -1136,6 +1136,10 @@ schedule_tlc PythonReloadDiagnostic "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation PythonReloadDiagnostic stale ExactNotice
 schedule_tlc WcRestart "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation WcRestart stale SafeResume
+schedule_tlc IacAuthInit "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation IacAuthInit restore Fresh
+schedule_tlc_violation IacAuthInit wipe Fresh
+schedule_tlc_violation IacAuthInit duplicate Fresh
 schedule_tlc AppCheckBanner "$TLC_WORKERS_LIGHT"
 schedule_tlc GrpcDiag "$TLC_WORKERS_LIGHT"
 schedule_tlc FunctionsSerialDispatch "$TLC_WORKERS_LIGHT"
