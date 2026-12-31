@@ -2279,8 +2279,17 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_oidc_provider_configs(void) {
     CHECK(sa5_ok(&e, sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.aa"), "updateMask=displayName,enabled",
                                "{\"displayName\":\"renamed\",\"enabled\":false}")));
     CHECK(sac_has(&e, "\"displayName\":\"renamed\"") && !sac_has(&e, "\"enabled\""));
-    CHECK(sat_v2_refusal(&e, sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.aa"), "updateMask=clientSecretX", "{}"), 400U,
-                         "INVALID_ARGUMENT", "INVALID_ARGUMENT"));
+    CHECK(sat_v2_refusal(&e, sac_owner(&e, "GET", sa5_idp_path(&e, NULL, NULL), "pageToken=bogus", ""), 400U,
+                         "INVALID_PAGE_SELECTION", "INVALID_ARGUMENT"));
+    CHECK(sat_v2_refusal(&e, sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.aa"), "", "{\"displayName\":\"lost\"}"), 400U,
+                         "MISSING_ISSUER : Issuer in OAuthIdpConfig cannot be empty.", "INVALID_ARGUMENT"));
+    CHECK(sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.aa"), "updateMask=bogus", "{\"displayName\":\"ignored\"}") == 200U &&
+          sac_has(&e, "\"displayName\":\"renamed\""));
+    CHECK(sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.mm"), "updateMask=display_name,client_id,client_secret,response_type",
+                    "{\"displayName\":\"z\",\"clientId\":\"new\",\"clientSecret\":\"secret\",\"responseType\":{\"code\":true}}") == 200U &&
+          sac_has(&e, "\"displayName\":\"z\"") && sac_has(&e, "\"clientId\":\"new\"") && sac_has(&e, "\"clientSecret\":\"secret\"") && sac_has(&e, "\"code\":true"));
+    CHECK(sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.mm"), "", "{\"issuer\":\"https://new.example\",\"clientId\":\"full\"}") == 200U &&
+          sac_has(&e, "\"clientId\":\"full\"") && !sac_has(&e, "displayName") && !sac_has(&e, "clientSecret") && !sac_has(&e, "\"code\":true"));
     CHECK(sat_v2_refusal(&e, sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.aa"), "updateMask=responseType.code",
                                        "{\"responseType\":{\"code\":true}}"),
                          400U, "INVALID_ARGUMENT", "INVALID_ARGUMENT"));
@@ -2696,7 +2705,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_default_idp_configs(void) {
     CHECK(sac_owner(&e, "GET", sa5_didp_path(&e, NULL, NULL), "", "") == 200U && sac_body_is(&e, "{}"));
     CHECK(sac_owner(&e, "POST", sa5_didp_path(&e, NULL, NULL), "idpId=facebook.com", kBody) == 200U && sac_body_is(&e, kWant));
     CHECK(sac_owner(&e, "GET", sa5_didp_path(&e, NULL, "facebook.com"), "", "") == 200U && sac_body_is(&e, kWant));
-    CHECK(sat_v2_refusal(&e, sac_owner(&e, "POST", sa5_didp_path(&e, NULL, NULL), "idpId=facebook.com", kBody), 409U, "ALREADY_EXISTS", "ALREADY_EXISTS"));
+    CHECK(sat_v2_refusal(&e, sac_owner(&e, "POST", sa5_didp_path(&e, NULL, NULL), "idpId=facebook.com", kBody), 409U, "CONFIGURATION_EXISTS", "ALREADY_EXISTS"));
     CHECK(sac_owner(&e, "PATCH", sa5_didp_path(&e, NULL, "facebook.com"), "updateMask=enabled", "{\"enabled\":true}") == 200U &&
           sac_body_is(&e, "{\"name\":\"projects/123456789012/defaultSupportedIdpConfigs/facebook.com\",\"enabled\":true,\"clientId\":\"fireemu-client\","
                           "\"clientSecret\":\"fireemu-secret\"}"));
@@ -2705,7 +2714,14 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_default_idp_configs(void) {
                     "{\"clientId\":\"ignored\",\"appleSignInConfig\":{\"bundleIds\":[\"com.example\"]}}") == 200U &&
           sac_body_is(&e, "{\"name\":\"projects/123456789012/defaultSupportedIdpConfigs/facebook.com\",\"enabled\":true,\"clientId\":\"fireemu-client\","
                           "\"appleSignInConfig\":{\"bundleIds\":[\"com.example\"]}}"));
-    CHECK(sac_owner(&e, "POST", sa5_didp_path(&e, NULL, NULL), "idpId=google.com", "{}") == 200U &&
+    static const char *const invalid_ids[] = {"idpId=x.com", "idpId=gamecenter.apple.com", "idpId=a%2Fb"};
+    for (size_t i = 0; i < sizeof(invalid_ids) / sizeof(invalid_ids[0]); i++) {
+      CHECK(sat_v2_refusal(&e, sac_owner(&e, "POST", sa5_didp_path(&e, NULL, NULL), invalid_ids[i], kBody), 400U,
+                           "INVALID_PROVIDER_ID : Invalid Idp name", "INVALID_ARGUMENT"));
+    }
+    CHECK(sat_v2_refusal(&e, sac_owner(&e, "POST", sa5_didp_path(&e, NULL, NULL), "idpId=google.com", "{}"), 400U,
+                         "MISSING_CONFIG : DefaultSupportedIdpConfig should be set in the request.", "INVALID_ARGUMENT"));
+    CHECK(sac_owner(&e, "POST", sa5_didp_path(&e, NULL, NULL), "idpId=google.com", "{\"enabled\":false}") == 200U &&
           sac_body_is(&e, "{\"name\":\"projects/123456789012/defaultSupportedIdpConfigs/google.com\"}"));
     /* The list in creation order, and its pages. */
     CHECK(sac_owner(&e, "GET", sa5_didp_path(&e, NULL, NULL), "pageSize=1", "") == 200U &&
@@ -2719,13 +2735,12 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_default_idp_configs(void) {
     } kRefused[] = {
         {"POST", NULL, "", "{}"},
         {"POST", NULL, "idpId=", "{}"},
-        {"POST", NULL, "idpId=a%2Fb", "{}"},
-        {"POST", NULL, "idpId=x.com", "[]"},
-        {"POST", NULL, "idpId=x.com", "{\"enabled\":\"yes\"}"},
-        {"POST", NULL, "idpId=x.com", "{\"clientId\":7}"},
-        {"POST", NULL, "idpId=x.com", "{\"clientId\":\"a\\u0000b\"}"},
-        {"POST", NULL, "idpId=x.com", "{\"clientSecret\":\"a\\nb\"}"},
-        {"POST", NULL, "idpId=x.com", "{\"appleSignInConfig\":\"x\"}"},
+        {"POST", NULL, "idpId=github.com", "[]"},
+        {"POST", NULL, "idpId=github.com", "{\"enabled\":\"yes\"}"},
+        {"POST", NULL, "idpId=github.com", "{\"clientId\":7}"},
+        {"POST", NULL, "idpId=github.com", "{\"clientId\":\"a\\u0000b\"}"},
+        {"POST", NULL, "idpId=github.com", "{\"clientSecret\":\"a\\nb\"}"},
+        {"POST", NULL, "idpId=github.com", "{\"appleSignInConfig\":\"x\"}"},
         {"PATCH", "facebook.com", "updateMask=issuer", "{\"issuer\":\"https://x\"}"},
         {"PATCH", "facebook.com", "updateMask=enabled", "{\"enabled\":1}"},
         {"PATCH", "facebook.com", "updateMask=clientId", "{\"clientId\":\"\\u0001\"}"},
@@ -2756,6 +2771,13 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_default_idp_configs(void) {
     CHECK(sac_req(&e, "DELETE", sa5_didp_path(&e, NULL, "facebook.com"), "", "Bearer not-the-owner", "") != 200U);
     CHECK(sac_req(&e, "POST", sa5_didp_path(&e, NULL, NULL), "key=fake-api-key&idpId=apple.com", NULL, "{}") != 200U);
     CHECK(sac_owner(&e, "GET", sa5_didp_path(&e, NULL, "apple.com"), "", "") == 404U);
+    /* Facebook and Google were created above. */
+    static const char *const remaining[] = {"apple.com", "gc.apple.com", "github.com", "linkedin.com", "microsoft.com",
+                                            "playgames.google.com", "twitter.com", "yahoo.com"};
+    for (size_t i = 0; i < sizeof(remaining) / sizeof(remaining[0]); i++) {
+      CHECK(sac_owner(&e, "POST", sa5_didp_path(&e, NULL, NULL), sa5_fmt(&e, "idpId=%s", remaining[i]), kBody) == 200U);
+      CHECK(sac_owner(&e, "DELETE", sa5_didp_path(&e, NULL, remaining[i]), "", "") == 200U);
+    }
     /* Deleted. */
     CHECK(sac_owner(&e, "DELETE", sa5_didp_path(&e, NULL, "facebook.com"), "", "") == 200U && sac_body_is(&e, "{}"));
     CHECK(sa5_not_found(&e, sac_owner(&e, "GET", sa5_didp_path(&e, NULL, "facebook.com"), "", "")));
@@ -2862,7 +2884,11 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_second_factor_edges(void) {
 }
 
 static bool sa5_didp_create(sac_env_t *e, const char *id) {
-  return sac_owner(e, "POST", sa5_didp_path(e, NULL, NULL), sa5_fmt(e, "idpId=%s", id), "{}") == 200U;
+  /* Populate synthetic IDs through the permissive emulator before testing strict reads and limits. */
+  e->svc.profile.kind = FEMU_PROFILE_EMULATOR;
+  bool created = sac_owner(e, "POST", sa5_didp_path(e, NULL, NULL), sa5_fmt(e, "idpId=%s", id), "{}") == 200U;
+  e->svc.profile.kind = FEMU_PROFILE_STRICT;
+  return created;
 }
 
 /* The edges of the default IdP collection its mutation left open: the ID's characters at each range's ends; an
@@ -2877,7 +2903,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_default_idp_edges(void) {
   static const char *const kInvalid[] = {"a%40b", "a%5Bb", "a%60b", "a%7Bb", "a%2Fb", "a:b", "ab%21", "%40"};
   for (size_t i = 0U; i < sizeof(kInvalid) / sizeof(kInvalid[0]); i++) {
     CHECK(sat_v2_refusal(&e, sac_owner(&e, "POST", sa5_didp_path(&e, NULL, NULL), sa5_fmt(&e, "idpId=%s", kInvalid[i]), "{}"), 400U,
-                         "INVALID_ARGUMENT", "INVALID_ARGUMENT"));
+                         "INVALID_PROVIDER_ID : Invalid Idp name", "INVALID_ARGUMENT"));
   }
   /* The list: creation order, not the IDs' order. */
   CHECK(sac_owner(&e, "GET", sa5_didp_path(&e, NULL, NULL), "pageSize=3", "") == 200U &&
@@ -2916,11 +2942,11 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_default_idp_edges(void) {
         sac_has(&e, "\"appleSignInConfig\":{}"));
   /* 1000 in the scope; the 1001st is refused and not made. */
   for (int i = 27; i < 1000; i++) CHECK(sa5_didp_create(&e, sa5_fmt(&e, "n%04d", i)));
-  CHECK(sat_v2_refusal(&e, sac_owner(&e, "POST", sa5_didp_path(&e, NULL, NULL), "idpId=last", "{}"), 400U,
+  CHECK(sat_v2_refusal(&e, sac_owner(&e, "POST", sa5_didp_path(&e, NULL, NULL), "idpId=apple.com", "{\"enabled\":true}"), 400U,
                        "QUOTA_EXCEEDED : too many provider configurations", "INVALID_ARGUMENT"));
-  CHECK(sac_owner(&e, "GET", sa5_didp_path(&e, NULL, "last"), "", "") == 404U);
+  CHECK(sac_owner(&e, "GET", sa5_didp_path(&e, NULL, "apple.com"), "", "") == 404U);
   CHECK(sac_owner(&e, "DELETE", sa5_didp_path(&e, NULL, "n0999"), "", "") == 200U);
-  CHECK(sa5_didp_create(&e, "last"));
+  CHECK(sac_owner(&e, "POST", sa5_didp_path(&e, NULL, NULL), "idpId=apple.com", "{\"enabled\":true}") == 200U);
   /* The OIDC collection's bound is the same, and counted apart. */
   for (int i = 0; i < 1000; i++) {
     CHECK(sac_owner(&e, "POST", sa5_idp_path(&e, NULL, NULL), sa5_fmt(&e, "oauthIdpConfigId=oidc.n%04d", i), kSa5Oidc) == 200U);
@@ -3050,7 +3076,7 @@ static FEMU_TEST_NOINLINE void test_strict_auth_5_session_project_edges(void) {
   e.svc.profile.auth_api_keys = &k_sa5_default_key;
   e.svc.profile.auth_api_key_count = 1U;
   /* `admin/v2/projects/demo-other/...` is the session's. */
-  CHECK(sac_owner(&e, "POST", kOtherAdmin, "idpId=github.com", "{}") == 200U);
+  CHECK(sac_owner(&e, "POST", kOtherAdmin, "idpId=github.com", "{\"enabled\":true}") == 200U);
   CHECK(sac_owner(&e, "GET", sa5_fmt(&e, "%s/github.com", kOtherAdmin), "", "") == 200U);
   CHECK(sa5_not_found(&e, sac_owner(&e, "GET", sa5_didp_path(&e, NULL, "github.com"), "", "")));
   /* The session's configuration is its own and stays. */

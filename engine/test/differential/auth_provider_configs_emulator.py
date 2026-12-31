@@ -50,7 +50,14 @@ def exercise(binary, reference, cases, profile="emulator"):
                 collection, key, ident, body = CONFIGS[kind]
                 base = AUTH + f"v2/projects/{PROJECT}/{collection}"
                 check("GET", base, expected=200)
-                check("POST", base + "?" + key + "=" + ident, {} if kind == "Default" else body, 200)
+                create = base + "?" + key + "=" + ident
+                check("POST", create, body, 200)
+                if kind == "Default":
+                    # Production uses CONFIGURATION_EXISTS while the Rust reference uses the status name.
+                    check("POST", create, body, 409)
+                    _, _, status, value = results.pop()
+                    message = "ALREADY_EXISTS" if reference else "CONFIGURATION_EXISTS"
+                    assert status == 409 and value == {"error": {"code": 409, "message": message, "status": "ALREADY_EXISTS"}}, (status, value)
                 check("GET", base, expected=200)
                 check("DELETE", base + "/" + ident, expected=200)
             return results

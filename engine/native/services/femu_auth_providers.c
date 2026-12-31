@@ -428,6 +428,8 @@ static bool idp_list(const femu_services_t *svc,
     }
     start = femu_idp_page_start(at, l.count);
     if (start == 0U) {
+      if (svc->profile.kind == FEMU_PROFILE_STRICT)
+        return auth_idp_reply_error(svc, arena, 400U, "INVALID_PAGE_SELECTION", AUTH_OUT);
       /* The reference's answer to a token that names no configuration (7878-7884). */
       *out_body = femu_slice_from_cstr("{\"error\":\"INVALID_ARGUMENT\"}");
       return femu_auth_management_bad_request(out_status, out_reason, out_content_type);
@@ -604,8 +606,7 @@ static bool idp_create_ex(femu_services_t *svc,
   return idp_reply_config(svc, project, &c, arena, AUTH_OUT);
 }
 
-/* `patch_oidc` (8527-8558): each path of `updateMask` (comma-separated) replaces its member; an unknown path is
- * refused; the result is judged as a creation's is. */
+/* Production ignores unknown mask paths. The emulator rejects them. */
 static bool idp_patch(const femu_json_val_t *body, femu_slice_t mask, idp_oidc_t *c, bool strict, bool *invalid_issuer) {
   size_t i = 0U;
   const femu_json_val_t *types = femu_json_object_get(body, femu_slice_from_cstr("responseType"));
@@ -613,6 +614,18 @@ static bool idp_patch(const femu_json_val_t *body, femu_slice_t mask, idp_oidc_t
     size_t width, next;
     (void)femu_idp_mask_part(mask.ptr, mask.len, i, &width, &next);
     femu_slice_t f = femu_slice_from_bytes(mask.ptr + i, width);
+    if (strict) {
+      static const struct { const char *snake, *camel; } aliases[] = {
+          {"display_name", "displayName"}, {"client_id", "clientId"}, {"client_secret", "clientSecret"},
+          {"response_type", "responseType"}, {"response_type.id_token", "responseType.idToken"},
+          {"response_type.code", "responseType.code"}, {"response_type.token", "responseType.token"}};
+      for (size_t j = 0; j < sizeof(aliases) / sizeof(aliases[0]); j++) {
+        if (femu_slice_eq(f, femu_slice_from_cstr(aliases[j].snake))) {
+          f = femu_slice_from_cstr(aliases[j].camel);
+          break;
+        }
+      }
+    }
     bool ok;
     if (femu_auth_text_is(f.ptr, f.len, (const uint8_t *)"displayName", sizeof("displayName") - 1U)) {
       ok = idp_optional_string(body, "displayName", &c->has_display_name, &c->display_name);
@@ -636,7 +649,7 @@ static bool idp_patch(const femu_json_val_t *body, femu_slice_t mask, idp_oidc_t
     } else if (femu_auth_text_is(f.ptr, f.len, (const uint8_t *)"responseType.token", sizeof("responseType.token") - 1U)) {
       ok = idp_optional_bool(types, "token", true, &c->token);
     } else {
-      ok = femu_auth_text_is(f.ptr, f.len, (const uint8_t *)"name", sizeof("name") - 1U);
+      ok = strict || femu_auth_text_is(f.ptr, f.len, (const uint8_t *)"name", sizeof("name") - 1U);
     }
     if (!ok) return false;
     i = next;
@@ -716,7 +729,12 @@ bool femu_auth_providers_route(femu_services_t *svc,
   femu_json_val_t body;
   if (femu_json_parse(req->body, arena, &body) != FEMU_JSON_OK || body.kind != FEMU_JSON_OBJECT) return idp_reply_invalid(svc, arena, AUTH_OUT);
   femu_slice_t mask = femu_slice_from_bytes(NULL, 0U);
-  (void)femu_svc_get_qparam(qp, "updateMask", &mask);
+  if (!femu_svc_get_qparam(qp, "updateMask", &mask) && strict) {
+    const femu_json_val_t *issuer = femu_json_object_get(&body, femu_slice_from_cstr("issuer"));
+    if (!issuer || issuer->kind == FEMU_JSON_NULL || (issuer->kind == FEMU_JSON_STRING && !issuer->u.str_val.len))
+      return auth_idp_reply_error(svc, arena, 400U, "MISSING_ISSUER : Issuer in OAuthIdpConfig cannot be empty.", AUTH_OUT);
+    mask = femu_slice_from_cstr("issuer,clientId,displayName,enabled,clientSecret,responseType");
+  }
   bool invalid_issuer = false;
   if (!idp_patch(&body, mask, &c, strict, &invalid_issuer)) {
     if (invalid_issuer) return auth_idp_reply_error(svc, arena, 400U, "INVALID_ISSUER : Issuer in OAuthIdpConfig should be a valid URL.", AUTH_OUT);

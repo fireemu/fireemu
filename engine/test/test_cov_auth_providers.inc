@@ -176,11 +176,11 @@ static FEMU_TEST_NOINLINE void test_cov_auth_providers_oidc_crud_and_validation(
                     "{\"responseType\":{\"code\":true,\"idToken\":false,\"token\":false},\"displayName\":null}") == 200U);
     CHECK(sac_has(&e, "\"responseType\":{\"code\":true}") && !sac_has(&e, "displayName"));
 
-    /* Patch responseType with absent object resets to idToken=true; empty mask is a no-op. */
+    /* Patch responseType with absent object resets to idToken=true; unmasked replacement requires an issuer. */
     CHECK(sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.def1"),
                     "updateMask=responseType", "{}") == 200U &&
           sac_has(&e, "\"responseType\":{\"idToken\":true}"));
-    CHECK(sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.def1"), "", "{}") == 200U);
+    CHECK(sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.def1"), "", "{}") == 400U && sac_has(&e, "MISSING_ISSUER"));
 
     /* Patch responseType.token requires boolean and rejects true. */
     CHECK(sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.def1"), "updateMask=responseType.token",
@@ -195,7 +195,7 @@ static FEMU_TEST_NOINLINE void test_cov_auth_providers_oidc_crud_and_validation(
     CHECK(sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.def1"), "updateMask=clientId",
                     "{\"clientId\":\"\"}") == 400U);
     CHECK(sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.def1"), "updateMask=displayName", "not json") == 400U);
-    CHECK(sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.def1"), "updateMask=badField", "{}") == 400U);
+    CHECK(sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.def1"), "updateMask=badField", "{}") == 200U);
     CHECK(sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "bad"), "updateMask=displayName", "{}") == 400U);
     CHECK(sac_owner(&e, "GET", sa5_idp_path(&e, NULL, "bad"), "", "") == 400U);
     CHECK(sac_owner(&e, "DELETE", sa5_idp_path(&e, NULL, "bad"), "", "") == 400U);
@@ -260,6 +260,8 @@ static FEMU_TEST_NOINLINE void test_cov_auth_providers_oidc_crud_and_validation(
     CHECK(sac_owner(&e, "POST", sa5_idp_path(&e, NULL, NULL), "oauthIdpConfigId=oidc.emu1",
                     "{\"clientId\":\"c\",\"issuer\":\"https://a.example\"}") == 409U &&
           sac_has(&e, "ALREADY_EXISTS"));
+    CHECK(sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.emu1"), "updateMask=name", "{}") == 200U);
+    CHECK(sac_owner(&e, "PATCH", sa5_idp_path(&e, NULL, "oidc.emu1"), "updateMask=bogus", "{}") == 400U);
     sac_close(&e);
   }
 }
@@ -291,7 +293,7 @@ static FEMU_TEST_NOINLINE void test_cov_auth_providers_default_idp_crud_and_pagi
     char big_bundle[4200];
     memset(big_bundle, 'a', sizeof(big_bundle) - 1U);
     big_bundle[sizeof(big_bundle) - 1U] = '\0';
-    CHECK(sac_owner(&e, "POST", sa5_didp_path(&e, NULL, NULL), "idpId=big.apple.com",
+    CHECK(sac_owner(&e, "POST", sa5_didp_path(&e, NULL, NULL), "idpId=gc.apple.com",
                     sa5_fmt(&e, "{\"appleSignInConfig\":{\"bundleIds\":[\"%s\"]}}", big_bundle)) == 400U);
 
     /* Unsupported HTTP method declined by router. */
@@ -317,11 +319,14 @@ static FEMU_TEST_NOINLINE void test_cov_auth_providers_default_idp_crud_and_pagi
     CHECK(strstr(pstr, "first.com") < strstr(pstr, "apple.com"));
 
     /* Grow list beyond initial capacity (25 items) and verify pagination. */
+    e.svc.profile.kind = FEMU_PROFILE_EMULATOR;
+    CHECK(sac_owner(&e, "POST", sa5_didp_path(&e, NULL, NULL), "idpId=a%2Fb", "{\"clientId\":\"client\"}") == 400U);
     for (int i = 0; i < 25; i++) {
       const char *id = sa5_fmt(&e, "idp%02d.example", i);
       CHECK(sac_owner(&e, "POST", sa5_didp_path(&e, NULL, NULL), sa5_fmt(&e, "idpId=%s", id),
                       "{\"enabled\":true}") == 200U);
     }
+    e.svc.profile.kind = FEMU_PROFILE_STRICT;
     CHECK(sac_owner(&e, "GET", sa5_didp_path(&e, NULL, NULL), "pageSize=0", "") == 200U &&
           sac_has(&e, "\"nextPageToken\":\"first.com\""));
     CHECK(sac_owner(&e, "GET", sa5_didp_path(&e, NULL, NULL), "pageSize=5000", "") == 200U &&

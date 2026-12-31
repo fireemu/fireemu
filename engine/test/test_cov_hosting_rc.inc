@@ -1139,7 +1139,7 @@ static FEMU_TEST_NOINLINE void test_cov_hosting_rc_rc_dispatch_and_admin(void) {
   const char *invalid_versions[] = {"versionNumber=", "versionNumber=bad", "versionNumber=0"};
   for (size_t i = 0; i < 3U; ++i) {
     CHECK(cov_hr_rc_call(srv, "POST", rb_path, invalid_versions[i], NULL, 0U, NULL, 0U, true, false, &reply));
-    CHECK(reply.status == (i == 2U ? 404 : 400));
+    CHECK(reply.status == 400);
   }
   CHECK(cov_hr_rc_call(srv, "POST", rb_path, "", (const uint8_t *)"{bad", 4U, NULL, 0U, true, false, &reply));
   CHECK(reply.status == 400);

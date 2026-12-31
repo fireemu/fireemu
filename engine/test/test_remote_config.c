@@ -10,7 +10,7 @@ static FEMU_TEST_NOINLINE void test_remote_config(void) {
   femu_vclock_init_frozen(&srv->clock, femu_i128_zero(), true);
   CHECK(femu_arena_init(&srv->scratch_arena, 4096));
   const char *base = "/v1/projects/p/remoteConfig";
-  const char *doc = "{\"conditions\":[{\"name\":\"yes\",\"expression\":\"percent <= 100\"}],"
+  const char *doc = "{\"conditions\":[{\"name\":\"yes\",\"expression\":\"percent <= 100\",\"tagColor\":\"DeEp_OrAnGe\"}],"
                     "\"parameters\":{\"end\":{\"defaultValue\":{\"value\":\"a]]>b\"}},\"x\":{\"defaultValue\":{\"value\":\"<&\"},\"conditionalValues\":{\"yes\":{\"value\":\"win\"}}}}}";
   femu_http1_req_t req = {0};
   femu_rc_reply_t reply;
@@ -88,6 +88,30 @@ static FEMU_TEST_NOINLINE void test_remote_config(void) {
   RC_HAS("conditionalValues");
   RC_RUN("PUT", base, "", "{\"parameters\":{\"bad-key\":{}}}", 412);
   req.headers[0] = (femu_http_header_t){femu_slice_from_cstr("if-match"), femu_slice_from_cstr("*")};
+  static const struct { const char *query, *body; } zero_versions[] = {
+      {"", ""}, {"", "{}"}, {"", "{\"versionNumber\":0}"}, {"", "{\"versionNumber\":\"0\"}"}, {"versionNumber=0", ""}};
+  for (size_t i = 0; i < sizeof(zero_versions) / sizeof(zero_versions[0]); i++) {
+    RC_RUN("POST", "/v1/projects/p/remoteConfig:rollback", zero_versions[i].query, zero_versions[i].body, 400);
+    RC_HAS("INVALID_ARGUMENT");
+    femu_json_val_t rollback_error;
+    CHECK(!femu_json_parse(reply.body, &srv->scratch_arena, &rollback_error));
+    CHECK(rc_eq(rc_text(rc_get(rc_get(&rollback_error, "error"), "message")),
+                "[VALIDATION_ERROR]: Version to roll back to must be >= 1 [0 specified]."));
+  }
+  RC_RUN("POST", "/v1/projects/p/remoteConfig:rollback", "", "[]", 400);
+  RC_HAS("Invalid rollback request");
+  RC_RUN("PUT", base, "validateOnly=true", "{\"conditions\":[{\"name\":\"yes\",\"expression\":\"percent <= 100\",\"tagColor\":false}]}", 400);
+  RC_HAS("condition tagColor must be a string");
+  RC_HAS("remote_config.conditions[0].tag_color");
+  RC_RUN("POST", "/v1/projects/p/remoteConfig:rollback", "versionNumber=999999999", "", 404);
+  RC_RUN("PUT", base, "validateOnly=true", "{\"conditions\":[{\"name\":\"yes\",\"expression\":\"percent <= 100\",\"tagColor\":\"blue\"}]}", 200);
+  RC_HAS("\"tagColor\": \"BLUE\"");
+  RC_RUN("PUT", base, "validateOnly=true", "{\"conditions\":[{\"name\":\"yes\",\"expression\":\"percent <= 100\",\"tagColor\":\"DeEp_OrAnGe\"},"
+         "{\"name\":\"no\",\"expression\":\"percent <= 10\",\"tagColor\":\"FIREEMU\"}]}", 400);
+  RC_HAS("INVALID_ARGUMENT");
+  RC_HAS("fieldViolations");
+  RC_HAS("remote_config.conditions[1].tag_color");
+  RC_HAS("ConditionDisplayColor");
   const char *nulls = "{\"conditions\":null,\"version\":null,\"parameterGroups\":null,"
                       "\"parameters\":{\"p1\":{\"description\":null,\"conditionalValues\":null,"
                       "\"valueType\":null,\"defaultValue\":null}}}";
@@ -243,6 +267,7 @@ static FEMU_TEST_NOINLINE void test_remote_config(void) {
   CHECK(femu_slice_eq(plain,femu_slice_from_bytes(decoded,stream.total_out)));
   CHECK(inflateEnd(&stream) == Z_OK);
   RC_RUN("GET", base, "", "", 200);
+  RC_HAS("\"tagColor\": \"DEEP_ORANGE\"");
   req.headers[1].value = femu_slice_from_cstr("*, gzip;q=0");
   CHECK(femu_rc_wire(&srv->scratch_arena,&req,&reply,wire,&count));
   CHECK(count == 2 && reply.body.ptr[0] == '{');
@@ -308,6 +333,7 @@ static FEMU_TEST_NOINLINE void test_remote_config(void) {
   RC_RUN("PUT", base, "", doc, 412);
   RC_RUN("POST", "/v1/projects/p/remoteConfig:rollback", "", "{\"versionNumber\":1}", 200);
   RC_HAS("ROLLBACK");
+  RC_HAS("\"tagColor\": \"DEEP_ORANGE\"");
   RC_RUN("GET", "/v1/projects/p/remoteConfig:listVersions", "pageSize=1", "", 200);
   RC_HAS("\"nextPageToken\": \"2\"");
   req.headers[0].value = femu_slice_from_cstr("*");
