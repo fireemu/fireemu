@@ -8,10 +8,12 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-31
+
 ### Added
 
 - Added opt-in `functions.eventConcurrency = "scaled"` for background events. The dispatcher multiplies per-instance concurrency by `maxInstances` within the global event budget, while schedule overlap and task queue limits stay independent. Existing modes keep their limits.
-- Raised the Node IPC invocation budget to 256 MiB. Capacity errors fail only the excess invocation instead of terminating the worker process.
+- Raised the direct Node runner (`tools/runner-node/index.mjs`) IPC invocation budget to 256 MiB. Capacity errors fail only the excess invocation instead of terminating the worker process.
 
 ### Fixed
 
@@ -2627,7 +2629,8 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - The `strict` and `firebase` compatibility profiles, the Capability Manifest, and the Compatibility Contract pinned to firebase-tools 15.28.2.
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
-[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.6.1...HEAD
+[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.7.0...HEAD
+[1.7.0]: https://github.com/fireemu/fireemu/compare/v1.6.1...v1.7.0
 [1.6.1]: https://github.com/fireemu/fireemu/compare/v1.6.0...v1.6.1
 [1.6.0]: https://github.com/fireemu/fireemu/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/fireemu/fireemu/compare/v1.4.1...v1.5.0

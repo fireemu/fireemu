@@ -1320,7 +1320,10 @@ static void notify_active_h2_listen_streams(femu_server_t *srv, const femu_conn_
  * the control plane (`--http-port`), which is where `FIREBASE_AUTH_EMULATOR_HOST` clients of its
  * conformance suite connect. The data port keeps serving them too. */
 static bool auth_service_at(const uint8_t *buf, size_t len, size_t at) {
-  static const char *const kPrefixes[] = {"/identitytoolkit.googleapis.com/", "/securetoken.googleapis.com/", "/www.googleapis.com/identitytoolkit/v3/relyingparty/"};
+  static const char *const kPrefixes[] = {
+      "/identitytoolkit.googleapis.com/", "/securetoken.googleapis.com/",
+      "/www.googleapis.com/identitytoolkit/v3/relyingparty/", "/v2/projects/", "/admin/v2/projects/",
+  };
   for (size_t i = 0U; i < sizeof(kPrefixes) / sizeof(kPrefixes[0]); i++) {
     if (srv_prefix_at(buf, len, at, (const uint8_t *)kPrefixes[i], strlen(kPrefixes[i]))) return true;
   }
@@ -1861,7 +1864,9 @@ static bool reject_rest_json(femu_server_t *srv, femu_conn_t *c, const femu_http
   femu_serde_diag_t diagnostic;
   if (femu_serde_json_validate(req->body, &diagnostic)) return false;
   bool v2 = rest_has_prefix(req->path_raw, "/identitytoolkit.googleapis.com/v2/") ||
-            rest_has_prefix(req->path_raw, "/identitytoolkit.googleapis.com/admin/v2/");
+            rest_has_prefix(req->path_raw, "/identitytoolkit.googleapis.com/admin/v2/") ||
+            rest_has_prefix(req->path_raw, "/v2/projects/") ||
+            rest_has_prefix(req->path_raw, "/admin/v2/projects/");
   const char *body = v2 ? "{\"error\":{\"code\":400,\"message\":\"Invalid JSON payload received.\",\"status\":\"INVALID_ARGUMENT\"}}"
                         : "{\"error\":{\"code\":400,\"message\":\"INVALID_JSON_PAYLOAD\"}}";
   send_http1_slice(srv, c, 400U, "Bad Request", "application/json; charset=utf-8", NULL, 0U,
