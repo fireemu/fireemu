@@ -63,6 +63,7 @@
 #include "femu_ps_service.h"
 #include "femu_re2.h"
 #include "femu_server.h"
+#include "femu_remote_config.h"
 #include "femu_triage_rules.h"
 #include "femu_services.h"
 #include "femu_slice.h"
@@ -1000,11 +1001,7 @@ static int cmd_diff_wire(void) {
 }
 
 /* Read one regular configuration or rules file, rejecting embedded NULs and inputs above the specified byte limit. */
-char *read_regular_config(const char *path, struct stat *info, size_t limit) {
-  struct stat local;
-  if (!info) info = &local;
-  FILE *fp = femu_open_regular(path, info);
-  if (fp == NULL) return NULL;
+static char *read_config_stream(FILE *fp, struct stat *info, size_t limit) {
   size_t capacity = femu_cli_reserve_size(limit, 1U, SIZE_MAX);
   char *buf = capacity ? (char *)malloc(capacity) : NULL;
   size_t n = buf != NULL ? femu_read_regular(buf, capacity, fp) : 0U;
@@ -1026,6 +1023,14 @@ char *read_regular_config(const char *path, struct stat *info, size_t limit) {
   }
   buf[n] = '\0';
   return buf;
+}
+
+char *read_regular_config(const char *path, struct stat *info, size_t limit) {
+  struct stat local;
+  if (!info) info = &local;
+  FILE *fp = femu_open_regular(path, info);
+  if (fp == NULL) return NULL;
+  return read_config_stream(fp, info, limit);
 }
 
 /* --- `up --config` --- */
@@ -1250,7 +1255,7 @@ bool femu_config_is_firebase(const char *path) {
     if (n) (void)femu_fbj_mask(data, n);
     if (!ferror(fp) && femu_json_parse(femu_slice_from_bytes(data, n), &arena, &root) == FEMU_JSON_OK && root.kind == FEMU_JSON_OBJECT) {
       static const char *const sections[] = {"emulators", "firestore", "functions", "hosting", "storage",
-                                             "database", "auth", "dataconnect", "extensions"};
+                                             "database", "auth", "dataconnect", "extensions", "remoteconfig"};
       versioned = femu_json_object_get(&root, femu_slice_from_cstr("schemaVersion")) != NULL;
       for (size_t i = 0; i < sizeof sections / sizeof *sections; i++)
         section = section || femu_json_object_get(&root, femu_slice_from_cstr(sections[i])) != NULL;
@@ -1615,7 +1620,54 @@ static bool up_load_database_rules(femu_server_t *srv, const up_owned_t *o) {
   return true;
 }
 
+static int up_seed_remote_config(femu_server_t *srv, const femu_firebase_json_t *config) {
+  const char *path = config->remote_template, *base = config->remote_base;
+  /* fbj_remote_template already rejected absolute paths and parent components. */
+  const char *relative = path + strlen(base);
+  if (*relative == '/') ++relative;
+  char components[FEMU_FIREBASE_JSON_MAX_PATH], err[512] = {0};
+  if (!femu_fbj_relative_template((const uint8_t *)relative, strlen(relative))) {
+    femu_diagnostic_line("error: remoteconfig.template %s: invalid relative path", path);
+    return 2;
+  }
+  strcpy(components, relative);
+  int fd = open(*base ? base : ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  char *part = components;
+  while (fd >= 0) {
+    char *slash = strchr(part, '/');
+    if (slash) *slash = 0;
+    if (*part || !slash) {
+      int child = openat(fd, part, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | (slash ? O_DIRECTORY : O_NONBLOCK));
+      int saved = errno;
+      close(fd);
+      fd = child;
+      errno = saved;
+    }
+    if (!slash) break;
+    part = slash + 1;
+  }
+  struct stat info;
+  FILE *fp = NULL;
+  if (fd >= 0 && !fstat(fd, &info)) {
+    if (S_ISREG(info.st_mode)) fp = fdopen(fd, "r");
+    else errno = EINVAL;
+  }
+  if (!fp) {
+    int saved = errno;
+    if (fd >= 0) close(fd);
+    femu_diagnostic_line("error: remoteconfig.template %s: %s", path,
+                         saved == ELOOP ? "symlink not allowed" : strerror(saved));
+    return 2;
+  }
+  char *raw = read_config_stream(fp, &info, 4U * 1024U * 1024U);
+  bool loaded = raw && femu_rc_seed(srv, femu_slice_from_cstr(raw), err, sizeof err);
+  if (!loaded) femu_diagnostic_line("error: remoteconfig.template %s: %s", path, raw ? err : strerror(errno));
+  free(raw);
+  return loaded ? 0 : 2;
+}
+
 static int up_declare_firebase_json(femu_server_t *srv, up_owned_t *o, const char **output, bool explicit_path) {
+  if (o->has_firebase_json && o->firebase_json.remote_template[0] && up_seed_remote_config(srv, &o->firebase_json)) return 2;
   if (srv->bound_firestore_port == 0U) return 0;
   /* The configuration's `firestore.indexFile` is the default database's index file unless `firebase.json`'s default
    * entry names one (reference `config.rs` 4241, `daemon.rs` 2553). */

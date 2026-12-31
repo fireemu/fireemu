@@ -49,6 +49,13 @@ static bool sf2_parse(const char *doc, const char *base, femu_firebase_json_t *f
 static FEMU_TEST_NOINLINE void test_strict_firestore_2_firebase_json_shapes(void) {
   femu_firebase_json_t fb;
   char err[512] = {0}, notes[4096] = {0};
+  CHECK(sf2_parse("{\"remoteconfig\":{\"template\":\"./sub/v..1.json\"}}", "/p/", &fb, notes, err, sizeof(err)));
+  CHECK(!strcmp(fb.remote_template, "/p/./sub/v..1.json") && !strcmp(fb.remote_base, "/p/") && !notes[0]);
+  free(fb.databases);
+  CHECK(sf2_parse("{\"remoteconfig\":{}}", "/p", &fb, notes, err, sizeof(err)));
+  CHECK(!fb.remote_template[0] && strstr(notes, "remoteconfig") != NULL);
+  free(fb.databases);
+  notes[0] = 0;
   CHECK(sf2_parse("{\"firestore\":{\"rules\":\"firestore.rules\",\"indexes\":\"firestore.indexes.json\","
                   "\"predeploy\":[\"x\"],\"postdeploy\":\"y\"}}",
                   "/p", &fb, notes, err, sizeof(err)));
@@ -154,6 +161,15 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_firebase_json_refusals(vo
       {"{\"firestore\":[{\"database\":\"abcdefghij0123456789abcdefghij0123456789abcdefghij0123456789abcd\"}]}",
        "firebase.json: firestore[0].database is longer than 63 bytes"},
       {"{\"functions\":{\"source\":2}}", "firebase.json: functions.source must be a string"},
+      {"{\"remoteconfig\":{\"template\":7}}", "firebase.json: remoteconfig.template must be a string"},
+      {"{\"remoteconfig\":{\"template\":\"\"}}", "firebase.json: remoteconfig.template must be a relative path without '..' components"},
+      {"{\"remoteconfig\":{\"template\":\"/root\"}}", "firebase.json: remoteconfig.template must be a relative path without '..' components"},
+      {"{\"remoteconfig\":{\"template\":\"..\"}}", "firebase.json: remoteconfig.template must be a relative path without '..' components"},
+      {"{\"remoteconfig\":{\"template\":\"../f\"}}", "firebase.json: remoteconfig.template must be a relative path without '..' components"},
+      {"{\"remoteconfig\":{\"template\":\"a/..\"}}", "firebase.json: remoteconfig.template must be a relative path without '..' components"},
+      {"{\"remoteconfig\":{\"template\":\"a/../b\"}}", "firebase.json: remoteconfig.template must be a relative path without '..' components"},
+      {"{\"remoteconfig\":{\"template\":\"C:/f\"}}", "firebase.json: remoteconfig.template must be a relative path without '..' components"},
+      {"{\"remoteconfig\":{\"template\":\"a\\\\b\"}}", "firebase.json: remoteconfig.template must be a relative path without '..' components"},
       {"{\"functions\":7}", "firebase.json: functions must be an object or an array"},
   };
   for (size_t i = 0U; i < sizeof(k_cases) / sizeof(k_cases[0]); i++) {

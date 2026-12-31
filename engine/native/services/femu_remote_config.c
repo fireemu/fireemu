@@ -13,6 +13,11 @@
 #include "femu_rc_template.h"
 #include "femu_rc_percent.h"
 #include "femu_rc_signal.h"
+#include "femu_rc_client.h"
+#include "femu_re2.h"
+#include "femu_calendar_zone.h"
+#include "femu_storage_clock_plan.h"
+#include "femu_rc_lex.h"
 #include "femu_rtdb_rest_scan.h"
 #include "femu_svc_text_out.h"
 #include <limits.h>
@@ -352,7 +357,7 @@ static bool micro(femu_slice_t *s, uint64_t *value) {
   return femu_rc_scaled(whole, fraction, value) && *value <= 100000000ULL;
 }
 
-static bool percent(femu_slice_t *s, femu_slice_t instance) {
+static bool percent(femu_slice_t *s, femu_slice_t instance, bool *value) {
   femu_slice_t seed = {0};
   bool seeded = take(s, "(");
   if (seeded && (!quoted(s, &seed) || !take(s, ")"))) return false;
@@ -366,19 +371,26 @@ static bool percent(femu_slice_t *s, femu_slice_t instance) {
   uint8_t bytes[32];
   femu_sha256_final(&hash, bytes);
   uint64_t at = femu_rc_rollout(bytes, sizeof(bytes)), lo, hi;
-  if (take(s, "<=")) return micro(s, &hi) && femu_rc_rollout_match(at, seeded, false, 0U, true, hi);
-  if (!seeded) return false;
-  if (take(s, ">")) return micro(s, &lo) && femu_rc_rollout_match(at, true, true, lo, false, 0U);
-  return take(s, "between") && micro(s, &lo) && take(s, "and") && micro(s, &hi) && femu_rc_rollout_match(at, true, true, lo, true, hi);
+  if (take(s, "<=")) {
+    if (!micro(s, &hi)) return false;
+    *value = femu_rc_rollout_match(at, seeded, false, 0U, true, hi);
+  } else if (seeded && take(s, ">")) {
+    if (!micro(s, &lo)) return false;
+    *value = femu_rc_rollout_match(at, true, true, lo, false, 0U);
+  } else {
+    if (!seeded || !take(s, "between") || !micro(s, &lo) || !take(s, "and") || !micro(s, &hi) || lo > hi) return false;
+    *value = femu_rc_rollout_match(at, true, true, lo, true, hi);
+  }
+  return true;
 }
 
-static bool signal_matches(femu_slice_t *s, rc_json_t *signals, femu_arena_t *arena) {
+static bool signal_matches(femu_slice_t *s, rc_json_t *signals, femu_arena_t *arena, bool *value) {
   femu_slice_t key, target;
   if (!take(s, "app") || !take(s, ".") || !take(s, "customSignal") || !take(s, "[") ||
-      !quoted(s, &key) || !take(s, "]") || !signals || signals->kind != FEMU_JSON_OBJECT) return false;
-  rc_json_t *signal = femu_json_object_get(signals, key);
+      !quoted(s, &key) || !take(s, "]")) return false;
+  rc_json_t *signal = signals && signals->kind == FEMU_JSON_OBJECT ? femu_json_object_get(signals, key) : NULL;
   uint32_t action = femu_rc_signal_action(signal ? signal->kind : RC_MISSING);
-  if (action == RC_SIGNAL_REJECT) return false;
+
   femu_slice_t actual = rc_text(signal);
   if (action == RC_SIGNAL_JSON && femu_json_write(signal, arena, &actual)) return false;
   if (take(s, ".")) {
@@ -390,7 +402,9 @@ static bool signal_matches(femu_slice_t *s, rc_json_t *signals, femu_arena_t *ar
       if (exact) found |= femu_svc_same(actual.ptr, actual.len, target.ptr, target.len);
       else if (!found) found = femu_rtdb_rest_contains(actual.ptr, actual.len, target.ptr, target.len, false);
     } while (take(s, ","));
-    return take(s, "]") && take(s, ")") && found != negate;
+    if (!take(s, "]") || !take(s, ")")) return false;
+    *value = action != RC_SIGNAL_REJECT && found != negate;
+    return true;
   }
   take(s, "");
   size_t consumed;
@@ -400,18 +414,276 @@ static bool signal_matches(femu_slice_t *s, rc_json_t *signals, femu_arena_t *ar
   size_t number = femu_rc_number_end(s->ptr, s->len);
   target = femu_slice_from_bytes(s->ptr, number);
   skip(s, number);
+  double x, y;
+  if (op == RC_NO_OPERATOR || !numeric(target, &y)) return false;
+  if (action == RC_SIGNAL_REJECT) return true;
   size_t start = femu_rc_trim_start(actual.ptr, actual.len);
   actual.len = femu_rc_trim_end(actual.ptr, start, actual.len);
   skip(&actual, start);
-  double x, y;
-  if (op == RC_NO_OPERATOR || !numeric(actual, &x) || !numeric(target, &y)) return false;
-  return femu_rc_compare(op, x < y ? -1 : x > y ? 1 : 0);
+  *value = numeric(actual, &x) && femu_rc_compare(op, x < y ? -1 : x > y ? 1 : 0);
+  return true;
+}
+
+static bool rc_client_date(femu_slice_t *s, const femu_rc_client_t *client, uint32_t op, bool *value) {
+  femu_slice_t target;
+  femu_i128_t when;
+  if (!take(s, "dateTime") || !take(s, "(") || !quoted(s, &target)) return false;
+  rc_json_t *tz = client->input ? rc_get(client->input, "timeZone") : NULL;
+  if (!tz && client->input) tz = rc_get(client->input, "time_zone");
+  femu_slice_t zone = rc_text(tz);
+  bool explicit_zone = take(s, ",");
+  if (explicit_zone && (!quoted(s, &zone) || !zone.len)) return false;
+  if (!take(s, ")")) return false;
+  bool wall_time = femu_parse_rfc3339(target, &when, NULL) != FEMU_CLOCK_OK;
+  if (wall_time) {
+    char local[48];
+    if (!target.len || target.len >= sizeof local) return false;
+    memcpy(local, target.ptr, target.len);
+    local[target.len] = 'Z';
+    if (femu_parse_rfc3339(femu_slice_from_bytes((const uint8_t *)local, target.len + 1), &when, NULL) != FEMU_CLOCK_OK)
+      return false;
+  }
+  /* An explicit zone must exist even when the timestamp already fixes the instant. */
+  if (explicit_zone || (wall_time && zone.len)) {
+    char name[256];
+    if (zone.len >= sizeof name || memchr(zone.ptr, 0, zone.len)) return false;
+    memcpy(name, zone.ptr, zone.len);
+    name[zone.len] = 0;
+    femu_fn_schedule_t rules;
+    if (!femu_calendar_zone_open(name, &rules)) return false;
+    if (wall_time) {
+      int64_t wall = femu_storage_unix_seconds(when.hi, when.lo);
+      int64_t delta = femu_calendar_utc(&rules, wall) - wall;
+      if (!femu_i128_checked_add(when, femu_i128_from_sec_nanos(delta, 0), &when)) return false;
+    }
+  }
+  *value = femu_rc_compare(op, femu_i128_cmp(client->now, when));
+  return true;
+}
+
+typedef enum { CLIENT_COUNTRY, CLIENT_LANGUAGE, CLIENT_ID, CLIENT_VERSION, CLIENT_BUILD } rc_client_field_t;
+
+/* Split and validate one operand before comparing. A malformed client value is a miss,
+ * while a malformed condition must invalidate even a negated or disjoined branch. */
+static bool rc_version_parts(femu_slice_t input, bool version, bool dotted, femu_slice_t *core, femu_slice_t *pre) {
+  *core = input;
+  *pre = (femu_slice_t){0};
+  femu_slice_t metadata = {0};
+  if (version) {
+    size_t plus = femu_svc_find(input.ptr, 0, input.len, '+');
+    if (plus < input.len) {
+      if (plus + 1 == input.len) return false;
+      metadata = femu_slice_from_bytes(input.ptr + plus + 1, input.len - plus - 1);
+    }
+    core->len = femu_svc_find(input.ptr, 0, plus, '-');
+    if (core->len < plus) {
+      if (core->len + 1 == plus) return false;
+      *pre = femu_slice_from_bytes(input.ptr + core->len + 1, plus - core->len - 1);
+    }
+  }
+  if (!core->len) return false;
+  femu_slice_t parts[] = {*core, *pre, metadata};
+  for (unsigned i = 0; i < 3; ++i) {
+    femu_slice_t part = parts[i];
+    while (part.len) {
+      size_t n = i ? femu_rc_word_end(part.ptr, part.len, 0, true) : femu_rc_digits(part.ptr, part.len);
+      if (!n || (i && memchr(part.ptr, '_', n))) return false;
+      skip(&part, n);
+      if (!femu_rc_component_more(dotted, part.len, part.len ? *part.ptr : 0)) return false;
+      if (part.len) skip(&part, 1);
+    }
+  }
+  return true;
+}
+
+/* Both operands have passed rc_version_parts. Missing core components count as zero. */
+static int rc_version_order(femu_slice_t core[2], femu_slice_t pre[2]) {
+  int order = 0;
+  for (unsigned phase = 0; phase < 2; phase++) {
+    femu_slice_t *part = phase ? pre : core;
+    bool first = true;
+    while (part[0].len || part[1].len) {
+      femu_slice_t item[2] = {0};
+      bool numeric[2] = {false, false};
+      for (size_t i = 0; i < 2; i++) {
+        if (!part[i].len) continue;
+        size_t n = phase ? femu_rc_word_end(part[i].ptr, part[i].len, 0, true) : femu_rc_digits(part[i].ptr, part[i].len);
+        item[i] = femu_slice_from_bytes(part[i].ptr, n);
+        numeric[i] = femu_rc_digits(item[i].ptr, n) == n;
+        if (!phase) skip(&item[i], femu_rc_zero_prefix(item[i].ptr, n));
+        skip(&part[i], n);
+        if (part[i].len) skip(&part[i], 1);
+      }
+      if (!order) {
+        int lexical = femu_slice_cmp(item[0], item[1]);
+        order = femu_rc_component_order(item[0].len, item[1].len, lexical);
+        if (phase) order = femu_rc_prerelease_order(first, item[0].len != 0, item[1].len != 0,
+                                                     numeric[0], numeric[1], order, lexical);
+      }
+      first = false;
+    }
+  }
+  return order;
+}
+
+static bool rc_client_field(femu_slice_t *s, const femu_rc_client_t *client, rc_client_field_t kind,
+                            uint32_t op, bool list, bool *value) {
+  femu_slice_t target;
+  bool country = kind == CLIENT_COUNTRY, language = kind == CLIENT_LANGUAGE, id = kind == CLIENT_ID;
+  bool version = kind == CLIENT_VERSION, build = kind == CLIENT_BUILD;
+  static const char *const keys[][2] = {
+    [CLIENT_COUNTRY] = {"countryCode", "country_code"}, [CLIENT_LANGUAGE] = {"languageCode", "language_code"},
+    [CLIENT_ID] = {"appId", "app_id"}, [CLIENT_VERSION] = {"appVersion", "app_version"}, [CLIENT_BUILD] = {"appBuild", "app_build"}
+  };
+  rc_json_t *field = client->input ? rc_get(client->input, keys[kind][0]) : NULL;
+  if (!field && client->input) field = rc_get(client->input, keys[kind][1]);
+  femu_slice_t actual = rc_text(field);
+  if (build || version) {
+    if (list) return false;
+    if (field && (field->kind == FEMU_JSON_INT64 || field->kind == FEMU_JSON_UINT64) &&
+        femu_json_write(field, client->arena, &actual)) return false;
+    bool method = op == RC_NO_OPERATOR;
+    bool exact = method && take(s, "exactlyMatches");
+    bool contains = method && !exact && take(s, "contains");
+    bool exclude = method && !exact && !contains && take(s, "notContains");
+    bool regex = method && !exact && !contains && !exclude && take(s, "matches");
+    bool numeric = !exact && !contains && !exclude && !regex;
+    if (method && numeric) {
+      size_t used;
+      op = femu_rc_operator(s->len ? s->ptr[0] : 0, s->len > 1 ? s->ptr[1] : 0, &used);
+      if (op == RC_NO_OPERATOR) return false;
+      skip(s, used);
+    }
+    if (method && (!take(s, "(") || !take(s, "["))) return false;
+    bool negate = exclude || op == RC_NE, found = false;
+    femu_slice_t left = {0}, prerelease = {0};
+    bool valid = numeric ? rc_version_parts(actual, version, version || method, &left, &prerelease) : actual.len != 0;
+    do {
+      if (!quoted(s, &target)) {
+        if (method && !build) return false;
+        size_t n = method ? femu_rc_digits(s->ptr, s->len) : femu_rc_numeric_end(s->ptr, 0, s->len);
+        if (!n) return false;
+        target = femu_slice_from_bytes(s->ptr, n);
+        skip(s, n);
+      }
+      if (regex) {
+        femu_re2_prog_t re;
+        if (femu_re2_compile(target, &re) != FEMU_RE2_OK) return false;
+        femu_re2_iter_t *it = NULL;
+        bool match = false;
+        femu_slice_t groups[FEMU_RE2_MAX_GROUPS + 1U] = {0};
+        femu_re2_err_t err = FEMU_RE2_OK;
+        if (valid) err = femu_re2_iter_init(&re, actual, 0, &it);
+        if (it) {
+          err = femu_re2_iter_next(it, groups, &match);
+          femu_re2_iter_destroy(it);
+        }
+        femu_re2_destroy(&re);
+        if (err != FEMU_RE2_OK) return false;
+        found |= match;
+      } else if (exact) found |= femu_slice_eq(actual, target);
+      else if (contains || exclude) found |= femu_rtdb_rest_contains(actual.ptr, actual.len, target.ptr, target.len, false);
+      else {
+        femu_slice_t core[2] = {left}, pre[2] = {prerelease};
+        if (!rc_version_parts(target, version, version || method, &core[1], &pre[1])) return false;
+        if (method && pre[1].len) return false;
+        if (!valid) continue;
+        int order = rc_version_order(core, pre);
+        found |= femu_rc_compare(negate ? RC_EQ : op, order);
+      }
+    } while (method && take(s, ","));
+    if (method && (!take(s, "]") || !take(s, ")"))) return false;
+    *value = valid && (found != negate);
+  } else {
+    if (op != RC_EQ && op != RC_NE) return false;
+    if (country && actual.len != 2) actual.len = 0;
+    do {
+      if (!quoted(s, &target)) return false;
+      if (id) *value |= femu_slice_eq(actual, target);
+      else if (femu_rc_locale_size(actual.len, target.len, language, actual.len > target.len ? actual.ptr[target.len] : 0))
+        *value |= !strncasecmp((const char *)actual.ptr, (const char *)target.ptr, target.len);
+    } while (list && take(s, ","));
+    if (list && !take(s, "]")) return false;
+    *value = actual.len && (*value != (op == RC_NE));
+  }
+  return true;
+}
+
+static bool rc_client_atom(femu_slice_t *cursor, const femu_rc_client_t *client, bool *value) {
+  femu_slice_t s = *cursor;
+  femu_slice_t start = s;
+  bool app = take(&s, "app");
+  bool device = !app && take(&s, "device");
+  bool date = !app && !device && take(&s, "dateTime");
+  if (!date && !take(&s, ".")) return false;
+  if (app && take(&s, "customSignal")) {
+    s = start;
+    if (!signal_matches(&s, client->signals, client->arena, value)) return false;
+  } else {
+    bool country = device && take(&s, "country");
+    bool language = device && !country && take(&s, "language");
+    bool id = app && take(&s, "id");
+    bool version = app && !id && take(&s, "version");
+    bool build = app && !id && !version && take(&s, "build");
+    if (!date && !country && !language && !id && !version && !build) return false;
+    bool separated = femu_fs_trim_start(s.ptr, s.len) != 0;
+    bool method = (version || build) && take(&s, ".");
+    bool list = !method && separated && take(&s, "in");
+    take(&s, "");
+    size_t used = 0;
+    uint32_t op = method ? RC_NO_OPERATOR : list ? RC_EQ : femu_rc_operator(s.len ? s.ptr[0] : 0, s.len > 1 ? s.ptr[1] : 0, &used);
+    if ((!method && op == RC_NO_OPERATOR) || (list && !take(&s, "["))) return false;
+    skip(&s, used);
+    if (date) {
+      if (list || !rc_client_date(&s, client, op, value)) return false;
+    } else {
+      rc_client_field_t kind = country ? CLIENT_COUNTRY : language ? CLIENT_LANGUAGE : id ? CLIENT_ID :
+                               version ? CLIENT_VERSION : CLIENT_BUILD;
+      if (!rc_client_field(&s, client, kind, op, list, value)) return false;
+    }
+  }
+  *cursor = s;
+  return true;
+}
+
+/* Each frame accumulates an OR of AND terms. Parse both sides even if the left side decides the value. */
+bool femu_rc_evaluate(femu_slice_t s, const femu_rc_client_t *client, bool *supported) {
+  struct frame { bool any, all, negate; } stack[64] = {{.all = true}};
+  size_t depth = 0;
+  *supported = false;
+  for (;;) {
+    struct frame *f = &stack[depth];
+    while (take(&s, "!")) f->negate = !f->negate;
+    if (take(&s, "(")) {
+      if (++depth == sizeof stack / sizeof *stack) return false;
+      stack[depth] = (struct frame){.all = true};
+      continue;
+    }
+    bool value = false;
+    if (take(&s, "true")) value = true;
+    else if (take(&s, "false")) value = false;
+    else if (take(&s, "percent")) {
+      if (!percent(&s, client->instance, &value)) return false;
+    } else if (!rc_client_atom(&s, client, &value)) return false;
+    for (;;) {
+      f->all = femu_rc_boolean(false, f->all, value != f->negate);
+      f->negate = false;
+      if (take(&s, "&&")) break;
+      f->any = femu_rc_boolean(true, f->any, f->all);
+      if (take(&s, "||")) { f->all = true; break; }
+      if (!depth) {
+        *supported = !s.len;
+        return *supported && f->any;
+      }
+      if (!take(&s, ")")) return false;
+      value = f->any;
+      f = &stack[--depth];
+    }
+  }
 }
 
 bool femu_rc_matches(femu_slice_t s, rc_json_t *signals, femu_slice_t instance, femu_arena_t *arena) {
-  if (femu_svc_find(s.ptr, 0U, s.len, 34U) < s.len || femu_svc_find(s.ptr, 0U, s.len, 92U) < s.len) return false;
-  do {
-    if (take(&s, "percent") ? !percent(&s, instance) : !signal_matches(&s, signals, arena)) return false;
-  } while (take(&s, "&&"));
-  return s.len == 0;
+  femu_rc_client_t client = {.signals = signals, .instance = instance, .arena = arena};
+  bool supported;
+  return femu_rc_evaluate(s, &client, &supported);
 }

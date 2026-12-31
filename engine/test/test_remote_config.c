@@ -194,7 +194,9 @@ static FEMU_TEST_NOINLINE void test_remote_config(void) {
   srv->services.profile.kind = FEMU_PROFILE_STRICT;
   RC_RUN("PUT", base, "", "{\"conditions\":[{\"name\":\"bad\",\"expression\":\"percent <= 101\"}]}", 400);
   RC_HAS("out of range");
-  const char *invalid[] = {"percent('s') <= 150", "percent('s') > 150", "percent('s') between 10 and 150",
+  RC_RUN("PUT", base, "validateOnly=true", "{\"conditions\":[{\"name\":\"ok\",\"expression\":\"app.version.matches(['^1[.]2']) && app.build.>(['10.14.1'])\"}]}", 200);
+  const char *invalid[] = {"app.version >= '1'", "app.build == '1'", "true && app.version.>(['1..2'])", "app.build.matches(['['])",
+                           "percent('s') <= 150", "percent('s') > 150", "percent('s') between 10 and 150",
                            "percent('s') between 50 and 10", "percent('s') >= 10", "percent('s') <= 50 && percent('s') > 101",
                            "percent('s') <= 100.000001", "percent('s') <= 0.0000001", "percent('s') between 10 and '20'",
                            "percent('s') <= 101 || true", "percent('s')", "percent('s) <= 10"};
@@ -402,6 +404,272 @@ static FEMU_TEST_NOINLINE void test_remote_config(void) {
   RC_HAS("\"blank\": \"\"");
   RC_HAS("\"literal\": \"kept\"");
   CHECK(!strstr((const char *)reply.body.ptr, "\"local\""));
+  const char *unsupported[] = {
+    "true || dateTime < dateTime('2026-01-01T00:00:00Z', 'Invalid/Zone')",
+    "true || dateTime < dateTime('2026-01-01T00:00:00+09:00', 'Invalid/Zone')",
+    "true || device.countryin ['JP']", "app.idin ['demo']",
+    "!(app.version.>(['1.2.3-beta']))", "true || app.version.!=(['1.2.3-beta'])",
+    "!(percent('s') between 50 and 10)", "true || percent('s') between 50 and 10",
+    "!(app.version == 'invalid')", "!(app.version == '1..2')", "true || app.build == '1.2'",
+    "!(app.version == '1.2.3+a..b')", "true || app.version == '1.2.3+bad metadata'",
+    "true || app.version.matches(['^1','['])", "!(app.build.>(['10..1']))", "app.version == ''",
+    "percent <=", "percent('s') >", "app.build in [42", "device.unknown == 'x'", "app.unknown > 1",
+    "dateTime < dateTime '1970-01-01T00:00:00Z')", "!percent", "true || app.userProperty['tier'] == 'gold'", "!app.customSignal['x']", "app.customSignal['x'] 1",
+    "app.customSignal['x'].contains(['x']", "app.customSignal['x' == 1", "app.version >=", "!device.country in ['JP'",
+    "true &&", "!(true", "true)", "percent <= 101", "percent > 0", "percent between 0 and 100",
+    "percent('s') 5", "percent('s') between 1 2", "percent('s') between and 2", "percent('s') between 1 and",
+    "app.country == 'JP'", "app.language == 'ja'", "device.id == 'demo'", "device.version > 1", "device.build > 1",
+    "device.customSignal['x'] > 0", "appdevice.country == 'JP'", "devicedateTime > dateTime('1970-01-01T00:00:00Z')",
+    "appdateTime > dateTime('1970-01-01T00:00:00Z')", "app.idversion == '1'", "app.idbuild == '1'",
+    "app.versionbuild > 1", "device.countrylanguage == 'JP'", "appversion > 1", "app.unknown == '42'",
+    "app.build in ['1']", "app.id > '1'", "app.id == 'x','y'", "app.id ==", "app.id in 'x']", "app.build >",
+    "dateTime < '1970-01-01T00:00:00Z'", "dateTime < dateTime('1970-01-01T00:00:00Z'",
+    "dateTime < dateTime('1970-01-01T00:00:00Z',)", "dateTime < dateTime('bad')",
+    "dateTime < dateTime('2026-01-01T00:00:00', 'Invalid/Zone')", "dateTime in [dateTime('2026-01-01T00:00:00Z')",
+    "dateTime < dateTime('123456789012345678901234567890123456789012345678')"
+  };
+  for (size_t i = 0; i < sizeof unsupported / sizeof *unsupported; ++i) {
+    bool supported;
+    femu_rc_client_t client = {.arena = &srv->scratch_arena};
+    CHECK(!femu_rc_evaluate(femu_slice_from_cstr(unsupported[i]), &client, &supported) && !supported);
+  }
+  char nested[160];
+  memset(nested, '(', 64);
+  memcpy(nested + 64, "true", 4);
+  memset(nested + 68, ')', 64);
+  nested[132] = 0;
+  bool supported;
+  femu_rc_client_t client = {.arena = &srv->scratch_arena};
+  CHECK(!femu_rc_evaluate(femu_slice_from_cstr(nested), &client, &supported) && !supported);
+  nested[131] = 0;
+  CHECK(femu_rc_evaluate(femu_slice_from_cstr(nested + 1), &client, &supported) && supported);
+  /* An embedded NUL must not hide a time zone suffix from the calendar API. */
+  const char *zones[] = {"UTC\\u0000suffix", "Invalid/Zone"};
+  for (size_t i = 0; i < sizeof zones / sizeof *zones; ++i) {
+    char body[96];
+    snprintf(body, sizeof body, "{\"timeZone\":\"%s\"}", zones[i]);
+    femu_json_val_t input;
+    CHECK(!femu_json_parse(femu_slice_from_cstr(body), &srv->scratch_arena, &input));
+    femu_rc_client_t context = {.input = &input, .arena = &srv->scratch_arena};
+    CHECK(!femu_rc_evaluate(femu_slice_from_cstr("dateTime >= dateTime('1970-01-01T00:00:00')"), &context, &supported));
+    CHECK(!supported);
+  }
+  char long_zone[320];
+  snprintf(long_zone, sizeof long_zone, "dateTime >= dateTime('1970-01-01T00:00:00', '%0256d')", 0);
+  CHECK(!femu_rc_evaluate(femu_slice_from_cstr(long_zone), &client, &supported) && !supported);
+  const char *missing[] = {"app.id != 'demo'", "device.country != 'JP'", "app.version != '0'", "app.build != 1",
+                           "app.customSignal['missing'] > 0"};
+  for (size_t i = 0; i < sizeof missing / sizeof *missing; ++i)
+    CHECK(!femu_rc_evaluate(femu_slice_from_cstr(missing[i]), &client, &supported) && supported);
+  const struct { const char *body, *expression; bool match; } aliases[] = {
+    {"{\"appBuild\":999}", "app.build.notContains([123, 456])", true},
+    {"{\"appBuild\":123}", "app.build.notContains([123, 456])", false},
+    {"{\"appBuild\":123}", "app.build.exactlyMatches(['123'])", true},
+    {"{\"appBuild\":\"10.14.1\"}", "app.build.<(['10.14.2'])", true},
+    {"{\"appBuild\":\"10.14.1\"}", "app.build.>=(['10.14.2'])", false},
+    {"{\"appBuild\":42}", "app.build == 42", true},
+    {"{\"appBuild\":18446744073709551615}", "app.build == 18446744073709551615", true},
+    {"{\"appBuild\":\"1.0\"}", "app.build == 1", false},
+    {"{\"appBuild\":\"1+test\"}", "app.build == 1", false},
+    {"{\"app_build\":\"100\"}", "app.build > 99", true},
+    {"{\"app_version\":\"2.0\"}", "app.version > 1", true},
+    {"{\"app_id\":\"x\"}", "app.id == 'x'", true},
+    {"{\"country_code\":\"us\"}", "device.country == 'US'", true},
+    {"{\"countryCode\":\"USA\"}", "device.country == 'USA'", false},
+    {"{\"language_code\":\"en_US\"}", "device.language == 'en'", true},
+    {"{\"language_code\":\"en-X\"}", "device.language == 'en'", true},
+    {"{\"time_zone\":\"Asia/Tokyo\"}", "dateTime >= dateTime('1970-01-01T09:00:00')", true},
+  };
+  for (size_t i = 0; i < sizeof aliases / sizeof *aliases; ++i) {
+    femu_json_val_t fields;
+    CHECK(!femu_json_parse_preserve_number_kinds(femu_slice_from_cstr(aliases[i].body), &srv->scratch_arena, &fields));
+    femu_rc_client_t context = {.input = &fields, .arena = &srv->scratch_arena};
+    CHECK(femu_rc_evaluate(femu_slice_from_cstr(aliases[i].expression), &context, &supported) == aliases[i].match);
+    CHECK(supported);
+  }
+  const struct { const char *version, *expression; bool match; } versions[] = {
+    {"1.2.3", "app.version.!=(['1','1.2.3'])", false},
+    {"1.2.3", "app.version.matches(['^1[.]2'])", true},
+    {"1.2.3", "app.version.>=(['1.2.3'])", true},
+    {"1.2.3", "app.version.notContains(['4','2'])", false},
+    {"1.2.3", "app.version.contains(['4','2'])", true},
+    {"1.2.0-alpha.2", "app.version < '1.2.0-alpha.10'", true},
+    {"1.2.0-alpha", "app.version < '1.2.0-alpha.1'", true},
+    {"1.2.0-rc.1", "app.version < '1.2.0'", true},
+    {"1.2.0-rc.1", "app.version > '1.2.0-rc.0'", true},
+    {"1.2.0-rc.1", "app.version > '1.2.0-rc.beta'", false},
+    {"1.2.0-rc", "app.version > '1.2.0-1'", true},
+    {"1.2.0", "app.version > '1.2.0-rc.1'", true},
+    {"1.2.0+mac", "app.version == '1.2+linux'", true},
+    {"1.2.0-rc+mac", "app.version == '1.2.0-rc+linux'", true},
+    {"1.2.0-", "app.version != '1.2.0'", false},
+    {"001.02", "app.version == '1.2.0'", true},
+    {"1+", "app.version == '1'", false},
+    {"1.", "app.version == '1'", false},
+    {"1x2", "app.version == '1.2'", false},
+    {"1-", "app.version == '1'", false},
+    {"", "app.version == '0'", false},
+    {"1..2", "app.version == '1.0.2'", false},
+    {"1..0", "app.version != '1'", false},
+    {"9.0", "app.version > '8.99.99'", true}
+  };
+  for (size_t i = 0; i < sizeof versions / sizeof *versions; i++) {
+    char input[96];
+    snprintf(input, sizeof input, "{\"appVersion\":\"%s\"}", versions[i].version);
+    femu_json_val_t fields;
+    CHECK(!femu_json_parse(femu_slice_from_cstr(input), &srv->scratch_arena, &fields));
+    femu_rc_client_t client = {.input = &fields, .arena = &srv->scratch_arena};
+    bool supported;
+    CHECK(femu_rc_evaluate(femu_slice_from_cstr(versions[i].expression), &client, &supported) == versions[i].match);
+    CHECK(supported);
+  }
+  static const struct { const char *expression; bool match; } cases[] = {
+    {"true", true},
+    {"!true", false},
+    {"!!true", true},
+    {"false && true || true && false", false},
+    {"(true || true) && false", false},
+    {"false && (true || !false) || true", true},
+    {"device.country == 'JP'", true},
+    {"device.country != 'US'", true},
+    {"device.country in ['CA','CN']", false},
+    {"device.language == 'JA-jp'", true},
+    {"device.language in ['ja','en']", true},
+    {"device.language == 'ja-JP-X'", false},
+    {"app.id == 'demo'", true},
+    {"app.id in ['Demo','other']", false},
+    {"app.build == '0100'", true},
+    {"app.build < 999999999999999999999999", true},
+    {"dateTime < dateTime('1970-01-01T09:00:00', 'UTC')", true},
+    {"dateTime >= dateTime('1970-01-01T09:00:00+09:00')", true},
+    {"dateTime > dateTime('1970-01-01T09:00:00+09:00')", false},
+    {"percent <= 0 || true", true},
+    {"!percent <= 100", false},
+    {"percent('s') > 0", true},
+    {"percent('s') between 0 and 100", true},
+    {"percent('s') between 100 and 100", false},
+    {"app.customSignal['missing'].notContains(['x']) || false", false},
+    {"false", false},
+    {"device.country in ['US','JP']", true},
+    {"device.country != 'JP'", false},
+    {"device.language == 'ja'", true},
+    {"device.language in ['j','en']", false},
+    {"device.language != 'ja-JP'", false},
+    {"app.id in ['x','demo']", true},
+    {"app.id == 'Demo'", false},
+    {"dateTime >= dateTime('1970-01-01T09:00:00')", true},
+    {"dateTime < dateTime('1970-01-01T09:00:00.001')", true},
+    {"dateTime > dateTime('1970-01-01T09:00:00')", false},
+    {"dateTime >= dateTime('1970-01-01T00:00:00Z')", true},
+    {"dateTime < dateTime('1970-01-01T00:00:00Z')", false},
+    {"dateTime <= dateTime('1970-01-01T00:00:00Z')", true},
+    {"dateTime > dateTime('1969-12-31T23:59:59Z')", true},
+    {"!(false || false) && true", true},
+    {"true || false && false", true},
+    {"!app.audiences.in(['vip'])", false},
+    {"false || percent <= 100", true},
+    {"app.customSignal['x'] > 1 || true", true},
+    {"app.version.==(['1.10.0'])", true},
+    {"app.build.>=(['99'])", true},
+    {"app.build.!=(['99'])", true},
+    {"app.build.!=(['101'])", true},
+    {"app.version.>=(['1.9'])", true},
+    {"app.version.==(['1.11'])", false},
+    {"app.version.!=(['1.11'])", true},
+    {"app.version.<(['1.10.0'])", false},
+    {"app.build.>=(['100'])", true},
+    {"app.build.==(['99'])", false},
+    {"app.version.==(['1.9'])", false},
+    {"app.build.>(['100'])", false},
+    {"app.version.>(['1.9'])", true},
+    {"app.version.<(['1.9'])", false},
+    {"app.version.>=(['1.10.0'])", true},
+    {"app.build.==(['100'])", true},
+    {"app.build.!=(['100'])", false},
+    {"app.build.>=(['101'])", false},
+    {"app.build.<=(['100'])", true},
+    {"app.version.<(['1.11'])", true},
+    {"app.build.==(['101'])", false},
+    {"app.version.>(['1.10.0'])", false},
+    {"app.build.<=(['101'])", true},
+    {"app.version.>(['1.11'])", false},
+    {"app.version.!=(['1.9'])", true},
+    {"app.version.<=(['1.9'])", false},
+    {"app.build.<(['99'])", false},
+    {"app.version.!=(['1.10.0'])", false},
+    {"app.build.>(['101'])", false},
+    {"app.build.>(['99'])", true},
+    {"app.build.<(['100'])", false},
+    {"app.build.<=(['99'])", false},
+    {"app.build.<(['101'])", true},
+    {"app.version.<=(['1.10.0'])", true},
+    {"app.version.<=(['1.11'])", true},
+    {"app.version.>=(['1.11'])", false},
+    {"app.version == '1.10.0'", true},
+    {"app.build >= 99", true},
+    {"app.build != 99", true},
+    {"app.build != 101", true},
+    {"app.version >= '1.9'", true},
+    {"app.version == '1.11'", false},
+    {"app.version != '1.11'", true},
+    {"app.version < '1.10.0'", false},
+    {"app.build >= 100", true},
+    {"app.build == 99", false},
+    {"app.version == '1.9'", false},
+    {"app.build > 100", false},
+    {"app.version > '1.9'", true},
+    {"app.version < '1.9'", false},
+    {"app.version >= '1.10.0'", true},
+    {"app.build == 100", true},
+    {"app.build != 100", false},
+    {"app.build >= 101", false},
+    {"app.build <= 100", true},
+    {"app.version < '1.11'", true},
+    {"app.build == 101", false},
+    {"app.version > '1.10.0'", false},
+    {"app.build <= 101", true},
+    {"app.version > '1.11'", false},
+    {"app.version != '1.9'", true},
+    {"app.version <= '1.9'", false},
+    {"app.build < 99", false},
+    {"app.version != '1.10.0'", false},
+    {"app.build > 101", false},
+    {"app.build > 99", true},
+    {"app.build < 100", false},
+    {"app.build <= 99", false},
+    {"app.build < 101", true},
+    {"app.version <= '1.10.0'", true},
+    {"app.version <= '1.11'", true},
+    {"app.version >= '1.11'", false},
+  };
+  for (size_t i = 0; i < sizeof cases / sizeof *cases; ++i) {
+    char payload[512];
+    snprintf(payload, sizeof payload, "{\"conditions\":[{\"name\":\"c\",\"expression\":\"%s\"}],"
+             "\"parameters\":{\"p\":{\"defaultValue\":{\"value\":\"miss\"},\"conditionalValues\":{\"c\":{\"value\":\"hit\"}}}}}", cases[i].expression);
+    RC_RUN("PUT", base, "", payload, 200);
+    RC_RUN("POST", "/v1/projects/p/namespaces/firebase:fetch", "",
+           "{\"timeZone\":\"Asia/Tokyo\",\"countryCode\":\"jp\",\"languageCode\":\"ja-JP\",\"appId\":\"demo\",\"appVersion\":\"1.10\",\"appBuild\":\"100\"}", 200);
+    femu_rc_store_t *store = srv->remote_config[0];
+    CHECK(atomic_load(&femu_rc_find(store, store->head)->warned[0]) == (strstr(cases[i].expression, "audiences") != NULL));
+    RC_HAS(cases[i].match ? "\"hit\"" : "\"miss\"");
+  }
+  femu_rc_destroy(srv);
+  char seed_error[256];
+  /* Any attempt to dispatch through the runtime sentinel would dereference it. */
+  srv->fn_rt = (femu_fn_runtime_t *)(uintptr_t)1;
+  CHECK(!femu_rc_seed(srv, femu_slice_from_cstr("["), seed_error, sizeof seed_error));
+  CHECK(!strcmp(seed_error, "Invalid JSON template"));
+  CHECK(!femu_rc_seed(srv, femu_slice_from_cstr("{\"conditions\":1}"), seed_error, sizeof seed_error));
+  CHECK(!femu_rc_seed(srv, femu_slice_from_cstr("{\"conditions\":[{}]}"), seed_error, sizeof seed_error));
+  CHECK(femu_rc_seed(srv, femu_slice_from_cstr(doc), seed_error, sizeof seed_error));
+  srv->fn_rt = NULL;
+  CHECK(srv->remote_initial[0]->head == 1 && !srv->remote_initial[1]);
+  CHECK(!femu_rc_seed(srv, femu_slice_from_cstr("{}"), seed_error, sizeof seed_error));
+  RC_RUN("GET", base, "", "", 200);
+  RC_HAS("\"versionNumber\": \"1\"");
+  RC_RUN("POST", "/v1/projects/p/namespaces/firebase:fetch", "", "{}", 200);
+  RC_HAS("\"win\"");
+  femu_rc_clear(srv->remote_initial);
   femu_rc_destroy(srv);
   femu_arena_destroy(&srv->scratch_arena);
   free(srv);

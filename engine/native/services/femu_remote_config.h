@@ -49,6 +49,7 @@ typedef struct {
   femu_i128_t time;
   char timestamp[FEMU_RFC3339_MAX_BYTES];
   bool forced;
+  atomic_bool warned[2000];
   _Atomic uint32_t extra_owners;
 } femu_rc_version_t;
 
@@ -74,6 +75,14 @@ femu_rc_version_t *femu_rc_find(femu_rc_store_t *store, uint64_t number);
 void femu_rc_append(femu_rc_store_t *store, femu_rc_version_t *version);
 const char *femu_rc_validate_fields(femu_rc_version_t *version, char *message, size_t size, char field[128]);
 const char *femu_rc_validate(femu_rc_version_t *version, char *message, size_t size);
+bool femu_rc_seed(femu_server_t *srv, femu_slice_t raw, char *err, size_t cap);
+typedef struct {
+  const femu_json_val_t *input, *signals;
+  femu_slice_t instance;
+  femu_arena_t *arena;
+  femu_i128_t now;
+} femu_rc_client_t;
+bool femu_rc_evaluate(femu_slice_t expression, const femu_rc_client_t *client, bool *supported);
 bool femu_rc_matches(femu_slice_t expression, const femu_json_val_t *signals, femu_slice_t instance, femu_arena_t *arena);
 
 #include "femu_rc_json.h"

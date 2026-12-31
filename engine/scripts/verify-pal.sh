@@ -699,6 +699,7 @@ verify_kernel "femu_re2_decide_lane" "native/re2/femu_re2_decide.h" re2_assertio
 verify_kernel "femu_cel_java_long" "native/cel/femu_cel_java.h" femu_cel_signed_i64 femu_cel_fraction_to_i64 femu_cel_scaled_to_i64 femu_cel_f64_to_i64
 verify_kernel "femu_cel_java_text" "native/cel/femu_cel_java.h" femu_cel_trim_start femu_cel_trim_end femu_cel_order_holds femu_cel_digit_run femu_cel_hex_float femu_cel_java_double_kind femu_cel_java_suffix_start
 verify_kernel "femu_cel_java_hex" "native/cel/femu_cel_java.h" femu_cel_hex_append femu_cel_hex_excess femu_cel_nearest_even femu_cel_hex_digit femu_cel_exponent_append
+verify_kernel "femu_fbj_template" "native/io/femu_firebase_json_decide.h" femu_fbj_relative_template
 verify_kernel "femu_firebase_json_decide_lane" "native/io/femu_firebase_json_decide.h" femu_fbj_step femu_fbj_mask femu_fbj_section femu_fbj_loopback femu_fbj_product femu_fbj_host_text femu_fbj_bind_ok femu_fbj_join femu_fbj_target_link femu_fbj_scope_name femu_fbj_discovery
 verify_kernel "femu_bytes_decide_lane" "native/base/femu_bytes_decide.h" femu_bytes_eq femu_bytes_prefix femu_bytes_suffix femu_bytes_common femu_bytes_order femu_bytes_has_control femu_u64_sat_add femu_u64_within femu_bytes_first_set femu_bytes_contains femu_text_fits femu_bytes_find_byte femu_cap_grow femu_bytes_ieq_lower femu_bytes_budget_fits
 verify_kernel "femu_idle_pressure" "native/io/femu_server_decide.h" srv_idle_precedes
@@ -1453,6 +1454,7 @@ verify_kernel "femu_misc_rc_tokens" "native/services/femu_rc_lex.h" femu_rc_nume
 verify_kernel "femu_misc_rc_pattern" "native/services/femu_rc_lex.h" femu_rc_pattern femu_rc_version_target
 verify_kernel "femu_misc_rc_groups" "native/services/femu_rc_lex.h" femu_rc_groups femu_rc_can_unwrap
 verify_kernel "femu_misc_rc_number" "native/services/femu_rc_template.h" femu_rc_number_end
+verify_kernel "femu_rc_client" "native/services/femu_rc_client.h" femu_rc_digits femu_rc_component_order femu_rc_locale_size femu_rc_boolean femu_rc_prerelease_order femu_rc_zero_prefix femu_rc_note_byte femu_rc_component_more
 verify_kernel "femu_misc_rc_string" "native/services/femu_rc_payload.h" femu_rc_string_byte femu_rc_escape femu_rc_nest femu_rc_comma
 verify_kernel "femu_misc_rc_native" "native/services/femu_rc_payload.h" femu_rc_payload_token femu_rc_identifier femu_rc_hex_kind
 verify_kernel "femu_misc_rc_mantissa" "native/services/femu_rc_payload.h" femu_rc_mantissa

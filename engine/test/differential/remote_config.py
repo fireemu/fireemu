@@ -132,7 +132,58 @@ def framing(state, _port):
     print("24 Remote Config HTTP/1.1 framing cases passed")
 
 
-def sample(binary, reference, run=exercise):
+INVALID = {
+    "zone": "true || dateTime < dateTime('2026-01-01T00:00:00Z', 'Invalid/Zone')",
+    "boundary": "true || device.countryin ['JP']",
+    "suffix": "!(app.version.>(['1.2.3-beta']))",
+    "range": "!(percent('s') between 50 and 10)",
+}
+BUILD = dict(TEMPLATE, conditions=[{"name": "vip", "expression": "app.build.notContains([123, 456])"}])
+
+
+def strict_build(state, port):
+    base = state["controlUrl"].split("/v1", 1)[0].rstrip("/") + BASE
+    headers = {"Authorization": "Bearer " + state["controlToken"], "Content-Type": "application/json", "If-Match": "*"}
+    for version in ("1", "2"):
+        if version == "2":
+            with urlopen(Request(base + ADMIN, json.dumps(BUILD).encode(), headers, method="PUT"), timeout=5) as response:
+                assert json.load(response)["version"]["versionNumber"] == version
+        for build, expected in ((999, "premium"), (123, "<basic&")):
+            with urlopen(Request(base + FETCH, json.dumps({"appBuild": build}).encode(), headers), timeout=5) as response:
+                result = json.load(response)
+                assert result["entries"] == {"offer": expected} and result["templateVersion"] == version, result
+
+
+def seeded(state, port, events=None):
+    origin = state["controlUrl"].split("/v1", 1)[0].rstrip("/")
+    headers = {"Authorization": "Bearer " + state["controlToken"], "Content-Type": "application/json", "If-Match": "*"}
+
+    def call(path, method="GET", body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        with urlopen(Request(origin + path, data, headers, method=method), timeout=5) as response:
+            return json.loads(response.read() or b"{}")
+
+    def deliveries(expected):
+        if events is None:
+            return
+        assert call("/v1/sessions/default:awaitIdle", "POST", {"compact": True, "timeoutSeconds": 4})["idle"]
+        assert (len(events.read_text().splitlines()) if events.exists() else 0) == expected
+
+    fields = dict(countryCode="jp", languageCode="ja-JP", appId="demo", appVersion="1.10", appBuild=18446744073709551615, customSignals={"n": 42})
+    assert call(BASE + ADMIN)["version"]["versionNumber"] == "1"
+    for _ in range(2):
+        result = call(BASE + FETCH, "POST", fields)
+        assert result["entries"] == {"offer": "premium"} and result["templateVersion"] == "1", result
+    assert call(BASE + FETCH, "POST", {})["entries"] == {"offer": "<basic&"}
+    deliveries(0)
+    assert call(BASE + ADMIN, "PUT", {})["version"]["versionNumber"] == "2"
+    deliveries(2)
+    call("/v1/sessions/default/reset", "POST", {})
+    deliveries(2)
+    assert call(BASE + FETCH, "POST", fields)["entries"] == {"offer": "premium"}
+
+
+def sample(binary, reference, run=exercise, template_path="template.json", functions=False):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         ready, log, config = root / "ready", root / "log", root / "config.json"
@@ -143,12 +194,89 @@ def sample(binary, reference, run=exercise):
         }))
         args = [binary, "up", "--project", "demo-remote", "--config", config, "--owner-stdin",
                 "--ready-file", ready, "--ui-port", "auto", "--http-port", "0", "--firestore-port", "0", "--storage-port", "0"]
+        if run is strict_build:
+            custom = root / "custom-rc.json"
+            custom.write_text(json.dumps({"remoteconfig": {"template": "template.json"}}))
+            (root / "template.json").write_text(json.dumps(BUILD))
+            args[args.index(config)] = custom
+            args += ["--profile", "strict", "--only", "auth", "--auth-port", "0"]
+        if run is seeded:
+            project = root / "project"
+            project.mkdir()
+            firebase = project / "firebase.json"
+            firebase.write_text(json.dumps({"remoteconfig": {"template": template_path}}))
+            expression = ("true && !false && device.country in ['US', 'JP'] && device.language == 'ja' && "
+                          "app.id == 'demo' && app.version.>(['1.9']) && app.build.==(['18446744073709551615']) && app.customSignal['n'] == 42 && "
+                          "dateTime >= dateTime('2026-02-01T08:00:00Z')")
+            conditions = [{"name": "audience", "expression": "app.audiences.in(['beta'])"},
+                          {"name": "property", "expression": "app.userProperty['role'] == 'test'"},
+                          {"name": "invalid", "expression": "!(app.version == '1..2')"},
+                          {"name": "control\x1b\n", "expression": "unsupported\r\n\x1b\x00\x7f" + "x" * 512},
+                          {"name": "vip", "expression": expression}]
+            conditions.extend({"name": name, "expression": expr} for name, expr in INVALID.items())
+            template = dict(TEMPLATE, conditions=conditions)
+            offer = template["parameters"]["offer"]
+            offer = dict(offer, conditionalValues={**offer["conditionalValues"], **{name: {"value": name} for name in INVALID}})
+            (project / "template.json").write_text(json.dumps(dict(template, parameters={"offer": offer})))
+            sibling = root / "project-copy.json"
+            sibling.write_text("{}")
+            (project / "escape.json").symlink_to(sibling)
+            outside = root / "outside"
+            outside.mkdir()
+            (outside / "other.json").write_text("{}")
+            (project / "other.json").symlink_to(outside / "other.json")
+            (project / "directory").mkdir()
+            (project / "broken.json").write_text("[")
+            (project / "wrong.json").write_text('{"conditions":1}')
+            (project / "strict.json").write_text(json.dumps({"conditions": [{"name": "badVersion", "expression": "app.version >= '1'"}]}))
+            (project / "linked").symlink_to(project, target_is_directory=True)
+            if template_path == "missing.json":
+                # A nonstandard filename forces --config discovery by section alone.
+                firebase.rename(config)
+            else:
+                args += ["--firebase-json", firebase]
+            if not functions:
+                args += ["--only", "auth", "--auth-port", "0"]
+            if template_path == "strict.json":
+                args += ["--profile", "strict"]
+            else:
+                args += ["--profile", "emulator"]
+            if template_path != "template.json":
+                failed = subprocess.run(args, cwd=root, input=b"", capture_output=True, timeout=15)
+                assert failed.returncode and b"remoteconfig.template" in failed.stderr, failed
+                if template_path in ("missing.json", "escape.json", "other.json", "directory", "broken.json", "wrong.json", "strict.json", "linked/template.json"):
+                    assert template_path.encode() in failed.stderr, failed.stderr
+                if template_path == "broken.json":
+                    assert b"Invalid JSON template" in failed.stderr
+                if template_path in ("escape.json", "other.json"):
+                    assert b"symlink" in failed.stderr
+                if template_path == "strict.json":
+                    assert b"badVersion" in failed.stderr and b"Was expecting" in failed.stderr, failed.stderr
+                return
+        if functions:
+            from functions_remote_publish import fixture
+            source = root / "functions"
+            source.mkdir()
+            (source / "package.json").write_text('{"name":"seed-check","main":"index.cjs"}')
+            script = fixture("both").replace("projects/demo-app", "projects/demo-remote")
+            (source / "index.cjs").write_text(f"const state = {json.dumps(tmp)};\n" + script)
+            config.write_text(json.dumps(dict(json.loads(config.read_text()), functions={"source": "functions"})))
+            args += ["--runner-script", ROOT / "tools/runner-node/femu_runner.mjs", "--functions-port", "0", "--tasks-port", "0"]
         if reference:
             args += ["--auth-port", "0", "--eventarc-port", "0", "--hub-port", "auto", "--logging-port", "0"]
         with log.open("wb") as output:
             child = subprocess.Popen(args, cwd=root, stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT)
             try:
-                return run(*wait_ready(child, ready, log))
+                state, port = wait_ready(child, ready, log)
+                result = run(state, port, root / "events") if functions else run(state, port)
+                if run is seeded:
+                    assert "remoteconfig in firebase.json is not read" not in log.read_text()
+                    notes = [line for line in log.read_bytes().splitlines() if b"unsupported condition" in line]
+                    assert len(notes) == 4 + len(INVALID) and all(b"\x1b" not in line and len(line) < 480 for line in notes), notes
+                    assert b"unsupported?????xxx" in log.read_bytes(), notes
+                    for name in ("audience", "property", "invalid", *INVALID):
+                        assert log.read_text().count(f"unsupported condition '{name}'") == 1, log.read_text()
+                return result
             except Exception:
                 print(log.read_text(), file=sys.stderr)
                 raise
@@ -162,8 +290,16 @@ def sample(binary, reference, run=exercise):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--seed-functions"]:
+        sample(Path(sys.argv[2]).resolve(), False, seeded, functions=True)
+        print("Remote Config Functions deliveries at startup, PUT and reset passed (0, 2, 0)")
+        sys.exit(0)
     if sys.argv[1:2] == ["--framing"]:
         sample(Path(sys.argv[2]).resolve(), False, framing)
+        for path in ("template.json", "missing.json", "../config.json", "/config.json", "escape.json", "other.json", "directory", "broken.json", "wrong.json", "strict.json", "linked/template.json"):
+            sample(Path(sys.argv[2]).resolve(), False, seeded, path)
+        sample(Path(sys.argv[2]).resolve(), False, strict_build)
+        print("12 Remote Config template startup cases passed")
         sys.exit(0)
     reference = sys.argv[2] if len(sys.argv) > 2 else os.environ.get("FIREEMU_REFERENCE")
     if not reference:

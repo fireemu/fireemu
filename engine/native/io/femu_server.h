@@ -487,7 +487,7 @@ typedef struct femu_server {
   size_t product_retained_initial_bytes[FEMU_SERVER_MAX_PRODUCT_PORTS];
   /* Each product port's `settings` (`femu_server_product_port_t`), readable from its `create`. */
   const void *product_settings[FEMU_SERVER_MAX_PRODUCT_PORTS];
-  struct femu_rc_store *remote_config[2];
+  struct femu_rc_store *remote_config[2], *remote_initial[2];
   struct femu_fault_plan *fault_snapshots[FEMU_BTREE_MAX_SNAPSHOTS];
   struct femu_rc_store *rc_snapshots[FEMU_BTREE_MAX_SNAPSHOTS][2];
   struct femu_ps_scope_snapshot *ps_snapshots[FEMU_BTREE_MAX_SNAPSHOTS];
