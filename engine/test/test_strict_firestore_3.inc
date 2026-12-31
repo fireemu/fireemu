@@ -2362,12 +2362,76 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_grpc_admin_requests(void)
 }
 
 static FEMU_TEST_NOINLINE void test_strict_firestore_3_ttl_sweep(void) {
+  FILE *cases = fopen("verification/pict/iac_field.tsv", "r");
+  char row[96], mask[16], idx[16], policy[16];
+  CHECK(cases && fgets(row, sizeof(row), cases));
+  while (fgets(row, sizeof(row), cases)) {
+    CHECK(sscanf(row, "%15s %15s %15s", mask, idx, policy) == 3);
+    sf_ctx_t c;
+    sf_open(&c, FEMU_PROFILE_STRICT);
+    femu_slice_t rb;
+    const char *path = "/v1/projects/p1/databases/(default)/collectionGroups/logs/fields/ts";
+    bool active = !strcmp(policy, "object"), override = !strcmp(idx, "object"), both = !strcmp(mask, "both");
+    bool valid = strcmp(policy, "invalid") && (active || override || both);
+    char json[96];
+    snprintf(json, sizeof(json), "{\"indexConfig\":%s,\"ttlConfig\":%s}", override ? "{\"indexes\":[]}" : "null", active ? "{}" : !strcmp(policy, "null") ? "null" : "42");
+    CHECK(sf2_admin(&c, "PATCH", path, !strcmp(mask, "both") ? "updateMask=indexConfig,ttlConfig" : NULL, "owner", json, &rb) == (valid ? 200U : 400U));
+    if (valid) {
+      CHECK(fsc_has(rb, "\"ttlConfigDelta\"") == (both || active));
+      CHECK(fsc_has(rb, "\"indexConfigDeltas\"") == (both || override));
+    }
+    CHECK(sf2_admin(&c, "GET", path, "", "owner", "", &rb) == 200U);
+    CHECK(fsc_has(rb, "\"ttlConfig\"") == active);
+    CHECK(fsc_has(rb, "usesAncestorConfig") == !(valid && override));
+    if (active && override && both) {
+      CHECK(sf2_admin(&c, "PATCH", path, NULL, "owner", "{\"indexConfig\":{},\"ttlConfig\":null}", &rb) == 200U);
+      CHECK(!fsc_has(rb, "ttlConfigDelta"));
+      CHECK(sf2_admin(&c, "GET", path, "", "owner", "", &rb) == 200U && fsc_has(rb, "ttlConfig"));
+      CHECK(sf2_admin(&c, "PATCH", path, "updateMask=ttlConfig", "owner", "{}", &rb) == 200U);
+      const char *combined = "updateMask=indexConfig,ttlConfig";
+      CHECK(sf2_admin(&c, "PATCH", path, combined, "owner",
+                      "{\"indexConfig\":{\"indexes\":[{\"queryScope\":\"COLLECTION_GROUP\",\"fields\":[{\"order\":\"ASCENDING\"}]}]},\"ttlConfig\":{}}", &rb) == 200U);
+      CHECK(sf2_admin(&c, "GET", path, "", "owner", "", &rb) == 200U);
+      CHECK(fsc_has(rb, "CREATING") && !fsc_has(rb, "READY") && fsc_has(rb, "\"ttlConfig\":{\"state\":\"CREATING\""));
+      sf2_advance(&c, 1500000000LL);
+      CHECK(sf2_admin(&c, "GET", path, "", "owner", "", &rb) == 200U);
+      CHECK(fsc_has(rb, "READY") && fsc_has(rb, "ACTIVE") && !fsc_has(rb, "CREATING"));
+      CHECK(sf2_admin(&c, "PATCH", path, combined, "owner", "{\"indexConfig\":null,\"ttlConfig\":{}}", &rb) == 200U);
+      char operation[320], url[336];
+      CHECK(sf2_json_str(rb, NULL, "name", &c.arena, operation, sizeof(operation)));
+      snprintf(url, sizeof(url), "/v1/%s", operation);
+      sf2_advance(&c, 1500000000LL);
+      CHECK(sf2_admin(&c, "GET", url, "", "owner", "", &rb) == 200U);
+      CHECK(fsc_has(rb, "SUCCESSFUL") && fsc_has(rb, "usesAncestorConfig"));
+    }
+    if (active && override && !both) {
+      CHECK(sf2_admin(&c, "PATCH", path, "updateMask=ttlConfig", "owner", "{\"indexConfig\":null}", &rb) == 200U);
+      CHECK(sf2_admin(&c, "PATCH", path, NULL, "owner", "{\"indexConfig\":null,\"ttlConfig\":{}}", &rb) == 200U);
+      CHECK(sf2_admin(&c, "GET", path, "", "owner", "", &rb) == 200U);
+      CHECK(fsc_has(rb, "\"ttlConfig\"") && !fsc_has(rb, "usesAncestorConfig"));
+      CHECK(sf2_admin(&c, "PATCH", path, "updateMask=indexConfig,ttlConfig", "owner", "{\"indexConfig\":42,\"ttlConfig\":null}", &rb) == 400U);
+      CHECK(sf2_admin(&c, "GET", path, "", "owner", "", &rb) == 200U && fsc_has(rb, "\"ttlConfig\""));
+      CHECK(sf2_admin(&c, "PATCH", path, "updateMask=indexConfig", "owner", "{\"indexConfig\":{},\"ttlConfig\":null}", &rb) == 200U);
+      CHECK(!fsc_has(rb, "ttlConfigDelta"));
+      CHECK(sf2_admin(&c, "PATCH", path, "updateMask=ttlConfig", "owner", "{\"indexConfig\":42,\"ttlConfig\":{}}", &rb) == 200U);
+      CHECK(!fsc_has(rb, "indexConfigDeltas"));
+      CHECK(sf2_admin(&c, "PATCH", path, NULL, "owner", "{\"indexConfig\":null}", &rb) == 200U);
+      CHECK(!fsc_has(rb, "ttlConfigDelta"));
+      CHECK(sf2_admin(&c, "GET", path, "", "owner", "", &rb) == 200U);
+      CHECK(fsc_has(rb, "\"ttlConfig\"") && fsc_has(rb, "usesAncestorConfig"));
+      CHECK(sf2_admin(&c, "PATCH", path, NULL, "owner", "{}", &rb) == 400U);
+    }
+    sf_close(&c);
+  }
+  fclose(cases);
   {
     sf_ctx_t c;
     sf_open(&c, FEMU_PROFILE_STRICT);
     c.svc.profile.firestore_enterprise = true;
     femu_slice_t rb;
     const char *field_path = "/v1/projects/p1/databases/(default)/collectionGroups/logs/fields/end";
+    CHECK(sf2_admin(&c, "PATCH", "/v1/projects/p1/databases/(default)/collectionGroups/logs/fields/*",
+                    NULL, "owner", "{\"ttlConfig\":{}}", &rb) == 400U);
     CHECK(sf2_admin(&c, "PATCH", field_path, "updateMask=ttlConfig", "owner", "{\"ttlConfig\":{}}", &rb) == 200U);
     CHECK(sf2_admin(&c, "GET", field_path, "", "owner", "", &rb) == 200U && fsc_has(rb, "\"ttlConfig\""));
     CHECK(sf2_admin(&c, "PATCH", field_path, "updateMask=indexConfig", "owner", "{}", &rb) == 501U);

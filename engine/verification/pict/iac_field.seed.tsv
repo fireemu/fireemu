@@ -1,0 +1,8 @@
+Mask	Index	TTL
+omitted	null	object
+both	object	object
+omitted	object	object
+both	null	object
+omitted	object	null
+omitted	null	null
+both	object	null

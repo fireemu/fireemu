@@ -52,17 +52,16 @@ static inline bool femu_fs_field_mask(bool empty, bool is_index, bool is_ttl, bo
   return true;
 }
 
-/* Validate the resource before the selection. Use members only when the explicit mask selected nothing. Index takes priority over TTL. */
+/* Explicit masks replace inferred selections. 4 = index, 5 = TTL, 6 = both. */
 static inline uint32_t femu_fs_field_target(bool body, bool wildcard, bool index, bool ttl, bool index_member, bool ttl_member)
-  _ensures(return == (!body ? 1 : wildcard ? 2 : index ? 4 : ttl ? 5 : index_member ? 4 : ttl_member ? 5 : 3))
-  _ensures(return == 4 ==> (index || (!ttl && index_member)))
+  _ensures(return == (!body ? 1 : wildcard ? 2 : index ? (ttl ? 6 : 4) : ttl ? 5 : index_member ? (ttl_member ? 6 : 4) : ttl_member ? 5 : 3))
 {
   if (!body) return 1U;
   if (wildcard) return 2U;
-  if (index) return 4U;
-  if (ttl) return 5U;
-  if (index_member) return 4U;
-  return ttl_member ? 5U : 3U;
+  if (!(index || ttl)) {
+    return index_member ? (ttl_member ? 6U : 4U) : ttl_member ? 5U : 3U;
+  }
+  return index ? (ttl ? 6U : 4U) : 5U;
 }
 
 /* A clear accepts both null and an absent configuration. A non-null value must be a JSON object. */

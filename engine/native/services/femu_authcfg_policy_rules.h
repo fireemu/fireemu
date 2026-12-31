@@ -66,9 +66,10 @@ static inline femu_authcfg_update_t femu_authcfg_policy_update(bool whole, size_
 
 /* A NANP number may also be interpreted as US regardless of its area code. */
 static inline bool femu_authcfg_sms_denied(bool known, bool nanp, bool allowlist, bool populated, bool listed, bool us)
-  _ensures(return == (known && populated && ((allowlist && !listed && (!nanp || !us)) || (!allowlist && listed && (!nanp || us)))))
+  _ensures(return == (!populated ? allowlist : known && ((allowlist && !listed && (!nanp || !us)) || (!allowlist && listed && (!nanp || us)))))
 {
-  if (!known || !populated) return false;
+  if (!populated) return allowlist;
+  if (!known) return false;
   if (allowlist) return !listed && (!nanp || !us);
   return listed && (!nanp || us);
 }
