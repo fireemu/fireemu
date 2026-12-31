@@ -1496,7 +1496,7 @@ async function makeHttpServer(functions, manifest) {
     }),
   );
   app.use((req, _res, next) => {
-    if (Buffer.isBuffer(req.body) && req.body.length === 0) req.body = {};
+    if (req.body === undefined || (Buffer.isBuffer(req.body) && req.body.length === 0)) req.body = {};
     next();
   });
   const major = Number.parseInt(

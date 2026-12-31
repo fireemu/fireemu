@@ -8,6 +8,12 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [1.6.1] - 2026-12-31
+
+### Fixed
+
+- **Direct Node Runner Bodyless HTTP Requests**: Normalized `req.body` to `{}` in `tools/runner-node/index.mjs` when the proxy omits `Content-Length` on bodyless HTTP requests, restoring exact `FUNCTIONS-HTTP` production parity with `v1.5.0`.
+
 ## [1.6.0] - 2026-12-31
 
 ### Added
@@ -2609,7 +2615,8 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - The `strict` and `firebase` compatibility profiles, the Capability Manifest, and the Compatibility Contract pinned to firebase-tools 15.28.2.
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
-[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.6.0...HEAD
+[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.6.1...HEAD
+[1.6.1]: https://github.com/fireemu/fireemu/compare/v1.6.0...v1.6.1
 [1.6.0]: https://github.com/fireemu/fireemu/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/fireemu/fireemu/compare/v1.4.1...v1.5.0
 [1.4.1]: https://github.com/fireemu/fireemu/compare/v1.4.0...v1.4.1
