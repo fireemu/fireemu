@@ -253,7 +253,11 @@ def exercise(binary, reference, mode, ui, origin, port):
                 assert [f.read_bytes() for f in (directory / "storage_export/blobs").iterdir()] == [b"content"]
                 assert json.loads((directory / f"database_export/{PROJECT}.json").read_text()) == {"item": 42}
                 assert result[1]["storageOmitted"]["noncurrentGenerations"] == 1 and result[1]["warnings"]
-                results.append(json.loads((directory / "storage_export/buckets.json").read_text()))
+                # The frozen Rust exporter predates the IaC fields covered by suite_import.py.
+                manifest = json.loads((directory / "storage_export/buckets.json").read_text())
+                manifest["buckets"] = [{key: b[key] for key in ("id", "uniformBucketLevelAccess")}
+                                       for b in manifest["buckets"]]
+                results.append(manifest)
                 results.append(json.loads((directory / "fireemu-firestore-field-config.json").read_text()))
                 named = (directory / "firestore_export_other/all_namespaces/all_kinds/output-0").read_bytes()
                 assert b"dev~" + PROJECT.encode() in named and b"two" in named and b"other" not in named

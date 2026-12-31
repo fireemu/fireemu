@@ -35,14 +35,14 @@ def daemon(binary, root, services, *flags, refused=False):
                 raise AssertionError(proc.communicate(timeout=5))
             env = json.loads(ready.read_text())["environment"]
 
-            def call(name, method, path, body=None):
+            def call(name, method, path, body=None, expected=200):
                 key = name.upper() + "_EMULATOR_HOST"
                 conn = http.client.HTTPConnection(env[key if name == "firestore" else "FIREBASE_" + key], timeout=5)
                 try:
                     conn.request(method, path, body, HEADERS)
                     response = conn.getresponse()
                     data = response.read()
-                    assert response.status == 200, (name, response.status, data)
+                    assert response.status == expected, (name, response.status, data)
                     return data
                 finally:
                     conn.close()
@@ -73,9 +73,88 @@ def macos_acl(binary, root):
         subprocess.run(["chmod", "-RN", parent], check=True)
 
 
+def storage_snapshot(binary, root):
+    config = {"schemaVersion": 1, "profile": "strict", "appCheck": {"enabled": False},
+              "storage": {"buckets": ["declared-bucket"]}}
+    (root / "settings.json").write_text(json.dumps(config))
+    declared = "/storage/v1/b/declared-bucket"
+    bucket = f"/storage/v1/b/{PROJECT}.appspot.com"
+    holds = ("temporaryHold", "eventBasedHold")
+    cases = {}
+    with daemon(binary, root, ["storage"], "--export-on-exit", "holds") as call:
+        for temporary in (None, False, True):
+            for event in (None, False, True):
+                name = f"object{len(cases)}"
+                values = {k: v for k, v in zip(holds, (temporary, event)) if v is not None}
+                cases[name] = values
+                call("storage", "POST", "/upload" + bucket + "/o?uploadType=media&name=" + name, b"x")
+                if values:
+                    call("storage", "PATCH", bucket + "/o/" + name, json.dumps(values))
+        patch = {"storageClass": "COLDLINE", "defaultEventBasedHold": True,
+                 "website": {"mainPageSuffix": "index.html"},
+                 "lifecycle": {"rule": [{"action": {"type": "Delete"}, "condition": {"age": 30}}]},
+                 "retentionPolicy": {"retentionPeriod": "600"},
+                 "softDeletePolicy": {"retentionDurationSeconds": "1209600"}}
+        call("storage", "PATCH", bucket, json.dumps(patch))
+        call("storage", "PATCH", declared, '{"storageClass":"NEARLINE","softDeletePolicy":{"retentionDurationSeconds":"0"}}')
+        before = json.loads(call("storage", "GET", bucket))
+    directory = root / "holds/storage_export"
+    path = directory / "buckets.json"
+    archive = json.loads(path.read_text())
+    saved = next(b for b in archive["buckets"] if b["id"] == PROJECT + ".appspot.com")
+    objects = [json.loads(file.read_text()) for file in (directory / "metadata").glob("*.json")]
+    assert {obj["name"]: {k: obj[k] for k in holds if k in obj} for obj in objects} == cases
+    with daemon(binary, root, ["storage"], "--import", "holds") as call:
+        empty = json.loads(call("storage", "GET", declared))
+        assert empty["storageClass"] == "NEARLINE" and empty["softDeletePolicy"]["retentionDurationSeconds"] == "0"
+        assert empty["defaultEventBasedHold"] is False
+        after = json.loads(call("storage", "GET", bucket))
+        for key in [*patch, "timeCreated", "updated"]:
+            assert saved[key] == before[key] == after[key], (key, saved, before, after)
+        fresh = call("storage", "POST", "/upload" + bucket + "/o?uploadType=media&name=fresh", b"x")
+        assert json.loads(fresh)["eventBasedHold"] is True
+        for name, values in cases.items():
+            obj = bucket + "/o/" + name
+            meta = json.loads(call("storage", "GET", obj))
+            assert {k: meta[k] for k in holds if k in meta} == values, (name, meta)
+            if any(values.values()):
+                call("storage", "DELETE", obj, expected=403)
+                call("storage", "PATCH", obj, json.dumps(dict.fromkeys(holds, False)))
+            call("storage", "DELETE", obj, expected=204)
+    website = "index.html"
+    for depth in range(2, 66):
+        website = {"nested": website}
+        if depth < 63:
+            continue
+        saved["website"] = website
+        path.write_text(json.dumps(archive))
+        with daemon(binary, root, ["storage"], "--import", "holds", "--export-on-exit", f"depth{depth}",
+                    refused=depth > 64) as call:
+            if call:
+                assert json.loads(call("storage", "GET", bucket))["website"] == website
+        if depth <= 64:
+            exported = json.loads((root / f"depth{depth}/storage_export/buckets.json").read_text())
+            assert next(b for b in exported["buckets"] if b["id"] == saved["id"])["website"] == website
+    saved["website"] = patch["website"]
+    saved["storageClass"] = "BOGUS"
+    path.write_text(json.dumps(archive))
+    with daemon(binary, root, ["storage"], "--import", "holds", refused=True):
+        pass
+    old = [{"id": saved["id"], "uniformBucketLevelAccess": True},
+           {"id": "declared-bucket", "uniformBucketLevelAccess": False}]
+    path.write_text(json.dumps({"buckets": old}))
+    with daemon(binary, root, ["storage"], "--import", "holds", "--export-on-exit", "legacy") as call:
+        legacy = json.loads(call("storage", "GET", bucket))
+        assert legacy["iamConfiguration"]["uniformBucketLevelAccess"]["enabled"] is True
+        assert legacy["storageClass"] == "STANDARD"
+    exported = json.loads((root / "legacy/storage_export/buckets.json").read_text())
+    assert sorted(exported["buckets"], key=lambda b: b["id"]) == sorted(old, key=lambda b: b["id"])
+
+
 def run(binary):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
+        storage_snapshot(binary, root)
         (root / "settings.json").write_text('{"schemaVersion":1,"appCheck":{"enabled":false}}')
         if sys.platform == "darwin":
             macos_acl(binary, root)

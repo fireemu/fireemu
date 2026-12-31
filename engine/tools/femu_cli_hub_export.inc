@@ -299,6 +299,11 @@ static bool hub_save_object(hub_storage_t *store, femu_slice_t key, femu_slice_t
     const femu_json_val_t *v = femu_json_object_get(&root, femu_slice_from_cstr(fields[i]));
     if (v && (v->kind != FEMU_JSON_STRING || !femu_ps_jv_put(obj, fields[i], femu_ps_jv_str(arena, v->u.str_val)))) return false;
   }
+  const char *holds[] = {"temporaryHold", "eventBasedHold"};
+  for (size_t i = 0; i < 2; ++i) {
+    const femu_json_val_t *v = femu_json_object_get(&root, femu_slice_from_cstr(holds[i]));
+    if (v && (v->kind != FEMU_JSON_BOOL || !femu_ps_jv_put(obj, holds[i], femu_ps_jv_bool(arena, v->u.bool_val)))) return false;
+  }
   const char *numbers[] = {"generation", "metageneration", "size"};
   uint64_t generation = 0;
   for (size_t i = 0; i < 3; ++i) {
@@ -353,7 +358,7 @@ static bool hub_storage_visit(femu_slice_t key, femu_slice_t value, void *ctx) {
     }
     bool versioned, labeled;
     bool include = hub_bucket_action(conf.versioning, conf.label_count, conf.metageneration, conf.uniform_access,
-                                     &versioned, &labeled);
+                                     conf.created.len, &versioned, &labeled);
     if (versioned) ++lost->versioned;
     if (labeled) ++lost->labeled;
     if (include) store->names[store->count++] = femu_slice_from_bytes(key.ptr + 4, key.len - 4);
@@ -383,7 +388,9 @@ static bool hub_storage(hub_stage_t *stage, int dir, femu_server_t *srv) {
   if (store.blobs >= 0) close(store.blobs);
   if (store.failed) return false;
   qsort(store.names, store.count, sizeof(*store.names), hub_name_cmp);
-  femu_ps_jv_t *doc = femu_ps_jv_obj(arena), *buckets = femu_ps_jv_arr(arena);
+  femu_sbuf_t buf;
+  femu_sbuf_init(&buf, arena, 256U);
+  (void)femu_sbuf_puts(&buf, "{\"buckets\":[");
   for (size_t i = 0; i < store.count; ++i) {
     femu_slice_t name = store.names[i], key, stored;
     if (i && femu_slice_eq(store.names[i - 1], name)) continue;
@@ -391,12 +398,51 @@ static bool hub_storage(hub_stage_t *stage, int dir, femu_server_t *srv) {
     femu_st_bucket_conf_init(&conf);
     if (!femu_st_bucket_conf_key(name, arena, &key) ||
         (femu_btree_get(tree, key, &stored) && !femu_st_bucket_conf_parse(stored, arena, &conf))) return false;
-    femu_ps_jv_t *item = femu_ps_jv_obj(arena);
-    if (!femu_ps_jv_put(item, "id", femu_ps_jv_str(arena, name)) ||
-        !femu_ps_jv_put(item, "uniformBucketLevelAccess", femu_ps_jv_bool(arena, conf.uniform_access > 0)) ||
-        !femu_ps_jv_push(buckets, item)) return false;
+    (void)femu_sbuf_puts(&buf, i ? ",{\"id\":" : "{\"id\":");
+    (void)femu_sbuf_put_json_str(&buf, name);
+    (void)femu_sbuf_puts(&buf, ",\"uniformBucketLevelAccess\":");
+    (void)femu_sbuf_puts(&buf, conf.uniform_access > 0 ? "true" : "false");
+    const char *keys[] = {"storageClass", "timeCreated", "updated"};
+    femu_slice_t values[] = {conf.storage_class, conf.created, conf.updated};
+    for (size_t j = 0; j < 3; ++j) {
+      if (!values[j].len) continue;
+      (void)femu_sbuf_put_byte(&buf, ',');
+      (void)femu_sbuf_put_json_str(&buf, femu_slice_from_cstr(keys[j]));
+      (void)femu_sbuf_put_byte(&buf, ':');
+      (void)femu_sbuf_put_json_str(&buf, values[j]);
+    }
+    if (conf.created.len || conf.default_hold)
+      (void)femu_sbuf_puts(&buf, conf.default_hold ? ",\"defaultEventBasedHold\":true" : ",\"defaultEventBasedHold\":false");
+    const femu_json_val_t *objects[] = {conf.lifecycle, conf.website};
+    for (size_t j = 0; j < 2; ++j) {
+      if (!objects[j]) continue;
+      femu_slice_t json;
+      if (femu_json_write(objects[j], arena, &json) != FEMU_JSON_OK) return false;
+      (void)femu_sbuf_puts(&buf, j ? ",\"website\":" : ",\"lifecycle\":");
+      (void)femu_sbuf_put(&buf, json.ptr, json.len);
+    }
+    if (conf.retention_period.len) {
+      (void)femu_sbuf_puts(&buf, ",\"retentionPolicy\":{\"retentionPeriod\":");
+      (void)femu_sbuf_put_json_str(&buf, conf.retention_period);
+      (void)femu_sbuf_puts(&buf, ",\"effectiveTime\":");
+      (void)femu_sbuf_put_json_str(&buf, conf.retention_time);
+      (void)femu_sbuf_put_byte(&buf, '}');
+    }
+    if (conf.soft_time.len || conf.retention_seconds != 604800ULL) {
+      char seconds[32];
+      snprintf(seconds, sizeof(seconds), "%" PRIu64, conf.retention_seconds);
+      (void)femu_sbuf_puts(&buf, ",\"softDeletePolicy\":{\"retentionDurationSeconds\":");
+      (void)femu_sbuf_put_json_str(&buf, femu_slice_from_cstr(seconds));
+      if (conf.soft_time.len) {
+        (void)femu_sbuf_puts(&buf, ",\"effectiveTime\":");
+        (void)femu_sbuf_put_json_str(&buf, conf.soft_time);
+      }
+      (void)femu_sbuf_put_byte(&buf, '}');
+    }
+    (void)femu_sbuf_put_byte(&buf, '}');
   }
-  return femu_ps_jv_put(doc, "buckets", buckets) && hub_json_file(stage, dir, "buckets.json", doc);
+  femu_slice_t json;
+  return femu_sbuf_puts(&buf, "]}") && femu_sbuf_finish_arena(&buf, &json) && hub_file(stage, dir, "buckets.json", json);
 }
 
 static const char *hub_write_suite(int root, void *ctx) {

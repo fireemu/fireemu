@@ -140,16 +140,17 @@ static inline uint32_t hub_entry_kind(_array const uint8_t *key, size_t len)
   return HUB_ENTRY_OTHER;
 }
 
-/* Count omissions separately from deciding whether uniform access makes a bucket exportable. */
+/* Count omissions separately from deciding whether a bucket has saved configuration. */
 static inline bool hub_bucket_action(int32_t versioning, size_t labels, uint64_t metageneration, int32_t uniform,
+                                     size_t created_len,
                                      _out bool *versioned, _out bool *labeled)
-  _ensures(return == (uniform >= 0))
+  _ensures(return == (uniform >= 0 || created_len > 0))
   _ensures(*versioned == (versioning >= 0))
   _ensures(*labeled == (labels != 0 || metageneration > 1))
 {
   *versioned = versioning >= 0;
   *labeled = labels != 0 || metageneration > 1;
-  return uniform >= 0;
+  return uniform >= 0 || created_len > 0;
 }
 
 /* Publication and manifest rendering must agree on the four managed sections. */
