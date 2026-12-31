@@ -1157,13 +1157,14 @@ static bool write_version(request_t *r, bool rollback) {
     if (version.ptr) {
       if ((raw.len && (input.kind != FEMU_JSON_OBJECT || rc_count(&input))) ||
           !femu_svc_parse_u64_strict(version, &source)) return invalid(r, "Invalid rollback version");
-    } else {
-      if (!raw.len || rc_count(&input) != 1) return invalid(r, "Invalid rollback request");
+    } else if (raw.len && (input.kind != FEMU_JSON_OBJECT || rc_count(&input))) {
+      if (rc_count(&input) != 1) return invalid(r, "Invalid rollback request");
       rc_json_t *num = alias(&input,"versionNumber","version_number");
       uint32_t mode = femu_rc_source(num ? num->kind : RC_MISSING, num && num->kind == FEMU_JSON_INT64 ? num->u.int64_val : 0, &source);
       if (mode == RC_SOURCE_BAD) return invalid(r, "Invalid rollback request");
       if (mode == RC_SOURCE_STRING && !femu_svc_parse_u64_strict(rc_text(num), &source)) return invalid(r,"Invalid rollback version");
     }
+    if (!source) return invalid(r, "[VALIDATION_ERROR]: Version to roll back to must be >= 1 [0 specified].");
     femu_rc_version_t *old = femu_rc_find(r->store, source);
     if (!old) {
       char missing[256];

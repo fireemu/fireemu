@@ -20,6 +20,7 @@
 #include "femu_rc_lex.h"
 #include "femu_rtdb_rest_scan.h"
 #include "femu_svc_text_out.h"
+#include "femu_svc_ascii.h"
 #include <limits.h>
 #include <math.h>
 #include <strings.h>
@@ -188,7 +189,27 @@ const char *femu_rc_validate_fields(femu_rc_version_t *v, char *message, size_t 
     if (problem == RC_BAD_CONDITION) return "condition must be an object";
     if (problem == RC_BAD_NAME) return "condition name must be a string";
     if (problem == RC_BAD_EXPRESSION) return "condition expression must be a string";
-    if (problem == RC_BAD_COLOR) return "condition tagColor must be a string";
+    rc_json_t *color = rc_get(c, "tagColor");
+    if (color && color->kind != FEMU_JSON_NULL) {
+      static const char *const colors[] = {
+          "CONDITION_DISPLAY_COLOR_UNSPECIFIED", "BLUE", "BROWN", "CYAN", "DEEP_ORANGE", "GREEN",
+          "INDIGO", "LIME", "ORANGE", "PINK", "PURPLE", "TEAL"};
+      if (problem == RC_BAD_COLOR) {
+        femu_google_indexed(field, 128, "remote_config.conditions", i, false, "tag_color");
+        return "condition tagColor must be a string";
+      }
+      femu_slice_t value = rc_text(color);
+      size_t j = 0;
+      while (j < sizeof(colors) / sizeof(colors[0]) &&
+             !femu_svc_ieq(value.ptr, value.len, (const uint8_t *)colors[j], strlen(colors[j]))) j++;
+      if (j == sizeof(colors) / sizeof(colors[0])) {
+        femu_google_indexed(field, 128, "remote_config.conditions", i, false, "tag_color");
+        return femu_google_format(message, size, FEMU_GOOGLE_INVALID, field,
+                                  "type.googleapis.com/google.firebase.remoteconfig.v1.ConditionDisplayColor", FEMU_GOOGLE_JSON, value);
+      }
+      /* Canonicalize the parsed version before either validation-only output or publication. */
+      ((femu_json_val_t *)color)->u.str_val = femu_slice_from_cstr(colors[j]);
+    }
   }
   for (size_t i = 0; i < rc_count(groups); i++) {
     const femu_json_member_t *g = &groups->u.object_val.members[i];

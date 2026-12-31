@@ -1,1 +1,54 @@
-[]
+[
+  {
+    "issue": "spec/compatibility/observations/2026-12-30-rtdb-dryrun-patch-null-fs-fields-or-rc-rollback-query.json",
+    "reason": "Both profiles follow production rollback validation for an omitted version (zero). The Rust reference returns a generic request error.",
+    "profiles": [
+      "emulator",
+      "strict"
+    ],
+    "routes": [
+      "Remote_namespaces/firebase-server/rollback",
+      "Remote_namespaces/firebase/rollback",
+      "Remote_rollback"
+    ],
+    "inputs": [
+      "Empty"
+    ],
+    "native": [
+      400,
+      "application/json; charset=UTF-8",
+      "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"[VALIDATION_ERROR]: Version to roll back to must be \\u003e= 1 [0 specified].\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+    ],
+    "reference": [
+      400,
+      "application/json; charset=UTF-8",
+      "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid rollback request\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+    ]
+  },
+  {
+    "issue": "spec/compatibility/observations/2026-12-30-rtdb-dryrun-patch-null-fs-fields-or-rc-rollback-query.json",
+    "reason": "Both profiles follow production rollback validation for an omitted version (zero). The Rust reference returns a generic request error.",
+    "profiles": [
+      "emulator",
+      "strict"
+    ],
+    "routes": [
+      "UI_namespaces/firebase-server/rollback",
+      "UI_namespaces/firebase/rollback",
+      "UI_rollback"
+    ],
+    "inputs": [
+      "Empty"
+    ],
+    "native": [
+      400,
+      "application/json; charset=utf-8",
+      "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"[VALIDATION_ERROR]: Version to roll back to must be \\u003e= 1 [0 specified].\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+    ],
+    "reference": [
+      400,
+      "application/json; charset=utf-8",
+      "{\n  \"error\": {\n    \"code\": 400,\n    \"message\": \"Invalid rollback request\",\n    \"status\": \"INVALID_ARGUMENT\"\n  }\n}\n"
+    ]
+  }
+]

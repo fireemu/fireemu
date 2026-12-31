@@ -52,8 +52,7 @@ bool auth_default_idp_reply_supported(femu_arena_t *arena,
  *
  * `femu_auth_providers_route` recognizes the paths and checks the owner's credential; a tenant's path runs in the
  * tenant's store. A configuration is the store's key `didp/<id>` with the value `<20-digit creation number>
- * <document>`; `didpseq` numbers them. Which identity provider IDs production accepts is unobserved: as the reference,
- * any ID of provider-ID characters. This build's own bounds: at most AUTH_DIDP_MAX_CONFIGS per scope, string members
+ * <document>`; `didpseq` numbers them. Strict creation requires a supported provider ID. This build's own bounds: at most AUTH_DIDP_MAX_CONFIGS per scope, string members
  * of at most 4096 bytes without control characters, and an `appleSignInConfig` of at most 4096 bytes as written. */
 
 #define AUTH_DIDP_MAX_CONFIGS 1000U
@@ -411,10 +410,29 @@ static bool didp_create(femu_services_t *svc,
                         const char **out_content_type,
                         femu_slice_t *out_body) {
   femu_slice_t id;
-  if (!femu_svc_get_qparam(qp, "idpId", &id) || !femu_auth_prefixed_id_ok(id.ptr, id.len, (const uint8_t *)"", 0U, AUTH_DIDP_ID_MAX)) return auth_idp_reply_error(svc, arena, 400U, "INVALID_ARGUMENT", AUTH_OUT);
+  bool strict = svc->profile.kind == FEMU_PROFILE_STRICT;
+  if (!femu_svc_get_qparam(qp, "idpId", &id) || !id.len)
+    return auth_idp_reply_error(svc, arena, 400U, "INVALID_ARGUMENT", AUTH_OUT);
+  if (!femu_auth_prefixed_id_ok(id.ptr, id.len, (const uint8_t *)"", 0U, AUTH_DIDP_ID_MAX))
+    return auth_idp_reply_error(svc, arena, 400U, strict ? "INVALID_PROVIDER_ID : Invalid Idp name" : "INVALID_ARGUMENT", AUTH_OUT);
   femu_json_val_t body;
   if (femu_json_parse(req->body, arena, &body) != FEMU_JSON_OK || body.kind != FEMU_JSON_OBJECT) {
     return auth_idp_reply_error(svc, arena, 400U, "INVALID_ARGUMENT", AUTH_OUT);
+  }
+  if (strict) {
+    static const char *const providers[] = {
+        "apple.com", "facebook.com", "gc.apple.com", "github.com", "google.com",
+        "linkedin.com", "microsoft.com", "playgames.google.com", "twitter.com", "yahoo.com"};
+    bool supported = false;
+    for (size_t i = 0; i < sizeof(providers) / sizeof(providers[0]); i++) {
+      if (femu_slice_eq(id, femu_slice_from_cstr(providers[i]))) {
+        supported = true;
+        break;
+      }
+    }
+    if (!supported) return auth_idp_reply_error(svc, arena, 400U, "INVALID_PROVIDER_ID : Invalid Idp name", AUTH_OUT);
+    if (!body.u.object_val.count)
+      return auth_idp_reply_error(svc, arena, 400U, "MISSING_CONFIG : DefaultSupportedIdpConfig should be set in the request.", AUTH_OUT);
   }
   didp_t c;
   memset(&c, 0, sizeof(c));
@@ -430,7 +448,7 @@ static bool didp_create(femu_services_t *svc,
   didp_list_t l;
   bool scanned = !found && didp_list_all(svc, arena, &l);
   uint32_t insert = femu_idp_insert_result(found, scanned, scanned ? l.count : 0U, AUTH_DIDP_MAX_CONFIGS);
-  if (insert == FEMU_IDP_DUPLICATE) return auth_idp_reply_error(svc, arena, 409U, "ALREADY_EXISTS", AUTH_OUT);
+  if (insert == FEMU_IDP_DUPLICATE) return auth_idp_reply_error(svc, arena, 409U, strict ? "CONFIGURATION_EXISTS" : "ALREADY_EXISTS", AUTH_OUT);
   if (insert == FEMU_IDP_SCAN_FAILED) return auth_reply_oom(arena, AUTH_OUT);
   if (insert == FEMU_IDP_QUOTA) return auth_idp_reply_error(svc, arena, 400U, "QUOTA_EXCEEDED : too many provider configurations", AUTH_OUT);
   if (!didp_store(svc, &c, didp_next_seq(svc), true, arena)) return auth_reply_oom(arena, AUTH_OUT);

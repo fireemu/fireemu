@@ -1,0 +1,118 @@
+{
+  "diffs": [],
+  "diffs_between_rounds_after_normalization": 0,
+  "recorded_at_utc": "2026-12-31T13:14:27Z",
+  "requests_sent": 100,
+  "results": {
+    "auth_p1_1_oidc_patch_list": {
+      "create_status": 200,
+      "list_bogus_token_body": {
+        "error": {
+          "code": 400,
+          "message": "INVALID_PAGE_SELECTION",
+          "status": "INVALID_ARGUMENT"
+        }
+      },
+      "list_bogus_token_status": 400,
+      "patch_bogus_msg": null,
+      "patch_bogus_status": 200,
+      "patch_nomask_msg": "MISSING_ISSUER : Issuer in OAuthIdpConfig cannot be empty.",
+      "patch_nomask_status": 400,
+      "patch_snake_displayName": "z",
+      "patch_snake_status": 200
+    },
+    "auth_p1_2_default_idp": {
+      "dup_msg": "CONFIGURATION_EXISTS",
+      "dup_status": 409,
+      "empty_body_msg": "MISSING_CONFIG : DefaultSupportedIdpConfig should be set in the request.",
+      "empty_body_status": 400,
+      "invalid_idpId_msg": "INVALID_PROVIDER_ID : Invalid Idp name",
+      "invalid_idpId_status": 400
+    },
+    "cleanup_all_404": true,
+    "cleanup_detail": {
+      "default_idp_404": true,
+      "oidc_404": true,
+      "sub_TAG-eo-sub_404": true,
+      "sub_TAG-ord-sub_404": true,
+      "topic_TAG-eo_404": true,
+      "topic_TAG-ord_404": true
+    },
+    "ea_p1_7_validate_only": {
+      "create_validateOnly_status": 400,
+      "delete_validateOnly_status": 404,
+      "get_after_create_validateOnly": 404,
+      "get_after_delete_validateOnly": 404,
+      "real_create_status": 400
+    },
+    "ps_p0_3_exactly_once": {
+      "ack1_body": {},
+      "ack1_dup_body": {},
+      "ack1_dup_status": 200,
+      "ack1_status": 200,
+      "ack2_expired_body": {
+        "error": {
+          "code": 400,
+          "details": [
+            {
+              "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+              "domain": "pubsub.googleapis.com",
+              "metadata": {
+                "<ACK_ID>": "PERMANENT_FAILURE_INVALID_ACK_ID"
+              },
+              "reason": "EXACTLY_ONCE_ACKID_FAILURE"
+            }
+          ],
+          "message": "Some acknowledgement ids in the request were invalid. This could be because the acknowledgement ids have expired or the acknowledgement ids were malformed.",
+          "status": "INVALID_ARGUMENT"
+        }
+      },
+      "ack2_expired_status": 400,
+      "pulled_count": 3,
+      "sub_ack_deadline": 10,
+      "sub_create_status": 200,
+      "sub_eo_flag": true
+    },
+    "ps_p1_2_storage_policy_invalid": {
+      "body": {
+        "error": {
+          "code": 400,
+          "message": "The requested message storage policy contains the following GCP regions that are not supported by Cloud Pub/Sub: zz-fake-region-1.",
+          "status": "INVALID_ARGUMENT"
+        }
+      },
+      "status": 400
+    },
+    "ps_p1_3_rest_publish_types": {
+      "base64url_unpadded": {
+        "status": 200
+      },
+      "numeric_data": {
+        "error_status": "INVALID_ARGUMENT",
+        "status": 400
+      },
+      "object_data": {
+        "error_status": "INVALID_ARGUMENT",
+        "status": 400
+      },
+      "unknown_field": {
+        "error_status": "INVALID_ARGUMENT",
+        "status": 400
+      }
+    },
+    "ps_p1_4_ordering_nack": {
+      "initial_pulled": [
+        "1",
+        "2",
+        "3"
+      ],
+      "redelivered_after_ack3_nack2": [
+        "1",
+        "2",
+        "3"
+      ]
+    }
+  },
+  "rounds": 2,
+  "schema_version": 1
+}
