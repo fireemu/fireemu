@@ -10,6 +10,7 @@
 #include "femu_auth_oidc_policy.h"
 #include "femu_auth_js_rules.h"
 #include "femu_auth_hook_rules.h"
+#include "femu_auth_blocking.h"
 #include "femu_auth_claim_rules.h"
 #include "femu_auth_claim_bytes.h"
 #include "femu_auth_custom_rules.h"
@@ -2250,6 +2251,12 @@ static bool auth_run_blocking_hook_classified(femu_services_t *svc,
     return false;
   }
 
+  femu_slice_t action = auth_json_str_member(&jroot, "recaptchaActionOverride");
+  if (femu_auth_sms_denied(blocking_kind, femu_slice_eq(action, femu_slice_from_cstr("BLOCK")))) {
+    (void)auth_reply_invalid(arena, "BLOCKING_FUNCTION_ERROR_RESPONSE : SMS blocked by reCAPTCHA override", AUTH_OUT);
+    return false;
+  }
+
   const femu_json_val_t *jur = femu_json_object_get(&jroot, femu_slice_from_cstr("userRecord"));
   if (jur == NULL) return true;
   /* From here on the function answered but its answer may not be applicable: a 400 that creates nothing
@@ -2262,8 +2269,7 @@ static bool auth_run_blocking_hook_classified(femu_services_t *svc,
   const femu_json_val_t *custom_claims = NULL;
   const femu_json_val_t *session_claims = NULL;
   size_t custom_len = 0U, session_len = 0U;
-  const femu_json_val_t *jmask =
-      jur->kind == FEMU_JSON_OBJECT ? femu_json_object_get(jur, femu_slice_from_cstr("updateMask")) : NULL;
+  const femu_json_val_t *jmask = femu_json_object_get(jur, femu_slice_from_cstr("updateMask"));
   uint32_t invalid_mask = femu_auth_hook_mask(jur->kind == FEMU_JSON_OBJECT, jmask != NULL && jmask->kind == FEMU_JSON_STRING);
   if (invalid_mask == 1U) {
     snprintf(why, sizeof(why), "Response userRecord must be an object.");

@@ -17825,6 +17825,7 @@ typedef struct {
   femu_arena_t *reentrant_arena;
   femu_i128_t now;
   uint32_t calls[4];
+  char sms_context[512], sms_user[2048];
   int reject_kind;              /* -1 = allow everything */
   uint16_t reject_http;
   const char *reentrant_update; /* `accounts:update` body issued (as owner) while beforeSignIn runs */
@@ -17858,8 +17859,14 @@ static bool r3_blocking_stub(void *ctx,
                              size_t err_msg_cap,
                              char *out_overrides_json,
                              size_t overrides_cap) {
-  (void)event_context_json;
   r3_blocking_stub_t *stub = (r3_blocking_stub_t *)ctx;
+  if (blocking_kind == 3U) {
+    if (event_context_json.len >= sizeof(stub->sms_context) || user_record_json.len >= sizeof(stub->sms_user)) return false;
+    if (event_context_json.len) memcpy(stub->sms_context, event_context_json.ptr, event_context_json.len);
+    stub->sms_context[event_context_json.len] = 0;
+    if (user_record_json.len) memcpy(stub->sms_user, user_record_json.ptr, user_record_json.len);
+    stub->sms_user[user_record_json.len] = 0;
+  }
   if (blocking_kind < 4U) stub->calls[blocking_kind]++;
   if (blocking_kind == 1U) {
     static const char kDisabled[] = "\"disabled\":true";

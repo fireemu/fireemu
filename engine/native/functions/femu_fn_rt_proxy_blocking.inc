@@ -1444,7 +1444,7 @@ static bool rt_live_blocking(femu_fn_runtime_t *rt, uint8_t event, const femu_fn
     if (!hash) hash = 1U;
     if (!*def && rt->ever_discovered && rt->warned_missing_blocking[event] != hash) {
       rt->warned_missing_blocking[event] = hash;
-      fprintf(stderr, "warning: auth.blockingFunctions: no local blocking handler for functionUri %.*s/%.*s, skipping trigger\n",
+      fprintf(stderr, "warning: auth.blockingFunctions: no local blocking handler for functionUri %.*s/%.*s\n",
               (int)femu_fn_rt_clip(api.region.len, 60U), (const char *)api.region.ptr,
               (int)femu_fn_rt_clip(api.name.len, 120U), (const char *)api.name.ptr);
     }
@@ -1699,7 +1699,7 @@ static bool rt_cb_auth_blocking(void *ctx,
   }
 
   if (!rt) {
-    return true;
+    return blocking_kind != FEMU_FN_BLOCK_BEFORE_SEND_SMS;
   }
   if (rt_is_stopping(rt)) {
     if (out_http_status) *out_http_status = 503U;
@@ -1743,15 +1743,14 @@ static bool rt_cb_auth_blocking(void *ctx,
       return false;
     }
   }
-  if (ready == 2U) {
-    if (out_http_status) *out_http_status = 503U;
+  uint16_t selection_error = femu_auth_selection_error(blocking_kind, ready);
+  if (selection_error) {
+    if (out_http_status) *out_http_status = selection_error;
     if (out_err_status) snprintf(out_err_status, err_status_cap, "UNAVAILABLE");
-    if (out_err_msg) snprintf(out_err_msg, err_msg_cap, "%s", sel_err[0] ? sel_err : "Blocking function selection invalid");
+    if (out_err_msg) snprintf(out_err_msg, err_msg_cap, "%s", sel_err[0] ? sel_err : "Blocking function selection invalid or handler missing");
     return false;
   }
-  if (ready == 1U) {
-    return true;
-  }
+  if (ready == 1U) return true;
   uint32_t occupied = rt_running_worker_count(rt->outbox.running_count, rt->active_http_count, rt->active_blocking_count, rt->late_event_count);
   if (femu_fn_rt_blocking_refusal(occupied, rt->srv->functions_max_running, rt->active_blocking_count) != 0U) {
     if (femu_fn_rt_concurrency_hint(occupied, rt->srv->functions_max_running, rt->warned_concurrency,
@@ -1840,7 +1839,7 @@ static bool rt_cb_auth_blocking(void *ctx,
 
     femu_arena_t parse_arena;
     bool arena_ready = claims_ok && femu_arena_init(&parse_arena, user_record_json.len + ctx_buf.len + 1024U);
-    if (claims_ok && !arena_ready) claims_ok = false;
+    claims_ok = arena_ready;
 
     if (claims_ok && user_record_json.len > 0U) {
       femu_json_val_t uval;
@@ -1855,7 +1854,8 @@ static bool rt_cb_auth_blocking(void *ctx,
         fn_db_puts(&claims, ",\"user_record\":");
         rt_append_prod_blocking_user_record(&claims, &uval);
         bool first = false;
-        rt_append_json_str_member(&claims, "tenant_id", femu_json_object_get(&uval, femu_slice_from_cstr("tenantId")), &first);
+        if (blocking_kind != FEMU_FN_BLOCK_BEFORE_SEND_SMS)
+          rt_append_json_str_member(&claims, "tenant_id", femu_json_object_get(&uval, femu_slice_from_cstr("tenantId")), &first);
       }
     }
     if (claims_ok && ctx_buf.len > 0U) {
@@ -1867,6 +1867,7 @@ static bool rt_cb_auth_blocking(void *ctx,
         bool dummy = false;
         rt_append_json_str_member(&claims, "email", femu_json_object_get(&cval, femu_slice_from_cstr("email")), &dummy);
         rt_append_json_str_member(&claims, "phone_number", femu_json_object_get(&cval, femu_slice_from_cstr("phoneNumber")), &dummy);
+        rt_append_json_str_member(&claims, "sms_type", femu_json_object_get(&cval, femu_slice_from_cstr("smsType")), &dummy);
         rt_append_json_str_member(&claims, "email_type", femu_json_object_get(&cval, femu_slice_from_cstr("emailType")), &dummy);
         rt_append_json_str_member(&claims, "sign_in_method", femu_json_object_get(&cval, femu_slice_from_cstr("signInMethod")), &dummy);
         rt_append_json_str_member(&claims, "tenant_id", femu_json_object_get(&cval, femu_slice_from_cstr("tenantId")), &dummy);

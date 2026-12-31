@@ -125,7 +125,9 @@ export function blockingResult(value, eventType, HttpsError) {
   }
   let candidate;
   try {
-    if (Object.prototype.hasOwnProperty.call(value, "userRecord")) {
+    if (String(eventType).endsWith("beforeSendSms") && Object.hasOwn(value, "recaptchaActionOverride") && value.recaptchaActionOverride === "BLOCK") {
+      return Object.freeze({ recaptchaActionOverride: "BLOCK" });
+    } else if (Object.prototype.hasOwnProperty.call(value, "userRecord")) {
       // Preserve SDK wire-envelope extensions, but never return the caller's object.
       candidate = value;
     } else {

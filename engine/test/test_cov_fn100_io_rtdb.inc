@@ -184,6 +184,16 @@ static int fn100_ior_open_raw_http_keepalive(femu_server_t *srv, uint16_t port,
 /* --- Suite 1: native/io/ header helpers --- */
 
 static FEMU_TEST_NOINLINE void test_cov_fn100_io_headers(void) {
+  for (uint8_t kind = 0U; kind < 4U; ++kind) {
+    CHECK(femu_auth_selection_error(kind, 0U) == 0U);
+    CHECK(femu_auth_selection_error(kind, 1U) == (kind == 3U ? 400U : 0U));
+    CHECK(femu_auth_selection_error(kind, 2U) == 503U);
+    CHECK(!femu_auth_sms_denied(kind, false));
+    CHECK(femu_auth_sms_denied(kind, true) == (kind == 3U));
+  }
+  CHECK(femu_auth_sms_type_code(false, false) == 0U);
+  CHECK(femu_auth_sms_type_code(true, true) == 1U);
+  CHECK(femu_auth_sms_type_code(true, false) == 2U);
   /* femu_auth_blocking_token_allowed */
   CHECK(femu_auth_blocking_token_allowed(0U, 1U, 0U, 1U) == 0U);
   CHECK(femu_auth_blocking_token_allowed(1U, 0U, 0U, 1U) == 0U);

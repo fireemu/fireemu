@@ -29,17 +29,32 @@ export function decodeBlockingToken(jwt) {
 /**
  * The handler's `{user, context}` for a request that carries a blocking token, or undefined
  * for one that does not. `parsers` are the SDK's `parseAuthUserRecord` and
- * `parseAuthEventContext`; the user record is parsed for the user events only.
+ * `parseAuthEventContext`.
  */
 export function blockingEvent(body, parsers, projectId) {
   const jwt = body?.data?.jwt;
   if (jwt === undefined) return undefined;
   const decoded = decodeBlockingToken(jwt);
+  const sms = decoded.event_type === "beforeSendSms";
   const user =
     decoded.event_type === "beforeCreate" || decoded.event_type === "beforeSignIn"
       ? parsers.parseAuthUserRecord(decoded.user_record)
       : undefined;
-  return { user, context: parsers.parseAuthEventContext(decoded, projectId) };
+  const context = parsers.parseAuthEventContext(decoded, projectId);
+  if (sms) context.smsType = decoded.sms_type;
+  return { user, context };
+}
+
+function identityResource(projectId, tenantId) {
+  return {
+    service: "identitytoolkit.googleapis.com",
+    name: tenantId ? `projects/${projectId}/tenants/${tenantId}` : `projects/${projectId}`,
+  };
+}
+
+// Plain emulator requests carry the tenant separately from the SDK resource.
+export function plainSmsContext({ tenantId, data, phoneNumber, ...context }, projectId) {
+  return { ...context, additionalUserInfo: { phoneNumber }, resource: identityResource(projectId, tenantId) };
 }
 
 function packageRoot(require) {
@@ -205,12 +220,7 @@ function parseAuthEventContext(decoded, projectId, time = new Date().getTime()) 
     eventId: decoded.event_id,
     eventType,
     authType: decoded.user_record ? "USER" : "UNAUTHENTICATED",
-    resource: {
-      service: "identitytoolkit.googleapis.com",
-      name: decoded.tenant_id
-        ? `projects/${projectId}/tenants/${decoded.tenant_id}`
-        : `projects/${projectId}`,
-    },
+    resource: identityResource(projectId, decoded.tenant_id),
     timestamp: new Date(decoded.iat * 1000).toUTCString(),
     additionalUserInfo: parseAdditionalUserInfo(decoded),
     credential: parseAuthCredential(decoded, time),

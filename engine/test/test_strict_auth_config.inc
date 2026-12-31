@@ -409,15 +409,25 @@ static FEMU_TEST_NOINLINE void test_strict_auth_config_sign_in_effects(void) {
       r3_blocking_stub_t stub = {.reject_kind = 3};
       e.svc.trigger_ctx = &stub;
       e.svc.on_auth_blocking = r3_blocking_stub;
-      const char *sms = "{\"phoneNumber\":\"+16505550101\"}";
+      const char *sms = "{\"phoneNumber\":\"+16505550109\"}";
       CHECK(sac_client(&e, "sendVerificationCode", sms) == 200U && stub.calls[3] == 0U);
       CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=blockingFunctions.triggers.beforeSendSms",
                       "{\"blockingFunctions\":{\"triggers\":{\"beforeSendSms\":{\"functionUri\":\"fireemu://functions/p1/us-central1/sms\"}}}}") == 200U);
+      CHECK(sac_client(&e, "sendVerificationCode", "{\"phoneNumber\":\"+16505550101\"}") == 200U);
+      CHECK(stub.calls[3] == 0U && sac_has(&e, "sessionInfo"));
       uint64_t seq = e.svc.next_oob_seq;
       CHECK(sac_client(&e, "sendVerificationCode", sms) == 400U && stub.calls[3] == 1U && e.svc.next_oob_seq == seq);
+      stub.reject_kind = -1;
+      stub.overrides[3] = "{\"recaptchaActionOverride\":\"BLOCK\"}";
+      CHECK(sac_client(&e, "sendVerificationCode", sms) == 400U && stub.calls[3] == 2U);
+      CHECK(sac_has(&e, "BLOCKING_FUNCTION_ERROR_RESPONSE") && !sac_has(&e, "sessionInfo") && e.svc.next_oob_seq == seq);
+      e.svc.on_auth_blocking = NULL;
+      CHECK(sac_client(&e, "sendVerificationCode", sms) == 400U && sac_has(&e, "BLOCKING_FUNCTION_ERROR_RESPONSE"));
+      CHECK(!sac_has(&e, "sessionInfo") && e.svc.next_oob_seq == seq);
+      e.svc.on_auth_blocking = r3_blocking_stub;
       CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=blockingFunctions.triggers.beforeSendSms",
                       "{\"blockingFunctions\":{\"triggers\":{\"beforeSendSms\":null}}}") == 200U);
-      CHECK(sac_client(&e, "sendVerificationCode", sms) == 200U && stub.calls[3] == 1U);
+      CHECK(sac_client(&e, "sendVerificationCode", sms) == 200U && stub.calls[3] == 2U);
       e.svc.on_auth_blocking = NULL;
       e.svc.trigger_ctx = NULL;
     }
