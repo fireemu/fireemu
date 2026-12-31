@@ -2967,6 +2967,33 @@ static FEMU_TEST_NOINLINE void test_storage_gcs_bucket_get(void) {
   CHECK(fclose(table) == 0);
 }
 
+static uint16_t s3_shared(s2_env_t *s, const char *method, const char *body, bool multipart) {
+  femu_http1_req_t req = {0};
+  req.method = femu_slice_from_cstr(method);
+  req.path_raw = femu_slice_from_cstr("/storage/v1/b/iac-test/o/shared");
+  femu_qparams_t qp = {0};
+  char parts[512];
+  if (multipart) {
+    snprintf(parts, sizeof(parts), "--abc\r\nContent-Type: application/json\r\n\r\n%s\r\n--abc\r\nContent-Type: text/plain\r\n\r\ndata\r\n--abc--\r\n", body);
+    body = parts;
+    req.headers[0] = (femu_http_header_t){femu_slice_from_cstr("Content-Type"), femu_slice_from_cstr("multipart/related; boundary=abc")};
+    req.header_count = 1;
+    qp.keys[0] = femu_slice_from_cstr("uploadType");
+    qp.vals[0] = femu_slice_from_cstr("multipart");
+    qp.count = 1;
+  }
+  req.body = femu_slice_from_cstr(body);
+  const char *reason, *ct;
+  uint16_t status = 0;
+  femu_http_header_t hdrs[16];
+  size_t n = 0;
+  femu_slice_t response;
+  CHECK(femu_storage_dispatch_http1(&s->e.svc, &req, &qp, femu_slice_from_cstr("demo-app"), NULL, true,
+                                    (femu_slice_t){0}, femu_i128_from_sec_nanos(S2_START, 0),
+                                    &s->e.arena, &status, &reason, &ct, hdrs, &n, &response));
+  return status;
+}
+
 /* Ports `strict_bucket_create_accepts_labels_without_a_patch` (storage_obs_v41.rs:947),
  * `strict_bucket_delete_answers_204_with_zero_length_and_json_type` (868),
  * `the_emulator_profile_keeps_its_bucket_delete_answer` (885) and
@@ -3097,6 +3124,41 @@ static FEMU_TEST_NOINLINE void test_strict_storage3_bucket_lifecycle(void) {
   CHECK(s3_call(&s, "PATCH", bucket, "{\"storageClass\":\"BOGUS\"}") == 400U);
   CHECK(s3_call(&s, "PATCH", bucket, "{\"retentionPolicy\":{\"retentionPeriod\":-1}}") == 400U);
   CHECK(s3_call(&s, "PATCH", bucket, "{\"softDeletePolicy\":{\"retentionDurationSeconds\":604799}}") == 400U);
+  const char *shared = "/storage/v1/b/iac-test/o/shared";
+  const char *replace = "/upload/storage/v1/b/iac-test/o?uploadType=media&name=shared";
+  const char *metadata[] = {NULL, "{\"temporaryHold\":true,\"eventBasedHold\":false}", "{\"eventBasedHold\":true}", "{\"eventBasedHold\":false}"};
+  for (unsigned i = 0; i < 4; ++i) {
+    CHECK(s3_shared(&s, "PUT", metadata[i] ? metadata[i] : "data", metadata[i] != NULL) == 200U);
+    CHECK(s3_call(&s, "GET", shared, "") == 200U);
+    CHECK(s3_has(&s, "eventBasedHold") && s3_at(s3_body(&s), "eventBasedHold")->u.bool_val == (i == 0 || i == 2));
+    if (i == 1) CHECK(s3_has(&s, "temporaryHold") && s3_at(s3_body(&s), "temporaryHold")->u.bool_val);
+    if (i < 3) {
+      CHECK(s3_shared(&s, "DELETE", "", false) == 403U);
+      CHECK(s3_shared(&s, "PUT", "new", false) == 403U);
+      CHECK(s3_call(&s, "DELETE", shared, "") == 403U);
+      CHECK(s3_call(&s, "POST", replace, "new") == 403U);
+      CHECK(s3_shared(&s, "PATCH", "{\"temporaryHold\":false,\"eventBasedHold\":false}", false) == 200U);
+    }
+    CHECK(s3_call(&s, "DELETE", shared, "") == 204U);
+  }
+  const unsigned combinations[][3] = {{0,0,0},{0,1,1},{1,0,0},{1,1,0},{1,1,1},{0,0,1},{1,0,1},{0,1,0}};
+  for (unsigned i = 0; i < 8; ++i) {
+    const unsigned *row = combinations[i];
+    CHECK(s3_shared(&s, "PUT", metadata[3], true) == 200U);
+    CHECK(s3_shared(&s, "PUT", "{\"temporaryHold\":1}", true) == 400U);
+    char patch[96];
+    snprintf(patch, sizeof(patch), "{\"temporaryHold\":%s,\"eventBasedHold\":%s}", row[0] ? "true" : "false", row[1] ? "true" : "false");
+    CHECK(s3_shared(&s, "PATCH", patch, false) == 200U);
+    CHECK(s3_shared(&s, "PATCH", "{\"temporaryHold\":false,\"eventBasedHold\":1}", false) == 400U);
+    CHECK(s3_call(&s, "GET", shared, "") == 200U && s3_str_is(&s, "metageneration", "2"));
+    CHECK(s3_has(&s, "temporaryHold") && s3_at(s3_body(&s), "temporaryHold")->u.bool_val == row[0]);
+    CHECK(s3_has(&s, "eventBasedHold") && s3_at(s3_body(&s), "eventBasedHold")->u.bool_val == row[1]);
+    CHECK(s3_shared(&s, row[2] ? "DELETE" : "PUT", "", false) == (row[0] || row[1] ? 403 : row[2] ? 204 : 200));
+    if (row[0] || row[1] || !row[2]) {
+      CHECK(s3_shared(&s, "PATCH", "{\"temporaryHold\":false,\"eventBasedHold\":false}", false) == 200U);
+      CHECK(s3_call(&s, "DELETE", shared, "") == 204U);
+    }
+  }
   CHECK(s3_call(&s, "POST", upload, "data") == 200U);
   CHECK(s3_str_is(&s, "storageClass", "COLDLINE") && s3_has(&s, "eventBasedHold"));
   CHECK(s3_call(&s, "DELETE", object, "") == 403U);

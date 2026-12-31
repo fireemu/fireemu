@@ -600,6 +600,18 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_2_admin_database_lifecycle(
       CHECK(sf2_admin(&pc, "PATCH", SF2_DBS "/(default)", "updateMask=pointInTimeRecoveryEnablement", "owner", body, &rb) == expected);
       CHECK(fsc_has(rb, i == 0 ? "INVALID_ARGUMENT" : i == 1 ? "UNIMPLEMENTED" : "\"done\":true"));
     }
+    const char *numbers[] = {"0", "1", "2", "3", "1.5", "true", "-1"};
+    for (unsigned i = 0; i < sizeof(numbers) / sizeof(numbers[0]); ++i) {
+      char body[256], query[48];
+      snprintf(query, sizeof(query), "databaseId=pitrnum%u", i);
+      snprintf(body, sizeof(body), "{\"locationId\":\"us-central1\",\"type\":\"FIRESTORE_NATIVE\",\"pointInTimeRecoveryEnablement\":%s}", numbers[i]);
+      unsigned expected = i > 2 ? 400 : i == 1 ? 501 : 200;
+      const char *result = i > 2 ? "INVALID_ARGUMENT" : i == 1 ? "UNIMPLEMENTED" : "\"done\":true";
+      CHECK(sf2_admin(&pc, "POST", SF2_DBS, query, "owner", body, &rb) == expected);
+      CHECK(fsc_has(rb, result));
+      CHECK(sf2_admin(&pc, "PATCH", SF2_DBS "/(default)", "updateMask=pointInTimeRecoveryEnablement", "owner", body, &rb) == expected);
+      CHECK(fsc_has(rb, result));
+    }
     CHECK(sf2_admin(&pc, "PATCH", SF2_DBS "/(default)", "updateMask=pointInTimeRecoveryEnablement", "owner", "{}", &rb) == 200U);
     CHECK(fsc_has(rb, "\"done\":true"));
     char prior[64], updated[64];

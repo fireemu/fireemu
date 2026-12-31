@@ -190,6 +190,13 @@ static FEMU_TEST_NOINLINE void test_mut_auth_admin_routes(void) {
     bool admin;
   } kCases[] = {
       /* `[admin/]v2/projects/{p}/config`, with and without the host. */
+      {"/v2/projects/p/identityPlatform:initializeAuth", true},
+      {"/admin/v2/projects/p/identityPlatform:initializeAuth", true},
+      {"/identitytoolkit.googleapis.com/v2/projects/p/identityPlatform:initializeAuth", true},
+      {"/identitytoolkit.googleapis.com/admin/v2/projects/p/identityPlatform:initializeAuth", true},
+      {"/v2/projects/p/identityPlatform:other", false},
+      {"/admin/v2/projects/p/identityPlatform:other", false},
+      {"/v2/projects/p/other:initializeAuth", false},
       {"/v2/projects/p/config", true},
       {"/v2/projects//config", false},
       {"/admin/v2/projects/p/config", true},

@@ -1642,6 +1642,14 @@ static bool fsa_parse_enum(fsa_ctx_t *c, const char *key, const char *field, con
   *refused = false;
   const femu_json_val_t *v = fsa_member(c, key);
   if (v == NULL || v->kind == FEMU_JSON_NULL) return true;
+  /* PITR uses the same ProtoJSON numbers as RealtimeUpdatesMode. */
+  if (strcmp(key, "pointInTimeRecoveryEnablement") == 0 && v->kind == FEMU_JSON_INT64) {
+    int32_t mode = femu_fs_realtime_number(v->u.int64_val);
+    if (mode != -2) {
+      *out = mode;
+      return true;
+    }
+  }
   if (v->kind == FEMU_JSON_STRING) {
     for (size_t i = 0U; i < count; i++) {
       if (femu_svc_same(v->u.str_val.ptr, v->u.str_val.len, (const uint8_t *)values[i].name, strlen(values[i].name))) {

@@ -33,7 +33,8 @@
 #define FEMU_AR_RP_FIRST 20U         /* signupNewUser, verifyPassword, getAccountInfo, verifyCustomToken */
 #define FEMU_AR_RP_LAST 23U
 #define FEMU_AR_TENANTS 24U
-#define FEMU_AR_WORDS 25U
+#define FEMU_AR_IDENTITY_PLATFORM 25U
+#define FEMU_AR_WORDS 26U
 
 /* Custom method codes. */
 #define FEMU_AR_M_NONE 0U
@@ -44,6 +45,7 @@
 #define FEMU_AR_M_WITHDRAW 5U
 #define FEMU_AR_M_QUERY_ACCOUNTS 6U
 #define FEMU_AR_M_CREATE_SESSION_COOKIE 7U
+#define FEMU_AR_M_INITIALIZE_AUTH 8U
 
 #define AR_MFA3(m) (m == 3 || m == 4 || m == 5)
 #define AR_END_USER(c, n, m)                                                                                         \
@@ -158,22 +160,24 @@ static inline bool femu_auth_route_client(_array const uint8_t *c, size_t n, uin
 
 /* An Admin route below a project (`routes.rs`, `RouteClass::Admin`): the project configuration, `:queryAccounts`
  * and `:createSessionCookie` on a project, anything below `identitytoolkit.googleapis.com/[admin/]{v1,v2}/projects/
- * {p}`, and `v1/projects/{p}/accounts...`. */
+ * {p}`, `v2/projects/{p}/identityPlatform:initializeAuth`, and `v1/projects/{p}/accounts...`. */
 /* The routes femu_auth_route_admin_config and femu_auth_route_project_method accept (a nonzero index). */
 #define AR_ADMIN_CONFIG(c, n, m) (m == 0 && n >= 4 && n == AR_ADMIN_AT(c, n) + 4 && AR_CONFIG_AT(c, AR_ADMIN_AT(c, n)))
 #define AR_PROJECT_METHOD(c, n, m, want) \
   (m == want && ((n == 3 && AR_V1_PROJECT_AT(c, 0)) || (n == 4 && c[0] == 2 && AR_V1_PROJECT_AT(c, 1))))
-#define AR_ADMIN_BELOW(c, n)                                                                                       \
+#define AR_ADMIN_BELOW(c, n, m)                                                                                       \
   (c[0] == 2 ? (n >= AR_ADMIN_AT(c, n) + 3 && (c[AR_ADMIN_AT(c, n)] == 3 || c[AR_ADMIN_AT(c, n)] == 4) &&          \
                 c[AR_ADMIN_AT(c, n) + 1] == 5 && c[AR_ADMIN_AT(c, n) + 2] != 0)                                    \
-             : (n >= 4 && c[0] == 3 && c[1] == 5 && c[2] != 0 && c[3] == 6))
+             : ((n >= 4 && c[0] == 3 && c[1] == 5 && c[2] != 0 && c[3] == 6) ||                                     \
+                (n == 4 && c[0] == 4 && c[1] == 5 && c[2] != 0 && c[3] == 25 && m == 8) ||                          \
+                (n == 5 && c[0] == 7 && c[1] == 4 && c[2] == 5 && c[3] != 0 && c[4] == 25 && m == 8)))
 static inline bool femu_auth_route_admin(_array const uint8_t *c, size_t n, uint8_t m)
   _requires(c._length == 8)
   _ensures(n == 0 ==> !return)
   _ensures((n > 0 && (AR_ADMIN_CONFIG(c, n, m) || AR_PROJECT_METHOD(c, n, m, 6) || AR_PROJECT_METHOD(c, n, m, 7))) ==>
            return)
   _ensures((n > 0 && !AR_ADMIN_CONFIG(c, n, m) && !AR_PROJECT_METHOD(c, n, m, 6) && !AR_PROJECT_METHOD(c, n, m, 7)) ==>
-           return == AR_ADMIN_BELOW(c, n))
+           return == AR_ADMIN_BELOW(c, n, m))
 {
   if (n == 0U) return false;
   if (femu_auth_route_admin_config(c, n, m) != 0U ||
@@ -187,6 +191,10 @@ static inline bool femu_auth_route_admin(_array const uint8_t *c, size_t n, uint
     return n >= at + 3U && (c[at] == FEMU_AR_V1 || c[at] == FEMU_AR_V2) && c[at + 1U] == FEMU_AR_PROJECTS &&
            c[at + 2U] != FEMU_AR_EMPTY;
   }
+  if (n == 4U && c[0] == FEMU_AR_V2 && c[1] == FEMU_AR_PROJECTS && c[2] != FEMU_AR_EMPTY &&
+      c[3] == FEMU_AR_IDENTITY_PLATFORM && m == FEMU_AR_M_INITIALIZE_AUTH) return true;
+  if (n == 5U && c[0] == FEMU_AR_ADMIN && c[1] == FEMU_AR_V2 && c[2] == FEMU_AR_PROJECTS &&
+      c[3] != FEMU_AR_EMPTY && c[4] == FEMU_AR_IDENTITY_PLATFORM && m == FEMU_AR_M_INITIALIZE_AUTH) return true;
   return n >= 4U && c[0] == FEMU_AR_V1 && c[1] == FEMU_AR_PROJECTS && c[2] != FEMU_AR_EMPTY && c[3] == FEMU_AR_ACCOUNTS;
 }
 

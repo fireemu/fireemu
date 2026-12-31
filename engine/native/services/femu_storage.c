@@ -801,6 +801,15 @@ static bool st_read_optional_header(const femu_json_val_t *doc, const char *key,
 }
 
 static bool st_read_optional_headers(const femu_json_val_t *doc, bool preserve_empty, st_obj_meta_t *m) {
+  const femu_json_val_t *temporary = femu_json_object_get(doc, femu_slice_from_cstr("temporaryHold"));
+  const femu_json_val_t *event = femu_json_object_get(doc, femu_slice_from_cstr("eventBasedHold"));
+  bool t = temporary && temporary->kind == FEMU_JSON_BOOL;
+  bool e = event && event->kind == FEMU_JSON_BOOL;
+  uint32_t th = femu_storage_patch_hold(m->temporary_hold, temporary != NULL, t, t && temporary->u.bool_val);
+  uint32_t eh = femu_storage_patch_hold(m->event_hold, event != NULL, e, e && event->u.bool_val);
+  if (th == 3U || eh == 3U) return false;
+  m->temporary_hold = th;
+  m->event_hold = eh;
   return st_read_optional_header(doc, "contentDisposition", preserve_empty, &m->content_disposition, &m->empty_content_disposition) &&
          st_read_optional_header(doc, "contentEncoding", preserve_empty, &m->content_encoding, &m->event_encoding_present) &&
          st_read_optional_header(doc, "contentLanguage", preserve_empty, &m->content_language, &m->event_language_present) &&
@@ -1195,6 +1204,14 @@ static bool commit_storage_object(femu_services_t *svc,
   int etn = snprintf(etag_buf, sizeof(etag_buf), "\"%" PRIu64 "-1\"", next_gen);
 
   st_obj_meta_t next_m = *incoming_meta;
+  femu_st_bucket_conf_t conf;
+  femu_slice_t conf_key, stored;
+  femu_st_bucket_conf_init(&conf);
+  if (!femu_st_bucket_conf_key(bucket, arena, &conf_key) ||
+      (femu_btree_get(&svc->storage_store, conf_key, &stored) && !femu_st_bucket_conf_parse(stored, arena, &conf))) {
+    return femu_services_reply_svc_err(FEMU_SVC_ERR_OOM, arena, out_status, out_reason, out_ct, out_body);
+  }
+  next_m.event_hold = femu_storage_initial_hold(next_m.event_hold, conf.default_hold);
   next_m.bucket = bucket;
   next_m.name = obj_name;
   next_m.generation = next_gen;
@@ -2898,7 +2915,7 @@ bool femu_storage_dispatch_http1(femu_services_t *svc,
     }
     if (!st_read_optional_headers(&jpatch, is_gcs, &patched)) {
       return reply_storage_err(is_gcs, arena, 400U, "Bad Request", "invalid",
-                               "Invalid header metadata value", out_status, out_reason, out_content_type, out_body);
+                               "Invalid header or hold metadata value", out_status, out_reason, out_content_type, out_body);
     }
 
     const femu_json_val_t *jm = femu_json_object_get(&jpatch, femu_slice_from_cstr("metadata"));
