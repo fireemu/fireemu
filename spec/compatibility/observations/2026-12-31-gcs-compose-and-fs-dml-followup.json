@@ -1,0 +1,135 @@
+{
+  "schema_version": 1,
+  "recorded_at_utc": "2026-12-31T12:14:00Z",
+  "rounds": 2,
+  "requests_sent": 136,
+  "diffs_between_rounds_after_normalization": 0,
+  "diffs": [],
+  "results": {
+    "cleanup_db_404": true,
+    "fs1a_sdk_empty_map_update": {
+      "fields_after": {
+        "keep": {
+          "stringValue": "ok"
+        },
+        "nested": {
+          "mapValue": {
+            "fields": {
+              "b": {
+                "integerValue": "1"
+              },
+              "c": {
+                "integerValue": "2"
+              }
+            }
+          }
+        },
+        "newNull": {
+          "nullValue": null
+        }
+      },
+      "status": 200
+    },
+    "fs1b_nested_field_update": {
+      "error": null,
+      "fields_after": {
+        "keep": {
+          "stringValue": "ok"
+        },
+        "nested": {
+          "mapValue": {
+            "fields": {
+              "b": {
+                "integerValue": "99"
+              },
+              "c": {
+                "integerValue": "2"
+              }
+            }
+          }
+        },
+        "newNull": {
+          "nullValue": null
+        }
+      },
+      "status": 200
+    },
+    "fs3_tx_update_read_rollback": {
+      "d2_v_after_rollback": {
+        "integerValue": "10"
+      },
+      "read_after_dml_body": [
+        {
+          "error": {
+            "code": 400,
+            "details": [
+              {
+                "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                "domain": "firestore.googleapis.com",
+                "reason": "READS_AFTER_WRITE_NOT_ALLOWED"
+              }
+            ],
+            "message": "Cannot have reads after the first write in a Firestore transaction.",
+            "status": "FAILED_PRECONDITION"
+          }
+        }
+      ],
+      "read_after_dml_status": 400,
+      "update_status": 200
+    },
+    "fs4_unnest_before_update": {
+      "body": [
+        {
+          "error": {
+            "code": 400,
+            "details": [
+              {
+                "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                "domain": "firestore.googleapis.com",
+                "reason": "NON_TRANSACTIONAL_DML_NOT_LINEARIZABLE"
+              }
+            ],
+            "message": "The non-transactional DML operation was rejected because it was impossible to guarantee document-level atomicity.\n\nFirestore guarantees that all non-transactional writes to a document are applied atomically by requiring that all field transforms (e.g. add_fields(...)) & filters (e.g. where(...)) reference only a single document at a time. For example the following is supported outside of a transaction:\n\n  collection_group('users')\n    | where(x = 1)\n    | where(y != 2)\n    | add_fields(add(z, 1) as z)\n    | update(add(a, 1) as a)\n\nEven though there are multiple different field transformations and filters, they all can be applied to a single document at one time. Conversely, DML operations that have preconditions across multiple documents cannot be supported outside of a transaction while ensuring this document-level atomicity. The most common way this happens is when attempting to perform an aggregation, unnest, union, search, or subquery as part of the non-transactional DML operation.\n\nTo work around this, either refactor the DML operation to not require these stages, perform the entire DML operation within a transaction, or use the 'atomic' setting provided by the SDKs.",
+            "status": "INVALID_ARGUMENT"
+          }
+        }
+      ],
+      "status": 400
+    },
+    "st1_compose_self_overwrite": {
+      "componentCount": 2,
+      "gen_changed": true,
+      "has_etag": true,
+      "has_md5Hash": false,
+      "media": "AABB",
+      "src_b_status": 200,
+      "status": 200,
+      "x_goog_hash": "crc32c=JLI3ng=="
+    },
+    "st1b_compose_self_delete_sources": {
+      "c_after": 200,
+      "d_after": 404,
+      "error": null,
+      "status": 200
+    },
+    "st3_delete_sources_with_hold": {
+      "body_error": {
+        "error": {
+          "code": 403,
+          "errors": [
+            {
+              "domain": "global",
+              "message": "Object '<PROJECT_ID>.firebasestorage.app/obs-b26e-TAG/f.txt' is under active Temporary hold and cannot be deleted, overwritten or archived until hold is removed.",
+              "reason": "forbidden"
+            }
+          ],
+          "message": "Object '<PROJECT_ID>.firebasestorage.app/obs-b26e-TAG/f.txt' is under active Temporary hold and cannot be deleted, overwritten or archived until hold is removed."
+        }
+      },
+      "dst_after": 404,
+      "e_after": 200,
+      "f_after": 200,
+      "status": 403
+    }
+  }
+}

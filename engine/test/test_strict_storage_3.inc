@@ -275,6 +275,8 @@ typedef struct {
   bool has_deleted;
   bool has_disposition;
   bool empty_disposition;
+  bool has_md5;
+  bool single_component;
   char md5[25];
 } s3_event_t;
 
@@ -329,6 +331,8 @@ static bool s3_on_event(void *ctx, uint8_t kind, femu_slice_t bucket, femu_slice
         kind, s3_generation_in(json), has_deleted,
         memmem(json.ptr, json.len, "\"contentDisposition\":", 21U) != NULL,
         memmem(json.ptr, json.len, "\"contentDisposition\":\"\"", 23U) != NULL,
+        memmem(json.ptr, json.len, "\"md5Hash\":", sizeof("\"md5Hash\":") - 1U) != NULL,
+        memmem(json.ptr, json.len, "\"componentCount\":1,", sizeof("\"componentCount\":1,") - 1U) != NULL,
         {0},
     };
     const char key[] = "\"md5Hash\":\"";

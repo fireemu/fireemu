@@ -294,11 +294,13 @@ static bool hub_save_object(hub_storage_t *store, femu_slice_t key, femu_slice_t
   if (!femu_ps_jv_put(obj, "storageClass", storage_class) ||
       !femu_ps_jv_put(obj, "downloadTokens", tokens)) return false;
   const char *fields[] = {"name", "bucket", "contentType", "cacheControl", "contentDisposition",
-                          "contentEncoding", "contentLanguage", "etag", "timeCreated", "updated", "md5Hash"};
+                          "contentEncoding", "contentLanguage", "etag", "timeCreated", "updated", "eventHoldReleased", "md5Hash"};
   for (size_t i = 0; i < sizeof(fields)/sizeof(fields[0]); ++i) {
     const femu_json_val_t *v = femu_json_object_get(&root, femu_slice_from_cstr(fields[i]));
     if (v && (v->kind != FEMU_JSON_STRING || !femu_ps_jv_put(obj, fields[i], femu_ps_jv_str(arena, v->u.str_val)))) return false;
   }
+  const femu_json_val_t *count = femu_json_object_get(&root, femu_slice_from_cstr("componentCount"));
+  if (count && (count->kind != FEMU_JSON_INT64 || !femu_ps_jv_put(obj, "componentCount", femu_ps_jv_int(arena, count->u.int64_val)))) return false;
   const char *holds[] = {"temporaryHold", "eventBasedHold"};
   for (size_t i = 0; i < 2; ++i) {
     const femu_json_val_t *v = femu_json_object_get(&root, femu_slice_from_cstr(holds[i]));

@@ -1692,7 +1692,7 @@ static bool se_gcs_object_strict(se_ctx_t *c, femu_slice_t bucket, femu_slice_t 
       size_t n = femu_storage_production_etag(m.generation, m.metageneration, encoded, sizeof(encoded));
       femu_slice_t tag = femu_slice_from_bytes((const uint8_t *)encoded, n);
       if (media && m.mpu_tag.len) {
-        tag = femu_storage_media_tag(SE_MEDIA_GCS, m.mpu_tag.len, m.metageneration) == 2U ? m.mpu_tag : se_etag(c->arena, &m);
+        tag = se_media_etag(c, &m, SE_MEDIA_GCS);
         if (!tag.ptr) return se_oom(c);
       }
       size_t prefix = femu_storage_validator_prefix(tag.ptr, tag.len);
@@ -1827,6 +1827,154 @@ static bool se_copy_source_generation(se_ctx_t *c, const femu_st_query_t *query,
   return false;
 }
 
+#include "femu_storage_compose_rules.h"
+
+/* Keep the destination and all requested removals in one store snapshot and event batch. */
+static bool se_compose_store(se_ctx_t *c, se_obj_meta_t *dst, se_obj_meta_t *sources, size_t n,
+                             const se_obj_meta_t *live, bool remove, const femu_st_bucket_conf_t *conf) {
+  /* Check every destructive operation before committing a generation or staging events. */
+  uint64_t seconds = 0;
+  if (conf->retention_period.len && !femu_svc_parse_u64_strict(conf->retention_period, &seconds)) {
+    (void)se_oom(c);
+    return false;
+  }
+  bool erase[32] = {false};
+  for (size_t i = remove ? 0U : n; i < n + (live ? 1U : 0U); i++) {
+    const se_obj_meta_t *victim = i == n ? live : &sources[i];
+    if (i < n) {
+      bool overwritten = live && victim->generation == live->generation && femu_slice_eq(victim->name, dst->name);
+      bool duplicate = false;
+      for (size_t j = 0; j < i; j++)
+        duplicate |= victim->generation == sources[j].generation && femu_slice_eq(victim->name, sources[j].name);
+      erase[i] = compose_delete(overwritten, duplicate);
+      if (!erase[i]) continue;
+    }
+    if (se_hold_refused(c, victim)) return false;
+    if (seconds && (i < n || conf->versioning <= 0)) {
+      femu_i128_t created, expiry;
+      int64_t period = seconds > INT64_MAX ? INT64_MAX : (int64_t)seconds;
+      femu_slice_t start = victim->event_hold_released.len ? victim->event_hold_released : victim->time_created;
+      if (femu_parse_rfc3339(start, &created, NULL) != FEMU_CLOCK_OK ||
+          !femu_i128_checked_add(created, femu_i128_from_sec_nanos(period, 0U), &expiry) ||
+          compose_retained(seconds, femu_i128_cmp(c->now, expiry))) {
+        (void)se_gcs_err(c, 403U, femu_slice_from_cstr("Object is under an active retention policy."), "retentionPolicyNotMet");
+        return false;
+      }
+    }
+  }
+  if (!remove) return se_put(c, dst, SE_EV_FINALIZE, NULL);
+  femu_services_t *svc = c->svc;
+  femu_cow_btree_t before;
+  femu_btree_fork_view(&svc->storage_store, &before);
+  uint64_t next = svc->next_storage_gen;
+  c->hold_events = true;
+  bool ok = se_put(c, dst, SE_EV_FINALIZE, NULL);
+  for (size_t i = 0; ok && i < n; i++) {
+    se_obj_meta_t *src = &sources[i];
+    if (erase[i]) ok = se_remove(c, src, src->time_deleted.len != 0U, true, true);
+  }
+  c->hold_events = false;
+  if (ok) {
+    femu_btree_destroy(&before);
+    if (svc->on_trigger_batch_commit) svc->on_trigger_batch_commit(svc->trigger_ctx);
+  } else {
+    if (svc->on_trigger_batch_abort) svc->on_trigger_batch_abort(svc->trigger_ctx);
+    femu_btree_adopt_fork(&svc->storage_store, &before);
+    svc->next_storage_gen = next;
+  }
+  return ok;
+}
+
+static bool se_gcs_compose(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
+  if (!se_names_ok(c, bucket, &name)) return true;
+  const femu_json_val_t *doc = NULL;
+  if (c->req->body.len && !se_parse_body_json(c, c->req->body, &doc))
+    return c->arena->allocation_failed ? se_oom(c) : se_gcs_parse_error(c, false);
+  const femu_json_val_t *list = doc ? femu_json_object_get(doc, femu_slice_from_cstr("sourceObjects")) : NULL;
+  size_t n = list && list->kind == FEMU_JSON_ARRAY ? list->u.array_val.count : 0;
+  uint32_t fault = compose_count(n);
+  if (fault == 1U) return se_gcs_err(c, 400U, femu_slice_from_cstr("You must provide at least one source component."), "required");
+  if (fault == 2U) return se_gcs_err(c, 400U, se_fmt(c, "The number of source components provided (%zu) exceeds the maximum (32)", n), "invalid");
+  se_pre_t pre;
+  if (!se_read_preconditions(c, "if", &pre)) return true;
+  se_obj_meta_t live;
+  bool exists;
+  if (!se_load(c, false, 0ULL, bucket, name, &live, &exists)) return se_oom(c);
+  se_pre_outcome_t outcome = se_pre_check(&pre, exists ? &live : NULL);
+  if (outcome != SE_PRE_OK) return se_pre_refuse(c, outcome, false);
+  const femu_json_val_t *meta = femu_json_object_get(doc, femu_slice_from_cstr("destination"));
+  se_obj_meta_t dst;
+  se_new_meta(&dst, bucket, name);
+  dst.gcs_unset_content_type = true;
+  const char *refusal = se_apply_patch(c, &dst, meta, SE_PATCH_COPY);
+  if (refusal) return se_gcs_err(c, 400U, femu_slice_from_cstr(refusal), "invalid");
+  femu_st_bucket_conf_t conf;
+  if (!se_bucket_conf(c, bucket, &conf)) return se_oom(c);
+  femu_slice_t acl;
+  if (conf.uniform_access > 0 && femu_svc_get_qparam(c->qp, "destinationPredefinedAcl", &acl))
+    return se_gcs_err(c, 400U, femu_slice_from_cstr("Cannot set a predefined ACL with uniform bucket-level access."), "invalid");
+  if (conf.uniform_access > 0 && meta && femu_json_object_get(meta, femu_slice_from_cstr("acl")))
+    return se_gcs_err(c, 400U, femu_slice_from_cstr("Cannot set an object ACL with uniform bucket-level access."), "invalid");
+  se_acl_request(c, &dst, "destinationPredefinedAcl", true, meta);
+  femu_slice_t source_default = femu_slice_from_cstr("STANDARD");
+  se_obj_meta_t *sources = femu_arena_alloc(c->arena, n * sizeof(*sources));
+  if (!sources) return se_oom(c);
+  size_t total = 0;
+  uint64_t limit = femu_storage_object_limit(&c->svc->profile);
+  if (limit > SIZE_MAX) limit = SIZE_MAX;
+  for (size_t i = 0; i < n; i++) {
+    const femu_json_val_t *item = &list->u.array_val.items[i];
+    femu_slice_t key;
+    if (item->kind != FEMU_JSON_OBJECT || !st_str_member(item, "name", &key) || !key.len)
+      return se_gcs_err(c, 400U, femu_slice_from_cstr("Missing source object name."), "required");
+    se_obj_meta_t *src = &sources[i];
+    bool found;
+    const femu_json_val_t *guard = femu_json_object_get(item, femu_slice_from_cstr("objectPreconditions"));
+    if (guard && guard->kind != FEMU_JSON_NULL && guard->kind != FEMU_JSON_OBJECT)
+      return se_gcs_err(c, 400U, femu_slice_from_cstr("Invalid objectPreconditions."), "invalid");
+    const femu_json_val_t *checks[] = {femu_json_object_get(item, femu_slice_from_cstr("generation")),
+        guard ? femu_json_object_get(guard, femu_slice_from_cstr("ifGenerationMatch")) : NULL};
+    uint64_t values[2] = {0};
+    for (size_t j = 0; j < 2; j++) {
+      const femu_json_val_t *v = checks[j];
+      if (!v || v->kind == FEMU_JSON_NULL) {
+        checks[j] = NULL;
+        continue;
+      }
+      uint64_t want;
+      if (v->kind == FEMU_JSON_INT64 && v->u.int64_val >= 0) want = (uint64_t)v->u.int64_val;
+      else if (v->kind != FEMU_JSON_STRING || !femu_svc_parse_u64_strict(v->u.str_val, &want) || want > INT64_MAX)
+        return se_gcs_err(c, 400U, femu_slice_from_cstr("Invalid generation."), "invalid");
+      values[j] = want;
+    }
+    if (!se_load(c, checks[0] != NULL, values[0], bucket, key, src, &found)) return se_oom(c);
+    if (!found) return se_gcs_no_such_object(c, bucket, key, false);
+    if (checks[1] && !compose_matches(values[1], src->generation))
+      return se_prod_gcs_err(c, 412U, se_fmt(c, "Generation %" PRIu64 " required for component object (%.*s/%.*s), but actual generation is %" PRIu64 ".",
+          values[1], (int)bucket.len, (const char *)bucket.ptr, (int)key.len, (const char *)key.ptr, src->generation), "conditionNotMet", "header", "If-Match");
+    if (i && !femu_slice_eq(se_storage_class(sources[0].storage_class, source_default), se_storage_class(src->storage_class, source_default)))
+      return se_gcs_err(c, 400U, femu_slice_from_cstr("Source objects must have the same storage class."), "invalid");
+    dst.component_count = compose_add(dst.component_count, src->component_count);
+    if (!compose_fits(total, src->size, limit)) return se_gcs_err(c, 413U, femu_slice_from_cstr("object too large"), "uploadTooLarge");
+    total += (size_t)src->size;
+  }
+  /* Snapshot all source bytes, including the old destination, before replacing any object. */
+  uint8_t *data = femu_arena_alloc(c->arena, total ? total : 1U);
+  if (!data) return se_oom(c);
+  size_t offset = 0;
+  for (size_t i = 0; i < n; i++) {
+    femu_slice_t bytes;
+    if (!se_object_bytes(c, &sources[i], &bytes) || bytes.len != sources[i].size) return se_oom(c);
+    if (bytes.len) memcpy(data + offset, bytes.ptr, bytes.len);
+    offset += bytes.len;
+  }
+  femu_slice_t json;
+  if (!se_finish_new(c, &dst, femu_slice_from_bytes(data, total)) || !se_gcs_json(&dst, c->host, c->arena, &json)) return se_oom(c);
+  c->gcs_upload_event = true;
+  bool ok = se_compose_store(c, &dst, sources, n, exists ? &live : NULL, se_load_flag(doc, "deleteSourceObjects"), &conf);
+  return ok ? se_reply_json(c, 200U, json) : true;
+}
+
 static bool se_gcs_copy(se_ctx_t *c,
                         femu_slice_t src_bucket,
                         femu_slice_t src_name,
@@ -1893,6 +2041,7 @@ static bool se_gcs_copy(se_ctx_t *c,
   }
   const char *refusal = se_apply_patch(c, &dst, doc, SE_PATCH_COPY);
   if (refusal != NULL) return se_gcs_err(c, 400U, femu_slice_from_cstr(refusal), "invalid");
+  dst.component_count = src.component_count;
   dst.public_read = false;
   se_acl_request(c, &dst, "destinationPredefinedAcl", true, doc);
   femu_slice_t bytes;
@@ -3290,7 +3439,7 @@ static bool se_xml_upload(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
   if ((uint64_t)c->req->body.len > femu_storage_object_limit(&c->svc->profile)) {
     return se_gcs_err(c, 413U, femu_slice_from_cstr("object too large"), "uploadTooLarge");
   }
-  se_obj_meta_t m;
+  se_obj_meta_t m = {0};
   femu_slice_t bytes = c->req->body;
   if (copy) {
     if (se_copy_crosses_projects_refused(c, src_bucket, bucket)) return true;
@@ -3310,7 +3459,9 @@ static bool se_xml_upload(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
     m.download_tokens = femu_slice_from_cstr("");
   }
   if (!copy || replace) {
+    uint64_t components = m.component_count;
     se_new_meta(&m, bucket, name);
+    m.component_count = components;
     femu_slice_t content_type;
     /* The header's value becomes the object's type as sent, an empty one included (`req.header("content-type")`). */
     if (se_fwd(c, "content-type", &content_type) && femu_storage_content_type_fits(true, content_type.len) &&
@@ -3350,21 +3501,17 @@ static bool se_xml_upload(se_ctx_t *c, femu_slice_t bucket, femu_slice_t name) {
   if (!se_finish_new(c, &m, bytes)) return se_oom(c);
   if (!se_put(c, &m, SE_EV_FINALIZE, NULL)) return true;
   /* What production sent with the 200 (recorded 2026-11-03). */
-  uint8_t digest[16];
-  femu_md5_digest(bytes.ptr, bytes.len, digest);
-  uint8_t md5_hex[33];
-  femu_storage_etag_hex(digest, md5_hex);
-  se_hdr_out(c, "etag", se_fmt(c, "\"%s\"", (const char *)md5_hex));
+  femu_slice_t etag = se_media_etag(c, &m, SE_MEDIA_FIREBASE);
+  se_hdr_made(c, "etag", etag);
   se_hdr_out(c, "x-goog-generation", se_fmt(c, "%llu", (unsigned long long)m.generation));
   se_hdr_out(c, "x-goog-metageneration", se_fmt(c, "%llu", (unsigned long long)m.metageneration));
-  se_hdr_out(c, "x-goog-hash", se_fmt(c, "crc32c=%.*s, md5=%.*s", (int)m.crc32c_b64.len, (const char *)m.crc32c_b64.ptr,
-                                      (int)m.md5_b64.len, (const char *)m.md5_b64.ptr));
+  se_media_hash(c, &m, true);
   se_hdr_out(c, "x-goog-stored-content-encoding",
              m.content_encoding.len > 0U ? m.content_encoding : femu_slice_from_cstr("identity"));
   se_hdr_out(c, "x-goog-stored-content-length", se_fmt(c, "%llu", (unsigned long long)m.size));
-  if (copy) {
-    femu_slice_t result = se_fmt(c, "<CopyObjectResult><LastModified>%.*s</LastModified><ETag>\"%s\"</ETag></CopyObjectResult>",
-                                 (int)m.time_created.len, (const char *)m.time_created.ptr, (const char *)md5_hex);
+  if (copy && etag.ptr) {
+    femu_slice_t result = se_fmt(c, "<CopyObjectResult><LastModified>%.*s</LastModified><ETag>%.*s</ETag></CopyObjectResult>",
+                                 (int)m.time_created.len, (const char *)m.time_created.ptr, (int)etag.len, (const char *)etag.ptr);
     if (!result.len) return se_oom(c);
     return se_reply(c, 200U, "application/xml; charset=UTF-8", result);
   }
@@ -3808,10 +3955,12 @@ static bool se_route_object(se_ctx_t *c, const se_path_t *p, size_t base) {
     if (!se_principal(c, true) || !se_gcs_fields(c) || !se_gcs_expand(c)) return true;
     return se_gcs_acl(c, bucket, name, action == 3U ? NULL : &p->seg[base + 5U]);
   }
-  if (action == 5U) {
+  bool compose = verb == 4U && extra == 1U && se_seg_is(p, base + 4U, "compose");
+  if (compose || action == 5U) {
     se_shape(c, FEMU_ST_WIRE_GCS, false, false);
     se_gate(c, SE_SURFACE_JSON, bucket, femu_slice_from_cstr(""), true);
-    if (!se_principal(c, true) || !se_gcs_fields(c)) return true;
+    if (!se_principal(c, true) || !se_gcs_fields(c) || (compose && !se_gcs_expand(c))) return true;
+    if (compose) return se_gcs_compose(c, bucket, name);
     return se_gcs_move(c, bucket, name, p->seg[base + 6U]);
   }
   if (object_route || copy_route) se_shape(c, FEMU_ST_WIRE_GCS, false, object_route && verb == 1U);
@@ -3864,7 +4013,8 @@ static se_ac_route_t se_ac_route_of(se_ctx_t *c, const se_path_t *p) {
     bool copy = object && (se_seg_is(p, base + 4U, "copyTo") || se_seg_is(p, base + 4U, "rewriteTo")) &&
                 se_seg_is(p, base + 5U, "b") && se_seg_is(p, base + 7U, "o");
     bool move = se_seg_is(p, base + 4U, "moveTo") && se_seg_is(p, base + 5U, "o");
-    r = femu_storage_ac_resource(m, k, long_b, object, acl ? 1U : copy ? 2U : move ? 3U : 0U);
+    if (object && m == 4U && k == 5U && se_seg_is(p, base + 4U, "compose")) r = SE_AC_COPY;
+    else r = femu_storage_ac_resource(m, k, long_b, object, acl ? 1U : copy ? 2U : move ? 3U : 0U);
   }
   if (r == 0U && m == 1U && n == 7U && se_seg_is(p, 0U, "download") && se_seg_is(p, 1U, "storage") &&
       se_seg_is(p, 2U, "v1") && se_seg_is(p, 3U, "b") && se_seg_is(p, 5U, "o")) {
@@ -4823,6 +4973,13 @@ static bool se_restore_metadata(se_ctx_t *c, se_obj_meta_t *m, const femu_json_v
     if (!femu_storage_restore_number(v->kind, value, i == 2U, m->size, &n)) return false;
     *numbers[i] = n;
   }
+  const femu_json_val_t *count = femu_json_object_get(doc, femu_slice_from_cstr("componentCount"));
+  if (count) {
+    if (count->kind != FEMU_JSON_INT64 || count->u.int64_val < 1 || count->u.int64_val > INT32_MAX) return false;
+    m->component_count = (uint64_t)count->u.int64_val;
+    m->md5_b64 = (femu_slice_t){0};
+  }
+  se_patch_text(doc, "eventHoldReleased", false, &m->event_hold_released);
   se_patch_text(doc, "timeCreated", false, &m->time_created);
   se_patch_text(doc, "updated", false, &m->updated);
   /* A saved class overrides the bucket default. Ignore unsafe legacy values. */

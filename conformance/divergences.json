@@ -650,7 +650,7 @@
     },
     "storage-probe/gcs-unsupported-surface#compose": {
       "documents": "docs/compatibility-contract.md (Storage JSON API local extensions)",
-      "reason": "Both reject compose with 501. fireemu identifies the unsupported operation in a JSON error instead of returning plain text.",
+      "reason": "fireemu composes the source into a new object with componentCount and CRC32C. The official emulator returns 501.",
       "authority": {
         "kind": "intentional-local-policy",
         "sourceUrls": [

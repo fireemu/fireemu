@@ -51,7 +51,7 @@ void femu_storage_http_date(int64_t unix_seconds, char out[32]) {
 static const char *const k_gcs_order[] = {
     "kind",        "id",          "selfLink",     "mediaLink",       "name",
     "bucket",      "generation",  "metageneration", "contentType",   "storageClass",
-    "size",        "md5Hash",     "contentEncoding", "contentDisposition", "contentLanguage",
+    "size",        "componentCount", "md5Hash",     "contentEncoding", "contentDisposition", "contentLanguage",
     "cacheControl", "crc32c",     "etag",         "timeCreated",     "updated",
     "timeStorageClassUpdated", "timeFinalized", "metadata", "owner", "nextPageToken",
     "prefixes",    "items",       "totalBytesRewritten", "objectSize", "done",

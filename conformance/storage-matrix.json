@@ -7021,25 +7021,31 @@
           },
           "fireemu": {
             "body": {
-              "error": {
-                "code": 501,
-                "errors": [
-                  {
-                    "domain": "global",
-                    "message": "Storage compose is not implemented in fireemu",
-                    "reason": "notImplemented"
-                  }
-                ],
-                "message": "Storage compose is not implemented in fireemu"
-              }
+              "bucket": "demo-storage-probe.appspot.com",
+              "componentCount": 1,
+              "crc32c": "baj8Fw==",
+              "etag": "<etag>",
+              "generation": "<generation>",
+              "id": "demo-storage-probe.appspot.com/open/unsupported/composed.txt/<generation>",
+              "kind": "storage#object",
+              "mediaLink": "http://<host>/download/storage/v1/b/demo-storage-probe.appspot.com/o/open%2Funsupported%2Fcomposed.txt?generation=<generation>&alt=media",
+              "metageneration": "1",
+              "name": "open/unsupported/composed.txt",
+              "selfLink": "http://<host>/storage/v1/b/demo-storage-probe.appspot.com/o/open%2Funsupported%2Fcomposed.txt",
+              "size": "1",
+              "storageClass": "STANDARD",
+              "timeCreated": "<timestamp>",
+              "timeFinalized": "<timestamp>",
+              "timeStorageClassUpdated": "<timestamp>",
+              "updated": "<timestamp>"
             },
             "headers": {
               "content-type": "application/json; charset=utf-8"
             },
-            "status": 501
+            "status": 200
           },
           "documents": "docs/compatibility-contract.md (Storage JSON API local extensions)",
-          "reason": "Both reject compose with 501. fireemu identifies the unsupported operation in a JSON error instead of returning plain text."
+          "reason": "fireemu composes the source into a new object with componentCount and CRC32C. The official emulator returns 501."
         },
         {
           "id": "acl-list",

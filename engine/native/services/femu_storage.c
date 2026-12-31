@@ -300,6 +300,7 @@ typedef struct {
   femu_slice_t content_disposition;
   bool empty_content_disposition;
   bool multipart;
+  uint64_t component_count;
   femu_slice_t storage_class;
   bool event_cache_present;
   bool event_encoding_present;
@@ -361,6 +362,8 @@ static void extract_stored_obj_meta(femu_slice_t bucket,
   st_str_member(jobj, "contentDisposition", &out->content_disposition);
   out->empty_content_disposition = se_load_flag(jobj, "gcsEmptyContentDisposition");
   femu_slice_t tag;
+  const femu_json_val_t *count = femu_json_object_get(jobj, femu_slice_from_cstr("componentCount"));
+  if (count && count->kind == FEMU_JSON_INT64 && count->u.int64_val > 0) out->component_count = (uint64_t)count->u.int64_val;
   out->multipart = st_str_member(jobj, "multipartTag", &tag) && tag.len != 0;
   st_str_member(jobj, "storageClass", &out->storage_class);
   out->event_encoding_present = st_str_member(jobj, "contentEncoding", &out->content_encoding);
@@ -565,11 +568,19 @@ static void st_sbuf_put_pct_enc(femu_sbuf_t *b, femu_slice_t s) {
 
 static void se_time_ms(femu_slice_t ts, char out[40]);
 
+static void st_put_components(femu_sbuf_t *b, uint64_t count) {
+  if (count) {
+    char field[48];
+    int length = snprintf(field, sizeof(field), ",\"componentCount\":%" PRIu64, count);
+    (void)femu_sbuf_put(b, field, femu_storage_format_length(length, sizeof(field)));
+  }
+}
+
 static bool serialize_storage_event_obj_json(const st_obj_meta_t *m,
                                              femu_slice_t md5_b64,
                                              femu_arena_t *arena,
                                              femu_slice_t *out_json) {
-  uint32_t source = femu_storage_digest_source(m->multipart, md5_b64.len, m->data_b64.len);
+  uint32_t source = femu_storage_digest_source(m->multipart || m->component_count, md5_b64.len, m->data_b64.len);
   if (source != 0U) {
     femu_slice_t raw_bytes = femu_slice_from_bytes(NULL, 0U);
     if (source == 2U && femu_base64_std_decode(m->data_b64, arena, &raw_bytes) != FEMU_CRYPTO_OK) {
@@ -644,7 +655,8 @@ static bool serialize_storage_event_obj_json(const st_obj_meta_t *m,
   (void)femu_sbuf_puts(&b, ",\"size\":\"");
   (void)femu_sbuf_puts(&b, sz_buf);
   (void)femu_sbuf_put_byte(&b, '"');
-  if (!m->multipart) {
+  st_put_components(&b, m->component_count);
+  if (!m->multipart && !m->component_count) {
     (void)femu_sbuf_puts(&b, ",\"md5Hash\":");
     (void)femu_sbuf_put_json_str(&b, md5_b64);
   }
