@@ -73,7 +73,9 @@ def run(cli, root):
     with daemon(cli, root, "auth,storage", "--export-on-exit", "small") as (call, output):
         call("AUTH", "POST", accounts + ":batchCreate", {"users": [account]})
         call("STORAGE", "POST", media + "sample", b"body")
-        # Only an XML multipart upload gives an object a class of its own.
+        call("STORAGE", "POST", objects + "/joined/compose", {"sourceObjects": [{"name": "sample"}] * 32})
+        call("STORAGE", "POST", objects + "/base/compose", {"sourceObjects": [{"name": "joined"}] * 32})
+        call("STORAGE", "POST", objects + "/extended/compose", {"sourceObjects": [{"name": "base"}, {"name": "sample"}]})
         cold = f"/{BUCKET}/cold"
         started = call("STORAGE", "POST", cold + "?uploads", headers={"x-goog-storage-class": "COLDLINE"}).decode()
         upload = re.search("<UploadId>(.+)</UploadId>", started)[1]
@@ -87,6 +89,11 @@ def run(cli, root):
     with daemon(cli, root, "auth,storage", "--import", "small", "--export-on-exit", "again") as (call, output):
         assert json.loads(call("STORAGE", "GET", objects + "/cold"))["storageClass"] == "COLDLINE"
         assert json.loads(call("STORAGE", "GET", objects + "/sample"))["storageClass"] == "STANDARD"
+        assert json.loads(call("STORAGE", "GET", objects + "/extended"))["componentCount"] == 1025
+        joined = json.loads(call("STORAGE", "GET", objects + "/joined"))
+        assert joined["componentCount"] == 32 and "md5Hash" not in joined
+        full = json.loads(call("STORAGE", "POST", objects + "/full/compose", {"sourceObjects": [{"name": "joined"}] * 32}))
+        assert full["componentCount"] == 1024 and "md5Hash" not in full
         call("STORAGE", "PATCH", f"/storage/v1/b/{BUCKET}", {"versioning": {"enabled": True}})
         call("STORAGE", "POST", media + "sample", b"newer")
         call("AUTH", "POST", f"/identitytoolkit.googleapis.com/v2/projects/{PROJECT}/oauthIdpConfigs?oauthIdpConfigId=oidc.example",

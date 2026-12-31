@@ -29161,8 +29161,8 @@ static FEMU_TEST_NOINLINE void test_storage_port_json_api_dialect(void) {
   /* A bucket is created on the canonical spelling. */
   CHECK(sp_text(&w, "POST", "/storage/v1/b", "project=p", NULL, "application/json", "{\"name\":\"nb\"}") == 200U);
 
-  /* Surface this profile does not serve. */
-  CHECK(sp_text(&w, "POST", "/storage/v1/b/b1/o/x/compose", "", NULL, "application/json", "{}") == 501U);
+  /* Compose validates the required source list in both profiles. */
+  CHECK(sp_text(&w, "POST", "/storage/v1/b/b1/o/x/compose", "", NULL, "application/json", "{}") == 400U);
 
   /* Multipart and resumable uploads. */
   static const char kMpBody[] =

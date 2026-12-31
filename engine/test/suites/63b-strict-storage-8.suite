@@ -10,4 +10,5 @@ test_strict_storage8_batch_mangled
 test_strict_storage8_batch_app_check
 test_strict_storage8_buckets
 test_strict_storage8_double_slash
+test_strict_storage8_compose
 test_strict_storage8_unsupported

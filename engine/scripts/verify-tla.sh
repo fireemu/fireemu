@@ -641,6 +641,11 @@ schedule_tlc StorageDeclaredBucket "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageDeclaredBucket stale Selection
 schedule_tlc StorageCopyGeneration "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageCopyGeneration ignore_selector Selection
+schedule_tlc StorageCompose "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation StorageCompose early Protected
+schedule_tlc_violation StorageCompose self Protected
+schedule_tlc_violation StorageCompose publish Protected
+schedule_tlc_violation StorageCompose rollback Protected
 schedule_tlc StorageVersionTarget "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation StorageVersionTarget live Isolated
 schedule_tlc StorageCopyContentType "$TLC_WORKERS_LIGHT"

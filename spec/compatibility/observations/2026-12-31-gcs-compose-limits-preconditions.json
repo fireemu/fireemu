@@ -1,0 +1,87 @@
+{
+  "schema_version": 1,
+  "recorded_at_utc": "2026-12-31T11:53:04Z",
+  "rounds": 2,
+  "requests_sent": 176,
+  "diffs_between_rounds": 0,
+  "diffs": [],
+  "results": {
+    "compose_32_sources": {
+      "status": 200,
+      "componentCount": 32,
+      "size": "64",
+      "contentType": "text/plain",
+      "cacheControl": "no-cache",
+      "metadata": {
+        "k1": "v1"
+      },
+      "has_md5Hash": false
+    },
+    "compose_33_sources": {
+      "status": 400,
+      "error": {
+        "code": 400,
+        "message": "The number of source components provided (33) exceeds the maximum (32)",
+        "errors": [
+          {
+            "message": "The number of source components provided (33) exceeds the maximum (32)",
+            "domain": "global",
+            "reason": "invalid"
+          }
+        ]
+      }
+    },
+    "compose_src_precond_match": {
+      "status": 200,
+      "componentCount": 2
+    },
+    "compose_src_precond_mismatch": {
+      "status": 412,
+      "error": {
+        "code": 412,
+        "message": "Generation 1 required for component object (<PROJECT_ID>.firebasestorage.app/<PREFIX>/s00.txt), but actual generation is 1798717879770792.",
+        "errors": [
+          {
+            "message": "Generation 1 required for component object (<PROJECT_ID>.firebasestorage.app/<PREFIX>/s00.txt), but actual generation is 1798717879770792.",
+            "domain": "global",
+            "reason": "conditionNotMet",
+            "locationType": "header",
+            "location": "If-Match"
+          }
+        ]
+      }
+    },
+    "compose_dest_ifgen0_new": {
+      "status": 200
+    },
+    "compose_dest_ifgen0_existing": {
+      "status": 412,
+      "error": {
+        "code": 412,
+        "message": "At least one of the pre-conditions you specified did not hold.",
+        "errors": [
+          {
+            "message": "At least one of the pre-conditions you specified did not hold.",
+            "domain": "global",
+            "reason": "conditionNotMet",
+            "locationType": "header",
+            "location": "If-Match"
+          }
+        ]
+      }
+    },
+    "compose_cumulative_component_count": {
+      "status": 200,
+      "componentCount": 3,
+      "size": "6"
+    },
+    "compose_delete_source_objects": {
+      "status": 200,
+      "src_a_after_status": 200,
+      "src_b_after_status": 200,
+      "dest_media_status": 200,
+      "dest_media": "AAABBB"
+    },
+    "cleanup_readback_404": true
+  }
+}
