@@ -185,12 +185,18 @@ static int fn100_ior_open_raw_http_keepalive(femu_server_t *srv, uint16_t port,
 
 static FEMU_TEST_NOINLINE void test_cov_fn100_io_headers(void) {
   for (uint8_t kind = 0U; kind < 4U; ++kind) {
-    CHECK(femu_auth_selection_error(kind, 0U) == 0U);
-    CHECK(femu_auth_selection_error(kind, 1U) == (kind == 3U ? 400U : 0U));
-    CHECK(femu_auth_selection_error(kind, 2U) == 503U);
+    for (unsigned api = 0U; api < 2U; ++api) {
+      CHECK(femu_auth_selection_error(kind, 0U, api != 0U) == 0U);
+      CHECK(femu_auth_selection_error(kind, 1U, api != 0U) == (kind == 3U && api ? 400U : 0U));
+      CHECK(femu_auth_selection_error(kind, 2U, api != 0U) == 503U);
+    }
     CHECK(!femu_auth_sms_denied(kind, false));
     CHECK(femu_auth_sms_denied(kind, true) == (kind == 3U));
   }
+  CHECK(femu_auth_sms_action(false, false) == 0U);
+  CHECK(femu_auth_sms_action(true, false) == 1U);
+  CHECK(femu_auth_sms_action(false, true) == 2U);
+  CHECK(femu_auth_sms_action(true, true) == 2U);
   CHECK(femu_auth_sms_type_code(false, false) == 0U);
   CHECK(femu_auth_sms_type_code(true, true) == 1U);
   CHECK(femu_auth_sms_type_code(true, false) == 2U);

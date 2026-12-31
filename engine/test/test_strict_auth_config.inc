@@ -387,6 +387,16 @@ static FEMU_TEST_NOINLINE void test_strict_auth_config_hostile_input(void) {
   }
 }
 
+/* A discovered SMS function with no forwarded credentials. */
+static uint8_t sac_sms_policy(void *ctx, uint8_t kind, const char **region, const char **name) {
+  if (kind == 3U) {
+    ((r3_blocking_stub_t *)ctx)->sms_policy_calls++;
+    if (region) *region = "us-central1";
+    if (name) *name = "sms";
+  }
+  return 0U;
+}
+
 /* The project's providers reach the sign-in routes (`project_provider_denial`, identity_toolkit.rs 6435; the
  * reference applies them under both profiles): phone off refuses codes and phone sign-in, email off refuses
  * password sign-in and reset (a reset mail is still sent) and password sign-up, anonymous off refuses an anonymous
@@ -405,29 +415,57 @@ static FEMU_TEST_NOINLINE void test_strict_auth_config_sign_in_effects(void) {
     CHECK(sac_client(&e, "signUp", kNewAccount) == 200U);
     CHECK(sac_client(&e, "signUp", "{}") == 200U);
 
+    if (p == SAC_EMULATOR) {
+      r3_blocking_stub_t stub = {.reject_kind = 3};
+      e.svc.trigger_ctx = &stub;
+      e.svc.on_auth_blocking = r3_blocking_stub;
+      e.svc.on_auth_blocking_policy = sac_sms_policy;
+      CHECK(sac_client(&e, "sendVerificationCode", "{\"phoneNumber\":\"+16505550109\"}") == 200U && stub.calls[3] == 0U);
+      e.svc.on_auth_blocking_policy = NULL;
+      e.svc.on_auth_blocking = NULL;
+      e.svc.trigger_ctx = NULL;
+    }
     if (p == SAC_STRICT) {
       r3_blocking_stub_t stub = {.reject_kind = 3};
       e.svc.trigger_ctx = &stub;
       e.svc.on_auth_blocking = r3_blocking_stub;
       const char *sms = "{\"phoneNumber\":\"+16505550109\"}";
-      CHECK(sac_client(&e, "sendVerificationCode", sms) == 200U && stub.calls[3] == 0U);
+      uint64_t before = e.svc.next_oob_seq;
+      CHECK(sac_client(&e, "sendVerificationCode", sms) == 400U && stub.calls[3] == 1U);
+      CHECK(!sac_has(&e, "sessionInfo") && e.svc.next_oob_seq == before);
+      stub.calls[3] = 0U;
+      e.svc.on_auth_blocking_policy = sac_sms_policy;
+      e.svc.on_auth_blocking = NULL;
+      CHECK(sac_client(&e, "sendVerificationCode", sms) == 200U && stub.sms_policy_calls == 0U);
+      e.svc.on_auth_blocking = r3_blocking_stub;
+      CHECK(sac_client(&e, "sendVerificationCode", "{\"phoneNumber\":\"+16505550101\"}") == 200U);
+      CHECK(stub.calls[3] == 0U && stub.sms_policy_calls == 0U);
       CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=blockingFunctions.triggers.beforeSendSms",
                       "{\"blockingFunctions\":{\"triggers\":{\"beforeSendSms\":{\"functionUri\":\"fireemu://functions/p1/us-central1/sms\"}}}}") == 200U);
       CHECK(sac_client(&e, "sendVerificationCode", "{\"phoneNumber\":\"+16505550101\"}") == 200U);
       CHECK(stub.calls[3] == 0U && sac_has(&e, "sessionInfo"));
+      uint32_t lookups = stub.sms_policy_calls;
       uint64_t seq = e.svc.next_oob_seq;
       CHECK(sac_client(&e, "sendVerificationCode", sms) == 400U && stub.calls[3] == 1U && e.svc.next_oob_seq == seq);
+      CHECK(stub.sms_policy_calls == lookups);
+      e.svc.on_auth_blocking_policy = NULL;
       stub.reject_kind = -1;
       stub.overrides[3] = "{\"recaptchaActionOverride\":\"BLOCK\"}";
       CHECK(sac_client(&e, "sendVerificationCode", sms) == 400U && stub.calls[3] == 2U);
       CHECK(sac_has(&e, "BLOCKING_FUNCTION_ERROR_RESPONSE") && !sac_has(&e, "sessionInfo") && e.svc.next_oob_seq == seq);
       e.svc.on_auth_blocking = NULL;
-      CHECK(sac_client(&e, "sendVerificationCode", sms) == 400U && sac_has(&e, "BLOCKING_FUNCTION_ERROR_RESPONSE"));
+      CHECK(sac_client(&e, "sendVerificationCode", sms) == 400U && sac_has(&e, "BLOCKING_FUNCTION_ERROR_RESPONSE : SMS handler unavailable"));
       CHECK(!sac_has(&e, "sessionInfo") && e.svc.next_oob_seq == seq);
       e.svc.on_auth_blocking = r3_blocking_stub;
       CHECK(sac_owner(&e, "PATCH", kSacConfig, "updateMask=blockingFunctions.triggers.beforeSendSms",
                       "{\"blockingFunctions\":{\"triggers\":{\"beforeSendSms\":null}}}") == 200U);
-      CHECK(sac_client(&e, "sendVerificationCode", sms) == 200U && stub.calls[3] == 2U);
+      stub.overrides[3] = NULL;
+      CHECK(sac_client(&e, "sendVerificationCode", sms) == 200U && stub.calls[3] == 3U);
+      stub.reject_kind = 3;
+      e.svc.on_auth_blocking_policy = sac_sms_policy;
+      CHECK(sac_client(&e, "sendVerificationCode", sms) == 400U && stub.calls[3] == 4U && stub.sms_policy_calls == lookups);
+      CHECK(sac_has(&e, "BLOCKING_FUNCTION_ERROR_RESPONSE") && !sac_has(&e, "sessionInfo"));
+      e.svc.on_auth_blocking_policy = NULL;
       e.svc.on_auth_blocking = NULL;
       e.svc.trigger_ctx = NULL;
     }

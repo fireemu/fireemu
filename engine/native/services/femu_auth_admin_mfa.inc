@@ -3455,7 +3455,7 @@ static const char *auth_phone_enrollment_refusal(femu_slice_t provider,
   return NULL;
 }
 
-/* Verification codes bypass manifest-only SMS hooks. An explicit Admin trigger opts in. */
+/* Clearing the Admin override restores manifest selection, as for the other blocking events. */
 static bool auth_before_sms(femu_services_t *svc, femu_slice_t phone, auth_user_rec_t *user, bool enrollment,
                             femu_i128_t now, femu_arena_t *arena,
                             uint16_t *out_status, const char **out_reason, const char **out_content_type,
@@ -3469,8 +3469,10 @@ static bool auth_before_sms(femu_services_t *svc, femu_slice_t phone, auth_user_
     (void)auth_reply_oom(arena, AUTH_OUT);
     return false;
   }
-  if (!api.name.len) return true;
-  if (svc->auth_named_project_active || !svc->on_auth_blocking) {
+  bool callback_ready = !svc->auth_named_project_active && svc->on_auth_blocking;
+  uint8_t action = femu_auth_sms_action(api.name.len != 0U, callback_ready);
+  if (action != 2U) {
+    if (action == 0U) return true;
     (void)auth_reply_invalid(arena, "BLOCKING_FUNCTION_ERROR_RESPONSE : SMS handler unavailable", AUTH_OUT);
     return false;
   }
