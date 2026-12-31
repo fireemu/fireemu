@@ -3402,6 +3402,12 @@ static FEMU_TEST_NOINLINE void test_m3_mutation_boundaries(void) {
   CHECK(femu_hpack_decode_request_headers(
             femu_slice_from_bytes(kUpperZ, sizeof(kUpperZ)), &arena, &hdrs) == FEMU_WIRE_ERR_H2_PROTOCOL);
 
+  CHECK(femu_grpc_unary_add_metadata(160, 23, 1743) == 1933);
+  CHECK(femu_grpc_unary_add_metadata(160, 23, 8192) == 8382);
+  CHECK(femu_grpc_unary_add_metadata(160, 23, 8193) == 0);
+  CHECK(femu_grpc_unary_add_metadata(8162, 23, 8192) == 16384);
+  CHECK(femu_grpc_unary_add_metadata(8163, 23, 8192) == 0);
+
   /* Empty block and >32KiB block rejected; `grpc-message` >= 127 bytes exercises multi-byte HPACK int */
   CHECK(femu_hpack_decode_request_headers(femu_slice_from_bytes(NULL, 0U), &arena, &hdrs) ==
         FEMU_WIRE_ERR_H2_PROTOCOL);
@@ -8285,6 +8291,8 @@ typedef struct {
   size_t data_len;
   bool got_end_stream;
   int grpc_status; /* -1 if not yet seen */
+  uint8_t trailers[4096];
+  size_t trailers_len;
 } m5_h2_stream_collect_t;
 
 /* Pump `srv` and read H2 frames for `target_stream_id` until `want_msgs` gRPC frames or `END_STREAM` */
@@ -8323,6 +8331,10 @@ static void m5_h2_pump_collect(int fd,
           if ((fh.flags & FEMU_H2_FLAG_END_STREAM) != 0U) out->got_end_stream = true;
         } else if (fh.type == FEMU_H2_FRAME_HEADERS) {
           out->header_count++;
+          if ((fh.flags & FEMU_H2_FLAG_END_STREAM) && fh.length <= sizeof(out->trailers)) {
+            memcpy(out->trailers, pl, fh.length);
+            out->trailers_len = fh.length;
+          }
           /* Scan HPACK literal `grpc-status` (`11, "grpc-status", vlen, "<digits>"`) */
           for (size_t hp = 0U; hp + 13U <= (size_t)fh.length; hp++) {
             if (pl[hp] == 11U && memcmp(pl + hp + 1U, "grpc-status", 11U) == 0) {

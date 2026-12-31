@@ -3544,6 +3544,10 @@ static void send_trailers_only_and_close_stream(femu_server_t *srv,
      discards it, and the percent-encoding would then overwrite the bytes it is still reading. Keep a copy. */
   char *msg_copy = NULL;
   size_t msg_len = msg != NULL ? strlen(msg) : 0U;
+  if (msg_len > 16000U) {
+    msg_len = 16000U;
+    while (msg_len && ((uint8_t)msg[msg_len] & 0xc0U) == 0x80U) --msg_len;
+  }
   if (msg_len > 0U) {
     msg_copy = (char *)malloc(msg_len);
     if (msg_copy == NULL) {
@@ -3564,19 +3568,28 @@ static void send_trailers_only_and_close_stream(femu_server_t *srv,
   femu_slice_t message = femu_slice_from_bytes((const uint8_t *)msg_copy, msg_len);
   bool production_scope = srv_grpc_production_scope(c->product_port != 0U, srv->services.profile.kind == FEMU_PROFILE_STRICT,
                                                     srv->services.profile.enforce_limits);
-  bool sent;
-  /* Commit the streaming RPC before reporting a refusal. A trailers-only response lets the SDK retry it. */
-  if (production_scope || !strcmp(st->path, "/google.firestore.v1.Firestore/ExecutePipeline")) {
+  /* Commit streaming refusals before reporting the status so the SDK does not retry them. */
+  bool split = production_scope || !strcmp(st->path, "/google.firestore.v1.Firestore/ExecutePipeline");
+  bool (*encode)(femu_arena_t *, uint32_t, uint32_t, femu_slice_t, const femu_http_header_t *, size_t, femu_slice_t *) =
+      split ? femu_grpc_encode_response_trailers_with_metadata : femu_grpc_encode_unary_refusal;
+  bool sent = encode(&srv->scratch_arena, st->sid, grpc_status, message, headers, header_count, &frames);
+  if (!sent && header_count) {
+    femu_arena_reset_state(&srv->scratch_arena);
+    sent = encode(&srv->scratch_arena, st->sid, grpc_status, message, NULL, 0U, &frames);
+  }
+  /* Percent encoding can expand each byte to three. Keep a complete UTF-8 prefix even in that case. */
+  if (!sent && message.len > 16000U / 3U) {
+    femu_arena_reset_state(&srv->scratch_arena);
+    message.len = 16000U / 3U;
+    while (message.len && (message.ptr[message.len] & 0xc0U) == 0x80U) --message.len;
+    sent = encode(&srv->scratch_arena, st->sid, grpc_status, message, NULL, 0U, &frames);
+  }
+  if (sent && split) {
     femu_slice_t initial;
     sent = femu_grpc_encode_response_headers(&srv->scratch_arena, st->sid, &initial) &&
-           femu_grpc_encode_response_trailers_with_metadata(&srv->scratch_arena, st->sid, grpc_status,
-                                                            message, headers, header_count, &frames) &&
-           conn_queue_write(srv, c, initial.ptr, initial.len) && conn_queue_write(srv, c, frames.ptr, frames.len);
-  } else {
-    sent = femu_grpc_encode_unary_refusal(&srv->scratch_arena, st->sid, grpc_status, message,
-                                          headers, header_count, &frames) &&
-           conn_queue_write(srv, c, frames.ptr, frames.len);
+           conn_queue_write(srv, c, initial.ptr, initial.len);
   }
+  if (sent) sent = conn_queue_write(srv, c, frames.ptr, frames.len);
   free(msg_copy);
   if (!sent) {
     conn_close(srv, c);

@@ -2139,7 +2139,38 @@ static FEMU_TEST_NOINLINE void test_fs_pipeline_dml_profiles(void) {
           uint8_t b64[4096];
           size_t n = headers[0].value.len;
           CHECK(n <= sizeof(b64)-3);
-          memcpy(b64,headers[0].value.ptr,n);
+          if (scenario == 1) {
+            femu_server_config_t cfg = {.project_id = "p1"};
+            femu_server_t server;
+            CHECK(femu_server_init(&server, &cfg));
+            server.services.profile.firestore_enterprise = true;
+            int fd = m5_h2_open(&server, server.bound_firestore_port);
+            uint8_t rx[8192], oversized[8193];
+            memset(oversized, 'A', sizeof oversized);
+            size_t received = 0;
+            /* Force the optional trailer to overflow, then reuse the connection for the real details. */
+            for (uint32_t sid = 1; sid <= 3; sid += 2) {
+              m5_h2_open_grpc_stream(fd, &server, sid, rpc, "Bearer owner");
+              if (sid == 1) server.unary_details = femu_slice_from_bytes(oversized, sizeof oversized);
+              m5_h2_send_grpc_msg(fd, &server, sid, pb, rn, true);
+              m5_h2_stream_collect_t result;
+              m5_h2_pump_collect(fd, &server, rx, &received, sizeof rx, sid, 0, true, &result);
+              CHECK(result.got_end_stream && result.header_count == 2 && result.grpc_status == 3);
+              CHECK(memmem(result.trailers, result.trailers_len, "grpc-message", 12));
+              const uint8_t *field = memmem(result.trailers, result.trailers_len, "grpc-status-details-bin", 23);
+              if (sid == 1) {
+                CHECK(!field);
+                continue;
+              }
+              CHECK(field && n > 1024 && (size_t)(result.trailers + result.trailers_len - field) >= 26 + n);
+              CHECK(field[23] == 127 && field[24] == (128 | ((n - 127) & 127)) && field[25] == (n - 127) / 128);
+              memcpy(b64, field + 26, n);
+            }
+            close(fd);
+            femu_server_destroy(&server);
+          } else {
+            memcpy(b64,headers[0].value.ptr,n);
+          }
           while (n % 4) b64[n++] = '=';
           femu_slice_t decoded;
           CHECK(femu_base64_std_decode(femu_slice_from_bytes(b64,n),&arena,&decoded) == FEMU_CRYPTO_OK);

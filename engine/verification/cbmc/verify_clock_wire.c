@@ -208,7 +208,7 @@ void proof_grpc_unary_metadata_capacity(void) {
     const uint64_t value_length = nondet_u64();
     const uint32_t previous = cap;
     cap = femu_grpc_unary_add_metadata(previous, name_length, value_length);
-    if (name_length > 64 || value_length > 1024) {
+    if (name_length > 64 || value_length > 8192) {
       assert(cap == 0);
       return;
     }
