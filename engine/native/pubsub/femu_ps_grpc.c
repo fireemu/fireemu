@@ -1,5 +1,10 @@
+#include "femu_ps_schema.h"
+#include "femu_ps_schema_rules.h"
+#include "femu_ps_rest_text.h"
 #include "femu_ps_grpc.h"
 
+#include <stdio.h>
+#include "femu_ps_rest_json.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -17,6 +22,7 @@
 void femu_ps_grpc_reply_init(femu_ps_grpc_reply_t *reply) {
   reply->status = FEMU_PS_GRPC_OK;
   femu_ps_buf_init(&reply->message);
+  femu_ps_buf_init(&reply->details);
   femu_ps_buf_init(&reply->response);
   reply->keepalive = false;
   reply->may_wait = false;
@@ -24,6 +30,7 @@ void femu_ps_grpc_reply_init(femu_ps_grpc_reply_t *reply) {
 
 void femu_ps_grpc_reply_free(femu_ps_grpc_reply_t *reply) {
   femu_ps_buf_free(&reply->message);
+  femu_ps_buf_free(&reply->details);
   femu_ps_buf_free(&reply->response);
   femu_ps_grpc_reply_init(reply);
 }
@@ -32,7 +39,9 @@ void femu_ps_grpc_reply_free(femu_ps_grpc_reply_t *reply) {
 #define SUBSCRIBER_PREFIX "/google.pubsub.v1.Subscriber/"
 
 bool femu_ps_grpc_is_service_path(femu_slice_t path) {
-  return femu_ps_grpc_service_of(path.ptr, path.len) != 0U;
+  static const uint8_t prefix[] = "/google.pubsub.v1.SchemaService/";
+  return femu_ps_grpc_service_of(path.ptr, path.len) != 0U ||
+         femu_ps_starts_with(path.ptr, path.len, prefix, sizeof(prefix) - 1U);
 }
 
 /* --- Call context --- */
@@ -67,6 +76,52 @@ static bool fail_text(call_t *c, uint32_t status, const char *message) {
 
 static bool fail_oom(call_t *c) { return fail_text(c, FEMU_PS_GRPC_RESOURCE_EXHAUSTED, "out of memory"); }
 
+/* Any.value is length-delimited, so the encoder can write ErrorInfo directly into it. */
+static const uint16_t detail_order[] = {0, 1, 2};
+#define DETAIL_FIELD(tag, kind, card, name, sub) \
+  {tag, FEMU_PS_PB_KIND_##kind, FEMU_PS_PB_CARD_##card, 0, 0, #name, #name, #name, sub}
+static const femu_ps_pb_field_t info_fields[] = {
+    DETAIL_FIELD(1, STRING, SINGULAR, reason, NULL), DETAIL_FIELD(2, STRING, SINGULAR, domain, NULL),
+    DETAIL_FIELD(3, STRING, MAP, metadata, NULL)};
+static const femu_ps_pb_desc_t info_desc = {"google.rpc.ErrorInfo", "ErrorInfo", info_fields, detail_order, 3};
+static const femu_ps_pb_field_t any_fields[] = {
+    DETAIL_FIELD(1, STRING, SINGULAR, type_url, NULL), DETAIL_FIELD(2, MESSAGE, OPTIONAL, value, &info_desc)};
+static const femu_ps_pb_desc_t any_desc = {"google.protobuf.Any", "Any", any_fields, detail_order, 2};
+static const femu_ps_pb_field_t status_fields[] = {
+    DETAIL_FIELD(1, INT32, SINGULAR, code, NULL), DETAIL_FIELD(2, STRING, SINGULAR, message, NULL),
+    DETAIL_FIELD(3, MESSAGE, REPEATED, details, &any_desc)};
+static const femu_ps_pb_desc_t status_desc = {"google.rpc.Status", "Status", status_fields, detail_order, 3};
+#undef DETAIL_FIELD
+
+static void schema_details(femu_ps_grpc_reply_t *reply, const femu_ps_error_t *err) {
+  femu_arena_t arena;
+  if (reply->message.failed || !femu_arena_init(&arena, 2048)) return;
+  femu_ps_pb_msg_t *status = femu_ps_pb_new(&arena, &status_desc);
+  femu_ps_pb_msg_t *any = status ? femu_ps_pb_add_sub(&arena, status, 2) : NULL;
+  femu_ps_pb_msg_t *info = any ? femu_ps_pb_mut_sub(&arena, any, 1) : NULL;
+  bool ok = info && femu_ps_pb_set_i64(status, 0, reply->status) &&
+      femu_ps_pb_set_str(status, 1, femu_slice_from_bytes((uint8_t *)reply->message.ptr, reply->message.len)) &&
+      femu_ps_pb_set_str(any, 0, femu_slice_from_cstr("type.googleapis.com/google.rpc.ErrorInfo")) &&
+      femu_ps_pb_set_str(info, 0, femu_slice_from_cstr(err->schema_reason)) &&
+      femu_ps_pb_set_str(info, 1, femu_slice_from_cstr("pubsub.googleapis.com"));
+  char tag[32], pos[32];
+#define METADATA(key, value) femu_ps_pb_map_put_str(&arena, info, 2, femu_slice_from_cstr(key), femu_slice_from_cstr(value))
+  if (err->position) {
+    snprintf(tag, sizeof tag, "%zu", err->tag_position);
+    snprintf(pos, sizeof pos, "%zu", err->position);
+    ok = ok && METADATA("error_type", "UNKNOWN_FIELD") && METADATA("position", pos) && METADATA("tag_position", tag);
+  }
+  if (err->revision_info)
+    ok = ok && METADATA("message", "Message failed schema validation") && METADATA("revisionInfo", err->revision_info);
+#undef METADATA
+  femu_ps_buf_t wire;
+  femu_ps_buf_init(&wire);
+  if (ok && femu_ps_pb_encode(status, &wire) && !wire.failed && femu_ps_schema_details_fit(wire.len))
+    femu_ps_base64_std((uint8_t *)wire.ptr, wire.len, &reply->details);
+  femu_ps_buf_free(&wire);
+  femu_arena_destroy(&arena);
+}
+
 /* `convert::status` (convert.rs:20): the class maps one to one; the message is `wire_error_message`. */
 void femu_ps_grpc_fail(femu_ps_grpc_reply_t *reply, femu_ps_error_t *err) {
   if (err->out_of_memory) {
@@ -77,6 +132,7 @@ void femu_ps_grpc_fail(femu_ps_grpc_reply_t *reply, femu_ps_error_t *err) {
   }
   reply->status = femu_ps_grpc_status_of((uint32_t)err->code, false);
   femu_ps_pb_wire_error_message(err, &reply->message);
+  if (err->schema_reason) schema_details(reply, err);
   femu_ps_error_reset(err);
 }
 
@@ -185,6 +241,13 @@ static femu_ps_pb_msg_t *stored_topic(call_t *c, femu_slice_t name, femu_ps_erro
   femu_arena_t *a = &c->arena;
   femu_ps_pb_msg_t *topic = femu_ps_pb_topic_new(a, copy_slice(c, view.name), view.labels, view.label_count);
   if (topic == NULL) return NULL;
+  if (view.schema.name.len) {
+    femu_ps_pb_msg_t *m = femu_ps_pb_mut_sub(a, topic, FEMU_PS_PB_TOPIC__SCHEMA_SETTINGS);
+    if (!m || !femu_ps_pb_set_str(m, 0, copy_slice(c, view.schema.name)) ||
+        !femu_ps_pb_set_i64(m, 1, view.schema.encoding) ||
+        !femu_ps_pb_set_str(m, 2, copy_slice(c, view.schema.first)) ||
+        !femu_ps_pb_set_str(m, 3, copy_slice(c, view.schema.last))) return NULL;
+  }
   if (view.has_message_retention) {
     femu_ps_pb_msg_t *d = femu_ps_pb_mut_sub(a, topic, FEMU_PS_PB_TOPIC__MESSAGE_RETENTION_DURATION);
     if (d == NULL || !femu_ps_pb_set_i64(d, FEMU_PS_PB_DURATION__SECONDS, view.message_retention.seconds) ||
@@ -263,7 +326,7 @@ static bool topic_mask_supported(const femu_ps_pb_msg_t *mask) {
   uint32_t known = 0U;
   while (known < n) {
     femu_slice_t path = femu_ps_pb_item_str(mask, FEMU_PS_PB_FIELD_MASK__PATHS, known);
-    if (!femu_ps_grpc_topic_path(path.ptr, path.len) && !femu_ps_word_message_retention_duration(path.ptr, path.len)) break;
+    if (!femu_ps_schema_mask(path) && !femu_ps_grpc_topic_path(path.ptr, path.len) && !femu_ps_word_message_retention_duration(path.ptr, path.len)) break;
     known++;
   }
   return femu_ps_grpc_topic_update_supported(true, n, known, true);
@@ -737,7 +800,94 @@ typedef struct {
   handler_fn_t handler;
 } method_t;
 
+/* SchemaService is separate from the Publisher/Subscriber descriptor set. Fields are in wire tag order. */
+#define SC_FIELD(tag, kind, card, group, name, sub) \
+  {tag, FEMU_PS_PB_KIND_##kind, FEMU_PS_PB_CARD_##card, group, 0, #name, #name, #name, sub}
+#define SC_VALUE(tag, kind, name) SC_FIELD(tag, kind, SINGULAR, 0, name, NULL)
+#define SC_DESC(id, type, ...) \
+  static const femu_ps_pb_field_t id##_fields[] = { __VA_ARGS__ }; \
+  static const femu_ps_pb_desc_t id = {"google.pubsub.v1." #type, #type, id##_fields, schema_order, \
+                                       sizeof(id##_fields) / sizeof(id##_fields[0])}
+static const uint16_t schema_order[] = {0, 1, 2, 3, 4};
+SC_DESC(sc_schema, Schema, SC_VALUE(1, STRING, name), SC_VALUE(2, ENUM, type), SC_VALUE(3, STRING, definition),
+        SC_VALUE(4, STRING, revision_id), SC_FIELD(6, MESSAGE, OPTIONAL, 0, revision_create_time, FEMU_PS_PB_DESC_TIMESTAMP));
+SC_DESC(sc_create, CreateSchemaRequest, SC_VALUE(1, STRING, parent), SC_FIELD(2, MESSAGE, OPTIONAL, 0, schema, &sc_schema),
+        SC_VALUE(3, STRING, schema_id));
+SC_DESC(sc_get, GetSchemaRequest, SC_VALUE(1, STRING, name), SC_VALUE(2, ENUM, view));
+SC_DESC(sc_list, ListSchemasRequest, SC_VALUE(1, STRING, parent), SC_VALUE(2, ENUM, view),
+        SC_VALUE(3, INT32, page_size), SC_VALUE(4, STRING, page_token));
+SC_DESC(sc_page, ListSchemasResponse, SC_FIELD(1, MESSAGE, REPEATED, 0, schemas, &sc_schema), SC_VALUE(2, STRING, next_page_token));
+SC_DESC(sc_delete, DeleteSchemaRequest, SC_VALUE(1, STRING, name));
+SC_DESC(sc_validate, ValidateSchemaRequest, SC_VALUE(1, STRING, parent), SC_FIELD(2, MESSAGE, OPTIONAL, 0, schema, &sc_schema));
+SC_DESC(sc_message, ValidateMessageRequest, SC_VALUE(1, STRING, parent), SC_FIELD(2, STRING, ONEOF, 1, name, NULL),
+        SC_FIELD(3, MESSAGE, ONEOF, 1, schema, &sc_schema), SC_VALUE(4, BYTES, message), SC_VALUE(5, ENUM, encoding));
+#undef SC_DESC
+#undef SC_VALUE
+#undef SC_FIELD
+
+static bool schema_grpc(call_t *c, femu_ps_pb_msg_t *request) {
+  const femu_ps_pb_desc_t *d = request->desc;
+  ps_request q = {.action = d == &sc_create ? SC_CREATE : d == &sc_get ? SC_GET : d == &sc_list ? SC_LIST :
+                            d == &sc_delete ? SC_DELETE : d == &sc_validate ? SC_VALIDATE : SC_MESSAGE};
+  femu_slice_t target = femu_ps_pb_str(request, 0);
+  if (q.action == SC_GET || q.action == SC_DELETE) {
+    q.name = target;
+    if (!femu_ps_name_split(target, "schemas", &q.project, &q.id))
+      return fail_text(c, FEMU_PS_GRPC_INVALID_ARGUMENT, "Invalid schema name");
+  } else if (!project_of(c, target, &q.project)) return false;
+  if (q.action == SC_GET || q.action == SC_LIST) {
+    int64_t view = femu_ps_pb_i64(request, 1);
+    q.full = view == 2 || (view == 0 && q.action == SC_GET);
+  }
+  if (q.action == SC_LIST) {
+    q.size = (int32_t)femu_ps_pb_i64(request, 2);
+    q.token = femu_ps_pb_str(request, 3);
+  }
+  if (q.action == SC_CREATE) q.id = femu_ps_pb_str(request, 2);
+  if (q.action == SC_MESSAGE) {
+    q.name = femu_ps_pb_str(request, 1);
+    q.message = femu_ps_pb_str(request, 3);
+    q.encoding = (int)femu_ps_pb_i64(request, 4);
+  }
+  if (q.action == SC_CREATE || q.action == SC_VALIDATE || (q.action == SC_MESSAGE && !q.name.len)) {
+    const femu_ps_pb_msg_t *schema = femu_ps_pb_sub(request, q.action == SC_MESSAGE ? 2 : 1);
+    if (!schema) return fail_text(c, FEMU_PS_GRPC_INVALID_ARGUMENT, "Missing schema");
+    q.type = (int)femu_ps_pb_i64(schema, 1);
+    q.definition = femu_ps_pb_str(schema, 2);
+  }
+  femu_ps_error_t err;
+  femu_ps_error_init(&err);
+  ps_result r;
+  if (!femu_ps_schema_call(c->svc->reg, q, c->at.logical, &r, &err)) return fail_core(c, &err);
+  bool list = q.action == SC_LIST;
+  if (!list && !r.count) return empty_reply(c);
+  c->response = new_msg(c, list ? &sc_page : &sc_schema);
+  if (!c->response) return false;
+  if (r.token.len && !femu_ps_pb_set_str(c->response, 1, r.token)) return fail_oom(c);
+  ps_schema *s = r.first;
+  for (size_t i = 0; i < r.count; i++, s = s->next) {
+    femu_ps_pb_msg_t *m = list ? femu_ps_pb_add_sub(&c->arena, c->response, 0) : c->response;
+    if (!m || !femu_ps_pb_set_str(m, 0, s->name) || !femu_ps_pb_set_i64(m, 1, s->type) ||
+        ((q.full || q.action == SC_CREATE) && !femu_ps_pb_set_str(m, 2, s->definition)) ||
+        !femu_ps_pb_set_str(m, 3, s->revision)) return fail_oom(c);
+    femu_ps_pb_msg_t *time = femu_ps_pb_mut_sub(&c->arena, m, 4);
+    if (!time) return fail_oom(c);
+    femu_ps_pb_time_t stamp;
+    femu_ps_pb_time_from_nanos(s->created, &stamp);
+    femu_ps_pb_time_write(time, stamp);
+  }
+  return true;
+}
+
 static const method_t *find_method(femu_slice_t path) {
+  static const method_t schemas[] = {
+      {"/google.pubsub.v1.SchemaService/CreateSchema", &sc_create, schema_grpc},
+      {"/google.pubsub.v1.SchemaService/GetSchema", &sc_get, schema_grpc},
+      {"/google.pubsub.v1.SchemaService/ListSchemas", &sc_list, schema_grpc},
+      {"/google.pubsub.v1.SchemaService/DeleteSchema", &sc_delete, schema_grpc},
+      {"/google.pubsub.v1.SchemaService/ValidateSchema", &sc_validate, schema_grpc},
+      {"/google.pubsub.v1.SchemaService/ValidateMessage", &sc_message, schema_grpc},
+  };
   static const method_t k_methods[] = {
       {PUBLISHER_PREFIX "CreateTopic", FEMU_PS_PB_DESC_TOPIC, create_topic},
       {PUBLISHER_PREFIX "UpdateTopic", FEMU_PS_PB_DESC_UPDATE_TOPIC_REQUEST, update_topic},
@@ -767,14 +917,17 @@ static const method_t *find_method(femu_slice_t path) {
   };
   /* The table is in the order of femu_ps_grpc_method_of's indexes. */
   uint32_t k = femu_ps_grpc_method_of(path.ptr, path.len);
-  return k < sizeof(k_methods) / sizeof(k_methods[0]) ? &k_methods[k] : NULL;
+  if (k < sizeof(k_methods) / sizeof(k_methods[0])) return &k_methods[k];
+  for (size_t i = 0; i < sizeof(schemas) / sizeof(schemas[0]); i++)
+    if (femu_slice_eq(path, femu_slice_from_cstr(schemas[i].path))) return &schemas[i];
+  return NULL;
 }
 
 bool femu_ps_grpc_unary(femu_ps_service_t *svc, femu_slice_t path, const femu_slice_t *authorization,
                         size_t authorization_count, bool api_key, femu_slice_t request, femu_ps_reading_t at,
                         femu_ps_grpc_reply_t *reply) {
   uint32_t service = femu_ps_grpc_service_of(path.ptr, path.len);
-  if (service == 0U) return false;
+  if (service == 0U && !femu_ps_grpc_is_service_path(path)) return false;
   reply->status = FEMU_PS_GRPC_OK;
   reply->may_wait = false;
   /* authentication.rs: before routing, so an unknown method is refused the same way. */

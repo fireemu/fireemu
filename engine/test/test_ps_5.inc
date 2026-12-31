@@ -454,6 +454,7 @@ static bool ps5_unexpected_publish(void *ctx, femu_ps_registry_t *reg, femu_slic
   return false;
 }
 
+#include "femu_ps_schema.h"
 static FEMU_TEST_NOINLINE void test_ps_5_attribute_limits(void) {
   char keys[105][16];
   femu_ps_attr_t attrs[105];
@@ -481,6 +482,50 @@ static FEMU_TEST_NOINLINE void test_ps_5_attribute_limits(void) {
   PS3_FAILS_LIKE(femu_ps_service_publish(&svc, ps2_s(PS5_SOURCE_TOPIC), batch, 2U, at, NULL, &err),
                  FEMU_PS_INVALID_ARGUMENT, "There are too many attributes");
   femu_ps_registry_free(svc.reg);
+  const size_t counts[] = {0, 98, 100, 1};
+  for (int iam = 0; iam <= 1; iam++) {
+    for (unsigned c = 0; c < 4; c++) {
+      bool plain = c == 3;
+      size_t count = counts[c];
+      femu_ps_registry_t *reg = femu_ps_registry_new();
+      CHECK(reg);
+      femu_ps_set_dead_letter_iam_enforcement(reg, iam != 0);
+      femu_ps_set_dead_letter_grants_required(reg, false);
+      ps_request q = {.action = SC_CREATE, .project = ps2_s("demo-model"), .id = ps2_s("Msg"),
+                      .type = 1, .definition = ps2_s("message Msg {}")};
+      ps_result result;
+      PS3_OK(femu_ps_schema_call(reg, q, 0, &result, &err));
+      femu_ps_topic_t topic = {.name = ps2_s(PS5_SOURCE_TOPIC), .schema = {.name = result.first->name, .encoding = 1}};
+      if (plain) {
+        topic.schema = (femu_ps_schema_settings_t){0};
+        femu_ps_registry_broker(reg)->emulator_attributes = true;
+      }
+      PS3_OK(femu_ps_registry_create_topic(reg, &topic, &err));
+      PS3_OK(ps3_create_topic(reg, PS5_DEAD, &err));
+      ps5_create_dl_sub(reg, PS5_SOURCE, PS5_SOURCE_TOPIC, PS5_DEAD, 5U, true);
+      PS3_OK(ps3_create_sub(reg, PS5_SINK, PS5_DEAD, &err));
+      femu_ps_attr_t user = {ps2_s("googclient_schemaname"), ps2_s("custom")};
+      femu_ps_message_t m = ps4_message(plain ? "" : "{}");
+      m.attrs = plain ? &user : attrs;
+      m.attr_count = count;
+      PS3_OK(femu_ps_publish(reg, topic.name, &m, 1, 0, NULL, &err));
+      for (unsigned attempt = 1; attempt <= 5; attempt++)
+        CHECK(ps5_pull_nack(reg, PS5_SOURCE, ps5_ns(0)) == attempt);
+      size_t forwarded = 0;
+      femu_ps_pull_result_t r = ps5_pull(reg, PS5_SOURCE, 1, ps5_ns(0), &forwarded);
+      CHECK(forwarded == 1);
+      femu_ps_pull_result_free(&r);
+      r = ps5_pull(reg, PS5_SINK, 1, ps5_ns(0), NULL);
+      CHECK(r.received_count == 1);
+      if (r.received_count) {
+        CHECK(r.received[0].message->message.attr_count == count + (iam ? 4 : 0));
+        if (plain) CHECK(ps5_attr_is(r.received[0].message, "googclient_schemaname", "custom"));
+        else for (size_t i = 0; i < count; i++) CHECK(ps5_attr_is(r.received[0].message, keys[i], keys[i]));
+      }
+      femu_ps_pull_result_free(&r);
+      femu_ps_registry_free(reg);
+    }
+  }
   for (size_t count = 96U; count <= 100U; count++) {
     for (int iam = 0; iam <= 1; iam++) {
       for (int expire = 0; expire <= 1; expire++) {

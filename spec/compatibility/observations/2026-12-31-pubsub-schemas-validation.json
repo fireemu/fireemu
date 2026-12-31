@@ -1,0 +1,155 @@
+{
+  "schema_version": 1,
+  "recorded_at_utc": "2026-12-31T11:52:55Z",
+  "rounds": 2,
+  "requests_sent": 72,
+  "diffs_between_rounds": 0,
+  "diffs": [],
+  "results": {
+    "cleanup_readback_404": true,
+    "create_avro": {
+      "has_revisionId": true,
+      "status": 200,
+      "type": "AVRO"
+    },
+    "create_avro_duplicate": {
+      "error": {
+        "code": 409,
+        "message": "Resource already exists in the project (resource=projects/<PROJECT_ID>/schemas/obs-b26b-TAG-avro).",
+        "status": "ALREADY_EXISTS"
+      },
+      "status": 409
+    },
+    "create_invalid_avro": {
+      "error": {
+        "code": 400,
+        "message": "AVRO schema definition is not valid: Tried to parse invalid JSON.",
+        "status": "INVALID_ARGUMENT"
+      },
+      "status": 400
+    },
+    "create_invalid_proto": {
+      "error": {
+        "code": 400,
+        "message": "Invalid schema definition: Could not parse schema.",
+        "status": "INVALID_ARGUMENT"
+      },
+      "status": 400
+    },
+    "create_proto": {
+      "status": 200,
+      "type": "PROTOCOL_BUFFER"
+    },
+    "get_avro_views": {
+      "basic_has_def": false,
+      "basic_status": 200,
+      "full_has_def": true,
+      "full_status": 200
+    },
+    "pub_avro_bin_truncated": {
+      "error": {
+        "code": 400,
+        "message": "Invalid data in message: Message failed schema validation.",
+        "status": "INVALID_ARGUMENT"
+      },
+      "status": 400
+    },
+    "pub_avro_bin_valid": {
+      "error": null,
+      "status": 200
+    },
+    "pub_avro_json_bad_json": {
+      "error": {
+        "code": 400,
+        "message": "Invalid data in message: Message failed schema validation.",
+        "status": "INVALID_ARGUMENT"
+      },
+      "status": 400
+    },
+    "pub_avro_json_missing_field": {
+      "error": {
+        "code": 400,
+        "message": "Invalid data in message: Message failed schema validation.",
+        "status": "INVALID_ARGUMENT"
+      },
+      "status": 400
+    },
+    "pub_avro_json_valid": {
+      "error": null,
+      "status": 200
+    },
+    "pub_avro_json_wrong_type": {
+      "error": {
+        "code": 400,
+        "message": "Invalid data in message: Message failed schema validation.",
+        "status": "INVALID_ARGUMENT"
+      },
+      "status": 400
+    },
+    "pub_proto_bin_truncated": {
+      "error": {
+        "code": 400,
+        "message": "Invalid data in message: Message failed schema validation.",
+        "status": "INVALID_ARGUMENT"
+      },
+      "status": 400
+    },
+    "pub_proto_bin_valid": {
+      "error": null,
+      "status": 200
+    },
+    "pub_proto_json_empty_defaults": {
+      "error": null,
+      "status": 200
+    },
+    "pub_proto_json_unknown_field": {
+      "error": {
+        "code": 400,
+        "message": "Invalid data in message: Message failed schema validation.",
+        "status": "INVALID_ARGUMENT"
+      },
+      "status": 400
+    },
+    "pub_proto_json_valid": {
+      "error": null,
+      "status": 200
+    },
+    "pub_proto_json_wrong_type": {
+      "error": {
+        "code": 400,
+        "message": "Invalid data in message: Message failed schema validation.",
+        "status": "INVALID_ARGUMENT"
+      },
+      "status": 400
+    },
+    "topic_avro_json_create": {
+      "status": 200
+    },
+    "topic_missing_schema": {
+      "error": {
+        "code": 404,
+        "message": "Resource not found (resource=projects/<PROJECT_ID>/schemas/obs-b26b-TAG-nope).",
+        "status": "NOT_FOUND"
+      },
+      "status": 404
+    },
+    "validate_message_avro_json": {
+      "missing_field_error": {
+        "code": 400,
+        "message": "Invalid data in message: Field was not found in JSON object: age.",
+        "status": "INVALID_ARGUMENT"
+      },
+      "missing_field_status": 400,
+      "ok_status": 200
+    },
+    "validate_schema": {
+      "bad_error": {
+        "code": 400,
+        "message": "AVRO schema definition is not valid: Empty string provided for schema: {}",
+        "status": "INVALID_ARGUMENT"
+      },
+      "bad_status": 400,
+      "ok_status": 200
+    }
+  }
+}

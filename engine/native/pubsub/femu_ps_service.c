@@ -310,10 +310,21 @@ static bool repeated_strings(femu_arena_t *arena, const femu_ps_pb_msg_t *msg, u
   return true;
 }
 
+static femu_ps_schema_settings_t read_schema_settings(const femu_ps_pb_msg_t *topic) {
+  const femu_ps_pb_msg_t *m = femu_ps_pb_sub(topic, FEMU_PS_PB_TOPIC__SCHEMA_SETTINGS);
+  if (!m) return (femu_ps_schema_settings_t){0};
+  int encoding = (int)femu_ps_pb_i64(m, FEMU_PS_PB_SCHEMA_SETTINGS__ENCODING);
+  return (femu_ps_schema_settings_t){femu_ps_pb_str(m, FEMU_PS_PB_SCHEMA_SETTINGS__SCHEMA),
+      femu_ps_pb_str(m, FEMU_PS_PB_SCHEMA_SETTINGS__FIRST_REVISION_ID),
+      femu_ps_pb_str(m, FEMU_PS_PB_SCHEMA_SETTINGS__LAST_REVISION_ID),
+      encoding || !femu_ps_pb_str(m, FEMU_PS_PB_SCHEMA_SETTINGS__SCHEMA).len ? encoding : 1};
+}
+
 bool femu_ps_topic_from_pb(femu_arena_t *arena, const femu_ps_pb_msg_t *topic, bool strict, femu_ps_topic_t *out,
                            femu_ps_error_t *err) {
   memset(out, 0, sizeof(*out));
   if (!femu_ps_pb_validate_topic_options(topic, strict, err)) return false;
+  out->schema = read_schema_settings(topic);
   out->name = femu_ps_pb_str(topic, FEMU_PS_PB_TOPIC__NAME);
   if (!map_pairs(arena, topic, FEMU_PS_PB_TOPIC__LABELS, &out->labels, &out->label_count)) {
     return femu_ps_fail(err, FEMU_PS_RESOURCE_EXHAUSTED, "out of memory");
@@ -356,9 +367,14 @@ bool femu_ps_topic_update_from_mask(femu_arena_t *arena, const femu_ps_registry_
   *supported = false;
   uint32_t n = field_mask != NULL ? femu_ps_pb_count(field_mask, FEMU_PS_PB_FIELD_MASK__PATHS) : 0U;
   if (n == 0U) return true;
-  uint32_t bits = 0U;
+  uint32_t bits = 0U, schema_mask = 0U;
   for (uint32_t i = 0U; i < n; i++) {
     femu_slice_t path = femu_ps_pb_item_str(field_mask, FEMU_PS_PB_FIELD_MASK__PATHS, i);
+    uint32_t selected = femu_ps_schema_mask(path);
+    if (selected) {
+      schema_mask |= selected;
+      continue;
+    }
     if (femu_ps_word_message_retention_duration(path.ptr, path.len)) {
       out->set_message_retention = true;
       continue;
@@ -369,6 +385,19 @@ bool femu_ps_topic_update_from_mask(femu_arena_t *arena, const femu_ps_registry_
                                           path_is(path, "message_storage_policy.enforce_in_transit"));
     if (bit == 0U) return true;
     bits |= bit;
+  }
+  if (schema_mask) {
+    femu_ps_schema_settings_t requested = read_schema_settings(topic);
+    out->set_schema = true;
+    if (schema_mask != 15U) {
+      femu_ps_topic_t stored;
+      if (!femu_ps_registry_get_topic(reg, name, &stored, err)) return false;
+      out->schema = stored.schema;
+    }
+    if (schema_mask & 1U) out->schema.name = requested.name;
+    if (schema_mask & 2U) out->schema.encoding = requested.encoding;
+    if (schema_mask & 4U) out->schema.first = requested.first;
+    if (schema_mask & 8U) out->schema.last = requested.last;
   }
   bool labels = (bits & 1U) != 0U, kms = (bits & 2U) != 0U, regions = (bits & 8U) != 0U, enforce = (bits & 16U) != 0U;
   *supported = true;

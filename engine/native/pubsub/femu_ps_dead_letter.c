@@ -321,23 +321,28 @@ bool femu_ps_prepare_dead_letter_publication(femu_ps_registry_t *reg, const femu
   femu_ps_message_t message = forward->message->message;
   /* Rust clones the data, ordering key and attributes, discarding spare capacity. */
   message.reference_wire_slack = 0U;
-  femu_ps_attr_t *attrs = NULL;
-  if (femu_ps_dead_letter_iam_enforced(reg)) {
-    /* The source's attributes, with the four source fields set (a source attribute of the same name is replaced). */
-    size_t count = message.attr_count;
-    attrs = femu_ps_alloc((count + FEMU_PS_DEAD_LETTER_ATTRIBUTES) * sizeof(femu_ps_attr_t));
-    if (attrs == NULL) return femu_ps_fail_oom(err);
-    size_t kept = 0U;
-    for (size_t i = 0U; i < count; i++) {
-      if (!is_source_attribute(message.attrs[i].key)) attrs[kept++] = message.attrs[i];
-    }
+  bool iam = femu_ps_dead_letter_iam_enforced(reg);
+  size_t count = message.attr_count;
+  femu_ps_attr_t *attrs = femu_ps_alloc((count + FEMU_PS_DEAD_LETTER_ATTRIBUTES) * sizeof(*attrs));
+  if (!attrs) return femu_ps_fail_oom(err);
+  size_t kept = 0;
+  for (size_t i = 0; i < count; i++) {
+    /* Only the destination schema can supply validation attributes. */
+    femu_slice_t key = message.attrs[i].key;
+    if (iam && is_source_attribute(key)) continue;
+    if (forward->message->schema_attributes &&
+        (femu_slice_eq(key, femu_slice_from_cstr("googclient_schemaname")) ||
+         femu_slice_eq(key, femu_slice_from_cstr("googclient_schemarevisionid")) ||
+         femu_slice_eq(key, femu_slice_from_cstr("googclient_schemaencoding")))) continue;
+    attrs[kept++] = message.attrs[i];
+  }
+  char attempts[16], published[FEMU_PS_DEAD_LETTER_TIME_MAX + 1U];
+  if (iam) {
     femu_slice_t project;
     femu_slice_t subscription;
     /* The reservation was found under this name, so it is a subscription name. */
     (void)femu_ps_name_split(forward->source_subscription, "subscriptions", &project, &subscription);
-    char attempts[16];
     int n = snprintf(attempts, sizeof(attempts), "%u", (unsigned)attempt);
-    char published[FEMU_PS_DEAD_LETTER_TIME_MAX + 1U];
     size_t published_len = femu_ps_dead_letter_publish_time(forward->message->publish_nanos, published);
     femu_slice_t values[FEMU_PS_DEAD_LETTER_ATTRIBUTES] = {subscription, project,
                               femu_slice_from_bytes((const uint8_t *)attempts, (size_t)n), /* 1..10 digits */
@@ -347,13 +352,13 @@ bool femu_ps_prepare_dead_letter_publication(femu_ps_registry_t *reg, const femu
       attrs[kept].value = values[i];
       kept++;
     }
-    message.attrs = attrs;
-    message.attr_count = kept;
-    bool ok = femu_ps_prepare_publish(reg, forward->dead_letter_topic, &message, 1U, NULL, FEMU_PS_DLQ_FORWARD, now_nanos, out, err);
-    free(attrs);
-    return ok;
   }
-  return femu_ps_prepare_publish(reg, forward->dead_letter_topic, &message, 1U, NULL, FEMU_PS_USER_PUBLISH, now_nanos, out, err);
+  message.attrs = attrs;
+  message.attr_count = kept;
+  bool ok = femu_ps_prepare_publish(reg, forward->dead_letter_topic, &message, 1U, NULL,
+                                    iam ? FEMU_PS_DLQ_FORWARD : FEMU_PS_USER_PUBLISH, now_nanos, out, err);
+  free(attrs);
+  return ok;
 }
 
 bool femu_ps_commit_dead_letter(femu_ps_registry_t *reg, const femu_ps_forward_t *forward, int64_t now_nanos,

@@ -1,0 +1,4 @@
+# pict-order: 3
+Type: Avro, Proto
+Encoding: JSON, Binary
+Valid: yes, no

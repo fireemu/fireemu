@@ -177,14 +177,22 @@ bool femu_ps_pb_validate_topic_options(const femu_ps_pb_msg_t *topic, bool stric
   /* convert.rs:296-330, in the reference's order. */
   static const char *const kUnstored[6] = {"schema_settings", "kms_key_name", "message_storage_policy",
                                            "ingestion_data_source_settings", "message_transforms", "tags"};
-  uint32_t present = (uint32_t)femu_ps_pb_has(topic, FEMU_PS_PB_TOPIC__SCHEMA_SETTINGS) |
-                     (uint32_t)(femu_ps_pb_str(topic, FEMU_PS_PB_TOPIC__KMS_KEY_NAME).len != 0U) << 1 |
+  uint32_t present = (uint32_t)(femu_ps_pb_str(topic, FEMU_PS_PB_TOPIC__KMS_KEY_NAME).len != 0U) << 1 |
                      (uint32_t)femu_ps_pb_has(topic, FEMU_PS_PB_TOPIC__MESSAGE_STORAGE_POLICY) << 2 |
                      (uint32_t)femu_ps_pb_has(topic, FEMU_PS_PB_TOPIC__INGESTION_DATA_SOURCE_SETTINGS) << 3 |
                      (uint32_t)(femu_ps_pb_count(topic, FEMU_PS_PB_TOPIC__MESSAGE_TRANSFORMS) != 0U) << 4 |
                      (uint32_t)(femu_ps_pb_count(topic, FEMU_PS_PB_TOPIC__TAGS) != 0U) << 5;
   uint32_t first = femu_ps_topic_unstored(present, strict);
   return first == 6U || unsupported_topic_field(err, text(kUnstored[first]), strict);
+}
+
+uint32_t femu_ps_schema_mask(femu_slice_t path) {
+  static const char *const fields[] = {"schema_settings.schema", "schema_settings.encoding",
+                                       "schema_settings.first_revision_id", "schema_settings.last_revision_id"};
+  if (femu_slice_eq(path, text("schema_settings"))) return 15U;
+  for (size_t i = 0; i < TABLE_LEN(fields); i++)
+    if (femu_slice_eq(path, text(fields[i]))) return 1U << i;
+  return 0U;
 }
 
 bool femu_ps_pb_validate_topic_update_options(const femu_ps_pb_msg_t *request, bool strict, femu_ps_error_t *err) {
@@ -198,6 +206,7 @@ bool femu_ps_pb_validate_topic_update_options(const femu_ps_pb_msg_t *request, b
     femu_slice_t path = femu_ps_pb_item_str(mask, FEMU_PS_PB_FIELD_MASK__PATHS, i);
     size_t dot = femu_ps_find_byte(path.ptr, 0U, path.len, '.');
     femu_slice_t head = femu_slice_from_bytes(path.ptr, dot);
+    if (femu_ps_schema_mask(path)) continue;
     uint32_t verdict = femu_ps_topic_path_verdict(femu_ps_topic_field_kind(head.ptr, head.len), strict, dot < path.len,
                                                   femu_ps_topic_policy_member(path.ptr, path.len));
     if (verdict == 1U) return unsupported_topic_field(err, head, strict);

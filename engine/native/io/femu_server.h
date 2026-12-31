@@ -461,6 +461,7 @@ typedef struct femu_server {
   uint64_t fired_timers_total;
   femu_cow_btree_t store;
   femu_services_t services;
+  femu_slice_t unary_details; /* Borrowed from the product until the synchronous unary answer. */
   femu_arena_t scratch_arena;
   femu_arena_t product_reply_arena;
   bool product_reply_arena_busy;

@@ -835,6 +835,9 @@ schedule_tlc EmailOwners "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation EmailOwners no_previous OwnersAgree
 schedule_tlc_violation EmailOwners active_only TakenAgrees
 # Pub/Sub registry (native/pubsub/femu_ps_registry.c): topic deletion and subscription detach, snapshot incarnations, IAM etag CAS, page token memory.
+schedule_tlc PubsubSchema "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation PubsubSchema partial NoPartial
+schedule_tlc_violation PubsubSchema stale Detached
 schedule_tlc PubsubRegistry "$TLC_WORKERS_HEAVY"
 schedule_tlc_violation PubsubRegistry no_revision NoLostUpdate
 schedule_tlc_violation PubsubRegistry keep_cursors CursorsOfThisIncarnation
