@@ -418,6 +418,20 @@ bool femu_ps_pb_subscription_update_read(femu_arena_t *arena, const femu_ps_regi
     return femu_ps_pb_validate_subscription_update_path(lit(""), err);
   }
   if (!femu_ps_pb_validate_subscription_update_mask(mask, err)) return false;
+  static const struct {
+    uint32_t field;
+    const char *path;
+  } sinks[] = {{FEMU_PS_PB_SUBSCRIPTION__BIGQUERY_CONFIG, "bigquery_config"},
+               {FEMU_PS_PB_SUBSCRIPTION__CLOUD_STORAGE_CONFIG, "cloud_storage_config"},
+               {FEMU_PS_PB_SUBSCRIPTION__BIGTABLE_CONFIG, "bigtable_config"}};
+  for (size_t i = 0U; i < sizeof(sinks) / sizeof(sinks[0]); i++) {
+    if (!mask_selects(mask, sinks[i].path)) continue;
+    const femu_ps_pb_msg_t *sink = femu_ps_pb_sub(sub, sinks[i].field);
+    if (sink && femu_ps_pb_encoded_len(sink) != 0U)
+      return femu_ps_fail(err, FEMU_PS_UNIMPLEMENTED, "subscription sink is not supported by the Pub/Sub emulator");
+  }
+  if (mask_selects(mask, "message_transforms") && femu_ps_pb_count(sub, FEMU_PS_PB_SUBSCRIPTION__MESSAGE_TRANSFORMS) != 0U)
+    return femu_ps_fail(err, FEMU_PS_UNIMPLEMENTED, "subscription.message_transforms is not supported by the Pub/Sub emulator");
   if (mask_selects(mask, "ack_deadline_seconds")) {
     out->set_ack_deadline = true;
     if (!read_ack_deadline(sub, &out->ack_deadline_seconds, err)) return false;

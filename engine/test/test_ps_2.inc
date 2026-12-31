@@ -1041,7 +1041,7 @@ static FEMU_TEST_NOINLINE void test_ps_2_subscription_options(void) {
   /* Each unsupported field is refused by name, in the reference's order of precedence (convert.rs:263). */
   static const struct {
     uint32_t field;
-    int how; /* 0 message, 1 bool, 2 repeated message, 3 map */
+    int how; /* 0 message, 1 bool, 2 repeated message, 3 map, 4 sink */
     const char *name;
   } kCases[] = {
       {FEMU_PS_PB_SUBSCRIPTION__TAGS, 3, "tags"},
@@ -1050,9 +1050,9 @@ static FEMU_TEST_NOINLINE void test_ps_2_subscription_options(void) {
       {FEMU_PS_PB_SUBSCRIPTION__TOPIC_MESSAGE_RETENTION_DURATION, 0, "topic_message_retention_duration"},
       {FEMU_PS_PB_SUBSCRIPTION__ENABLE_EXACTLY_ONCE_DELIVERY, 1, "enable_exactly_once_delivery"},
       {FEMU_PS_PB_SUBSCRIPTION__DETACHED, 1, "detached"},
-      {FEMU_PS_PB_SUBSCRIPTION__BIGTABLE_CONFIG, 0, "bigtable_config"},
-      {FEMU_PS_PB_SUBSCRIPTION__CLOUD_STORAGE_CONFIG, 0, "cloud_storage_config"},
-      {FEMU_PS_PB_SUBSCRIPTION__BIGQUERY_CONFIG, 0, "bigquery_config"},
+      {FEMU_PS_PB_SUBSCRIPTION__BIGTABLE_CONFIG, 4, "bigtable_config"},
+      {FEMU_PS_PB_SUBSCRIPTION__CLOUD_STORAGE_CONFIG, 4, "cloud_storage_config"},
+      {FEMU_PS_PB_SUBSCRIPTION__BIGQUERY_CONFIG, 4, "bigquery_config"},
   };
   /* The fields accumulate from the lowest precedence up, so each step must report the newest one. */
   for (size_t i = 0U; i < sizeof(kCases) / sizeof(kCases[0]); i++) {
@@ -1066,6 +1066,12 @@ static FEMU_TEST_NOINLINE void test_ps_2_subscription_options(void) {
       case 2:
         CHECK(femu_ps_pb_add_sub(a, sub, kCases[i].field) != NULL);
         break;
+      case 4: {
+        femu_ps_pb_msg_t *sink = femu_ps_pb_mut_sub(a, sub, kCases[i].field);
+        /* The table or bucket is the first field in each sink. */
+        CHECK(sink && femu_ps_pb_set_str(sink, 0U, ps2_s("t")));
+        break;
+      }
       default:
         CHECK(femu_ps_pb_map_put_str(a, sub, kCases[i].field, ps2_s("k"), ps2_s("v")));
         break;
@@ -1082,6 +1088,11 @@ static FEMU_TEST_NOINLINE void test_ps_2_subscription_options(void) {
     if (kCases[i].how == 1) CHECK(femu_ps_pb_set_i64(one, kCases[i].field, 1));
     if (kCases[i].how == 2) CHECK(femu_ps_pb_add_sub(a, one, kCases[i].field) != NULL);
     if (kCases[i].how == 3) CHECK(femu_ps_pb_map_put_str(a, one, kCases[i].field, ps2_s("k"), ps2_s("v")));
+    if (kCases[i].how == 4) {
+      femu_ps_pb_msg_t *sink = femu_ps_pb_mut_sub(a, one, kCases[i].field);
+      CHECK(sink && femu_ps_pb_validate_subscription_options(one, &err));
+      CHECK(femu_ps_pb_set_str(sink, 0U, ps2_s("t")));
+    }
     CHECK(!femu_ps_pb_validate_subscription_options(one, &err));
     CHECK(err.code == FEMU_PS_UNIMPLEMENTED && strstr(err.message, kCases[i].name) != NULL);
     femu_ps_error_reset(&err);
@@ -1270,6 +1281,10 @@ static FEMU_TEST_NOINLINE void test_ps_2_update_masks(void) {
     char expected[200];
     snprintf(expected, sizeof(expected), "updating %s is not supported by the Pub/Sub emulator", kUnsupported[i]);
     CHECK(femu_ps_pb_is_declared_subscription_field(ps2_s(kUnsupported[i])));
+    if (i < 3U || i == 7U) {
+      CHECK(femu_ps_pb_validate_subscription_update_path(ps2_s(kUnsupported[i]), &err));
+      continue;
+    }
     CHECK(!femu_ps_pb_validate_subscription_update_path(ps2_s(kUnsupported[i]), &err));
     CHECK(ps2_err_is(&err, FEMU_PS_UNIMPLEMENTED, expected));
   }

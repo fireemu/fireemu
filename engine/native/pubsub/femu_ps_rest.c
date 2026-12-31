@@ -1,6 +1,7 @@
 /* The rules header defines a spec module, so it comes before every header that defines another (c-with-pal). */
 #include "femu_ps_rest_rules.h"
 #include "femu_ps_rest.h"
+#include "femu_ps_core_rules.h"
 #include "femu_google_json.h"
 
 #include <limits.h>
@@ -215,6 +216,7 @@ static bool reject_duplicates(rest_ctx_t *c, const char *resource, jval_t *obj) 
   for (size_t i = 0U; i < n; i++) {
     femu_slice_t ki = obj->u.object_val.members[i].key;
     femu_slice_t si = snake_case(&c->arena, ki);
+    if (ki.len && !si.ptr) return fail_oom(c);
     for (size_t j = 0U; j < i; j++) {
       femu_slice_t kj = obj->u.object_val.members[j].key;
       if (!femu_ps_snake_equals(kj.ptr, kj.len, si.ptr, si.len)) continue;
@@ -296,7 +298,7 @@ static bool object_strings(rest_ctx_t *c, jval_t *body, const char *name, femu_p
   *out = NULL;
   *count = 0U;
   jval_t *v = jfield(c, body, name);
-  if (v == NULL) return true;
+  if (is_null(v)) return true;
   if (v->kind != FEMU_JSON_OBJECT) {
     fail_invalid(c, name);
     femu_ps_buf_str(&c->error.message, " must be an object");
@@ -786,8 +788,11 @@ static bool resource_policy(rest_ctx_t *c, femu_slice_t method, femu_slice_t ope
     while (next_pair(query, &at, &rk, &rv)) {
       femu_slice_t key, value;
       if (!decode_query(c, rk, &key)) return false;
-      if (!cstr_eq(key, "options.requestedPolicyVersion")) return fail_invalid(c, "unsupported resource policy options");
       if (!decode_query(c, rv, &value)) return false;
+      if (cstr_eq(key, "alt") || cstr_eq(key, "$alt") || cstr_eq(key, "prettyPrint") ||
+          cstr_eq(key, "fields") || cstr_eq(key, "quotaUser") || cstr_eq(key, "key") ||
+          cstr_eq(key, "access_token") || cstr_eq(key, "oauth_token") || cstr_eq(key, "userIp")) continue;
+      if (!cstr_eq(key, "options.requestedPolicyVersion")) return fail_invalid(c, "unsupported resource policy options");
       if (!femu_ps_requested_policy_version(value.ptr, value.len)) {
         return fail_invalid(c, "unsupported resource policy options");
       }
@@ -922,7 +927,7 @@ static femu_ps_pb_msg_t *topic_from_json(rest_ctx_t *c, femu_slice_t name, jval_
     return NULL;
   }
   jval_t *body_name = jfield(c, body, "name");
-  if (body_name != NULL) {
+  if (!is_null(body_name)) {
     if (body_name->kind != FEMU_JSON_STRING) {
       fail_invalid(c, "topic.name must be a string");
       return NULL;
@@ -1236,7 +1241,7 @@ static bool dispatch_topic(rest_ctx_t *c, femu_slice_t method, const femu_slice_
 /* --- Subscriptions --- */
 
 /* The fields a REST subscription body may carry (`SUPPORTED_SUBSCRIPTION_FIELDS`, convert.rs). */
-static bool supported_subscription_field(femu_slice_t field) {
+static bool supported_subscription_field(femu_slice_t field, const jval_t *value, bool patch) {
   static const char *const k_fields[] = {"name",
                                          "topic",
                                          "push_config",
@@ -1252,7 +1257,21 @@ static bool supported_subscription_field(femu_slice_t field) {
   for (size_t i = 0U; i < sizeof(k_fields) / sizeof(k_fields[0]); i++) {
     if (cstr_eq(field, k_fields[i])) return true;
   }
-  return false;
+  if (patch && cstr_eq(field, "state")) {
+    return value->kind == FEMU_JSON_NULL || (value->kind == FEMU_JSON_INT64 && value->u.int64_val == 0) ||
+           (value->kind == FEMU_JSON_UINT64 && value->u.uint64_val == 0U) ||
+           (value->kind == FEMU_JSON_STRING && cstr_eq(value->u.str_val, "STATE_UNSPECIFIED"));
+  }
+  bool transforms = cstr_eq(field, "message_transforms");
+  bool sink = femu_ps_sink_path(cstr_eq(field, "bigquery_config"), cstr_eq(field, "cloud_storage_config"),
+                                cstr_eq(field, "bigtable_config"), transforms);
+  return femu_ps_option_default(value->kind == FEMU_JSON_NULL,
+                                cstr_eq(field, "enable_exactly_once_delivery") || cstr_eq(field, "detached"),
+                                value->kind == FEMU_JSON_BOOL && !value->u.bool_val,
+                                (sink && !transforms) || cstr_eq(field, "tags") ||
+                                    (patch && cstr_eq(field, "analytics_hub_subscription_info")),
+                                value->kind == FEMU_JSON_OBJECT && value->u.object_val.count == 0U,
+                                transforms, value->kind == FEMU_JSON_ARRAY && value->u.array_val.count == 0U);
 }
 
 static bool validate_subscription_body(rest_ctx_t *c, femu_slice_t name, jval_t *body, bool route_precedence) {
@@ -1261,8 +1280,8 @@ static bool validate_subscription_body(rest_ctx_t *c, femu_slice_t name, jval_t 
   for (size_t i = 0U; i < body->u.object_val.count; i++) {
     femu_slice_t key = body->u.object_val.members[i].key;
     femu_slice_t field = snake_case(&c->arena, key);
-    if (supported_subscription_field(field)) continue;
     if (femu_ps_pb_is_declared_subscription_field(field)) {
+      if (supported_subscription_field(field, body->u.object_val.members[i].value, false)) continue;
       fail_unimplemented(c, "subscription.");
       femu_ps_buf_slice(&c->error.message, field);
       femu_ps_buf_str(&c->error.message, " is not supported by the Pub/Sub emulator");
@@ -1271,7 +1290,7 @@ static bool validate_subscription_body(rest_ctx_t *c, femu_slice_t name, jval_t 
     return fail_unknown_field(c, key);
   }
   jval_t *body_name = jfield(c, body, "name");
-  if (body_name != NULL) {
+  if (!is_null(body_name)) {
     if (body_name->kind != FEMU_JSON_STRING) return fail_invalid(c, "subscription.name must be a string");
     if (!route_precedence && !femu_ps_text_equals(body_name->u.str_val.ptr, body_name->u.str_val.len, name.ptr, name.len)) {
       return fail_invalid(c, "subscription.name must match the request path");
@@ -1324,7 +1343,7 @@ static bool parse_push_config(rest_ctx_t *c, jval_t *value, femu_slice_t *endpoi
     femu_ps_pb_set_str(push, FEMU_PS_PB_PUSH_CONFIG__PUSH_ENDPOINT, ep->u.str_val);
   }
   jval_t *oidc = jfield(c, value, "oidcToken");
-  if (oidc != NULL) {
+  if (!is_null(oidc)) {
     if (oidc->kind != FEMU_JSON_OBJECT) return fail_invalid(c, "oidcToken must be an object");
     if (oidc->u.object_val.count > 0U) {
       return fail_unimplemented(c, "pushConfig.oidcToken is not supported by the Pub/Sub emulator");
@@ -1362,14 +1381,14 @@ static bool parse_expiration_policy(rest_ctx_t *c, jval_t *value, bool *has_ttl,
     if (!femu_ps_text_equals(key.ptr, key.len, (const uint8_t *)"ttl", 3U)) return fail_invalid(c, "unknown expirationPolicy field");
   }
   jval_t *t = jfield(c, value, "ttl");
-  *has_ttl = t != NULL;
-  return t == NULL || parse_duration(c, t, ttl);
+  *has_ttl = !is_null(t);
+  return is_null(t) || parse_duration(c, t, ttl);
 }
 
 /* `parse_ack_deadline`: absent or zero is the default. */
 static bool parse_ack_deadline(rest_ctx_t *c, jval_t *value, uint32_t *out) {
   uint32_t seconds = 0U;
-  if (value != NULL && !parse_u32(c, value, &seconds)) return false;
+  if (!is_null(value) && !parse_u32(c, value, &seconds)) return false;
   _Static_assert(FEMU_PS_DEFAULT_ACK_DEADLINE_SECONDS == 10U, "the default in femu_ps_rest_ack_seconds");
   *out = femu_ps_rest_ack_seconds(seconds);
   return true;
@@ -1392,7 +1411,7 @@ static bool parse_dead_letter_policy(rest_ctx_t *c, jval_t *value, femu_slice_t 
   if (!femu_ps_topic_name_parse(*topic, &parsed, &err)) return fail_core(c, &err);
   uint32_t n = 0U;
   jval_t *max = jfield(c, value, "maxDeliveryAttempts");
-  if (max != NULL && !parse_u32(c, max, &n)) return false;
+  if (!is_null(max) && !parse_u32(c, max, &n)) return false;
   _Static_assert(FEMU_PS_MIN_DEAD_LETTER_ATTEMPTS == 5U, "the minimum in femu_ps_dead_letter_attempts");
   *attempts = femu_ps_dead_letter_attempts(n);
   return true;
@@ -1411,15 +1430,15 @@ static bool parse_retry_policy(rest_ctx_t *c, jval_t *value, femu_ps_duration_t 
   *minimum = (femu_ps_duration_t){FEMU_PS_DEFAULT_RETRY_MINIMUM_BACKOFF_SECONDS, 0};
   *maximum = (femu_ps_duration_t){FEMU_PS_MAX_RETRY_BACKOFF_SECONDS, 0};
   jval_t *lo = jfield(c, value, "minimumBackoff");
-  if (lo != NULL && !parse_duration(c, lo, minimum)) return false;
+  if (!is_null(lo) && !parse_duration(c, lo, minimum)) return false;
   jval_t *hi = jfield(c, value, "maximumBackoff");
-  return hi == NULL || parse_duration(c, hi, maximum);
+  return is_null(hi) || parse_duration(c, hi, maximum);
 }
 
 static bool parse_bool_field(rest_ctx_t *c, jval_t *body, const char *name, bool *out) {
   jval_t *v = jfield(c, body, name);
   *out = false;
-  if (v == NULL) return true;
+  if (is_null(v)) return true;
   if (v->kind != FEMU_JSON_BOOL) {
     fail_invalid(c, name);
     femu_ps_buf_str(&c->error.message, " must be a boolean");
@@ -1452,7 +1471,7 @@ static bool create_subscription(rest_ctx_t *c, femu_slice_t name, jval_t *body) 
   if (!femu_ps_topic_name_parse(config.topic, &parsed, &err)) return fail_core(c, &err);
   if (!parse_ack_deadline(c, jfield(c, body, "ackDeadlineSeconds"), &config.ack_deadline_seconds)) return false;
   jval_t *filter = jfield(c, body, "filter");
-  if (filter != NULL) {
+  if (!is_null(filter)) {
     if (filter->kind != FEMU_JSON_STRING) return fail_invalid(c, "filter must be a string");
     config.filter = filter->u.str_val;
   }
@@ -1468,20 +1487,20 @@ static bool create_subscription(rest_ctx_t *c, femu_slice_t name, jval_t *body) 
     return false;
   }
   jval_t *dead_letter = jfield(c, body, "deadLetterPolicy");
-  if (dead_letter != NULL) {
+  if (!is_null(dead_letter)) {
     config.has_dead_letter_policy = true;
     if (!parse_dead_letter_policy(c, dead_letter, &config.dead_letter_topic, &config.max_delivery_attempts)) {
       return false;
     }
   }
   jval_t *retry = jfield(c, body, "retryPolicy");
-  if (retry != NULL) {
+  if (!is_null(retry)) {
     config.has_retry_policy = true;
     if (!parse_retry_policy(c, retry, &config.retry_minimum_backoff, &config.retry_maximum_backoff)) return false;
   }
   if (!parse_bool_field(c, body, "retainAckedMessages", &config.retain_acked_messages)) return false;
   jval_t *retention = jfield(c, body, "messageRetentionDuration");
-  if (retention != NULL) {
+  if (!is_null(retention)) {
     config.has_message_retention = true;
     if (!parse_duration(c, retention, &config.message_retention)) return false;
   }
@@ -1489,7 +1508,7 @@ static bool create_subscription(rest_ctx_t *c, femu_slice_t name, jval_t *body) 
   if (!object_strings(c, body, "labels", &labels, &config.label_count)) return false;
   config.labels = labels;
   jval_t *expiration = jfield(c, body, "expirationPolicy");
-  if (expiration != NULL) {
+  if (!is_null(expiration)) {
     config.has_expiration_policy = true;
     if (!parse_expiration_policy(c, expiration, &config.has_expiration_ttl, &config.expiration_ttl)) return false;
   }
@@ -1526,7 +1545,7 @@ static bool update_subscription(rest_ctx_t *c, femu_slice_t name, jval_t *body) 
   if (update == NULL || update->kind != FEMU_JSON_OBJECT) return fail_invalid(c, "update requires a subscription object");
   if (!reject_duplicates(c, "subscription", update)) return false;
   jval_t *body_name = jfield(c, update, "name");
-  if (body_name != NULL) {
+  if (!is_null(body_name)) {
     if (body_name->kind != FEMU_JSON_STRING) return fail_invalid(c, "subscription.name must be a string");
     if (!slice_eq(body_name->u.str_val, name)) return fail_invalid(c, "subscription.name must match the request path");
   }
@@ -1543,18 +1562,35 @@ static bool update_subscription(rest_ctx_t *c, femu_slice_t name, jval_t *body) 
   femu_ps_error_init(&err);
   femu_ps_subscription_update_t change;
   memset(&change, 0, sizeof(change));
-  bool selected[8] = {false};
-  static const char *const k_paths[] = {"ack_deadline_seconds", "push_config",       "labels",
-                                        "retain_acked_messages", "message_retention_duration", "expiration_policy",
-                                        "retry_policy",          "dead_letter_policy"};
+  static const char *const k_paths[] = {
+      "ack_deadline_seconds", "push_config", "labels", "retain_acked_messages", "message_retention_duration",
+      "expiration_policy", "retry_policy", "dead_letter_policy",
+      "bigquery_config", "cloud_storage_config", "bigtable_config", "message_transforms", "tags", "detached",
+      "enable_exactly_once_delivery", "topic_message_retention_duration", "analytics_hub_subscription_info", "state"};
+  enum { first_option = 8, path_count = sizeof(k_paths) / sizeof(k_paths[0]) };
+  bool selected[path_count] = {false};
   size_t start = 0U;
   for (;;) {
     size_t end = femu_ps_byte_end(text.ptr, text.len, start, ',');
     femu_slice_t path = snake_case(&c->arena, femu_slice_from_bytes(text.ptr + start, end - start));
-    if (!femu_ps_pb_validate_subscription_update_path(path, &err)) return fail_core(c, &err);
-    for (size_t k = 0U; k < 8U; k++) selected[k] |= cstr_eq(path, k_paths[k]);
+    if (end != start && !path.ptr) return fail_oom(c);
+    size_t k = 0U;
+    while (k < path_count && !cstr_eq(path, k_paths[k])) k++;
+    if (k < path_count) selected[k] = true;
+    else if (!femu_ps_pb_validate_subscription_update_path(path, &err)) return fail_core(c, &err);
     if (end == text.len) break;
     start = end + 1U;
+  }
+  /* Validate selected option values only after every mask path has passed validation. */
+  for (size_t k = first_option; k < path_count; k++) {
+    if (!selected[k]) continue;
+    femu_slice_t field = femu_slice_from_cstr(k_paths[k]);
+    for (size_t i = 0U; i < update->u.object_val.count; i++) {
+      const femu_json_member_t *member = &update->u.object_val.members[i];
+      if (femu_ps_snake_equals(member->key.ptr, member->key.len, field.ptr, field.len) &&
+          !supported_subscription_field(field, member->value, true))
+        return fail_unimplemented(c, "unsupported subscription option");
+    }
   }
   if (selected[0]) {
     change.set_ack_deadline = true;
@@ -1581,28 +1617,28 @@ static bool update_subscription(rest_ctx_t *c, femu_slice_t name, jval_t *body) 
   if (selected[4]) {
     change.set_message_retention = true;
     jval_t *v = jfield(c, update, "messageRetentionDuration");
-    change.has_message_retention = v != NULL;
-    if (v != NULL && !parse_duration(c, v, &change.message_retention)) return false;
+    change.has_message_retention = !is_null(v);
+    if (!is_null(v) && !parse_duration(c, v, &change.message_retention)) return false;
   }
   if (selected[5]) {
     change.set_expiration_policy = true;
     jval_t *v = jfield(c, update, "expirationPolicy");
-    change.has_expiration_policy = v != NULL;
-    if (v != NULL && !parse_expiration_policy(c, v, &change.has_expiration_ttl, &change.expiration_ttl)) return false;
+    change.has_expiration_policy = !is_null(v);
+    if (!is_null(v) && !parse_expiration_policy(c, v, &change.has_expiration_ttl, &change.expiration_ttl)) return false;
   }
   if (selected[6]) {
     change.set_retry_policy = true;
     jval_t *v = jfield(c, update, "retryPolicy");
-    change.has_retry_policy = v != NULL;
-    if (v != NULL && !parse_retry_policy(c, v, &change.retry_minimum_backoff, &change.retry_maximum_backoff)) {
+    change.has_retry_policy = !is_null(v);
+    if (!is_null(v) && !parse_retry_policy(c, v, &change.retry_minimum_backoff, &change.retry_maximum_backoff)) {
       return false;
     }
   }
   if (selected[7]) {
     change.set_dead_letter_policy = true;
     jval_t *v = jfield(c, update, "deadLetterPolicy");
-    change.has_dead_letter_policy = v != NULL;
-    if (v != NULL && !parse_dead_letter_policy(c, v, &change.dead_letter_topic, &change.max_delivery_attempts)) {
+    change.has_dead_letter_policy = !is_null(v);
+    if (!is_null(v) && !parse_dead_letter_policy(c, v, &change.dead_letter_topic, &change.max_delivery_attempts)) {
       return false;
     }
   }

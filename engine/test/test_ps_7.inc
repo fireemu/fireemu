@@ -1036,7 +1036,137 @@ static FEMU_TEST_NOINLINE void test_ps_7_project_boundary(void) {
     /* W5A-02/04, W5B-05, DOC-B04/D06, production observations of 2026-12-30. */
 #define PS7_TOPIC "/v1/projects/demo-a/topics/history"
 #define PS7_SUB "/v1/projects/demo-a/subscriptions/history"
-    PS7_DO("PUT", PS7_TOPIC, "{}");
+    /* Batch 24: Terraform sends explicit nulls and masks for absent sinks. */
+    PS7_DO("PUT", PS7_TOPIC, "{\"labels\":null,\"messageRetentionDuration\":null}");
+    CHECK(reply.status == 200U);
+    PS7_DO("GET", PS7_TOPIC ":getIamPolicy?alt=json&prettyPrint=false&%24alt=json", "");
+    CHECK(reply.status == 200U && strstr(reply.body.ptr, "etag"));
+    if (!profile) {
+      PS7_DO("GET", PS7_TOPIC ":getIamPolicy?key=local&access_token=local", "");
+      CHECK(reply.status == 200U);
+    }
+    PS7_DO("POST", PS7_TOPIC ":setIamPolicy?alt=json", "{\"policy\":{\"etag\":\"AAAB\"}}");
+    CHECK(reply.status == 200U);
+    PS7_DO("GET", PS7_TOPIC ":getIamPolicy?fields=etag&quotaUser=u&userIp=local&oauth_token=x", "");
+    CHECK(reply.status == 200U);
+    PS7_DO("GET", PS7_TOPIC ":getIamPolicy?alt=json&options.requestedPolicyVersion=2", "");
+    CHECK(reply.status == 400U);
+    PS7_DO("GET", PS7_TOPIC ":getIamPolicy?alt=json&bogus=1", "");
+    CHECK(reply.status == 400U);
+#define PS7_IAC "{\"topic\":\"projects/demo-a/topics/history\","
+    PS7_DO("PUT", PS7_SUB, PS7_IAC "\"deadLetterPolicy\":123}");
+    CHECK(reply.status == 400U);
+    PS7_DO("PUT", PS7_SUB, PS7_IAC "\"enableExactlyOnceDelivery\":true}");
+    CHECK(reply.status == 501U);
+    PS7_DO("PUT", PS7_SUB, PS7_IAC "\"bigqueryConfig\":{\"table\":\"t\"}}");
+    CHECK(reply.status == 501U);
+    PS7_DO("PUT", PS7_SUB, PS7_IAC "\"deadLetterPolicy\":null,\"retryPolicy\":null,\"expirationPolicy\":null,\"filter\":null,"
+           "\"labels\":null,\"ackDeadlineSeconds\":null,\"messageRetentionDuration\":null,\"pushConfig\":null,"
+           "\"enableMessageOrdering\":null,\"retainAckedMessages\":null,\"enableExactlyOnceDelivery\":false,"
+           "\"bigqueryConfig\":null,\"cloudStorageConfig\":null,\"bigtableConfig\":null,\"tags\":{}}");
+    CHECK(reply.status == 200U);
+    for (unsigned wrapped = 0; wrapped < 2U; wrapped++) {
+      PS7_DO("GET", PS7_SUB, "");
+      CHECK(reply.status == 200U && strstr(reply.body.ptr, "\"ACTIVE\""));
+      const char *end = strrchr(reply.body.ptr, '}');
+      CHECK(end != NULL);
+      char patch[2048];
+      int n = snprintf(patch, sizeof(patch), "%s%.*s,\"labels\":{\"env\":\"edited\"}}%s",
+                       wrapped ? "{\"subscription\":" : "", (int)(end - reply.body.ptr), reply.body.ptr, wrapped ? "}" : "");
+      CHECK(n > 0 && (size_t)n < sizeof(patch));
+      PS7_DO("PATCH", PS7_SUB "?updateMask=labels", patch);
+      CHECK(reply.status == 200U && strstr(reply.body.ptr, "\"edited\""));
+      PS7_DO("PATCH", PS7_SUB "?updateMask=labels", "{}");
+      CHECK(reply.status == 200U);
+    }
+    PS7_DO("PATCH", PS7_SUB "?updateMask=labels", "{\"topicMessageRetentionDuration\":\"600s\",\"messageTransforms\":[{}]}");
+    CHECK(reply.status == 200U);
+    PS7_DO("PATCH", PS7_SUB "?updateMask=state,analyticsHubSubscriptionInfo",
+           "{\"state\":\"STATE_UNSPECIFIED\",\"analyticsHubSubscriptionInfo\":{}}");
+    CHECK(reply.status == 200U);
+    PS7_DO("PATCH", PS7_SUB "?updateMask=state", "{\"state\":\"ACTIVE\"}");
+    CHECK(reply.status == 501U);
+    PS7_DO("PATCH", PS7_SUB "?updateMask=tags,detached,enableExactlyOnceDelivery",
+           "{\"tags\":{},\"detached\":false,\"enableExactlyOnceDelivery\":false}");
+    CHECK(reply.status == 200U);
+    PS7_DO("PATCH", PS7_SUB "?updateMask=tags", "{\"tags\":{\"k\":\"v\"}}");
+    CHECK(reply.status == 501U);
+    PS7_DO("PATCH", PS7_SUB "?updateMask=enableExactlyOnceDelivery", "{\"enableExactlyOnceDelivery\":true}");
+    CHECK(reply.status == 501U);
+    PS7_DO("PATCH", PS7_SUB "?updateMask=bigqueryConfig", "{\"name\":\"wrong\",\"bigqueryConfig\":{\"table\":\"t\"}}");
+    CHECK(reply.status == 400U);
+    PS7_DO("PATCH", PS7_SUB "?updateMask=bigqueryConfig,unknown", "{\"bigqueryConfig\":{\"table\":\"t\"}}");
+    CHECK(reply.status == 400U);
+    PS7_DO("PATCH", PS7_SUB "?updateMask=labels", "{\"tags\":{\"k\":\"v\"}}");
+    CHECK(reply.status == 200U);
+    PS7_DO("PATCH", PS7_SUB "?updateMask=labels", "{\"enableExactlyOnceDelivery\":true}");
+    CHECK(reply.status == 200U);
+    PS7_DO("PATCH", PS7_SUB "?updateMask=labels", "{\"tags\":null,\"detached\":false,\"messageTransforms\":[]}");
+    CHECK(reply.status == 200U);
+    PS7_DO("PATCH", PS7_SUB "?updateMask=bigqueryConfig", "{\"bigqueryConfig\":[]}");
+    CHECK(reply.status == 501U);
+    PS7_DO("PATCH", PS7_SUB "?updateMask=messageTransforms", "{\"messageTransforms\":{}}");
+    CHECK(reply.status == 501U);
+    PS7_DO("PATCH", PS7_SUB "?updateMask=labels", "{\"enableExactlyOnceDelivery\":0}");
+    CHECK(reply.status == 200U);
+    PS7_DO("PATCH", PS7_SUB "?updateMask=labels", "{\"tags\":false}");
+    CHECK(reply.status == 200U);
+    PS7_DO("PATCH", PS7_SUB "?updateMask=labels", "{\"labels\":{},\"bigtableConfig\":{\"table\":\"t\"}}");
+    CHECK(reply.status == 200U);
+    PS7_DO("PATCH", PS7_SUB "?updateMask=labels", "{\"enableExactlyOnceDelivery\":{}}");
+    CHECK(reply.status == 200U);
+    /* Unselected, unknown metadata is not a declared subscription sink. */
+    PS7_DO("PATCH", PS7_SUB "?updateMask=labels", "{\"labels\":{},\"otherMetadata\":123}");
+    CHECK(reply.status == 200U);
+#undef PS7_IAC
+    static const struct { const char *path, *body; unsigned status; } sinks[] = {
+      {PS7_SUB "?updateMask=labels,bigqueryConfig", "{\"subscription\":{\"labels\":{\"env\":\"test\"}}}", 200U},
+      {PS7_SUB "?updateMask=labels,bigqueryConfig", "{\"subscription\":{\"labels\":{\"env\":\"bad\"},\"bigqueryConfig\":{\"x\":1}}}", 501U},
+      {PS7_SUB "?updateMask=labels,cloud_storage_config", "{\"subscription\":{\"labels\":{\"env\":\"test\"}}}", 200U},
+      {PS7_SUB "?updateMask=labels,bigquery_config", "{\"subscription\":{\"labels\":{\"env\":\"test\"},\"bigquery_config\":null}}", 200U},
+      {PS7_SUB "?updateMask=labels,message_transforms", "{\"subscription\":{\"labels\":{\"env\":\"bad\"},\"message_transforms\":[{}]}}", 501U},
+      {PS7_SUB "?updateMask=labels,bigqueryConfig", "{\"subscription\":{\"labels\":{\"env\":\"test\"},\"bigqueryConfig\":{}}}", 200U},
+      {PS7_SUB "?updateMask=labels,messageTransforms", "{\"subscription\":{\"labels\":{\"env\":\"test\"}}}", 200U},
+      {PS7_SUB "?updateMask=labels,cloudStorageConfig", "{\"subscription\":{\"labels\":{\"env\":\"test\"},\"cloudStorageConfig\":null}}", 200U},
+      {PS7_SUB "?updateMask=labels,bigtable_config", "{\"subscription\":{\"labels\":{\"env\":\"test\"},\"bigtable_config\":null}}", 200U},
+      {PS7_SUB "?updateMask=labels,bigtableConfig", "{\"subscription\":{\"labels\":{\"env\":\"bad\"},\"bigtableConfig\":{\"x\":1}}}", 501U},
+      {PS7_SUB "?updateMask=labels,cloud_storage_config", "{\"subscription\":{\"labels\":{\"env\":\"test\"},\"cloud_storage_config\":{}}}", 200U},
+      {PS7_SUB "?updateMask=labels,bigtableConfig", "{\"subscription\":{\"labels\":{\"env\":\"test\"}}}", 200U},
+      {PS7_SUB "?updateMask=labels,message_transforms", "{\"subscription\":{\"labels\":{\"env\":\"test\"},\"message_transforms\":null}}", 200U},
+      {PS7_SUB "?updateMask=labels,messageTransforms", "{\"subscription\":{\"labels\":{\"env\":\"test\"},\"messageTransforms\":[]}}", 200U},
+      {PS7_SUB "?updateMask=labels,bigtableConfig", "{\"subscription\":{\"labels\":{\"env\":\"test\"},\"bigtableConfig\":{}}}", 200U},
+      {PS7_SUB "?updateMask=labels,cloud_storage_config", "{\"subscription\":{\"labels\":{\"env\":\"bad\"},\"cloud_storage_config\":{\"x\":1}}}", 501U},
+    };
+    for (size_t i = 0; i < sizeof(sinks) / sizeof(sinks[0]); i++) {
+      PS7_DO("PATCH", sinks[i].path, sinks[i].body);
+      CHECK(reply.status == sinks[i].status);
+      PS7_DO("GET", PS7_SUB, "");
+      CHECK(reply.status == 200U && strstr(reply.body.ptr, "\"test\""));
+    }
+    PS7_DO("PATCH", PS7_SUB "?updateMask=messageRetentionDuration", "{\"messageRetentionDuration\":123}");
+    CHECK(reply.status == 400U && strstr(reply.body.ptr, "duration must be a string"));
+    PS7_DO("PATCH", PS7_SUB "?updateMask=expirationPolicy", "{\"expirationPolicy\":123}");
+    CHECK(reply.status == 400U);
+    PS7_DO("PATCH", PS7_SUB "?updateMask=retryPolicy", "{\"retryPolicy\":{\"minimumBackoff\":123}}");
+    CHECK(reply.status == 400U);
+    PS7_DO("PATCH", PS7_SUB "?updateMask=deadLetterPolicy",
+           "{\"deadLetterPolicy\":{\"deadLetterTopic\":\"projects/demo-a/topics/history\",\"maxDeliveryAttempts\":false}}");
+    CHECK(reply.status == 400U && strstr(reply.body.ptr, "number must be a non-negative integer"));
+    PS7_DO("PATCH", PS7_SUB "?updateMask=retryPolicy,expirationPolicy,deadLetterPolicy,messageRetentionDuration",
+           "{\"messageRetentionDuration\":\"3600s\",\"expirationPolicy\":{\"ttl\":\"86400s\"},"
+           "\"retryPolicy\":{\"minimumBackoff\":\"15s\",\"maximumBackoff\":\"60s\"},"
+           "\"deadLetterPolicy\":{\"deadLetterTopic\":\"projects/demo-a/topics/history\",\"maxDeliveryAttempts\":7}}");
+    CHECK(reply.status == 200U && strstr(reply.body.ptr, "3600s") && strstr(reply.body.ptr, "86400s") &&
+          strstr(reply.body.ptr, "15s") && strstr(reply.body.ptr, "60s") && strstr(reply.body.ptr, "maxDeliveryAttempts"));
+    PS7_DO("PATCH", PS7_SUB "?updateMask=expirationPolicy,retryPolicy,deadLetterPolicy",
+           "{\"expirationPolicy\":{\"ttl\":null},\"retryPolicy\":{\"minimumBackoff\":null,\"maximumBackoff\":null},"
+           "\"deadLetterPolicy\":{\"deadLetterTopic\":\"projects/demo-a/topics/history\",\"maxDeliveryAttempts\":null}}");
+    CHECK(reply.status == 200U && !strstr(reply.body.ptr, "86400s") && !strstr(reply.body.ptr, "15s"));
+    PS7_DO("PATCH", PS7_SUB "?updateMask=labels,retryPolicy,expirationPolicy,deadLetterPolicy,messageRetentionDuration",
+           "{\"labels\":null,\"retryPolicy\":null,\"expirationPolicy\":null,\"deadLetterPolicy\":null,\"messageRetentionDuration\":null}");
+    CHECK(reply.status == 200U && !strstr(reply.body.ptr, "\"env\"") && !strstr(reply.body.ptr, "retryPolicy") &&
+          !strstr(reply.body.ptr, "deadLetterPolicy") && !strstr(reply.body.ptr, "3600s"));
+    PS7_DO("DELETE", PS7_SUB, "");
     CHECK(reply.status == 200U);
     PS7_DO("PATCH", PS7_TOPIC "?updateMask=labels%2CmessageRetentionDuration",
            "{\"labels\":{\"env\":\"dev\"},\"messageRetentionDuration\":\"86400s\"}");
@@ -3362,6 +3492,13 @@ static FEMU_TEST_NOINLINE void test_ps_7_push_port(void) {
     const char *auth = strict != 0 ? "Bearer secret-token-ps7" : NULL;
     char body[512];
     ps7_rest(&srv, fd, "PUT", "/v1/projects/demo-app/topics/orders", auth, "{}");
+    ps7_rest(&srv, fd, "GET", "/v1/projects/demo-app/topics/orders:getIamPolicy?alt=json", auth, "");
+    ps7_rest(&srv, fd, "PUT", "/v1/projects/demo-app/subscriptions/iac", auth,
+             "{\"topic\":\"projects/demo-app/topics/orders\",\"deadLetterPolicy\":null,\"retryPolicy\":null,"
+             "\"expirationPolicy\":null,\"filter\":null,\"labels\":null}");
+    ps7_rest(&srv, fd, "PATCH", "/v1/projects/demo-app/subscriptions/iac?updateMask=labels,bigqueryConfig", auth,
+             "{\"subscription\":{\"labels\":{\"env\":\"test\"}}}");
+    ps7_rest(&srv, fd, "DELETE", "/v1/projects/demo-app/subscriptions/iac", auth, "");
     snprintf(body, sizeof(body),
              "{\"topic\":\"projects/demo-app/topics/orders\",\"pushConfig\":{\"pushEndpoint\":\"http://127.0.0.1:%u/hook"
              "\"}}",

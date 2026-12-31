@@ -3223,6 +3223,32 @@ static FEMU_TEST_NOINLINE void test_ps_3_subscription_update_read(void) {
                                                      &name, &u, &err),
                  FEMU_PS_INVALID_ARGUMENT, "");
 
+  static const char *const sinks[] = {"labels", "bigquery_config", "cloud_storage_config", "bigtable_config", "message_transforms"};
+  static const uint32_t configs[][2] = {
+      {FEMU_PS_PB_SUBSCRIPTION__BIGQUERY_CONFIG, FEMU_PS_PB_BIG_QUERY_CONFIG__TABLE},
+      {FEMU_PS_PB_SUBSCRIPTION__CLOUD_STORAGE_CONFIG, FEMU_PS_PB_CLOUD_STORAGE_CONFIG__BUCKET},
+      {FEMU_PS_PB_SUBSCRIPTION__BIGTABLE_CONFIG, FEMU_PS_PB_BIGTABLE_CONFIG__TABLE}};
+  for (size_t i = 0; i < sizeof(configs) / sizeof(configs[0]); i++) {
+    femu_ps_pb_msg_t *with_sink = ps3_subscription_msg(PS3_S, "");
+    femu_ps_pb_msg_t *sink = femu_ps_pb_mut_sub(&ps2_arena, with_sink, configs[i][0]);
+    CHECK(sink != NULL);
+    PS3_OK(femu_ps_pb_subscription_update_read(&ps2_arena, reg, ps3_update_request(with_sink, sinks, 5U), true, &name, &u, &err));
+    CHECK(u.set_labels);
+    CHECK(femu_ps_pb_set_str(sink, configs[i][1], ps2_s("t")));
+    PS3_OK(femu_ps_pb_subscription_update_read(&ps2_arena, reg, ps3_update_request(with_sink, sinks, 1U), true, &name, &u, &err));
+    CHECK(u.set_labels);
+    PS3_FAILS_LIKE(femu_ps_pb_subscription_update_read(&ps2_arena, reg, ps3_update_request(with_sink, sinks, 5U), true, &name, &u, &err),
+                   FEMU_PS_UNIMPLEMENTED, "subscription sink");
+  }
+
+  static const char *const transforms[] = {"message_transforms"};
+  femu_ps_pb_msg_t *transformed = ps3_subscription_msg(PS3_S, "");
+  CHECK(femu_ps_pb_add_sub(&ps2_arena, transformed, FEMU_PS_PB_SUBSCRIPTION__MESSAGE_TRANSFORMS));
+  PS3_OK(femu_ps_pb_subscription_update_read(&ps2_arena, reg, ps3_update_request(transformed, sinks, 1U), true, &name, &u, &err));
+  CHECK(u.set_labels);
+  PS3_FAILS_LIKE(femu_ps_pb_subscription_update_read(&ps2_arena, reg, ps3_update_request(transformed, transforms, 1U), true, &name, &u, &err),
+                 FEMU_PS_UNIMPLEMENTED, "subscription.message_transforms");
+
   /* Only the selected fields are read: unselected bad values do not matter. */
   femu_ps_pb_set_i64(sub, FEMU_PS_PB_SUBSCRIPTION__ACK_DEADLINE_SECONDS, -1);
   ps3_put_duration(sub, FEMU_PS_PB_SUBSCRIPTION__MESSAGE_RETENTION_DURATION, -1, 0);

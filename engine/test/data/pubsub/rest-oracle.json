@@ -309,7 +309,7 @@
     "method": "PUT",
     "path": "/v1/projects/demo-app/subscriptions/bqsub",
     "headers": [],
-    "body": "{\"topic\": \"projects/demo-app/topics/orders\", \"bigqueryConfig\": {}}",
+    "body": "{\"topic\": \"projects/demo-app/topics/orders\", \"bigqueryConfig\": {\"table\": \"demo-app.dataset.orders\"}}",
     "status": 501,
     "type": "application/json; charset=UTF-8",
     "answer": "{\"error\":{\"code\":501,\"message\":\"subscription.bigquery_config is not supported by the Pub/Sub emulator\",\"status\":\"UNIMPLEMENTED\"}}"
@@ -1936,7 +1936,7 @@
     "method": "PUT",
     "path": "/v1/projects/demo-app/subscriptions/bqsub",
     "headers": [],
-    "body": "{\"topic\": \"projects/demo-app/topics/orders\", \"bigqueryConfig\": {}}",
+    "body": "{\"topic\": \"projects/demo-app/topics/orders\", \"bigqueryConfig\": {\"table\": \"demo-app.dataset.orders\"}}",
     "status": 501,
     "type": "application/json; charset=UTF-8",
     "answer": "{\n  \"error\": {\n    \"code\": 501,\n    \"message\": \"subscription.bigquery_config is not supported by the Pub/Sub emulator\",\n    \"status\": \"UNIMPLEMENTED\"\n  }\n}\n"
