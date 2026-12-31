@@ -278,7 +278,7 @@ static const char *const kAuthRouteWords[FEMU_AR_WORDS] = {
     "", "", "identitytoolkit.googleapis.com", "v1", "v2", "projects", "accounts", "admin", "mfaEnrollment",
     "mfaSignIn", "securetoken.googleapis.com", "token", "www.googleapis.com", "identitytoolkit", "v3", "relyingparty",
     "recaptchaParams", "passwordPolicy", "recaptchaConfig", "config", "signupNewUser", "verifyPassword",
-    "getAccountInfo", "verifyCustomToken", "tenants"};
+    "getAccountInfo", "verifyCustomToken", "tenants", "identityPlatform"};
 
 /* The end-user `v1/accounts:<m>` methods (`routes.rs`). */
 static const char kAuthRouteV1AccountMethods[] =
@@ -287,7 +287,7 @@ static const char kAuthRouteV1AccountMethods[] =
     "createAuthUri\0";
 
 /* The other custom methods, from FEMU_AR_M_START on. */
-static const char *const kAuthRouteMethods[] = {"start", "finalize", "withdraw", "queryAccounts", "createSessionCookie"};
+static const char *const kAuthRouteMethods[] = {"start", "finalize", "withdraw", "queryAccounts", "createSessionCookie", "initializeAuth"};
 
 /* The codes of the first eight segments (empty past the last) and of the custom method, for the proved route
  * kernels of femu_auth_route_scan.h. */
