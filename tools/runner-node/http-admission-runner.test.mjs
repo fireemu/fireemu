@@ -166,6 +166,10 @@ test('an empty HTTP request reaches the handler with an object body',{timeout:HA
  assert.equal(response.status,200);
  assert.deepEqual(JSON.parse(response.text).body,{});
  assert.equal(JSON.parse(response.text).rawBytes,0);
+ const getResp=await f.call({method:'GET',body:null,headers:{}}).result;
+ assert.equal(getResp.status,200);
+ assert.deepEqual(JSON.parse(getResp.text).body,{});
+ assert.equal(JSON.parse(getResp.text).rawBytes,0);
 });
 test('response closed while callback is running must not return count capacity',{timeout:HARD_BACKSTOP_MS},async t=>{
  const f=await start(t),held=[];for(let begin=0;begin<1024;begin+=64){for(let i=begin;i<begin+64;i++)held.push(f.call({headers:{'x-mode':'hold','x-tag':'r'+i},body:'{}'}));await f.wait(async()=> (await f.events()).filter(x=>x.event==='start').length>=begin+64,'batch');}

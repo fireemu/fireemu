@@ -318,7 +318,24 @@ jobs:
           FIREEMU_TEST_BINARY: ${{ github.workspace }}/target/release/fireemu
         run: node --test npm/scripts/control.test.mjs npm/scripts/testing-clock-settle.test.mjs npm/scripts/testing-state-rewind.test.mjs npm/scripts/testing-assertion.test.mjs
       - run: node npm/scripts/pack-local.mjs
-      - run: node npm/scripts/verify-install.mjs --dist npm/dist
+      - name: verify installed package
+        id: verify-install
+        run: |
+          set -o pipefail
+          node npm/scripts/verify-install.mjs --dist npm/dist --keep | tee verify.log
+          echo "dir=$(grep '^install=' verify.log | cut -d= -f2-)" >> "$GITHUB_OUTPUT"
+      - name: Smoke test installed firebase.json Functions runner and FUNCTIONS-HTTP strict parity (R12)
+        env:
+          FIREEMU_BIN: ${{ steps.verify-install.outputs.dir }}/node_modules/@fireemu/linux-x64/bin/fireemu
+        run: |
+          set -euo pipefail
+          npm ci --prefix conformance/functions-http/fixtures --ignore-scripts --no-audit --no-fund
+          python3 engine/test/differential/functions_sdk_runtime.py "$FIREEMU_BIN" conformance/node_modules --firebase-json
+          out="$(node conformance/functions-http/run.mjs check-local | tail -n 1 | node -e 'console.log(JSON.parse(require("fs").readFileSync(0,"utf8")).output)')"
+          actual="$(sha256sum "$out" | cut -d' ' -f1)"
+          expected="$(node -e 'const c=JSON.parse(require("fs").readFileSync("spec/compatibility/closure/evidence/integration-v0.8.0/FUNCTIONS-HTTP-comparison.json","utf8")); console.log(c.runs.find(r=>r.profile==="strict").recordingSha256)')"
+          echo "FUNCTIONS-HTTP strict recording sha256: actual=$actual expected=$expected"
+          test "$actual" = "$expected"
 
   ui:
     needs: [build-daemon]
