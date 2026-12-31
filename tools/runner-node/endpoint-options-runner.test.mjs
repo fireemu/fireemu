@@ -171,6 +171,7 @@ for (const [label,options] of [
 test('Expression is evaluated with its receiver; existing numeric settings share single-read policy',async t=>{
  const f=await start(t,`define('subject','gcfv2',{availableMemoryMb:param('memory',256),minInstances:param('min',0),maxInstances:param('max',2),concurrency:param('concurrency',4)});`);
  const s=f.spec('subject');assert.ok(s);assert.equal(s.concurrency,4);
+ assert.equal(s.eventConcurrency,4);assert.equal(s.configuredConcurrency,4);
  assert.deepEqual(s.platformOptions,{availableMemoryMb:256,minInstances:0,maxInstances:2});
  assert.equal((await f.invoke('subject')).ok,true);
  assert.deepEqual((await f.called()).seen,{reads:{memory:1,min:1,max:1,concurrency:1},evaluations:{memory:1,min:1,max:1,concurrency:1},json:{}});
@@ -275,9 +276,10 @@ for (const platform of ['gcfv1','gcfv2']) for (const trigger of ['httpsTrigger',
 }
 test('v1 .region(a, b) without an endpoint registers both regions for HTTP and one for an event',{timeout:10000},async t=>{
  const f=await start(t,`const web=async(req,res)=>res.json({}); web.__trigger={regions:['us-west1','us-east1'],httpsTrigger:{}}; exports.web=web;
- const ev=async()=>{}; ev.__trigger={regions:['us-west1','us-east1'],eventTrigger:{eventType:'google.pubsub.topic.publish',resource:'projects/demo-options/topics/t'}}; exports.ev=ev;`,{http:true});
+ const ev=async()=>{}; ev.__trigger={regions:['us-west1','us-east1'],maxInstances:2,eventTrigger:{eventType:'google.pubsub.topic.publish',resource:'projects/demo-options/topics/t'}}; exports.ev=ev;`,{http:true});
  const regions=name=>f.hello.manifest.functions.filter(s=>s.name===name).map(s=>s.region);
  assert.deepEqual(regions('web'),['us-west1','us-east1']);assert.deepEqual(regions('ev'),['us-west1']);
+ assert.deepEqual(f.spec('ev')?.platformOptions,{maxInstances:2});
  assert.equal((await get(f,'us-east1','web')).status,200);
 });
 for (const [label, platform, trigger] of [

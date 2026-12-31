@@ -250,6 +250,10 @@ Node 和 Python 代码库会自动重新加载源代码变更。
 
 将 `functions.eventConcurrency` 设为 `"configured"` 可遵循每个函数声明的并发度（`concurrency`），未声明并发度的函数一次只运行一个事件；这是默认行为。设为 `"production"`（`productionExact` 下的默认值）时，未声明的函数在完整 CPU 上最多允许 80 个并发事件，在小数 CPU 上为 1 个。设为 `"serial"` 时，普通事件会跨函数按 FIFO 顺序依次分发。启用了重叠执行的定时任务遵循各自策略。
 
+使用 `"scaled"` 可在同一进程中模拟多个实例。事件上限为每个实例的并发数乘以 `maxInstances`。省略或设为零时，fireemu 的模拟默认值为 Gen2 的 20 和 Gen1 的 3000。若 `functions.maxGlobalConcurrency = 80`，普通事件有 60 个可用名额。若 `concurrency: 1` 且 `maxInstances: 100`，`"production"` 允许 1 个事件，`"scaled"` 最多允许 60 个。HTTP 和 Cloud Tasks 的限制保持不变。
+
+即使使用 `isolation = "function"`，同一函数的实例也共享模块全局变量、Node 事件循环、CPU 和内存。进程崩溃会影响所有实例。为各实例分配独立工作进程需要另行设计。修改清单后请重启。如果处理程序同步等待另一事件完成，可能会占用该事件所需的最后一个名额。请降低调用方的 `maxInstances`、提高 `functions.maxGlobalConcurrency` 或避免同步等待。
+
 当 `functions.maxGlobalConcurrency` 至少为 2 时，模拟器会保留四分之一的槽位（向下取整，至少 1 个）供 HTTP 和任务队列使用。带有相同非空 `orderingKey` 的 Pub/Sub 消息会等待同一函数的较早尝试完成（包括重试以及超时后仍在运行的尝试）。
 
 ## 进程隔离（`functions.isolation`）

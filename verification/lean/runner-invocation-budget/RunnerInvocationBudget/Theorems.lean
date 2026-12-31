@@ -25,9 +25,20 @@ theorem accepted_respects_caps (cap : Cap) (state : State) (id : String) (payloa
 
 theorem refused_leaves_active_leases (cap : Cap) (state : State) (id : String)
     (payload : Nat) (why : Reason) (h : refusal cap state id payload = some why) :
-    (reserve cap state id payload).1.active = state.active ∧
+    (reserve cap state id payload).1.active = state.active := by
+  cases why <;> simp [reserve, h]
+
+theorem capacity_unchanged (cap : Cap) (state : State) (id : String)
+    (payload : Nat) (why : Reason) (h : refusal cap state id payload = some why)
+    (capacity : why = .count ∨ why = .bytes) :
+    (reserve cap state id payload).1 = state := by
+  simp [reserve, h, capacity]
+
+theorem protocol_closes (cap : Cap) (state : State) (id : String)
+    (payload : Nat) (why : Reason) (h : refusal cap state id payload = some why)
+    (protocol : ¬ (why = .count ∨ why = .bytes)) :
     (reserve cap state id payload).1.failed = true := by
-  simp [reserve, h]
+  simp only [reserve, h, ite_eq_right protocol]
 
 theorem failed_reservation_is_closed (cap : Cap) (state : State) (id : String) (payload : Nat)
     (h : state.failed = true) : refusal cap state id payload = some .closed := by

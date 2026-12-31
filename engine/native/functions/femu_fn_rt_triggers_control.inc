@@ -1454,7 +1454,7 @@ void femu_fn_await_poll(femu_server_t *srv) {
 }
 
 typedef struct {
-  const femu_fn_runtime_t *rt;
+  femu_fn_runtime_t *rt;
   uint32_t allocated[FEMU_FN_MAX_FUNCTIONS];
   uint32_t allocated_total;
   uint32_t running_total;
@@ -1469,11 +1469,12 @@ typedef struct {
   uint64_t selected;
   bool selected_pass;
   bool uniform_pending;
+  uint32_t pending_hint;
 } rt_dispatch_capacity_t;
 
 static bool rt_dispatch_eligible(const femu_fn_event_record_t *rec, void *context) {
   const rt_dispatch_capacity_t *capacity = context;
-  const femu_fn_runtime_t *rt = capacity->rt;
+  femu_fn_runtime_t *rt = capacity->rt;
   bool schedule = strcmp(rec->trigger_type, "schedule") == 0;
   if (!femu_fn_trigger_enabled(rt->outbox.background_triggers_enabled, rec->task_dispatch, schedule)) return false;
   bool parallel = rt->srv->scheduler.overlap == FEMU_SCHED_OVERLAP_ALLOW && schedule;
@@ -1483,15 +1484,30 @@ static bool rt_dispatch_eligible(const femu_fn_event_record_t *rec, void *contex
                  (!parallel && mode == 2U && capacity->events + capacity->late_events != 0U);
   uint32_t gate = femu_fn_rt_dispatch_gate(capacity->running_total, rt->srv->functions_max_running, rec->task_dispatch,
                                            rt->late_event_count, RT_MAX_LATE_EVENTS, parallel, blocked);
-  if (!gate) return false;
+  bool hints = mode == 4U && rt->srv->services.functions_console_active;
+  if (!gate && !(hints && blocked && !rec->task_dispatch && !rt->warned_event_reserve &&
+                 capacity->running_total < rt->srv->functions_max_running && rt->late_event_count < RT_MAX_LATE_EVENTS))
+    return false;
   if (!rec->task_dispatch) {
     uint32_t owner = rec->event_owner;
     const femu_fn_def_t *def = owner < rt->registry.count ? &rt->registry.defs[owner] : NULL;
     /* Serial selection checks exclusivity after finding the first otherwise runnable event. */
-    if (mode != 2U && capacity->external_busy && def && def->has_secrets) return false;
-    uint32_t maximum = def ? def->event_concurrency : 1U;
+    uint32_t maximum = def ? femu_fn_rt_slots(def->event_concurrency,
+        femu_fn_rt_instances(mode == 4U && !schedule, def->generation, def->max_instances)) : 1U;
     uint32_t limit = femu_fn_rt_live_limit(schedule, parallel, mode, def ? def->configured_concurrency : 0U, maximum);
-    return rec->key_ready && femu_fn_rt_event_room(capacity->live[owner], capacity->late[owner], limit, maximum);
+    if (!rec->key_ready || !femu_fn_rt_event_room(capacity->live[owner], capacity->late[owner], limit, maximum))
+      return false;
+    if (hints && def && !gate) {
+      rt->warned_event_reserve = true;
+      fprintf(stderr, "[functions] %s is waiting for an event slot. Increase functions.maxGlobalConcurrency or reduce maxInstances.\n", def->name);
+    }
+    if (hints && gate && def && limit > 1U && !rt->warned_event_secret &&
+        !rt->srv->services.profile.functions_isolation_function &&
+        (capacity->exclusive || (def->has_secrets && capacity->running_total))) {
+      rt->warned_event_secret = true;
+      fprintf(stderr, "[functions] %s is waiting for exclusive secret access in the shared codebase process.\n", def->name);
+    }
+    return gate && !(mode != 2U && capacity->external_busy && def && def->has_secrets);
   }
   if (rec->task_queue_index >= rt->task_definition_count ||
       (capacity->external_busy && rt->task_definitions[rec->task_queue_index].has_secrets) ||
@@ -1750,6 +1766,8 @@ static bool rt_event_snapshot(femu_fn_runtime_t *rt, rt_dispatch_capacity_t *cap
     }
     /* For a burst of unordered events of one function, the first pending record
      * determines admission for the entire burst. No round-robin search is needed. */
+    if (active && active->state == FEMU_FN_EV_PENDING && capacity->pending_hint == 0U)
+      capacity->pending_hint = (uint32_t)(active - rt->outbox.active) + 1U;
     if (active && active->state == FEMU_FN_EV_PENDING && capacity->uniform_pending) {
       if (first_owner == UINT32_MAX) first_owner = owner;
       capacity->uniform_pending = owner == first_owner && owner < rt->registry.count &&
@@ -1778,7 +1796,16 @@ static femu_fn_event_record_t *rt_next_delivery(femu_fn_runtime_t *rt, rt_dispat
   femu_fn_event_record_t *rec = NULL;
   capacity->selected = 0U;
   capacity->selected_pass = false;
-  if (capacity->exclusive) return NULL;
+  if (capacity->exclusive) {
+    /* Reuse the snapshot candidate while exclusive access blocks selection. */
+    if (rt->srv->functions_event_mode == 4U && rt->srv->services.functions_console_active &&
+        !rt->warned_event_secret && capacity->pending_hint && capacity->pending_hint <= rt->outbox.active_count) {
+      const femu_fn_event_record_t *head = &rt->outbox.active[capacity->pending_hint - 1U];
+      if (!head->task_dispatch && head->state == FEMU_FN_EV_PENDING && !femu_fn_event_waiting_for_schedule(head, schedule_clock))
+        (void)rt_dispatch_eligible(head, capacity);
+    }
+    return NULL;
+  }
   bool serial = rt->srv->functions_event_mode == 2U;
   bool writer_task = false;
   /* External requests may stay open indefinitely. Only drain readers once those requests finish. */
@@ -2828,6 +2855,7 @@ char *femu_fn_runtime_ui_inventory(const femu_fn_runtime_t *rt) {
                  def->timeout_ms / 1000U, def->retry_enabled ? "true" : "false", def->event_concurrency);
     if (def->configured_concurrency != 0U) fn_db_printf(&out, "%u", def->configured_concurrency);
     else fn_db_puts(&out, "null");
+    if (def->max_instances) fn_db_printf(&out, ",\"maxInstances\":%u", def->max_instances);
     rt_ui_trigger(&out, def);
     int64_t next_ms;
     femu_i128_t next;

@@ -250,6 +250,10 @@ Windowsでは、リロード用スナップショットは、ソースやロー�
 
 `functions.eventConcurrency`を`"configured"`に設定すると、各関数で宣言された並列数（`concurrency`）が尊重され、未宣言の関数は1イベントずつ実行されます。これがデフォルトです。`"production"`（`productionExact`でのデフォルト）では、未宣言の関数は1 CPU以上で最大80並列、1未満のCPUでは1並列で実行されます。`"serial"`を指定すると、通常のイベントは関数をまたいでFIFO順に1件ずつ配信されます。重複実行が有効なスケジュール関数は独自のポリシーに従います。
 
+「`scaled`」は同じプロセス内で複数台分のイベントを受け付けます。上限は1台当たりの並列数と`maxInstances`の積です。台数が0または省略の場合、fireemuのシミュレーション用の既定値はGen2で20台、Gen1で3000台です。`functions.maxGlobalConcurrency = 80`なら通常イベント用は60枠です。`concurrency: 1`と`maxInstances: 100`の場合、`production`は1件、`scaled`は最大60件です。HTTPとCloud Tasksの上限は変わりません。
+
+`isolation = "function"`でも同じ関数の各インスタンスはモジュールのグローバル変数、Nodeのイベントループ、CPU、メモリを共有し、プロセス障害の影響も一緒に受けます。台ごとにworkerを分離するには別の設計が必要です。manifestを変更したら再起動してください。ハンドラ内で別のイベントの完了を同期的に待つと、そのイベントの枠が残らないことがあります。呼び出し元の`maxInstances`を減らすか、`functions.maxGlobalConcurrency`を増やすか、同期的な待機を避けてください。
+
 `functions.maxGlobalConcurrency`が2以上の場合、エミュレータはスロットの4分の1（切り捨て、最低1）をHTTPおよびタスクキュー用に予約します。空でない`orderingKey`を持つPub/Subメッセージは、リトライやタイムアウト後も実行中の先行試行を含め、同一関数の先行メッセージが完了するまで待機します。
 
 ## プロセス分離(`functions.isolation`)

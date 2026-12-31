@@ -650,6 +650,7 @@ typedef enum {
   CFG_TEXT,  /* a string of at least one byte: femu_slice_t */
   CFG_FLAG,  /* bool */
   CFG_TRISTATE, /* femu_tristate_t */
+  CFG_EVENT_MODE,
   CFG_WORD,     /* which of `words`: uint8_t */
   CFG_SECOND,   /* whether the second of two words (written twice in `words`): bool */
   CFG_NUMBER    /* a whole number from 1 to `maximum`: uint64_t */
@@ -717,6 +718,13 @@ static bool read_settings(cfg_ctx_t *c, const femu_json_val_t *obj, const char *
       uint8_t word = kind != (uint32_t)FEMU_JSON_STRING ? 3U
                      : femu_config_word(text.ptr, text.len, (const uint8_t *)w[0], strlen(w[0]), (const uint8_t *)w[1],
                                         strlen(w[1]), (const uint8_t *)w[2], strlen(w[2]));
+      if (s->type == CFG_EVENT_MODE) {
+        bool scaled = kind == FEMU_JSON_STRING && femu_config_same(text.ptr, text.len, FEMU_WORD("scaled"));
+        uint8_t mode = femu_config_event_mode(present, word, scaled);
+        if (mode == 255U) return cfg_fail(c, "%s%s %s", prefix, s->name, s->wrong);
+        *(uint8_t *)s->out = mode;
+        continue;
+      }
       uint8_t refusal = femu_config_word_refusal(word, s->strict_from, c->cfg->profile.kind == FEMU_PROFILE_STRICT);
       if (refusal == 2U) return cfg_fail(c, "%s%s \"%s\" requires the strict profile", prefix, s->name, w[word]);
       if (refusal == 1U && s->quote_unknown && kind == (uint32_t)FEMU_JSON_STRING) {
@@ -1669,7 +1677,7 @@ static bool read_functions(cfg_ctx_t *c, const femu_json_val_t *root) {
     if (manifest->u.str_val.len != 0U && !read_path(c, "functions.manifest", manifest, cfg->functions_manifest)) return false;
   }
   const femu_json_val_t *runner = member(f, "runner");
-  uint8_t event_mode = CFG_ABSENT;
+  uint8_t event_mode = 0U;
   bool isolation_given = false;
   if (!READ_SETTINGS(c, f, at,
                      {.name = "authBlockingToken", .type = CFG_SECOND, .words = {"emulated", "production", "production"},
@@ -1680,14 +1688,14 @@ static bool read_functions(cfg_ctx_t *c, const femu_json_val_t *root) {
       !READ_SETTINGS(c, f, at,
                      {.name = "unservedTriggers", .type = CFG_WORD, .words = {"refuse", "report", "report"},
                       .wrong = "must be \"refuse\" or \"report\"", .out = &unserved},
-                     {.name = "eventConcurrency", .type = CFG_WORD, .words = {"configured", "production", "serial"},
-                      .wrong = "must be configured, production or serial", .out = &event_mode},
+                     {.name = "eventConcurrency", .type = CFG_EVENT_MODE, .words = {"configured", "production", "serial"},
+                      .wrong = "must be configured, production, serial or scaled", .out = &event_mode},
                      {.name = "isolation", .type = CFG_SECOND, .words = {"codebase", "function", "function"},
                       .wrong = "must be \"codebase\" or \"function\"", .out = &p->functions_isolation_function,
                       .given = &isolation_given, .option = CFG_OPTION(FEMU_DEVDEF_FUNCTIONS_ISOLATION)})) {
     return false;
   }
-  if (event_mode != CFG_ABSENT) cfg->functions_event_mode = event_mode == 0U ? 3U : event_mode;
+  cfg->functions_event_mode = event_mode;
   if (unserved == 1U) p->functions_report_unserved = true;
   if (femu_config_runner_conflict(runner != NULL, isolation_given, p->functions_isolation_function)) {
     return cfg_fail(c, "functions.isolation \"function\" cannot be combined with functions.runner: "

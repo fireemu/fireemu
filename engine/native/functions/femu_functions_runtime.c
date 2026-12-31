@@ -442,6 +442,8 @@ struct femu_fn_runtime {
   size_t task_tombstone_bytes;
   bool task_tombstone_failed;
   bool warned_concurrency;
+  bool warned_event_reserve;
+  bool warned_event_secret;
 
   /* Supervised Node.js worker child & non-blocking stdio pipes */
   pid_t worker_pid;

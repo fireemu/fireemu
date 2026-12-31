@@ -17,6 +17,13 @@ const MAX_FRAME=16*1024*1024;
 const source=`
 const fs=require('node:fs');
 const held=[];
+const poll=setInterval(()=>{
+  if(fs.existsSync(__dirname+'/release')){
+    clearInterval(poll);
+    for(const item of held.splice(0))item.resolve();
+  }
+},25);
+poll.unref();
 const task=async data=>{
   fs.appendFileSync(__dirname+'/calls.jsonl',JSON.stringify({tag:data.tag,action:data.action})+'\\n');
   if(data.action==='hold')await new Promise(resolve=>held.push({resolve,data}));
@@ -96,7 +103,7 @@ async function start(t,{secrets=false}={}) {
     await rm(dir,{recursive:true,force:true});
   });
   await wait(()=>messages.find(x=>x.type==='hello'),'hello');
-  return {child,messages,calls,wait,exited,get result(){return result;},get stderr(){return stderr;},
+  return {release:()=>writeFile(join(dir,"release"),""),child,messages,calls,wait,exited,get result(){return result;},get stderr(){return stderr;},
     get trailing(){return buffer.length;},get issue(){return issue;},
     send(msg){child.stdin.write(frame(msg),()=>{});},
     write(raw){return new Promise((resolve,reject)=>child.stdin.write(raw,e=>e?reject(e):resolve()));}};
@@ -135,15 +142,18 @@ test('real 30-second policy: stalled header and slow body expire; idle/invoked r
     idle.child.stdin.end();assert.equal((await idle.exited()).code,0);
   });
 
-test('4,096 pending callbacks are admitted; 4,097th is retired before callback entry',
+test('4,096 pending callbacks are admitted; 4,097th is refused before callback entry',
   {timeout:HARD_BACKSTOP_MS},async t=>{
     const f=await start(t);
     const chunks=Array.from({length:MAX_COUNT+1},(_,i)=>frame(invoke(String(i),{action:'hold',tag:i})));
     f.child.stdin.write(Buffer.concat(chunks),()=>{});
-    assert.equal((await f.exited()).code,2);assert.match(f.stderr,/active invocation count/);
+    await f.wait(()=>f.messages.some(x=>x.type==='result'),'capacity result');
+    assert.deepEqual(f.messages.filter(x=>x.type==='result'),[
+      {type:'result',invocationId:String(MAX_COUNT),ok:false,error:'active invocation count'}
+    ]);
     const calls=await f.calls();assert.equal(calls.length,MAX_COUNT);
     assert.deepEqual(calls.map(x=>x.tag),Array.from({length:MAX_COUNT},(_,i)=>i));
-    assert.equal(f.messages.some(x=>x.type==='result'),false);
+    assert.equal(f.result,null);
   });
 
 test('callbacks waiting in the secret environment queue are also counted',
@@ -153,23 +163,37 @@ test('callbacks waiting in the secret environment queue are also counted',
     await f.wait(async()=>(await f.calls()).length===1,'first secret callback');
     const queued=Array.from({length:MAX_COUNT},(_,i)=>frame(invoke(`queued-${i}`,{tag:i})));
     f.child.stdin.write(Buffer.concat(queued),()=>{});
-    assert.equal((await f.exited()).code,2);assert.match(f.stderr,/active invocation count/);
+    await f.wait(()=>f.messages.some(x=>x.type==='result'),'capacity result');
+    assert.deepEqual(f.messages.filter(x=>x.type==='result'),[
+      {type:'result',invocationId:`queued-${MAX_COUNT-1}`,ok:false,error:'active invocation count'}
+    ]);
     assert.deepEqual(await f.calls(),[{tag:'first',action:'hold'}]);
-    assert.equal(f.messages.some(x=>x.type==='result'),false);
+    assert.equal(f.result,null);
+    // A duplicate at capacity must still close admission.
+    f.send(invoke('first'));
+    assert.equal((await f.exited()).code,2);
+    assert.match(f.stderr,/duplicate active invocation/);
   });
 
-test('64 MiB of actual pending payload bytes fits; the next small frame is not dispatched',
+test('256 MiB of actual pending payload bytes fits; the next small frame is not dispatched',
   {timeout:HARD_BACKSTOP_MS},async t=>{
     const f=await start(t);
-    for(let i=0;i<4;i++){
+    for(let i=0;i<16;i++){
       await f.write(exactFrame(`large-${i}`,MAX_FRAME));
       await f.wait(async()=>(await f.calls()).length===i+1,'large frame admitted');
       assert.equal(f.result,null);
     }
     // Still below the count cap. Actual header/body length defeats payloadBytes:1.
     f.send(invoke('overflow',{tag:'overflow'},{payloadBytes:1}));
-    assert.equal((await f.exited()).code,2);assert.match(f.stderr,/active invocation bytes/);
-    assert.equal((await f.calls()).length,4);assert.equal(f.messages.some(x=>x.type==='result'),false);
+    await f.wait(()=>f.messages.some(x=>x.type==='result'),'capacity result');
+    assert.deepEqual(f.messages.filter(x=>x.type==='result'),[
+      {type:'result',invocationId:'overflow',ok:false,error:'active invocation bytes'}
+    ]);
+    assert.equal((await f.calls()).length,16);assert.equal(f.result,null);
+    await f.release();
+    await f.wait(()=>f.messages.filter(x=>x.type==='result'&&x.ok).length===16,'complete all leases');
+    f.send(invoke('again'));
+    await f.wait(()=>f.messages.some(x=>x.invocationId==='again'&&x.ok),'admit after release');
   });
 
 for(const action of ['normal','throw']) {

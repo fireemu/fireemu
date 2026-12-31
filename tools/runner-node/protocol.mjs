@@ -10,7 +10,8 @@ export const MAX_FRAME_BYTES = 16 * 1024 * 1024;
 // Local pipe safety policies, not Firebase invocation deadlines or quotas.
 export const MAX_INPUT_FRAME_WAIT_MS = 30_000;
 export const MAX_ACTIVE_INVOCATIONS = 4096;
-export const MAX_ACTIVE_INVOCATION_BYTES = 64 * 1024 * 1024;
+export const MAX_ACTIVE_INVOCATION_BYTES = 268435456;
+export class InvocationCapacityError extends Error {}
 const MAX_HEADER_BYTES = String(MAX_FRAME_BYTES).length;
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
@@ -239,8 +240,8 @@ export class InvocationBudget {
     if (!text(id) || !Number.isSafeInteger(payloadBytes) || payloadBytes < 1 ||
         payloadBytes > MAX_FRAME_BYTES) this.#fail('invocation accounting');
     if (this.#active.has(id)) this.#fail('duplicate active invocation');
-    if (this.#active.size >= this.#maxCount) this.#fail('active invocation count');
-    if (this.#bytes + payloadBytes > this.#maxBytes) this.#fail('active invocation bytes');
+    if (this.#active.size >= this.#maxCount) throw new InvocationCapacityError('active invocation count');
+    if (this.#bytes + payloadBytes > this.#maxBytes) throw new InvocationCapacityError('active invocation bytes');
     const ticket = { payloadBytes };
     this.#active.set(id, ticket);
     this.#bytes += payloadBytes;

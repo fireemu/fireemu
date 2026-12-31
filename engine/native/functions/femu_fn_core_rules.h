@@ -2048,4 +2048,23 @@ typedef struct {
   femu_fn_pattern_seg_t segs[FEMU_FN_MAX_PATTERN_SEGS];
 } femu_fn_pattern_t;
 
+static inline uint32_t femu_fn_max_instances(
+    bool integer, int64_t value)
+  _ensures(return ==
+    (!integer || value <= 0 ? 0 :
+     value > 4294967295LL ? 4294967295LL : value))
+{
+  if (!integer || value <= 0) return 0U;
+  if (value > 4294967295LL) return UINT32_MAX;
+  return (uint32_t)value;
+}
+
+static inline bool femu_fn_max_instances_refused(
+    bool configured, bool present, bool integer, int64_t value)
+  _ensures(return ==
+    (configured && present && (!integer || value < 0)))
+{
+  return configured && present && (!integer || value < 0);
+}
+
 #endif

@@ -30,7 +30,7 @@ import { boundLogMessage, createInvocationLogger } from "./log-context.mjs";
 import { invokeTask } from "./task-dispatch.mjs";
 import { installTaskAuthEnvironment, runWithTaskAuth, takeTaskIdentityMarker } from "./task-auth.mjs";
 import { invocationFailure } from "./invocation-error.mjs";
-import { InvocationBudget, readFrames } from "./protocol.mjs";
+import { InvocationBudget, InvocationCapacityError, readFrames } from "./protocol.mjs";
 import { deliverSchedule, v1ScheduleContext } from "./schedule-delivery.mjs";
 import { collectFunctions, exportNamespace } from "./discovery.mjs";
 import { validateCodebaseParams, resolveWhenDeclared } from "./params.mjs";
@@ -998,6 +998,7 @@ function describe(name, fn, instrumentation) {
     name,
     entryPoint: name,
     generation: platform === "gcfv2" ? 2 : 1,
+    eventConcurrency: 1,
   };
   if (resolvedBoolean(ep?.omit, "omit") === true) return { ...base, omitted: true };
   if (ep && Object.keys(ep).length > 0 && platform !== "gcfv1" && platform !== "gcfv2") {
@@ -1049,6 +1050,14 @@ function describe(name, fn, instrumentation) {
     if (timeout !== undefined && timeout > 0) base.timeoutSeconds = timeout;
     const concurrency = resolvedNonNegativeInteger(ep.concurrency, "concurrency");
     if (concurrency !== undefined) base.concurrency = concurrency;
+    const cpu = deployment?.cpu;
+    const full = cpu === undefined || (cpu === "gcf_gen1"
+      ? deployment.availableMemoryMb >= 2048 : Number(cpu) >= 1);
+    if (concurrency >= 1 && concurrency <= 1000) {
+      if (!full && concurrency > 1) throw new Error("concurrency requires at least one CPU");
+      base.configuredConcurrency = concurrency;
+    }
+    base.eventConcurrency = base.configuredConcurrency ?? (full ? 80 : 1);
     if (ep.taskQueueTrigger) return describeTaskQueue(base, ep.taskQueueTrigger);
     if (ep.httpsTrigger) {
       const invoker = resolvedOption(ep.httpsTrigger.invoker, "invoker");
@@ -1167,6 +1176,8 @@ function describe(name, fn, instrumentation) {
   }
   const t = fn.__trigger;
   if (t) {
+    const maxInstances = resolvedNonNegativeInteger(t.maxInstances, "maxInstances", { treatNonFiniteAsUnset: true });
+    if (maxInstances !== undefined) base.platformOptions = { maxInstances };
     if (t.timeout) base.timeoutSeconds = Number(String(t.timeout).replace(/s$/, "")) || undefined;
     if (t.regions?.length) setRegions(base, [...new Set(t.regions)]);
     if (t.taskQueueTrigger) return describeTaskQueue(base, t.taskQueueTrigger);
@@ -1867,9 +1878,14 @@ async function main() {
         process.exit(2);
       }
       // Includes callbacks waiting for secret/debugger environment selection.
-      // Retire on overflow; never report an unexecuted request as successful or
-      // retry uncertain in-flight side effects inside this runner.
-      const release = activeInvocations.reserve(msg.invocationId, payloadBytes);
+      let release;
+      try {
+        release = activeInvocations.reserve(msg.invocationId, payloadBytes);
+      } catch (error) {
+        if (!(error instanceof InvocationCapacityError)) throw error;
+        send({ type: "result", invocationId: msg.invocationId, ok: false, error: error.message });
+        return;
+      }
       invoke(functions, manifest, msg, httpPort)
         .then(status => send({ type: "result", invocationId: msg.invocationId, ok: true,
           taskStatus: msg.trigger === "tasks" ? status : undefined }))

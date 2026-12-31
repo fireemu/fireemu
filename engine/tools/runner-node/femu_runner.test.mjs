@@ -695,3 +695,37 @@ test("standalone schedules receive the original data without an SDK wrapper", as
     }
   });
 });
+
+test("event capacity keeps explicit concurrency separate", async () => {
+  await withRunner(`exports.work=()=>{};
+    exports.work.__endpoint={platform:"gcfv2",httpsTrigger:{},concurrency:6,maxInstances:3};`, manifest => {
+    const [work] = manifest.functions;
+    assert.equal(work.eventConcurrency, 6);
+    assert.equal(work.configuredConcurrency, 6);
+    assert.equal(work.platformOptions.maxInstances, 3);
+  });
+});
+
+test("maxInstances resolves once per descriptor and ignores unsupported values", async () => {
+  await withRunner(`
+    class ResetValue { toJSON(){return null} }
+    const values = [null,new ResetValue(),-1,NaN,2**53,Promise.reject(Error("async")),0];
+    for (const [i,maxInstances] of values.entries()) {
+      const fn = exports["skip"+i] = ()=>{};
+      fn.__endpoint = {platform:"gcfv2",httpsTrigger:{},maxInstances};
+    }
+    for (const key of ["__endpoint","__trigger","__femuTrigger"]) {
+      const fn = exports[key.slice(2)] = ()=>{};
+      let reads=0, access=0, calls=0;
+      fn[key] = {platform:"gcfv2",httpsTrigger:{},trigger:{type:"http"},
+        get maxInstances(){if(++reads>1) throw Error("read twice");
+          return {get value(){
+            if(++access>1) throw Error("value getter read twice");
+            return function(){if(++calls>1) throw Error("called twice");return 3;};
+          }};}};
+    }`, manifest => {
+    const byName = Object.fromEntries(manifest.functions.map(f=>[f.name,f.platformOptions?.maxInstances]));
+    for (const name of ["endpoint","trigger","femuTrigger"]) assert.equal(byName[name],3);
+    for (let i=0;i<7;i++) assert.equal(byName["skip"+i],i===6 ? 0 : undefined);
+  });
+});

@@ -8,6 +8,10 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+- Added opt-in `functions.eventConcurrency = "scaled"` for background events. The dispatcher multiplies per-instance concurrency by `maxInstances` within the global event budget. Existing modes keep their limits.
+- Raised the Node IPC invocation budget to 256 MiB. Capacity errors fail only the excess invocation.
+- Fixed missing effective and declared event concurrency in Node runner discovery.
+
 ## [1.6.1] - 2026-12-31
 
 ### Fixed

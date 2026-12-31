@@ -250,6 +250,10 @@ Unter Windows werden Neuladungs-Snapshots mit einer geschützten DACL erstellt, 
 
 Setzen Sie `functions.eventConcurrency` auf `"configured"`, um die deklarierte Nebenläufigkeit jeder Funktion einzuhalten und nicht deklarierte Funktionen einzeln nacheinander auszuführen; dies ist der Standard. Mit `"production"` (Standard unter `productionExact`) erlauben nicht deklarierte Funktionen bis zu 80 gleichzeitige Events auf einer vollen CPU und eines auf einer anteiligen CPU. Verwenden Sie `"serial"`, um reguläre Events funktionsübergreifend in FIFO-Reihenfolge auszuführen. Zeitpläne mit aktivierter Überlappung folgen ihrer eigenen Richtlinie.
 
+Mit `"scaled"` simuliert ein Prozess mehrere Instanzen. Das Ereignislimit entspricht der Parallelität pro Instanz mal `maxInstances`. Bei null oder fehlender Angabe verwendet fireemu für die Simulation 20 für Gen2 und 3000 für Gen1. Bei `functions.maxGlobalConcurrency = 80` bleiben 60 Plätze für normale Ereignisse. Mit `concurrency: 1` und `maxInstances: 100` erlaubt `"production"` ein Ereignis und `"scaled"` bis zu 60. HTTP und Cloud Tasks behalten ihre Grenzen.
+
+Auch bei `isolation = "function"` teilen die Instanzen derselben Funktion globale Modulvariablen, die Node-Ereignisschleife, CPU und Speicher. Ein Prozessabsturz betrifft alle. Eigene Worker pro Instanz erfordern einen anderen Entwurf. Starten Sie nach Manifeständerungen neu. Wenn ein Handler synchron auf ein anderes Ereignis wartet, kann er dessen letzten Platz belegen. Senken Sie `maxInstances` des Aufrufers, erhöhen Sie `functions.maxGlobalConcurrency` oder vermeiden Sie synchrones Warten.
+
 Wenn `functions.maxGlobalConcurrency` mindestens 2 beträgt, reserviert der Emulator ein Viertel der Slots (abgerundet, mindestens einen) für HTTP und Task-Queues. Pub/Sub-Nachrichten mit demselben nicht leeren `orderingKey` warten auf frühere Versuche derselben Funktion, einschließlich Wiederholungen und nach Zeitüberschreitung noch laufender Versuche.
 
 ## Prozessisolation (`functions.isolation`)

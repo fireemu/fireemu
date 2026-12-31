@@ -1,10 +1,22 @@
-mode	limit	cpu
-configured	unset	full
-configured	six	full
-production	unset	fractional
-serial	unset	full
-configured	one	fractional
-production	one	full
-production	six	full
-serial	one	fractional
-serial	six	full
+mode	limit	cpu	instances
+configured	unset	full	unset
+configured	six	full	unset
+production	unset	fractional	unset
+production	one	full	unset
+production	one	full	three
+configured	unset	full	three
+serial	six	full	three
+scaled	one	full	three
+scaled	six	full	three
+scaled	unset	full	one
+scaled	one	full	unset
+scaled	one	full	zero
+scaled	unset	fractional	three
+serial	one	fractional	unset
+serial	unset	fractional	one
+production	unset	fractional	zero
+serial	six	full	zero
+production	one	fractional	one
+configured	one	fractional	one
+configured	one	full	zero
+production	six	full	one

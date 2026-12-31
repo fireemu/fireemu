@@ -1153,6 +1153,15 @@ function isEndpointResetValue(value) {
 }
 
 // Ordinary events use effective per-instance concurrency. The HTTP instance limit is a separate policy.
+function instanceOptions(raw) {
+  if (isEndpointResetValue(raw)) return undefined;
+  const value = raw?.value;
+  const maxInstances = typeof value === "function" ? value.call(raw) : raw;
+  if (observeAsyncTaskOption(maxInstances) || !Number.isSafeInteger(maxInstances) || maxInstances < 0)
+    return undefined;
+  return { maxInstances };
+}
+
 function configuredFunctionConcurrency(options) {
   const concurrency = resolveVal(options.concurrency);
   if (!observeAsyncTaskOption(concurrency) &&
@@ -1201,6 +1210,7 @@ function describeFunction(name, entryPoint, fn) {
       name,
       entryPoint,
       generation: ft.generation === 1 ? 1 : 2,
+      platformOptions: instanceOptions(ft.maxInstances),
       eventConcurrency: functionEventConcurrency(ft, ft.generation === 1 ? 1 : 2, configuredConcurrency),
       configuredConcurrency,
       region: regions[0],
@@ -1228,6 +1238,7 @@ function describeFunction(name, entryPoint, fn) {
       generation,
       region: regions[0],
       regions,
+      platformOptions: instanceOptions(ep.maxInstances),
       eventConcurrency: functionEventConcurrency(ep, generation, configuredConcurrency),
       configuredConcurrency,
       ...(timeoutSec > 0 ? { timeoutSeconds: timeoutSec } : {}),
@@ -1376,6 +1387,7 @@ function describeFunction(name, entryPoint, fn) {
       generation: 1,
       region: regions[0],
       regions,
+      platformOptions: instanceOptions(tr.maxInstances),
       eventConcurrency: functionEventConcurrency(tr, 1, configuredFunctionConcurrency(tr)),
       ...(timeoutSec > 0 ? { timeoutSeconds: timeoutSec } : {}),
     };

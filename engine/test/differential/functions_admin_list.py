@@ -188,6 +188,14 @@ exports.aCallable = onCall(() => "ok");
             assert (actual[0]["concurrency"], actual[0]["configuredConcurrency"]) == (80, None)
             assert (actual[1]["concurrency"], actual[1]["configuredConcurrency"]) == (3, 3)
             assert actual[1]["region"] == "asia-northeast1" and actual[1]["timeoutSeconds"] == 29
+            path = directory / "manifest.json"
+            scaled = json.loads(path.read_text())
+            scaled["functions"][1]["platformOptions"] = {"maxInstances": 3}
+            path.write_text(json.dumps(scaled))
+            scaled_dir = directory.parent / "c-instances"
+            scaled_dir.mkdir()
+            response, = inventory(native, directory, scaled_dir, False, enqueue=False)
+            assert response[1]["functions"] == [actual[0], dict(actual[1], maxInstances=3)]
             print(json.dumps({"profile": profile, "phase": "configured-manifest",
                               "inventory": actual}), flush=True)
 

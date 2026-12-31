@@ -13,6 +13,29 @@ from urllib.request import urlopen
 from cli_toml_number import outcome
 from functions_retry_idle import PROJECT, SESSION, call, sample, wait_for
 
+# mode, declared concurrency, maxInstances, CPU, expected simultaneous entries
+CAPACITY = {
+    "prodDefault": ("production", 1, None, 1, 1),
+    "prodOne": ("production", 1, 1, 1, 1),
+    "prodThree": ("production", 1, 3, 1, 1),
+    "scaledThree": ("scaled", 1, 3, 1, 3),
+    "scaledSix": ("scaled", 6, 3, 1, 18),
+    "scaledSmall": ("scaled", None, 5, .5, 5),
+    "scaledFirst": ("scaled", None, 2, None, 2),
+    "scaledDefault": ("scaled", 1, None, 1, 20),
+    "scaledZero": ("scaled", 1, 0, 1, 20),
+    "scaledReserve": ("scaled", 1, 100, 1, 60),
+    "scaledHundred": ("scaled", 1, 100, 1, 100),
+    "watchShrink": ("scaled", 1, 3, 1, 3),
+    "reloadShrink": ("scaled", 1, 3, 1, 3),
+}
+
+for exact in (False, True):
+    for mode in (None, "configured", "production", "serial", "scaled"):
+        effective = mode or ("production" if exact else "configured")
+        limit = {"configured": 1, "production": 80, "serial": 1, "scaled": 3}[effective]
+        CAPACITY[f"profile{int(exact)}-{mode}"] = (mode, 1 if mode == "scaled" else None, 3, 1, limit)
+
 FIXTURE = r"""
 const {appendFileSync, existsSync} = require("node:fs");
 const wake = new Int32Array(new SharedArrayBuffer(4));
@@ -140,7 +163,52 @@ def observe(info, root, scenario):
         gauges = {item["id"]: item["current"] for item in service["gauges"]}
         return gauges["outbox.records"] == pending and gauges["invocations.running"] == 1
 
-    if scenario in ("codebase", "function"):
+    if scenario in CAPACITY:
+        expected = CAPACITY[scenario][-1]
+        total = max(6, expected + 1)
+        if scenario == "watchShrink":
+            # Warm the isolated worker before changing the source on disk.
+            publish("burst", 1)
+            idle()
+            assert seen("end") == ["burst0"]
+            events.write_text("")
+            source = root / "functions/index.cjs"
+            text = source.read_text()
+            assert '"maxInstances": 3' in text
+            source.write_text(text.replace('"maxInstances": 3', '"maxInstances": 1'))
+            wait_for(lambda: "trigger manifest changed" in (root / "daemon.log").read_text(), scenario)
+            assert "previous generation continues serving" in (root / "daemon.log").read_text()
+        publish("burst", total, "hold")
+        wait_for(lambda: len(seen("start")) >= expected, scenario)
+        time.sleep(.2)
+        assert len(seen("start")) == expected, rows()
+        if scenario == "reloadShrink":
+            (root / "reload").touch()
+            wait_for(lambda: (root / "sent").exists(), scenario)
+            for i in range(2):
+                (root / f"burst{i}").touch()
+                wait("end", f"burst{i}")
+                time.sleep(.2)
+                assert len(seen("start")) == 3, rows()
+            (root / "burst2").touch()
+            wait("start", "burst3")
+            time.sleep(.2)
+            assert len(seen("start")) == 4, rows()
+        (root / "release").touch()
+        idle()
+        assert len(seen("end")) == total
+    elif scenario in ("implicitLate", "scaledLate"):
+        limit = 1 if scenario == "implicitLate" else 3
+        publish("burst", 1, "first")
+        wait("start", "burst0")
+        wait_for(late_only, scenario)
+        publish("burst", 4, "second")
+        expected = 2 if limit == 1 else 3
+        wait_for(lambda: len(seen("start")) >= expected, scenario)
+        time.sleep(.15)
+        assert len(seen("start")) == expected, rows()
+        (root / "release").touch()
+    elif scenario in ("codebase", "function"):
         for name in ("alpha", "beta", "gamma"):
             publish(name, 14, name)
         wait_for(lambda: len(seen("start")) >= 13, scenario)
@@ -472,23 +540,28 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / "settings.json"
         for exact in (False, True):
-            for value in (None, "configured", "production", "serial", "invalid"):
+            for value in (None, "configured", "production", "serial", "scaled", "invalid", "Scaled", 4, True):
                 key = "functions.eventConcurrency"
                 functions = {"eventConcurrency": value} if value else {}
                 path.write_text(json.dumps({"schemaVersion": 1, "profile": "strict", "productionExact": exact,
                                             "functions": functions}))
                 code, rows, error = outcome(Path(sys.argv[1]).resolve(), path, key)
-                if value == "invalid":
+                if value in ("invalid", "Scaled", 4, True):
                     assert code != 0
                 else:
                     assert code == 0, error
                     assert json.loads(rows)[0]["value"] == (value or ("production" if exact else "configured")), rows
     matrix = ("serial:beta:secretLate", "configured:beta:gamma", "configured:secret:secretLate", "serial:secret:gamma")
-    for scenario in sys.argv[2:] or (*matrix, "parallelQueue", "serialTasks", "serialHttp", "asyncSlot", "secretFair", "asyncTimeout", "retryEpoch", "reloadRunning", "reloadLate", "codebase", "function", "configured", "production", "serial", "reserve", "fair",
+    for case in sys.argv[2:] or (*CAPACITY, "implicitLate", "scaledLate", "scaled-ordered", "scaled-secret",
+                                      "scaled-parallelQueue", "index-scaledThree", *matrix, "index-configured",
+                                      "index-production", "index-serial", "parallelQueue", "serialTasks", "serialHttp",
+                                      "asyncSlot", "secretFair", "asyncTimeout", "retryEpoch", "reloadRunning",
+                                      "reloadLate", "codebase", "function", "configured", "production", "serial", "reserve", "fair",
                                       "ordered", "retry", "late", "secret", "declaredOnly", "reserve2", "reserve3", "taskFair",
                                       "duplicate", "serialLate", "secretLate", "privateTask", "taskBlocksSecret", "secretTaskWaits",
                                       "eventWriter", "taskWriter", "httpBusy", "httpSecret", "lateTask",
                                       "limitedWriter", "futureWriter"):
+        scenario = case.removeprefix("index-").removeprefix("scaled-")
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             sdk = root / "empty"
@@ -502,7 +575,34 @@ if __name__ == "__main__":
                 options["eventConcurrency"] = "serial"
             if ":" in scenario:
                 options["eventConcurrency"] = scenario.split(":")[0]
-            runner = None
+            runner = Path(__file__).resolve().parents[3] / "tools/runner-node/index.mjs" if case.startswith("index-") else None
+            fixture = FIXTURE
+            if case.startswith("scaled-"):
+                options["eventConcurrency"] = "scaled"
+            if scenario in CAPACITY or scenario in ("implicitLate", "scaledLate"):
+                mode, declared, instances, cpu, _ = CAPACITY.get(scenario,
+                    ("configured", None, None, 1, 1) if scenario == "implicitLate" else ("scaled", 1, 3, 1, 3))
+                if mode is not None:
+                    options["eventConcurrency"] = mode
+                if scenario == "scaledHundred" or scenario.startswith("profile"):
+                    options["maxGlobalConcurrency"] = 134
+                descriptor = {"platform":"gcfv2", "concurrency":declared, "cpu":cpu, "maxInstances":instances,
+                              "timeoutSeconds":1 if scenario.endswith("Late") else 60,
+                              "eventTrigger":{"eventType":"google.cloud.pubsub.topic.v1.messagePublished",
+                                              "eventFilters":{"topic":"burst"}}}
+                key = "__endpoint"
+                if scenario == "scaledFirst":
+                    key = "__femuTrigger"
+                    descriptor = {"generation":1, "maxInstances":2, "trigger":{"type":"pubsub","topic":"burst"}}
+                fixture += """
+exports.burst = async event => {
+    const {id,barrier} = (event.data?.message ?? event).attributes;
+    mark("start",id);
+    while (!existsSync(state+"/"+id) && !existsSync(state+"/"+barrier) && !existsSync(state+"/release"))
+        await Atomics.waitAsync(wake, 0, 0, 10).value;
+    mark("end",id);
+};
+""" + "exports.burst." + key + "=" + json.dumps({k:v for k,v in descriptor.items() if v is not None}) + ";"
             if scenario.startswith("reload"):
                 # Send a second manifest on the same IPC channel while the original handler remains live.
                 runner = root / "reload.mjs"
@@ -516,6 +616,11 @@ process.stdout.write = frame => {
             if (!existsSync(new URL("reload", import.meta.url))) return;
             clearInterval(timer);
             for (const fn of msg.manifest.functions) delete fn.secrets;
+            const burst = msg.manifest.functions.find(fn=>fn.name==="burst");
+            if (burst) {
+                burst.platformOptions.maxInstances = 1;
+                msg.manifest.functions.reverse();
+            }
             const json = JSON.stringify(msg);
             send(Buffer.byteLength(json) + "\n" + json);
             writeFileSync(new URL("sent", import.meta.url), "");
@@ -525,16 +630,21 @@ process.stdout.write = frame => {
 };
 ''' + f"await import({json.dumps(original.as_uri())});")
             try:
-                sample(Path(sys.argv[1]).resolve(), False, sdk, root, "emulator", scenario, FIXTURE, observe,
-                       isolation="function" if scenario == "function" else "codebase", event_options=options,
+                sample(Path(sys.argv[1]).resolve(), False, sdk, root,
+                       "strict" if scenario.startswith("profile") else "emulator", scenario, fixture, observe,
+                       exact=scenario.startswith("profile1"),
+                       isolation="function" if scenario in ("function", "watchShrink") else "codebase", event_options=options,
                        runner=runner, clock={"tasks": "real"} if scenario == "retryEpoch" else None,
-                       local_secrets="UNRELATED=fixture\n" if runner or scenario in matrix or scenario == "retryEpoch" else
+                       local_secrets="UNRELATED=fixture\n" if scenario.startswith("reload") or scenario in matrix or scenario == "retryEpoch" else
                        "PRIVATE_VALUE=fixture\n" if scenario in ("asyncTimeout", "secretFair", "serialTasks", "serialHttp",
                            "secret", "secretLate", "privateTask", "taskBlocksSecret", "secretTaskWaits",
                            "eventWriter", "taskWriter", "httpBusy", "httpSecret", "lateTask", "limitedWriter", "futureWriter") else None)
+                log = (root / "daemon.log").read_text()
+                assert log.count("is waiting for an event slot") == int(case == "scaledReserve"), log
+                assert log.count("is waiting for exclusive secret access") == int(case == "scaled-secret"), log
             except Exception:
                 for name in ("events", "daemon.log"):
                     if (root / name).exists():
                         print((root / name).read_text()[-2000:], file=sys.stderr)
                 raise
-            print(scenario, "ok", flush=True)
+            print(case, "ok", flush=True)

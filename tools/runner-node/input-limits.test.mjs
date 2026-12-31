@@ -180,7 +180,7 @@ test('a late data event cannot race a delayed stream timer into dispatch', async
 test('receiver default policies are fixed, positive local limits', () => {
   assert.equal(MAX_INPUT_FRAME_WAIT_MS,30_000);
   assert.equal(MAX_ACTIVE_INVOCATIONS,4096);
-  assert.equal(MAX_ACTIVE_INVOCATION_BYTES,64*1024*1024);
+  assert.equal(MAX_ACTIVE_INVOCATION_BYTES,256*1024*1024);
 });
 
 for (const name of ['maxCount','maxBytes']) for(const bad of [0,-1,1.5,NaN,Infinity,'1',true,null,Number.MAX_SAFE_INTEGER]) {
@@ -200,20 +200,20 @@ for (const size of [0,-1,1.5,NaN,Infinity,'1',true,MAX_FRAME_BYTES+1]) {
   });
 }
 
-test('exact count limit succeeds; next request is not admitted; release cannot clear a failure', () => {
+test('exact count limit succeeds; next request is not admitted; release restores room', () => {
   const b=new InvocationBudget({maxCount:2});const a=b.reserve('a',1),c=b.reserve('c',2);
   assert.deepEqual(b.state,{count:2,payloadBytes:3,failed:false});
   assert.throws(()=>b.reserve('extra',1),/active invocation count/);
-  assert.deepEqual(b.state,{count:2,payloadBytes:3,failed:true});
-  a();c();assert.deepEqual(b.state,{count:0,payloadBytes:0,failed:true});
-  assert.throws(()=>b.reserve('new',1),/closed/);
+  assert.deepEqual(b.state,{count:2,payloadBytes:3,failed:false});
+  a();c();assert.deepEqual(b.state,{count:0,payloadBytes:0,failed:false});
+  b.reserve('new',1)();
 });
 
 test('exact byte cap succeeds and one byte over does not leak an extra admission', () => {
   const b=new InvocationBudget({maxBytes:10});b.reserve('a',4);b.reserve('b',6);
   assert.deepEqual(b.state,{count:2,payloadBytes:10,failed:false});
   assert.throws(()=>b.reserve('c',1),/active invocation bytes/);
-  assert.deepEqual(b.state,{count:2,payloadBytes:10,failed:true});
+  assert.deepEqual(b.state,{count:2,payloadBytes:10,failed:false});
 });
 
 test('release is idempotent and an old lease cannot release a reused ID', () => {
@@ -224,7 +224,7 @@ test('release is idempotent and an old lease cannot release a reused ID', () => 
 });
 
 test('duplicate IDs fail closed without replacing or doubling their original charge', () => {
-  const b=new InvocationBudget();const release=b.reserve('same',10);
+  const b=new InvocationBudget({maxCount:1,maxBytes:10});const release=b.reserve('same',10);
   assert.throws(()=>b.reserve('same',20),/duplicate active invocation/);
   assert.deepEqual(b.state,{count:1,payloadBytes:10,failed:true});release();
   assert.deepEqual(b.state,{count:0,payloadBytes:0,failed:true});
@@ -245,7 +245,7 @@ test('state is a detached immutable count-only snapshot', () => {
 
 test('maximum frame length is valid and active bytes count the full frame body', () => {
   const b=new InvocationBudget();const leases=[];
-  for(let i=0;i<4;i++)leases.push(b.reserve(String(i),MAX_FRAME_BYTES));
+  for(let i=0;i<16;i++)leases.push(b.reserve(String(i),MAX_FRAME_BYTES));
   assert.equal(b.state.payloadBytes,MAX_ACTIVE_INVOCATION_BYTES);
   leases[2]();leases[2]=b.reserve('replacement',MAX_FRAME_BYTES);
   for(const done of leases)done();assert.equal(b.state.payloadBytes,0);
