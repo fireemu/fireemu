@@ -1118,6 +1118,9 @@ schedule_tlc_violation NamedListen clear Isolation
 schedule_tlc_violation NamedListen stale Resumable
 schedule_tlc SuiteImport "$TLC_WORKERS_LIGHT"
 schedule_tlc RemoteConfig "$TLC_WORKERS_LIGHT"
+schedule_tlc RemoteConfigSeed "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation RemoteConfigSeed notify SilentSeed
+schedule_tlc_violation RemoteConfigSeed reset_notify SilentSeed
 schedule_tlc PictReceiptPublication "$TLC_WORKERS_LIGHT"
 schedule_tlc PortLock "$TLC_WORKERS_LIGHT"
 schedule_tlc PalBatch "$TLC_WORKERS_LIGHT"

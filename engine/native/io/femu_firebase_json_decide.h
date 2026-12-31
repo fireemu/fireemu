@@ -7,6 +7,26 @@
 #include <stdint.h>
 #include "pal.h"
 
+/* Reject parent components at either end as well as between separators. */
+#define FBJ_BAD_REFERENCE(s,i,n) (s[i] == 92 || s[i] == 58 || (s[i] == 46 && (i == 0 || s[i-1] == 47) && n-i >= 2 && s[i+1] == 46 && (n-i == 2 || s[i+2] == 47)))
+static inline bool femu_fbj_relative_template(_array const uint8_t *s, size_t n)
+  _requires(n <= s._length)
+  _ensures(return == (n > 0 && s[0] != 47 && _forall(size_t j, j < n ==> !FBJ_BAD_REFERENCE(s,j,n))))
+{
+  if (!n || s[0] == 47U) return false;
+  size_t i = 0U;
+  while (i < n)
+    _invariant(i <= n && n <= s._length && n > 0 && s[0] != 47)
+    _invariant(_forall(size_t j, j < i ==> !FBJ_BAD_REFERENCE(s,j,n)))
+    _decreases(n - i)
+  {
+    if (FBJ_BAD_REFERENCE(s,i,n)) return false;
+    i++;
+  }
+  return true;
+}
+#undef FBJ_BAD_REFERENCE
+
 /* States: outside, string, escape, line, block opener, block, block star, closing slash. */
 static inline uint8_t femu_fbj_step(uint8_t state, uint8_t ch, uint8_t next)
   _requires(state <= 7)

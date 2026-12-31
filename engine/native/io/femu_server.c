@@ -2062,8 +2062,11 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
     /* The named sessions keep their documents (`Scope::AllExcept`): staged before anything changes. */
     femu_cow_btree_t fs_next;
     femu_btree_init(&fs_next);
-    if (!femu_session_scope_carry_named(&srv->services, FEMU_SESSION_TREE_FIRESTORE, &srv->store, &fs_next) ||
+    femu_rc_store_t *initial[2] = {0};
+    if (!femu_rc_copy(initial, srv->remote_initial) ||
+        !femu_session_scope_carry_named(&srv->services, FEMU_SESSION_TREE_FIRESTORE, &srv->store, &fs_next) ||
         !femu_services_reset_all(&srv->services)) {
+      femu_rc_clear(initial);
       femu_btree_destroy(&fs_next);
       send_http1_json(srv, c, 500U, "Internal Server Error", "{\"error\":{\"code\":500,\"status\":\"INTERNAL\"}}", ka);
       return;
@@ -2081,6 +2084,7 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
     femu_btree_adopt_fork(&srv->store, &fs_next);
     clear_fault_snapshots(srv);
     femu_rc_destroy(srv);
+    memcpy(srv->remote_config, initial, sizeof initial);
     srv->remote_generation++;
     rc_stream_abort_all(srv);
     femu_ps_port_reset_scope(srv, NULL);
@@ -7076,6 +7080,7 @@ void femu_server_destroy(femu_server_t *srv) {
   srv->world_appcheck_json = NULL;
   drop_pending_ready(srv);
   femu_rc_destroy(srv);
+  femu_rc_clear(srv->remote_initial);
   femu_ready_file_withdraw(&srv->ready_file);
   femu_ready_file_withdraw(&srv->hub_locator);
   release_fn_runtime(srv);
@@ -7194,7 +7199,8 @@ bool femu_server_init_world(femu_server_t *child, femu_server_t *parent, bool fu
     child->services.profile.auth_sessions = child->sessions;
     ok = femu_world_part(parent->sessions != NULL, child->sessions != NULL) != FEMU_WORLD_PART_MISSING;
   }
-  ok = ok && femu_rc_copy(child->remote_config, parent->remote_config) &&
+  ok = ok && femu_rc_copy(child->remote_initial, parent->remote_initial) &&
+       femu_rc_copy(child->remote_config, parent->remote_config) &&
        femu_host_policy_clone(&child->host_policy, &parent->host_policy) && init_appcheck(child, cfg);
   uint16_t configured[6U + FEMU_SERVER_MAX_PRODUCT_PORTS] = {0};
   /* Standalone callers may hand the child to a shard explicitly. Inline

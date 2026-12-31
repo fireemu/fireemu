@@ -76,7 +76,7 @@ native/services/femu_pipeline_exec.inc	fs_pipeline_evaluate	123
 native/services/femu_pipeline_exec.inc	fs_stage_problem	64
 native/services/femu_pipeline_grpc.inc	grpc_execute_pipeline	43
 native/services/femu_remote_config_http.c	native_payload	52
-native/services/femu_remote_config_http.c	strict_error	49
+native/services/femu_remote_config_http.c	strict_error	46
 native/services/femu_services.c	decode_pb_doc_entries	42
 native/services/femu_services.c	fs_json_value_problem_ex	60
 native/services/femu_services.c	json_to_value_depth	75

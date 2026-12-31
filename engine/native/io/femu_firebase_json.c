@@ -89,6 +89,21 @@ static bool fbj_path(fbj_ctx_t *c, const femu_json_val_t *v, const char *key, ch
   return true;
 }
 
+static bool fbj_remote_template(fbj_ctx_t *c, const femu_json_val_t *section) {
+  const femu_json_val_t *file = section && section->kind == FEMU_JSON_OBJECT ? fbj_member(section, "template") : NULL;
+  if (!file) {
+    if (section) fbj_note(c, "remoteconfig in firebase.json is not read by fireemu and is ignored");
+    return true;
+  }
+  if (!fbj_path(c, file, "remoteconfig.template", c->out->remote_template)) return false;
+  femu_slice_t path = file->u.str_val;
+  if (!femu_fbj_relative_template(path.ptr, path.len))
+    return fbj_fail(c, "firebase.json: remoteconfig.template must be a relative path without '..' components");
+  /* The joined relative path already fit in a buffer of the same size. */
+  strcpy(c->out->remote_base, c->base_dir);
+  return true;
+}
+
 #define FBJ_UNKNOWN() do { \
   int width = (int)(key.len > 200U ? 200U : key.len); \
   if (c->out->strict_keys) return fbj_fail(c, "firebase.json: unknown key %s.%.*s", label, width, (const char *)key.ptr); \
@@ -1002,8 +1017,8 @@ bool femu_firebase_json_parse_selected(bool allow, femu_hosting_config_t *select
     char issue[1400];
     c.err = issue;
     c.err_cap = sizeof issue;
-    for (size_t part = 0; part < 6; ++part) {
-      static const char *const names[] = {"firestore", "storage", "database", "functions", "hosting", "emulators"};
+    static const char *const names[] = {"firestore", "storage", "database", "functions", "hosting", "emulators", "remoteconfig"};
+    for (size_t part = 0; part < sizeof names / sizeof *names; ++part) {
       const femu_json_val_t *section = fbj_member(&root, names[part]);
       issue[0] = 0;
       bool valid;
@@ -1013,7 +1028,8 @@ bool femu_firebase_json_parse_selected(bool allow, femu_hosting_config_t *select
         case 2: valid = fbj_database(&c, section); break;
         case 3: valid = fbj_functions(&c, section); break;
         case 4: valid = fbj_hosting(&c, &root, allow, selected); break;
-        default: valid = fbj_emulators(&c, section, allow); break;
+        case 5: valid = fbj_emulators(&c, section, allow); break;
+        default: valid = fbj_remote_template(&c, section); break;
       }
       if (valid) continue;
       size_t line = 1;
@@ -1041,25 +1057,25 @@ bool femu_firebase_json_parse_selected(bool allow, femu_hosting_config_t *select
     }
     for (size_t i = 0U; ok && i < root.u.object_val.count; i++) {
       femu_slice_t key = root.u.object_val.members[i].key;
-      if (femu_slice_eq(key, femu_slice_from_cstr("hosting")) || femu_slice_eq(key, femu_slice_from_cstr("firestore")) || femu_slice_eq(key, femu_slice_from_cstr("functions")) ||
-          femu_slice_eq(key, femu_slice_from_cstr("emulators")) || femu_slice_eq(key, femu_slice_from_cstr("storage")) || femu_slice_eq(key, femu_slice_from_cstr("database"))) {
-        continue;
-      }
+      bool handled = false;
+      for (size_t j = 0; j < sizeof names / sizeof *names; ++j)
+        handled |= femu_slice_eq(key, femu_slice_from_cstr(names[j]));
+      if (handled) continue;
       if (femu_slice_eq(key, femu_slice_from_cstr("extensions"))) {
         const femu_json_val_t *extensions = root.u.object_val.members[i].value;
         if (extensions->kind == FEMU_JSON_OBJECT && !extensions->u.object_val.count) continue;
         fbj_note(&c, "extensions in firebase.json are not started locally. Load the extension source with --functions <ext>/functions and put parameters in functions/.env");
         continue;
       }
-      static const char *const deployment[] = {"$schema", "auth", "remoteconfig", "remoteConfig", "dataconnect", "apphosting", "appdistribution", "flutter", "genkit"};
+      static const char *const deployment[] = {"$schema", "auth", "remoteConfig", "dataconnect", "apphosting", "appdistribution", "flutter", "genkit"};
       bool known = false;
       for (size_t j = 0; j < sizeof deployment / sizeof *deployment; ++j)
         known |= femu_slice_eq(key, femu_slice_from_cstr(deployment[j]));
       if (!known && out->strict_keys) {
-        ok = fbj_fail(&c, "firebase.json: unknown key %.*s", (int)(key.len > 200U ? 200U : key.len), (const char *)key.ptr);
+        ok = fbj_fail(&c, "firebase.json: unknown key %.*s", (int)femu_u64_min(key.len, 200U), (const char *)key.ptr);
         break;
       }
-      fbj_note(&c, "%.*s in firebase.json is not read by fireemu and is ignored", (int)(key.len > 200U ? 200U : key.len),
+      fbj_note(&c, "%.*s in firebase.json is not read by fireemu and is ignored", (int)femu_u64_min(key.len, 200U),
                (const char *)key.ptr);
     }
   }

@@ -85,6 +85,7 @@ typedef struct {
   femu_firebase_rtdb_entry_t rtdb[FEMU_RTDB_RULE_FILES];
   size_t storage_count;
   femu_firebase_storage_entry_t storage[FEMU_STORAGE_RULE_TARGETS];
+  char remote_template[FEMU_FIREBASE_JSON_MAX_PATH], remote_base[FEMU_FIREBASE_JSON_MAX_PATH];
   bool has_edition, enterprise, strict_keys;
   size_t database_count;
   /* 解析成功時の所有権は呼び出し側に移る。再利用前と終了時にfreeする。 */

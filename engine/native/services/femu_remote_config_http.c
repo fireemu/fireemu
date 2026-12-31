@@ -22,6 +22,7 @@
 #include "femu_rc_fields.h"
 #include "femu_rc_hex.h"
 #include "femu_rc_lex.h"
+#include "femu_rc_client.h"
 #include "femu_rc_lifecycle.h"
 #include "femu_rc_output.h"
 #include "femu_rc_payload.h"
@@ -550,7 +551,7 @@ static int decode(request_t *r, femu_json_val_t *input) {
     raw = femu_slice_from_bytes(buf,length);
 #endif
   }
-  if (femu_json_parse(raw,r->arena,input) && !(compressed && native_payload(raw,r->arena,input))) return 400;
+  if (femu_json_parse_preserve_number_kinds(raw,r->arena,input) && !(compressed && native_payload(raw,r->arena,input))) return 400;
   if (input->kind != FEMU_JSON_OBJECT) return 400;
   if (kind == RC_BODY_WEB) {
     femu_slice_t app = rc_text(rc_get(input, "app_id"));
@@ -568,7 +569,8 @@ typedef struct {
 
 static size_t tokenize(femu_slice_t s, token_t *tokens);
 
-static bool fetch(request_t *r, rc_json_t *doc, femu_slice_t project) {
+static bool fetch(request_t *r, femu_rc_version_t *head, femu_slice_t project) {
+  rc_json_t *doc = head ? &head->root : NULL;
   femu_json_val_t input;
   int decoded = decode(r,&input);
   if (decoded == 500) return internal(r);
@@ -583,14 +585,22 @@ static bool fetch(request_t *r, rc_json_t *doc, femu_slice_t project) {
   size_t nm = 0, n;
   femu_json_member_t *rows = flatten(r, doc, &n, true);
   if (!matched || !rows) return internal(r);
+  femu_rc_client_t client = {&input, signals, instance, r->arena, femu_rc_now(r->srv)};
   for (size_t i = 0; i < rc_count(conditions); i++) {
     rc_json_t *c = &conditions->u.array_val.items[i];
-    femu_slice_t expression = rc_text(rc_get(c, "expression"));
-    static atomic_bool noted = false;
-    if (!atomic_load(&noted) && tokenize(expression, NULL) == 1U && !atomic_exchange(&noted, true))
-      fprintf(stderr, "note: Remote Config client :fetch does not evaluate Server Template conditions such as version(...).\n");
-    if (femu_rc_matches(expression, signals, instance, r->arena))
-      matched[nm++] = rc_text(rc_get(c, "name"));
+    femu_slice_t expression = rc_text(rc_get(c, "expression")), name = rc_text(rc_get(c, "name"));
+    bool supported;
+    if (femu_rc_evaluate(expression, &client, &supported)) matched[nm++] = name;
+    else if (!supported && !atomic_exchange(&head->warned[i], true)) {
+      char label[129], detail[257];
+      size_t n = name.len < sizeof label ? name.len : sizeof label - 1;
+      size_t m = expression.len < sizeof detail ? expression.len : sizeof detail - 1;
+      for (size_t j = 0; j < n; ++j) label[j] = (char)femu_rc_note_byte(name.ptr[j]);
+      for (size_t j = 0; j < m; ++j) detail[j] = (char)femu_rc_note_byte(expression.ptr[j]);
+      label[n] = detail[m] = 0;
+      const char *hint = tokenize(expression, NULL) == 1U ? " (use a Server Template for version(...))" : "";
+      fprintf(stderr, "note: Remote Config client :fetch unsupported condition '%s' evaluates to false: %s%s\n", label, detail, hint);
+    }
   }
   femu_sbuf_t map = {.arena = r->arena};
   femu_sbuf_puts(&map, "{");
@@ -764,6 +774,45 @@ static void normalize(femu_rc_version_t *v) {
     /* The version owns the parser's mutable arena, and has not been published yet. */
     ((femu_json_val_t *)expression)->u.str_val = inner;
   }
+}
+
+/* Seed the immutable client history directly. Only REST writes enqueue Functions events. */
+static const char *strict_error(femu_server_t *srv, femu_arena_t *arena, bool server, rc_json_t *root,
+                                char *msg, size_t size, femu_slice_t *invalid_name);
+
+bool femu_rc_seed(femu_server_t *srv, femu_slice_t raw, char *err, size_t cap) {
+  femu_rc_store_t *store = femu_rc_get_store(srv, false);
+  femu_rc_version_t *v = calloc(1, sizeof *v);
+  const char *error = "Cannot initialize Remote Config";
+  char message[4096], field[128] = {0};
+  if (!store || store->head || !v || !femu_arena_init(&v->arena, 4096) ||
+      !(v->raw = femu_svc_arena_dup(&v->arena, raw)).ptr) goto fail;
+  error = "Invalid JSON template";
+  if (femu_json_parse(v->raw, &v->arena, &v->root)) goto fail;
+  error = femu_rc_validate_fields(v, message, sizeof message, field);
+  if (!error) error = femu_rc_validate(v, message, sizeof message);
+  if (error) goto fail;
+  femu_slice_t name = {0};
+  error = strict_error(srv, &srv->scratch_arena, false, &v->root, message, sizeof message, &name);
+  if (error) {
+    femu_format_bounded(err, cap, "Invalid condition '%.*s': %s", RC_FMT(name), error);
+    femu_rc_release(v);
+    return false;
+  }
+  normalize(v);
+  error = "Cannot initialize Remote Config history";
+  if (!femu_rc_next_version(store->head, false, &v->number)) goto fail;
+  v->generation = srv->remote_generation;
+  v->time = femu_rc_now(srv);
+  if (femu_format_rfc3339(v->time, true, v->timestamp, NULL)) goto fail;
+  femu_rc_append(store, v);
+  if (femu_rc_copy(srv->remote_initial, srv->remote_config)) return true;
+  store->versions[0] = NULL;
+  store->head = 0;
+fail:
+  femu_format_bounded(err, cap, "%s", error);
+  femu_rc_release(v);
+  return false;
 }
 
 /* With no output array, report a server-only call without allocating tokens or matching quoted text. */
@@ -947,20 +996,52 @@ static bool server_template(request_t *r, femu_rc_version_t *head) {
   return finish(r,&b);
 }
 
-static const char *strict_error(request_t *r, rc_json_t *root, char *msg, size_t size) {
-  if (r->srv->services.profile.kind != FEMU_PROFILE_STRICT) return NULL;
+/* Check each version/build atom even in a chain with opaque client predicates. */
+static const char *strict_version_atoms(femu_arena_t *arena, const token_t *t, size_t n, femu_slice_t name,
+                                        char *msg, size_t size) {
+  for (size_t i = 0; i < n; ++i) {
+    if (!TOK(i,"app") || !TOK(i+1,".") || (!TOK(i+2,"build") && !TOK(i+2,"version"))) continue;
+    if (i+3 < n && !TOK(i+3,".")) PARSE(i+3,"Was expecting: '.'");
+    if (i+6 < n && TOK(i+5,"(") && !TOK(i+6,"[")) PARSE(i+6,"Was expecting: '['");
+    size_t end = i + 5;
+    while (end < n && !TOK(end,")")) ++end;
+    bool supported = false;
+    if (end < n) {
+      femu_rc_client_t client = {.arena = arena};
+      femu_slice_t atom = femu_slice_from_bytes(t[i].text.ptr, (size_t)(t[end].text.ptr - t[i].text.ptr) + 1);
+      (void)femu_rc_evaluate(atom, &client, &supported);
+    }
+    if (!supported) {
+      if (TOK(i+4,"matches")) {
+        for (size_t j = i+7; j < end; j += 2) {
+          femu_slice_t pattern = t[j].text;
+          if (t[j].kind == 'q' && !femu_rc_groups(pattern.ptr, 0U, pattern.len, true))
+            ATOM("APP_VERSION","Invalid app version regex target value: %.*s",RC_FMT(pattern));
+        }
+      }
+      ATOM("APP_VERSION","Invalid app version or build condition.");
+    }
+    i = end;
+  }
+  return NULL;
+}
+
+static const char *strict_error(femu_server_t *srv, femu_arena_t *arena, bool server, rc_json_t *root,
+                                char *msg, size_t size, femu_slice_t *invalid_name) {
+  if (srv->services.profile.kind != FEMU_PROFILE_STRICT) return NULL;
   rc_json_t *conditions = rc_get(root,"conditions");
   for (size_t i = 0; i < rc_count(conditions); i++) {
     rc_json_t *c = &conditions->u.array_val.items[i];
     femu_slice_t name = rc_text(rc_get(c,"name")), s = rc_text(rc_get(c,"expression"));
+    if (invalid_name) *invalid_name = name;
     size_t slots = femu_rc_array_slots(s.len, 0U, SIZE_MAX / sizeof(token_t));
-    token_t *t = slots ? femu_arena_alloc(r->arena, slots * sizeof(*t)) : NULL;
+    token_t *t = slots ? femu_arena_alloc(arena, slots * sizeof(*t)) : NULL;
     if (!t) return "Out of memory";
     size_t n = tokenize(s,t);
     if (n == SIZE_MAX || !chain_valid(NULL,t,n)) ATOM("PERCENT","Invalid seeded percent condition.");
-    if (r->server) {
+    if (server) {
       if (femu_svc_find(s.ptr, 0U, s.len, 34U) < s.len || femu_svc_find(s.ptr, 0U, s.len, 92U) < s.len) continue;
-      femu_sbuf_t scratch = {.arena=r->arena};
+      femu_sbuf_t scratch = {.arena=arena};
       size_t sep = 0;
       while (sep < n && !TOK(sep,"||")) sep++;
       bool disjunction = sep < n && chain_valid(&scratch,t,sep) && chain_valid(&scratch,t+sep+1,n-sep-1);
@@ -976,6 +1057,8 @@ static const char *strict_error(request_t *r, rc_json_t *root, char *msg, size_t
       if (problem == RC_STRICT_FALSE) ATOM("ALWAYS_FALSE","ALWAYS_FALSE condition is not allowed here");
       continue;
     }
+    const char *version_error = strict_version_atoms(arena, t, n, name, msg, size);
+    if (version_error) return version_error;
     int depth = 0;
     size_t ors = 0;
     bool chain = false;
@@ -1001,10 +1084,6 @@ static const char *strict_error(request_t *r, rc_json_t *root, char *msg, size_t
         !TOK(0,"false") && !TOK(0,"percent") && !TOK(0,"dateTime"))
       return "[VALIDATION_ERROR]: at line 1, column 1. Was expecting one of: '(' '!' 'true' 'false' 'app' 'dateTime' 'device' 'percent' 'version'";
     if (TOK(0,"app") && TOK(1,".")) {
-      if (TOK(2,"build") || TOK(2,"version")) {
-        if (n == 5 && TOK(3,">=") && (t[4].kind == '#' || t[4].kind == 'q')) PARSE(3,"Was expecting: '.'");
-        if (n == 8 && TOK(3,".") && TOK(4,">=") && TOK(5,"(") && t[6].kind == 'q' && TOK(7,")")) PARSE(6,"Was expecting: '['");
-      }
       if (n == 7 && TOK(2,"firstOpenTimestamp") && TOK(3,">=") && TOK(4,"(") && t[5].kind == 'q' && TOK(6,")"))
         PARSE(3,"Was expecting one of: '<=' '>'");
       if (n == 8 && TOK(2,"customSignal") && TOK(3,"[") && t[4].kind == 'q' && TOK(5,"]") && TOK(6,">=") && t[7].kind == '#') {
@@ -1038,9 +1117,8 @@ static const char *strict_error(request_t *r, rc_json_t *root, char *msg, size_t
     }
     bool ids = TOK(0,"app") && TOK(1,".") && TOK(2,"firebaseInstallationId") && TOK(3,"in");
     bool countries = TOK(0,"device") && TOK(1,".") && TOK(2,"country") && TOK(3,"in");
-    bool regex = TOK(0,"app") && TOK(1,".") && TOK(2,"version") && TOK(3,".") && TOK(4,"matches") && TOK(5,"(") && TOK(n-1,")");
-    if (!ids && !countries && !regex) continue;
-    size_t open = regex ? 6 : 4, close = n - 1 - regex;
+    if (!ids && !countries) continue;
+    size_t open = 4, close = n - 1;
     size_t count = femu_rc_list_count(open, close);
     if (!count || !TOK(open,"[") || !TOK(close,"]")) continue;
     bool list = true;
@@ -1053,7 +1131,6 @@ static const char *strict_error(request_t *r, rc_json_t *root, char *msg, size_t
       femu_slice_t value = t[j].text;
       if (countries && !femu_rc_country(value.ptr, value.len))
         ATOM("COUNTRIES","Invalid country code '%.*s'",RC_FMT(value));
-      if (regex && !femu_rc_groups(value.ptr, 0U, value.len, true)) ATOM("APP_VERSION","Invalid app version regex target value: %.*s",RC_FMT(value));
       if (ids && !femu_rc_installation_id(value.ptr, value.len)) {
         size_t pos = strlen(bad);
         femu_format_bounded(bad+pos,sizeof(bad)-pos,"%s%.*s",found ? ", " : "",RC_FMT(value));
@@ -1125,7 +1202,7 @@ static bool write_version(request_t *r, bool rollback) {
   }
   v->forced = precondition == RC_MATCH_FORCE;
   error = femu_rc_validate(v,message,sizeof(message));
-  if (!error && !rollback) error = strict_error(r,&v->root,message,sizeof(message));
+  if (!error && !rollback) error = strict_error(r->srv, r->arena, r->server, &v->root, message, sizeof message, NULL);
   if (error) {
     femu_rc_release(v);
     return invalid(r,error);
@@ -1310,7 +1387,7 @@ bool femu_rc_dispatch(femu_server_t *srv, const femu_http1_req_t *req, bool auth
   femu_rc_version_t *head = femu_rc_find(r.store,r.store->head);
   rc_json_t *doc = head ? &head->root : NULL;
   if (route == RC_STREAM) return stream_invalidations(&r);
-  if (route == RC_FETCH) return fetch(&r,doc,femu_slice_from_cstr(srv->project_id));
+  if (route == RC_FETCH) return fetch(&r,head,femu_slice_from_cstr(srv->project_id));
   if (mode == RC_METHOD_BAD) return error_reply(&r,405,"METHOD_NOT_ALLOWED","Method not allowed");
   if (!allowed(&r, mode))
     return invalid(&r,"Unsupported or duplicate Remote Config query parameter");
