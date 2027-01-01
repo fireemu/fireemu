@@ -26,7 +26,7 @@ export const AREAS = {
 	'HOSTING': {
 		product: 'Firebase Hosting',
 		title: 'Hosting',
-		covers: 'Static files, routing, headers, URL canonicalization, localization and local rewrites. Production observations are pending.',
+		covers: 'Static files, routing, headers, URL canonicalization, localization and local rewrites. Production verification covers the recorded Hosting cases. Multi-site configuration and deploy target resolution are tested locally.',
 	},
 	'REMOTE-CONFIG': {
 		product: 'Firebase Remote Config',

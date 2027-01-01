@@ -3,7 +3,7 @@ title: Performance
 description: Measured startup time, memory footprint, and Firestore throughput alongside the official Firestore emulator, plus how to benchmark changes.
 ---
 
-We benchmark Fireemu and Google's official Firestore emulator on the same SDK workloads, running back-to-back on the same GitHub Actions Linux runner with Fireemu in the `emulator` profile. Every operation's output is verified during the run.
+We benchmark Fireemu and Google's official Firestore emulator on the same SDK workloads, running back-to-back on the same GitHub Actions Linux runner with Fireemu in the `strict` profile. Every operation's output is verified during the run.
 
 ## Results
 
