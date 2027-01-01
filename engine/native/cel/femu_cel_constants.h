@@ -48,10 +48,14 @@ static inline int64_t const_with_str(_array const cel_const_t *items, uint32_t n
     _decreases(cap - step)
   {
     size_t slot = (size_t)femu_key_index_slot(hash, (uint64_t)step, (uint64_t)cap);
+    _assert(slot == CEL_CONST_SLOT(step) && slot < cap);
     uint32_t id = slots[slot].id1;
+    _assert(id <= n);
     if (id == 0U) return -1;
     uint32_t i = id - 1U;
+    _assert(i < n && (size_t)i < items._length);
     if (slots[slot].hash == hash && items[i].len == key.len && items[i].u.ptr == key.ptr) return (int64_t)i;
+    _assert(!CEL_CONST_CANDIDATE(step));
   }
   return -1;
 }

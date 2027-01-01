@@ -19,7 +19,7 @@ static inline size_t femu_cel_control_at(_array const uint8_t *s, size_t n)
     _decreases(n - i)
   {
     uint8_t b = s[i];
-    if ((b < 0x20U && b != '\t' && b != '\n' && b != '\r') || b == 0x7FU) break;
+    if ((b < 0x20U && b != '\t' && b != '\n' && b != '\r') || b == 0x7FU) return i;
     i++;
   }
   return i;

@@ -53,23 +53,24 @@ static inline size_t femu_cel_trivia_end(_array const uint8_t *s, size_t n, size
     if (kind == 0U) return at;
     if (kind == 1U) {
       at++;
-    } else if (kind == 2U) {
-      size_t from = at + 2U;
-      size_t end = femu_cel_line_end(s, n, from);
-      _ghost_stmt(CelTrivia.last_at (reveal val_s) (SizeT.v $(n)) (SizeT.v $(from)) (SizeT.v $(end)) 0);
-      at = end;
-    } else {
-      size_t cur = at;
-      size_t from = cur + 2U;
-      size_t close = femu_cel_block_end(s, n, from);
-      _ghost_stmt(CelTrivia.last_at (reveal val_s) (SizeT.v $(n)) (SizeT.v $(from)) (SizeT.v $(close)) 1);
-      size_t next = femu_cel_block_resume(close, n, cur);
-      if (close == n) {
-        *bad = cur;
-        return next;
-      }
-      _ghost_stmt(CelTrivia.token_block_step (reveal val_s) (SizeT.v $(n)) (SizeT.v $(start)) (SizeT.v $(cur)) (SizeT.v $(close)));
-      at = next;
+      continue;
+    }
+    size_t from = at + 2U;
+    if (kind == 2U) {
+      at = femu_cel_line_end(s, n, from);
+      _ghost_stmt(CelTrivia.last_at (reveal val_s) (SizeT.v $(n)) (SizeT.v $(from)) (SizeT.v $(at)) 0);
+      continue;
+    }
+    size_t close = femu_cel_block_end(s, n, from);
+    _ghost_stmt(CelTrivia.last_at (reveal val_s) (SizeT.v $(n)) (SizeT.v $(from)) (SizeT.v $(close)) 1);
+    if (close == n) {
+      *bad = at;
+      return femu_cel_block_resume(close, n, at);
+    }
+    if (close < n) {
+      _ghost_stmt(CelTrivia.token_block_step (reveal val_s) (SizeT.v $(n)) (SizeT.v $(start)) (SizeT.v $(at)) (SizeT.v $(close)));
+      at = close + 2U;
+      continue;
     }
   }
   return n;

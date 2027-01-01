@@ -25,6 +25,7 @@
 
 /* --- Allocation, with the test hook --- */
 
+#ifndef C2PULSE
 #include <stdatomic.h>
 static _Atomic size_t g_fail_at;
 static _Atomic size_t g_allocs;
@@ -47,6 +48,8 @@ void *femu_rtdb_rules_alloc(size_t size) { return rules_alloc_allowed() ? malloc
 void *femu_rtdb_rules_realloc(void *ptr, size_t size) {
   return rules_alloc_allowed() ? realloc(ptr, size > 0U ? size : 1U) : NULL;
 }
+
+#endif /* C2PULSE */
 
 /* Everything a loaded file keeps, freed together. */
 typedef struct {
