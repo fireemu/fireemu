@@ -7,9 +7,9 @@ Fireemu se compara con el emulador oficial de Firestore usando las mismas cargas
 
 ## Resultados
 
-**Última comparación publicada (resumen de la página de inicio).** El 2027-01-01 comparamos Fireemu `1.8.0` (`3eb31fa5b`) con el perfil predeterminado `strict` frente a `firebase-tools` `16.0.1` (`cloud-firestore-emulator-v1.23.0.jar`) en tres runners `ubuntu-24.04` (seis pares de pruebas por runner, nivel `standard`). [Datos originales](https://github.com/fireemu/fireemu/blob/main/site/src/data/benchmarks/latest.json) · [ejecución del workflow](https://github.com/fireemu/fireemu/actions/runs/53074308600)
+**Última comparación publicada (resumen de la página de inicio).** El 2027-01-01 comparamos Fireemu `1.9.0` (`3ca5a9b58`) con el perfil predeterminado `strict` frente a `firebase-tools` `16.0.1` (`cloud-firestore-emulator-v1.23.0.jar`) en tres runners `ubuntu-24.04` (seis pares de pruebas por runner, nivel `standard`). [Datos originales](https://github.com/fireemu/fireemu/blob/main/site/src/data/benchmarks/latest.json) · [ejecución del workflow](https://github.com/fireemu/fireemu/actions/runs/53127797704)
 
-| Métrica | Emulador oficial (`16.0.1`) | Fireemu (`1.8.0`, `strict`) | Comparación |
+| Métrica | Emulador oficial (`16.0.1`) | Fireemu (`1.9.0`, `strict`) | Comparación |
 |---|---:|---:|---:|
 | Arranque hasta que el SDK puede usar Firestore | 2264,69 ms | 99,29 ms | 23,48× más rápido |
 | Memoria en reposo con una base de datos vacía (PSS) | 389,54 MiB | 19,01 MiB | Aprox. 1/20,41 |

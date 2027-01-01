@@ -16,9 +16,9 @@ Google's Firebase Local Emulator Suite is the official tool for local Firebase d
 | Maintained by | Google | The Fireemu project |
 | Products | Firestore, Realtime Database, Authentication, Cloud Storage, Functions, Pub/Sub, Eventarc, Cloud Tasks, Hosting, App Hosting, Data Connect, Extensions | Firestore, Authentication, Cloud Storage, Functions, Pub/Sub, Eventarc, Cloud Tasks, Realtime Database and Hosting (both partial), App Check, and Remote Config. App Hosting and Data Connect are not yet supported, and Extensions is not planned ([status](../../#supported-products)) |
 | Runtime | Node.js CLI with Java (`java -jar`) processes for Firestore and Realtime Database | Single native binary installed through npm (Node.js 20+) |
-| Startup and idle memory with an empty database (Firestore only) | 2,264.69 ms until SDK-ready, 389.54 MiB idle memory (PSS) | Fireemu `1.8.0` (`3eb31fa5b`, `strict`): 99.29 ms (23.48× faster), 19.01 MiB idle. Medians from three Linux runners with six paired trials each ([benchmark details](../../compatibility/performance/)) |
-| Peak memory during trial (cgroup) | 879.12 MiB | 74.06 MiB |
-| Binary size (Firestore JAR alone vs static `linux-x64` binary) | 133.42 MiB | 7.98 MiB |
+| Startup and idle memory with an empty database (Firestore only) | 2,503.67 ms until SDK-ready, 392.19 MiB idle memory (PSS) | Fireemu `1.9.0` (`3ca5a9b58`, `strict`): 106.92 ms (23.37× faster), 7.32 MiB idle. Medians from three Linux runners with six paired trials each ([benchmark details](../../compatibility/performance/)) |
+| Peak memory during trial (cgroup) | 911.31 MiB | 41.18 MiB |
+| Binary size (Firestore JAR alone vs static `linux-x64` binary) | 133.42 MiB | 6.56 MiB |
 | Query missing a composite index | Runs the query | `strict` (default): fails with `FAILED_PRECONDITION` and a console creation link, matching production. Set `firestore.missingIndexes = "report"` to run the query and log the missing index. `emulator` profile: runs the query. |
 | TOTP multi-factor auth | Supports phone (SMS) second factors; other factor types return `MFA provider not supported!` | Both profiles support TOTP and SMS through the project's MFA configuration |
 | Remote Config | Not included in the suite | Local template publishing, version history, rollback, SDK fetch and real-time updates |

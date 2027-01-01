@@ -194,7 +194,7 @@ By default, all listeners bind to localhost. Read [CI and containers](https://fi
 
 ## Performance
 
-The daemon cold-start benchmark measures daemon readiness, whereas SDK readiness also includes client setup and communication. See [Performance](https://fireemu.github.io/compatibility/performance/) for the latest paired benchmark numbers (`1.8.0` vs `firebase-tools 16.0.1`), method, conditions, and full results.
+The daemon cold-start benchmark measures daemon readiness, whereas SDK readiness also includes client setup and communication. See [Performance](https://fireemu.github.io/compatibility/performance/) for the latest paired benchmark numbers (`1.9.0` vs `firebase-tools 16.0.1`), method, conditions, and full results.
 
 ## Reporting issues and contributing
 
