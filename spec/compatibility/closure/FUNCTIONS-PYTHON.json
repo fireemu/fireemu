@@ -276,7 +276,7 @@
   "releaseRegressions": [
     "conformance/src/functions-python-closure.test.mjs",
     "conformance/src/functions-python-replay.test.mjs",
-    "tools/runner-python/tests/test_closure_replay.py"
+    "engine/tools/runner-python/tests/test_closure_replay.py"
   ],
   "integratedRegression": {
     "comparisons": [
@@ -292,7 +292,7 @@
     ],
     "productionRequests": 0,
     "result": "COMPARED_PER_FAMILY_ON_RECORDED_FIXTURES",
-    "releaseBindingNote": "The comparison is the pass-against-pass comparison of the committed masked production fixtures, recomputed by conformance/src/functions-python-closure.test.mjs on every commit. The real pinned Python SDK replay through current dispatch in both profiles runs in tools/runner-python/tests/test_closure_replay.py (the functions-python CI job). No release binary is compared and the release job cannot rerun the recordings (see the excluded kind in conformance/src/release-strict-regression.mjs)."
+    "releaseBindingNote": "The comparison is the pass-against-pass comparison of the committed masked production fixtures, recomputed by conformance/src/functions-python-closure.test.mjs on every commit. The real pinned Python SDK replay through current dispatch in both profiles runs in engine/tools/runner-python/tests/test_closure_replay.py (the functions-python CI job). No release binary is compared and the release job cannot rerun the recordings (see the excluded kind in conformance/src/release-strict-regression.mjs)."
   },
   "limitations": [
     "Two production passes per event family: pass 1 and pass 2 for five families, pass 1 and the separate Tasks pass for Tasks. Passes compare only the selected finite projections; complete payloads, log resources and network totals are not compared.",

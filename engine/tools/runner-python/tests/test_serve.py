@@ -84,9 +84,9 @@ def test_the_403_is_a_plain_text_forbidden_with_its_length(client):
     assert response.get_data() == b"forbidden"
 
 
-def test_the_mount_point_is_the_script_name_and_the_rest_the_path(client):
+def test_the_mount_point_is_removed_from_the_handler_path(client):
     seen = json.loads(get(client, "/demo-proj/us-central1/hello/x/y").get_data())
-    assert seen["script_root"] == "/demo-proj/us-central1/hello"
+    assert seen["script_root"] == ""
     assert seen["path"] == "/x/y"
 
 
@@ -105,13 +105,13 @@ def test_only_http_functions_get_a_route(discovered):
         ]
     }
     router = RunnerRouter(discovered, manifest, "demo-proj", SECRET)
-    assert set(router._routes) == {"hello"}
+    assert set(router._routes) == {("us-central1", "hello")}
 
 
 def test_a_function_without_a_region_is_served_in_the_default_region(discovered):
     manifest = {"functions": [{"name": "hello", "entryPoint": "hello", "generation": 2, "trigger": {"type": "http", "callable": False}}]}
     router = RunnerRouter(discovered, manifest, "demo-proj", SECRET)
-    assert router._routes["hello"][0] == "us-central1"
+    assert router._routes["us-central1", "hello"][0] is discovered["hello"]
 
 
 def test_a_server_started_on_a_free_port_answers_over_a_socket(discovered):
@@ -208,12 +208,12 @@ def test_a_missing_secret_is_refused_even_when_the_secret_is_the_text_xxxx(disco
     assert wsgi_call(router, environ_for("/demo-proj/us-central1/hello", secret="XXXX"))[0] == "200 OK"
 
 
-def test_the_script_name_is_the_incoming_prefix_plus_the_mount_and_defaults_to_nothing(discovered):
+def test_the_handler_script_root_is_empty_even_with_an_incoming_prefix(discovered):
     router = RunnerRouter(discovered, build_manifest(discovered), "demo-proj", SECRET)
     status, _, body = wsgi_call(router, environ_for("/demo-proj/us-central1/hello/z"))
-    assert json.loads(body)["script_root"] == "/demo-proj/us-central1/hello"
+    assert json.loads(body)["script_root"] == ""
     status, _, body = wsgi_call(router, environ_for("/demo-proj/us-central1/hello/z", SCRIPT_NAME="/front"))
-    assert json.loads(body)["script_root"] == "/front/demo-proj/us-central1/hello"
+    assert json.loads(body)["script_root"] == ""
 
 
 def test_the_crash_handler_is_the_one_for_status_500_and_every_method_is_routed(discovered):

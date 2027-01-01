@@ -66,12 +66,66 @@ function decodeMessage(payload) {
 // At most one capped body allocation is retained. Chunking never causes repeated
 // concatenation of the growing body, and an over-limit header fails before that
 // allocation. Handlers run only after a complete frame has been decoded.
-export class FrameDecoder {
-  #onFrame;
+export class FrameBytes {
   #length = 0;
   #digits = 0;
   #body = null;
   #offset = 0;
+
+  get partial() {
+    // The header remains present until the entire body has arrived.
+    return this.#digits !== 0;
+  }
+
+  // The supervisor forwards raw JSON. The standalone decoder owns its receive
+  // deadline and message validation. Both stop synchronously between frames.
+  push(chunk, accept, running, beforeSlice) {
+    let at = 0;
+    while (at < chunk.length && running()) {
+      let payload;
+      if (this.#body === null) {
+        const byte = chunk[at++];
+        if (byte !== 10) {
+          if (byte < 48 || byte > 57 || (this.#digits === 0 && byte === 48)) {
+            throw new ProtocolError('decimal length');
+          }
+          this.#digits += 1;
+          this.#length = this.#length * 10 + byte - 48;
+          if (this.#digits > MAX_HEADER_BYTES || this.#length > MAX_FRAME_BYTES) {
+            throw new ProtocolError('frame too large');
+          }
+          continue;
+        }
+        if (this.#digits === 0) throw new ProtocolError('empty length');
+        if (chunk.length - at < this.#length) {
+          this.#body = Buffer.allocUnsafe(this.#length);
+          continue;
+        }
+        // Complete bodies are decoded synchronously while the input chunk is still owned by the caller.
+        beforeSlice?.();
+        const end = at + this.#length;
+        payload = chunk.subarray(at, end);
+        at = end;
+      } else {
+        const count = Math.min(chunk.length - at, this.#length - this.#offset);
+        chunk.copy(this.#body, this.#offset, at, at + count);
+        at += count;
+        this.#offset += count;
+        if (this.#offset !== this.#length) continue;
+        payload = this.#body;
+      }
+      this.#body = null;
+      this.#offset = 0;
+      this.#length = 0;
+      this.#digits = 0;
+      accept(payload);
+    }
+  }
+}
+
+export class FrameDecoder {
+  #onFrame;
+  #frames = new FrameBytes();
   #ended = false;
   #failed = false;
   #now;
@@ -110,7 +164,7 @@ export class FrameDecoder {
 
   #fail(error) {
     this.#failed = true;
-    this.#body = null;
+    this.#frames = null;
     this.#deadline = null;
     throw error;
   }
@@ -137,8 +191,14 @@ export class FrameDecoder {
       // onFrame must not give its trailing frame a fresh receive-time budget.
       const receivedAt = this.#time();
       this.#check(receivedAt);
-      let at = 0;
-      while (at < chunk.length && !this.#ended) {
+      this.#frames.push(chunk, payload => {
+        const message = decodeMessage(payload);
+        // Timers can run late. Check after decoding, before any user callback.
+        this.#check();
+        this.#deadline = null;
+        if (this.#onFrame(message, payload.length) === false) this.#ended = true;
+      }, () => {
+        if (this.#ended) return false;
         if (this.#deadline === null) {
           this.#deadline = receivedAt + this.#waitMs;
           if (!Number.isFinite(this.#deadline) || this.#deadline <= receivedAt) {
@@ -146,52 +206,8 @@ export class FrameDecoder {
           }
         }
         this.#check();
-        let payload;
-        if (this.#body === null) {
-          const byte = chunk[at++];
-          if (byte !== 10) {
-            if (byte < 48 || byte > 57 || (this.#digits === 0 && byte === 48)) {
-              throw new ProtocolError('decimal length');
-            }
-            this.#digits += 1;
-            this.#length = this.#length * 10 + byte - 48;
-            if (this.#digits > MAX_HEADER_BYTES || this.#length > MAX_FRAME_BYTES) {
-              throw new ProtocolError('frame too large');
-            }
-            continue;
-          }
-          if (this.#digits === 0) throw new ProtocolError('empty length');
-          if (chunk.length - at < this.#length) {
-            this.#body = Buffer.allocUnsafe(this.#length);
-            continue;
-          }
-          // Complete bodies are decoded synchronously while the input chunk is still owned by the caller.
-          this.#check();
-          const end = at + this.#length;
-          payload = chunk.subarray(at, end);
-          at = end;
-        } else {
-          const count = Math.min(chunk.length - at, this.#length - this.#offset);
-          chunk.copy(this.#body, this.#offset, at, at + count);
-          at += count;
-          this.#offset += count;
-          if (this.#offset !== this.#length) continue;
-          payload = this.#body;
-        }
-        const message = decodeMessage(payload);
-        // Timers can run late. Check after decoding, before any user callback,
-        // so a late final chunk cannot race the timer into successful dispatch.
-        this.#check();
-        const payloadBytes = this.#length;
-        this.#body = null;
-        this.#offset = 0;
-        this.#length = 0;
-        this.#digits = 0;
-        this.#deadline = null;
-        // Byte accounting is the actual received payload length, not a
-        // caller-supplied field or a second JSON serialization.
-        if (this.#onFrame(message, payloadBytes) === false) this.#ended = true;
-      }
+        return true;
+      }, () => this.#check());
     } catch (error) { this.#fail(error); }
   }
 
@@ -199,7 +215,7 @@ export class FrameDecoder {
     if (this.#failed) throw new ProtocolError('closed');
     if (this.#ended) return;
     this.#ended = true;
-    if (this.#digits !== 0 || this.#body !== null) {
+    if (this.#frames.partial) {
       this.#fail(new ProtocolError('truncated'));
     }
   }

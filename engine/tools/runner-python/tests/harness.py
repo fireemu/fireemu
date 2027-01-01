@@ -52,6 +52,9 @@ class Runner:
         # own TMT_* variables; without a mutation run none of them is set and nothing is passed.
         if any(key.startswith("TMT_") for key in os.environ):
             env.update({key: value for key, value in os.environ.items() if key.startswith("TMT_") or key == "PYTHONPATH"})
+        if source == FIXTURE and function is None:
+            # Shared discovery validates all secrets declared by the smoke codebase.
+            env["FIREEMU_LOCAL_SECRETS_JSON"] = json.dumps({"API_KEY": "fixture-key", "TOKEN": "fixture-token"})
         env.update(extra_env or {})
         self.process = subprocess.Popen(
             [sys.executable, str(SCRIPT), "--source", str(source), "--codebase", name, *(["--function", function] if function else [])],

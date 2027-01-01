@@ -207,7 +207,7 @@ def test_the_gate_reaches_both_the_http_server_and_the_dispatcher(discovered, mo
 
 
 def test_hello_announces_disabled_consumption_for_callables_only_when_asked(discovered):
-    for verified, expected in ((True, "disabled"), (False, None)):
+    for verified, expected in ((True, False), (False, None)):
         stdin = Pipe()
         writer = Collected()
         result = {}

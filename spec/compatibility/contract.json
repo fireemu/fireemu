@@ -1837,7 +1837,7 @@
             "integration": [
               "engine/test/suites/71-functions-codebases.suite",
               "engine/test/suites/71-functions-python.suite",
-              "tools/runner-python/tests/test_firestore_events.py"
+              "engine/tools/runner-python/tests/test_firestore_events.py"
             ],
             "conformance": []
           },

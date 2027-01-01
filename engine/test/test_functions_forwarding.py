@@ -105,7 +105,8 @@ def check(root, runtime, exact, rows, venv):
                 if hosted:
                     headers["X-Forwarded-Host"] = "forged"
                 status, body, _ = fetch(base, path + "/info", headers=headers)
-                expected = [urlsplit(fn).netloc, urlsplit(site).netloc if hosted else None, "https" if exact else "http"]
+                # Strict forwarding replaces the caller protocol even when productionExact is off.
+                expected = [urlsplit(fn).netloc, urlsplit(site).netloc if hosted else None, "https"]
                 assert status == 200 and json.loads(body) == expected, (row, status, body, expected)
                 if runtime == "python":
                     status, _, fields = fetch(base, path + "/slash")

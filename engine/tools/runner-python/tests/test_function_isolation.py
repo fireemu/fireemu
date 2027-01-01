@@ -132,6 +132,9 @@ def test_serve_tells_the_dispatcher_and_the_router_whether_the_runner_is_dedicat
         def __init__(self, functions, served, writer, gate=None, fixed_identity=False):
             seen["dispatcher"] = (served, fixed_identity)
 
+        def drain(self):
+            pass
+
         def reserve(self):
             return True
 
@@ -139,9 +142,9 @@ def test_serve_tells_the_dispatcher_and_the_router_whether_the_runner_is_dedicat
         def write(self, message):
             seen["hello"] = message
 
-    def start(functions, served, secret, gate=None, fixed_identity=False):
+    def start(functions, served, secret, gate=None, fixed_identity=False, writer=None):
         seen["router"] = (served, fixed_identity)
-        return type("Server", (), {"shutdown": lambda self: None})(), 1
+        return type("Server", (), {"shutdown": lambda self: None, "server_close": lambda self: None})(), 1
 
     monkeypatch.setattr(main, "Dispatcher", Spy)
     monkeypatch.setattr(main, "start_server", start)

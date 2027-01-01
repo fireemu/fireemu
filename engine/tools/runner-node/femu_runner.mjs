@@ -27,7 +27,7 @@ const sharedRunner = existsSync(new URL("./params.mjs", import.meta.url))
   ? new URL("./", import.meta.url) : new URL("../../../tools/runner-node/", import.meta.url);
 const { validateCodebaseParams, resolveWhenDeclared } = await import(new URL("params.mjs", sharedRunner));
 const { blockingEvent, loadIdentityParsers, plainSmsContext, portedIdentityParsers } = await import(new URL("blocking-event.mjs", sharedRunner));
-const { InvocationBudget, InvocationCapacityError } = await import(new URL("protocol.mjs", sharedRunner));
+const { FrameBytes, MAX_FRAME_BYTES, InvocationBudget, InvocationCapacityError } = await import(new URL("protocol.mjs", sharedRunner));
 let identityParsers;
 
 
@@ -41,8 +41,6 @@ const {
 const { setTimeout: nativePromiseTimeout, setInterval: nativePromiseInterval } = timerPromises;
 const NativeDate = Date;
 
-const MAX_FRAME_BYTES = 16 * 1024 * 1024;
-const MAX_HEADER_DIGITS = 8;
 const MAX_HTTP_BODY_BYTES = 32 * 1024 * 1024;
 const MAX_LOG_MESSAGE_BYTES = 256 * 1024;
 
@@ -3021,60 +3019,15 @@ class StdinFrameReader {
   constructor(onMessage, isStopped = () => shuttingDown) {
     this.onMessage = onMessage;
     this.isStopped = isStopped;
-    this.length = 0;
-    this.digits = 0;
-    this.body = null;
-    this.offset = 0;
+    this.frames = new FrameBytes();
     this.decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   }
 
   push(chunk) {
-    let at = 0;
-    while (at < chunk.length && !this.isStopped()) {
-      if (this.body === null) {
-        const b = chunk[at++];
-        if (b !== 10) {
-          if (b < 48 || b > 57 || (this.digits === 0 && b === 48)) {
-            throw new Error("invalid runner frame (decimal length)");
-          }
-          this.digits += 1;
-          this.length = this.length * 10 + (b - 48);
-          if (this.digits > MAX_HEADER_DIGITS || this.length > MAX_FRAME_BYTES) {
-            throw new Error("invalid runner frame (frame too large)");
-          }
-          continue;
-        }
-        if (this.digits === 0) {
-          throw new Error("invalid runner frame (empty length)");
-        }
-        if (chunk.length - at >= this.length) {
-          const slice = chunk.subarray(at, at + this.length);
-          at += this.length;
-          this.dispatch(slice);
-        } else {
-          this.body = Buffer.allocUnsafe(this.length);
-          this.offset = 0;
-        }
-      } else {
-        const n = Math.min(chunk.length - at, this.length - this.offset);
-        chunk.copy(this.body, this.offset, at, at + n);
-        at += n;
-        this.offset += n;
-        if (this.offset === this.length) {
-          const full = this.body;
-          this.dispatch(full);
-        }
-      }
-    }
-  }
-
-  dispatch(buf) {
-    this.body = null;
-    this.offset = 0;
-    this.length = 0;
-    this.digits = 0;
-    const raw = this.decoder.decode(buf);
-    this.onMessage(JSON.parse(raw), raw, buf.length);
+    this.frames.push(chunk, payload => {
+      const raw = this.decoder.decode(payload);
+      this.onMessage(JSON.parse(raw), raw, payload.length);
+    }, () => !this.isStopped());
   }
 }
 

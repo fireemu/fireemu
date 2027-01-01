@@ -26,6 +26,7 @@ def test_an_on_request_function_is_a_plain_http_function(manifest):
         "name": "hello",
         "entryPoint": "hello",
         "generation": 2,
+        "eventConcurrency": 80,
         "trigger": {"type": "http", "callable": False},
     }
 
@@ -37,6 +38,7 @@ def test_an_on_call_function_is_a_callable_whose_app_check_options_are_not_state
         "name": "add",
         "entryPoint": "add",
         "generation": 2,
+        "eventConcurrency": 80,
         # The SDK labels a callable `deployment-callable`, and the Node runner reports that label too.
         "platformOptions": {"labels": {"deployment-callable": "true"}},
         "trigger": {"type": "http", "callable": True},
@@ -61,6 +63,7 @@ def test_a_firestore_function_names_its_event_type_database_and_document(manifes
         "name": name,
         "entryPoint": name,
         "generation": 2,
+        "eventConcurrency": 80,
         "retry": False,
         "trigger": {"type": "firestore", "eventType": event_type, "database": "(default)", "document": document},
     }
@@ -71,6 +74,7 @@ def test_region_timeout_memory_and_database_options_are_carried(manifest):
         "name": "fs_options",
         "entryPoint": "fs_options",
         "generation": 2,
+        "eventConcurrency": 80,
         "region": "europe-west1",
         "timeoutSeconds": 90,
         "platformOptions": {"availableMemoryMb": 512},
@@ -91,7 +95,7 @@ def endpoint(**overrides):
 
 def test_none_and_the_reset_sentinel_both_mean_unset():
     described = describe_endpoint("f", endpoint(timeoutSeconds=Sentinel("reset"), availableMemoryMb=None, concurrency=Sentinel("reset")))
-    assert described == {"name": "f", "entryPoint": "f", "generation": 2, "trigger": {"type": "http", "callable": False}}
+    assert described == {"name": "f", "entryPoint": "f", "generation": 2, "eventConcurrency": 80, "trigger": {"type": "http", "callable": False}}
 
 
 def test_a_parameter_expression_is_resolved_to_its_value(monkeypatch):
@@ -399,7 +403,7 @@ DB = "google.firebase.database.ref.v1."
     ],
 )
 def test_each_event_family_of_the_real_sdk_reaches_the_canonical_manifest(manifest, name, trigger, extra):
-    assert function(manifest, name) == {"name": name, "entryPoint": name, "generation": 2, "trigger": trigger, **extra}
+    assert function(manifest, name) == {"name": name, "entryPoint": name, "generation": 2, "eventConcurrency": 80, "trigger": trigger, **extra}
 
 
 def test_a_pubsub_topic_given_as_a_full_resource_name_is_kept_as_the_daemon_matches_it():
@@ -458,7 +462,7 @@ def test_an_eventarc_trigger_keeps_its_filters_as_strings_and_refuses_other_valu
         ("google.firebase.dataconnect.connector.v1.mutationExecuted", "dataconnect", "deferred"),
         ("google.firebase.analytics.log.v1.written", "analytics", "notPlanned"),
         ("google.firebase.ailogic.v1.something", "ai", "notPlanned"),
-        ("google.firebase.firebasealerts.alerts.v1.published", "unknown", "unsupported"),
+        ("google.firebase.firebasealerts.alerts.v1.published", "eventarc", "unsupported"),
         ("com.example.no-channel", "unknown", "unsupported"),
     ],
 )
@@ -564,6 +568,7 @@ def test_a_schedule_without_options_has_null_retry_numbers_no_time_zone_and_no_r
         "name": "sch_ok",
         "entryPoint": "sch_ok",
         "generation": 2,
+        "eventConcurrency": 80,
         "retry": False,
         "trigger": {"type": "schedule", "schedule": "every 5 minutes", "retryConfig": SCHEDULE_RETRY},
     }
@@ -574,6 +579,7 @@ def test_a_schedule_with_a_time_zone_a_retry_window_and_a_region_says_so(manifes
         "name": "sch_retry",
         "entryPoint": "sch_retry",
         "generation": 2,
+        "eventConcurrency": 80,
         "region": "europe-west1",
         "retry": True,
         "trigger": {
@@ -643,6 +649,7 @@ def test_a_task_queue_function_names_its_retry_and_rate_limits(manifest):
         "name": "tk_echo",
         "entryPoint": "tk_echo",
         "generation": 2,
+        "eventConcurrency": 80,
         "trigger": {
             "type": "tasks",
             "retryConfig": {**TASK_RETRY, "maxAttempts": 3, "minBackoffSeconds": 2},

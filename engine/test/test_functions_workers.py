@@ -36,7 +36,8 @@ def call(host, path, data=None):
             if passthrough:
                 env["FIREEMU_FN_PASSTHROUGH_ENV"] = passthrough
             run = subprocess.run([os.environ.get("FEMU_CLI", ENGINE / "build/femu_cli"), "exec",
-                                  "--project", "demo-proj", "--only", services, "--profile", "emulator",
+                                  *(["--config", "fireemu.toml"] if seed is not None else []),
+                                  "--firebase-json", "firebase.json", "--project", "demo-proj", "--only", services, "--profile", "emulator",
                                   "--http-port", "0", "--firestore-port", "0", "--hub-port", "0", "--logging-port", "0", "--functions-port", "0", "--pubsub-port", "0", "--tasks-port", "0",
                                   "--", sys.executable, "-c", probe + check],
                                  cwd=root, env=env, capture_output=True, text=True, timeout=45)

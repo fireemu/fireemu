@@ -8,7 +8,7 @@ SDK and a real local JWKS server and show:
 - the hook: a token the emulator's key signed verifies; a forged token, a token another key signed (also under the
   emulator's `kid`), an unknown `kid`, an expired token, a wrong audience, `alg: none` and an HS256 token keyed with
   the public key are all refused (nothing reaches `request.app`, and an enforcing callable answers 401);
-- the announcement: `consumeAppCheckToken` is `disabled` only when the hook is installed. Without an emulator the
+- the announcement: `consumeAppCheckToken` is `false` only when the hook is installed. Without an emulator the
   value stays undetermined, so the daemon removes the header before the function and no JWKS is ever fetched.
 """
 
@@ -273,7 +273,7 @@ def test_callables_say_consumeAppCheckToken_disabled_only_when_the_hook_is_insta
     on = build_manifest(discovered, app_check_verified=True)
     for name in ("add", "refuse", "add_enforced"):
         assert "consumeAppCheckToken" not in callable_entry(off, name)
-        assert callable_entry(on, name)["consumeAppCheckToken"] == "disabled"
+        assert callable_entry(on, name)["consumeAppCheckToken"] is False
     # An onRequest function and the non-HTTP triggers say nothing about App Check.
     assert callable_entry(on, "hello") == {"type": "http", "callable": False}
 

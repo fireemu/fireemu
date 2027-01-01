@@ -6,7 +6,7 @@ The model separates decoded keys from their source spelling. The theorems show t
 
 ```sh
 lake build
-lake exe corpus > ../../../tools/runner-python/tests/fixtures/lean-python-runner-duplicate-members.corpus
+lake exe corpus > ../../../engine/tools/runner-python/tests/fixtures/lean-python-runner-duplicate-members.corpus
 ```
 
-From the repository root run `PYTHONPATH=tools/runner-python python3 -m unittest discover -s tools/runner-python/tests -p test_lean_duplicate_members.py`.
+From the repository root run `PYTHONPATH=engine/tools/runner-python python3 -m unittest discover -s engine/tools/runner-python/tests -p test_lean_duplicate_members.py`.
