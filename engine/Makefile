@@ -6,7 +6,7 @@ PYTHON ?= python3 -B
 PORT_GOALS := test test-% diff-% public-rest-% conformance conformance-% verify-all-serial bench
 # conformance-report takes the lock itself, and only for live runs (not --from-logs or --check-manifest);
 # test-cbmc-program, test-report-script and test-re2-tables open no ports.
-ifneq ($(if $(filter 1,$(FEMU_PORT_LOCK_HELD)),,$(filter-out conformance-report test-cbmc-program test-report-script test-re2-tables,$(filter $(PORT_GOALS),$(MAKECMDGOALS)))),)
+ifneq ($(if $(filter 1,$(FEMU_PORT_LOCK_HELD)),,$(filter-out test-pgs conformance-report test-cbmc-program test-report-script test-re2-tables,$(filter $(PORT_GOALS),$(MAKECMDGOALS)))),)
 # The long compilations run first, so a checkout that is still building does not hold up the others. Their lock is
 # the checkout's own. A failure here is reported by the build inside the port lock.
 PORT_PREBUILD = $(if $(filter test test-serial test-leaks,$@),build/test_main) $(if $(filter test-asan test-leaks,$@),build/test_main_asan) build/femu_cli
@@ -1435,6 +1435,22 @@ verify-http1-framing list-http1-framing:
 	  cbmc build/conformance/http1_framing.i --function "$$@" --bounds-check --pointer-check --signed-overflow-check --div-by-zero-check --unwinding-assertions --malloc-may-fail --malloc-fail-null >build/conformance/http1_framing_$${proof%%:*}.log 2>&1 || { tail -40 build/conformance/http1_framing_$${proof%%:*}.log; exit 1; }; \
 	  echo "$${proof%%:*}: $$(tail -1 build/conformance/http1_framing_$${proof%%:*}.log)"; \
 	done
+
+# PGS only replaces the arena object. Only the comparison needs the port lock.
+PGS_ROOT ?= $(HOME)/work/proof-guided-sanitizer
+PGS_OBJS = $(subst $(SAN_OBJ_ROOT)/native/base/femu_arena.o,build/femu_arena_pgs.o,$(SAN_OBJS))
+
+.PHONY: test-pgs pgs-build
+test-pgs:
+	@PGS_ROOT="$(PGS_ROOT)" sh scripts/run-pgs.sh build $(JOBS)
+
+build/pgs/test_main_asan: $(SAN_OBJS)
+	@$(SAN_CC) $(SAN_CFLAGS) $(SAN_OBJS) $(LDFLAGS) $(LDLIBS) $(SAN_LDLIBS) -o $@
+
+pgs-build: build/pgs/test_main_asan
+	@PGS_ROOT="$(PGS_ROOT)" sh scripts/run-pgs.sh compile $(SAN_CFLAGS) -DFEMU_TEST_ALLOC_COUNTERS=1 $(CPPFLAGS)
+	@$(SAN_CC) $(SAN_CFLAGS) $(PGS_OBJS) "$(PGS_ROOT)/build/libpgs_rt.a" $(LDFLAGS) $(LDLIBS) $(SAN_LDLIBS) -o build/test_main_pgs
+	@sh scripts/with-port-lock.sh sh scripts/run-pgs.sh compare
 
 endif # port-intensive goals
 
