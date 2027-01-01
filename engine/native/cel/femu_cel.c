@@ -2608,44 +2608,28 @@ static femu_cel_val_t make_int_val(int64_t i)
   _ensures(return.kind == 2)
   _ensures(return.u.int_v._active && return.u.int_v == i)
 {
-  femu_cel_val_t v;
-  memset(&v, 0, sizeof(v));
-  v.kind = FEMU_CEL_VAL_INT;
-  v.u.int_v = i;
-  return v;
+  return (femu_cel_val_t){.kind = FEMU_CEL_VAL_INT, .u = {.int_v = i}};
 }
 
 static femu_cel_val_t make_float_val(double d)
   _ensures(return.kind == 3)
   _ensures((_Bool)_inline_pulse(($(return)).fld_u == Union_femu_cel_val_anon_1_float_v $(d)))
 {
-  femu_cel_val_t v;
-  memset(&v, 0, sizeof(v));
-  v.kind = FEMU_CEL_VAL_FLOAT;
-  v.u.float_v = d;
-  return v;
+  return (femu_cel_val_t){.kind = FEMU_CEL_VAL_FLOAT, .u = {.float_v = d}};
 }
 
 static femu_cel_val_t make_str_val(femu_slice_t s)
   _ensures(return.kind == 4)
   _ensures((_Bool)_inline_pulse(($(return)).fld_u == Union_femu_cel_val_anon_1_slice_v $(s)))
 {
-  femu_cel_val_t v;
-  memset(&v, 0, sizeof(v));
-  v.kind = FEMU_CEL_VAL_STRING;
-  v.u.slice_v = s;
-  return v;
+  return (femu_cel_val_t){.kind = FEMU_CEL_VAL_STRING, .u = {.slice_v = s}};
 }
 
 static femu_cel_val_t make_fragment_val(uint16_t unit)
   _ensures(return.kind == 5)
   _ensures(return.u.fragment_u16._active && return.u.fragment_u16 == unit)
 {
-  femu_cel_val_t v;
-  memset(&v, 0, sizeof(v));
-  v.kind = FEMU_CEL_VAL_FRAGMENT;
-  v.u.fragment_u16 = unit;
-  return v;
+  return (femu_cel_val_t){.kind = FEMU_CEL_VAL_FRAGMENT, .u = {.fragment_u16 = unit}};
 }
 
 static uint8_t val_to_kleene4(const femu_cel_val_t *v)
