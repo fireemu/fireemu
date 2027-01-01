@@ -8,6 +8,24 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [1.9.0] - 2027-01-01
+
+### Changed
+
+- **Idle Memory & Binary Size Reduction**: Disabled mimalloc 2 MiB THP page inflation (`-DMI_NO_THP=1 -DMI_DEFAULT_ALLOW_THP=1`, avoiding `prctl(PR_SET_THP_DISABLE)` inheritance to child processes), lazily initialized the connection pool (`conn_high_water`) and tracked `active_h2_listen_count`, compressed embedded CLI config/init/tzdb assets with zlib-9 (decompressed on demand), separated internal `diff-*` and `bench` subcommands from release builds (`FEMU_RELEASE_CLI=1`), freed startup-only `firebase.json` config memory before publishing readiness, deduplicated and 64-bit packed Unicode composition tables (`femu_unicode.c`), enabled `-fno-asynchronous-unwind-tables`, `--gc-sections`, and per-platform `strip`. Reduces Linux x64 release binary size by ~20% (7.42 MiB → 5.96 MiB) and idle PSS by ~63% (18.4 MiB → 6.8 MiB).
+- **HTTP/2 Stream Pool, `auth_hdr` SSO, Immediate Flush & Flow Control**: Shrunk `femu_h2_stream_t` by 89.5% (10,136 B → 1,064 B) using 128-byte small-string optimization for `auth_hdr` and on-demand `bidi_close_msg`, incrementally allocated `h2_streams` (8 → 256 slots, −99.7% at 1–8 streams), attempted immediate non-blocking writes before arming `EPOLLOUT`/`EVFILT_WRITE`, expanded the HTTP/2 receive window to 1 MiB with 16 KiB `WINDOW_UPDATE` batching, and switched stream flush resumption to round-robin fairness (cutting `get-all-c16` p99 by ~65%, 55.8 ms → 19.2 ms).
+- **Firestore Read/Query/Transaction Fast Paths**: Added direct FPB2 wire emission for `GetDocument` and `BatchGetDocuments`, 64-row / 256 KiB streaming `RunQuery` emission (cutting `scan` TTFB by ~30%), isolated scalar filter order-key arena, batch composite index charge caching, O(1) active RW transaction index with ID hint lookup, and arena-backed `tx_record_doc_read`.
+- **HPACK Fixed Ring & Arena Overflow Trimming**: Replaced the 525 KiB HPACK dynamic table with a 4.9 KiB fixed ring buffer (−99.1%) and trimmed overflow chunks on `femu_arena_reset_state()`.
+- **Unified Python Functions Runner**: Consolidated the duplicated `tools/runner-python/` tree into `engine/tools/runner-python/` and shared `FrameBytes` framing in `tools/runner-node/protocol.mjs`.
+
+### Fixed
+
+- **Firestore MVCC History Ring & Pinned Transactions**: Replaced the linear history array with a bounded ring buffer with request-time 1-hour expiration (deferred until commit publication so failed commits never drop retained history), COW byte-budget charging, non-monotonic `clock:set` rewind preservation, and pinned read-only transaction safety.
+- **Cloud Storage Bucket `generation` & `PUT /b/{bucket}`**: Derived stable positive bucket `generation` values from `timeCreated`, rejected `emulator`-profile `PUT /b/{bucket}` with HTTP 501, and aligned App Check route classification.
+- **Test World `remoteconfig.template` Snapshotting**: Copied valid relative regular `remoteconfig.template` files into Test World snapshots (while leaving symlinks, `:`, `..`, and trailing `/` for daemon rejection) so `withTestWorld` and `world.reset()` load and restore version 1 cleanly.
+- **HTTP/2 Scratch Arena Reset UAF**: Removed a redundant `femu_arena_reset_state` call in `POST /v1/firestore/listen:expire` that could invalidate >64 KiB chunked request bodies.
+- **Realtime Database Rules Reset & Remote Config PAL Proofs**: Verified RTDB startup rules restoration across reset/clear and repaired two Remote Config PAL proof kernels.
+
 ## [1.8.0] - 2027-01-01
 
 ### Added
@@ -2658,7 +2676,8 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - The `strict` and `firebase` compatibility profiles, the Capability Manifest, and the Compatibility Contract pinned to firebase-tools 15.28.2.
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
-[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.8.0...HEAD
+[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.9.0...HEAD
+[1.9.0]: https://github.com/fireemu/fireemu/compare/v1.8.0...v1.9.0
 [1.8.0]: https://github.com/fireemu/fireemu/compare/v1.7.1...v1.8.0
 [1.7.1]: https://github.com/fireemu/fireemu/compare/v1.7.0...v1.7.1
 [1.7.0]: https://github.com/fireemu/fireemu/compare/v1.6.1...v1.7.0
