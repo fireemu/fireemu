@@ -42,13 +42,31 @@ jobs:
           python3 -m pytest -p no:cacheprovider tools/runner-python/tests/test_closure_replay.py
           node --test conformance/src/functions-python-closure.test.mjs
 
+  mingw64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install MinGW64
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
+      - name: Cross-compile the Windows CLI
+        run: scripts/build-engine.sh --platform win32-x64 --out "$RUNNER_TEMP/fireemu.exe"
+
   lint:
+    timeout-minutes: 15
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4.4.0
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Check contract documentation
+        if: hashFiles('scripts/check-contract-docs.py') != ''
+        run: python3 -B scripts/check-contract-docs.py
       # Workflows name actions by tag; .github/workflows/actions.lock fixes the commit each one runs at,
       # for our steps and for the actions those actions use. The contract reads the lockfile offline;
       # --verify also asks upstream that every locked commit is still what its ref can reach.

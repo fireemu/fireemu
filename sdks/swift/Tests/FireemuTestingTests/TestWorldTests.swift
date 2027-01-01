@@ -4,7 +4,13 @@ import XCTest
 
 final class TestWorldTests: XCTestCase, @unchecked Sendable {
     func testAssertionAccess() async throws {
-        guard let binary = ProcessInfo.processInfo.environment["FIREEMU_TEST_BINARY"] else { throw XCTSkip("Requires fireemu") }
+        let environment = ProcessInfo.processInfo.environment
+        guard let binary = environment["FIREEMU_TEST_BINARY"], !binary.isEmpty else {
+            if environment["FIREEMU_REQUIRE_LIVE_TESTS"] == "1" {
+                return XCTFail("Set FIREEMU_TEST_BINARY to run live tests")
+            }
+            throw XCTSkip("Requires fireemu")
+        }
         let world = try await TestWorld(options: .init(binaryPath: binary, services: ["firestore"], extraArgs: ["--firestore-assertion-port"]))
         defer { world.dispose() }
         let clone = try await world.clone()

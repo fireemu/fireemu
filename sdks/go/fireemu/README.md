@@ -1,6 +1,6 @@
 # Fireemu Go Test World SDK
 
-Lightweight, zero-dependency Go `testing.TB` wrapper for [Fireemu](https://fireemu.github.io/) Test Worlds.
+Go `testing.TB` wrapper for [Fireemu](https://fireemu.github.io/) Test Worlds.
 
 ## Prerequisites
 

@@ -13,7 +13,7 @@ def _test_binary(source: Path) -> Path | None:
         return Path(override)
     for root in source.resolve().parents:
         if (root / "sdks/python/fireemu_testing/pyproject.toml").is_file() and (root / "Package.swift").is_file():
-            return root / "target/debug/fireemu"
+            return root / "engine/build/femu_cli"
     return None
 
 
@@ -28,6 +28,8 @@ class BinaryDiscoveryTests(unittest.TestCase):
 
 
 DEFAULT_BINARY = _test_binary(Path(__file__))
+if os.environ.get("FIREEMU_REQUIRE_LIVE_TESTS") == "1" and not (DEFAULT_BINARY and DEFAULT_BINARY.is_file()):
+    raise RuntimeError(f"Live tests require a built Fireemu binary, got {DEFAULT_BINARY}. Set FIREEMU_TEST_BINARY.")
 
 
 @unittest.skipUnless(DEFAULT_BINARY is not None and DEFAULT_BINARY.is_file(), "requires built fireemu binary")
