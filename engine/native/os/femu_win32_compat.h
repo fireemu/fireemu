@@ -123,7 +123,10 @@ static inline int femu_win_send(int fd, const void *buf, size_t len, int flags) 
 char *realpath(const char *, char *);
 #define setenv(k, v, o) ((o) || !getenv(k) ? _putenv_s(k, v) : 0)
 /* MinGW/UCRT stat copies the owner's write bit into group and other, so clear 0022
- * to avoid false world-writable rejections on Windows. */
+ * to avoid false world-writable rejections on Windows. Undef before the wrappers so
+ * both the wrapper parameters and callers agree on `struct stat` on MSVCRT and UCRT. */
+#undef stat
+#undef fstat
 static inline int femu_win_stat(const char *path, struct stat *st) {
   int rc = stat(path, st);
   if (rc == 0 && st != NULL) st->st_mode &= ~(mode_t)0022;
@@ -134,8 +137,6 @@ static inline int femu_win_fstat(int fd, struct stat *st) {
   if (rc == 0 && st != NULL) st->st_mode &= ~(mode_t)0022;
   return rc;
 }
-#undef stat
-#undef fstat
 #define stat(p, s) femu_win_stat(p, s)
 #define fstat(f, s) femu_win_fstat(f, s)
 /* MinGW stat records do not carry POSIX user IDs. */
