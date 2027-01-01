@@ -1875,7 +1875,7 @@ static bool fs_source_record_reads(femu_tx_entry_t *tx, const femu_slice_t *name
   size_t before = tx->read_key_count;
   for (size_t i = 0; i < n; ++i) {
     if (!(i && fs_fail_allocation(15)) && tx_record_doc_read(tx, names[i])) continue;
-    while (femu_plan_pop(before, &tx->read_key_count)) free(tx->read_keys[tx->read_key_count]);
+    while (femu_plan_pop(before, &tx->read_key_count)) tx->read_keys[tx->read_key_count] = NULL;
     return false;
   }
   return true;

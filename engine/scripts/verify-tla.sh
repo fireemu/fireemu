@@ -310,6 +310,8 @@ schedule_tlc FirestoreDeleteUpdate "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FirestoreDeleteUpdate unchecked AtomicRefusal
 schedule_tlc FirestoreTxPoll "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FirestoreTxPoll unbounded BoundedPoll
+schedule_tlc FirestoreTxIndex "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FirestoreTxIndex stale IndexExact
 schedule_tlc_violation FirestoreTxLocks optimistic ReadLocksHonoured
 schedule_tlc_violation FirestoreTxLocks no_cancel WaitRecordsBelongToWaiters
 schedule_tlc_violation FirestoreTxLocks no_deadlock NoWaitCycle

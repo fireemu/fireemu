@@ -3,6 +3,7 @@
 #include "femu_wc_target_order.h"
 #include "femu_stream_epoch.h"
 #include "femu_tx_pal.h"
+#include "femu_fs_tx_index.h"
 #include "femu_fs_rest_transaction.h"
 #include "femu_pipeline_pal.h"
 #include "femu_storage_pal.h"
@@ -278,14 +279,16 @@ static void tx_wait_record_clear(femu_tx_entry_t *tx) {
 
 /* Frees what a transaction holds: its snapshot, its read set and query ranges (its locks), and the
  * wait record of a commit of it. Every way a transaction ends goes through here. */
-static void tx_slot_release_resources(femu_tx_entry_t *tx) {
+static void tx_slot_release_resources(femu_services_t *svc, femu_tx_entry_t *tx) {
+  if (tx->state == FEMU_TX_SLOT_ACTIVE_RW) {
+    size_t pos = tx->active_rw_pos;
+    svc->active_rw_count = femu_tx_remove(svc->active_rw, svc->active_rw_count, pos);
+    if (pos < svc->active_rw_count) svc->txs[svc->active_rw[pos]].active_rw_pos = pos;
+  }
   tx_wait_record_clear(tx);
   if (tx->snapshot_pinned) {
     femu_btree_destroy(&tx->pinned_tree);
     tx->snapshot_pinned = false;
-  }
-  for (size_t i = 0U; i < tx->read_key_count; i++) {
-    free(tx->read_keys[i]);
   }
   free(tx->read_keys);
   free(tx->read_key_lens);
@@ -305,8 +308,8 @@ static void tx_slot_release_resources(femu_tx_entry_t *tx) {
   }
 }
 
-static void tx_slot_clear(femu_tx_entry_t *tx) {
-  tx_slot_release_resources(tx);
+static void tx_slot_clear(femu_services_t *svc, femu_tx_entry_t *tx) {
+  tx_slot_release_resources(svc, tx);
   memset(tx, 0, sizeof(*tx));
 }
 
@@ -321,7 +324,7 @@ void femu_services_cancel_rest_tx(femu_services_t *svc, uint64_t id) {
   for (size_t i = 0; i < svc->tx_capacity; ++i) {
     femu_tx_entry_t *tx = &svc->txs[i];
     if (femu_fs_rest_cancel_owned(id, tx->tx_id, femu_svc_tx_live(tx->state))) {
-      tx_slot_clear(tx);
+      tx_slot_clear(svc, tx);
       return;
     }
   }
@@ -455,7 +458,7 @@ static void history_invalidate_evicted_txs(femu_services_t *svc, const femu_fs_t
     femu_tx_entry_t *tx = &svc->txs[i];
     int order = tx->snapshot_pinned ? femu_i128_cmp(tx->pinned_read_ns, min_retained_ns) : 0;
     if (femu_svc_tx_evict(tx->state, tx->snapshot_pinned, tx->db_hash64, db_hash, order)) {
-      tx_slot_release_resources(tx);
+      tx_slot_release_resources(svc, tx);
       tx->state = FEMU_TX_SLOT_TERMINATED;
     }
   }
@@ -812,7 +815,7 @@ void femu_fs_timeline_reset_database(femu_services_t *svc, femu_slice_t project,
     for (size_t i = 0U; i < svc->tx_capacity; i++) {
       femu_tx_entry_t *tx = &svc->txs[i];
       if ((tx->state == FEMU_TX_SLOT_ACTIVE_RW || tx->state == FEMU_TX_SLOT_ACTIVE_RO) &&
-          tx->db_hash64 == db_hash) tx_slot_clear(tx);
+          tx->db_hash64 == db_hash) tx_slot_clear(svc, tx);
     }
   }
   femu_fs_timeline_t **at = &svc->fs_timelines;
@@ -847,7 +850,7 @@ void femu_fs_timeline_reset_database(femu_services_t *svc, femu_slice_t project,
 
 static void tx_clear_all(femu_services_t *svc) {
   if (svc == NULL) return;
-  for (size_t i = 0U; i < svc->tx_capacity; i++) tx_slot_clear(&svc->txs[i]);
+  for (size_t i = 0U; i < svc->tx_capacity; i++) tx_slot_clear(svc, &svc->txs[i]);
   memset(svc->rolled_back_ids, 0, sizeof(svc->rolled_back_ids));
   svc->rolled_back_head = 0U;
 }
@@ -1308,6 +1311,8 @@ void femu_services_destroy(femu_services_t *svc) {
   detach_listeners(svc);
   femu_storage_clear_uploads(svc);
   tx_clear_all(svc);
+  free(svc->active_rw);
+  svc->active_rw = NULL;
   free(svc->txs);
   svc->txs = NULL;
   svc->tx_capacity = 0U;
