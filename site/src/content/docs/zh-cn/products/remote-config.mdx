@@ -24,10 +24,10 @@ description: 在本地测试客户端和服务器模板、条件提取和实时�
 对于每个参数，`:fetch`按模板顺序选取第一个匹配且定义了该参数值的条件。除了自定义信号和带种子的百分比分配，v1.8.0还支持以下表达式。
 
 - `device.country`, `device.language`
-- `app.id`, `app.version`, `app.build`
-- `dateTime`, `true`, `false`, `.matches` (RE2)
+- `app.id`, `app.version`, `app.build`（支持基于RE2的`.matches`）
+- `dateTime`, `true`, `false`
 
-不支持的表达式按假处理，并向标准错误输出一次警告。`:streamFetchInvalidations`通知SDK有新版本并提供版本号。SDK会重新提取，激活后才能使用新值。
+在`strict`模式下，部分无效或不支持的表达式会在发布或启动时被拒绝。已接受模板中不支持的表达式按假处理，并在每个模板版本的每个条件上向标准错误输出一次警告。`:streamFetchInvalidations`通知SDK有新版本并提供版本号。SDK会重新提取，激活后才能使用新值。
 
 ## 触发Functions
 

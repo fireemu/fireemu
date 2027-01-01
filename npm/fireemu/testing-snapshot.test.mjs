@@ -1,7 +1,7 @@
 // The world tests start the engine that FIREEMU_BINARY_PATH names, or the one built in engine/build.
 import assert from 'node:assert/strict';
 import {existsSync} from 'node:fs';
-import {mkdir,mkdtemp,readFile,realpath,rm,writeFile} from 'node:fs/promises';
+import {mkdir,mkdtemp,readFile,realpath,rm,symlink,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import test from 'node:test';
@@ -121,4 +121,53 @@ test('Hosting keeps the local SDK version alongside compat scripts',async t=>{
   t.after(()=>rm(work,{recursive:true,force:true}));
   const {baseline}=await snapshotInputs({cwd,env:{},services:['hosting']},work);
   assert.equal(await readFile(join(baseline,'node_modules/firebase/package.json'),'utf8'),'{"version":"11.0.0"}');
+});
+
+test('remoteconfig.template copies relative regular files and leaves symlinks or parent traversal for the daemon',async t=>{
+  const cwd=await project(t,{remoteconfig:{template:'rc/template.json'}},[]);
+  await mkdir(join(cwd,'rc'),{recursive:true});
+  const body='{"parameters":{"welcome":{"defaultValue":{"value":"Hello"}}}}';
+  await writeFile(join(cwd,'rc','template.json'),body);
+  const work=await realpath(await mkdtemp(join(tmpdir(),'fireemu-rc-')));
+  t.after(()=>rm(work,{recursive:true,force:true}));
+  const {baseline}=await snapshotInputs({cwd,env:{},services:['auth']},work);
+  const snapped=JSON.parse(await readFile(join(baseline,'firebase.json'),'utf8'));
+  assert.match(snapped.remoteconfig.template,/^remoteconfig-\d+\.json$/);
+  assert.equal(await readFile(join(baseline,snapped.remoteconfig.template),'utf8'),body);
+
+  const linkDir=await project(t,{remoteconfig:{template:'link.json'}},[]);
+  await writeFile(join(linkDir,'target.json'),body);
+  await symlink(join(linkDir,'target.json'),join(linkDir,'link.json'));
+  const linkSnapped=await snapshot(t,linkDir,{services:['auth']});
+  assert.equal(linkSnapped.remoteconfig.template,'link.json');
+});
+
+test('createTestWorld loads remoteconfig.template as version 1 and restores it on reset',{timeout:60000,skip:existsSync(binary)?false:`no engine at ${binary}`},async t=>{
+  const {createTestWorld}=await import('./testing.mjs');
+  const dir=await project(t,{remoteconfig:{template:'remoteconfig.template.json'}},[]);
+  await writeFile(join(dir,'remoteconfig.template.json'),'{"parameters":{"welcome":{"defaultValue":{"value":"Hello"}}}}');
+  const world=await createTestWorld({binaryPath:binary,cwd:dir,services:['auth'],projectId:'demo-rc-snapshot',
+    env:{PATH:process.env.PATH,HOME:process.env.HOME}});
+  try{
+    const templateUrl=new URL(`projects/${world.projectId}/remoteConfig`,world.endpoints.control.apiBaseUrl);
+    const headers={authorization:`Bearer ${world.environment.FIREEMU_CONTROL_TOKEN}`};
+    const initial=await fetch(templateUrl,{headers});
+    assert.equal(initial.status,200);
+    const initialBody=await initial.json();
+    assert.equal(initialBody.parameters.welcome.defaultValue.value,'Hello');
+    assert.equal(initialBody.version.versionNumber,'1');
+
+    const publish=await fetch(templateUrl,{method:'PUT',headers:{...headers,'content-type':'application/json','if-match':'*'},
+      body:JSON.stringify({parameters:{welcome:{defaultValue:{value:'Updated'}}}})});
+    assert.equal(publish.status,200);
+    await world.reset();
+    const afterReset=await fetch(new URL(`projects/${world.projectId}/remoteConfig`,world.endpoints.control.apiBaseUrl),
+      {headers:{authorization:`Bearer ${world.environment.FIREEMU_CONTROL_TOKEN}`}});
+    assert.equal(afterReset.status,200);
+    const resetBody=await afterReset.json();
+    assert.equal(resetBody.parameters.welcome.defaultValue.value,'Hello');
+    assert.equal(resetBody.version.versionNumber,'1');
+  }finally{
+    await world.dispose();
+  }
 });

@@ -24,10 +24,10 @@ Desde v1.8.0, añade esta configuración a `firebase.json` para cargar una plant
 Para cada parámetro, `:fetch` elige la primera condición de la plantilla que se cumple y define un valor para ese parámetro. Además de las señales personalizadas y los porcentajes con semilla, v1.8.0 admite las siguientes expresiones.
 
 - `device.country`, `device.language`
-- `app.id`, `app.version`, `app.build`
-- `dateTime`, `true`, `false`, `.matches` (RE2)
+- `app.id`, `app.version`, `app.build` (incluido `.matches` con RE2)
+- `dateTime`, `true`, `false`
 
-Las expresiones no admitidas se evalúan como falsas y generan un único aviso en stderr. `:streamFetchInvalidations` comunica los nuevos números de versión. El SDK vuelve a obtener los valores. Actívalos antes de usarlos.
+Con `strict`, algunas expresiones no válidas o no admitidas se rechazan al publicar o al arrancar. Las expresiones no admitidas en plantillas aceptadas se evalúan como falsas y generan un único aviso por condición y versión de plantilla en stderr. `:streamFetchInvalidations` comunica los nuevos números de versión. El SDK vuelve a obtener los valores. Actívalos antes de usarlos.
 
 ## Activar Functions
 

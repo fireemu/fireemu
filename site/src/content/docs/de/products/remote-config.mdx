@@ -24,10 +24,10 @@ Ab v1.8.0 lädt Fireemu mit diesem Eintrag in `firebase.json` beim Start eine Cl
 Für jeden Parameter wählt `:fetch` die erste zutreffende Bedingung in der Vorlage, die einen Wert dafür festlegt. Neben benutzerdefinierten Signalen und Prozentwerten mit Seed unterstützt v1.8.0 folgende Ausdrücke.
 
 - `device.country`, `device.language`
-- `app.id`, `app.version`, `app.build`
-- `dateTime`, `true`, `false`, `.matches` (RE2)
+- `app.id`, `app.version`, `app.build` (inklusive `.matches` mit RE2)
+- `dateTime`, `true`, `false`
 
-Nicht unterstützte Ausdrücke gelten als falsch und erzeugen einmalig eine Warnung auf stderr. `:streamFetchInvalidations` meldet neue Versionsnummern. Das SDK ruft die Werte erneut ab. Aktiviere sie vor der Verwendung.
+Im Profil `strict` werden einige ungültige oder nicht unterstützte Ausdrücke beim Veröffentlichen oder Starten abgelehnt. Nicht unterstützte Ausdrücke in akzeptierten Vorlagen gelten als falsch und erzeugen einmalig pro Bedingung und Vorlagenversion eine Warnung auf stderr. `:streamFetchInvalidations` meldet neue Versionsnummern. Das SDK ruft die Werte erneut ab. Aktiviere sie vor der Verwendung.
 
 ## Functions auslösen
 

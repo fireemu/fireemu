@@ -24,10 +24,10 @@ Since v1.8.0, add this to `firebase.json` to load a client template at startup. 
 For each parameter, `:fetch` uses the first matching condition with a value in template order. Alongside custom signals and seeded percentages, v1.8.0 supports the following expressions.
 
 - `device.country`, `device.language`
-- `app.id`, `app.version`, `app.build`
-- `dateTime`, `true`, `false`, `.matches` (RE2)
+- `app.id`, `app.version`, `app.build` (including `.matches` with RE2)
+- `dateTime`, `true`, `false`
 
-Unsupported expressions evaluate to false and produce a one-time warning on stderr. `:streamFetchInvalidations` reports newer version numbers. The SDK fetches again. Activate the values to use them.
+Under `strict`, some invalid or unsupported expressions are rejected at publish or startup. Unsupported expressions in accepted templates evaluate to false and emit a one-time warning per condition per template version on stderr. `:streamFetchInvalidations` reports newer version numbers. The SDK fetches again. Activate the values to use them.
 
 ## Trigger Functions
 

@@ -24,10 +24,10 @@ v1.8.0부터 `firebase.json`에 다음 설정을 추가하면 시작할 때 클�
 `:fetch`는 각 매개변수에 대해 템플릿 순서대로 조건을 확인하고 값이 지정된 첫 번째 일치 조건을 선택합니다. v1.8.0에서는 맞춤 신호와 시드 기반 비율 할당 외에 다음 표현식도 지원합니다.
 
 - `device.country`, `device.language`
-- `app.id`, `app.version`, `app.build`
-- `dateTime`, `true`, `false`, `.matches` (RE2)
+- `app.id`, `app.version`, `app.build`(RE2 기반 `.matches` 포함)
+- `dateTime`, `true`, `false`
 
-지원하지 않는 표현식은 거짓으로 처리하고 표준 오류에 한 번만 경고를 출력합니다. `:streamFetchInvalidations`가 새 버전 번호를 알리면 SDK가 값을 다시 가져옵니다. 사용하려면 값을 활성화하세요.
+`strict` 프로필에서는 일부 잘못되었거나 지원하지 않는 표현식이 게시 또는 시작 시 거부됩니다. 수락된 템플릿의 미지원 표현식은 거짓으로 처리되며 템플릿 버전의 조건당 한 번만 표준 오류에 경고를 출력합니다. `:streamFetchInvalidations`가 새 버전 번호를 알리면 SDK가 값을 다시 가져옵니다. 사용하려면 값을 활성화하세요.
 
 ## Functions 호출
 
