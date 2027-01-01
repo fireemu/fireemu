@@ -1,6 +1,10 @@
 unexport PYTHONOPTIMIZE
 PYTHON ?= python3 -B
 
+ifneq ($(or $(FEMU_REFERENCE_REPO),$(FEMU_FIREEMU_REFERENCE)),)
+$(error FEMU_REFERENCE_REPO and FEMU_FIREEMU_REFERENCE have been retired. Use FEMU_BASELINE_CLI=/path/to/femu_cli for CLI comparisons and FEMU_ORACLE_SOURCES=/path/to/archive for optional source-based comparisons)
+endif
+
 # Acquire before prerequisites, including the reference comparisons. Each verify-all
 # layer invokes make separately, so concurrent sanitizer and differential jobs queue here.
 PORT_GOALS := test test-% diff-% public-rest-% conformance conformance-% verify-all-serial bench

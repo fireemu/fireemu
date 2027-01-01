@@ -1,0 +1,101 @@
+name: Formal PAL verification (scheduled)
+
+# Kept separate from formal-verification.yml (which release.yml requires) until upstream FStarLang/pal
+# includes portable both-pointer-width struct layout and all 1,638 kernels pass --no-cache on Linux CI.
+on:
+  schedule:
+    - cron: '17 3 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  pal:
+    name: PAL (${{ matrix.shard }}/8)
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    env:
+      PAL_ROOT: ${{ github.workspace }}/.pal
+      FSTAR_VERSION: v2026.11.15
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4.4.0
+        with:
+          repository: FStarLang/pal
+          ref: main
+          path: .pal
+          persist-credentials: false
+      - uses: actions/cache@v6.1.0
+        id: fstar
+        with:
+          path: ~/.local/fstar
+          key: fstar-linux-x64-${{ env.FSTAR_VERSION }}
+      - name: Install F* with bundled Z3
+        if: steps.fstar.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA256: 375b811af042d36c38641995799c4d4146a521b1db4014efc9d018c713e5177b
+        run: |
+          set -euo pipefail
+          asset="fstar-$FSTAR_VERSION-Linux-x86_64.tar.gz"
+          gh release download "$FSTAR_VERSION" -R FStarLang/FStar -p "$asset"
+          echo "$SHA256  $asset" | sha256sum -c -
+          mkdir -p ~/.local/fstar
+          tar -xzf "$asset" --strip-components=1 -C ~/.local/fstar
+      - name: Install matching LLVM and Clang
+        run: |
+          set -euo pipefail
+          source /etc/os-release
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /usr/share/keyrings/llvm.asc >/dev/null
+          echo "deb [signed-by=/usr/share/keyrings/llvm.asc] https://apt.llvm.org/$VERSION_CODENAME/ llvm-toolchain-$VERSION_CODENAME-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update
+          sudo apt-get install -y clang-22 llvm-22-dev libclang-22-dev libclang-cpp22-dev
+          echo /usr/lib/llvm-22/bin >> "$GITHUB_PATH"
+          echo "$HOME/.local/fstar/bin" >> "$GITHUB_PATH"
+      - name: Resolve checked-out PAL revision
+        id: pal-rev
+        working-directory: .pal
+        run: echo "rev=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6.1.0
+        id: pal
+        with:
+          path: .pal/target/release/pal
+          key: pal-${{ runner.os }}-llvm22-${{ steps.pal-rev.outputs.rev }}
+      - name: Build PAL
+        if: steps.pal.outputs.cache-hit != 'true'
+        working-directory: .pal
+        run: cargo build --release --locked
+      - uses: actions/cache/restore@v6.1.0
+        id: pal-proof
+        with:
+          path: engine/build/pal-proof
+          key: pal-proof-${{ env.FSTAR_VERSION }}-${{ steps.pal-rev.outputs.rev }}-${{ matrix.shard }}-of-8-${{ github.sha }}
+          restore-keys: pal-proof-${{ env.FSTAR_VERSION }}-${{ steps.pal-rev.outputs.rev }}-${{ matrix.shard }}-of-8-
+      - name: Test PAL dependency checks with F*
+        if: matrix.shard == 1
+        run: python3 -B engine/scripts/test-verify-pal.py
+      - name: Verify PAL kernels
+        working-directory: engine
+        env:
+          FEMU_VERIFY_SHARD: ${{ matrix.shard }}/8
+          FEMU_VERIFY_JOBS: "3"
+          PAL_EXE: ${{ env.PAL_ROOT }}/target/release/pal
+        run: |
+          fstar.exe --version
+          sh scripts/verify-pal.sh
+      - uses: actions/cache/save@v6.1.0
+        if: always() && steps.pal-proof.outputs.cache-hit != 'true'
+        with:
+          path: engine/build/pal-proof
+          key: pal-proof-${{ env.FSTAR_VERSION }}-${{ steps.pal-rev.outputs.rev }}-${{ matrix.shard }}-of-8-${{ github.sha }}

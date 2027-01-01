@@ -15,17 +15,36 @@ if command -v node >/dev/null 2>&1; then
   export PATH
 fi
 # Library and specification comparisons over pipes. Everything else stays in the port lane.
+# When FEMU_ORACLE_SOURCES is unset, omit targets whose manifest entry requires it so
+# `verify-all.sh --milestone` can run with FEMU_BASELINE_CLI alone.
 quiet="conformance-re2-exhaustive,conformance-re2,conformance-hpack,conformance-http-sig,conformance-seeded,conformance-proto-binary"
 quiet="$quiet,diff-query-fuzz,conformance-toml,conformance-utf8,conformance-crypto,conformance-ws,conformance-json-esf"
-ports=$(python3 -B - "$quiet" <<'PY'
-import json, sys
-quiet = set(sys.argv[1].split(","))
-names = [t["target"] for t in json.load(open("test/conformance/report_manifest.json"))["targets"]]
-if quiet - set(names):
-    sys.exit(f"run-full-report: unknown targets {sorted(quiet - set(names))}")
-print(",".join(n for n in names if n not in quiet))
+eval "$(python3 -B - "$quiet" "${FEMU_ORACLE_SOURCES:-}" <<'PY'
+import json, shlex, sys
+quiet_set = set(sys.argv[1].split(","))
+have_oracle = bool(sys.argv[2])
+targets = json.load(open("test/conformance/report_manifest.json"))["targets"]
+names = [t["target"] for t in targets]
+if quiet_set - set(names):
+    sys.exit(f"run-full-report: unknown targets {sorted(quiet_set - set(names))}")
+skipped = []
+quiet_out = []
+ports_out = []
+for t in targets:
+    name = t["target"]
+    if not have_oracle and "FEMU_ORACLE_SOURCES" in (t.get("requires") or []):
+        skipped.append(name)
+        continue
+    if name in quiet_set:
+        quiet_out.append(name)
+    else:
+        ports_out.append(name)
+if skipped:
+    sys.stderr.write(f"run-full-report: omitting {len(skipped)} FEMU_ORACLE_SOURCES targets (unset): {', '.join(skipped)}\n")
+print("quiet=" + shlex.quote(",".join(quiet_out)))
+print("ports=" + shlex.quote(",".join(ports_out)))
 PY
-)
+)"
 # The port lane needs only these, so the two lanes never compile into the same object directory at once.
 make -j8 build/femu_cli build/pipeline-double
 report() { python3 -B scripts/conformance-report.py "$@"; }

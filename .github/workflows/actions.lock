@@ -40,6 +40,9 @@ workflows:
     '.github/workflows/flake.yml':
         - 'actions/checkout@v4.4.0'
         - 'cachix/install-nix-action@v31.11.5'
+    '.github/workflows/formal-pal.yml':
+        - 'actions/cache@v6.1.0'
+        - 'actions/checkout@v4.4.0'
     '.github/workflows/formal-verification.yml':
         - 'actions/cache@v6.1.0'
         - 'actions/checkout@v4.4.0'
