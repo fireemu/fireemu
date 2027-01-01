@@ -172,7 +172,8 @@ typedef struct {
   size_t content_type_len;
   /* gRPC's default metadata size (8 KiB): an RS256 session token with its `fireemu_session_epoch` claim is longer
    * than 1 KiB, and production takes it (conformance R18 `auth-fs-cross/foreign-project`). */
-  char auth_hdr[8192];
+  char auth_hdr_inline[128];
+  char *auth_hdr_heap;
   size_t auth_hdr_len;
   femu_grpc_appcheck_context_t appcheck;
 
@@ -205,7 +206,7 @@ typedef struct {
   bool bidi_close_after_data;
   uint32_t bidi_close_status;
   /* A product route's status messages echo resource names and documentation links (Pub/Sub's run past 200 bytes). */
-  char bidi_close_msg[1024];
+  char *bidi_close_msg;
   femu_grpc_listen_stream_t *listen_state;
   struct femu_listen_backlog *listen_backlog;
   bool assertion_write_handshaken;
@@ -313,6 +314,8 @@ typedef struct {
   femu_h2_stream_t *h2_active_rest_stream; /* Transiently set during synchronous h2c REST dispatch */
   size_t h2_stream_slots;
   uint32_t h2_stream_cap;
+  uint32_t h2_flush_cursor;
+  bool h2_batching;
   /* `1 +` the index of the product port that accepted the connection (`0` = a shared port), the generation that
    * tells a reused slot from the connection a stale reference named, and the product port's per-connection state. */
   uint8_t product_port;
@@ -620,7 +623,7 @@ void femu_server_resume_conn(femu_server_t *srv, femu_conn_t *c);
 void femu_server_drain_ready(femu_server_t *srv);
 void femu_server_pump_reentrant_once(femu_server_t *srv, int timeout_ms);
 
-/* Helpers for the product ports (`femu_product_port.c`): queue bytes without flushing (false once the connection
+/* Helpers for the product ports (`femu_product_port.c`): send or queue bytes (false once the connection
  * was closed for exceeding its write buffer), flush, close, and run the HTTP/2 framing on a product connection. */
 size_t femu_server_conn_write_limit(const femu_conn_t *c);
 bool femu_server_queue_response(femu_server_t *srv, femu_conn_t *c, femu_slice_t head, femu_slice_t body);

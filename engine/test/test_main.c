@@ -27728,9 +27728,9 @@ static FEMU_TEST_NOINLINE void test_fs_write_stream_lock_wait_loopback(void) {
   fws_pump(&srv, wfd, &rx, 1U, 2U, 150);
   CHECK(fws_count(&rx, &ended, &status) == 1U && !ended);
   CHECK(fsw_held_count(&srv) == 1U);
-  /* While held the stream takes no more input: only the handshake's bytes were credited back. */
+  /* While held the stream takes no more input: the handshake is below the credit threshold. */
   const size_t credits_held = fws_frames(&rx, FEMU_H2_FRAME_WINDOW_UPDATE, 1U);
-  CHECK(credits_held == 1U);
+  CHECK(credits_held == 0U);
   CHECK(fws_doc_has(&srv, fport, "tx/next", "404 Not Found"));
   CHECK(fws_doc_has(&srv, fport, "tx/counter", "\"0\""));
   snprintf(body, sizeof(body),

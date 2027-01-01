@@ -707,6 +707,7 @@ verify_kernel "femu_bytes_decide_lane" "native/base/femu_bytes_decide.h" femu_by
 verify_kernel "femu_idle_pressure" "native/io/femu_server_decide.h" srv_idle_precedes
 verify_kernel "femu_server_quota_note" "native/io/femu_server_decide.h" srv_quota_note_due
 verify_kernel "femu_referer" "native/io/femu_referer.h" srv_referer_end srv_referer_host
+verify_kernel "femu_h2_pool_rules" "native/io/femu_h2_pool_rules.h" h2_pool_next h2_auth_storage h2_credit_due h2_next_slot
 verify_kernel "femu_server_close" "native/io/femu_server_decide.h" srv_drop_request srv_close_action srv_h2_flush_action
 verify_kernel "femu_server_wipe" "native/io/femu_server_decide.h" srv_wipe_bytes
 verify_kernel "femu_local_wipe" "native/io/femu_server_decide.h" srv_local_wipe
