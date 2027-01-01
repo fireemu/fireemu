@@ -20,6 +20,7 @@
 
 #define FEMU_TEST_SUITES_BASE_SCALE(X) \
   X(test_base_scale_http1)             \
+  X(test_hpack_storage)                \
   X(test_base_scale_hpack)             \
   X(test_base_scale_grpc)              \
   X(test_base_scale_ws)                \
@@ -207,6 +208,116 @@ static void bs_hpack_int(bs_text_t *text, uint8_t first, unsigned bits, size_t v
   }
   byte = (uint8_t)value;
   bs_put_bytes(text, &byte, 1U);
+}
+
+typedef struct {
+  size_t name, value;
+  uint8_t bytes[4300];
+} bs_field_t;
+
+static bool bs_check_field(void *ctx, femu_slice_t name, femu_slice_t value) {
+  bs_field_t **expected = ctx;
+  bs_field_t *field = *expected;
+  CHECK(field != NULL);
+  CHECK(name.len == field->name && value.len == field->value);
+  if (name.len) CHECK(memcmp(name.ptr, field->bytes, name.len) == 0);
+  if (value.len) CHECK(memcmp(value.ptr, field->bytes + name.len, value.len) == 0);
+  *expected = NULL;
+  return true;
+}
+
+static void test_hpack_storage(void) {
+  CHECK(sizeof(femu_hpack_table_t) <= 6144U);
+  /* Exercise exact wrap, one byte short and one byte over at every offset. */
+  for (uint32_t off = 0; off < 4096; off++) {
+    for (uint32_t len = 4095 - off; len <= 4096 && len <= 4097 - off; len++) {
+      CHECK(hpack_storage_advance(off, len) == (off + len) % 4096);
+      CHECK(hpack_storage_span(off, len) == (off + len > 4096 ? 4096 - off : len));
+    }
+  }
+  /* Pairwise table limits, name lengths and value lengths. */
+  static const unsigned cases[][3] = {
+    {4096, 4, 4060},
+    {4096, 4, 4200},
+    {4096, 0, 0},
+    {4096, 4, 32},
+    {64, 0, 32},
+    {0, 0, 4060},
+    {64, 4, 0},
+    {0, 80, 0},
+    {0, 4, 4200},
+    {64, 80, 4060},
+    {4096, 80, 32},
+    {64, 80, 4200},
+    {4096, 0, 4200},
+    {0, 0, 32},
+    /* The pairwise rows have written 4248 bytes. Leave exactly one byte across the wrap. */
+    {4096, 4, 3941},
+  };
+  static bs_field_t queue[128];
+  femu_hpack_table_t table;
+  femu_hpack_table_init(&table, 4096U);
+  femu_arena_t arena = bs_arena();
+  uint32_t seed = 712367U;
+  size_t count = 0, used = 0, limit = 4096;
+  uint8_t buf[4400];
+  for (size_t step = 0; step < 2500; step++) {
+    bs_text_t block = {buf, 0, sizeof buf};
+    seed = seed * 1664525U + 1013904223U;
+    size_t n = (seed >> 16) % 97, v = (seed >> 8) % 233;
+    if (step < sizeof cases / sizeof cases[0]) {
+      limit = cases[step][0];
+      n = cases[step][1];
+      v = cases[step][2];
+    } else if (step < 150) {
+      limit = 4096;
+      n = v = 0;
+    } else if (step % 13 == 0) {
+      limit = seed % 4097;
+    } else if (step % 47 == 0) {
+      v = 4200;
+    }
+    if (limit != table.max_bytes) {
+      bs_hpack_int(&block, 0x20, 5, limit);
+      while (used > limit) {
+        count--;
+        used -= 32 + queue[count].name + queue[count].value;
+      }
+    }
+    bs_field_t input = {n, v, {0}};
+    for (size_t j = 0; j < n + v; j++) input.bytes[j] = (uint8_t)(step + j * 17);
+    bs_hpack_int(&block, 0x40, 6, 0);
+    bs_hpack_int(&block, 0, 7, n);
+    bs_put_bytes(&block, input.bytes, n);
+    bs_hpack_int(&block, 0, 7, v);
+    bs_put_bytes(&block, input.bytes + n, v);
+    bs_field_t *expected = &input;
+    bool rejected;
+    CHECK(femu_hpack_decode_fields(femu_slice_from_bytes(buf, block.len), &table, &arena, false,
+                                   bs_check_field, &expected, &rejected) == FEMU_WIRE_OK);
+    CHECK(!expected && !rejected);
+    size_t cost = 32 + n + v;
+    while (count && used + cost > limit) {
+      count--;
+      used -= 32 + queue[count].name + queue[count].value;
+    }
+    if (cost <= limit) {
+      memmove(queue + 1, queue, count * sizeof *queue);
+      queue[0] = input;
+      count++;
+      used += cost;
+    }
+    CHECK(table.count == count && table.used_bytes == used && table.max_bytes == limit);
+    for (size_t i = 0; i < count; i++) {
+      block.len = 0;
+      bs_hpack_int(&block, 0x80, 7, 62 + i);
+      expected = &queue[i];
+      CHECK(femu_hpack_decode_fields(femu_slice_from_bytes(buf, block.len), &table, &arena, false,
+                                     bs_check_field, &expected, &rejected) == FEMU_WIRE_OK);
+      CHECK(!expected && !rejected);
+    }
+  }
+  femu_arena_destroy(&arena);
 }
 
 static bool bs_hpack_count(void *ctx, femu_slice_t name, femu_slice_t value) {

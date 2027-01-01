@@ -430,6 +430,15 @@ void femu_arena_reset_state(femu_arena_t *arena) {
     return;
   }
   rewind_to_offset(arena, arena->baseline_off);
+  /* A rebaseline can pin multiple chunks. Only the suffix is disposable. */
+  femu_arena_chunk_t *chunk = arena->curr->next;
+  arena->curr->next = NULL;
+  while (chunk != NULL) {
+    femu_arena_chunk_t *next = chunk->next;
+    free(chunk->raw_alloc);
+    free(chunk);
+    chunk = next;
+  }
 }
 
 #endif /* !C2PULSE */
