@@ -6,6 +6,7 @@ on:
   pull_request:
     paths:
       - 'Package.swift'
+      - 'engine/**'
       - 'sdks/**'
       - '.github/workflows/sdks-ci.yml'
   push:
@@ -16,6 +17,7 @@ on:
       - 'sdk-dart-v*'
     paths:
       - 'Package.swift'
+      - 'engine/**'
       - 'sdks/**'
       - '.github/workflows/sdks-ci.yml'
   workflow_dispatch:

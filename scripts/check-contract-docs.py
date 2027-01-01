@@ -113,9 +113,9 @@ def check(root):
         raise ValueError("tools/runner-python: legacy duplicated Python runner tree must not exist (use engine/tools/runner-python)")
     wf_dir = root / ".github/workflows"
     if wf_dir.is_dir():
-        for wf in sorted(wf_dir.glob("*.yml")):
+        for wf in sorted(list(wf_dir.glob("*.yml")) + list(wf_dir.glob("*.yaml"))):
             text = wf.read_text(encoding="utf-8")
-            if "tools/runner-python" in text.replace("engine/tools/runner-python", ""):
+            if re.search(r"(?<!engine/)tools/runner-python\b", text):
                 raise ValueError(f"{wf.relative_to(root)}: stale tools/runner-python reference")
 
 

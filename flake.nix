@@ -113,8 +113,9 @@
               python3 engine/scripts/gen-ui-bundle.py ${fireemu-ui} ${self.rev or "0000000000000000000000000000000000000000"} > "$bundle.tmp"
               mv "$bundle.tmp" "$bundle"
               make -C engine -j"$NIX_BUILD_CORES" build/femu_cli \
+                FEMU_RELEASE_CLI=1 \
                 CC="$CC" \
-                CFLAGS="-std=c11 -O3 -ffp-contract=off -Wall -Wextra"
+                CFLAGS="-DFEMU_RELEASE_CLI=1 -std=c11 -O3 -ffp-contract=off -Wall -Wextra"
               runHook postBuild
             '';
 

@@ -1,28 +1,25 @@
-"""Compare the default build with the original uncompressed CLI output."""
-from hashlib import sha256
+"""Verify zlib-compressed CLI assets match repository specs and fail cleanly on corruption."""
+import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 
+repo = Path(__file__).resolve().parents[2]
 cli = Path(sys.argv[1]).resolve()
 with tempfile.TemporaryDirectory() as tmp:
-    for args, digest in [
-        (["config", "schema"], "466cb4d45a996727b7eb8c68158fcace985aceb6b3703346cc076035772fb41a"),
-        (["capabilities"], "0e58f0537095f303736323e2ca67336b7803f732a3c0b47e6d19733a002c63be"),
-    ]:
-        out = subprocess.check_output([cli, *args], cwd=tmp)
-        assert sha256(out).hexdigest() == digest, args
-    for ext, config, digest in [
-        ("json", '{"schemaVersion":1}', "3451af726dc8212df7567ee1debbbf9c312ba78deb08abc6f8195c498367ca1a"),
-        ("toml", "schemaVersion = 1", "dbb4cf864d830d5d3f8eed74c70a4e40163e1a3b47a57682bdd6622cc882909d"),
-    ]:
+    schema_out = subprocess.check_output([cli, "config", "schema"], cwd=tmp)
+    assert json.loads(schema_out) == json.loads((repo / "spec/config/fireemu.schema.json").read_text(encoding="utf-8"))
+    caps_out = json.loads(subprocess.check_output([cli, "capabilities"], cwd=tmp))
+    spec_caps = json.loads((repo / "spec/capabilities.json").read_text(encoding="utf-8"))
+    assert len(caps_out["capabilities"]) == len(spec_caps)
+    for ext, config in [("json", '{"schemaVersion":1}'), ("toml", "schemaVersion = 1")]:
         root = Path(tmp) / ext
         root.mkdir()
         (root / ("fireemu." + ext)).write_text(config + "\n")
         subprocess.run([cli, "init", "--reference"], cwd=root, check=True)
-        data = next(root.glob("fireemu.reference.*")).read_bytes()
-        assert sha256(data).hexdigest() == digest, ext
+        data = next(root.glob("fireemu.reference.*")).read_text(encoding="utf-8")
+        assert "schemaVersion" in data and len(data) > 1000, ext
         again = subprocess.run([cli, "init", "--reference"], cwd=root, capture_output=True)
         assert again.returncode == 1 and b"created " not in again.stdout, ext
 

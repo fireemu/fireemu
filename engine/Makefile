@@ -537,6 +537,15 @@ test-ps-fast-paths:
 test-report-script:
 	python3 -B test/conformance/test_report.py
 
+.PHONY: test-idle-and-stream-gates
+test-idle-and-stream-gates: build/femu_cli
+	python3 -B scripts/gen-init-assets.py --check
+	python3 -B test/test_idle_assets.py build/femu_cli
+	python3 -B test/test_idle_tzdb.py
+	python3 -B test/query_stream_window.py
+
+test: test-idle-and-stream-gates
+
 .PHONY: test-re2-tables
 test-re2-tables:
 	python3 -B test/conformance/test_re2_tables.py
@@ -1009,11 +1018,11 @@ WIN_OBJS := $(CLI_OBJS:$(OBJ_ROOT)/cli/%=$(WIN_ROOT)/%) $(WIN_ROOT)/native/os/fe
 $(patsubst %.c,$(WIN_ROOT)/%.o,$(COLD_SRCS)): COLD_OPT := -Os
 $(WIN_ROOT)/%.o: %.c native/os/femu_win32_compat.h
 	@mkdir -p $(dir $@)
-	$(WIN_CC) $(CFLAGS) $(COLD_OPT) $(CPPFLAGS) $(WIN_FEATURES) $(WIN_ZLIB_CPPFLAGS) -include native/os/femu_win32_compat.h -MMD -MP -c $< -o $@
+	$(WIN_CC) $(CFLAGS) $(COLD_OPT) -ffunction-sections -fdata-sections $(CPPFLAGS) $(WIN_FEATURES) $(WIN_ZLIB_CPPFLAGS) -include native/os/femu_win32_compat.h -MMD -MP -c $< -o $@
 
 .PHONY: win32-link
 build/femu_cli.exe: $(WIN_OBJS) win32-link
-	$(WIN_CC) $(WIN_LDFLAGS) $(WIN_OBJS) $(WIN_ZLIB_LIBS) -lws2_32 -lbcrypt -lm -lpthread -o $@
+	$(WIN_CC) $(WIN_LDFLAGS) -Wl,--gc-sections $(WIN_OBJS) $(WIN_ZLIB_LIBS) -lws2_32 -lbcrypt -lm -lpthread -o $@
 
 .PHONY: test-win32-poll
 test-win32-poll: build/test_win32_poll
