@@ -1066,6 +1066,16 @@ def main():
             ("native/io/femu_server.c", "native/io/femu_server_routes.c", ("handle_control_http1", "handle_firestore_http1")),
             ("native/io/femu_server.c", "native/io/femu_server_h2.c", ("process_h2c_buffer", "try_flush_h2_stream_response")),
             ("native/services/femu_storage_strict_ops.inc", "native/services/femu_storage_strict_ops_xml.inc", ("se_form_upload",)),
+            ("native/services/femu_fs_grpc.inc", "native/services/femu_fs_grpc_dispatch.inc", ("femu_services_dispatch_grpc_streaming",)),
+            ("native/services/femu_fs_grpc.inc", "native/services/femu_fs_grpc_listen.inc", ("femu_services_listen_stream_step_to", "femu_services_listen_stream_sync_to")),
+            ("native/services/femu_fs_grpc.inc", "native/services/femu_fs_grpc_webchannel.inc", ("femu_services_wc_listen_response", "wc_listen_query_target")),
+            ("native/services/femu_fs_grpc.inc", "native/services/femu_fs_grpc_write.inc", ("write_stream_step",)),
+            ("native/services/femu_fs_query.inc", "native/services/femu_fs_query_execution.inc", ("fs_consume_query",)),
+            ("native/services/femu_fs_query.inc", "native/services/femu_fs_query_json.inc", ("parse_json_structured_query",)),
+            ("native/services/femu_fs_tx_batch.inc", "native/services/femu_fs_listings.inc", ("fs_list_documents",)),
+            ("native/services/femu_fs_tx_batch.inc", "native/services/femu_fs_tx_locks_writes.inc", ("stage_write_batch",)),
+            ("native/services/femu_services.c", "native/services/femu_fs_document_codec.inc", ("decode_pb_doc_entries",)),
+            ("native/services/femu_services.c", "native/services/femu_fs_json_codec.inc", ("fs_json_value_problem_ex", "json_to_value_depth")),
         ):
             for name in names:
                 if (old, name) in previous and (new, name) not in previous:
