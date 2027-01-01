@@ -7,6 +7,14 @@
 #include <string.h>
 
 /* Rendered pages and required option values from fireemu 0.79.3 help.rs. */
+#ifndef FEMU_NO_ZLIB
+#include <zlib.h>
+#include "femu_cli_help_data.h"
+typedef size_t help_page_t;
+#else
+typedef const char *help_page_t;
+/* Run python3 engine/scripts/gen-cli-help.py after editing the pages. */
+/* Begin help pages */
 static const char overall[] =
   "fireemu - a local Firebase emulator\n"
   "\n"
@@ -403,9 +411,12 @@ static const char config_page[] =
   "\n"
   "See also: fireemu --help\n";
 
+/* End help pages */
+#endif
+
 typedef struct {
   const char *name;
-  const char *page;
+  help_page_t page;
   const char *required[40];
 } topic_t;
 
@@ -494,7 +505,19 @@ int femu_cli_supervised_up(int argc, char **argv) {
   return 0;
 }
 
-static int print_help(const char *page) {
+static int print_help(help_page_t topic) {
+#ifndef FEMU_NO_ZLIB
+  unsigned char pages[HELP_SIZE];
+  uLongf size = sizeof pages;
+  if (uncompress(pages, &size, compressed_help, sizeof compressed_help) != Z_OK ||
+      size != sizeof pages || topic >= size || pages[size - 1] != 0) {
+    fputs("error: cannot decompress help\n", stderr);
+    return 1;
+  }
+  const char *page = (const char *)pages + topic;
+#else
+  const char *page = topic;
+#endif
   bool write_failed = fputs(page, stdout) == EOF;
   bool flush_failed = !write_failed && fflush(stdout) == EOF;
   if (cli_help_write_status(write_failed, flush_failed, !write_failed && !flush_failed && ferror(stdout))) {

@@ -1,5 +1,6 @@
 """Check the hints the CLI prints when a project is set up in a way that surprises its user."""
 
+import ast
 import base64
 import contextlib
 import csv
@@ -154,6 +155,18 @@ class Hints(unittest.TestCase):
                                   "--log-verbosity", "quiet", "--", sys.executable, "-c", probe)
                 control, actual = json.loads(result.stdout)
                 self.assertEqual(actual, control.removesuffix("/v1/") if override in (None, outer) else override)
+
+    def test_help_matches_uncompressed_pages(self):
+        source = (Path(__file__).resolve().parents[1] / "tools/femu_cli_help.c").read_text(encoding="utf-8")
+        pages = dict(re.findall(r"static const char (\w+)\[\] =\n(.*?);$", source, re.M | re.S))
+        topics = re.findall(r'^  \{"([^"]+)", (\w+_page),', source, re.M)
+        self.assertEqual({name for _, name in topics}, {name for name in pages if name.endswith("_page")})
+        for command, name in [("", "overall"), *topics]:
+            with self.subTest(command=command):
+                expected = ast.literal_eval("(" + pages[name] + ")")
+                args = [command, "--help"] if command else ["--help"]
+                output = self.cli(*args).stdout
+                self.assertEqual(output, expected, "Regenerate with python3 engine/scripts/gen-cli-help.py")
 
     def test_exec_environment_help(self):
         page = self.cli("exec", "--help").stdout
