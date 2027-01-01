@@ -2703,7 +2703,7 @@ static size_t si_h2_preface(uint8_t *out) {
 /* HEADERS for a gRPC call: `:method`, `:scheme`, `:path`, `content-type`, and `authorization` when given. */
 static size_t si_h2_call(uint8_t *out, uint32_t sid, const char *path, bool post, const char *ct, const char *auth,
                          bool end_stream) {
-  uint8_t hb[512];
+  uint8_t hb[9000];
   size_t hn = 0U;
   hb[hn++] = post ? 0x83U : 0x82U;
   hb[hn++] = 0x86U;
@@ -2765,6 +2765,9 @@ static FEMU_TEST_NOINLINE void test_server_infra_h2_stream_limit(void) {
   CHECK(femu_server_init(&srv, &cfg));
   size_t got = ms_h2_session(&srv, NULL, 0U, NULL, 0U, in, sizeof(in));
   CHECK(si_h2_max_streams(in, got) == FEMU_H2_MAX_CONCURRENT_STREAMS);
+  /* SETTINGS_INITIAL_WINDOW_SIZE = 1 MiB and connection credit = 1 MiB - 65535. */
+  const uint8_t credit[] = {0, 4, 0, 16, 0, 0, 0, 0, 4, FEMU_H2_FRAME_WINDOW_UPDATE, 0, 0, 0, 0, 0, 0, 15, 0, 1};
+  CHECK(got >= 15 + sizeof(credit) && !memcmp(in + 15, credit, sizeof(credit)));
   femu_server_destroy(&srv);
   cfg.h2_max_concurrent_streams = 3U;
   CHECK(femu_server_init(&srv, &cfg));
@@ -2784,6 +2787,69 @@ static FEMU_TEST_NOINLINE void test_server_infra_h2_stream_limit(void) {
 
   femu_product_ops_t ops;
   si_ops(&ops);
+  ops.h2_max_streams = 256U;
+  si_start(&srv, &ops);
+  int pool_fd = si_connect(&srv);
+  static uint8_t request[10000];
+  static char auth[8194];
+  const size_t lengths[] = {127, 128, 5000, 8191, 8192, 8193};
+  size_t prefix = si_h2_preface(request);
+  femu_conn_t *pool = NULL;
+  for (size_t i = 0; i < srv.max_conns; ++i) if (srv.conns[i].active) pool = &srv.conns[i];
+  CHECK(pool && !pool->h2_streams);
+  for (uint32_t i = 0; i < 258; ++i) {
+    size_t n = i < 6 ? lengths[i] : 0;
+    memset(auth, 'a', n);
+    auth[n] = 0;
+    size_t bytes = prefix + si_h2_call(request + prefix, 2*i+1, "/test.Subscriber/StreamingPull", true,
+                                       "application/grpc", auth, false);
+    prefix = 0;
+    m7_send_all(&srv, pool_fd, (const char *)request, bytes);
+    for (int k = 0; k < 50 && pool->h2_last_client_sid < 2*i+1; ++k) (void)femu_server_step(&srv, 1);
+    if (i == 4 || i == 5) {
+      CHECK(g_si.opened == 4);
+      continue;
+    }
+    unsigned index = i < 4 ? i : i-2;
+    unsigned slots = 8;
+    while (slots <= index) slots *= 2;
+    CHECK(pool->h2_stream_slots == slots && g_si.opened == (int)index + 1);
+    femu_h2_stream_t *stream = &pool->h2_streams[index];
+    CHECK(stream->auth_hdr_len == n && (stream->auth_hdr_heap != NULL) == (n >= 128));
+    CHECK(!strcmp(stream->auth_hdr_heap ? stream->auth_hdr_heap : stream->auth_hdr_inline, auth));
+    CHECK(!(pool->registered_ev_mask & FEMU_EV_WRITE));
+  }
+  /* One byte of shared credit per turn must advance both streams. */
+  pool->h2_peer_conn_window = 0;
+  size_t pair = si_h2_msg(request, 1, "first", false);
+  pair += si_h2_msg(request + pair, 3, "second", false);
+  m7_send_all(&srv, pool_fd, (const char *)request, pair);
+  for (int k = 0; k < 100 && g_si.msgs < 2; ++k) (void)femu_server_step(&srv, 1);
+  CHECK(g_si.msgs == 2);
+  uint8_t update[13] = {0};
+  femu_h2_write_frame_header(update, 4, FEMU_H2_FRAME_WINDOW_UPDATE, 0, 0);
+  update[12] = 1;
+  for (unsigned turn = 0; turn < 2; ++turn) {
+    m7_send_all(&srv, pool_fd, (const char *)update, sizeof(update));
+    for (int k = 0; k < 100 && !pool->h2_streams[turn].resp_wire_pos; ++k) (void)femu_server_step(&srv, 1);
+    CHECK(pool->h2_streams[turn].resp_wire_pos == 1);
+  }
+  int small = 4096;
+  CHECK(setsockopt(pool->fd, SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)) == 0);
+  static uint8_t bulk[2U << 20];
+  CHECK(femu_server_queue_conn(&srv, pool, update, sizeof(update)));
+  CHECK(!pool->wlen && !(pool->registered_ev_mask & FEMU_EV_WRITE));
+  CHECK(femu_server_queue_conn(&srv, pool, bulk, sizeof(bulk)));
+  CHECK(pool->wpos > 0 && pool->wpos < pool->wlen && (pool->registered_ev_mask & FEMU_EV_WRITE));
+  femu_server_flush_conn(&srv, pool);
+  CHECK(pool->wpos > 0 && pool->wpos < pool->wlen && (pool->registered_ev_mask & FEMU_EV_WRITE));
+  for (int k = 0; k < 3000 && pool->wlen; ++k) {
+    (void)read(pool_fd, in, sizeof(in));
+    (void)femu_server_step(&srv, 1);
+  }
+  CHECK(pool->active && !pool->wlen && !(pool->registered_ev_mask & FEMU_EV_WRITE));
+  close(pool_fd);
+  femu_server_destroy(&srv);
   ops.h2_max_streams = 2U;
   si_start(&srv, &ops);
   size_t op = si_h2_preface(out);

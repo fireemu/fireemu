@@ -221,6 +221,7 @@ static inline uint32_t server_rbuf_append_action(size_t roff, size_t rlen, size_
 #include "femu_stream_flow.h"
 #include "femu_h2_rest.h"
 #include "femu_server_decide.h"
+#include "femu_h2_pool_rules.h"
 #include "femu_pool_asset_rules.h"
 #include "femu_fs_assertion_gate.h"
 #include "femu_pb_groups.h"
@@ -247,6 +248,8 @@ static inline uint32_t server_rbuf_append_action(size_t roff, size_t rlen, size_
 _Static_assert(FEMU_SERVER_LISTEN_TAGS == TAG_LISTEN_PRODUCT_BASE + FEMU_SERVER_MAX_PRODUCT_PORTS, "listener tags");
 _Static_assert(FEMU_HOSTING_TAG + 65536U <= FEMU_COMPANION_TAGS, "a Hosting site's tag has a companion tag");
 
+#define H2_AUTH_SLICE(st) femu_slice_from_bytes((const uint8_t *)((st)->auth_hdr_heap ? (st)->auth_hdr_heap : (st)->auth_hdr_inline), (st)->auth_hdr_len)
+#define H2_RECV_WINDOW 1048576U
 #define H2_DEFAULT_WINDOW_SIZE 65535LL
 #define H2_MAX_WINDOW_SIZE     2147483647LL
 
@@ -534,6 +537,8 @@ static void h2_stream_free(femu_server_t *srv, femu_h2_stream_t *st) {
   femu_listen_backlog_drop(&st->listen_backlog, srv ? &srv->listen_backlog_bytes : NULL);
   femu_grpc_producer_free(st->response_producer);
   free(st->appcheck.value);
+  free(st->auth_hdr_heap);
+  free(st->bidi_close_msg);
   if (femu_listen_counted(st->listen_state != NULL, st->bidi_close_after_data)) srv->active_h2_listen_count--;
   femu_services_listen_stream_destroy(st->listen_state);
   femu_services_write_stream_destroy(st->write_state);
@@ -556,27 +561,30 @@ static femu_h2_stream_t *h2_find_stream(femu_conn_t *c, uint32_t sid) {
 /* The stream slots are allocated at the connection's first stream: an HTTP/1 connection holds none. False when they
  * cannot be (the stream is refused like one past the limit). */
 static bool h2_stream_slots_ready(femu_conn_t *c) {
-  if (c->h2_streams != NULL || c->h2_stream_cap == 0U) return true;
-  c->h2_streams = (femu_h2_stream_t *)calloc(c->h2_stream_cap, sizeof(femu_h2_stream_t));
-  if (c->h2_streams == NULL) return false;
-  c->h2_stream_slots = c->h2_stream_cap;
+  uint32_t slots = h2_pool_next((uint32_t)c->h2_stream_slots, c->h2_stream_cap);
+  if (slots == c->h2_stream_slots) return false;
+  femu_h2_stream_t *pool = realloc(c->h2_streams, slots * sizeof(*pool));
+  if (!pool) return false;
+  /* Listen and Write retain the address of their embedded App Check context. */
+  for (size_t i = 0; i < c->h2_stream_slots; ++i) {
+    femu_services_grpc_stream_bind_appcheck(pool[i].listen_state, pool[i].write_state, &pool[i].appcheck);
+  }
+  memset(pool + c->h2_stream_slots, 0, (slots - c->h2_stream_slots) * sizeof(*pool));
+  c->h2_streams = pool;
+  c->h2_stream_slots = slots;
   return true;
 }
 
 static femu_h2_stream_t *h2_alloc_stream(femu_conn_t *c, uint32_t sid) {
-  if (!h2_stream_slots_ready(c)) return NULL;
-  for (size_t i = 0U; i < c->h2_stream_slots; i++) {
-    if (!c->h2_streams[i].active) {
-      femu_h2_stream_t *st = &c->h2_streams[i];
-      memset(st, 0, sizeof(*st));
-      st->active = true;
-      st->sid = sid;
-      st->peer_window = c->h2_peer_init_stream_window;
-      st->local_window = H2_DEFAULT_WINDOW_SIZE;
-      return st;
-    }
-  }
-  return NULL;
+  size_t i = 0U;
+  while (i < c->h2_stream_slots && c->h2_streams[i].active) ++i;
+  if (i == c->h2_stream_slots && !h2_stream_slots_ready(c)) return NULL;
+  femu_h2_stream_t *st = &c->h2_streams[i];
+  st->active = true;
+  st->sid = sid;
+  st->peer_window = c->h2_peer_init_stream_window;
+  st->local_window = H2_RECV_WINDOW;
+  return st;
 }
 
 static void storage_body_release(femu_server_t *srv, femu_conn_t *c) {
@@ -747,6 +755,8 @@ size_t femu_server_conn_write_limit(const femu_conn_t *c) {
   return (size_t)server_write_limit(c->is_functions_port, (uint64_t)c->storage_response_cap);
 }
 
+static void flush_pending_output(femu_server_t *srv, femu_conn_t *c, bool resume_pipeline, bool bytes_only);
+
 bool femu_server_queue_response(femu_server_t *srv, femu_conn_t *c, femu_slice_t head, femu_slice_t body) {
   if (srv_size_add_overflows(head.len, body.len)) {
     conn_close(srv, c);
@@ -828,6 +838,13 @@ bool femu_server_queue_response(femu_server_t *srv, femu_conn_t *c, femu_slice_t
   if (head.len) memcpy(c->wbuf + c->wlen, head.ptr, head.len);
   if (body.len) memcpy(c->wbuf + c->wlen + head.len, body.ptr, body.len);
   c->wlen += len;
+  /* The input batch drains before returning to the reactor. Only EAGAIN needs write interest. */
+  if (c->h2_batching) return true;
+  if (c->proto == FEMU_CONN_PROTO_H2C && !rem) {
+    /* Notifications outside the input batch cannot reenter the stream producer from this stack. */
+    flush_pending_output(srv, c, false, true);
+    return c->active && !c->close_deferred;
+  }
   femu_server_sync_conn_events(srv, c);
   return true;
 }
@@ -846,7 +863,7 @@ static ssize_t socket_send_nosigpipe(int fd, const uint8_t *buf, size_t len) {
 
 static void flush_all_waiting_h2_streams(femu_server_t *srv, femu_conn_t *c);
 
-static void flush_pending_output(femu_server_t *srv, femu_conn_t *c, bool resume_pipeline) {
+static void flush_pending_output(femu_server_t *srv, femu_conn_t *c, bool resume_pipeline, bool bytes_only) {
   if (!c->active || c->close_draining) return;
   for (;;) {
     while (c->wpos < c->wlen) {
@@ -868,6 +885,7 @@ static void flush_pending_output(femu_server_t *srv, femu_conn_t *c, bool resume
     c->pending_rest_tx = 0U;
     c->wpos = 0U;
     c->wlen = 0U;
+    if (bytes_only) return;
     if (c->hosting_remaining) {
       size_t chunk = srv_hosting_chunk((uint64_t)c->hosting_remaining, c->wcap);
       ssize_t n = pread(c->hosting_fd, c->wbuf, chunk, (off_t)c->hosting_offset);
@@ -892,8 +910,11 @@ static void flush_pending_output(femu_server_t *srv, femu_conn_t *c, bool resume
     }
     /* A zero-length END_STREAM or trailers need no window credit; flush before peer_eof closes the socket. */
     if (c->proto == FEMU_CONN_PROTO_H2C) {
+      bool batching = c->h2_batching;
+      c->h2_batching = true;
       flush_all_waiting_h2_streams(srv, c);
       if (!c->active) return;
+      c->h2_batching = batching;
       if (c->wpos < c->wlen) continue;
     }
     if (srv_drained_closes(c->close_after_write, c->peer_eof, resume_pipeline, c->deferred_control, c->paused_fn_proxy,
@@ -929,7 +950,7 @@ static void conn_flush_writes(femu_server_t *srv, femu_conn_t *c) {
   for (;;) {
     /* A product port reads its own requests once its output is out. */
     bool resume = !c->product && (output_holds_input(c) || c->pending_rest_tx) && c->rlen && !c->paused_reentrant;
-    flush_pending_output(srv, c, resume);
+    flush_pending_output(srv, c, resume, false);
     if (!resume || !c->active || output_holds_input(c) || c->pending_rest_tx || c->close_after_write) return;
     uint64_t generation = c->gen;
     drain_http1_buffer(srv, c);
@@ -3237,6 +3258,8 @@ static void handle_storage_port_http1(femu_server_t *srv, femu_conn_t *c, const 
 
 /* --- Multiplexed `h2c` (Prior-Knowledge HTTP/2 + Multi-Stream HPACK + gRPC Unary) --- */
 
+static void send_h2_window_update(femu_server_t *srv, femu_conn_t *c, uint32_t sid, uint32_t inc);
+
 static void send_h2_settings(femu_server_t *srv, femu_conn_t *c, bool ack) {
   if (ack) {
     uint8_t frame[9];
@@ -3246,8 +3269,8 @@ static void send_h2_settings(femu_server_t *srv, femu_conn_t *c, bool ack) {
   }
   /* Advertise `SETTINGS_MAX_CONCURRENT_STREAMS (0x03)`: the connection's limit (FEMU_H2_MAX_CONCURRENT_STREAMS
    * unless configured) */
-  uint8_t frame[15];
-  femu_h2_write_frame_header(frame, 6U, FEMU_H2_FRAME_SETTINGS, 0U, 0U);
+  uint8_t frame[21];
+  femu_h2_write_frame_header(frame, 12U, FEMU_H2_FRAME_SETTINGS, 0U, 0U);
   frame[9] = 0x00U;
   frame[10] = 0x03U;
   uint32_t mcs = c->h2_stream_cap;
@@ -3255,7 +3278,12 @@ static void send_h2_settings(femu_server_t *srv, femu_conn_t *c, bool ack) {
   frame[12] = (uint8_t)((mcs >> 16U) & 0xFFU);
   frame[13] = (uint8_t)((mcs >> 8U) & 0xFFU);
   frame[14] = (uint8_t)(mcs & 0xFFU);
-  (void)conn_queue_write(srv, c, frame, sizeof(frame));
+  frame[15] = 0U;
+  frame[16] = 4U; /* SETTINGS_INITIAL_WINDOW_SIZE */
+  for (unsigned i = 0; i < 4; ++i) frame[17 + i] = (uint8_t)(H2_RECV_WINDOW >> (24 - 8 * i));
+  if (conn_queue_write(srv, c, frame, sizeof(frame))) {
+    send_h2_window_update(srv, c, 0U, H2_RECV_WINDOW - H2_DEFAULT_WINDOW_SIZE);
+  }
 }
 
 static void send_h2_ping_ack(femu_server_t *srv, femu_conn_t *c, const uint8_t opaque[8]) {
@@ -3487,7 +3515,7 @@ static void try_flush_h2_stream_response(femu_server_t *srv, femu_conn_t *c, fem
   }
 
   uint32_t t_status = st->is_bidi ? st->bidi_close_status : producer_status;
-  femu_slice_t t_msg = (st->is_bidi && st->bidi_close_msg[0] != '\0')
+  femu_slice_t t_msg = (st->is_bidi && st->bidi_close_msg != NULL)
                            ? femu_slice_from_cstr(st->bidi_close_msg)
                            : femu_slice_from_bytes(NULL, 0U);
   femu_arena_reset_state(&srv->scratch_arena);
@@ -3516,9 +3544,14 @@ static void try_flush_h2_stream_response(femu_server_t *srv, femu_conn_t *c, fem
 }
 
 static void flush_all_waiting_h2_streams(femu_server_t *srv, femu_conn_t *c) {
-  for (size_t i = 0U; i < c->h2_stream_slots && c->active; i++) {
-    if (c->h2_streams[i].active && c->h2_streams[i].resp_waiting_window) {
-      try_flush_h2_stream_response(srv, c, &c->h2_streams[i]);
+  uint32_t i = c->h2_flush_cursor;
+  for (size_t left = c->h2_stream_slots; left && c->active; --left) {
+    femu_h2_stream_t *st = &c->h2_streams[i];
+    i = h2_next_slot(i, (uint32_t)c->h2_stream_slots);
+    if (st->active && st->resp_waiting_window) {
+      int64_t before = c->h2_peer_conn_window;
+      try_flush_h2_stream_response(srv, c, st);
+      if (c->active && c->h2_peer_conn_window < before) c->h2_flush_cursor = i;
     }
   }
 }
@@ -3532,11 +3565,13 @@ static void send_trailers_only_and_close_stream(femu_server_t *srv,
     if (femu_listen_counted(st->listen_state != NULL, st->bidi_close_after_data)) srv->active_h2_listen_count--;
     st->bidi_close_after_data = true;
     st->bidi_close_status = grpc_status;
-    st->bidi_close_msg[0] = '\0';
-    if (msg != NULL) {
-      strncpy(st->bidi_close_msg, msg, sizeof(st->bidi_close_msg) - 1U);
-      st->bidi_close_msg[sizeof(st->bidi_close_msg) - 1U] = '\0';
+    char *copy = msg && *msg ? strndup(msg, 1023U) : NULL;
+    if (msg && *msg && !copy) {
+      conn_close(srv, c);
+      return;
     }
+    free(st->bidi_close_msg);
+    st->bidi_close_msg = copy;
     st->is_bidi = true;
     st->resp_waiting_window = true;
     try_flush_h2_stream_response(srv, c, st);
@@ -3716,11 +3751,13 @@ static void close_bidi_stream_with_status(femu_server_t *srv,
   if (femu_listen_counted(st->listen_state != NULL, st->bidi_close_after_data)) srv->active_h2_listen_count--;
   st->bidi_close_after_data = true;
   st->bidi_close_status = grpc_status;
-  st->bidi_close_msg[0] = '\0';
-  if (msg != NULL) {
-    strncpy(st->bidi_close_msg, msg, sizeof(st->bidi_close_msg) - 1U);
-    st->bidi_close_msg[sizeof(st->bidi_close_msg) - 1U] = '\0';
+  char *copy = msg && *msg ? strndup(msg, 1023U) : NULL;
+  if (msg && *msg && !copy) {
+    conn_close(srv, c);
+    return;
   }
+  free(st->bidi_close_msg);
+  st->bidi_close_msg = copy;
   st->resp_waiting_window = true;
   try_flush_h2_stream_response(srv, c, st);
 }
@@ -3993,7 +4030,7 @@ static void process_bidi_stream_data(femu_server_t *srv, femu_conn_t *c, femu_h2
       return;
     }
     uint32_t mlen = (uint32_t)pb_msg.len;
-    femu_slice_t auth_hdr = femu_slice_from_bytes((const uint8_t *)st->auth_hdr, st->auth_hdr_len);
+    femu_slice_t auth_hdr = H2_AUTH_SLICE(st);
 
     femu_i128_t now = femu_vclock_sample(&srv->clock, os_monotonic_ns());
     uint32_t gstatus = FEMU_GRPC_INTERNAL;
@@ -4384,7 +4421,7 @@ static void dispatch_grpc_unary(femu_server_t *srv, femu_conn_t *c, femu_h2_stre
   }
 
   femu_slice_t path = femu_slice_from_bytes((const uint8_t *)st->path, st->path_len);
-  femu_slice_t auth_hdr = femu_slice_from_bytes((const uint8_t *)st->auth_hdr, st->auth_hdr_len);
+  femu_slice_t auth_hdr = H2_AUTH_SLICE(st);
   femu_i128_t now = femu_vclock_sample(&srv->clock, os_monotonic_ns());
   uint32_t gstatus = FEMU_GRPC_UNIMPLEMENTED;
   const char *gmsg = "";
@@ -4463,7 +4500,17 @@ static void dispatch_grpc_unary(femu_server_t *srv, femu_conn_t *c, femu_h2_stre
 
 /* The HPACK decoder borrows scratch storage. Preserve one token until the first request
  * resolves the project. Duplicate fields are malformed independently of their contents. */
-static bool capture_grpc_appcheck(femu_grpc_appcheck_context_t *context, const femu_h2_req_headers_t *hdrs) {
+static bool capture_grpc_appcheck(femu_h2_stream_t *st, const femu_h2_req_headers_t *hdrs) {
+  char *auth = st->auth_hdr_inline;
+  if (h2_auth_storage(hdrs->authorization.len) == 1U) {
+    auth = st->auth_hdr_heap = malloc(hdrs->authorization.len + 1U);
+    if (!auth) return false;
+  }
+  if (hdrs->authorization.len) memcpy(auth, hdrs->authorization.ptr, hdrs->authorization.len);
+  auth[hdrs->authorization.len] = '\0';
+  st->auth_hdr_len = hdrs->authorization.len;
+  femu_grpc_appcheck_context_t *context = &st->appcheck;
+  if (!context->operation) return true;
   femu_slice_t value = femu_slice_from_cstr("");
   for (size_t i = 0U; i < hdrs->extra_count; i++) {
     if (!hdr_name_ieq(hdrs->extras[i].name, "x-firebase-appcheck")) continue;
@@ -4608,7 +4655,7 @@ static bool complete_h2_stream_headers(femu_server_t *srv, femu_conn_t *c, femu_
   }
   if (hdrs.method.len >= sizeof(st->method) || hdrs.path.len >= sizeof(st->path) ||
       hdrs.content_type.len >= sizeof(st->content_type) ||
-      hdrs.authorization.len >= sizeof(st->auth_hdr)) {
+      h2_auth_storage(hdrs.authorization.len) == 2U) {
     FEMU_TRIAGE_COUNT_IF(&srv->services, request_limits, srv->services.profile.kind == FEMU_PROFILE_STRICT);
     send_trailers_only_and_close_stream(srv, c, st, FEMU_GRPC_INVALID_ARGUMENT, "Header too long");
     return c->active;
@@ -4655,21 +4702,16 @@ static bool complete_h2_stream_headers(femu_server_t *srv, femu_conn_t *c, femu_
   st->content_type[hdrs.content_type.len] = '\0';
   st->content_type_len = hdrs.content_type.len;
 
-  if (hdrs.authorization.len > 0U) {
-    memcpy(st->auth_hdr, hdrs.authorization.ptr, hdrs.authorization.len);
-  }
-  st->auth_hdr[hdrs.authorization.len] = '\0';
-  st->auth_hdr_len = hdrs.authorization.len;
   st->has_content_length = hdrs.has_content_length;
   st->expected_content_length = hdrs.content_length;
   if (c->product_port == 0U &&
       femu_appcheck_service_mode(srv->services.appcheck, FEMU_APPCHECK_SVC_FIRESTORE) != FEMU_APPCHECK_MODE_OFF) {
     st->appcheck.operation = femu_firestore_grpc_appcheck_operation(
         femu_slice_from_bytes((const uint8_t *)st->path, st->path_len));
-    if (st->appcheck.operation && !capture_grpc_appcheck(&st->appcheck, &hdrs)) {
-      send_trailers_only_and_close_stream(srv, c, st, FEMU_GRPC_INTERNAL, "Out of memory");
-      return c->active;
-    }
+  }
+  if (!capture_grpc_appcheck(st, &hdrs)) {
+    send_trailers_only_and_close_stream(srv, c, st, FEMU_GRPC_INTERNAL, "Out of memory");
+    return c->active;
   }
 
   free(st->hdr_buf);
@@ -4697,7 +4739,7 @@ static bool complete_h2_stream_headers(femu_server_t *srv, femu_conn_t *c, femu_
     void *state = NULL;
     femu_grpc_stream_ref_t ref = {(uint32_t)(c - srv->conns), c->gen, st->sid};
     if (route->on_open == NULL ||
-        !route->on_open(srv, ref, femu_slice_from_bytes((const uint8_t *)st->auth_hdr, st->auth_hdr_len), &state,
+        !route->on_open(srv, ref, H2_AUTH_SLICE(st), &state,
                         &ostatus, &omsg)) {
       send_trailers_only_and_close_stream(srv, c, st, ostatus, omsg);
       return c->active;
@@ -4724,7 +4766,7 @@ static bool complete_h2_stream_headers(femu_server_t *srv, femu_conn_t *c, femu_
       femu_arena_reset_state(&srv->scratch_arena);
       srv->active_h2_listen_count++;
       femu_services_listen_stream_open(&srv->services, st->listen_state,
-                                       femu_slice_from_bytes((const uint8_t *)st->auth_hdr, st->auth_hdr_len),
+                                       H2_AUTH_SLICE(st),
                                        femu_slice_from_cstr(srv->project_id),
                                        femu_vclock_sample(&srv->clock, os_monotonic_ns()), &srv->scratch_arena);
     } else if (!st->assertion_firestore) {
@@ -4750,9 +4792,9 @@ static bool complete_h2_stream_headers(femu_server_t *srv, femu_conn_t *c, femu_
   return c->active;
 }
 
-static void replenish_h2_recv_windows(femu_server_t *srv, femu_conn_t *c) {
+static void replenish_h2_recv_windows(femu_server_t *srv, femu_conn_t *c, bool resume) {
   if (!c->active || c->h2_closing) return;
-  if (c->h2_conn_consumed_pending > 0U) {
+  if (h2_credit_due(c->h2_conn_consumed_pending)) {
     uint32_t inc = c->h2_conn_consumed_pending;
     c->h2_conn_consumed_pending = 0U;
     c->h2_local_conn_window += (int64_t)inc;
@@ -4762,7 +4804,8 @@ static void replenish_h2_recv_windows(femu_server_t *srv, femu_conn_t *c) {
     femu_h2_stream_t *st = &c->h2_streams[i];
     /* A stream whose write is held takes no more input until it is answered (flow control holds the
      * client back, as the reference's unread inbound stream does). */
-    if (srv_stream_replenishes(st->active, st->end_stream_seen, st->paused_tx_lock, st->consumed_pending)) {
+    if ((resume || h2_credit_due(st->consumed_pending)) &&
+        srv_stream_replenishes(st->active, st->end_stream_seen, st->paused_tx_lock, st->consumed_pending)) {
       uint32_t sinc = st->consumed_pending;
       st->consumed_pending = 0U;
       st->local_window += (int64_t)sinc;
@@ -4861,7 +4904,7 @@ static void process_h2c_buffer(femu_server_t *srv, femu_conn_t *c) {
     c->h2_peer_max_frame_size = 16384U;
     c->h2_peer_conn_window = H2_DEFAULT_WINDOW_SIZE;
     c->h2_peer_init_stream_window = H2_DEFAULT_WINDOW_SIZE;
-    c->h2_local_conn_window = H2_DEFAULT_WINDOW_SIZE;
+    c->h2_local_conn_window = H2_RECV_WINDOW;
     c->h2_conn_consumed_pending = 0U;
     c->h2_preface_done = true;
     off = 24U;
@@ -5294,7 +5337,7 @@ static void process_h2c_buffer(femu_server_t *srv, femu_conn_t *c) {
     }
   }
   if (c->active) {
-    replenish_h2_recv_windows(srv, c);
+    replenish_h2_recv_windows(srv, c, false);
   }
   if (c->active) {
     conn_flush_writes(srv, c);
@@ -5817,7 +5860,11 @@ void femu_server_resume_conn(femu_server_t *srv, femu_conn_t *c) {
 }
 
 void femu_server_process_h2c(femu_server_t *srv, femu_conn_t *c) {
-  if (c->active) process_h2c_buffer(srv, c);
+  if (!c->active || c->h2_batching) return;
+  c->h2_batching = true;
+  process_h2c_buffer(srv, c);
+  c->h2_batching = false;
+  if (c->active && c->wpos < c->wlen) femu_server_sync_conn_events(srv, c);
 }
 
 static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
@@ -5969,7 +6016,7 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
     if (c->proto == FEMU_CONN_PROTO_HTTP1) {
       drain_http1_buffer(srv, c);
     } else if (c->proto == FEMU_CONN_PROTO_H2C) {
-      process_h2c_buffer(srv, c);
+      femu_server_process_h2c(srv, c);
     }
     /* Level-triggered reactor: a short read means the kernel receive buffer is already drained. */
     if ((size_t)r < sizeof(tmp)) break;
@@ -6012,7 +6059,7 @@ static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {
         return;
       }
     } else if (c->proto == FEMU_CONN_PROTO_H2C) {
-      process_h2c_buffer(srv, c);
+      femu_server_process_h2c(srv, c);
       return;
     } else {
       drain_http1_buffer(srv, c);
@@ -7419,7 +7466,7 @@ static void resume_deferred_requests(femu_server_t *srv) {
       any = true;
     }
     /* A bidi stream that is no longer held may take input again. */
-    if (any && c->active) replenish_h2_recv_windows(srv, c);
+    if (any && c->active) replenish_h2_recv_windows(srv, c, true);
     if (any && c->active && c->wpos < c->wlen) conn_flush_writes(srv, c);
   }
 }

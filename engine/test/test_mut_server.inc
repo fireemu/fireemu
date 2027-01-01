@@ -1483,9 +1483,7 @@ static void ms_window_updates(const fws_rx_t *rx, size_t from, uint32_t sid, siz
   }
 }
 
-/* An open Write stream is given back exactly what it consumed: a one-byte DATA frame gets a one-byte WINDOW_UPDATE,
- * and a turn in which it consumed nothing (a PING) sends none (an increment of 0 is a protocol error, RFC 9113
- * 6.9). */
+/* Batch small DATA and return both credits while a large gRPC message is incomplete. */
 static FEMU_TEST_NOINLINE void test_mut_server_h2_stream_window_update(void) {
   femu_server_config_t cfg;
   memset(&cfg, 0, sizeof(cfg));
@@ -1516,7 +1514,19 @@ static FEMU_TEST_NOINLINE void test_mut_server_h2_stream_window_update(void) {
   m7_send_all(&srv, fd, (const char *)one, sizeof(one));
   fws_pump(&srv, fd, &rx, 1U, 0U, 150);
   ms_window_updates(&rx, from, 1U, &count, &zero, &sum);
-  CHECK(count == 1U && zero == 0U && sum == 1U);
+  CHECK(count == 0U && zero == 0U && sum == 0U);
+  static uint8_t chunk[9 + 16384];
+  femu_h2_write_frame_header(chunk, 16384U, FEMU_H2_FRAME_DATA, 0U, 1U);
+  for (unsigned i = 0; i < 65; ++i) {
+    chunk[10] = i == 0 ? 32 : 0; /* Declare a 2 MiB message. */
+    m7_send_all(&srv, fd, (const char *)chunk, sizeof(chunk));
+    (void)femu_server_step(&srv, 1);
+  }
+  fws_pump(&srv, fd, &rx, 1U, 0U, 150);
+  for (uint32_t sid = 0; sid <= 1; ++sid) {
+    ms_window_updates(&rx, from, sid, &count, &zero, &sum);
+    CHECK(count > 0 && zero == 0 && sum >= 65U * 16384U + 1U);
+  }
   close(fd);
   femu_server_destroy(&srv);
 }
