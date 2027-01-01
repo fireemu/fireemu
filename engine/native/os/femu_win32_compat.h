@@ -8,6 +8,8 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#undef stat
+#undef fstat
 #include <time.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -123,10 +125,7 @@ static inline int femu_win_send(int fd, const void *buf, size_t len, int flags) 
 char *realpath(const char *, char *);
 #define setenv(k, v, o) ((o) || !getenv(k) ? _putenv_s(k, v) : 0)
 /* MinGW/UCRT stat copies the owner's write bit into group and other, so clear 0022
- * to avoid false world-writable rejections on Windows. Undef before the wrappers so
- * both the wrapper parameters and callers agree on `struct stat` on MSVCRT and UCRT. */
-#undef stat
-#undef fstat
+ * to avoid false world-writable rejections on Windows. */
 static inline int femu_win_stat(const char *path, struct stat *st) {
   int rc = stat(path, st);
   if (rc == 0 && st != NULL) st->st_mode &= ~(mode_t)0022;
