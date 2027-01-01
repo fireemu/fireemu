@@ -101,10 +101,9 @@ typedef struct fs_query_list {
   struct fs_query_list *next;
 } fs_query_list_t;
 
-/* Prepare before the document checkpoint. Skip on bounded arenas so caching can never turn a
- * previously succeeding lazy-evaluated query into OOM or set `allocation_failed`. */
+/* Only the scan-local cache arena owns these entries. Missing entries use lazy evaluation. */
 static void fs_prepare_lists(const femu_query_filter_t *f, femu_arena_t *arena, fs_query_list_t **head) {
-  if (!femu_fs_default_budget(arena->max_total_bytes, FEMU_ARENA_MAX_TOTAL_BYTES, SIZE_MAX - 16U)) return;
+  if (arena->allocation_failed) return;
   if (f->kind == FEMU_FILTER_AND || f->kind == FEMU_FILTER_OR) {
     for (size_t i = 0U; i < f->sub_count; i++) fs_prepare_lists(&f->subfilters[i], arena, head);
     return;
@@ -2703,7 +2702,7 @@ static bool fs_raw_row(femu_slice_t entries, bool validate_all, const femu_slice
   return true;
 }
 
-static void fs_prepare_scan(query_scan_ctx_t *ctx, bool fold, uint32_t prefix, bool borrow_rows, fs_fold_t *state) {
+static void fs_prepare_scan(query_scan_ctx_t *ctx, bool fold, uint32_t prefix, bool borrow_rows, fs_fold_t *state, femu_arena_t *cache) {
   const femu_structured_query_t *query = ctx->q;
   size_t eff_cnt = ctx->eff_order_count;
   uint32_t mode = femu_fs_fold_mode(fold, query->start_at.present, query->end_at.present, prefix);
@@ -2712,7 +2711,11 @@ static void fs_prepare_scan(query_scan_ctx_t *ctx, bool fold, uint32_t prefix, b
   if (!s_fs_query_reference)
 #endif
   {
-    if (query->where) fs_prepare_lists(query->where, ctx->arena, &ctx->lists);
+    /* Optional keys must never consume the request budget or set its sticky OOM flag. */
+    if (query->where && femu_fs_default_budget(ctx->arena->max_total_bytes, FEMU_ARENA_MAX_TOTAL_BYTES, SIZE_MAX - 16U) &&
+        femu_arena_init_bounded(cache, 4096U, 64U * 1024U)) {
+      fs_prepare_lists(query->where, cache, &ctx->lists);
+    }
     if (mode == 2U) ctx->stream = state;
   }
   /* Aggregate normalization has already inserted every SUM/AVG operand into the effective order. */
@@ -2868,7 +2871,6 @@ static femu_svc_err_t fs_consume_query(femu_services_t *svc,
   bool fold = femu_fs_fold_scan_order(aggregate, query->find_nearest.present, query->has_limit, query->offset);
   sctx.prefix_len = prefix ? n : 0U;
   sctx.aggregate = aggregate;
-  fs_prepare_scan(&sctx, fold, prefix, borrow_rows, state);
   bool by_name = prefix && eff_cnt == 1U && femu_fs_query_name(eff_orders[0].field_path.ptr, eff_orders[0].field_path.len);
   /* Byte-order limits and cursor bounds are safe only if the collection has no numeric ID candidates. */
   if (by_name) {
@@ -2908,7 +2910,10 @@ static femu_svc_err_t fs_consume_query(femu_services_t *svc,
 #ifdef FEMU_TEST_ALLOC_COUNTERS
   sctx.bounded = sctx.bounded && !s_fs_query_reference;
 #endif
+  femu_arena_t cache = {0};
+  fs_prepare_scan(&sctx, fold, prefix, borrow_rows, state, &cache);
   (void)femu_btree_range_scan(scan_tree, lo, hi, sctx.natural && eff_orders[0].descending, 0U, 0U, query_scan_visit_cb, &sctx);
+  femu_arena_destroy(&cache);
   if (sctx.oom) {
     return FEMU_SVC_ERR_OOM;
   }

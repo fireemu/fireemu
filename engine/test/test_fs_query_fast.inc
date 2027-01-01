@@ -517,10 +517,15 @@ static FEMU_TEST_NOINLINE void test_fs_query_raw_rows(void) {
     q->n = select->n = p->n = value->n = 0U;
   }
   /* The transport may drop the producer before or after its first pull. */
-  for (size_t rows = 64U; rows <= 129U; rows += rows == 64U ? 1U : 64U) {
+  for (size_t rows = 64U; rows <= 129U; rows += rows < 66U ? 1U : 63U) {
     sf_ctx_t c;
     sf_open(&c, FEMU_PROFILE_EMULATOR);
-    qf_int(value, 42);
+    if (rows == 66U) {
+      static const uint8_t payload[8192] = {0};
+      qf_len(value, 18U, payload, sizeof(payload));
+    } else {
+      qf_int(value, 42);
+    }
     qf_entry(p, 1U, "a", value);
     for (size_t i = 0U; i < rows; i++) {
       char id[40];
@@ -565,7 +570,7 @@ static FEMU_TEST_NOINLINE void test_fs_query_raw_rows(void) {
         pulls++;
         if (stop == 1) break;
       }
-      if (stop == 2) CHECK(offset == total && pulls == (rows + 63U) / 64U);
+      if (stop == 2) CHECK(offset == total && pulls == (rows == 66U ? 3U : (rows + 63U) / 64U));
       femu_grpc_producer_free(producer);
     }
     free(expected);

@@ -1764,7 +1764,7 @@ bool femu_grpc_invalid_string(femu_slice_t path, femu_slice_t pb, bool assertion
 static const fs_pg_input_t kQueryProducer = {0};
 
 static bool fs_grpc_query_rows(svc_buf_t *wire, const femu_fs_doc_t *docs, size_t count, femu_timestamp_t at,
-                               const fs_explain_metrics_t *metrics, femu_arena_t *fallback) {
+                               const fs_explain_metrics_t *metrics, femu_arena_t *fallback, size_t *pulled) {
   femu_arena_t scratch;
   bool owned = count && femu_arena_init(&scratch, 4096U);
   femu_arena_t *storage = owned ? &scratch : fallback;
@@ -1779,6 +1779,11 @@ static bool fs_grpc_query_rows(svc_buf_t *wire, const femu_fs_doc_t *docs, size_
          encode_pb_timestamp_msg(&row, 3U, at) && sbuf_put_grpc_frame(wire, row.buf, row.len);
     sbuf_free(&row);
     if (owned) femu_arena_reset_state(&scratch);
+    /* Finish the current frame even when one document alone exceeds the pull budget. */
+    if (ok && pulled) {
+      *pulled = i + 1U;
+      if (wire->len >= 256U * 1024U) break;
+    }
   }
   if (owned) femu_arena_destroy(&scratch);
   return ok;
@@ -1793,14 +1798,15 @@ bool femu_grpc_producer_next(femu_grpc_producer_t *producer, uint8_t **frame, si
   size_t end = (size_t)femu_fs_pull_end(producer->index, producer->count);
   svc_buf_t wire;
   sbuf_init(&wire, NULL, 256U);
-  if (!fs_grpc_query_rows(&wire, producer->docs + producer->index, end - producer->index, producer->at, NULL, &producer->arena)) {
+  size_t pulled = 0U;
+  if (!fs_grpc_query_rows(&wire, producer->docs + producer->index, end - producer->index, producer->at, NULL, &producer->arena, &pulled)) {
     sbuf_free(&wire);
     return false;
   }
   size_t cap = wire.cap;
   if (!sbuf_finish_heap(&wire, frame, len)) return false;
   if (capacity) *capacity = cap;
-  producer->index = end;
+  producer->index += pulled;
   producer->emitted = true;
   return true;
 }
@@ -3661,7 +3667,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
       sbuf_free(&hb);
     }
 
-    if (!fs_grpc_query_rows(&wire, docs, dcnt, out_rts, explain == FS_EXPLAIN_ANALYZE ? &metrics : NULL, arena)) {
+    if (!fs_grpc_query_rows(&wire, docs, dcnt, out_rts, explain == FS_EXPLAIN_ANALYZE ? &metrics : NULL, arena, NULL)) {
       sbuf_free(&wire);
       if (femu_fs_grpc_clear_read(minted_tx, rtx != NULL)) tx_slot_clear(rtx);
       *out_grpc_status = FEMU_GRPC_INTERNAL;
