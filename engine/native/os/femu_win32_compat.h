@@ -134,6 +134,8 @@ static inline int femu_win_fstat(int fd, struct stat *st) {
   if (rc == 0 && st != NULL) st->st_mode &= ~(mode_t)0022;
   return rc;
 }
+#undef stat
+#undef fstat
 #define stat(p, s) femu_win_stat(p, s)
 #define fstat(f, s) femu_win_fstat(f, s)
 /* MinGW stat records do not carry POSIX user IDs. */
