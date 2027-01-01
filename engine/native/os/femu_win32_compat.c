@@ -15,7 +15,11 @@ bool femu_win_init(void) {
     WSACleanup();
     return false;
   }
+#ifdef _UCRT
   _set_fmode(_O_BINARY);
+#else
+  _fmode = _O_BINARY;
+#endif
   return true;
 }
 
