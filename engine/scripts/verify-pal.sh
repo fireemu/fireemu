@@ -603,6 +603,7 @@ verify_kernel "femu_pwhash_lane" "native/crypto/femu_pwhash.c" femu_pwhash_diges
 verify_kernel "femu_pb_groups_lane" "native/codec/femu_pb_groups.h" femu_pb_group_field
 verify_kernel "femu_crypto_scan_lane" "native/crypto/femu_crypto_scan.h" rsa_select_into rsa_limbs_equal
 verify_kernel "femu_rsa_top_lane" "native/crypto/femu_crypto_scan.h" rsa_limb_top rsa_top_limb
+verify_kernel "femu_hpack_storage" "native/wire/femu_wire.h" hpack_storage_advance hpack_storage_span
 verify_kernel "femu_wire_hpack_lane" "native/wire/femu_wire.c" hpack_opcode hpack_prefix_bits hpack_index_kind hpack_entry_fit hpack_drop_bytes hpack_ring_slot hpack_ring_push h2_list_admits h2_name_lowercase h2_name_token h2_pseudo_kind h2_hop_kind h2_call_kind h2_is_trailers hpack_huff_padding_ok hpack_write_int7 wire_dec_len wire_write_dec
 verify_kernel "femu_cow_btree_lane" "native/store/femu_cow_btree.c" btree_prefixes_insert btree_split_mid btree_rebalance_plan btree_merge_separator btree_underfull btree_removed_source btree_child_slots btree_frame_step btree_first_free
 verify_kernel "femu_crc32c_slice_lane" "native/crypto/femu_crypto.c" crc32c_index crc32c_entry crc32c_block8 crc32c_sliced

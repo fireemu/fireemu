@@ -2194,6 +2194,7 @@ void femu_hpack_table_init(femu_hpack_table_t *tbl, uint32_t protocol_max_bytes)
   tbl->used_bytes = 0U;
   tbl->count = 0U;
   tbl->head = 0U;
+  tbl->write_off = 0U;
 }
 
 #ifndef C2PULSE
@@ -3291,7 +3292,9 @@ static bool hpack_lookup_index(uint32_t idx,
     return false;
   }
   if (total > 0U) {
-    memcpy(copy, ent->data, total);
+    uint32_t first = hpack_storage_span(ent->off, (uint32_t)total);
+    memcpy(copy, dyn->storage + ent->off, first);
+    if (first < total) memcpy(copy + first, dyn->storage, total - first);
   }
   *out_name = femu_slice_from_bytes(copy, ent->name_len);
   *out_val = femu_slice_from_bytes(copy + ent->name_len, ent->val_len);
@@ -3315,11 +3318,17 @@ static void hpack_dyn_insert(femu_hpack_table_t *dyn, femu_slice_t name, femu_sl
   femu_hpack_entry_t *dst = hpack_dyn_entry(dyn, 0U);
   dst->name_len = (uint16_t)name.len;
   dst->val_len = (uint16_t)val.len;
-  if (name.len > 0U) {
-    memcpy(dst->data, name.ptr, name.len);
-  }
-  if (val.len > 0U) {
-    memcpy(dst->data + name.len, val.ptr, val.len);
+  /* FIFO eviction leaves one contiguous live arc ending at write_off. The
+   * charged size includes 32 bytes per entry, so both strings fit in the free arc. */
+  dst->off = (uint16_t)dyn->write_off;
+  femu_slice_t parts[] = {name, val};
+  for (unsigned i = 0; i < 2; i++) {
+    femu_slice_t part = parts[i];
+    if (part.len == 0U) continue;
+    uint32_t first = hpack_storage_span(dyn->write_off, (uint32_t)part.len);
+    memcpy(dyn->storage + dyn->write_off, part.ptr, first);
+    if (first < part.len) memcpy(dyn->storage, part.ptr + first, part.len - first);
+    dyn->write_off = hpack_storage_advance(dyn->write_off, (uint32_t)part.len);
   }
   dyn->used_bytes += entry_sz;
   dyn->count += 1U;

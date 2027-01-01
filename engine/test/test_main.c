@@ -145,6 +145,17 @@ static FEMU_TEST_NOINLINE void test_arena_lifecycle_and_checkpoints(void) {
   CHECK(arena.total_used == base_off);
   CHECK(b0[0] == 0x42U);
   CHECK(b16[15] == 0xABU);
+  CHECK(arena.curr == arena.head && arena.head->next == NULL);
+  uint8_t *live = femu_arena_alloc(&arena, 8192U);
+  CHECK(live != NULL && femu_arena_rebaseline(&arena));
+  live[8191] = 42;
+  femu_arena_chunk_t *baseline = arena.curr;
+  for (size_t i = 0; i < 4; i++) {
+    CHECK(femu_arena_alloc(&arena, 524288U + i) != NULL);
+    CHECK(baseline->next != NULL);
+    femu_arena_reset_state(&arena);
+    CHECK(arena.curr == baseline && baseline->next == NULL && live[8191] == 42);
+  }
 
   femu_arena_destroy(&arena);
   CHECK(arena.head == NULL);

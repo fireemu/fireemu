@@ -179,9 +179,9 @@ typedef struct {
 #define FEMU_HPACK_MAX_ENTRIES             128U
 
 typedef struct {
+  uint16_t off;
   uint16_t name_len;
   uint16_t val_len;
-  uint8_t data[FEMU_HPACK_DEFAULT_MAX_TABLE_BYTES];
 } femu_hpack_entry_t;
 
 typedef struct {
@@ -190,8 +190,27 @@ typedef struct {
   uint32_t used_bytes;         /* Sum of `(32 + name_len + val_len)` across `[0..count)` */
   uint32_t count;              /* Not size_t, whose width `pal --portable` leaves open: its struct layout proof fails */
   uint32_t head;               /* Slot of the newest entry. Entry `i` is `entries[(head + i) % FEMU_HPACK_MAX_ENTRIES]` */
+  uint32_t write_off;
+  uint8_t storage[FEMU_HPACK_DEFAULT_MAX_TABLE_BYTES];
   femu_hpack_entry_t entries[FEMU_HPACK_MAX_ENTRIES];
 } femu_hpack_table_t;
+
+static inline uint32_t hpack_storage_advance(uint32_t off, uint32_t len)
+  _requires(off < 4096 && len <= 4096)
+  _ensures(return < 4096 && return == (off + len) % 4096)
+{
+  uint32_t end = off + len;
+  return end >= 4096U ? end - 4096U : end;
+}
+
+static inline uint32_t hpack_storage_span(uint32_t off, uint32_t len)
+  _requires(off < 4096 && len <= 4096)
+  _ensures(return == (len <= 4096 - off ? len : 4096 - off))
+  _ensures(return <= len && off + return <= 4096)
+{
+  uint32_t room = 4096U - off;
+  return len <= room ? len : room;
+}
 
 /* --- C-with-PAL Verified Input Canonicalization & Wire Header Kernels --- */
 
@@ -361,7 +380,7 @@ bool femu_grpc_percent_encode_message(femu_slice_t msg,
 /* Decode an HPACK request header block (RFC 7541 static + connection dynamic table + Huffman) */
 void femu_hpack_table_init(femu_hpack_table_t *tbl, uint32_t protocol_max_bytes)
   _ensures(tbl->protocol_max_bytes == (protocol_max_bytes > FEMU_HPACK_DEFAULT_MAX_TABLE_BYTES ? FEMU_HPACK_DEFAULT_MAX_TABLE_BYTES : protocol_max_bytes))
-  _ensures(tbl->max_bytes == tbl->protocol_max_bytes && tbl->used_bytes == 0 && tbl->count == 0 && tbl->head == 0);
+  _ensures(tbl->max_bytes == tbl->protocol_max_bytes && tbl->used_bytes == 0 && tbl->count == 0 && tbl->head == 0 && tbl->write_off == 0);
 
 /* Decode every field of an HPACK block (RFC 7541) against the connection table `dyn`, calling `sink` with each
  * name and value in order. A field the sink refuses sets `*out_rejected`; decoding still runs to the end so `dyn`
