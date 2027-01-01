@@ -30,30 +30,54 @@ def check_file(folder, name):
 
 
 def check(folder):
+    is_starter = folder.name in STARTERS
+    config_path = folder / "fireemu.toml"
+    firebase_path = folder / "firebase.json"
+    if not is_starter and not (config_path.is_file() and firebase_path.is_file()):
+        return
     config = tomllib.loads(check_file(folder, "fireemu.toml"))
     firebase = json.loads(check_file(folder, "firebase.json"))
     if config.get("schemaVersion") != 1 or config.get("firebaseJson") != "firebase.json":
         raise ValueError(f"Invalid configuration link in {folder}")
-    for key in ("rules", "indexes"):
-        if key in firebase.get("firestore", {}):
-            data = check_file(folder, firebase["firestore"][key])
-            if key == "indexes":
-                json.loads(data)
+    fs_entries = firebase.get("firestore", [])
+    if isinstance(fs_entries, dict):
+        fs_entries = [fs_entries]
+    for entry in fs_entries:
+        if not isinstance(entry, dict):
+            continue
+        for key in ("rules", "indexes"):
+            if key in entry:
+                data = check_file(folder, entry[key])
+                if key == "indexes":
+                    json.loads(data)
+    fn_sources = []
     if "functions" in firebase:
-        source = Path(firebase["functions"]["source"])
-        if firebase["functions"].get("runtime", "").startswith("python"):
-            check_file(folder, source / "main.py")
-            check_file(folder, source / "requirements.txt")
-        else:
-            package = json.loads(check_file(folder, source / "package.json"))
-            check_file(folder, source / package.get("main", "index.js"))
-    if folder.name in STARTERS:
+        fn_entries = firebase["functions"]
+        if isinstance(fn_entries, dict):
+            fn_entries = [fn_entries]
+        for entry in fn_entries:
+            if not isinstance(entry, dict) or "source" not in entry:
+                raise ValueError(f"Missing functions.source in {folder}")
+            source = Path(entry["source"])
+            fn_sources.append(source)
+            if entry.get("runtime", "").startswith("python"):
+                check_file(folder, source / "main.py")
+                check_file(folder, source / "requirements.txt")
+            else:
+                package = json.loads(check_file(folder, source / "package.json"))
+                check_file(folder, source / package.get("main", "index.js"))
+    if is_starter:
         files = ["README.md", *STARTERS[folder.name]]
         if folder.name != "pytest-functions":
             files.append("package.json")
-        for subdir in (folder, folder / "functions"):
-            for path in subdir.glob("*"):
-                if path.suffix in {".js", ".mjs", ".cjs", ".ts", ".py"}:
+        scan_roots = [folder, *(folder / src for src in fn_sources)]
+        for root_dir in scan_roots:
+            if not root_dir.is_dir():
+                continue
+            for path in root_dir.rglob("*"):
+                if any(part in {"node_modules", "venv", ".pytest_cache"} for part in path.parts):
+                    continue
+                if path.is_file() and path.suffix in {".js", ".mjs", ".cjs", ".ts", ".py"}:
                     files.append(str(path.relative_to(folder)))
         for name in sorted(set(files)):
             text = check_file(folder, name)

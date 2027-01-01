@@ -64,10 +64,11 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Check contract documentation
+      - name: Check contract documentation and examples
         run: |
           python3 -B scripts/check-contract-docs.py
           python3 -B scripts/test-check-contract-docs.py
+          python3 -B scripts/check-examples.py
       # Workflows name actions by tag; .github/workflows/actions.lock fixes the commit each one runs at,
       # for our steps and for the actions those actions use. The contract reads the lockfile offline;
       # --verify also asks upstream that every locked commit is still what its ref can reach.
