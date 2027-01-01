@@ -41,9 +41,17 @@ jobs:
           python3 -B engine/scripts/test-verify-pal.py
           python3 -B engine/scripts/check-cbmc-sources.py
           sh engine/scripts/verify-cbmc.sh --check-registry
+      - uses: actions/checkout@v4.4.0
+        with:
+          repository: microsoft/pict
+          ref: d529bb1535b725c8f29704f183b23dd344895d02 # v3.7.4
+          path: .pict
+          persist-credentials: false
       - name: Verify PICT tables (OS-independent pairwise coverage and required seeds)
         run: |
           set -euo pipefail
+          make -C .pict -j2 pict
+          export PATH="$PWD/.pict:$PATH"
           count=0
           for model in engine/verification/pict/*.pict; do
             base="${model%.pict}"
@@ -58,13 +66,13 @@ jobs:
           echo "Verified $count PICT tables"
 
   cbmc:
-    name: CBMC (${{ matrix.shard }}/4)
+    name: CBMC (${{ matrix.shard }}/8)
     runs-on: ubuntu-latest
     timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@v4.4.0
         with:
@@ -83,14 +91,14 @@ jobs:
       - uses: actions/cache@v6.1.0
         with:
           path: engine/build/cbmc-cache
-          key: cbmc-6.11.0-${{ matrix.shard }}-of-4-${{ github.sha }}
-          restore-keys: cbmc-6.11.0-${{ matrix.shard }}-of-4-
+          key: cbmc-6.11.0-${{ matrix.shard }}-of-8-${{ github.sha }}
+          restore-keys: cbmc-6.11.0-${{ matrix.shard }}-of-8-
       - name: Verify CBMC harnesses
         working-directory: engine
         env:
           FEMU_MODEL_CHECKER: cbmc
-          FEMU_VERIFY_SHARD: ${{ matrix.shard }}/4
-          FEMU_VERIFY_JOBS: "2"
+          FEMU_VERIFY_SHARD: ${{ matrix.shard }}/8
+          FEMU_VERIFY_JOBS: "1"
         run: sh scripts/verify-cbmc.sh
 
   # verification/tla holds five specifications, which the first shard checks. engine/verification/tla holds the models of
