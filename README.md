@@ -119,7 +119,7 @@ See [Test worlds](https://fireemu.github.io/guides/test-worlds/), [Time and sche
 | Cloud Firestore | Standard and Enterprise editions, composite index validation, Security Rules, subset of Enterprise Pipeline reads, `update`/`delete` DML, and correlated subqueries, local lexical text search | [Firestore](https://fireemu.github.io/products/firestore/) |
 | Firebase Authentication | Sign-in methods, TOTP/SMS MFA, multi-tenancy, OIDC/SAML providers, blocking functions (external IdP round-trips are out of scope) | [Auth](https://fireemu.github.io/products/auth/) |
 | Cloud Storage | Firebase, JSON, and XML APIs, Object `/compose`, Security Rules (opt-in V4 signed-URL signature verification under `strict`; V2 and POST policy signatures, IAM, and notification configuration are out of scope) | [Storage](https://fireemu.github.io/products/storage/) |
-| Cloud Functions | HTTP, callable, event, task-queue, blocking, and virtual-clock scheduled functions (Node.js); Python codebases serve HTTP, callable, Firestore, Pub/Sub, Storage, Eventarc, database, scheduled, task-queue, and blocking triggers in real time | [Functions](https://fireemu.github.io/products/functions/) |
+| Cloud Functions | HTTP, callable, event, task-queue, blocking, and virtual-clock scheduled functions (Node.js); Python codebases serve HTTP, callable, Firestore, Pub/Sub, Storage, Eventarc, database, scheduled, task-queue, and blocking triggers with real time by default and optional virtual wall time (`functions.clock.date = "virtual"`) | [Functions](https://fireemu.github.io/products/functions/) |
 | Cloud Pub/Sub & Eventarc | Topics, subscriptions, `AVRO`/`PROTOCOL_BUFFER` schema validation, push/pull delivery, dead-letter topics, StreamingPull, and Eventarc custom events for Functions | [Pub/Sub & Eventarc](https://fireemu.github.io/products/pubsub-eventarc/) |
 | Firebase Realtime Database | REST, realtime protocol, Security Rules, export/import; partial support, verified against production for the recorded cases only (no parity claim against the official emulator yet) | [Realtime Database](https://fireemu.github.io/products/realtime-database/) |
 | Firebase Hosting | Hosting sites configured in `firebase.json`: static files, redirects, rewrites (including to functions of the same run), headers, clean URLs, localization (verified against production for recorded cases; no parity claim against the official emulator) | [Hosting](https://fireemu.github.io/products/hosting/) |
@@ -158,7 +158,7 @@ The official emulator comparison baseline is `firebase-tools 16.0.1`.
 
 Fireemu is compatible with the listed Local Emulator Suite products as shipped by firebase-tools 16.0.1 -- Cloud Firestore, Firebase Authentication, Cloud Storage for Firebase, Cloud Functions, Cloud Pub/Sub and Eventarc, with Security Rules on the Firestore and Storage surfaces -- under the `emulator` compatibility profile and the evidence recorded in `spec/compatibility/contract.json`; it makes no complete-suite and no unqualified superset claim while the Realtime Database and Firebase Hosting are served without a parity claim against the official emulator (an open gap; both are verified against production for recorded cases), App Hosting and Data Connect are deferred and Firebase Extensions is not planned.
 
-See [spec/compatibility/contract.json](spec/compatibility/contract.json) for the machine-checked contract.
+See [spec/compatibility/contract.json](spec/compatibility/contract.json) for the machine-checked contract. Run `python3 -B scripts/check-contract-docs.py` to validate public references and benchmark figures.
 
 </details>
 
@@ -194,7 +194,7 @@ By default, all listeners bind to localhost. Read [CI and containers](https://fi
 
 ## Performance
 
-The daemon cold-start benchmark measures daemon readiness, whereas SDK readiness also includes client setup and communication. See [Performance](https://fireemu.github.io/compatibility/performance/) for the latest paired benchmark numbers (`1.0.0` vs official emulator), method, conditions, and full results.
+The daemon cold-start benchmark measures daemon readiness, whereas SDK readiness also includes client setup and communication. See [Performance](https://fireemu.github.io/compatibility/performance/) for the latest paired benchmark numbers (`1.8.0` vs `firebase-tools 16.0.1`), method, conditions, and full results.
 
 ## Reporting issues and contributing
 
