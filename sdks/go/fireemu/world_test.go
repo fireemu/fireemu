@@ -17,12 +17,15 @@ func testBinary(t *testing.T) string {
 	if env := os.Getenv("FIREEMU_TEST_BINARY"); env != "" {
 		return env
 	}
-	candidate, err := filepath.Abs(filepath.Join("..", "..", "..", "target", "debug", "fireemu"))
+	candidate, err := filepath.Abs(filepath.Join("..", "..", "..", "engine", "build", "femu_cli"))
 	if err != nil {
-		t.Skip("cannot locate debug binary")
+		t.Fatal(err)
 	}
 	if _, err := os.Stat(candidate); err != nil {
-		t.Skipf("fireemu debug binary not built at %s", candidate)
+		if os.Getenv("FIREEMU_REQUIRE_LIVE_TESTS") == "1" {
+			t.Fatalf("live tests require a built Fireemu binary: %v", err)
+		}
+		t.Skipf("Fireemu binary unavailable: %v", err)
 	}
 	return candidate
 }

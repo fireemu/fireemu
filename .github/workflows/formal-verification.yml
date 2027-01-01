@@ -1,6 +1,14 @@
 name: Formal verification
 
 on:
+  pull_request:
+    paths:
+      - 'verification/**'
+      - 'engine/verification/**'
+      - 'engine/scripts/verify-tla.sh'
+      - 'scripts/verify-formal-specs.sh'
+      - 'tools/ci/verify-lean-corpus.py'
+      - '.github/workflows/formal-verification.yml'
   push:
     branches: [main]
   workflow_dispatch:

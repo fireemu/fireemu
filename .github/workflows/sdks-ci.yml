@@ -41,7 +41,26 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  linux-engine:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - run: make -C engine -j"$(nproc)" build/femu_cli
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: sdk-linux-engine
+          path: engine/build/femu_cli
+          retention-days: 1
+          if-no-files-found: error
+
   python:
+    needs: linux-engine
+    env:
+      FIREEMU_TEST_BINARY: ${{ github.workspace }}/engine/build/femu_cli
+      FIREEMU_REQUIRE_LIVE_TESTS: '1'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -59,6 +78,11 @@ jobs:
             echo "::error::Tag $GITHUB_REF_NAME does not match python SDK version $version"
             exit 1
           fi
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: sdk-linux-engine
+          path: engine/build
+      - run: chmod +x "$FIREEMU_TEST_BINARY"
       - name: Run Python SDK tests
         run: |
           PYTHONPATH=sdks/python/fireemu_testing python3 -m unittest discover -s sdks/python/fireemu_testing/tests -v
@@ -74,6 +98,10 @@ jobs:
           if-no-files-found: error
 
   go:
+    needs: linux-engine
+    env:
+      FIREEMU_TEST_BINARY: ${{ github.workspace }}/engine/build/femu_cli
+      FIREEMU_REQUIRE_LIVE_TESTS: '1'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -83,6 +111,11 @@ jobs:
       - uses: actions/setup-go@v5.4.0
         with:
           go-version: '1.23'
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: sdk-linux-engine
+          path: engine/build
+      - run: chmod +x "$FIREEMU_TEST_BINARY"
       - name: Run Go SDK tests
         working-directory: sdks/go/fireemu
         run: go test -v ./...
@@ -111,12 +144,16 @@ jobs:
         run: gradle test --no-daemon
 
   swift:
+    env:
+      FIREEMU_TEST_BINARY: ${{ github.workspace }}/engine/build/femu_cli
+      FIREEMU_REQUIRE_LIVE_TESTS: '1'
     runs-on: macos-15
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4.4.0
         with:
           persist-credentials: false
+      - run: make -C engine -j"$(sysctl -n hw.ncpu)" build/femu_cli
       - name: Run root Package.swift tests (Swift 6 mode)
         run: swift test -Xswiftc -swift-version -Xswiftc 6
       - name: Run sdks/swift Package.swift tests
