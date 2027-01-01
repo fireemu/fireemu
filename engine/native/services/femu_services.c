@@ -540,7 +540,10 @@ static bool fs_timeline_reserve(femu_fs_timeline_t *item, const femu_cow_btree_t
 static void fs_timeline_expire(femu_fs_timeline_t *item, femu_i128_t now) {
   femu_i128_t oldest;
   if (!femu_i128_checked_sub(now, femu_i128_from_sec_nanos(3600, 0U), &oldest)) return;
-  while (item->history_count > 1U && femu_svc_history_expired(item->history_count,
+  /* Stop if a clock:set rewind placed a smaller commit_ns after the head so a newer version is never evicted. */
+  while (item->history_count > 1U &&
+         femu_i128_cmp(HISTORY_AT(item, 0U)->commit_ns, HISTORY_AT(item, 1U)->commit_ns) <= 0 &&
+         femu_svc_history_expired(item->history_count,
          femu_i128_cmp(HISTORY_AT(item, 1U)->commit_ns, oldest))) {
     history_drop_from(item, item->history_count - 1U);
   }
