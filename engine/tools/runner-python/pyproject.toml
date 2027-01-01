@@ -1,7 +1,7 @@
 # Mutation testing of the runner with targeted-mutation (TMT Python, see README.md). The tests start the real
 # runner as a subprocess from the copy the tool makes, so runner.py is part of the workspace and the harness
 # passes the tool's tracing variables on to the process.
-[python]
+[tool.tmt]
 paths = ["fireemu_runner"]
 trace_subprocesses = true
 timeout_as_killed = true

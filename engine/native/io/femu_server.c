@@ -2467,7 +2467,6 @@ static void handle_control_http1(femu_server_t *srv, femu_conn_t *c, const femu_
   if (femu_slice_eq(m, femu_slice_from_cstr("POST")) &&
       femu_slice_eq(p, femu_slice_from_cstr("/v1/firestore/listen:expire"))) {
     if (req->body.len > 0U) {
-      femu_arena_reset_state(&srv->scratch_arena);
       femu_json_val_t parsed;
       if (femu_json_parse(req->body, &srv->scratch_arena, &parsed) != FEMU_JSON_OK) {
         send_http1_json(srv, c, 400U, "Bad Request",

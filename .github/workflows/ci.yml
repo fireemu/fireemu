@@ -36,10 +36,10 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/runner-python"
           . "$RUNNER_TEMP/runner-python/bin/activate"
           python3 -c 'import sys; assert sys.version_info[:2] == (3, 12), sys.version'
-          python3 -m pip install --require-hashes -r tools/runner-python/requirements-ci.txt
+          python3 -m pip install --require-hashes -r engine/tools/runner-python/requirements-ci.txt
           python3 -c "from firebase_functions import identity_fn; assert hasattr(identity_fn, 'on_user_created')"
           make -C engine test-python-runner
-          python3 -m pytest -p no:cacheprovider tools/runner-python/tests/test_closure_replay.py
+          python3 -m pytest -p no:cacheprovider engine/tools/runner-python/tests
           node --test conformance/src/functions-python-closure.test.mjs
 
   mingw64:
@@ -65,8 +65,9 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - name: Check contract documentation
-        if: hashFiles('scripts/check-contract-docs.py') != ''
-        run: python3 -B scripts/check-contract-docs.py
+        run: |
+          python3 -B scripts/check-contract-docs.py
+          python3 -B scripts/test-check-contract-docs.py
       # Workflows name actions by tag; .github/workflows/actions.lock fixes the commit each one runs at,
       # for our steps and for the actions those actions use. The contract reads the lockfile offline;
       # --verify also asks upstream that every locked commit is still what its ref can reach.

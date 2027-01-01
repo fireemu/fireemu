@@ -9,8 +9,9 @@ on:
       - engine/native/**
       - engine/scripts/gen-ui-bundle.py
       - engine/tools/*
+      - engine/tools/runner-node/**
+      - engine/tools/runner-python/**
       - tools/runner-node/**
-      - tools/runner-python/**
       - ui/**
       - scripts/flake-contract*.rb
       - .github/workflows/flake.yml
@@ -23,8 +24,9 @@ on:
       - engine/native/**
       - engine/scripts/gen-ui-bundle.py
       - engine/tools/*
+      - engine/tools/runner-node/**
+      - engine/tools/runner-python/**
       - tools/runner-node/**
-      - tools/runner-python/**
       - ui/**
       - scripts/flake-contract*.rb
       - .github/workflows/flake.yml

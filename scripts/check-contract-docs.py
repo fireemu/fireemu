@@ -32,12 +32,12 @@ def manifest(root, name):
 def references(value, field=None):
     if field == "integration":
         allowed = ("engine/test/suites/", "conformance/", "tools/sdk-smoke/",
-                   "tools/runner-python/tests/", "ui/e2e/")
+                   "engine/tools/runner-python/tests/", "ui/e2e/")
         if not isinstance(value, list) or not value:
             raise ValueError(f"{CONTRACT}: expected integration test paths")
         for ref in value:
             if (not isinstance(ref, str) or not ref.startswith(allowed) or ".." in Path(ref).parts
-                    or (ref.startswith("engine/") and not ref.endswith(".suite"))):
+                    or (ref.startswith("engine/test/") and not ref.endswith(".suite"))):
                 raise ValueError(f"{CONTRACT}: invalid integration test path {ref!r}")
             yield ref.split("#")[0]
         return
@@ -108,6 +108,15 @@ def check(root):
         require(name, "| Peak memory during trial", peaks)
         require(name, "| Binary size", sizes)
     require(PERFORMANCE, "| Idle memory", f"| {official_idle} | {idle} |")
+
+    if (root / "tools/runner-python").exists():
+        raise ValueError("tools/runner-python: legacy duplicated Python runner tree must not exist (use engine/tools/runner-python)")
+    wf_dir = root / ".github/workflows"
+    if wf_dir.is_dir():
+        for wf in sorted(wf_dir.glob("*.yml")):
+            text = wf.read_text(encoding="utf-8")
+            if "tools/runner-python" in text.replace("engine/tools/runner-python", ""):
+                raise ValueError(f"{wf.relative_to(root)}: stale tools/runner-python reference")
 
 
 if __name__ == "__main__":
