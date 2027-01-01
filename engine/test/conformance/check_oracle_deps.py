@@ -3,7 +3,7 @@
 oracles match the reference fireemu Cargo.lock.
 
 Checks tools/diff-oracle/Cargo.lock, tools/conformance-oracle/Cargo.lock, tools/grpc-oracle/Cargo.lock and
-tools/http-sig-oracle/Cargo.lock against $FEMU_REFERENCE_REPO/Cargo.lock. Fails if any tracked
+tools/http-sig-oracle/Cargo.lock against $FEMU_ORACLE_SOURCES/Cargo.lock. Fails if any tracked
 crate differs from the reference or the independent multipart oracle pin.
 """
 from __future__ import annotations
@@ -60,7 +60,7 @@ def parse_lock(path: Path) -> dict[str, set[str]]:
 
 
 def main() -> int:
-    ref_repo = Path(os.environ.get("FEMU_REFERENCE_REPO", Path.home() / "work/firebase-emulator"))
+    ref_repo = Path(os.environ["FEMU_ORACLE_SOURCES"])
     ref_lock = ref_repo / "Cargo.lock"
     if not ref_lock.is_file():
         print(f"FAIL: reference Cargo.lock not found at {ref_lock}", file=sys.stderr)

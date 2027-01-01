@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Runs official Firebase JS SDK (firebase@12.18.0 + firebase-admin@14.3.0, Node + headless Chromium)
-interop scenarios against both the C emulator (`build/femu_cli`) and the Rust reference binary,
+interop scenarios against both the C emulator (`build/femu_cli`) and the baseline binary,
 compares every scenario's normalized result, and checks key invariants against recorded
-official-emulator fixtures in `$FEMU_REFERENCE_REPO/conformance/fixtures/`.
+official-emulator fixtures in `conformance/fixtures/`.
 
 usage: sdk_interop.py NATIVE_CLI REFERENCE_CLI [--only NAME1,NAME2]
 """
@@ -255,7 +255,7 @@ def check_official_fixtures(native_by_name: dict[str, dict], conformance_dir: Pa
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("native_cli", help="Path to C build/femu_cli")
-    ap.add_argument("reference_cli", help="Path to Rust fireemu reference binary")
+    ap.add_argument("reference_cli", help="Path to baseline CLI binary")
     ap.add_argument("--only", help="Comma-separated scenario names to run")
     args = ap.parse_args()
 
@@ -268,10 +268,7 @@ def main() -> int:
         ap.error(f"unknown SDK scenarios: {sorted(unknown)}")
     expected = [(name, transport) for name, transport in SCENARIOS.items() if name in selected]
 
-    if not os.environ.get("FEMU_REFERENCE_REPO"):
-        ap.error("set FEMU_REFERENCE_REPO to the reference source directory")
-    ref_repo = Path(os.environ["FEMU_REFERENCE_REPO"])
-    conformance_dir = ref_repo / "conformance"
+    conformance_dir = Path(__file__).resolve().parents[3] / "conformance"
     if not (conformance_dir / "node_modules" / "firebase").is_dir():
         sys.exit(f"Missing firebase SDK in {conformance_dir / 'node_modules'}")
 

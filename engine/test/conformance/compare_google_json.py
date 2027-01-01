@@ -1,4 +1,4 @@
-"""Compare standalone Google JSON rendering with fireemu v0.80.2."""
+"""Compare standalone Google JSON rendering with the configured source oracle."""
 import csv
 import ctypes as c
 import json
@@ -53,7 +53,7 @@ def render(*steps):
 
 
 # bind_list_parameters is private. Read the format string from the reference.
-repo = Path(os.environ.get("FEMU_REFERENCE_REPO") or "../firebase-emulator")
+repo = Path(os.environ["FEMU_ORACLE_SOURCES"])
 source = (repo / "crates/fireemu-adapter-grpc/src/rest/mod.rs").read_text()
 template, = re.findall(r'("Invalid JSON payload received\. Unknown name .*Cannot bind query parameter.*?")\s*,', source)
 for name in ("", "x", 'a"b', "x" * 1024, "x" * 1023 + "€"):

@@ -378,6 +378,11 @@ def parse_diff_pipeline_double(text: str):
 
 
 def parse_diff_test(text: str):
+    if "[diff-oracle]" not in text:
+        rows = re.findall(r"^RTDB optional concatenation: (\d+) Rules cases passed$", text, re.M)
+        if len(rows) != 1 or not int(rows[0]):
+            return None, None, None, "expected one nonempty RTDB summary"
+        return int(rows[0]), 0, 0, ""
     # One summary per subsystem of the default 'diff' command and its Make prerequisites.
     # Capture only input counts. FieldTransforms and Storage print a verdict without a count.
     oracle = r"\[diff-oracle\] "
@@ -664,14 +669,14 @@ def check_prereqs(entry: dict, include_slow: bool, selected: set | None) -> str 
     if entry["tier"] == "slow" and not include_slow and (selected is None or name not in selected):
         return "slow tier (run with REPORT_INCLUDE_SLOW=1 or make conformance-slow)"
     for req in entry["requires"]:
-        if req == "FEMU_FIREEMU_REFERENCE":
-            val = os.environ.get("FEMU_FIREEMU_REFERENCE", "")
+        if req == "FEMU_BASELINE_CLI":
+            val = os.environ.get("FEMU_BASELINE_CLI", "")
             if not val or not os.path.isfile(val) or not os.access(val, os.X_OK):
-                return "requires executable FEMU_FIREEMU_REFERENCE"
-        elif req == "FEMU_REFERENCE_REPO":
-            val = os.environ.get("FEMU_REFERENCE_REPO", "")
+                return "requires executable FEMU_BASELINE_CLI"
+        elif req == "FEMU_ORACLE_SOURCES":
+            val = os.environ.get("FEMU_ORACLE_SOURCES", "")
             if not val or not os.path.isdir(val):
-                return "requires directory FEMU_REFERENCE_REPO"
+                return "requires directory FEMU_ORACLE_SOURCES"
         else:
             if shutil.which(req) is None:
                 return f"requires tool '{req}' on PATH"
@@ -780,17 +785,8 @@ def reference_sources(root: Path) -> dict:
 
 
 def reference_checkouts():
-    requested = os.environ.get("FEMU_REFERENCE_REPO")
-    # The Cargo path dependencies and the provenance checks have distinct defaults.
-    roots = [Path(requested)] if requested else [ROOT.parent / "firebase-emulator", Path.home() / "work/firebase-emulator"]
-    if not requested:
-        # run-diff-test.sh also looks beside the main checkout when it runs from a linked worktree.
-        common = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--path-format=absolute", "--git-common-dir"],
-                                capture_output=True, text=True)
-        if common.returncode == 0 and common.stdout.strip():
-            roots.append(Path(common.stdout.strip()).parent.parent / "firebase-emulator")
-    return [reference_sources(root) for root in dict.fromkeys(p.resolve() for p in roots) if root.is_dir()]
-
+    requested = os.environ.get("FEMU_ORACLE_SOURCES")
+    return [reference_sources(Path(requested).resolve())] if requested and Path(requested).is_dir() else []
 
 def go_identity():
     executable = shutil.which("go")
@@ -807,7 +803,7 @@ def go_identity():
 
 
 def reference_info():
-    ref = os.environ.get("FEMU_FIREEMU_REFERENCE", "")
+    ref = os.environ.get("FEMU_BASELINE_CLI", "")
     if not ref or not os.path.isfile(ref) or not os.access(ref, os.X_OK):
         return None, None
     ref = str(Path(ref).resolve())
@@ -841,9 +837,8 @@ def run_target(target: str, log_path: Path, provenance: dict) -> tuple[int, str,
     env.pop("PYTHONOPTIMIZE", None)
     env.setdefault("CARGO_BUILD_JOBS", "4")
     env.setdefault("JOBS", "4")
-    # For diff-test inside the report, avoid duplicating reference-tier targets already run separately.
+    # For diff-test inside the report, avoid duplicating standalone targets already run separately.
     if target == "diff-test":
-        env.pop("FEMU_FIREEMU_REFERENCE", None)
         env["FEMU_REPORT_TARGET"] = "1"
     t0 = time.monotonic()
     proc = subprocess.run(
@@ -885,7 +880,7 @@ def render_markdown(report: dict) -> str:
         lines.append(f"- Reference SHA-256: `{report['reference_sha256']}`")
         lines.append(f"- Reference binary: `{report['reference_version']}` (`{report['reference_binary']}`)")
     else:
-        lines.append("- Reference binary: not set (`FEMU_FIREEMU_REFERENCE` unset)")
+        lines.append("- Reference binary: not set (`FEMU_BASELINE_CLI` unset)")
     s = report["summary"]
     lines.append(
         f"- Summary: **{s['passed']}/{s['total_targets']} passed**, {s['failed']} failed, {s['skipped']} skipped; "
@@ -968,7 +963,7 @@ def main() -> int:
         "reference_binary": ref_bin,
         "reference_version": ref_ver,
         "reference_sha256": file_sha256(Path(ref_bin)) if ref_bin else None,
-        "reference_repo": os.environ.get("FEMU_REFERENCE_REPO"),
+        "reference_repo": os.environ.get("FEMU_ORACLE_SOURCES"),
         "reference_sources": reference_checkouts(),
     }
     generated_at = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
@@ -998,6 +993,11 @@ def main() -> int:
             "elapsed_seconds": None,
             "log_file": rel_path(log_path),
         }
+
+        if provenance["reference_repo"] and name in {"diff-test", "diff-query-fuzz"}:
+            row.update(component="Core differential checks" if name == "diff-test" else "Query and rules fuzzing",
+                       oracle_kind="library", oracle_name="femu-diff-oracle",
+                       oracle_version="See reference_sources for archive identity")
 
         requested = selected is not None and name in selected
         skip_reason = check_prereqs(entry, include_slow, selected)

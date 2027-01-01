@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
-REF = Path(os.environ.get("FEMU_REFERENCE_REPO", Path.home() / "work/firebase-emulator"))
+REF = Path(os.environ["FEMU_ORACLE_SOURCES"])
 PREFIX = "rules_version = '2';\nservice cloud.firestore {\n  match /databases/{db}/documents/items/{id} {\n"
 
 

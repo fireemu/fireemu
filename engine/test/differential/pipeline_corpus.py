@@ -68,7 +68,7 @@ def from_collection(*steps):
     return pipeline(col, *steps)
 
 
-# Upper argument counts used by the 0.80.2 probe, including its fallback for variadic functions.
+# Upper argument counts used by the original probe, including its fallback for variadic functions.
 ARITIES = {
     0: "autogen_document_id rand current_document current_timestamp",
     1: "namespace storage_size reverse length array_reverse array_length array_first array_last map_keys map_values map_entries document_id collection_id parent not exists is_absent is_error type unix_micros_to_timestamp unix_millis_to_timestamp unix_seconds_to_timestamp timestamp_to_unix_micros timestamp_to_unix_millis timestamp_to_unix_seconds to_lower to_upper char_length byte_length string_reverse abs minimum maximum sum negate floor ceil sqrt vector_length exp ln log10",
@@ -1964,13 +1964,13 @@ def list_recording(recording):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--reference", default=os.environ.get("FEMU_FIREEMU_REFERENCE"), type=Path)
+    parser.add_argument("--reference", default=os.environ.get("FEMU_BASELINE_CLI"), type=Path)
     parser.add_argument("--cli", default=Path("build/femu_cli"), type=Path)
     parser.add_argument("--output", default=OUTPUT, type=Path)
     parser.add_argument("--check", action="store_true", help="compare the two live binaries without writing")
     args = parser.parse_args()
     if not args.reference:
-        parser.error("set FEMU_FIREEMU_REFERENCE or pass --reference")
+        parser.error("set FEMU_BASELINE_CLI or pass --reference")
     ref = args.reference.resolve()
     version = subprocess.check_output([ref, "--version"], text=True).strip()
     rows = collect(ref, True)

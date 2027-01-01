@@ -99,9 +99,9 @@ One thing stops a production launch on the current tree. The shared Ledger's res
 ```sh
 uv run --python 3.12 --with pytest pytest -q tools/compat-broad/auth-credential-tokens
 uvx ruff check tools/compat-broad/auth-credential-tokens
-cargo build -p fireemu
+make -C engine build
 uv run --python 3.12 python tools/compat-broad/auth-credential-tokens/credential_shadow.py \
-  --binary target/debug/fireemu --commit "$(git rev-parse HEAD)" \
+  --binary engine/build/femu_cli --commit "$(git rev-parse HEAD)" \
   --output /absolute/private/credential-shadow.json
 ```
 

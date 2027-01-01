@@ -1,4 +1,4 @@
-"""Compare complete startup banners against fireemu v0.80.2."""
+"""Compare complete startup banners against the baseline CLI."""
 
 import argparse
 import csv
@@ -158,7 +158,7 @@ def main():
         rows.append(dict(rows[0], case=case))
     for case in ("signing", "services", "following"):
         rows.append(dict(rows[0], Only="auth", case=case))
-    repo = Path(os.environ.get("FEMU_REFERENCE_REPO") or args.reference.resolve().parent.parent.parent).resolve()
+    repo = Path(__file__).resolve().parents[3]
     sdk = repo / "conformance/node_modules"
     if (sdk / "firebase-functions").is_dir():
         rows.append(dict(rows[0], case="functions"))

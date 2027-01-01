@@ -18,9 +18,7 @@ import {
 
 function parseArgs(argv) {
   let conformanceDir = process.env.FEMU_CONFORMANCE_DIR
-    || (process.env.FEMU_REFERENCE_REPO
-      ? path.join(process.env.FEMU_REFERENCE_REPO, 'conformance')
-      : fileURLToPath(new URL('../../../conformance', import.meta.url)));
+    || fileURLToPath(new URL('../../../conformance', import.meta.url));
   let only = null;
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === '--conformance-dir' && argv[i + 1]) {

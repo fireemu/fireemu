@@ -26,7 +26,7 @@ def digest(path, ranges):
 
 
 def main():
-    reference = Path(os.environ.get("FEMU_REFERENCE_REPO", Path.home() / "work/firebase-emulator"))
+    reference = Path(os.environ["FEMU_ORACLE_SOURCES"])
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
     upstream = {entry["oracle"] for entry in manifest["sources"].values()}
     upstream.update(entry["oracle"] for entry in manifest["additional_sources"].values())

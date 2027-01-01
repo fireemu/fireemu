@@ -78,7 +78,7 @@ def boundary_texts():
 def check_production(native):
     """Production's own answers. A reserved name is refused by the account, not by the reader."""
     rows = json.loads((HERE / "custom_attributes_production.json").read_text())
-    repo = Path(os.environ.get("FEMU_REFERENCE_REPO") or "../firebase-emulator")
+    repo = Path(os.environ["FEMU_ORACLE_SOURCES"])
     steps = json.loads((repo / "conformance/auth-account-production.json").read_text())
     steps = steps["programs"]["auth-account/admin/custom-attributes"]["steps"]
     for case, text in [("invalid-json", "{not json"), ("json-array", "[1,2]"), ("json-string", '"text"'), ("json-null", "null")]:

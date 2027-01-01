@@ -153,7 +153,7 @@ def run_milestone(failure):
         reference.write_text("#!/bin/sh\n")
         reference.chmod(0o755)
         env = dict(os.environ, Fail=failure, PATH=f"{directory}:{os.environ['PATH']}",
-                   FEMU_REFERENCE_REPO=directory, FEMU_FIREEMU_REFERENCE=str(reference), FEMU_VERIFY_OVERLAP_DIFF="1")
+                   FEMU_BASELINE_CLI=str(reference), FEMU_VERIFY_OVERLAP_DIFF="1")
         command = ["sh", "scripts/verify-all.sh", "--milestone"]
         result = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True, timeout=30)
         called = (root / "called").read_text().splitlines()
@@ -170,7 +170,7 @@ def run_milestone(failure):
         statuses.pop(PROGRAM, None)
         assert statuses == wanted, (failure, statuses, result)
         assert result.returncode == int(failure != "none"), (failure, result)
-        del env["FEMU_FIREEMU_REFERENCE"]
+        del env["FEMU_BASELINE_CLI"]
         assert subprocess.run(command, cwd=root, env=env, capture_output=True).returncode == 1
 
 

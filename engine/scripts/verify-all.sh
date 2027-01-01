@@ -7,7 +7,7 @@
 #   sh scripts/verify-all.sh --all          also run slow VM/full-product E2E conformance checks (conformance-slow)
 #   sh scripts/verify-all.sh --milestone    full pre-merge verification: replaces diff-test with full conformance report
 #                                           (including diff-test and public REST) plus Linux GCC build. Each test runs once.
-#                                           Requires FEMU_REFERENCE_REPO and FEMU_FIREEMU_REFERENCE.
+#                                           Requires FEMU_BASELINE_CLI.
 #
 # Formal layers (PICT / TLA+ / SMT / F* / PAL / CBMC) are independent and run concurrently.
 # The default build order is serial. An up-to-date CLI can also serve the differential oracle while sanitizer checks run.
@@ -46,8 +46,8 @@ if [ "$milestone" = 1 ]; then
     echo "--milestone already covers --conformance and --all." >&2
     exit 1
   fi
-  if [ ! -d "${FEMU_REFERENCE_REPO:-}" ] || [ ! -x "${FEMU_FIREEMU_REFERENCE:-}" ]; then
-    echo "--milestone needs FEMU_REFERENCE_REPO and FEMU_FIREEMU_REFERENCE." >&2
+  if [ ! -x "${FEMU_BASELINE_CLI:-}" ]; then
+    echo "--milestone needs FEMU_BASELINE_CLI." >&2
     exit 1
   fi
   FEMU_PICT_CACHE=${FEMU_PICT_CACHE:-1}
@@ -123,7 +123,7 @@ run_make_chain() {
   fi
   if [ "$with_conformance" = 1 ] && [ -f "$logs/diff-test.status" ] && grep -q '^ok ' "$logs/diff-test.status"; then
     run_layer conformance make conformance
-    if [ -n "${FEMU_FIREEMU_REFERENCE:-}" ] && [ -x "${FEMU_FIREEMU_REFERENCE:-}" ] && grep -q '^ok ' "$logs/conformance.status"; then
+    if [ -n "${FEMU_BASELINE_CLI:-}" ] && [ -x "${FEMU_BASELINE_CLI:-}" ] && grep -q '^ok ' "$logs/conformance.status"; then
       run_layer conformance-reference make conformance-reference
     fi
     if [ "$with_slow" = 1 ] && grep -q '^ok ' "$logs/conformance.status"; then
@@ -161,7 +161,7 @@ if [ "$milestone" = 1 ]; then last_layers="report linux-gcc"; fi
 extra_layers=""
 if [ "$with_conformance" = 1 ]; then
   extra_layers="conformance"
-  if [ -n "${FEMU_FIREEMU_REFERENCE:-}" ] && [ -x "${FEMU_FIREEMU_REFERENCE:-}" ]; then
+  if [ -n "${FEMU_BASELINE_CLI:-}" ] && [ -x "${FEMU_BASELINE_CLI:-}" ]; then
     extra_layers="$extra_layers conformance-reference"
   fi
   if [ "$with_slow" = 1 ]; then

@@ -49,14 +49,13 @@ node --test conformance/production-diff/test/*.test.mjs
 # This does NOT execute a current native artifact.
 node conformance/production-diff/check-installed.mjs
 
-# Build fireemu through the existing session wrapper, separately from offline replay.
-scripts/cargo-session --session prod-diff-pilot -- cargo build --locked -p fireemu
-TARGET="$(scripts/cargo-session --session prod-diff-pilot --print-target-dir)"
+# Build the C11 CLI from the repository root.
+make -C engine build
 
 # Parent exists; run directory MUST NOT exist and MUST be outside the repository.
 # Use a new, private directory name for each invocation.
 node conformance/production-diff/pilot.mjs replay \
-  --binary "$TARGET/debug/fireemu" \
+  --binary "$PWD/engine/build/femu_cli" \
   --out /absolute/private/new-pilot-run
 
 # Pure saved-record recomparison. Does not start fireemu or contact any service.
@@ -69,7 +68,7 @@ node conformance/production-diff/pilot.mjs plan \
   --case fs.commit-transform-limits.saved-031c74bfe.v1
 node conformance/production-diff/pilot.mjs replay \
   --case fs.commit-transform-limits.saved-031c74bfe.v1 \
-  --binary "$TARGET/debug/fireemu" \
+  --binary "$PWD/engine/build/femu_cli" \
   --out /absolute/private/new-commit-run
 ```
 

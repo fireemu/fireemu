@@ -241,15 +241,15 @@ widening the contract without widening the collector breaks the build.
 Reproduce it with:
 
 ```sh
-cargo build -p fireemu
+make -C engine build
 npm install --prefix <scratch> firebase@12.18.0
 O6_FIREBASE_MODULE_DIR=<scratch> O6_REPO_ROOT="$PWD" \
   O6_LISTEN_CAMPAIGN_PATH="$PWD/spec/compatibility/fs-listen-sdk-local-shadow-campaign.json" \
   O6_LISTEN_SDK_VERSION=12.18.0 GOOGLE_CLOUD_PROJECT=demo-o6 \
-  O6_LISTEN_FIREEMU_BINARY="$PWD/target/debug/fireemu" \
+  O6_LISTEN_FIREEMU_BINARY="$PWD/engine/build/femu_cli" \
   O6_LISTEN_FIREEMU_COMMIT="$(git rev-parse HEAD)" \
   O6_LISTEN_SOURCE_COMMIT="$(git rev-parse HEAD)" \
-  target/debug/fireemu exec \
+  engine/build/femu_cli exec \
   --firebase-json tools/compat-broad/fs-listen-resume/fs-listen-sdk.firebase.json \
   --project demo-o6 --only firestore,auth \
   --firestore-port 0 --http-port 0 --hub-port 0 --ui-port 0 --logging-port 0 \
@@ -352,11 +352,11 @@ launcher creates its own fresh nonce and unapproved local campaign inputs.
 # Build/locked SDK installation are prerequisites, not performed by the wrapper.
 # The output parent must exist and the final run directory must be unused.
 O6_FIREBASE_MODULE_DIR="$PWD/tools/sdk-smoke" GOOGLE_CLOUD_PROJECT=demo-o6 \
-O6_LISTEN_FIREEMU_BINARY="$PWD/target/debug/fireemu" \
+O6_LISTEN_FIREEMU_BINARY="$PWD/engine/build/femu_cli" \
 O6_LISTEN_FIREEMU_COMMIT="$(git rev-parse HEAD)" \
 O6_LISTEN_SOURCE_COMMIT="$(git rev-parse HEAD)" \
 O6_LISTEN_RULES_PATH="$PWD/tools/compat-broad/fs-listen-resume/fs-listen-sdk.rules" \
-  target/debug/fireemu exec \
+  engine/build/femu_cli exec \
   --firebase-json tools/compat-broad/fs-listen-resume/fs-listen-sdk.firebase.json \
   --project demo-o6 --only firestore,auth \
   --firestore-port 0 --http-port 0 --hub-port 0 --ui-port 0 --logging-port 0 \

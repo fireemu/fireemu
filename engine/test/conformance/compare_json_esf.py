@@ -178,7 +178,7 @@ def decode(line, mode, native):
 def storage():
     # Both templates are private in fireemu-adapter-http. Read their literals directly,
     # including the Rust expression that determines the caret indentation.
-    repo = Path(os.environ.get("FEMU_REFERENCE_REPO") or "../firebase-emulator")
+    repo = Path(os.environ["FEMU_ORACLE_SOURCES"])
     source = (repo / "crates/fireemu-adapter-http/src/storage.rs").read_text()
     brace, = re.findall(r'("Parse Error: Unexpected [^"]+")\.to_owned\(\)', source)
     colon, = re.findall(r'("Parse Error: Unexpected [^"]+"),\s*" "\.repeat\(rest\.len\(\)\)', source)

@@ -5,8 +5,8 @@ PYTHON ?= python3 -B
 # layer invokes make separately, so concurrent sanitizer and differential jobs queue here.
 PORT_GOALS := test test-% diff-% public-rest-% conformance conformance-% verify-all-serial bench
 # conformance-report takes the lock itself, and only for live runs (not --from-logs or --check-manifest);
-# test-cbmc-program, test-report-script and test-re2-tables open no ports.
-ifneq ($(if $(filter 1,$(FEMU_PORT_LOCK_HELD)),,$(filter-out conformance-report test-cbmc-program test-report-script test-re2-tables,$(filter $(PORT_GOALS),$(MAKECMDGOALS)))),)
+# The local differential checks and the three script tests below open no ports.
+ifneq ($(if $(filter 1,$(FEMU_PORT_LOCK_HELD)),,$(filter-out diff-test diff-query-fuzz diff-pipeline-double conformance-report test-cbmc-program test-report-script test-re2-tables,$(filter $(PORT_GOALS),$(MAKECMDGOALS)))),)
 # The long compilations run first, so a checkout that is still building does not hold up the others. Their lock is
 # the checkout's own. A failure here is reported by the build inside the port lock.
 PORT_PREBUILD = $(if $(filter test test-serial test-leaks,$@),build/test_main) $(if $(filter test-asan test-leaks,$@),build/test_main_asan) build/femu_cli
@@ -371,22 +371,18 @@ conformance-hpack: build/conformance/hpack_driver build/conformance/conformance-
 	$(WITH_ORACLE) python3 -B test/conformance/compare_hpack.py --mutants $(or $(HPACK_MUTANTS),20000) --seed $(or $(HPACK_MUTANT_SEED),1)
 
 # HTTP/2 frame rules (RFC 9113 sections 3 to 6) on the Firestore h2c listener, compared with the RFC and with the
-# Rust reference (FEMU_FIREEMU_REFERENCE, the fireemu executable). Differences are pinned in the script with reasons.
-conformance-h2frames: build/femu_cli
-	@test -x "$(FEMU_FIREEMU_REFERENCE)" || { echo "Set FEMU_FIREEMU_REFERENCE to the Rust fireemu executable" >&2; exit 1; }
-	@if [ -n "$(FEMU_REFERENCE_REPO)" ]; then sh scripts/check-reference-fresh.sh "$(FEMU_REFERENCE_REPO)" "$(FEMU_FIREEMU_REFERENCE)"; fi
-	python3 -B test/conformance/h2_frames.py build/femu_cli "$(FEMU_FIREEMU_REFERENCE)"
+# baseline CLI (FEMU_BASELINE_CLI). Differences are pinned in the script with reasons.
+conformance-h2frames: build/femu_cli | baseline-ready
+	python3 -B test/conformance/h2_frames.py build/femu_cli "$(FEMU_BASELINE_CLI)"
 
 # A gRPC client independent of the server (grpc-go and the published Firestore stubs, pinned in go.sum) runs the
-# same scenarios against femu_cli and the Rust reference (FEMU_FIREEMU_REFERENCE).
+# same scenarios against femu_cli and the baseline CLI (FEMU_BASELINE_CLI).
 build/conformance/grpc-interop: tools/grpc-interop-go/main.go tools/grpc-interop-go/go.mod tools/grpc-interop-go/go.sum
 	@mkdir -p build/conformance
 	cd tools/grpc-interop-go && go build -mod=readonly -o ../../build/conformance/grpc-interop .
 
-conformance-grpc: build/femu_cli build/conformance/grpc-interop
-	@test -x "$(FEMU_FIREEMU_REFERENCE)" || { echo "Set FEMU_FIREEMU_REFERENCE to the Rust fireemu executable" >&2; exit 1; }
-	@if [ -n "$(FEMU_REFERENCE_REPO)" ]; then sh scripts/check-reference-fresh.sh "$(FEMU_REFERENCE_REPO)" "$(FEMU_FIREEMU_REFERENCE)"; fi
-	python3 -B test/conformance/grpc_interop.py build/femu_cli "$(FEMU_FIREEMU_REFERENCE)"
+conformance-grpc: build/femu_cli build/conformance/grpc-interop | baseline-ready
+	python3 -B test/conformance/grpc_interop.py build/femu_cli "$(FEMU_BASELINE_CLI)"
 
 # The same scenarios with grpc-java (Netty) and the published Firestore Java stubs (tools/grpc-interop-java). Gradle
 # resolves the versions in gradle.lockfile and checks each artifact's SHA-256 (gradle/verification-metadata.xml).
@@ -394,10 +390,8 @@ GRPC_INTEROP_JAVA := build/conformance/grpc-interop-java/install/grpc-interop-ja
 $(GRPC_INTEROP_JAVA): tools/grpc-interop-java/src/main/java/fireemu/interop/Main.java tools/grpc-interop-java/build.gradle tools/grpc-interop-java/gradle.lockfile tools/grpc-interop-java/gradle/verification-metadata.xml
 	cd tools/grpc-interop-java && gradle --no-daemon -q installDist
 
-conformance-grpc-java: build/femu_cli $(GRPC_INTEROP_JAVA)
-	@test -x "$(FEMU_FIREEMU_REFERENCE)" || { echo "Set FEMU_FIREEMU_REFERENCE to the Rust fireemu executable" >&2; exit 1; }
-	@if [ -n "$(FEMU_REFERENCE_REPO)" ]; then sh scripts/check-reference-fresh.sh "$(FEMU_REFERENCE_REPO)" "$(FEMU_FIREEMU_REFERENCE)"; fi
-	python3 -B test/conformance/grpc_interop.py build/femu_cli "$(FEMU_FIREEMU_REFERENCE)" $(GRPC_INTEROP_JAVA)
+conformance-grpc-java: build/femu_cli $(GRPC_INTEROP_JAVA) | baseline-ready
+	python3 -B test/conformance/grpc_interop.py build/femu_cli "$(FEMU_BASELINE_CLI)" $(GRPC_INTEROP_JAVA)
 
 # Every combination of frame type, target stream state and defect (verification/pict/h2-frame-rules.tsv) against
 # what RFC 9113 allows; needs no reference.
@@ -468,7 +462,7 @@ conformance-origin: build/conformance/misc_driver conformance-wpt-url
 conformance-urls: build/conformance/urls_driver conformance-wpt-url
 	$(WITH_ORACLE) python3 -B test/conformance/compare_urls.py --count $(or $(URL_COUNT),30000) --seed $(or $(URL_SEED),793)
 
-conformance: conformance-urls conformance-origin conformance-disposition conformance-toml conformance-hpack conformance-h2rules conformance-crypto conformance-jwt conformance-tz conformance-json conformance-ws conformance-re2 conformance-utf8 conformance-misc conformance-proto-grpc diff-proto-conformance diff-cel-fuzz diff-order-fuzz diff-btree-fuzz
+conformance: conformance-urls conformance-origin conformance-disposition conformance-toml conformance-hpack conformance-h2rules conformance-crypto conformance-jwt conformance-tz conformance-json conformance-ws conformance-re2 conformance-utf8 conformance-misc
 
 # Every test/suites/*.suite group in its own process at once (the suites mostly wait on sockets and the Node
 # worker); test-serial runs them all in one process, in order.
@@ -695,7 +689,7 @@ fuzz:
 	sh scripts/run-fuzz.sh fuzz $(FUZZ_SECONDS)
 
 .PHONY: conformance-proto-grpc
-conformance-proto-grpc: build/femu_cli
+conformance-proto-grpc: build/femu_cli | baseline-ready
 	PYTHONDONTWRITEBYTECODE=1 uv run --with hpack==4.2.0 python test/conformance/proto_grpc_conformance.py $(PROTO_GRPC_ARGS)
 
 .PHONY: diff-proto-conformance
@@ -703,19 +697,29 @@ diff-proto-conformance: build/femu_cli
 	cargo run --release --locked --target-dir "$(QUERY_ORACLE_DIR)" --manifest-path "$$(python3 -B scripts/diff-oracle-manifest.py)" -- proto-conformance ./build/femu_cli $(PROTO_ARGS)
 
 # The conformance report lists the two reference-free checks as targets of their own, so there diff-test leaves them out.
-diff-test: build/femu_cli $(if $(FEMU_REPORT_TARGET),,diff-pipeline-double) $(if $(FEMU_FIREEMU_REFERENCE),diff-rtdb-0800 diff-pipeline-refusals diff-reload-supervisor)
-	sh scripts/run-diff-test.sh
+diff-test: build/femu_cli $(if $(FEMU_REPORT_TARGET),,diff-pipeline-double diff-query-fuzz)
+ifeq ($(FEMU_ORACLE_SOURCES),)
+	python3 -B verification/rtdb-rules/check_optional_concatenation.py build/femu_cli
+else
+	$(WITH_DIFF_RELEASE) sh -ec '\
+		"$$1" diff "$(CURDIR)/build/femu_cli"; \
+		python3 -B verification/rtdb-rules/check_optional_concatenation.py build/femu_cli --oracle "$$1"; \
+		python3 -B verification/rtdb-rules/check_finite_repeat.py build/femu_cli --oracle "$$1"' sh @oracle@
+endif
+
+.PHONY: baseline-ready
+baseline-ready: build/femu_cli
+	@test -f "$(FEMU_BASELINE_CLI)" && test -x "$(FEMU_BASELINE_CLI)" || { echo "Set FEMU_BASELINE_CLI to an executable baseline CLI" >&2; exit 1; }
+	@if cmp -s build/femu_cli "$(FEMU_BASELINE_CLI)"; then echo "Baseline must differ from build/femu_cli" >&2; exit 1; fi
 
 .PHONY: diff-reload-supervisor
 conformance-reference: diff-reload-supervisor
-diff-reload-supervisor: build/femu_cli
-	@test -x "$(FEMU_FIREEMU_REFERENCE)" || { echo "Set FEMU_FIREEMU_REFERENCE to the Rust fireemu executable" >&2; exit 1; }
-	@if [ -n "$(FEMU_REFERENCE_REPO)" ]; then sh scripts/check-reference-fresh.sh "$(FEMU_REFERENCE_REPO)" "$(FEMU_FIREEMU_REFERENCE)"; fi
-	python3 -B test/differential/reload_supervisor.py build/femu_cli "$(FEMU_FIREEMU_REFERENCE)"
+diff-reload-supervisor: build/femu_cli | baseline-ready
+	python3 -B test/differential/reload_supervisor.py build/femu_cli "$(FEMU_BASELINE_CLI)"
 
 .PHONY: diff-pipeline-double diff-rtdb-0800 diff-pipeline-refusals
-diff-pipeline-refusals: build/femu_cli
-	python3 -B test/differential/firestore_enterprise_pipeline.py build/femu_cli "$(FEMU_FIREEMU_REFERENCE)" --double-only
+diff-pipeline-refusals: build/femu_cli | baseline-ready
+	python3 -B test/differential/firestore_enterprise_pipeline.py build/femu_cli "$(FEMU_BASELINE_CLI)" --double-only
 
 build/pipeline-double: tools/conformance-oracle/src/pipeline_double.rs
 	@mkdir -p build
@@ -724,8 +728,8 @@ build/pipeline-double: tools/conformance-oracle/src/pipeline_double.rs
 diff-pipeline-double: build/femu_cli build/pipeline-double
 	python3 -B test/differential/pipeline_double.py build/femu_cli build/pipeline-double $(PIPELINE_DOUBLE_ARGS)
 
-diff-rtdb-0800: build/femu_cli
-	python3 -B test/differential/rtdb_0800.py "$(FEMU_FIREEMU_REFERENCE)" build/femu_cli
+diff-rtdb-0800: build/femu_cli | baseline-ready
+	python3 -B test/differential/rtdb_0800.py "$(FEMU_BASELINE_CLI)" build/femu_cli
 
 .PHONY: diff-cel-fuzz
 # Firestore value order on generated and nudged values, against the reference's canonical_cmp.
@@ -740,19 +744,15 @@ diff-btree-fuzz: build/femu_cli
 diff-cel-fuzz: build/femu_cli
 	cargo run --release --locked --target-dir "$(QUERY_ORACLE_DIR)" --manifest-path "$$(python3 -B scripts/diff-oracle-manifest.py)" -- cel-fuzz ./build/femu_cli --count $(or $(CEL_FUZZ_COUNT),5000) --seed $(or $(CEL_FUZZ_SEED),1)
 
-# The wire comparison uses the Rust daemon executable, separate from the core diff oracle.
-diff-test-firestore-pipeline: build/femu_cli
-	@test -x "$(FEMU_FIREEMU_REFERENCE)" || { echo "Set FEMU_FIREEMU_REFERENCE to the Rust fireemu executable" >&2; exit 1; }
-	@if [ -n "$(FEMU_REFERENCE_REPO)" ]; then sh scripts/check-reference-fresh.sh "$(FEMU_REFERENCE_REPO)" "$(FEMU_FIREEMU_REFERENCE)"; fi
-	python3 test/differential/firestore_standard_pipeline.py build/femu_cli "$(FEMU_FIREEMU_REFERENCE)"
+# The wire comparison uses the baseline CLI, separate from the core diff oracle.
+diff-test-firestore-pipeline: build/femu_cli | baseline-ready
+	python3 test/differential/firestore_standard_pipeline.py build/femu_cli "$(FEMU_BASELINE_CLI)"
 
 .PHONY: diff-test-firestore-rest-h2c
-diff-test-firestore-rest-h2c: build/femu_cli
-	@test -x "$(FEMU_FIREEMU_REFERENCE)" || { echo "Set FEMU_FIREEMU_REFERENCE to the Rust fireemu executable" >&2; exit 1; }
-	@if [ -n "$(FEMU_REFERENCE_REPO)" ]; then sh scripts/check-reference-fresh.sh "$(FEMU_REFERENCE_REPO)" "$(FEMU_FIREEMU_REFERENCE)"; fi
-	python3 -B test/differential/firestore_rest_h2c.py build/femu_cli "$(FEMU_FIREEMU_REFERENCE)"
+diff-test-firestore-rest-h2c: build/femu_cli | baseline-ready
+	python3 -B test/differential/firestore_rest_h2c.py build/femu_cli "$(FEMU_BASELINE_CLI)"
 
-# Use the same Rust checkout for the executable, fixtures and Functions SDK.
+# Use local fixtures and SDK dependencies for both CLIs.
 # Interleave CLI checks between bursts of short-lived loopback connections so local ports can be reused.
 .PHONY: public-rest-ready public-rest-core public-rest-functions public-rest-dotenv
 diff-test-public-rest: public-rest-dotenv public-rest-core public-rest-functions
@@ -760,22 +760,19 @@ diff-test-public-rest: public-rest-dotenv public-rest-core public-rest-functions
 PORTCTL ?= $(HOME)/.agents/skills/port-registry/scripts/portctl.py
 public-rest-dotenv: public-rest-ready
 	$(PICT_CHECK) verification/pict/functions-dotenv-unquoted-space.pict verification/pict/functions-dotenv-unquoted-space.seed.tsv verification/pict/functions-dotenv-unquoted-space.tsv
-	python3 -B test/differential/functions_dotenv_unquoted_space.py --native build/femu_cli --reference "$(PUBLIC_REST_REFERENCE)" --node-modules "$(FEMU_REFERENCE_REPO)/conformance/node_modules" --portctl "$(PORTCTL)"
+	python3 -B test/differential/functions_dotenv_unquoted_space.py --native build/femu_cli --reference "$(FEMU_BASELINE_CLI)" --node-modules "$(abspath ../conformance/node_modules)" --portctl "$(PORTCTL)"
 	@echo "[public-rest] ok functions_dotenv_unquoted_space.py"
 
-PUBLIC_REST_REFERENCE = $(or $(FEMU_FIREEMU_REFERENCE),$(FEMU_REFERENCE_REPO)/target/debug/fireemu)
-
-public-rest-ready: build/femu_cli
-	@test -n "$(FEMU_REFERENCE_REPO)" && test -x "$(PUBLIC_REST_REFERENCE)" || { echo "Set FEMU_REFERENCE_REPO to a Rust checkout with a debug fireemu build" >&2; exit 1; }
-	@sh scripts/check-reference-fresh.sh "$(FEMU_REFERENCE_REPO)" "$(PUBLIC_REST_REFERENCE)"
+public-rest-ready: build/femu_cli | baseline-ready
+	@test -d "../conformance/node_modules" || { echo "Install conformance dependencies first" >&2; exit 1; }
 
 public-rest-core: public-rest-ready
-	@set -e; repo="$(FEMU_REFERENCE_REPO)"; rust="$(PUBLIC_REST_REFERENCE)"; \
+	@set -e; repo="$(abspath ..)"; rust="$(FEMU_BASELINE_CLI)"; \
 	queue_pr() { id="$$1"; shift; printf '%s\0' "$$id" "$$#" "$$@"; }; run_pr() { queue_pr "$$@"; }; \
 	FIREEMU_RUNNER_NODE="$${FIREEMU_RUNNER_NODE:-$$repo/tools/runner-node/index.mjs}"; export FIREEMU_RUNNER_NODE; \
 	python3 scripts/gen-config-show-schema.py --reference "$$repo" --check; \
-	env -u MAKEFLAGS -u MFLAGS python3 -B scripts/gen-auth-lowercase.py --check --reference "$$repo"; \
-	python3 -B scripts/gen-pipeline-shapes.py --check --reference "$$repo"; \
+	if [ -n "$(FEMU_ORACLE_SOURCES)" ]; then env -u MAKEFLAGS -u MFLAGS python3 -B scripts/gen-auth-lowercase.py --check --reference "$(FEMU_ORACLE_SOURCES)"; fi; \
+	if [ -n "$(FEMU_ORACLE_SOURCES)" ]; then python3 -B scripts/gen-pipeline-shapes.py --check --reference "$(FEMU_ORACLE_SOURCES)"; fi; \
 	{ for name in remote_config hosting cli_up_banner cli_output_all cli_hub_clients cli_doctor cli_init_help cli_exec cli_config cli_seed control_browser_refusal functions_control_headers firestore_rest_names firestore_exact_sum firestore_read_diagnostics firestore_read_floor firestore_rules_compile_errors firestore_http_boundaries firestore_rest_parse_errors firestore_rest_json_syntax rest_json_errors firestore_webchannel_multi firestore_webchannel_capacity firestore_listen_refresh named_listen named_db_scope firestore_listen_ids firestore_listen_query firestore_listen_filter firestore_listen_unary firestore_rest_unary firestore_partition_unary firestore_grpc_partition firestore_webchannel_document firestore_transaction_errors firestore_rest_field_masks firestore_rest_preconditions firestore_rest_write_shapes firestore_write_mask_variants firestore_rest_value_errors firestore_rest_path_escapes cli_only ui_functions_console ui_service_selection ui_pubsub_database exec_selected_hosts firebase_project_alias cli_port_flags cli_config_number cli_config_cap functions_isolation_config cli_toml_number cli_toml_text cli_mfa_toml cli_cors_toml clock_calendar_duration clock_calendar_target clock_preview named_calendar named_session_clock_advance cli_source_display config_show_views config_show_schema config_show_text config_show_appcheck cli_accounts_document cli_mfa_year storage_copy_generation storage_language storage_version_target storage_793_list storage_entry storage_default_capture storage_declared_bucket storage_selected_listener storage_gcs_cancel_id storage_resumable_spill_shared storage_config_port storage_metadata_blank storage_disposition storage_form_upload storage_metadata_controls storage_xml_put_delete storage_raw_route storage_default_encoding storage_metadata_put storage_upload_empty storage_upload_type storage_type_readback storage_multipart_type storage_metadata_type_size listener_selection cli_auth_file_attributes cli_auth_attribute_numbers auth_attributes_text auth_attribute_precedence config_show_daemon appcheck_config_metadata appcheck_runtime_ids appcheck_config_fields appcheck_config_text appcheck_service_fields auth_signup_display auth_signin_config auth_authorized_domains auth_token_flags auth_require_api_key auth_multitenant_config auth_password_policy auth_totp_config firestore_listen_stream_lifetime firestore_location_limits auth_quota_config auth_blocking_config firestore_enforce_limits functions_blocking_token rules_denial_log auth_overrides auth_tenants auth_providers_seed auth_signup_quota auth_multi_api_key firestore_bulk_delete events_config network_hosts busy_ports hosting_config firestore_export_import ui_mint_token daemon_ui_port daemon_hub pubsub_rest_unsigned pubsub_named_control pubsub_project_reset pubsub_snapshot_clock http1_rfc9112_errors auth_provider_configs_emulator functions_blocking_signer; do \
 		queue_pr "$$name.py" env FEMU_FUNCTIONS_SDK="$$repo/conformance/node_modules" python3 "test/differential/$$name.py" build/femu_cli "$$rust"; \
 	done; \
@@ -826,7 +823,7 @@ public-rest-core: public-rest-ready
 	printf 'end\0'; } | python3 -B scripts/run-public-rest.py
 
 public-rest-functions: public-rest-ready
-	@set -e; repo="$(FEMU_REFERENCE_REPO)"; rust="$(PUBLIC_REST_REFERENCE)"; \
+	@set -e; repo="$(abspath ..)"; rust="$(FEMU_BASELINE_CLI)"; \
 	queue_pr() { id="$$1"; shift; printf '%s\0' "$$id" "$$#" "$$@"; }; run_pr() { queue_pr "$$@"; }; \
 	FIREEMU_RUNNER_NODE="$${FIREEMU_RUNNER_NODE:-$$repo/tools/runner-node/index.mjs}"; export FIREEMU_RUNNER_NODE; \
 	if command -v volta >/dev/null 2>&1; then real_node="$$(volta which node 2>/dev/null || true)"; if [ -n "$$real_node" ]; then PATH="$$(dirname "$$real_node"):$$PATH"; export PATH; fi; fi; \
@@ -999,7 +996,7 @@ endif
 verify-all-serial: test-cbmc-program verify-pict verify-tla verify-smt verify-fstar verify-pal verify-cbmc test test-asan fuzz-replay diff-test
 
 clean:
-	rm -rf build tools/diff-oracle/target
+	rm -rf build
 
 # Supply both WIN_ZLIB_CPPFLAGS and WIN_ZLIB_LIBS for gzip support.
 WIN_CC ?= zig cc -target x86_64-windows-gnu
@@ -1087,14 +1084,12 @@ build/conformance/google_json.so: native/json/femu_google_json.c native/json/fem
 	$(CC) $(CPPFLAGS) $(CFLAGS) -shared -fPIC $< -o $@
 
 .PHONY: conformance-google-json
-conformance: conformance-google-json
 conformance-google-json: build/conformance/google_json.so
 	$(WITH_DIFF_DEBUG) python3 test/conformance/compare_google_json.py $< @oracle@
 
 .PHONY: diff-google-json
-diff-test: $(if $(FEMU_FIREEMU_REFERENCE),diff-google-json)
-diff-google-json: build/femu_cli
-	python3 -B test/differential/google_json.py $< "$(PUBLIC_REST_REFERENCE)"
+diff-google-json: build/femu_cli | baseline-ready
+	python3 -B test/differential/google_json.py $< "$(FEMU_BASELINE_CLI)"
 # femu_parse_f64 and femu_parse_f32 against Rust's str::parse, bit for bit, under ASan and UBSan (scripts/dec2flt-diff.sh).
 .PHONY: dec2flt-diff
 dec2flt-diff:
@@ -1103,7 +1098,6 @@ dec2flt-diff:
 
 # ESF conformance uses only the base and JSON libraries.
 .PHONY: conformance-json-esf
-conformance: conformance-json-esf
 build/conformance/json_esf_driver: $(patsubst %.c,$(OBJ_ROOT)/cli/%.o,test/conformance/json_esf_driver.c $(BASE_SRCS) $(JSON_SRCS))
 	@mkdir -p build/conformance
 	$(CC) $(CFLAGS) $^ $(LDFLAGS) -o $@
@@ -1185,12 +1179,12 @@ conformance-cel-programs: build/conformance/cel_program_driver
 	cd verification/pict && $(PICT_CHECK) rules_layers.pict rules_layers.seed.tsv rules_layers.tsv
 	$(WITH_DIFF_RELEASE) python3 test/conformance/compare_cel_programs.py $< @oracle@
 
-conformance: conformance-oracle-sources conformance-oracle-deps conformance-cel-programs
 
 .PHONY: conformance-proto-diag
 PROTO_DIAG_PY = uv run --with protobuf==7.37.0 --with hpack==4.2.0 python -B test/conformance/proto_diag.py
-PROTO_DIAG_ROOT = $(or $(FEMU_REFERENCE_REPO),../firebase-emulator)/crates/fireemu-proto-firestore/proto
-build/fs.pb: $(wildcard $(PROTO_DIAG_ROOT)/google/*/*.proto $(PROTO_DIAG_ROOT)/google/firestore/*/*.proto $(PROTO_DIAG_ROOT)/google/firestore/admin/v1/*.proto)
+PROTO_DIAG_ROOT ?= $(if $(FEMU_ORACLE_SOURCES),$(FEMU_ORACLE_SOURCES)/crates/fireemu-proto-firestore/proto)
+build/fs.pb: $(if $(PROTO_DIAG_ROOT),$(wildcard $(PROTO_DIAG_ROOT)/google/*/*.proto $(PROTO_DIAG_ROOT)/google/firestore/*/*.proto $(PROTO_DIAG_ROOT)/google/firestore/admin/v1/*.proto))
+	@test -n "$(PROTO_DIAG_ROOT)" || { echo "Set PROTO_DIAG_ROOT to the Firestore proto directory" >&2; exit 1; }
 	@mkdir -p build
 	protoc -I$(PROTO_DIAG_ROOT) --include_imports --descriptor_set_out=$@ google/firestore/v1/firestore.proto google/firestore/admin/v1/firestore_admin.proto
 
@@ -1217,10 +1211,10 @@ conformance-grpc-diag: build/conformance/grpc_diag_driver
 
 # Aggregate conformance tiers and machine-generated conformance report.
 # - `conformance`: fast standalone spec/library suites (plus diff-pipeline-double; no VM or full public-rest matrix).
-# - `conformance-reference`: wire/protocol/daemon suites requiring FEMU_FIREEMU_REFERENCE (~1-2 min).
+# - `conformance-reference`: wire/protocol/daemon suites requiring FEMU_BASELINE_CLI (~1-2 min).
 # - `conformance-slow`: heavy or VM-isolated suites separated from quick gates because conformance-h2spec
 #   cross-builds Linux musl + runs h2spec inside a disposable sbx VM (~90 s, needs zig/go/sbx) and
-#   diff-test-public-rest runs ~175 live daemon & Functions differential scripts (needs FEMU_REFERENCE_REPO).
+#   diff-test-public-rest runs ~175 live daemon & Functions differential scripts (needs FEMU_BASELINE_CLI).
 # - `conformance-all`: umbrella target covering every conformance and differential tier.
 # - `conformance-report`: checks test/conformance/report_manifest.json completeness against Makefile, runs
 #   eligible targets, and writes build/conformance-report.{md,json}.
@@ -1236,7 +1230,7 @@ conformance-ws-autobahn:
 .PHONY: conformance-reference conformance-slow conformance-all conformance-report verify-all-conformance verify-all-full
 conformance: diff-pipeline-double
 conformance-reference: conformance-h2frames conformance-grpc conformance-grpc-java conformance-proto-grpc diff-pipeline-refusals diff-rtdb-0800 diff-google-json diff-test-firestore-pipeline diff-test-firestore-rest-h2c
-conformance-slow: conformance-h2spec conformance-ws-autobahn conformance-re2-exhaustive diff-test-public-rest
+conformance-slow: conformance-h2spec conformance-ws-autobahn conformance-re2-exhaustive $(if $(FEMU_BASELINE_CLI),diff-test-public-rest)
 .PHONY: conformance-reference conformance-slow conformance-all conformance-report conformance-sdk verify-all-conformance verify-all-full
 conformance: diff-pipeline-double
 .PHONY: conformance-storage-xml-mpu-sdk
@@ -1244,12 +1238,9 @@ conformance: conformance-storage-xml-mpu-sdk
 conformance-storage-xml-mpu-sdk: build/femu_cli
 	PYTHONDONTWRITEBYTECODE=1 uv run --no-project --no-build --python 3.12 test/sdk/storage_xml_mpu.py build/femu_cli
 
-conformance-sdk: build/femu_cli
-	@test -x "$(FEMU_FIREEMU_REFERENCE)" || { echo "Set FEMU_FIREEMU_REFERENCE to the Rust fireemu executable" >&2; exit 1; }
-	@if [ -n "$(FEMU_REFERENCE_REPO)" ]; then sh scripts/check-reference-fresh.sh "$(FEMU_REFERENCE_REPO)" "$(FEMU_FIREEMU_REFERENCE)"; fi
-	python3 -B test/conformance/sdk_interop.py build/femu_cli "$(FEMU_FIREEMU_REFERENCE)"
+conformance-sdk: build/femu_cli | baseline-ready
+	python3 -B test/conformance/sdk_interop.py build/femu_cli "$(FEMU_BASELINE_CLI)"
 conformance-reference: conformance-h2frames conformance-grpc conformance-grpc-java conformance-sdk conformance-proto-grpc diff-pipeline-refusals diff-rtdb-0800 diff-google-json diff-test-firestore-pipeline diff-test-firestore-rest-h2c
-conformance-slow: conformance-h2spec diff-test-public-rest
 conformance-all: conformance conformance-reference conformance-slow
 
 conformance-report:
@@ -1267,13 +1258,12 @@ verify-milestone:
 	sh scripts/verify-all.sh --milestone $(VERIFY_ARGS)
 
 # The protobuf and gRPC framing library comparisons need no Rust binary.
-conformance: conformance-proto-diag conformance-grpc-diag
+conformance: conformance-grpc-diag
 
 OWN_GRAMMAR_OBJS := $(addprefix $(OBJ_ROOT)/cli/test/conformance/own_,auth.o event.o rtdb.o)
 -include $(OWN_GRAMMAR_OBJS:.o=.d)
 build/conformance/own_grammars_driver: $(OWN_GRAMMAR_OBJS)
 .PHONY: conformance-own-grammars
-conformance: conformance-own-grammars
 conformance-own-grammars: build/conformance/own_grammars_driver
 	$(WITH_DIFF_DEBUG) python3 test/conformance/compare_own_grammars.py $< @oracle@
 
@@ -1344,10 +1334,19 @@ verify-hosting-date:
 	mkdir -p build/conformance
 	$(CC) -std=c11 -D_DARWIN_C_SOURCE -D_DEFAULT_SOURCE -D_XOPEN_SOURCE=700 -E -Inative/hosting verification/cbmc/verify_hosting_date.c > build/conformance/hosting_date.i
 	cbmc build/conformance/hosting_date.i --function proof_hosting_date --bounds-check --pointer-check --signed-overflow-check --div-by-zero-check --unwinding-assertions --malloc-may-fail --malloc-fail-null --unwind 8
-# Standalone provenance and library checks.
-PROVENANCE_REPO = $(or $(FEMU_REFERENCE_REPO),$(HOME)/work/firebase-emulator)
+# Source-based comparisons are available only with an explicit archive.
+.PHONY: oracle-sources-ready
+oracle-sources-ready:
+	@test -n "$(FEMU_ORACLE_SOURCES)" && test -d "$(FEMU_ORACLE_SOURCES)/crates" || { echo "Set FEMU_ORACLE_SOURCES to an oracle source archive containing crates/" >&2; exit 1; }
+
+SOURCE_COMPARISONS := diff-proto-conformance diff-order-fuzz diff-btree-fuzz diff-cel-fuzz \
+	conformance-managed conformance-schedule conformance-data conformance-oracle-sources conformance-oracle-deps \
+	conformance-google-json conformance-json-esf conformance-cel-programs conformance-own-grammars conformance-proto-diag
+$(SOURCE_COMPARISONS): | oracle-sources-ready
+conformance: $(if $(FEMU_ORACLE_SOURCES),$(SOURCE_COMPARISONS))
+
 .PHONY: conformance-managed conformance-seeded conformance-pretty conformance-character conformance-data conformance-schedule
-conformance: conformance-pretty conformance-character conformance-managed conformance-seeded conformance-schedule
+conformance: conformance-pretty conformance-character conformance-seeded
 conformance-oracle-sources: conformance-data
 
 build/conformance/managed-journal: tools/managed-journal/main.go tools/managed-journal/go.mod tools/managed-journal/go.sum
@@ -1355,7 +1354,7 @@ build/conformance/managed-journal: tools/managed-journal/main.go tools/managed-j
 	cd tools/managed-journal && go build -mod=readonly -o ../../$@ .
 
 conformance-managed: build/conformance/managed_driver build/conformance/managed-journal
-	python3 test/conformance/compare_managed.py "$(PROVENANCE_REPO)"
+	python3 test/conformance/compare_managed.py "$(FEMU_ORACLE_SOURCES)"
 
 conformance-seeded: build/conformance/seeded_driver
 	$(WITH_ORACLE) python3 test/conformance/compare_seeded.py
@@ -1380,7 +1379,7 @@ conformance-character: build/conformance/character_driver
 
 conformance-schedule: build/femu_cli
 	mkdir -p build/schedule
-	cp "$(PROVENANCE_REPO)/crates/fireemu-core-functions/src/cron.rs" "$(PROVENANCE_REPO)/crates/fireemu-core-functions/src/env.rs" "$(PROVENANCE_REPO)/crates/fireemu-core-types/src/time.rs" tools/schedule/reference.rs build/schedule/
+	cp "$(FEMU_ORACLE_SOURCES)/crates/fireemu-core-functions/src/cron.rs" "$(FEMU_ORACLE_SOURCES)/crates/fireemu-core-functions/src/env.rs" "$(FEMU_ORACLE_SOURCES)/crates/fireemu-core-types/src/time.rs" tools/schedule/reference.rs build/schedule/
 	rustc --edition 2024 build/schedule/reference.rs -o build/schedule-oracle
 	cd tools/schedule && go build -mod=readonly -o ../../build/cron-oracle .
 	python3 test/conformance/compare_schedule.py build/femu_cli "$(abspath ..)"
@@ -1391,17 +1390,18 @@ build/conformance/query_driver: test/conformance/query_driver.c native/base/femu
 
 .PHONY: diff-query-fuzz
 conformance: diff-query-fuzz
-diff-test: $(if $(FEMU_REPORT_TARGET),,diff-query-fuzz)
-QUERY_ORACLE_DIR ?= $(or $(CARGO_TARGET_DIR),tools/diff-oracle/target)
+QUERY_ORACLE_DIR ?= $(or $(CARGO_TARGET_DIR),build/diff-oracle)
 diff-query-fuzz: build/femu_cli build/conformance/query_driver build/conformance/misc_driver
+ifeq ($(FEMU_ORACLE_SOURCES),)
+	python3 -B test/conformance/compare_query.py --local $(QUERY_FUZZ_INPUT)
+else
 	$(WITH_DIFF_DEBUG) python3 -B test/conformance/compare_query.py @oracle@ $(QUERY_FUZZ_INPUT)
+endif
 
 .PHONY: diff-query-transform
 conformance-reference: diff-query-transform
-diff-test: $(if $(FEMU_FIREEMU_REFERENCE),diff-query-transform)
-diff-query-transform: build/femu_cli
-	@test -x "$(FEMU_FIREEMU_REFERENCE)" || { echo "Set FEMU_FIREEMU_REFERENCE to the Rust fireemu executable" >&2; exit 1; }
-	python3 -B test/differential/firestore_enterprise_pipeline.py build/femu_cli "$(FEMU_FIREEMU_REFERENCE)" --transform-only
+diff-query-transform: build/femu_cli | baseline-ready
+	python3 -B test/differential/firestore_enterprise_pipeline.py build/femu_cli "$(FEMU_BASELINE_CLI)" --transform-only
 
 # RFC 9112 message framing and refusals: the product parser against hyper 1.11.0, httparse, llhttp 9.3.0 and an
 # RFC 9112 model, over the llhttp request corpus, PICT and named framing cases, and seeded mutations.

@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-REF = Path(os.environ.get("FEMU_REFERENCE_REPO", Path.home() / "work/firebase-emulator"))
+REF = Path(os.environ["FEMU_ORACLE_SOURCES"])
 MANIFEST = Path(__file__).with_name("oracle_sources.json")
 
 

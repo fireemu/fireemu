@@ -407,6 +407,12 @@ for probe in (reload.check_ttl_reload,
     def test_incomplete_diff(self):
         self.assertIsNone(report.parse_diff_test("[diff-oracle] Verified 1 all-pairs Protobuf (0 divergences).")[0])
 
+    def test_local_diff_summary(self):
+        summary = "RTDB optional concatenation: 26 Rules cases passed\n"
+        self.assertEqual(report.parse_diff_test(summary)[:3], (26, 0, 0))
+        for invalid in (summary * 2, summary.replace("26", "0"), "[diff-oracle] incomplete\n" + summary):
+            self.assertIsNone(report.parse_diff_test(invalid)[0])
+
     def test_diff_inventory(self):
         parse = report.parse_diff_test
         self.assertEqual(parse(DIFF)[:2], (218, 0))
@@ -452,6 +458,8 @@ class CargoTests(unittest.TestCase):
             self.assertEqual(invoke(binary, name="http-sig-oracle").stdout.strip(), str(binary))
             self.assertNotEqual(invoke(stale).returncode, 0)
 
+            (root / "crates").mkdir()
+            env["FEMU_ORACLE_SOURCES"] = directory
             for flags, name in [(["--grpc"], "grpc-oracle"), (["--diff", "debug"], "femu-diff-oracle"),
                                 (["--diff", "release"], "femu-diff-oracle")]:
                 with self.subTest(flags=flags):
@@ -472,7 +480,7 @@ class CacheTests(unittest.TestCase):
         self.ref.write_text("#!/bin/sh\necho fixture\n")
         self.ref.chmod(0o755)
         self.output = self.root / "report.json"
-        env = patch.dict(os.environ, FEMU_REFERENCE_REPO=str(self.root / "reference"))
+        env = patch.dict(os.environ, FEMU_ORACLE_SOURCES=str(self.root / "reference"))
         env.start()
         self.addCleanup(env.stop)
 
@@ -491,7 +499,7 @@ class CacheTests(unittest.TestCase):
     def invoke(self, *args):
         argv = [str(script), "--targets", self.target, "--log-dir", str(self.root),
                 "--json-out", str(self.output), "--md-out", str(self.root / "report.md"), *args]
-        with patch.object(sys, "argv", argv), patch.dict(os.environ, FEMU_FIREEMU_REFERENCE=str(self.ref)), \
+        with patch.object(sys, "argv", argv), patch.dict(os.environ, FEMU_BASELINE_CLI=str(self.ref)), \
                 contextlib.redirect_stdout(io.StringIO()):
             return report.main()
 

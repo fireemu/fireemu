@@ -9,12 +9,12 @@ import tempfile
 def manifest():
     root = Path(__file__).resolve().parents[1]
     oracle = root / "tools/diff-oracle"
-    requested = os.environ.get("FEMU_REFERENCE_REPO")
-    if not requested or Path(requested).resolve() == (root.parent / "firebase-emulator").resolve():
-        return oracle / "Cargo.toml"
+    requested = os.environ.get("FEMU_ORACLE_SOURCES")
+    if not requested:
+        raise SystemExit("Set FEMU_ORACLE_SOURCES to an oracle source archive")
     reference = Path(requested).resolve(strict=True)
     if not (reference / "crates").is_dir():
-        raise ValueError("FEMU_REFERENCE_REPO must contain the reference crates")
+        raise ValueError("FEMU_ORACLE_SOURCES must contain the reference crates")
     # Both Cargo and Rust source inclusions resolve paths relative to the oracle.
     # Preserve that layout without repointing a sibling shared by other worktrees.
     key = hashlib.sha256(os.fsencode(reference))

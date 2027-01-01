@@ -112,7 +112,7 @@ def official(root, name, count):
 
 def main():
     if len(sys.argv) != 2 or not sys.argv[1]:
-        raise SystemExit("Set FEMU_REFERENCE_REPO to the Rust checkout")
+        raise SystemExit("Set FEMU_ORACLE_SOURCES to the Rust checkout")
     root = Path(sys.argv[1]) / "crates/fireemu/tests/fixtures/export"
     official(root, "official-firestore-values", 10)
     official(root, "official-multiproduct", 30)

@@ -410,13 +410,7 @@ def main():
         tests = priority_cases()
     if args.only:
         tests = {args.only: tests[args.only]}
-    ref_bin = os.getenv("FEMU_FIREEMU_REFERENCE")
-    if ref_bin:
-        expected_bin = Path(ref_bin)
-    else:
-        root = Path(subprocess.check_output(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], text=True).strip()).parent
-        ref = Path(os.getenv("FEMU_PROTO_REFERENCE", root / "docs.local/handoff/codex-takeover/ref-0793/reference"))
-        expected_bin = ref / "target/release/fireemu"
+    expected_bin = Path(os.environ["FEMU_BASELINE_CLI"])
     with (args.capture or Path(os.devnull)).open("wb") as capture:
         actual = run("./build/femu_cli", False, tests, capture)
     expected = run(expected_bin, True, tests)

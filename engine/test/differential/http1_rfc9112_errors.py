@@ -128,7 +128,7 @@ def routed(ports):
 
 
 def observe(binary, reference, profile, rows, root):
-    modules = Path(os.environ.get("FEMU_REFERENCE_REPO", Path.home() / "work/firebase-emulator")) / "tools/sdk-smoke/node_modules"
+    modules = Path(__file__).resolve().parents[3] / "tools/sdk-smoke/node_modules"
     config = fixture(root, modules, dict(Profile=profile, Dotenv="absent", Environment="ordinary"))
     (root / "public").mkdir()
     project = root / "firebase.json"

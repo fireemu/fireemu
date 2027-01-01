@@ -145,6 +145,8 @@ Some production setup adds friction to local tests, such as signing keys, signed
 
 The [engine verification guide](engine/VERIFICATION.md) covers the formal verification layers: F* and Pulse for selected kernels, PAL for C contracts, PulseEquiv for equivalence, Z3 for SMT obligations, and TLA+ for concurrent behavior. The legacy Rust 0.x implementation is archived on the [legacy/rust-v0 branch](https://github.com/fireemu/fireemu/tree/legacy/rust-v0).
 
+Run `make -C engine diff-test` for offline Pipeline double formatting, Firestore query consistency, calendar, Remote Config and RTDB Rules checks. The bundled formatter needs `rustc`. No external checkout is required. For CLI comparisons, run `make -C engine conformance-reference FEMU_BASELINE_CLI=/absolute/path/to/another/femu_cli`. Some scenarios require SDK dependencies or pin differences specific to the original baseline. Source-based comparisons are optional and require an explicit `FEMU_ORACLE_SOURCES` archive containing the original crates.
+
 Fireemu's behavior is checked against recordings taken from real Firebase projects for the recorded cases listed in the [compatibility tables](https://fireemu.github.io/compatibility/) (some recordings and harnesses are kept outside the public tree and are excluded from automated release replay); [docs/compatibility-contract.md](docs/compatibility-contract.md) documents how the checks run.
 
 Local verification only covers the recorded scope. No local emulator reproduces real quota accounting, billing, IAM, organization policies, regional or network behavior, or backend rollouts, so test critical flows against a dedicated Firebase test project before relying solely on local runs in CI.

@@ -174,7 +174,9 @@ def main():
     for row, outcome in admin_cases():
         admin[len(data)] = outcome
         data.append(row)
-    data.extend(external())
+    local = sys.argv[1] == "--local"
+    if not local:
+        data.extend(external())
     names = batch(["build/conformance/misc_driver", "tz"], ["N"])[0].split()[1:]
     for name in names:
         if name != "Factory":
@@ -191,9 +193,9 @@ def main():
     actual = iter(map(json.loads, batch(["build/conformance/query_driver"],
                                        [json.dumps(["strict", {"structuredQuery": r[1]}, None, None]
                                                    if r[0] == "strict" else r) for r in data if r[0] not in fs])))
-    expected = iter(map(json.loads, batch([sys.argv[1], "query-fuzz"],
+    expected = None if local else iter(map(json.loads, batch([sys.argv[1], "query-fuzz"],
                                          [json.dumps(r) for r in data if r[0] not in clock])))
-    pins = json.loads(Path(__file__).with_name("query_known_differences.json").read_text())
+    pins = {} if local else json.loads(Path(__file__).with_name("query_known_differences.json").read_text())
     remaining = {}
     for key, pin in pins.items():
         if not pin["reason"].strip() or type(pin["count"]) is not int or pin["count"] <= 0:
@@ -209,7 +211,31 @@ def main():
             if isinstance(c, list) and len(c) == 1:
                 c = c[0]
             c = c["error"]["status"]
-        ref = next(expected_clock if mode in clock else expected)
+        if mode in clock:
+            ref = next(expected_clock)
+        elif not local:
+            ref = next(expected)
+        elif i in admin:
+            ref = admin[i]
+        elif mode == "seed":
+            ref = True
+        elif mode in ("query", "wide"):
+            names, aggregate = c
+            if isinstance(names, str):
+                ref = ["INVALID_ARGUMENT", "INVALID_ARGUMENT"]
+            else:
+                count = len(names)
+                if count != len(set(names)) or count > row[1].get("limit", count):
+                    raise ValueError(f"duplicate or excess results at row {i}")
+                c = aggregate[0] if mode == "wide" and isinstance(aggregate, list) else aggregate
+                # Aggregations reject cursors without an explicit ordering.
+                if "orderBy" not in row[1] and ("startAt" in row[1] or "endAt" in row[1]):
+                    ref = "INVALID_ARGUMENT"
+                else:
+                    ref = {"integerValue": str(count)} if mode == "wide" else count
+        else:
+            # These modes require the external oracle. Do not count them as comparisons.
+            continue
         if i in admin and ref is not admin[i]:
             raise ValueError(f"reference disagrees with Admin SDK case {i}")
         counts[mode] += 1

@@ -485,7 +485,7 @@ a fresh directory and point the evidence suite at its result:
 
 ```
 uv run --python 3.12 python tools/compat-broad/fs-write-txn/txn_expiry_shadow.py \
-  --artifact target/debug/fireemu --output /tmp/txn-expiry-fresh
+  --artifact engine/build/femu_cli --output /tmp/txn-expiry-fresh
 FIREEMU_O3_FRESH_SHADOW=/tmp/txn-expiry-fresh/shadow.json \
   uv run --python 3.12 --with pytest pytest -q \
   tools/compat-broad/fs-write-txn/test_txn_expiry_evidence.py
