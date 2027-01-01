@@ -188,6 +188,7 @@ def check(model, generated):
 
 
 def run(models, tool_key, commands, tool_stamps):
+    failed = []
     with tempfile.TemporaryDirectory() as directory:
         for model in models:
             output = model.with_suffix(".tsv")
@@ -211,7 +212,8 @@ def run(models, tool_key, commands, tool_stamps):
 
             result = check(model, generated)
             if result.returncode:
-                return result.returncode
+                failed.append(model.stem)
+                continue
             if not result.stderr and keys is not None and unchanged(commands, tool_stamps, input_stamps):
                 try:
                     generated_hash = fingerprint(generated)[0][2]
@@ -219,6 +221,10 @@ def run(models, tool_key, commands, tool_stamps):
                     continue
                 if generated_hash == output_hash and unchanged(commands, tool_stamps, input_stamps):
                     publish(receipt, key, generated_hash, result.stdout)
+    if failed:
+        sys.stderr.write(f"[pict] failed models: {' '.join(failed)}\n")
+        sys.stderr.flush()
+        return 1
     return 0
 
 
