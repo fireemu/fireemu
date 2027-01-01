@@ -3095,7 +3095,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
     sbuf_free(&pb_resp);
 
     femu_svc_err_t publish_error = try_commit_staged_write_batch(
-        svc, proj, db, &final_tree, staged, wcnt, &auth, admin_bypass, has_mut, commit_ns, matched_tx);
+        svc, proj, db, &final_tree, staged, wcnt, &auth, admin_bypass, has_mut, now, commit_ns, matched_tx);
     if (publish_error != FEMU_SVC_OK) {
       free(*out_framed_heap);
       *out_framed_heap = NULL;
@@ -4335,7 +4335,7 @@ static bool write_stream_step(bool web, femu_services_t *svc,
 
   if (wcnt > 0U) {
     femu_svc_err_t publish_error = try_commit_staged_write_batch(
-        svc, proj, db, &final_tree, staged, wcnt, &auth, admin_bypass, has_mut, commit_ns, NULL);
+        svc, proj, db, &final_tree, staged, wcnt, &auth, admin_bypass, has_mut, now, commit_ns, NULL);
     if (publish_error != FEMU_SVC_OK) {
       free(*out_framed_heap);
       *out_framed_heap = NULL;

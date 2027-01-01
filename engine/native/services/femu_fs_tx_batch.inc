@@ -2847,12 +2847,13 @@ static femu_svc_err_t try_commit_staged_write_batch(femu_services_t *svc, femu_s
                                           const femu_cel_auth_t *auth,
                                           bool admin_bypass,
                                           bool has_mutation,
+                                          femu_i128_t now,
                                           femu_i128_t commit_ns,
                                           femu_tx_entry_t *tx) {
   /* stage_write_batch included this prefix in the same fork and checked the sum. */
   if (tx) wcnt += tx->pipeline_count;
   if (has_mutation) {
-    femu_fs_timeline_t *timeline = fs_timeline_prepare_commit(svc, proj, db);
+    femu_fs_timeline_t *timeline = fs_timeline_prepare_commit(svc, proj, db, now);
     if (timeline == NULL) {
       femu_btree_destroy(final_tree);
       return FEMU_SVC_ERR_OOM;
@@ -2902,7 +2903,7 @@ static femu_svc_err_t try_commit_staged_write_batch(femu_services_t *svc, femu_s
     /* A non-mutating commit still consumes its commit time unless it is an empty commit of a
      * transaction that already performed a read (`store.rs:4920-4925`). */
     if (!femu_fs_commit_keeps_clock(tx != NULL, wcnt, tx != NULL && tx->read_performed)) {
-      femu_svc_err_t err = fs_advance_commit_clock(svc, proj, db, commit_ns);
+      femu_svc_err_t err = fs_advance_commit_clock(svc, proj, db, now, commit_ns);
       if (err != FEMU_SVC_OK) {
         femu_btree_destroy(final_tree);
         return err;
@@ -4944,7 +4945,7 @@ static void fs_batch_write_apply(femu_services_t *svc,
     if (werr == FEMU_SVC_OK) {
       /* The result is formatted before the tree is adopted: `staged` stays valid either way. */
       werr = try_commit_staged_write_batch(
-          svc, proj, db, &final_tree, staged, 1U, auth, admin_bypass, has_mut, commit_ns, matched_tx);
+          svc, proj, db, &final_tree, staged, 1U, auth, admin_bypass, has_mut, now, commit_ns, matched_tx);
     }
     uint32_t response = femu_fs_batch_response(werr == FEMU_SVC_OK, as_pb, svc->profile.kind == FEMU_PROFILE_EMULATOR,
                                                ops[i].precond.has_exists);

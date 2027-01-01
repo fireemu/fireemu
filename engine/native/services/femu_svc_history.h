@@ -6,6 +6,13 @@
 #include <stdint.h>
 #include "pal.h"
 
+/* A commit copies one root-to-leaf path and adds one slot, and each changed document copies its leaf. An older version
+ * keeps the originals alive, so these charges bound a history of creations that retires no document bytes. */
+#define FEMU_SVC_HISTORY_COMMIT_BYTES 1536U
+#define FEMU_SVC_HISTORY_NODE_BYTES 512U
+/* The bound on retired bytes when no budget is configured. It is the default of firestore.history.maxBytes. */
+#define FEMU_SVC_HISTORY_DEFAULT_BYTES 1073741824ULL
+
 static inline bool femu_svc_tx_live(uint32_t state)
   _ensures(return == (state == 1 || state == 2))
 {
@@ -127,16 +134,6 @@ static inline uint64_t femu_svc_remaining_bytes(uint64_t budget, uint64_t live)
   _ensures((_specint)return == (budget > live ? (_specint)budget - live : 0))
 {
   return budget > live ? budget - live : 0U;
-}
-
-static inline bool femu_svc_charge_retired(uint64_t remaining, uint64_t retired, _out uint64_t *after)
-  _ensures(return == (retired <= remaining))
-  _ensures((_specint)*after == (retired <= remaining ? (_specint)remaining - retired : (_specint)remaining))
-{
-  *after = remaining;
-  if (retired > remaining) return false;
-  *after = remaining - retired;
-  return true;
 }
 
 static inline size_t femu_svc_clone_slots(bool retain, bool allocated, size_t count)

@@ -10012,7 +10012,12 @@ static FEMU_TEST_NOINLINE void test_m5_r2_review_regressions(void) {
   femu_arena_destroy(&arena);
 }
 
+static void check_history_restore_and_eviction(void);
+static void check_history_bounds(void);
+
 static FEMU_TEST_NOINLINE void test_firestore_history_caps(void) {
+  check_history_restore_and_eviction();
+  check_history_bounds();
   for (unsigned mode = 0; mode < 4; mode++) {
     femu_cow_btree_t tree;
     femu_btree_init(&tree);
@@ -10039,8 +10044,8 @@ static FEMU_TEST_NOINLINE void test_firestore_history_caps(void) {
       if (step == 0 && mode >= 2) {
         femu_slice_t key = femu_slice_from_cstr("projects/p1/databases/(default)/documents/h/a"), raw;
         CHECK(femu_btree_get(&tree, key, &raw));
-        /* Leave room for live h/a + h/b; mode 2 drops retired h/a, mode 3 retains it. */
-        svc.history_bytes = (key.len + raw.len) * (mode == 2 ? 2U : 3U) + 64U;
+        /* Leave room for live h/a + h/b + one commit overhead; mode 2 drops retired h/a on step 3, mode 3 retains it. */
+        svc.history_bytes = (key.len + raw.len) * (mode == 2 ? 2U : 3U) + (mode == 2 ? 64U + 2048U : 64U + 4U * 2048U);
       }
       if (step == 4 && (mode == 1 || mode == 2)) {
         CHECK(status == 400 && svc.fs_err_detail_code == FEMU_SVC_ERR_FAILED_PRECONDITION);
@@ -23940,6 +23945,154 @@ static bool fsc_json_str(femu_slice_t body, const char *key, char *out, size_t o
     return true;
   }
   return false;
+}
+static FEMU_TEST_NOINLINE void check_history_restore_and_eviction(void) {
+  const char *doc = "/v1/projects/p1/databases/(default)/documents/ring/a";
+  const char *begin = "/v1/projects/p1/databases/(default)/documents:beginTransaction";
+  const char *at = "readTime=2023-11-14T22:13:20Z";
+  const char *first = "{\"fields\":{\"v\":{\"integerValue\":\"1\"}}}";
+  const char *second = "{\"fields\":{\"v\":{\"integerValue\":\"2\"}}}";
+  femu_i128_t t = femu_i128_from_sec_nanos(1700000000, 0);
+  femu_i128_t hour = femu_i128_from_sec_nanos(1700003600, 0);
+  femu_i128_t later = femu_i128_from_sec_nanos(1700007200, 0);
+  femu_slice_t snap = femu_slice_from_cstr("saved"), body;
+  for (unsigned mode = 0; mode < 3; mode++) {
+    femu_services_t svc;
+    femu_cow_btree_t tree, staged;
+    femu_btree_init(&tree);
+    CHECK(femu_services_init(&svc, &tree));
+    femu_arena_t arena;
+    CHECK(femu_arena_init(&arena, 1048576));
+    if (mode == 0) {
+      CHECK(fsc_req(&svc, &arena, t, "POST", begin, NULL, NULL, "{\"options\":{\"readOnly\":{}}}", &body) == 200);
+      CHECK(svc.fs_timelines != NULL);
+    } else {
+      CHECK(fsc_req(&svc, &arena, t, "PATCH", doc, NULL, NULL, first, &body) == 200);
+      CHECK(fsc_req(&svc, &arena, t, "PATCH", doc, NULL, NULL, second, &body) == 200);
+    }
+    femu_btree_fork_view(&tree, &staged);
+    CHECK(femu_services_checkpoint(&svc, snap) == FEMU_STORE_OK);
+    if (mode) {
+      CHECK(fsc_req(&svc, &arena, hour, "PATCH", doc, NULL, NULL, first, &body) == 200);
+      CHECK(fsc_req(&svc, &arena, hour, "PATCH", doc, NULL, NULL, second, &body) == 200);
+      CHECK(fsc_req(&svc, &arena, hour, "GET", doc, at, NULL, NULL, &body) == 200 && fsc_has(body, "\"integerValue\":\"1\""));
+      CHECK(fsc_req(&svc, &arena, hour, "GET", doc, "readTime=2023-11-14T22:13:19.999999Z", NULL, NULL, &body) == 400);
+      CHECK(fsc_req(&svc, &arena, hour, "POST", begin, NULL, NULL,
+                    "{\"options\":{\"readOnly\":{\"readTime\":\"2023-11-14T22:13:20Z\"}}}", &body) == 200);
+      char token[128], query[320];
+      CHECK(fsc_json_str(body, "transaction", token, sizeof(token)));
+      size_t qn = (size_t)snprintf(query, sizeof(query), "transaction=");
+      for (size_t ti = 0U; token[ti] != '\0'; ti++) {
+        if (token[ti] == '+' || token[ti] == '/' || token[ti] == '=') {
+          qn += (size_t)snprintf(query + qn, sizeof(query) - qn, "%%%02X", (unsigned char)token[ti]);
+        } else {
+          query[qn++] = token[ti];
+          query[qn] = '\0';
+        }
+      }
+      femu_i128_t next = mode == 1 ? femu_i128_from_sec_nanos(1700003600, 1000) : hour;
+      if (mode == 2) svc.history_bytes = 512;
+      for (unsigned i = 0; i < 40; i++) {
+        femu_arena_reset_state(&arena);
+        if (i == 20) svc.history_bytes = 0;
+        CHECK(fsc_req(&svc, &arena, next, "PATCH", doc, NULL, NULL, i % 2 ? second : first, &body) == 200);
+      }
+      /* The ring wrapped while the budget held it to one version, then grew past sixteen. */
+      for (unsigned i = 20; i < 40; i++) {
+        char when[64];
+        snprintf(when, sizeof(when), "readTime=2023-11-14T23:13:20.%06uZ", i + 2U);
+        CHECK(fsc_req(&svc, &arena, next, "GET", doc, when, NULL, NULL, &body) == 200);
+        CHECK(fsc_has(body, i % 2 ? "\"integerValue\":\"2\"" : "\"integerValue\":\"1\""));
+      }
+      CHECK(fsc_req(&svc, &arena, next, "GET", doc, at, NULL, NULL, &body) == 400);
+      CHECK(fsc_req(&svc, &arena, next, "GET", doc, query, NULL, NULL, &body) == 200 && fsc_has(body, "\"integerValue\":\"1\""));
+      CHECK(fsc_req(&svc, &arena, later, "PATCH", doc, NULL, NULL, first, &body) == 200);
+    }
+    femu_restore_clock_t clock = {later, t, &staged};
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+    if (mode == 0) {
+      /* The missing history is reserved before anything is published. */
+      extern void femu_test_fail_pipeline_allocation(unsigned site);
+      const femu_fs_timeline_t *live = svc.fs_timelines;
+      uint64_t sequence = svc.mutation_seq;
+      femu_test_fail_pipeline_allocation(21);
+      CHECK(femu_services_restore(&svc, snap, &clock) != FEMU_STORE_OK);
+      CHECK(svc.fs_timelines == live && svc.mutation_seq == sequence);
+    }
+#endif
+    CHECK(femu_services_restore(&svc, snap, &clock) == FEMU_STORE_OK);
+    femu_btree_adopt_fork(&tree, &staged);
+    if (mode) {
+      CHECK(fsc_req(&svc, &arena, t, "GET", doc, at, NULL, NULL, &body) == 200 && fsc_has(body, "\"integerValue\":\"1\""));
+    }
+    /* The next commit time runs two hours ahead of the rewound request time. */
+    CHECK(fsc_req(&svc, &arena, t, "PATCH", doc, NULL, NULL, first, &body) == 200);
+    CHECK(fsc_req(&svc, &arena, t, "GET", doc, at, NULL, NULL, &body) == (mode ? 200 : 404));
+    CHECK(!mode || fsc_has(body, "\"integerValue\":\"1\""));
+    femu_services_destroy(&svc);
+    femu_btree_destroy(&tree);
+    femu_arena_destroy(&arena);
+  }
+}
+
+/* Creations retire no document bytes and a frozen clock expires nothing, so only the per-commit charge bounds them. */
+static FEMU_TEST_NOINLINE void check_history_bounds(void) {
+  const char *value = "{\"fields\":{\"v\":{\"integerValue\":\"1\"}}}";
+  femu_i128_t t = femu_i128_from_sec_nanos(1700000000, 0);
+  femu_slice_t body;
+  char path[96];
+  for (unsigned mode = 0; mode < 2; mode++) {
+    femu_services_t svc;
+    femu_cow_btree_t tree;
+    femu_btree_init(&tree);
+    CHECK(femu_services_init(&svc, &tree));
+    femu_arena_t arena;
+    CHECK(femu_arena_init(&arena, 1048576));
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+    extern void femu_test_fail_pipeline_allocation(unsigned site);
+    size_t nodes = femu_btree_debug_live_nodes(), kvs = femu_btree_debug_live_kvs();
+#endif
+    if (mode == 0) {
+      svc.history_bytes = 1048576;
+      for (unsigned i = 0; i < 2000; i++) {
+        femu_arena_reset_state(&arena);
+        snprintf(path, sizeof(path), "/v1/projects/p1/databases/(default)/documents/made/d%04u", i);
+        CHECK(fsc_req(&svc, &arena, t, "PATCH", path, NULL, NULL, value, &body) == 200);
+      }
+      const char *oldest = "/v1/projects/p1/databases/(default)/documents/made/d0000";
+      CHECK(fsc_req(&svc, &arena, t, "GET", oldest, "readTime=2023-11-14T22:13:20Z", NULL, NULL, &body) == 400);
+      CHECK(fsc_req(&svc, &arena, t, "GET", path, "readTime=2023-11-14T22:13:20.001999Z", NULL, NULL, &body) == 200);
+      CHECK(fsc_req(&svc, &arena, t, "GET", path, "readTime=2023-11-14T22:13:20.001998Z", NULL, NULL, &body) == 404);
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+      CHECK(femu_btree_debug_live_nodes() - nodes < 3000);
+#endif
+    } else {
+      const char *doc = "/v1/projects/p1/databases/(default)/documents/made/a";
+      char text[64];
+      /* The initial view and fifteen versions fill the first sixteen slots. */
+      for (unsigned i = 0; i < 15; i++) {
+        snprintf(text, sizeof(text), "{\"fields\":{\"v\":{\"integerValue\":\"%u\"}}}", i);
+        CHECK(fsc_req(&svc, &arena, t, "PATCH", doc, NULL, NULL, text, &body) == 200);
+      }
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+      /* A commit without a change needs no slot. The armed failure then stops the next real write. */
+      femu_test_fail_pipeline_allocation(21);
+      CHECK(fsc_req(&svc, &arena, t, "PATCH", doc, NULL, NULL, text, &body) == 200);
+      CHECK(fsc_req(&svc, &arena, t, "PATCH", doc, NULL, NULL, value, &body) != 200);
+      CHECK(femu_btree_debug_live_kvs() - kvs == 15);
+#endif
+      femu_i128_t aged = femu_i128_from_sec_nanos(1700003601, 0);
+      CHECK(fsc_req(&svc, &arena, aged, "PATCH", doc, NULL, NULL, text, &body) == 200);
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+      CHECK(femu_btree_debug_live_kvs() - kvs == 1);
+#endif
+      CHECK(fsc_req(&svc, &arena, aged, "GET", doc, "readTime=2023-11-14T22:13:21Z", NULL, NULL, &body) == 200);
+      CHECK(fsc_has(body, "\"integerValue\":\"14\""));
+    }
+    femu_services_destroy(&svc);
+    femu_btree_destroy(&tree);
+    femu_arena_destroy(&arena);
+  }
 }
 
 #define FSC_RULES_OPEN \

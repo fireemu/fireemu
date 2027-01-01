@@ -1673,7 +1673,7 @@ femu_svc_err_t femu_fs_managed_stage_delete(femu_services_t *svc, femu_slice_t p
   femu_svc_err_t lerr = tx_lock_check(svc, NULL, tx_compute_db_hash64(proj, db), changes, count, now, arena);
   if (lerr != FEMU_SVC_OK) return lerr;
 
-  femu_fs_timeline_t *timeline = fs_timeline_prepare_commit(svc, proj, db);
+  femu_fs_timeline_t *timeline = fs_timeline_prepare_commit(svc, proj, db, now);
   if (timeline == NULL) return FEMU_SVC_ERR_OOM;
   /* Monotonic logical commit timestamp shared by history timeline and delete triggers. */
   femu_i128_t commit_ns = next_firestore_commit_ns(svc, proj, db, now);
@@ -1805,7 +1805,7 @@ femu_svc_err_t femu_fs_managed_stage_import(femu_services_t *svc, femu_slice_t p
   femu_btree_init(out_staged);
   if (count == 0U || svc->firestore_store == NULL) return FEMU_SVC_OK;
 
-  femu_fs_timeline_t *timeline = fs_timeline_prepare_commit(svc, proj, db);
+  femu_fs_timeline_t *timeline = fs_timeline_prepare_commit(svc, proj, db, now);
   if (timeline == NULL) return FEMU_SVC_ERR_OOM;
   femu_i128_t commit_ns = next_firestore_commit_ns(svc, proj, db, now);
   if (out_commit_ns != NULL) *out_commit_ns = commit_ns;
@@ -3048,7 +3048,7 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       }
 
       femu_svc_err_t publish_error = try_commit_staged_write_batch(
-          svc, proj, db, &final_tree, staged, wcnt, &auth, admin_bypass, has_mut, commit_ns, matched_tx);
+          svc, proj, db, &final_tree, staged, wcnt, &auth, admin_bypass, has_mut, now, commit_ns, matched_tx);
       if (publish_error != FEMU_SVC_OK) {
         return reply_svc_err(svc, publish_error, arena, out_status, out_reason, out_content_type, out_body);
       }

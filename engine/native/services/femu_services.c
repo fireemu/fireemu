@@ -402,6 +402,16 @@ static femu_fs_timeline_t *fs_timeline_get(femu_services_t *svc, femu_slice_t pr
   return item;
 }
 
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+static _Thread_local unsigned fs_fail_site;
+void femu_test_fail_pipeline_allocation(unsigned site) { fs_fail_site = site; }
+static bool fs_fail_allocation(unsigned site) {
+  return femu_svc_take_failure(&fs_fail_site, site);
+}
+#else
+#define fs_fail_allocation(site) false
+#endif
+
 /* Borrow the root without copying or owning named snapshots. */
 #define HISTORY_VIEW(e) ((femu_cow_btree_t){.root = (e)->root, .entry_count = (e)->entry_count, .commit_version = (e)->commit_version})
 #define HISTORY_AT(db, i) (&(db)->history[femu_svc_history_slot((db)->history_head, (i), (db)->history_cap)])
@@ -456,8 +466,9 @@ static femu_tx_history_entry_t *history_back(femu_fs_timeline_t *db, size_t age)
   return index == db->history_count ? NULL : HISTORY_AT(db, index);
 }
 
-/* Preparation reserves a free slot before the write is published. */
+/* fs_timeline_reserve supplies the free slot before the write is published. Without one the append is refused. */
 static void fs_timeline_add_history(femu_fs_timeline_t *item, const femu_cow_btree_t *tree, femu_i128_t time) {
+  if (item->history_count >= item->history_cap) return;
   femu_tx_history_entry_t *entry = HISTORY_AT(item, item->history_count);
   item->history_count++;
   femu_cow_btree_t fork;
@@ -506,43 +517,67 @@ static bool history_fits_live_budget(const femu_services_t *svc, const femu_cow_
   return femu_svc_live_fits(svc->history_bytes, history_live_bytes(candidate_tree, project, database, svc->history_bytes));
 }
 
-static femu_fs_timeline_t *fs_timeline_prepare_commit(femu_services_t *svc,
-                                                     femu_slice_t project,
-                                                     femu_slice_t database) {
-  femu_fs_timeline_t *item = fs_timeline_lookup(svc, project, database);
-  bool fresh = item == NULL;
-  if (fresh) item = fs_timeline_alloc(project, database);
+/* Seeds a missing history with `tree`. An append also needs one free slot. A failure keeps the history as it was. */
+static bool fs_timeline_reserve(femu_fs_timeline_t *item, const femu_cow_btree_t *tree, bool append) {
+  bool seeded = item->history != NULL;
+  if (seeded && (!append || item->history_count < item->history_cap)) return true;
+  size_t cap = (size_t)femu_svc_history_capacity(item->history_cap, SIZE_MAX / sizeof(*item->history));
+  femu_tx_history_entry_t *grown = cap && !fs_fail_allocation(21) ? calloc(cap, sizeof(*grown)) : NULL;
+  if (!grown) return false;
+  for (size_t i = 0U; i < item->history_count; i++) grown[i] = *HISTORY_AT(item, i);
+  free(item->history);
+  item->history = grown;
+  item->history_head = 0U;
+  item->history_cap = cap;
+  if (!seeded) {
+    fs_timeline_add_history(item, tree, item->has_commit ? item->commit_ns : femu_i128_from_sec_nanos(-62135596800LL, 0U));
+  }
+  return true;
+}
+
+/* `now` is the request time that fs_check_read_time subtracts the hour from. Commit times can run ahead of it on a
+ * frozen or rewound clock and must not move the window. */
+static void fs_timeline_expire(femu_fs_timeline_t *item, femu_i128_t now) {
+  femu_i128_t oldest;
+  if (!femu_i128_checked_sub(now, femu_i128_from_sec_nanos(3600, 0U), &oldest)) return;
+  while (item->history_count > 1U && femu_svc_history_expired(item->history_count,
+         femu_i128_cmp(HISTORY_AT(item, 1U)->commit_ns, oldest))) {
+    history_drop_from(item, item->history_count - 1U);
+  }
+}
+
+static femu_fs_timeline_t *fs_timeline_open_new(femu_services_t *svc, femu_slice_t project, femu_slice_t database,
+                                                bool append) {
+  femu_fs_timeline_t *item = fs_timeline_alloc(project, database);
   if (item == NULL) return NULL;
-  if (item->history == NULL) {
-    size_t slots = (size_t)femu_svc_history_capacity(0U, SIZE_MAX / sizeof(*item->history));
-    item->history = (femu_tx_history_entry_t *)calloc(slots, sizeof(*item->history));
-    if (item->history == NULL) {
-      if (fresh) free(item);
-      return NULL;
-    }
-    item->history_cap = slots;
-    item->history_count = 0U;
-    femu_i128_t baseline = item->has_commit ? item->commit_ns : femu_i128_from_sec_nanos(-62135596800LL, 0U);
-    fs_timeline_add_history(item, svc->firestore_store, baseline);
+  if (!fs_timeline_reserve(item, svc->firestore_store, append)) {
+    free(item);
+    return NULL;
   }
-  if (fresh) {
-    item->generation = svc->db_incarnation;
-    item->next = svc->fs_timelines;
-    svc->fs_timelines = item;
-  }
-  if (item->history_count == item->history_cap) {
-    size_t cap = femu_svc_history_capacity(item->history_cap, SIZE_MAX / sizeof(*item->history));
-    if (!cap) return NULL;
-    femu_tx_history_entry_t *grown = calloc(cap, sizeof(*grown));
-    if (!grown) return NULL;
-    for (size_t i = 0; i < item->history_count; i++) grown[i] = *HISTORY_AT(item, i);
-    free(item->history);
-    item->history = grown;
-    item->history_head = 0;
-    item->history_cap = cap;
-  }
+  item->generation = svc->db_incarnation;
+  item->next = svc->fs_timelines;
+  svc->fs_timelines = item;
+  return item;
+}
+
+/* Expiring first frees slots for the append. The newest retained version always stays. */
+static femu_fs_timeline_t *fs_timeline_open(femu_services_t *svc, femu_slice_t project, femu_slice_t database,
+                                            femu_i128_t now, bool append) {
+  femu_fs_timeline_t *item = fs_timeline_lookup(svc, project, database);
+  if (item == NULL) return fs_timeline_open_new(svc, project, database, append);
+  fs_timeline_expire(item, now);
+  return fs_timeline_reserve(item, svc->firestore_store, append) ? item : NULL;
+}
+
+static void fs_timeline_start_pending(femu_fs_timeline_t *item) {
   item->pending_keep = item->history_count;
-  item->pending_bytes = 0;
+  item->pending_bytes = FEMU_SVC_HISTORY_COMMIT_BYTES;
+}
+
+static femu_fs_timeline_t *fs_timeline_prepare_commit(femu_services_t *svc, femu_slice_t project,
+                                                     femu_slice_t database, femu_i128_t now) {
+  femu_fs_timeline_t *item = fs_timeline_open(svc, project, database, now, true);
+  if (item != NULL) fs_timeline_start_pending(item);
   return item;
 }
 
@@ -553,6 +588,7 @@ static void history_replace(femu_services_t *svc, femu_fs_timeline_t *db, femu_s
   if (!last || !last->valid) return;
   femu_slice_t value = {0};
   bool present = femu_btree_get(&HISTORY_VIEW(last), key, &value);
+  db->pending_bytes = femu_svc_entry_charge(db->pending_bytes, FEMU_SVC_HISTORY_NODE_BYTES, 0U, false);
   if (present) db->pending_bytes = femu_svc_entry_charge(db->pending_bytes, key.len, value.len, false);
   if (!femu_svc_history_scan(db->history_count, svc->history_versions)) return;
   size_t versions = 1, floor = 0;
@@ -581,8 +617,8 @@ static void history_replace(femu_services_t *svc, femu_fs_timeline_t *db, femu_s
 
 /* Successful writes consume one commit timestamp even when no document version changes. */
 static femu_svc_err_t fs_advance_commit_clock(femu_services_t *svc, femu_slice_t project, femu_slice_t db,
-                                               femu_i128_t commit_ns) {
-  femu_fs_timeline_t *timeline = fs_timeline_prepare_commit(svc, project, db);
+                                               femu_i128_t now, femu_i128_t commit_ns) {
+  femu_fs_timeline_t *timeline = fs_timeline_open(svc, project, db, now, false);
   if (!timeline) return FEMU_SVC_ERR_OOM;
   timeline->high_ns = fs_timeline_now(true, timeline->high_ns, commit_ns);
   timeline->commit_ns = commit_ns;
@@ -606,21 +642,15 @@ static void record_firestore_commit(femu_services_t *svc, femu_fs_timeline_t *it
     history_invalidate_evicted_txs(svc, item, item->history_count ? HISTORY_AT(item, 0)->commit_ns : commit_ns);
   }
   fs_timeline_add_history(item, svc->firestore_store, commit_ns);
-  femu_i128_t oldest;
-  if (femu_i128_checked_sub(commit_ns, femu_i128_from_sec_nanos(3600, 0U), &oldest)) {
-    while (item->history_count > 1U && femu_svc_history_expired(item->history_count,
-           femu_i128_cmp(HISTORY_AT(item, 1U)->commit_ns, oldest))) {
-      history_drop_from(item, item->history_count - 1U);
-    }
-  }
+  uint64_t remaining = FEMU_SVC_HISTORY_DEFAULT_BYTES;
   if (svc->history_bytes) {
     uint64_t live = femu_btree_weight_sum(svc->firestore_store, NULL);
     if (item->total_retired_bytes <= femu_svc_remaining_bytes(svc->history_bytes, live)) return;
     live = history_live_bytes(svc->firestore_store, item->project, item->database, svc->history_bytes);
-    uint64_t remaining = femu_svc_remaining_bytes(svc->history_bytes, live);
-    while (item->history_count > 1U && item->total_retired_bytes > remaining) {
-      history_drop_from(item, item->history_count - 1U);
-    }
+    remaining = femu_svc_remaining_bytes(svc->history_bytes, live);
+  }
+  while (item->history_count > 1U && item->total_retired_bytes > remaining) {
+    history_drop_from(item, item->history_count - 1U);
   }
 }
 
@@ -1388,16 +1418,6 @@ femu_store_err_t femu_services_checkpoint(femu_services_t *svc, femu_slice_t nam
   return FEMU_STORE_OK;
 }
 
-#ifdef FEMU_TEST_ALLOC_COUNTERS
-static _Thread_local unsigned fs_fail_site;
-void femu_test_fail_pipeline_allocation(unsigned site) { fs_fail_site = site; }
-static bool fs_fail_allocation(unsigned site) {
-  return femu_svc_take_failure(&fs_fail_site, site);
-}
-#else
-#define fs_fail_allocation(site) false
-#endif
-
 typedef struct {
   femu_cow_btree_t *tree;
   femu_fs_timeline_t *timelines;
@@ -1457,11 +1477,15 @@ femu_store_err_t femu_services_restore(femu_services_t *svc, femu_slice_t name, 
                      femu_fs_admin_prepare_restore_where(svc, svc->snap_fs_admin[slot], femu_session_default_owns, svc, &admin) &&
                      femu_text_catalog_prepare_restore(svc, svc->snap_fs_text[slot], femu_session_default_owns, svc, &text);
   femu_cow_btree_t *staged = clock ? clock->staged : NULL;
+  /* A database that was only read has no history yet. Publication below cannot allocate. */
+  for (femu_fs_timeline_t *db = staged ? restored : NULL; has_history && db; db = db->next) {
+    has_history = fs_timeline_reserve(db, staged, true);
+  }
   if (has_history && staged) {
     for (femu_fs_timeline_t *db = restored; db; db = db->next) {
       const femu_fs_timeline_t *live = fs_timeline_lookup(svc, db->project, db->database);
       db->commit_ns = fs_restore_tick(live ? fs_timeline_now(true, live->high_ns, db->high_ns) : db->high_ns);
-      db->pending_keep = db->history_count;
+      fs_timeline_start_pending(db);
     }
     /* 走査元のルートを保持し、公開前のツリーだけを更新する。 */
     femu_cow_btree_t source;
@@ -4780,7 +4804,7 @@ femu_svc_err_t femu_fs_create_doc(femu_services_t *svc,
   bool accepted = svc->on_fs_stage_mutated == NULL ||
                   svc->on_fs_stage_mutated(svc->trigger_ctx, doc_name, NULL, &ndoc, auth, bypass_rules, commit_ns);
   bool fits = accepted && history_fits_live_budget(svc, &staged_tree, vw.project_id, vw.database_id);
-  femu_fs_timeline_t *timeline = fits ? fs_timeline_prepare_commit(svc, vw.project_id, vw.database_id) : NULL;
+  femu_fs_timeline_t *timeline = fits ? fs_timeline_prepare_commit(svc, vw.project_id, vw.database_id, now) : NULL;
   femu_svc_err_t status = femu_svc_publication_status(accepted, fits, timeline != NULL);
   if (status != FEMU_SVC_OK) {
     if (svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
@@ -4901,12 +4925,12 @@ static femu_svc_err_t fs_update_doc(femu_services_t *svc,
   if (exists && femu_fs_stored_equal(&cur.fields_map, &merged)) {
     femu_btree_destroy(&staged_tree);
     if (out_doc != NULL) *out_doc = cur;
-    return fs_advance_commit_clock(svc, vw.project_id, vw.database_id, commit_ns);
+    return fs_advance_commit_clock(svc, vw.project_id, vw.database_id, now, commit_ns);
   }
   bool accepted = svc->on_fs_stage_mutated == NULL ||
                   svc->on_fs_stage_mutated(svc->trigger_ctx, doc_name, exists ? &cur : NULL, &ndoc, auth, bypass_rules, commit_ns);
   bool fits = accepted && history_fits_live_budget(svc, &staged_tree, vw.project_id, vw.database_id);
-  femu_fs_timeline_t *timeline = fits ? fs_timeline_prepare_commit(svc, vw.project_id, vw.database_id) : NULL;
+  femu_fs_timeline_t *timeline = fits ? fs_timeline_prepare_commit(svc, vw.project_id, vw.database_id, now) : NULL;
   femu_svc_err_t status = femu_svc_publication_status(accepted, fits, timeline != NULL);
   if (status != FEMU_SVC_OK) {
     if (svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);
@@ -4987,11 +5011,11 @@ static femu_svc_err_t fs_delete_doc(femu_services_t *svc,
   }
   if (phase == 2U) {
     femu_btree_destroy(&staged_tree);
-    return fs_advance_commit_clock(svc, vw.project_id, vw.database_id, commit_ns);
+    return fs_advance_commit_clock(svc, vw.project_id, vw.database_id, now, commit_ns);
   }
   bool accepted = svc->on_fs_stage_mutated == NULL ||
                   svc->on_fs_stage_mutated(svc->trigger_ctx, doc_name, &cur, NULL, auth, bypass_rules, commit_ns);
-  femu_fs_timeline_t *timeline = accepted ? fs_timeline_prepare_commit(svc, vw.project_id, vw.database_id) : NULL;
+  femu_fs_timeline_t *timeline = accepted ? fs_timeline_prepare_commit(svc, vw.project_id, vw.database_id, now) : NULL;
   femu_svc_err_t status = femu_svc_publication_status(accepted, true, timeline != NULL);
   if (status != FEMU_SVC_OK) {
     if (svc->on_trigger_batch_abort != NULL) svc->on_trigger_batch_abort(svc->trigger_ctx);

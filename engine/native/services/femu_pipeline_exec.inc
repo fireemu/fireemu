@@ -2168,7 +2168,7 @@ static femu_svc_err_t fs_dml_rows(const femu_pipeline_env_t *env, const fs_dml_t
       src->svc->tx_wait_contended = false;
       if (err != FEMU_SVC_OK) return err;
       err = try_commit_staged_write_batch(src->svc, src->proj, src->db, &tree, writes, 1U, src->auth, src->admin,
-                                          mutated, commit_ns, entry);
+                                          mutated, src->now, commit_ns, entry);
       if (err != FEMU_SVC_OK) return err;
     }
   }
@@ -2653,7 +2653,7 @@ static bool fs_pipeline_collection(femu_services_t *svc, femu_slice_t proj, femu
       femu_btree_destroy(&tree);
       err = fs_dml_buffer(&tx);
     } else if (err == FEMU_SVC_OK) {
-      err = try_commit_staged_write_batch(svc, proj, db, &tree, writes, tx.count, auth, admin, mutated, commit_ns, entry);
+      err = try_commit_staged_write_batch(svc, proj, db, &tree, writes, tx.count, auth, admin, mutated, now, commit_ns, entry);
     }
     if (err == FEMU_SVC_OK) return ok;
     if (producer) producer->admission = err;
