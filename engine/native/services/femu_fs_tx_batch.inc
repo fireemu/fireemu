@@ -1036,7 +1036,7 @@ static femu_svc_err_t lookup_read_time_snapshot(femu_services_t *svc, femu_slice
   const femu_tx_history_entry_t *best = NULL;
   if (item->history != NULL) {
     for (size_t i = 0U; i < item->history_count; i++) {
-      const femu_tx_history_entry_t *entry = &item->history[i];
+      const femu_tx_history_entry_t *entry = HISTORY_AT(item, i);
       int32_t order = entry->valid ? femu_i128_cmp(entry->commit_ns, req_read_ns) : 0;
       int32_t newer = entry->valid && order <= 0 && best != NULL ? femu_i128_cmp(entry->commit_ns, best->commit_ns) : 0;
       if (femu_fs_history_better(entry->valid, order, best != NULL, newer)) {
@@ -1049,7 +1049,8 @@ static femu_svc_err_t lookup_read_time_snapshot(femu_services_t *svc, femu_slice
     svc->fs_err_detail_code = FEMU_SVC_ERR_FAILED_PRECONDITION;
     return FEMU_SVC_ERR_FAILED_PRECONDITION;
   }
-  *out_tree = &best->tree;
+  svc->history_read_view = HISTORY_VIEW(best);
+  *out_tree = &svc->history_read_view;
   if (out_commit_ns != NULL) *out_commit_ns = best->commit_ns;
   return FEMU_SVC_OK;
 }

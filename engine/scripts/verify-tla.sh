@@ -1092,6 +1092,9 @@ schedule_tlc_violation FirestoreKindlessList resume Advances
 schedule_tlc_violation FirestoreKindlessList scope Scope
 schedule_tlc_violation FirestoreKindlessList raw Complete
 schedule_tlc_violation FirestoreCollectionIdsCursor db ExactScope
+schedule_tlc FirestoreHistoryRing "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FirestoreHistoryRing stuck Window
+schedule_tlc_violation FirestoreHistoryRing abort Pinned
 schedule_tlc_violation FirestoreNamespaceClock shared-floor FloorIsLocal
 schedule_tlc_violation FirestoreNamespaceClock shared-history ReplayUsesItsOwnHistory
 schedule_tlc FirestorePipelineSort "$TLC_WORKERS_LIGHT"

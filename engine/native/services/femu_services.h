@@ -261,7 +261,9 @@ typedef struct {
 typedef struct {
   bool valid;
   femu_i128_t commit_ns;
-  femu_cow_btree_t tree;
+  femu_btree_node_t *root;
+  size_t entry_count;
+  uint64_t commit_version;
   uint64_t retired_bytes;
 } femu_tx_history_entry_t;
 
@@ -476,6 +478,11 @@ typedef struct {
   uint64_t next_write_stream_seq;
   uint64_t history_versions, history_bytes;
   femu_fs_timeline_t *fs_timelines;
+  /* Borrowed until the next historical lookup on this service. */
+  femu_cow_btree_t history_read_view;
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  size_t history_scan_steps;
+#endif
   /* The instant the databases came to exist: the earliest request time this service has seen.
    * A `read_time` before it reads the initial state while it is retained (`femu_fs_read_window`). */
   bool has_fs_created_ns;

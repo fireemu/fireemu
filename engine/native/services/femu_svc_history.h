@@ -49,19 +49,30 @@ static inline size_t femu_svc_history_drop(size_t count, size_t keep)
   return keep < count ? count - keep : 0U;
 }
 
-/* The version limit leaves room for the baseline and recent commits. The configured limit is at most one million.
- * Preserve the original unsigned addition for direct callers and cap the allocation at a whole number of entries. */
-static inline uint64_t femu_svc_history_ceiling(uint64_t versions, uint64_t maximum)
-  _ensures(return <= maximum)
-  _ensures(return == (versions > 18446744073709551599 || versions <= 4080 ?
-                      (maximum < 4096 ? maximum : 4096) : (versions + 16 > maximum ? maximum : versions + 16)))
+static inline size_t femu_svc_history_slot(size_t head, size_t offset, size_t cap)
+  _requires(head < cap && offset < cap)
+  _ensures(return < cap)
+  _ensures((_specint)return == ((_specint)head + offset < cap ? (_specint)head + offset : (_specint)head + offset - cap))
 {
-  uint64_t bound = 4096U;
-  if (versions > 4080U && versions <= 18446744073709551599ULL) bound = versions + 16U;
-  return bound > maximum ? maximum : bound;
+  return offset < cap - head ? head + offset : offset - (cap - head);
 }
 
-/* Zero means evict in place. Otherwise the caller can multiply the result by the size of an entry. */
+/* A snapshot is obsolete once its successor covers the inclusive lower bound. */
+static inline bool femu_svc_history_expired(size_t count, int32_t successor_order)
+  _ensures(return == (count > 1 && successor_order <= 0))
+{
+  return count > 1U && successor_order <= 0;
+}
+
+/* Each inspected snapshot can contribute at most one distinct version. */
+static inline bool femu_svc_history_scan(uint64_t count, uint64_t limit)
+  _ensures(return == (limit != 0 && count >= limit))
+  _ensures(!return && limit != 0 ==> count < limit)
+{
+  return limit != 0U && count >= limit;
+}
+
+/* Zero indicates that no larger allocation is representable. */
 static inline uint64_t femu_svc_history_capacity(uint64_t cap, uint64_t max)
   _ensures(return <= max && (return == 0 || cap < return))
   _ensures((_specint)return == (cap >= max ? 0 : cap == 0 ?

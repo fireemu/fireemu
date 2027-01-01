@@ -65,6 +65,7 @@
 #include "femu_storage_form.h"
 #include "femu_storage_xml.h"
 #include "femu_services.h"
+#include "femu_svc_history.h"
 #include "femu_eventarc_channels.h"
 #include "femu_services_internal.h"
 #include "femu_pipeline_pal.h"
@@ -10082,51 +10083,111 @@ static FEMU_TEST_NOINLINE void test_firestore_history_caps(void) {
     femu_btree_destroy(&tree);
     femu_arena_destroy(&arena);
   }
-  /* M3: dynamic history slots retain > 16 versions when history_versions = 30. */
-  {
+  /* PICT pairwise rows: capacity, distance from the last slot, offset. */
+  const size_t rows[][3] = {
+    {4096,0,0}, {5000,2,2}, {4097,0,1}, {4096,2,1}, {5000,1,0}, {5000,0,1},
+    {4096,1,2}, {4095,0,2}, {4097,2,0}, {4095,1,1}, {4097,1,2}, {4095,2,0}
+  };
+  for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+    size_t cap = rows[i][0], head = cap - 1 - rows[i][1], offset = rows[i][2];
+    CHECK(femu_svc_history_slot(head, offset, cap) == (head + offset) % cap);
+  }
+  CHECK(!femu_svc_history_scan(5000, 0) && !femu_svc_history_scan(4999, 5000));
+  CHECK(femu_svc_history_scan(5000, 5000) && femu_svc_history_scan(5001, 5000));
+  CHECK(!femu_svc_history_expired(1, -1) && !femu_svc_history_expired(2, 1));
+  CHECK(femu_svc_history_expired(2, 0) && femu_svc_history_expired(2, -1));
+  CHECK(sizeof(femu_tx_history_entry_t) <= 64);
+  /* The model records the last value at each 100 us tick. */
+  for (unsigned mode = 0; mode < 2; mode++) {
     femu_cow_btree_t tree;
     femu_btree_init(&tree);
     femu_services_t svc;
     CHECK(femu_services_init(&svc, &tree));
-    svc.history_versions = 30U;
+    svc.history_versions = mode ? 1000000U : 0;
+    svc.history_bytes = 1U << 30;
     femu_arena_t arena;
     CHECK(femu_arena_init(&arena, 262144));
-    for (unsigned step = 0; step < 20; step++) {
-      char payload[64];
-      snprintf(payload, sizeof(payload), "{\"fields\":{\"v\":{\"integerValue\":\"%u\"}}}", step);
+    uint32_t seed = 0x1328U, model[5000];
+    femu_slice_t project = femu_slice_from_cstr("p1");
+    femu_slice_t path = femu_slice_from_cstr("/v1/projects/p1/databases/(default)/documents/m3/a");
+    femu_tx_entry_t *pin = NULL;
+    for (unsigned step = 0; step < 5000; step++) {
+      femu_arena_reset_state(&arena);
+      seed = seed * 1664525U + 1013904223U;
+      model[step] = seed;
+      char payload[80];
+      snprintf(payload, sizeof(payload), "{\"fields\":{\"v\":{\"integerValue\":\"%u\"}}}", seed);
       femu_http1_req_t req = {0};
       req.method = femu_slice_from_cstr("PATCH");
-      req.path_raw = femu_slice_from_cstr("/v1/projects/p1/databases/(default)/documents/m3/a");
+      req.path_raw = path;
       req.body = femu_slice_from_cstr(payload);
       uint16_t status = 0;
       const char *reason = NULL, *type = NULL;
       femu_http_header_t headers[4];
       size_t count = 0;
       femu_slice_t body;
-      CHECK(femu_services_dispatch_http1(&svc, &req, femu_slice_from_cstr("p1"), femu_i128_from_sec_nanos(1700000000 + step * 2, 0),
-                                         &arena, &status, &reason, &type, headers, &count, &body));
+      femu_i128_t now = femu_i128_from_sec_nanos(1700000000, step * 100000U);
+      CHECK(femu_services_dispatch_http1(&svc, &req, project, now, &arena, &status, &reason, &type, headers, &count, &body));
       CHECK(status == 200);
+      if (step == 0) {
+        req.method = femu_slice_from_cstr("POST");
+        req.path_raw = femu_slice_from_cstr("/v1/projects/p1/databases/(default)/documents:beginTransaction");
+        req.body = femu_slice_from_cstr("{\"options\":{\"readOnly\":{\"readTime\":\"2023-11-14T22:13:20Z\"}}}");
+        count = 0;
+        CHECK(femu_services_dispatch_http1(&svc, &req, project, now, &arena, &status, &reason, &type, headers, &count, &body));
+        CHECK(status == 200);
+        for (size_t i = 0; i < svc.tx_capacity; i++) if (svc.txs[i].snapshot_pinned) pin = &svc.txs[i];
+        CHECK(pin != NULL);
+      }
+      if ((step >= 4094 && step <= 4096) || step == 4999 || step % 251 == 250) {
+        CHECK(pin && pin->snapshot_pinned && pin->state == FEMU_TX_SLOT_ACTIVE_RO);
+        for (unsigned sample = 0; sample < 2; sample++) {
+          unsigned index = sample ? seed % step : 0;
+          char query[64], expected[48];
+          snprintf(query, sizeof(query), "readTime=2023-11-14T22:13:20.%06uZ", index * 100U);
+          snprintf(expected, sizeof(expected), "\"integerValue\":\"%u\"", model[index]);
+          req = (femu_http1_req_t){0};
+          req.method = femu_slice_from_cstr("GET");
+          req.path_raw = path;
+          req.query_raw = femu_slice_from_cstr(query);
+          count = 0;
+          CHECK(femu_services_dispatch_http1(&svc, &req, project, now, &arena, &status, &reason, &type, headers, &count, &body));
+          CHECK(status == 200 && memmem(body.ptr, body.len, expected, strlen(expected)));
+        }
+      }
     }
-    /* First commit at 1700000000 (2023-11-14T22:13:20Z) must still be readable at 22:13:21Z after 20 commits! */
-    femu_http1_req_t get = {0};
-    get.method = femu_slice_from_cstr("GET");
-    get.path_raw = femu_slice_from_cstr("/v1/projects/p1/databases/(default)/documents/m3/a");
-    get.query_raw = femu_slice_from_cstr("readTime=2023-11-14T22:13:21Z");
-    uint16_t status = 0;
-    const char *reason = NULL, *type = NULL;
-    femu_http_header_t headers[4];
-    size_t count = 0;
-    femu_slice_t body;
-    CHECK(femu_services_dispatch_http1(&svc, &get, femu_slice_from_cstr("p1"), femu_i128_from_sec_nanos(1700000100, 0),
-                                       &arena, &status, &reason, &type, headers, &count, &body));
-    CHECK(status == 200);
-    bool found_zero = false;
-    const char *needle = "\"integerValue\":\"0\"";
-    size_t nlen = strlen(needle);
-    for (size_t i = 0; i + nlen <= body.len; i++) {
-      if (memcmp(body.ptr + i, needle, nlen) == 0) { found_zero = true; break; }
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+    CHECK(svc.history_scan_steps == 0);
+#endif
+    /* Jump exactly one hour, then advance the lower bound by one tick per write. */
+    for (unsigned tick = 0; tick < 20; tick++) {
+      femu_arena_reset_state(&arena);
+      femu_http1_req_t req = {0};
+      req.method = femu_slice_from_cstr("PATCH");
+      req.path_raw = path;
+      req.body = femu_slice_from_cstr("{\"fields\":{}}");
+      uint16_t status;
+      const char *reason, *type;
+      femu_http_header_t headers[4];
+      size_t count = 0;
+      femu_slice_t body;
+      femu_i128_t now = femu_i128_from_sec_nanos(1700003600, tick * 100000U);
+      CHECK(femu_services_dispatch_http1(&svc, &req, project, now, &arena, &status, &reason, &type, headers, &count, &body));
+      CHECK(status == 200);
+      char query[64], expected[48];
+      snprintf(query, sizeof(query), "readTime=2023-11-14T22:13:20.%06uZ", tick * 100U);
+      snprintf(expected, sizeof(expected), "\"integerValue\":\"%u\"", model[tick]);
+      req.method = femu_slice_from_cstr("GET");
+      req.body = (femu_slice_t){0};
+      req.query_raw = femu_slice_from_cstr(query);
+      count = 0;
+      CHECK(femu_services_dispatch_http1(&svc, &req, project, now, &arena, &status, &reason, &type, headers, &count, &body));
+      CHECK(status == 200 && memmem(body.ptr, body.len, expected, strlen(expected)));
     }
-    CHECK(found_zero);
+    femu_slice_t snap = femu_slice_from_cstr("ring");
+    CHECK(femu_services_checkpoint(&svc, snap) == FEMU_STORE_OK);
+    CHECK(femu_services_restore(&svc, snap, NULL) == FEMU_STORE_OK);
+    femu_services_reset_all(&svc);
     femu_services_destroy(&svc);
     femu_btree_destroy(&tree);
     femu_arena_destroy(&arena);
