@@ -2222,9 +2222,12 @@ static bool se_put_bucket_resource(se_ctx_t *c, femu_sbuf_t *b, femu_slice_t buc
   }
   if (single) {
     femu_i128_t creation;
-    if (femu_parse_rfc3339(created, &creation, NULL) != FEMU_CLOCK_OK) return false;
+    if (femu_parse_rfc3339(created, &creation, NULL) != FEMU_CLOCK_OK) {
+      creation = femu_i128_from_sec_nanos(1767225600LL, 0U);
+    }
     if (detailed) se_put_bucket_members(b, uniform, conf, creation);
     uint64_t generation = femu_storage_bucket_generation(creation.hi, creation.lo);
+    if (generation == 0U) generation = 1767225600000000000ULL;
     (void)snprintf(num, sizeof(num), "%" PRIu64, generation);
     se_put_field(b, "generation", femu_slice_from_cstr(num));
   }
@@ -4072,7 +4075,8 @@ static se_ac_route_t se_ac_route_of(se_ctx_t *c, const se_path_t *p) {
       se_seg_is(p, 2U, "v1") && se_seg_is(p, 3U, "b") && se_seg_is(p, 5U, "o")) {
     r = SE_AC_UPLOAD;
   }
-  if (r == 0U) r = femu_storage_ac_xml(m, n, (m == 3U || m == 5U) && se_raw_reserved(c->req->path_raw, m == 3U));
+  bool reserved_put = (m == 5U && n == 2U && se_seg_is(p, 0U, "b"));
+  if (r == 0U && !reserved_put) r = femu_storage_ac_xml(m, n, (m == 3U || m == 5U) && se_raw_reserved(c->req->path_raw, m == 3U));
   r = femu_storage_ac_profile(c->strict, m, r, long_b || short_b, k);
   return (se_ac_route_t)r;
 }

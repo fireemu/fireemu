@@ -535,8 +535,15 @@ static FEMU_TEST_NOINLINE void test_strict_storage8_buckets(void) {
                         i ? "2026-11-27T13:01:00.000Z" : "2026-11-27T12:01:00.000Z"));
       }
     }
+    /* Default bucket without a stored creation time gets a stable positive 19-digit generation. */
+    CHECK(s2_send_at(&s, S2_START, "GET", "/storage/v1/b/demo-app.appspot.com", NULL, 0U) == 200U);
+    CHECK(s3_str_is(&s, "generation", "1767225600000000000"));
+    CHECK(s2_send_at(&s, S2_START + 3600, "GET", "/storage/v1/b/demo-app.appspot.com", NULL, 0U) == 200U);
+    CHECK(s3_str_is(&s, "generation", "1767225600000000000"));
+    /* Imported bucket with malformed timeCreated falls back cleanly on both GET and PATCH. */
     CHECK(femu_btree_upsert(&s.e.svc.storage_store, key, femu_slice_from_cstr("{\"timeCreated\":\"invalid\",\"uniformAccess\":true}"), &changed) == FEMU_STORE_OK);
-    CHECK(s3_call(&s, "GET", "/storage/v1/b/made", "") == 500U);
+    CHECK(s3_call(&s, "GET", "/storage/v1/b/made", "") == 200U && s3_str_is(&s, "generation", "1767225600000000000"));
+    CHECK(s3_call(&s, "PATCH", "/storage/v1/b/made", "{\"labels\":{\"k\":\"v\"}}") == 200U && s3_str_is(&s, "generation", "1767225600000000000"));
     s2_close(&s);
   }
 }
