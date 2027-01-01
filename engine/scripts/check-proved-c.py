@@ -184,6 +184,10 @@ def branch(text, chosen, inner=None, *, layout=None):
 def functions(source, path="the source", spans=None):
     """The names of the functions that a C file defines, in order, in any branch of its conditionals. With `spans`,
     also the bodies of each, from every branch (see definitions)."""
+    # Count the route blocks in their enclosing function, including its indirect calls.
+    if path == "native/services/femu_auth_dispatch.inc":
+        source = re.sub(r'^#include "(femu_auth_dispatch_\w+\.inc)"$',
+                        lambda m: (ROOT / path).with_name(m[1]).read_text(), source, flags=re.M)
     text = re.sub(COMMENTS, " ", source, flags=re.S)
     layout = conditionals(text)
     places = layout[1]
@@ -212,7 +216,7 @@ def definitions(text, path, spans=None):
     for token in re.finditer(r"[A-Za-z_]\w*|[{}();=*]", text):
         word = token[0]
         if word == "{":
-            if braces == 0 and parens == 0 and name and not assigned:
+            if braces == 0 and parens == 0 and name and name != "if" and not assigned:
                 found.append(name)
                 opened = (name, token.start())
             braces += 1
@@ -833,7 +837,7 @@ def _split_macro_hits(contracts, pattern):
             if word.lstrip().startswith("#"):
                 continue
             if word == "{":
-                if braces == 0 and parens == 0 and name and not assigned:
+                if braces == 0 and parens == 0 and name and name != "if" and not assigned:
                     opened = (name, text.count("\n", 0, token.start()) + 1)
                 braces += 1
             elif word == "}":
@@ -1054,8 +1058,19 @@ def main():
         (ROOT / BRANCH_BUDGET).write_text("\n".join(header + [f"{path}\t{name}\t{count}" for (path, name), count
                                                               in sorted(budget.items())]) + "\n")
     budget_before = legacy_before(BRANCH_BUDGET)
-    for (path, name), problem in over_budget(counts, budget,
-                                             None if budget_before is None else read_budget(budget_before)):
+    previous = None if budget_before is None else read_budget(budget_before)
+    # Carry each existing limit across its source move until the comparison base includes the split.
+    if previous is not None:
+        for old, new, names in (
+            ("native/io/femu_server.c", "native/io/femu_server_conn.c", ("drain_http1_requests", "on_conn_readable")),
+            ("native/io/femu_server.c", "native/io/femu_server_routes.c", ("handle_control_http1", "handle_firestore_http1")),
+            ("native/io/femu_server.c", "native/io/femu_server_h2.c", ("process_h2c_buffer", "try_flush_h2_stream_response")),
+            ("native/services/femu_storage_strict_ops.inc", "native/services/femu_storage_strict_ops_xml.inc", ("se_form_upload",)),
+        ):
+            for name in names:
+                if (old, name) in previous and (new, name) not in previous:
+                    previous[new, name] = previous.pop((old, name))
+    for (path, name), problem in over_budget(counts, budget, previous):
         print(f"check-proved-c: {problem}: {path}: {name}", file=sys.stderr)
         failed = True
     wrong, uncategorized = miscategorized({key: reason for key, reason in exceptions.items() if key in open_functions},

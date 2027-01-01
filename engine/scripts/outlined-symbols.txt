@@ -1,1 +1,6 @@
 _OUTLINED_FUNCTION_*
+_abort_active_h2_bidi_streams
+_expire_h2_listen_streams
+_flush_all_waiting_h2_streams
+_notify_active_h2_listen_streams
+_queue_h2_rest_response
