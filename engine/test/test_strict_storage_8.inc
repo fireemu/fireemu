@@ -486,6 +486,33 @@ static FEMU_TEST_NOINLINE void test_strict_storage8_buckets(void) {
     CHECK(s3_str_is(&s, "kind", "storage#buckets"));
     CHECK(memmem(g_s2.body.ptr, g_s2.body.len, "\"made\"", 6U) != NULL);
     CHECK(s3_call(&s, "GET", "/storage/v1/b/made", "") == 200U && s3_str_is(&s, "labels.env", "ci"));
+    static const int64_t delays[] = {3600, 1, 86400};
+    static const char *const objects[] = {"my-bucket", "other-bucket"};
+    for (size_t i = 0; i < 3; i++) {
+      for (size_t j = 0; j < 2; j++) {
+        char put[64], key[64];
+        snprintf(put, sizeof(put), "/b/%s", objects[j]);
+        snprintf(key, sizeof(key), "obj/b/%s", objects[j]);
+        for (int step = 0; step < 2; step++) {
+          int64_t now = S2_START + step * delays[i];
+          CHECK(s2_send_at(&s, now, "GET", "/storage/v1/b/made", NULL, 0U) == 200U);
+          CHECK(s3_str_is(&s, "timeCreated", "2026-08-29T12:01:00.000Z"));
+          CHECK(s3_str_is(&s, "updated", "2026-08-29T12:01:00.000Z"));
+          CHECK(s3_str_is(&s, "generation", "1788004860000000000"));
+        }
+        CHECK(s2_send_body(&s, S2_START + delays[i], "PUT", put, NULL, 0U, "data", 4U) == 501U);
+        /* A GET can reject the one-character bucket before looking up the object. */
+        femu_slice_t value;
+        CHECK(!femu_btree_get(&s.e.svc.storage_store, femu_slice_from_cstr(key), &value));
+      }
+    }
+    /* Only the two-segment PUT is reserved. */
+    if (!strict) {
+      CHECK(s3_call(&s, "PUT", "/b/my-bucket/child", "data") == 200U);
+      CHECK(s3_call(&s, "DELETE", "/b/my-bucket?uploadId=missing", "") == 404U && s2_body_has("NoSuchUpload"));
+    } else {
+      CHECK(s3_call(&s, "DELETE", "/b/my-bucket/child", "") != 501U);
+    }
     /* The Java client's update repeats the bucket's name. */
     CHECK(s3_call(&s, "PATCH", "/storage/v1/b/made", "{\"name\":\"made\",\"labels\":{\"env\":\"dev\",\"team\":\"a\"}}") == 200U);
     CHECK(s3_str_is(&s, "labels.env", "dev") && s3_str_is(&s, "labels.team", "a"));
@@ -493,6 +520,30 @@ static FEMU_TEST_NOINLINE void test_strict_storage8_buckets(void) {
     CHECK(!s3_has(&s, "labels.env") && s3_str_is(&s, "labels.team", "a"));
     CHECK(s3_call(&s, "PATCH", "/storage/v1/b/made", "{\"name\":\"other\"}") == 400U);
     CHECK(s3_call(&s, "POST", "/storage/v1/b", "{\"name\":\"\"}") == 400U);
+    /* Imported buckets may lack a separate uniform-access enablement time. */
+    bool changed;
+    femu_slice_t key = femu_slice_from_cstr("bkt/made");
+    if (strict) {
+      const char *records[] = {
+          "{\"timeCreated\":\"2026-08-29T12:01:00.000Z\",\"uniformAccess\":true}",
+          "{\"timeCreated\":\"2026-08-29T12:01:00.000Z\",\"uniformAccess\":true,\"ublaEnabledAtMs\":1788008460000}"};
+      for (size_t i = 0; i < 2; i++) {
+        CHECK(femu_btree_upsert(&s.e.svc.storage_store, key, femu_slice_from_cstr(records[i]), &changed) == FEMU_STORE_OK);
+        CHECK(s3_call(&s, "GET", "/storage/v1/b/made", "") == 200U);
+        CHECK(s3_str_is(&s, "generation", "1788004860000000000"));
+        CHECK(s3_str_is(&s, "iamConfiguration.uniformBucketLevelAccess.lockedTime",
+                        i ? "2026-11-27T13:01:00.000Z" : "2026-11-27T12:01:00.000Z"));
+      }
+    }
+    /* Default bucket without a stored creation time gets a stable positive 19-digit generation. */
+    CHECK(s2_send_at(&s, S2_START, "GET", "/storage/v1/b/demo-app.appspot.com", NULL, 0U) == 200U);
+    CHECK(s3_str_is(&s, "generation", "1767225600000000000"));
+    CHECK(s2_send_at(&s, S2_START + 3600, "GET", "/storage/v1/b/demo-app.appspot.com", NULL, 0U) == 200U);
+    CHECK(s3_str_is(&s, "generation", "1767225600000000000"));
+    /* Imported bucket with malformed timeCreated falls back cleanly on both GET and PATCH. */
+    CHECK(femu_btree_upsert(&s.e.svc.storage_store, key, femu_slice_from_cstr("{\"timeCreated\":\"invalid\",\"uniformAccess\":true}"), &changed) == FEMU_STORE_OK);
+    CHECK(s3_call(&s, "GET", "/storage/v1/b/made", "") == 200U && s3_str_is(&s, "generation", "1767225600000000000"));
+    CHECK(s3_call(&s, "PATCH", "/storage/v1/b/made", "{\"labels\":{\"k\":\"v\"}}") == 200U && s3_str_is(&s, "generation", "1767225600000000000"));
     s2_close(&s);
   }
 }

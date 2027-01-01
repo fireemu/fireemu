@@ -2132,15 +2132,12 @@ static bool se_gcs_move(se_ctx_t *c, femu_slice_t bucket, femu_slice_t from, fem
   return se_reply_json(c, 200U, json);
 }
 
-/* The members of a single bucket's resource that only strict answers (`add_recorded_bucket_members`). */
-static void se_put_bucket_members(se_ctx_t *c, femu_sbuf_t *b, bool uniform, const femu_st_bucket_conf_t *conf,
-                                  femu_slice_t created) {
-  char num[32];
-  femu_i128_t base, lock;
+/* Strict single-bucket IAM fields use creation time when no separate enablement time was recorded. */
+static void se_put_bucket_members(femu_sbuf_t *b, bool uniform, const femu_st_bucket_conf_t *conf,
+                                  femu_i128_t creation) {
+  femu_i128_t base = creation, lock;
   char stamp[FEMU_RFC3339_MAX_BYTES];
-  bool locked = uniform && (conf->has_ubla_enabled_at_ms
-                              ? femu_i128_from_millis_checked(conf->ubla_enabled_at_ms, &base)
-                              : femu_parse_rfc3339(created, &base, NULL) == FEMU_CLOCK_OK) &&
+  bool locked = uniform && (!conf->has_ubla_enabled_at_ms || femu_i128_from_millis_checked(conf->ubla_enabled_at_ms, &base)) &&
                 femu_i128_checked_add(base, femu_i128_from_sec_nanos(90 * 86400, 0U), &lock) &&
                 femu_format_rfc3339(lock, true, stamp, NULL) == FEMU_CLOCK_OK;
   const char *ubla = uniform ? "true" : "false";
@@ -2154,15 +2151,6 @@ static void se_put_bucket_members(se_ctx_t *c, femu_sbuf_t *b, bool uniform, con
   se_put_field(b, "publicAccessPrevention", conf->public_access_prevention.len ? conf->public_access_prevention
                                                                             : femu_slice_from_cstr("inherited"));
   (void)femu_sbuf_put_byte(b, '}');
-  uint64_t generation = femu_storage_bucket_generation(c->now.hi, c->now.lo);
-  (void)snprintf(num, sizeof(num), "%" PRIu64, generation);
-  se_put_field(b, "generation", femu_slice_from_cstr(num));
-  (void)snprintf(num, sizeof(num), "%" PRIu64, conf->retention_seconds);
-  (void)femu_sbuf_puts(b, ",\"softDeletePolicy\":{\"retentionDurationSeconds\":");
-  (void)femu_sbuf_put_json_str(b, femu_slice_from_cstr(num));
-  if (conf->retention_seconds)
-    se_put_field(b, "effectiveTime", conf->soft_time.len ? conf->soft_time : created);
-  (void)femu_sbuf_puts(b, "},\"satisfiesPZI\":true");
 }
 
 static const char k_bucket_epoch[] = "1970-01-01T00:00:00.000Z";
@@ -2232,8 +2220,24 @@ static bool se_put_bucket_resource(se_ctx_t *c, femu_sbuf_t *b, femu_slice_t buc
   if (version > 0U) {
     (void)femu_sbuf_puts(b, version == 2U ? ",\"versioning\":{\"enabled\":true}" : ",\"versioning\":{\"enabled\":false}");
   }
+  if (single) {
+    femu_i128_t creation;
+    if (femu_parse_rfc3339(created, &creation, NULL) != FEMU_CLOCK_OK) {
+      creation = femu_i128_from_sec_nanos(1767225600LL, 0U);
+    }
+    if (detailed) se_put_bucket_members(b, uniform, conf, creation);
+    uint64_t generation = femu_storage_bucket_generation(creation.hi, creation.lo);
+    if (generation == 0U) generation = 1767225600000000000ULL;
+    (void)snprintf(num, sizeof(num), "%" PRIu64, generation);
+    se_put_field(b, "generation", femu_slice_from_cstr(num));
+  }
   if (detailed) {
-    se_put_bucket_members(c, b, uniform, conf, created);
+    (void)snprintf(num, sizeof(num), "%" PRIu64, conf->retention_seconds);
+    (void)femu_sbuf_puts(b, ",\"softDeletePolicy\":{\"retentionDurationSeconds\":");
+    (void)femu_sbuf_put_json_str(b, femu_slice_from_cstr(num));
+    if (conf->retention_seconds)
+      se_put_field(b, "effectiveTime", conf->soft_time.len ? conf->soft_time : created);
+    (void)femu_sbuf_puts(b, "},\"satisfiesPZI\":true");
   } else if (conf->public_access_prevention.len) {
     (void)femu_sbuf_puts(b, ",\"iamConfiguration\":{\"publicAccessPrevention\":");
     (void)femu_sbuf_put_json_str(b, conf->public_access_prevention);
@@ -2367,7 +2371,7 @@ static bool se_gcs_buckets(se_ctx_t *c) {
 /* --- JSON API Dialect: the Bucket Resource (reference `gcs_bucket`, `bucket_resource`,
  * `add_recorded_bucket_members`, `gcs_bucket_delete`) --- */
 
-/* The bucket resource: the stub the listing serves, plus the strict members production adds (`generation`, the
+/* The bucket resource: the listing stub plus generation and the strict members production adds (the
  * metageneration and its etag, `softDeletePolicy`, `iamConfiguration`, `satisfiesPZI`), the versioning state when it
  * was configured, and the labels. The framing orders the members as production writes them. */
 static bool se_bucket_resource_json(se_ctx_t *c, femu_slice_t bucket, const femu_st_bucket_conf_t *conf,
@@ -3912,7 +3916,7 @@ static bool se_fallthrough(se_ctx_t *c, const se_path_t *p) {
   femu_slice_t method = c->req->method;
   uint32_t verb = femu_storage_method_code(method.ptr, method.len);
   bool reserved = (verb == 5U || verb == 3U) && se_raw_reserved(c->req->path_raw, verb == 3U);
-  if (c->strict && verb == 5U && p->count == 2U && se_seg_is(p, 0U, "b")) reserved = true;
+  if (verb == 5U && p->count == 2U && se_seg_is(p, 0U, "b")) reserved = true;
   uint32_t phase = femu_storage_fallback_kind(verb, p->count, c->req->query_raw.len, reserved);
   if (phase == 1U) {
     if (!se_ac_gate(c)) return true;
@@ -4071,7 +4075,8 @@ static se_ac_route_t se_ac_route_of(se_ctx_t *c, const se_path_t *p) {
       se_seg_is(p, 2U, "v1") && se_seg_is(p, 3U, "b") && se_seg_is(p, 5U, "o")) {
     r = SE_AC_UPLOAD;
   }
-  if (r == 0U) r = femu_storage_ac_xml(m, n, (m == 3U || m == 5U) && se_raw_reserved(c->req->path_raw, m == 3U));
+  bool reserved_put = (m == 5U && n == 2U && se_seg_is(p, 0U, "b"));
+  if (r == 0U && !reserved_put) r = femu_storage_ac_xml(m, n, (m == 3U || m == 5U) && se_raw_reserved(c->req->path_raw, m == 3U));
   r = femu_storage_ac_profile(c->strict, m, r, long_b || short_b, k);
   return (se_ac_route_t)r;
 }
