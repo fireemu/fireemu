@@ -11,15 +11,18 @@ Firebase Local Emulator Suite는 Google의 공식 도구입니다. Fireemu보다
 
 ## Local Emulator Suite와의 비교
 
-| 항목 | Local Emulator Suite (`firebase-tools` 15.28.2) | Fireemu |
+| 항목 | Local Emulator Suite (`firebase-tools` 16.0.1) | Fireemu |
 |---|---|---|
 | 유지 관리 | Google | Fireemu 프로젝트 |
-| 제품 | Firestore, Realtime Database, Authentication, Cloud Storage, Functions, Pub/Sub, Eventarc, Cloud Tasks, Hosting, App Hosting, Data Connect, Extensions | Firestore, Authentication, Cloud Storage, Functions, Pub/Sub, Eventarc, Cloud Tasks, Realtime Database와 Hosting(둘 다 부분 지원), App Check. App Hosting과 Data Connect는 아직 지원하지 않고, Extensions는 계획에 없음([상태](../../#supported-products)) |
+| 제품 | Firestore, Realtime Database, Authentication, Cloud Storage, Functions, Pub/Sub, Eventarc, Cloud Tasks, Hosting, App Hosting, Data Connect, Extensions | Firestore, Authentication, Cloud Storage, Functions, Pub/Sub, Eventarc, Cloud Tasks, Realtime Database와 Hosting(둘 다 부분 지원), App Check, Remote Config. App Hosting과 Data Connect는 아직 지원하지 않고, Extensions는 계획에 없음([상태](../../#supported-products)) |
 | 런타임 | Firestore와 Realtime Database 에뮬레이터는 Node.js CLI 옆에서 Java(`java -jar`) 프로세스로 실행 | npm 패키지로 설치하고 시작하는 단일 네이티브 바이너리(Node.js 20 이상) |
-| 시작 시간과 메모리, Firestore만 | SDK가 Firestore를 사용할 수 있을 때까지 3,043 ms, 유휴 메모리 390 MiB(PSS) | `emulator` 프로필: 140 ms, 11 MiB. GitHub Actions Linux 러너에서 커밋 `f3b942c`의 `standard` 실행 1회, JDK 21.0.8, 측정한 다섯 쌍([조건](../../compatibility/performance/)) |
+| 시작 시간과 메모리, Firestore만 | SDK 준비까지 2,264.69 ms, 유휴 메모리 389.54 MiB(PSS) | Fireemu `1.8.0` (`3eb31fa5b`, `strict`) 99.29 ms, 19.01 MiB. 시작 속도가 23.48배 빠릅니다. Linux 러너 3대에서 각각 6쌍씩 측정한 중앙값입니다 ([조건](../../compatibility/performance/)) |
+| 시험 중 최대 메모리(cgroup) | 879.12 MiB | 74.06 MiB |
+| 크기(Firestore JAR 단독 및 `linux-x64` 정적 바이너리) | 133.42 MiB | 7.98 MiB |
 | 복합 인덱스가 정의되지 않은 쿼리 | 쿼리 실행 | `strict` 프로필(기본값): 프로덕션처럼 콘솔 링크와 함께 `FAILED_PRECONDITION`. `firestore.missingIndexes = "report"`이면 쿼리를 실행하고 누락된 인덱스를 보고. `emulator` 프로필: Local Emulator Suite처럼 쿼리 실행 |
 | TOTP 다단계 인증 | Authentication 에뮬레이터는 전화(SMS) 2단계 인증 요소를 받아들이며, 다른 요소 유형에는 `MFA provider not supported!`로 응답 | 두 프로필 모두: 프로젝트의 MFA 구성을 통한 TOTP와 SMS |
 | App Check | App Check 에뮬레이터 없음 | 두 프로필 모두: 디버그 토큰 교환, 그리고 Authentication, Firestore, Storage, 호출 가능 함수에 대한 적용. 증명(attestation) 제공자 없음([자세히](../../products/app-check/)) |
+| Remote Config | 제품군에 포함되지 않음 | 로컬 템플릿 게시, 버전 기록, 롤백, SDK 가져오기 및 실시간 업데이트 |
 
 테스트 결과를 바꾸는 더 많은 차이와 각각에 대한 프로덕션의 응답은 [호환성 표](../../compatibility/#fireemu-공식-에뮬레이터-프로덕션)에 있습니다.
 

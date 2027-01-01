@@ -566,11 +566,10 @@
           "evidence": {
             "tests": [],
             "integration": [
-              "engine/native/services/femu_services.c",
-              "engine/native/services/femu_fs_webchannel.c",
+              "engine/test/suites/40-firestore.suite",
+              "engine/test/suites/41-firestore-live.suite",
               "conformance/firestore-matrix.json",
               "tools/sdk-smoke/server-timestamp-transaction-query.mjs",
-              "tools/sdk-smoke/listener-replacement.firebase.json",
               "tools/sdk-smoke/listener-replacement.mjs"
             ],
             "conformance": [
@@ -639,8 +638,8 @@
           "evidence": {
             "tests": [],
             "integration": [
-              "engine/native/services/femu_firestore_admin.c",
-              "engine/native/services/femu_fs_admin_grpc.c",
+              "engine/test/suites/44-strict-firestore.suite",
+              "engine/test/suites/48-strict-firestore-5.suite",
               "conformance/firestore-matrix.json"
             ],
             "conformance": [
@@ -692,8 +691,8 @@
           "evidence": {
             "tests": [],
             "integration": [
-              "engine/native/services/femu_firestore_admin.c",
-              "engine/native/services/femu_services.c"
+              "engine/test/suites/138-rc9-stability.suite",
+              "engine/test/suites/49-strict-firestore-6.suite"
             ],
             "conformance": []
           },
@@ -755,8 +754,7 @@
               "emulator_vector_queries_assume_a_vector_index_without_using_name_index"
             ],
             "integration": [
-              "engine/native/services/femu_services.c",
-              "engine/native/services/femu_fs_index.c"
+              "engine/test/suites/40-firestore.suite"
             ],
             "conformance": []
           },
@@ -794,8 +792,7 @@
           "evidence": {
             "tests": [],
             "integration": [
-              "engine/native/services/femu_fs_webchannel.c",
-              "engine/native/services/femu_fs_webchannel_server.c"
+              "engine/test/suites/49w-fs-webchannel.suite"
             ],
             "conformance": []
           },
@@ -835,8 +832,7 @@
               "the_local_backend_reports_the_query_it_serves_in_report_mode"
             ],
             "integration": [
-              "engine/native/services/femu_fs_index.c",
-              "engine/native/services/femu_profile.c"
+              "engine/test/suites/47-strict-firestore-4.suite"
             ],
             "conformance": [
               "firestore/missing-composite-index"
@@ -866,8 +862,7 @@
           "evidence": {
             "tests": [],
             "integration": [
-              "engine/native/services/femu_services.c",
-              "engine/native/services/femu_profile.c"
+              "engine/test/suites/136-coverage-expansion-2.suite"
             ],
             "conformance": []
           },
@@ -942,9 +937,8 @@
               "linear_regex_repeats_allow_valid_long_writes_without_depth_exhaustion"
             ],
             "integration": [
-              "engine/native/services/femu_services.c",
-              "engine/native/services/femu_rules_report.c",
-              "engine/native/services/femu_storage.c",
+              "engine/test/suites/30-cel-rules.suite",
+              "engine/test/suites/48-strict-firestore-5.suite",
               "conformance/rules-matrix.json",
               "conformance/rules-programs.json",
               "tools/sdk-smoke/rules-unit-testing-explicit-rules.mjs"
@@ -1019,9 +1013,8 @@
               "execute_pipeline_offset_skips_filtered_rows_once_across_pages_and_preserves_state"
             ],
             "integration": [
-              "engine/native/services/femu_fs_pipeline.c",
-              "conformance/src/fs-pipeline-closure.test.mjs",
-              "spec/compatibility/closure/evidence/FS-PIPELINE-comparison.json"
+              "engine/test/suites/41-pipeline-corpus.suite",
+              "conformance/src/fs-pipeline-closure.test.mjs"
             ],
             "conformance": []
           },
@@ -1054,7 +1047,7 @@
               "grpc_and_rest_share_the_same_index_snapshot_search_and_result_order"
             ],
             "integration": [
-              "engine/native/services/femu_text_catalog.c"
+              "engine/test/suites/13-server-infra.suite"
             ],
             "conformance": []
           },
@@ -1086,7 +1079,7 @@
               "the_rules_request_trace_lists_decided_requests_newest_first_with_their_expressions"
             ],
             "integration": [
-              "engine/native/services/femu_rules_report.c"
+              "engine/test/suites/30-cel-rules.suite"
             ],
             "conformance": []
           },
@@ -1156,8 +1149,8 @@
           "evidence": {
             "tests": [],
             "integration": [
-              "engine/native/services/femu_auth.c",
-              "engine/native/services/femu_auth_tenant.c",
+              "engine/test/suites/60-auth.suite",
+              "engine/test/suites/64-strict-auth-tenants.suite",
               "tools/sdk-smoke/auth.mjs"
             ],
             "conformance": [
@@ -1314,8 +1307,8 @@
           "evidence": {
             "tests": [],
             "integration": [
-              "engine/native/services/femu_auth_providers.c",
-              "engine/native/services/femu_auth_config.c"
+              "engine/test/suites/65-strict-auth-5.suite",
+              "engine/test/suites/70-saml-config.suite"
             ],
             "conformance": []
           },
@@ -1345,8 +1338,8 @@
           "evidence": {
             "tests": [],
             "integration": [
-              "engine/native/services/femu_auth_oidc.c",
-              "engine/native/services/femu_auth_saml_verify.c"
+              "engine/test/suites/69-strict-auth-8.suite",
+              "engine/test/suites/70-saml-config.suite"
             ],
             "conformance": []
           },
@@ -1380,8 +1373,7 @@
               "blocking_identity_exports_have_a_synchronous_runner_endpoint"
             ],
             "integration": [
-              "engine/native/services/femu_auth.c",
-              "engine/native/functions/femu_functions.c"
+              "engine/test/suites/80-functions-blocking.suite"
             ],
             "conformance": [
               "auth/blocking-function-error-status"
@@ -1423,8 +1415,8 @@
           "evidence": {
             "tests": [],
             "integration": [
-              "engine/native/services/femu_auth_session.c",
-              "engine/native/services/femu_bearer.c"
+              "engine/test/suites/60-auth.suite",
+              "engine/test/suites/65-strict-auth-5.suite"
             ],
             "conformance": [
               "auth/sign-up-and-sign-in-errors"
@@ -1458,8 +1450,8 @@
           "evidence": {
             "tests": [],
             "integration": [
-              "engine/native/services/femu_auth.c",
-              "engine/native/services/femu_auth_config.c"
+              "engine/test/suites/60-auth.suite",
+              "engine/test/suites/68-strict-auth-7.suite"
             ],
             "conformance": [
               "auth/mfa-error-shapes",
@@ -1540,10 +1532,8 @@
           "evidence": {
             "tests": [],
             "integration": [
-              "engine/native/services/femu_storage.c",
-              "engine/native/services/femu_storage_xml.c",
-              "engine/native/services/femu_storage_versions.c",
-              "engine/native/services/femu_storage_compose_rules.h",
+              "engine/test/suites/55-storage.suite",
+              "engine/test/suites/59-strict-storage-3.suite",
               "conformance/storage-matrix.json"
             ],
             "conformance": [
@@ -1616,9 +1606,8 @@
               "the_profile_decides_whether_storage_rules_admit_a_mock_token"
             ],
             "integration": [
-              "engine/native/services/femu_services.c",
-              "engine/native/services/femu_rules_report.c",
-              "engine/native/services/femu_storage.c",
+              "engine/test/suites/57-strict-storage.suite",
+              "engine/test/suites/64a-s7a.suite",
               "conformance/storage-matrix.json"
             ],
             "conformance": [
@@ -1691,7 +1680,7 @@
           "evidence": {
             "tests": [],
             "integration": [
-              "engine/native/functions/femu_functions.c"
+              "engine/test/suites/90-functions-live-e2e.suite"
             ],
             "conformance": [
               "functions/callable-error-envelope",
@@ -1724,8 +1713,7 @@
           "evidence": {
             "tests": [],
             "integration": [
-              "engine/native/functions/femu_functions.c",
-              "engine/native/services/femu_auth.c"
+              "engine/test/suites/80-functions-blocking.suite"
             ],
             "conformance": [
               "auth/blocking-function-error-status"
@@ -1750,8 +1738,8 @@
           "evidence": {
             "tests": [],
             "integration": [
-              "engine/native/functions/femu_functions.c",
-              "engine/native/functions/femu_eventarc.c"
+              "engine/test/suites/81-functions-triggers.suite",
+              "engine/test/suites/107-functions-database.suite"
             ],
             "conformance": []
           },
@@ -1813,7 +1801,8 @@
           "evidence": {
             "tests": [],
             "integration": [
-              "engine/native/functions/femu_functions.c"
+              "engine/test/suites/70-functions-domain.suite",
+              "engine/test/suites/136-coverage-expansion-2.suite"
             ],
             "conformance": []
           },
@@ -1846,8 +1835,8 @@
               "a_python_codebase_serves_http_callables_and_event_triggers_in_both_profiles"
             ],
             "integration": [
-              "engine/native/functions/femu_functions_discovery.c",
-              "engine/native/functions/femu_functions_python.c",
+              "engine/test/suites/71-functions-codebases.suite",
+              "engine/test/suites/71-functions-python.suite",
               "tools/runner-python/tests/test_firestore_events.py"
             ],
             "conformance": []
@@ -1884,7 +1873,7 @@
           "evidence": {
             "tests": [],
             "integration": [
-              "engine/native/functions/femu_functions_runtime.c"
+              "engine/test/suites/94-strict-functions.suite"
             ],
             "conformance": []
           },
@@ -1945,7 +1934,7 @@
           "evidence": {
             "tests": [],
             "integration": [
-              "engine/native/services/femu_appcheck.c"
+              "engine/test/suites/65-appcheck.suite"
             ],
             "conformance": [
               "appcheck/exchange-and-jwks"
@@ -1983,8 +1972,8 @@
           "evidence": {
             "tests": [],
             "integration": [
-              "engine/native/services/femu_appcheck.c",
-              "engine/native/services/femu_services.c"
+              "engine/test/suites/65-appcheck.suite",
+              "engine/test/suites/66-appcheck-runner.suite"
             ],
             "conformance": [
               "appcheck/unenforced-header-matrix",
@@ -2017,7 +2006,7 @@
           "evidence": {
             "tests": [],
             "integration": [
-              "engine/native/services/femu_appcheck.c"
+              "engine/test/suites/65-appcheck.suite"
             ],
             "conformance": []
           },
@@ -2075,7 +2064,7 @@
           "evidence": {
             "tests": [],
             "integration": [
-              "engine/native/services/femu_appcheck.c"
+              "engine/test/suites/65-appcheck.suite"
             ],
             "conformance": []
           },
@@ -2121,7 +2110,8 @@
           "evidence": {
             "tests": [],
             "integration": [
-              "engine/native/services/femu_session_scope.c"
+              "engine/test/suites/16-infra-s3.suite",
+              "engine/test/suites/140-world-clone.suite"
             ],
             "conformance": []
           },
@@ -2172,7 +2162,7 @@
           "capabilities": [],
           "evidence": {
             "integration": [
-              "engine/native/ui/femu_ui.c",
+              "engine/test/suites/130-ui-1.suite",
               "ui/e2e/overview.spec.ts",
               "ui/e2e/rules.spec.ts",
               "ui/e2e/alerts.spec.ts",
@@ -2237,8 +2227,7 @@
           "evidence": {
             "tests": [],
             "integration": [
-              "engine/tools/femu_cli.c",
-              "engine/tools/femu_config_show.c"
+              "engine/test/suites/136-coverage-expansion-2.suite"
             ],
             "conformance": []
           },
@@ -2293,9 +2282,8 @@
               "every_exported_directory_and_file_is_owner_only"
             ],
             "integration": [
-              "engine/tools/femu_cli.c",
-              "engine/native/services/femu_auth_import.c",
-              "engine/native/services/femu_fs_managed_export.c"
+              "engine/test/suites/135-coverage-expansion.suite",
+              "engine/test/suites/65-strict-auth-3.suite"
             ],
             "conformance": []
           },
@@ -2384,8 +2372,8 @@
               "the_export_route_writes_a_bare_relative_path_under_the_daemon_working_directory"
             ],
             "integration": [
-              "engine/native/io/femu_server.c",
-              "engine/tools/femu_cli.c",
+              "engine/test/suites/16-infra-s3.suite",
+              "engine/test/suites/135-coverage-expansion.suite",
               "tools/sdk-smoke/rules-unit-testing.mjs"
             ],
             "conformance": []
@@ -2444,7 +2432,7 @@
               "runner_log_frames_preserve_function_and_user_metadata"
             ],
             "integration": [
-              "engine/native/services/femu_logging_emulator.c",
+              "engine/test/suites/109-logging.suite",
               "ui/e2e/official-logging.spec.ts"
             ],
             "conformance": []
@@ -2518,6 +2506,7 @@
         "SchemaService supports AVRO and PROTOCOL_BUFFER schemas over gRPC and REST. UpdateTopic supports labels, schemaSettings and message_retention_duration"
       ],
       "gaps": [
+        "Schema revision management (:commit, :rollback, listRevisions, :deleteRevision) is unsupported",
         "BigQuery/Cloud Storage/Bigtable subscription delivery, exactly-once delivery, message transforms and DetachSubscription are unsupported"
       ],
       "prohibitedClaimTerms": [],
@@ -2543,8 +2532,13 @@
               "functions_bridge_receives_the_full_source_topic_resource"
             ],
             "integration": [
-              "engine/native/pubsub/femu_ps_grpc.c",
-              "engine/native/pubsub/femu_ps_schema.c",
+              "engine/test/suites/120-ps-1.suite",
+              "engine/test/suites/121-ps-2.suite",
+              "engine/test/suites/122-ps-3.suite",
+              "engine/test/suites/123-ps-4.suite",
+              "engine/test/suites/124-ps-5.suite",
+              "engine/test/suites/125-ps-6.suite",
+              "engine/test/suites/126-ps-7.suite",
               "conformance/pubsub-matrix.json"
             ],
             "conformance": [
@@ -2629,7 +2623,7 @@
               "functions_starts_eventarc_and_tasks_on_dedicated_ports"
             ],
             "integration": [
-              "engine/native/functions/femu_eventarc.c",
+              "engine/test/suites/75-eventarc.suite",
               "tools/sdk-smoke/functions.mjs"
             ],
             "conformance": []
@@ -2694,7 +2688,7 @@
               "functions_starts_eventarc_and_tasks_on_dedicated_ports"
             ],
             "integration": [
-              "engine/native/functions/femu_functions.c",
+              "engine/test/suites/90-functions-live-e2e.suite",
               "tools/sdk-smoke/functions.mjs"
             ],
             "conformance": []
@@ -2817,8 +2811,7 @@
               "failed_hosting_startup_never_publishes_readiness"
             ],
             "integration": [
-              "engine/native/hosting/femu_hosting.c",
-              "engine/native/hosting/femu_hosting_config.c",
+              "engine/test/suites/95-hosting.suite",
               "conformance/src/hosting/run.mjs"
             ],
             "conformance": []

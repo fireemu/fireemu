@@ -299,7 +299,9 @@
   "AUTH-RULES-1": {
     "notes": [
       "request.auth from verified ID tokens on every Firestore surface; Bearer owner bypasses",
-      "the compatibility profile decides how much verification a caller's token must survive: under firebase the unsigned mock tokens the official emulators admit are admitted too (an unknown sub, an exp nobody reads), so @firebase/rules-unit-testing works unchanged; under strict the issuer, audience, virtual-clock expiry, subject and revocation are all checked",
+      "after normal verification fails, Firestore, Storage and Realtime Database Rules can accept unsigned mock ID tokens through auth.allowUnsignedIdTokens. This fallback defaults to true in both profiles and false under productionExact. An explicit setting wins",
+      "the emulator profile accepts unsigned tokens with the required claims. The strict fallback requires the SDK createMockUserToken shape with three segments, the exact header bytes {\"alg\":\"none\",\"type\":\"JWT\"}, an empty signature, a subject and the routed project as audience. The fallback does not check exp",
+      "disabling the fallback still permits fireemu-issued unsigned ID tokens that pass normal verification. Set auth.idTokenSigning to session-rsa to reject all unsigned ID tokens",
       "two checks stay on in both profiles, and spec/compatibility/contract.json records them as deliberate divergences of the emulator profile: the audience must name the routed Firestore resource project or Storage bucket project, and a token that claims to be signed must verify against the session key",
       "a valid bare Storage bucket routed through the default session binds emulator-profile mock tokens to that bucket's project namespace without changing object ownership, tenancy, App Check, fault injection or resumable-upload routing, and without registering a session"
     ],

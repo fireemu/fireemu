@@ -30,6 +30,17 @@ def manifest(root, name):
 
 
 def references(value, field=None):
+    if field == "integration":
+        allowed = ("engine/test/suites/", "conformance/", "tools/sdk-smoke/",
+                   "tools/runner-python/tests/", "ui/e2e/")
+        if not isinstance(value, list) or not value:
+            raise ValueError(f"{CONTRACT}: expected integration test paths")
+        for ref in value:
+            if (not isinstance(ref, str) or not ref.startswith(allowed) or ".." in Path(ref).parts
+                    or (ref.startswith("engine/") and not ref.endswith(".suite"))):
+                raise ValueError(f"{CONTRACT}: invalid integration test path {ref!r}")
+            yield ref.split("#")[0]
+        return
     if isinstance(value, dict):
         for key, child in value.items():
             yield from references(child, key)
@@ -37,7 +48,7 @@ def references(value, field=None):
         for child in value:
             yield from references(child, field)
     elif isinstance(value, str):
-        if field in ("integration", "scopedDocuments", "path", "file") and "://" not in value:
+        if field in ("scopedDocuments", "path", "file") and "://" not in value:
             yield value.split("#")[0]
         # Ignore upstream URLs, API routes and conformance scenario IDs.
         prose = re.sub(r"https?://\S+", "", value)
@@ -86,9 +97,16 @@ def check(root):
 
     start, idle = medians("fireemu")
     official_start, official_idle = medians("official")
+    ratio = f'{data["headline"]["startupMs"]["ratioMedian"]:.2f}×'
+    peak = data["headline"]["peakMemoryMiB"]
+    peaks = f'| {peak["officialMedian"]:,.2f} MiB | {peak["fireemuMedian"]:,.2f} MiB |'
+    sizes = f'| {data["official"]["jarBytes"] / 2**20:,.2f} MiB | {data["fireemu"]["binaryBytes"] / 2**20:,.2f} MiB |'
     require(WHY, "| Startup and idle", f"| {official_start} until SDK-ready, {official_idle} idle",
-            f"| Fireemu `{version}` (`{commit}`, `{profile}`): {start}, {idle}")
-    require(PERFORMANCE, "| Startup until SDK-ready", f"| {official_start} | {start} |")
+            f"| Fireemu `{version}` (`{commit}`, `{profile}`): {start} ({ratio} faster), {idle} idle")
+    require(PERFORMANCE, "| Startup until SDK-ready", f"| {official_start} | {start} | {ratio} faster |")
+    for name in (WHY, PERFORMANCE):
+        require(name, "| Peak memory during trial", peaks)
+        require(name, "| Binary size", sizes)
     require(PERFORMANCE, "| Idle memory", f"| {official_idle} | {idle} |")
 
 

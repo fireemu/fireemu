@@ -11,15 +11,18 @@ La Firebase Local Emulator Suite es la herramienta oficial de Google. Cubre más
 
 ## Comparación con la Local Emulator Suite
 
-| Aspecto | Local Emulator Suite (`firebase-tools` 15.28.2) | Fireemu |
+| Aspecto | Local Emulator Suite (`firebase-tools` 16.0.1) | Fireemu |
 |---|---|---|
 | Mantenido por | Google | El proyecto Fireemu |
-| Productos | Firestore, Realtime Database, Authentication, Cloud Storage, Functions, Pub/Sub, Eventarc, Cloud Tasks, Hosting, App Hosting, Data Connect, Extensions | Firestore, Authentication, Cloud Storage, Functions, Pub/Sub, Eventarc, Cloud Tasks, Realtime Database y Hosting (ambos parciales), App Check. App Hosting y Data Connect aún no son compatibles, y Extensions no está previsto ([estado](../../#supported-products)) |
+| Productos | Firestore, Realtime Database, Authentication, Cloud Storage, Functions, Pub/Sub, Eventarc, Cloud Tasks, Hosting, App Hosting, Data Connect, Extensions | Firestore, Authentication, Cloud Storage, Functions, Pub/Sub, Eventarc, Cloud Tasks, Realtime Database y Hosting (ambos parciales), App Check y Remote Config. App Hosting y Data Connect aún no son compatibles, y Extensions no está previsto ([estado](../../#supported-products)) |
 | Runtime | Los emuladores de Firestore y de Realtime Database se ejecutan como procesos Java (`java -jar`) junto a la CLI de Node.js | Un único binario nativo, instalado e iniciado mediante el paquete npm (Node.js 20 o posterior) |
-| Arranque y memoria, solo Firestore | 3043 ms hasta que el SDK puede usar Firestore; 390 MiB de memoria en reposo (PSS) | Perfil `emulator`: 140 ms; 11 MiB. Una ejecución `standard` en el commit `f3b942c` en un runner Linux de GitHub Actions, JDK 21.0.8, cinco pares medidos ([condiciones](../../compatibility/performance/)) |
+| Arranque y memoria, solo Firestore | 2264,69 ms hasta que el SDK está listo, 389,54 MiB en reposo (PSS) | Fireemu `1.8.0` (`3eb31fa5b`, `strict`) 99,29 ms, 19,01 MiB. Arranque 23,48 veces más rápido. Medianas de seis pares de pruebas en cada uno de los tres runners de Linux ([condiciones](../../compatibility/performance/)) |
+| Pico de memoria durante la prueba (cgroup) | 879,12 MiB | 74,06 MiB |
+| Tamaño (solo el JAR de Firestore y el binario estático de `linux-x64`) | 133,42 MiB | 7,98 MiB |
 | Una consulta cuyo índice compuesto no está definido | La consulta se ejecuta | Perfil `strict` (el predeterminado): `FAILED_PRECONDITION` con el enlace a la consola, como responde producción; con `firestore.missingIndexes = "report"` la consulta se ejecuta y se informa del índice que falta. Perfil `emulator`: la consulta se ejecuta, como en la Local Emulator Suite |
 | Autenticación multifactor TOTP | El emulador de Authentication acepta segundos factores de teléfono (SMS); los demás tipos de factor se responden con `MFA provider not supported!` | Ambos perfiles: TOTP y SMS, mediante la configuración de MFA del proyecto |
 | App Check | No hay emulador de App Check | Ambos perfiles: intercambio de debug tokens, y aplicación forzada para Authentication, Firestore, Storage y funciones callable; sin proveedores de atestación ([detalles](../../products/app-check/)) |
+| Remote Config | No se incluye en la suite | Publicación local de plantillas, historial de versiones, reversión, obtención mediante el SDK y actualizaciones en tiempo real |
 
 Hay más diferencias que cambian el resultado de una prueba, con la respuesta de producción junto a cada una, en las [tablas de compatibilidad](../../compatibility/#fireemu-el-emulador-oficial-y-producción).
 
