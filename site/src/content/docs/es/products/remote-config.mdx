@@ -1,0 +1,40 @@
+---
+title: Remote Config
+description: Prueba plantillas de cliente y servidor, consultas condicionales y actualizaciones en tiempo real en local.
+---
+
+Prueba plantillas de cliente y servidor, consultas condicionales y actualizaciones en tiempo real en local.
+
+## Gestionar plantillas
+
+Usa el token Bearer del puerto de control para leer, validar y publicar plantillas de cliente y servidor, listar versiones y restaurar versiones anteriores. Envía el ETag actual en `If-Match` al actualizar.
+
+Desde v1.8.0, añade esta configuración a `firebase.json` para cargar una plantilla de cliente al arrancar. Usa una ruta relativa sin `..`. El restablecimiento recupera la versión 1. Ninguna de estas operaciones activa Functions.
+
+```json title="firebase.json"
+{ "remoteconfig": { "template": "remoteconfig.template.json" } }
+```
+
+```json title="remoteconfig.template.json"
+{ "parameters": { "welcome": { "defaultValue": { "value": "Hello" } } } }
+```
+
+## Obtener y activar valores
+
+Para cada parámetro, `:fetch` elige la primera condición de la plantilla que se cumple y define un valor para ese parámetro. Además de las señales personalizadas y los porcentajes con semilla, v1.8.0 admite las siguientes expresiones.
+
+- `device.country`, `device.language`
+- `app.id`, `app.version`, `app.build`
+- `dateTime`, `true`, `false`, `.matches` (RE2)
+
+Las expresiones no admitidas se evalúan como falsas y generan un único aviso en stderr. `:streamFetchInvalidations` comunica los nuevos números de versión. El SDK vuelve a obtener los valores. Actívalos antes de usarlos.
+
+## Activar Functions
+
+Publicar o restaurar una plantilla de cliente activa `functions.remoteConfig.onUpdate` (v1) y `onConfigUpdated` (v2). Las validaciones sin publicación, las escrituras rechazadas y las publicaciones de servidor no generan eventos.
+
+## Límites del SDK
+
+Antes de cargar el SDK web, asigna el origen del puerto de control a `window.FIREBASE_REMOTE_CONFIG_URL_BASE`. Las pruebas deben proporcionar las respuestas de Firebase Installations. El ETag de la consulta, la asignación por porcentaje y la codificación de transporte pueden diferir de producción.
+
+[Detalles de la API y ejemplos del SDK](https://github.com/fireemu/fireemu/blob/main/docs/remote-config.md)

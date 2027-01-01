@@ -110,6 +110,7 @@ export default defineConfig({
 						{ label: 'Pub/Sub and Eventarc', slug: 'products/pubsub-eventarc' },
 						{ label: 'Realtime Database', slug: 'products/realtime-database' },
 						{ label: 'Firebase Hosting', slug: 'products/hosting' },
+						{ label: 'Remote Config', slug: 'products/remote-config' },
 						{ label: 'App Check', slug: 'products/app-check' },
 					],
 				},

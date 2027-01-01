@@ -1,0 +1,40 @@
+---
+title: Remote Config
+description: クライアントとサーバーのテンプレート、条件付き取得、リアルタイム更新をローカルでテストします。
+---
+
+クライアントとサーバーのテンプレート、条件付き取得、リアルタイム更新をローカルでテストします。
+
+## テンプレートの管理
+
+制御用リスナーにBearerトークンを渡すと、クライアントとサーバーのテンプレートを読み取り、検証、公開できます。バージョン一覧の取得とロールバックも可能です。更新時は`If-Match`に現在のETagを指定します。
+
+v1.8.0以降は`firebase.json`に次の設定を加えると、起動時にクライアントテンプレートを読み込みます。`..`を含まない相対パスを指定します。リセットするとバージョン1に戻ります。どちらの操作でもFunctionsは起動しません。
+
+```json title="firebase.json"
+{ "remoteconfig": { "template": "remoteconfig.template.json" } }
+```
+
+```json title="remoteconfig.template.json"
+{ "parameters": { "welcome": { "defaultValue": { "value": "Hello" } } } }
+```
+
+## 値の取得と有効化
+
+`:fetch`はパラメータごとに、値が定義された条件をテンプレートの順に調べ、最初に一致した値を返します。カスタムシグナルとシード付きの割合指定に加え、v1.8.0から次の式も使えます。
+
+- `device.country`, `device.language`
+- `app.id`, `app.version`, `app.build`
+- `dateTime`, `true`, `false`, `.matches` (RE2)
+
+未対応の式は偽と評価され、標準エラーに一度だけ警告が出ます。`:streamFetchInvalidations`で新しいバージョン番号を受け取るとSDKが再取得します。アプリで使うには値を有効化します。
+
+## Functionsの起動
+
+クライアントテンプレートを公開またはロールバックすると、`functions.remoteConfig.onUpdate`（v1）と`onConfigUpdated`（v2）が起動します。検証のみの場合、書き込みが拒否された場合、サーバーテンプレートの公開時にはイベントは発生しません。
+
+## SDKの制約
+
+Web SDKの読み込み前に`window.FIREBASE_REMOTE_CONFIG_URL_BASE`に制御用リスナーのオリジンを指定します。SDKテストではFirebase Installationsの応答を別途用意してください。取得時のETag、割合による割り当て、転送時のエンコードは本番と異なる場合があります。
+
+[APIの詳細とSDKの使用例](https://github.com/fireemu/fireemu/blob/main/docs/remote-config.md)

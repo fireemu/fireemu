@@ -1,0 +1,40 @@
+---
+title: Remote Config
+description: 클라이언트 및 서버 템플릿, 조건별 값 가져오기, 실시간 업데이트를 로컬에서 테스트합니다.
+---
+
+클라이언트 및 서버 템플릿, 조건별 값 가져오기, 실시간 업데이트를 로컬에서 테스트합니다.
+
+## 템플릿 관리
+
+제어 포트의 Bearer 토큰으로 클라이언트 및 서버 템플릿을 읽고 검증하고 게시할 수 있습니다. 버전 목록 조회와 롤백도 지원합니다. 수정할 때는 `If-Match`에 현재 ETag를 지정하세요.
+
+v1.8.0부터 `firebase.json`에 다음 설정을 추가하면 시작할 때 클라이언트 템플릿을 불러옵니다. `..`이 없는 상대 경로를 사용하세요. 초기화하면 버전 1로 돌아갑니다. 두 작업 모두 Functions를 호출하지 않습니다.
+
+```json title="firebase.json"
+{ "remoteconfig": { "template": "remoteconfig.template.json" } }
+```
+
+```json title="remoteconfig.template.json"
+{ "parameters": { "welcome": { "defaultValue": { "value": "Hello" } } } }
+```
+
+## 값 가져오기 및 활성화
+
+`:fetch`는 각 매개변수에 대해 템플릿 순서대로 조건을 확인하고 값이 지정된 첫 번째 일치 조건을 선택합니다. v1.8.0에서는 맞춤 신호와 시드 기반 비율 할당 외에 다음 표현식도 지원합니다.
+
+- `device.country`, `device.language`
+- `app.id`, `app.version`, `app.build`
+- `dateTime`, `true`, `false`, `.matches` (RE2)
+
+지원하지 않는 표현식은 거짓으로 처리하고 표준 오류에 한 번만 경고를 출력합니다. `:streamFetchInvalidations`가 새 버전 번호를 알리면 SDK가 값을 다시 가져옵니다. 사용하려면 값을 활성화하세요.
+
+## Functions 호출
+
+클라이언트 템플릿을 게시하거나 롤백하면 `functions.remoteConfig.onUpdate`(v1)와 `onConfigUpdated`(v2)가 호출됩니다. 검증만 하거나 쓰기가 거부되거나 서버 템플릿을 게시하면 이벤트가 발생하지 않습니다.
+
+## SDK 제약 사항
+
+Web SDK를 불러오기 전에 `window.FIREBASE_REMOTE_CONFIG_URL_BASE`를 제어 포트의 오리진으로 설정하세요. SDK 테스트에서는 Firebase Installations 응답을 직접 제공해야 합니다. 가져오기 ETag, 비율 할당 및 전송 인코딩은 프로덕션과 다를 수 있습니다.
+
+[API 세부 정보 및 SDK 예제](https://github.com/fireemu/fireemu/blob/main/docs/remote-config.md)

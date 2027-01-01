@@ -1,0 +1,40 @@
+---
+title: Remote Config
+description: Test client and server templates, conditional fetches and real-time updates locally.
+---
+
+Test client and server templates, conditional fetches and real-time updates locally.
+
+## Manage templates
+
+Use the control listener with its bearer token to read, validate, publish, list versions and roll back client and server templates. Use the current ETag in `If-Match` to protect later writes.
+
+Since v1.8.0, add this to `firebase.json` to load a client template at startup. Use a relative path without `..`. Reset restores version 1. Neither loading nor resetting triggers Functions.
+
+```json title="firebase.json"
+{ "remoteconfig": { "template": "remoteconfig.template.json" } }
+```
+
+```json title="remoteconfig.template.json"
+{ "parameters": { "welcome": { "defaultValue": { "value": "Hello" } } } }
+```
+
+## Fetch and activate
+
+For each parameter, `:fetch` uses the first matching condition with a value in template order. Alongside custom signals and seeded percentages, v1.8.0 supports the following expressions.
+
+- `device.country`, `device.language`
+- `app.id`, `app.version`, `app.build`
+- `dateTime`, `true`, `false`, `.matches` (RE2)
+
+Unsupported expressions evaluate to false and produce a one-time warning on stderr. `:streamFetchInvalidations` reports newer version numbers. The SDK fetches again. Activate the values to use them.
+
+## Trigger Functions
+
+Publishing or rolling back a client template triggers `functions.remoteConfig.onUpdate` (v1) and `onConfigUpdated` (v2). Validation, rejected writes and server publishes send no event.
+
+## SDK limits
+
+Set `window.FIREBASE_REMOTE_CONFIG_URL_BASE` to the control origin before loading the Web SDK. Supply Firebase Installations responses in SDK tests. Fetch ETags, percentage assignments and transport encoding can differ from production.
+
+[API details and SDK examples](https://github.com/fireemu/fireemu/blob/main/docs/remote-config.md)

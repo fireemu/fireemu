@@ -123,7 +123,7 @@
 	"landing.service.hosting.covers": "静的ファイル、リダイレクト、リライト、ヘッダー、クリーンURL、ローカライズ。",
 	"landing.service.hosting.limit": "記録済みケースを本番と照合済みです（公式エミュレータとの互換性は主張していません）。",
 	"landing.service.remoteconfig.name": "Firebase Remote Config",
-	"landing.service.remoteconfig.covers": "クライアントとサーバーのテンプレート管理、Web・Android・Apple SDKで記録済みの取得、有効化、リアルタイム更新。",
+	"landing.service.remoteconfig.covers": "クライアントとサーバーのテンプレート管理、Web・Android・Apple SDKで記録済みの取得、有効化、リアルタイム更新。起動時にremoteconfig.templateを読み込み、:fetchで条件を評価します。",
 	"landing.service.remoteconfig.limit": "ローカルのSDKテストでは、Firebase Installationsの応答をテスト側で用意します。",
 	"landing.service.appcheck.name": "Firebase App Check",
 	"landing.service.appcheck.covers": "デバッグトークンの交換と、Authentication、Firestore、Storage、callable functionsに対する設定可能な強制。",
