@@ -117,7 +117,7 @@ mkdir -p "$(dirname "$out")"
 if [[ ! $binary -ef $out ]]; then cp "$binary" "$out"; fi
 if [[ $platform != win32-* ]]; then chmod 0755 "$out"; fi
 case "$platform" in
-  darwin-*) strip "$out" ;;
-  win32-*) "$("$cc" -print-prog-name=strip)" --strip-all --no-insert-timestamp "$out" ;;
+  darwin-*) /usr/bin/strip "$out" ;;
+  win32-*) "$("$cc" -print-prog-name=strip)" --strip-all --preserve-dates "$out" ;;
   linux-*) strip --strip-all "$out" ;;
 esac
