@@ -333,6 +333,12 @@
         "FEMU_SCALAR_SCANS"
       ]
     },
+    "first_authority_end16_neon": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_first_authority_end16",
+      "target": "arm64-apple-macos14"
+    },
     "first_cr_or_lf16_neon": {
       "kind": "header",
       "header": "native/runtime/femu_simd_scan.h",
@@ -344,6 +350,15 @@
       "header": "native/runtime/femu_simd_scan.h",
       "fn": "femu_simd_first_cr_or_lf16",
       "target": "x86_64-apple-macos14"
+    },
+    "first_authority_end16_scalar": {
+      "kind": "header",
+      "header": "native/runtime/femu_simd_scan.h",
+      "fn": "femu_simd_first_authority_end16",
+      "target": "arm64-apple-macos14",
+      "defines": [
+        "FEMU_SCALAR_SCANS"
+      ]
     },
     "first_cr_or_lf16_scalar": {
       "kind": "header",
@@ -820,6 +835,19 @@
       },
       "b": {
         "build": "any_json_ascii_special16_sse2"
+      },
+      "bytes": 16,
+      "expect": "Equal (checked)"
+    },
+    {
+      "name": "first_authority_end16 neon=scalar",
+      "mode": "checked",
+      "fuel": 256,
+      "a": {
+        "build": "first_authority_end16_neon"
+      },
+      "b": {
+        "build": "first_authority_end16_scalar"
       },
       "bytes": 16,
       "expect": "Equal (checked)"
