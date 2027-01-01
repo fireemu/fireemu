@@ -10,7 +10,7 @@ void *memchr(const void *bytes, int value, size_t count) {
   return NULL;
 }
 
-#include "../../native/io/femu_server.c"
+#include "../../native/io/femu_server_routes.c"
 
 uint8_t nondet_uint8_t(void);
 size_t nondet_size_t(void);
