@@ -5,7 +5,12 @@ on:
     paths:
       - 'verification/**'
       - 'engine/verification/**'
-      - 'engine/scripts/verify-tla.sh'
+      - 'engine/native/**'
+      - 'engine/tools/**'
+      - 'engine/proof/**'
+      - 'engine/test/**'
+      - 'engine/Makefile'
+      - 'engine/scripts/**'
       - 'scripts/verify-formal-specs.sh'
       - 'tools/ci/verify-lean-corpus.py'
       - '.github/workflows/formal-verification.yml'
@@ -21,6 +26,148 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  hygiene:
+    name: Proof hygiene and registries
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - name: Check proof coverage and registries
+        run: |
+          python3 -B engine/scripts/check-proved-c.py
+          python3 -B engine/scripts/test-verify-pal.py
+          python3 -B engine/scripts/check-cbmc-sources.py
+          sh engine/scripts/verify-cbmc.sh --check-registry
+      - uses: actions/checkout@v4.4.0
+        with:
+          repository: microsoft/pict
+          ref: d529bb1535b725c8f29704f183b23dd344895d02 # v3.7.4
+          path: .pict
+          persist-credentials: false
+      - name: Verify PICT tables
+        run: |
+          make -C .pict -j2 pict
+          export PATH="$PWD/.pict:$PATH"
+          export PICT_CHECK_EXE="$PWD/engine/scripts/pict-check.mjs"
+          sh engine/scripts/verify-pict.sh
+
+  cbmc:
+    name: CBMC (${{ matrix.shard }}/4)
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install CBMC and solvers
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEB: ubuntu-24.04-cbmc-6.11.0-Linux.deb
+          SHA256: b3721aa541038384d7801ea3aeabbcddc3e8845ac8f1cbff637cf8dec7481ac8
+        run: |
+          set -euo pipefail
+          gh release download cbmc-6.11.0 -R diffblue/cbmc -p "$DEB"
+          echo "$SHA256  $DEB" | sha256sum -c -
+          sudo apt-get update
+          sudo apt-get install -y "./$DEB" z3 cadical clang
+      - uses: actions/cache@v6.1.0
+        with:
+          path: engine/build/cbmc-cache
+          key: cbmc-6.11.0-${{ matrix.shard }}-of-4-${{ github.sha }}
+          restore-keys: cbmc-6.11.0-${{ matrix.shard }}-of-4-
+      - name: Verify CBMC harnesses
+        working-directory: engine
+        env:
+          FEMU_MODEL_CHECKER: cbmc
+          FEMU_VERIFY_SHARD: ${{ matrix.shard }}/4
+          FEMU_VERIFY_JOBS: "2"
+        run: sh scripts/verify-cbmc.sh
+
+  pal:
+    name: PAL (${{ matrix.shard }}/8)
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    env:
+      PAL_REV: 067e98f7e75be8b36d87c8f6da446d3264ea7ec8
+      PAL_ROOT: ${{ github.workspace }}/.pal
+      FSTAR_VERSION: v2026.11.15
+    steps:
+      - uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4.4.0
+        with:
+          repository: FStarLang/pal
+          ref: ${{ env.PAL_REV }}
+          path: .pal
+          persist-credentials: false
+      - uses: actions/cache@v6.1.0
+        id: fstar
+        with:
+          path: ~/.local/fstar
+          key: fstar-linux-x64-${{ env.FSTAR_VERSION }}
+      - name: Install F* with bundled Z3
+        if: steps.fstar.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA256: 375b811af042d36c38641995799c4d4146a521b1db4014efc9d018c713e5177b
+        run: |
+          set -euo pipefail
+          asset="fstar-$FSTAR_VERSION-Linux-x86_64.tar.gz"
+          gh release download "$FSTAR_VERSION" -R FStarLang/FStar -p "$asset"
+          echo "$SHA256  $asset" | sha256sum -c -
+          mkdir -p ~/.local/fstar
+          tar -xzf "$asset" --strip-components=1 -C ~/.local/fstar
+      - name: Install matching LLVM and Clang
+        run: |
+          set -euo pipefail
+          source /etc/os-release
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /usr/share/keyrings/llvm.asc >/dev/null
+          echo "deb [signed-by=/usr/share/keyrings/llvm.asc] https://apt.llvm.org/$VERSION_CODENAME/ llvm-toolchain-$VERSION_CODENAME-22 main" | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update
+          sudo apt-get install -y clang-22 llvm-22-dev libclang-22-dev libclang-cpp22-dev
+          echo /usr/lib/llvm-22/bin >> "$GITHUB_PATH"
+          echo "$HOME/.local/fstar/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache@v6.1.0
+        id: pal
+        with:
+          path: .pal/target/release/pal
+          key: pal-${{ runner.os }}-llvm22-${{ env.PAL_REV }}
+      - name: Build PAL
+        if: steps.pal.outputs.cache-hit != 'true'
+        working-directory: .pal
+        run: cargo build --release --locked
+      - uses: actions/cache@v6.1.0
+        with:
+          path: engine/build/pal-proof
+          key: pal-proof-${{ env.FSTAR_VERSION }}-${{ env.PAL_REV }}-${{ matrix.shard }}-of-8-${{ github.sha }}
+          restore-keys: pal-proof-${{ env.FSTAR_VERSION }}-${{ env.PAL_REV }}-${{ matrix.shard }}-of-8-
+      # The hygiene job skips the two cases that need a real F* installation.
+      - name: Test PAL dependency checks with F*
+        if: matrix.shard == 1
+        run: python3 -B engine/scripts/test-verify-pal.py
+      - name: Verify PAL kernels
+        working-directory: engine
+        env:
+          FEMU_VERIFY_SHARD: ${{ matrix.shard }}/8
+          FEMU_VERIFY_JOBS: "3"
+          # femu_functions_runtime.c includes femu_spawn.h from native/os.
+          CPATH: ${{ github.workspace }}/engine/native/os
+          PAL_EXE: ${{ env.PAL_ROOT }}/target/release/pal
+        run: |
+          fstar.exe --version
+          sh scripts/verify-pal.sh
+
   # verification/tla holds five specifications, which the first shard checks. engine/verification/tla holds the models of
   # the C engine; every shard checks its part of the registry in engine/scripts/verify-tla.sh.
   tla:
