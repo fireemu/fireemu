@@ -1,3 +1,4 @@
+#include "femu_pool_asset_rules.h"
 #include "femu_firebase_json.h"
 #include "femu_firestore_admin.h"
 /* The shared server scaffolding later products build on: product ports (`femu_product_port.h`), the WebSocket codec
@@ -1001,6 +1002,21 @@ static FEMU_TEST_NOINLINE void test_server_infra_config_limits(void) {
   femu_server_config_t cfg;
   femu_server_t srv;
 
+  /* Exercise the decision boundaries independently of socket and zlib failures. */
+  CHECK(femu_pool_can_extend(false, 0, 1));
+  CHECK(!femu_pool_can_extend(false, 1, 1));
+  CHECK(!femu_pool_can_extend(true, 0, 1));
+  CHECK(femu_pool_cursor(1, 2) == 1);
+  CHECK(femu_pool_cursor(2, 2) == 0);
+  CHECK(femu_pool_cursor(3, 2) == 0);
+  CHECK(femu_listen_counted(true, false));
+  CHECK(!femu_listen_counted(false, false));
+  CHECK(!femu_listen_counted(true, true));
+  CHECK(femu_asset_complete(true, 42, 42));
+  CHECK(!femu_asset_complete(false, 42, 42));
+  CHECK(!femu_asset_complete(true, 41, 42));
+  CHECK(!femu_asset_complete(true, 43, 42));
+
   /* Defaults: the shared ports keep FEMU_SERVER_MAX_CONNS and FEMU_H2_MAX_CONCURRENT_STREAMS. */
   si_config(&cfg, NULL);
   CHECK(femu_server_init(&srv, &cfg));
@@ -1009,8 +1025,9 @@ static FEMU_TEST_NOINLINE void test_server_infra_config_limits(void) {
   for (size_t i = 0U; i < FEMU_SERVER_MAX_PRODUCT_PORTS; i++) {
     CHECK(srv.product_listen_fd[i] == -1 && srv.bound_product_port[i] == 0U);
   }
-  /* Free slots hold no descriptor (not 0, which is the process's standard input). */
-  for (size_t i = 0U; i < srv.max_conns; i++) CHECK(srv.conns[i].fd == -1 && !srv.conns[i].active);
+  /* Untouched calloc slots own no descriptor, even when their fd field is zero. */
+  CHECK(srv.conn_high_water == 0U && srv.active_h2_listen_count == 0U);
+  for (size_t i = 0U; i < srv.max_conns; i++) CHECK(srv.conns[i].fd == 0 && !srv.conns[i].active);
   femu_server_destroy(&srv);
   CHECK(srv.conns == NULL && srv.max_conns == 0U);
   femu_server_destroy(&srv); /* twice is harmless */
@@ -1087,6 +1104,17 @@ static FEMU_TEST_NOINLINE void test_server_infra_config_limits(void) {
   cfg.h2_max_concurrent_streams = 0U;
   CHECK(femu_server_init(&srv, &cfg));
   CHECK(srv.max_conns == 3U && srv.h2_max_streams == FEMU_H2_MAX_CONCURRENT_STREAMS);
+  /* A stale stream in the very last slot must be ended, without visiting a fourth slot. */
+  for (size_t i = 0; i < srv.max_conns; ++i) {
+    clients[i] = m7_connect_loopback(srv.bound_firestore_port);
+    for (int j = 0; j < 20 && srv.conn_high_water <= i; ++j) (void)femu_server_step(&srv, 5);
+    CHECK(srv.conn_high_water == i + 1U);
+  }
+  srv.conns[2].rc_stream_active = true;
+  srv.conns[2].rc_stream_gen = srv.remote_generation + 1U;
+  femu_server_notify_rc_streams(&srv);
+  CHECK(!srv.conns[2].rc_stream_active);
+  for (size_t i = 0; i < srv.max_conns; ++i) close(clients[i]);
   femu_server_destroy(&srv);
 
   /* A product port without ops or without a request handler, or past a bound, is refused before anything starts. */

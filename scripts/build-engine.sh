@@ -33,7 +33,8 @@ if [[ -z $platform ]]; then
   esac
   platform=$os-$arch
 fi
-flags="-std=c11 -O3 -ffp-contract=off -Wall -Wextra -Werror -g0 -ffile-prefix-map=$engine=/src"
+unwind="-fno-asynchronous-unwind-tables -fno-unwind-tables"
+flags="$unwind -std=c11 -O3 -ffp-contract=off -Wall -Wextra -Werror -g0 -ffile-prefix-map=$engine=/src"
 [[ $version =~ ^[0-9A-Za-z.+-]*$ && $ref =~ ^[0-9A-Za-z._/+-]*$ ]] || fail "invalid version or schema ref"
 if [[ $version ]]; then flags+=" -DFEMU_VERSION=\\\"$version\\\""; fi
 if [[ $ref ]]; then flags+=" -DFEMU_SCHEMA_REF=\\\"$ref\\\""; fi
@@ -55,7 +56,7 @@ build_zlib() (
   echo "9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23  $archive" | sha256sum -c -
   tar -xzf "$archive" --strip-components=1
   sources=(adler32 crc32 deflate infback inffast inflate inftrees trees zutil compress uncompr gzclose gzlib gzread gzwrite)
-  "$cc" -O2 -g0 -DHAVE_UNISTD_H -DHAVE_STDARG_H "-ffile-prefix-map=$zlib=/zlib" -c "${sources[@]/%/.c}"
+  "$cc" $unwind -ffunction-sections -fdata-sections -O2 -g0 -DHAVE_UNISTD_H -DHAVE_STDARG_H "-ffile-prefix-map=$zlib=/zlib" -c "${sources[@]/%/.c}"
   rm -f libz.a
   ar rcsD libz.a "${sources[@]/%/.o}"
 )
@@ -71,7 +72,7 @@ build_mimalloc() (
   echo "c588f4c202a6e009258125f163b4964a435aa2c9abc0f158de2a7c8d2682e684  $archive" | sha256sum -c -
   tar -xzf "$archive" --strip-components=1
   rm -f mimalloc.o
-  "$cc" -O3 -g0 -DNDEBUG -DMI_LIBC_MUSL=1 -DMI_MALLOC_OVERRIDE=1 -DMI_USE_ENVIRON=0 -fno-builtin-malloc -pthread -Iinclude "-ffile-prefix-map=$mimalloc=/mimalloc" "-fdebug-prefix-map=$mimalloc=/mimalloc" -c src/static.c -o mimalloc.o
+  "$cc" $unwind -ffunction-sections -fdata-sections -O3 -g0 -DNDEBUG -DMI_NO_THP=1 -DMI_DEFAULT_ALLOW_THP=1 -DMI_LIBC_MUSL=1 -DMI_MALLOC_OVERRIDE=1 -DMI_USE_ENVIRON=0 -fno-builtin-malloc -pthread -Iinclude "-ffile-prefix-map=$mimalloc=/mimalloc" "-fdebug-prefix-map=$mimalloc=/mimalloc" -c src/static.c -o mimalloc.o
 )
 
 target=build/femu_cli
@@ -99,7 +100,7 @@ case "$platform" in
     [[ $("$cc" -dumpmachine) == x86_64*mingw* ]] || fail "MinGW64 required"
     build_zlib
     target+=.exe
-    args=("WIN_CC=$cc" "WIN_ZLIB_CPPFLAGS=-I$zlib" "WIN_ZLIB_LIBS=$zlib/libz.a" WIN_LDFLAGS=-static) ;;
+    args=("WIN_CC=$cc" "WIN_ZLIB_CPPFLAGS=-I$zlib" "WIN_ZLIB_LIBS=$zlib/libz.a" "WIN_LDFLAGS=-static -Wl,--no-insert-timestamp") ;;
   *) fail "unsupported platform $platform" ;;
 esac
 # Always recompile because make does not track changes to command-line defines.
@@ -115,3 +116,8 @@ fi
 mkdir -p "$(dirname "$out")"
 if [[ ! $binary -ef $out ]]; then cp "$binary" "$out"; fi
 if [[ $platform != win32-* ]]; then chmod 0755 "$out"; fi
+case "$platform" in
+  darwin-*) strip "$out" ;;
+  win32-*) "$("$cc" -print-prog-name=strip)" --strip-all --no-insert-timestamp "$out" ;;
+  linux-*) strip --strip-all "$out" ;;
+esac

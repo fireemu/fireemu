@@ -4,6 +4,7 @@
  * channel's response until the hub completes it. */
 
 #include "femu_wc_resume_policy.h"
+#include "femu_pool_asset_rules.h"
 #include "femu_fs_webchannel_scan.h"
 
 /* Only the resume slot policy is registered for PAL translation. */
@@ -189,9 +190,9 @@ bool femu_fs_webchannel_resume_pending(femu_server_t *srv) {
    * Round-robin selection prevents a busy slot from monopolizing the budget. */
   wc_resume_ref_t ready[WC_RESUME_BUDGET];
   size_t count = 0U;
-  for (size_t scanned = 0U; scanned < srv->max_conns && count < WC_RESUME_BUDGET; scanned++) {
-    size_t at = st->resume_cursor;
-    st->resume_cursor = femu_wc_resume_next_slot(at, srv->max_conns);
+  for (size_t scanned = 0U; scanned < srv->conn_high_water && count < WC_RESUME_BUDGET; scanned++) {
+    size_t at = femu_pool_cursor(st->resume_cursor, srv->conn_high_water);
+    st->resume_cursor = femu_wc_resume_next_slot(at, srv->conn_high_water);
     const femu_conn_t *c = &srv->conns[at];
     if (femu_wc_can_resume(c->active, c->wc_resume_pending, c->paused_reentrant)) ready[count++] = (wc_resume_ref_t){at, c->gen, c->wc_resume_serial};
   }
@@ -745,7 +746,7 @@ int femu_fs_webchannel_poll_timeout(femu_server_t *srv, int timeout_ms) {
   uint32_t work = femu_wc_poll_work(timeout_ms, st->pending_resumes, st->pending_discards);
   if (work == FEMU_WC_POLL_IDLE) return timeout_ms;
   uint64_t now_ms = work == FEMU_WC_POLL_TIMED ? monotonic_ms() : 0U;
-  for (size_t i = 0U; i < srv->max_conns; i++) {
+  for (size_t i = 0U; i < srv->conn_high_water; i++) {
     const femu_conn_t *c = &srv->conns[i];
     if (femu_wc_can_resume(c->active, c->wc_resume_pending, c->paused_reentrant)) return 0;
     if (!c->active || c->wc_discard_remaining == 0U) continue;
@@ -778,7 +779,7 @@ void femu_fs_webchannel_tick(femu_server_t *srv) {
   if (st == NULL) return;
   uint64_t now_ms = monotonic_ms();
   if (st->pending_discards > 0U) {
-    for (size_t i = 0U; i < srv->max_conns; i++) {
+    for (size_t i = 0U; i < srv->conn_high_water; i++) {
       femu_conn_t *c = &srv->conns[i];
       if (femu_wc_discard_due(c->active, c->wc_discard_remaining, c->wc_discard_deadline_ms, now_ms)) discard_expired(srv, st, c);
     }

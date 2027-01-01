@@ -9213,6 +9213,7 @@ static FEMU_TEST_NOINLINE void test_m5_e2e_tx_agg_vector_grpc_streaming(void) {
 
   /* Simulate a blocking hook borrowing the Listen connection during a nested commit. */
   femu_conn_t *borrowed = NULL;
+  CHECK(srv.active_h2_listen_count == 1U);
   for (size_t ci = 0; ci < srv.conn_high_water; ci++) {
     femu_conn_t *candidate = &srv.conns[ci];
     for (size_t si = 0; si < candidate->h2_stream_slots; si++) {
@@ -9352,9 +9353,11 @@ static FEMU_TEST_NOINLINE void test_m5_e2e_tx_agg_vector_grpc_streaming(void) {
   femu_server_close_conn(&srv, disconnecting);
   femu_server_pump_reentrant_once(&srv, 0);
   CHECK(disconnecting->active && disconnecting->close_deferred && pending->listen_state);
+  CHECK(srv.active_h2_listen_count == 2U);
   disconnecting->paused_reentrant = false;
   for (unsigned i = 0; i < 10 && disconnecting->active; i++) (void)femu_server_step(&srv, 10);
   CHECK(!disconnecting->active);
+  CHECK(srv.active_h2_listen_count == 1U);
   m5_h2_pump_collect(listen_fd, &srv, l_rx, &l_rx_len, sizeof(l_rx), 1U, 2U, false, &lcol);
   CHECK(!lcol.got_end_stream && lcol.grpc_msg_count == 2U && lcol.data_concat[5] == 0x1AU); /* field 3: DocumentChange */
 
@@ -9384,6 +9387,7 @@ static FEMU_TEST_NOINLINE void test_m5_e2e_tx_agg_vector_grpc_streaming(void) {
   borrowed->paused_reentrant = false;
   m5_h2_pump_collect(listen_fd, &srv, l_rx, &l_rx_len, sizeof(l_rx), 1U, 0U, true, &lcol);
   CHECK(lcol.got_end_stream && lcol.grpc_status == FEMU_GRPC_ABORTED);
+  CHECK(srv.active_h2_listen_count == 0U);
 
   /* Also verify `Listen` rejects `findNearest` targets without closing stream 3 */
   m5_h2_open_grpc_stream(listen_fd, &srv, 3U, "/google.firestore.v1.Firestore/Listen", NULL);
@@ -22195,6 +22199,19 @@ static void test_m7_bundled_tzdb_is_host_independent(void) {
   CHECK(femu_tzdb_zone_count() == 598U);
   CHECK(femu_tzdb_zone_name(femu_tzdb_zone_count()) == NULL);
 
+  femu_sha256_ctx_t hash;
+  femu_sha256_init(&hash);
+  for (size_t i = 0; i < femu_tzdb_zone_count(); ++i) {
+    const uint8_t *data;
+    size_t length;
+    CHECK(femu_tzdb_lookup(femu_tzdb_zone_name(i), &data, &length));
+    femu_sha256_update(&hash, data, length);
+  }
+  uint8_t digest[32];
+  femu_sha256_final(&hash, digest);
+  static const uint8_t expected[] = {55, 255, 100, 20, 5, 199, 170, 164, 19, 106, 199, 20, 252, 165, 249, 41, 126, 250, 241, 163, 99, 86, 120, 140, 36, 105, 151, 106, 71, 53, 199, 55};
+  CHECK(memcmp(digest, expected, sizeof(digest)) == 0);
+
   /* Every bundled name parses as an IANA zone except `Factory`, and the index is strictly sorted. */
   for (size_t i = 0U; i < femu_tzdb_zone_count(); i++) {
     const char *name = femu_tzdb_zone_name(i);
@@ -29400,6 +29417,38 @@ static FEMU_TEST_NOINLINE void test_storage_port_live_listener(void) {
   femu_server_t srv;
   CHECK(femu_server_init(&srv, &cfg));
   CHECK(srv.bound_storage_port > 0U && srv.bound_storage_port != srv.bound_firestore_port);
+
+  /* Compare random close/first-free reuse sequences with a small slot model. */
+  CHECK(srv.conn_high_water == 0 && srv.conns[srv.max_conns - 1].fd == 0);
+  int peers[8] = {0};
+  uint32_t seed = 123;
+  for (unsigned step = 0; step < 128; ++step) {
+    seed = seed * 1664525U + 1013904223U;
+    size_t at = seed >> 29;
+    if (peers[at]) {
+      femu_server_close_conn(&srv, &srv.conns[at]);
+      close(peers[at]);
+      peers[at] = 0;
+      CHECK(srv.conns[at].fd == -1);
+    } else {
+      at = 0;
+      while (peers[at]) ++at;
+      peers[at] = m7_connect_loopback(srv.bound_storage_port);
+      for (int j = 0; j < 20 && !srv.conns[at].active; ++j) (void)femu_server_step(&srv, 1);
+    }
+    size_t high = 0;
+    for (size_t j = 0; j < 8; ++j) {
+      CHECK(srv.conns[j].active == (peers[j] != 0));
+      if (peers[j]) high = j + 1;
+    }
+    CHECK(srv.conn_high_water == high);
+  }
+  for (size_t j = 0; j < 8; ++j) {
+    if (!peers[j]) continue;
+    femu_server_close_conn(&srv, &srv.conns[j]);
+    close(peers[j]);
+  }
+  CHECK(srv.conn_high_water == 0);
 
   char ready[2048], want[96];
   FILE *fp = fopen(ready_path, "r");

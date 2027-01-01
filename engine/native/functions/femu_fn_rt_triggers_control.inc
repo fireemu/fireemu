@@ -2161,7 +2161,7 @@ bool femu_fn_runtime_reset_epoch_and_respawn(femu_fn_runtime_t *rt,
   femu_server_t *srv = rt->srv;
   bool drain_ok = true;
   if (srv->worker_bound_firestore_port && srv->worker_firestore_listen_fd >= 0) {
-    for (size_t i = 0U; i < srv->max_conns; ++i) {
+    for (size_t i = 0U; i < srv->conn_high_water; ++i) {
       femu_conn_t *conn = &srv->conns[i];
       if (conn->active && conn->worker_firestore) femu_server_close_conn(srv, conn);
     }
@@ -6211,7 +6211,7 @@ void femu_fn_runtime_destroy(femu_fn_runtime_t *rt) {
   rt_cb_trigger_batch_abort(rt);
   rt_abort_all_http_proxies(rt, false);
   if (rt->srv) {
-    for (size_t i = 0U; i < rt->srv->max_conns; i++) {
+    for (size_t i = 0U; i < rt->srv->conn_high_water; i++) {
       if (femu_fn_rt_conn_waits(rt->srv->conns[i].active, rt->srv->conns[i].paused_await_idle)) {
         free(rt->srv->conns[i].await_idle_projects);
         rt->srv->conns[i].await_idle_projects = NULL;

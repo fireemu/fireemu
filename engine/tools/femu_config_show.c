@@ -348,6 +348,10 @@ typedef struct {
   const char *choices[5];
 } ignored_setting_t;
 
+#ifndef FEMU_NO_ZLIB
+#include <zlib.h>
+#include "femu_pool_asset_rules.h"
+#endif
 #include "femu_config_assets.inc"
 
 static void show_ignored_settings(show_document_t view) {
@@ -1155,6 +1159,11 @@ static const char config_usage[] = "usage: fireemu config show [--config <path>]
 
 static int schema_command(int argc, char **argv) {
   const size_t len = sizeof(config_schema) - 1U;
+#ifndef FEMU_NO_ZLIB
+  uLongf size = sizeof(config_schema) - 1U;
+  int zstatus = uncompress((Bytef *)config_schema, &size, config_schema_z, sizeof(config_schema_z));
+  if (!femu_asset_complete(zstatus == Z_OK, size, sizeof(config_schema) - 1U)) return 1;
+#endif
   uint32_t args = cli_schema_args(argc, argc >= 4 && !strcmp(argv[3], "--out"));
   if (args == CLI_SCHEMA_STDOUT) {
 #ifdef SIGPIPE
@@ -1349,6 +1358,11 @@ static bool parse_inspection(int argc, char **argv, inspect_options_t *o) {
 }
 
 static bool print_manifest(femu_arena_t *arena, const femu_profile_t *profile) {
+#ifndef FEMU_NO_ZLIB
+  uLongf size = sizeof(manifest_prefix) - 1U;
+  int zstatus = uncompress((Bytef *)manifest_prefix, &size, manifest_prefix_z, sizeof(manifest_prefix_z));
+  if (!femu_asset_complete(zstatus == Z_OK, size, sizeof(manifest_prefix) - 1U)) return false;
+#endif
   femu_slice_t defaults;
   femu_json_val_t rows;
   if (!femu_profile_development_defaults_json(profile, arena, &defaults) ||

@@ -465,7 +465,9 @@ typedef struct femu_server {
   femu_arena_t scratch_arena;
   femu_arena_t product_reply_arena;
   bool product_reply_arena_busy;
+  /* Only active slots own an fd. Never inspect unused capacity beyond this prefix. */
   size_t conn_high_water;
+  size_t active_h2_listen_count;
   size_t inflight_h2_data_bytes;
   uint64_t listen_backlog_bytes;
 

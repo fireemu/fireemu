@@ -165,7 +165,7 @@ static void ds_row(const char *dir, size_t service, const char *host, bool fixed
   const char *target = service == DS_CONTROL ? "/health/ready" : "/";
   bool serves_ipv6 = have_ipv6 && (only_ipv6 || (dual && !taken));
   if (!only_ipv6) ds_get(srv, false, bound, target, v4, sizeof(v4));
-  else CHECK(ds_connect(false, bound) < 0);
+  else if (fixed) CHECK(ds_connect(false, bound) < 0);
   if (serves_ipv6) {
     ds_get(srv, true, bound, target, v6, sizeof(v6));
     if (dual) CHECK(!strcmp(v4, v6)); /* the same service answers both */
@@ -269,6 +269,8 @@ static FEMU_TEST_NOINLINE void test_localhost_dual_stack(void) {
     CHECK(which < DS_COUNT);
     bool taken = !strcmp(ipv6, "taken");
     if (!taken || have_ipv6) ds_row(dir, which, host, !strcmp(port, "fixed"), taken, have_ipv6);
+    /* An ephemeral ::1 port may belong to another process on IPv4. Check refusal on a port free on both. */
+    if (have_ipv6 && !strcmp(host, "ipv6") && strcmp(port, "fixed")) ds_row(dir, which, host, true, false, true);
     count++;
   }
   CHECK(count > 0U && fclose(rows) == 0);
