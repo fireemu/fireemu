@@ -18,27 +18,27 @@
 typedef femu_slice_t span;
 typedef femu_json_val_t json;
 typedef enum {
-  INVALID,
-  NIL,
-  BOOL,
-  INT,
-  LONG,
-  FLOAT,
-  DOUBLE,
-  BYTES,
-  STRING,
-  RECORD,
-  ENUM,
-  ARRAY,
-  MAP,
-  UNION,
-  UINT,
-  ULONG,
-  FIX32,
-  FIX64,
-  SFIX32,
-  SFIX64,
-  FIXED
+  PS_SC_INVALID,
+  PS_SC_NIL,
+  PS_SC_BOOL,
+  PS_SC_INT,
+  PS_SC_LONG,
+  PS_SC_FLOAT,
+  PS_SC_DOUBLE,
+  PS_SC_BYTES,
+  PS_SC_STRING,
+  PS_SC_RECORD,
+  PS_SC_ENUM,
+  PS_SC_ARRAY,
+  PS_SC_MAP,
+  PS_SC_UNION,
+  PS_SC_UINT,
+  PS_SC_ULONG,
+  PS_SC_FIX32,
+  PS_SC_FIX64,
+  PS_SC_SFIX32,
+  PS_SC_SFIX64,
+  PS_SC_FIXED
 } kind;
 /* A declaration owns its fields through child/next. References point back to declarations,
  * so recursive types never require expansion or individual frees. All spans belong to the schema arena. */
@@ -114,17 +114,17 @@ static kind primitive(span s, bool proto) {
                                    "bytes",  "string", "",        "",        "",         "",        "",
                                    "uint32", "uint64", "fixed32", "fixed64", "sfixed32", "sfixed64"};
   if (!s.len)
-    return INVALID;
+    return PS_SC_INVALID;
   if (proto && eq(s, "sint32"))
-    return INT;
+    return PS_SC_INT;
   if (proto && eq(s, "sint64"))
-    return LONG;
-  for (unsigned i = 1; i <= (proto ? SFIX64 : STRING); i++) {
+    return PS_SC_LONG;
+  for (unsigned i = 1; i <= (proto ? PS_SC_SFIX64 : PS_SC_STRING); i++) {
     const char *word = proto ? pb[i] : av[i];
     if (femu_ps_text_equals(s.ptr, s.len, (const uint8_t *)word, strlen(word)))
       return (kind)i;
   }
-  return INVALID;
+  return PS_SC_INVALID;
 }
 #define GET(v, key) femu_json_object_get(v, femu_slice_from_cstr(key))
 typedef struct {
@@ -144,13 +144,13 @@ static ps_node *avro(parser *p, const json *v, span scope) {
     return n;
   if (obj && (femu_ps_text_equals(type.ptr, type.len, (const uint8_t *)"array", 5) || eq(type, "map"))) {
     n->alias = type;
-    n->k = eq(type, "array") ? ARRAY : MAP;
-    n->child = avro(p, GET(v, n->k == ARRAY ? "items" : "values"), scope);
+    n->k = eq(type, "array") ? PS_SC_ARRAY : PS_SC_MAP;
+    n->child = avro(p, GET(v, n->k == PS_SC_ARRAY ? "items" : "values"), scope);
     return n->child ? n : NULL;
   }
   const json *items = v;
   if (v->kind == FEMU_JSON_ARRAY)
-    n->k = UNION;
+    n->k = PS_SC_UNION;
   else if (obj && (eq(type, "record") || eq(type, "enum") || eq(type, "fixed"))) {
     span name = str(GET(v, "name"));
     if (!dotted_ident(name)) return NULL;
@@ -165,8 +165,8 @@ static ps_node *avro(parser *p, const json *v, span scope) {
     scope = parent_name(name);
     if (!name.len || lookup(p->names, name, true))
       return NULL;
-    n->k = eq(type, "record") ? RECORD : eq(type, "fixed") ? FIXED : ENUM;
-    items = GET(v, n->k == RECORD ? "fields" : "symbols");
+    n->k = eq(type, "record") ? PS_SC_RECORD : eq(type, "fixed") ? PS_SC_FIXED : PS_SC_ENUM;
+    items = GET(v, n->k == PS_SC_RECORD ? "fields" : "symbols");
     ps_node *decl = node(p, n->k);
     if (!decl)
       return NULL;
@@ -175,7 +175,7 @@ static ps_node *avro(parser *p, const json *v, span scope) {
     decl->ref = n;
     decl->named = p->names;
     p->names = decl;
-    if (n->k == FIXED) {
+    if (n->k == PS_SC_FIXED) {
       const json *size = GET(v, "size");
       if (!size || size->kind != FEMU_JSON_INT64 || size->u.int64_val <= 0 || size->u.int64_val > INT32_MAX)
         return NULL;
@@ -192,24 +192,24 @@ static ps_node *avro(parser *p, const json *v, span scope) {
     n->k = d->k;
     return n;
   }
-  if (!items || items->kind != FEMU_JSON_ARRAY || (!items->u.array_val.count && n->k != RECORD))
+  if (!items || items->kind != FEMU_JSON_ARRAY || (!items->u.array_val.count && n->k != PS_SC_RECORD))
     return NULL;
   ps_node **tail = &n->child;
   for (size_t i = 0; i < items->u.array_val.count; i++) {
     const json *x = &items->u.array_val.items[i];
-    if (n->k == RECORD && x->kind != FEMU_JSON_OBJECT)
+    if (n->k == PS_SC_RECORD && x->kind != FEMU_JSON_OBJECT)
       return NULL;
-    ps_node *f = n->k == ENUM ? node(p, ENUM) : avro(p, n->k == RECORD ? GET(x, "type") : x, scope);
+    ps_node *f = n->k == PS_SC_ENUM ? node(p, PS_SC_ENUM) : avro(p, n->k == PS_SC_RECORD ? GET(x, "type") : x, scope);
     if (!f)
       return NULL;
-    if (n->k != UNION) {
-      f->name = str(n->k == ENUM ? x : GET(x, "name"));
+    if (n->k != PS_SC_UNION) {
+      f->name = str(n->k == PS_SC_ENUM ? x : GET(x, "name"));
       if (!ident(f->name) || lookup(n->child, f->name, false))
         return NULL;
       /* Defaults are reader hints. Pub/Sub still requires the field on the wire. */
-      f->required = n->k == RECORD;
+      f->required = n->k == PS_SC_RECORD;
     } else {
-      if (f->k == UNION)
+      if (f->k == PS_SC_UNION)
         return NULL;
       for (ps_node *a = n->child; a; a = a->next)
         if (a->k == f->k && femu_slice_eq(a->alias, f->alias))
@@ -357,7 +357,7 @@ static bool reservations(parser *p, ps_node **head, bool enumeration) {
   ps_node *previous = *head;
   int32_t limit = enumeration ? INT32_MAX : 536870911;
   do {
-    ps_node *r = node(p, INVALID);
+    ps_node *r = node(p, PS_SC_INVALID);
     if (!r) return false;
     span saved = p->input;
     span word = token(p);
@@ -429,10 +429,10 @@ static bool proto_field_type(parser *p, ps_node *n, ps_node *f, span group) {
     span key_type = token(p);
     if (!key_type.len || !femu_ps_filter_is_ident_start(key_type.ptr[0])) return false;
     kind key = primitive(key_type, true);
-    if (!(key == STRING || key == BOOL || key == INT || key == LONG || (key >= UINT && key <= SFIX64)) || !take(p, ","))
+    if (!(key == PS_SC_STRING || key == PS_SC_BOOL || key == PS_SC_INT || key == PS_SC_LONG || (key >= PS_SC_UINT && key <= PS_SC_SFIX64)) || !take(p, ","))
       return false;
-    ps_node *entry = node(p, RECORD), *key_field = node(p, key);
-    value = node(p, INVALID);
+    ps_node *entry = node(p, PS_SC_RECORD), *key_field = node(p, key);
+    value = node(p, PS_SC_INVALID);
     if (!entry || !key_field || !value)
       return false;
     entry->type_name = n->name;
@@ -444,7 +444,7 @@ static bool proto_field_type(parser *p, ps_node *n, ps_node *f, span group) {
     key_field->next = value;
     value->name = femu_slice_from_cstr("value");
     value->tag = 2;
-    f->k = RECORD;
+    f->k = PS_SC_RECORD;
     f->ref = entry;
     f->map = true;
   } else if (!group.len) {
@@ -491,14 +491,14 @@ static ps_node *proto_decl(parser *p, kind k, unsigned depth, span scope) {
       continue;
     }
     bool option = take(p, "option");
-    if (option && k == ENUM && take(p, "allow_alias")) {
+    if (option && k == PS_SC_ENUM && take(p, "allow_alias")) {
       if (!take(p, "=")) return NULL;
       allow_alias = take(p, "true");
       if ((!allow_alias && !take(p, "false")) || !take(p, ";")) return NULL;
       continue;
     }
     if (!option && !group.len && take(p, "reserved")) {
-      if (!reservations(p, &reserved, k == ENUM)) return NULL;
+      if (!reservations(p, &reserved, k == PS_SC_ENUM)) return NULL;
       continue;
     }
     if (option) {
@@ -506,15 +506,15 @@ static ps_node *proto_decl(parser *p, kind k, unsigned depth, span scope) {
         return NULL;
       continue;
     }
-    if (k == RECORD && !group.len && take(p, "oneof")) {
+    if (k == PS_SC_RECORD && !group.len && take(p, "oneof")) {
       group_start = tail;
       group = token(p);
       if (!ident(group) || !take(p, "{"))
         return NULL;
       continue;
     }
-    if (k == RECORD) {
-      kind nested = take(p, "message") ? RECORD : take(p, "enum") ? ENUM : INVALID;
+    if (k == PS_SC_RECORD) {
+      kind nested = take(p, "message") ? PS_SC_RECORD : take(p, "enum") ? PS_SC_ENUM : PS_SC_INVALID;
       if (nested) {
         if (group.len) return NULL;
         if (!proto_decl(p, nested, depth + 1, n->name))
@@ -522,10 +522,10 @@ static ps_node *proto_decl(parser *p, kind k, unsigned depth, span scope) {
         continue;
       }
     }
-    ps_node *f = node(p, INVALID);
+    ps_node *f = node(p, PS_SC_INVALID);
     if (!f)
       return NULL;
-    if (k == RECORD && !proto_field_type(p, n, f, group)) return NULL;
+    if (k == PS_SC_RECORD && !proto_field_type(p, n, f, group)) return NULL;
     f->name = token(p);
     if (!ident(f->name) || lookup(n->child, f->name, false) || !take(p, "="))
       return NULL;
@@ -533,9 +533,9 @@ static ps_node *proto_decl(parser *p, kind k, unsigned depth, span scope) {
     span num = token(p);
     if (!femu_ps_parse_i32(num.ptr, num.len, &id) || !field_options(p, f) || !take(p, ";"))
       return NULL;
-    if (k == RECORD && (id < 1 || id > 536870911 || (id >= 19000 && id <= 19999)))
+    if (k == PS_SC_RECORD && (id < 1 || id > 536870911 || (id >= 19000 && id <= 19999)))
       return NULL;
-    if (k == ENUM && p->proto3 && !n->child && id != 0)
+    if (k == PS_SC_ENUM && p->proto3 && !n->child && id != 0)
       return NULL;
     f->tag = (uint32_t)id;
     *tail = f;
@@ -549,7 +549,7 @@ static ps_node *proto_decl(parser *p, kind k, unsigned depth, span scope) {
       for (ps_node *a = n->child; a != f; a = a->next)
         if (a->tag == f->tag) return NULL;
   }
-  return k == ENUM && !n->child ? NULL : n;
+  return k == PS_SC_ENUM && !n->child ? NULL : n;
 }
 static ps_node *proto(parser *p) {
   if (take(p, "syntax")) {
@@ -575,17 +575,17 @@ static ps_node *proto(parser *p) {
       if (!proto_statement(p, true))
         return NULL;
     } else if (take(p, "enum")) {
-      if (!proto_decl(p, ENUM, 0, p->scope))
+      if (!proto_decl(p, PS_SC_ENUM, 0, p->scope))
         return NULL;
     } else if (take(p, "message")) {
       /* The last top-level message is the payload type. */
-      if (!(root = proto_decl(p, RECORD, 0, p->scope)))
+      if (!(root = proto_decl(p, PS_SC_RECORD, 0, p->scope)))
         return NULL;
     } else if (token(p).len)
       return NULL;
   }
   for (ps_node *d = p->names; d; d = d->named)
-    if (d->k == RECORD)
+    if (d->k == PS_SC_RECORD)
       for (ps_node *f = d->child; f; f = f->next) {
         if (!f->k) {
           f->ref = resolve_type(p, d->name.len ? d->name : d->type_name, f->type_name);
@@ -619,7 +619,7 @@ static ps_node *proto(parser *p) {
 }
 
 static bool numeric_value(kind k, const json *v, bool proto_json) {
-  if (k == FLOAT || k == DOUBLE) {
+  if (k == PS_SC_FLOAT || k == PS_SC_DOUBLE) {
     if (proto_json && v->kind == FEMU_JSON_STRING) {
       span text = str(v);
       if (eq(text, "NaN") || eq(text, "Infinity") || eq(text, "-Infinity")) return true;
@@ -631,17 +631,17 @@ static bool numeric_value(kind k, const json *v, bool proto_json) {
       json number;
       bool ok = femu_json_parse(text, &arena, &number) == FEMU_JSON_OK &&
                 (number.kind == FEMU_JSON_INT64 || number.kind == FEMU_JSON_UINT64 ||
-                 (number.kind == FEMU_JSON_DOUBLE && (k == DOUBLE ||
+                 (number.kind == FEMU_JSON_DOUBLE && (k == PS_SC_DOUBLE ||
                   (number.u.double_val >= -FLT_MAX && number.u.double_val <= FLT_MAX))));
       femu_arena_destroy(&arena);
       return ok;
     }
     return v->kind == FEMU_JSON_INT64 || v->kind == FEMU_JSON_UINT64 ||
            (v->kind == FEMU_JSON_DOUBLE &&
-            (!proto_json || k == DOUBLE || (v->u.double_val >= -FLT_MAX && v->u.double_val <= FLT_MAX)));
+            (!proto_json || k == PS_SC_DOUBLE || (v->u.double_val >= -FLT_MAX && v->u.double_val <= FLT_MAX)));
   }
-  bool positive = k == UINT || k == ULONG || k == FIX32 || k == FIX64;
-  bool narrow = k == INT || k == UINT || k == FIX32 || k == SFIX32;
+  bool positive = k == PS_SC_UINT || k == PS_SC_ULONG || k == PS_SC_FIX32 || k == PS_SC_FIX64;
+  bool narrow = k == PS_SC_INT || k == PS_SC_UINT || k == PS_SC_FIX32 || k == PS_SC_SFIX32;
   if (v->kind == FEMU_JSON_UINT64)
     return positive && !narrow;
   if (proto_json && v->kind == FEMU_JSON_STRING) {
@@ -724,8 +724,8 @@ static bool json_value(ps_node *n, const json *v, bool proto_json, unsigned dept
     for (size_t i = 0; i < v->u.object_val.count; i++) {
       span name = v->u.object_val.members[i].key;
       json text = {.kind = FEMU_JSON_STRING, .u.str_val = name};
-      if (key->k == BOOL ? !eq(name, "true") && !eq(name, "false")
-                         : key->k != STRING && !numeric_value(key->k, &text, true))
+      if (key->k == PS_SC_BOOL ? !eq(name, "true") && !eq(name, "false")
+                         : key->k != PS_SC_STRING && !numeric_value(key->k, &text, true))
         return false;
       if (!json_value(key->next, v->u.object_val.members[i].value, true, depth + 1, missing))
         return false;
@@ -736,23 +736,23 @@ static bool json_value(ps_node *n, const json *v, bool proto_json, unsigned dept
     n = n->ref;
   kind k = n->k;
   switch (k) {
-  case NIL:
+  case PS_SC_NIL:
     return v->kind == FEMU_JSON_NULL;
-  case BOOL:
+  case PS_SC_BOOL:
     return v->kind == FEMU_JSON_BOOL;
-  case STRING:
+  case PS_SC_STRING:
     return v->kind == FEMU_JSON_STRING;
-  case FIXED:
+  case PS_SC_FIXED:
     return fixed_json(n, v);
-  case BYTES: {
+  case PS_SC_BYTES: {
     size_t decoded;
     return v->kind == FEMU_JSON_STRING &&
            (!proto_json || femu_ea_base64_size(str(v).ptr, str(v).len, &decoded));
   }
-  case FLOAT:
-  case DOUBLE:
+  case PS_SC_FLOAT:
+  case PS_SC_DOUBLE:
     return numeric_value(k, v, proto_json);
-  case ENUM:
+  case PS_SC_ENUM:
     if (v->kind == FEMU_JSON_STRING)
       return lookup(n->child, str(v), false) != NULL;
     if (proto_json && v->kind == FEMU_JSON_INT64 && femu_ps_schema_int(v->u.int64_val, true, false))
@@ -760,12 +760,12 @@ static bool json_value(ps_node *n, const json *v, bool proto_json, unsigned dept
         if (femu_ps_pb_int32_from_varint(a->tag) == v->u.int64_val)
           return true;
     return false;
-  case UNION:
+  case PS_SC_UNION:
     /* Avro JSON wraps every non-null branch in a single-key object. */
     for (ps_node *a = n->child; a; a = a->next) {
-      if (a->k == NIL && v->kind == FEMU_JSON_NULL) return true;
+      if (a->k == PS_SC_NIL && v->kind == FEMU_JSON_NULL) return true;
       static const char *const names[] = {"", "", "boolean", "int", "long", "float", "double", "bytes", "string"};
-      span branch = a->k <= STRING ? femu_slice_from_cstr(names[a->k]) : a->alias;
+      span branch = a->k <= PS_SC_STRING ? femu_slice_from_cstr(names[a->k]) : a->alias;
       span short_name = branch;
       size_t prefix = femu_ps_schema_local(branch.ptr, branch.len);
       if (prefix) short_name = femu_slice_from_bytes(branch.ptr + prefix, branch.len - prefix);
@@ -776,21 +776,21 @@ static bool json_value(ps_node *n, const json *v, bool proto_json, unsigned dept
     if (v->kind == FEMU_JSON_UINT64 || (v->kind == FEMU_JSON_INT64 && v->u.int64_val >= 0))
       missing->reason = "Invalid data in message: JSON object with type number_unsigned does not match schema which expected object.";
     return false;
-  case ARRAY:
+  case PS_SC_ARRAY:
     if (v->kind != FEMU_JSON_ARRAY)
       return false;
     for (size_t i = 0; i < v->u.array_val.count; i++)
       if (!json_value(n->child, &v->u.array_val.items[i], proto_json, depth + 1, missing))
         return false;
     return true;
-  case MAP:
+  case PS_SC_MAP:
     if (v->kind != FEMU_JSON_OBJECT)
       return false;
     for (size_t i = 0; i < v->u.object_val.count; i++)
       if (!json_value(n->child, v->u.object_val.members[i].value, false, depth + 1, missing))
         return false;
     return true;
-  case RECORD:
+  case PS_SC_RECORD:
     return json_record(n, v, proto_json, depth, missing);
   default:
     return numeric_value(k, v, proto_json);
@@ -822,22 +822,22 @@ static bool av_binary(ps_node *n, span *s, unsigned depth, size_t *budget) {
   uint64_t u;
   span part;
   switch (n->k) {
-  case FIXED:
+  case PS_SC_FIXED:
     return consume(s, n->tag, &part);
-  case NIL:
+  case PS_SC_NIL:
     return true;
-  case BOOL:
+  case PS_SC_BOOL:
     return consume(s, 1, &part) && *part.ptr <= 1;
-  case FLOAT:
-  case DOUBLE:
-    return consume(s, n->k == FLOAT ? 4 : 8, &part);
-  case RECORD:
+  case PS_SC_FLOAT:
+  case PS_SC_DOUBLE:
+    return consume(s, n->k == PS_SC_FLOAT ? 4 : 8, &part);
+  case PS_SC_RECORD:
     for (ps_node *a = n->child; a; a = a->next)
       if (!av_binary(a, s, depth + 1, budget))
         return false;
     return true;
-  case MAP:
-  case ARRAY:
+  case PS_SC_MAP:
+  case PS_SC_ARRAY:
     while (varint(s, &u)) {
       int64_t count = femu_ps_schema_zigzag(u);
       if (!count)
@@ -850,8 +850,8 @@ static bool av_binary(ps_node *n, span *s, unsigned depth, size_t *budget) {
         block = &part;
       }
       while (count--) {
-        if (n->k == MAP) {
-          ps_node key = {.k = STRING};
+        if (n->k == PS_SC_MAP) {
+          ps_node key = {.k = PS_SC_STRING};
           if (!av_binary(&key, block, depth + 1, budget))
             return false;
         }
@@ -867,19 +867,19 @@ static bool av_binary(ps_node *n, span *s, unsigned depth, size_t *budget) {
   }
   if (!varint(s, &u))
     return false;
-  if (n->k == LONG || n->k == INT)
-    return femu_ps_schema_int(femu_ps_schema_zigzag(u), n->k == INT, false);
+  if (n->k == PS_SC_LONG || n->k == PS_SC_INT)
+    return femu_ps_schema_int(femu_ps_schema_zigzag(u), n->k == PS_SC_INT, false);
   if (u & 1)
     return false;
   u /= 2;
-  if (n->k == BYTES || n->k == STRING)
-    return consume(s, u, &part) && (n->k == BYTES || femu_utf8_validate(part.ptr, part.len));
+  if (n->k == PS_SC_BYTES || n->k == PS_SC_STRING)
+    return consume(s, u, &part) && (n->k == PS_SC_BYTES || femu_utf8_validate(part.ptr, part.len));
   ps_node *a = n->child;
   while (a && u) {
     a = a->next;
     u--;
   }
-  return a && (n->k == ENUM || av_binary(a, s, depth + 1, budget));
+  return a && (n->k == PS_SC_ENUM || av_binary(a, s, depth + 1, budget));
 }
 static bool pb_binary(ps_node *n, span s, unsigned depth, validation_error *missing) {
   if (depth > 64)
@@ -908,9 +908,9 @@ static bool pb_binary(ps_node *n, span s, unsigned depth, validation_error *miss
     }
     seen[idx / 8] |= 1U << (idx % 8);
     kind k = a->k;
-    unsigned wire = (k == STRING || k == BYTES || k == RECORD)   ? 2
-                    : (k == FLOAT || k == FIX32 || k == SFIX32)  ? 5
-                    : (k == DOUBLE || k == FIX64 || k == SFIX64) ? 1
+    unsigned wire = (k == PS_SC_STRING || k == PS_SC_BYTES || k == PS_SC_RECORD)   ? 2
+                    : (k == PS_SC_FLOAT || k == PS_SC_FIX32 || k == PS_SC_SFIX32)  ? 5
+                    : (k == PS_SC_DOUBLE || k == PS_SC_FIX64 || k == PS_SC_SFIX64) ? 1
                                                                  : 0;
     if (!femu_ps_schema_wire(wire, actual, a->repeated))
       return false;
@@ -918,9 +918,9 @@ static bool pb_binary(ps_node *n, span s, unsigned depth, validation_error *miss
     if (actual == 2) {
       if (!varint(&s, &u) || !consume(&s, u, &part))
         return false;
-      if (k == STRING && !femu_utf8_validate(part.ptr, part.len))
+      if (k == PS_SC_STRING && !femu_utf8_validate(part.ptr, part.len))
         return false;
-      if (k == RECORD && !pb_binary(a, part, depth + 1, missing))
+      if (k == PS_SC_RECORD && !pb_binary(a, part, depth + 1, missing))
         return false;
       if (wire == 0) {
         while (part.len)
