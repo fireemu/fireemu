@@ -50,13 +50,34 @@ femu_verify_init() {
       *) FEMU_REST_ARGS="${FEMU_REST_ARGS:+$FEMU_REST_ARGS }$arg" ;;
     esac
   done
+  # femu-shard-begin
+  # FEMU_VERIFY_SHARD=k/N selects registration positions k, k+N, ... (one-based).
+  shard_spec=${FEMU_VERIFY_SHARD-1/1}
+  FEMU_SHARD_INDEX=${shard_spec%%/*}
+  FEMU_SHARD_COUNT=${shard_spec#*/}
+  case "$FEMU_SHARD_INDEX/$FEMU_SHARD_COUNT" in
+    /*|*/|0*|*/0*|*[!0-9/]*|*/*/*) FEMU_SHARD_INDEX= ;;
+  esac
+  if [ "$shard_spec" != "$FEMU_SHARD_INDEX/$FEMU_SHARD_COUNT" ] ||
+     ! [ "$FEMU_SHARD_INDEX" -le "$FEMU_SHARD_COUNT" ] 2>/dev/null; then
+    echo "FEMU_VERIFY_SHARD must be k/N with 1 <= k <= N" >&2
+    exit 2
+  fi
+  FEMU_POSITION=0
+  # femu-shard-end
   FEMU_JOBS=$(femu_detect_jobs)
   mkdir -p "$FEMU_CACHE_DIR"
   FEMU_SCRATCH=$(mktemp -d "${FEMU_CACHE_DIR}/run.XXXXXX")
   # Include the verification scripts themselves (caller and this library) in the cache key so logic/flag fixes
   # invalidate stale CACHED stamps. Exclude `# femu-registry-begin`..`# femu-registry-end` since each entry's key
   # already includes its own args and inputs (adding/removing an entry preserves other stamps).
-  FEMU_SCRIPT_ID=$({ sed '/^# femu-registry-begin/,/^# femu-registry-end/d' "$0"; cat scripts/verify-lib.sh; } | femu_sha256_stdin)
+  # femu-shard-begin
+  # Selection changes only which proofs run. Preserve existing per-proof stamps.
+  femu_library_id_input() {
+    sed '/^  # femu-shard-begin$/,/^  # femu-shard-end$/d; s/femu_library_id_input;/cat scripts\/verify-lib.sh;/' scripts/verify-lib.sh
+  }
+  # femu-shard-end
+  FEMU_SCRIPT_ID=$({ sed '/^# femu-registry-begin/,/^# femu-registry-end/d' "$0"; femu_library_id_input; } | femu_sha256_stdin)
   trap 'femu_cleanup' EXIT
   trap 'femu_cleanup; exit 130' INT
   trap 'femu_cleanup; exit 143' TERM
@@ -167,6 +188,12 @@ femu_wait_any() {
 }
 
 femu_schedule() {
+  # femu-shard-begin
+  FEMU_POSITION=$((FEMU_POSITION + 1))
+  if [ "$(((FEMU_POSITION - 1) % FEMU_SHARD_COUNT + 1))" -ne "$FEMU_SHARD_INDEX" ]; then
+    return 0
+  fi
+  # femu-shard-end
   FEMU_JOB_COUNT=$((FEMU_JOB_COUNT + 1))
   while [ "$FEMU_ACTIVE" -ge "$FEMU_JOBS" ]; do
     femu_wait_any
@@ -198,5 +225,11 @@ femu_finish() {
     echo "[$FEMU_LAYER] verification FAILED." >&2
     exit 1
   fi
+  # femu-shard-begin
+  # Callers may report totals for the entire registry, including skipped jobs.
+  if [ "$FEMU_SHARD_COUNT" -gt 1 ]; then
+    set -- "[$FEMU_LAYER] shard $FEMU_SHARD_INDEX/$FEMU_SHARD_COUNT verified $FEMU_JOB_COUNT of $FEMU_POSITION jobs"
+  fi
+  # femu-shard-end
   echo "$1 (jobs=${FEMU_JOBS}, $(($(date +%s) - FEMU_T_START))s)"
 }
