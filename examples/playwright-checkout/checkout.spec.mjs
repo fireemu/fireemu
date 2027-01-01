@@ -1,17 +1,23 @@
+import http from 'node:http';
 import { test as base, expect } from '@playwright/test';
 import { createFireemuFixtures } from 'fireemu/playwright';
 import { build } from 'esbuild';
 
 async function checkout(page) {
   const bundle = await build({ entryPoints: ['checkout.js'], bundle: true, write: false });
-  await page.route('http://127.0.0.1:4173/', route => route.fulfill({
-    contentType: 'text/html',
-    body: '<button>Checkout</button><output></output>',
-  }));
-  await page.goto('http://127.0.0.1:4173/');
-  await page.addScriptTag({ content: bundle.outputFiles[0].text });
-  await page.getByRole('button', { name: 'Checkout' }).click();
-  await expect(page.locator('output')).toHaveText('submitted');
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end('<!doctype html><button>Checkout</button><output></output>');
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    await page.goto(`http://127.0.0.1:${server.address().port}/`);
+    await page.addScriptTag({ content: bundle.outputFiles[0].text });
+    await page.getByRole('button', { name: 'Checkout' }).click();
+    await expect(page.locator('output')).toHaveText('submitted');
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
 }
 
 const test = base.extend(createFireemuFixtures({ services: ['auth', 'firestore'] }));
