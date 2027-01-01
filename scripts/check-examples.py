@@ -81,7 +81,7 @@ def check(folder):
                     files.append(str(path.relative_to(folder)))
         for name in sorted(set(files)):
             text = check_file(folder, name)
-            if name.endswith(".json"):
+            if Path(name).name == "package.json":
                 package = json.loads(text)
                 for command in package.get("scripts", {}).values():
                     for arg in shlex.split(command):
