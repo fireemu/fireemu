@@ -3,6 +3,7 @@
 import base64
 import csv
 import json
+from itertools import product
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -107,15 +108,20 @@ def rewind(binary, reset_first):
                                       "/v1/sessions" + path, json.dumps(body), token=ready["controlToken"])
             assert status == 200, (status, data)
 
-        def commit(database):
-            write = {"update": {"name": database + "/documents/items/a", "fields": {}},
+        def commit(database, revision="1"):
+            # A no-op Set preserves updateTime. Force a change even when the clock is frozen.
+            write = {"update": {"name": database + "/documents/items/a",
+                                "fields": {"revision": {"integerValue": revision}}},
                      "updateTransforms": [{"fieldPath": "ts", "setToServerValue": "REQUEST_TIME"}]}
             status, _, data = request(host, "POST", "/v1/" + database + "/documents:commit",
                                       json.dumps({"writes": [write]}))
             assert status == 200, data
             result = json.loads(data)["writeResults"][0]
-            assert instant(result["transformResults"][0]["timestampValue"]) == instant(result["updateTime"]), result
-            return instant(result["updateTime"])
+            # REQUEST_TIME has millisecond precision even as commit versions advance by microseconds.
+            updated = instant(result["updateTime"])
+            assert instant(result["transformResults"][0]["timestampValue"]) == updated.replace(
+                microsecond=updated.microsecond // 1000 * 1000), result
+            return updated
 
         named = "projects/demo-rewind/databases/(default)"
         control("", name="named", project="demo-rewind")
@@ -135,7 +141,7 @@ def rewind(binary, reset_first):
             status, _, data = request(host, "POST", "/v1/" + database + "/documents:batchGet",
                                       json.dumps({"documents": [database + "/documents/items/a"]}))
             assert status == 200 and instant(json.loads(data)[0]["readTime"]) == instant(STAMP), data
-            assert commit(database) == instant(STAMP) + timedelta(microseconds=1), database
+            assert commit(database, "2") == instant(STAMP) + timedelta(microseconds=1), database
 
 
 if __name__ == "__main__":
@@ -145,6 +151,11 @@ if __name__ == "__main__":
         rewind(Path(sys.argv[1]).resolve(), reset_first)
     table = Path(__file__).resolve().parents[2] / "verification/pict/fs-webchannel-replace.tsv"
     with table.open() as stream:
-        for case in csv.DictReader(stream, delimiter="\t"):
-            print(case, flush=True)
-            exercise(Path(sys.argv[1]).resolve(), case["Profile"], case["Operation"], case["Token"], case["Target"])
+        cases = [(row["Profile"], row["Operation"], row["Token"], row["Target"])
+                 for row in csv.DictReader(stream, delimiter="\t")]
+    # Run the seeded cases first and retain the original exhaustive coverage.
+    combinations = product(("strict", "emulator"), ("reset", "restore", "clear"),
+                           ("valid", "tampered"), ("document", "query"))
+    for case in dict.fromkeys([*cases, *combinations]):
+        print(case, flush=True)
+        exercise(Path(sys.argv[1]).resolve(), *case)

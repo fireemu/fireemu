@@ -235,6 +235,26 @@ def sessions_inherit_database_rules(binary, profile):
         d.session(path="/w1/reset")
         protected(d, world)
 
+    with daemon(binary, profile, {"database.rules.json": DENY}, only="database,firestore") as d:
+        assert d.rtdb("PUT", "/.settings/rules.json", main, OPEN, "owner")[0] == 200
+        d.create()
+        # Capture a runtime binding before the first data write. Its text distinguishes
+        # restoration from simply dropping the override and falling back to DENY.
+        settings = "/.settings/rules.json"
+        saved = {"rules": {".read": True, ".write": False}}
+        assert d.rtdb("PUT", settings, world, saved, "owner")[0] == 200
+        d.session(path="/w1/snapshots", body={"name": "rulesOnly"})
+        for operations in itertools.product(("reset", "snapshots/rulesOnly:restore"), repeat=2):
+            for operation in operations:
+                assert d.rtdb("PUT", settings, world, OPEN, "owner")[0] == 200
+                assert d.rtdb("PUT", "/items/a.json", world, 1)[0] == 200
+                d.session(path="/w1/" + operation)
+                expected = DENY if operation == "reset" else saved
+                assert d.rtdb("GET", settings, world, token="owner") == (200, expected)
+                assert d.rtdb("PUT", "/items/a.json", world, 2)[0] == 401
+                assert d.rtdb("GET", "/items/a.json", world)[0] == (401 if operation == "reset" else 200)
+                assert d.rtdb("PUT", "/items/a.json", main, 3)[0] == 200
+
     # An instance that `firebase.json` binds to its own file keeps that file.
     with daemon(binary, profile, {"deny.json": DENY, "open.json": OPEN}, only="database,firestore",
                 database=[{"instance": main, "rules": "deny.json"}, {"instance": world, "rules": "open.json"}]) as d:

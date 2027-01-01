@@ -47,27 +47,36 @@ static inline bool femu_rc_decimal_micro(_array const uint8_t *s, size_t len, _o
   uint64_t scale = 1000000ULL;
   bool point = false;
   size_t i = 0U;
+  while (i < len && !point)
+    _invariant(i <= len && len <= s._length && *out == 0)
+    _invariant((_specint)fraction + scale <= 1000000)
+    _invariant(FEMU_RC_DECIMAL_ALL == FEMU_RC_DECIMAL_REST)
+    _invariant(whole <= 18446744073699ULL)
+    _decreases(len - i)
+  {
+    uint8_t c = s[i];
+    point = c == 46U;
+    if (!point && !FEMU_RC_DIGIT(c)) return false;
+    uint8_t digit = point ? 0U : (uint8_t)(c - 48U);
+    uint64_t next;
+    bool fits = femu_rc_whole(whole, digit, true, &next);
+    if (!point && !fits) return false;
+    whole = point ? whole : next;
+    i++;
+  }
   while (i < len)
     _invariant(i <= len && len <= s._length && *out == 0)
     _invariant((_specint)fraction + scale <= 1000000)
     _invariant(FEMU_RC_DECIMAL_ALL == FEMU_RC_DECIMAL_REST)
+    _invariant(point || i == len)
+    _invariant(whole <= 18446744073699ULL)
     _decreases(len - i)
   {
     uint8_t c = s[i];
-    if (!point && c == 46U) point = true;
-    else {
-      if (!FEMU_RC_DIGIT(c)) return false;
-      uint8_t digit = (uint8_t)(c - 48U);
-      if (point) {
-        uint64_t next;
-        fraction = femu_rc_fraction(fraction, scale, digit, &next);
-        scale = next;
-      } else {
-        uint64_t next;
-        if (!femu_rc_whole(whole, digit, true, &next)) return false;
-        whole = next;
-      }
-    }
+    if (!FEMU_RC_DIGIT(c)) return false;
+    uint64_t next;
+    fraction = femu_rc_fraction(fraction, scale, (uint8_t)(c - 48U), &next);
+    scale = next;
     i++;
   }
   return femu_rc_scaled(whole, fraction, out);

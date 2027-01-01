@@ -152,17 +152,13 @@ static inline bool femu_rc_groups(_array const uint8_t *s, size_t lo, size_t hi,
     _decreases(hi - i)
   {
     uint8_t c = s[i];
-    if (regex && c == 92U && hi - i > 1U) i++;
-    else if (close != 0U) {
-      if (c == close) close = 0U;
-    } else if (regex && c == 91U) close = 93U;
-    else if (!regex && (c == 34U || c == 39U)) close = c;
-    else if (c == 40U) depth++;
-    else if (c == 41U) {
-      if (depth == 0U) return false;
-      depth--;
-    }
-    i++;
+    if (close == 0U && c == 41U && depth == 0U) return false;
+    if (close == 0U && c == 40U) depth++;
+    if (close == 0U && c == 41U) depth--;
+    bool escape = regex && c == 92U && hi - i > 1U;
+    close = escape ? close : close != 0U ? (c == close ? 0U : close) :
+            regex && c == 91U ? 93U : !regex && (c == 34U || c == 39U) ? c : 0U;
+    i += escape ? 2U : 1U;
   }
   return close == 0U && depth == 0U;
 }

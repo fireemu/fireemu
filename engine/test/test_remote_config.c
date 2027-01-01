@@ -1,5 +1,7 @@
 #include "femu_remote_config.h"
 #include "femu_rc_fields.h"
+#include "femu_rc_lex.h"
+#include "femu_rc_validation.h"
 #include "femu_rc_template.h"
 #include <zlib.h>
 
@@ -824,6 +826,30 @@ static void rc_description_limits(femu_server_t *srv) {
 }
 
 static FEMU_TEST_NOINLINE void test_remote_config_targets(void) {
+  static const struct { const char *text; bool regex, valid; } groups[] = {
+    {"a", false, true}, {"'", true, true}, {"'", false, false},
+    {"", false, true}, {"(())", true, true}, {")(", false, false}, {"(()", false, false},
+    {"'('", false, true}, {"\" ) \"", false, true}, {"'(", false, false}, {"\"(", true, false},
+    {"[)]", true, true}, {"[)]", false, false}, {"[", true, false}, {"[\\]]", true, true},
+    {"\\(", true, true}, {"\\(", false, false}, {"\\()", true, false}, {"\\", true, true},
+    {"(\\))", true, true}, {"'\"('", false, true}, {"[\\]", true, false}
+  };
+  for (size_t i = 0; i < sizeof(groups) / sizeof(groups[0]); i++) {
+    const uint8_t *s = (const uint8_t *)groups[i].text;
+    CHECK(femu_rc_groups(s, 0U, strlen(groups[i].text), groups[i].regex) == groups[i].valid);
+  }
+  static const struct { const char *text; bool valid; uint64_t value; } decimals[] = {
+    {"0", true, 0}, {"90", true, 90000000}, {".09", true, 90000}, {"9.", true, 9000000},
+    {"12.3456789", true, 12345678}, {"1..", false, 0}, {"1.2x", false, 0}, {"x", false, 0},
+    {"18446744073709.551615", false, 0}, {"18446744073709.551616", false, 0},
+    {"18446744073710", false, 0}, {"18446744073699.000001", true, 18446744073699000001ULL}
+  };
+  for (size_t i = 0; i < sizeof(decimals) / sizeof(decimals[0]); i++) {
+    uint64_t value = 1U;
+    const char *s = decimals[i].text;
+    CHECK(femu_rc_decimal_micro((const uint8_t *)s, strlen(s), &value) == decimals[i].valid);
+    CHECK(value == decimals[i].value);
+  }
   /* A slice need not end at a NUL. Digits beyond its boundary cannot complete the fraction. */
   const uint8_t number[] = {'1', '.', '2', '5'};
   CHECK(femu_rc_number_end(number, 1U) == 1U);
