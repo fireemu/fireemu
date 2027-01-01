@@ -3053,6 +3053,7 @@ static int cmd_up(int argc, char **argv) {
   owned->database_count = startup->database_count;
   free(owned->firebase_json);
   owned->firebase_json = NULL;
+  cfg.logging_host = NULL;
   /* Queue the banner before publishing readiness. A captured stream may still be draining. */
   int ready_error = cfg.ready_file != NULL && *cfg.ready_file ? femu_server_publish_ready(&srv, cfg.ready_file) : 0;
   if (ready_error) fprintf(stderr, "error: ready file: %s (os error %d)\n", strerror(ready_error), ready_error);

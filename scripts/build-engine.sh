@@ -105,7 +105,10 @@ esac
 # Always recompile because make does not track changes to command-line defines.
 make -C "$engine" -B -j "$jobs" "$target" FEMU_RELEASE_CLI=1 "OBJ_ROOT=build/obj/$platform" "CFLAGS=$flags" "${args[@]}"
 binary=$engine/$target
-symbols=$(nm "$binary")
+nm_tool=nm
+if [[ $platform == win32-x64 ]] && command -v x86_64-w64-mingw32-nm >/dev/null; then nm_tool=x86_64-w64-mingw32-nm; fi
+symbols=$("$nm_tool" "$binary")
+[[ $symbols == *main* ]] || fail "expected symbols missing before strip"
 [[ $symbols != *cmd_diff_btree* && $symbols != *femu_ps_diff_main* ]] || fail "internal CLI command linked"
 unset symbols
 if [[ $platform == linux-* ]]; then

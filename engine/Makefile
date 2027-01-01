@@ -212,12 +212,7 @@ CLI_OBJS := $(patsubst %.c,$(OBJ_ROOT)/cli/%.o,$(CLI_SRCS))
 # crypto, JSON, codec, rules, Realtime Database and Pub/Sub delivery files stay at the level of CFLAGS. So does femu_eventarc_port.c, for
 # which GCC 12 gives a format-truncation warning at -Os that it does not give at -O3. One file per line.
 COLD_SRCS := tools/femu_cli.c
-COLD_SRCS += native/services/femu_fs_pipeline.c
-COLD_SRCS += native/services/femu_fs_json_syntax.c
 COLD_SRCS += native/json/femu_google_json.c
-COLD_SRCS += native/json/femu_json_esf.c
-COLD_SRCS += native/crypto/femu_pwhash.c
-COLD_SRCS += native/pubsub/femu_ps_schema.c
 COLD_SRCS += native/rtdb/femu_rtdb_rules_parse.c
 COLD_SRCS += native/rtdb/femu_rtdb_rules_check.c
 COLD_SRCS += tools/femu_cli_exec.c
@@ -602,10 +597,12 @@ test-asan: test-python-runner
 	ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 sh scripts/run-suites.sh ./build/test_main_asan
 
 TSAN_OBJ_ROOT := build/obj/tsan-$(notdir $(firstword $(SAN_CC)))
+TSAN_CLI_OBJ_ROOT := $(TSAN_OBJ_ROOT)$(if $(filter release,$(CLI_MODE)),-release)
 TSAN_OBJS := $(patsubst %.c,$(TSAN_OBJ_ROOT)/%.o,$(LIB_SRCS) test/test_main.c test/test_tu_pubsub.c test/test_tu_rtdb.c test/test_tu_cov.c test/test_hosting.c test/test_functions_python.c test/test_eventarc.c)
-TSAN_CLI_OBJS := $(patsubst %.c,$(TSAN_OBJ_ROOT)/cli/%.o,$(CLI_SRCS))
+TSAN_CLI_OBJS := $(patsubst %.c,$(TSAN_CLI_OBJ_ROOT)/cli/%.o,$(CLI_SRCS))
+TSAN_CLI_MODE_STAMP := build/.femu_cli_tsan.mode
 
-$(TSAN_OBJ_ROOT)/cli/%.o: %.c
+$(TSAN_CLI_OBJ_ROOT)/cli/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(SAN_CC) $(TSAN_CFLAGS) $(CPPFLAGS) -MMD -MP -c $< -o $@
 
@@ -619,7 +616,14 @@ build/test_main_tsan: $(TSAN_OBJS)
 	@mkdir -p build
 	$(SAN_CC) $(TSAN_CFLAGS) $(TSAN_OBJS) $(LDFLAGS) $(LDLIBS) $(SAN_LDLIBS) -o build/test_main_tsan
 
-build/femu_cli_tsan: $(TSAN_CLI_OBJS)
+.PHONY: $(TSAN_CLI_MODE_STAMP).check
+$(TSAN_CLI_MODE_STAMP).check:
+	@mkdir -p build
+	@if [ "$$(cat $(TSAN_CLI_MODE_STAMP) 2>/dev/null)" != "$(CLI_MODE)" ]; then printf '%s\n' "$(CLI_MODE)" > $(TSAN_CLI_MODE_STAMP); fi
+
+$(TSAN_CLI_MODE_STAMP): $(TSAN_CLI_MODE_STAMP).check
+
+build/femu_cli_tsan: $(TSAN_CLI_OBJS) $(TSAN_CLI_MODE_STAMP)
 	@mkdir -p build
 	$(SAN_CC) $(TSAN_CFLAGS) $(TSAN_CLI_OBJS) $(LDFLAGS) $(LDLIBS) $(SAN_LDLIBS) -o build/femu_cli_tsan
 
