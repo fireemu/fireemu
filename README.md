@@ -17,6 +17,7 @@ What you get out of the box:
 - **Identity Platform & Auth flows**: test TOTP and SMS MFA, multi-tenancy, sign-up and sign-in blocking functions (and, under `strict`, `beforeEmailSent` for password-reset and email sign-in messages), and account policies through the standard Firebase SDKs.
 - **Virtual clock**: freeze, set, or advance emulator time to test token expiry, TTL, and scheduled Node.js functions without waiting.
 - **Isolated test worlds**: run integration tests in parallel with `fireemu/testing`, each with its own ports, data, Security Rules, Functions, and clock.
+- **Read-only production config import**: run `npx fireemu init --from-project <project-id>` to inspect your live Firebase/GCP project over read-only HTTPS GET APIs (using existing `gcloud` credentials) and suggest a validated, secret-redacted `fireemu.toml` mirroring Identity Platform, Firestore, Storage, and App Check settings.
 - **Fast native binary**: single native binary with no JVM required, installable via npm, Homebrew, Nix, or a standalone shell installer.
 
 **Documentation:** <https://fireemu.github.io/>
@@ -29,6 +30,10 @@ Install Fireemu via npm, Homebrew, the verified shell installer, or Nix, generat
 # npm (includes CLI + fireemu/testing, fireemu/vitest, fireemu/playwright)
 npm install --save-dev fireemu
 npx fireemu init
+
+# Or suggest fireemu.toml from your live Firebase/GCP project (read-only HTTPS GET,
+# dry-run to stdout with secrets omitted; add --write to save):
+npx fireemu init --from-project <project-id>
 
 # Start the emulators (default UI: http://127.0.0.1:4000/ui/)
 npx fireemu up

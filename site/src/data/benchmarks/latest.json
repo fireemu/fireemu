@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
   "status": "measured",
-  "measuredAt": "2026-12-25T08:43:34Z",
+  "measuredAt": "2027-01-01T02:14:12Z",
   "fireemu": {
-    "version": "1.1.8",
-    "commit": "f9d3e4e84f493620451e1a49e2bd12d75a9cf188",
-    "binaryBytes": 7516224,
-    "binarySha256": "4d682a254429cbe1dea431478d2c46b4d523109f96afdbc22cf3266af21aa4c4",
+    "version": "1.8.0",
+    "commit": "3eb31fa5b54c2b20d51eda6c551aa5460a46ad41",
+    "binaryBytes": 8366464,
+    "binarySha256": "ff410bb592c393f1afd061e2851aed2ec7d1dec39366627c8fd4484363898bdf",
     "profile": "strict",
     "defaultProfile": "strict"
   },
@@ -24,67 +24,67 @@
     "runnerCount": 3,
     "pairsPerRunner": 6,
     "supervisor": "systemd",
-    "workflowRunUrl": "https://github.com/fireemu/fireemu/actions/runs/51757217195"
+    "workflowRunUrl": "https://github.com/fireemu/fireemu/actions/runs/53074308600"
   },
   "headline": {
     "startupMs": {
       "metric": "startup/sdk-usable-ms",
       "displayUnit": "ms",
       "direction": "lower-is-better",
-      "officialMedian": 2269.88,
-      "fireemuMedian": 101.85,
-      "ratioMedian": 22.23,
+      "officialMedian": 2264.69,
+      "fireemuMedian": 99.29,
+      "ratioMedian": 23.48,
       "ratioRange": [
-        22.21,
-        23.26
+        23.04,
+        24.63
       ],
       "runnerIntervals": [
         {
-          "ratio": 23.26,
-          "ci95Low": 21.98,
-          "ci95High": 25.62
+          "ratio": 23.48,
+          "ci95Low": 22.8,
+          "ci95High": 24.24
         },
         {
-          "ratio": 22.23,
-          "ci95Low": 21.87,
-          "ci95High": 22.66
+          "ratio": 23.04,
+          "ci95Low": 22.07,
+          "ci95High": 24.1
         },
         {
-          "ratio": 22.21,
-          "ci95Low": 22.06,
-          "ci95High": 22.34
+          "ratio": 24.63,
+          "ci95Low": 23.13,
+          "ci95High": 26.59
         }
       ],
       "advantageClaimAllowed": true
     },
-    "binarySizeMiB": 7.16802978515625,
+    "binarySizeMiB": 7.9788818359375,
     "officialBinarySizeMiB": 133.42316341400146,
     "idleMemoryMiB": {
       "metric": "idle-empty/pss_bytes",
       "displayUnit": "MiB",
       "direction": "lower-is-better",
-      "officialMedian": 389.65,
-      "fireemuMedian": 7.59,
-      "ratioMedian": 51.29,
+      "officialMedian": 389.54,
+      "fireemuMedian": 19.01,
+      "ratioMedian": 20.41,
       "ratioRange": [
-        51.0,
-        51.41
+        20.32,
+        20.48
       ],
       "runnerIntervals": [
         {
-          "ratio": 51.29,
-          "ci95Low": 50.84,
-          "ci95High": 51.74
+          "ratio": 20.48,
+          "ci95Low": 20.28,
+          "ci95High": 20.69
         },
         {
-          "ratio": 51.41,
-          "ci95Low": 50.87,
-          "ci95High": 51.93
+          "ratio": 20.41,
+          "ci95Low": 20.19,
+          "ci95High": 20.63
         },
         {
-          "ratio": 51.0,
-          "ci95Low": 50.38,
-          "ci95High": 51.64
+          "ratio": 20.32,
+          "ci95Low": 19.68,
+          "ci95High": 20.79
         }
       ],
       "advantageClaimAllowed": true
@@ -93,28 +93,28 @@
       "metric": "runtime/cgroup-memory-peak-through-prestop",
       "displayUnit": "MiB",
       "direction": "lower-is-better",
-      "officialMedian": 928.83,
-      "fireemuMedian": 52.02,
-      "ratioMedian": 16.79,
+      "officialMedian": 879.12,
+      "fireemuMedian": 74.06,
+      "ratioMedian": 11.6,
       "ratioRange": [
-        15.8,
-        17.13
+        11.53,
+        11.74
       ],
       "runnerIntervals": [
         {
-          "ratio": 17.13,
-          "ci95Low": 15.61,
-          "ci95High": 18.67
+          "ratio": 11.74,
+          "ci95Low": 11.38,
+          "ci95High": 12.12
         },
         {
-          "ratio": 16.79,
-          "ci95Low": 15.33,
-          "ci95High": 18.03
+          "ratio": 11.53,
+          "ci95Low": 10.92,
+          "ci95High": 12.26
         },
         {
-          "ratio": 15.8,
-          "ci95Low": 14.63,
-          "ci95High": 16.89
+          "ratio": 11.6,
+          "ci95Low": 10.5,
+          "ci95High": 12.65
         }
       ],
       "advantageClaimAllowed": true
@@ -122,7 +122,7 @@
     "throughput": {
       "workloadCount": 20,
       "ratioMin": 1.17,
-      "ratioMax": 18.23,
+      "ratioMax": 23.29,
       "advantageClaimAllowed": true
     }
   },
@@ -131,28 +131,28 @@
       "metric": "batch100/throughput_rps",
       "displayUnit": "req/s",
       "direction": "higher-is-better",
-      "officialMedian": 234.78,
-      "fireemuMedian": 433.42,
-      "ratioMedian": 1.89,
+      "officialMedian": 238.17,
+      "fireemuMedian": 443.86,
+      "ratioMedian": 2.1,
       "ratioRange": [
-        1.67,
-        2.0
+        1.62,
+        2.14
       ],
       "runnerIntervals": [
         {
-          "ratio": 2.0,
-          "ci95Low": 1.91,
-          "ci95High": 2.09
+          "ratio": 1.62,
+          "ci95Low": 1.36,
+          "ci95High": 1.92
         },
         {
-          "ratio": 1.67,
-          "ci95Low": 1.45,
-          "ci95High": 2.02
+          "ratio": 2.14,
+          "ci95Low": 1.57,
+          "ci95High": 2.82
         },
         {
-          "ratio": 1.89,
-          "ci95Low": 1.62,
-          "ci95High": 2.2
+          "ratio": 2.1,
+          "ci95Low": 1.7,
+          "ci95High": 2.7
         }
       ],
       "advantageClaimAllowed": true
@@ -161,28 +161,28 @@
       "metric": "count/throughput_rps",
       "displayUnit": "req/s",
       "direction": "higher-is-better",
-      "officialMedian": 21.52,
-      "fireemuMedian": 400.97,
-      "ratioMedian": 18.23,
+      "officialMedian": 23.11,
+      "fireemuMedian": 540.48,
+      "ratioMedian": 23.29,
       "ratioRange": [
-        10.41,
-        18.98
+        18.3,
+        24.57
       ],
       "runnerIntervals": [
         {
-          "ratio": 10.41,
-          "ci95Low": 9.84,
-          "ci95High": 11.0
+          "ratio": 23.29,
+          "ci95Low": 22.75,
+          "ci95High": 23.93
         },
         {
-          "ratio": 18.23,
-          "ci95Low": 17.55,
-          "ci95High": 18.96
+          "ratio": 24.57,
+          "ci95Low": 22.52,
+          "ci95High": 26.84
         },
         {
-          "ratio": 18.98,
-          "ci95Low": 18.66,
-          "ci95High": 19.31
+          "ratio": 18.3,
+          "ci95Low": 16.96,
+          "ci95High": 20.15
         }
       ],
       "advantageClaimAllowed": true
@@ -191,28 +191,28 @@
       "metric": "get-all-c1/throughput_rps",
       "displayUnit": "req/s",
       "direction": "higher-is-better",
-      "officialMedian": 446.75,
-      "fireemuMedian": 558.93,
-      "ratioMedian": 1.24,
+      "officialMedian": 456.37,
+      "fireemuMedian": 592.79,
+      "ratioMedian": 1.27,
       "ratioRange": [
-        1.2,
-        1.25
+        1.25,
+        1.28
       ],
       "runnerIntervals": [
         {
-          "ratio": 1.2,
-          "ci95Low": 1.17,
-          "ci95High": 1.23
+          "ratio": 1.27,
+          "ci95Low": 1.24,
+          "ci95High": 1.3
+        },
+        {
+          "ratio": 1.28,
+          "ci95Low": 1.25,
+          "ci95High": 1.31
         },
         {
           "ratio": 1.25,
-          "ci95Low": 1.21,
-          "ci95High": 1.29
-        },
-        {
-          "ratio": 1.24,
           "ci95Low": 1.2,
-          "ci95High": 1.3
+          "ci95High": 1.29
         }
       ],
       "advantageClaimAllowed": true
@@ -221,28 +221,28 @@
       "metric": "get-all-c16/throughput_rps",
       "displayUnit": "req/s",
       "direction": "higher-is-better",
-      "officialMedian": 1424.2,
-      "fireemuMedian": 2059.37,
-      "ratioMedian": 1.45,
+      "officialMedian": 1375.03,
+      "fireemuMedian": 2134.52,
+      "ratioMedian": 1.55,
       "ratioRange": [
-        1.45,
-        1.55
+        1.55,
+        1.69
       ],
       "runnerIntervals": [
         {
           "ratio": 1.55,
-          "ci95Low": 1.41,
-          "ci95High": 1.69
+          "ci95Low": 1.49,
+          "ci95High": 1.6
         },
         {
-          "ratio": 1.45,
-          "ci95Low": 1.4,
-          "ci95High": 1.5
+          "ratio": 1.55,
+          "ci95Low": 1.49,
+          "ci95High": 1.59
         },
         {
-          "ratio": 1.45,
-          "ci95Low": 1.38,
-          "ci95High": 1.52
+          "ratio": 1.69,
+          "ci95Low": 1.56,
+          "ci95High": 1.85
         }
       ],
       "advantageClaimAllowed": true
@@ -251,28 +251,28 @@
       "metric": "get-c1/throughput_rps",
       "displayUnit": "req/s",
       "direction": "higher-is-better",
-      "officialMedian": 533.46,
-      "fireemuMedian": 626.04,
+      "officialMedian": 569.54,
+      "fireemuMedian": 664.26,
       "ratioMedian": 1.17,
       "ratioRange": [
-        1.11,
+        1.12,
         1.17
       ],
       "runnerIntervals": [
         {
-          "ratio": 1.11,
-          "ci95Low": 1.08,
-          "ci95High": 1.14
-        },
-        {
           "ratio": 1.17,
-          "ci95Low": 1.16,
+          "ci95Low": 1.15,
           "ci95High": 1.18
         },
         {
           "ratio": 1.17,
-          "ci95Low": 1.16,
-          "ci95High": 1.19
+          "ci95Low": 1.15,
+          "ci95High": 1.2
+        },
+        {
+          "ratio": 1.12,
+          "ci95Low": 1.11,
+          "ci95High": 1.13
         }
       ],
       "advantageClaimAllowed": true
@@ -281,28 +281,28 @@
       "metric": "get-c16/throughput_rps",
       "displayUnit": "req/s",
       "direction": "higher-is-better",
-      "officialMedian": 2222.08,
-      "fireemuMedian": 4012.12,
-      "ratioMedian": 1.72,
+      "officialMedian": 2481.29,
+      "fireemuMedian": 3974.98,
+      "ratioMedian": 1.64,
       "ratioRange": [
-        1.7,
+        1.49,
         1.79
       ],
       "runnerIntervals": [
         {
-          "ratio": 1.7,
-          "ci95Low": 1.48,
-          "ci95High": 2.03
+          "ratio": 1.64,
+          "ci95Low": 1.45,
+          "ci95High": 1.9
+        },
+        {
+          "ratio": 1.49,
+          "ci95Low": 1.37,
+          "ci95High": 1.69
         },
         {
           "ratio": 1.79,
-          "ci95Low": 1.54,
-          "ci95High": 2.08
-        },
-        {
-          "ratio": 1.72,
-          "ci95Low": 1.46,
-          "ci95High": 2.03
+          "ci95Low": 1.62,
+          "ci95High": 2.1
         }
       ],
       "advantageClaimAllowed": true
@@ -311,28 +311,28 @@
       "metric": "listen-fanout10/throughput_rps",
       "displayUnit": "req/s",
       "direction": "higher-is-better",
-      "officialMedian": 379.63,
-      "fireemuMedian": 927.59,
-      "ratioMedian": 2.81,
+      "officialMedian": 387.88,
+      "fireemuMedian": 971.72,
+      "ratioMedian": 2.73,
       "ratioRange": [
-        2.39,
-        2.99
+        2.46,
+        3.1
       ],
       "runnerIntervals": [
         {
-          "ratio": 2.99,
-          "ci95Low": 2.73,
-          "ci95High": 3.3
-        },
-        {
-          "ratio": 2.39,
+          "ratio": 2.46,
           "ci95Low": 2.16,
-          "ci95High": 2.65
+          "ci95High": 2.76
         },
         {
-          "ratio": 2.81,
-          "ci95Low": 2.33,
-          "ci95High": 3.26
+          "ratio": 2.73,
+          "ci95Low": 2.32,
+          "ci95High": 3.03
+        },
+        {
+          "ratio": 3.1,
+          "ci95Low": 2.67,
+          "ci95High": 3.68
         }
       ],
       "advantageClaimAllowed": true
@@ -341,28 +341,28 @@
       "metric": "merge-c1/throughput_rps",
       "displayUnit": "req/s",
       "direction": "higher-is-better",
-      "officialMedian": 1005.9,
-      "fireemuMedian": 1401.12,
-      "ratioMedian": 1.65,
+      "officialMedian": 1126.84,
+      "fireemuMedian": 1945.16,
+      "ratioMedian": 1.88,
       "ratioRange": [
-        1.61,
-        1.87
+        1.53,
+        1.94
       ],
       "runnerIntervals": [
         {
-          "ratio": 1.87,
+          "ratio": 1.53,
+          "ci95Low": 1.25,
+          "ci95High": 1.97
+        },
+        {
+          "ratio": 1.88,
           "ci95Low": 1.6,
-          "ci95High": 2.27
+          "ci95High": 2.35
         },
         {
-          "ratio": 1.65,
-          "ci95Low": 1.36,
-          "ci95High": 2.07
-        },
-        {
-          "ratio": 1.61,
-          "ci95Low": 1.31,
-          "ci95High": 2.09
+          "ratio": 1.94,
+          "ci95Low": 1.65,
+          "ci95High": 2.46
         }
       ],
       "advantageClaimAllowed": true
@@ -371,28 +371,28 @@
       "metric": "merge-c16/throughput_rps",
       "displayUnit": "req/s",
       "direction": "higher-is-better",
-      "officialMedian": 1785.31,
-      "fireemuMedian": 3447.06,
-      "ratioMedian": 1.97,
+      "officialMedian": 1779.87,
+      "fireemuMedian": 3620.55,
+      "ratioMedian": 2.03,
       "ratioRange": [
-        1.95,
-        2.0
+        1.72,
+        2.07
       ],
       "runnerIntervals": [
         {
-          "ratio": 2.0,
-          "ci95Low": 1.84,
-          "ci95High": 2.22
+          "ratio": 2.03,
+          "ci95Low": 1.88,
+          "ci95High": 2.16
         },
         {
-          "ratio": 1.97,
-          "ci95Low": 1.84,
-          "ci95High": 2.12
+          "ratio": 1.72,
+          "ci95Low": 1.57,
+          "ci95High": 1.9
         },
         {
-          "ratio": 1.95,
-          "ci95Low": 1.83,
-          "ci95High": 2.12
+          "ratio": 2.07,
+          "ci95Low": 1.9,
+          "ci95High": 2.26
         }
       ],
       "advantageClaimAllowed": true
@@ -401,28 +401,28 @@
       "metric": "projection/throughput_rps",
       "displayUnit": "req/s",
       "direction": "higher-is-better",
-      "officialMedian": 4.74,
-      "fireemuMedian": 9.2,
-      "ratioMedian": 1.96,
+      "officialMedian": 4.73,
+      "fireemuMedian": 9.5,
+      "ratioMedian": 1.99,
       "ratioRange": [
-        1.95,
-        2.07
+        1.97,
+        2.16
       ],
       "runnerIntervals": [
         {
-          "ratio": 2.07,
+          "ratio": 1.99,
           "ci95Low": 1.9,
-          "ci95High": 2.25
+          "ci95High": 2.07
         },
         {
-          "ratio": 1.96,
-          "ci95Low": 1.8,
-          "ci95High": 2.17
+          "ratio": 2.16,
+          "ci95Low": 2.06,
+          "ci95High": 2.27
         },
         {
-          "ratio": 1.95,
-          "ci95Low": 1.83,
-          "ci95High": 2.1
+          "ratio": 1.97,
+          "ci95Low": 1.72,
+          "ci95High": 2.21
         }
       ],
       "advantageClaimAllowed": true
@@ -431,28 +431,28 @@
       "metric": "query-cursor/throughput_rps",
       "displayUnit": "req/s",
       "direction": "higher-is-better",
-      "officialMedian": 55.25,
-      "fireemuMedian": 122.18,
-      "ratioMedian": 2.23,
+      "officialMedian": 53.52,
+      "fireemuMedian": 151.48,
+      "ratioMedian": 2.61,
       "ratioRange": [
-        2.17,
-        2.29
+        2.43,
+        3.24
       ],
       "runnerIntervals": [
         {
-          "ratio": 2.17,
-          "ci95Low": 2.07,
-          "ci95High": 2.28
+          "ratio": 2.43,
+          "ci95Low": 2.38,
+          "ci95High": 2.48
         },
         {
-          "ratio": 2.23,
-          "ci95Low": 2.18,
-          "ci95High": 2.3
+          "ratio": 3.24,
+          "ci95Low": 3.08,
+          "ci95High": 3.45
         },
         {
-          "ratio": 2.29,
-          "ci95Low": 2.18,
-          "ci95High": 2.42
+          "ratio": 2.61,
+          "ci95Low": 2.37,
+          "ci95High": 2.89
         }
       ],
       "advantageClaimAllowed": true
@@ -461,28 +461,28 @@
       "metric": "query-eq/throughput_rps",
       "displayUnit": "req/s",
       "direction": "higher-is-better",
-      "officialMedian": 46.72,
-      "fireemuMedian": 200.31,
-      "ratioMedian": 4.46,
+      "officialMedian": 44.44,
+      "fireemuMedian": 261.64,
+      "ratioMedian": 5.73,
       "ratioRange": [
-        3.53,
-        4.56
+        5.44,
+        5.85
       ],
       "runnerIntervals": [
         {
-          "ratio": 3.53,
-          "ci95Low": 3.42,
-          "ci95High": 3.65
+          "ratio": 5.85,
+          "ci95Low": 5.74,
+          "ci95High": 5.97
         },
         {
-          "ratio": 4.46,
-          "ci95Low": 4.16,
-          "ci95High": 4.99
+          "ratio": 5.73,
+          "ci95Low": 5.29,
+          "ci95High": 6.1
         },
         {
-          "ratio": 4.56,
-          "ci95Low": 4.33,
-          "ci95High": 4.82
+          "ratio": 5.44,
+          "ci95Low": 4.56,
+          "ci95High": 6.42
         }
       ],
       "advantageClaimAllowed": true
@@ -491,28 +491,28 @@
       "metric": "query-offset/throughput_rps",
       "displayUnit": "req/s",
       "direction": "higher-is-better",
-      "officialMedian": 48.83,
-      "fireemuMedian": 89.15,
-      "ratioMedian": 1.9,
+      "officialMedian": 49.6,
+      "fireemuMedian": 106.29,
+      "ratioMedian": 2.36,
       "ratioRange": [
-        1.84,
-        1.92
+        2.0,
+        2.44
       ],
       "runnerIntervals": [
         {
-          "ratio": 1.92,
-          "ci95Low": 1.83,
-          "ci95High": 2.09
+          "ratio": 2.0,
+          "ci95Low": 1.95,
+          "ci95High": 2.05
         },
         {
-          "ratio": 1.84,
-          "ci95Low": 1.78,
-          "ci95High": 1.91
+          "ratio": 2.44,
+          "ci95Low": 2.38,
+          "ci95High": 2.5
         },
         {
-          "ratio": 1.9,
-          "ci95Low": 1.79,
-          "ci95High": 2.04
+          "ratio": 2.36,
+          "ci95Low": 2.18,
+          "ci95High": 2.54
         }
       ],
       "advantageClaimAllowed": true
@@ -521,28 +521,28 @@
       "metric": "query-range/throughput_rps",
       "displayUnit": "req/s",
       "direction": "higher-is-better",
-      "officialMedian": 43.81,
-      "fireemuMedian": 199.2,
-      "ratioMedian": 4.54,
+      "officialMedian": 44.53,
+      "fireemuMedian": 248.65,
+      "ratioMedian": 5.9,
       "ratioRange": [
-        3.75,
-        4.58
+        5.56,
+        5.95
       ],
       "runnerIntervals": [
         {
-          "ratio": 3.75,
-          "ci95Low": 3.5,
-          "ci95High": 3.97
+          "ratio": 5.56,
+          "ci95Low": 5.29,
+          "ci95High": 5.78
         },
         {
-          "ratio": 4.54,
-          "ci95Low": 4.45,
-          "ci95High": 4.62
+          "ratio": 5.9,
+          "ci95Low": 5.37,
+          "ci95High": 6.47
         },
         {
-          "ratio": 4.58,
-          "ci95Low": 4.44,
-          "ci95High": 4.74
+          "ratio": 5.95,
+          "ci95Low": 5.37,
+          "ci95High": 6.48
         }
       ],
       "advantageClaimAllowed": true
@@ -551,28 +551,28 @@
       "metric": "scan/throughput_rps",
       "displayUnit": "req/s",
       "direction": "higher-is-better",
-      "officialMedian": 3.56,
-      "fireemuMedian": 6.75,
-      "ratioMedian": 1.88,
+      "officialMedian": 3.66,
+      "fireemuMedian": 7.08,
+      "ratioMedian": 2.1,
       "ratioRange": [
-        1.83,
-        1.92
+        1.97,
+        2.1
       ],
       "runnerIntervals": [
         {
-          "ratio": 1.83,
-          "ci95Low": 1.71,
-          "ci95High": 1.95
+          "ratio": 1.97,
+          "ci95Low": 1.9,
+          "ci95High": 2.07
         },
         {
-          "ratio": 1.92,
-          "ci95Low": 1.82,
-          "ci95High": 2.04
+          "ratio": 2.1,
+          "ci95Low": 1.98,
+          "ci95High": 2.2
         },
         {
-          "ratio": 1.88,
-          "ci95Low": 1.8,
-          "ci95High": 1.96
+          "ratio": 2.1,
+          "ci95Low": 1.98,
+          "ci95High": 2.23
         }
       ],
       "advantageClaimAllowed": true
@@ -581,28 +581,28 @@
       "metric": "set-c1/throughput_rps",
       "displayUnit": "req/s",
       "direction": "higher-is-better",
-      "officialMedian": 1083.38,
-      "fireemuMedian": 2104.27,
-      "ratioMedian": 1.9,
+      "officialMedian": 1175.32,
+      "fireemuMedian": 2363.46,
+      "ratioMedian": 1.96,
       "ratioRange": [
-        1.89,
-        1.94
+        1.86,
+        2.01
       ],
       "runnerIntervals": [
         {
-          "ratio": 1.89,
-          "ci95Low": 1.57,
-          "ci95High": 2.23
+          "ratio": 1.86,
+          "ci95Low": 1.51,
+          "ci95High": 2.2
         },
         {
-          "ratio": 1.9,
-          "ci95Low": 1.52,
-          "ci95High": 2.25
+          "ratio": 1.96,
+          "ci95Low": 1.63,
+          "ci95High": 2.32
         },
         {
-          "ratio": 1.94,
-          "ci95Low": 1.52,
-          "ci95High": 2.35
+          "ratio": 2.01,
+          "ci95Low": 1.65,
+          "ci95High": 2.45
         }
       ],
       "advantageClaimAllowed": true
@@ -611,28 +611,28 @@
       "metric": "set-c16/throughput_rps",
       "displayUnit": "req/s",
       "direction": "higher-is-better",
-      "officialMedian": 2318.74,
-      "fireemuMedian": 3755.86,
-      "ratioMedian": 1.73,
+      "officialMedian": 2273.29,
+      "fireemuMedian": 3517.67,
+      "ratioMedian": 1.65,
       "ratioRange": [
-        1.59,
-        1.75
+        1.52,
+        1.78
       ],
       "runnerIntervals": [
         {
-          "ratio": 1.73,
-          "ci95Low": 1.38,
-          "ci95High": 2.09
+          "ratio": 1.65,
+          "ci95Low": 1.28,
+          "ci95High": 2.02
         },
         {
-          "ratio": 1.75,
+          "ratio": 1.52,
           "ci95Low": 1.32,
-          "ci95High": 2.19
+          "ci95High": 1.77
         },
         {
-          "ratio": 1.59,
-          "ci95Low": 1.29,
-          "ci95High": 1.89
+          "ratio": 1.78,
+          "ci95Low": 1.44,
+          "ci95High": 2.13
         }
       ],
       "advantageClaimAllowed": true
@@ -641,28 +641,28 @@
       "metric": "sum/throughput_rps",
       "displayUnit": "req/s",
       "direction": "higher-is-better",
-      "officialMedian": 48.07,
-      "fireemuMedian": 236.66,
-      "ratioMedian": 5.0,
+      "officialMedian": 46.92,
+      "fireemuMedian": 293.51,
+      "ratioMedian": 6.26,
       "ratioRange": [
-        3.63,
-        5.29
+        6.0,
+        6.79
       ],
       "runnerIntervals": [
         {
-          "ratio": 3.63,
-          "ci95Low": 3.53,
-          "ci95High": 3.74
+          "ratio": 6.26,
+          "ci95Low": 6.12,
+          "ci95High": 6.38
         },
         {
-          "ratio": 5.0,
-          "ci95Low": 4.82,
-          "ci95High": 5.28
+          "ratio": 6.79,
+          "ci95Low": 6.4,
+          "ci95High": 7.12
         },
         {
-          "ratio": 5.29,
-          "ci95Low": 5.05,
-          "ci95High": 5.6
+          "ratio": 6.0,
+          "ci95Low": 5.23,
+          "ci95High": 6.71
         }
       ],
       "advantageClaimAllowed": true
@@ -671,28 +671,28 @@
       "metric": "transaction-c8/throughput_rps",
       "displayUnit": "req/s",
       "direction": "higher-is-better",
-      "officialMedian": 618.03,
-      "fireemuMedian": 1019.89,
-      "ratioMedian": 1.87,
+      "officialMedian": 721.58,
+      "fireemuMedian": 1012.02,
+      "ratioMedian": 1.7,
       "ratioRange": [
-        1.68,
-        1.91
+        1.55,
+        1.7
       ],
       "runnerIntervals": [
         {
-          "ratio": 1.68,
-          "ci95Low": 1.33,
-          "ci95High": 2.02
+          "ratio": 1.7,
+          "ci95Low": 1.23,
+          "ci95High": 2.37
         },
         {
-          "ratio": 1.87,
-          "ci95Low": 1.41,
-          "ci95High": 2.25
+          "ratio": 1.55,
+          "ci95Low": 1.16,
+          "ci95High": 2.06
         },
         {
-          "ratio": 1.91,
-          "ci95Low": 1.38,
-          "ci95High": 2.56
+          "ratio": 1.7,
+          "ci95Low": 1.18,
+          "ci95High": 2.4
         }
       ],
       "advantageClaimAllowed": true
@@ -701,28 +701,28 @@
       "metric": "transaction-hot-c4/throughput_rps",
       "displayUnit": "req/s",
       "direction": "higher-is-better",
-      "officialMedian": 5.95,
-      "fireemuMedian": 16.7,
-      "ratioMedian": 2.58,
+      "officialMedian": 5.96,
+      "fireemuMedian": 15.62,
+      "ratioMedian": 2.74,
       "ratioRange": [
-        2.33,
-        3.9
+        2.47,
+        2.75
       ],
       "runnerIntervals": [
         {
-          "ratio": 2.58,
-          "ci95Low": 2.47,
-          "ci95High": 2.69
+          "ratio": 2.75,
+          "ci95Low": 2.53,
+          "ci95High": 3.0
         },
         {
-          "ratio": 3.9,
-          "ci95Low": 3.01,
-          "ci95High": 5.06
+          "ratio": 2.47,
+          "ci95Low": 2.13,
+          "ci95High": 2.88
         },
         {
-          "ratio": 2.33,
-          "ci95Low": 2.14,
-          "ci95High": 2.53
+          "ratio": 2.74,
+          "ci95Low": 2.25,
+          "ci95High": 3.47
         }
       ],
       "advantageClaimAllowed": true

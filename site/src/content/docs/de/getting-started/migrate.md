@@ -18,6 +18,15 @@ Prüfen Sie, ob die Produkte, die Sie verwenden, in der [Liste der unterstützte
    npx fireemu init --firebase-json firebase.json
    ```
 
+   Um die öffentlichen Einstellungen Ihres Firebase/GCP-Produktionsprojekts automatisch zu übernehmen, lesen Sie sie stattdessen mit den folgenden Befehlen per HTTPS-GET aus. Erfasst werden die Multi-Faktor-Authentifizierung (MFA) von Identity Platform, die Passwortrichtlinie, OIDC-/SAML-Anbieter, Mandanten, autorisierte Domains, Edition und Standort von Firestore, Storage-Buckets und deren CORS-Einstellungen sowie die Durchsetzung von App Check.
+
+   ```sh
+   # Probelauf mit vorhandenen gcloud-Anmeldedaten. Die Standardausgabe enthält weder Geheimnisse noch Schlüssel.
+   npx fireemu init --from-project <project-id> --firebase-json firebase.json
+   # Prüfen Sie die Ausgabe und speichern Sie sie mit --write in fireemu.toml.
+   npx fireemu init --from-project <project-id> --firebase-json firebase.json --write
+   ```
+
    Behalten Sie `profile = "strict"`, den Standard, bei.
 
 2. Ersetzen Sie die Befehle:
@@ -60,7 +69,7 @@ Abfragen werden gegen Ihre deklarierten Indizes geprüft, so wie die Produktion 
 
 ### Einstellungen, die Ihr Produktionsprojekt widerspiegeln
 
-Setzen Sie diese passend zu Ihrem Produktionsprojekt, statt das Profil zu wechseln:
+Wenn Ihr Firebase-Produktionsprojekt von den Standardeinstellungen abweicht, können Sie mit `npx fireemu init --from-project <project-id>` einen Vorschlag für `fireemu.toml` ohne vertrauliche Daten erstellen. Der Befehl liest die Projekteinstellungen ausschließlich über HTTPS-GET-Anfragen aus. Standardmäßig erscheint der Vorschlag nur auf der Standardausgabe. Mit `--write` speichern Sie ihn. Sie können die folgenden Einstellungen auch einzeln anpassen, ohne das Profil zu wechseln:
 
 | Einstellung | Was sie unter `strict` bewirkt |
 |---|---|

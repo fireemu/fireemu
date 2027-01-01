@@ -18,6 +18,15 @@ Fireemu 读取您现有的 `firebase.json`，使用相同的默认端口并接�
    npx fireemu init --firebase-json firebase.json
    ```
 
+   如需自动同步 Firebase/GCP 生产项目的公开设置，请改用以下命令，通过只读 HTTPS GET 请求获取配置。同步范围包括 Identity Platform 的多重身份验证 (MFA)、密码政策、OIDC/SAML 提供方、租户、已获授权的网域、Firestore 版本和位置、Storage 存储桶和 CORS，以及 App Check 强制执行设置。
+
+   ```sh
+   # 使用现有的 gcloud 凭据试运行，仅输出到标准输出，不输出任何机密信息或密钥
+   npx fireemu init --from-project <project-id> --firebase-json firebase.json
+   # 检查输出后，添加 --write 保存到 fireemu.toml
+   npx fireemu init --from-project <project-id> --firebase-json firebase.json --write
+   ```
+
    保留默认的 `profile = "strict"`。
 
 2. 替换命令：
@@ -60,7 +69,7 @@ Fireemu 读取您现有的 `firebase.json`，使用相同的默认端口并接�
 
 ### 与生产项目保持一致的设置
 
-将以下设置与您的生产项目保持一致，而不是切换 profile：
+如果您的 Firebase 生产项目使用了非默认设置，可以运行 `npx fireemu init --from-project <project-id>`。该命令仅通过只读 HTTPS GET 请求读取生产配置，生成不含敏感信息的 `fireemu.toml` 配置建议。默认仅将结果输出到标准输出，添加 `--write` 即可保存。您也可以直接配置以下各项，无需切换 profile：
 
 | 设置 | 在 `strict` 下的作用 |
 |---|---|

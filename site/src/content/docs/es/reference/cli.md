@@ -41,6 +41,12 @@ options:
         Ask for the missing choices. Default: only when stdin and stdout are terminals.
   --yes, --no-interactive
         Never ask; use the defaults for what is not given.
+  --from-project <project-id> [--quota-project <project-id>]
+        Suggest TOML on stdout using read-only HTTPS GETs. Quota defaults to GOOGLE_CLOUD_QUOTA_PROJECT or the source project. Use FIREEMU_GCP_ACCESS_TOKEN, gcloud auth application-default login (or GOOGLE_APPLICATION_CREDENTIALS), or gcloud auth login.
+  --from-bundle <path>
+        Suggest TOML on stdout from a local JSON bundle without authentication or network access.
+  --write | --output <path>
+        Save the suggestion to fireemu.toml or a chosen path instead. Partial failures prevent replacement even with --force. Review skipped settings and supply secrets locally.
   --force
         Replace existing output files. Default: an existing file is an error.
   -h, --help

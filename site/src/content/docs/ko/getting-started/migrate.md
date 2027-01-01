@@ -18,6 +18,15 @@ Fireemu는 기존 `firebase.json`을 읽고, 같은 기본 포트를 제공하�
    npx fireemu init --firebase-json firebase.json
    ```
 
+   Firebase/GCP 프로덕션 프로젝트의 공개 설정을 자동으로 반영하려면 대신 다음 명령으로 읽기 전용 HTTPS GET 요청을 보내십시오. 대상은 Identity Platform의 다단계 인증(MFA), 비밀번호 정책, OIDC/SAML 제공업체, 테넌트, 승인된 도메인, Firestore 버전과 위치, Storage 버킷과 CORS, App Check 적용 설정입니다.
+
+   ```sh
+   # 기존 gcloud 사용자 인증 정보로 모의 실행하고 비밀 정보와 키를 제외한 결과만 표준 출력에 표시
+   npx fireemu init --from-project <project-id> --firebase-json firebase.json
+   # 결과를 확인한 후 --write를 추가해 fireemu.toml에 저장
+   npx fireemu init --from-project <project-id> --firebase-json firebase.json --write
+   ```
+
    기본값인 `profile = "strict"`를 유지하십시오.
 
 2. 명령을 바꿉니다.
@@ -60,7 +69,7 @@ Fireemu는 기존 `firebase.json`을 읽고, 같은 기본 포트를 제공하�
 
 ### 프로덕션 프로젝트를 반영하는 설정
 
-프로필을 바꾸는 대신 다음 설정을 프로덕션 프로젝트에 맞추십시오.
+Firebase 프로덕션 프로젝트에서 기본값을 변경했다면 `npx fireemu init --from-project <project-id>`를 실행하십시오. 읽기 전용 HTTPS GET 요청으로 프로덕션 설정을 가져와 비밀 정보를 제외한 `fireemu.toml` 구성안을 생성합니다. 기본적으로 표준 출력에만 표시하며, 저장하려면 `--write`를 추가하십시오. 프로필을 바꾸지 않고 다음 항목을 개별적으로 설정할 수도 있습니다.
 
 | 설정 | `strict`에서의 동작 |
 |---|---|

@@ -18,6 +18,15 @@ Comprueba que los productos que usas están en la [lista de productos compatible
    npx fireemu init --firebase-json firebase.json
    ```
 
+   Para reproducir automáticamente los ajustes públicos de tu proyecto de Firebase/GCP en producción, usa estos comandos en su lugar. Consultan el proyecto mediante solicitudes HTTPS GET de solo lectura e incluyen la autenticación multifactor (MFA) de Identity Platform, la política de contraseñas, los proveedores OIDC/SAML, los tenants, los dominios autorizados, la edición y la ubicación de Firestore, los buckets y la configuración de CORS de Storage y la aplicación obligatoria de App Check.
+
+   ```sh
+   # Simulación con las credenciales actuales de gcloud. La salida estándar nunca incluye secretos ni claves.
+   npx fireemu init --from-project <project-id> --firebase-json firebase.json
+   # Revisa el resultado y añade --write para guardarlo en fireemu.toml.
+   npx fireemu init --from-project <project-id> --firebase-json firebase.json --write
+   ```
+
    Mantén `profile = "strict"`, el valor predeterminado.
 
 2. Reemplaza los comandos:
@@ -60,7 +69,7 @@ Las consultas se comprueban contra tus índices declarados, como las comprueba p
 
 ### Ajustes que reflejan tu proyecto de producción
 
-Define estos para que coincidan con tu proyecto de producción en lugar de cambiar el perfil:
+Si tu proyecto de Firebase en producción usa valores distintos de los predeterminados, ejecuta `npx fireemu init --from-project <project-id>` para generar una propuesta de `fireemu.toml` sin secretos. El comando consulta el proyecto mediante solicitudes HTTPS GET de solo lectura. De forma predeterminada solo muestra la propuesta en la salida estándar. Añade `--write` para guardarla. También puedes configurar cada ajuste directamente sin cambiar de perfil:
 
 | Ajuste | Qué hace con `strict` |
 |---|---|

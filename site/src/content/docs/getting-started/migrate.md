@@ -18,6 +18,15 @@ Make sure every service your tests need is on the [supported services list](../.
    npx fireemu init --firebase-json firebase.json
    ```
 
+   To mirror your live Firebase/GCP project's public settings automatically (Identity Platform MFA, password policy, OIDC/SAML providers, tenants, authorized domains, Firestore edition/location, Storage buckets/CORS, and App Check enforcement), inspect it over read-only HTTPS GETs instead:
+
+   ```sh
+   # Dry-run to stdout using existing gcloud credentials (secrets/keys are never emitted)
+   npx fireemu init --from-project <project-id> --firebase-json firebase.json
+   # Review the output, then add --write to save fireemu.toml
+   npx fireemu init --from-project <project-id> --firebase-json firebase.json --write
+   ```
+
    Leave `profile = "strict"` (the default) as is.
 
 2. Swap the invocation in your scripts or CI workflow:
@@ -70,7 +79,7 @@ Recording mode lets the rejected queries run and merges the missing definitions 
 
 ### Settings that mirror your production project
 
-If your production Firebase project uses non-default settings, configure those directly instead of changing the profile:
+If your production Firebase project uses non-default settings, run `npx fireemu init --from-project <project-id>` (read-only HTTPS GET, dry-run to stdout by default; add `--write` to save) to generate a secret-redacted `fireemu.toml` suggestion from your live project, or configure individual keys directly instead of changing the profile:
 
 | Setting | Behavior under `strict` |
 |---|---|

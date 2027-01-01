@@ -18,6 +18,15 @@ Fireemuは既存の`firebase.json`をそのまま読み込み、同じ既定ポ�
    npx fireemu init --firebase-json firebase.json
    ```
 
+   本番のFirebase/GCPプロジェクトの公開設定を自動で反映するには、代わりに次のコマンドで設定を読み取ります。使うのは読み取り専用のHTTPS GETリクエストだけです。対象はIdentity Platformの多要素認証（MFA）、パスワードポリシー、OIDC/SAMLプロバイダ、テナント、承認済みドメイン、Firestoreのエディションとロケーション、StorageのバケットとCORS、App Checkの適用設定です。
+
+   ```sh
+   # 既存のgcloud認証情報を使い、標準出力に設定案だけを表示（シークレットや鍵は出力しません）
+   npx fireemu init --from-project <project-id> --firebase-json firebase.json
+   # 内容を確認し、--writeを付けてfireemu.tomlに保存
+   npx fireemu init --from-project <project-id> --firebase-json firebase.json --write
+   ```
+
    プロファイルは既定の`profile = "strict"`のままにしておきます。
 
 2. npmスクリプトやCIの実行コマンドを置き換えます。
@@ -70,7 +79,7 @@ fireemu exec --profile strict --write-missing-indexes -- npm test
 
 ### 本番プロジェクトを反映する設定
 
-本番プロジェクト側で既定と異なる設定にしている場合は、プロファイルを変えずに該当項目だけ合わせてください。
+本番のFirebaseプロジェクトで既定値を変更している場合は、`npx fireemu init --from-project <project-id>`で本番設定を読み取り、秘密情報を除いた`fireemu.toml`の設定案を生成できます。読み取りにはHTTPSのGETリクエストだけを使います。既定では標準出力に表示するだけで、`--write`を付けると保存します。プロファイルを変えずに、次の項目を個別に設定することもできます。
 
 | 設定 | `strict`での動作 |
 |---|---|
