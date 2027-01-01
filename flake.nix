@@ -128,6 +128,7 @@
               ln -s ../runner-node $out/bin/runner-node
               cp engine/tools/runner-python/runner.py $out/runner-python/
               cp -r engine/tools/runner-python/fireemu_runner $out/runner-python/
+              ln -s ../runner-python $out/bin/runner-python
               runHook postInstall
             '';
 
@@ -136,6 +137,7 @@
               runHook preInstallCheck
               test "$($out/bin/fireemu --version)" = "fireemu ${version}"
               test -f "$out/bin/runner-node/femu_runner.mjs"
+              test -f "$out/bin/runner-python/runner.py"
               runHook postInstallCheck
             '';
 

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
-import { FrameDecoder, MAX_FRAME_BYTES, ProtocolError, readFrames } from './protocol.mjs';
+import { FrameDecoder, FrameBytes, MAX_FRAME_BYTES, ProtocolError, readFrames } from './protocol.mjs';
 import { invocationFailure } from './invocation-error.mjs';
 
 const message = {type:'invoke',invocationId:'a',function:'fn',entryPoint:'fn',trigger:'schedule',event:{data:{value:'日本語😀'}}};
@@ -227,3 +227,34 @@ for (const bad of [
     assert.throws(() => parser.push(encode(bad)), ProtocolError);
   });
 }
+
+test('supervisor frames preserve the raw payload and stop before trailing bytes', () => {
+  const raw = Buffer.from('{ "type": "hello", "name": "日本語" }');
+  const bytes = Buffer.concat([encode(raw), Buffer.from('invalid')]);
+  const frames = new FrameBytes();
+  const received = [];
+  const accept = payload => received.push(payload);
+  const running = () => received.length === 0;
+  frames.push(bytes.subarray(0, 5), accept, running);
+  frames.push(bytes.subarray(5), accept, running);
+  assert.deepEqual(received, [raw]);
+  assert.equal(frames.partial, false);
+});
+
+for (const [header, reason] of [['/', /decimal length/], [':', /decimal length/], ['', /empty length/]]) {
+  test(`reports the framing error for header ${JSON.stringify(header)} before decoding`, () => {
+    const parser = new FrameDecoder(() => assert.fail('must not dispatch'));
+    assert.throws(() => parser.push(Buffer.from(`${header}\n`)), reason);
+  });
+}
+
+test('a payload missing only its final byte waits for the next chunk', () => {
+  const bytes = encode(message);
+  const received = [];
+  const parser = new FrameDecoder(value => received.push(value));
+  parser.push(bytes.subarray(0, -1));
+  assert.deepEqual(received, []);
+  parser.push(bytes.subarray(-1));
+  parser.end();
+  assert.deepEqual(received, [message]);
+});

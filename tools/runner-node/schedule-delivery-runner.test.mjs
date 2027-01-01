@@ -268,7 +268,7 @@ test("strict world: scheduled wrappers and Gen1 contexts keep occurrence time un
     binaryPath: process.env.FIREEMU_TEST_BINARY,
     projectId: "demo-app", clockStart: "2026-10-05T08:44:00Z",
     functionsSource: source, services: ["functions", "pubsub", "firestore"],
-    config: { schemaVersion: 1, profile: "strict", firestore: { edition: "standard", backend: "native" } },
+    config: { schemaVersion: 1, profile: "strict", firestore: { edition: "standard" } },
     clock: { date: "virtual", timers: "real", tasks: "real" },
     env: { PATH: process.env.PATH, NODE_PATH: "", FIREEMU_RUNNER_NODE: runner },
   }, async world => {

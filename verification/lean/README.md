@@ -1,6 +1,6 @@
 # Fireemu specifications in Lean 4
 
-Each package defines a reference contract, checks its theorems, and generates a golden corpus. The package README records its scope, case format, and test entry point. CI regenerates every corpus and compares it byte-for-byte with the checked-in fixture. C, Node.js, and Python tests read the fixtures they replay from `engine/test/data`, `tools/runner-fixtures`, `tools/runner-node`, `tools/runner-python`, and `npm/scripts/fixtures`; the other corpora sit next to their package. The ordinary build has no Lean toolchain dependency.
+Each package defines a reference contract, checks its theorems, and generates a golden corpus. The package README records its scope, case format, and test entry point. CI regenerates every corpus and compares it byte-for-byte with the checked-in fixture. C, Node.js, and Python tests read the fixtures they replay from `engine/test/data`, `tools/runner-fixtures`, `tools/runner-node`, `engine/tools/runner-python`, and `npm/scripts/fixtures`; the other corpora sit next to their package. The ordinary build has no Lean toolchain dependency.
 
 Many packages were first written against the Rust implementation. A `crates/` path or a `cargo` command in a package README names that implementation, archived on the [`legacy/rust-v0`](https://github.com/fireemu/fireemu/tree/legacy/rust-v0) branch.
 

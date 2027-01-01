@@ -12,7 +12,7 @@ The tests use the real `firebase-functions` SDK, hash-locked in the fixture code
 `tools/sdk-smoke-functions-python` (its `README.md` shows how to create the virtual environment).
 
 ```sh
-tools/sdk-smoke-functions-python/venv/bin/python -m pytest -p no:cacheprovider tools/runner-python/tests
+tools/sdk-smoke-functions-python/venv/bin/python -m pytest -p no:cacheprovider engine/tools/runner-python/tests
 ```
 
 Some tests start the runner as a process (`harness.py`); the rest call the router, the dispatcher and the
@@ -25,13 +25,13 @@ serve loop in process, so that mutation testing sees them.
 
 ```sh
 python3 -m venv /tmp/runner-mutation
-/tmp/runner-mutation/bin/pip install --require-hashes -r tools/runner-python/requirements-mutation.txt
-cd tools/runner-python
+/tmp/runner-mutation/bin/pip install --require-hashes -r engine/tools/runner-python/requirements-mutation.txt
+cd engine/tools/runner-python
 FIREEMU_REPOSITORY_ROOT="$(git rev-parse --show-toplevel)" /tmp/runner-mutation/bin/tmtpy analyze -j 6 --output /tmp/runner-mutation/report.txt
 ```
 
-`pyproject.toml` (`[tool.tmt]`) names the package, turns on subprocess tracing and counts a hang as a kill.
-The tool runs the tests clean first, then one mutant at a time in a temporary copy of `tools/runner-python`.
+`tmt.toml` (`[python]`) names the package, turns on subprocess tracing and counts a hang as a kill.
+The tool runs the tests clean first, then one mutant at a time in a temporary copy of `engine/tools/runner-python`.
 Two things in the tests exist for it:
 
 - The tests find the repository (the fixture codebase and the recorded corpora) above their own directory;

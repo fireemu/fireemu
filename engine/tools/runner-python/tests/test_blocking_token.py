@@ -26,6 +26,7 @@ KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 OTHER = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 KID = "daemon-key"
 AUD = "https://pcblock-abc123-uc.a.run.app"
+LEGACY_AUDIENCE = importlib.metadata.version("firebase-functions") == "0.6.0"
 PRODUCTION_AUD = "https://us-central1-demo-proj.cloudfunctions.net/fn"
 NOTE = '[functions] note: firebase-functions (Python) 0.6.0 accepts only a "run.app" audience in an Auth blocking token, while firebase-tools 15.28.2 registers the function\'s cloudfunctions.net address, so in production every Auth blocking function written with it fails with 503 "Error code: 47"; fireemu skips that check by default and runs it, so this function passes here (functions.authBlockingToken: "production", set by productionExact, reproduces the production failure)'
 
@@ -63,8 +64,17 @@ def test_default_mode_is_unchanged(monkeypatch, discovered):
     assert token_verifier.verify_auth_blocking_token(token(key=None, algorithm="none"))["uid"] == "user-1"
 
 
-def test_production_audience_refused_by_sdk_and_handler(hooked, discovered):
+def test_production_audience_matches_the_installed_sdk(hooked):
     value = token(aud=PRODUCTION_AUD)
+    if LEGACY_AUDIENCE:
+        with pytest.raises(token_verifier.InvalidAuthBlockingTokenError, match='incorrect "aud"'):
+            token_verifier.verify_auth_blocking_token(value)
+    else:
+        assert token_verifier.verify_auth_blocking_token(value)["uid"] == "user-1"
+
+
+def test_invalid_audience_refused_by_sdk_and_handler(hooked, discovered):
+    value = token(aud=PRODUCTION_AUD if LEGACY_AUDIENCE else "https://invalid.example/fn")
     with pytest.raises(token_verifier.InvalidAuthBlockingTokenError, match='incorrect "aud"'):
         token_verifier.verify_auth_blocking_token(value)
     seen = discovered["bc_user"].__wrapped__.__globals__["SEEN"]
@@ -175,7 +185,8 @@ def test_seeded_audiences(hooked):
         audiences.append("".join(rng.choice(["a", "b", ".", "run.app"]) for _ in range(rng.randrange(30))))
     for audience in audiences:
         value = token(aud=audience)
-        if "run.app" in audience:
+        # None of these bare strings is an HTTPS URL, which 0.7.0 requires.
+        if LEGACY_AUDIENCE and "run.app" in audience:
             assert token_verifier.verify_auth_blocking_token(value)["uid"] == "user-1"
         else:
             with pytest.raises(token_verifier.InvalidAuthBlockingTokenError):
@@ -191,7 +202,7 @@ def test_default_note():
 @pytest.mark.parametrize("verified,has_blocking,version", [(False, True, "0.6.0"), (False, False, "0.6.0"), (True, True, "0.6.0"), (False, True, "0.7.0"), (True, False, "0.7.0")])
 def test_serve_diagnostic_combinations(discovered, monkeypatch, capsys, verified, has_blocking, version):
     monkeypatch.setattr(blocking.importlib.metadata, "version", lambda _: version)
-    monkeypatch.setattr(main, "start_server", lambda *args: (type("Server", (), {"shutdown": lambda self: None})(), 1))
+    monkeypatch.setattr(main, "start_server", lambda *args: (type("Server", (), {"shutdown": lambda self: None, "server_close": lambda self: None})(), 1))
     functions = {"bc_user": discovered["bc_user"]} if has_blocking else {}
     assert main.serve(functions, "cb", "s", io.BytesIO(), FrameWriter(io.BytesIO()), blocking_verified=verified) == 0
     assert capsys.readouterr().err == (NOTE + "\n" if has_blocking and not verified and version == "0.6.0" else "")
@@ -199,7 +210,7 @@ def test_serve_diagnostic_combinations(discovered, monkeypatch, capsys, verified
 
 def test_serve_diagnostic_installed_version(discovered, monkeypatch, capsys):
     version = importlib.metadata.version("firebase-functions")
-    monkeypatch.setattr(main, "start_server", lambda *args: (type("Server", (), {"shutdown": lambda self: None})(), 1))
+    monkeypatch.setattr(main, "start_server", lambda *args: (type("Server", (), {"shutdown": lambda self: None, "server_close": lambda self: None})(), 1))
     main.serve({"bc_user": discovered["bc_user"]}, "cb", "s", io.BytesIO(), FrameWriter(io.BytesIO()))
     note = blocking.default_note(version)
     assert capsys.readouterr().err == (note + "\n" if note else "")
@@ -221,7 +232,7 @@ def test_emulation_view_restored_after_verification_and_refusal(hooked):
     token_verifier.verify_auth_blocking_token(token())
     assert token_verifier._auth_utils.is_emulated()
     with pytest.raises(token_verifier.InvalidAuthBlockingTokenError):
-        token_verifier.verify_auth_blocking_token(token(aud=PRODUCTION_AUD))
+        token_verifier.verify_auth_blocking_token(token(aud="https://invalid.example/fn"))
     assert token_verifier._auth_utils.is_emulated()
 
 
@@ -253,16 +264,16 @@ def test_run_fails_before_loading_user_code(monkeypatch, tmp_path, capsys):
     assert wiring.frames() == []
 
 
-def test_runner_rejects_production_audience_with_jwks():
+def test_runner_checks_production_audience_with_jwks():
     from harness import Runner
 
     process = Runner(extra_env={blocking.ENVIRONMENT_VARIABLE: json.dumps({"keys": [jwk()]})})
     try:
         value = token(aud="https://us-central1-demo-proj.cloudfunctions.net/bc_user", claims={"event_id": "event-1", "event_type": "beforeCreate", "ip_address": "127.0.0.1", "user_agent": "test", "locale": "und", "user_record": {"uid": "user-1", "email": "plain@example.com", "metadata": {"creation_time": 0}, "provider_data": []}})
         status, _, _ = process.request("/demo-proj/us-central1/bc_user", method="POST", body={"data": {"jwt": value}})
-        assert status == 500
+        assert status == (500 if LEGACY_AUDIENCE else 200)
         assert process.close() == 0
-        assert 'incorrect "aud"' in process.stderr
+        assert ('incorrect "aud"' in process.stderr) is LEGACY_AUDIENCE
         assert "functions.authBlockingToken" not in process.stderr
     finally:
         process.kill()
@@ -279,8 +290,10 @@ def test_runner_accepts_emulated_token_and_announces_default():
         assert any(entry["function"] == "bc_user" for entry in process.seen())
         assert process.close() == 0
         note = blocking.default_note(importlib.metadata.version("firebase-functions"))
-        assert note is not None
-        assert process.stderr.count(note) == 1
+        if note is None:
+            assert NOTE not in process.stderr
+        else:
+            assert process.stderr.count(note) == 1
     finally:
         process.kill()
 

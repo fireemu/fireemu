@@ -1910,7 +1910,7 @@
               "crates/fireemu/tests/functions_codebases.rs",
               "crates/fireemu/tests/functions_environment.rs",
               "crates/fireemu/tests/functions_python.rs",
-              "tools/runner-python/tests/test_firestore_events.py"
+              "engine/tools/runner-python/tests/test_firestore_events.py"
             ],
             "conformance": []
           },

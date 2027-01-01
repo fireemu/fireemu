@@ -198,12 +198,12 @@ exports.exit = Object.assign((req, res) => req.path === "/kill" ? process.exit(1
         assert.equal(status.headers.get("x-xhr"), "false");
         assert.equal(await status.text(), "");
         if (express) {
-          const headers = { "X-Forwarded-For": "192.0.2.7", "X-Forwarded-Proto": "https" };
+          const headers = { "X-Forwarded-For": "192.0.2.7", "X-Forwarded-Proto": strict ? "http" : "https" };
           for (const extra of [{}, { "If-None-Match": "*" }]) {
             const response = await fetch(url + "/proxy", { headers: { ...headers, ...extra } });
             assert.equal(response.status, 200);
             assert.equal(response.headers.get("etag"), null);
-            assert.deepEqual(await response.json(), [strict ? "127.0.0.1" : "192.0.2.7", strict ? "http" : "https", new URL(url).host]);
+            assert.deepEqual(await response.json(), [strict ? "127.0.0.1" : "192.0.2.7", "https", new URL(url).host]);
           }
         }
         async function current() {
@@ -216,7 +216,9 @@ exports.exit = Object.assign((req, res) => req.path === "/kill" ? process.exit(1
           assert.match(r.headers.get("vary"), /Accept/);
           assert.match(r.headers.get("set-cookie"), /a=one%20two.*b=;.*Expires=/i);
           const [version, ...values] = JSON.parse(body.match(/cb\((.*)\);/)[1]);
-          assert.deepEqual(values, [true, true, "http", false, true, "json", "json", 3, 7, true]);
+          // Express trusts the strict proxy headers. The minimal handler reads the loopback socket.
+          const secure = express && strict;
+          assert.deepEqual(values, [true, true, secure ? "https" : "http", secure, true, "json", "json", 3, 7, true]);
           return version;
         }
         assert.equal(await current(), 1);
