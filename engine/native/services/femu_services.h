@@ -219,6 +219,7 @@ typedef struct {
 } femu_tx_wait_write_t;
 
 typedef struct {
+  size_t active_rw_pos;
   femu_tx_slot_state_t state;
   uint64_t tx_id;
   uint64_t db_hash64;
@@ -493,6 +494,9 @@ typedef struct {
   femu_i128_t auth_seed_clock_ns;
   femu_tx_entry_t *txs;
   size_t tx_capacity;
+  uint64_t *active_rw; /* Dense slot indices survive relocation of txs. */
+  size_t active_rw_count;
+  size_t tx_hints[256]; /* Only a candidate, always validate state and full ID. */
   size_t max_active_tx;
   /* Lock contention handshake with the server, for the request being dispatched: the server sets
    * `tx_wait_owner` (`0` = the request cannot wait, so no wait record is kept) and clears

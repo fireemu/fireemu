@@ -2856,6 +2856,48 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_3_grpc_admin(void) {
 }
 
 static FEMU_TEST_NOINLINE void test_firestore_value_clock_and_query_reasons(void) {
+  /* Exhaust the PICT factors (profile, mode, end action) across growth and hint collisions. */
+  for (int strict = 0; strict <= 1; ++strict) {
+    sf_ctx_t c;
+    sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);
+    femu_slice_t body;
+    char tokens[300][128];
+    for (unsigned round = 0; round < 4; round++) {
+      for (unsigned i = 0; i < 300; i++) {
+        CHECK(sf3_post(&c, "beginTransaction", i % 2 ? "{\"options\":{\"readOnly\":{}}}" : "{}", &body) == 200U);
+        CHECK(fsc_json_str(body, "transaction", tokens[i], sizeof(tokens[i])));
+        femu_arena_reset_state(&c.arena);
+      }
+      CHECK(c.svc.active_rw_count == 150U);
+      for (unsigned step = 0; step < 300; step++) {
+        unsigned i = step * 97 % 300;
+        unsigned action = (i / 2 + round) % 4;
+        char req[192];
+        snprintf(req, sizeof(req), "{\"transaction\":\"%s\"}", tokens[i]);
+        if (action == 0) {
+          CHECK(sf3_post(&c, "rollback", req, &body) == 200U);
+          CHECK(sf3_post(&c, "rollback", req, &body) == 200U);
+        } else if (action == 1) {
+          CHECK(sf3_post(&c, "commit", req, &body) == 200U);
+        } else if (action == 2) {
+          femu_services_cancel_rest_tx(&c.svc, c.svc.next_tx_id - 300 + i);
+        }
+        femu_arena_reset_state(&c.arena);
+        size_t count = 0;
+        for (size_t j = 0; j < c.svc.tx_capacity; j++) {
+          if (c.svc.txs[j].state != FEMU_TX_SLOT_ACTIVE_RW) continue;
+          size_t pos = c.svc.txs[j].active_rw_pos;
+          CHECK(pos < c.svc.active_rw_count && c.svc.active_rw[pos] == j);
+          count++;
+        }
+        CHECK(count == c.svc.active_rw_count);
+      }
+      c.now = femu_i128_from_sec_nanos(FEMU_DEFAULT_CLOCK_START_UNIX_SECS + 1000 + 300 * round, 0U);
+      CHECK(fsc_req(&c.svc, &c.arena, c.now, "PATCH", FSC_DOCS "/tx/expire", "", "owner", "{}", &body) == 200U);
+      CHECK(c.svc.active_rw_count == 0);
+    }
+    sf_close(&c);
+  }
   for (int strict = 0; strict <= 1; ++strict) {
     sf_ctx_t c;
     sf_open(&c, strict ? FEMU_PROFILE_STRICT : FEMU_PROFILE_EMULATOR);

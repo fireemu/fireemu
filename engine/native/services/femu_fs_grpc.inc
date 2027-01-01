@@ -3361,7 +3361,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
         femu_services_firestore_ruleset(svc, proj, db) != NULL,
         femu_fs_default_budget(arena->max_total_bytes, FEMU_ARENA_MAX_TOTAL_BYTES, SIZE_MAX - 16U));
     if (!fs_grpc_batch_read(rtree, dnames, &dcnt, &mask, raw, arena, &batch_docs, &found_count)) {
-      if (femu_fs_grpc_clear_read(minted_tx, rtx != NULL)) tx_slot_clear(rtx);
+      if (femu_fs_grpc_clear_read(minted_tx, rtx != NULL)) tx_slot_clear(svc, rtx);
       *out_grpc_status = FEMU_GRPC_INTERNAL;
       *out_grpc_msg = "Out of memory";
       return true;
@@ -3410,13 +3410,13 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
                                                      arena);
       if (rerr != FEMU_SVC_OK) {
         sbuf_free(&wire);
-        if (femu_fs_grpc_clear_read(minted_tx, rtx != NULL)) tx_slot_clear(rtx);
+        if (femu_fs_grpc_clear_read(minted_tx, rtx != NULL)) tx_slot_clear(svc, rtx);
         *out_grpc_status = svc_err_to_grpc_code(svc, rerr, out_grpc_msg);
         return true;
       }
       if (rtx != NULL && !tx_record_doc_read(rtx, dnames[i])) {
         sbuf_free(&wire);
-        if (minted_tx) tx_slot_clear(rtx);
+        if (minted_tx) tx_slot_clear(svc, rtx);
         *out_grpc_status = FEMU_GRPC_INTERNAL;
         *out_grpc_msg = "Out of memory";
         return true;
@@ -3440,7 +3440,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
           !sbuf_put_grpc_frame(&wire, item_pb.buf, item_pb.len)) {
         sbuf_free(&item_pb);
         sbuf_free(&wire);
-        if (femu_fs_grpc_clear_read(minted_tx, rtx != NULL)) tx_slot_clear(rtx);
+        if (femu_fs_grpc_clear_read(minted_tx, rtx != NULL)) tx_slot_clear(svc, rtx);
         *out_grpc_status = FEMU_GRPC_INTERNAL;
         *out_grpc_msg = "Out of memory";
         return true;
@@ -3449,7 +3449,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
     }
 
     if (!sbuf_finish_heap(&wire, out_framed_heap, out_framed_len)) {
-      if (femu_fs_grpc_clear_read(minted_tx, rtx != NULL)) tx_slot_clear(rtx);
+      if (femu_fs_grpc_clear_read(minted_tx, rtx != NULL)) tx_slot_clear(svc, rtx);
       *out_grpc_status = FEMU_GRPC_INTERNAL;
       *out_grpc_msg = "Out of memory";
       return true;
@@ -3555,7 +3555,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
     femu_fs_plan_t plan;
     femu_svc_err_t gerr = fs_index_gate(svc, svc->assertion_firestore, svc->worker_firestore, proj, db, &sq, false, NULL, 0U, explain, now, arena, &plan);
     if (gerr != FEMU_SVC_OK) {
-      if (femu_fs_grpc_clear_read(minted_tx, rtx != NULL)) tx_slot_clear(rtx);
+      if (femu_fs_grpc_clear_read(minted_tx, rtx != NULL)) tx_slot_clear(svc, rtx);
       *out_grpc_status = svc_err_to_grpc_code(svc, gerr, out_grpc_msg);
       return true;
     }
@@ -3568,12 +3568,12 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
         svc, proj, db, &sq, rtree, true, &auth, admin_bypass, now, arena, &docs, &dcnt, &skipped,
         false, sq.order_count, false, rtx == NULL && explain == FS_EXPLAIN_NONE, NULL);
     if (qerr != FEMU_SVC_OK) {
-      if (femu_fs_grpc_clear_read(minted_tx, rtx != NULL)) tx_slot_clear(rtx);
+      if (femu_fs_grpc_clear_read(minted_tx, rtx != NULL)) tx_slot_clear(svc, rtx);
       *out_grpc_status = svc_err_to_grpc_code(svc, qerr, out_grpc_msg);
       return true;
     }
     if (rtx != NULL && !tx_record_query_read(svc, rtx, proj, db, &sq, now, arena)) {
-      if (minted_tx) tx_slot_clear(rtx);
+      if (minted_tx) tx_slot_clear(svc, rtx);
       *out_grpc_status = FEMU_GRPC_INTERNAL;
       *out_grpc_msg = "Out of memory";
       return true;
@@ -3585,7 +3585,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
         femu_svc_err_t xerr = fs_explain_index_entries(svc, proj, db, rtree, &sq, false, NULL, 0U, &plan, now, arena,
                                                        &exec.index_entries);
         if (xerr != FEMU_SVC_OK) {
-          if (femu_fs_grpc_clear_read(minted_tx, rtx != NULL)) tx_slot_clear(rtx);
+          if (femu_fs_grpc_clear_read(minted_tx, rtx != NULL)) tx_slot_clear(svc, rtx);
           *out_grpc_status = svc_err_to_grpc_code(svc, xerr, out_grpc_msg);
           return true;
         }
@@ -3594,7 +3594,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
       exec.duration_ns = femu_fs_query_elapsed(explain_started, fs_monotonic_ns());
       if (!fs_explain_metrics(&sq, false, NULL, 0U, &plan, explain == FS_EXPLAIN_ANALYZE ? &exec : NULL, arena,
                               &metrics)) {
-        if (femu_fs_grpc_clear_read(minted_tx, rtx != NULL)) tx_slot_clear(rtx);
+        if (femu_fs_grpc_clear_read(minted_tx, rtx != NULL)) tx_slot_clear(svc, rtx);
         *out_grpc_status = FEMU_GRPC_INTERNAL;
         *out_grpc_msg = "Out of memory";
         return true;
@@ -3669,14 +3669,14 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
 
     if (!fs_grpc_query_rows(&wire, docs, dcnt, out_rts, explain == FS_EXPLAIN_ANALYZE ? &metrics : NULL, arena, NULL)) {
       sbuf_free(&wire);
-      if (femu_fs_grpc_clear_read(minted_tx, rtx != NULL)) tx_slot_clear(rtx);
+      if (femu_fs_grpc_clear_read(minted_tx, rtx != NULL)) tx_slot_clear(svc, rtx);
       *out_grpc_status = FEMU_GRPC_INTERNAL;
       *out_grpc_msg = "Out of memory";
       return true;
     }
 
     if (!sbuf_finish_heap(&wire, out_framed_heap, out_framed_len)) {
-      if (femu_fs_grpc_clear_read(minted_tx, rtx != NULL)) tx_slot_clear(rtx);
+      if (femu_fs_grpc_clear_read(minted_tx, rtx != NULL)) tx_slot_clear(svc, rtx);
       *out_grpc_status = FEMU_GRPC_INTERNAL;
       *out_grpc_msg = "Out of memory";
       return true;
@@ -3790,7 +3790,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
     femu_svc_err_t perr = prepare_aggregation_query_plan(svc,
         &sq, aggs, agg_cnt, arena, &norm_q, NULL, agg_req_fields, &agg_req_cnt);
     if (perr != FEMU_SVC_OK) {
-      if (femu_fs_grpc_clear_read(minted_tx, rtx != NULL)) tx_slot_clear(rtx);
+      if (femu_fs_grpc_clear_read(minted_tx, rtx != NULL)) tx_slot_clear(svc, rtx);
       *out_grpc_status = svc_err_to_grpc_code(svc, perr, out_grpc_msg);
       return true;
     }
@@ -3798,7 +3798,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
     femu_fs_plan_t plan;
     femu_svc_err_t gerr = fs_index_gate(svc, svc->assertion_firestore, svc->worker_firestore, proj, db, &sq, true, aggs, agg_cnt, explain, now, arena, &plan);
     if (gerr != FEMU_SVC_OK) {
-      if (femu_fs_grpc_clear_read(minted_tx, rtx != NULL)) tx_slot_clear(rtx);
+      if (femu_fs_grpc_clear_read(minted_tx, rtx != NULL)) tx_slot_clear(svc, rtx);
       *out_grpc_status = svc_err_to_grpc_code(svc, gerr, out_grpc_msg);
       return true;
     }
@@ -3809,7 +3809,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
     femu_svc_err_t aerr = femu_fs_run_aggregation_query(
         svc, proj, db, &sq, aggs, agg_cnt, rtree, &auth, admin_bypass, now, arena, &agg_ents, &agg_out_cnt);
     if (aerr != FEMU_SVC_OK) {
-      if (femu_fs_grpc_clear_read(minted_tx, rtx != NULL)) tx_slot_clear(rtx);
+      if (femu_fs_grpc_clear_read(minted_tx, rtx != NULL)) tx_slot_clear(svc, rtx);
       *out_grpc_status = svc_err_to_grpc_code(svc, aerr, out_grpc_msg);
       return true;
     }
@@ -3826,7 +3826,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
         xerr = FEMU_SVC_ERR_OOM;
       }
       if (xerr != FEMU_SVC_OK) {
-        if (femu_fs_grpc_clear_read(minted_tx, rtx != NULL)) tx_slot_clear(rtx);
+        if (femu_fs_grpc_clear_read(minted_tx, rtx != NULL)) tx_slot_clear(svc, rtx);
         *out_grpc_status = svc_err_to_grpc_code(svc, xerr, out_grpc_msg);
         return true;
       }
@@ -3834,7 +3834,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
     if (rtx != NULL &&
         !tx_record_query_read_ex(
             svc, rtx, proj, db, &norm_q, agg_req_fields, agg_req_cnt, (femu_slice_t){0}, now, arena)) {
-      if (minted_tx) tx_slot_clear(rtx);
+      if (minted_tx) tx_slot_clear(svc, rtx);
       *out_grpc_status = FEMU_GRPC_INTERNAL;
       *out_grpc_msg = "Out of memory";
       return true;
@@ -3871,7 +3871,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
         !sbuf_finish_heap(&wire, out_framed_heap, out_framed_len)) {
       sbuf_free(&resp_pb);
       sbuf_free(&wire);
-      if (femu_fs_grpc_clear_read(minted_tx, rtx != NULL)) tx_slot_clear(rtx);
+      if (femu_fs_grpc_clear_read(minted_tx, rtx != NULL)) tx_slot_clear(svc, rtx);
       *out_grpc_status = FEMU_GRPC_INTERNAL;
       *out_grpc_msg = "Out of memory";
       return true;
@@ -4746,7 +4746,7 @@ void femu_services_replace_project(femu_services_t *svc, femu_slice_t project) {
   uint64_t owner = tx_project_hash(project);
   for (size_t i = 0U; i < svc->tx_capacity; i++) {
     femu_tx_entry_t *tx = &svc->txs[i];
-    if (femu_tx_replaced(tx->state != FEMU_TX_SLOT_FREE, tx->project_hash64, owner)) tx_slot_clear(tx);
+    if (femu_tx_replaced(tx->state != FEMU_TX_SLOT_FREE, tx->project_hash64, owner)) tx_slot_clear(svc, tx);
   }
   for (femu_grpc_listen_stream_t *ls = svc->listeners; ls; ls = ls->next) {
     uint32_t match = femu_fs_listen_match(ls->bound_db, ls->project_id_len, project.len);
