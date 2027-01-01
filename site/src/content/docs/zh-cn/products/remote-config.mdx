@@ -1,0 +1,40 @@
+---
+title: Remote Config
+description: 在本地测试客户端和服务器模板、条件提取和实时更新。
+---
+
+在本地测试客户端和服务器模板、条件提取和实时更新。
+
+## 管理模板
+
+使用控制端口的Bearer令牌读取、验证、发布和回滚客户端及服务器模板，也可以列出版本。更新时在`If-Match`中传入当前ETag。
+
+从v1.8.0起，在`firebase.json`中添加以下配置即可在启动时加载客户端模板。使用不含`..`的相对路径。重置时恢复版本1。加载和重置均不会触发Functions。
+
+```json title="firebase.json"
+{ "remoteconfig": { "template": "remoteconfig.template.json" } }
+```
+
+```json title="remoteconfig.template.json"
+{ "parameters": { "welcome": { "defaultValue": { "value": "Hello" } } } }
+```
+
+## 提取并激活
+
+对于每个参数，`:fetch`按模板顺序选取第一个匹配且定义了该参数值的条件。除了自定义信号和带种子的百分比分配，v1.8.0还支持以下表达式。
+
+- `device.country`, `device.language`
+- `app.id`, `app.version`, `app.build`（支持基于RE2的`.matches`）
+- `dateTime`, `true`, `false`
+
+在`strict`模式下，部分无效或不支持的表达式会在发布或启动时被拒绝。已接受模板中不支持的表达式按假处理，并在每个模板版本的每个条件上向标准错误输出一次警告。`:streamFetchInvalidations`通知SDK有新版本并提供版本号。SDK会重新提取，激活后才能使用新值。
+
+## 触发Functions
+
+发布或回滚客户端模板会触发`functions.remoteConfig.onUpdate`（v1）和`onConfigUpdated`（v2）。仅验证、被拒绝的写入和发布服务器模板均不会发送事件。
+
+## SDK限制
+
+加载Web SDK前，将`window.FIREBASE_REMOTE_CONFIG_URL_BASE`设为控制端口的源地址。SDK测试需自行提供Firebase Installations响应。提取时的ETag、百分比分配和传输编码可能与生产环境不同。
+
+[API详情和SDK示例](https://github.com/fireemu/fireemu/blob/main/docs/remote-config.md)

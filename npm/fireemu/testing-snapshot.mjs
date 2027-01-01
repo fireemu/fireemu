@@ -553,6 +553,28 @@ export async function snapshotInputs(options, root, signal=options.signal, progr
       const sections=Array.isArray(value[service])?value[service]:[value[service]];
       for(const section of sections){if(!section)continue;for(const key of ['rules','indexes'])if(section[key])section[key]=await copyFile(section[key],base);}
     }
+    if(isObject(value.remoteconfig)&&typeof value.remoteconfig.template==='string'&&value.remoteconfig.template.length>0){
+      const rel=value.remoteconfig.template;
+      if(!isAbsolute(rel)&&!rel.includes('\\')&&!rel.split('/').includes('..')){
+        const segments=rel.split('/').filter(Boolean);
+        if(segments.length>0){
+          let current=base,valid=true;
+          for(let index=0;index<segments.length;index++){
+            current=join(current,segments[index]);
+            let info;
+            try{info=await checked(signal,()=>lstat(current));}
+            catch(error){if(['ENOENT','ENOTDIR'].includes(error.code)){valid=false;break;}throw error;}
+            if(info.isSymbolicLink()||(index===segments.length-1?!info.isFile():!info.isDirectory())){valid=false;break;}
+          }
+          if(valid){
+            const name=`remoteconfig-${sequence++}.json`;
+            const text=await readRegularFile(current,signal,(path,flags)=>open(path,flags|(fsConstants.O_NOFOLLOW??0)));
+            await writeTracked(join(baseline,name),text);
+            value.remoteconfig.template=name;
+          }
+        }
+      }
+    }
     if(withDatabase){
       const databases=Array.isArray(value.database)?value.database:[value.database];
       for(const entry of databases){

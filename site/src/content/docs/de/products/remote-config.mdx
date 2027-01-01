@@ -1,0 +1,40 @@
+---
+title: Remote Config
+description: Client- und Servervorlagen, bedingte Abrufe und Echtzeitupdates lokal testen.
+---
+
+Client- und Servervorlagen, bedingte Abrufe und Echtzeitupdates lokal testen.
+
+## Vorlagen verwalten
+
+Mit dem Bearer-Token am Steuerport kannst du Client- und Servervorlagen lesen, prüfen und veröffentlichen, Versionen auflisten und frühere Versionen wiederherstellen. Gib bei Änderungen das aktuelle ETag in `If-Match` an.
+
+Ab v1.8.0 lädt Fireemu mit diesem Eintrag in `firebase.json` beim Start eine Clientvorlage. Verwende einen relativen Pfad ohne `..`. Ein Reset stellt Version 1 wieder her. Beide Vorgänge lösen keine Functions aus.
+
+```json title="firebase.json"
+{ "remoteconfig": { "template": "remoteconfig.template.json" } }
+```
+
+```json title="remoteconfig.template.json"
+{ "parameters": { "welcome": { "defaultValue": { "value": "Hello" } } } }
+```
+
+## Werte abrufen und aktivieren
+
+Für jeden Parameter wählt `:fetch` die erste zutreffende Bedingung in der Vorlage, die einen Wert dafür festlegt. Neben benutzerdefinierten Signalen und Prozentwerten mit Seed unterstützt v1.8.0 folgende Ausdrücke.
+
+- `device.country`, `device.language`
+- `app.id`, `app.version`, `app.build` (inklusive `.matches` mit RE2)
+- `dateTime`, `true`, `false`
+
+Im Profil `strict` werden einige ungültige oder nicht unterstützte Ausdrücke beim Veröffentlichen oder Starten abgelehnt. Nicht unterstützte Ausdrücke in akzeptierten Vorlagen gelten als falsch und erzeugen einmalig pro Bedingung und Vorlagenversion eine Warnung auf stderr. `:streamFetchInvalidations` meldet neue Versionsnummern. Das SDK ruft die Werte erneut ab. Aktiviere sie vor der Verwendung.
+
+## Functions auslösen
+
+Eine Veröffentlichung oder ein Rollback der Clientvorlage löst `functions.remoteConfig.onUpdate` (v1) und `onConfigUpdated` (v2) aus. Reine Prüfungen, abgelehnte Änderungen und Veröffentlichungen von Servervorlagen erzeugen kein Ereignis.
+
+## Grenzen der SDK-Tests
+
+Setze `window.FIREBASE_REMOTE_CONFIG_URL_BASE` vor dem Laden des Web-SDKs auf den Ursprung des Steuerports. Stelle Antworten von Firebase Installations im Test selbst bereit. ETags beim Abruf, prozentuale Zuordnungen und Transportkodierung können vom Produktivbetrieb abweichen.
+
+[API-Details und SDK-Beispiele](https://github.com/fireemu/fireemu/blob/main/docs/remote-config.md)

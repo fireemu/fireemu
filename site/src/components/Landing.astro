@@ -250,7 +250,7 @@ const services: Array<ReturnType<typeof service> & { links?: { label: string; hr
 	service('eventarc', to('products/pubsub-eventarc/')),
 	service('rtdb', to('products/realtime-database/')),
 	service('hosting', to('products/hosting/')),
-	service('remoteconfig', 'https://github.com/fireemu/fireemu/blob/main/docs/remote-config.md'),
+	service('remoteconfig', to('products/remote-config/')),
 	service('appcheck', to('products/app-check/')),
 ];
 

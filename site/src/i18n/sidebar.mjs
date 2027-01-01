@@ -27,6 +27,7 @@ export const sidebarLabels = {
 	'Pub/Sub and Eventarc': { es: 'Pub/Sub y Eventarc', de: 'Pub/Sub und Eventarc', ja: 'Pub/SubとEventarc', 'zh-CN': 'Pub/Sub 和 Eventarc', ko: 'Pub/Sub 및 Eventarc' },
 	'Realtime Database': { es: 'Realtime Database', de: 'Realtime Database', ja: 'Realtime Database', 'zh-CN': 'Realtime Database', ko: 'Realtime Database' },
 	'Firebase Hosting': { es: 'Firebase Hosting', de: 'Firebase Hosting', ja: 'Firebase Hosting', 'zh-CN': 'Firebase Hosting', ko: 'Firebase Hosting' },
+	'Remote Config': { es: 'Remote Config', de: 'Remote Config', ja: 'Remote Config', 'zh-CN': 'Remote Config', ko: 'Remote Config' },
 	'App Check': { es: 'App Check', de: 'App Check', ja: 'App Check', 'zh-CN': 'App Check', ko: 'App Check' },
 	Guides: { es: 'Guías', de: 'Anleitungen', ja: 'ガイド', 'zh-CN': '指南', ko: '가이드' },
 	'Configuration files': { es: 'Archivos de configuración', de: 'Konfigurationsdateien', ja: '設定ファイル', 'zh-CN': '配置文件', ko: '구성 파일' },
