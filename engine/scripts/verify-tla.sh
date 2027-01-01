@@ -1328,6 +1328,7 @@ schedule_tlc_violation ForwardPending reenter Once
 schedule_tlc_violation ForwardPending skipretry Retry
 schedule_tlc H2FlowAndWriteInterest "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation H2FlowAndWriteInterest drop Interest
+schedule_tlc_violation H2FlowAndWriteInterest skip_backlog Interest
 # femu-registry-end
 if [ "$TLA_SELECTED" -eq 0 ]; then
   echo "verify-tla: shard $TLA_SHARD/$TLA_SHARDS holds none of the $TLA_ENTRIES registered configurations" >&2

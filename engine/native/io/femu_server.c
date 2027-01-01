@@ -872,6 +872,7 @@ static void flush_pending_output(femu_server_t *srv, femu_conn_t *c, bool resume
       if (sent == 1U) continue;
       if (sent == 2U) {
         femu_server_sync_conn_events(srv, c);
+        if (!c->in_event_loop || !(c->registered_ev_mask & FEMU_EV_WRITE)) conn_close(srv, c);
         return;
       }
       if (sent == 3U) {
@@ -7467,7 +7468,7 @@ static void resume_deferred_requests(femu_server_t *srv) {
     }
     /* A bidi stream that is no longer held may take input again. */
     if (any && c->active) replenish_h2_recv_windows(srv, c, true);
-    if (any && c->active && c->wpos < c->wlen) conn_flush_writes(srv, c);
+    if (any && c->active) conn_flush_writes(srv, c);
   }
 }
 
