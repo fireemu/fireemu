@@ -20,6 +20,7 @@
 #include "femu_rtdb_rest_read.h"
 #include "femu_rtdb_rest_write.h"
 #include "femu_rtdb_rest_coverage.h"
+#include "femu_simd_scan.h"
 #include "femu_rtdb_rest_route.h"
 #include "femu_rtdb_path_scan.h"
 #include "femu_rtdb_lp_plan.h"
@@ -2115,7 +2116,15 @@ static bool coverage_json_string(const femu_rtdb_text_t *report, size_t max_byte
   const uint8_t *p = report->bytes;
   size_t run = 0U;
   while (run < report->len) {
-    size_t i = rest_json_run(p, report->len, run);
+    size_t i = run;
+#if defined(FEMU_SIMD_BACKEND_NEON)
+    while (report->len - i >= 16U) {
+      uint32_t hit = femu_simd_first_json_special16(p + i);
+      i += hit;
+      if (hit < 16U) break;
+    }
+#endif
+    i = rest_json_run(p, report->len, i);
     if (i == report->len) break;
     if (i > run && !coverage_append_bounded(out, p + run, i - run, max_bytes, too_large)) return false;
     uint8_t esc[6] = {0};

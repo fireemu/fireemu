@@ -35,6 +35,24 @@ static inline uint32_t femu_scalar_first_non_ascii16(_array const uint8_t *p)
   return 16U;
 }
 
+#define FEMU_SCAN_AUTHORITY_END(b) ((b) == 47 || (b) == 63 || (b) == 64)
+static inline uint32_t femu_scalar_first_authority_end16(_array const uint8_t *p)
+  _requires(p._length >= 16)
+  _ensures(return <= 16 && (return < 16 ==> FEMU_SCAN_AUTHORITY_END(p[return])))
+  _ensures(_forall(uint32_t j, j < return ==> !FEMU_SCAN_AUTHORITY_END(p[j])))
+{
+  uint32_t i = 0U;
+  while (i < 16U)
+    _invariant(i <= 16 && p._length >= 16)
+    _invariant(_forall(uint32_t j, j < i ==> !FEMU_SCAN_AUTHORITY_END(p[j])))
+    _decreases(16 - i)
+  {
+    if (FEMU_SCAN_AUTHORITY_END(p[i])) return i;
+    i = i + 1U;
+  }
+  return 16U;
+}
+
 static inline uint32_t femu_scalar_first_zero16(_array const uint8_t *p)
   _requires(p._length >= 16)
   _ensures(return <= 16 && (return < 16 ==> p[return] == 0))
@@ -256,6 +274,18 @@ static inline uint32_t femu_simd_first_cr_or_lf16(const uint8_t *p) {
   return mask == 0 ? 16U : (uint32_t)__builtin_ctz((unsigned int)mask);
 #else
   return femu_scalar_first_cr_or_lf16(p);
+#endif
+}
+
+static inline uint32_t femu_simd_first_authority_end16(const uint8_t *p) {
+#if defined(FEMU_SIMD_BACKEND_NEON)
+  uint8x16_t v = vld1q_u8(p);
+  uint8x16_t hits = vorrq_u8(vceqq_u8(v, vdupq_n_u8(47U)), vcleq_u8(vsubq_u8(v, vdupq_n_u8(63U)), vdupq_n_u8(1U)));
+  uint8x8_t narrowed = vshrn_n_u16(vreinterpretq_u16_u8(hits), 4);
+  uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0);
+  return mask == 0ULL ? 16U : (uint32_t)(__builtin_ctzll(mask) >> 2);
+#else
+  return femu_scalar_first_authority_end16(p);
 #endif
 }
 

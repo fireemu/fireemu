@@ -2342,7 +2342,15 @@ static size_t http1_transfer_codings(femu_slice_t value, bool *last_is_chunked, 
 static bool http1_absolute_form(const uint8_t *t, size_t n, femu_slice_t *authority, femu_slice_t *origin) {
   size_t scheme = wire_scheme_end(t, n);
   if (scheme == 0U) return false;
-  size_t end = wire_authority_end(t, n, scheme);
+  size_t end = scheme;
+#if defined(FEMU_SIMD_BACKEND_NEON)
+  while (n - end >= 16U) {
+    uint32_t hit = femu_simd_first_authority_end16(t + end);
+    end += hit;
+    if (hit < 16U) break;
+  }
+#endif
+  end = wire_authority_end(t, n, end);
   if (end < n && t[end] == (uint8_t)'@') return false;
   *authority = femu_slice_from_bytes(t + scheme, end - scheme);
   if (end == n) {
