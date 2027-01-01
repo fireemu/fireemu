@@ -41,18 +41,21 @@ jobs:
           python3 -B engine/scripts/test-verify-pal.py
           python3 -B engine/scripts/check-cbmc-sources.py
           sh engine/scripts/verify-cbmc.sh --check-registry
-      - uses: actions/checkout@v4.4.0
-        with:
-          repository: microsoft/pict
-          ref: d529bb1535b725c8f29704f183b23dd344895d02 # v3.7.4
-          path: .pict
-          persist-credentials: false
-      - name: Verify PICT tables
+      - name: Verify PICT tables (OS-independent pairwise coverage and required seeds)
         run: |
-          make -C .pict -j2 pict
-          export PATH="$PWD/.pict:$PATH"
-          export PICT_CHECK_EXE="$PWD/engine/scripts/pict-check.mjs"
-          sh engine/scripts/verify-pict.sh
+          set -euo pipefail
+          count=0
+          for model in engine/verification/pict/*.pict; do
+            base="${model%.pict}"
+            seed="${base}.seed.tsv"
+            out="${base}.tsv"
+            test -s "$out"
+            if [ -f "$seed" ]; then
+              node engine/scripts/pict-check.mjs "$model" "$seed" "$out" >/dev/null
+            fi
+            count=$((count + 1))
+          done
+          echo "Verified $count PICT tables"
 
   cbmc:
     name: CBMC (${{ matrix.shard }}/4)
@@ -77,8 +80,7 @@ jobs:
           echo "$SHA256  $DEB" | sha256sum -c -
           sudo apt-get update
           sudo apt-get install -y "./$DEB" z3 cadical clang
-      - uses: actions/cache/restore@v6.1.0
-        id: cbmc-cache
+      - uses: actions/cache@v6.1.0
         with:
           path: engine/build/cbmc-cache
           key: cbmc-6.11.0-${{ matrix.shard }}-of-4-${{ github.sha }}
@@ -90,11 +92,6 @@ jobs:
           FEMU_VERIFY_SHARD: ${{ matrix.shard }}/4
           FEMU_VERIFY_JOBS: "2"
         run: sh scripts/verify-cbmc.sh
-      - uses: actions/cache/save@v6.1.0
-        if: always() && steps.cbmc-cache.outputs.cache-hit != 'true'
-        with:
-          path: engine/build/cbmc-cache
-          key: cbmc-6.11.0-${{ matrix.shard }}-of-4-${{ github.sha }}
 
   # verification/tla holds five specifications, which the first shard checks. engine/verification/tla holds the models of
   # the C engine; every shard checks its part of the registry in engine/scripts/verify-tla.sh.

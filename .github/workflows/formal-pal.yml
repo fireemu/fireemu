@@ -76,8 +76,7 @@ jobs:
         if: steps.pal.outputs.cache-hit != 'true'
         working-directory: .pal
         run: cargo build --release --locked
-      - uses: actions/cache/restore@v6.1.0
-        id: pal-proof
+      - uses: actions/cache@v6.1.0
         with:
           path: engine/build/pal-proof
           key: pal-proof-${{ env.FSTAR_VERSION }}-${{ steps.pal-rev.outputs.rev }}-${{ matrix.shard }}-of-8-${{ github.sha }}
@@ -94,8 +93,3 @@ jobs:
         run: |
           fstar.exe --version
           sh scripts/verify-pal.sh
-      - uses: actions/cache/save@v6.1.0
-        if: always() && steps.pal-proof.outputs.cache-hit != 'true'
-        with:
-          path: engine/build/pal-proof
-          key: pal-proof-${{ env.FSTAR_VERSION }}-${{ steps.pal-rev.outputs.rev }}-${{ matrix.shard }}-of-8-${{ github.sha }}
