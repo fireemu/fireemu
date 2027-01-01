@@ -33,7 +33,7 @@ if [[ -z $platform ]]; then
   esac
   platform=$os-$arch
 fi
-flags="-std=c11 -O3 -ffp-contract=off -Wall -Wextra -Werror -g0 -ffile-prefix-map=$engine=/src"
+flags="-DFEMU_RELEASE_CLI=1 -std=c11 -O3 -ffp-contract=off -Wall -Wextra -Werror -g0 -ffile-prefix-map=$engine=/src"
 [[ $version =~ ^[0-9A-Za-z.+-]*$ && $ref =~ ^[0-9A-Za-z._/+-]*$ ]] || fail "invalid version or schema ref"
 if [[ $version ]]; then flags+=" -DFEMU_VERSION=\\\"$version\\\""; fi
 if [[ $ref ]]; then flags+=" -DFEMU_SCHEMA_REF=\\\"$ref\\\""; fi
@@ -103,8 +103,14 @@ case "$platform" in
   *) fail "unsupported platform $platform" ;;
 esac
 # Always recompile because make does not track changes to command-line defines.
-make -C "$engine" -B -j "$jobs" "$target" "OBJ_ROOT=build/obj/$platform" "CFLAGS=$flags" "${args[@]}"
+make -C "$engine" -B -j "$jobs" "$target" FEMU_RELEASE_CLI=1 "OBJ_ROOT=build/obj/$platform" "CFLAGS=$flags" "${args[@]}"
 binary=$engine/$target
+nm_tool=nm
+if [[ $platform == win32-x64 ]] && command -v x86_64-w64-mingw32-nm >/dev/null; then nm_tool=x86_64-w64-mingw32-nm; fi
+symbols=$("$nm_tool" "$binary")
+[[ $symbols == *main* ]] || fail "expected symbols missing before strip"
+[[ $symbols != *cmd_diff_btree* && $symbols != *femu_ps_diff_main* ]] || fail "internal CLI command linked"
+unset symbols
 if [[ $platform == linux-* ]]; then
   headers=$(readelf -l "$binary")
   dynamic=$(readelf -d "$binary")

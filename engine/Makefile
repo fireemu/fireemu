@@ -41,8 +41,8 @@ LDFLAGS += -pthread
 LDLIBS += -lz
 
 BASE_SRCS := native/base/femu_arena.c native/base/femu_format.c native/base/femu_utf8.c native/base/femu_dec2flt.c
-# The Unicode property table, shared by the Firestore pipeline and Remote Config.
-BASE_SRCS += native/base/femu_unicode_props.c native/base/femu_ref.c native/os/femu_thread.c native/os/femu_spawn.c
+# Unicode tables shared by the Firestore pipeline and Remote Config.
+BASE_SRCS += native/base/femu_unicode.c native/base/femu_unicode_props.c native/base/femu_ref.c native/os/femu_thread.c native/os/femu_spawn.c
 CODEC_SRCS := native/codec/generated/FemuPbWire.c native/codec/femu_order_key.c
 CODEC_SRCS += native/codec/femu_pb_diag.c
 STORE_SRCS := native/store/femu_cow_btree.c
@@ -197,9 +197,14 @@ build:
 # Objects live under the compiler's name, so tmtc's instrumented baseline (CC=tmt-cc) and its source-replay
 # builds (CC=/usr/bin/clang, in an APFS clone of this tree) never reuse each other's objects; a replay then
 # recompiles only the mutated file. Header dependencies come from -MMD.
-OBJ_ROOT := build/obj/$(notdir $(firstword $(CC)))
+CLI_MODE := $(if $(filter 1,$(FEMU_RELEASE_CLI)),release,dev)
+OBJ_ROOT := build/obj/$(notdir $(firstword $(CC)))$(if $(filter release,$(CLI_MODE)),-release)
 TEST_OBJS := $(patsubst %.c,$(OBJ_ROOT)/test/%.o,$(LIB_SRCS) test/test_main.c test/test_tu_pubsub.c test/test_tu_rtdb.c test/test_tu_cov.c test/test_hosting.c test/test_functions_python.c test/test_eventarc.c)
 CLI_SRCS := $(LIB_SRCS) tools/femu_cli.c tools/femu_cli_exec.c tools/femu_cli_hub_clients.c tools/femu_config_show.c tools/femu_cli_help.c tools/femu_cli_init.c tools/femu_cli_gcp_import.c tools/femu_cli_doctor.c
+ifeq ($(FEMU_RELEASE_CLI),1)
+CLI_SRCS := $(filter-out $(filter %_diff.c,$(PUBSUB_SRCS)),$(CLI_SRCS))
+override CPPFLAGS += -DFEMU_RELEASE_CLI=1
+endif
 CLI_OBJS := $(patsubst %.c,$(OBJ_ROOT)/cli/%.o,$(CLI_SRCS))
 
 # Files that run at start-up, on administrative and configuration requests or while reporting an error are compiled for
@@ -207,6 +212,9 @@ CLI_OBJS := $(patsubst %.c,$(OBJ_ROOT)/cli/%.o,$(CLI_SRCS))
 # crypto, JSON, codec, rules, Realtime Database and Pub/Sub delivery files stay at the level of CFLAGS. So does femu_eventarc_port.c, for
 # which GCC 12 gives a format-truncation warning at -Os that it does not give at -O3. One file per line.
 COLD_SRCS := tools/femu_cli.c
+COLD_SRCS += native/json/femu_google_json.c
+COLD_SRCS += native/rtdb/femu_rtdb_rules_parse.c
+COLD_SRCS += native/rtdb/femu_rtdb_rules_check.c
 COLD_SRCS += tools/femu_cli_exec.c
 COLD_SRCS += tools/femu_cli_hub_clients.c
 COLD_SRCS += tools/femu_config_show.c
@@ -320,7 +328,13 @@ build/test_main: $(TEST_OBJS) $(STRIP_DEPS)
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(TEST_OBJS) $(LDFLAGS) $(STRIP_LDFLAGS) $(LDLIBS) -o build/test_main
 
-build/femu_cli: $(CLI_OBJS) $(STRIP_DEPS)
+# Both modes publish to the same path. Relink when switching back to cached objects.
+build/.cli-$(CLI_MODE):
+	@mkdir -p build
+	@rm -f build/.cli-dev build/.cli-release
+	@touch $@
+
+build/femu_cli: build/.cli-$(CLI_MODE) $(CLI_OBJS) $(STRIP_DEPS)
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(CLI_OBJS) $(LDFLAGS) $(STRIP_LDFLAGS) $(LDLIBS) -o build/femu_cli
 
@@ -583,10 +597,12 @@ test-asan: test-python-runner
 	ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1 sh scripts/run-suites.sh ./build/test_main_asan
 
 TSAN_OBJ_ROOT := build/obj/tsan-$(notdir $(firstword $(SAN_CC)))
+TSAN_CLI_OBJ_ROOT := $(TSAN_OBJ_ROOT)$(if $(filter release,$(CLI_MODE)),-release)
 TSAN_OBJS := $(patsubst %.c,$(TSAN_OBJ_ROOT)/%.o,$(LIB_SRCS) test/test_main.c test/test_tu_pubsub.c test/test_tu_rtdb.c test/test_tu_cov.c test/test_hosting.c test/test_functions_python.c test/test_eventarc.c)
-TSAN_CLI_OBJS := $(patsubst %.c,$(TSAN_OBJ_ROOT)/cli/%.o,$(CLI_SRCS))
+TSAN_CLI_OBJS := $(patsubst %.c,$(TSAN_CLI_OBJ_ROOT)/cli/%.o,$(CLI_SRCS))
+TSAN_CLI_MODE_STAMP := build/.femu_cli_tsan.mode
 
-$(TSAN_OBJ_ROOT)/cli/%.o: %.c
+$(TSAN_CLI_OBJ_ROOT)/cli/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(SAN_CC) $(TSAN_CFLAGS) $(CPPFLAGS) -MMD -MP -c $< -o $@
 
@@ -600,7 +616,14 @@ build/test_main_tsan: $(TSAN_OBJS)
 	@mkdir -p build
 	$(SAN_CC) $(TSAN_CFLAGS) $(TSAN_OBJS) $(LDFLAGS) $(LDLIBS) $(SAN_LDLIBS) -o build/test_main_tsan
 
-build/femu_cli_tsan: $(TSAN_CLI_OBJS)
+.PHONY: $(TSAN_CLI_MODE_STAMP).check
+$(TSAN_CLI_MODE_STAMP).check:
+	@mkdir -p build
+	@if [ "$$(cat $(TSAN_CLI_MODE_STAMP) 2>/dev/null)" != "$(CLI_MODE)" ]; then printf '%s\n' "$(CLI_MODE)" > $(TSAN_CLI_MODE_STAMP); fi
+
+$(TSAN_CLI_MODE_STAMP): $(TSAN_CLI_MODE_STAMP).check
+
+build/femu_cli_tsan: $(TSAN_CLI_OBJS) $(TSAN_CLI_MODE_STAMP)
 	@mkdir -p build
 	$(SAN_CC) $(TSAN_CFLAGS) $(TSAN_CLI_OBJS) $(LDFLAGS) $(LDLIBS) $(SAN_LDLIBS) -o build/femu_cli_tsan
 
@@ -977,7 +1000,7 @@ WIN_ZLIB_LIBS ?=
 ifeq ($(strip $(WIN_ZLIB_LIBS)),)
 WIN_FEATURES := -DFEMU_NO_ZLIB
 endif
-WIN_ROOT := build/win32/$(if $(WIN_FEATURES),plain,zlib)
+WIN_ROOT := build/win32/$(if $(WIN_FEATURES),plain,zlib)/$(CLI_MODE)
 TOML_CLI_OBJ := $(OBJ_ROOT)/cli/native/toml/femu_toml.o
 CLI_OBJS += $(TOML_CLI_OBJ)
 WIN_OBJS := $(CLI_OBJS:$(OBJ_ROOT)/cli/%=$(WIN_ROOT)/%) $(WIN_ROOT)/native/os/femu_win32_compat.o
@@ -1294,9 +1317,9 @@ conformance-unicode: build/conformance/unicode_driver build/conformance/query_dr
 	python3 scripts/generate-unicode.py --check
 	python3 -B test/conformance/compare_unicode.py
 
-build/conformance/unicode_driver: test/conformance/unicode_driver.c native/base/femu_unicode.h native/base/femu_unicode_data.inc native/base/femu_unicode_props.c native/base/femu_unicode_props.inc native/base/femu_arena.c native/base/femu_slice.h
+build/conformance/unicode_driver: test/conformance/unicode_driver.c native/base/femu_unicode.h native/base/femu_unicode_data.inc native/base/femu_unicode.c native/base/femu_unicode_props.c native/base/femu_unicode_props.inc native/base/femu_arena.c native/base/femu_slice.h
 	@mkdir -p build/conformance
-	$(CC) $(CFLAGS) $(CPPFLAGS) $< native/base/femu_arena.c native/base/femu_unicode_props.c $(LDFLAGS) -o $@
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< native/base/femu_arena.c native/base/femu_unicode.c native/base/femu_unicode_props.c $(LDFLAGS) -o $@
 
 .PHONY: conformance-http-sig
 conformance: conformance-http-sig

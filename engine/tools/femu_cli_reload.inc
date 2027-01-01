@@ -211,13 +211,12 @@ static void up_poll_watch(femu_server_t *srv, up_watch_t *watch, uint64_t now) {
 }
 
 static int up_run_watched(femu_server_t *srv, const femu_server_config_t *cfg, up_owned_t *owned) {
-  up_watch_t *files = calloc(2U * owned->firebase_json.database_count + owned->firebase_json.storage_count + owned->rtdb.count + 3U, sizeof(*files));
+  up_watch_t *files = calloc(2U * owned->database_count + owned->storage_count + owned->rtdb.count + 3U, sizeof(*files));
   if (!files) {
     femu_diagnostic_line("femu_cli up: out of memory");
     return 1;
   }
   size_t count = 0;
-  const femu_firebase_json_t *fb = &owned->firebase_json;
   if (cfg->product_ports[FEMU_PRODUCT_DATABASE].enabled) {
     for (size_t i = 0; i < owned->rtdb.count; ++i) {
       files[count] = (up_watch_t){.path = owned->rtdb.items[i].path, .database = owned->rtdb.items[i].instance,
@@ -228,8 +227,8 @@ static int up_run_watched(femu_server_t *srv, const femu_server_config_t *cfg, u
   if (!cfg->firestore_disabled) {
     const uint8_t *index_digest = owned->config_index_digest;
     const char *rules = owned->config.rules_source;
-    for (size_t i = 0; i < fb->database_count; ++i) {
-      const femu_firebase_json_database_t *db = &fb->databases[i];
+    for (size_t i = 0; i < owned->database_count; ++i) {
+      const femu_firebase_json_database_t *db = &owned->databases[i];
       if (strcmp(db->database, "(default)") == 0) {
         if (*db->indexes) index_digest = owned->index_digest[i];
         if (*db->rules) rules = db->rules;
@@ -254,12 +253,12 @@ static int up_run_watched(femu_server_t *srv, const femu_server_config_t *cfg, u
     }
   }
   if (!cfg->storage_disabled && cfg->storage_targets) {
-    for (size_t i = 0; i < fb->storage_count; ++i) {
-      files[count] = (up_watch_t){.path = fb->storage[i].rules, .kind = WATCH_STORAGE, .target = &owned->storage_targets->rules[i]};
+    for (size_t i = 0; i < owned->storage_count; ++i) {
+      files[count] = (up_watch_t){.path = owned->storage_paths[i], .kind = WATCH_STORAGE, .target = &owned->storage_targets->rules[i]};
       memcpy(files[count++].digest, owned->storage_digest[i], 32U);
     }
   } else if (!cfg->storage_disabled && owned->storage_rules) {
-    const char *path = fb->storage_count ? fb->storage[0].rules : owned->config.storage_rules;
+    const char *path = owned->storage_count ? owned->storage_paths[0] : owned->config.storage_rules;
     files[count] = (up_watch_t){.path = path, .kind = WATCH_STORAGE};
     femu_sha256(cfg->storage_rules, files[count++].digest);
   }
