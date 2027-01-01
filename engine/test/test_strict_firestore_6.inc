@@ -8,6 +8,8 @@
    helpers); each suite here is listed in FEMU_TEST_SUITES_STRICT_FIRESTORE_6 and in
    test/suites/49-strict-firestore-6.suite. */
 
+#include "femu_fs_read_fast.h"
+
 #define FEMU_TEST_SUITES_STRICT_FIRESTORE_6(X) \
   X(test_strict_firestore_6_charge_arithmetic) \
   X(test_strict_firestore_6_document_usage) \
@@ -387,6 +389,9 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_6_document_usage(void) {
 /* --- Field overrides and composites: `index_usage.rs` composite_grouping_tests, `index.rs` single_field_modes --- */
 
 static FEMU_TEST_NOINLINE void test_strict_firestore_6_overrides_and_composites(void) {
+  CHECK(femu_fs_cache_slot(31U, 32U, true));
+  CHECK(!femu_fs_cache_slot(32U, 32U, true));
+  CHECK(!femu_fs_cache_slot(0U, 32U, false));
   femu_arena_t a;
   CHECK(femu_arena_init(&a, 1U << 20));
   femu_fs_index_usage_t u;
@@ -440,6 +445,61 @@ static FEMU_TEST_NOINLINE void test_strict_firestore_6_overrides_and_composites(
   /* A composite of the document's group: name + parent + its values + 32. */
   CHECK(sf6_usage(&a, kCatalog, "g0/d", ab, &u) == NULL);
   CHECK(u.entries == 7U && u.total_bytes == 6U * 63U + (21U + 8U + 8U + 32U));
+  {
+    sf4_set_t catalog, alternate;
+    sf4_set_parse(&a, &catalog, kCatalog);
+    sf4_set_parse(&a, &alternate, "composite g0 C a:asc,missing:desc");
+    femu_fs_charge_cache_t cache = {0};
+    CHECK(femu_fs_charge_cache == NULL);
+    femu_fs_charge_cache = &cache;
+    CHECK(femu_arena_init_bounded(&cache.arena, 4096U, 1048576U));
+    const femu_arena_chunk_t *head = cache.arena.head;
+    size_t first = 0U;
+    for (int pass = 0; pass < 3; pass++) {
+      femu_arena_t scratch;
+      CHECK(femu_arena_init(&scratch, 4096U));
+      femu_fs_index_set_t view = sf4_set_view(pass == 2 ? &alternate : &catalog);
+      bool oom = false;
+      CHECK(!femu_fs_document_index_usage(&view, sf6_doc(&a, "g0/d"), &ab, &scratch, &u, &oom));
+      CHECK(!oom && u.entries == (pass == 2 ? 6U : 7U));
+      femu_arena_destroy(&scratch);
+      if (!pass) first = cache.arena.total_used;
+      CHECK(first > 0U && first == cache.arena.total_used && head == cache.arena.head);
+    }
+    femu_arena_destroy(&cache.arena);
+    memset(&cache, 0, sizeof(cache));
+    CHECK(femu_arena_init_bounded(&cache.arena, 4096U, 4096U));
+    CHECK(!femu_arena_alloc(&cache.arena, 4097U));
+    femu_fs_index_set_t view = sf4_set_view(&catalog);
+    femu_slice_t name = sf6_doc(&a, "g0/d");
+    bool oom = false;
+    CHECK(!femu_fs_document_index_usage(&view, name, &ab, &a, &u, &oom));
+    CHECK(!oom && u.entries == 7U && cache.arena.total_used == 0U);
+    femu_fs_charge_cache = NULL;
+    femu_arena_destroy(&cache.arena);
+
+    /* Sorted fields and empty catalogs must work without any scratch allocation. */
+    const char *ordered[] = {"a", "b"}, *reversed[] = {"b", "a"};
+    femu_value_t integers[] = {sf4_int(1), sf4_int(2)};
+    femu_value_t sorted = sf6_map(&a, 2U, ordered, integers);
+    femu_value_t unsorted = sf6_map(&a, 2U, reversed, integers);
+    femu_fs_index_set_t empty = {0};
+    femu_arena_t small;
+    CHECK(femu_arena_init_bounded(&small, 1U, 1U));
+    CHECK(!femu_fs_document_index_usage(NULL, name, &sorted, &small, &u, &oom));
+    CHECK(!oom && u.entries == 4U);
+    CHECK(!femu_fs_document_index_usage(&empty, name, &sorted, &small, &u, &oom));
+    CHECK(!oom && u.entries == 4U && !small.total_used);
+    CHECK(!femu_fs_document_index_usage(&empty, name, &unsorted, &small, &u, &oom));
+    CHECK(oom);
+    CHECK(!femu_fs_document_index_usage(&view, name, &sorted, &small, &u, &oom));
+    CHECK(oom);
+    femu_arena_destroy(&small);
+    CHECK(femu_arena_init(&small, 4096U));
+    CHECK(!femu_fs_document_index_usage(&empty, name, &unsorted, &small, &u, &oom));
+    CHECK(!oom && u.entries == 4U && small.total_used >= 2U * sizeof(femu_map_entry_t *));
+    femu_arena_destroy(&small);
+  }
   /* An array-contains field: one entry per distinct element. */
   femu_value_t vals3[2] = {sf4_int(1), sf4_ints(&a, 2, 3U)};
   vals3[1].u.array_val.count = 3U;

@@ -1,3 +1,5 @@
+#include "femu_fs_read_fast.h"
+
 /* The short ways through a query against the plain one: an early stop, a bounded heap and rows returned as stored must
  * answer with the same bytes as a full scan, a full sort and a decoded row (`femu_fs_debug_query_reference`). */
 
@@ -426,9 +428,150 @@ static FEMU_TEST_NOINLINE void test_fs_query_bounded_heap(void) {
 /* Rows of every kind of value, whole and through a mask. Half of the collections hold forms no encoder writes: those
  * rows are decoded, and answer, or fail, as before. */
 static FEMU_TEST_NOINLINE void test_fs_query_raw_rows(void) {
+  /* The reference codec also accepts slow-path answers, so check route boundaries directly. */
+  CHECK(!femu_fs_scalar_key(0U) && !femu_fs_scalar_key(FEMU_QOP_ARRAY_CONTAINS));
+  for (uint32_t op = FEMU_QOP_LESS_THAN; op <= FEMU_QOP_NOT_EQUAL; op++) CHECK(femu_fs_scalar_key(op));
+  CHECK(femu_fs_default_budget(42U, 42U, 64U) && femu_fs_default_budget(42U, 64U, 42U));
+  CHECK(!femu_fs_default_budget(41U, 42U, 64U) && !femu_fs_default_budget(64U, 64U, 42U));
+  CHECK(femu_fs_read_raw(true, true, true) && femu_fs_read_raw(false, false, true));
+  CHECK(!femu_fs_read_raw(false, true, true) && !femu_fs_read_raw(true, false, false));
+  CHECK(!femu_fs_stream_rows(64U, false, false, false, 0U));
+  CHECK(femu_fs_stream_rows(65U, false, false, false, 0U));
+  CHECK(!femu_fs_stream_rows(65U, true, false, false, 0U));
+  CHECK(!femu_fs_stream_rows(65U, false, true, false, 0U));
+  CHECK(!femu_fs_stream_rows(65U, false, false, true, 0U));
+  CHECK(!femu_fs_stream_rows(65U, false, false, false, 1U));
+  for (uint64_t left = 0U; left <= 129U; left++) {
+    uint64_t index = UINT64_MAX - left;
+    CHECK(femu_fs_pull_end(index, UINT64_MAX) - index == (left < 64U ? left : 64U));
+  }
   static const char *const fields[] = {"a", "b", "c", "m", "z"};
   static const char *const masks[] = {"a", "m", "z", "missing", "m.b", "__name__", "`b`"};
   qf_pb_t *p = calloc(5U, sizeof(*p)), *value = p + 1, *q = p + 2, *select = p + 3, *ref = p + 4;
+  {
+    sf_ctx_t c;
+    sf_open(&c, FEMU_PROFILE_EMULATOR);
+    qf_int(value, 42);
+    qf_entry(p, 1U, "a", value);
+    qf_entry(p, 1U, "b", value);
+    value->n = 0U;
+    qf_double(value, -0.0);
+    qf_entry(p, 1U, "c", value);
+    value->n = 0U;
+    qf_double(value, NAN);
+    qf_entry(p, 1U, "d", value);
+    value->n = 0U;
+    qf_raw(value, "\x58\x00", 2U);
+    qf_entry(p, 1U, "e", value);
+    qf_store(&c, "c/x", p);
+    qf_text(q, 1U, "projects/p1/databases/(default)");
+    uint8_t *begin = NULL;
+    size_t begin_len = 0U;
+    uint32_t begin_status;
+    const char *begin_message;
+    bool begin_mutated;
+    CHECK(femu_services_dispatch_grpc_framed(&c.svc, femu_slice_from_cstr("/google.firestore.v1.Firestore/BeginTransaction"),
+        femu_slice_from_cstr("Bearer owner"), femu_slice_from_bytes(q->b, q->n), c.now, &c.arena,
+        &begin_status, &begin_message, &begin, &begin_len, &begin_mutated));
+    CHECK(begin_status == 0U && begin_len == 7U + FEMU_TX_TOKEN_BYTES);
+    for (int route = 0; route < 4; route++) {
+      bool batch = (route & 1) != 0;
+      for (int mask = 0; mask <= 2; mask++) {
+        for (int found = 0; found <= 1; found++) {
+          q->n = select->n = 0U;
+          if (batch) {
+            qf_text(q, 1U, "projects/p1/databases/(default)");
+            qf_text(q, 2U, FSC_NAME "/c/z");
+            qf_text(q, 2U, FSC_NAME "/c/z");
+          }
+          qf_text(q, batch ? 2U : 1U, found ? FSC_NAME "/c/x" : FSC_NAME "/c/z");
+          if (mask) {
+            qf_text(select, 1U, mask == 1 ? "a" : "m.b");
+            qf_len(q, batch ? 3U : 2U, select->b, select->n);
+          }
+          if (route >= 2) qf_len(q, batch ? 4U : 3U, begin + 7U, FEMU_TX_TOKEN_BYTES);
+          uint8_t *wire[2] = {NULL, NULL};
+          size_t lengths[2] = {0};
+          for (int plain = 0; plain <= 1; plain++) {
+            uint32_t status = 99U;
+            const char *message = NULL;
+            bool mutated = false;
+            femu_fs_debug_query_reference(plain != 0);
+            size_t before = femu_fs_debug_query_raw_rows();
+            CHECK(femu_services_dispatch_grpc_framed(&c.svc,
+                femu_slice_from_cstr(batch ? "/google.firestore.v1.Firestore/BatchGetDocuments" : "/google.firestore.v1.Firestore/GetDocument"),
+                femu_slice_from_cstr("Bearer owner"), femu_slice_from_bytes(q->b, q->n), c.now, &c.arena,
+                &status, &message, &wire[plain], &lengths[plain], &mutated));
+            CHECK(status == (batch || found ? 0U : 5U));
+            CHECK(femu_fs_debug_query_raw_rows() - before == (size_t)(found && !plain && mask != 2));
+          }
+          femu_fs_debug_query_reference(false);
+          CHECK(lengths[0] == lengths[1] && (!lengths[0] || !memcmp(wire[0], wire[1], lengths[0])));
+          free(wire[0]);
+          free(wire[1]);
+        }
+      }
+    }
+    free(begin);
+    sf_close(&c);
+    q->n = select->n = p->n = value->n = 0U;
+  }
+  /* The transport may drop the producer before or after its first pull. */
+  for (size_t rows = 64U; rows <= 129U; rows += rows == 64U ? 1U : 64U) {
+    sf_ctx_t c;
+    sf_open(&c, FEMU_PROFILE_EMULATOR);
+    qf_int(value, 42);
+    qf_entry(p, 1U, "a", value);
+    for (size_t i = 0U; i < rows; i++) {
+      char id[40];
+      snprintf(id, sizeof(id), "c/d%03zu", i);
+      qf_store(&c, id, p);
+    }
+    qf_from(q, "c", false);
+    uint8_t *expected = NULL;
+    size_t total = 0U;
+    CHECK(qf_same(&c, q, &expected, &total) == 0U);
+    qf_text(ref, 1U, FSC_NAME);
+    qf_len(ref, 2U, q->b, q->n);
+    for (int stop = 0; stop < 3; stop++) {
+      femu_grpc_producer_t *producer = NULL;
+      uint8_t *wire = NULL;
+      size_t len = 0U;
+      uint32_t status;
+      const char *message;
+      bool mutated;
+      CHECK(femu_services_dispatch_grpc_streaming(&c.svc, femu_slice_from_cstr("/google.firestore.v1.Firestore/RunQuery"),
+          femu_slice_from_cstr("Bearer owner"), femu_slice_from_bytes(ref->b, ref->n), c.now, &c.arena,
+          &status, &message, &wire, &len, &mutated, &producer));
+      CHECK(!status && (producer != NULL) == (rows > 64U));
+      femu_arena_reset_state(&c.arena);
+      if (!producer) {
+        CHECK(len == total && !memcmp(wire, expected, len));
+        free(wire);
+        break;
+      }
+      CHECK(!wire && !len);
+      if (stop == 2) {
+        p->n = 0U;
+        qf_store(&c, "c/d064", p);
+      }
+      size_t offset = 0U, pulls = 0U;
+      while (stop && !femu_grpc_producer_done(producer)) {
+        size_t capacity;
+        CHECK(femu_grpc_producer_next(producer, &wire, &len, &capacity));
+        CHECK(len && len <= capacity && len <= total - offset && !memcmp(wire, expected + offset, len));
+        offset += len;
+        free(wire);
+        pulls++;
+        if (stop == 1) break;
+      }
+      if (stop == 2) CHECK(offset == total && pulls == (rows + 63U) / 64U);
+      femu_grpc_producer_free(producer);
+    }
+    free(expected);
+    sf_close(&c);
+    p->n = value->n = q->n = ref->n = 0U;
+  }
   /* Compare every fold with materialization, including promotion after two large integers. */
   {
     sf_ctx_t c;
@@ -493,6 +636,19 @@ static FEMU_TEST_NOINLINE void test_fs_query_raw_rows(void) {
     qf_int(value, 7);
     for (char ch = 'a'; ch <= 'h'; ch++) qf_entry(p, 1U, (char[]){ch, 0}, value);
     qf_store(&c, "wide/ok", p);
+    /* Disjoint mask hits fit the inline table up to eight entries. */
+    select->n = 0U;
+    for (char ch = 'a'; ch <= 'u'; ch++) qf_entry(select, 1U, (char[]){ch, 0}, value);
+    qf_store(&c, "sparse/one", select);
+    for (size_t n = 8U; n <= 9U; n++) {
+      select->n = q->n = 0U;
+      for (size_t i = 0U; i < n; i++) qf_field(select, 2U, (char[]){(char)('b' + 2U * i), 0});
+      qf_len(q, 1U, select->b, select->n);
+      qf_from(q, "sparse", false);
+      size_t before = femu_fs_debug_query_raw_rows();
+      CHECK(qf_same(&c, q, NULL, NULL) == 0U);
+      CHECK(femu_fs_debug_query_raw_rows() == before + 1U);
+    }
     /* Canonical entry framing, but a value that must be decoded before projection. */
     value->n = 0U;
     qf_raw(value, "\x10\x87\x00", 3U);

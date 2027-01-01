@@ -7,6 +7,7 @@
 #include "femu_fs_query_execution.h"
 #include "femu_fs_query_topk.h"
 #include "femu_fs_raw_row.h"
+#include "femu_fs_read_fast.h"
 #include "femu_fs_query_index.h"
 #include "femu_fs_assertion_gate.h"
 #include "femu_fs_query_zigzag.h"
@@ -103,15 +104,17 @@ typedef struct fs_query_list {
 /* Prepare before the document checkpoint. Skip on bounded arenas so caching can never turn a
  * previously succeeding lazy-evaluated query into OOM or set `allocation_failed`. */
 static void fs_prepare_lists(const femu_query_filter_t *f, femu_arena_t *arena, fs_query_list_t **head) {
-  if (arena->max_total_bytes != 0U) return;
+  if (!femu_fs_default_budget(arena->max_total_bytes, FEMU_ARENA_MAX_TOTAL_BYTES, SIZE_MAX - 16U)) return;
   if (f->kind == FEMU_FILTER_AND || f->kind == FEMU_FILTER_OR) {
     for (size_t i = 0U; i < f->sub_count; i++) fs_prepare_lists(&f->subfilters[i], arena, head);
     return;
   }
-  if (f->kind != FEMU_FILTER_FIELD || f->value.kind != FEMU_VAL_ARRAY ||
-      (f->fop != FEMU_QOP_IN && f->fop != FEMU_QOP_NOT_IN && f->fop != FEMU_QOP_ARRAY_CONTAINS_ANY)) return;
-  size_t n = f->value.u.array_val.count;
-  const femu_value_t *items = f->value.u.array_val.items;
+  if (f->kind != FEMU_FILTER_FIELD) return;
+  bool single = femu_fs_scalar_key(f->fop) || f->fop == FEMU_QOP_ARRAY_CONTAINS;
+  if (!single && (f->value.kind != FEMU_VAL_ARRAY ||
+      (f->fop != FEMU_QOP_IN && f->fop != FEMU_QOP_NOT_IN && f->fop != FEMU_QOP_ARRAY_CONTAINS_ANY))) return;
+  size_t n = single ? 1U : f->value.u.array_val.count;
+  const femu_value_t *items = single ? &f->value : f->value.u.array_val.items;
   if (!n || !femu_fs_query_array_fits(n, 0U, SIZE_MAX / sizeof(fs_value_key_t))) return;
   if (f->fop == FEMU_QOP_NOT_IN) {
     for (size_t i = 0U; i < n; i++) if (items[i].kind == FEMU_VAL_NULL) return;
@@ -220,9 +223,11 @@ static bool eval_query_filter_checked(const femu_fs_doc_t *doc,
       /* A null operand matches nothing under any operator (`store.rs` eval_filter); the unary
        * IS_NULL / IS_NOT_NULL filters are how null is asked for. */
       if (f->value.kind == FEMU_VAL_NULL) return false;
+      const fs_query_list_t *list = lists;
+      if (fv->kind == FEMU_VAL_INT64 && f->value.kind == FEMU_VAL_INT64) list = NULL;
+      while (list && list->filter != f) list = list->next;
       switch (f->fop) {
         case FEMU_QOP_EQUAL:
-          return fs_values_query_eq_checked(fv, &f->value, arena, io_oom);
         case FEMU_QOP_NOT_EQUAL:
         case FEMU_QOP_LESS_THAN:
         case FEMU_QOP_LESS_THAN_OR_EQUAL:
@@ -231,23 +236,29 @@ static bool eval_query_filter_checked(const femu_fs_doc_t *doc,
           uint32_t action = femu_fs_query_comparison(f->fop, fs_val_type_rank(fv->kind), fs_val_type_rank(f->value.kind),
                                                       fs_val_is_nan(fv) || fs_val_is_nan(&f->value));
           if (action != 2U) return action == 1U;
-          int c = fs_cmp_values_checked(fv, &f->value, arena, io_oom);
+          int c;
+          if (list && list->count) {
+            femu_slice_t key;
+            bool scratch = femu_arena_checkpoint(arena, kFsKeyCkpt);
+            femu_codec_err_t error = femu_encode_order_key(fv, arena, &key);
+            c = error == FEMU_CODEC_OK ? femu_compare_order_keys(key, list->keys[0].key) : 0;
+            if (scratch) (void)femu_arena_restore(arena, kFsKeyCkpt);
+            if (error == FEMU_CODEC_ERR_OOM && io_oom) *io_oom = true;
+          } else {
+            c = fs_cmp_values_checked(fv, &f->value, arena, io_oom);
+          }
           return femu_fs_query_match(f->fop, c, io_oom != NULL && *io_oom);
         }
         case FEMU_QOP_ARRAY_CONTAINS: {
           if (!femu_fs_query_membership(f->fop, fv->kind, f->value.kind)) return false;
-          return fs_query_lists(fv->u.array_val.items, fv->u.array_val.count, &f->value, 1U, arena, io_oom, NULL);
+          return fs_query_lists(fv->u.array_val.items, fv->u.array_val.count, &f->value, 1U, arena, io_oom, list);
         }
         case FEMU_QOP_IN: {
           if (!femu_fs_query_membership(f->fop, fv->kind, f->value.kind)) return false;
-          const fs_query_list_t *list = lists;
-          while (list && list->filter != f) list = list->next;
           return fs_query_lists(fv, 1U, f->value.u.array_val.items, f->value.u.array_val.count, arena, io_oom, list);
         }
         case FEMU_QOP_NOT_IN: {
           if (!femu_fs_query_membership(f->fop, fv->kind, f->value.kind)) return false;
-          const fs_query_list_t *list = lists;
-          while (list && list->filter != f) list = list->next;
           for (size_t i = 0U; !list && i < f->value.u.array_val.count; i++) {
             /* A null candidate makes NOT_IN match nothing */
             if (f->value.u.array_val.items[i].kind == FEMU_VAL_NULL) return false;
@@ -257,8 +268,6 @@ static bool eval_query_filter_checked(const femu_fs_doc_t *doc,
         }
         case FEMU_QOP_ARRAY_CONTAINS_ANY: {
           if (!femu_fs_query_membership(f->fop, fv->kind, f->value.kind)) return false;
-          const fs_query_list_t *list = lists;
-          while (list && list->filter != f) list = list->next;
           return fs_query_lists(fv->u.array_val.items, fv->u.array_val.count, f->value.u.array_val.items,
                                 f->value.u.array_val.count, arena, io_oom, list);
         }
@@ -2639,10 +2648,11 @@ static bool fs_raw_wanted(femu_slice_t name, const femu_slice_t *mask, size_t co
 
 /* The stored entries of a row, or those the mask names, for `femu_fs_doc_to_pb` to copy. False leaves the row to the
  * decoder: its bytes are not the ones an encoder writes, or there is no memory for the selected ones. */
-static bool fs_raw_row(femu_slice_t entries, const femu_slice_t *mask, size_t mask_count, femu_arena_t *arena,
+static bool fs_raw_row(femu_slice_t entries, bool validate_all, const femu_slice_t *mask, size_t mask_count, femu_arena_t *arena,
                        femu_value_t *out) {
   const uint8_t *b = entries.ptr;
-  size_t kept = 0U;
+  size_t kept = 0U, first = 0U, end = 0U, hits = 0U;
+  femu_slice_t selected[8];
   size_t key, key_end, value, last;
   femu_slice_t before = {0};
   for (size_t at = 0U; at < entries.len; at = last) {
@@ -2650,19 +2660,37 @@ static bool fs_raw_row(femu_slice_t entries, const femu_slice_t *mask, size_t ma
     femu_slice_t name = femu_slice_from_bytes(b + key, key_end - key);
     if (before.ptr && femu_slice_cmp(before, name) >= 0) return false;
     before = name;
-    if (!fs_raw_wanted(name, mask, mask_count)) continue;
-    if (!fs_raw_value(b, value, last, 0U, arena)) return false;
+    /* Stop mask lookups after all hits, but still reject duplicate or malformed suffixes. */
+    bool wanted = !mask || (hits < mask_count && fs_raw_wanted(name, mask, mask_count));
+    if ((wanted || validate_all) && !fs_raw_value(b, value, last, 0U, arena)) return false;
+    if (!wanted) continue;
+    if (mask) {
+      if (hits < sizeof(selected) / sizeof(selected[0])) selected[hits] = femu_slice_from_bytes(b + at, last - at);
+      hits++;
+    }
+    if (!kept) first = at;
+    end = last;
     kept += last - at;
   }
-  if (kept < entries.len) {
+  /* A contiguous projection borrows a single span, even if it starts after skipped fields. */
+  if (end - first == kept) {
+    if (first) b += first;
+  } else {
     uint8_t *copy = (uint8_t *)femu_arena_alloc(arena, kept + 1U);
     if (!copy) return false;
     size_t size = 0U;
-    for (size_t at = 0U; at < entries.len; at = last) {
-      last = femu_fs_raw_entry(b, at, entries.len, &key, &key_end, &value);
-      if (!fs_raw_wanted(femu_slice_from_bytes(b + key, key_end - key), mask, mask_count)) continue;
-      memcpy(copy + size, b + at, last - at);
-      size += last - at;
+    if (hits <= sizeof(selected) / sizeof(selected[0])) {
+      for (size_t i = 0U; i < hits; i++) {
+        memcpy(copy + size, selected[i].ptr, selected[i].len);
+        size += selected[i].len;
+      }
+    } else {
+      for (size_t at = first; at < end; at = last) {
+        last = femu_fs_raw_entry(b, at, end, &key, &key_end, &value);
+        if (!fs_raw_wanted(femu_slice_from_bytes(b + key, key_end - key), mask, mask_count)) continue;
+        memcpy(copy + size, b + at, last - at);
+        size += last - at;
+      }
     }
     b = copy;
   }
@@ -2938,7 +2966,7 @@ static femu_svc_err_t fs_consume_query(femu_services_t *svc,
       femu_svc_read_stamp(raw.ptr, 4U, (uint8_t *)&cand->doc.create_time.seconds, (uint8_t *)&cand->doc.create_time.nanos);
       femu_svc_read_stamp(raw.ptr, 16U, (uint8_t *)&cand->doc.update_time.seconds, (uint8_t *)&cand->doc.update_time.nanos);
       femu_slice_t entries = femu_slice_from_bytes(raw.ptr + 28U, raw.len - 28U);
-      if ((!raw_rows || !fs_raw_row(entries, mask, query->select_mask.count, arena, &cand->doc.fields_map)) &&
+      if ((!raw_rows || !fs_raw_row(entries, false, mask, query->select_mask.count, arena, &cand->doc.fields_map)) &&
           !decode_pb_doc_entries(entries, 1U, false, arena, NULL,
                                  &cand->doc.fields_map, NULL, mask, query->select_mask.count, true)) {
         return FEMU_SVC_ERR_OOM;
