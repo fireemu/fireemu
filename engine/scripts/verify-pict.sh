@@ -21,8 +21,7 @@ case "$mode" in
 esac
 
 if [ -z "$mode" ] && [ "${FEMU_PICT_CACHE:-0}" = 1 ] && command -v python3 >/dev/null 2>&1; then
-  # The cache runner stops on the first error. Collect full diagnostics on failure.
-  if python3 scripts/pict-cache.py "$pict_bin" "$pict_check" verification/pict/*.pict; then exit 0; fi
+  exec python3 scripts/pict-cache.py "$pict_bin" "$pict_check" verification/pict/*.pict
 fi
 
 check_model() {

@@ -252,7 +252,11 @@ def sessions_inherit_database_rules(binary, profile):
                 expected = DENY if operation == "reset" else saved
                 assert d.rtdb("GET", settings, world, token="owner") == (200, expected)
                 assert d.rtdb("PUT", "/items/a.json", world, 2)[0] == 401
-                assert d.rtdb("GET", "/items/a.json", world)[0] == (401 if operation == "reset" else 200)
+                if operation == "reset":
+                    assert d.rtdb("GET", "/items/a.json", world)[0] == 401
+                else:
+                    assert d.rtdb("GET", "/items/a.json", world) == (200, None)
+                assert d.rtdb("GET", "/items/a.json", world, token="owner") == (200, None)
                 assert d.rtdb("PUT", "/items/a.json", main, 3)[0] == 200
 
     # An instance that `firebase.json` binds to its own file keeps that file.
