@@ -454,10 +454,9 @@ El emulador de Storage mantiene todos los objetos en memoria y, de forma predete
 - Verificar la firma de una URL firmada V2 o de una política POST. Las URL firmadas V4 solo se verifican contra las claves registradas en `storage.signedUrlKeys`.
 - ACL de objeto distintas de la lectura de `allUsers`.
 - IAM y acceso público a nivel de bucket.
-- Composición de objetos (`compose`).
 - Configuración de notificaciones.
 
-El versionado de objetos se sirve en la API JSON: `PATCH /storage/v1/b/{bucket}` con `{"versioning":{"enabled":true}}` lo activa, como en producción.
+La API JSON permite combinar entre 1 y 32 objetos de origen mediante `POST /storage/v1/b/{bucket}/o/{object}/compose`. Admite `componentCount`, `crc32c`, la selección de generaciones y las precondiciones, la sobrescritura de un objeto de origen y `deleteSourceObjects` en el cuerpo JSON. Se respetan los bloqueos y las políticas de retención, y el resultado se conserva al exportarlo y volver a importarlo. El versionado de objetos se sirve en la API JSON: `PATCH /storage/v1/b/{bucket}` con `{"versioning":{"enabled":true}}` lo activa, como en producción.
 
 ### Comportamiento local
 

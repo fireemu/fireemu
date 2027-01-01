@@ -459,10 +459,9 @@ The Storage emulator keeps every object in memory, and by default nothing bounds
 - Verifying the signature of a V2 signed URL or a POST policy. V4 signed URLs are verified only against keys registered in `storage.signedUrlKeys`.
 - Object ACLs other than `allUsers` read.
 - IAM and bucket-level public access.
-- Object composition (`compose`).
 - Notification configuration.
 
-Object versioning is served on the JSON API: `PATCH /storage/v1/b/{bucket}` with `{"versioning":{"enabled":true}}` turns it on, as in production.
+Object composition (`POST /storage/v1/b/{bucket}/o/{object}/compose`) is served on the JSON API for 1–32 source objects (with `componentCount`, `crc32c`, generation selection and preconditions, self-overwrite, JSON body `deleteSourceObjects`, holds/retention enforcement, and export/import round-trip). Object versioning is served on the JSON API: `PATCH /storage/v1/b/{bucket}` with `{"versioning":{"enabled":true}}` turns it on, as in production.
 
 ### Local behavior
 

@@ -21,7 +21,7 @@ App Hosting과 Data Connect는 현재 지원하지 않습니다. Firebase Extens
 
 ### Cloud Firestore
 
-- Enterprise Pipeline API는 읽기 작업의 제한된 부분 집합만 지원합니다([Enterprise 파이프라인](../../products/firestore/#enterprise-파이프라인) 참고).
+- Enterprise Pipeline API는 일부 읽기 작업, 파이프라인 끝에 오는 DML 단계(`insert`/`upsert`/`update`/`delete`), `array(pipelineValue)` 상관 하위 쿼리를 지원합니다([Enterprise 파이프라인](../../products/firestore/#enterprise-파이프라인) 참고).
 - Enterprise 텍스트 검색은 유한한 로컬 어휘 검색과 명시적인 빌드 제어를 제공합니다. 분석과 순위 계산은 근사치이며, `productionExact`는 관찰되지 않은 검색 의미 체계를 거부합니다.
 
 ### Authentication
@@ -34,7 +34,7 @@ App Hosting과 Data Connect는 현재 지원하지 않습니다. Firebase Extens
 
 - 서명된 URL 또는 POST 정책의 서명 검증(만료와 조건은 검사합니다).
 - `allUsers` 읽기 외의 객체 ACL, IAM, 버킷 수준 공개 액세스.
-- 객체 합성(`compose`)과 알림 구성.
+- 버킷 알림 구성. JSON API에서는 소스 객체 1~32개를 합성할 수 있습니다(`POST /storage/v1/b/{bucket}/o/{object}/compose`).
 - **`strict`에서 녹화된 Storage CORS.** `conformance/storage-strictness-obs/recordings/run-2.json`은 버킷 CORS가 없는 경우, 비어 있는 경우, 구성된 경우에 대해 JSON API 메타데이터, 미디어, 버킷, 목록, UBLA ACL 오류 응답, 업로드 사전 요청(preflight), 재개 가능한 업로드 시작, 취소, 취소된 세션 읽기를 기록합니다. strict는 `productionExact` 없이도 녹화된 CORS 값을 사용하며, emulator 프로필은 기존 동작을 유지합니다. 요청 헤더의 대소문자 혼합 보존, UBLA PATCH/토글 동작, expose 목록을 다른 응답에 적용하는 것은 녹화되지 않은 가정입니다. 생성 시에는 녹화된 리전과 비활성화된 soft-delete 힌트를 받아들이지만, 해당 서비스를 모델링하지는 않습니다. 로컬 테스트는 UBLA 내보내기/가져오기와 비어 있는 생성 버킷을 다룹니다. [버킷 CORS](../../products/storage/#버킷-cors)를 참고하십시오.
 
 ### Realtime Database
@@ -56,8 +56,8 @@ App Hosting과 Data Connect는 현재 지원하지 않습니다. Firebase Extens
 
 ### Cloud Pub/Sub
 
-- 스키마, BigQuery와 Cloud Storage 구독 전달, 정확히 한 번(exactly-once) 전달, 메시지 변환.
-- `UpdateTopic`은 `labels` 업데이트 마스크와, emulator 프로필에서는 `message_storage_policy`, `kms_key_name` 업데이트 마스크만 지원합니다. `DetachSubscription`은 구현되어 있지 않습니다.
+- 스키마 버전 관리 API(`:commit`, `:rollback`, `listRevisions`, `:deleteRevision`), BigQuery와 Cloud Storage 구독 전달, 정확히 한 번(exactly-once) 전달, 메시지 변환. `AVRO` 및 `PROTOCOL_BUFFER` 스키마 생성·조회·목록 조회·삭제, `:validate`, `:validateMessage`, 토픽의 `schemaSettings`, 일괄 게시 시 원자적 검증을 지원합니다.
+- `UpdateTopic`은 `labels`, `schemaSettings`(하위 마스크 포함), `message_retention_duration`을 지원합니다. `emulator` 프로필에서는 `message_storage_policy`와 `kms_key_name`도 지원합니다. `DetachSubscription`은 구현되어 있지 않습니다.
 - `messageStoragePolicy`는 전송된 그대로 저장되며 Google Cloud 리전과 대조하지 않습니다. `strict` 프로필은 이를 거부합니다.
 - 토픽 키 이름과 태그는 emulator 프로필에서 전송된 그대로 저장되며 검증하지 않습니다. strict 프로필은 이를 거부합니다.
 

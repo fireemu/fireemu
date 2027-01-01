@@ -2,7 +2,7 @@
 
 This contract applies to the loopback Pub/Sub endpoint in the strict profile, including REST, native gRPC and opening StreamingPull.
 
-The gRPC `SchemaService` methods, including `createSchema` and `validateSchema`, return `UNIMPLEMENTED`. Creating a topic with `schema_settings` (`schemaSettings` in REST) also returns `UNIMPLEMENTED`. Schema validation is outside the emulator's scope.
+Pub/Sub `SchemaService` (`CreateSchema`, `GetSchema`, `ListSchemas`, `DeleteSchema`, `:validate`, `:validateMessage` for `AVRO` and `PROTOCOL_BUFFER`), topic `schemaSettings` (`schema_settings`), atomic batch publish validation, and pull `googclient_schema*` attributes are supported over both REST and gRPC. Schema revision management APIs (`:commit`, `:rollback`, `listRevisions`, `:deleteRevision`) remain unimplemented.
 
 The `--export-on-exit` archive excludes Pub/Sub topics and subscriptions, so `--import` cannot restore them. To capture them in a Test World checkpoint, send `POST /v1/sessions/default/snapshots` with `{"name":"baseline"}` to the control API. Restore the checkpoint in the same running daemon. It expires when the daemon stops.
 

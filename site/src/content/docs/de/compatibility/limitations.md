@@ -21,7 +21,7 @@ App Hosting und Data Connect werden derzeit nicht unterstützt. Die Unterstützu
 
 ### Cloud Firestore
 
-- Die Enterprise-Pipeline-API unterstützt nur eine begrenzte Teilmenge von Leseoperationen (siehe [Enterprise-Pipelines](../../products/firestore/#enterprise-pipelines)).
+- Die Enterprise-Pipeline-API unterstützt einen Teil der Leseoperationen, die abschließenden DML-Stufen `insert`/`upsert`/`update`/`delete` und korrelierte Unterabfragen mit `array(pipelineValue)` (siehe [Enterprise-Pipelines](../../products/firestore/#enterprise-pipelines)).
 - Die Enterprise-Textsuche bietet eine endliche lokale lexikalische Suche und explizite Steuerung des Index-Builds. Analyse und Ranking sind Näherungen; `productionExact` lehnt nicht beobachtete Suchsemantik ab.
 
 ### Authentication
@@ -34,7 +34,7 @@ App Hosting und Data Connect werden derzeit nicht unterstützt. Die Unterstützu
 
 - Die Verifikation der Signatur einer signierten URL oder einer POST-Policy (Ablaufzeit und Bedingungen werden geprüft).
 - Objekt-ACLs außer dem Lesezugriff für `allUsers`, IAM und öffentlicher Zugriff auf Bucket-Ebene.
-- Objektkomposition (`compose`) und Benachrichtigungskonfiguration.
+- Konfiguration von Bucket-Benachrichtigungen. Die JSON API unterstützt das Zusammensetzen von 1 bis 32 Quellobjekten (`POST /storage/v1/b/{bucket}/o/{object}/compose`).
 - **Aufgezeichnetes Storage-CORS unter `strict`.** `conformance/storage-strictness-obs/recordings/run-2.json` zeichnet Antworten der JSON-API für Metadaten, Medien, Buckets, Auflistungen und UBLA-ACL-Fehler, Upload-Preflights, die Initiierung fortsetzbarer Uploads (resumable), Abbrüche und Lesezugriffe auf abgebrochene Sitzungen auf, jeweils mit fehlender, leerer und konfigurierter Bucket-CORS. Strict verwendet die aufgezeichneten CORS-Werte, ohne `productionExact` zu verlangen; das Profil `emulator` behält sein bisheriges Verhalten bei. Das Beibehalten der Groß-/Kleinschreibung angeforderter Header, das Verhalten von UBLA-PATCH und -Umschaltung sowie die Anwendung der Expose-Listen auf andere Antworten sind nicht aufgezeichnete Annahmen. Beim Erstellen werden die aufgezeichnete Region und die deaktivierten Soft-Delete-Hinweise akzeptiert, ohne diese Dienste zu modellieren. Lokale Tests decken den UBLA-Export/-Import und leere erstellte Buckets ab. Siehe [Bucket-CORS](../../products/storage/#bucket-cors).
 
 ### Realtime Database
@@ -56,8 +56,8 @@ Siehe [Realtime Database](../../products/realtime-database/#unterschiede-zum-off
 
 ### Cloud Pub/Sub
 
-- Schemas, die Zustellung über BigQuery- und Cloud-Storage-Subscriptions, Exactly-once-Zustellung und Nachrichtentransformationen.
-- `UpdateTopic` unterstützt nur die Update-Masken `labels` und, im Profil `emulator`, `message_storage_policy` und `kms_key_name`; `DetachSubscription` ist nicht implementiert.
+- APIs zur Verwaltung von Schema-Revisionen (`:commit`, `:rollback`, `listRevisions`, `:deleteRevision`), die Zustellung über BigQuery- und Cloud-Storage-Subscriptions, Exactly-once-Zustellung und Nachrichtentransformationen. Unterstützt werden das Erstellen, Abrufen, Auflisten und Löschen von `AVRO`- und `PROTOCOL_BUFFER`-Schemas, `:validate`, `:validateMessage`, die Topic-Einstellung `schemaSettings` und die atomare Validierung beim Veröffentlichen von Nachrichtenstapeln.
+- `UpdateTopic` unterstützt `labels`, `schemaSettings` (einschließlich der zugehörigen Teilmasken) und `message_retention_duration`. Im Profil `emulator` werden auch `message_storage_policy` und `kms_key_name` unterstützt. `DetachSubscription` ist nicht implementiert.
 - `messageStoragePolicy` wird so gespeichert, wie es gesendet wurde, und nie gegen die Regionen von Google Cloud geprüft; das Profil `strict` lehnt es ab.
 - Schlüsselnamen und Tags von Topics werden im Profil `emulator` so gespeichert, wie sie gesendet wurden, und nie validiert; das Profil `strict` lehnt sie ab.
 

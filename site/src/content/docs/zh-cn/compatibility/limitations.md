@@ -21,7 +21,7 @@ npx fireemu capabilities
 
 ### Cloud Firestore
 
-- Enterprise Pipeline API 仅支持有限的读取操作子集（参见 [Enterprise 管道](../../products/firestore/#enterprise-pipelines)）。
+- Enterprise Pipeline API 支持部分读取操作、管道末尾的 DML 阶段（`insert`/`upsert`/`update`/`delete`）以及 `array(pipelineValue)` 相关子查询（参见 [Enterprise 管道](../../products/firestore/#enterprise-pipelines)）。
 - Enterprise 文本搜索提供有限的本地词法搜索和显式构建控制。分析和排序是近似实现；`productionExact` 会拒绝未观测的搜索语义。
 
 ### Authentication
@@ -34,7 +34,7 @@ npx fireemu capabilities
 
 - 验证签名 URL 或 POST 策略的签名（会检查其过期时间和条件）。
 - `allUsers` 读取以外的对象 ACL、IAM 以及存储桶级公开访问。
-- 对象合成（`compose`）和通知配置。
+- 存储桶通知配置。JSON API 支持组合 1 至 32 个源对象（`POST /storage/v1/b/{bucket}/o/{object}/compose`）。
 - **`strict` 下已记录的 Storage CORS。** `conformance/storage-strictness-obs/recordings/run-2.json` 记录了在存储桶 CORS 缺失、为空和已配置时的 JSON API 元数据、媒体、存储桶、列表和 UBLA ACL 错误响应、上传预检、可续传初始化、取消以及已取消会话的读取。Strict 使用记录的 CORS 值，无需 `productionExact`；emulator profile 保留其现有行为。保留混合大小写的请求头、UBLA PATCH/切换行为以及将 expose 列表应用到其他响应属于未记录的假设。创建时接受记录的区域和禁用软删除提示，但不对这些服务建模。本地测试涵盖 UBLA 导出/导入和空的已创建存储桶。参见 [存储桶 CORS](../../products/storage/#bucket-cors)。
 
 ### Realtime Database
@@ -56,8 +56,8 @@ npx fireemu capabilities
 
 ### Cloud Pub/Sub
 
-- 架构（schema）、BigQuery 和 Cloud Storage 订阅投递、仅一次投递以及消息转换。
-- `UpdateTopic` 仅支持 `labels` 更新掩码，以及在 emulator profile 下的 `message_storage_policy` 和 `kms_key_name` 更新掩码；`DetachSubscription` 未实现。
+- 架构修订版本管理 API（`:commit`、`:rollback`、`listRevisions`、`:deleteRevision`）、BigQuery 和 Cloud Storage 订阅投递、仅一次投递以及消息转换。支持创建、获取、列出和删除 `AVRO` 和 `PROTOCOL_BUFFER` 架构，支持 `:validate`、`:validateMessage`、主题的 `schemaSettings` 以及批量发布时的原子验证。
+- `UpdateTopic` 支持 `labels`、`schemaSettings`（包括其子掩码）和 `message_retention_duration`。在 `emulator` profile 下，还支持 `message_storage_policy` 和 `kms_key_name`。`DetachSubscription` 未实现。
 - `messageStoragePolicy` 按发送的原样存储，从不对照 Google Cloud 的区域进行检查；`strict` profile 会拒绝它。
 - 在 emulator profile 下，主题的密钥名称和标签按发送的原样存储且从不验证；strict profile 会拒绝它们。
 

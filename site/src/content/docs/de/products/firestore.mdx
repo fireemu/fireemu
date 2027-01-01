@@ -69,7 +69,7 @@ apiMode = "native"
 </TabItem>
 </Tabs>
 
-`edition` akzeptiert `standard` und `enterprise`. Die Enterprise-Pipeline-API unterstützt eine begrenzte Teilmenge von Leseoperationen; siehe [Enterprise-Textsuche](#enterprise-textsuche), [Enterprise-Pipelines](#enterprise-pipelines) und [Einschränkungen](../../compatibility/limitations/).
+`edition` akzeptiert `standard` und `enterprise`. Die Enterprise-Pipeline-API unterstützt eine Teilmenge der Leseoperationen, abschließende DML-Stufen für `update`/`delete` sowie korrelierte `array(pipelineValue)`-Unterabfragen mit `let` und `unnest`; siehe [Enterprise-Textsuche](#enterprise-textsuche), [Enterprise-Pipelines](#enterprise-pipelines) und [Einschränkungen](../../compatibility/limitations/).
 
 Die übrigen Schlüssel von `firestore` sind dort beschrieben, wo sie zutreffen:
 
@@ -611,7 +611,7 @@ Die Produktion hat keine dieser Grenzen. Jede ist in ihrem Abschnitt beschrieben
 ### Umfang von Enterprise
 
 - Die Textsuche verwendet eine lokale Engine ohne Stemming, Synonymerweiterung, Tippfehlerkorrektur und automatische Spracherkennung. Eine Abfrage darf Text- und Geoprädikate nicht kombinieren. Siehe [Enterprise-Textsuche](#enterprise-textsuche).
-- Pipelines decken eine begrenzte Teilmenge von Leseoperationen ab, und nur aufgezeichnete Anfrageformen werden als mit der Produktion kompatibel beansprucht. Siehe [Enterprise-Pipelines](#enterprise-pipelines) und [Einschränkungen](../../compatibility/limitations/).
+- Pipelines unterstützen eine Teilmenge der Leseoperationen, abschließende DML-Stufen für `update`/`delete` (unter Durchsetzung der Sicherheitsregeln und Transaktionsvorgaben) sowie korrelierte `array(pipelineValue)`-Unterabfragen mit `let` und `unnest`. Die Kompatibilität mit der Produktion wird nur für aufgezeichnete Anfrageformen zugesichert. Siehe [Enterprise-Pipelines](#enterprise-pipelines) und [Einschränkungen](../../compatibility/limitations/).
 
 ### Verifikation gegen die Produktion
 

@@ -454,10 +454,9 @@ Storage 模拟器将每个对象保存在内存中，默认情况下对总量没
 - 验证 V2 签名 URL 或 POST 策略的签名。V4 签名 URL 仅对照 `storage.signedUrlKeys` 中注册的密钥进行验证。
 - `allUsers` 读取以外的对象 ACL。
 - IAM 和存储桶级公开访问。
-- 对象组合（`compose`）。
 - 通知配置。
 
-JSON API 提供对象版本控制：与生产环境一样，带 `{"versioning":{"enabled":true}}` 的 `PATCH /storage/v1/b/{bucket}` 会启用它。
+JSON API 支持通过 `POST /storage/v1/b/{bucket}/o/{object}/compose` 组合 1 至 32 个源对象。支持 `componentCount`、`crc32c`、代次选择和前置条件、覆盖源对象自身以及 JSON 请求体中的 `deleteSourceObjects`。组合操作遵守对象保留锁定和保留政策，导出后再导入也能保留组合结果。JSON API 提供对象版本控制：与生产环境一样，带 `{"versioning":{"enabled":true}}` 的 `PATCH /storage/v1/b/{bucket}` 会启用它。
 
 ### 本地行为
 

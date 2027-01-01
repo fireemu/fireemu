@@ -69,7 +69,7 @@ apiMode = "native"
 </TabItem>
 </Tabs>
 
-`edition`には`standard`と`enterprise`を指定できます。EnterpriseのPipeline APIが対応するのは読み取り操作の限られたサブセットです。[Enterpriseのテキスト検索](#enterpriseのテキスト検索)、[Enterpriseパイプライン](#enterpriseパイプライン)、[制限事項](../../compatibility/limitations/)を参照してください。
+`edition`には`standard`と`enterprise`を指定できます。EnterpriseのPipeline APIは、一部の読み取り操作、末尾のDMLステージ（`update`/`delete`）、`let`と`unnest`を使った`array(pipelineValue)`の相関サブクエリに対応しています。[Enterpriseのテキスト検索](#enterpriseのテキスト検索)、[Enterpriseパイプライン](#enterpriseパイプライン)、[制限事項](../../compatibility/limitations/)を参照してください。
 
 そのほかの`firestore`キーは、該当する箇所で説明します。
 
@@ -612,7 +612,7 @@ strictのネイティブgRPCは、`bit_not`、`bit_left_shift`、`bit_right_shif
 ### Enterpriseの範囲
 
 - テキスト検索は、ステミング、同義語展開、タイプミス訂正、言語の自動判別のないローカルエンジンを使用します。1つのクエリでテキスト検索と地理検索の条件を混在させることはできません。[Enterpriseのテキスト検索](#enterpriseのテキスト検索)を参照してください。
-- パイプラインがカバーするのは読み取り操作の限られたサブセットで、本番との互換性を主張するのは、記録されたリクエストの形式だけです。[Enterpriseパイプライン](#enterpriseパイプライン)と[制限事項](../../compatibility/limitations/)を参照してください。
+- パイプラインは一部の読み取り操作、末尾のDMLステージ（`update`/`delete`）（Rulesとトランザクションの制約を適用）、`let`と`unnest`を使った`array(pipelineValue)`の相関サブクエリに対応しています。本番との互換性を確認しているのは、記録済みのリクエスト形式に限られます。[Enterpriseパイプライン](#enterpriseパイプライン)と[制限事項](../../compatibility/limitations/)を参照してください。
 
 ### 本番検証
 

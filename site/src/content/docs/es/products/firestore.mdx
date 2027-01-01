@@ -69,7 +69,7 @@ apiMode = "native"
 </TabItem>
 </Tabs>
 
-`edition` acepta `standard` y `enterprise`. La API Pipeline de Enterprise admite un subconjunto limitado de operaciones de lectura; consulta [Búsqueda de texto Enterprise](#búsqueda-de-texto-enterprise), [Pipelines Enterprise](#pipelines-enterprise) y [Limitaciones](../../compatibility/limitations/).
+`edition` acepta `standard` y `enterprise`. La API Pipeline de Enterprise admite un subconjunto de operaciones de lectura, etapas DML de `update`/`delete` al final del pipeline y subconsultas correlacionadas de `array(pipelineValue)` con `let` y `unnest`; consulta [Búsqueda de texto Enterprise](#búsqueda-de-texto-enterprise), [Pipelines Enterprise](#pipelines-enterprise) y [Limitaciones](../../compatibility/limitations/).
 
 Las demás claves de `firestore` se describen en la sección donde se aplican:
 
@@ -611,7 +611,7 @@ Producción no tiene ninguno de estos límites. Cada uno se describe en su secci
 ### Alcance de Enterprise
 
 - La búsqueda de texto usa un motor local sin stemming, expansión de sinónimos, corrección de erratas ni detección automática de idioma. Una consulta no puede combinar predicados de texto y geográficos. Consulta [Búsqueda de texto Enterprise](#búsqueda-de-texto-enterprise).
-- Los pipelines cubren un subconjunto limitado de operaciones de lectura, y solo las formas de solicitud registradas se afirman como compatibles con producción. Consulta [Pipelines Enterprise](#pipelines-enterprise) y [Limitaciones](../../compatibility/limitations/).
+- Los pipelines admiten un subconjunto de operaciones de lectura, etapas DML de `update`/`delete` al final del pipeline (con aplicación de las reglas de seguridad y las restricciones de las transacciones) y subconsultas correlacionadas de `array(pipelineValue)` con `let` y `unnest`. Solo se afirma la compatibilidad con producción para las formas de solicitud registradas. Consulta [Pipelines Enterprise](#pipelines-enterprise) y [Limitaciones](../../compatibility/limitations/).
 
 ### Verificación contra producción
 

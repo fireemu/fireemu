@@ -69,7 +69,7 @@ apiMode = "native"
 </TabItem>
 </Tabs>
 
-`edition`은 `standard`와 `enterprise`를 받습니다. Enterprise Pipeline API는 읽기 작업의 제한된 부분집합만 지원합니다. [Enterprise 텍스트 검색](#enterprise-텍스트-검색), [Enterprise 파이프라인](#enterprise-파이프라인), [제한 사항](../../compatibility/limitations/)을 참조하십시오.
+`edition`은 `standard`와 `enterprise`를 받습니다. Enterprise Pipeline API는 일부 읽기 작업, 파이프라인 마지막의 `update`/`delete` DML 단계, `let`과 `unnest`를 사용하는 `array(pipelineValue)` 상관 하위 쿼리를 지원합니다. [Enterprise 텍스트 검색](#enterprise-텍스트-검색), [Enterprise 파이프라인](#enterprise-파이프라인), [제한 사항](../../compatibility/limitations/)을 참조하십시오.
 
 나머지 `firestore` 키는 해당 내용이 적용되는 절에서 설명합니다.
 
@@ -611,7 +611,7 @@ Strict 네이티브 gRPC는 `bit_not`, `bit_left_shift`, `bit_right_shift`의 �
 ### Enterprise 범위
 
 - 텍스트 검색은 어간 추출, 동의어 확장, 오타 교정, 언어 자동 감지가 없는 로컬 엔진을 사용합니다. 한 쿼리에서 텍스트 조건과 지리 조건을 함께 사용할 수 없습니다. [Enterprise 텍스트 검색](#enterprise-텍스트-검색)을 참조하십시오.
-- 파이프라인은 읽기 작업의 제한된 부분집합만 다루며, 기록된 요청 형태만 프로덕션과 호환된다고 주장합니다. [Enterprise 파이프라인](#enterprise-파이프라인)과 [제한 사항](../../compatibility/limitations/)을 참조하십시오.
+- 파이프라인은 일부 읽기 작업, 파이프라인 마지막의 `update`/`delete` DML 단계(Rules 및 트랜잭션 제약 조건 적용), `let`과 `unnest`를 사용하는 `array(pipelineValue)` 상관 하위 쿼리를 지원합니다. 기록된 요청 형태에 대해서만 프로덕션과의 호환성을 보장합니다. [Enterprise 파이프라인](#enterprise-파이프라인)과 [제한 사항](../../compatibility/limitations/)을 참조하십시오.
 
 ### 프로덕션 검증
 

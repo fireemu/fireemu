@@ -141,9 +141,15 @@ Ist eine Functions-Codebasis geladen, startet Fireemu einen Cloud-Tasks-Emulator
 
 ## Unterschiede zur Produktion
 
+### Pub/Sub-Schemas
+
+REST und gRPC unterstützen den Pub/Sub-Dienst `SchemaService` (`CreateSchema`, `GetSchema`, `ListSchemas`, `DeleteSchema`, `:validate` und `:validateMessage` für `AVRO`- und `PROTOCOL_BUFFER`-Schemas), die Topic-Einstellung `schemaSettings` (`schema_settings`), die atomare Validierung ganzer Nachrichtenstapel beim Veröffentlichen mit `JSON`- oder `BINARY`-Kodierung sowie die Zustellattribute `googclient_schema*` beim Pull-Abruf.
+
 ### Nicht unterstützte Pub/Sub-Features
 
-Schemas, die Zustellung über BigQuery- und Cloud-Storage-Subscriptions sowie einige APIs wie `UpdateTopic` werden nicht unterstützt. Unter dem Profil emulator ändert `UpdateTopic` die Felder, die unter [Message-Storage-Policy eines Topics](#message-storage-policy-eines-topics) und [Schlüsselname und Tags eines Topics](#schlüsselname-und-tags-eines-topics) beschrieben sind.
+Die APIs zur Verwaltung von Schema-Revisionen (`:commit`, `:rollback`, `listRevisions`, `:deleteRevision`) sind weiterhin nicht implementiert.
+
+Die Zustellung über BigQuery- und Cloud-Storage-Subscriptions sowie `DetachSubscription` werden nicht unterstützt. `UpdateTopic` unterstützt `labels`, `schemaSettings` (einschließlich der zugehörigen Teilmasken) und `message_retention_duration`. Im Profil `emulator` werden auch die unter [Message-Storage-Policy eines Topics](#message-storage-policy-eines-topics) und [Schlüsselname und Tags eines Topics](#schlüsselname-und-tags-eines-topics) beschriebenen Felder unterstützt.
 
 ### Felder, die das Profil `strict` ablehnt
 

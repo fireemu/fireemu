@@ -454,10 +454,9 @@ Der Storage-Emulator hält jedes Objekt im Arbeitsspeicher, und standardmäßig 
 - Die Verifikation der Signatur einer V2-signierten URL oder einer POST-Policy. V4-signierte URLs werden nur gegen Schlüssel verifiziert, die in `storage.signedUrlKeys` registriert sind.
 - Objekt-ACLs außer dem Lesezugriff für `allUsers`.
 - IAM und öffentlicher Zugriff auf Bucket-Ebene.
-- Objektkomposition (`compose`).
 - Benachrichtigungskonfiguration.
 
-Objekt-Versionierung wird auf der JSON API bereitgestellt: `PATCH /storage/v1/b/{bucket}` mit `{"versioning":{"enabled":true}}` schaltet sie ein, wie in der Produktion.
+Über die JSON API lassen sich mit `POST /storage/v1/b/{bucket}/o/{object}/compose` 1 bis 32 Quellobjekte kombinieren. Unterstützt werden `componentCount`, `crc32c`, die Auswahl der Generation und Vorbedingungen, das Überschreiben eines Quellobjekts sowie `deleteSourceObjects` im JSON-Anfragetext. Objektsperren und Aufbewahrungsrichtlinien werden durchgesetzt. Das Ergebnis bleibt beim Export und anschließenden Import erhalten. Objekt-Versionierung wird auf der JSON API bereitgestellt: `PATCH /storage/v1/b/{bucket}` mit `{"versioning":{"enabled":true}}` schaltet sie ein, wie in der Produktion.
 
 ### Lokales Verhalten
 

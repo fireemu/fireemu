@@ -141,9 +141,15 @@ Cuando se carga un código base de Functions, Fireemu inicia un emulador de Clou
 
 ## Diferencias con producción
 
+### Esquemas de Pub/Sub
+
+Tanto REST como gRPC admiten `SchemaService` de Pub/Sub (`CreateSchema`, `GetSchema`, `ListSchemas`, `DeleteSchema`, `:validate` y `:validateMessage` para esquemas `AVRO` y `PROTOCOL_BUFFER`), la configuración `schemaSettings` (`schema_settings`) del topic, la validación atómica de publicaciones por lotes con codificación `JSON` o `BINARY` y los atributos de entrega `googclient_schema*` en modo pull.
+
 ### Funciones de Pub/Sub no compatibles
 
-Los esquemas, la entrega de suscripciones a BigQuery y Cloud Storage, y algunas API como `UpdateTopic` no son compatibles. Con el perfil emulator, `UpdateTopic` cambia los campos descritos en [Política de almacenamiento de mensajes del topic](#política-de-almacenamiento-de-mensajes-del-topic) y [Nombre de clave y etiquetas del topic](#nombre-de-clave-y-etiquetas-del-topic).
+Las API de gestión de revisiones de esquemas (`:commit`, `:rollback`, `listRevisions`, `:deleteRevision`) siguen sin implementarse.
+
+No se admiten la entrega de mensajes de suscripciones a BigQuery y Cloud Storage ni `DetachSubscription`. `UpdateTopic` admite `labels`, `schemaSettings` (incluidas sus submáscaras) y `message_retention_duration`. Con el perfil `emulator`, también admite los campos descritos en [Política de almacenamiento de mensajes del topic](#política-de-almacenamiento-de-mensajes-del-topic) y [Nombre de clave y etiquetas del topic](#nombre-de-clave-y-etiquetas-del-topic).
 
 ### Campos que rechaza el perfil `strict`
 

@@ -141,9 +141,15 @@ Functions 코드베이스가 로드되면 Fireemu는 `127.0.0.1:9499`에서 Clou
 
 ## 프로덕션과의 차이
 
+### Pub/Sub 스키마
+
+REST와 gRPC 모두 Pub/Sub `SchemaService`(`AVRO` 및 `PROTOCOL_BUFFER`용 `CreateSchema`, `GetSchema`, `ListSchemas`, `DeleteSchema`, `:validate`, `:validateMessage`), 토픽의 `schemaSettings`(`schema_settings`), `JSON` 및 `BINARY` 인코딩의 일괄 게시 요청에 대한 원자적 검증, pull 방식으로 전달되는 메시지의 `googclient_schema*` 속성을 지원합니다.
+
 ### 지원되지 않는 Pub/Sub 기능
 
-스키마, BigQuery 및 Cloud Storage 구독 전달, 그리고 `UpdateTopic` 같은 일부 API는 지원되지 않습니다. emulator 프로필에서 `UpdateTopic`은 [토픽 메시지 저장 정책](#토픽-메시지-저장-정책)과 [토픽 키 이름과 태그](#토픽-키-이름과-태그)에서 설명한 필드를 변경합니다.
+스키마 버전 관리 API(`:commit`, `:rollback`, `listRevisions`, `:deleteRevision`)는 아직 구현되지 않았습니다.
+
+BigQuery 및 Cloud Storage로의 구독 메시지 전달과 `DetachSubscription`은 지원하지 않습니다. `UpdateTopic`은 `labels`, `schemaSettings`(하위 마스크 포함), `message_retention_duration`을 지원합니다. `emulator` 프로필에서는 [토픽 메시지 저장 정책](#토픽-메시지-저장-정책)과 [토픽 키 이름과 태그](#토픽-키-이름과-태그)에서 설명한 필드도 지원합니다.
 
 ### `strict` 프로필이 거부하는 필드
 

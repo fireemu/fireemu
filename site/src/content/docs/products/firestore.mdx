@@ -69,7 +69,7 @@ apiMode = "native"
 </TabItem>
 </Tabs>
 
-`edition` accepts `standard` and `enterprise`. The Enterprise Pipeline API supports a limited subset of read operations; see [Enterprise text search](#enterprise-text-search), [Enterprise pipelines](#enterprise-pipelines) and [Limitations](../../compatibility/limitations/).
+`edition` accepts `standard` and `enterprise`. The Enterprise Pipeline API supports a subset of read operations, terminal `update`/`delete` DML stages, and correlated `array(pipelineValue)` subqueries with `let`/`unnest`; see [Enterprise text search](#enterprise-text-search), [Enterprise pipelines](#enterprise-pipelines) and [Limitations](../../compatibility/limitations/).
 
 The other `firestore` keys are described where they apply:
 
@@ -618,7 +618,7 @@ Production has none of these limits. Each is described in its section:
 ### Enterprise scope
 
 - Text search uses a local engine without stemming, synonym expansion, typo correction or language autodetection. A single query cannot mix text and geospatial predicates. See [Enterprise text search](#enterprise-text-search).
-- Pipelines cover a limited subset of read operations, and only recorded request shapes are claimed as production-compatible. See [Enterprise pipelines](#enterprise-pipelines) and [Limitations](../../compatibility/limitations/).
+- Pipelines cover a subset of read operations, terminal `update`/`delete` DML stages (with Rules and transaction enforcement), and correlated `array(pipelineValue)` subqueries, and only recorded request shapes are claimed as production-compatible. See [Enterprise pipelines](#enterprise-pipelines) and [Limitations](../../compatibility/limitations/).
 
 ### Production verification
 

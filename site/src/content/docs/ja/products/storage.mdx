@@ -456,10 +456,9 @@ Storageエミュレーターはすべてのオブジェクトをメモリに保�
 - V2の署名付きURLまたはPOSTポリシーの署名の検証。V4署名付きURLは、`storage.signedUrlKeys`に登録された鍵に対してのみ検証されます。
 - `allUsers`の読み取り以外のオブジェクトACL。
 - IAMとバケットレベルの公開アクセス。
-- オブジェクトの結合（`compose`）。
 - 通知の設定。
 
-オブジェクトのバージョニングはJSON APIで提供されます。`PATCH /storage/v1/b/{bucket}`に`{"versioning":{"enabled":true}}`を指定すると、本番と同様にオンになります。
+JSON APIでは、`POST /storage/v1/b/{bucket}/o/{object}/compose`で1〜32個のオブジェクトを結合できます。`componentCount`、`crc32c`、世代の選択と事前条件、結合元のオブジェクトへの上書き、JSON本文の`deleteSourceObjects`に対応しています。ホールドと保持ポリシーが適用され、エクスポート後にインポートしても結合結果が保持されます。オブジェクトのバージョニングはJSON APIで提供されます。`PATCH /storage/v1/b/{bucket}`に`{"versioning":{"enabled":true}}`を指定すると、本番と同様にオンになります。
 
 ### ローカルの動作
 

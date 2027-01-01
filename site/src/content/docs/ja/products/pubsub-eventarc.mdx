@@ -141,9 +141,15 @@ Functionsコードベースが読み込まれると、Fireemuは`127.0.0.1:9499`
 
 ## 本番との違い
 
+### Pub/Subのスキーマ
+
+RESTとgRPCの両方で、Pub/Subの`SchemaService`（`AVRO`と`PROTOCOL_BUFFER`で利用できる`CreateSchema`、`GetSchema`、`ListSchemas`、`DeleteSchema`、`:validate`、`:validateMessage`）、トピックの`schemaSettings`（`schema_settings`）、`JSON`と`BINARY`の両形式でのバッチ公開時の一括検証（全件が検証に通った場合のみ公開）、pull配信時の`googclient_schema*`属性に対応しています。
+
 ### 対応していないPub/Sub機能
 
-スキーマ、BigQueryおよびCloud Storageのサブスクリプション配信、`UpdateTopic`などの一部のAPIには対応していません。emulatorプロファイルでは、`UpdateTopic`は[トピックのメッセージストレージポリシー](#トピックのメッセージストレージポリシー)と[トピックのキー名とタグ](#トピックのキー名とタグ)で説明したフィールドを変更します。
+スキーマのリビジョン管理API（`:commit`、`:rollback`、`listRevisions`、`:deleteRevision`）は未実装です。
+
+BigQueryとCloud Storageへのサブスクリプション配信および`DetachSubscription`には対応していません。`UpdateTopic`は`labels`、`schemaSettings`（サブマスクを含む）、`message_retention_duration`に対応しています。`emulator`プロファイルでは[トピックのメッセージストレージポリシー](#トピックのメッセージストレージポリシー)と[トピックのキー名とタグ](#トピックのキー名とタグ)で説明したフィールドにも対応しています。
 
 ### `strict`プロファイルが拒否するフィールド
 

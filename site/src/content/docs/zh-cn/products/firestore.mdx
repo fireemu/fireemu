@@ -69,7 +69,7 @@ apiMode = "native"
 </TabItem>
 </Tabs>
 
-`edition` 接受 `standard` 和 `enterprise`。Enterprise Pipeline API 支持有限的读取操作子集；参见 [Enterprise 文本搜索](#enterprise-文本搜索)、[Enterprise 管道](#enterprise-管道)和[限制](../../compatibility/limitations/)。
+`edition` 接受 `standard` 和 `enterprise`。Enterprise Pipeline API 支持部分读取操作、位于管道末尾的 `update`/`delete` DML 阶段，以及使用 `let` 和 `unnest` 的 `array(pipelineValue)` 关联子查询；参见 [Enterprise 文本搜索](#enterprise-文本搜索)、[Enterprise 管道](#enterprise-管道)和[限制](../../compatibility/limitations/)。
 
 其他 `firestore` 键在其适用之处描述：
 
@@ -611,7 +611,7 @@ strict 原生 gRPC 还会重现 `bit_not`、`bit_left_shift` 和 `bit_right_shif
 ### Enterprise 范围
 
 - 文本搜索使用本地引擎，没有词干提取、同义词扩展、拼写纠错或语言自动检测。同一查询不能混用文本和地理搜索条件。参见 [Enterprise 文本搜索](#enterprise-文本搜索)。
-- 管道涵盖有限的读取操作子集，只有记录的请求形式被声明为与生产环境兼容。参见 [Enterprise 管道](#enterprise-管道)和[限制](../../compatibility/limitations/)。
+- 管道支持部分读取操作、位于管道末尾的 `update`/`delete` DML 阶段（强制执行安全规则和事务约束），以及使用 `let` 和 `unnest` 的 `array(pipelineValue)` 关联子查询。仅对已记录的请求形式声明与生产环境兼容。参见 [Enterprise 管道](#enterprise-管道)和[限制](../../compatibility/limitations/)。
 
 ### 生产环境验证
 

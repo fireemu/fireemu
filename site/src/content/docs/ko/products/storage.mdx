@@ -454,10 +454,9 @@ Storage 에뮬레이터는 모든 객체를 메모리에 보관하며, 기본적
 - V2 서명된 URL 또는 POST 정책의 서명 검증. V4 서명된 URL은 `storage.signedUrlKeys`에 등록된 키에 대해서만 검증됩니다.
 - `allUsers` 읽기 이외의 객체 ACL.
 - IAM과 버킷 수준 공개 액세스.
-- 객체 합성(`compose`).
 - 알림 구성.
 
-객체 버전 관리는 JSON API에서 제공됩니다. `PATCH /storage/v1/b/{bucket}`에 `{"versioning":{"enabled":true}}`를 보내면 프로덕션처럼 활성화됩니다.
+JSON API에서 `POST /storage/v1/b/{bucket}/o/{object}/compose`로 원본 객체 1~32개를 합성할 수 있습니다. `componentCount`, `crc32c`, 세대 선택 및 사전 조건, 원본 객체 자체 덮어쓰기, JSON 본문의 `deleteSourceObjects`를 지원합니다. 객체 보류 및 보관 정책이 적용되며 내보낸 후 다시 가져와도 합성 결과가 유지됩니다. 객체 버전 관리는 JSON API에서 제공됩니다. `PATCH /storage/v1/b/{bucket}`에 `{"versioning":{"enabled":true}}`를 보내면 프로덕션처럼 활성화됩니다.
 
 ### 로컬 동작
 

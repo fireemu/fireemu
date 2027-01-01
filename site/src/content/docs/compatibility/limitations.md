@@ -21,7 +21,7 @@ App Hosting and Data Connect are not currently supported. Firebase Extensions is
 
 ### Cloud Firestore
 
-- The Enterprise Pipeline API implements a limited subset of read operations ([Enterprise pipelines](../../products/firestore/#enterprise-pipelines)).
+- The Enterprise Pipeline API implements a subset of read operations, terminal `insert`/`upsert`/`update`/`delete` DML stages, and correlated `array(pipelineValue)` subqueries ([Enterprise pipelines](../../products/firestore/#enterprise-pipelines)).
 - Enterprise text search supports a bounded set of local lexical queries with explicit index build controls. Analysis and numeric scores are approximate, score ordering follows the recorded production orders, and `productionExact` serves text search with the same limitations.
 
 ### Authentication
@@ -34,7 +34,7 @@ App Hosting and Data Connect are not currently supported. Firebase Extensions is
 
 - Verifying the signature of a V2 signed URL or a POST policy (their expiry and conditions are checked). V4 signed-URL signatures are verified only against keys registered in `storage.signedUrlKeys`, under `strict`.
 - Object ACLs other than `allUsers` read, IAM, and bucket-level public access.
-- Object composition (`compose`) and bucket notification configuration.
+- Bucket notification configuration. Object composition (`POST /storage/v1/b/{bucket}/o/{object}/compose`) is supported on the JSON API for 1–32 source objects.
 - **Storage CORS under `strict`**: `strict` applies the CORS behavior recorded in `conformance/storage-strictness-obs/recordings/run-2.json` (covering absent, empty, and configured bucket CORS across JSON API metadata, media, bucket, list and UBLA ACL-error responses, upload preflights, resumable initiation, cancellation and cancelled-session reads) without requiring `productionExact`; the `emulator` profile keeps its existing behavior. Mixed-case requested-header preservation, UBLA PATCH/toggles, and applying expose headers to other responses remain unrecorded. Bucket creation accepts recorded region and disabled soft-delete hints without modeling those services; local tests cover UBLA export/import and empty created buckets. See [Bucket CORS](../../products/storage/#bucket-cors).
 
 ### Realtime Database
@@ -56,8 +56,8 @@ See [Realtime Database](../../products/realtime-database/#differences-from-the-o
 
 ### Cloud Pub/Sub
 
-- Schemas, BigQuery/Cloud Storage subscription delivery, exactly-once delivery, and message transforms.
-- `UpdateTopic` supports only `labels` (plus `message_storage_policy` and `kms_key_name` in the `emulator` profile); `DetachSubscription` is not implemented.
+- Schema revision management APIs (`:commit`, `:rollback`, `listRevisions`, `:deleteRevision`), BigQuery/Cloud Storage subscription delivery, exactly-once delivery, and message transforms. (`AVRO`/`PROTOCOL_BUFFER` schema create/get/list/delete, `:validate`, `:validateMessage`, topic `schemaSettings`, and atomic batch publish validation are supported.)
+- `UpdateTopic` supports `labels`, `schemaSettings` (and its sub-masks), and `message_retention_duration` (plus `message_storage_policy` and `kms_key_name` in the `emulator` profile); `DetachSubscription` is not implemented.
 - `messageStoragePolicy` is stored as sent and never checked against Google Cloud's regions; the `strict` profile refuses it.
 - Topic key names and tags are stored as sent and never validated in the `emulator` profile; the `strict` profile refuses them.
 

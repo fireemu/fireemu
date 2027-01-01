@@ -141,9 +141,15 @@ await getEventarc(app).channel('locations/us-central1/channels/firebase').publis
 
 ## 与生产环境的差异
 
+### Pub/Sub 架构
+
+REST 和 gRPC 均支持 Pub/Sub `SchemaService`（适用于 `AVRO` 和 `PROTOCOL_BUFFER` 的 `CreateSchema`、`GetSchema`、`ListSchemas`、`DeleteSchema`、`:validate`、`:validateMessage`）、主题的 `schemaSettings`（`schema_settings`）、对 `JSON` 和 `BINARY` 编码的批量发布请求进行原子验证，以及拉取消息时的 `googclient_schema*` 投递属性。
+
 ### 不支持的 Pub/Sub 功能
 
-不支持 schema、BigQuery 和 Cloud Storage 订阅投递，以及 `UpdateTopic` 等部分 API。在 emulator profile 下，`UpdateTopic` 会更改[主题消息存储策略](#主题消息存储策略)和[主题密钥名称与标签](#主题密钥名称与标签)中描述的字段。
+架构修订版本管理 API（`:commit`、`:rollback`、`listRevisions`、`:deleteRevision`）尚未实现。
+
+不支持向 BigQuery 和 Cloud Storage 投递订阅消息，也不支持 `DetachSubscription`。`UpdateTopic` 支持 `labels`、`schemaSettings`（包括其子掩码）和 `message_retention_duration`。在 `emulator` profile 下，还支持[主题消息存储策略](#主题消息存储策略)和[主题密钥名称与标签](#主题密钥名称与标签)中描述的字段。
 
 ### `strict` profile 拒绝的字段
 

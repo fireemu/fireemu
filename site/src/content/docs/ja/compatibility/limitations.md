@@ -21,7 +21,7 @@ App HostingとData Connectは現在未対応です。Firebase Extensionsは対�
 
 ### Cloud Firestore
 
-- Enterprise Pipeline APIは読み取り操作の限られたサブセットのみ対応しています（[Enterpriseパイプライン](../../products/firestore/#enterpriseパイプライン)）。
+- Enterprise Pipeline APIは、一部の読み取り操作、末尾のDMLステージ（`insert`/`upsert`/`update`/`delete`）、相関サブクエリ`array(pipelineValue)`に対応しています（[Enterpriseパイプライン](../../products/firestore/#enterpriseパイプライン)）。
 - Enterpriseのテキスト検索は、有限のローカル語彙検索と明示的なビルド制御を提供します。解析と数値スコアは近似で、スコア順の並びは本番で記録した順序に従います。`productionExact`は、観測されていない検索のセマンティクスを拒否します。
 
 ### Authentication
@@ -34,7 +34,7 @@ App HostingとData Connectは現在未対応です。Firebase Extensionsは対�
 
 - V2署名付きURLまたはPOSTポリシーの署名の検証（有効期限と条件は検査されます）。V4署名付きURLの署名は、`strict`で`storage.signedUrlKeys`に登録した鍵に対してのみ検証されます。
 - `allUsers`の読み取り以外のオブジェクトACL、IAM、バケット単位の公開アクセス。
-- オブジェクト合成（`compose`）およびバケット通知の設定。
+- バケットの通知設定。JSON APIでは1～32個のソースオブジェクトの合成（`POST /storage/v1/b/{bucket}/o/{object}/compose`）に対応しています。
 - **`strict`でのStorage CORS**：`strict`では`productionExact`なしで、`conformance/storage-strictness-obs/recordings/run-2.json`に記録されたCORS挙動（CORS未設定・空設定・設定済みバケットに対するJSON APIのメタデータ、メディア、バケット、一覧、UBLAのACLエラーの応答、アップロードのプリフライト、レジューマブルアップロードの開始、キャンセル、キャンセル済みセッションの読み取り）を適用します（`emulator`プロファイルは従来どおり）。大文字小文字混在の要求ヘッダー保持、UBLAのPATCH/切り替え、他レスポンスへのexposeヘッダー適用は未記録です。バケット作成時は記録済みのリージョンと無効化ソフト削除ヒントを受け付けますが、それらサービス自体はモデル化しません。ローカルテストではUBLAのエクスポート/インポートと空バケット作成をカバーしています（[バケットCORS](../../products/storage/#バケットのcors)）。
 
 ### Realtime Database
@@ -56,8 +56,8 @@ App HostingとData Connectは現在未対応です。Firebase Extensionsは対�
 
 ### Cloud Pub/Sub
 
-- スキーマ、BigQuery/Cloud Storageへのサブスクリプション配信、exactly-once配信、メッセージ変換。
-- `UpdateTopic`は`labels`のみ対応（`emulator`プロファイルでは`message_storage_policy`と`kms_key_name`も受け付けます）。`DetachSubscription`は未実装です。
+- スキーマのリビジョン管理API（`:commit`、`:rollback`、`listRevisions`、`:deleteRevision`）、BigQuery/Cloud Storageへのサブスクリプション配信、exactly-once配信、メッセージ変換。`AVRO`と`PROTOCOL_BUFFER`のスキーマの作成・取得・一覧表示・削除、`:validate`、`:validateMessage`、トピックの`schemaSettings`、バッチ公開時の一括検証（全件が検証に通った場合のみ公開）に対応しています。
+- `UpdateTopic`は`labels`、`schemaSettings`（サブマスクを含む）、`message_retention_duration`に対応しています。`emulator`プロファイルでは`message_storage_policy`と`kms_key_name`にも対応しています。`DetachSubscription`は未実装です。
 - `messageStoragePolicy`は送信されたとおりに保存され、Google Cloudのリージョンとの照合は行われません。`strict`プロファイルはこれを拒否します。
 - トピックの鍵名とタグは、`emulator`プロファイルでは送信されたとおりに保存され、検証されません。`strict`プロファイルはこれらを拒否します。
 
