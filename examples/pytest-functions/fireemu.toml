@@ -1,0 +1,6 @@
+schemaVersion = 1
+firebaseJson = "firebase.json"
+profile = "strict"
+
+[functions.clock]
+date = "virtual"
