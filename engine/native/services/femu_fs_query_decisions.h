@@ -65,6 +65,15 @@ static inline bool femu_fs_query_membership(uint32_t op, uint32_t field, uint32_
 
 /* Proof group: buffers */
 
+static inline size_t femu_fs_query_name_skip(size_t prefix, size_t length, size_t position,
+                                             size_t start_count, size_t end_count)
+  _ensures(return == (prefix < length && position >= start_count && position >= end_count ? prefix : 0))
+  _ensures(return <= length)
+{
+  if (prefix >= length || position < start_count || position < end_count) return 0U;
+  return prefix;
+}
+
 /* Include the component terminator when deciding whether to append to the stack buffer. */
 static inline bool femu_fs_query_key_room(bool heap, size_t used, size_t length)
   _ensures(return == (!heap && (_specint)used + (_specint)length + 1 <= 256))

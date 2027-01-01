@@ -3002,6 +3002,9 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
       bool has_mut = false;
       femu_tx_entry_t *matched_tx = NULL;
       femu_slice_t precond_target = {0};
+      femu_fs_charge_cache_t cache = {0};
+      femu_fs_charge_cache_t *previous = femu_fs_charge_cache;
+      femu_fs_charge_cache = &cache;
       femu_svc_err_t serr = stage_write_batch(svc, FEMU_FS_ROUTE_COMMIT,
                                               proj,
                                               db,
@@ -3019,6 +3022,8 @@ bool femu_services_dispatch_http1(femu_services_t *svc,
                                               &has_mut,
                                               &matched_tx,
                                               has_tx ? NULL : &precond_target, true);
+      femu_fs_charge_cache = previous;
+      femu_arena_destroy(&cache.arena);
       if (serr != FEMU_SVC_OK) {
         if (precond_target.ptr) (void)fs_rest_write_precond_refusal(svc, serr, precond_target, false, (femu_timestamp_t){0}, (femu_timestamp_t){0}, arena);
         return reply_svc_err(svc, serr, arena, out_status, out_reason, out_content_type, out_body);

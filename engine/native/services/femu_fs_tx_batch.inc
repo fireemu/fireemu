@@ -5203,7 +5203,12 @@ static bool rest_batch_write(femu_services_t *svc,
   svc_buf_t statuses;
   sbuf_init(&results, arena, 256U);
   sbuf_init(&statuses, arena, 256U);
+  femu_fs_charge_cache_t cache = {0};
+  femu_fs_charge_cache_t *previous = femu_fs_charge_cache;
+  femu_fs_charge_cache = &cache;
   fs_batch_write_apply(svc, proj, db, ops, wcnt, auth, admin_bypass, now, arena, false, &results, &statuses);
+  femu_fs_charge_cache = previous;
+  femu_arena_destroy(&cache.arena);
   femu_slice_t results_sl;
   femu_slice_t statuses_sl;
   if (!sbuf_finish_arena(&results, &results_sl) || !sbuf_finish_arena(&statuses, &statuses_sl)) {

@@ -358,6 +358,7 @@ typedef struct {
 } query_scan_ctx_t;
 
 static bool build_composite_order_key(const femu_query_order_t *orders,
+                                      const query_scan_ctx_t *scan,
                                       size_t order_cnt,
                                       const femu_fs_doc_t *doc,
                                       const femu_value_t *cursor_vals, /* non-NULL for cursor key */
@@ -373,9 +374,19 @@ static bool build_composite_order_key(const femu_query_order_t *orders,
   size_t n = doc != NULL ? order_cnt : cursor_cnt;
   for (size_t i = 0U; i < n; i++) {
     femu_value_t ntmp;
+    femu_fs_doc_t view;
     const femu_value_t *v = NULL;
     if (doc != NULL) {
-      v = resolve_doc_field_or_name(doc, orders[i].field_path, &ntmp);
+      /* A reference encodes independent segments. Only omit the common collection path
+       * for order components beyond both cursors. Field values always stay intact. */
+      size_t skip = femu_fs_query_name_skip(scan->prefix_len, doc->name.len, i,
+                                             scan->q->start_at.value_count, scan->q->end_at.value_count);
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+      if (s_fs_query_reference) skip = 0U;
+#endif
+      view.name = femu_slice_from_bytes(doc->name.ptr + skip, doc->name.len - skip);
+      view.fields_map = doc->fields_map;
+      v = resolve_doc_field_or_name(&view, orders[i].field_path, &ntmp);
       if (v == NULL) {
         if (use_buffer) sbuf_free(&b);
         return false; /* Firestore `orderBy` excludes documents missing any ordered field! */
@@ -562,7 +573,7 @@ static bool query_scan_visit(query_scan_ctx_t *ctx, femu_slice_t key, femu_slice
       if (!resolve_doc_field_or_name(&doc, ctx->eff_orders[i].field_path, &tmp)) return true;
     }
   } else if (!ctx->natural && !build_composite_order_key(
-          ctx->eff_orders, ctx->eff_order_count, &doc, NULL, 0U, ctx->arena, &skey, &step_oom)) {
+          ctx->eff_orders, ctx, ctx->eff_order_count, &doc, NULL, 0U, ctx->arena, &skey, &step_oom)) {
     if (step_oom) {
       ctx->oom = true;
       return false;
@@ -2797,7 +2808,7 @@ static femu_svc_err_t fs_consume_query(femu_services_t *svc,
   femu_slice_t end_key = femu_slice_from_bytes(NULL, 0U);
   if (query->start_at.present) {
     bool cur_oom = false;
-    if (!build_composite_order_key(eff_orders,
+    if (!build_composite_order_key(eff_orders, NULL,
                                    eff_cnt,
                                    NULL,
                                    query->start_at.values,
@@ -2810,7 +2821,7 @@ static femu_svc_err_t fs_consume_query(femu_services_t *svc,
   }
   if (query->end_at.present) {
     bool cur_oom = false;
-    if (!build_composite_order_key(eff_orders,
+    if (!build_composite_order_key(eff_orders, NULL,
                                    eff_cnt,
                                    NULL,
                                    query->end_at.values,
