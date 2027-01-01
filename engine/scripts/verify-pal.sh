@@ -680,7 +680,7 @@ verify_kernel "femu_control_decide_r9_1_lane" "native/io/femu_control_decide.h" 
 verify_kernel "femu_hosting_text_r9_2_lane" "native/hosting/femu_hosting_text.h" hosting_decode_byte hosting_decode_path
 verify_kernel "femu_process_group_decide_lane" "native/base/femu_process_group_decide.h" femu_pg_after_query
 verify_kernel "femu_clock_expect_lane" "native/io/femu_clock.c" clock_field_range clock_offset_expect clock_resume_target
-verify_kernel "femu_unicode_compose_lane" "native/base/femu_unicode.h" fu_hangul_compose fu_may_compose
+verify_kernel "femu_unicode_compose_lane" "native/base/femu_unicode.h" fu_hangul_compose fu_may_compose fu_pair_key fu_pair_value
 verify_kernel "femu_pb_binary_emit_lane" "native/codec/femu_pb_binary.c" pb_number_width pb_room pb_emit_kind pb_key pb_should_grow pb_probe_next pb_add_capped
 verify_kernel "femu_order_key_numeric_id" "native/codec/femu_order_key_decide.h" femu_ok_numeric_id femu_ok_numeric_id_end
 verify_kernel "femu_order_key_decide_lane" "native/codec/femu_order_key_decide.h" femu_ok_value_class femu_ok_timestamp_ok femu_ok_vector_dim femu_ok_emit_outcome

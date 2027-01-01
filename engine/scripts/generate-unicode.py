@@ -125,22 +125,30 @@ for cp, value in enumerate(props):
     if not cp or props[cp - 1] != value:
         shared.append(f"  {{{cp}, {value}}},")
 out.append(f"enum {{ FU_PROPS_COUNT = {len(shared) - 1} }};")
+declarations = []
+def declare(kind, name, count):
+    declarations.append(f"extern const {kind} {name}[{count}];")
+    out.append(f"const {kind} {name}[] = {{")
+
+out.append("#if defined(FEMU_UNICODE_DEFINE) || defined(C2PULSE) || defined(__CPROVER__)")
 pool = []
 for name, table in maps.items():
-    out.append(f"static const fu_entry fu_{name}[] = {{")
+    declare("fu_entry", f"fu_{name}", len(table))
     for cp, seq in sorted(table.items()):
         assert 0 < len(seq) <= 18 and len(pool) < 1 << 24
         out.append(f"  {{{cp}, {len(pool) * 32 + len(seq)}}},")
         pool.extend(seq)
     out.append("};")
-out.append("static const uint32_t fu_pool[] = {")
+declare("uint32_t", "fu_pool", len(pool))
 for i in range(0, len(pool), 12):
     out.append("  " + ", ".join(map(str, pool[i:i+12])) + ",")
 out.append("};")
-out.append("static const struct { uint64_t key; uint32_t value; } fu_pairs[] = {")
+# Two 21-bit input scalars form the sort key above the 21-bit result.
+declare("uint64_t", "fu_pairs", len(pairs))
 for key, value in sorted(pairs.items()):
-    out.append(f"  {{{key}ULL, {value}}},")
-out.append("};")
+    assert key < 1 << 42 and value < 1 << 21
+    out.append(f"  {(key << 21) | value}ULL,")
+out.extend(["};", "#else", *declarations, "#endif"])
 # A projection of the same data keeps CBMC from bit-blasting the whole UCD
 # for the A + ring -> Å -> å witness. Keep only keys used by this harness.
 sample = [0, 0x41, 0xc5, 0xe5, 0x30a]
@@ -158,8 +166,8 @@ for name, table in maps.items():
     small.append("};")
 small.append("static const uint32_t fu_pool[] = {" + ", ".join(map(str, small_pool)) + "};")
 pair = (0x41 << 21) | 0x30a
-small.append("static const struct { uint64_t key; uint32_t value; } fu_pairs[] = {")
-small.append(f"  {{{pair}ULL, {pairs[pair]}}},")
+small.append("static const uint64_t fu_pairs[] = {")
+small.append(f"  {(pair << 21) | pairs[pair]}ULL,")
 small.append("};")
 
 for path, lines in [(target, out), (root / "native/base/femu_unicode_props.inc", shared),

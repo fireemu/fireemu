@@ -40,6 +40,6 @@ static const fu_entry fu_nfkd[] = {
   {229, 290},
 };
 static const uint32_t fu_pool[] = {197, 97, 229, 97, 229, 65, 97, 65, 778, 97, 778};
-static const struct { uint64_t key; uint32_t value; } fu_pairs[] = {
-  {136315658ULL, 197},
+static const uint64_t fu_pairs[] = {
+  285874654806213ULL,
 };

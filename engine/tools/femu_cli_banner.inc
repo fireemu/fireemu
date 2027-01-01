@@ -37,7 +37,7 @@ static void banner_address(char addr[80], const char *host, uint16_t port) {
 }
 
 static void banner_storage(const up_owned_t *o, const femu_server_t *s) {
-  const femu_firebase_json_t *fb = &o->firebase_json;
+  const femu_firebase_json_t *fb = o->firebase_json;
   uint32_t source = banner_storage_source(fb->storage_count && fb->storage[0].target[0], o->storage_rules != NULL,
                                           s->services.profile.kind == FEMU_PROFILE_STRICT, !strncmp(s->project_id, "demo-", 5));
   if (source == BANNER_STORAGE_TARGETS) {
@@ -110,7 +110,7 @@ static void banner_rules(const up_owned_t *o, const femu_server_config_t *cfg, u
     puts("  firestore rules:  disabled by config (every request is allowed)");
     return;
   }
-  const femu_firebase_json_database_t *def = femu_firebase_json_database(&o->firebase_json, "(default)");
+  const femu_firebase_json_database_t *def = femu_firebase_json_database(o->firebase_json, "(default)");
   uint32_t policy = banner_rules_policy(o->firestore_rules != NULL, cfg->profile->refuse_without_ruleset);
   if (policy == BANNER_RULES_FILE)
     printf("  firestore rules:  enforced from %s\n", def && *def->rules ? def->rules : o->config.rules_source);
@@ -118,8 +118,8 @@ static void banner_rules(const up_owned_t *o, const femu_server_config_t *cfg, u
     puts("  firestore rules:  none loaded, so every client request is refused with PERMISSION_DENIED, as production refuses it without a release; set firestore.rules in firebase.json, rules.source in fireemu.toml, or PUT /v1/rules (the owner credential and the Admin SDK are unaffected)");
   else
     puts("  firestore rules:  none loaded, so every request is allowed, as the official emulator allows it; set firestore.rules in firebase.json, rules.source in fireemu.toml, or PUT /v1/rules to enforce rules");
-  for (size_t i = 0; i < o->firebase_json.database_count; i++) {
-    const femu_firebase_json_database_t *db = &o->firebase_json.databases[i];
+  for (size_t i = 0; i < o->firebase_json->database_count; i++) {
+    const femu_firebase_json_database_t *db = &o->firebase_json->databases[i];
     if (*db->rules && strcmp(db->database, "(default)"))
       printf("  firestore rules [%s]: enforced from %s\n", db->database, db->rules);
   }

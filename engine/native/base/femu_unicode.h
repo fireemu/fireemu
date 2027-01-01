@@ -185,6 +185,20 @@ static inline bool fu_may_compose(size_t n, uint32_t last, uint32_t cls)
   return n > 0U && (last == 0U || last < cls);
 }
 
+static inline uint64_t fu_pair_key(uint64_t pair)
+  _requires(pair < 9223372036854775808ULL)
+  _ensures(return == pair / 2097152ULL)
+{
+  return pair / 2097152ULL;
+}
+
+static inline uint32_t fu_pair_value(uint64_t pair)
+  _requires(pair < 9223372036854775808ULL)
+  _ensures(return == pair % 2097152ULL)
+{
+  return (uint32_t)(pair % 2097152ULL);
+}
+
 static inline uint32_t fu_compose(uint32_t a, uint32_t b) {
   uint32_t hangul = fu_hangul_compose(a, b);
   if (hangul) return hangul;
@@ -192,8 +206,8 @@ static inline uint32_t fu_compose(uint32_t a, uint32_t b) {
   size_t lo = 0, hi = FU_COUNT(fu_pairs);
   while (lo < hi) {
     size_t mid = lo + (hi - lo) / 2;
-    if (fu_pairs[mid].key == key) return fu_pairs[mid].value;
-    if (fu_pairs[mid].key < key) lo = mid + 1;
+    if (fu_pair_key(fu_pairs[mid]) == key) return fu_pair_value(fu_pairs[mid]);
+    if (fu_pair_key(fu_pairs[mid]) < key) lo = mid + 1;
     else hi = mid;
   }
   return 0;
