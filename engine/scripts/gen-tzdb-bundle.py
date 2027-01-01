@@ -12,6 +12,7 @@ Usage:
 import hashlib
 import re
 import sys
+import zlib
 from pathlib import Path
 
 OUT = Path(__file__).resolve().parent.parent / "native" / "functions" / "femu_tzdb_bundle.c"
@@ -55,6 +56,27 @@ def render(crate: Path) -> str:
         "",
         'const char femu_tzdb_version[] = "%s";' % version.group(1),
         "",
+        "#if !defined(FEMU_NO_ZLIB) && !defined(C2PULSE)",
+        "#include <pthread.h>",
+        "#include <zlib.h>",
+        '#include "femu_pool_asset_rules.h"',
+        "static uint8_t k_tzdb_blob[%dU];" % len(blob),
+        "static pthread_once_t tzdb_once = PTHREAD_ONCE_INIT;",
+        "static bool tzdb_ready;",
+        "static const uint8_t tzdb_z[] = {",
+    ]
+    packed = zlib.compress(blob, 9)
+    for i in range(0, len(packed), 24):
+        lines.append("  " + ",".join(map(str, packed[i:i+24])) + ",")
+    lines += [
+        "};",
+        "",
+        "static void inflate_tzdb(void) {",
+        "  uLongf size = sizeof(k_tzdb_blob);",
+        "  int result = uncompress(k_tzdb_blob, &size, tzdb_z, sizeof(tzdb_z));",
+        "  tzdb_ready = femu_asset_complete(result == Z_OK, size, sizeof(k_tzdb_blob));",
+        "}",
+        "#else",
         "static const uint8_t k_tzdb_blob[%dU] = {" % len(blob),
     ]
     for i in range(0, len(blob), 24):
@@ -62,6 +84,7 @@ def render(crate: Path) -> str:
     lines += [
         "};",
         "",
+        "#endif",
         "typedef struct {",
         "  const char *name;",
         "  uint32_t offset;",
@@ -97,6 +120,9 @@ def render(crate: Path) -> str:
         "    size_t mid = femu_fn_search_mid(lo, hi);",
         "    int cmp = strcmp(name, k_tzdb_index[mid].name);",
         "    if (cmp == 0) {",
+        "#if !defined(FEMU_NO_ZLIB) && !defined(C2PULSE)",
+        "      if (pthread_once(&tzdb_once, inflate_tzdb) != 0 || !tzdb_ready) return false;",
+        "#endif",
         "      *out_tzif = k_tzdb_blob + k_tzdb_index[mid].offset;",
         "      *out_len = (size_t)k_tzdb_index[mid].length;",
         "      return true;",

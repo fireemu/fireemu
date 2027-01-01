@@ -1168,6 +1168,9 @@ schedule_tlc IacAuthInit "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation IacAuthInit restore Fresh
 schedule_tlc_violation IacAuthInit wipe Fresh
 schedule_tlc_violation IacAuthInit duplicate Fresh
+schedule_tlc IdlePool "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation IdlePool leak Exact
+schedule_tlc_violation IdlePool double_dec Exact
 schedule_tlc AppCheckBanner "$TLC_WORKERS_LIGHT"
 schedule_tlc GrpcDiag "$TLC_WORKERS_LIGHT"
 schedule_tlc FunctionsSerialDispatch "$TLC_WORKERS_LIGHT"

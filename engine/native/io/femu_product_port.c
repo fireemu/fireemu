@@ -1078,7 +1078,7 @@ size_t femu_product_conn_pending_bytes(const femu_server_t *srv, femu_conn_ref_t
 
 size_t femu_product_port_conn_count(const femu_server_t *srv, size_t port_index) {
   size_t n = 0U;
-  for (size_t i = 0U; srv->conns != NULL && i < srv->max_conns; i++) {
+  for (size_t i = 0U; srv->conns != NULL && i < srv->conn_high_water; i++) {
     if (srv->conns[i].active && srv->conns[i].product != NULL && srv->conns[i].product_port == port_index + 1U) n++;
   }
   return n;

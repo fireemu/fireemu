@@ -221,6 +221,7 @@ static inline uint32_t server_rbuf_append_action(size_t roff, size_t rlen, size_
 #include "femu_stream_flow.h"
 #include "femu_h2_rest.h"
 #include "femu_server_decide.h"
+#include "femu_pool_asset_rules.h"
 #include "femu_fs_assertion_gate.h"
 #include "femu_pb_groups.h"
 #include "femu_fs_webchannel.h"
@@ -316,7 +317,7 @@ static void warn_listener_rewind(femu_server_t *srv, femu_i128_t before, femu_i1
   before = femu_fs_micros_instant(before);
   after = femu_fs_micros_instant(after);
   size_t count = femu_fs_webchannel_listeners(srv->webchannel);
-  for (size_t i = 0U; i < srv->max_conns; ++i) {
+  for (size_t i = 0U; i < srv->conn_high_water; ++i) {
     const femu_conn_t *conn = &srv->conns[i];
     if (!srv_firestore_h2(conn->active, conn->proto == FEMU_CONN_PROTO_H2C, conn->product_port != 0U)) continue;
     for (size_t j = 0U; j < conn->h2_stream_slots; ++j) {
@@ -533,6 +534,7 @@ static void h2_stream_free(femu_server_t *srv, femu_h2_stream_t *st) {
   femu_listen_backlog_drop(&st->listen_backlog, srv ? &srv->listen_backlog_bytes : NULL);
   femu_grpc_producer_free(st->response_producer);
   free(st->appcheck.value);
+  if (femu_listen_counted(st->listen_state != NULL, st->bidi_close_after_data)) srv->active_h2_listen_count--;
   femu_services_listen_stream_destroy(st->listen_state);
   femu_services_write_stream_destroy(st->write_state);
   free(st->hdr_buf);
@@ -1366,7 +1368,7 @@ static void rc_stream_end(femu_server_t *srv, femu_conn_t *c) {
 
 static void rc_stream_abort_all(femu_server_t *srv) {
   if (srv == NULL || srv->conns == NULL) return;
-  for (size_t i = 0U; i < srv->max_conns; i++) {
+  for (size_t i = 0U; i < srv->conn_high_water; i++) {
     femu_conn_t *sc = &srv->conns[i];
     if (sc->active && sc->rc_stream_active) rc_stream_end(srv, sc);
   }
@@ -1376,7 +1378,7 @@ void femu_server_notify_rc_streams(femu_server_t *srv) {
   if (srv == NULL || srv->conns == NULL) return;
   femu_rc_store_t *st = femu_rc_get_store(srv, false);
   if (st == NULL) return;
-  for (size_t i = 0U; i < srv->max_conns; i++) {
+  for (size_t i = 0U; i < srv->conn_high_water; i++) {
     femu_conn_t *sc = &srv->conns[i];
     if (!sc->active || !sc->rc_stream_active) continue;
     if (srv_rc_stream_stale(sc->rc_stream_gen, srv->remote_generation, st->head, sc->rc_stream_sent)) {
@@ -3527,6 +3529,7 @@ static void send_trailers_only_and_close_stream(femu_server_t *srv,
                                                 uint32_t grpc_status,
                                                 const char *msg) {
   if (st->resp_headers_sent) {
+    if (femu_listen_counted(st->listen_state != NULL, st->bidi_close_after_data)) srv->active_h2_listen_count--;
     st->bidi_close_after_data = true;
     st->bidi_close_status = grpc_status;
     st->bidi_close_msg[0] = '\0';
@@ -3600,7 +3603,7 @@ static void send_trailers_only_and_close_stream(femu_server_t *srv,
 /* A different connection can return the shared credit while this stream has no socket events. */
 static void resume_budgeted_listeners(femu_server_t *srv) {
   if (srv->listen_backlog_bytes == 0U) return;
-  for (size_t ci = 0U; ci < srv->max_conns; ci++) {
+  for (size_t ci = 0U; ci < srv->conn_high_water; ci++) {
     femu_conn_t *c = &srv->conns[ci];
     if (!c->active || c->proto != FEMU_CONN_PROTO_H2C) continue;
     for (size_t si = 0U; si < c->h2_stream_slots; si++) {
@@ -3710,6 +3713,7 @@ static void close_bidi_stream_with_status(femu_server_t *srv,
   }
   /* A stream that ends (a reset of the session included) while a write of it is held drops it. */
   tx_wait_abandon(srv, &st->paused_tx_lock, &st->tx_wait_owner, &st->tx_wait_deadline_ms);
+  if (femu_listen_counted(st->listen_state != NULL, st->bidi_close_after_data)) srv->active_h2_listen_count--;
   st->bidi_close_after_data = true;
   st->bidi_close_status = grpc_status;
   st->bidi_close_msg[0] = '\0';
@@ -3725,7 +3729,7 @@ static void abort_active_h2_bidi_streams(femu_server_t *srv, const femu_conn_t *
                                          const femu_slice_t *project, const femu_slice_t *database,
                                          bool assertion_only) {
   femu_fs_webchannel_abort(srv, project, database, assertion_only);
-  for (size_t ci = 0U; ci < srv->max_conns; ci++) {
+  for (size_t ci = 0U; ci < srv->conn_high_water; ci++) {
     femu_conn_t *oc = &srv->conns[ci];
     /* A product's streams are its own: the session reset is Firestore's. */
     if (!srv_firestore_h2(oc->active, oc->proto == FEMU_CONN_PROTO_H2C, oc->product_port != 0U)) continue;
@@ -3826,7 +3830,8 @@ static size_t expire_h2_listen_streams(femu_server_t *srv, bool force_all, femu_
 static void notify_active_h2_listen_streams(femu_server_t *srv, const femu_conn_t *exclude_flush) {
   femu_i128_t now = femu_vclock_sample(&srv->clock, os_monotonic_ns());
   femu_fs_webchannel_notify(srv, now);
-  for (size_t ci = 0U; ci < srv->max_conns; ci++) {
+  if (!srv->active_h2_listen_count) return;
+  for (size_t ci = 0U; ci < srv->conn_high_water; ci++) {
     femu_conn_t *oc = &srv->conns[ci];
     if (!srv_live_h2(oc->active, oc->proto == FEMU_CONN_PROTO_H2C)) continue;
     bool touched = false;
@@ -3892,7 +3897,7 @@ size_t femu_server_grpc_stream_pending_bytes(const femu_server_t *srv, femu_grpc
 
 void femu_server_grpc_stream_notify(femu_server_t *srv, const femu_grpc_stream_route_t *route) {
   if (srv == NULL || route == NULL || route->on_notify == NULL) return;
-  for (size_t ci = 0U; ci < srv->max_conns; ci++) {
+  for (size_t ci = 0U; ci < srv->conn_high_water; ci++) {
     femu_conn_t *oc = &srv->conns[ci];
     if (!srv_product_h2(oc->active, oc->proto == FEMU_CONN_PROTO_H2C, oc->product_port != 0U)) continue;
     for (size_t si = 0U; si < oc->h2_stream_slots && oc->active; si++) {
@@ -4717,6 +4722,7 @@ static bool complete_h2_stream_headers(femu_server_t *srv, femu_conn_t *c, femu_
         return c->active;
       }
       femu_arena_reset_state(&srv->scratch_arena);
+      srv->active_h2_listen_count++;
       femu_services_listen_stream_open(&srv->services, st->listen_state,
                                        femu_slice_from_bytes((const uint8_t *)st->auth_hdr, st->auth_hdr_len),
                                        femu_slice_from_cstr(srv->project_id),
@@ -6059,13 +6065,14 @@ static void accept_all(femu_server_t *srv, int listen_fd, bool is_control, bool 
     if (cfd < 0 && errno != EMFILE && errno != ENFILE) break;
     femu_conn_t *slot = NULL;
     size_t in_use = 0U;
-    for (size_t i = 0U; i < srv->max_conns; i++) {
+    for (size_t i = 0U; i < srv->conn_high_water; i++) {
       if (srv->conns[i].active) {
         if (srv->conns[i].product_port == product_slot) in_use++;
       } else if (slot == NULL) {
         slot = &srv->conns[i];
       }
     }
+    if (femu_pool_can_extend(slot != NULL, srv->conn_high_water, srv->max_conns)) slot = &srv->conns[srv->conn_high_water];
     if (cfd < 0 || !srv_accept_admits(slot != NULL, in_use, quota)) {
       femu_conn_t *oldest = NULL;
       for (size_t i = 0; i < srv->conn_high_water; ++i) {
@@ -6170,7 +6177,6 @@ static bool init_conn_pool(femu_server_t *srv, const femu_server_config_t *cfg) 
   srv->max_conns = pool;
   srv->shared_max_conns = shared;
   srv->h2_max_streams = h2_streams;
-  for (size_t i = 0U; i < srv->max_conns; i++) srv->conns[i].fd = -1;
   return true;
 }
 
@@ -7067,7 +7073,7 @@ static void release_product_port(femu_server_t *srv, size_t i) {
 }
 
 void femu_server_close_endpoints(femu_server_t *srv) {
-  for (size_t i = 0U; i < srv->max_conns; i++) {
+  for (size_t i = 0U; i < srv->conn_high_water; i++) {
     femu_conn_t *c = &srv->conns[i];
     /* A paused handler still borrows request bytes. End its reply now and release its buffers when it unwinds. */
     if (c->paused_reentrant && c->fd >= 0) (void)shutdown(c->fd, SHUT_WR);
@@ -7104,7 +7110,7 @@ void femu_server_destroy(femu_server_t *srv) {
   srv->blocking_kid[0] = 0;
   femu_log_destroy(srv->services.logging);
   srv->services.logging = NULL;
-  for (size_t i = 0U; i < srv->max_conns; i++) {
+  for (size_t i = 0U; i < srv->conn_high_water; i++) {
     conn_close(srv, &srv->conns[i]);
   }
   free(srv->conns);

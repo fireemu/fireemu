@@ -8,13 +8,24 @@ import json
 from pathlib import Path
 import re
 import sys
+import zlib
 
 
 def emit(name, text):
+    raw = text.encode()
+    packed = zlib.compress(raw, 9)
+    print("#ifndef FEMU_NO_ZLIB")
+    print(f"static char {name}[{len(raw)+1}];")
+    print(f"static const unsigned char {name}_z[] = {{")
+    for i in range(0, len(packed), 24):
+        print("  " + ",".join(map(str, packed[i:i+24])) + ",")
+    print("};")
+    print("#else")
     print(f"static const char {name}[] =")
     for line in text.splitlines(keepends=True):
         print("  " + json.dumps(line, ensure_ascii=False).replace("?", r"\?"))
     print(";")
+    print("#endif")
 
 
 def leaves(schema, prefix=""):
