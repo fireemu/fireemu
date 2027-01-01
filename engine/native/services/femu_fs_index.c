@@ -3,6 +3,7 @@
 
 #include "femu_svc_same.h"
 #include "femu_fs_index.h"
+#include "femu_fs_read_fast.h"
 #include "femu_fs_merge_rules.h"
 #include "femu_storage_varint.h"
 #include "femu_svc_split.h"
@@ -1955,9 +1956,11 @@ static const fsi_index_t *fsi_observation_2a(fsi_ctx_t *c, const fsi_query_t *q,
 
 /* --- The planner --- */
 
-static bool fsi_read_set(fsi_ctx_t *c, const femu_fs_index_set_t *src, fsi_set_t *set) {
+_Thread_local femu_fs_charge_cache_t *femu_fs_charge_cache;
+
+static bool fsi_read_set(fsi_ctx_t *c, const femu_fs_index_set_t *src, fsi_set_t *set, femu_fs_charge_cache_t *cache) {
   memset(set, 0, sizeof(*set));
-  if (src == NULL) return true;
+  if (src == NULL || (!src->composite_count && !src->override_count)) return true;
   size_t composites = femu_fsi_array_slots(src->composite_count, 1U, SIZE_MAX / sizeof(fsi_index_t *));
   size_t overrides = femu_fsi_array_slots(src->override_count, 1U, SIZE_MAX / sizeof(fsi_override_t));
   if (composites == 0U || overrides == 0U) return !(c->oom = true);
@@ -1966,7 +1969,21 @@ static bool fsi_read_set(fsi_ctx_t *c, const femu_fs_index_set_t *src, fsi_set_t
   if (set->comp == NULL || set->over == NULL) return !(c->oom = true);
   set->defs = src->composites;
   for (size_t i = 0U; i < src->composite_count; i++) {
-    const fsi_index_t *ix = fsi_index_from_def(src->composites[i], c->arena);
+    const femu_fs_index_def_t *def = src->composites[i];
+    const fsi_index_t *ix = NULL;
+    if (femu_fs_cache_slot(i, FEMU_FS_CHARGE_SLOTS, cache != NULL)) {
+      if (cache->definition[i] == def) {
+        ix = cache->parsed[i];
+      } else if (!cache->definition[i] && !cache->arena.allocation_failed &&
+                 (cache->arena.head || femu_arena_init_bounded(&cache->arena, 4096U, 1048576U))) {
+        ix = fsi_index_from_def(def, &cache->arena);
+        if (ix) {
+          cache->definition[i] = def;
+          cache->parsed[i] = ix;
+        }
+      }
+    }
+    if (!ix) ix = fsi_index_from_def(def, c->arena);
     if (ix == NULL) return !(c->oom = true);
     set->comp[set->ncomp++] = ix;
   }
@@ -2042,7 +2059,7 @@ bool femu_fs_index_plan(const femu_structured_query_t *query,
   fsi_set_t set;
   fsi_agg_t *fa = NULL;
   size_t nagg = aggregation ? agg_count : 0U;
-  bool read = fsi_read_query(c, query, &q) && fsi_read_set(c, src_set, &set) && fsi_read_aggs(c, aggs, nagg, &fa);
+  bool read = fsi_read_query(c, query, &q) && fsi_read_set(c, src_set, &set, NULL) && fsi_read_aggs(c, aggs, nagg, &fa);
   uint32_t input = femu_fsi_plan_input(read, c->oom || arena->allocation_failed, q.collection.len);
   if (input == FEMU_FSI_INPUT_OOM) return false;
   if (input == FEMU_FSI_INPUT_UNPLANNED) return true;
@@ -2618,17 +2635,23 @@ static int fsu_entry_cmp(const void *a, const void *b) {
 static bool fsu_automatic(fsu_ctx_t *u, const femu_value_t *map, femu_slice_t *segs, size_t depth) {
   size_t n = map->u.map_val.count;
   if (n == 0U) return true;
-  size_t slots = femu_fsi_array_slots(n, 0U, SIZE_MAX / sizeof(const femu_map_entry_t *));
-  const femu_map_entry_t **order = slots == 0U ? NULL : (const femu_map_entry_t **)femu_arena_alloc(u->arena, slots * sizeof(*order));
-  if (order == NULL) {
-    u->oom = true;
-    return false;
+  const femu_map_entry_t *entries = map->u.map_val.entries;
+  const femu_map_entry_t **order = NULL;
+  for (size_t i = 1U; i < n; i++) {
+    if (femu_slice_cmp(entries[i - 1U].key, entries[i].key) < 0) continue;
+    size_t slots = femu_fsi_array_slots(n, 0U, SIZE_MAX / sizeof(*order));
+    if (!slots || !(order = femu_arena_alloc(u->arena, slots * sizeof(*order)))) {
+      u->oom = true;
+      return false;
+    }
+    for (size_t j = 0U; j < n; j++) order[j] = &entries[j];
+    qsort(order, n, sizeof(*order), fsu_entry_cmp);
+    break;
   }
-  for (size_t i = 0U; i < n; i++) order[i] = &map->u.map_val.entries[i];
-  if (n > 1U) qsort(order, n, sizeof(*order), fsu_entry_cmp);
   for (size_t i = 0U; i < n; i++) {
-    const femu_value_t *value = order[i]->value;
-    segs[depth] = order[i]->key;
+    const femu_map_entry_t *entry = order ? order[i] : &entries[i];
+    const femu_value_t *value = entry->value;
+    segs[depth] = entry->key;
     fsi_path_t field = {"", depth + 1U, segs};
     fsi_modes_t modes = fsi_single_field_modes(u->set, u->collection, &field);
     uint64_t field_bytes = fsu_canonical_bytes(segs, depth + 1U);
@@ -2728,7 +2751,7 @@ static bool fsu_charge(fsu_ctx_t *u, const femu_fs_index_set_t *src, femu_slice_
   u->parent_bytes = femu_fs_parent_bytes(u->name_bytes, tail, coll_at > 0U);
   fsi_ctx_t c = {u->arena, false, false};
   fsi_set_t set;
-  if (!fsi_read_set(&c, src, &set)) {
+  if (!fsi_read_set(&c, src, &set, femu_fs_charge_cache)) {
     u->oom = true;
     return false;
   }

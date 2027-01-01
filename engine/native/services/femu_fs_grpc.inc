@@ -1752,8 +1752,64 @@ bool femu_grpc_invalid_string(femu_slice_t path, femu_slice_t pb, bool assertion
   (b)->arena = (scratch_arena); \
   (b)->own_heap = true; \
 } while (0)
+/* Keep the pipeline pull implementation local to this include. Both protocols use
+ * the same snapshot, cursor, completion and cancellation routines. */
+#define femu_grpc_producer_next fs_pipeline_producer_next
 #include "femu_pipeline_grpc.inc"
+#undef femu_grpc_producer_next
 #undef sbuf_init
+
+/* Pipeline clears its borrowed input before handoff. This static marker has no
+ * request lifetime and distinguishes query frames from pipeline messages. */
+static const fs_pg_input_t kQueryProducer = {0};
+
+static bool fs_grpc_query_rows(svc_buf_t *wire, const femu_fs_doc_t *docs, size_t count, femu_timestamp_t at,
+                               const fs_explain_metrics_t *metrics, femu_arena_t *fallback, size_t *pulled) {
+  femu_arena_t scratch;
+  bool owned = count && femu_arena_init(&scratch, 4096U);
+  femu_arena_t *storage = owned ? &scratch : fallback;
+  bool ok = true;
+  for (size_t i = 0U; ok && i < count; i++) {
+    femu_slice_t doc;
+    svc_buf_t row;
+    sbuf_init(&row, storage, 128U);
+    if (femu_fs_grpc_query_metrics(metrics != NULL, i + 1U, count)) fs_explain_put_pb(&row, 11U, metrics);
+    ok = !row.oom && femu_fs_doc_to_pb(&docs[i], NULL, storage, &doc) &&
+         sbuf_put_tag_len(&row, 1U, doc.len) && sbuf_put(&row, doc.ptr, doc.len) &&
+         encode_pb_timestamp_msg(&row, 3U, at) && sbuf_put_grpc_frame(wire, row.buf, row.len);
+    sbuf_free(&row);
+    if (owned) femu_arena_reset_state(&scratch);
+    /* Finish the current frame even when one document alone exceeds the pull budget. */
+    if (ok && pulled) {
+      *pulled = i + 1U;
+      if (wire->len >= 256U * 1024U) break;
+    }
+  }
+  if (owned) femu_arena_destroy(&scratch);
+  return ok;
+}
+
+bool femu_grpc_producer_next(femu_grpc_producer_t *producer, uint8_t **frame, size_t *len, size_t *capacity) {
+  if (producer->input != &kQueryProducer) return fs_pipeline_producer_next(producer, frame, len, capacity);
+  *frame = NULL;
+  *len = 0U;
+  if (capacity) *capacity = 0U;
+  if (femu_grpc_producer_done(producer)) return true;
+  size_t end = (size_t)femu_fs_pull_end(producer->index, producer->count);
+  svc_buf_t wire;
+  sbuf_init(&wire, NULL, 256U);
+  size_t pulled = 0U;
+  if (!fs_grpc_query_rows(&wire, producer->docs + producer->index, end - producer->index, producer->at, NULL, &producer->arena, &pulled)) {
+    sbuf_free(&wire);
+    return false;
+  }
+  size_t cap = wire.cap;
+  if (!sbuf_finish_heap(&wire, frame, len)) return false;
+  if (capacity) *capacity = cap;
+  producer->index += pulled;
+  producer->emitted = true;
+  return true;
+}
 
 /* Frames `msg` as the one message of a unary answer. */
 static void grpc_reply(svc_buf_t *msg,
@@ -2179,7 +2235,12 @@ static void grpc_batch_write(femu_services_t *svc,
   svc_buf_t statuses;
   sbuf_init(&results, arena, 128U);
   sbuf_init(&statuses, arena, 64U);
+  femu_fs_charge_cache_t cache = {0};
+  femu_fs_charge_cache_t *previous = femu_fs_charge_cache;
+  femu_fs_charge_cache = &cache;
   fs_batch_write_apply(svc, proj, db, ops, wcnt, auth, admin_bypass, now, arena, true, &results, &statuses);
+  femu_fs_charge_cache = previous;
+  femu_arena_destroy(&cache.arena);
   // tmt:ignore[comparison-boundary,integer-threshold] appending nothing changes nothing, and a status is at least two bytes
   if (!statuses.oom && statuses.len > 0U) (void)sbuf_put(&results, statuses.buf, statuses.len);
   if (statuses.oom) results.oom = true;
@@ -2325,6 +2386,63 @@ static femu_slice_t grpc_request_resource(femu_slice_t operation, femu_slice_t m
 
 femu_slice_t femu_firestore_grpc_appcheck_project(const char *operation, femu_slice_t message) {
   return fs_resource_project(grpc_request_resource(femu_slice_from_cstr(operation), message));
+}
+
+/* Borrow only until the synchronous encoder finishes. A nested mask, legacy row or
+ * noncanonical payload still goes through the ordinary decoder and projection. */
+static bool fs_grpc_load_read(const femu_cow_btree_t *tree, femu_slice_t name, const femu_fs_mask_t *mask, bool raw_allowed,
+                              femu_arena_t *arena, bool *exists, femu_fs_doc_t *doc) {
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  if (s_fs_query_reference) raw_allowed = false;
+#endif
+  if (!raw_allowed) return load_stored_doc(tree, name, arena, exists, doc);
+  for (size_t i = 0U; i < mask->count; i++) {
+    femu_slice_t path = mask->field_paths[i];
+    if (!path.len || memchr(path.ptr, '.', path.len) || memchr(path.ptr, '`', path.len))
+      return load_stored_doc(tree, name, arena, exists, doc);
+  }
+  femu_slice_t raw;
+  *exists = femu_btree_get(tree, name, &raw);
+  if (!*exists) return true;
+  if (femu_svc_document_format(raw.ptr, raw.len) != 2U ||
+      !fs_raw_row(femu_slice_from_bytes(raw.ptr + 28U, raw.len - 28U), true,
+                  mask->count ? mask->field_paths : NULL, mask->count, arena, &doc->fields_map))
+    return decode_stored_doc_bytes_ex(name, raw, arena, doc, NULL);
+  doc->name = name;
+  femu_svc_read_stamp(raw.ptr, 4U, (uint8_t *)&doc->create_time.seconds, (uint8_t *)&doc->create_time.nanos);
+  femu_svc_read_stamp(raw.ptr, 16U, (uint8_t *)&doc->update_time.seconds, (uint8_t *)&doc->update_time.nanos);
+  return true;
+}
+
+/* Match fs_batch_get_order: sorted unique hits followed by sorted unique misses. */
+static bool fs_grpc_batch_read(const femu_cow_btree_t *tree, femu_slice_t *names, size_t *count,
+                               const femu_fs_mask_t *mask, bool raw, femu_arena_t *arena,
+                               femu_fs_doc_t **docs, size_t *found) {
+#ifdef FEMU_TEST_ALLOC_COUNTERS
+  if (s_fs_query_reference) raw = false;
+#endif
+  if (!raw || !*count) return fs_batch_get_order(tree, names, count, arena, docs, found);
+  qsort(names, *count, sizeof(*names), fs_slice_qsort_cmp);
+  size_t unique = 1U;
+  for (size_t i = 1U; i < *count; i++) {
+    if (!femu_slice_eq(names[unique - 1U], names[i])) names[unique++] = names[i];
+  }
+  *count = unique;
+  if (unique > SIZE_MAX / sizeof(**docs)) return false;
+  *docs = femu_arena_alloc(arena, unique * sizeof(**docs));
+  femu_slice_t *missing = femu_arena_alloc(arena, unique * sizeof(*missing));
+  if (!*docs || !missing) return false;
+  *found = 0U;
+  for (size_t i = 0U; i < unique; i++) {
+    bool exists;
+    if (!fs_grpc_load_read(tree, names[i], mask, raw, arena, &exists, &(*docs)[*found])) return false;
+    size_t dest = femu_fs_partition_step(i, *found, unique, exists, found);
+    if (dest == unique) return false;
+    if (exists) names[dest] = names[i];
+    else missing[dest] = names[i];
+  }
+  if (*found < unique) memcpy(names + *found, missing, (unique - *found) * sizeof(*missing));
+  return true;
 }
 
 bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
@@ -2498,7 +2616,10 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
     }
     bool exists = false;
     femu_fs_doc_t doc;
-    if (!load_stored_doc(rtree, doc_name, arena, &exists, &doc)) {
+    bool raw = femu_fs_read_raw(admin_bypass, !admin_bypass &&
+        femu_services_firestore_ruleset(svc, dvw.project_id, dvw.database_id) != NULL,
+        femu_fs_default_budget(arena->max_total_bytes, FEMU_ARENA_MAX_TOTAL_BYTES, SIZE_MAX - 16U));
+    if (!fs_grpc_load_read(rtree, doc_name, &mask, raw, arena, &exists, &doc)) {
       *out_grpc_status = FEMU_GRPC_INTERNAL;
       *out_grpc_msg = "Out of memory";
       return true;
@@ -2539,7 +2660,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
     femu_slice_t pb_doc;
     svc_buf_t wire;
     sbuf_init(&wire, NULL, 256U);
-    if (!femu_fs_doc_to_pb(&doc, mask.count > 0U ? &mask : NULL, arena, &pb_doc) ||
+    if (!femu_fs_doc_to_pb(&doc, mask.count && doc.fields_map.kind != FEMU_VAL_BYTES ? &mask : NULL, arena, &pb_doc) ||
         !sbuf_put_grpc_frame(&wire, pb_doc.ptr, pb_doc.len) ||
         !sbuf_finish_heap(&wire, out_framed_heap, out_framed_len)) {
       sbuf_free(&wire);
@@ -3048,6 +3169,9 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
     femu_i128_t commit_ns = now;
     bool has_mut = false;
     femu_tx_entry_t *matched_tx = NULL;
+    femu_fs_charge_cache_t cache = {0};
+    femu_fs_charge_cache_t *previous = femu_fs_charge_cache;
+    femu_fs_charge_cache = &cache;
     femu_svc_err_t serr = stage_write_batch(svc, FEMU_FS_ROUTE_COMMIT,
                                             proj,
                                             db,
@@ -3064,6 +3188,8 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
                                             &commit_ns,
                                             &has_mut,
                                             &matched_tx, NULL, false);
+    femu_fs_charge_cache = previous;
+    femu_arena_destroy(&cache.arena);
     if (serr != FEMU_SVC_OK) {
       *out_grpc_status = svc_err_to_grpc_code(svc, serr, out_grpc_msg);
       return true;
@@ -3231,7 +3357,10 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
 
     femu_fs_doc_t *batch_docs;
     size_t found_count;
-    if (!fs_batch_get_order(rtree, dnames, &dcnt, arena, &batch_docs, &found_count)) {
+    bool raw = femu_fs_read_raw(admin_bypass, !admin_bypass &&
+        femu_services_firestore_ruleset(svc, proj, db) != NULL,
+        femu_fs_default_budget(arena->max_total_bytes, FEMU_ARENA_MAX_TOTAL_BYTES, SIZE_MAX - 16U));
+    if (!fs_grpc_batch_read(rtree, dnames, &dcnt, &mask, raw, arena, &batch_docs, &found_count)) {
       if (femu_fs_grpc_clear_read(minted_tx, rtx != NULL)) tx_slot_clear(rtx);
       *out_grpc_status = FEMU_GRPC_INTERNAL;
       *out_grpc_msg = "Out of memory";
@@ -3296,7 +3425,7 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
       sbuf_init(&item_pb, arena, 128U);
       if (exists) {
         femu_slice_t doc_pb;
-        if (!femu_fs_doc_to_pb(&doc, mask.count > 0U ? &mask : NULL, arena, &doc_pb) ||
+        if (!femu_fs_doc_to_pb(&doc, mask.count && doc.fields_map.kind != FEMU_VAL_BYTES ? &mask : NULL, arena, &doc_pb) ||
             !sbuf_put_tag_len(&item_pb, 1U, doc_pb.len) ||
             !sbuf_put(&item_pb, doc_pb.ptr, doc_pb.len)) {
           item_pb.oom = true;
@@ -3473,6 +3602,31 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
     }
 
     femu_timestamp_t out_rts = femu_services_i128_to_ts(read_ns);
+    if (femu_fs_stream_rows(dcnt, rtx != NULL, explain != FS_EXPLAIN_NONE, sq.select_present, skipped) &&
+        femu_fs_query_array_fits(dcnt, 0U, SIZE_MAX / sizeof(*docs))) {
+      /* Only unprojected raw rows borrow both name and entries from this exact tree.
+       * Mixed or decoded rows keep the synchronous path, as does a failed handoff. */
+      size_t raw_count = 0U;
+      for (; raw_count < dcnt; raw_count++) {
+        if (docs[raw_count].fields_map.kind != FEMU_VAL_BYTES) break;
+      }
+      if (raw_count == dcnt) {
+        femu_grpc_producer_t *p = calloc(1U, sizeof(*p));
+        if (p && femu_arena_init(&p->arena, 4096U) &&
+            (p->docs = femu_arena_alloc(&p->arena, dcnt * sizeof(*docs))) != NULL) {
+          memcpy(p->docs, docs, dcnt * sizeof(*docs));
+          femu_btree_fork_view(rtree, &p->view);
+          p->count = dcnt;
+          p->at = out_rts;
+          p->input = &kQueryProducer;
+          *out_producer = p;
+          *out_grpc_status = FEMU_GRPC_OK;
+          *out_grpc_msg = "";
+          return true;
+        }
+        femu_grpc_producer_free(p);
+      }
+    }
     svc_buf_t wire;
     sbuf_init(&wire, NULL, 256U);
 
@@ -3513,31 +3667,13 @@ bool femu_services_dispatch_grpc_streaming(femu_services_t *svc,
       sbuf_free(&hb);
     }
 
-    femu_arena_t row_arena;
-    bool scratch = dcnt && femu_arena_init(&row_arena, 4096U);
-    femu_arena_t *row_storage = scratch ? &row_arena : arena;
-    for (size_t i = 0U; i < dcnt; i++) {
-      femu_slice_t doc_pb;
-      svc_buf_t row_pb;
-      sbuf_init(&row_pb, row_storage, 128U);
-      if (femu_fs_grpc_query_metrics(explain == FS_EXPLAIN_ANALYZE, i + 1U, dcnt)) fs_explain_put_pb(&row_pb, 11U, &metrics);
-      if (row_pb.oom || !femu_fs_doc_to_pb(&docs[i], NULL, row_storage, &doc_pb) ||
-          !sbuf_put_tag_len(&row_pb, 1U, doc_pb.len) ||
-          !sbuf_put(&row_pb, doc_pb.ptr, doc_pb.len) ||
-          !encode_pb_timestamp_msg(&row_pb, 3U, out_rts) ||
-          !sbuf_put_grpc_frame(&wire, row_pb.buf, row_pb.len)) {
-        if (scratch) femu_arena_destroy(&row_arena);
-        sbuf_free(&row_pb);
-        sbuf_free(&wire);
-        if (femu_fs_grpc_clear_read(minted_tx, rtx != NULL)) tx_slot_clear(rtx);
-        *out_grpc_status = FEMU_GRPC_INTERNAL;
-        *out_grpc_msg = "Out of memory";
-        return true;
-      }
-      sbuf_free(&row_pb);
-      if (scratch) femu_arena_reset_state(&row_arena);
+    if (!fs_grpc_query_rows(&wire, docs, dcnt, out_rts, explain == FS_EXPLAIN_ANALYZE ? &metrics : NULL, arena, NULL)) {
+      sbuf_free(&wire);
+      if (femu_fs_grpc_clear_read(minted_tx, rtx != NULL)) tx_slot_clear(rtx);
+      *out_grpc_status = FEMU_GRPC_INTERNAL;
+      *out_grpc_msg = "Out of memory";
+      return true;
     }
-    if (scratch) femu_arena_destroy(&row_arena);
 
     if (!sbuf_finish_heap(&wire, out_framed_heap, out_framed_len)) {
       if (femu_fs_grpc_clear_read(minted_tx, rtx != NULL)) tx_slot_clear(rtx);

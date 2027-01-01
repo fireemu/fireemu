@@ -1127,6 +1127,8 @@ schedule_tlc FaultDelay "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FaultDelay stale Adopted
 schedule_tlc_violation FaultDelay repeat Adopted
 schedule_tlc_violation FaultDelay wrap Adopted
+schedule_tlc FirestoreRunQueryStream "$TLC_WORKERS_LIGHT"
+schedule_tlc_violation FirestoreRunQueryStream leak Ownership
 schedule_tlc FirestoreRealtime "$TLC_WORKERS_LIGHT"
 schedule_tlc_violation FirestoreRealtime stale Admission
 schedule_tlc TaskBatchRetry "$TLC_WORKERS_LIGHT"
