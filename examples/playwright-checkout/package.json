@@ -1,0 +1,13 @@
+{
+  "private": true,
+  "scripts": {
+    "test": "playwright test",
+    "diagnose": "fireemu exec --project demo-checkout --only auth,firestore --dump-on-failure checkout-diag.json -- playwright test --grep CLI"
+  },
+  "devDependencies": {
+    "fireemu": "^1.8.0",
+    "firebase": "^12",
+    "@playwright/test": "^1.55.0",
+    "esbuild": "^0.25"
+  }
+}

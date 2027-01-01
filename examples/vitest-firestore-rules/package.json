@@ -1,0 +1,11 @@
+{
+  "private": true,
+  "scripts": {
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "fireemu": "^1.8.0",
+    "firebase": "^12",
+    "vitest": "^4"
+  }
+}

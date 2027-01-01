@@ -1,0 +1,11 @@
+{
+  "private": true,
+  "scripts": {
+    "test": "fireemu exec --project demo-migration --only firestore -- node --test suite.test.mjs",
+    "compare": "fireemu exec --profile emulator --project demo-migration --only firestore -- node --test suite.test.mjs"
+  },
+  "devDependencies": {
+    "fireemu": "^1.8.0",
+    "firebase-admin": "^13"
+  }
+}
