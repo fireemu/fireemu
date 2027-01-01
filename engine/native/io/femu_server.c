@@ -5865,7 +5865,10 @@ void femu_server_process_h2c(femu_server_t *srv, femu_conn_t *c) {
   c->h2_batching = true;
   process_h2c_buffer(srv, c);
   c->h2_batching = false;
-  if (c->active && c->wpos < c->wlen) femu_server_sync_conn_events(srv, c);
+  if (c->active && c->wpos < c->wlen) {
+    femu_server_sync_conn_events(srv, c);
+    if (!c->in_event_loop || !(c->registered_ev_mask & FEMU_EV_WRITE)) conn_close(srv, c);
+  }
 }
 
 static void on_conn_readable(femu_server_t *srv, femu_conn_t *c) {

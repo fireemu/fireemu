@@ -555,7 +555,7 @@ export async function snapshotInputs(options, root, signal=options.signal, progr
     }
     if(isObject(value.remoteconfig)&&typeof value.remoteconfig.template==='string'&&value.remoteconfig.template.length>0){
       const rel=value.remoteconfig.template;
-      if(!isAbsolute(rel)&&!rel.includes('\\')&&!rel.split('/').includes('..')){
+      if(!isAbsolute(rel)&&!rel.startsWith('/')&&!rel.endsWith('/')&&!rel.includes('\\')&&!rel.includes(':')&&!rel.split('/').includes('..')){
         const segments=rel.split('/').filter(Boolean);
         if(segments.length>0){
           let current=base,valid=true;

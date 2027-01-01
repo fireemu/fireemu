@@ -140,6 +140,14 @@ test('remoteconfig.template copies relative regular files and leaves symlinks or
   await symlink(join(linkDir,'target.json'),join(linkDir,'link.json'));
   const linkSnapped=await snapshot(t,linkDir,{services:['auth']});
   assert.equal(linkSnapped.remoteconfig.template,'link.json');
+
+  for(const bad of ['template.json/','a:b.json']){
+    const badDir=await project(t,{remoteconfig:{template:bad}},[]);
+    await writeFile(join(badDir,'template.json'),body);
+    if(process.platform!=='win32'&&bad==='a:b.json')await writeFile(join(badDir,bad),body);
+    const badSnapped=await snapshot(t,badDir,{services:['auth']});
+    assert.equal(badSnapped.remoteconfig.template,bad);
+  }
 });
 
 test('createTestWorld loads remoteconfig.template as version 1 and restores it on reset',{timeout:60000,skip:existsSync(binary)?false:`no engine at ${binary}`},async t=>{

@@ -34,7 +34,7 @@ def check(folder):
     config_path = folder / "fireemu.toml"
     firebase_path = folder / "firebase.json"
     if not is_starter and not (config_path.is_file() and firebase_path.is_file()):
-        return
+        return False
     config = tomllib.loads(check_file(folder, "fireemu.toml"))
     firebase = json.loads(check_file(folder, "firebase.json"))
     if config.get("schemaVersion") != 1 or config.get("firebaseJson") != "firebase.json":
@@ -101,6 +101,8 @@ if __name__ == "__main__":
     folders = {ROOT / name for name in STARTERS}
     for pattern in ("*/fireemu.toml", "*/firebase.json"):
         folders.update(path.parent for path in ROOT.glob(pattern))
+    checked = 0
     for folder in sorted(folders):
-        check(folder)
-    print(f"Checked {len(folders)} example configurations")
+        if check(folder) is not False:
+            checked += 1
+    print(f"Checked {checked} example configurations")

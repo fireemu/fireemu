@@ -359,6 +359,7 @@ struct femu_fs_timeline {
   uint64_t generation;
   uint64_t wc_version;
   femu_i128_t commit_ns;
+  femu_i128_t pending_now;
   size_t history_head, history_count, history_cap, pending_keep;
   uint64_t total_retired_bytes;
   uint64_t pending_bytes;
@@ -566,12 +567,11 @@ static femu_fs_timeline_t *fs_timeline_open_new(femu_services_t *svc, femu_slice
   return item;
 }
 
-/* Expiring first frees slots for the append. The newest retained version always stays. */
 static femu_fs_timeline_t *fs_timeline_open(femu_services_t *svc, femu_slice_t project, femu_slice_t database,
                                             femu_i128_t now, bool append) {
+  (void)now;
   femu_fs_timeline_t *item = fs_timeline_lookup(svc, project, database);
   if (item == NULL) return fs_timeline_open_new(svc, project, database, append);
-  fs_timeline_expire(item, now);
   return fs_timeline_reserve(item, svc->firestore_store, append) ? item : NULL;
 }
 
@@ -583,7 +583,10 @@ static void fs_timeline_start_pending(femu_fs_timeline_t *item) {
 static femu_fs_timeline_t *fs_timeline_prepare_commit(femu_services_t *svc, femu_slice_t project,
                                                      femu_slice_t database, femu_i128_t now) {
   femu_fs_timeline_t *item = fs_timeline_open(svc, project, database, now, true);
-  if (item != NULL) fs_timeline_start_pending(item);
+  if (item != NULL) {
+    fs_timeline_start_pending(item);
+    item->pending_now = now;
+  }
   return item;
 }
 
@@ -629,6 +632,7 @@ static femu_svc_err_t fs_advance_commit_clock(femu_services_t *svc, femu_slice_t
   timeline->high_ns = fs_timeline_now(true, timeline->high_ns, commit_ns);
   timeline->commit_ns = commit_ns;
   timeline->has_commit = true;
+  fs_timeline_expire(timeline, now);
   return FEMU_SVC_OK;
 }
 
@@ -647,6 +651,7 @@ static void record_firestore_commit(femu_services_t *svc, femu_fs_timeline_t *it
     history_drop_from(item, item->pending_keep);
     history_invalidate_evicted_txs(svc, item, item->history_count ? HISTORY_AT(item, 0)->commit_ns : commit_ns);
   }
+  fs_timeline_expire(item, item->pending_now);
   fs_timeline_add_history(item, svc->firestore_store, commit_ns);
   uint64_t remaining = FEMU_SVC_HISTORY_DEFAULT_BYTES;
   if (svc->history_bytes) {
