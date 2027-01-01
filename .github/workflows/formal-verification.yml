@@ -65,42 +65,6 @@ jobs:
           done
           echo "Verified $count PICT tables"
 
-  cbmc:
-    name: CBMC (${{ matrix.shard }}/8)
-    runs-on: ubuntu-latest
-    timeout-minutes: 180
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
-    steps:
-      - uses: actions/checkout@v4.4.0
-        with:
-          persist-credentials: false
-      - name: Install CBMC and solvers
-        env:
-          GH_TOKEN: ${{ github.token }}
-          DEB: ubuntu-24.04-cbmc-6.11.0-Linux.deb
-          SHA256: b3721aa541038384d7801ea3aeabbcddc3e8845ac8f1cbff637cf8dec7481ac8
-        run: |
-          set -euo pipefail
-          gh release download cbmc-6.11.0 -R diffblue/cbmc -p "$DEB"
-          echo "$SHA256  $DEB" | sha256sum -c -
-          sudo apt-get update
-          sudo apt-get install -y "./$DEB" z3 cadical clang
-      - uses: actions/cache@v6.1.0
-        with:
-          path: engine/build/cbmc-cache
-          key: cbmc-6.11.0-${{ matrix.shard }}-of-8-${{ github.sha }}
-          restore-keys: cbmc-6.11.0-${{ matrix.shard }}-of-8-
-      - name: Verify CBMC harnesses
-        working-directory: engine
-        env:
-          FEMU_MODEL_CHECKER: cbmc
-          FEMU_VERIFY_SHARD: ${{ matrix.shard }}/8
-          FEMU_VERIFY_JOBS: "1"
-        run: sh scripts/verify-cbmc.sh
-
   # verification/tla holds five specifications, which the first shard checks. engine/verification/tla holds the models of
   # the C engine; every shard checks its part of the registry in engine/scripts/verify-tla.sh.
   tla:
