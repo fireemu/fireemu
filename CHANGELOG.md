@@ -8,6 +8,20 @@ Each release is a Git tag; the binaries and the npm packages are built from that
 
 ## [Unreleased]
 
+## [1.10.0] - 2027-01-02
+
+### Changed
+
+- **Firestore Query & REST Batch Performance**: Omitted redundant common collection prefixes during Firestore query tiebreak sorting (verified by a C-with-PAL decision kernel) and enabled composite index charge caching on HTTP/1 REST `:commit` and `:batchWrite` paths. In paired Linux CI benchmarks (`strict / standard`), this improves `query-cursor` throughput by +20.6%, `query-offset` by +15.7%, and `query-eq` by +3.0%, while reducing idle PSS by 1.3% (6.79 → 6.70 MiB) and whole-trial cgroup peak memory by 2.6% (46.83 → 45.36 MiB).
+- **Compressed CLI Help & Release Binary Size**: Compressed embedded CLI `--help` text with zlib (with a `FEMU_NO_ZLIB` uncompressed fallback), reducing the Linux x64 release binary by an additional 28.0 KiB (6,246,656 B → 6,217,984 B).
+- **PulseEquiv-Verified NEON Scans**: Added formally verified ARM64 NEON fast paths (`femu_simd_scan.h`, verified with PulseEquiv and Z3) for URI authority scanning (`femu_wire.c`) and RTDB REST JSON scanning (`femu_rtdb_rest.c`).
+- **C Engine Modularization & Legacy Reference Removal**: Split oversized C modules (`femu_server.c`, `femu_auth_dispatch.inc`, `femu_storage_strict_ops.inc`, and Firestore gRPC/query/transaction/service files) into focused translation units and slices with zero behavior change, and removed the retired Rust 0.80.2 `FEMU_REFERENCE_REPO` differential-test dependency.
+- **Opt-In Proof-Guided Sanitizer & Formal Verification CI**: Added opt-in `make -C engine test-pgs` (`proof-guided-sanitizer`) integration, expanded the `Formal verification` workflow with proof-hygiene, OS-independent PICT, and CBMC `-fsyntax-only` checks, and added scheduled sharded CBMC and PAL verification workflows.
+
+### Fixed
+
+- **Pre-Existing PAL & CBMC Verification Harnesses**: Repaired pre-existing CEL/RTDB PAL proofs and 13 bitrotted or failing CBMC harnesses (plus shard peak memory reductions) so the full verification suite stays current with the C11 engine.
+
 ## [1.9.0] - 2027-01-01
 
 ### Changed
@@ -2676,7 +2690,8 @@ Security Rules (FS-RULES): behavior below was measured against a real Firestore 
 - The `strict` and `firebase` compatibility profiles, the Capability Manifest, and the Compatibility Contract pinned to firebase-tools 15.28.2.
 - `fireemu init`, `up`, `exec`, `emulators:export`, `doctor`, and `capabilities` commands, with the official `emulators:start` and `emulators:exec` spellings as aliases.
 
-[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.9.0...HEAD
+[Unreleased]: https://github.com/fireemu/fireemu/compare/v1.10.0...HEAD
+[1.10.0]: https://github.com/fireemu/fireemu/compare/v1.9.0...v1.10.0
 [1.9.0]: https://github.com/fireemu/fireemu/compare/v1.8.0...v1.9.0
 [1.8.0]: https://github.com/fireemu/fireemu/compare/v1.7.1...v1.8.0
 [1.7.1]: https://github.com/fireemu/fireemu/compare/v1.7.0...v1.7.1
