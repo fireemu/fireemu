@@ -1,0 +1,42 @@
+{
+  "observation_id": "2027-01-02-fs-nul-and-control-field-names",
+  "recorded_at": "2027-01-02T05:17:37Z",
+  "service": "firestore",
+  "database": "(default)",
+  "rounds": 2,
+  "diffs_between_rounds": [],
+  "summary": "Live production Firestore accepts NUL (U+0000) and C0 control characters (U+0001) in top-level document field names and nested map keys via documents:commit (HTTP 200) and round-trips them verbatim on GET readback.",
+  "cases": {
+    "control_normal": {
+      "key": "normalKey",
+      "commit_status": 200,
+      "readback_status": 200,
+      "readback_key_preserved": true
+    },
+    "dotted_key": {
+      "key": "a.b",
+      "commit_status": 200,
+      "readback_status": 200,
+      "readback_key_preserved": true
+    },
+    "top_nul_key": {
+      "key": "a\u0000b",
+      "commit_status": 200,
+      "readback_status": 200,
+      "readback_key_preserved": true
+    },
+    "nested_nul_key": {
+      "outer_key": "outer",
+      "nested_key": "k\u00001",
+      "commit_status": 200,
+      "readback_status": 200,
+      "readback_key_preserved": true
+    },
+    "top_ctrl01_key": {
+      "key": "a\u0001b",
+      "commit_status": 200,
+      "readback_status": 200,
+      "readback_key_preserved": true
+    }
+  }
+}

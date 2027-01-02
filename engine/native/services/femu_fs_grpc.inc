@@ -1400,7 +1400,8 @@ static bool pb_parse_structured_query_counted(femu_slice_t pb,
       if (issue == 3U) return femu_svc_request_refuse(&s_fs_decode_detail, "Unknown Distance Measure.");
       if (issue == 4U) return femu_svc_request_refuse(&s_fs_decode_detail, FS_DECODE_NEAREST_LIMIT);
       femu_slice_t name = out->find_nearest.distance_result_field;
-      if (name.len && femu_firestore_validate_field_name(name, false) != FEMU_PATH_OK && !fs_field_path_is_valid(name))
+      if (name.len && (memchr(name.ptr, 0, name.len) != NULL ||
+                       (femu_firestore_validate_field_name(name, false) != FEMU_PATH_OK && !fs_field_path_is_valid(name))))
         return femu_svc_request_refuse(&s_fs_decode_detail, memchr(name.ptr, 0, name.len)
                                     ? "The distanceResultField.property.name cannot contain a NUL character."
                                     : fs_fmt(arena, "The distanceResultField.property.name \"%.*s\" is reserved.", (int)name.len, name.ptr));

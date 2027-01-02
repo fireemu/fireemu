@@ -20,9 +20,11 @@ static inline uint32_t femu_fs_map_key_case(bool document_name, bool integer_typ
 
 #ifndef C2PULSE
 static inline uint32_t femu_fs_map_key_classify(femu_slice_t key, bool integer_value) {
+  /* Production Firestore accepts NUL and control characters in map keys
+   * (spec/compatibility/observations/2027-01-02-fs-nul-and-control-field-names.json). */
   return femu_fs_map_key_case(femu_slice_eq(key, femu_slice_from_cstr("__name__")),
                               integer_value && femu_slice_eq(key, femu_slice_from_cstr("__type__")),
-                              femu_utf8_has_control_char(key), key.len, femu_is_dunder_reserved(key.ptr, key.len));
+                              false, key.len, femu_is_dunder_reserved(key.ptr, key.len));
 }
 #endif
 

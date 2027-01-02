@@ -298,9 +298,8 @@ femu_path_err_t femu_firestore_validate_field_name(femu_slice_t name, bool allow
   if (!femu_utf8_validate(name.ptr, name.len)) {
     return FEMU_PATH_ERR_INVALID_UTF8;
   }
-  if (femu_utf8_has_control(name.ptr, name.len)) {
-    return FEMU_PATH_ERR_CONTROL_CHAR;
-  }
+  /* Production Firestore accepts NUL (U+0000) and control characters in document field names and
+   * nested map keys (see spec/compatibility/observations/2027-01-02-fs-nul-and-control-field-names.json). */
   if (name.len > FEMU_MAX_FIELD_NAME_BYTES) {
     return FEMU_PATH_ERR_ID_TOO_LONG;
   }

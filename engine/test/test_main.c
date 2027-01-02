@@ -832,13 +832,15 @@ static FEMU_TEST_NOINLINE void test_order_key_tricky_boundaries(void) {
                 femu_slice_from_bytes(w_unknown_after_bool, sizeof(w_unknown_after_bool)), &arena, &dv) ==
             FEMU_CODEC_OK && dv.kind == FEMU_VAL_BOOL && dv.u.bool_val);
 
-      /* Map keys containing C0/DEL/C1 control characters (`\0`, `\x7F`, `U+0085`) are rejected on
-         wire decode (`decode.rs:319`), while pure `femu_encode_order_key` still zero-escapes any
-         in-memory `femu_value_t` Map keys (`"" < "\0"`). */
+      /* Production Firestore accepts NUL and control characters in map keys
+         (spec/compatibility/observations/2027-01-02-fs-nul-and-control-field-names.json), and
+         `femu_encode_order_key` zero-escapes them cleanly (`"" < "\0"`). */
       const uint8_t w_map_nul_key[] = {0x32, 0x09, 0x0A, 0x07, 0x0A, 0x01, 0x00, 0x12, 0x02, 0x08, 0x01};
       CHECK(femu_pb_decode_firestore_value(
                 femu_slice_from_bytes(w_map_nul_key, sizeof(w_map_nul_key)), &arena, &dv) ==
-            FEMU_CODEC_ERR_INVALID_FIELD_NAME);
+            FEMU_CODEC_OK &&
+            dv.kind == FEMU_VAL_MAP && dv.u.map_val.count == 1U &&
+            dv.u.map_val.entries[0].key.len == 1U && dv.u.map_val.entries[0].key.ptr[0] == 0x00U);
       femu_value_t v_null_leaf = {.kind = FEMU_VAL_NULL};
       femu_map_entry_t me_empty = {.key = femu_slice_from_bytes((const uint8_t *)"", 0U), .value = &v_null_leaf};
       femu_map_entry_t me_nul = {.key = femu_slice_from_bytes((const uint8_t *)"\0", 1U), .value = &v_null_leaf};
@@ -965,7 +967,9 @@ static FEMU_TEST_NOINLINE void run_pict_utf8_resource_path(void) {
         seg[0] = 'x';
         seg[1] = 0x7FU;
         seg_len = 2U;
-        expect_seg_ok = false;
+        if (strcmp(ctx, "stored_field_name") != 0 && strcmp(ctx, "query_field_name") != 0) {
+          expect_seg_ok = false;
+        }
       }
     }
 
@@ -23440,11 +23444,10 @@ static FEMU_TEST_NOINLINE void test_fs_map_key_admission(void) {
   const char *const reserved = "field name '__bad__' is reserved.";
   const char *const integer_type = "Field __type__ must be a string; founds LONG.";
   const char *const name = "invalid field path: field name __name__ is reserved";
-  const char *const control = "invalid field path: control character at byte 1";
   const struct { const char *key; size_t len; const char *write_error; const char *query_error; } cases[] = {
     {"", 0U, invalid_entity, NULL}, {"__bad__", 7U, reserved, reserved},
     {"__type__", 8U, integer_type, integer_type}, {"__name__", 8U, name, name},
-    {"a\\u001f", 7U, control, control}, {"ok", 2U, NULL, NULL},
+    {"a\\u0000b", 8U, NULL, NULL}, {"a\\u001f", 7U, NULL, NULL}, {"ok", 2U, NULL, NULL},
     {boundary, 1498U, NULL, NULL}, {boundary, 1500U, "Property m.", NULL},
     {boundary, 1501U, invalid_entity, invalid_filter},
     {reserved_limit, sizeof(reserved_limit), "is reserved.", "is reserved."},

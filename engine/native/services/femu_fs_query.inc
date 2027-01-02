@@ -1429,7 +1429,10 @@ static femu_svc_err_t validate_find_nearest_clause(femu_services_t *svc, const f
     if (femu_slice_eq(fn->distance_result_field, femu_slice_from_cstr("__name__")))
       return fs_record_error(svc, FEMU_SVC_ERR_INVALID_ARGUMENT, "The distanceResultField.property.name \"__name__\" is reserved.");
     if (svc->profile.kind == FEMU_PROFILE_STRICT)
-      return femu_firestore_validate_field_name(fn->distance_result_field, false) == FEMU_PATH_OK ? FEMU_SVC_OK : FEMU_SVC_ERR_INVALID_ARGUMENT;
+      return (memchr(fn->distance_result_field.ptr, 0, fn->distance_result_field.len) == NULL &&
+              femu_firestore_validate_field_name(fn->distance_result_field, false) == FEMU_PATH_OK)
+                 ? FEMU_SVC_OK
+                 : FEMU_SVC_ERR_INVALID_ARGUMENT;
     if (!fs_field_path_is_valid(fn->distance_result_field))
       return FEMU_SVC_ERR_INVALID_ARGUMENT;
     femu_slice_t segs[32];

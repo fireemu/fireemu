@@ -131,6 +131,7 @@ test("Realtime Database keyboard edits deliver real SSE changes and Rules cancel
         (await fetch(location, { headers: owner, signal: AbortSignal.timeout(5000) })).json(),
       )
       .toEqual({ written: 1, patched: true });
+    await expect(page.getByTestId("database-delete")).toBeEnabled();
     await page.getByTestId("database-delete").press("Enter");
     await page.getByTestId("database-delete-confirm").press("Enter");
     await expect(source).toHaveValue("null");

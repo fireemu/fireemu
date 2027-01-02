@@ -1,6 +1,9 @@
 # Dependabot checks weekly for new versions of the actions the workflows use. A pull request must
 # change the `uses:` tag and the matching entry of .github/workflows/actions.lock together; review
 # the lockfile diff as a code change (docs/development.md, "Workflow action versions").
+#
+# Security updates for product/UI/site/SDK packages and offline test fixtures are grouped so
+# individual transitive advisories do not flood the PR queue.
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -8,3 +11,41 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+
+  - package-ecosystem: npm
+    directories:
+      - /ui
+      - /site
+      - /npm/fireemu
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0
+    groups:
+      security-updates:
+        applies-to: security-updates
+        patterns:
+          - "*"
+
+  - package-ecosystem: gomod
+    directory: /sdks/go/fireemu
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0
+    groups:
+      security-updates:
+        applies-to: security-updates
+        patterns:
+          - "*"
+
+  - package-ecosystem: npm
+    directories:
+      - /tools/**
+      - /conformance/**
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 0
+    groups:
+      test-fixtures-security:
+        applies-to: security-updates
+        patterns:
+          - "*"
