@@ -657,6 +657,170 @@
 	}
 }
 
+/* ---- Parallel scaling panel inside #testing ---- */
+
+/* The panel reacts to its own width: the content column is narrow on a tablet too, where the label
+   column sits next to it. */
+.lp .lp-scale {
+	container-type: inline-size;
+	margin: 0 0 1.25rem;
+	border: 1px solid var(--fe-border);
+	background: var(--fe-bg);
+}
+.lp-scale-head {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: baseline;
+	justify-content: space-between;
+	gap: 0.375rem 1rem;
+	padding: 0.625rem 1rem;
+	border-bottom: 1px solid var(--fe-border);
+	background: var(--fe-surface-raised);
+}
+.lp .lp-scale-head h3 {
+	margin: 0;
+	font-size: 0.875rem;
+	font-weight: 600;
+	color: var(--fe-fg);
+}
+.lp .lp-scale-head .lp-perf-eyebrow {
+	font-size: 0.75rem;
+}
+
+.lp-scale-table,
+.lp-scale-table :is(thead, tbody) {
+	display: block;
+}
+.lp-scale-table {
+	width: 100%;
+	margin: 0;
+	border: 0;
+}
+.lp-scale-table tr {
+	position: relative;
+	display: grid;
+	grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr) minmax(0, 1fr);
+	gap: 0.25rem 1.25rem;
+	padding: 0.4375rem 1rem;
+	border-top: 1px solid var(--fe-border);
+}
+.lp-scale-table :is(th, td) {
+	min-width: 0;
+	padding: 0;
+	border: 0;
+	font-size: 0.8125rem;
+	line-height: 1.35;
+	text-align: start;
+}
+.lp-scale-table thead tr {
+	padding-block: 0.3125rem;
+	border-top: 0;
+}
+.lp-scale-table thead th {
+	align-self: end;
+	font-size: 0.75rem;
+	font-weight: 500;
+	color: var(--fe-fg-muted);
+}
+
+.lp-scale-row th {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: baseline;
+	gap: 0.125rem 0.5rem;
+	align-content: center;
+	font-weight: 400;
+}
+.lp-scale-name {
+	font-size: 0.8125rem;
+	font-weight: 500;
+	color: var(--fe-fg-secondary);
+}
+.lp-scale-row.is-fireemu .lp-scale-name {
+	font-weight: 600;
+	color: var(--fe-fg);
+}
+.lp-scale-setup {
+	font-size: 0.75rem;
+	color: var(--fe-fg-muted);
+}
+
+.lp-scale-row td {
+	position: relative;
+	display: flex;
+	flex-wrap: wrap;
+	align-content: center;
+	align-items: baseline;
+	justify-content: space-between;
+	gap: 0.1875rem 0.5rem;
+}
+.lp-scale-value {
+	font-size: 0.8125rem;
+	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
+	color: var(--fe-fg-secondary);
+}
+.lp-scale-row.is-fireemu .lp-scale-value {
+	font-weight: 600;
+	color: var(--fe-fg);
+}
+.lp-scale-baseline {
+	font-size: 0.75rem;
+	color: var(--fe-fg-muted);
+}
+.lp-scale-badge {
+	font-size: 0.75rem;
+	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
+	color: var(--fe-fg-muted);
+}
+.lp-scale-row.is-fireemu .lp-scale-badge {
+	font-weight: 600;
+	color: var(--fe-accent);
+}
+.lp-scale-track {
+	flex: 0 0 100%;
+	height: 0.375rem;
+	background: var(--fe-surface-raised);
+}
+.lp-scale-track > span {
+	display: block;
+	height: 100%;
+	background: var(--fe-border-control);
+}
+.lp-scale-row.is-fireemu .lp-scale-track > span {
+	background: var(--fe-bar);
+}
+
+.lp-scale-caption {
+	padding: 0.5rem 1rem;
+	border-top: 1px solid var(--fe-border);
+}
+.lp .lp-scale-caption p {
+	margin: 0;
+	color: var(--fe-fg-muted);
+	font-size: 0.75rem;
+	line-height: 1.45;
+}
+
+@container (max-width: 40rem) {
+	.lp-scale-table tr {
+		grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+		gap: 0.5rem 1rem;
+	}
+	.lp-scale-row th {
+		grid-column: 1 / -1;
+	}
+	.lp-scale-table thead th:first-child {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		overflow: hidden;
+		clip-path: inset(50%);
+		white-space: nowrap;
+	}
+}
+
 /* ---- Wide screens ---- */
 
 @media (min-width: 105rem) {

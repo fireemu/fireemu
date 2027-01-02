@@ -8,10 +8,12 @@ import { Code, Tabs, TabItem } from '@astrojs/starlight/components';
 import { loadRepositoryData, verifiedAreaCount } from '../data/compat.mjs';
 import {
 	barWidths,
+	compareTestWorlds,
 	formatMetricValue,
 	formatRatioBadge,
 	formatReductionPercent,
 	loadLatestBenchmark,
+	loadTestWorldsBenchmark,
 } from '../data/benchmarks.mjs';
 import { pageLocale } from '../i18n/ui.mjs';
 import '../styles/landing.css';
@@ -74,6 +76,34 @@ const perfCaption = t(
 	officialVersion: bench.official.firebaseToolsVersion,
 	},
 );
+
+// The parallel scaling panel in #testing: compact 4-row comparison (drop-in vs Test Worlds).
+const worldsBench = loadTestWorldsBenchmark();
+const { groups: scaleGroups, largest } = compareTestWorlds(worldsBench);
+const scaleRowName = (row: { emulator: string; mode: string; instances: number }) => {
+	if (row.emulator === 'official') return t('landing.perf.official');
+	return row.mode === 'worlds' ? t('landing.scale.worlds', { count: row.instances }) : t('landing.scale.dropIn');
+};
+const scaleRows = scaleGroups
+	.flatMap((group) => group.rows)
+	.map((row) => ({
+		...row,
+		name: scaleRowName(row),
+		setup: t(row.mode === 'worlds' ? 'landing.scale.isolated' : 'landing.scale.shared', {
+			count: row.instances,
+			workers: row.workers,
+		}),
+		time: `${row.wallClockSeconds.toFixed(2)} s`,
+		memory: `${row.peakPssMiB.toFixed(1)} MiB`,
+		isLargest: row.id === largest.id,
+	}));
+const scaleMethod = t('landing.scale.method', {
+	files: worldsBench.suite.testFiles,
+	platform: worldsBench.environment.platform,
+	fireemuVersion: worldsBench.fireemu.version,
+	profile: worldsBench.fireemu.profile,
+	officialVersion: worldsBench.official.firebaseToolsVersion,
+});
 
 const startCommands = `npm install --save-dev fireemu
 npx fireemu init
@@ -441,6 +471,67 @@ const resources = [
 						<a href={to('guides/test-worlds/')}>{t('landing.worlds.link')}</a>
 					</article>
 				</div>
+				<figure class="lp-scale" aria-labelledby="parallel-scaling">
+					<div class="lp-scale-head">
+						<h3 id="parallel-scaling">{t('landing.scale.title')}</h3>
+						<p class="lp-perf-eyebrow">
+							<span class="lp-perf-key is-fireemu">{t('landing.perf.fireemu')}</span>
+							<span class="lp-perf-key">{t('landing.perf.official')}</span>
+						</p>
+					</div>
+					{/* The rows are laid out with CSS grid, which can drop table semantics, so the roles are explicit. */}
+					<table class="lp-scale-table" role="table" aria-labelledby="parallel-scaling">
+						<thead role="rowgroup">
+							<tr role="row">
+								<th scope="col" role="columnheader">{t('landing.scale.setup')}</th>
+								<th scope="col" role="columnheader">{t('landing.scale.time')}</th>
+								<th scope="col" role="columnheader">{t('landing.scale.memory')}</th>
+							</tr>
+						</thead>
+						<tbody role="rowgroup">
+							{
+								scaleRows.map((row) => (
+									<tr
+										class:list={[
+											'lp-scale-row',
+											{ 'is-fireemu': row.emulator === 'fireemu', 'is-largest': row.isLargest },
+										]}
+										role="row"
+									>
+										<th scope="row" role="rowheader">
+											<span class="lp-scale-name">{row.name}</span>
+											<span class="lp-scale-setup">{row.setup}</span>
+										</th>
+										<td role="cell">
+											<span class="lp-scale-value">{row.time}</span>
+											{row.isBaseline && <span class="lp-scale-baseline">{t('landing.scale.baseline')}</span>}
+											{row.speedup && (
+												<span class="lp-scale-badge">
+													<span aria-hidden="true">{row.speedup}</span>
+													<span class="sr-only">{t('landing.perf.faster', { ratio: row.speedup })}</span>
+												</span>
+											)}
+											<span class="lp-scale-track" aria-hidden="true">
+												<span style={`width: ${row.timeBar}%`} />
+											</span>
+										</td>
+										<td role="cell">
+											<span class="lp-scale-value">{row.memory}</span>
+											{row.isBaseline && <span class="lp-scale-baseline">{t('landing.scale.baseline')}</span>}
+											{row.memoryChange && <span class="lp-scale-badge">{row.memoryChange}</span>}
+											<span class="lp-scale-track" aria-hidden="true">
+												<span style={`width: ${row.memoryBar}%`} />
+											</span>
+										</td>
+									</tr>
+								))
+							}
+						</tbody>
+					</table>
+					<figcaption class="lp-scale-caption">
+						<p set:html={scaleMethod} />
+					</figcaption>
+				</figure>
 				<Tabs syncKey="world-lang">
 					{
 						worldsExamples.map((example) => (

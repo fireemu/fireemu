@@ -1,0 +1,67 @@
+{
+  "schemaVersion": 1,
+  "status": "measured",
+  "suite": {
+    "name": "Auth + Firestore + Security Rules",
+    "version": "1.10.0",
+    "testFiles": 16,
+    "tests": 80,
+    "services": ["auth", "firestore"]
+  },
+  "environment": {
+    "platform": "macOS arm64",
+    "isolation": "18-core host",
+    "image": "node-24",
+    "javaVersion": "21",
+    "memoryMetric": "rss-peak"
+  },
+  "fireemu": {
+    "version": "1.10.0",
+    "profile": "strict"
+  },
+  "official": {
+    "firebaseToolsVersion": "15.23.0"
+  },
+  "scenarios": [
+    {
+      "id": "official-serial",
+      "emulator": "official",
+      "mode": "shared",
+      "vcpu": 18,
+      "workers": 1,
+      "instances": 1,
+      "wallClockSeconds": 7.99,
+      "peakPssMiB": 772.0
+    },
+    {
+      "id": "drop-in",
+      "emulator": "fireemu",
+      "mode": "shared",
+      "vcpu": 18,
+      "workers": 1,
+      "instances": 1,
+      "wallClockSeconds": 3.17,
+      "peakPssMiB": 5.0
+    },
+    {
+      "id": "worlds-4",
+      "emulator": "fireemu",
+      "mode": "worlds",
+      "vcpu": 18,
+      "workers": 4,
+      "instances": 4,
+      "wallClockSeconds": 1.57,
+      "peakPssMiB": 23.8
+    },
+    {
+      "id": "worlds-16",
+      "emulator": "fireemu",
+      "mode": "worlds",
+      "vcpu": 18,
+      "workers": 16,
+      "instances": 16,
+      "wallClockSeconds": 0.66,
+      "peakPssMiB": 96.8
+    }
+  ]
+}
