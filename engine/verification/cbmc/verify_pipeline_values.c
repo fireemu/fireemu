@@ -32,8 +32,11 @@ void proof_pipeline_values(bool output, bool present, bool array, uint8_t count,
   assert(memcmp(&result, &d, sizeof(d)) == 0);
 
   const double dimensions[] = {d, u, v, w};
-  const Value vector = {.kind = FEMU_VAL_VECTOR, .u.vector_val = {dimensions, items}};
-  assert(has_direction(&vector) == ((items > 0U && d != 0) || (items > 1U && u != 0) ||
+  /* A symbolic slot keeps CBMC 6.11 from resolving the union's dims pointer to invalid_object. */
+  Value vectors[2];
+  vectors[output] = (Value){.kind = FEMU_VAL_VECTOR, .u.vector_val = {dimensions, items}};
+  const Value *vector = &vectors[output];
+  assert(has_direction(vector) == ((items > 0U && d != 0) || (items > 1U && u != 0) ||
                                     (items > 2U && v != 0) || (items > 3U && w != 0)));
 
   const uint8_t bytes[] = {a, b, c};

@@ -24,27 +24,16 @@ void proof_ui_path_classify(void) {
   uint8_t buf[UIP_MAX];
   size_t len = nondet_size();
   __CPROVER_assume(len <= UIP_MAX);
-  for (size_t i = 0U; i < UIP_MAX; i++) {
-    buf[i] = nondet_u8();
-    /* The interesting alphabet: separators, dots and the letters of the two special names. */
-    __CPROVER_assume(buf[i] == '/' || buf[i] == '.' || buf[i] == 'i' || buf[i] == 'n' || buf[i] == 'd' ||
-                     buf[i] == 'e' || buf[i] == 'x' || buf[i] == 'h' || buf[i] == 't' || buf[i] == 'm' ||
-                     buf[i] == 'l' || buf[i] == 'f' || buf[i] == 'r' || buf[i] == '-' || buf[i] == 'u' ||
-                     buf[i] == 'j' || buf[i] == 's' || buf[i] == 'o' || buf[i] == 0U || buf[i] == 0x7FU);
-  }
-  /* The reference: trim every leading `/`, then the index names, the refused names, the dotted last segment. */
+  for (size_t i = 0U; i < UIP_MAX; i++) buf[i] = nondet_u8();
+  /* The reference: trim every leading `/`, then the index names, the refused names, reserved paths and dotted root files. */
   size_t off = 0U;
   while (off < len && buf[off] == '/') off++;
   const uint8_t *rel = buf + off;
   size_t rlen = len - off;
-  bool dotdot = false;
-  size_t last = 0U;
+  bool dotdot = false, nested = false, dotted = false;
   for (size_t i = 0U; i < rlen; i++) {
     if (i + 1U < rlen && rel[i] == '.' && rel[i + 1U] == '.') dotdot = true;
-    if (rel[i] == '/') last = i + 1U;
-  }
-  bool dotted = false;
-  for (size_t i = last; i < rlen; i++) {
+    if (rel[i] == '/') nested = true;
     if (rel[i] == '.') dotted = true;
   }
   femu_ui_path_class_t want;
@@ -52,7 +41,8 @@ void proof_ui_path_classify(void) {
     want = FEMU_UI_PATH_INDEX;
   } else if (uip_eq(rel, rlen, "fireemu-ui.json", 15U) || dotdot) {
     want = FEMU_UI_PATH_REFUSED;
-  } else if (dotted) {
+  } else if (rel[0] == '.' || (!nested && dotted) ||
+             (rlen >= 7U && (uip_eq(rel, 7U, "assets/", 7U) || uip_eq(rel, 7U, "Assets/", 7U)))) {
     want = FEMU_UI_PATH_FILE_ONLY;
   } else {
     want = FEMU_UI_PATH_FILE_OR_ROUTE;
@@ -120,9 +110,9 @@ void proof_ui_asset_select(void) {
   for (size_t i = 0U; i < n; i++) path[i] = nondet_u8();
   size_t off = 0U;
   while (off < n && path[off] == '/') off++;
-  bool refused = false, dot = false;
+  bool refused = false, dot = false, nested = false;
   for (size_t i = off; i < n; i++) {
-    if (path[i] == '/') dot = false;
+    if (path[i] == '/') nested = true;
     if (path[i] == '.') {
       dot = true;
       if (i > off && path[i - 1U] == '.') refused = true;
@@ -136,7 +126,8 @@ void proof_ui_asset_select(void) {
   } else if (count >= 2U && uip_eq(path + off, n - off, "app", 3U)) {
     assert(kind == FEMU_UI_ASSET_FILE && index == 1U);
   } else {
-    assert(kind == (refused || dot ? FEMU_UI_ASSET_NOT_FOUND : FEMU_UI_ASSET_INDEX));
+    bool file_only = off < n && (path[off] == '.' || (!nested && dot));
+    assert(kind == (refused || file_only ? FEMU_UI_ASSET_NOT_FOUND : FEMU_UI_ASSET_INDEX));
     assert(index == SIZE_MAX);
   }
 }

@@ -15,6 +15,8 @@ void proof_firestore_created_time(void) {
   femu_services_t svc = {0};
   femu_cow_btree_t tree = {0};
   svc.firestore_store = &tree;
+  svc.fs_created_configured = nondet_bool();
+  svc.profile.production_exact = nondet_bool();
   svc.has_grpc_fs_created_ns = nondet_bool();
   svc.has_fs_created_ns = nondet_bool();
   uint8_t request = nondet_uint8(), configured = nondet_uint8(), fallback = nondet_uint8();
@@ -28,7 +30,10 @@ void proof_firestore_created_time(void) {
   femu_slice_t empty = femu_slice_from_bytes(NULL, 0U);
   const femu_cow_btree_t *out = NULL;
   femu_svc_err_t result = resolve_read_time_tree(&svc, empty, empty, read, now, &out);
-  bool created = svc.has_grpc_fs_created_ns ? request >= configured : !svc.has_fs_created_ns || request >= fallback;
+  /* All requests are within retention. Only exact reads enforce the microsecond creation floor. */
+  bool exact = svc.fs_created_configured || svc.profile.production_exact;
+  int64_t origin = svc.has_grpc_fs_created_ns ? configured : svc.has_fs_created_ns ? fallback : 0;
+  bool created = !exact || request * unit >= (origin * unit / 1000LL) * 1000LL;
   bool precise = unit == 1000LL || request == 0U;
   bool valid = precise && request <= 2U && created;
   assert((result == FEMU_SVC_OK) == valid);
