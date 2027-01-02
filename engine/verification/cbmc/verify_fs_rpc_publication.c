@@ -2,6 +2,7 @@
 #define FEMU_BTREE_MAX_SNAPSHOTS 2U
 #include <assert.h>
 #include "../../native/store/femu_cow_btree.c"
+#include "../../native/io/femu_clock.c"
 #include "../../native/services/femu_services.c"
 
 _Bool nondet_bool(void);
@@ -54,7 +55,7 @@ void proof_fs_rpc_publication(void) {
     assert(timeline.has_commit == tracked && timeline.history_count == (size_t)tracked);
     if (tracked) {
       assert(timeline.wc_version == 12U && timeline.commit_ns.lo == 123U);
-      assert(history.valid && history.commit_ns.lo == 123U && history.tree.commit_version == 8U);
+      assert(history.valid && history.commit_ns.lo == 123U && history.commit_version == 8U);
     }
   } else {
     bool attached = nondet_bool();

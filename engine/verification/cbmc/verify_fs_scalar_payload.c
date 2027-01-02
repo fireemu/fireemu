@@ -60,15 +60,15 @@ void proof_fs_scalar_payload(void) {
   }
 
   femu_json_val_t payload = {.kind = FEMU_JSON_NULL};
-  assert(fs_json_null_payload(&payload));
+  assert(fs_json_null_payload(payload.kind, 0, false));
   payload.kind = FEMU_JSON_DOUBLE;
-  assert(!fs_json_null_payload(&payload));
+  assert(!fs_json_null_payload(payload.kind, 0, false));
   payload.kind = FEMU_JSON_INT64;
   payload.u.int64_val = nondet_int64();
-  assert(fs_json_null_payload(&payload) == (payload.u.int64_val == 0));
+  assert(fs_json_null_payload(payload.kind, payload.u.int64_val, false) == (payload.u.int64_val == 0));
   text.kind = FEMU_JSON_STRING;
   text.u.str_val = femu_slice_from_bytes(bytes, length);
-  assert(fs_json_null_payload(&text) == canonical);
+  assert(fs_json_null_payload(text.kind, 0, femu_slice_eq(text.u.str_val, femu_slice_from_cstr("NULL_VALUE"))) == canonical);
 
   size_t tag_count = nondet_byte(), data_count = nondet_byte(), field_count = nondet_byte();
   __CPROVER_assume(tag_count <= 2U && data_count <= 2U && field_count <= 3U);

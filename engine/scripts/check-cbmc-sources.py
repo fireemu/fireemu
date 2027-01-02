@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""Parse every harness of scripts/verify-cbmc.sh, in a few seconds: each must preprocess and call only declared functions.
+"""Preprocess and typecheck every CBMC harness, including pending proofs.
 
 verify-cbmc.sh preprocesses a harness only when it reaches it, so a missing header ended a run after 20 minutes. CBMC
 accepts a call of a function that was renamed or removed, as one without a body, and reports it only when it runs."""
 
 from concurrent.futures import ThreadPoolExecutor
-import functools
 import os
 from pathlib import Path
 import re
 import shlex
 import subprocess
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -86,16 +86,25 @@ def stale_bounds(names, text):
 
 
 UNDECLARED = re.compile(r"(?:undeclared (?:library )?function|implicit declaration of function) '(\w+)'")
-# CBMC's own functions, and the undeclared inputs it gives any value.
-CBMC_NAMES = ("__CPROVER_", "nondet_")
-
-
-def undeclared(diagnostics):
-    return sorted({name for name in UNDECLARED.findall(diagnostics) if not name.startswith(CBMC_NAMES)})
+STUB = """
+void __CPROVER_assume(_Bool);
+void __CPROVER_assert(_Bool, const char *);
+void __CPROVER_cover(_Bool);
+void *__CPROVER_allocate(__SIZE_TYPE__, _Bool);
+void __CPROVER_havoc_object(void *);
+__SIZE_TYPE__ __CPROVER_OBJECT_SIZE(const void *);
+_Bool __CPROVER_isfinited(double);
+_Bool __CPROVER_r_ok(const void *, __SIZE_TYPE__);
+_Bool __CPROVER_w_ok(const void *, __SIZE_TYPE__);
+_Bool nondet_bool(void);
+int nondet_int(void);
+unsigned nondet_uint(void);
+__SIZE_TYPE__ nondet_size(void);
+"""
 
 
 def check(source, flags, bounded=(), entries=()):
-    """What is wrong with a harness, or nothing. CBMC's dialect is not quite C, so other errors of the parse are left."""
+    """Check the registered proof entries, C11 types and unwind bounds."""
     compiler = os.environ.get("CC_PRE") or ("/usr/bin/clang" if Path("/usr/bin/clang").exists() else "cc")
     env = {**os.environ, "LC_ALL": "C"}
 
@@ -108,18 +117,20 @@ def check(source, flags, bounded=(), entries=()):
     active = set(re.findall(r"\b(proof_\w+|main)\s*\([^;{}]*\)\s*\{", done.stdout))
     if missing := sorted(set(entries) - active):
         return f"{source}: inactive or missing {', '.join(missing)} under scripts/verify-cbmc.sh flags {flags}"
-    limit = "-fmax-errors=0" if "Free Software" in version(compiler) else "-ferror-limit=0"
-    parsed = run("-D__CPROVER__", "-std=gnu11", "-fsyntax-only", "-w", limit, "-Werror=implicit-function-declaration")
-    if names := undeclared(parsed.stderr):
-        return f"{source} ({flags}) calls functions that do not exist: {', '.join(names)}"
+    # GCC 14+ rejects the existing atomic size_t counter passed to alloc_allowed(size_t *).
+    extra = ["-Wno-error=incompatible-pointer-types"] if source == "verification/cbmc/verify_rtdb_rules_hooks.c" else []
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".h") as header:
+        header.write(STUB)
+        header.flush()
+        parsed = run("-D__CPROVER__", "-DCBMC", "-DFEMU_SCALAR_SCANS", "-std=gnu11", "-fsyntax-only",
+                     *extra, "-include", header.name, "-Werror=implicit-function-declaration")
+    if parsed.returncode:
+        if names := sorted(set(UNDECLARED.findall(parsed.stderr))):
+            return f"{source} ({flags}) calls functions that do not exist: {', '.join(names)}"
+        return f"{source} ({flags}):\n{parsed.stderr}"
     if names := stale_bounds(bounded, done.stdout):
         return f"{source} ({flags}): --unwindset names functions that do not exist: {', '.join(names)}"
     return None
-
-
-@functools.cache
-def version(compiler):
-    return subprocess.run([compiler, "--version"], capture_output=True, text=True).stdout
 
 
 def main():
@@ -129,13 +140,20 @@ def main():
     pairs, loops = inputs(rows.splitlines())
     if len(pairs) < 100:
         sys.exit(f"check-cbmc-sources: only {len(pairs)} sources found in the registry")
+    registered = {source for source, _ in pairs}
+    # Pending and included-only files have no standalone row. Use the registry's include paths.
+    includes = " ".join(dict.fromkeys(flag for _, flags in pairs for flag in flags.split() if flag.startswith("-I")))
+    for path in sorted((ROOT / "verification/cbmc").rglob("*.c")):
+        source = str(path.relative_to(ROOT))
+        if source not in registered:
+            pairs[source, includes] = set()
     with ThreadPoolExecutor(os.cpu_count()) as pool:
         failures = [text for text in pool.map(lambda pair: check(*pair, loops.get(pair, ()), pairs[pair]), pairs) if text]
     for text in failures:
         print(f"check-cbmc-sources: {text}", file=sys.stderr)
     if failures:
         sys.exit(1)
-    print(f"check-cbmc-sources: {len(pairs)} harness sources preprocess and name only functions that exist")
+    print(f"check-cbmc-sources: {len({source for source, _ in pairs})} harness sources ({len(pairs)} configurations), 0 errors")
 
 
 if __name__ == "__main__":

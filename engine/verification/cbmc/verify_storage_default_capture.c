@@ -8,6 +8,13 @@
 #include <stdlib.h>
 #include <stdbool.h>
 
+/* Single-threaded fixture: model the reference operations even on Darwin, where CBMC lacks __c11_atomic_* bodies. */
+#include "rules_atomic.h"
+#undef atomic_init
+#undef atomic_fetch_sub_explicit
+#define atomic_init(p, value) (*(p) = (value))
+#define atomic_fetch_sub_explicit(p, value, order) ((*(p) -= (value)) + (value))
+
 #undef memcpy
 #undef memmove
 #undef memset
@@ -44,7 +51,7 @@ static femu_btree_kv_t *fixture_record(femu_slice_t key, femu_slice_t value) {
   memcpy(bytes, key.ptr, key.len);
   memcpy(bytes + key.len, value.ptr, value.len);
   record->bytes = bytes;
-  record->refcount = 1U;
+  femu_ref_init(&record->refs, 1U);
   record->key_len = (uint32_t)key.len;
   record->val_len = (uint32_t)value.len;
   record->attachment = NULL;
@@ -71,7 +78,7 @@ static void check_capture_membership(femu_slice_t named_key) {
   const femu_slice_t default_key = femu_slice_from_bytes(default_config, sizeof(default_config) - 1U);
   const femu_slice_t value = femu_slice_from_bytes(content, sizeof(content) - 1U);
   femu_btree_node_t *root = __CPROVER_allocate(sizeof(*root), 1);
-  root->refcount = 1U;
+  femu_ref_init(&root->refs, 1U);
   root->height = 1U;
   root->is_leaf = true;
   femu_btree_kv_t *default_record = fixture_record(default_key, value);
@@ -99,15 +106,15 @@ static void check_capture_membership(femu_slice_t named_key) {
     assert(staged.root != NULL && staged.root->is_leaf && staged.root->count == expected_count);
     assert(staged.root->keys[0] == default_record);
     if (registered) {
-      assert(staged.root != root && default_record->refcount == 2U && named_record->refcount == 1U);
+      assert(staged.root != root && femu_ref_load_relaxed(&default_record->refs) == 2U && femu_ref_load_relaxed(&named_record->refs) == 1U);
     } else {
-      assert(staged.root == root && staged.root->keys[1] == named_record && root->refcount == 2U);
+      assert(staged.root == root && staged.root->keys[1] == named_record && femu_ref_load_relaxed(&root->refs) == 2U);
     }
     femu_btree_destroy(&staged);
   } else {
     assert(staged.root == NULL && staged.entry_count == 0U);
   }
-  assert(root->refcount == 1U && default_record->refcount == 1U && named_record->refcount == 1U);
+  assert(femu_ref_load_relaxed(&root->refs) == 1U && femu_ref_load_relaxed(&default_record->refs) == 1U && femu_ref_load_relaxed(&named_record->refs) == 1U);
   femu_btree_destroy(&services.storage_store);
 }
 

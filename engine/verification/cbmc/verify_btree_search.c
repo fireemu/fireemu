@@ -52,14 +52,14 @@ static search_case_t build_case(uint32_t shared, bool leaf) {
     uint8_t tail = nondet_u8();
     __CPROVER_assume(tail <= TAIL_MAX);
     for (uint32_t i = 0U; i < TAIL_MAX; i++) c.bytes[k][shared + i] = nondet_u8();
-    c.kv[k]->refcount = 1U;
+    femu_ref_init(&c.kv[k]->refs, 1U);
     c.kv[k]->key_len = shared + tail;
     c.kv[k]->bytes = c.bytes[k];
     c.kv[k]->key_prefix_be = femu_btree_key_prefix_be64(c.bytes[k], shared + tail);
     node.keys[k] = c.kv[k];
   }
   __CPROVER_assume(plain_cmp(bytes0, kv0.key_len, bytes1, kv1.key_len, shared) < 0);
-  node.refcount = 1U;
+  femu_ref_init(&node.refs, 1U);
   node.count = KEYS;
   node.is_leaf = leaf ? 1U : 0U;
   node.height = leaf ? 1U : 2U;

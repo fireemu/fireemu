@@ -50,10 +50,15 @@ void proof_storage_upload_type(void) {
   assert(!femu_storage_default_content_type(true, length));
   assert(femu_storage_default_content_type(false, length) == (length == 0));
 
-  assert(!femu_storage_multipart_typed(false, false));
-  assert(!femu_storage_multipart_typed(false, true));
-  assert(!femu_storage_multipart_typed(true, false));
-  assert(femu_storage_multipart_typed(true, true));
+  assert(!femu_storage_multipart_typed(false, false, false));
+  assert(!femu_storage_multipart_typed(false, true, false));
+  assert(!femu_storage_multipart_typed(true, false, false));
+  assert(femu_storage_multipart_typed(true, true, false));
+
+  assert(!femu_storage_multipart_typed(false, false, true));
+  assert(!femu_storage_multipart_typed(false, true, true));
+  assert(femu_storage_multipart_typed(true, false, true));
+  assert(femu_storage_multipart_typed(true, true, true));
 
   uint64_t field = nondet_u64();
   /* Any field that fits the 64 KiB metadata document fits the variable-width type. */

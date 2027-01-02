@@ -11,10 +11,11 @@ void proof_storage_multipart_type(void) {
   body[sizeof("--A\n") - 1U] = first ? 'C' : 'X';
   body[sizeof("--A\nContent-Type:\n\n{}\n--A\n") - 1U] = second ? 'c' : 'X';
   femu_slice_t meta, type, media;
-  bool typed;
+  bool typed, media_typed;
   bool split = parse_multipart_two_parts(femu_slice_from_bytes(body, sizeof(body) - 1U), femu_slice_from_cstr("A"),
-                                         &meta, &type, &media, &typed);
+                                         &meta, &type, &media, false, &typed, &media_typed);
   assert(split);
+  assert(media_typed == second);
   assert(typed == (first && second));
   assert(type.len == 0U);
   assert(meta.len == 2U && meta.ptr[0] == '{' && meta.ptr[1] == '}');

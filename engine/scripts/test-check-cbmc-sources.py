@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""check-cbmc-sources refuses a harness or a loop bound that names a removed function, and only that."""
+"""check-cbmc-sources refuses a harness or a loop bound that names a removed function, or a stale C type."""
 
 import importlib.util
 from pathlib import Path
@@ -30,6 +30,9 @@ with tempfile.TemporaryDirectory(prefix="femu-cbmc-sources-") as path:
 
     own = "int nondet_int(void);\nvoid proof(void) { __CPROVER_assume(nondet_int() > 0); nondet_uint(); }\n"
     assert problem(own) is None
+    assert problem("void proof(void) { __CPROVER_havoc_object(__CPROVER_allocate(nondet_size(), 0)); }") is None
+    assert problem("struct item { int refs; }; int proof(struct item x) { return x.refcount; }")
+    assert problem("int api(int, int); int proof(void) { return api(1); }")
     assert "gone_one, gone_two" in problem("void proof(void) { gone_two(); gone_one(); gone_two(); }\n")
     assert "missing.h" in problem('#include "missing.h"\n')
     harness.write_text("#if 0\nvoid proof_inactive(void) {}\n#endif\n")

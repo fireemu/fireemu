@@ -82,38 +82,44 @@ void proof_fn_runtime_callbacks(void) {
 /* Any active record blocks skip and reject. In-flight checks count only running records and late callbacks. */
 void proof_fn_runtime_overlap(void) {
   femu_fn_runtime_t rt;
-  femu_fn_def_t defs[2];
   femu_fn_event_record_t events[2];
-  defs[0].name[0] = 'a';
-  defs[1].name[0] = 'b';
-  defs[0].name[1] = defs[1].name[1] = 0;
-  rt.registry.defs = defs;
-  rt.registry.count = 2U;
+  bool target = nondet_bool();
+  femu_fn_def_t selected;
+  selected.name[0] = target ? 'b' : 'a';
+  selected.name[1] = 0;
+  selected.region[0] = 'x';
+  selected.region[1] = 0;
   rt.outbox.active = events;
   rt.outbox.active_count = nondet_u32();
   rt.outbox.running_count = 0U;
   rt.late_event_count = nondet_u32();
   __CPROVER_assume(rt.outbox.active_count <= 2U && rt.late_event_count <= 2U);
-  bool target = nondet_bool(), active = false, running = false, late = false;
+  bool active = false, running = false, late = false;
   for (uint32_t i = 0U; i < rt.outbox.active_count; ++i) {
     bool owner = nondet_bool(), in_flight = nondet_bool();
     events[i].function_name[0] = owner ? 'b' : 'a';
     events[i].function_name[1] = 0;
+    bool same_region = nondet_bool();
+    events[i].region[0] = same_region ? 'x' : 'y';
+    events[i].region[1] = 0;
     events[i].state = in_flight ? FEMU_FN_EV_RUNNING : FEMU_FN_EV_PENDING;
     if (in_flight) rt.outbox.running_count++;
-    if (owner == target) {
+    if (owner == target && same_region) {
       active = true;
       running |= in_flight;
     }
   }
   for (uint32_t i = 0U; i < rt.late_event_count; ++i) {
     bool owner = nondet_bool();
-    rt.late_events[i].function_index = owner ? 1U : 0U;
-    late |= owner == target;
+    rt.late_events[i].name[0] = owner ? 'b' : 'a';
+    rt.late_events[i].name[1] = 0;
+    bool same_region = nondet_bool();
+    rt.late_events[i].region[0] = same_region ? 'x' : 'y';
+    rt.late_events[i].region[1] = 0;
+    late |= owner == target && same_region;
   }
-  const femu_fn_def_t *selected = &defs[target ? 1U : 0U];
-  assert(rt_schedule_handler_busy(&rt, selected, true) == (running || late));
-  assert(rt_schedule_handler_busy(&rt, selected, false) == (active || late));
+  assert(rt_schedule_handler_busy(&rt, &selected, true) == (running || late));
+  assert(rt_schedule_handler_busy(&rt, &selected, false) == (active || late));
   uint32_t policy = nondet_u32();
   __CPROVER_assume(policy <= 5U);
   uint64_t rejected = nondet_u64(), dead = nondet_u64();
@@ -121,7 +127,7 @@ void proof_fn_runtime_overlap(void) {
   rt.outbox.dead_lettered_events_total = dead;
   bool refuse = (active || late) && (policy == 2U || policy == 4U);
   bool count = refuse && policy == 4U;
-  bool answer = rt_schedule_rejects_overlap(&rt, selected, (femu_scheduler_overlap_t)policy);
+  bool answer = rt_schedule_rejects_overlap(&rt, &selected, (femu_scheduler_overlap_t)policy);
   assert(answer == refuse);
   assert(rt.schedule_overlap_rejected == (!count ? rejected : rejected == UINT64_MAX ? 0U : rejected + 1U));
   assert(rt.outbox.dead_lettered_events_total == (count && dead != UINT64_MAX ? dead + 1U : dead));

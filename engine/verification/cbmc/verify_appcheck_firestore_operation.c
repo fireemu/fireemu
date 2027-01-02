@@ -18,12 +18,12 @@ void proof_appcheck_firestore_operation(void) {
   const size_t length = nondet_size_t();
   const size_t custom_length = nondet_size_t();
   __CPROVER_assume(length <= sizeof(method_bytes));
-  /* Code 0 is the custom method itself; the others index the names the admission records. */
+  /* Code 0 is the custom method itself; the others select the names the admission records. */
   const uint32_t operation = femu_appcheck_rest_operation(method_bytes, length, custom_length != 0U);
-  assert(operation < sizeof(kAcRestOperations) / sizeof(kAcRestOperations[0]));
+  assert(operation <= 5U);
   assert((operation == 0U) == (custom_length != 0U));
   if (operation == 0U) return;
-  const femu_slice_t actual = femu_slice_from_cstr(kAcRestOperations[operation]);
+  const femu_slice_t actual = femu_slice_from_cstr(femu_authcfg_ac_rest_label(operation));
   const char *expected = "request";
   if (length == 3U && memcmp(method_bytes, "GET", 3U) == 0) expected = "get";
   if (length == 4U && memcmp(method_bytes, "POST", 4U) == 0) expected = "create";
