@@ -270,7 +270,7 @@ jobs:
         with:
           persist-credentials: false
       # setup-go reads the exact `toolchain` line of go.mod and exports GOTOOLCHAIN=local.
-      - uses: actions/setup-go@v6.5.0
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: tools/sdk-smoke-go/go.mod
           cache: false
