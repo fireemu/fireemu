@@ -36,7 +36,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04, macos-latest]
     steps:
-      - uses: actions/checkout@v4.4.0
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - run: make -C engine fuzz-replay
@@ -56,7 +56,7 @@ jobs:
       TARGETED_FUZZING_VERSION: v0.3.0
       TARGETED_FUZZING_SHA256: 80c9e050b78a8a58b1305cd0685fe9b45bae0bbdaca278aff484da8bcfced91b
     steps:
-      - uses: actions/checkout@v4.4.0
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - name: Install targeted-fuzzing (tf-cc)

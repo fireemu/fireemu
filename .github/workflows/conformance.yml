@@ -31,7 +31,7 @@ jobs:
     steps:
       # The whole history: the selftest verifies every hop of harness-lineage.json against it and
       # fails on a shallow clone.
-      - uses: actions/checkout@v4.4.0
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0

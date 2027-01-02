@@ -31,7 +31,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4.4.0
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -41,7 +41,7 @@ jobs:
           python3 -B engine/scripts/test-verify-pal.py
           python3 -B engine/scripts/check-cbmc-sources.py
           sh engine/scripts/verify-cbmc.sh --check-registry
-      - uses: actions/checkout@v4.4.0
+      - uses: actions/checkout@v7.0.1
         with:
           repository: microsoft/pict
           ref: d529bb1535b725c8f29704f183b23dd344895d02 # v3.7.4
@@ -78,7 +78,7 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4]
     steps:
-      - uses: actions/checkout@v4.4.0
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-java@v6.3.0
@@ -121,7 +121,7 @@ jobs:
       matrix:
         shard: [1, 2]
     steps:
-      - uses: actions/checkout@v4.4.0
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - name: install verified elan and pinned Lean 4 toolchain
