@@ -7,15 +7,15 @@ Fireemu 使用相同的 SDK 工作负载与官方 Firestore 模拟器进行比�
 
 ## 结果
 
-**最新发布的对比结果（首页数据）**。2027-01-01，我们在 3 台 `ubuntu-24.04` 运行器上分别进行了 6 组配对测试（`standard` 级别），对比了使用默认 `strict` 配置的 Fireemu `1.9.0` (`3ca5a9b58`) 与 `firebase-tools` `16.0.1` (`cloud-firestore-emulator-v1.23.0.jar`)。 [原始数据](https://github.com/fireemu/fireemu/blob/main/site/src/data/benchmarks/latest.json) · [工作流运行记录](https://github.com/fireemu/fireemu/actions/runs/53127797704)
+**最新发布的对比结果（首页数据）**。2027-01-02，我们在 3 台 `ubuntu-24.04` 运行器上分别进行了 6 组配对测试（`standard` 级别），对比了使用默认 `strict` 配置的 Fireemu `1.10.0` (`405a3f2fe`) 与 `firebase-tools` `16.0.1` (`cloud-firestore-emulator-v1.23.0.jar`)。 [原始数据](https://github.com/fireemu/fireemu/blob/main/site/src/data/benchmarks/latest.json) · [工作流运行记录](https://github.com/fireemu/fireemu/actions/runs/53238515492)
 
-| 指标 | 官方模拟器 (`16.0.1`) | Fireemu (`1.9.0`, `strict`) | 比较 |
+| 指标 | 官方模拟器 (`16.0.1`) | Fireemu (`1.10.0`, `strict`) | 比较 |
 |---|---:|---:|---:|
-| 启动至 SDK 可以使用 Firestore | 2,503.67 ms | 106.92 ms | 快 23.37 倍 |
-| 空数据库时的空闲内存（PSS） | 392.19 MiB | 7.32 MiB | 约为 1/53.30 |
-| 试验期间的峰值内存（cgroup） | 911.31 MiB | 41.18 MiB | 约为 1/21.04 |
+| 启动至 SDK 可以使用 Firestore | 2,551.19 ms | 115.60 ms | 快 23.37 倍 |
+| 空数据库时的空闲内存（PSS） | 391.01 MiB | 7.36 MiB | 约为 1/53.30 |
+| 试验期间的峰值内存（cgroup） | 899.41 MiB | 40.53 MiB | 约为 1/21.04 |
 | 20 个工作负载的 Firestore 吞吐量 | — | — | 为官方模拟器的 1.14 至 19.58 倍 |
-| 二进制文件大小（`linux-x64` 静态二进制文件与 Firestore JAR 对比，不含 JVM 和 CLI） | 133.42 MiB | 6.56 MiB | 约为 1/20.34 |
+| 二进制文件大小（`linux-x64` 静态二进制文件与 Firestore JAR 对比，不含 JVM 和 CLI） | 133.42 MiB | 6.53 MiB | 约为 1/20.34 |
 
 **历史对比 (`emulator`)** 这些结果来自提交 `f3b942c` 上的一次 `standard` 运行，对照的是 `firebase-tools` 15.28.2 运行的 Firestore 模拟器，使用 JDK 21.0.8。比率根据五组实测配对计算；绝对值取决于环境。
 

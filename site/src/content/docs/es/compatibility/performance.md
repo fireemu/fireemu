@@ -7,15 +7,15 @@ Fireemu se compara con el emulador oficial de Firestore usando las mismas cargas
 
 ## Resultados
 
-**Última comparación publicada (resumen de la página de inicio).** El 2027-01-01 comparamos Fireemu `1.9.0` (`3ca5a9b58`) con el perfil predeterminado `strict` frente a `firebase-tools` `16.0.1` (`cloud-firestore-emulator-v1.23.0.jar`) en tres runners `ubuntu-24.04` (seis pares de pruebas por runner, nivel `standard`). [Datos originales](https://github.com/fireemu/fireemu/blob/main/site/src/data/benchmarks/latest.json) · [ejecución del workflow](https://github.com/fireemu/fireemu/actions/runs/53127797704)
+**Última comparación publicada (resumen de la página de inicio).** El 2027-01-02 comparamos Fireemu `1.10.0` (`405a3f2fe`) con el perfil predeterminado `strict` frente a `firebase-tools` `16.0.1` (`cloud-firestore-emulator-v1.23.0.jar`) en tres runners `ubuntu-24.04` (seis pares de pruebas por runner, nivel `standard`). [Datos originales](https://github.com/fireemu/fireemu/blob/main/site/src/data/benchmarks/latest.json) · [ejecución del workflow](https://github.com/fireemu/fireemu/actions/runs/53238515492)
 
-| Métrica | Emulador oficial (`16.0.1`) | Fireemu (`1.9.0`, `strict`) | Comparación |
+| Métrica | Emulador oficial (`16.0.1`) | Fireemu (`1.10.0`, `strict`) | Comparación |
 |---|---:|---:|---:|
-| Arranque hasta que el SDK puede usar Firestore | 2503,67 ms | 106,92 ms | 23,37× más rápido |
-| Memoria en reposo con una base de datos vacía (PSS) | 392,19 MiB | 7,32 MiB | Aprox. 1/53,30 |
-| Memoria máxima durante una prueba (cgroup) | 911,31 MiB | 41,18 MiB | Aprox. 1/21,04 |
-| Rendimiento de Firestore en 20 cargas de trabajo | — | — | De 1,14× a 19,58× superior |
-| Tamaño del binario (binario estático de `linux-x64` frente al JAR de Firestore sin JVM ni CLI) | 133,42 MiB | 6,56 MiB | Aprox. 1/20,34 |
+| Arranque hasta que el SDK puede usar Firestore | 2503,67 ms | 115,60 ms | 22,67× más rápido |
+| Memoria en reposo con una base de datos vacía (PSS) | 391,01 MiB | 7,36 MiB | Aprox. 1/53,30 |
+| Memoria máxima durante una prueba (cgroup) | 899,41 MiB | 40,53 MiB | Aprox. 1/21,04 |
+| Rendimiento de Firestore en 20 cargas de trabajo | — | — | De 1,15× a 21,05× superior |
+| Tamaño del binario (binario estático de `linux-x64` frente al JAR de Firestore sin JVM ni CLI) | 133,42 MiB | 6,53 MiB | Aprox. 1/20,34 |
 
 **Comparación anterior (`emulator`)** Estos resultados proceden de una ejecución `standard` en el commit `f3b942c`, comparando con el emulador de Firestore que ejecuta `firebase-tools` 15.28.2, con JDK 21.0.8. Los cocientes se calculan a partir de cinco pares medidos; los valores absolutos dependen del entorno.
 

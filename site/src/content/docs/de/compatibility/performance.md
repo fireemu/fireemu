@@ -7,15 +7,15 @@ Fireemu wird mit dem offiziellen Firestore-Emulator anhand derselben SDK-Workloa
 
 ## Ergebnisse
 
-**Zuletzt veröffentlichter Vergleich (Übersicht auf der Startseite).** Am 2027-01-01 haben wir Fireemu `1.9.0` (`3ca5a9b58`) im Standardprofil `strict` mit `firebase-tools` `16.0.1` (`cloud-firestore-emulator-v1.23.0.jar`) verglichen. Auf drei `ubuntu-24.04`-Runnern liefen jeweils sechs Messpaare (Stufe `standard`). [Rohdaten](https://github.com/fireemu/fireemu/blob/main/site/src/data/benchmarks/latest.json) · [Workflow-Lauf](https://github.com/fireemu/fireemu/actions/runs/53127797704)
+**Zuletzt veröffentlichter Vergleich (Übersicht auf der Startseite).** Am 2027-01-02 haben wir Fireemu `1.10.0` (`405a3f2fe`) im Standardprofil `strict` mit `firebase-tools` `16.0.1` (`cloud-firestore-emulator-v1.23.0.jar`) verglichen. Auf drei `ubuntu-24.04`-Runnern liefen jeweils sechs Messpaare (Stufe `standard`). [Rohdaten](https://github.com/fireemu/fireemu/blob/main/site/src/data/benchmarks/latest.json) · [Workflow-Lauf](https://github.com/fireemu/fireemu/actions/runs/53238515492)
 
-| Metrik | Offizieller Emulator (`16.0.1`) | Fireemu (`1.9.0`, `strict`) | Vergleich |
+| Metrik | Offizieller Emulator (`16.0.1`) | Fireemu (`1.10.0`, `strict`) | Vergleich |
 |---|---:|---:|---:|
-| Start, bis das SDK Firestore verwenden kann | 2.503,67 ms | 106,92 ms | 23,37-mal schneller |
-| Leerlaufspeicher mit leerer Datenbank (PSS) | 392,19 MiB | 7,32 MiB | Etwa 1/53,30 |
-| Spitzenspeicher während eines Durchlaufs (cgroup) | 911,31 MiB | 41,18 MiB | Etwa 1/21,04 |
+| Start, bis das SDK Firestore verwenden kann | 2.551,19 ms | 115,60 ms | 23,37-mal schneller |
+| Leerlaufspeicher mit leerer Datenbank (PSS) | 391,01 MiB | 7,36 MiB | Etwa 1/53,30 |
+| Spitzenspeicher während eines Durchlaufs (cgroup) | 899,41 MiB | 40,53 MiB | Etwa 1/21,04 |
 | Firestore-Durchsatz über 20 Workloads | — | — | 1,14- bis 19,58-mal höher |
-| Binärgröße (statische `linux-x64`-Datei im Vergleich zur Firestore-JAR ohne JVM und CLI) | 133,42 MiB | 6,56 MiB | Etwa 1/20,34 |
+| Binärgröße (statische `linux-x64`-Datei im Vergleich zur Firestore-JAR ohne JVM und CLI) | 133,42 MiB | 6,53 MiB | Etwa 1/20,34 |
 
 **Früherer Vergleich (`emulator`)** Diese Ergebnisse stammen aus einem `standard`-Lauf bei Commit `f3b942c`, im Vergleich mit dem Firestore-Emulator, den `firebase-tools` 15.28.2 ausführt, mit JDK 21.0.8. Die Verhältnisse werden aus fünf gemessenen Paaren berechnet; die absoluten Werte hängen von der Umgebung ab.
 
