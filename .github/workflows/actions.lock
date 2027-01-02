@@ -39,7 +39,7 @@ workflows:
         - 'pnpm/action-setup@v4.3.0'
     '.github/workflows/flake.yml':
         - 'actions/checkout@v4.4.0'
-        - 'cachix/install-nix-action@v31.11.5'
+        - 'cachix/install-nix-action@v32.1.1'
     '.github/workflows/formal-cbmc.yml':
         - 'actions/cache@v6.1.0'
         - 'actions/checkout@v4.4.0'
@@ -196,9 +196,9 @@ dependencies:
         commit: 'sha1-d0cc045d04ccac9d8b7881df0226f9e82c39688e'
         owner_id: 115962839
         repo_id: 846733598
-    'cachix/install-nix-action@v31.11.5':
-        ref: 'v31.11.5'
-        commit: 'sha1-3dc140bfc76c49fbd4dd958429132e3746bcb086'
+    'cachix/install-nix-action@v32.1.1':
+        ref: 'v32.1.1'
+        commit: 'sha1-f0447bf06aa65bf41cbcb8dc59be1676534b620c'
         owner_id: 36824654
         repo_id: 212301524
     'dart-lang/setup-dart@v1.7.1':

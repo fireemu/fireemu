@@ -51,7 +51,7 @@ jobs:
         run: |
           ruby scripts/flake-contract.rb
           ruby scripts/flake-contract.test.rb
-      - uses: cachix/install-nix-action@v31.11.5
+      - uses: cachix/install-nix-action@v32.1.1
         with:
           nix_path: nixpkgs=channel:nixos-unstable
       - name: build fireemu (engine and embedded UI) via Nix flake
