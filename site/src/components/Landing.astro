@@ -77,19 +77,35 @@ const perfCaption = t(
 
 const startCommands = `npm install --save-dev fireemu
 npx fireemu init
-npx fireemu up`;
+npx fireemu up
+
+# Or suggest fireemu.toml from your live Firebase/GCP project (read-only HTTPS GET,
+# dry-run to stdout with secrets omitted; add --write to save):
+npx fireemu init --from-project <project-id>`;
 
 const startCommandsBrew = `brew install fireemu/tap/fireemu
 fireemu init
-fireemu up`;
+fireemu up
+
+# Or suggest fireemu.toml from your live Firebase/GCP project (read-only HTTPS GET,
+# dry-run to stdout with secrets omitted; add --write to save):
+fireemu init --from-project <project-id>`;
 
 const startCommandsShell = `curl -fsSL https://fireemu.github.io/install.sh | sh
 fireemu init
-fireemu up`;
+fireemu up
+
+# Or suggest fireemu.toml from your live Firebase/GCP project (read-only HTTPS GET,
+# dry-run to stdout with secrets omitted; add --write to save):
+fireemu init --from-project <project-id>`;
 
 const startCommandsNix = `nix profile install github:fireemu/fireemu
 fireemu init
-fireemu up`;
+fireemu up
+
+# Or suggest fireemu.toml from your live Firebase/GCP project (read-only HTTPS GET,
+# dry-run to stdout with secrets omitted; add --write to save):
+fireemu init --from-project <project-id>`;
 
 const testCommand = `npx fireemu exec -- npm test`;
 const testCommandStandalone = `fireemu exec -- python -m pytest`;
