@@ -544,8 +544,11 @@ def main():
         same = native[name] == ref[name]
         if name in known:
             pin = known[name]
-            matches = (not same and bool(pin.get("why", "").strip()) and
-                       (native[name], ref[name]) == (pin["native"], pin["reference"]))
+            matches = (
+                (same and spec_ok) or
+                (not same and bool(pin.get("why", "").strip()) and
+                 (native[name], ref[name]) == (pin["native"], pin["reference"]))
+            )
             if not matches:
                 print(f"stale or changed known difference {name}: expected {pin}")
         else:

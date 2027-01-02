@@ -24,6 +24,11 @@ if [ -n "${FEMU_CBMC_ONLY:-}" ]; then
   exit 1
 fi
 
+if [ -n "${FEMU_VERIFY_SHARD:-}" ]; then
+  echo "verify-all requires every formal verification shard. Unset FEMU_VERIFY_SHARD." >&2
+  exit 1
+fi
+
 pass_args=""
 with_conformance=${FEMU_VERIFY_CONFORMANCE:-0}
 with_slow=${FEMU_VERIFY_SLOW:-0}

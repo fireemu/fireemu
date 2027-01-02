@@ -33,7 +33,7 @@ jobs:
       - uses: actions/checkout@v4.4.0
         with:
           repository: FStarLang/pal
-          ref: main
+          ref: 62f9a273fc005f4b964e6ba105dac72e96e50f89
           path: .pal
           persist-credentials: false
       - uses: actions/cache@v6.1.0

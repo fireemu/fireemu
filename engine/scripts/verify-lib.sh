@@ -225,6 +225,10 @@ femu_finish() {
     echo "[$FEMU_LAYER] verification FAILED." >&2
     exit 1
   fi
+  if [ "$FEMU_JOB_COUNT" -eq 0 ]; then
+    echo "[$FEMU_LAYER] ERROR: shard $FEMU_SHARD_INDEX/$FEMU_SHARD_COUNT selected 0 of $FEMU_POSITION jobs" >&2
+    exit 1
+  fi
   # femu-shard-begin
   # Callers may report totals for the entire registry, including skipped jobs.
   if [ "$FEMU_SHARD_COUNT" -gt 1 ]; then

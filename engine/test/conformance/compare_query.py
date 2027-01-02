@@ -204,6 +204,7 @@ def main():
     known = 0
     counts = collections.Counter()
     failed = collections.Counter()
+    local_valid_nonempty = 0
     for i, row in enumerate(data):
         mode = row[0]
         c = next(actual_fs if mode in fs else actual)
@@ -227,6 +228,8 @@ def main():
                 count = len(names)
                 if count != len(set(names)) or count > row[1].get("limit", count):
                     raise ValueError(f"duplicate or excess results at row {i}")
+                if count > 0:
+                    local_valid_nonempty += 1
                 c = aggregate[0] if mode == "wide" and isinstance(aggregate, list) else aggregate
                 # Aggregations reject cursors without an explicit ordering.
                 if "orderBy" not in row[1] and ("startAt" in row[1] or "endAt" in row[1]):
@@ -253,6 +256,9 @@ def main():
             failed[mode] += 1
             if failed[mode] <= 4:
                 print(f"unexpected {mode} #{counts[mode]} sha256={key}")
+    if local and local_valid_nonempty == 0:
+        failed["local_empty"] += 1
+        print("local query check produced 0 non-empty valid query results")
     for key, count in remaining.items():
         if count:
             failed["stale"] += count

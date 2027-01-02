@@ -15,7 +15,7 @@ import { spawnSync } from 'node:child_process';
 
 const [model, seeds, table] = process.argv.slice(2);
 if (!table) {
-  console.error('Usage: pict-check.mjs MODEL SEEDS TABLE');
+  console.error('Usage: pict-check.mjs MODEL SEEDS|- TABLE');
   process.exit(2);
 }
 const lines = text => text.replace(/^﻿/, '').trim().split(/\r?\n/);
@@ -26,15 +26,29 @@ const runPict = args => {
   return lines(r.stdout);
 };
 
+// Determine required interaction order from `# pict-order: N` directive (or legacy table map).
+const modelText = readFileSync(model, 'utf8');
+const orderMatch = modelText.match(/^#\s*pict-order:\s*(\d+)\s*$/m);
+const modelName = model.replace(/^.*[\\/]/, '').replace(/\.pict$/, '');
+let order = orderMatch ? Number(orderMatch[1]) : 2;
+if (!orderMatch) {
+  if (modelName === 'functions-forwarding') order = 4;
+  else if (modelName === 'hosting_extglob' || modelName === 'runner-url') order = 3;
+}
+
 const [header, ...rows] = read(table);
-const [seedHeader, ...required] = read(seeds);
-assert.equal(header, seedHeader, 'Seed header must match the generated table header');
-// A seed may be partial: an empty cell matches any value, as in PICT's /e: seeding.
 const split = row => row.split('\t').map(v => v.trim());
 const tableCells = rows.map(split);
-for (const seed of required) {
-  const want = split(seed);
-  assert.ok(tableCells.some(cells => want.every((v, i) => v === '' || v === cells[i])), `Missing mandatory case: ${seed}`);
+let required = [];
+if (seeds !== '-') {
+  const [seedHeader, ...req] = read(seeds);
+  required = req;
+  assert.equal(header, seedHeader, 'Seed header must match the generated table header');
+  // A seed may be partial: an empty cell matches any value, as in PICT's /e: seeding.
+  for (const seed of required) {
+    const want = split(seed);
+    assert.ok(tableCells.some(cells => want.every((v, i) => v === '' || v === cells[i])), `Missing mandatory case: ${seed}`);
+  }
 }
 
 // Feed each row back as the only seed: PICT keeps a seed row only when it satisfies the model.
@@ -52,20 +66,31 @@ try {
 }
 
 const names = header.split('\t');
-const pairs = tableRows => {
+const effectiveOrder = Math.min(order, names.length);
+const tuples = tableRows => {
   const result = new Set();
+  const pick = (v, start, k, idxAcc, valAcc) => {
+    if (k === 0) {
+      result.add(`${idxAcc}\u0001${valAcc}`);
+      return;
+    }
+    for (let i = start; i <= v.length - k; i++) {
+      pick(v, i + 1, k - 1, idxAcc ? `${idxAcc},${i}` : `${i}`, valAcc ? `${valAcc}\u0002${v[i]}` : v[i]);
+    }
+  };
   for (const row of tableRows) {
-    const v = row.split('\t');
-    for (let a = 0; a < v.length; a++) for (let b = a + 1; b < v.length; b++) result.add(`${a}\u0001${b}\u0001${v[a]}\u0001${v[b]}`);
+    pick(row.split('\t'), 0, effectiveOrder, '', '');
   }
   return result;
 };
-const [, ...reference] = runPict(['/o:2']);
-const expected = pairs(reference);
-const got = pairs(rows);
+const [, ...reference] = runPict([`/o:${effectiveOrder}`]);
+const expected = tuples(reference);
+const got = tuples(rows);
 const missing = [...expected].filter(p => !got.has(p));
-assert.equal(missing.length, 0, `Missing ${missing.length} valid pairs, e.g. ${missing.slice(0, 3).map(p => {
-  const [a, b, x, y] = p.split('\u0001');
-  return `${names[a]}=${x}/${names[b]}=${y}`;
+assert.equal(missing.length, 0, `Missing ${missing.length} valid ${effectiveOrder}-way tuples, e.g. ${missing.slice(0, 3).map(p => {
+  const [idxs, vals] = p.split('\u0001');
+  const ia = idxs.split(',');
+  const va = vals.split('\u0002');
+  return ia.map((i, k) => `${names[i]}=${va[k]}`).join('/');
 }).join(', ')}`);
-console.log(`pict-check: ${rows.length} rows are valid, cover ${expected.size} valid pairs, and include ${required.length} required cases`);
+console.log(`pict-check: ${rows.length} rows are valid, cover ${expected.size} valid ${effectiveOrder}-way tuples, and include ${required.length} required cases`);

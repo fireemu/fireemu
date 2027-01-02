@@ -47,7 +47,7 @@ jobs:
           ref: d529bb1535b725c8f29704f183b23dd344895d02 # v3.7.4
           path: .pict
           persist-credentials: false
-      - name: Verify PICT tables (OS-independent pairwise coverage and required seeds)
+      - name: Verify PICT tables (OS-independent N-way coverage and required seeds)
         run: |
           set -euo pipefail
           make -C .pict -j2 pict
@@ -60,6 +60,8 @@ jobs:
             test -s "$out"
             if [ -f "$seed" ]; then
               node engine/scripts/pict-check.mjs "$model" "$seed" "$out" >/dev/null
+            else
+              node engine/scripts/pict-check.mjs "$model" - "$out" >/dev/null
             fi
             count=$((count + 1))
           done

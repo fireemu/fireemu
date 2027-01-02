@@ -996,6 +996,9 @@ ifneq ($(filter verify-all-serial,$(MAKECMDGOALS)),)
 ifneq ($(FEMU_CBMC_ONLY),)
 $(error verify-all-serial requires the entire CBMC registry. Unset FEMU_CBMC_ONLY)
 endif
+ifneq ($(FEMU_VERIFY_SHARD),)
+$(error verify-all-serial requires every formal verification shard. Unset FEMU_VERIFY_SHARD)
+endif
 endif
 verify-all-serial: test-cbmc-program verify-pict verify-tla verify-smt verify-fstar verify-pal verify-cbmc test test-asan fuzz-replay diff-test
 

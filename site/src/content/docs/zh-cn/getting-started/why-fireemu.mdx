@@ -16,7 +16,7 @@ Firebase Local Emulator Suite 是 Google 的官方工具。它覆盖的产品比
 | 维护方 | Google | Fireemu 项目 |
 | 产品 | Firestore、Realtime Database、Authentication、Cloud Storage、Functions、Pub/Sub、Eventarc、Cloud Tasks、Hosting、App Hosting、Data Connect、Extensions | Firestore、Authentication、Cloud Storage、Functions、Pub/Sub、Eventarc、Cloud Tasks、Realtime Database 和 Hosting（两者均为部分支持）、App Check、Remote Config。App Hosting 和 Data Connect 尚不支持，不计划支持 Extensions（[状态](../../#supported-products)） |
 | 运行时 | Firestore 和 Realtime Database 模拟器作为 Java（`java -jar`）进程在 Node.js CLI 旁运行 | 单个原生二进制文件，通过 npm 包安装和启动（Node.js 20 或更高版本） |
-| 启动时间和内存，仅 Firestore | SDK 就绪用时 2,503.67 ms，空闲内存 392.19 MiB（PSS） | Fireemu `1.9.0` (`3ca5a9b58`, `strict`) 106.92 ms，空闲内存 7.32 MiB。启动速度为官方的 23.48 倍。数据为 3 台 Linux 运行器各进行 6 组配对测试的中位数（[条件](../../compatibility/performance/)） |
+| 启动时间和内存，仅 Firestore | SDK 就绪用时 2,503.67 ms，空闲内存 392.19 MiB（PSS） | Fireemu `1.9.0` (`3ca5a9b58`, `strict`) 106.92 ms，空闲内存 7.32 MiB。启动速度为官方的 23.37 倍。数据为 3 台 Linux 运行器各进行 6 组配对测试的中位数（[条件](../../compatibility/performance/)） |
 | 试验期间的峰值内存（cgroup） | 911.31 MiB | 41.18 MiB |
 | 文件大小（仅 Firestore JAR 与静态 `linux-x64` 二进制文件） | 133.42 MiB | 6.56 MiB |
 | 未定义复合索引的查询 | 查询执行 | `strict` profile（默认）：与生产环境的应答一样，返回带控制台链接的 `FAILED_PRECONDITION`；使用 `firestore.missingIndexes = "report"` 时查询执行并报告缺失的索引。`emulator` profile：查询执行，与 Local Emulator Suite 相同 |

@@ -1062,9 +1062,9 @@ femu_finish "All ${FEMU_JOB_COUNT} CBMC proofs succeeded (solver=${solver_id})"
 if [ -s "$FEMU_SCRATCH/tmc-undecided" ]; then
   echo "[cbmc] tmc did not decide these; add them to $TMC_UNDECIDED to save its time limit: $(sort "$FEMU_SCRATCH/tmc-undecided" | tr '\n' ' ')" >&2
 fi
-# A selected run after an interrupted attempt leaves that attempt's other stamps unproved, so it records nothing.
-if [ -n "${FEMU_CBMC_ONLY:-}" ] && [ "$CBMC_STATE" != 0 ]; then
-  echo "[cbmc] selected proofs only: the cache stays marked as interrupted" >&2
+# A selected or sharded run after an interrupted attempt leaves other stamps unproved, so it records nothing.
+if { [ -n "${FEMU_CBMC_ONLY:-}" ] || [ "${FEMU_SHARD_COUNT:-1}" -gt 1 ]; } && [ "$CBMC_STATE" != 0 ]; then
+  echo "[cbmc] partial proofs only: the cache stays marked as interrupted" >&2
 elif [ -n "$CBMC_ENV_ID" ] && [ "$(cbmc_environment)" = "$CBMC_ENV_ID" ]; then
   python3 "$cache_helper" record "$CBMC_ENV_ID" "$CBMC_ATTEMPT" "$cbmc_run" ||
     echo "[cbmc] could not publish a reusable completion manifest" >&2

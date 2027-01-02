@@ -16,7 +16,7 @@ Googleが提供するFirebase Local Emulator Suiteは公式ツールで、Fireem
 | 開発・保守 | Google | Fireemuプロジェクト |
 | 対応プロダクト | Firestore、Realtime Database、Authentication、Cloud Storage、Functions、Pub/Sub、Eventarc、Cloud Tasks、Hosting、App Hosting、Data Connect、Extensions | Firestore、Authentication、Cloud Storage、Functions、Pub/Sub、Eventarc、Cloud Tasks、Realtime DatabaseおよびHosting（一部対応）、App Check、Remote Config。App HostingとData Connectは未対応、Extensionsは予定なし（[対応状況](../../#supported-products)） |
 | ランタイム | Node.js CLIに加え、Firestore・Realtime DatabaseはJava（`java -jar`）プロセスとして起動 | 単一のネイティブバイナリ（npm経由でインストール、Node.js 20以降が必要） |
-| 起動時間と空のデータベースでの待機メモリ（Firestoreのみ） | SDK利用可能まで2,503.67 ms、待機時392.19 MiB（PSS） | Fireemu `1.9.0`（`3ca5a9b58`、`strict`）で106.92 ms、待機時7.32 MiB。起動は23.48倍高速。Linuxランナー3台で各6組を計測した中央値（[計測条件](../../compatibility/performance/)） |
+| 起動時間と空のデータベースでの待機メモリ（Firestoreのみ） | SDK利用可能まで2,503.67 ms、待機時392.19 MiB（PSS） | Fireemu `1.9.0`（`3ca5a9b58`、`strict`）で106.92 ms、待機時7.32 MiB。起動は23.37倍高速。Linuxランナー3台で各6組を計測した中央値（[計測条件](../../compatibility/performance/)） |
 | 試行中のピークメモリ（cgroup） | 911.31 MiB | 41.18 MiB |
 | サイズ（Firestore JAR単体と`linux-x64`静的バイナリ） | 133.42 MiB | 6.56 MiB |
 | 複合インデックス未定義のクエリ | そのまま実行される | `strict`（既定）：本番と同じく作成リンク付きで`FAILED_PRECONDITION`を返す。`firestore.missingIndexes = "report"`で実行しつつ警告出力も可能。`emulator`プロファイル：そのまま実行 |
