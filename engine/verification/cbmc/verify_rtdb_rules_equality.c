@@ -1,6 +1,7 @@
 /* Compare production expression values and the two JSON consumers with independent scalar and elementwise specifications. */
 #include <assert.h>
 #include <stdint.h>
+#include "cbmc_finite.h"
 
 #include "../../native/rtdb/femu_rtdb_number.c"
 #include "../../native/rtdb/femu_rtdb_rules_eval.c"

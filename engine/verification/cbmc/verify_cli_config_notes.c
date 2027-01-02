@@ -1,4 +1,6 @@
 #include <assert.h>
+#include "../../native/base/femu_arena.c"
+#include "../../native/base/femu_format.c"
 #include "../../native/pubsub/femu_ps_error.c"
 #include "../../native/io/femu_config.c"
 
