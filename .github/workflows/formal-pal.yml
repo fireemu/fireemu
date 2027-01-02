@@ -27,10 +27,10 @@ jobs:
       PAL_ROOT: ${{ github.workspace }}/.pal
       FSTAR_VERSION: v2026.11.15
     steps:
-      - uses: actions/checkout@v4.4.0
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/checkout@v4.4.0
+      - uses: actions/checkout@v7.0.1
         with:
           repository: FStarLang/pal
           ref: 62f9a273fc005f4b964e6ba105dac72e96e50f89

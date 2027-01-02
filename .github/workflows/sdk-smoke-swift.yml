@@ -21,7 +21,7 @@ jobs:
       CI: 'true'
       JAVA_TOOL_OPTIONS: -Xmx512m
     steps:
-      - uses: actions/checkout@v4.4.0
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-node@v4.4.0

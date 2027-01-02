@@ -57,7 +57,7 @@ jobs:
     env:
       SOURCE_DATE_EPOCH: '0'
     steps:
-      - uses: actions/checkout@v4.4.0
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -72,7 +72,7 @@ jobs:
           fi
           test "$(git cat-file -t "$BASELINE_COMMIT")" = commit
           git merge-base --is-ancestor "$BASELINE_COMMIT" "$GITHUB_SHA"
-      - uses: actions/checkout@v4.4.0
+      - uses: actions/checkout@v7.0.1
         if: matrix.role == 'baseline'
         with:
           ref: ${{ inputs.baseline_commit }}
@@ -116,7 +116,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4.4.0
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - uses: actions/download-artifact@v8.0.2
